@@ -1,3 +1,53 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "vendor/ente/*"]
+
+[workspace.package]
+edition = "2024"
+
+# Pinned upstream-compatible dependencies shared by vendored Ente crates.
+# Keep alphabetized to reconcile mechanically with the S0 workspace.
+[workspace.dependencies]
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
+ente-accounts = { path = "vendor/ente/accounts" }
+ente-assets = { path = "vendor/ente/assets" }
+ente-collections = { path = "vendor/ente/collections" }
+ente-core = { path = "vendor/ente/core" }
+ente-exif = { path = "vendor/ente/exif" }
+ente-location = { path = "vendor/ente/location" }
+ente-photos = { path = "vendor/ente/photos" }
+ente-vecdb = { path = "vendor/ente/vecdb" }
+flate2 = "1.1.10"
+futures-util = "0.3.32"
+getrandom = { version = "0.4.0", features = ["wasm_js"] }
+hex = "0.4.0"
+hmac = "0.13.0"
+log = "0.4.34"
+md-5 = "0.11.0"
+quick-xml = "0.42.0"
+reqwest = { version = "0.12.28", default-features = false }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+sha1 = "0.11.0"
+sha2 = "0.11.0"
+srp = { version = "0.7.0-rc.3", default-features = false }
+subtle = "2.0.0"
+tar = "0.4.46"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = "1.53.1"
+unicode-normalization = "0.1.25"
+urlencoding = "2.1.3"
+uuid = "1.26.1"
+zeroize = { version = "1.9.0", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[profile.dev.package.argon2]
+opt-level = 3
+
 [package]
 name = "ente-gallery-proto"
 version = "0.1.0"
@@ -15,3 +65,6 @@ parley_engine = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e6
 accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+
+[lints]
+workspace = true

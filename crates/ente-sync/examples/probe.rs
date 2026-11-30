@@ -1,0 +1,251 @@
+//! Run with the test account env sourced; prints measurements, never credentials.
+#![forbid(unsafe_code)]
+use anyhow::{Context, Result, bail};
+use ente_sync::{Command, Config, Engine, Event, auth::AuthState};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+struct Probe {
+    engine: Engine,
+    wakes: mpsc::Receiver<()>,
+    pending: VecDeque<Event>,
+}
+impl Probe {
+    fn start(config: Config) -> Result<Self> {
+        let (tx, wakes) = mpsc::channel();
+        let engine = Engine::start(
+            config,
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )?;
+        Ok(Self {
+            engine,
+            wakes,
+            pending: VecDeque::new(),
+        })
+    }
+    fn next(&mut self) -> Result<Event> {
+        loop {
+            if let Some(event) = self.pending.pop_front() {
+                if let Event::Error { operation, message } = event {
+                    bail!("{operation}: {message}");
+                }
+                return Ok(event);
+            }
+            self.pending.extend(self.engine.drain_events());
+            if self.pending.is_empty() {
+                self.wakes
+                    .recv_timeout(Duration::from_secs(120))
+                    .context("engine timed out")?;
+            }
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    let start = Instant::now();
+    let mut config = Config::standard()?;
+    if let Ok(endpoint) = std::env::var("ENTE_TEST_ENDPOINT") {
+        config.endpoint = endpoint;
+    }
+    let mut probe = Probe::start(config.clone())?;
+    let mut password_submitted = false;
+    loop {
+        match probe.next()? {
+            Event::AuthChanged(AuthState::SignedOut) => {
+                let email =
+                    std::env::var("ENTE_TEST_EMAIL").context("ENTE_TEST_EMAIL is required")?;
+                probe.engine.send(Command::LoginStart { email })?;
+            }
+            Event::AuthChanged(AuthState::Password) => {
+                if password_submitted {
+                    bail!("password was already submitted once; refusing another attempt");
+                }
+                password_submitted = true;
+                let password = Zeroizing::new(
+                    std::env::var("ENTE_TEST_PASSWORD")
+                        .context("ENTE_TEST_PASSWORD is required")?,
+                );
+                probe.engine.send(Command::SubmitPassword(password))?;
+            }
+            Event::AuthChanged(AuthState::EmailCode) => bail!(
+                "EMAIL_OTP_REQUIRED: account requires an email verification code. Stopped without retries; no password attempt made."
+            ),
+            Event::AuthChanged(AuthState::SecondFactor { totp, passkey_url }) => {
+                if totp {
+                    bail!(
+                        "TOTP_REQUIRED: account requires an authenticator code. Stopped without retries."
+                    );
+                }
+                if passkey_url.is_some() {
+                    bail!(
+                        "PASSKEY_REQUIRED: interactive browser verification is required. Stopped without retries."
+                    );
+                }
+                bail!("unsupported second factor");
+            }
+            Event::AuthChanged(AuthState::SignedIn { resumed, .. }) => {
+                println!(
+                    "authenticated: resumed={resumed}, elapsed_ms={}",
+                    start.elapsed().as_millis()
+                );
+                break;
+            }
+            Event::SessionStorage { file_fallback } => println!(
+                "session_storage: {}",
+                if file_fallback {
+                    "private file fallback"
+                } else {
+                    "OS keyring"
+                }
+            ),
+            _ => (),
+        }
+    }
+    let sync_start = Instant::now();
+    probe.engine.send(Command::Sync)?;
+    loop {
+        if let Event::SyncDone(counts) = probe.next()? {
+            println!(
+                "sync: collections={} files={} trash={} elapsed_ms={}",
+                counts.collections,
+                counts.files,
+                counts.trash,
+                sync_start.elapsed().as_millis()
+            );
+            break;
+        }
+    }
+    probe.engine.send(Command::LoadTimeline {
+        limit: 1000,
+        offset: 0,
+    })?;
+    let files = loop {
+        if let Event::Timeline(files) = probe.next()? {
+            break files;
+        }
+    };
+    let ids = files.iter().take(20).map(|f| f.id).collect::<Vec<_>>();
+    if ids.len() != 20 {
+        probe.engine.shutdown()?;
+        let mut resumed = Probe::start(config.clone())?;
+        loop {
+            match resumed.next()? {
+                Event::AuthChanged(AuthState::SignedIn { resumed: true, .. }) => {
+                    println!("restart: resumed without login");
+                    break;
+                }
+                Event::AuthChanged(AuthState::SignedOut) => bail!("session did not resume"),
+                _ => (),
+            }
+        }
+        resumed.engine.send(Command::Sync)?;
+        loop {
+            if let Event::SyncDone(counts) = resumed.next()? {
+                println!(
+                    "restart sync: collections={} files={} trash={}",
+                    counts.collections, counts.files, counts.trash
+                );
+                break;
+            }
+        }
+        resumed.engine.shutdown()?;
+        bail!("need 20 visible photos for acceptance; found {}", ids.len());
+    }
+    let thumbs_start = Instant::now();
+    probe.engine.send(Command::RequestThumbnails {
+        ids: ids.clone(),
+        priority: 1,
+        generation: 1,
+    })?;
+    let mut got = HashSet::new();
+    let mut sizes = Vec::new();
+    while got.len() < 20 {
+        if let Event::ThumbnailReady { id, jpeg, .. } = probe.next()? {
+            let image = image::load_from_memory(&jpeg).context("thumbnail image decode failed")?;
+            println!(
+                "thumbnail: bytes={} dimensions={}x{}",
+                jpeg.len(),
+                image.width(),
+                image.height()
+            );
+            got.insert(id);
+            sizes.push(jpeg.len());
+        }
+    }
+    println!(
+        "thumbnails: decoded={} min_bytes={} max_bytes={} total_bytes={} elapsed_ms={}",
+        got.len(),
+        sizes.iter().min().unwrap(),
+        sizes.iter().max().unwrap(),
+        sizes.iter().sum::<usize>(),
+        thumbs_start.elapsed().as_millis()
+    );
+    probe.engine.shutdown()?;
+    let mut probe = Probe::start(config.clone())?;
+    loop {
+        match probe.next()? {
+            Event::AuthChanged(AuthState::SignedIn { resumed: true, .. }) => {
+                println!("restart: resumed without login");
+                break;
+            }
+            Event::AuthChanged(AuthState::SignedOut) => bail!("session did not resume"),
+            _ => (),
+        }
+    }
+    // Cache reuse is verified after restart, with no login or sync command.
+    probe.engine.send(Command::RequestThumbnails {
+        ids,
+        priority: 1,
+        generation: 2,
+    })?;
+    let mut cached = HashSet::new();
+    while cached.len() < 20 {
+        if let Event::ThumbnailReady { id, jpeg, .. } = probe.next()? {
+            image::load_from_memory(&jpeg)?;
+            cached.insert(id);
+        }
+    }
+    println!("restart: disk thumbnails decoded={}", cached.len());
+    let file = files
+        .iter()
+        .find(|f| {
+            f.kind == "image"
+                && ["jpg", "jpeg", "png", "webp"]
+                    .iter()
+                    .any(|ext| f.title.to_ascii_lowercase().ends_with(ext))
+        })
+        .or_else(|| files.iter().find(|f| f.kind == "image"))
+        .context("no image available for full-size check")?;
+    let full_start = Instant::now();
+    probe
+        .engine
+        .send(Command::RequestFullFile { id: file.id })?;
+    loop {
+        if let Event::FullFileReady { path, .. } = probe.next()? {
+            let bytes = std::fs::read(&path)?;
+            let image = image::load_from_memory(&bytes).context("full-size image decode failed")?;
+            println!(
+                "full_file: bytes={} dimensions={}x{} elapsed_ms={}",
+                bytes.len(),
+                image.width(),
+                image.height(),
+                full_start.elapsed().as_millis()
+            );
+            // Full-resolution plaintext is only a viewer staging file, remove after verification.
+            std::fs::remove_file(path)?;
+            break;
+        }
+    }
+    probe.engine.shutdown()?;
+    println!(
+        "complete: elapsed_ms={}; persisted session and thumbnail cache retained for later slices",
+        start.elapsed().as_millis()
+    );
+    Ok(())
+}

@@ -1,0 +1,345 @@
+//! Application-owned SQLite replica. Page data and its cursor commit together.
+#![forbid(unsafe_code)]
+
+use rusqlite::{Connection, OptionalExtension, Result, params};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+const MIGRATION_1: &str = include_str!("migration_001.sql");
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Collection {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub visibility: String,
+    /// Original encrypted server record; no decrypted collection key is stored.
+    pub remote_json: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct File {
+    pub id: i64,
+    pub title: String,
+    pub creation_time: i64,
+    pub kind: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub visibility: String,
+}
+
+pub struct FileChange {
+    pub id: i64,
+    /// None removes only this collection membership, preserving other albums.
+    pub file: Option<File>,
+    /// Encrypted key, object attributes and decryption headers from the server.
+    pub remote_json: String,
+}
+
+pub struct TrashChange {
+    pub id: i64,
+    pub collection_id: i64,
+    pub removed: bool,
+    pub remote_json: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Counts {
+    pub collections: i64,
+    pub files: i64,
+    pub trash: i64,
+}
+
+pub struct Store(Connection);
+
+impl Store {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::from_connection(Connection::open(path)?)
+    }
+
+    pub fn memory() -> Result<Self> {
+        Self::from_connection(Connection::open_in_memory()?)
+    }
+
+    fn from_connection(connection: Connection) -> Result<Self> {
+        connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")?;
+        let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        match version {
+            0 => connection.execute_batch(MIGRATION_1)?,
+            1 => (),
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        }
+        Ok(Self(connection))
+    }
+
+    pub fn cursor(&self, scope: &str) -> Result<i64> {
+        Ok(self
+            .0
+            .query_row("SELECT value FROM cursors WHERE scope=?", [scope], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    pub fn apply_collections(
+        &mut self,
+        changes: &[(i64, Option<Collection>)],
+        cursor: i64,
+    ) -> Result<()> {
+        let tx = self.0.transaction()?;
+        for (id, collection) in changes {
+            if let Some(c) = collection {
+                tx.execute(
+                    "INSERT INTO collections(id,name,kind,visibility,remote_json) VALUES(?,?,?,?,?)
+                    ON CONFLICT(id) DO UPDATE SET name=excluded.name,kind=excluded.kind,
+                    visibility=excluded.visibility,remote_json=excluded.remote_json",
+                    params![c.id, c.name, c.kind, c.visibility, c.remote_json],
+                )?;
+            } else {
+                tx.execute("DELETE FROM collections WHERE id=?", [id])?;
+                tx.execute("DELETE FROM cursors WHERE scope=?", [format!("files:{id}")])?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM files WHERE id NOT IN (SELECT file_id FROM memberships)",
+            [],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO cursors VALUES('collections',?)",
+            [cursor],
+        )?;
+        tx.commit()
+    }
+
+    pub fn apply_files(
+        &mut self,
+        collection_id: i64,
+        changes: &[FileChange],
+        cursor: i64,
+    ) -> Result<()> {
+        let tx = self.0.transaction()?;
+        for change in changes {
+            if let Some(f) = &change.file {
+                tx.execute(
+                    "INSERT INTO files(id,title,creation_time,kind,width,height,visibility)
+                    VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,
+                    creation_time=excluded.creation_time,kind=excluded.kind,width=excluded.width,
+                    height=excluded.height,visibility=excluded.visibility",
+                    params![
+                        f.id,
+                        f.title,
+                        f.creation_time,
+                        f.kind,
+                        f.width,
+                        f.height,
+                        f.visibility
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO memberships VALUES(?,?,?)",
+                    params![f.id, collection_id, change.remote_json],
+                )?;
+            } else {
+                tx.execute(
+                    "DELETE FROM memberships WHERE file_id=? AND collection_id=?",
+                    params![change.id, collection_id],
+                )?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM files WHERE id NOT IN (SELECT file_id FROM memberships)",
+            [],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO cursors VALUES(?,?)",
+            params![format!("files:{collection_id}"), cursor],
+        )?;
+        tx.commit()
+    }
+
+    pub fn apply_trash(&mut self, changes: &[TrashChange], cursor: i64) -> Result<()> {
+        let tx = self.0.transaction()?;
+        for c in changes {
+            if c.removed {
+                tx.execute(
+                    "DELETE FROM trash WHERE file_id=? AND collection_id=?",
+                    params![c.id, c.collection_id],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT OR REPLACE INTO trash VALUES(?,?,?)",
+                    params![c.id, c.collection_id, c.remote_json],
+                )?;
+            }
+        }
+        tx.execute("INSERT OR REPLACE INTO cursors VALUES('trash',?)", [cursor])?;
+        tx.commit()
+    }
+
+    pub fn collections(&self) -> Result<Vec<Collection>> {
+        self.0
+            .prepare("SELECT id,name,kind,visibility,remote_json FROM collections ORDER BY id")?
+            .query_map([], |r| {
+                Ok(Collection {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    kind: r.get(2)?,
+                    visibility: r.get(3)?,
+                    remote_json: r.get(4)?,
+                })
+            })?
+            .collect()
+    }
+
+    /// Stable timeline ordering with hidden/archived collections and files excluded.
+    pub fn timeline(&self, limit: usize, offset: usize) -> Result<Vec<File>> {
+        self.0
+            .prepare(
+                "SELECT f.id,f.title,f.creation_time,f.kind,f.width,f.height,f.visibility
+            FROM files f WHERE f.visibility='visible' AND EXISTS
+            (SELECT 1 FROM memberships m JOIN collections c ON c.id=m.collection_id
+             WHERE m.file_id=f.id AND c.visibility='visible')
+            ORDER BY creation_time DESC,id DESC LIMIT ? OFFSET ?",
+            )?
+            .query_map(params![limit as i64, offset as i64], |r| {
+                Ok(File {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    creation_time: r.get(2)?,
+                    kind: r.get(3)?,
+                    width: r.get(4)?,
+                    height: r.get(5)?,
+                    visibility: r.get(6)?,
+                })
+            })?
+            .collect()
+    }
+
+    /// A file's encrypted envelope and the matching collection's encrypted key.
+    pub fn file_envelope(&self, id: i64) -> Result<Option<(String, String)>> {
+        self.0
+            .query_row(
+                "SELECT m.remote_json,c.remote_json FROM memberships m
+            JOIN collections c ON c.id=m.collection_id WHERE m.file_id=? LIMIT 1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+    }
+
+    pub fn counts(&self) -> Result<Counts> {
+        Ok(Counts {
+            collections: self
+                .0
+                .query_row("SELECT count(*) FROM collections", [], |r| r.get(0))?,
+            files: self
+                .0
+                .query_row("SELECT count(*) FROM files", [], |r| r.get(0))?,
+            trash: self
+                .0
+                .query_row("SELECT count(*) FROM trash", [], |r| r.get(0))?,
+        })
+    }
+
+    pub fn clear(&mut self) -> Result<()> {
+        self.0.execute_batch(
+            "BEGIN; DELETE FROM memberships; DELETE FROM files;
+            DELETE FROM collections; DELETE FROM cursors; DELETE FROM trash; COMMIT; VACUUM;",
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn album(id: i64) -> (i64, Option<Collection>) {
+        (
+            id,
+            Some(Collection {
+                id,
+                name: "Album".into(),
+                kind: "album".into(),
+                visibility: "visible".into(),
+                remote_json: "{}".into(),
+            }),
+        )
+    }
+    fn change(id: i64) -> FileChange {
+        FileChange {
+            id,
+            file: Some(File {
+                id,
+                title: "Photo".into(),
+                creation_time: id,
+                kind: "image".into(),
+                width: Some(720),
+                height: None,
+                visibility: "visible".into(),
+            }),
+            remote_json: "{}".into(),
+        }
+    }
+    #[test]
+    fn memberships_deletion_ordering_and_logout() -> Result<()> {
+        let mut db = Store::memory()?;
+        db.apply_collections(&[album(1), album(2)], 10)?;
+        db.apply_files(1, &[change(11), change(12)], 20)?;
+        db.apply_files(2, &[change(11)], 30)?;
+        assert_eq!(
+            db.timeline(10, 0)?.iter().map(|f| f.id).collect::<Vec<_>>(),
+            [12, 11]
+        );
+        db.apply_collections(&[(1, None)], 40)?;
+        assert_eq!(db.counts()?.files, 1);
+        assert_eq!(db.cursor("files:1")?, 0);
+        db.apply_files(
+            2,
+            &[FileChange {
+                id: 11,
+                file: None,
+                remote_json: "{}".into(),
+            }],
+            50,
+        )?;
+        assert_eq!(db.counts()?.files, 0);
+        db.clear()?;
+        assert_eq!(db.cursor("collections")?, 0);
+        Ok(())
+    }
+    #[test]
+    fn failed_page_rolls_back_cursor_and_data() -> Result<()> {
+        let mut db = Store::memory()?;
+        assert!(db.apply_files(999, &[change(1)], 100).is_err());
+        assert_eq!(db.cursor("files:999")?, 0);
+        assert_eq!(db.counts()?.files, 0);
+        Ok(())
+    }
+    #[test]
+    fn trash_restore_and_hidden_timeline() -> Result<()> {
+        let mut db = Store::memory()?;
+        db.apply_collections(&[album(1)], 1)?;
+        let mut hidden = change(2);
+        hidden.file.as_mut().unwrap().visibility = "hidden".into();
+        db.apply_files(1, &[change(1), hidden], 2)?;
+        assert_eq!(db.timeline(10, 0)?.len(), 1);
+        let mut t = TrashChange {
+            id: 1,
+            collection_id: 1,
+            removed: false,
+            remote_json: "{}".into(),
+        };
+        db.apply_trash(&[t], 3)?;
+        assert_eq!(db.counts()?.trash, 1);
+        t = TrashChange {
+            id: 1,
+            collection_id: 1,
+            removed: true,
+            remote_json: "{}".into(),
+        };
+        db.apply_trash(&[t], 4)?;
+        assert_eq!(db.counts()?.trash, 0);
+        assert_eq!(db.cursor("trash")?, 4);
+        Ok(())
+    }
+}

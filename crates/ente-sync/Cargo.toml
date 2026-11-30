@@ -1,0 +1,31 @@
+[package]
+name = "ente-sync"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[dependencies]
+anyhow = "1.0.104"
+directories = "6.0"
+ente-accounts.workspace = true
+ente-collections.workspace = true
+ente-core.workspace = true
+ente-photos.workspace = true
+ente-store = { path = "../ente-store" }
+futures-util.workspace = true
+keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "macros", "time", "net"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+tempfile.workspace = true
+
+[[example]]
+name = "ente-sync-probe"
+path = "examples/probe.rs"
+
+[lints]
+workspace = true

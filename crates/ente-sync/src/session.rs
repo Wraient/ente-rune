@@ -1,0 +1,255 @@
+use anyhow::{Context, Result, bail};
+use ente_accounts::AuthenticatedAccount;
+use ente_core::{
+    Session, b64,
+    crypto::{Key, SecretKey},
+    http::{Api, ApiConfig, Auth, Http},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
+
+#[derive(Serialize, Deserialize, ZeroizeOnDrop)]
+struct SavedSession {
+    origin: String,
+    user_id: i64,
+    token: String,
+    master_key: Vec<u8>,
+    secret_key: Vec<u8>,
+    recovery_key: Vec<u8>,
+}
+
+pub struct Client {
+    pub session: Session,
+    pub thumbnails: Api,
+    pub production: bool,
+}
+
+impl std::ops::Deref for Client {
+    type Target = Session;
+    fn deref(&self) -> &Session {
+        &self.session
+    }
+}
+
+pub struct Vault {
+    entry: Option<keyring::Entry>,
+    fallback: PathBuf,
+    origin: String,
+}
+
+impl Vault {
+    pub fn new(data_dir: &Path, origin: &str) -> Result<Self> {
+        // Separate origins and separate application profiles never share credentials.
+        let identity = format!("{origin}:{}", data_dir.display());
+        let entry = match keyring::Entry::new("io.ente.rune", &identity) {
+            Ok(entry) => Some(entry),
+            Err(keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)) => None,
+            Err(_) => bail!("keyring entry could not be initialized"),
+        };
+        Ok(Self {
+            entry,
+            fallback: data_dir.join("session.json"),
+            origin: origin.into(),
+        })
+    }
+
+    pub fn load(&self) -> Result<Option<Client>> {
+        let text = match &self.entry {
+            Some(entry) => match entry.get_password() {
+                Ok(value) => Some(value),
+                Err(keyring::Error::NoEntry) => None,
+                Err(keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)) => {
+                    self.read_fallback()?
+                }
+                Err(_) => bail!("keyring session could not be read"),
+            },
+            None => self.read_fallback()?,
+        };
+        // A fallback may predate availability of the keyring service.
+        let text = match text {
+            Some(text) => text,
+            None => match self.read_fallback()? {
+                Some(text) => text,
+                None => return Ok(None),
+            },
+        };
+        let text = Zeroizing::new(text);
+        let saved: SavedSession = serde_json::from_str(&text).context("invalid saved session")?;
+        if saved.origin != self.origin {
+            bail!("session endpoint mismatch");
+        }
+        saved.to_session().map(Some)
+    }
+
+    fn read_fallback(&self) -> Result<Option<String>> {
+        match fs::read_to_string(&self.fallback) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Returns true when OS storage is unavailable and a private file was used.
+    pub fn save(&self, account: &AuthenticatedAccount) -> Result<(Client, bool)> {
+        let saved = SavedSession {
+            origin: self.origin.clone(),
+            user_id: account.user_id,
+            token: b64::encode_url_safe(&account.secrets.token),
+            master_key: account.secrets.master_key.clone(),
+            secret_key: account.secrets.secret_key.clone(),
+            recovery_key: ente_accounts::auth::recovery_key_from_mnemonic_or_hex(
+                &account.recovery_key,
+            )?
+            .to_vec(),
+        };
+        let text = Zeroizing::new(serde_json::to_string(&saved)?);
+        let fallback = match &self.entry {
+            Some(entry) => match entry.set_password(&text) {
+                Ok(()) => false,
+                Err(keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)) => {
+                    true
+                }
+                Err(_) => bail!("keyring session could not be saved"),
+            },
+            None => true,
+        };
+        if fallback {
+            // Restrictive permissions at creation, never a chmod-after-write window.
+            private_write(&self.fallback, text.as_bytes())?;
+        } else if self.fallback.exists() {
+            fs::remove_file(&self.fallback)?;
+        }
+        Ok((saved.to_session()?, fallback))
+    }
+
+    pub fn clear(&self) -> Result<()> {
+        let mut keyring_error = false;
+        if let Some(entry) = &self.entry {
+            match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => (),
+                Err(_) => keyring_error = true,
+            }
+        }
+        if self.fallback.exists() {
+            fs::remove_file(&self.fallback)?;
+        }
+        if keyring_error {
+            bail!("could not remove OS keyring credential; local replica was cleared");
+        }
+        Ok(())
+    }
+}
+
+impl SavedSession {
+    fn to_session(&self) -> Result<Client> {
+        let mut config = ApiConfig::new(self.origin.clone());
+        config.client_package = Some("io.ente.rune".into());
+        config.auth = Some(Auth::User(self.token.clone()));
+        let production = matches!(
+            self.origin.as_str(),
+            "https://api.ente.io" | "https://api.ente.com"
+        );
+        let mut thumb_config = ApiConfig::new("https://thumbnails.ente.com".into());
+        thumb_config.auth = Some(Auth::User(self.token.clone()));
+        thumb_config.client_package = Some("io.ente.rune".into());
+        Ok(Client {
+            session: Session::new(
+                config,
+                self.user_id,
+                Key::try_from_slice(&self.master_key)?,
+                Key::try_from_slice(&self.recovery_key)?,
+                SecretKey::try_from_slice(&self.secret_key)?,
+            )?,
+            thumbnails: Api::new(Http::new()?, thumb_config),
+            production,
+        })
+    }
+}
+
+pub fn private_dir(path: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        builder.mode(0o700);
+        builder.create(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    builder.create(path)?;
+    Ok(())
+}
+
+pub fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let temporary = path.with_extension("tmp");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    // Remove only our interrupted atomic-write staging file.
+    if temporary.exists() {
+        fs::remove_file(&temporary)?;
+    }
+    let mut file = options.open(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    #[cfg(windows)]
+    if path.exists() {
+        fs::remove_file(path)?;
+    }
+    fs::rename(temporary, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn private_fallback_roundtrip_endpoint_binding_and_clear() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault {
+            entry: None,
+            fallback: dir.path().join("session.json"),
+            origin: "https://test.invalid".into(),
+        };
+        let saved = SavedSession {
+            origin: vault.origin.clone(),
+            user_id: 7,
+            token: "test-token".into(),
+            master_key: vec![1; 32],
+            secret_key: vec![2; 32],
+            recovery_key: vec![3; 32],
+        };
+        private_write(&vault.fallback, serde_json::to_string(&saved)?.as_bytes())?;
+        let loaded = vault.load()?.unwrap();
+        assert_eq!(loaded.user_id, 7);
+        assert_eq!(loaded.master_key.as_bytes(), &[1; 32]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&vault.fallback)?.permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let other = Vault {
+            entry: None,
+            fallback: vault.fallback.clone(),
+            origin: "https://other.invalid".into(),
+        };
+        assert!(other.load().is_err());
+        vault.clear()?;
+        assert!(vault.load()?.is_none());
+        Ok(())
+    }
+}
