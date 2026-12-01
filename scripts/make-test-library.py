@@ -32,6 +32,7 @@ import zlib
 DEFAULT_OUT_DIR = Path.home() / ".cache" / "ente-test-library"
 MAX_TOTAL_BYTES = 700 * 1024 * 1024  # 700 MiB ceiling
 MAX_VIDEO_BYTES = 5 * 1024 * 1024    # 5 MiB per video
+MAX_PHOTO_BYTES = 20 * 1024 * 1024   # 20 MiB per photo; reads stop past this
 USER_AGENT = "ente-rune-test-library/1.0"
 
 # Year distribution for 400 photos: heavier density in recent years (2016-2026,
@@ -90,6 +91,8 @@ VIDEO_SPECS: list[tuple[str, str, datetime]] = [
         datetime(2026, 9, 8, 19, 44, 15),
     ),
 ]
+
+ALBUMS = ["Travel", "Family", "Screenshots", "Camera"]
 
 SCREENSHOT_SPECS: list[tuple[str, int, int, str, datetime]] = [
     ("dark_gallery", 1440, 900, "Screenshots", datetime(2024, 5, 11, 14, 12, 33)),
@@ -246,12 +249,74 @@ def set_media_timestamps(
     os.utime(path, (ts, ts))
 
 
-def download_bytes(url: str, timeout: int = 25) -> bytes:
+def download_bytes(url: str, limit: int, timeout: int = 25) -> bytes | None:
+    """Fetch url, reading at most limit bytes; None if the body is larger than limit."""
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         if resp.status != 200:
             raise urllib.error.HTTPError(url, resp.status, "Non-200 response", resp.headers, None)
-        return resp.read()
+        data = resp.read(limit + 1)
+        return data if len(data) <= limit else None
+
+
+def download_with_retry(url: str, limit: int, timeout: int = 25, attempts: int = 4) -> bytes | None:
+    """Fetch url, retrying transient failures; None means missing or oversized (permanent)."""
+    for attempt in range(attempts):
+        try:
+            return download_bytes(url, limit, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 429 and exc.code < 500:
+                return None
+            if attempt + 1 == attempts:
+                raise
+        except (urllib.error.URLError, TimeoutError):
+            if attempt + 1 == attempts:
+                raise
+        time.sleep(2 ** attempt)
+    return None
+
+
+def write_atomic(dest: Path, data: bytes) -> None:
+    """Replace dest only after a complete write, so an interrupted run never leaves a partial file."""
+    tmp = dest.with_name(dest.name + ".part")
+    tmp.write_bytes(data)
+    tmp.replace(dest)
+
+
+def slot_candidates(candidate_ids: list[int], slot_index: int, slot_count: int) -> list[int]:
+    """Picsum IDs a slot may use, in order: disjoint per slot and independent of download timing."""
+    return candidate_ids[slot_index::slot_count]
+
+
+GENERATED_PATTERNS = ("IMG_*.jpg", "Screenshot_*.png", "VID_*.mp4", "*.part")
+SEED_MARKER = ".ente-test-library-seed"
+
+
+def claim_out_dir(out_dir: Path, seed: int, force: bool) -> bool:
+    """Make out_dir hold only this seed's files; False if it holds another seed's and not force.
+
+    Filenames come from the seed's plan, so files from another seed (or from an unmarked older
+    run) would be reused for the wrong slots or left over beside the new plan.
+    """
+    marker = out_dir / SEED_MARKER
+    try:
+        recorded: int | None = int(marker.read_text().strip())
+    except (FileNotFoundError, ValueError):
+        recorded = None
+    if recorded == seed:
+        return True
+    generated = [p for album in ALBUMS for pattern in GENERATED_PATTERNS for p in (out_dir / album).glob(pattern)]
+    if generated and not force:
+        print(
+            f"ERROR: {out_dir} holds {len(generated)} files from seed {recorded if recorded is not None else 'unknown'}; "
+            "use another --out-dir or pass --force to delete them",
+            file=sys.stderr,
+        )
+        return False
+    for path in generated:
+        path.unlink()
+    write_atomic(marker, f"{seed}\n".encode())
+    return True
 
 
 def is_valid_jpeg(data: bytes) -> bool:
@@ -365,70 +430,71 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory (default: ~/.cache/ente-test-library)")
     parser.add_argument("--workers", type=int, default=8, help="Concurrent download workers")
     parser.add_argument("--seed", type=int, default=20261201, help="Deterministic seed")
+    parser.add_argument("--force", action="store_true", help="Delete files generated with a different seed in --out-dir")
+    parser.add_argument("--dry-run", action="store_true", help="Print the slot plan and picsum candidates; no network or writes")
     args = parser.parse_args()
-
-    out_dir: Path = args.out_dir.expanduser().resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for album in ["Travel", "Family", "Screenshots", "Camera"]:
-        (out_dir / album).mkdir(parents=True, exist_ok=True)
-
-    exif_tool = shutil.which("exiftool")
-    exiv2_bin = shutil.which("exiv2")
-    ffmpeg_bin = shutil.which("ffmpeg")
-    print(f"Tools: exiftool={exif_tool} exiv2={exiv2_bin} ffmpeg={ffmpeg_bin}")
 
     plan = build_photo_plan(seed=args.seed)
     rng = random.Random(args.seed + 1)
     candidate_ids = list(range(0, 1085))
     rng.shuffle(candidate_ids)
 
-    id_lock = threading.Lock()
-    id_iter = iter(candidate_ids)
+    if args.dry_run:
+        for slot in plan:
+            ids = slot_candidates(candidate_ids, slot.index, len(plan))
+            print(f"{slot.album}/{slot.filename} {slot.width}x{slot.height} {slot.captured_at} ids={ids}")
+        return 0
 
-    def next_picsum_id() -> int | None:
-        with id_lock:
-            return next(id_iter, None)
+    out_dir: Path = args.out_dir.expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for album in ALBUMS:
+        (out_dir / album).mkdir(parents=True, exist_ok=True)
+    if not claim_out_dir(out_dir, args.seed, args.force):
+        return 2
 
+    exif_tool = shutil.which("exiftool")
+    exiv2_bin = shutil.which("exiv2")
+    ffmpeg_bin = shutil.which("ffmpeg")
+    print(f"Tools: exiftool={exif_tool} exiv2={exiv2_bin} ffmpeg={ffmpeg_bin}")
+
+    skipped_lock = threading.Lock()
     skipped_ids: list[int] = []
-    used_ids: dict[int, int] = {}
 
-    def fetch_photo(slot: PhotoSlot) -> tuple[PhotoSlot, int | None, int]:
+    def fetch_photo(slot: PhotoSlot) -> int:
+        """Fill one slot from its own candidate IDs, so the same seed always yields the same photos."""
         dest = out_dir / slot.album / slot.filename
         if dest.exists():
             data = dest.read_bytes()
             if is_valid_jpeg(data):
                 set_media_timestamps(dest, slot.captured_at, exif_tool, exiv2_bin, ffmpeg_bin)
-                return (slot, None, len(data))
+                return len(data)
 
-        while True:
-            pid = next_picsum_id()
-            if pid is None:
-                raise RuntimeError(f"Exhausted picsum IDs while filling {slot.filename}")
+        # Transient errors retry the same ID (inside download_with_retry); only a permanently
+        # missing or invalid image moves on to the slot's next candidate.
+        for pid in slot_candidates(candidate_ids, slot.index, len(plan)):
             url = f"https://picsum.photos/id/{pid}/{slot.width}/{slot.height}.jpg"
-            try:
-                data = download_bytes(url)
-                if not is_valid_jpeg(data):
-                    with id_lock:
-                        skipped_ids.append(pid)
-                    continue
-                dest.write_bytes(data)
-                set_media_timestamps(dest, slot.captured_at, exif_tool, exiv2_bin, ffmpeg_bin)
-                with id_lock:
-                    used_ids[slot.index] = pid
-                return (slot, pid, len(data))
-            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError):
-                with id_lock:
+            data = download_with_retry(url, MAX_PHOTO_BYTES)
+            if data is None or not is_valid_jpeg(data):
+                with skipped_lock:
                     skipped_ids.append(pid)
                 continue
+            write_atomic(dest, data)
+            set_media_timestamps(dest, slot.captured_at, exif_tool, exiv2_bin, ffmpeg_bin)
+            return len(data)
+        raise RuntimeError(f"no usable picsum ID for {slot.filename}")
 
     print(f"Downloading/verifying {len(plan)} photos into {out_dir}...")
     t0 = time.monotonic()
     photo_bytes = 0
+    photos_ok = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
         futures = [pool.submit(fetch_photo, slot) for slot in plan]
         for done_count, fut in enumerate(concurrent.futures.as_completed(futures), 1):
-            _, _, size = fut.result()
-            photo_bytes += size
+            try:
+                photo_bytes += fut.result()
+                photos_ok += 1
+            except Exception as exc:
+                print(f"WARN: photo failed: {exc}")
             if done_count % 50 == 0 or done_count == len(plan):
                 print(f"  photos: {done_count}/{len(plan)} ({photo_bytes / (1024 * 1024):.1f} MiB)")
 
@@ -437,8 +503,8 @@ def main() -> int:
     for idx, (theme, w, h, album, dt) in enumerate(SCREENSHOT_SPECS, 1):
         fname = f"Screenshot_{dt.strftime('%Y%m%d')}_{idx:03d}.png"
         dest = out_dir / album / fname
-        if not dest.exists() or dest.stat().st_size == 0:
-            dest.write_bytes(render_ui_screenshot(theme, w, h))
+        # Cheap and deterministic: always regenerate, so an interrupted earlier write is never reused.
+        write_atomic(dest, render_ui_screenshot(theme, w, h))
         set_media_timestamps(dest, dt, exif_tool, exiv2_bin, ffmpeg_bin)
         screenshot_bytes += dest.stat().st_size
 
@@ -454,14 +520,14 @@ def main() -> int:
             downloaded_videos += 1
             continue
         try:
-            data = download_bytes(url, timeout=45)
-            if is_valid_mp4(data):
-                dest.write_bytes(data)
+            data = download_with_retry(url, MAX_VIDEO_BYTES, timeout=45)
+            if data is not None and is_valid_mp4(data):
+                write_atomic(dest, data)
                 set_media_timestamps(dest, dt, exif_tool, exiv2_bin, ffmpeg_bin)
                 video_bytes += dest.stat().st_size
                 downloaded_videos += 1
             else:
-                print(f"WARN: Skipping invalid/oversized video from {url} ({len(data)} bytes)")
+                print(f"WARN: Skipping missing/invalid/oversized video from {url}")
         except Exception as exc:
             print(f"WARN: Skipping unavailable video {url}: {exc}")
 
@@ -473,11 +539,11 @@ def main() -> int:
         all_dates.append(slot.captured_at)
     for _, _, _, _, dt in SCREENSHOT_SPECS:
         all_dates.append(dt)
-    for _, _, dt in VIDEO_SPECS[:downloaded_videos]:
+    for _, _, dt in VIDEO_SPECS:
         all_dates.append(dt)
 
-    for album in ["Travel", "Family", "Screenshots", "Camera"]:
-        files = sorted((out_dir / album).iterdir())
+    for album in ALBUMS:
+        files = sorted(f for f in (out_dir / album).iterdir() if not f.name.endswith(".part"))
         sz = sum(f.stat().st_size for f in files if f.is_file())
         total_bytes += sz
         album_counts[album] = {
@@ -488,10 +554,11 @@ def main() -> int:
     elapsed = time.monotonic() - t0
     summary = {
         "out_dir": str(out_dir),
-        "photos": len(plan),
+        "seed": args.seed,
+        "photos": photos_ok,
         "videos": downloaded_videos,
         "screenshots": len(SCREENSHOT_SPECS),
-        "total_files": len(plan) + downloaded_videos + len(SCREENSHOT_SPECS),
+        "total_files": photos_ok + downloaded_videos + len(SCREENSHOT_SPECS),
         "total_bytes": total_bytes,
         "total_mib": round(total_bytes / (1024 * 1024), 2),
         "date_min": min(all_dates).strftime("%Y-%m-%d %H:%M:%S"),
@@ -501,14 +568,27 @@ def main() -> int:
         "elapsed_seconds": round(elapsed, 2),
     }
 
-    manifest_path = out_dir.parent / "ente-test-library-manifest.json"
-    manifest_path.write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
 
+    status = 0
     if total_bytes > MAX_TOTAL_BYTES:
         print(f"ERROR: Total size {total_bytes} exceeds 700 MiB limit", file=sys.stderr)
-        return 1
-    return 0
+        status = 1
+    if photos_ok < len(plan) or downloaded_videos < len(VIDEO_SPECS):
+        print(
+            f"ERROR: incomplete library: {photos_ok}/{len(plan)} photos, "
+            f"{downloaded_videos}/{len(VIDEO_SPECS)} videos; rerun to resume",
+            file=sys.stderr,
+        )
+        status = 1
+    # The manifest describes a complete, in-budget library only; it lives beside the albums so
+    # separate output directories never share one, and is replaced in a single rename.
+    manifest_path = out_dir / "manifest.json"
+    if status == 0:
+        write_atomic(manifest_path, (json.dumps(summary, indent=2) + "\n").encode())
+    else:
+        manifest_path.unlink(missing_ok=True)
+    return status
 
 
 if __name__ == "__main__":

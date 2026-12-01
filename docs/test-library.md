@@ -27,7 +27,15 @@ Generated reproducibly via [`scripts/make-test-library.py`](../scripts/make-test
 ```bash
 python3 scripts/make-test-library.py
 # Outputs to ~/.cache/ente-test-library by default (pass --out-dir to override)
+python3 scripts/make-test-library.py --dry-run   # print each slot's file, size and picsum candidates
 ```
+
+Each photo slot draws only from its own fixed picsum candidate list, so the same seed gives the same
+photos regardless of download order; transient errors retry the same ID. The script exits non-zero
+when any photo or video is missing (rerun to resume), refuses an `--out-dir` holding another seed's
+files unless `--force` deletes them, and writes `manifest.json` inside `--out-dir` only for a
+complete, in-budget library. The account above was uploaded from an earlier, timing-dependent
+version of the script, so a fresh run can pick different picsum images for some slots.
 
 1. **Real photos (`400` JPEGs, `IMG_<YYYYMMDD>_<NNN>.jpg`):**
    - Source: `https://picsum.photos/id/<id>/<w>/<h>.jpg` sampled across shuffled IDs `0..1084` (34 HTTP 404/invalid responses skipped automatically).
