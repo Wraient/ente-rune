@@ -261,7 +261,15 @@ impl Vault {
                         && let Err(e) = fs::remove_file(&self.fallback)
                     {
                         // All or nothing: a failed save must not resume at the next start.
-                        let _ = entry.delete_credential();
+                        if let Err(rollback) = entry.delete_credential() {
+                            // The new keyring record may have survived the rollback: block
+                            // its resume with the durable sign-out record, so the failed
+                            // save stays failed. The next login replaces the record.
+                            self.mark_signed_out()?;
+                            bail!(
+                                "remove the previous plaintext session: {e:#} (keyring rollback also failed: {rollback:#})"
+                            );
+                        }
                         return Err(anyhow::Error::from(e).context("remove the previous plaintext session"));
                     }
                     return Ok(CredentialStorage::Keyring);

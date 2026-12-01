@@ -448,6 +448,50 @@ fn keyring_save_is_rolled_back_when_the_old_fallback_cannot_be_removed() -> Resu
     Ok(())
 }
 
+/// A keyring credential whose deletes always fail, while reads and writes work: the
+/// double failure (fallback removal plus rollback) in issue #6.
+#[derive(Debug, Default)]
+struct DeleteFailingCredential {
+    inner: keyring::mock::MockCredential,
+}
+
+impl keyring::credential::CredentialApi for DeleteFailingCredential {
+    fn set_secret(&self, secret: &[u8]) -> keyring::Result<()> {
+        self.inner.set_secret(secret)
+    }
+    fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+        self.inner.get_secret()
+    }
+    fn delete_credential(&self) -> keyring::Result<()> {
+        Err(keyring::Error::PlatformFailure("rollback outage".into()))
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[test]
+fn failed_save_with_failed_rollback_never_resumes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = Vault::with_entry(
+        Some(keyring::Entry::new_with_credential(Box::new(
+            DeleteFailingCredential::default(),
+        ))),
+        dir.path(),
+        "https://test.invalid",
+        true,
+    );
+    // A non-empty directory where the fallback file is makes its removal fail.
+    fs::create_dir(&vault.fallback)?;
+    assert!(vault.store(&saved(1, vault.reserve_generation()?)?).is_err());
+    assert!(
+        vault.signed_out(),
+        "double failure left no sign-out record; the failed save could resume"
+    );
+    assert!(vault.load()?.is_none(), "a save the UI saw fail resumed");
+    Ok(())
+}
+
 #[test]
 fn utf8_identity_is_unchanged_and_other_paths_never_collide() -> Result<()> {
     let dir = tempfile::tempdir()?;
