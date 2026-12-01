@@ -22,7 +22,8 @@ if isinstance(v, dict):
     # Cargo: relative = true resolves against the directory that contains .cargo/.
     rel, v = v.get("relative", False), v.get("value", "")
     if rel and v:
-        v = os.path.normpath(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[1]))), v))
+        # No normpath: it would collapse ".." across a symlink. Let the filesystem resolve it.
+        v = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[1]))), v)
 print(v)' "$cfg" 2>/dev/null) \
       || { echo "ref-src: cannot parse $cfg" >&2; exit 1; }
     if [ -n "$p" ]; then break; fi
