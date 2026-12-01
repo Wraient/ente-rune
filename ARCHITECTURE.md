@@ -23,8 +23,9 @@ vendor/ente/*            upstream Ente Rust crates (ente-core, accounts, collect
 | Features never depend on features; crates and vendor never depend on features | guardrails (layering) |
 | `ente-sync`, `ente-store`, `ente-media` never reach `rune*` or `ente-ui` through any local hop | guardrails (headless closure) |
 | Vendored code depends only on vendored code | guardrails (layering) |
+| First-party path dependencies are workspace members, so no hop escapes these checks | guardrails |
 | Members live under `apps/`, `crates/`, `features/`, `vendor/`; names `ente-<dir>` (apps), `<dir>` = `ente-*` (crates), `ente-feature-*` (features) | guardrails (naming) |
-| Every first-party crate root has `#![forbid(unsafe_code)]` and `[lints] workspace = true` | guardrails |
+| Every first-party crate root (including `build.rs`) has `#![forbid(unsafe_code)]` and `[lints] workspace = true` | guardrails |
 | One Rune rev for the dependency and Rune's exact `[patch.crates-io]` list; one locked source | `scripts/check_rune_pins.py` (from Rune) |
 
 ## Who owns what

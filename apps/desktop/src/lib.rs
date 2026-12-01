@@ -48,6 +48,7 @@ pub fn spec() -> AppSpec<State> {
         scenes: &[
             ("shell", |s| s.section = Section::Photos),
             ("albums", |s| s.section = Section::Albums),
+            ("settings", |s| s.section = Section::Settings),
         ],
         ..AppSpec::new("Ente Photos", space::WINDOW, State::default, view)
     }

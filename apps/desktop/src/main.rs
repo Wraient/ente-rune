@@ -1,4 +1,4 @@
-//! `ente-desktop` opens the window; `-- --snap shell.png --scene timeline` renders it headless.
+//! `ente-desktop` opens the window; `-- --snap shell.png --scene shell` renders it headless.
 
 #![forbid(unsafe_code)]
 

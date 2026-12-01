@@ -1,6 +1,6 @@
 # Electron parity ledger
 
-Reference: [ente-io/ente](https://github.com/ente-io/ente), web/apps/photos and
+Reference: [ente/ente](https://github.com/ente/ente), web/apps/photos and
 desktop/. Source inventory: docs/research/ux-inventory.md (2026-12-01).
 This ledger records implemented behavior; an empty shell is not library parity.
 

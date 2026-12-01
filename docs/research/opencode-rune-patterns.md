@@ -1,6 +1,6 @@
 # opencode-rune patterns for ente-rune
 
-Researched 2026-12-01 (read-only) against `anomalyco/opencode-rune` @ `495fbb7` (shallow clone at `~/Projects/opencode-rune`) and Rune @ `45e2375` (`~/Projects/rune`, the same rev opencode-rune pins). All paths below are relative to opencode-rune unless they start with `rune/`. Nothing was compiled.
+Researched 2026-12-01 (read-only) against `anomalyco/opencode-rune` @ `495fbb7` and Rune @ `45e2375` (`anomalyco/rune`, the same rev opencode-rune pins). All paths below are relative to opencode-rune unless they start with `rune/`. Nothing was compiled.
 
 **In short:** copy their layering (apps → features → crates, enforced by script), the threads-plus-`Waker` model for async work, the explicit state machine rule, the cheap-guardrails-first CI, and the strobe launch bench. Do **not** copy their "no tests" rule, the Luau plugin tier, or their 2.8k-line release workflow.
 

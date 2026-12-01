@@ -26,7 +26,7 @@ first; don't work around them here.
 
 ## Parity with the Electron app
 
-The official app ([ente-io/ente](https://github.com/ente-io/ente): `web/apps/photos`, `web/packages`,
+The official app ([ente/ente](https://github.com/ente/ente): `web/apps/photos`, `web/packages`,
 `desktop/`) is the reference for behaviour and look.
 
 - **Match it:** before changing what a user sees or does, read the official source, match it, and

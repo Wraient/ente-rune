@@ -19,7 +19,7 @@ HEADLESS = {"ente-sync", "ente-store", "ente-media"}
 UI = re.compile(r"^(rune(-.*)?|ente-ui)$")
 SUPPRESSION = re.compile(r"#!?\[\s*(allow|expect)\s*\(")
 # Split so this file does not match itself.
-MACHINE_PATH = re.compile("/" + r"home/[A-Za-z0-9_.-]+/|/" + r"Users/[A-Za-z0-9_.-]+/")
+MACHINE_PATH = re.compile("/" + r"(home|Users)/[A-Za-z0-9_.-]+(?=[/\\\s\"'`)\]]|$)")
 
 problems = []
 
@@ -77,9 +77,10 @@ def check_packages():
         manifest = tomllib.loads((ROOT / path / "Cargo.toml").read_text())
         if manifest.get("lints", {}).get("workspace") is not True:
             fail(f"{path}/Cargo.toml: first-party crates set `[lints] workspace = true`")
+        for d in pkgs[name]["dependencies"]:
+            if d.get("path") and d["name"] not in pkgs:
+                fail(f"{name} -> {d['name']}: path dependencies must be workspace members (so layering sees them)")
         for target in pkgs[name]["targets"]:
-            if "custom-build" in target["kind"]:
-                continue
             src = Path(target["src_path"])
             if "#![forbid(unsafe_code)]" not in src.read_text():
                 fail(f"{src.relative_to(ROOT)}: crate root needs `#![forbid(unsafe_code)]`")
