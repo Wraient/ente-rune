@@ -42,7 +42,12 @@ pub async fn thumbnail(
         return Ok(None);
     }
     let path = cache.join(format!("{id}.jpg"));
-    if let Ok(bytes) = std::fs::read(&path) {
+    // Disk I/O runs on the bounded blocking pool, never on the engine's only runtime thread.
+    let cached = {
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || std::fs::read(path)).await?
+    };
+    if let Ok(bytes) = cached {
         return Ok(Some(bytes));
     }
     let (remote, key) = envelope(&store, &session, id)?;
@@ -70,7 +75,11 @@ pub async fn thumbnail(
     if current.load(Ordering::Acquire) != generation {
         return Ok(None);
     }
-    private_write(&path, &bytes)?;
+    let bytes = tokio::task::spawn_blocking(move || private_write(&path, &bytes).map(|()| bytes)).await??;
+    // The UI may have moved on while the write was fsynced.
+    if current.load(Ordering::Acquire) != generation {
+        return Ok(None);
+    }
     Ok(Some(bytes))
 }
 
