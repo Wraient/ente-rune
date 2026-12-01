@@ -134,7 +134,7 @@ async fn cancelled_thumbnail_write_counts_toward_byte_budget() -> Result<()> {
         current: 1,
     });
     // The effects are deliberately not performed: no job runs, two stay active so the
-    // batch is not idle and only a counted write can trigger the trim below.
+    // batch is not idle and only counted bytes can trigger the trim below.
     let ticket = runner
         .scheduler
         .step(EngineEvent::Pump { current: 1, backlog: 0 })
@@ -144,17 +144,24 @@ async fn cancelled_thumbnail_write_counts_toward_byte_budget() -> Result<()> {
             _ => None,
         })
         .context("no thumbnail started")?;
-    // Later trims fail loudly, so a trim proves the stale bytes were counted.
-    std::fs::remove_dir_all(runner.cache_of(7)?)?;
+    // A detached write from an aborted job lands with no task left to report it. Its
+    // completion carries no payload; the gate still saw every byte.
+    let cache = runner.cache_of(7)?;
+    runner.gate.write(
+        runner.gate.epoch(),
+        &cache.join("9.jpg"),
+        &vec![0; crate::engine::TRIM_EVERY_BYTES],
+    )?;
+    // Later trims fail loudly, so a trim proves the detached bytes were counted.
+    std::fs::remove_dir_all(cache)?;
     runner.generation.store(2, Ordering::Release); // the UI moved on mid-write
     let id = runner.media.spawn(std::future::pending()).id();
-    let jpeg = vec![0; crate::engine::TRIM_EVERY_BYTES];
     runner
         .media_finished(Ok((
             id,
             Completed {
                 ticket,
-                result: Ok(Some(Payload::Thumbnail(jpeg))),
+                result: Ok(None),
             },
         )))
         .await;
@@ -162,7 +169,7 @@ async fn cancelled_thumbnail_write_counts_toward_byte_budget() -> Result<()> {
         drain(&runner)
             .iter()
             .any(|e| matches!(e, Event::Error { operation: "cache", .. })),
-        "stale write's bytes never reached the trim budget"
+        "detached write's bytes never reached the trim budget"
     );
     Ok(())
 }

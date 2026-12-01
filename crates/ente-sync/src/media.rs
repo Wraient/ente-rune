@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -30,28 +30,45 @@ pub fn envelope(store: &Mutex<Store>, session: &Session, id: i64) -> Result<(Fil
 /// outlives its aborted task, so each write holds a read guard and is dropped when a wipe
 /// (logout, account switch) happened after its job started; a wipe waits for running writes.
 #[derive(Clone, Default)]
-pub struct CacheGate(Arc<RwLock<u64>>);
+pub struct CacheGate(Arc<CacheGateInner>);
+
+#[derive(Default)]
+struct CacheGateInner {
+    epoch: RwLock<u64>,
+    /// Bytes completed writes left uncounted. Every completed write lands here exactly
+    /// once, however its task ended (delivered, stale, or aborted mid-flight with no one
+    /// left to report it), so the runner's trim budget tracks the disk. Reset by `wipe`,
+    /// which holds the write lock, so no write is in flight while it is zeroed.
+    unclaimed: AtomicUsize,
+}
 
 impl CacheGate {
     pub fn epoch(&self) -> u64 {
-        *self.0.read().unwrap_or_else(PoisonError::into_inner)
+        *self.0.epoch.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn write(&self, epoch: u64, path: &Path, bytes: &[u8]) -> Result<bool> {
         // The read guard is held across the whole open/write/rename below (`current` is
         // a named binding, so it lives until the end of this scope): `wipe` waits for an
         // in-flight write instead of clearing the cache under it.
-        let current = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        let current = self.0.epoch.read().unwrap_or_else(PoisonError::into_inner);
         if *current != epoch {
             return Ok(false);
         }
         private_write(path, bytes)?;
+        self.0.unclaimed.fetch_add(bytes.len(), Ordering::Relaxed);
         Ok(true)
     }
 
+    /// Bytes completed writes left uncounted; resets to zero.
+    pub fn take_unclaimed(&self) -> usize {
+        self.0.unclaimed.swap(0, Ordering::AcqRel)
+    }
+
     pub fn wipe<R>(&self, wipe: impl FnOnce() -> R) -> R {
-        let mut epoch = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let mut epoch = self.0.epoch.write().unwrap_or_else(PoisonError::into_inner);
         *epoch += 1;
+        self.0.unclaimed.store(0, Ordering::Release);
         wipe()
     }
 }
@@ -117,13 +134,10 @@ pub async fn thumbnail(
         anyhow::Ok((written, bytes))
     })
     .await??;
-    if !written {
-        // The cache was wiped while the write was in flight: nothing landed on disk.
+    // The cache was wiped, or the UI moved on, while the write was fsynced.
+    if !written || current.load(Ordering::Acquire) != generation {
         return Ok(None);
     }
-    // The bytes are on disk even when the UI moved on mid-write. Report them so the
-    // runner counts them toward the trim budget; stale answers are still dropped by
-    // `drain_events`, only publishing is generation-gated.
     Ok(Some(bytes))
 }
 

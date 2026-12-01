@@ -492,7 +492,7 @@ impl Runner {
             };
             match (job.media, result) {
                 (_, Some(Ok(Some(Payload::Thumbnail(jpeg))))) => {
-                    bytes = publish_thumbnail(&self.events, &self.store, job.id, job.generation, jpeg);
+                    publish_thumbnail(&self.events, &self.store, job.id, job.generation, jpeg);
                 }
                 (_, Some(Ok(Some(Payload::Full(path))))) => {
                     publish_full(&self.events, &self.store, job.id, path);
@@ -506,11 +506,11 @@ impl Runner {
                 (Media::Thumbnail, Some(Ok(None))) => self.events.push(failed("thumbnail is not available".into())),
                 (Media::Full, Some(Ok(None)) | None) => {}
             }
-        } else if let Some(Ok(Some(Payload::Thumbnail(jpeg)))) = &result {
-            // A stale answer is never published, but its bytes reached the disk cache while
-            // the UI moved on: count them so the trim budget tracks what is on disk.
-            bytes = jpeg.len();
         }
+        // Every completed cache write is counted exactly once here, however its task ended:
+        // delivered, stale, or aborted while its blocking write still ran. (The published
+        // size is not used: the gate already saw these bytes land on disk.)
+        bytes += self.gate.take_unclaimed();
         self.apply(EngineEvent::Published { bytes }).await;
     }
 
