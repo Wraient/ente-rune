@@ -1,5 +1,5 @@
 use crate::CredentialStorage;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use ente_accounts::AuthenticatedAccount;
 use ente_core::{
     Session, b64,
@@ -159,11 +159,11 @@ impl Vault {
     }
 
     /// The highest generation ever reserved. Absent when no save was ever issued here;
-    /// any other read failure is an error, so a floor that cannot be established never
-    /// silently becomes 0 and resumes a superseded session.
+    /// an unreadable or corrupt counter is an error, so a floor that cannot be
+    /// established never silently becomes 0 and resumes a superseded session.
     fn issued_generation(&self) -> Result<u64> {
         match fs::read_to_string(self.counter_path()) {
-            Ok(text) => Ok(text.trim().parse().unwrap_or(0)),
+            Ok(text) => text.trim().parse().context("saved generation counter is not a number"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
             Err(e) => Err(e.into()),
         }

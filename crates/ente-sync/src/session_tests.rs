@@ -513,6 +513,17 @@ fn newer_unrestorable_record_does_not_resurrect_another_account() -> Result<()> 
 }
 
 #[test]
+fn corrupt_issued_counter_fails_closed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = mock_vault(dir.path());
+    vault.entry.as_ref().unwrap().set_password(&saved(1, 1)?)?;
+    // Garbage where the counter should be: with no trustworthy floor, nothing resumes.
+    private_write(&vault.counter_path(), b"not-a-number")?;
+    assert!(vault.load().is_err());
+    Ok(())
+}
+
+#[test]
 fn unreadable_issued_counter_fails_closed() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let vault = mock_vault(dir.path());
