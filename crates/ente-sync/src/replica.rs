@@ -3,39 +3,130 @@ use crate::session::Client;
 use crate::{Event, Events};
 use anyhow::Result;
 use ente_collections::client;
+use ente_core::crypto::Key;
 use ente_store::{Collection, File, FileChange, Store, TrashChange};
 use std::sync::{Arc, Mutex};
 
+/// Items whose keys or metadata could not be decrypted or interpreted.
+///
+/// Ente's web client fails the whole pull on one such item
+/// (web/packages/new/photos/services/collection.ts: `getCollections` and
+/// `pullCollectionFiles` rethrow `collectionDecryptionError`), so the cursor never advances
+/// and every later item, collection and the trash stay unsynced. That is treated as a bug
+/// (docs/parity/ledger.md): here the item is skipped, the page's cursor still commits, and
+/// the ids are reported once per sync through `Event::Error`. Skipped ids are not persisted.
+/// An item is retried when the server changes it again (it reappears in a later diff) or on
+/// a full resync (logout and login, or a replica reset). An earlier, readable version of a
+/// skipped file stays in the replica until then.
+#[derive(Default)]
+pub struct Skipped {
+    pub collections: Vec<i64>,
+    pub files: Vec<i64>,
+}
+
+impl Skipped {
+    fn report(&self, events: &Events) {
+        if self.collections.is_empty() && self.files.is_empty() {
+            return;
+        }
+        // Ids only: no names, keys or error text that could carry decrypted content.
+        let sample = |ids: &[i64]| ids.iter().take(20).map(i64::to_string).collect::<Vec<_>>().join(",");
+        events.error(
+            "sync",
+            format!(
+                "skipped {} collections [{}] and {} files [{}] that could not be decrypted",
+                self.collections.len(),
+                sample(&self.collections),
+                self.files.len(),
+                sample(&self.files),
+            ),
+        );
+    }
+}
+
+pub fn collection_changes(
+    page: Vec<client::Collection>,
+    session: &Client,
+    skipped: &mut Vec<i64>,
+) -> Result<Vec<(i64, Option<Collection>)>> {
+    let mut changes = Vec::with_capacity(page.len());
+    for remote in page {
+        let id = remote.id;
+        if remote.is_deleted() {
+            changes.push((id, None));
+            continue;
+        }
+        let interpreted = (ente_photos::collections::decrypt(&remote, session).ok()).and_then(|(key, documents)| {
+            ente_photos::collections::interpret(&remote, &key, &documents, session.user_id).ok()
+        });
+        let Some(c) = interpreted else {
+            skipped.push(id);
+            continue;
+        };
+        changes.push((
+            id,
+            Some(Collection {
+                id,
+                name: c.name,
+                kind: c.kind.name().into(),
+                visibility: c.visibility.name().into(),
+                remote_json: serde_json::to_string(&remote)?,
+            }),
+        ));
+    }
+    Ok(changes)
+}
+
+pub fn file_changes(
+    page: Vec<client::File>,
+    key: &Key,
+    user_id: i64,
+    skipped: &mut Vec<i64>,
+) -> Result<Vec<FileChange>> {
+    let mut changes = Vec::with_capacity(page.len());
+    for remote in page {
+        let id = remote.id;
+        let file = if remote.is_deleted() {
+            None
+        } else {
+            let interpreted = (ente_photos::files::decrypt(&remote, key).ok())
+                .and_then(|(key, documents)| ente_photos::files::interpret(&remote, &key, &documents, user_id).ok());
+            let Some(f) = interpreted else {
+                skipped.push(id);
+                continue;
+            };
+            Some(File {
+                id,
+                title: f.name,
+                creation_time: f.created_at_micros,
+                kind: f.kind.name().into(),
+                width: f.width,
+                height: f.height,
+                visibility: f.visibility.map_or("visible", |v| v.name()).into(),
+            })
+        };
+        changes.push(FileChange {
+            id,
+            file,
+            remote_json: serde_json::to_string(&remote)?,
+        });
+    }
+    Ok(changes)
+}
+
 pub async fn sync(session: Arc<Client>, store: Arc<Mutex<Store>>, events: &Events) -> Result<()> {
+    let mut skipped = Skipped::default();
     let mut cursor = lock(&store).cursor("collections")?;
     loop {
         let page = client::diff(&session, cursor).await?;
         let next = page.cursor;
         let session = session.clone();
-        let changes = tokio::task::spawn_blocking(move || -> Result<_> {
-            page.collections
-                .into_iter()
-                .map(|remote| {
-                    let id = remote.id;
-                    if remote.is_deleted() {
-                        return Ok((id, None));
-                    }
-                    let (key, documents) = ente_photos::collections::decrypt(&remote, &session)?;
-                    let c = ente_photos::collections::interpret(&remote, &key, &documents, session.user_id)?;
-                    Ok((
-                        id,
-                        Some(Collection {
-                            id,
-                            name: c.name,
-                            kind: c.kind.name().into(),
-                            visibility: c.visibility.name().into(),
-                            remote_json: serde_json::to_string(&remote)?,
-                        }),
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()
+        let mut skipped_here = Vec::new();
+        let (changes, skipped_here) = tokio::task::spawn_blocking(move || {
+            collection_changes(page.collections, &session, &mut skipped_here).map(|c| (c, skipped_here))
         })
         .await??;
+        skipped.collections.extend(skipped_here);
         lock(&store).apply_collections(&changes, next)?;
         events.push(Event::SyncProgress(lock(&store).counts()?));
         if next <= cursor {
@@ -54,32 +145,12 @@ pub async fn sync(session: Arc<Client>, store: Arc<Mutex<Store>>, events: &Event
             let more = page.has_more;
             let key = key.clone();
             let user_id = session.user_id;
-            let changes = tokio::task::spawn_blocking(move || -> Result<_> {
-                page.files
-                    .into_iter()
-                    .map(|remote| {
-                        let id = remote.id;
-                        let remote_json = serde_json::to_string(&remote)?;
-                        let file = if remote.is_deleted() {
-                            None
-                        } else {
-                            let (key, documents) = ente_photos::files::decrypt(&remote, &key)?;
-                            let f = ente_photos::files::interpret(&remote, &key, &documents, user_id)?;
-                            Some(File {
-                                id,
-                                title: f.name,
-                                creation_time: f.created_at_micros,
-                                kind: f.kind.name().into(),
-                                width: f.width,
-                                height: f.height,
-                                visibility: f.visibility.map_or("visible", |v| v.name()).into(),
-                            })
-                        };
-                        Ok(FileChange { id, file, remote_json })
-                    })
-                    .collect::<Result<Vec<_>>>()
+            let mut skipped_here = Vec::new();
+            let (changes, skipped_here) = tokio::task::spawn_blocking(move || {
+                file_changes(page.files, &key, user_id, &mut skipped_here).map(|c| (c, skipped_here))
             })
             .await??;
+            skipped.files.extend(skipped_here);
             lock(&store).apply_files(collection.id, &changes, next)?;
             events.push(Event::SyncProgress(lock(&store).counts()?));
             cursor = next;
@@ -109,6 +180,7 @@ pub async fn sync(session: Arc<Client>, store: Arc<Mutex<Store>>, events: &Event
             break;
         }
     }
+    skipped.report(events);
     events.push(Event::SyncDone(lock(&store).counts()?));
     Ok(())
 }

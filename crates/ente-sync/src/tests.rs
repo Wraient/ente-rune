@@ -474,3 +474,43 @@ fn repeated_full_request_never_loses_queued_file() -> Result<()> {
     assert_eq!((path, std::fs::read(path)?), (&first, b"first".to_vec()));
     Ok(())
 }
+
+#[test]
+fn undecryptable_file_is_skipped_and_the_rest_of_its_page_commits() -> Result<()> {
+    let collection_key = Key::generate();
+    let file = |id: i64, readable: bool, deleted: bool| -> Result<ente_collections::client::File> {
+        let file_key = Key::generate();
+        let encrypted_key = secretbox::encrypt(file_key.as_bytes(), &collection_key);
+        // Metadata sealed with a foreign key stands in for a corrupt envelope.
+        let metadata_key = if readable { file_key } else { Key::generate() };
+        let metadata = blob::encrypt(br#"{"title":"photo.jpg","fileType":0,"creationTime":1}"#, &metadata_key)?;
+        let header = b64::encode(blob::encrypt(b"x", &metadata_key)?.decryption_header.as_bytes());
+        Ok(serde_json::from_value(json!({
+            "id":id,"ownerID":7,"collectionID":11,"encryptedKey":b64::encode(&encrypted_key.encrypted_data),
+            "keyDecryptionNonce":b64::encode(encrypted_key.nonce.as_bytes()),
+            "file":{"decryptionHeader":header,"objectKey":"o"},"thumbnail":{"decryptionHeader":header,"objectKey":"t"},
+            "metadata":{"decryptionHeader":b64::encode(metadata.decryption_header.as_bytes()),
+                "encryptedData":b64::encode(&metadata.encrypted_data)},
+            "isDeleted":deleted,"updationTime":id
+        }))?)
+    };
+    let page = vec![
+        file(1, true, false)?,
+        file(2, false, false)?,
+        file(3, true, false)?,
+        file(4, false, true)?,
+    ];
+    let mut skipped = Vec::new();
+    let changes = replica::file_changes(page, &collection_key, 7, &mut skipped)?;
+    assert_eq!(skipped, vec![2]);
+    assert_eq!(
+        changes.iter().map(|c| (c.id, c.file.is_some())).collect::<Vec<_>>(),
+        [(1, true), (3, true), (4, false)]
+    );
+    // The page, minus the skipped item, applies and its cursor advances past it.
+    let mut store = replica_with_file(99)?;
+    store.apply_files(1, &changes, 50)?;
+    assert_eq!(store.cursor("files:1")?, 50);
+    assert_eq!(store.counts()?.files, 3);
+    Ok(())
+}
