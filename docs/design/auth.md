@@ -266,7 +266,8 @@ pub struct SecondFactorOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasskeyPhase {
     Waiting,
-    Checking { attempt: Attempt },
+    /// Single active poll (`attempt`); `deep_link_queued` defers deep-link completion until it resolves.
+    Checking { attempt: Attempt, deep_link_queued: bool },
     Stalled,
 }
 
@@ -389,15 +390,21 @@ passkey deep-link response live in shell-owned `Zeroizing<String>` buffers, neve
 `AuthEvent` / `AuthState` / `AuthEffect` (`Submit*` carries only shape booleans).
 Every `Send*` effect that consumes a secret is immediately followed by `ClearSecrets` in
 the same `step` return (`Vec<AuthEffect>`), so the shell feeds `Command` from the
-buffer and immediately zeroizes it before waiting on the network. Outside the UI machine
-(e.g., `Command` or test harnesses), secrets must use a redacting, zeroizing wrapper
-(`Zeroizing<String>` / `Debug` printing `"[REDACTED]"`), never a plain `String` in a
-`Debug` enum.
+buffer and immediately zeroizes it before waiting on the network. (Only exception: when
+`PasskeyDeepLinkArrived` queues during `PasskeyWaiting(Checking)`, the latest deep-link
+payload stays in its shell `Zeroizing` buffer until the in-flight poll completes — cleared
+immediately on `SignedIn`/non-retryable error/exit, or consumed by the follow-up
+`SendPasskeyDeepLink` + `ClearSecrets`.) Outside the UI machine (e.g., `Command` or test
+harnesses), secrets must use a redacting, zeroizing wrapper (`Zeroizing<String>` / `Debug`
+printing `"[REDACTED]"`), never a plain `String` in a `Debug` enum.
 
 ### 3.1 Transitions
 
 Every transition that sends a new server command allocates `a = next_attempt()`
-(`> 0`). Leaving `EmailCode` always emits `DisarmResendCooldown`.
+(`> 0`). Leaving the email-code stage (leaving `EmailCode` via `Back`/`Restart`/non-retryable
+resend error, leaving `Busy { return_to: EmailCode }` for another screen, or leaving
+`Failed { return_to: EmailCode }` to `Email`) always emits `DisarmResendCooldown`;
+submitting a 6-digit code and retrying a retryable code error preserve live `ResendPhase`.
 
 | From | Event | To | Effects |
 |---|---|---|---|
@@ -409,7 +416,7 @@ Every transition that sends a new server command allocates `a = next_attempt()`
 | `Email(f)` | `SubmitEmail` (`f.text` valid) | `Busy { attempt: a, return_to: Email(valid) }` | `SendLoginStart { attempt: a, email }`, `ClearSecrets`, `Redraw` |
 | `Email(f)` | `SubmitEmail` (empty or invalid) | `Email(EmailField { text, validity: Empty or Invalid })` | `Redraw`, `Focus(Email)` |
 | `Email(_)` | `Restart` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
-| `EmailCode { email, purpose, resend, wrong }` | `SubmitCode { is_six_digits: true }` | `Busy { attempt: a, return_to: EmailCode(Ready) }` | `SendCode { attempt: a }`, `ClearSecrets`, `DisarmResendCooldown`, `Redraw` |
+| `EmailCode { email, purpose, resend, wrong }` | `SubmitCode { is_six_digits: true }` | `Busy { attempt: a, return_to: EmailCode { email, purpose, resend, wrong } }` (preserves live `resend` cooldown/sending) | `SendCode { attempt: a }`, `ClearSecrets`, `Redraw` |
 | `EmailCode` | `SubmitCode { is_six_digits: false }` | unchanged (+ inline `"Required"` hint) | `Redraw` |
 | `EmailCode { resend: Ready or Failed(_), .. }` | `ResendCode` | `EmailCode { resend: Sending { attempt: a }, .. }` | `SendResend { attempt: a }`, `Redraw` |
 | `EmailCode { resend: Sending { attempt: e }, .. }` | `EngineResendSent { attempt: a }` (`a == e`) | `EmailCode { resend: Cooldown, .. }` | `ArmResendCooldown { secs: 3 }`, `Redraw` |
@@ -429,14 +436,16 @@ Every transition that sends a new server command allocates `a = next_attempt()`
 | `SecondFactor(opts)` | `Back` | `Email(EmailField { text: opts.email, validity: Unchecked })` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
 | `SecondFactor` | `Restart` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
 | `PasskeyWaiting { prior, phase: Waiting or Stalled }` | `OpenPasskey` | `PasskeyWaiting { prior, phase: Waiting }` | `OpenBrowser { url }`, `Redraw` |
-| `PasskeyWaiting { prior, phase: Waiting or Stalled }` | `CheckPasskeyStatus` | `PasskeyWaiting { prior, phase: Checking { attempt: a } }` | `SendPollPasskey { attempt: a }`, `Redraw` |
-| `PasskeyWaiting { prior, .. }` | `PasskeyDeepLinkArrived` | `Busy { attempt: a, return_to: PasskeyWaiting { prior, phase: Waiting } }` | `SendPasskeyDeepLink { attempt: a }`, `ClearSecrets`, `Redraw` |
-| `PasskeyWaiting { prior, phase: Checking { attempt: e } }` | `EnginePasskeyPending { attempt: a }` (`a == e`) | `PasskeyWaiting { prior, phase: Stalled }` | `Redraw` |
-| `PasskeyWaiting { prior, phase: Checking { attempt: e } }` | `EngineAuthChanged { attempt: Some(a), state }` (`a == e`) | same destination mapping as `Busy` | `ClearSecrets`, `Redraw`, `Focus(...)` |
-| `PasskeyWaiting { prior, phase: Checking { attempt: e } }` | `EngineError { attempt: Some(a), error }` (`a == e`) | `Failed { error, return_to: if error.is_retryable() { PasskeyWaiting(Waiting) } else { Email(empty) } }` | `ClearSecrets`, `Redraw` |
+| `PasskeyWaiting { prior, phase: Waiting or Stalled }` | `CheckPasskeyStatus` | `PasskeyWaiting { prior, phase: Checking { attempt: a, deep_link_queued: false } }` | `SendPollPasskey { attempt: a }`, `Redraw` |
+| `PasskeyWaiting { prior, phase: Waiting or Stalled }` | `PasskeyDeepLinkArrived` | `Busy { attempt: a, return_to: PasskeyWaiting { prior, phase: Waiting } }` | `SendPasskeyDeepLink { attempt: a }`, `ClearSecrets`, `Redraw` |
+| `PasskeyWaiting { prior, phase: Checking { attempt: e, .. } }` | `PasskeyDeepLinkArrived` | `PasskeyWaiting { prior, phase: Checking { attempt: e, deep_link_queued: true } }` (keeps poll `e` active) | `Redraw` |
+| `PasskeyWaiting { prior, phase: Checking { attempt: e, deep_link_queued: false } }` | `EnginePasskeyPending { attempt: a }` (`a == e`) | `PasskeyWaiting { prior, phase: Stalled }` | `Redraw` |
+| `PasskeyWaiting { prior, phase: Checking { attempt: e, deep_link_queued: true } }` | `EnginePasskeyPending { attempt: a }` (`a == e`) | `Busy { attempt: a2, return_to: PasskeyWaiting { prior, phase: Waiting } }` (`a2 = next_attempt()`) | `SendPasskeyDeepLink { attempt: a2 }`, `ClearSecrets`, `Redraw` |
+| `PasskeyWaiting { prior, phase: Checking { attempt: e, .. } }` | `EngineAuthChanged { attempt: Some(a), state }` (`a == e`) | same destination mapping as `Busy` (`SignedIn`, etc.; `SignedIn` wins over queued deep link) | `ClearSecrets`, `Redraw`, `Focus(...)` |
+| `PasskeyWaiting { prior, phase: Checking { attempt: e, deep_link_queued } }` | `EngineError { attempt: Some(a), error }` (`a == e`) | if `!error.is_retryable()`: `Failed { error, return_to: Email(empty) }` + `ClearSecrets`; else if `deep_link_queued`: `Busy { attempt: a2, return_to: PasskeyWaiting { prior, phase: Waiting } }` + `SendPasskeyDeepLink { attempt: a2 }` + `ClearSecrets`; else `Failed { error, return_to: PasskeyWaiting { prior, phase: Waiting } }` + `ClearSecrets` | `Redraw` (+ noted effects) |
 | `PasskeyWaiting { prior, phase: Waiting or Stalled }` | `RecoverTwoFactor(Passkey)` | `Busy { attempt: a, return_to: PasskeyWaiting { prior, phase: Waiting } }` | `SendStartTwoFactorRecovery { attempt: a, kind: Passkey }`, `ClearSecrets`, `Redraw` |
-| `PasskeyWaiting { prior, .. }` | `Back` | `SecondFactor(prior)` (restores `Totp`/`Both`/`PasskeyOnly`) | `Redraw` |
-| `PasskeyWaiting` | `Restart` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
+| `PasskeyWaiting { prior, phase: Waiting or Stalled }` | `Back` | `SecondFactor(prior)` (disabled/ignored during `Checking` so no poll commits behind login UI) | `ClearSecrets`, `Redraw` |
+| `PasskeyWaiting { phase: Waiting or Stalled, .. }` | `Restart` | `Email(empty)` (disabled/ignored during `Checking`) | `ClearSecrets`, `Redraw`, `Focus(Email)` |
 | `Recovery { email, kind, origin }` | `SubmitRecovery { non_empty: true }` | `Busy { attempt: a, return_to: Recovery { email, kind, origin } }` | `SendRecovery { attempt: a, kind }`, `ClearSecrets`, `Redraw` |
 | `Recovery` | `SubmitRecovery { non_empty: false }` | unchanged (+ inline `"Required"` hint) | `Redraw` |
 | `Recovery { email, kind, origin }` | `ShowNoRecoveryKeyHelp` | `RecoveryHelp { kind, return_to: Recovery { email, kind, origin } }` | `Redraw` |
@@ -444,12 +453,16 @@ Every transition that sends a new server command allocates `a = next_attempt()`
 | `Recovery` | `Restart` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
 | `RecoveryHelp { return_to, .. }` | `DismissHelp` or `Back` | restores `Recovery` from `return_to` | `Redraw` |
 | `RecoveryHelp` | `Restart` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
-| `Busy { attempt: e, return_to }` | `EngineAuthChanged { attempt: Some(a), state }` (`a == e`) | `EmailCode(Ready)` / `Password` (only for `FlowPurpose::Login`) / `SecondFactor` (auto-enters `PasskeyWaiting` + `OpenBrowser` if `PasskeyOnly`) / `Recovery(Account)` (on `AccountRecoveryReady`: `origin` is `Password` if `return_to` was `Password`, else `Email`) / `SignedIn` / `Failed(SaveFailed, Email)` (on `SignedOut`) | `ClearSecrets` (on `SignedIn`), `OpenBrowser` (if `PasskeyOnly`), `Redraw`, `Focus(...)` |
+| `Busy { attempt: e, return_to }` | `EngineAuthChanged { attempt: Some(a), state }` (`a == e`) | `EmailCode(Ready)` / `Password` (only for `FlowPurpose::Login`) / `SecondFactor` (auto-enters `PasskeyWaiting` + `OpenBrowser` if `PasskeyOnly`) / `Recovery(Account)` (on `AccountRecoveryReady`: `origin` is `Password` if `return_to` was `Password`, else `Email`) / `SignedIn` / `Failed(SaveFailed, Email)` (on `SignedOut`) | `DisarmResendCooldown` (if `return_to` was `EmailCode`), `ClearSecrets` (on `SignedIn`), `OpenBrowser` (if `PasskeyOnly`), `Redraw`, `Focus(...)` |
 | `Busy { attempt: e, return_to }` | `EngineTwoFactorRecoveryReady { attempt: a, kind }` (`a == e`) | `Recovery { email, kind: TwoFactor(kind), origin: from return_to }` | `Redraw`, `Focus(RecoveryKey)` |
-| `Busy { attempt: e, return_to }` | `EngineError { attempt: Some(a), error }` (`a == e`) | `Failed { error, return_to: if !error.is_retryable() { Email(empty) } else { return_to } }` | `ClearSecrets`, `Redraw` |
-| `Failed { error, return_to }` | `Retry` (when `error.is_retryable()`) | restores `return_to` (next submit mints fresh `Attempt`) | `Redraw`, `Focus(...)` |
-| `Failed { error, return_to }` | `Back` | if `error.is_retryable()` restores `return_to`; else `Email(empty)` | `ClearSecrets` (if restart), `Redraw`, `Focus(...)` |
-| `Failed` | `Restart` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
+| `Busy { attempt: e, return_to }` | `EngineError { attempt: Some(a), error }` (`a == e`) | `Failed { error, return_to: if !error.is_retryable() { Email(empty) } else { return_to } }` | `ClearSecrets`, `DisarmResendCooldown` (if `!is_retryable()` and leaving `EmailCode`), `Redraw` |
+| `Busy` (`return_to` is `EmailCode { resend: Cooldown, .. }`) | `ResendTick` | updates `return_to`'s `resend` to `ResendPhase::Ready` | none (timer elapsed cleanly while verifying) |
+| `Busy` (`return_to` is `EmailCode { resend: Sending { attempt: r }, .. }`) | `EngineResendSent { attempt: a }` (`a == r`) or `EngineError { attempt: Some(a), error }` (`a == r`) | on `EngineResendSent`: updates `return_to`'s `resend` to `Cooldown` (`ArmResendCooldown { secs: 3 }`); on retryable `EngineError`: updates `return_to`'s `resend` to `Failed(error.kind)`; on non-retryable `EngineError`: `Failed { error, return_to: Email(empty) }` + `ClearSecrets`, `DisarmResendCooldown`, `Redraw` | `ArmResendCooldown { secs: 3 }` or as noted |
+| `Failed { error, return_to }` | `Retry` (when `error.is_retryable()`) | restores `return_to` (including live `EmailCode.resend`; next submit mints fresh `Attempt`) | `Redraw`, `Focus(...)` |
+| `Failed { error, return_to }` | `Back` | if `error.is_retryable()` restores `return_to` (including live `EmailCode.resend`); else `Email(empty)` | `ClearSecrets` + `DisarmResendCooldown` (if restart from `EmailCode`), `Redraw`, `Focus(...)` |
+| `Failed { return_to, .. }` | `Restart` | `Email(empty)` | `ClearSecrets`, `DisarmResendCooldown` (if `return_to` was `EmailCode`), `Redraw`, `Focus(Email)` |
+| `Failed` (`return_to` is `EmailCode { resend: Cooldown, .. }`) | `ResendTick` | updates `return_to`'s `resend` to `ResendPhase::Ready` | none |
+| `Failed` (`return_to` is `EmailCode { resend: Sending { attempt: r }, .. }`) | `EngineResendSent { attempt: a }` (`a == r`) or `EngineError { attempt: Some(a), error }` (`a == r`) | on `EngineResendSent`: updates `return_to`'s `resend` to `Cooldown` (`ArmResendCooldown { secs: 3 }`); on retryable `EngineError`: updates `return_to`'s `resend` to `Failed(error.kind)`; on non-retryable `EngineError`: `Failed { error, return_to: Email(empty) }` + `ClearSecrets`, `DisarmResendCooldown`, `Redraw` | `ArmResendCooldown { secs: 3 }` or as noted |
 | `SignedIn(s)` | `RequestSignOut` | `SigningOutConfirm(s)` | `Redraw` |
 | `SignedIn(s)` | `SessionStorage(st)` (when `s.storage.is_none()`) | `SignedIn(SignedInSession { storage: Some(st), ..s })` | `Redraw` |
 | `SignedIn(_)` | `EngineAuthChanged { attempt: None, state: SignedOut }` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
@@ -460,7 +473,7 @@ Every transition that sends a new server command allocates `a = next_attempt()`
 | `SigningOutInProgress` | `EngineAuthChanged { attempt: None, state: SignedOut }` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
 | `SigningOutInProgress` | `EngineAuthChanged { attempt: None, state: SignOutFailed }` | `SignOutFailed` | `Redraw` |
 | `SignOutFailed` | `ConfirmSignOut` or `Retry` | `SigningOutInProgress` | `SendLogout`, `Redraw` |
-| any pre-`SignedIn` state (`Booting`, `Email`, `EmailCode`, `Password`, `SecondFactor`, `PasskeyWaiting`, `Recovery`, `RecoveryHelp`, `Busy`, `Failed`) | `EngineAuthChanged { attempt: None, state: SignedIn { user_id, resumed: true } }` | `SignedIn(SignedInSession { user_id, resumed: true, storage: None })` (resumed wins) | `ClearSecrets`, `DisarmResendCooldown` (if leaving `EmailCode`), `Redraw` |
+| any pre-`SignedIn` state (`Booting`, `Email`, `EmailCode`, `Password`, `SecondFactor`, `PasskeyWaiting`, `Recovery`, `RecoveryHelp`, `Busy`, `Failed`) | `EngineAuthChanged { attempt: None, state: SignedIn { user_id, resumed: true } }` | `SignedIn(SignedInSession { user_id, resumed: true, storage: None })` (resumed wins) | `ClearSecrets`, `DisarmResendCooldown` (if leaving `EmailCode` or a `Busy`/`Failed` holding `EmailCode`), `Redraw` |
 
 Constructor invariants (checked by property test, §6.c): `Busy.return_to`,
 `Failed.return_to`, and `RecoveryHelp.return_to` are `Box<FormSnapshot>` (can never hold
@@ -480,11 +493,11 @@ accounted for on every state row:
 | `EmailCode` | `SubmitCode`, `ResendCode` (`Ready` or `Failed`), `ResendTick` (`Cooldown`), `EngineResendSent` (matching `Sending`), `EngineError` (matching `Sending`), `Back`, `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`) | `EngineAuthChanged` (all other), `EngineResendSent` (non-`Sending` or wrong attempt), `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError` (non-`Sending` or wrong attempt), `ResendCode` (`Sending` or `Cooldown`), `ResendTick` (non-`Cooldown`), `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitPassword`, `OpenPasskey`, `CheckPasskeyStatus`, `PasskeyDeepLinkArrived`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut` |
 | `Password` | `SubmitPassword`, `RecoverAccount`, `Back`, `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `PasskeyDeepLinkArrived`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut` |
 | `SecondFactor` | `SubmitCode`, `OpenPasskey` (`PasskeyOnly` or `Both`), `RecoverTwoFactor` (matching factor), `Back`, `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey` (`TotpOnly`), `CheckPasskeyStatus`, `PasskeyDeepLinkArrived`, `RecoverAccount`, `RecoverTwoFactor` (disabled factor), `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut` |
-| `PasskeyWaiting` | `OpenPasskey` / `CheckPasskeyStatus` / `RecoverTwoFactor` (`Passkey`, when `Waiting` or `Stalled`), `PasskeyDeepLinkArrived`, `EnginePasskeyPending` / `EngineAuthChanged` (`Some(a)`) / `EngineError` (`Some(a)`) matching `Checking`, `Back`, `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`) | `OpenPasskey` / `CheckPasskeyStatus` / `RecoverTwoFactor` (`Passkey`) while `Checking`, `RecoverTwoFactor` (`Totp`), stale or non-matching `EnginePasskeyPending` / `EngineAuthChanged` / `EngineError`, `EngineResendSent`, `EngineTwoFactorRecoveryReady`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `RecoverAccount`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut` |
+| `PasskeyWaiting` | `OpenPasskey` / `CheckPasskeyStatus` / `RecoverTwoFactor` (`Passkey`) / `Back` / `Restart` (when `Waiting` or `Stalled`), `PasskeyDeepLinkArrived` (`Waiting` / `Stalled` launches check; `Checking` queues `deep_link_queued`), `EnginePasskeyPending` / `EngineAuthChanged` (`Some(a)`) / `EngineError` (`Some(a)`) matching `Checking`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`) | `OpenPasskey` / `CheckPasskeyStatus` / `RecoverTwoFactor` (`Passkey`) / `Back` / `Restart` while `Checking`, `RecoverTwoFactor` (`Totp`), stale or non-matching `EnginePasskeyPending` / `EngineAuthChanged` / `EngineError`, `EngineResendSent`, `EngineTwoFactorRecoveryReady`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `RecoverAccount`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut` |
 | `Recovery` | `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `Back`, `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `PasskeyDeepLinkArrived`, `RecoverAccount`, `RecoverTwoFactor`, `DismissHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut` |
 | `RecoveryHelp` | `DismissHelp`, `Back`, `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `PasskeyDeepLinkArrived`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut` |
-| `Busy` | `EngineAuthChanged` (`Some(a == attempt)`), `EngineTwoFactorRecoveryReady` (`a == attempt`), `EngineError` (`Some(a == attempt)`), `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`) | Stale-attempt `EngineAuthChanged` / `EngineTwoFactorRecoveryReady` / `EngineError`, `EngineResendSent`, `EnginePasskeyPending`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `PasskeyDeepLinkArrived`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `Restart`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut` |
-| `Failed` | `Retry` (if `error.is_retryable()`), `Back`, `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`) | `Retry` (when `!error.is_retryable()`), `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `PasskeyDeepLinkArrived`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut` |
+| `Busy` | `EngineAuthChanged` (`Some(a == attempt)`), `EngineTwoFactorRecoveryReady` (`a == attempt`), `EngineError` (`Some(a == attempt)`), `ResendTick` (`return_to` in `EmailCode(Cooldown)`), `EngineResendSent` / `EngineError` matching `return_to`'s `EmailCode(Sending)`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`) | Stale-attempt `EngineAuthChanged` / `EngineTwoFactorRecoveryReady` / `EngineError`, non-matching `EngineResendSent` / `ResendTick`, `EnginePasskeyPending`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `OpenPasskey`, `CheckPasskeyStatus`, `PasskeyDeepLinkArrived`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `Restart`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut` |
+| `Failed` | `Retry` (if `error.is_retryable()`), `Back`, `Restart`, `ResendTick` (`return_to` in `EmailCode(Cooldown)`), `EngineResendSent` / `EngineError` matching `return_to`'s `EmailCode(Sending)`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`) | `Retry` (when `!error.is_retryable()`), `EngineAuthChanged` (all other), non-matching `EngineResendSent` / `EngineError` / `ResendTick`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `OpenPasskey`, `CheckPasskeyStatus`, `PasskeyDeepLinkArrived`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut` |
 | `SignedIn` | `RequestSignOut`, `SessionStorage` (when `storage.is_none()`), `EngineAuthChanged` (`attempt: None`, `SignedOut`) | Duplicate `SessionStorage`, `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `PasskeyDeepLinkArrived`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `Restart`, `ConfirmSignOut`, `CancelSignOut` |
 | `SigningOutConfirm` | `ConfirmSignOut`, `CancelSignOut`, `Back`, `SessionStorage` (when `storage.is_none()`), `EngineAuthChanged` (`attempt: None`, `SignedOut`) | Duplicate `SessionStorage`, `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `PasskeyDeepLinkArrived`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Retry`, `Restart`, `RequestSignOut` |
 | `SigningOutInProgress` | `EngineAuthChanged` (`attempt: None`, `SignedOut` or `SignOutFailed`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError` (e.g. non-fatal `"revoke session"`, `runner.rs:545`), `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `PasskeyDeepLinkArrived`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `Restart`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut` |
@@ -497,21 +510,31 @@ accounted for on every state row:
   `SendResend`, `SendPollPasskey`, `SendPasskeyDeepLink`, `SendStartAccountRecovery`,
   `SendStartTwoFactorRecovery`, `SendRecovery`) allocates a fresh `Attempt > 0` —
   including after `Retry`, on `ResendCode`, and on `CheckPasskeyStatus`.
-- Engine completions are accepted **only** when `attempt == expected` in `Busy`,
-  `EmailCode(Sending)`, or `PasskeyWaiting(Checking)`.
+- Engine completions are accepted **only** when `attempt == expected`: against `Busy.attempt`,
+  `EmailCode(Sending.attempt)` (including inside `Busy`/`Failed`'s `EmailCode` snapshot), or
+  `PasskeyWaiting(Checking.attempt)`.
+- `PasskeyWaiting(Checking { attempt, deep_link_queued })` keeps single-attempt ownership:
+  `Back`, `Restart`, `OpenPasskey`, `CheckPasskeyStatus`, and `RecoverTwoFactor` are disabled
+  while checking, and `PasskeyDeepLinkArrived` queues via `deep_link_queued` rather than
+  replacing `attempt`. Thus no second passkey attempt runs concurrently and `Back` cannot
+  orphan an in-flight poll into committing a background session.
 - `Busy` has no timeout timer of its own: `http::retry` runs in `AccountsClient`
   (`client.rs:31-78,138-206,457-557`); failures surface as `EngineError`. The **only**
-  armed timer in the auth machine is `ArmResendCooldown { secs: 3 }` in `EmailCode(Cooldown)`,
-  which is disarmed (`DisarmResendCooldown`) on any state exit (review-checklist 15).
+  armed timer in the auth machine is `ArmResendCooldown { secs: 3 }`, active only while in
+  `EmailCode` (or `Busy`/`Failed` holding an `EmailCode` snapshot) and disarmed
+  (`DisarmResendCooldown`) whenever exiting the email-code stage (review-checklist 15).
 
 ### 3.3 Resend cooldown
 
 3 seconds (`3000ms`) after `SendResend` succeeds (`EngineResendSent`), matching official
 `web/packages/accounts/pages/verify.tsx:144-149` (`"Resend code"` → `"Sending..."` →
 `"Sent!"` for 3s → `"Resend code"`). `ResendCode` while `Sending` or `Cooldown` is
-ignored. Unlike `verify.tsx:144-149` (which omits `try/catch` and can get stuck at
-`"Sending..."` — a bug per `AGENTS.md`), `EmailCode` handles `EngineError` in `Sending`
-so the user sees the failure inline and can retry resend immediately.
+ignored. Submitting a code during `Cooldown` (or `Sending`) preserves live `ResendPhase` in
+`Busy.return_to` and `Failed.return_to` (and updates it on `ResendTick` / resend completion),
+so returning via `Retry`/`Back` after an incorrect code never resets the 3s cooldown early.
+Unlike `verify.tsx:144-149` (which omits `try/catch` and can get stuck at `"Sending..."` —
+a bug per `AGENTS.md`), `EmailCode` handles `EngineError` in `Sending` so the user sees the
+failure inline and can retry resend immediately.
 
 ### 3.4 Error taxonomy (exhaustive over `vendor/ente/accounts/src/error.rs`)
 
@@ -580,7 +603,7 @@ Brand panel uses a stand-in glyph for `ente-login-ducky.riv` until an asset land
 | `Password` | `"Enter your password"`, `"Signing in as <email>"`, masked password + show/hide toggle, `"Sign in"`, `"Forgot password"`, `"Change email"` | `CredentialsForm.tsx:24-88`, shot `01-login-password.webp` | `auth-password` |
 | `SecondFactor` (TOTP / Both) | `"Two-factor"`, `"Enter the 6-digit code from your authenticator app."`, 6-digit boxes, `"Verify"` (disabled until 6 digits), optional `"Login with passkey"` when `Both`, `"Lost two-factor device"` → `RecoverTwoFactor(Totp)`, `"Change email"` | `TwoFactorForm.tsx:64-106`, `SecondFactorChoiceDialog.tsx:26-50` | `auth-2fa` |
 | `SecondFactor` (`PasskeyOnly`) | `"Verify your passkey"`, `"Continue with passkey"` button, `"Recover account"`, `"Change email"` (shown if user navigates `Back` from `PasskeyWaiting`) | `PasskeyVerificationForm.tsx` / `SecondFactorChoiceDialog` | `auth-passkey` |
-| `PasskeyWaiting` (`Waiting` / `Checking` / `Stalled`) | `"Verify your passkey"`, `"We opened a browser window for <email>"`; `Waiting`: spinner + `"Waiting for verification..."` (`"This page updates on its own"` once PR-4 deep link is wired, else `"Click Check status after verifying in your browser"`), `"Check status"` (primary) + `"Open the browser window again"` (secondary); `Stalled`: caution card `"Still waiting"` / `"The browser window may have been closed before you finished. Open it again to retry."`, `"Open the browser window again"` (primary) + `"Check status"` (secondary); `"Recover account"`, `"Change email"` | `PasskeyVerificationForm.tsx:39-131`, `LoginComponents.tsx:74-158` | `auth-passkey-waiting`, `auth-passkey-stalled` |
+| `PasskeyWaiting` (`Waiting` / `Checking` / `Stalled`) | `"Verify your passkey"`, `"We opened a browser window for <email>"`; `Waiting`: spinner + `"Waiting for verification..."` (`"This page updates on its own"` once PR-4 deep link is wired, else `"Click Check status after verifying in your browser"`), `"Check status"` (primary) + `"Open the browser window again"` (secondary); `Checking`: button spinner, `"Check status"` / `"Open the browser window again"` / `"Recover account"` / `"Change email"` / `Back` disabled until resolved; `Stalled`: caution card `"Still waiting"` / `"The browser window may have been closed before you finished. Open it again to retry."`, `"Open the browser window again"` (primary) + `"Check status"` (secondary); `"Recover account"`, `"Change email"` | `PasskeyVerificationForm.tsx:39-131`, `LoginComponents.tsx:74-158` | `auth-passkey-waiting`, `auth-passkey-stalled` |
 | `Recovery` (`Account` / `TwoFactor`) | `Account`: `"Recover account"` / `"Enter the recovery key you saved when you created your account."`; `TwoFactor`: `"Recover two-factor"` / `"Enter your recovery key to regain access to your account."`; 5-row mnemonic/hex field (`420px` column), `"Recover"`, `"No recovery key?"` → `RecoveryHelp`, `"Go back"` | `RecoveryForm.tsx:23-171`, `recover.tsx`, `two-factor/recover.tsx` | `auth-recover`, `auth-recover-2fa` |
 | `RecoveryHelp` | Modal over `Recovery`: `"Sorry"` (account) or `"Contact support"` (`support@ente.com`, 2FA) | `RecoveryForm.tsx:36-60`, `two-factor/recover.tsx:45-58` | `auth-recover-help` |
 | `Busy` | Same screen as `return_to`, inputs/links inert, button spinner | `disabled={formik.isSubmitting}` in official forms | covered by scene `busy` variants |
@@ -632,28 +655,40 @@ fix (review-checklist 17). Mandatory cases:
   stale `EngineResendSent` / `EngineError`; `PasskeyWaiting(Checking(a))` + stale poll).
 - `SubmitCode { is_six_digits: false }` sends nothing; `ResendCode` during `Sending` /
   `Cooldown` sends nothing; `EngineError` in `EmailCode(Sending)` surfaces error and
-  re-enables resend.
+  re-enables resend; submitting an incorrect code during `Cooldown` preserves `Cooldown`
+  across `Busy -> Failed -> Retry` (until `ResendTick` fires), then `DisarmResendCooldown`
+  runs on exit to `Password` / `SecondFactor` / `Email`.
 - `EmailCode --Back--> Email` clears code, disarms cooldown, and preserves email.
-- `PasskeyWaiting --Back--> SecondFactor` preserves `Both` vs `PasskeyOnly`.
+- `PasskeyWaiting(Waiting | Stalled) --Back--> SecondFactor` preserves `Both` vs
+  `PasskeyOnly` and leaves the engine signed out; `Back` and `Restart` are ignored while
+  `PasskeyWaiting(Checking)` is in flight (so an engine poll can never commit a session behind
+  the login screen).
+- `PasskeyDeepLinkArrived` during `PasskeyWaiting(Checking { attempt: e, .. })` retains
+  `e`, sets `deep_link_queued: true`, clears the deep-link secret if `e` answers `SignedIn`,
+  and launches `SendPasskeyDeepLink` with a fresh `Attempt` if `e` answers `EnginePasskeyPending`
+  or a retryable `EngineError`.
 - `Failed --Back--> Email(empty)` on restart-only errors (`SrpSessionExpired`,
   `SecondFactorSessionExpired`, `TotpRateLimited`, `SessionInvalid`).
 - `SigningOutConfirm --CancelSignOut--> SignedIn` preserves `resumed` and `MemoryOnly`
   `storage`; `ConfirmSignOut` enters `SigningOutInProgress`.
 - `ClearSecrets` emitted on every `SubmitPassword`, `SubmitCode`, `SubmitRecovery`, and
-  `PasskeyDeepLinkArrived`.
+  immediate/dequeued `PasskeyDeepLinkArrived` (and on `SignedIn`/error exit if queued).
 - Account recovery from `Password` both with and without held `AuthResponse`, plus
   2FA recovery (`Totp` and `Passkey`) including `TwoFactorRecoveryNotConfigured`.
-- Total-transition test iterating all 14 `AuthState` × all 26 `AuthEvent` variants.
+- Total-transition test iterating all 14 `AuthState` (including all 3 `PasskeyPhase`
+  substates) × all 26 `AuthEvent` variants.
 
 Property test (model-based over §3 enums, codes drawn from `{"12345", "123456",
 "abcdef"}` to hit 6-digit branches, review-checklist 20). Invariants after every event:
-- (a) Resend cooldown is armed **only** in `EmailCode { resend: Cooldown, .. }` and
-  never outside `EmailCode`; no passkey background timer is ever armed.
+- (a) Resend cooldown is armed **only** in `EmailCode { resend: Cooldown, .. }` or when
+  `Busy.return_to` / `Failed.return_to` holds `EmailCode { resend: Cooldown, .. }`; leaving the
+  email-code stage for any other screen always emits `DisarmResendCooldown`; no passkey
+  background timer is ever armed.
 - (b) Every `Send*` that allocates an attempt (`SendLoginStart`, `SendPassword`,
   `SendCode`, `SendResend`, `SendPollPasskey`, `SendPasskeyDeepLink`,
   `SendStartAccountRecovery`, `SendStartTwoFactorRecovery`, `SendRecovery`) carries a
   strictly increasing `Attempt > 0`, never reused (even across `Retry`, `ResendCode`,
-  and `CheckPasskeyStatus`).
+  `CheckPasskeyStatus`, and dequeued `SendPasskeyDeepLink`).
 - (c) `Busy.return_to`, `Failed.return_to`, and `RecoveryHelp.return_to` are `FormSnapshot`
   values; navigation depth is bounded (`<= 2` hops).
 - (d) `SignedIn` is reachable only via `EngineAuthChanged(SignedIn)` or `CancelSignOut`
@@ -661,6 +696,11 @@ Property test (model-based over §3 enums, codes drawn from `{"12345", "123456",
 - (e) `OpenBrowser { url }` only emits when `SecondFactorMethods` contains a passkey URL.
 - (f) Expectations use literals / independent oracle, deterministic fake clock, zero sleeps
   (review-checklist 18, 19).
+- (g) Single active passkey check & no orphaned commit: in `PasskeyWaiting(Checking { attempt,
+  deep_link_queued })`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverTwoFactor`, `Back`, and
+  `Restart` produce no transition and emit no effects, `PasskeyDeepLinkArrived` keeps
+  `attempt` intact with `deep_link_queued = true`, and departing via `Waiting`/`Stalled` leaves
+  no in-flight poll in the engine.
 
 Real service (credentials from `~/.config/ente-rune/env`, never printed, PLAN §Resources):
 **at most 1 password login per verification run**; prefer session resume (assert zero
