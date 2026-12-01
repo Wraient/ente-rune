@@ -75,7 +75,7 @@ pub fn spec() -> AppSpec<State> {
     AppSpec {
         // `--snap <png> --scene <name>`; `--theme light|dark` picks the appearance, `--size WxH`
         // the window; `--fixture N` swaps the account for N synthetic items (when omitted,
-        // `--scene` and headless runs use an empty synthetic fixture and never start the engine).
+        // `--scene` and headless runs use a synthetic fixture instead of the account engine).
         scenes: &[
             ("shell", |s| s.section = Section::Photos),
             ("gallery", |s| s.section = Section::Photos),
@@ -85,6 +85,9 @@ pub fn spec() -> AppSpec<State> {
             }),
             ("gallery-degraded", |s| {
                 s.section = Section::Photos;
+                if s.gallery.model.items.is_empty() {
+                    s.gallery = Gallery::fixture(30);
+                }
                 s.gallery.set_sync_degraded("network timeout");
             }),
             ("albums", |s| s.section = Section::Albums),
@@ -351,5 +354,39 @@ mod tests {
         );
         assert!(rt.state.gallery.model.items.is_empty());
         assert!(rt.state.gallery.settled());
+    }
+
+    #[test]
+    fn gallery_degraded_scene_without_fixture_shows_degraded_warning() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = app(&Options {
+            rune: vec![
+                "--scene".into(),
+                "gallery-degraded".into(),
+                "--snap".into(),
+                "out.png".into(),
+            ],
+            ..Options::default()
+        })
+        .headless_runtime(space::WINDOW, env);
+        let (_, apply_scene) = spec()
+            .scenes
+            .iter()
+            .find(|(name, _)| *name == "gallery-degraded")
+            .expect("gallery-degraded scene");
+        apply_scene(&mut rt.state);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.gallery.model.items.len(), 30);
+        assert!(matches!(
+            rt.state.gallery.screen(),
+            ente_feature_gallery::Screen::Degraded(_)
+        ));
+        assert!(rt.find("gallery-sync-error").is_some());
+        assert!(rt.find("gallery-sync-retry").is_some());
+        assert!(rt.find(ente_feature_gallery::view::VIEWPORT).is_some());
     }
 }

@@ -34,15 +34,19 @@ pub fn view<S: 'static>(
             .child(grid(g, p, lens, lens_mut)),
         Screen::SignedOut => message(p, "Sign in to see your photos"),
         Screen::Starting => message(p, ""),
-        Screen::Failed(why) => message(p, &format!("Couldn't load your library ({why})")),
+        // Web's FeedSection (web/apps/photos/src/components/gallery/sections/feed/FeedSection.tsx:156-171)
+        // keeps the Retry control visible even when `items.length === 0`; unlike the main gallery's
+        // silent 5-minute `setInterval` pull (use-gallery-library.ts:215-226), we avoid idle polling
+        // timers and surface Retry directly for sync/post-sync timeline errors with empty cache.
+        Screen::Failed {
+            message: why,
+            retryable,
+        } => failed_screen(p, &why, retryable, lens_mut),
     }
 }
 
-/// Unobtrusive status banner above the cached timeline when sync fails, keeping cached items
-/// visible with a Retry action (web/apps/photos/src/components/gallery/sections/feed/FeedSection.tsx:156-171).
-fn sync_warning<S: 'static>(p: &Palette, why: &str, lens_mut: fn(&mut S) -> &mut Gallery) -> El {
-    let retry = el()
-        .key("gallery-sync-retry")
+fn retry_button<S: 'static>(p: &Palette, lens_mut: fn(&mut S) -> &mut Gallery) -> El {
+    el().key("gallery-sync-retry")
         .role("button")
         .label("Retry sync")
         .focusable(true)
@@ -54,7 +58,12 @@ fn sync_warning<S: 'static>(p: &Palette, why: &str, lens_mut: fn(&mut S) -> &mut
         .on_press(move |s: &mut S| {
             lens_mut(s).handle(GalleryEvent::RetrySync, None);
         })
-        .child(text("Retry").font(type_::MINI).color(p.text));
+        .child(text("Retry").font(type_::MINI).color(p.text))
+}
+
+/// Unobtrusive status banner above the cached timeline when sync fails, keeping cached items
+/// visible with a Retry action (web/apps/photos/src/components/gallery/sections/feed/FeedSection.tsx:156-171).
+fn sync_warning<S: 'static>(p: &Palette, why: &str, lens_mut: fn(&mut S) -> &mut Gallery) -> El {
     row()
         .key("gallery-sync-error")
         .role("status")
@@ -85,7 +94,7 @@ fn sync_warning<S: 'static>(p: &Palette, why: &str, lens_mut: fn(&mut S) -> &mut
                                 .truncate(),
                         ),
                 )
-                .child(retry),
+                .child(retry_button(p, lens_mut)),
         )
 }
 
@@ -97,6 +106,15 @@ fn message(p: &Palette, s: &str) -> El {
         .w_full()
         .center()
         .child(text(s).font(type_::BODY).color(p.text_faint))
+}
+
+fn failed_screen<S: 'static>(p: &Palette, why: &str, retryable: bool, lens_mut: fn(&mut S) -> &mut Gallery) -> El {
+    let base = message(p, &format!("Couldn't load your library ({why})"));
+    if retryable {
+        base.gap(12.0).child(retry_button(p, lens_mut))
+    } else {
+        base
+    }
 }
 
 fn grid<S: 'static>(g: &Gallery, p: &Palette, lens: fn(&S) -> &Gallery, lens_mut: fn(&mut S) -> &mut Gallery) -> El {

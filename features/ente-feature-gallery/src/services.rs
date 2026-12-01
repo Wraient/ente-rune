@@ -226,7 +226,13 @@ mod tests {
             gallery.handle(event, None);
         }
         assert!(matches!(gallery.services.engine, EngineState::Off));
-        assert!(matches!(gallery.screen(), Screen::Failed(ref msg) if msg.contains("thread limit reached")));
+        assert!(matches!(
+            gallery.screen(),
+            Screen::Failed {
+                ref message,
+                retryable: false,
+            } if message.contains("thread limit reached")
+        ));
         assert!(gallery.settled());
 
         gallery.handle(

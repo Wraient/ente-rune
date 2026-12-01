@@ -41,7 +41,9 @@ pub enum Screen {
     SignedOut,
     /// Waiting for the engine before anything can be shown.
     Starting,
-    Failed(String),
+    /// No cached items can be shown for this failure; `retryable` offers Retry for sync and
+    /// post-sync timeline failures while keeping terminal errors message-only.
+    Failed { message: String, retryable: bool },
 }
 
 /// Numbers for benches and real-data checks.
@@ -154,15 +156,18 @@ impl Gallery {
         match &self.model.feed {
             FeedState::SignedOut => Screen::SignedOut,
             FeedState::Connecting => Screen::Starting,
-            FeedState::DecoderUnavailable(message) => Screen::Failed(format!("decode: {message}")),
-            FeedState::Failed { phase, message } if self.model.items.is_empty() => {
-                Screen::Failed(format!("{}: {message}", phase.label()))
-            }
+            FeedState::DecoderUnavailable(message) => Screen::Failed {
+                message: format!("decode: {message}"),
+                retryable: false,
+            },
             FeedState::Failed {
                 phase: phase @ (FailedPhase::Sync | FailedPhase::SyncedTimeline),
                 message,
-            } => Screen::Degraded(format!("{}: {message}", phase.label())),
-            FeedState::Failed { phase, message } => Screen::Failed(format!("{}: {message}", phase.label())),
+            } if !self.model.items.is_empty() => Screen::Degraded(format!("{}: {message}", phase.label())),
+            FeedState::Failed { phase, message } => Screen::Failed {
+                message: format!("{}: {message}", phase.label()),
+                retryable: matches!(phase, FailedPhase::Sync | FailedPhase::SyncedTimeline),
+            },
             _ => Screen::Grid,
         }
     }
@@ -552,5 +557,120 @@ mod tests {
             assert_eq!(model.tiles.ready_count(), 300, "scale={scale}");
             assert_eq!(model.loading(), 0, "scale={scale}");
         }
+    }
+
+    #[test]
+    fn empty_cache_sync_failure_offers_retry_while_terminal_errors_do_not() {
+        let spec = AppSpec {
+            poll: Some(|h: &mut SyncHarness, now, tx| {
+                let mut rebuild = h.gallery.poll(now, tx);
+                for ev in std::mem::take(&mut h.queue) {
+                    let fx = machine::step(&mut h.gallery.model, ev);
+                    rebuild |= fx.iter().any(|e| matches!(e, machine::GalleryEffect::Rebuild));
+                }
+                rebuild
+            }),
+            ..AppSpec::new(
+                "Gallery Empty Retry Test",
+                space::WINDOW,
+                || SyncHarness {
+                    gallery: Gallery::library(fixture::calendar()),
+                    queue: Vec::new(),
+                },
+                |h, cx| {
+                    let p = Palette::for_dark(cx.system_dark());
+                    view::view(
+                        &h.gallery,
+                        &p,
+                        |h: &SyncHarness| &h.gallery,
+                        |h: &mut SyncHarness| &mut h.gallery,
+                    )
+                },
+            )
+        };
+        let mut rt = App::new(spec).headless_runtime(
+            space::WINDOW,
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        // Terminal Connect error stays message-only (no Retry action).
+        rt.state.queue.push(GalleryEvent::Engine(EngineEvent::Error {
+            operation: Operation::Engine,
+            message: "db failed".into(),
+        }));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(
+            rt.state.gallery.screen(),
+            Screen::Failed { retryable: false, .. }
+        ));
+        assert!(rt.find("gallery-message").is_some());
+        assert!(
+            rt.find("gallery-sync-retry").is_none(),
+            "terminal Connect error must not offer retry"
+        );
+
+        // Cached timeline empty + first sync fails -> retryable Screen::Failed with Retry button.
+        rt.state.gallery = Gallery::library(fixture::calendar());
+        rt.state.queue.extend([
+            GalleryEvent::Engine(EngineEvent::AuthChanged(AuthState::SignedIn {
+                user_id: 1,
+                resumed: false,
+            })),
+            GalleryEvent::Engine(EngineEvent::Timeline(Vec::new())),
+            GalleryEvent::Engine(EngineEvent::Error {
+                operation: Operation::Sync,
+                message: "network timeout".into(),
+            }),
+        ]);
+        rt.frame(2.0 / 60.0);
+        assert!(matches!(
+            rt.state.gallery.screen(),
+            Screen::Failed { retryable: true, .. }
+        ));
+        assert!(rt.find("gallery-message").is_some());
+        let (x, y) = rt
+            .find("gallery-sync-retry")
+            .expect("empty-cache sync failure must offer retry button");
+
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(3.0 / 60.0);
+        assert!(matches!(
+            &rt.state.gallery.model.feed,
+            FeedState::Failed {
+                phase: FailedPhase::Sync,
+                message,
+            } if message == "the engine is not running"
+        ));
+
+        // Post-sync timeline failure with empty cache is also retryable and recovers on Synced Timeline.
+        rt.state.queue.extend([
+            GalleryEvent::Engine(EngineEvent::SyncDone(ente_store::Counts {
+                collections: 1,
+                files: 2,
+                trash: 0,
+            })),
+            GalleryEvent::Engine(EngineEvent::Error {
+                operation: Operation::Timeline,
+                message: "db locked".into(),
+            }),
+        ]);
+        rt.frame(4.0 / 60.0);
+        assert!(matches!(
+            rt.state.gallery.screen(),
+            Screen::Failed { retryable: true, .. }
+        ));
+        assert!(rt.find("gallery-sync-retry").is_some());
+
+        rt.state.queue.push(GalleryEvent::RetrySync);
+        rt.state
+            .queue
+            .push(GalleryEvent::Engine(EngineEvent::Timeline(files(2))));
+        rt.frame(5.0 / 60.0);
+        assert_eq!(rt.state.gallery.screen(), Screen::Grid);
+        assert!(rt.find("gallery-sync-retry").is_none());
     }
 }
