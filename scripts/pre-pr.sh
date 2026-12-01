@@ -20,11 +20,12 @@ scripts/clippy.sh
 step test
 scripts/test.sh
 
-# Crates whose files changed since the base (first-party only).
-crates=$(git diff --name-only "$base"...HEAD -- apps crates features 2>/dev/null \
-  | awk -F/ '{print $1"/"$2}' | sort -u \
+# Crates whose files changed since the base (first-party only). A bad BASE is an error, not "nothing changed".
+changed=$(git diff --name-only "$base"...HEAD -- apps crates features) \
+  || { echo "pre-pr: cannot diff against BASE=$base (fetch it or set BASE)"; exit 1; }
+crates=$(printf '%s\n' "$changed" | awk -F/ 'NF > 2 {print $1"/"$2}' | sort -u \
   | while read -r dir; do
-      [ -f "$dir/Cargo.toml" ] && sed -n 's/^name *= *"\(.*\)"/\1/p' "$dir/Cargo.toml" | head -n1
+      if [ -f "$dir/Cargo.toml" ]; then sed -n 's/^name *= *"\(.*\)"/\1/p' "$dir/Cargo.toml" | head -n1; fi
     done)
 if [ -n "$crates" ] && [ "$stress" -gt 0 ]; then
   step "stress x$stress: $(echo "$crates" | tr '\n' ' ')"
@@ -38,7 +39,7 @@ if [ -n "$crates" ] && [ "$stress" -gt 0 ]; then
 fi
 
 if [ -z "${NO_CR:-}" ] && command -v coderabbit >/dev/null 2>&1 \
-  && ! coderabbit auth status 2>&1 | grep -q 'signed out'; then
+  && coderabbit auth status --agent 2>/dev/null | grep -q '"authenticated":true'; then
   step "coderabbit (gate: major) vs $base"
   coderabbit review --agent --base "$base" --gate major
 else
