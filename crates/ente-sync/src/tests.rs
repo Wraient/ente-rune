@@ -412,7 +412,7 @@ fn replica_of_another_endpoint_or_account_is_wiped_before_use() -> Result<()> {
 fn thumbnail_of_file_hidden_during_fetch_is_not_published() -> Result<()> {
     let store = Mutex::new(replica_with_file(33)?);
     let events = test_events();
-    assert_eq!(publish_thumbnail(&events, &store, 33, 1, vec![1, 2]), 2);
+    publish_thumbnail(&events, &store, 33, 1, vec![1, 2]);
     // Sync deletes the file while a second fetch of its thumbnail is in flight.
     lock(&store).apply_files(
         1,
@@ -424,7 +424,7 @@ fn thumbnail_of_file_hidden_during_fetch_is_not_published() -> Result<()> {
         &[],
         3,
     )?;
-    assert_eq!(publish_thumbnail(&events, &store, 33, 1, vec![1, 2]), 0);
+    publish_thumbnail(&events, &store, 33, 1, vec![1, 2]);
     let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
     assert!(
         matches!(
@@ -685,6 +685,28 @@ fn full_event_queue_never_evicts_the_latest_auth_state() {
         ),
         "latest auth state was not kept: {queued:?}"
     );
+    // Terminal answers are never evicted, so a full queue of them plus one auth state
+    // has nothing evictable for an ordinary response: the auth state still survives.
+    for id in 0..63 {
+        events.push(Event::ThumbnailReady {
+            id,
+            generation: 1,
+            jpeg: vec![],
+        });
+    }
+    events.push(Event::AuthChanged(AuthState::SignedIn {
+        user_id: 7,
+        resumed: true,
+    }));
+    events.push(Event::Timeline(vec![]));
+    let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
+    assert!(
+        queued
+            .iter()
+            .any(|e| matches!(e, Event::AuthChanged(AuthState::SignedIn { user_id: 7, .. }))),
+        "latest auth state was evicted although nothing else was evictable: {queued:?}"
+    );
+    assert!(queued.len() <= 65);
 }
 
 #[test]

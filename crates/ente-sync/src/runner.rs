@@ -483,7 +483,6 @@ impl Runner {
             EngineEffect::Deliver(job) => Some(job),
             _ => None,
         });
-        let mut bytes = 0;
         if let Some(job) = deliver {
             let failed = |message: String| Event::ThumbnailFailed {
                 id: job.id,
@@ -510,7 +509,7 @@ impl Runner {
         // Every completed cache write is counted exactly once here, however its task ended:
         // delivered, stale, or aborted while its blocking write still ran. (The published
         // size is not used: the gate already saw these bytes land on disk.)
-        bytes += self.gate.take_unclaimed();
+        let bytes = self.gate.take_unclaimed();
         self.apply(EngineEvent::Published { bytes }).await;
     }
 

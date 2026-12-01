@@ -147,12 +147,12 @@ async fn cancelled_thumbnail_write_counts_toward_byte_budget() -> Result<()> {
     // A detached write from an aborted job lands with no task left to report it. Its
     // completion carries no payload; the gate still saw every byte.
     let cache = runner.cache_of(7)?;
-    runner.gate.write(
-        runner.gate.epoch(),
-        &cache.join("9.jpg"),
-        &vec![0; crate::engine::TRIM_EVERY_BYTES],
-    )?;
-    // Later trims fail loudly, so a trim proves the detached bytes were counted.
+    let bytes = vec![0; crate::engine::TRIM_EVERY_BYTES];
+    runner.gate.write(runner.gate.epoch(), &cache.join("9.jpg"), &bytes)?;
+    let on_disk = std::fs::metadata(cache.join("9.jpg"))?.len() as usize;
+    assert_eq!(on_disk, bytes.len(), "detached write did not land whole");
+    // Later trims fail loudly. The gate was fresh, so a trim proves the folded
+    // Published carried exactly the bytes on disk: tracked == on-disk.
     std::fs::remove_dir_all(cache)?;
     runner.generation.store(2, Ordering::Release); // the UI moved on mid-write
     let id = runner.media.spawn(std::future::pending()).id();
@@ -169,7 +169,7 @@ async fn cancelled_thumbnail_write_counts_toward_byte_budget() -> Result<()> {
         drain(&runner)
             .iter()
             .any(|e| matches!(e, Event::Error { operation: "cache", .. })),
-        "detached write's bytes never reached the trim budget"
+        "tracked bytes did not match the bytes on disk after the generation change"
     );
     Ok(())
 }
