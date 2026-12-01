@@ -68,6 +68,8 @@ pub enum FeedState {
     Live,
     /// The timeline or sync failed; whatever items were loaded stay shown.
     Failed { operation: &'static str, message: String },
+    /// The decode worker pool failed to start; no thumbnails can be decoded.
+    DecoderUnavailable(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +141,10 @@ pub enum GalleryEvent {
         ids: Vec<i64>,
         generation: u64,
     },
+    /// Starting the background decode worker pool failed.
+    DecoderUnavailable(String),
+    /// The background decode worker pool is ready.
+    DecoderReady,
     /// The window has been at rest (Rune's `on_rest`): shrink to the idle budget.
     Rest,
     /// Start of a frame with a `Tx`: runs a pending jump once rows exist.
@@ -206,14 +212,17 @@ impl Model {
         }
     }
 
-    /// Wanted tiles still fetching or decoding: zero once the visible thumbnails have settled.
+    /// Wanted tiles still fetching, decoding, or waiting for retry: zero once settled.
     pub fn loading(&self) -> usize {
+        if matches!(self.feed, FeedState::DecoderUnavailable(_)) {
+            return 0;
+        }
         self.wanted
             .iter()
             .filter(|id| {
                 matches!(
                     self.tiles.get(id).map(|t| t.state),
-                    Some(TileState::Fetching { .. } | TileState::Decoding { .. })
+                    None | Some(TileState::Fetching { .. } | TileState::Decoding { .. })
                 )
             })
             .count()
@@ -223,12 +232,12 @@ impl Model {
     pub fn settled(&self) -> bool {
         let feed_done = matches!(
             self.feed,
-            FeedState::Live | FeedState::SignedOut | FeedState::Failed { .. }
+            FeedState::Live | FeedState::SignedOut | FeedState::Failed { .. } | FeedState::DecoderUnavailable(_)
         );
         let measured = matches!(self.layout, LayoutState::Measured(_));
-        // Signed-out and failed-empty screens show a message, not the grid: nothing to measure.
-        let message_only =
-            matches!(self.feed, FeedState::SignedOut | FeedState::Failed { .. }) && self.items.is_empty();
+        // Signed-out, decoder-unavailable and failed-empty screens show a message, not the grid.
+        let message_only = matches!(self.feed, FeedState::DecoderUnavailable(_))
+            || (matches!(self.feed, FeedState::SignedOut | FeedState::Failed { .. }) && self.items.is_empty());
         message_only
             || (feed_done && measured && (self.visible.is_some() || self.items.is_empty()) && self.loading() == 0)
     }
@@ -253,6 +262,23 @@ pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
                 if m.tiles.get(&id).is_some_and(|t| asked.contains(&t.state)) {
                     m.tiles.remove(&id);
                 }
+            }
+        }
+        GalleryEvent::DecoderUnavailable(message) => {
+            m.feed = FeedState::DecoderUnavailable(message);
+            m.wanted.clear();
+            m.tiles.clear();
+            m.cache.clear();
+            fx.push(GalleryEffect::Rebuild);
+        }
+        GalleryEvent::DecoderReady => {
+            if matches!(m.feed, FeedState::DecoderUnavailable(_)) {
+                m.feed = match m.source {
+                    Source::Fixture => FeedState::Live,
+                    Source::Engine => FeedState::Connecting,
+                };
+                fx.push(GalleryEffect::Rebuild);
+                request_visible(m, &mut fx);
             }
         }
         GalleryEvent::Rest => {
@@ -349,6 +375,9 @@ fn wanted_ids(rows: &[Row], items: &[Item], visible: &Range<usize>) -> Vec<i64> 
 }
 
 fn request_visible(m: &mut Model, fx: &mut Vec<GalleryEffect>) {
+    if matches!(m.feed, FeedState::DecoderUnavailable(_)) {
+        return;
+    }
     let (LayoutState::Measured(l), Some(visible)) = (&m.layout, &m.visible) else {
         return;
     };
@@ -457,9 +486,19 @@ fn decoded(
         }
         Err(_) => tile.state = TileState::Failed,
     }
+    retry_idle(m, fx);
+}
+
+fn retry_idle(m: &mut Model, fx: &mut Vec<GalleryEffect>) {
+    if m.wanted.iter().any(|id| !m.tiles.contains_key(id)) {
+        request_visible(m, fx);
+    }
 }
 
 fn engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<GalleryEffect>) {
+    if matches!(m.feed, FeedState::DecoderUnavailable(_)) {
+        return;
+    }
     match event {
         EngineEvent::AuthChanged(AuthState::SignedIn { .. }) => {
             if matches!(
@@ -475,6 +514,17 @@ fn engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<GalleryEffect>) {
                 fx.push(GalleryEffect::Rebuild);
             }
         }
+        EngineEvent::AuthChanged(AuthState::SignOutFailed) => {
+            m.items.clear();
+            m.wanted.clear();
+            m.tiles.clear();
+            m.cache.clear();
+            m.feed = FeedState::Failed {
+                operation: "logout",
+                message: "could not sign out cleanly; try signing out again".into(),
+            };
+            relayout(m, fx);
+        }
         EngineEvent::AuthChanged(_) => {
             if m.feed != FeedState::SignedOut {
                 m.feed = FeedState::SignedOut;
@@ -486,36 +536,72 @@ fn engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<GalleryEffect>) {
             }
         }
         EngineEvent::Timeline(files) => timeline(m, files, fx),
-        EngineEvent::SyncDone(_) if m.feed == FeedState::Syncing => {
+        // Sync skips undecryptable items via `Error { operation: "sync" }` before `SyncDone`;
+        // still reload the timeline so every readable synced item becomes visible.
+        EngineEvent::SyncDone(_)
+            if matches!(m.feed, FeedState::Syncing | FeedState::Failed { operation: "sync", .. }) =>
+        {
+            let was_failed = matches!(m.feed, FeedState::Failed { .. });
             m.feed = FeedState::Loading {
                 purpose: Purpose::Synced,
                 offset: 0,
                 pages: Vec::new(),
             };
             fx.push(GalleryEffect::LoadTimeline { offset: 0 });
+            if was_failed {
+                fx.push(GalleryEffect::Rebuild);
+            }
         }
         EngineEvent::ThumbnailReady { id, generation, jpeg } => {
-            let Some(tile) = m.tiles.get_mut(&id) else { return };
-            if tile.state != (TileState::Fetching { generation }) {
-                return;
+            if let Some(tile) = m.tiles.get_mut(&id)
+                && tile.state == (TileState::Fetching { generation })
+            {
+                tile.state = TileState::Decoding { generation };
+                let target_px = match &m.layout {
+                    LayoutState::Measured(l) => l.target_px,
+                    LayoutState::Unmeasured => 256,
+                };
+                fx.push(GalleryEffect::Decode(Job {
+                    id,
+                    generation,
+                    target_px,
+                    source: JobSource::Encoded(jpeg),
+                }));
             }
-            tile.state = TileState::Decoding { generation };
-            let target_px = match &m.layout {
-                LayoutState::Measured(l) => l.target_px,
-                LayoutState::Unmeasured => 256,
-            };
-            fx.push(GalleryEffect::Decode(Job {
-                id,
-                generation,
-                target_px,
-                source: JobSource::Encoded(jpeg),
-            }));
+            retry_idle(m, fx);
         }
+        EngineEvent::ThumbnailFailed { id, generation, .. } => {
+            if let Some(tile) = m.tiles.get_mut(&id)
+                && tile.state == (TileState::Fetching { generation })
+            {
+                tile.state = TileState::Failed;
+            }
+            retry_idle(m, fx);
+        }
+        EngineEvent::ThumbnailsOverloaded {
+            generation,
+            ids,
+            overflowed,
+        } => {
+            if overflowed {
+                m.tiles.retain(|_, t| t.state != (TileState::Fetching { generation }));
+            } else {
+                for id in ids {
+                    if m.tiles
+                        .get(&id)
+                        .is_some_and(|t| t.state == (TileState::Fetching { generation }))
+                    {
+                        m.tiles.remove(&id);
+                    }
+                }
+            }
+        }
+        EngineEvent::FullFileReady { .. } => retry_idle(m, fx),
         EngineEvent::Error { operation, message } => {
             let fails = matches!(
                 (&m.feed, operation),
                 (FeedState::Loading { .. }, "timeline")
-                    | (FeedState::Syncing, "sync")
+                    | (FeedState::Syncing, "sync" | "sync worker")
                     | (FeedState::Connecting, "engine" | "resume" | "resume replica")
             );
             if fails {
@@ -523,7 +609,7 @@ fn engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<GalleryEffect>) {
                 fx.push(GalleryEffect::Rebuild);
             }
         }
-        // Progress, storage notes, full files and passkey prompts are not the gallery's.
+        // Progress, storage notes and passkey prompts are not the gallery's.
         _ => {}
     }
 }
@@ -549,11 +635,15 @@ fn timeline(m: &mut Model, files: Vec<File>, fx: &mut Vec<GalleryEffect>) {
         })
         .collect();
     let present: HashSet<i64> = m.items.iter().map(|i| i.id).collect();
-    let gone: Vec<i64> = m.tiles.keys().copied().filter(|id| !present.contains(id)).collect();
-    for id in gone {
-        m.tiles.remove(&id);
-        m.cache.remove(&id);
-    }
+    // Retry failed tiles once a synced timeline lands (e.g. a previously unreadable or transient
+    // thumbnail whose sync completed).
+    m.tiles.retain(|id, tile| {
+        let keep = present.contains(id) && !(purpose == Purpose::Synced && tile.state == TileState::Failed);
+        if !keep {
+            m.cache.remove(id);
+        }
+        keep
+    });
     m.feed = match purpose {
         Purpose::Cached => {
             fx.push(GalleryEffect::Sync);

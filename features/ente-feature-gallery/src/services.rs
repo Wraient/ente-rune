@@ -42,21 +42,42 @@ impl Services {
     /// Starts the decode pool and, for the real library, the engine. Called from the app's
     /// setup with the window's waker; background results wake it. Returns events to feed back.
     pub fn start(&mut self, source: Source, waker: &Waker) -> Vec<GalleryEvent> {
+        self.start_with(source, waker, |wake| {
+            DecodePool::new(DECODE_WORKERS, DECODE_QUEUE, wake)
+        })
+    }
+
+    pub(crate) fn start_with(
+        &mut self,
+        source: Source,
+        waker: &Waker,
+        make_pool: impl FnOnce(Arc<dyn Fn() + Send + Sync>) -> std::io::Result<DecodePool>,
+    ) -> Vec<GalleryEvent> {
         let mut events = Vec::new();
         let wake: Arc<dyn Fn() + Send + Sync> = waker.clone();
+        let mut pool_ready = self.pool.is_some();
         match &self.pool {
             Some(pool) => pool.set_wake(wake.clone()),
-            None => match DecodePool::new(DECODE_WORKERS, DECODE_QUEUE, wake.clone()) {
-                Ok(pool) => self.pool = Some(pool),
-                Err(e) => events.push(failure("decode", e)),
+            None => match make_pool(wake.clone()) {
+                Ok(pool) => {
+                    self.pool = Some(pool);
+                    pool_ready = true;
+                    events.push(GalleryEvent::DecoderReady);
+                }
+                Err(e) => events.push(GalleryEvent::DecoderUnavailable(e.to_string())),
             },
         }
-        if source == Source::Engine && matches!(self.engine, EngineState::Off) {
+        if pool_ready && source == Source::Engine && matches!(self.engine, EngineState::Off) {
             match Config::standard().and_then(|config| Engine::start(config, wake)) {
                 Ok(engine) => self.engine = EngineState::Running(engine),
                 Err(e) => {
                     self.engine = EngineState::Unavailable;
-                    events.push(failure("engine", e));
+                    let message = if e.downcast_ref::<ente_sync::AlreadyRunning>().is_some() {
+                        "another Ente Photos instance is already running".to_string()
+                    } else {
+                        e.to_string()
+                    };
+                    events.push(failure("engine", message));
                 }
             }
         }
@@ -161,4 +182,36 @@ fn failure(operation: &'static str, error: impl std::fmt::Display) -> GalleryEve
         operation,
         message: error.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Gallery, Screen};
+
+    #[test]
+    fn decode_pool_startup_failure_stops_engine_and_surfaces_failed_screen() {
+        let mut gallery = Gallery::library(crate::fixture::calendar());
+        let waker: Waker = Arc::new(|| {});
+        let events = gallery.services.start_with(gallery.model.source, &waker, |_| {
+            Err(std::io::Error::other("thread limit reached"))
+        });
+        for event in events {
+            gallery.handle(event, None);
+        }
+        assert!(matches!(gallery.services.engine, EngineState::Off));
+        assert!(matches!(gallery.screen(), Screen::Failed(ref msg) if msg.contains("thread limit reached")));
+        assert!(gallery.settled());
+
+        gallery.handle(
+            GalleryEvent::Resized {
+                width: 1063.0,
+                scale: 1.0,
+            },
+            None,
+        );
+        gallery.handle(GalleryEvent::VisibleRows(0..3), None);
+        assert!(gallery.model.tiles.is_empty());
+        assert!(gallery.settled());
+    }
 }

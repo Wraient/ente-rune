@@ -129,6 +129,7 @@ impl Gallery {
         match &self.model.feed {
             FeedState::SignedOut => Screen::SignedOut,
             FeedState::Connecting => Screen::Starting,
+            FeedState::DecoderUnavailable(message) => Screen::Failed(format!("decode: {message}")),
             FeedState::Failed { operation, message } if self.model.items.is_empty() => {
                 Screen::Failed(format!("{operation}: {message}"))
             }

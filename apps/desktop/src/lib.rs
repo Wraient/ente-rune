@@ -74,7 +74,8 @@ impl Default for State {
 pub fn spec() -> AppSpec<State> {
     AppSpec {
         // `--snap <png> --scene <name>`; `--theme light|dark` picks the appearance, `--size WxH`
-        // the window; `--fixture N` swaps the account for a synthetic library.
+        // the window; `--fixture N` swaps the account for N synthetic items (when omitted,
+        // `--scene` and headless runs use an empty synthetic fixture and never start the engine).
         scenes: &[
             ("shell", |s| s.section = Section::Photos),
             ("gallery", |s| s.section = Section::Photos),
@@ -97,17 +98,28 @@ pub fn spec() -> AppSpec<State> {
 
 /// The app for `options`, before Rune flags are applied.
 pub fn app(options: &Options) -> App<State> {
-    let fixture = options.fixture;
-    // Resolved before the window exists, never inside `init` or a frame.
-    let calendar = fixture.is_none().then(local_calendar);
+    enum StartupSource {
+        Fixture(usize),
+        Engine(Calendar),
+    }
+
+    // Headless scenes without `--fixture` stay offline on an empty fixture; resolved before the
+    // window exists, never inside `init` or a frame.
+    let source = match options.fixture {
+        Some(n) => StartupSource::Fixture(n),
+        None if options.is_scene_or_headless() => StartupSource::Fixture(0),
+        None => StartupSource::Engine(local_calendar()),
+    };
     let report = if options.report { Report::start() } else { Report::Off };
-    let settle = Duration::from_secs(if fixture.is_some() { 30 } else { 120 });
+    let settle = Duration::from_secs(match source {
+        StartupSource::Fixture(_) => 30,
+        StartupSource::Engine(_) => 120,
+    });
     App::new(spec())
         .init(move || {
-            let gallery = match (fixture, calendar) {
-                (Some(n), _) => Gallery::fixture(n),
-                (None, Some(calendar)) => Gallery::library(calendar),
-                (None, None) => Gallery::library(local_calendar()),
+            let gallery = match source {
+                StartupSource::Fixture(n) => Gallery::fixture(n),
+                StartupSource::Engine(calendar) => Gallery::library(calendar),
             };
             State::new(gallery, report)
         })
@@ -314,5 +326,26 @@ mod tests {
         // 1170×710: list 1063 wide → five 199.8 pt columns (docs/reference/web-ui README).
         assert_eq!(l.grid.columns, 5);
         assert!((l.grid.tile - 199.8).abs() < 0.01, "{}", l.grid.tile);
+    }
+
+    #[test]
+    fn headless_scene_without_fixture_uses_empty_fixture_instead_of_engine() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = app(&Options {
+            rune: vec!["--scene".into(), "gallery".into(), "--snap".into(), "out.png".into()],
+            ..Options::default()
+        })
+        .headless_runtime(space::WINDOW, env);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.gallery.model.source,
+            ente_feature_gallery::machine::Source::Fixture
+        );
+        assert!(rt.state.gallery.model.items.is_empty());
+        assert!(rt.state.gallery.settled());
     }
 }

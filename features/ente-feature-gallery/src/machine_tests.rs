@@ -525,3 +525,219 @@ fn signed_out_settles_without_a_measured_grid() {
     assert!(matches!(m.layout, LayoutState::Unmeasured));
     assert!(m.settled());
 }
+
+fn fetch_requests(fx: &[GalleryEffect]) -> Vec<i64> {
+    fx.iter()
+        .flat_map(|e| match e {
+            GalleryEffect::RequestThumbnails { ids, .. } => ids.clone(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+#[test]
+fn thumbnail_failed_marks_tile_failed_and_retries_after_sync_or_scroll() {
+    let mut m = engine_model();
+    step(&mut m, signed_in());
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::Timeline(vec![file(7, 2), file(6, 1)])),
+    );
+    step(
+        &mut m,
+        GalleryEvent::Resized {
+            width: 1063.0,
+            scale: 1.0,
+        },
+    );
+    step(&mut m, GalleryEvent::VisibleRows(0..3));
+    assert_eq!(m.tiles[&7].state, TileState::Fetching { generation: 0 });
+
+    // Stale generation failure leaves the active fetch alone.
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::ThumbnailFailed {
+            id: 7,
+            generation: 9,
+            message: "old".into(),
+        }),
+    );
+    assert_eq!(m.tiles[&7].state, TileState::Fetching { generation: 0 });
+
+    // Matching generation failure marks the tile Failed so it does not spin or block settle.
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::ThumbnailFailed {
+            id: 7,
+            generation: 0,
+            message: "network".into(),
+        }),
+    );
+    assert_eq!(m.tiles[&7].state, TileState::Failed);
+    let again = step(&mut m, GalleryEvent::VisibleRows(0..3));
+    assert!(
+        fetch_requests(&again).is_empty(),
+        "failed tile stays failed until retry"
+    );
+
+    // Finish tile 6 so the screen can settle despite tile 7 failing.
+    let fx = step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::ThumbnailReady {
+            id: 6,
+            generation: 0,
+            jpeg: vec![1],
+        }),
+    );
+    finish_all(&mut m, &fx);
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::SyncDone(ente_store::Counts {
+            collections: 1,
+            files: 2,
+            trash: 0,
+        })),
+    );
+    // When the synced timeline lands, failed tiles are cleared and retried.
+    let fx = step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::Timeline(vec![file(7, 2), file(6, 1)])),
+    );
+    assert_eq!(fetch_requests(&fx), vec![7]);
+    assert_eq!(m.tiles[&7].state, TileState::Fetching { generation: 0 });
+}
+
+#[test]
+fn overloaded_thumbnails_return_to_idle_and_retry_when_earlier_ones_arrive() {
+    let mut m = engine_model();
+    step(&mut m, signed_in());
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::Timeline(vec![file(7, 3), file(6, 2), file(5, 1)])),
+    );
+    step(
+        &mut m,
+        GalleryEvent::Resized {
+            width: 1063.0,
+            scale: 1.0,
+        },
+    );
+    step(&mut m, GalleryEvent::VisibleRows(0..3));
+
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::ThumbnailsOverloaded {
+            generation: 0,
+            ids: vec![6],
+            overflowed: false,
+        }),
+    );
+    assert!(!m.tiles.contains_key(&6));
+    assert_eq!(m.tiles[&7].state, TileState::Fetching { generation: 0 });
+    assert_eq!(m.loading(), 3, "overloaded tile still counts as loading until retried");
+
+    // When an earlier thumbnail finishes, the idle tile is requested again.
+    let fx = step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::ThumbnailReady {
+            id: 7,
+            generation: 0,
+            jpeg: vec![1],
+        }),
+    );
+    assert_eq!(fetch_requests(&fx), vec![6]);
+
+    // `overflowed: true` clears every Fetching tile of that generation.
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::ThumbnailsOverloaded {
+            generation: 0,
+            ids: vec![],
+            overflowed: true,
+        }),
+    );
+    assert!(!m.tiles.contains_key(&6) && !m.tiles.contains_key(&5));
+    assert_eq!(m.tiles[&7].state, TileState::Decoding { generation: 0 });
+}
+
+#[test]
+fn sync_with_skipped_items_reloads_timeline_when_sync_done_arrives() {
+    let mut m = engine_model();
+    step(&mut m, signed_in());
+    // Empty cached library at startup, then sync skips one unreadable file and finishes.
+    step(&mut m, GalleryEvent::Engine(EngineEvent::Timeline(Vec::new())));
+    assert_eq!(m.feed, FeedState::Syncing);
+    let fx = step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::Error {
+            operation: "sync",
+            message: "skipped 0 collections [] and 1 files [99] that could not be decrypted".into(),
+        }),
+    );
+    assert!(!fx.is_empty());
+    assert!(matches!(m.feed, FeedState::Failed { operation: "sync", .. }));
+
+    let fx = step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::SyncDone(ente_store::Counts {
+            collections: 1,
+            files: 1,
+            trash: 0,
+        })),
+    );
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, GalleryEffect::LoadTimeline { offset: 0 }))
+    );
+    assert!(fx.iter().any(|e| matches!(e, GalleryEffect::Rebuild)));
+
+    step(&mut m, GalleryEvent::Engine(EngineEvent::Timeline(vec![file(10, 5)])));
+    assert_eq!(m.feed, FeedState::Live);
+    assert_eq!(m.items.iter().map(|i| i.id).collect::<Vec<_>>(), vec![10]);
+}
+
+#[test]
+fn sign_out_failed_clears_library_and_reports_logout_failure() {
+    let mut m = engine_model();
+    step(&mut m, signed_in());
+    step(&mut m, GalleryEvent::Engine(EngineEvent::Timeline(vec![file(7, 1)])));
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::AuthChanged(AuthState::SignOutFailed)),
+    );
+    assert!(m.items.is_empty() && m.tiles.is_empty() && m.cache.is_empty());
+    assert!(matches!(
+        m.feed,
+        FeedState::Failed {
+            operation: "logout",
+            ..
+        }
+    ));
+    assert!(m.settled());
+}
+
+#[test]
+fn decoder_unavailable_is_terminal_and_stops_thumbnail_requests() {
+    let mut m = fixture_model(50);
+    let fx = step(&mut m, GalleryEvent::DecoderUnavailable("thread spawn failed".into()));
+    assert!(fx.iter().any(|e| matches!(e, GalleryEffect::Rebuild)));
+    assert!(matches!(m.feed, FeedState::DecoderUnavailable(_)));
+    assert!(m.settled());
+    assert_eq!(m.loading(), 0);
+
+    let fx = step(
+        &mut m,
+        GalleryEvent::Resized {
+            width: 1063.0,
+            scale: 1.0,
+        },
+    );
+    assert!(decode_jobs(&fx).is_empty());
+    let fx = step(&mut m, GalleryEvent::VisibleRows(0..5));
+    assert!(decode_jobs(&fx).is_empty());
+
+    // Recovers only once the pool reports ready.
+    let fx = step(&mut m, GalleryEvent::DecoderReady);
+    assert_eq!(m.feed, FeedState::Live);
+    assert!(!decode_jobs(&fx).is_empty());
+}
