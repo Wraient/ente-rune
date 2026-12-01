@@ -36,6 +36,10 @@ line in the same PR that fixes it: the list only grows from real escapes.
     names, atomic rename, ownership of delivered files explicit. *(#1 full-file path, thumbnail writes)*
 12. **Lock lifetimes.** `let _ = lock()` drops immediately; bind guards by name. Locks held across
     `.await` or blocking I/O? *(#9)*
+25. **The transition table is total.** For every state × event pair the design or `step` says what
+    happens (transition, effect, or explicitly ignored); a Back/Cancel restores the exact prior
+    state, so the waiting state carries what it needs to restore. Secrets in events use a redacting,
+    zeroizing type, never `String` in a `Debug` enum. *(#19 auth spec)*
 
 ## Bounds and performance
 
