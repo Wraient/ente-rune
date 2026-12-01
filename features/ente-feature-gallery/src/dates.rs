@@ -1,11 +1,13 @@
 //! Timeline days and their header labels, in the user's time zone.
 
+use std::time::Duration;
+
 use jiff::Timestamp;
 use jiff::civil::{Date, Weekday};
 use jiff::tz::TimeZone;
 
-/// The time zone timeline days are counted in and the day "today" is, both fixed for a run so
-/// labels and grouping are pure functions (scenes and tests pass UTC and a fixed date).
+/// The time zone timeline days are counted in and the current local calendar day (fixed in
+/// `--fixture` runs, refreshed at local midnight in live library runs).
 #[derive(Clone, Debug)]
 pub struct Calendar {
     tz: TimeZone,
@@ -20,6 +22,37 @@ impl Calendar {
 
     pub fn today(&self) -> Date {
         self.today
+    }
+
+    /// Re-evaluates `today` for `now` in `self.tz`. Returns true when the local calendar day
+    /// changed (so visible "Today"/"Yesterday" headers must be rebuilt).
+    pub fn refresh(&mut self, now: Timestamp) -> bool {
+        let today = self.tz.to_datetime(now).date();
+        if today == self.today {
+            return false;
+        }
+        self.today = today;
+        true
+    }
+
+    /// The instant the next local calendar day starts in `self.tz`, using compatible
+    /// disambiguation across midnight DST transitions.
+    pub fn next_midnight(&self) -> Option<Timestamp> {
+        let tomorrow = self.today.tomorrow().ok()?;
+        let zoned = tomorrow.at(0, 0, 0, 0).to_zoned_datetime(self.tz.clone()).ok()?;
+        Some(zoned.timestamp())
+    }
+
+    /// Duration from `now` until [`Self::next_midnight`], or `Duration::ZERO` if `now` is
+    /// already on or past it.
+    pub fn until_next_midnight(&self, now: Timestamp) -> Option<Duration> {
+        let midnight = self.next_midnight()?;
+        let signed = now.duration_until(midnight);
+        if signed.is_negative() {
+            Some(Duration::ZERO)
+        } else {
+            Duration::try_from(signed).ok()
+        }
     }
 
     /// The local day of an Ente creation time (epoch microseconds). Out-of-range values clamp
@@ -134,5 +167,24 @@ mod tests {
         assert_eq!(memories(406), "406 memories");
         assert_eq!(memories(10_000), "10,000 memories");
         assert_eq!(memories(1_234_567), "1,234,567 memories");
+    }
+
+    #[test]
+    fn refreshing_at_local_midnight_updates_today_yesterday_labels() {
+        let offset = TimeZone::fixed(jiff::tz::offset(5));
+        let before: Timestamp = "2026-12-01T18:59:50Z".parse().unwrap(); // 23:59:50 +05:00
+        let mut cal = Calendar::new(offset, before);
+        assert_eq!(cal.today(), date(2026, 12, 1));
+        assert_eq!(cal.until_next_midnight(before), Some(Duration::from_secs(10)));
+        assert!(!cal.refresh("2026-12-01T18:59:59Z".parse().unwrap()));
+
+        let after: Timestamp = "2026-12-01T19:00:00Z".parse().unwrap(); // 00:00:00 Dec 2 +05:00
+        assert_eq!(cal.until_next_midnight(after), Some(Duration::ZERO));
+        assert!(cal.refresh(after));
+        assert_eq!(cal.today(), date(2026, 12, 2));
+        assert_eq!(cal.label(date(2026, 12, 2)), "Today");
+        assert_eq!(cal.label(date(2026, 12, 1)), "Yesterday");
+        assert_eq!(cal.label(date(2026, 11, 30)), "Mon, Nov 30");
+        assert_eq!(cal.until_next_midnight(after), Some(Duration::from_secs(86_400)));
     }
 }

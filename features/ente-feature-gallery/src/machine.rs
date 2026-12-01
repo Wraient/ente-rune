@@ -150,6 +150,8 @@ pub enum GalleryEvent {
     DecoderUnavailable(String),
     /// The background decode worker pool is ready.
     DecoderReady,
+    /// Re-evaluate the calendar day for `now` (e.g. after crossing local midnight).
+    RefreshDate(jiff::Timestamp),
     /// The window has been at rest (Rune's `on_rest`): drop ring to visible cost.
     Rest,
     /// Start of a frame with a `Tx`: runs a pending jump once rows exist.
@@ -309,6 +311,14 @@ pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
                 };
                 fx.push(GalleryEffect::Rebuild);
                 refresh_viewport(m, &mut fx);
+            }
+        }
+        GalleryEvent::RefreshDate(now) => {
+            if m.calendar.refresh(now) {
+                if let LayoutState::Measured(l) = &mut m.layout {
+                    l.version += 1;
+                }
+                fx.push(GalleryEffect::Rebuild);
             }
         }
         GalleryEvent::Rest => step_tiles(m, TileEvent::Rest, &mut fx),

@@ -207,4 +207,116 @@ mod tests {
         live.restyle();
         assert_eq!(live.thumb_opacity.get(), ACTIVE);
     }
+
+    #[test]
+    fn dragging_scrubber_scrolls_and_loads_tiles_then_back_to_top_returns_home() {
+        use rune::{App, AppSpec, Cx, Env};
+        use std::time::Duration;
+
+        let spec = AppSpec {
+            setup: Some(|g: &mut crate::Gallery, waker| g.start(&waker)),
+            poll: Some(|g: &mut crate::Gallery, now, tx| g.poll(now, tx)),
+            ..AppSpec::new(
+                "scrubber-test",
+                (1063.0, 623.0),
+                || crate::Gallery::fixture(600),
+                |g: &crate::Gallery, cx: &mut Cx<crate::Gallery>| {
+                    let p = Palette::for_dark(cx.system_dark());
+                    crate::view::view(
+                        g,
+                        &p,
+                        |g| g,
+                        |g| g,
+                        Overlays {
+                            scrubber: true,
+                            back_to_top: true,
+                        },
+                    )
+                },
+            )
+        };
+        let mut rt = App::new(spec).headless_runtime((1063.0, 623.0), Env::new(true, 1.0));
+        let settle = |rt: &mut rune::Runtime<crate::Gallery>| {
+            for _ in 0..600 {
+                rt.frame(1.0 / 60.0);
+                if rt.state.settled() && !rt.animating {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        settle(&mut rt);
+        assert!(rt.state.settled());
+        let initial_visible = rt.state.model.visible.clone().unwrap();
+        assert_eq!(initial_visible.start, 0);
+        let initial_painted = rt.state.stats().painted;
+
+        // Drag `scrubber-thumb` down along the track across many rows.
+        let (tx, ty) = rt.find("scrubber-thumb").expect("scrubber-thumb mounted");
+        rt.pointer_move(tx, ty);
+        rt.pointer_down(tx, ty);
+        rt.frame(1.0 / 60.0);
+        for step in 1..=10 {
+            rt.pointer_move(tx, ty + step as f32 * 20.0);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(tx, ty + 200.0);
+        settle(&mut rt);
+
+        assert!(rt.state.settled());
+        let scrolled_offset = rt.state.scroll.at.get()[0];
+        assert!(scrolled_offset > BACK_TO_TOP_AFTER, "offset={scrolled_offset}");
+        assert_eq!(rt.state.scroll.back_to_top.get(), 1.0);
+        let scrolled_visible = rt.state.model.visible.clone().unwrap();
+        assert!(
+            scrolled_visible.start > initial_visible.start + 10,
+            "visible did not advance: {scrolled_visible:?}"
+        );
+        let crate::machine::LayoutState::Measured(l) = &rt.state.model.layout else {
+            panic!("expected measured layout");
+        };
+        let mut checked = 0;
+        for row in &l.rows[scrolled_visible.clone()] {
+            if let crate::layout::Row::Tiles(groups) = row {
+                for group in groups {
+                    for index in group.clone() {
+                        let id = rt.state.model.items[index].id;
+                        assert!(
+                            matches!(
+                                rt.state.model.tiles.get(&id).map(|t| t.state),
+                                Some(crate::machine::TileState::Ready { .. })
+                            ),
+                            "scrolled tile {id} did not load"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 0, "no scrolled tiles to check");
+        assert!(rt.state.stats().painted > initial_painted);
+
+        // Press `back-to-top` and let the scroll return to offset 0.
+        let (bx, by) = rt.find("back-to-top").expect("back-to-top mounted");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        for _ in 0..600 {
+            rt.frame(1.0 / 60.0);
+            if rt.state.scroll.at.get()[0] < 1.0 && !rt.animating && rt.state.settled() {
+                break;
+            }
+            if !rt.state.settled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        assert!(
+            rt.state.scroll.at.get()[0] < 1.0,
+            "offset={}",
+            rt.state.scroll.at.get()[0]
+        );
+        assert_eq!(rt.state.scroll.back_to_top.get(), 0.0);
+        assert_eq!(rt.state.model.visible.as_ref().map(|r| r.start), Some(0));
+        assert!(rt.state.settled());
+    }
 }

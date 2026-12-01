@@ -13,13 +13,15 @@ mod chrome;
 pub mod options;
 mod report;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use ente_feature_gallery::Gallery;
 use ente_feature_gallery::dates::Calendar;
+use ente_feature_gallery::machine::GalleryEvent;
 use ente_feature_gallery::scrubber::Overlays;
 use ente_ui::tokens::{Palette, radius, space, type_};
-use rune::{App, AppSpec, Cx, El, col, row, text};
+use rune::{App, AppSpec, Cx, El, PowerEvent, Tx, col, row, text};
 
 use options::Options;
 use report::Report;
@@ -74,25 +76,46 @@ impl Section {
     }
 }
 
+type Now = Arc<dyn Fn() -> jiff::Timestamp + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MidnightState {
+    /// `--fixture N`: fixed synthetic calendar, never drifts or schedules midnight wakes.
+    Fixed,
+    /// Needs a wake timer armed for the next local midnight.
+    Unarmed,
+    /// Armed on Rune's wake queue until `due_clock` (while `for_day` is current).
+    Armed { for_day: jiff::civil::Date, due_clock: f64 },
+}
+
 pub struct State {
     pub section: Section,
     pub gallery: Gallery,
     report: Report,
+    midnight: MidnightState,
+    now: Now,
 }
 
 impl State {
-    fn new(gallery: Gallery, report: Report) -> Self {
+    fn new(gallery: Gallery, report: Report, midnight: MidnightState, now: Now) -> Self {
         Self {
             section: Section::Photos,
             gallery,
             report,
+            midnight,
+            now,
         }
     }
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self::new(Gallery::fixture(0), Report::Off)
+        Self::new(
+            Gallery::fixture(0),
+            Report::Off,
+            MidnightState::Fixed,
+            Arc::new(|| jiff::Timestamp::UNIX_EPOCH),
+        )
     }
 }
 
@@ -120,6 +143,7 @@ pub fn spec() -> AppSpec<State> {
             ("gallery-empty", |s| {
                 s.section = Section::Photos;
                 s.gallery = Gallery::fixture(0);
+                s.midnight = MidnightState::Fixed;
             }),
             ("settings", |s| s.section = Section::Settings),
         ],
@@ -128,12 +152,38 @@ pub fn spec() -> AppSpec<State> {
             s.report.set_waker(&waker);
         }),
         poll: Some(|s, now, tx| {
-            let changed = s.gallery.poll(now, tx);
+            let mut changed = s.gallery.poll(now, tx);
+            changed |= refresh_calendar(s, now, tx);
             s.report.observe(&s.gallery);
             changed
         }),
         ..AppSpec::new("Ente Photos", space::WINDOW, State::default, view)
     }
+}
+
+/// Re-evaluates the calendar day against `s.now` and arms a one-shot wake timer at the next
+/// local midnight so "Today"/"Yesterday" headers refresh without polling while idle.
+fn refresh_calendar(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
+    if s.midnight == MidnightState::Fixed {
+        return false;
+    }
+    let now = (s.now)();
+    let changed = s.gallery.handle(GalleryEvent::RefreshDate(now), Some(tx));
+    let today = s.gallery.model.calendar.today();
+    let needs_arm = match s.midnight {
+        MidnightState::Fixed => false,
+        MidnightState::Unarmed => true,
+        MidnightState::Armed { for_day, due_clock } => for_day != today || clock >= due_clock,
+    };
+    if needs_arm && let Some(delay) = s.gallery.model.calendar.until_next_midnight(now) {
+        let delay = if delay.is_zero() { Duration::from_secs(1) } else { delay };
+        tx.wake_after(delay);
+        s.midnight = MidnightState::Armed {
+            for_day: today,
+            due_clock: clock + delay.as_secs_f64(),
+        };
+    }
+    changed
 }
 
 /// The app for `options`, before Rune flags are applied.
@@ -156,21 +206,32 @@ pub fn app(options: &Options) -> App<State> {
         StartupSource::Engine(_) => 120,
     });
     ente_ui::fonts::register();
-    App::new(spec())
-        .init(move || {
-            let gallery = match source {
-                StartupSource::Fixture(n) => Gallery::fixture(n),
-                StartupSource::Engine(calendar) => Gallery::library(calendar),
+    let now: Now = Arc::new(wall_now);
+    configure_app(
+        App::new(spec()).init(move || {
+            let (gallery, midnight) = match source {
+                StartupSource::Fixture(n) => (Gallery::fixture(n), MidnightState::Fixed),
+                StartupSource::Engine(calendar) => (Gallery::library(calendar), MidnightState::Unarmed),
             };
-            State::new(gallery, report)
-        })
-        .on_rest(|s, _| {
-            s.gallery.rest();
-            false
-        })
-        .settle_ready(settle, |s| {
-            (s.section != Section::Photos || s.gallery.settled()) && !s.report.is_sampling()
-        })
+            State::new(gallery, report, midnight, now)
+        }),
+        settle,
+    )
+}
+
+fn configure_app(app: App<State>, settle: Duration) -> App<State> {
+    app.on_power(|s, event, tx| {
+        if matches!(event, PowerEvent::DidWake { .. } | PowerEvent::ScreenUnlocked) {
+            refresh_calendar(s, tx.clock(), tx);
+        }
+    })
+    .on_rest(|s, _| {
+        s.gallery.rest();
+        false
+    })
+    .settle_ready(settle, |s| {
+        (s.section != Section::Photos || s.gallery.settled()) && !s.report.is_sampling()
+    })
 }
 
 pub fn run() {
@@ -187,12 +248,15 @@ pub fn run() {
     app(&options).args(options.rune.clone()).run();
 }
 
+fn wall_now() -> jiff::Timestamp {
+    #[expect(clippy::disallowed_methods)] // reason: app clock boundary for startup and midnight day refresh
+    let now = std::time::SystemTime::now();
+    jiff::Timestamp::try_from(now).unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+}
+
 /// The user's time zone and today's date, read once at startup (the clock boundary).
 fn local_calendar() -> Calendar {
-    #[expect(clippy::disallowed_methods)] // reason: the app's startup boundary reads wall time once
-    let now = std::time::SystemTime::now();
-    let now = jiff::Timestamp::try_from(now).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
-    Calendar::new(local_zone(), now)
+    Calendar::new(local_zone(), wall_now())
 }
 
 /// The system time zone. On Unix one small file, `/etc/localtime`, is enough; jiff's general
@@ -401,5 +465,87 @@ mod tests {
         assert!(rt.find("gallery-sync-error").is_some());
         assert!(rt.find("gallery-sync-retry").is_some());
         assert!(rt.find(ente_feature_gallery::view::VIEWPORT).is_some());
+    }
+
+    #[test]
+    fn today_and_yesterday_labels_refresh_after_local_midnight_without_polling() {
+        use ente_feature_gallery::Item;
+        use jiff::civil::date;
+        use jiff::tz::TimeZone;
+        use std::sync::Mutex;
+
+        let start: jiff::Timestamp = "2026-12-01T23:59:55Z".parse().unwrap();
+        let clock = Arc::new(Mutex::new(start));
+        let now: Now = {
+            let clock = clock.clone();
+            Arc::new(move || *clock.lock().unwrap())
+        };
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = configure_app(
+            App::new(spec()).init(move || {
+                let mut gallery = Gallery::fixture(0);
+                gallery.model.calendar = Calendar::new(TimeZone::UTC, start);
+                gallery.model.items = vec![
+                    Item {
+                        id: 3,
+                        day: date(2026, 12, 2),
+                    },
+                    Item {
+                        id: 2,
+                        day: date(2026, 12, 1),
+                    },
+                    Item {
+                        id: 1,
+                        day: date(2026, 11, 30),
+                    },
+                ];
+                State::new(gallery, Report::Off, MidnightState::Unarmed, now)
+            }),
+            Duration::from_secs(30),
+        )
+        .headless_runtime(space::WINDOW, env);
+
+        for _ in 0..120 {
+            rt.frame(1.0 / 60.0);
+            if rt.state.gallery.settled() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let texts =
+            |rt: &rune::Runtime<State>| -> Vec<String> { rt.elements().into_iter().filter_map(|e| e.text).collect() };
+        let before = texts(&rt);
+        assert!(before.iter().any(|t| t == "Today"), "{before:?}");
+        assert!(before.iter().any(|t| t == "Yesterday"), "{before:?}");
+        assert!(before.iter().any(|t| t == "Wed, Dec 2"), "{before:?}");
+
+        // The wake timer is armed for ~5 seconds (at local midnight); idle draws no frames.
+        let due = rt.wake_deadline().expect("midnight wake armed");
+        assert!(due > 4.5 && due < 5.5, "unexpected midnight wake deadline: {due}");
+
+        // Advance time before midnight: labels stay unchanged and deadline stays armed.
+        *clock.lock().unwrap() = "2026-12-01T23:59:57Z".parse().unwrap();
+        rt.frame(2.0);
+        assert_eq!(rt.state.gallery.model.calendar.today(), date(2026, 12, 1));
+        assert_eq!(rt.wake_deadline(), Some(due));
+
+        // Cross midnight: the armed wake fires, refreshes the day, rebuilds headers, and re-arms ~24h.
+        *clock.lock().unwrap() = "2026-12-02T00:00:01Z".parse().unwrap();
+        rt.frame(4.0);
+        assert_eq!(rt.state.gallery.model.calendar.today(), date(2026, 12, 2));
+        let after = texts(&rt);
+        assert!(after.iter().any(|t| t == "Today"), "{after:?}");
+        assert!(after.iter().any(|t| t == "Yesterday"), "{after:?}");
+        assert!(after.iter().any(|t| t == "Mon, Nov 30"), "{after:?}");
+        assert!(!after.iter().any(|t| t == "Wed, Dec 2"), "{after:?}");
+
+        let next_due = rt.wake_deadline().expect("next midnight wake armed");
+        assert!(
+            next_due > 86_000.0 && next_due < 86_500.0,
+            "expected ~24h wake deadline, got {next_due}"
+        );
     }
 }
