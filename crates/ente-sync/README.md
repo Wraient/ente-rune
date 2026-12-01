@@ -44,8 +44,9 @@ the UI render path; Drop signals shutdown without waiting.
 | Location | Contents |
 |---|---|
 | OS keyring service `io.ente.rune` | Serialized session token, master/secret/recovery keys; account entry scoped by endpoint and data directory |
-| `ProjectDirs::data_local_dir()/replica.sqlite3` | Decrypted timeline metadata; encrypted collection/file key envelopes, remote object keys and decryption headers; cursors |
+| `ProjectDirs::data_local_dir()/replica.sqlite3` | Decrypted timeline metadata; encrypted collection/file key envelopes, remote object keys and decryption headers; cursors; replica owner (endpoint + user id) |
 | Data directory `session.json` | **Only when OS keyring storage is unavailable:** plaintext session fallback |
+| Data directory `session.generation` | Non-secret counter of the newest session save, so the newest of keyring/fallback resumes without relying on the clock |
 | `ProjectDirs::cache_dir()/{id}.jpg` | Decrypted thumbnails, same at-rest behavior as desktop OPFS |
 | Cache directory `{id}.full[.part]` | Transient full-size plaintext; viewer owns consuming the emitted path |
 | `~/.config/ente-rune/env` | Local probe credentials only; never read by the library, logged, or committed |

@@ -78,15 +78,37 @@ impl Vault {
         saved.to_session().map(Some)
     }
 
-    fn next_generation(&self) -> Result<u64> {
-        let (keyring, fallback) = self.read_both()?;
-        let newest = [keyring, fallback]
-            .iter()
+    /// Issues the next save generation. The highest issued one is also kept in a
+    /// non-secret counter file, so a keyring that is unreadable right now cannot hold a
+    /// higher generation than the next save. Damaged records count as 0 and never
+    /// block a fresh login from replacing them.
+    fn reserve_generation(&self) -> Result<u64> {
+        let generation = |text: String| {
+            let text = Zeroizing::new(text);
+            serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v.get("generation")?.as_u64())
+                .unwrap_or(0)
+        };
+        let keyring = (self.entry.as_ref())
+            .and_then(|e| e.get_password().ok())
+            .map(generation);
+        let fallback = self.read_fallback().ok().flatten().map(generation);
+        let counter = fs::read_to_string(self.counter_path())
+            .ok()
+            .and_then(|t| t.trim().parse().ok());
+        let next = [keyring, fallback, counter]
+            .into_iter()
             .flatten()
-            .map(|s| s.generation)
             .max()
-            .unwrap_or(0);
-        Ok(newest + 1)
+            .unwrap_or(0)
+            + 1;
+        private_write(&self.counter_path(), next.to_string().as_bytes())?;
+        Ok(next)
+    }
+
+    fn counter_path(&self) -> PathBuf {
+        self.fallback.with_file_name("session.generation")
     }
 
     fn read_both(&self) -> Result<(Option<SavedSession>, Option<SavedSession>)> {
@@ -131,7 +153,7 @@ impl Vault {
                 &account.recovery_key,
             )?
             .to_vec(),
-            generation: self.next_generation()?,
+            generation: self.reserve_generation()?,
         };
         let text = Zeroizing::new(serde_json::to_string(&saved)?);
         let fallback = self.store(&text)?;
@@ -393,9 +415,9 @@ mod tests {
             .set_password(&future.to_string())?;
         // That real-world record still resumes.
         assert_eq!(vault.load()?.unwrap().user_id, 1);
-        assert_eq!(vault.next_generation()?, 1);
         // Keyring outage: account 2 lands in the fallback with a higher generation.
-        let generation = vault.next_generation()?;
+        let generation = vault.reserve_generation()?;
+        assert_eq!(generation, 1);
         vault
             .entry
             .as_ref()
@@ -407,10 +429,60 @@ mod tests {
         assert!(vault.store(&saved(2, generation)?)?);
         assert_eq!(vault.load()?.unwrap().user_id, 2);
         // Keyring back: the next save outranks both, regardless of any timestamp.
-        let generation = vault.next_generation()?;
+        let generation = vault.reserve_generation()?;
         assert_eq!(generation, 2);
         assert!(!vault.store(&saved(3, generation)?)?);
         assert_eq!(vault.load()?.unwrap().user_id, 3);
+        Ok(())
+    }
+
+    fn mock_vault(dir: &Path) -> Vault {
+        Vault {
+            entry: Some(keyring::Entry::new_with_credential(Box::new(
+                keyring::mock::MockCredential::default(),
+            ))),
+            fallback: dir.join("session.json"),
+            origin: "https://test.invalid".into(),
+        }
+    }
+
+    fn fail_keyring_once(vault: &Vault) {
+        vault
+            .entry
+            .as_ref()
+            .unwrap()
+            .get_credential()
+            .downcast_ref::<keyring::mock::MockCredential>()
+            .unwrap()
+            .set_error(keyring::Error::PlatformFailure("outage".into()));
+    }
+
+    #[test]
+    fn unreadable_keyring_at_login_does_not_resume_older_session_later() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = mock_vault(dir.path());
+        assert!(!vault.store(&saved(1, vault.reserve_generation()?)?)?);
+        assert!(!vault.store(&saved(2, vault.reserve_generation()?)?)?);
+        // Outage during login: the keyring (generation 2) can be neither read nor written.
+        fail_keyring_once(&vault);
+        let generation = vault.reserve_generation()?;
+        assert_eq!(generation, 3);
+        fail_keyring_once(&vault);
+        assert!(vault.store(&saved(3, generation)?)?);
+        // Keyring readable again with its older record: the newest login still wins.
+        assert_eq!(vault.load()?.unwrap().user_id, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_saved_session_does_not_block_fresh_login() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = mock_vault(dir.path());
+        vault.entry.as_ref().unwrap().set_password("{damaged")?;
+        private_write(&vault.fallback, b"not json")?;
+        assert!(vault.load().is_err());
+        assert!(!vault.store(&saved(4, vault.reserve_generation()?)?)?);
+        assert_eq!(vault.load()?.unwrap().user_id, 4);
         Ok(())
     }
 }
