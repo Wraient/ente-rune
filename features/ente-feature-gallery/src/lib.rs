@@ -11,13 +11,16 @@ pub mod fixture;
 pub mod layout;
 pub mod machine;
 pub mod services;
+pub mod tiles;
 pub mod view;
 
 use jiff::civil::Date;
 use rune::{Tx, Waker};
 
 use dates::Calendar;
-use machine::{FeedState, GalleryEvent, JumpState, Model, Source, TileState, step};
+#[cfg(test)]
+use machine::TileState;
+use machine::{FailedPhase, FeedState, GalleryEvent, JumpState, Model, Source, step};
 use services::Services;
 
 /// One timeline entry: a file id and the local day it was taken.
@@ -57,6 +60,7 @@ pub struct Stats {
 pub struct Gallery {
     pub model: Model,
     services: Services,
+    last_wake: Option<f64>,
 }
 
 impl Gallery {
@@ -67,6 +71,7 @@ impl Gallery {
         Self {
             model: Model::new(Source::Fixture, calendar, items),
             services: Services::new(),
+            last_wake: None,
         }
     }
 
@@ -75,12 +80,13 @@ impl Gallery {
         Self {
             model: Model::new(Source::Engine, calendar, Vec::new()),
             services: Services::new(),
+            last_wake: None,
         }
     }
 
     /// Starts background work with the window's waker (`AppSpec::setup`).
     pub fn start(&mut self, waker: &Waker) {
-        let events = self.services.start(self.model.source, waker);
+        let events = self.services.start(self.model.source(), waker);
         for event in events {
             self.handle(event, None);
         }
@@ -103,20 +109,24 @@ impl Gallery {
     /// `AppSpec::poll`: applies background results. False when nothing visible changed (decoded
     /// pixels reach their tiles without a view run).
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
+        self.model.now = now;
         let mut rebuild = false;
         for event in self.services.drain() {
             rebuild |= self.handle(event, Some(tx));
         }
-        if let machine::RetryState::Waiting { attempt, due, .. } = self.model.retry
-            && now >= due
-        {
-            rebuild |= self.handle(GalleryEvent::RetryWake { attempt }, Some(tx));
+        if self.model.tiles.next_wake().is_some_and(|due| now >= due) {
+            rebuild |= self.handle(GalleryEvent::Wake, Some(tx));
         }
         if self.model.jump != JumpState::Idle {
             rebuild |= self.handle(GalleryEvent::Frame, Some(tx));
         }
-        if matches!(self.model.retry, machine::RetryState::Arming { .. }) {
-            rebuild |= self.handle(GalleryEvent::ArmRetry { now }, Some(tx));
+        match self.model.tiles.next_wake() {
+            Some(due) if self.last_wake != Some(due) => {
+                tx.wake_after(std::time::Duration::from_secs_f64((due - now).max(0.0)));
+                self.last_wake = Some(due);
+            }
+            None => self.last_wake = None,
+            _ => {}
         }
         rebuild
     }
@@ -136,6 +146,7 @@ impl Gallery {
         if !self.model.items.is_empty() {
             self.model.feed = FeedState::Failed {
                 operation: "sync",
+                phase: FailedPhase::Sync,
                 message: message.into(),
             };
         }
@@ -150,10 +161,14 @@ impl Gallery {
             FeedState::SignedOut => Screen::SignedOut,
             FeedState::Connecting => Screen::Starting,
             FeedState::DecoderUnavailable(message) => Screen::Failed(format!("decode: {message}")),
-            FeedState::Failed { operation, message } if self.model.items.is_empty() => {
+            FeedState::Failed { operation, message, .. } if self.model.items.is_empty() => {
                 Screen::Failed(format!("{operation}: {message}"))
             }
-            FeedState::Failed { operation, message } => Screen::Degraded(format!("{operation}: {message}")),
+            FeedState::Failed {
+                operation,
+                phase: FailedPhase::Sync | FailedPhase::SyncedTimeline,
+                message,
+            } => Screen::Degraded(format!("{operation}: {message}")),
             _ => Screen::Grid,
         }
     }
@@ -166,12 +181,12 @@ impl Gallery {
                 machine::LayoutState::Measured(l) => l.rows.len(),
                 machine::LayoutState::Unmeasured => 0,
             },
-            tiles_ready: m.tiles.values().filter(|t| t.state == TileState::Ready).count(),
+            tiles_ready: m.tiles.ready_count(),
             tiles_loading: m.loading(),
-            cache_bytes: m.cache.bytes(),
-            cache_peak_bytes: m.cache.peak_bytes(),
+            cache_bytes: m.tiles.reserved,
+            cache_peak_bytes: m.tiles.peak_bytes,
             painted: self.services.painted,
-            generation: m.generation,
+            generation: m.tiles.generation,
         }
     }
 }
@@ -259,7 +274,7 @@ mod tests {
         let (x, y) = rt.find("gallery-sync-retry").expect("retry button should show");
         assert!(rt.find(view::VIEWPORT).is_some(), "cached grid must remain visible");
 
-        // Pressing the Retry button runs Gallery::handle(RetrySync); with no live Engine it
+        // Pushing Retry button runs Gallery::handle(RetrySync); with no live Engine it
         // attempts Command::Sync and receives an offline error from Services.
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
@@ -269,6 +284,7 @@ mod tests {
                 &rt.state.gallery.model.feed,
                 FeedState::Failed {
                     operation: "sync",
+                    phase: FailedPhase::Sync,
                     message,
                 } if message == "the engine is not running"
             ),
@@ -282,7 +298,8 @@ mod tests {
         assert_eq!(rt.state.gallery.screen(), Screen::Grid);
         assert!(rt.find("gallery-sync-error").is_none());
 
-        // Also recovers directly via SyncDone -> synced Timeline without pressing Retry.
+        // Also recovers directly via SyncDone -> synced Timeline, and Retry on SyncedTimeline
+        // failure restarts Loading(Synced) cleanly.
         rt.state.queue.push(GalleryEvent::Engine(EngineEvent::Error {
             operation: "sync",
             message: "offline".into(),
@@ -295,9 +312,35 @@ mod tests {
                 files: 4,
                 trash: 0,
             })),
-            GalleryEvent::Engine(EngineEvent::Timeline(files(4))),
+            GalleryEvent::Engine(EngineEvent::Error {
+                operation: "timeline",
+                message: "db locked".into(),
+            }),
         ]);
         rt.frame(6.0 / 60.0);
+        assert!(matches!(
+            rt.state.gallery.model.feed,
+            FeedState::Failed {
+                phase: FailedPhase::SyncedTimeline,
+                ..
+            }
+        ));
+        assert!(rt.find("gallery-sync-error").is_some());
+
+        rt.state.queue.push(GalleryEvent::RetrySync);
+        rt.frame(7.0 / 60.0);
+        assert!(matches!(
+            rt.state.gallery.model.feed,
+            FeedState::Loading {
+                purpose: machine::Purpose::Synced,
+                offset: 0,
+                ..
+            }
+        ));
+        rt.state
+            .queue
+            .push(GalleryEvent::Engine(EngineEvent::Timeline(files(4))));
+        rt.frame(8.0 / 60.0);
         assert_eq!(rt.state.gallery.screen(), Screen::Grid);
         assert!(rt.find("gallery-sync-error").is_none());
     }
@@ -324,35 +367,28 @@ mod tests {
             },
         );
         // `pool` is None (start not called), so VisibleRows' Decode submissions immediately reject
-        // and leave RetryState::Arming, which poll arms on `t = 0.02`.
+        // and leave tiles in Backoff { attempt: 1, due >= 0.05 }, which poll arms on `t = 0.02`.
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
+        assert!(rt.state.model.tiles.next_wake().is_some());
         assert!(
-            matches!(
-                rt.state.model.retry,
-                machine::RetryState::Waiting {
-                    attempt: 0,
-                    consecutive: 0,
-                    ..
-                }
-            ),
-            "expected Waiting attempt 0, got {:?}",
-            rt.state.model.retry
+            rt.state
+                .model
+                .tiles
+                .entries
+                .values()
+                .all(|t| matches!(t.state, TileState::Backoff { attempt: 1, .. }))
         );
         // Advance beyond the 50 ms backoff with zero scroll or completion events.
         rt.frame(0.06);
         assert!(
-            matches!(
-                rt.state.model.retry,
-                machine::RetryState::Waiting {
-                    attempt: 1,
-                    consecutive: 1,
-                    ..
-                }
-            ),
-            "expected RetryWake attempt 0 to retry and advance backoff, got {:?}",
-            rt.state.model.retry
+            rt.state
+                .model
+                .tiles
+                .entries
+                .values()
+                .all(|t| matches!(t.state, TileState::Backoff { attempt: 2, .. }))
         );
     }
 }

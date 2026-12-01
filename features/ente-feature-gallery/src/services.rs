@@ -11,7 +11,7 @@ use crate::machine::{GalleryEffect, GalleryEvent, PAGE, Source};
 
 /// Decode threads: thumbnails are small, and the UI and sync threads need cores too.
 const DECODE_WORKERS: usize = 2;
-/// Queued decode jobs; well above the most a viewport wants (`machine::MAX_WANTED`).
+/// Queued decode jobs; well above the most a single engine batch can hold (`tiles::MAX_PENDING`).
 const DECODE_QUEUE: usize = 512;
 
 /// The engine connection, if this gallery shows the real library.
@@ -128,7 +128,7 @@ impl Services {
                         generation,
                     };
                     if self.send(command).is_err() {
-                        events.push(GalleryEvent::Rejected { ids, generation });
+                        events.push(GalleryEvent::RequestFailed { ids, generation });
                     }
                 }
                 GalleryEffect::CancelThumbnails { generation } => {
@@ -149,13 +149,13 @@ impl Services {
                                 }));
                             }
                             Err(ente_media::SubmitError::Full | ente_media::SubmitError::Stale) => {
-                                events.push(GalleryEvent::Rejected {
+                                events.push(GalleryEvent::DecodeRejected {
                                     ids: vec![id],
                                     generation,
                                 });
                             }
                         },
-                        None => events.push(GalleryEvent::Rejected {
+                        None => events.push(GalleryEvent::DecodeRejected {
                             ids: vec![id],
                             generation,
                         }),
@@ -179,13 +179,6 @@ impl Services {
                     if tx.is_none()
                         && let Some(waker) = &self.waker
                     {
-                        waker();
-                    }
-                }
-                GalleryEffect::WakeAfter(delay) => {
-                    if let Some(tx) = tx.as_deref_mut() {
-                        tx.wake_after(delay);
-                    } else if let Some(waker) = &self.waker {
                         waker();
                     }
                 }
@@ -225,7 +218,7 @@ mod tests {
     fn decode_pool_startup_failure_stops_engine_and_surfaces_failed_screen() {
         let mut gallery = Gallery::library(crate::fixture::calendar());
         let waker: Waker = Arc::new(|| {});
-        let events = gallery.services.start_with(gallery.model.source, &waker, |_| {
+        let events = gallery.services.start_with(gallery.model.source(), &waker, |_| {
             Err(std::io::Error::other("thread limit reached"))
         });
         for event in events {

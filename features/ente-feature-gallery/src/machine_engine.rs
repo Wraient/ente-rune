@@ -2,14 +2,13 @@
 
 use std::collections::HashSet;
 
-use ente_media::{Budget, Job, JobSource};
 use ente_store::File;
 use ente_sync::Event as EngineEvent;
 use ente_sync::auth::AuthState;
 
 use super::{
-    FeedState, GalleryEffect, LayoutState, Model, PAGE, Purpose, RetryEvent, TileState, refresh_wanted, relayout,
-    request_visible, retry_idle, step_retry,
+    FailedPhase, FeedState, GalleryEffect, Model, PAGE, Purpose, TileEvent, TileState, refresh_viewport, relayout,
+    step_tiles,
 };
 use crate::Item;
 
@@ -33,29 +32,20 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
             }
         }
         EngineEvent::AuthChanged(AuthState::SignOutFailed) => {
-            step_retry(m, RetryEvent::Cancel, fx);
+            step_tiles(m, TileEvent::Clear, fx);
             m.items.clear();
-            m.on_screen.clear();
-            m.wanted.clear();
-            m.wanted_order.clear();
-            m.tiles.clear();
-            m.cache.clear();
             m.feed = FeedState::Failed {
                 operation: "logout",
+                phase: FailedPhase::Logout,
                 message: "could not sign out cleanly; try signing out again".into(),
             };
             relayout(m, fx);
         }
         EngineEvent::AuthChanged(_) => {
             if m.feed != FeedState::SignedOut {
-                step_retry(m, RetryEvent::Cancel, fx);
-                m.feed = FeedState::SignedOut;
+                step_tiles(m, TileEvent::Clear, fx);
                 m.items.clear();
-                m.on_screen.clear();
-                m.wanted.clear();
-                m.wanted_order.clear();
-                m.tiles.clear();
-                m.cache.clear();
+                m.feed = FeedState::SignedOut;
                 relayout(m, fx);
             }
         }
@@ -67,7 +57,7 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
                 m.feed,
                 FeedState::Syncing
                     | FeedState::Failed {
-                        operation: "sync" | "sync worker",
+                        phase: FailedPhase::Sync,
                         ..
                     }
             ) =>
@@ -84,75 +74,53 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
             }
         }
         EngineEvent::ThumbnailReady { id, generation, jpeg } => {
-            let decoding = m.tiles.get_mut(&id).is_some_and(|tile| {
-                let matches = tile.state == (TileState::Fetching { generation });
-                if matches {
-                    tile.state = TileState::Decoding { generation };
-                }
-                matches
-            });
-            if decoding {
-                step_retry(m, RetryEvent::Progress, fx);
-                let target_px = match &m.layout {
-                    LayoutState::Measured(l) => l.target_px,
-                    LayoutState::Unmeasured => 256,
-                };
-                fx.push(GalleryEffect::Decode(Job {
-                    id,
-                    generation,
-                    target_px,
-                    source: JobSource::Encoded(jpeg),
-                }));
-            }
-            retry_idle(m, fx);
+            step_tiles(m, TileEvent::ThumbReady { id, generation, jpeg }, fx);
         }
         EngineEvent::ThumbnailFailed { id, generation, .. } => {
-            if let Some(tile) = m.tiles.get_mut(&id)
-                && tile.state == (TileState::Fetching { generation })
-            {
-                tile.state = TileState::Failed;
-            }
-            retry_idle(m, fx);
+            step_tiles(m, TileEvent::ThumbFailed { id, generation }, fx);
         }
         EngineEvent::ThumbnailsOverloaded {
             generation,
             ids,
             overflowed,
         } => {
-            let mut removed_wanted = false;
-            if overflowed {
-                m.tiles.retain(|id, t| {
-                    let drop = t.state == (TileState::Fetching { generation });
-                    if drop {
-                        removed_wanted |= m.wanted.contains(id);
-                    }
-                    !drop
-                });
-            } else {
-                for id in ids {
-                    if m.tiles
-                        .get(&id)
-                        .is_some_and(|t| t.state == (TileState::Fetching { generation }))
-                    {
-                        m.tiles.remove(&id);
-                        removed_wanted |= m.wanted.contains(&id);
-                    }
-                }
-            }
-            if removed_wanted && m.cache.budget() != Budget::IDLE {
-                step_retry(m, RetryEvent::NeedRetry, fx);
-            }
-        }
-        EngineEvent::FullFileReady { .. } => retry_idle(m, fx),
-        EngineEvent::Error { operation, message } => {
-            let fails = matches!(
-                (&m.feed, operation),
-                (FeedState::Loading { .. }, "timeline")
-                    | (FeedState::Syncing, "sync" | "sync worker")
-                    | (FeedState::Connecting, "engine" | "resume" | "resume replica")
+            step_tiles(
+                m,
+                TileEvent::Overloaded {
+                    generation,
+                    ids,
+                    overflowed,
+                },
+                fx,
             );
-            if fails {
-                m.feed = FeedState::Failed { operation, message };
+        }
+        EngineEvent::FullFileReady { .. } => {}
+        EngineEvent::Error { operation, message } => {
+            let phase = match (&m.feed, operation) {
+                (
+                    FeedState::Loading {
+                        purpose: Purpose::Cached,
+                        ..
+                    },
+                    "timeline",
+                ) => Some(FailedPhase::CachedTimeline),
+                (
+                    FeedState::Loading {
+                        purpose: Purpose::Synced,
+                        ..
+                    },
+                    "timeline",
+                ) => Some(FailedPhase::SyncedTimeline),
+                (FeedState::Syncing, "sync" | "sync worker") => Some(FailedPhase::Sync),
+                (FeedState::Connecting, "engine" | "resume" | "resume replica") => Some(FailedPhase::Connect),
+                _ => None,
+            };
+            if let Some(phase) = phase {
+                m.feed = FeedState::Failed {
+                    operation,
+                    phase,
+                    message,
+                };
                 fx.push(GalleryEffect::Rebuild);
             }
         }
@@ -182,12 +150,14 @@ fn timeline(m: &mut Model, files: Vec<File>, fx: &mut Vec<GalleryEffect>) {
         })
         .collect();
     let present: HashSet<i64> = m.items.iter().map(|i| i.id).collect();
-    // Retry failed tiles once a synced timeline lands (e.g. a previously unreadable or transient
-    // thumbnail whose sync completed).
-    m.tiles.retain(|id, tile| {
+    let mut cleared_failed = false;
+    m.tiles.entries.retain(|id, tile| {
         let keep = present.contains(id) && !(purpose == Purpose::Synced && tile.state == TileState::Failed);
         if !keep {
-            m.cache.remove(id);
+            m.tiles.reserved -= tile.state.reserved_bytes();
+            if purpose == Purpose::Synced && tile.state == TileState::Failed {
+                cleared_failed = true;
+            }
         }
         keep
     });
@@ -198,8 +168,10 @@ fn timeline(m: &mut Model, files: Vec<File>, fx: &mut Vec<GalleryEffect>) {
         }
         Purpose::Synced => FeedState::Live,
     };
-    step_retry(m, RetryEvent::Progress, fx);
+    if cleared_failed {
+        // Bumping generation avoids stale answers from cleared items interfering after resync.
+        fx.push(GalleryEffect::Rebuild);
+    }
     relayout(m, fx);
-    refresh_wanted(m);
-    request_visible(m, fx);
+    refresh_viewport(m, fx);
 }

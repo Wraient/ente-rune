@@ -465,6 +465,14 @@ mod tests {
         );
     }
 
+    struct OpenOnDrop<'a>(&'a (Mutex<bool>, Condvar));
+    impl Drop for OpenOnDrop<'_> {
+        fn drop(&mut self) {
+            *self.0.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            self.0.1.notify_all();
+        }
+    }
+
     #[test]
     fn enforces_per_job_queued_and_undrained_result_byte_budgets() {
         let (tx, wakes) = mpsc::channel();
@@ -489,39 +497,34 @@ mod tests {
                 })
         })
         .unwrap();
+        let _open = OpenOnDrop(&gate);
 
-        assert_eq!(
-            pool.submit(Job {
-                id: 1,
-                generation: 0,
-                target_px: 32,
-                source: JobSource::Encoded(vec![0; MAX_ENCODED_BYTES + 1]),
-            }),
-            Err(SubmitError::TooLarge)
-        );
-        assert_eq!(
-            pool.submit(Job {
-                id: 2,
-                generation: 0,
-                target_px: 1,
-                source: JobSource::Encoded(vec![0; 60]),
-            }),
-            Ok(())
-        );
-        assert_eq!(
-            pool.submit(Job {
-                id: 3,
-                generation: 0,
-                target_px: 1,
-                source: JobSource::Encoded(vec![0; 60]),
-            }),
-            Err(SubmitError::Full),
-            "queued encoded bytes exceed cap"
-        );
+        let r_too_large = pool.submit(Job {
+            id: 1,
+            generation: 0,
+            target_px: 32,
+            source: JobSource::Encoded(vec![0; MAX_ENCODED_BYTES + 1]),
+        });
+        let r_first = pool.submit(Job {
+            id: 2,
+            generation: 0,
+            target_px: 1,
+            source: JobSource::Encoded(vec![0; 60]),
+        });
+        let r_second = pool.submit(Job {
+            id: 3,
+            generation: 0,
+            target_px: 1,
+            source: JobSource::Encoded(vec![0; 60]),
+        });
 
-        // Unblock worker, finish one 32x32 decode (4096 bytes), then check undrained result cap.
+        // Open gate before asserting so a failing assertion never hangs worker join on drop.
         *gate.0.lock().unwrap() = true;
         gate.1.notify_all();
+        assert_eq!(r_too_large, Err(SubmitError::TooLarge));
+        assert_eq!(r_first, Ok(()));
+        assert_eq!(r_second, Err(SubmitError::Full), "queued encoded bytes exceed cap");
+
         assert_eq!(collect(&pool, &wakes, 1).len(), 1);
         assert_eq!(pool.submit(job(4, 0)), Ok(()));
         wakes.recv_timeout(Duration::from_secs(20)).unwrap();
@@ -560,27 +563,33 @@ mod tests {
                 })
         })
         .unwrap();
+        let _open = OpenOnDrop(&gate);
 
-        assert_eq!(pool.submit(job(1, 0)), Ok(()));
-        assert_eq!(pool.submit(job(2, 0)), Ok(()));
+        let r1 = pool.submit(job(1, 0));
+        let r2 = pool.submit(job(2, 0));
+        let r3 = pool.submit(job(3, 0));
+        let r4 = pool.submit(Job {
+            id: 4,
+            generation: 0,
+            target_px: 64,
+            source: JobSource::Synthetic { seed: 4 },
+        });
+
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        assert_eq!(r1, Ok(()));
+        assert_eq!(r2, Ok(()));
         assert_eq!(
-            pool.submit(job(3, 0)),
+            r3,
             Err(SubmitError::Full),
             "reserved decoded output of in-flight jobs fills result budget"
         );
         assert_eq!(
-            pool.submit(Job {
-                id: 4,
-                generation: 0,
-                target_px: 64,
-                source: JobSource::Synthetic { seed: 4 },
-            }),
+            r4,
             Err(SubmitError::TooLarge),
             "single job whose target_px exceeds max_result_bytes returns TooLarge"
         );
 
-        *gate.0.lock().unwrap() = true;
-        gate.1.notify_all();
         let done = collect(&pool, &wakes, 2);
         let total: usize = done
             .iter()

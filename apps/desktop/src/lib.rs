@@ -346,7 +346,7 @@ mod tests {
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
         assert_eq!(
-            rt.state.gallery.model.source,
+            rt.state.gallery.model.source(),
             ente_feature_gallery::machine::Source::Fixture
         );
         assert!(rt.state.gallery.model.items.is_empty());
