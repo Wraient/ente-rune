@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use ente_accounts::AuthenticatedAccount;
 use ente_core::{
     Session, b64,
@@ -83,12 +83,16 @@ impl Vault {
     /// higher generation than the next save. Damaged records count as 0 and never
     /// block a fresh login from replacing them.
     fn reserve_generation(&self) -> Result<u64> {
+        // Only `generation` is deserialized: serde skips the token and keys without copying
+        // them, so the zeroized input stays their only plaintext.
+        #[derive(Deserialize)]
+        struct Generation {
+            #[serde(default)]
+            generation: u64,
+        }
         let generation = |text: String| {
             let text = Zeroizing::new(text);
-            serde_json::from_str::<serde_json::Value>(&text)
-                .ok()
-                .and_then(|v| v.get("generation")?.as_u64())
-                .unwrap_or(0)
+            serde_json::from_str::<Generation>(&text).map_or(0, |g| g.generation)
         };
         let keyring = (self.entry.as_ref())
             .and_then(|e| e.get_password().ok())
@@ -106,15 +110,27 @@ impl Vault {
         self.fallback.with_file_name("session.generation")
     }
 
+    /// Each backend is parsed on its own: a damaged record counts as absent, so it never
+    /// hides a usable session in the other backend. Only when neither is usable is the
+    /// damage an error.
     fn read_both(&self) -> Result<(Option<SavedSession>, Option<SavedSession>)> {
-        let parse = |text: String| -> Result<SavedSession> {
+        let mut damaged = false;
+        let mut parse = |text: String, backend: &str| -> Option<SavedSession> {
             let text = Zeroizing::new(text);
-            serde_json::from_str(&text).context("invalid saved session")
+            match serde_json::from_str(&text) {
+                Ok(saved) => Some(saved),
+                Err(e) => {
+                    // serde_json errors name a position and category, never the input.
+                    log::warn!("ignoring damaged saved session in {backend}: {e}");
+                    damaged = true;
+                    None
+                }
+            }
         };
-        let fallback = self.read_fallback()?.map(parse).transpose()?;
+        let fallback = self.read_fallback()?.and_then(|text| parse(text, "fallback file"));
         let keyring = match &self.entry {
             Some(entry) => match entry.get_password() {
-                Ok(value) => Some(parse(value)?),
+                Ok(value) => parse(value, "OS keyring"),
                 Err(
                     keyring::Error::NoEntry | keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_),
                 ) => None,
@@ -123,6 +139,9 @@ impl Vault {
             },
             None => None,
         };
+        if damaged && keyring.is_none() && fallback.is_none() {
+            bail!("invalid saved session");
+        }
         Ok((keyring, fallback))
     }
 
@@ -451,6 +470,32 @@ mod tests {
         assert!(vault.store(&saved(3, generation)?)?);
         // Keyring readable again with its older record: the newest login still wins.
         assert_eq!(vault.load()?.unwrap().user_id, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_record_in_one_backend_does_not_hide_valid_session_in_other() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = mock_vault(dir.path());
+        vault.entry.as_ref().unwrap().set_password("{damaged")?;
+        private_write(&vault.fallback, saved(5, 5)?.as_bytes())?;
+        assert_eq!(vault.load()?.unwrap().user_id, 5);
+        vault.entry.as_ref().unwrap().set_password(&saved(6, 6)?)?;
+        private_write(&vault.fallback, b"not json")?;
+        assert_eq!(vault.load()?.unwrap().user_id, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn generation_survives_a_record_with_unexpected_secret_fields() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = mock_vault(dir.path());
+        // A record a newer build wrote with fields this build does not know still yields its
+        // generation, even though it is not a valid SavedSession here.
+        let mut future: serde_json::Value = serde_json::from_str(&saved(1, 41)?)?;
+        future.as_object_mut().unwrap().remove("token");
+        vault.entry.as_ref().unwrap().set_password(&future.to_string())?;
+        assert_eq!(vault.reserve_generation()?, 42);
         Ok(())
     }
 

@@ -380,3 +380,24 @@ fn replica_of_another_endpoint_or_account_is_wiped_before_use() -> Result<()> {
     assert_eq!(legacy.lock().unwrap().counts()?.files, 0);
     Ok(())
 }
+
+#[test]
+fn thumbnail_of_file_hidden_during_fetch_is_not_published() -> Result<()> {
+    let store = Mutex::new(replica_with_file(33)?);
+    let events = test_events();
+    assert_eq!(publish_thumbnail(&events, &store, 33, 1, vec![1, 2]), 2);
+    // Sync deletes the file while a second fetch of its thumbnail is in flight.
+    lock(&store).apply_files(
+        1,
+        &[ente_store::FileChange {
+            id: 33,
+            file: None,
+            remote_json: "{}".into(),
+        }],
+        3,
+    )?;
+    assert_eq!(publish_thumbnail(&events, &store, 33, 1, vec![1, 2]), 0);
+    let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
+    assert_eq!(queued.len(), 1, "only the thumbnail published while visible is queued");
+    Ok(())
+}

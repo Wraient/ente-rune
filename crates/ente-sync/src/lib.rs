@@ -384,7 +384,7 @@ async fn run(
             _=&mut stopped=>break,
             _=events.drained.notified()=>continue,
             completed=jobs.join_next_with_id(),if !jobs.is_empty()=>{
-                cache_since_trim+=finish_media(completed,&mut active,&events,generation.load(Ordering::Acquire),&config.cache_dir);
+                cache_since_trim+=finish_media(completed,&mut active,&events,&store,generation.load(Ordering::Acquire),&config.cache_dir);
                 if cache_since_trim>=8*1024*1024 || (jobs.is_empty()&&pending.is_empty()) {if let Err(e)=trim_cache(&config.cache_dir,config.thumbnail_cache_bytes) {events.error("cache",e);} cache_since_trim=0;}
                 continue;
             },
@@ -635,6 +635,7 @@ fn finish_media(
     completed: Option<std::result::Result<(tokio::task::Id, Completed), tokio::task::JoinError>>,
     active: &mut HashMap<tokio::task::Id, (Pending, tokio::task::AbortHandle)>,
     events: &Events,
+    store: &Mutex<Store>,
     generation: u64,
     cache: &Path,
 ) -> usize {
@@ -645,15 +646,7 @@ fn finish_media(
                 return 0;
             }
             match c.result {
-                Ok(Some(Payload::Thumbnail(jpeg))) => {
-                    let size = jpeg.len();
-                    events.push(Event::ThumbnailReady {
-                        id: c.id,
-                        generation: c.generation,
-                        jpeg,
-                    });
-                    size
-                }
+                Ok(Some(Payload::Thumbnail(jpeg))) => publish_thumbnail(events, store, c.id, c.generation, jpeg),
                 Ok(Some(Payload::Full(path))) => {
                     publish_full(events, cache, c.id, path);
                     0
@@ -673,6 +666,23 @@ fn finish_media(
             0
         }
         None => 0,
+    }
+}
+
+/// Sync can delete, hide or archive a file while its thumbnail is fetched or decrypted, so
+/// visibility is checked again on the engine thread right before the event is queued.
+fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation: u64, jpeg: Vec<u8>) -> usize {
+    match lock(store).is_visible(id) {
+        Ok(true) => {
+            let size = jpeg.len();
+            events.push(Event::ThumbnailReady { id, generation, jpeg });
+            size
+        }
+        Ok(false) => 0,
+        Err(e) => {
+            events.error("media", e);
+            0
+        }
     }
 }
 

@@ -1441,6 +1441,7 @@ dependencies = [
  "futures-util",
  "image",
  "keyring",
+ "log",
  "serde",
  "serde_json",
  "tempfile",

@@ -17,6 +17,7 @@ ente-photos.workspace = true
 ente-store.workspace = true
 futures-util.workspace = true
 keyring.workspace = true
+log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "macros", "time", "net"] }
