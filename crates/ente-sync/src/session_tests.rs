@@ -12,6 +12,7 @@ fn private_fallback_roundtrip_endpoint_binding_and_clear() -> Result<()> {
         secret_key: vec![2; 32],
         recovery_key: vec![3; 32],
         generation: 0,
+        epoch: None,
     };
     private_write(&vault.fallback, serde_json::to_string(&saved)?.as_bytes())?;
     let loaded = vault.load()?.unwrap();
@@ -44,7 +45,15 @@ fn saved(user_id: i64, generation: u64) -> Result<String> {
         secret_key: vec![2; 32],
         recovery_key: vec![3; 32],
         generation,
+        epoch: None,
     })?)
+}
+
+/// A record issued under `epoch`: what `reserve_generation` hands out must be stored.
+fn saved_with_epoch(user_id: i64, generation: u64, epoch: &str) -> Result<String> {
+    let mut value: serde_json::Value = serde_json::from_str(&saved(user_id, generation)?)?;
+    value["epoch"] = epoch.into();
+    Ok(value.to_string())
 }
 
 #[test]
@@ -141,7 +150,7 @@ fn clock_step_back_does_not_resume_older_account() -> Result<()> {
     // That real-world record still resumes.
     assert_eq!(vault.load()?.unwrap().user_id, 1);
     // Keyring outage: account 2 lands in the fallback with a higher generation.
-    let generation = vault.reserve_generation()?;
+    let (epoch, generation) = vault.reserve_generation()?;
     assert_eq!(generation, 1);
     vault
         .entry
@@ -151,12 +160,18 @@ fn clock_step_back_does_not_resume_older_account() -> Result<()> {
         .downcast_ref::<keyring::mock::MockCredential>()
         .unwrap()
         .set_error(keyring::Error::PlatformFailure("outage".into()));
-    assert_eq!(CredentialStorage::PlaintextFile, vault.store(&saved(2, generation)?)?);
+    assert_eq!(
+        CredentialStorage::PlaintextFile,
+        vault.store(&saved_with_epoch(2, generation, &epoch)?)?
+    );
     assert_eq!(vault.load()?.unwrap().user_id, 2);
     // Keyring back: the next save outranks both, regardless of any timestamp.
-    let generation = vault.reserve_generation()?;
+    let (epoch, generation) = vault.reserve_generation()?;
     assert_eq!(generation, 2);
-    assert_eq!(CredentialStorage::Keyring, vault.store(&saved(3, generation)?)?);
+    assert_eq!(
+        CredentialStorage::Keyring,
+        vault.store(&saved_with_epoch(3, generation, &epoch)?)?
+    );
     assert_eq!(vault.load()?.unwrap().user_id, 3);
     Ok(())
 }
@@ -187,20 +202,25 @@ fn fail_keyring_once(vault: &Vault) {
 fn unreadable_keyring_at_login_does_not_resume_older_session_later() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let vault = mock_vault(dir.path());
+    let (epoch, generation) = vault.reserve_generation()?;
     assert_eq!(
         CredentialStorage::Keyring,
-        vault.store(&saved(1, vault.reserve_generation()?)?)?
+        vault.store(&saved_with_epoch(1, generation, &epoch)?)?
     );
+    let (epoch, generation) = vault.reserve_generation()?;
     assert_eq!(
         CredentialStorage::Keyring,
-        vault.store(&saved(2, vault.reserve_generation()?)?)?
+        vault.store(&saved_with_epoch(2, generation, &epoch)?)?
     );
     // Outage during login: the keyring (generation 2) can be neither read nor written.
     fail_keyring_once(&vault);
-    let generation = vault.reserve_generation()?;
+    let (epoch, generation) = vault.reserve_generation()?;
     assert_eq!(generation, 3);
     fail_keyring_once(&vault);
-    assert_eq!(CredentialStorage::PlaintextFile, vault.store(&saved(3, generation)?)?);
+    assert_eq!(
+        CredentialStorage::PlaintextFile,
+        vault.store(&saved_with_epoch(3, generation, &epoch)?)?
+    );
     // Keyring readable again with its older record: the newest login still wins.
     assert_eq!(vault.load()?.unwrap().user_id, 3);
     Ok(())
@@ -228,7 +248,7 @@ fn generation_survives_a_record_with_unexpected_secret_fields() -> Result<()> {
     let mut future: serde_json::Value = serde_json::from_str(&saved(1, 41)?)?;
     future.as_object_mut().unwrap().remove("token");
     vault.entry.as_ref().unwrap().set_password(&future.to_string())?;
-    assert_eq!(vault.reserve_generation()?, 42);
+    assert_eq!(vault.reserve_generation()?.1, 42);
     Ok(())
 }
 
@@ -236,9 +256,10 @@ fn generation_survives_a_record_with_unexpected_secret_fields() -> Result<()> {
 fn unfinished_logout_never_resumes_and_a_new_login_clears_it() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let vault = mock_vault(dir.path());
+    let (epoch, generation) = vault.reserve_generation()?;
     assert_eq!(
         CredentialStorage::Keyring,
-        vault.store(&saved(1, vault.reserve_generation()?)?)?
+        vault.store(&saved_with_epoch(1, generation, &epoch)?)?
     );
     vault.mark_signed_out()?;
     // The keyring delete failed (or the process died) after the record was written.
@@ -299,9 +320,10 @@ fn damaged_saved_session_does_not_block_fresh_login() -> Result<()> {
     vault.entry.as_ref().unwrap().set_password("{damaged")?;
     private_write(&vault.fallback, b"not json")?;
     assert!(vault.load().is_err());
+    let (epoch, generation) = vault.reserve_generation()?;
     assert_eq!(
         CredentialStorage::Keyring,
-        vault.store(&saved(4, vault.reserve_generation()?)?)?
+        vault.store(&saved_with_epoch(4, generation, &epoch)?)?
     );
     assert_eq!(vault.load()?.unwrap().user_id, 4);
     Ok(())
@@ -332,13 +354,17 @@ fn older_fallback_is_not_resumed_while_a_newer_keyring_save_is_unreadable() -> R
     let vault = mock_vault(dir.path());
     // Keyring outage at the first login: account 1 lands in the fallback.
     fail_keyring_once(&vault);
-    let first = vault.reserve_generation()?;
+    let (epoch, first) = vault.reserve_generation()?;
     fail_keyring_once(&vault);
-    assert_eq!(vault.store(&saved(1, first)?)?, CredentialStorage::PlaintextFile);
+    assert_eq!(
+        vault.store(&saved_with_epoch(1, first, &epoch)?)?,
+        CredentialStorage::PlaintextFile
+    );
     // Account 2 is saved to the keyring, but removing the older fallback failed.
     let fallback = fs::read(&vault.fallback)?;
+    let (epoch, generation) = vault.reserve_generation()?;
     assert_eq!(
-        vault.store(&saved(2, vault.reserve_generation()?)?)?,
+        vault.store(&saved_with_epoch(2, generation, &epoch)?)?,
         CredentialStorage::Keyring
     );
     private_write(&vault.fallback, &fallback)?;
@@ -354,14 +380,18 @@ fn another_endpoints_save_never_makes_this_endpoints_fallback_stale() -> Result<
     let dir = tempfile::tempdir()?;
     let a = Vault::with_entry(None, dir.path(), "https://test.invalid", true);
     let b = Vault::with_entry(None, dir.path(), "https://other.invalid", true);
-    let record = |origin: &str, user_id: i64, generation: u64| -> Result<String> {
+    let record = |origin: &str, user_id: i64, generation: u64, epoch: &str| -> Result<String> {
         let mut value: serde_json::Value = serde_json::from_str(&saved(user_id, generation)?)?;
         value["origin"] = origin.into();
+        value["epoch"] = epoch.into();
         Ok(value.to_string())
     };
-    a.store(&record("https://test.invalid", 1, a.reserve_generation()?)?)?;
-    b.store(&record("https://other.invalid", 2, b.reserve_generation()?)?)?;
-    b.store(&record("https://other.invalid", 2, b.reserve_generation()?)?)?;
+    let (epoch, generation) = a.reserve_generation()?;
+    a.store(&record("https://test.invalid", 1, generation, &epoch)?)?;
+    let (epoch, generation) = b.reserve_generation()?;
+    b.store(&record("https://other.invalid", 2, generation, &epoch)?)?;
+    let (epoch, generation) = b.reserve_generation()?;
+    b.store(&record("https://other.invalid", 2, generation, &epoch)?)?;
     assert_eq!(a.load()?.context("endpoint A's session looked stale")?.user_id, 1);
     assert_eq!(b.load()?.unwrap().user_id, 2);
     Ok(())
@@ -371,15 +401,19 @@ fn another_endpoints_save_never_makes_this_endpoints_fallback_stale() -> Result<
 fn keyring_save_older_than_a_now_disabled_fallback_save_does_not_resume() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let vault = mock_vault(dir.path());
+    let (epoch, generation) = vault.reserve_generation()?;
     assert_eq!(
-        vault.store(&saved(1, vault.reserve_generation()?)?)?,
+        vault.store(&saved_with_epoch(1, generation, &epoch)?)?,
         CredentialStorage::Keyring
     );
     // Keyring outage: account 2 is saved only to the (opted-in) fallback.
     fail_keyring_once(&vault);
-    let generation = vault.reserve_generation()?;
+    let (epoch, generation) = vault.reserve_generation()?;
     fail_keyring_once(&vault);
-    assert_eq!(vault.store(&saved(2, generation)?)?, CredentialStorage::PlaintextFile);
+    assert_eq!(
+        vault.store(&saved_with_epoch(2, generation, &epoch)?)?,
+        CredentialStorage::PlaintextFile
+    );
     // The user turns the fallback off; account 1 in the keyring is older than the newest save.
     let opted_out = Vault {
         allow_fallback: false,
@@ -437,7 +471,8 @@ fn keyring_save_is_rolled_back_when_the_old_fallback_cannot_be_removed() -> Resu
     // A non-empty directory where the fallback file is makes its removal fail.
     fs::create_dir(&vault.fallback)?;
     fs::write(vault.fallback.join("x"), b"")?;
-    assert!(vault.store(&saved(1, vault.reserve_generation()?)?).is_err());
+    let (epoch, generation) = vault.reserve_generation()?;
+    assert!(vault.store(&saved_with_epoch(1, generation, &epoch)?).is_err());
     assert!(
         matches!(
             vault.entry.as_ref().unwrap().get_password(),
@@ -445,6 +480,210 @@ fn keyring_save_is_rolled_back_when_the_old_fallback_cannot_be_removed() -> Resu
         ),
         "a failed save left its credential in the keyring"
     );
+    Ok(())
+}
+
+/// A keyring credential whose deletes always fail, while reads and writes work: the
+/// double failure (fallback removal plus rollback) in issue #6.
+#[derive(Debug, Default)]
+struct DeleteFailingCredential {
+    inner: keyring::mock::MockCredential,
+}
+
+impl keyring::credential::CredentialApi for DeleteFailingCredential {
+    fn set_secret(&self, secret: &[u8]) -> keyring::Result<()> {
+        self.inner.set_secret(secret)
+    }
+    fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+        self.inner.get_secret()
+    }
+    fn delete_credential(&self) -> keyring::Result<()> {
+        Err(keyring::Error::PlatformFailure("rollback outage".into()))
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[test]
+fn failed_save_with_failed_rollback_never_resumes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = Vault::with_entry(
+        Some(keyring::Entry::new_with_credential(Box::new(
+            DeleteFailingCredential::default(),
+        ))),
+        dir.path(),
+        "https://test.invalid",
+        true,
+    );
+    // A non-empty directory where the fallback file is makes its removal fail.
+    fs::create_dir(&vault.fallback)?;
+    let (epoch, generation) = vault.reserve_generation()?;
+    assert!(vault.store(&saved_with_epoch(1, generation, &epoch)?).is_err());
+    assert!(
+        vault.signed_out(),
+        "double failure left no sign-out record; the failed save could resume"
+    );
+    assert!(vault.load()?.is_none(), "a save the UI saw fail resumed");
+    Ok(())
+}
+
+#[test]
+fn newer_unrestorable_record_does_not_resurrect_another_account() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = mock_vault(dir.path());
+    // A newer keyring record with truncated keys deserializes but cannot be restored.
+    let mut bad: serde_json::Value = serde_json::from_str(&saved(9, 30)?)?;
+    bad["master_key"] = vec![1; 31].into();
+    vault.entry.as_ref().unwrap().set_password(&bad.to_string())?;
+    // An older record for another account is never resurrected by that failure.
+    private_write(&vault.fallback, saved(2, 20)?.as_bytes())?;
+    assert!(vault.load().is_err(), "superseded account resumed");
+    // The same account in the older record still recovers (a keyring-outage copy).
+    private_write(&vault.fallback, saved(9, 20)?.as_bytes())?;
+    assert_eq!(vault.load()?.unwrap().user_id, 9);
+    // With nothing usable the failure stays loud instead of silently signing out.
+    private_write(&vault.fallback, b"not json")?;
+    assert!(vault.load().is_err());
+    Ok(())
+}
+
+#[test]
+fn corrupt_issued_counter_fails_closed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = mock_vault(dir.path());
+    vault.entry.as_ref().unwrap().set_password(&saved(1, 1)?)?;
+    // Garbage where the counter should be: with no trustworthy floor, nothing resumes.
+    private_write(&vault.counter_path(), b"not-a-number")?;
+    assert!(vault.load().is_err());
+    Ok(())
+}
+
+fn test_account(user_id: i64) -> ente_accounts::AuthenticatedAccount {
+    ente_accounts::AuthenticatedAccount {
+        user_id,
+        key_attributes: ente_accounts::KeyAttributes {
+            kek_salt: String::new(),
+            encrypted_key: String::new(),
+            key_decryption_nonce: String::new(),
+            public_key: String::new(),
+            encrypted_secret_key: String::new(),
+            secret_key_decryption_nonce: String::new(),
+            mem_limit: 0,
+            ops_limit: 0,
+            master_key_encrypted_with_recovery_key: None,
+            master_key_decryption_nonce: None,
+            recovery_key_encrypted_with_master_key: None,
+            recovery_key_decryption_nonce: None,
+        },
+        secrets: ente_accounts::AccountSecrets {
+            token: b"test-token".to_vec(),
+            master_key: vec![1; 32],
+            secret_key: vec![2; 32],
+            public_key: vec![],
+        },
+        recovery_key: "ab".repeat(32),
+    }
+}
+
+#[test]
+fn corrupt_counter_blocks_resume_but_not_a_fresh_login() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = mock_vault(dir.path());
+    vault.entry.as_ref().unwrap().set_password(&saved(1, 1)?)?;
+    private_write(&vault.counter_path(), b"not-a-number")?;
+    assert!(vault.load().is_err());
+    // A fresh login after a successful server authentication repairs the counter with a
+    // fresh epoch, and the new session resumes afterwards.
+    let (client, storage) = vault.save(&test_account(2))?;
+    assert_eq!(client.user_id, 2);
+    assert_eq!(storage, CredentialStorage::Keyring);
+    let counter: serde_json::Value = serde_json::from_str(&fs::read_to_string(vault.counter_path())?)?;
+    assert_eq!(counter["generation"], 2);
+    assert_eq!(counter["epoch"].as_str().map(str::len), Some(32));
+    assert_eq!(vault.load()?.unwrap().user_id, 2);
+    Ok(())
+}
+
+#[test]
+fn legacy_counter_and_records_migrate_on_next_login() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = mock_vault(dir.path());
+    // Pre-epoch layout: a bare-number counter and epoch-less records in both backends.
+    private_write(&vault.counter_path(), b"5")?;
+    vault.entry.as_ref().unwrap().set_password(&saved(1, 5)?)?;
+    private_write(&vault.fallback, saved(2, 6)?.as_bytes())?;
+    // Newest-first across backends still works without epochs on either side.
+    assert_eq!(vault.load()?.unwrap().user_id, 2);
+    // The next successful login upgrades the counter: the new record carries the fresh
+    // epoch and resumes, while the legacy records can never resume again.
+    let (client, _) = vault.save(&test_account(3))?;
+    assert_eq!(client.user_id, 3);
+    let counter: serde_json::Value = serde_json::from_str(&fs::read_to_string(vault.counter_path())?)?;
+    assert_eq!(counter["epoch"].as_str().map(str::len), Some(32));
+    assert_eq!(vault.load()?.unwrap().user_id, 3);
+    // A leftover legacy record, even with a higher generation, can never resume again.
+    private_write(&vault.fallback, saved(9, 99)?.as_bytes())?;
+    assert_eq!(vault.load()?.unwrap().user_id, 3);
+    Ok(())
+}
+
+#[test]
+fn repair_outranks_a_keyring_record_hidden_during_save() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = mock_vault(dir.path());
+    // Account A in the keyring, but the keyring is unreadable while B logs in.
+    vault.entry.as_ref().unwrap().set_password(&saved(1, 7)?)?;
+    private_write(&vault.counter_path(), b"not-a-number")?;
+    fail_keyring_once(&vault);
+    let (epoch, generation) = vault.reserve_generation()?;
+    fail_keyring_once(&vault);
+    assert_eq!(
+        vault.store(&saved_with_epoch(2, generation, &epoch)?)?,
+        CredentialStorage::PlaintextFile,
+        "B should land in the fallback while the keyring is out"
+    );
+    // Restart with the keyring readable again: B resumes, A never does, although A
+    // outranks anything the repair could have computed from readable records alone.
+    assert_eq!(vault.load()?.unwrap().user_id, 2);
+    Ok(())
+}
+
+#[test]
+fn unreadable_issued_counter_fails_closed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = mock_vault(dir.path());
+    vault.entry.as_ref().unwrap().set_password(&saved(1, 1)?)?;
+    // The counter exists but cannot be read: with no trustworthy floor, nothing resumes.
+    fs::create_dir(vault.counter_path())?;
+    assert!(vault.load().is_err());
+    // And a fresh login cannot issue a generation either: the save fails loudly.
+    assert!(vault.save(&test_account(2)).is_err());
+    Ok(())
+}
+
+#[test]
+fn superseded_session_below_the_issued_floor_never_resumes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = mock_vault(dir.path());
+    // Previous account in the keyring, newer account in the fallback with damaged keys.
+    vault.entry.as_ref().unwrap().set_password(&saved(1, 20)?)?;
+    let mut bad: serde_json::Value = serde_json::from_str(&saved(2, 30)?)?;
+    bad["master_key"] = vec![1; 31].into();
+    private_write(&vault.fallback, bad.to_string().as_bytes())?;
+    // The counter saw generation 30 issued: account 1 is superseded either way.
+    private_write(&vault.counter_path(), b"30")?;
+    assert!(vault.load().is_err(), "superseded account resumed");
+    Ok(())
+}
+
+#[test]
+fn undecodable_fallback_does_not_hide_keyring_session() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = mock_vault(dir.path());
+    vault.entry.as_ref().unwrap().set_password(&saved(6, 6)?)?;
+    fs::write(&vault.fallback, b"\xff\xfe not utf-8")?;
+    assert_eq!(vault.load()?.unwrap().user_id, 6);
     Ok(())
 }
 

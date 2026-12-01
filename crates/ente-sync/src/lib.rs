@@ -198,8 +198,23 @@ impl Events {
                         | Event::FullFileReady { .. }
                 )
             };
+            let is_auth = |e: &Event| matches!(e, Event::AuthChanged(_));
+            // Ordinary responses (notably `Timeline`) must never evict the latest
+            // authentication state: it is the only notification that login succeeded.
+            // An incoming auth state replaces the oldest queued one, so an auth backlog
+            // stays bounded; anything else coalesces older auth states away but keeps
+            // the latest, even if the queue then exceeds its bound by that one event
+            // (as it already can for never-evicted media answers).
+            let incoming_auth = is_auth(&event);
+            let last_auth = queue.iter().rposition(&is_auth);
             let evict = (queue.iter().position(|e| matches!(e, Event::SyncProgress(_))))
-                .or_else(|| queue.iter().position(|e| !terminal(e)));
+                .or_else(|| queue.iter().position(|e| !terminal(e) && !is_auth(e)))
+                .or_else(|| {
+                    queue
+                        .iter()
+                        .enumerate()
+                        .position(|(i, e)| is_auth(e) && (incoming_auth || Some(i) != last_auth))
+                });
             if let Some(i) = evict {
                 queue.remove(i);
             }
@@ -388,7 +403,12 @@ fn ensure_separate_dirs(data: &Path, cache: &Path) -> Result<()> {
 
 fn clear_local(store: &Mutex<Store>, cache: &Path) -> Result<()> {
     lock(store).clear()?;
-    clear_cache(cache)
+    clear_cache(cache)?;
+    // Compaction must not fail the switch: the replica and cache are already gone.
+    if let Err(e) = lock(store).compact() {
+        log::warn!("replica compaction failed after account cleanup: {e}");
+    }
+    Ok(())
 }
 
 /// Empties the cache but keeps its lock file: removing a locked file would let a second
@@ -456,12 +476,10 @@ fn claim_replica(store: &Mutex<Store>, cache: &Path, owner: &str) -> Result<bool
 
 /// Sync can delete, hide or archive a file while its thumbnail is fetched or decrypted, so
 /// visibility is checked again on the engine thread right before the event is queued.
-fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation: u64, jpeg: Vec<u8>) -> usize {
+fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation: u64, jpeg: Vec<u8>) {
     match lock(store).is_visible(id) {
         Ok(true) => {
-            let size = jpeg.len();
             events.push(Event::ThumbnailReady { id, generation, jpeg });
-            size
         }
         Ok(false) => {
             events.push(Event::ThumbnailFailed {
@@ -469,7 +487,6 @@ fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation:
                 generation,
                 message: "file is no longer visible".into(),
             });
-            0
         }
         Err(e) => {
             events.push(Event::ThumbnailFailed {
@@ -477,7 +494,6 @@ fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation:
                 generation,
                 message: format!("{e:#}"),
             });
-            0
         }
     }
 }

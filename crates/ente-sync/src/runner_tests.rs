@@ -1,0 +1,217 @@
+use super::*;
+use crate::session::test_vault_with_session;
+use crate::tests::replica_with_file;
+use anyhow::Context;
+use ente_core::{
+    Session,
+    crypto::{Key, SecretKey},
+    http::{Api, ApiConfig, Http},
+};
+
+const ORIGIN: &str = "https://test.invalid";
+
+fn client(user_id: i64) -> Result<Arc<Client>> {
+    Ok(Arc::new(Client {
+        session: Session::new(
+            ApiConfig::new(ORIGIN.into()),
+            user_id,
+            Key::generate(),
+            Key::generate(),
+            SecretKey::try_from_slice(&[4; 32])?,
+        )?,
+        thumbnails: Api::new(Http::new()?, ApiConfig::new(ORIGIN.into())),
+        production: false,
+    }))
+}
+
+/// A signed-in runner whose replica holds file 33 and whose vault holds a session.
+fn signed_in_runner(dir: &std::path::Path) -> Result<Runner> {
+    let config = Config {
+        endpoint: ORIGIN.into(),
+        data_dir: dir.join("data"),
+        cache_dir: dir.join("cache"),
+        thumbnail_cache_bytes: 1 << 20,
+        plaintext_session_fallback: true,
+    };
+    crate::session::private_dir(&config.data_dir)?;
+    crate::session::private_dir(&config.cache_dir)?;
+    let vault = Arc::new(test_vault_with_session(&config.data_dir, ORIGIN, 7)?);
+    let events = Events {
+        queue: Arc::new(Mutex::new(VecDeque::new())),
+        waker: Arc::new(|| ()),
+        drained: Arc::new(tokio::sync::Notify::new()),
+    };
+    let mut runner = Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)))?;
+    runner.store = Arc::new(Mutex::new(replica_with_file(33)?));
+    enter_owner_cache(&runner.config.cache_dir, &replica_owner(ORIGIN, 7))?;
+    runner.scheduler = Scheduler::new(Some(client(7)?));
+    runner.auth = AuthState::SignedIn {
+        user_id: 7,
+        resumed: true,
+    };
+    Ok(runner)
+}
+
+fn drain(runner: &Runner) -> Vec<Event> {
+    lock(&runner.events.queue).drain(..).collect()
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn sign_out_that_cannot_be_recorded_changes_nothing_and_can_be_retried() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let mut runner = signed_in_runner(dir.path())?;
+    let thumb = runner.cache_of(7)?.join("33.jpg");
+    crate::session::private_write(&thumb, b"jpeg")?;
+    let data = runner.config.data_dir.clone();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o500))?;
+    if std::fs::write(data.join("probe"), b"").is_ok() {
+        return Ok(()); // Permissions are not enforced (running as root).
+    }
+    runner.apply(EngineEvent::SignOut).await;
+    let events = drain(&runner);
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700))?;
+    assert_eq!(runner.auth, AuthState::SignOutFailed);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::AuthChanged(AuthState::SignedOut))),
+        "{events:?}"
+    );
+    // Nothing was half-cleaned: credentials, replica and cache are intact.
+    assert_eq!(runner.vault.load()?.context("credentials removed")?.user_id, 7);
+    assert_eq!(lock(&runner.store).counts()?.files, 1);
+    assert!(thumb.exists());
+    // The session is kept so that the retry can revoke it.
+    assert!(matches!(
+        runner.scheduler.step(EngineEvent::SignOut)[..],
+        [EngineEffect::SignedOut { session: Some(_) }]
+    ));
+    // The retry (here without revocation, which needs the network) completes the logout.
+    runner.sign_out(None).await;
+    assert_eq!(runner.auth, AuthState::SignedOut);
+    assert!(runner.vault.load()?.is_none());
+    assert_eq!(lock(&runner.store).counts()?.files, 0);
+    assert!(!thumb.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn sign_out_stays_retryable_until_decrypted_cache_is_removed() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let mut runner = signed_in_runner(dir.path())?;
+    let owner = runner.cache_of(7)?;
+    crate::session::private_write(&owner.join("33.jpg"), b"jpeg")?;
+    std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o500))?;
+    if std::fs::write(owner.join("probe"), b"").is_ok() {
+        return Ok(()); // Permissions are not enforced (running as root).
+    }
+    runner.sign_out(None).await;
+    std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o700))?;
+    assert_eq!(runner.auth, AuthState::SignOutFailed);
+    assert!(
+        runner.vault.signed_out(),
+        "sign-out record removed before cleanup finished"
+    );
+    assert!(runner.vault.load()?.is_none());
+    runner.sign_out(None).await;
+    assert_eq!(runner.auth, AuthState::SignedOut);
+    assert!(!owner.exists());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_thumbnail_write_counts_toward_byte_budget() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = signed_in_runner(dir.path())?;
+    runner.scheduler.step(EngineEvent::Thumbnails {
+        ids: vec![1, 2],
+        priority: 1,
+        generation: 1,
+        current: 1,
+    });
+    // The effects are deliberately not performed: no job runs, two stay active so the
+    // batch is not idle and only counted bytes can trigger the trim below.
+    let ticket = runner
+        .scheduler
+        .step(EngineEvent::Pump { current: 1, backlog: 0 })
+        .into_iter()
+        .find_map(|e| match e {
+            EngineEffect::StartMedia { ticket, .. } => Some(ticket),
+            _ => None,
+        })
+        .context("no thumbnail started")?;
+    // Detached writes from aborted jobs land with no task left to report them. Their
+    // completions carry no payload; the gate still saw every byte.
+    let cache = runner.cache_of(7)?;
+    let epoch = runner.gate.epoch();
+    let bytes = vec![7u8; crate::engine::TRIM_EVERY_BYTES];
+    runner.gate.write(epoch, &cache.join("9.jpg"), &bytes)?;
+    runner.gate.write(epoch, &cache.join("10.jpg"), &[1u8; 1024])?;
+    // The tracked total (the gate's accounting) equals the summed on-disk size.
+    let on_disk: u64 = std::fs::read_dir(&cache)?
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            (path.extension()?.to_str()? == "jpg").then(|| std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0))
+        })
+        .sum();
+    assert_eq!(runner.gate.take_unclaimed() as u64, on_disk);
+    assert_eq!(on_disk, bytes.len() as u64 + 1024);
+    // A later completion folds newly completed bytes the same way: land another
+    // detached write, then prove the trim it triggers through a loud failure.
+    runner.gate.write(epoch, &cache.join("11.jpg"), &bytes)?;
+    std::fs::remove_dir_all(cache)?;
+    runner.generation.store(2, Ordering::Release); // the UI moved on mid-write
+    let id = runner.media.spawn(std::future::pending()).id();
+    runner
+        .media_finished(Ok((
+            id,
+            Completed {
+                ticket,
+                result: Ok(None),
+            },
+        )))
+        .await;
+    assert!(
+        drain(&runner)
+            .iter()
+            .any(|e| matches!(e, Event::Error { operation: "cache", .. })),
+        "folded bytes did not reach the trim budget after the generation change"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failed_thumbnail_reports_its_id_and_generation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = signed_in_runner(dir.path())?;
+    // File 33's stored envelope ("{}") cannot be opened, so the fetch fails offline.
+    runner.generation.store(4, Ordering::Release);
+    runner
+        .apply(EngineEvent::Thumbnails {
+            ids: vec![33],
+            priority: 1,
+            generation: 4,
+            current: 4,
+        })
+        .await;
+    runner.apply(EngineEvent::Pump { current: 4, backlog: 0 }).await;
+    let done = runner.media.join_next_with_id().await.context("no job started")?;
+    runner.media_finished(done).await;
+    let events = drain(&runner);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::ThumbnailFailed {
+                id: 33,
+                generation: 4,
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+    Ok(())
+}

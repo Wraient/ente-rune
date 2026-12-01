@@ -301,7 +301,14 @@ impl Store {
             DELETE FROM collections; DELETE FROM cursors; DELETE FROM trash;
             DELETE FROM meta; DELETE FROM skipped_files; DELETE FROM skipped_collections;",
         )?;
-        tx.commit()?;
+        tx.commit()
+    }
+
+    /// Reclaim the file space freed by [`Store::clear`]. Best-effort by design: callers
+    /// run it only after the replica and cache are already gone and log a failure instead
+    /// of propagating it, so compaction (which can need substantial temporary disk space
+    /// for `VACUUM`) never fails an account switch or a logout.
+    pub fn compact(&self) -> Result<()> {
         self.0.execute_batch("VACUUM")
     }
 }
@@ -393,6 +400,40 @@ mod tests {
         )?;
         assert_eq!(db.counts()?.files, 1);
         assert_eq!(db.cursor("files:1")?, 5);
+        Ok(())
+    }
+    #[test]
+    fn clear_separates_cleanup_from_compaction() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replica.sqlite3");
+        let size = || std::fs::metadata(&path).unwrap().len();
+        let mut db = Store::open(&path)?;
+        db.apply_collections(&[album(1)], &[], 1)?;
+        // Enough payload that compaction observably shrinks the file.
+        let big = "x".repeat(4096);
+        let files: Vec<FileChange> = (0..200)
+            .map(|id| FileChange {
+                id,
+                file: Some(File {
+                    id,
+                    title: big.clone(),
+                    creation_time: id,
+                    kind: "image".into(),
+                    width: None,
+                    height: None,
+                    visibility: "visible".into(),
+                }),
+                remote_json: big.clone(),
+            })
+            .collect();
+        db.apply_files(1, &files, &[], 2)?;
+        let grown = size();
+        assert!(grown > 256 * 1024, "fixture too small to observe compaction: {grown}");
+        db.clear()?;
+        assert_eq!(db.counts()?.files, 0);
+        assert!(size() >= grown, "clear compacted: cleanup must not depend on VACUUM");
+        db.compact()?;
+        assert!(size() < grown / 2, "compact did not reclaim the cleared space");
         Ok(())
     }
     #[test]

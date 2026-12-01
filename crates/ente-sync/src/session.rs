@@ -25,6 +25,29 @@ struct SavedSession {
     /// newest save wins without trusting the wall clock. Older records lack it (0).
     #[serde(default)]
     generation: u64,
+    /// Hex epoch the record was issued under. A record resumes only under the
+    /// counter's epoch; repairs and upgrades mint a fresh one that kills every
+    /// older record at once. Pre-epoch records lack it (None).
+    #[serde(default)]
+    epoch: Option<String>,
+}
+
+/// Durable save-ordering state, one file per endpoint beside the fallback session.
+#[derive(Serialize, Deserialize)]
+struct CounterFile {
+    epoch: String,
+    generation: u64,
+}
+
+/// Save-ordering state from the counter file.
+enum CounterState {
+    /// Current form: records resume only under this epoch at or above this generation.
+    Intact { epoch: String, generation: u64 },
+    /// No file, or a legacy bare number: pre-epoch layout where records without an
+    /// epoch resume below this generation. The next save upgrades to `Intact`.
+    Legacy { generation: u64 },
+    /// Present but neither form. Load fails closed; the next save repairs it.
+    Corrupt,
 }
 
 pub struct Client {
@@ -54,6 +77,12 @@ fn hex(text: &str) -> String {
     hex_bytes(text.as_bytes())
 }
 
+/// A fresh save-ordering epoch: 16 random bytes hex-encoded. Unpredictable so two
+/// repairs never share one, and unrelated to any record contents.
+fn fresh_epoch() -> String {
+    hex_bytes(&ente_core::crypto::random_bytes(16))
+}
+
 impl Vault {
     pub fn new(data_dir: &Path, origin: &str, allow_fallback: bool) -> Result<Self> {
         let entry = match keyring::Entry::new("io.ente.rune", &identity(data_dir, origin)?) {
@@ -79,33 +108,72 @@ impl Vault {
             return Ok(None);
         }
         let (keyring, fallback) = self.read_both()?;
-        // Either backend can hold a stale copy after an outage; resume the newest save.
+        // Either backend can hold a stale copy after an outage; try records newest-first.
         // Ties (records without `generation`) keep the old rule: a fallback is only left
         // beside a keyring entry when it was written after the keyring failed.
-        let saved = match (keyring, fallback) {
-            (Some(k), Some(f)) if f.generation >= k.generation => f,
-            (Some(k), _) => k,
-            (None, Some(f)) => f,
+        let mut candidates = Vec::new();
+        match (keyring, fallback) {
+            (Some(k), Some(f)) if f.generation >= k.generation => candidates.extend([f, k]),
+            (Some(k), Some(f)) => candidates.extend([k, f]),
+            (Some(k), None) => candidates.push(k),
+            (None, Some(f)) => candidates.push(f),
             (None, None) => return Ok(None),
+        };
+        // A record resumes only under the counter's epoch and at or above its
+        // generation. A repair or upgrade mints a fresh epoch that every older record
+        // mismatches, however many times corruption happens; missing on both sides
+        // (legacy records under a legacy counter) matches only itself.
+        let (counter_epoch, floor) = match self.counter_state()? {
+            CounterState::Intact { epoch, generation } => (Some(epoch), generation),
+            CounterState::Legacy { generation } => (None, generation),
+            CounterState::Corrupt => bail!("saved generation counter is corrupt"),
         };
         // A newer save may sit in a backend that cannot be read right now: a keyring during an
         // outage, or a fallback file that is now disabled. Never resume below the newest issued
         // generation; signing in again is the safe outcome.
-        if saved.generation < self.issued_generation() {
+        if candidates[0].generation < floor {
             log::warn!("not resuming a saved session older than the newest save");
             return Ok(None);
         }
-        if saved.origin != self.origin {
-            bail!("session endpoint mismatch");
+        // A record that cannot be restored (truncated keys, or another endpoint's record
+        // copied over this one) never hides an older usable record of the same account;
+        // with nothing usable the failure stays loud instead of silently signing out.
+        // Only the newest viable record's account is ever resumed: anchoring on the
+        // newest record overall would strand a live record behind a dead-epoch leftover
+        // with a higher generation, while a failed newer record still must not resurrect
+        // a superseded account from the other backend.
+        let newest_user = candidates.iter().find(|s| s.epoch == counter_epoch).map(|s| s.user_id);
+        let mut error = None;
+        for saved in candidates {
+            // Newest-first, so everything after the first record below the floor is older
+            // still: a superseded account is never resumed, whatever failed above it.
+            if saved.generation < floor {
+                break;
+            }
+            if saved.epoch != counter_epoch {
+                continue;
+            }
+            if Some(saved.user_id) != newest_user {
+                continue;
+            }
+            if saved.origin != self.origin {
+                error = Some(anyhow::anyhow!("session endpoint mismatch"));
+                continue;
+            }
+            match saved.to_session() {
+                Ok(client) => return Ok(Some(client)),
+                Err(e) => error = Some(e),
+            }
         }
-        saved.to_session().map(Some)
+        Err(error.unwrap_or_else(|| anyhow::anyhow!("invalid saved session")))
     }
 
-    /// Issues the next save generation. The highest issued one is also kept in a
-    /// non-secret counter file, so a keyring that is unreadable right now cannot hold a
-    /// higher generation than the next save. Damaged records count as 0 and never
-    /// block a fresh login from replacing them.
-    fn reserve_generation(&self) -> Result<u64> {
+    /// Issues the next save generation and writes the counter durably before any
+    /// backend can hold it, so a keyring that is unreadable right now cannot hold a
+    /// higher generation than the next save. Returns the epoch the new record must
+    /// carry. Damaged records count as 0 and never block a fresh login from
+    /// replacing them.
+    fn reserve_generation(&self) -> Result<(String, u64)> {
         // Only `generation` is deserialized: serde skips the token and keys without copying
         // them, so the zeroized input stays their only plaintext.
         #[derive(Deserialize)]
@@ -121,24 +189,63 @@ impl Vault {
             .and_then(|e| e.get_password().ok())
             .map(generation);
         let fallback = self.read_fallback().ok().flatten().map(generation);
-        let next = [keyring, fallback, Some(self.issued_generation())]
-            .into_iter()
-            .flatten()
-            .max()
-            .unwrap_or(0)
-            + 1;
-        // Durable before the keyring can hold this generation: a counter rolled back by a
-        // power loss would let an older record outrank the newest save.
-        durable_write(&self.counter_path(), next.to_string().as_bytes())?;
-        Ok(next)
+        let (epoch, next) = match self.counter_state()? {
+            // Keep the epoch and stay above everything issued: the counter participates
+            // so a deleted record never lets the next save reuse its generation.
+            CounterState::Intact { epoch, generation } => {
+                let next = [keyring, fallback, Some(generation)]
+                    .into_iter()
+                    .flatten()
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                (epoch, next)
+            }
+            // Absent, legacy, or corrupt: mint a fresh epoch. Every pre-existing record
+            // mismatches it at load, so the next generation only needs to outrank
+            // readable records — the repair needs no knowledge of backends that cannot
+            // be read right now. An unreadable counter still fails here: unlike
+            // present-but-wrong contents, there is nothing trustworthy to replace it.
+            CounterState::Legacy { .. } | CounterState::Corrupt => {
+                let next = [keyring, fallback].into_iter().flatten().max().unwrap_or(0) + 1;
+                (fresh_epoch(), next)
+            }
+        };
+        // Durable before any backend can hold this generation: a counter rolled back by
+        // a power loss would let an older record outrank the newest save.
+        let counter = CounterFile {
+            epoch: epoch.clone(),
+            generation: next,
+        };
+        durable_write(&self.counter_path(), serde_json::to_string(&counter)?.as_bytes())?;
+        Ok((epoch, next))
     }
 
-    /// The highest generation ever reserved (0 when unknown).
-    fn issued_generation(&self) -> u64 {
-        fs::read_to_string(self.counter_path())
-            .ok()
-            .and_then(|t| t.trim().parse().ok())
-            .unwrap_or(0)
+    /// Save-ordering state from the counter file. I/O failures propagate so a floor
+    /// that cannot be established never silently becomes 0.
+    fn counter_state(&self) -> Result<CounterState> {
+        let Some(text) = self.read_counter()? else {
+            return Ok(CounterState::Legacy { generation: 0 });
+        };
+        if let Ok(counter) = serde_json::from_str::<CounterFile>(&text) {
+            return Ok(CounterState::Intact {
+                epoch: counter.epoch,
+                generation: counter.generation,
+            });
+        }
+        if let Ok(generation) = text.trim().parse::<u64>() {
+            return Ok(CounterState::Legacy { generation });
+        }
+        Ok(CounterState::Corrupt)
+    }
+
+    /// Raw counter contents: None when no save was ever issued here.
+    fn read_counter(&self) -> Result<Option<String>> {
+        match fs::read_to_string(self.counter_path()) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn counter_path(&self) -> PathBuf {
@@ -170,7 +277,18 @@ impl Vault {
                 }
             }
         };
-        let fallback = self.read_fallback()?.and_then(|text| parse(text, "fallback file"));
+        // Each backend is read on its own: an unreadable fallback file (invalid UTF-8,
+        // permissions) never hides a usable keyring session. Only the fact that it could
+        // not be read is logged, never its contents.
+        let mut fallback_unreadable = false;
+        let fallback = match self.read_fallback() {
+            Ok(text) => text.and_then(|t| parse(t, "fallback file")),
+            Err(e) => {
+                log::warn!("ignoring unreadable fallback session file: {e:#}");
+                fallback_unreadable = true;
+                None
+            }
+        };
         let keyring = match &self.entry {
             Some(entry) => match entry.get_password() {
                 Ok(value) => parse(value, "OS keyring"),
@@ -182,7 +300,7 @@ impl Vault {
             },
             None => None,
         };
-        if damaged && keyring.is_none() && fallback.is_none() {
+        if (damaged || fallback_unreadable) && keyring.is_none() && fallback.is_none() {
             bail!("invalid saved session");
         }
         Ok((keyring, fallback))
@@ -201,6 +319,7 @@ impl Vault {
 
     /// Reports where the session was saved, if anywhere.
     pub fn save(&self, account: &AuthenticatedAccount) -> Result<(Client, CredentialStorage)> {
+        let (epoch, generation) = self.reserve_generation()?;
         let saved = SavedSession {
             origin: self.origin.clone(),
             user_id: account.user_id,
@@ -208,7 +327,8 @@ impl Vault {
             master_key: account.secrets.master_key.clone(),
             secret_key: account.secrets.secret_key.clone(),
             recovery_key: ente_accounts::auth::recovery_key_from_mnemonic_or_hex(&account.recovery_key)?.to_vec(),
-            generation: self.reserve_generation()?,
+            generation,
+            epoch: Some(epoch),
         };
         let text = Zeroizing::new(serde_json::to_string(&saved)?);
         let storage = self.store(&text)?;
@@ -261,7 +381,19 @@ impl Vault {
                         && let Err(e) = fs::remove_file(&self.fallback)
                     {
                         // All or nothing: a failed save must not resume at the next start.
-                        let _ = entry.delete_credential();
+                        if let Err(rollback) = entry.delete_credential() {
+                            // The new keyring record may have survived the rollback: block
+                            // its resume with the durable sign-out record, so the failed
+                            // save stays failed. The next login replaces the record.
+                            if let Err(mark) = self.mark_signed_out() {
+                                return Err(mark.context(format!(
+                                    "failed save could not be recorded as signed out; remove the previous plaintext session failed: {e:#}; keyring rollback also failed: {rollback:#}"
+                                )));
+                            }
+                            bail!(
+                                "remove the previous plaintext session: {e:#} (keyring rollback also failed: {rollback:#})"
+                            );
+                        }
                         return Err(anyhow::Error::from(e).context("remove the previous plaintext session"));
                     }
                     return Ok(CredentialStorage::Keyring);
@@ -418,6 +550,7 @@ pub(crate) fn test_vault_with_session(data_dir: &Path, origin: &str, user_id: i6
         secret_key: vec![2; 32],
         recovery_key: vec![3; 32],
         generation: 1,
+        epoch: None,
     };
     vault.store(&serde_json::to_string(&saved)?)?;
     Ok(vault)
