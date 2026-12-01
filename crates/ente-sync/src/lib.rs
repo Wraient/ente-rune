@@ -401,7 +401,12 @@ fn ensure_separate_dirs(data: &Path, cache: &Path) -> Result<()> {
 
 fn clear_local(store: &Mutex<Store>, cache: &Path) -> Result<()> {
     lock(store).clear()?;
-    clear_cache(cache)
+    clear_cache(cache)?;
+    // Compaction must not fail the switch: the replica and cache are already gone.
+    if let Err(e) = lock(store).compact() {
+        log::warn!("replica compaction failed after account cleanup: {e}");
+    }
+    Ok(())
 }
 
 /// Empties the cache but keeps its lock file: removing a locked file would let a second

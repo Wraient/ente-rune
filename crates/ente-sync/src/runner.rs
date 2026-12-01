@@ -577,6 +577,10 @@ impl Runner {
         if !complete {
             anyhow::bail!("decrypted local data could not be removed; sign-out is not complete");
         }
+        // Compaction must not fail the logout: the replica and cache are already gone.
+        if let Err(e) = lock(&self.store).compact() {
+            log::warn!("replica compaction failed after logout: {e}");
+        }
         // Without a keyring handle a saved keyring credential cannot be confirmed gone; the
         // record keeps blocking its resume until a new login replaces it. That is not a
         // failure: there is nothing more this engine can remove.
