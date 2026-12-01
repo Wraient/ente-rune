@@ -30,10 +30,7 @@ pub enum Error {
         source: Box<Error>,
     },
     #[error("{single}; range download fallback was used after: {ranged}")]
-    Fallback {
-        single: Box<Error>,
-        ranged: Box<Error>,
-    },
+    Fallback { single: Box<Error>, ranged: Box<Error> },
     #[error("{0}")]
     Validation(String),
     #[error("HTTP {0}")]
@@ -57,9 +54,7 @@ pub enum Error {
 impl Error {
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Target { source, .. } | Self::Fallback { single: source, .. } => {
-                source.is_retryable()
-            }
+            Self::Target { source, .. } | Self::Fallback { single: source, .. } => source.is_retryable(),
             Self::Cancelled | Self::Validation(_) | Self::StorageFull => false,
             Self::Http(401 | 403 | 404) => false,
             _ => true,
@@ -238,9 +233,7 @@ impl Downloader {
         on_progress: impl FnMut(Progress) + Send,
         cancellation: CancellationToken,
     ) -> Result<(), Error> {
-        let download = fetch_async(&self.client, targets, on_progress, || {
-            cancellation.is_cancelled()
-        });
+        let download = fetch_async(&self.client, targets, on_progress, || cancellation.is_cancelled());
         tokio::select! {
             biased;
             result = download => result,
@@ -255,8 +248,8 @@ impl Downloader {
                 continue;
             }
             let probe = fetch_download_probe(&self.client, &target.url).await;
-            let downloaded = existing_download_bytes(target, &target.destination, &probe, false)
-                .min(target.expected_size);
+            let downloaded =
+                existing_download_bytes(target, &target.destination, &probe, false).min(target.expected_size);
             remaining = remaining.checked_add(target.expected_size - downloaded)?;
         }
         Some(remaining)
@@ -309,9 +302,7 @@ async fn fetch_async(
 
     let total_bytes = targets
         .iter()
-        .try_fold(0u64, |total, target| {
-            total.checked_add(target.expected_size)
-        })
+        .try_fold(0u64, |total, target| total.checked_add(target.expected_size))
         .filter(|total| *total > 0);
 
     let mut file_states = targets
@@ -329,12 +320,7 @@ async fn fetch_async(
             }
         })
         .collect::<Vec<_>>();
-    emit_progress(
-        ProgressPhase::Preparing,
-        total_bytes,
-        &file_states,
-        &mut on_progress,
-    );
+    emit_progress(ProgressPhase::Preparing, total_bytes, &file_states, &mut on_progress);
 
     for (index, target) in targets.iter().enumerate() {
         if cached[index] {
@@ -400,27 +386,16 @@ async fn fetch_async(
             &mut on_progress,
         );
     }
-    emit_progress(
-        ProgressPhase::Complete,
-        total_bytes,
-        &file_states,
-        &mut on_progress,
-    );
+    emit_progress(ProgressPhase::Complete, total_bytes, &file_states, &mut on_progress);
 
     Ok(())
 }
 
 pub(crate) fn validate_sha256(sha256: &str) -> Result<(), Error> {
-    if sha256.len() == 64
-        && sha256
-            .chars()
-            .all(|character| character.is_ascii_hexdigit())
-    {
+    if sha256.len() == 64 && sha256.chars().all(|character| character.is_ascii_hexdigit()) {
         return Ok(());
     }
-    Err(Error::InvalidTarget(format!(
-        "'{sha256}' is not a SHA-256 digest"
-    )))
+    Err(Error::InvalidTarget(format!("'{sha256}' is not a SHA-256 digest")))
 }
 
 async fn download_file(
@@ -463,8 +438,7 @@ async fn download_file(
         cleanup_range_download(destination);
     }
 
-    let single_result =
-        download_file_single(client, target, destination, &mut on_progress, is_cancelled).await;
+    let single_result = download_file_single(client, target, destination, &mut on_progress, is_cancelled).await;
 
     match (single_result, range_error) {
         (Ok(report), _) => Ok(report),
@@ -505,20 +479,9 @@ async fn download_file_single(
         } else {
             None
         };
-        let resume_from = if resume_validator.is_some() {
-            tmp_size
-        } else {
-            0
-        };
+        let resume_from = if resume_validator.is_some() { tmp_size } else { 0 };
 
-        let mut response = match request_file(
-            client,
-            &target.url,
-            resume_from,
-            resume_validator.as_deref(),
-        )
-        .await
-        {
+        let mut response = match request_file(client, &target.url, resume_from, resume_validator.as_deref()).await {
             Ok(response) => response,
             Err(err) => {
                 if attempt == MAX_ATTEMPTS {
@@ -553,18 +516,14 @@ async fn download_file_single(
             let _ = fs::remove_file(&tmp_path);
             let _ = fs::remove_file(&partial_metadata_path);
             if attempt == MAX_ATTEMPTS {
-                return Err(Error::Protocol(
-                    "server resumed from the wrong offset".to_string(),
-                ));
+                return Err(Error::Protocol("server resumed from the wrong offset".to_string()));
             }
             retry_count = retry_count.saturating_add(1);
             continue;
         }
         let resume_from = if append { resume_from } else { 0 };
         let response_metadata = response_metadata(&response);
-        if let Err(error) =
-            validate_reported_size(content_total(&response, resume_from), expected_size)
-        {
+        if let Err(error) = validate_reported_size(content_total(&response, resume_from), expected_size) {
             cleanup_range_download(destination);
             return Err(error);
         }
@@ -715,8 +674,7 @@ async fn download_file_ranged(
     let tmp_path = tmp_path_for(destination);
     let range_metadata_path = range_metadata_path_for(destination);
     let file_started_at = Instant::now();
-    let range_metadata =
-        prepare_range_download_metadata(target, destination, total, response_metadata.clone())?;
+    let range_metadata = prepare_range_download_metadata(target, destination, total, response_metadata.clone())?;
 
     let file = OpenOptions::new()
         .create(true)
@@ -730,11 +688,7 @@ async fn download_file_ranged(
         .ranges
         .iter()
         .map(|range| RangePartState {
-            downloaded_bytes: if range.complete {
-                range_download_len(*range)
-            } else {
-                0
-            },
+            downloaded_bytes: if range.complete { range_download_len(*range) } else { 0 },
             network_downloaded_bytes: 0,
             retry_count: 0,
         })
@@ -804,10 +758,7 @@ async fn download_file_ranged(
         reason = "A panic unwinds the download; its local state is not reused"
     )]
     let states = range_states.lock().expect("range state lock");
-    let network_downloaded_bytes = states
-        .iter()
-        .map(|state| state.network_downloaded_bytes)
-        .sum::<u64>();
+    let network_downloaded_bytes = states.iter().map(|state| state.network_downloaded_bytes).sum::<u64>();
     let retry_count = states
         .iter()
         .map(|state| state.retry_count)
@@ -847,24 +798,18 @@ impl RangeDownloadContext<'_, '_> {
             }
             self.emit_progress();
 
-            let mut response = match request_model_range(
-                self.client,
-                &self.target.url,
-                range,
-                self.response_metadata,
-            )
-            .await
-            {
-                Ok(response) => response,
-                Err(err) => {
-                    if attempt == MAX_ATTEMPTS {
-                        return Err(err);
+            let mut response =
+                match request_model_range(self.client, &self.target.url, range, self.response_metadata).await {
+                    Ok(response) => response,
+                    Err(err) => {
+                        if attempt == MAX_ATTEMPTS {
+                            return Err(err);
+                        }
+                        self.increment_retry(part_index);
+                        self.emit_progress();
+                        continue;
                     }
-                    self.increment_retry(part_index);
-                    self.emit_progress();
-                    continue;
-                }
-            };
+                };
 
             if response.status() != StatusCode::PARTIAL_CONTENT {
                 let error = Error::Http(response.status().as_u16());
@@ -908,9 +853,7 @@ impl RangeDownloadContext<'_, '_> {
 
                 let chunk_len = chunk.len() as u64;
                 if chunk_len > range_len - downloaded_in_range {
-                    return Err(Error::Protocol(
-                        "received more bytes than requested".to_string(),
-                    ));
+                    return Err(Error::Protocol("received more bytes than requested".to_string()));
                 }
 
                 write_all_at(file, chunk.as_ref(), range.start + downloaded_in_range)?;
@@ -924,8 +867,7 @@ impl RangeDownloadContext<'_, '_> {
                     let mut states = self.range_states.lock().expect("range state lock");
                     if let Some(state) = states.get_mut(part_index) {
                         state.downloaded_bytes = downloaded_in_range;
-                        state.network_downloaded_bytes =
-                            state.network_downloaded_bytes.saturating_add(chunk_len);
+                        state.network_downloaded_bytes = state.network_downloaded_bytes.saturating_add(chunk_len);
                     }
                 }
 
@@ -981,10 +923,7 @@ impl RangeDownloadContext<'_, '_> {
             .map(|state| state.downloaded_bytes)
             .sum::<u64>()
             .min(self.total);
-        let network_downloaded_bytes = states
-            .iter()
-            .map(|state| state.network_downloaded_bytes)
-            .sum::<u64>();
+        let network_downloaded_bytes = states.iter().map(|state| state.network_downloaded_bytes).sum::<u64>();
         let retry_count = states
             .iter()
             .map(|state| state.retry_count)
@@ -1029,12 +968,7 @@ impl RangeDownloadContext<'_, '_> {
     }
 }
 
-async fn request_file(
-    client: &Client,
-    url: &str,
-    resume_from: u64,
-    if_range: Option<&str>,
-) -> Result<Response, Error> {
+async fn request_file(client: &Client, url: &str, resume_from: u64, if_range: Option<&str>) -> Result<Response, Error> {
     let mut request = client.get(url);
     if resume_from > 0
         && let Some(if_range) = if_range
@@ -1043,10 +977,7 @@ async fn request_file(
             .header(RANGE, format!("bytes={resume_from}-"))
             .header(IF_RANGE, if_range);
     }
-    request
-        .send()
-        .await
-        .map_err(|err| Error::Network(err.to_string()))
+    request.send().await.map_err(|err| Error::Network(err.to_string()))
 }
 
 async fn request_model_range(
@@ -1061,10 +992,7 @@ async fn request_model_range(
     if let Some(if_range) = if_range_header_value(response_metadata) {
         request = request.header(IF_RANGE, if_range);
     }
-    request
-        .send()
-        .await
-        .map_err(|err| Error::Network(err.to_string()))
+    request.send().await.map_err(|err| Error::Network(err.to_string()))
 }
 
 async fn fetch_download_probe(client: &Client, url: &str) -> DownloadProbe {
@@ -1075,18 +1003,15 @@ async fn fetch_download_probe(client: &Client, url: &str) -> DownloadProbe {
     if !response.status().is_success() {
         return DownloadProbe::default();
     }
-    let content_length = response
-        .content_length()
-        .filter(|value| *value > 0)
-        .or_else(|| {
-            // HEAD responses have no body, so reqwest can report length 0.
-            response
-                .headers()
-                .get("Content-Length")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse().ok())
-                .filter(|value| *value > 0)
-        });
+    let content_length = response.content_length().filter(|value| *value > 0).or_else(|| {
+        // HEAD responses have no body, so reqwest can report length 0.
+        response
+            .headers()
+            .get("Content-Length")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
+            .filter(|value| *value > 0)
+    });
     let supports_ranges = response
         .headers()
         .get(ACCEPT_RANGES)
@@ -1125,13 +1050,7 @@ fn prepare_range_download_metadata(
     if tmp_path.exists()
         && let Some(metadata) = read_range_download_metadata(destination)
         && file_size(&tmp_path) == Some(total)
-        && range_download_metadata_matches(
-            &metadata,
-            target,
-            total,
-            response_metadata.as_ref(),
-            &ranges,
-        )
+        && range_download_metadata_matches(&metadata, target, total, response_metadata.as_ref(), &ranges)
     {
         return Ok(metadata);
     }
@@ -1141,9 +1060,7 @@ fn prepare_range_download_metadata(
         url: target.url.clone(),
         sha256: target.sha256.clone(),
         size_bytes: total,
-        etag: response_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.etag.clone()),
+        etag: response_metadata.as_ref().and_then(|metadata| metadata.etag.clone()),
         last_modified: response_metadata
             .as_ref()
             .and_then(|metadata| metadata.last_modified.clone()),
@@ -1221,11 +1138,7 @@ fn range_download_len(range: RangeDownloadPartMetadata) -> u64 {
     range.end.saturating_sub(range.start).saturating_add(1)
 }
 
-fn validate_range_response(
-    response: &Response,
-    range: RangeDownloadPartMetadata,
-    total: u64,
-) -> Result<(), Error> {
+fn validate_range_response(response: &Response, range: RangeDownloadPartMetadata, total: u64) -> Result<(), Error> {
     let content_range = response
         .headers()
         .get(CONTENT_RANGE)
@@ -1270,12 +1183,7 @@ fn resumed_content_range_start(response: &Response) -> Option<u64> {
 }
 
 fn if_range_header_value(response_metadata: Option<&ResponseMetadata>) -> Option<String> {
-    response_metadata.and_then(|metadata| {
-        metadata
-            .etag
-            .clone()
-            .or_else(|| metadata.last_modified.clone())
-    })
+    response_metadata.and_then(|metadata| metadata.etag.clone().or_else(|| metadata.last_modified.clone()))
 }
 
 fn content_total(response: &Response, resume_from: u64) -> Option<u64> {
@@ -1309,11 +1217,7 @@ fn parse_content_range(value: &str) -> Option<ContentRange> {
     if end < start {
         return None;
     }
-    let total = if total == "*" {
-        None
-    } else {
-        Some(total.parse().ok()?)
-    };
+    let total = if total == "*" { None } else { Some(total.parse().ok()?) };
 
     Some(ContentRange { start, end, total })
 }
@@ -1334,10 +1238,7 @@ fn emit_progress<F: FnMut(Progress)>(
     file_states: &[FileProgress],
     on_progress: &mut F,
 ) {
-    let downloaded_bytes = file_states
-        .iter()
-        .map(|state| state.downloaded_bytes)
-        .sum::<u64>();
+    let downloaded_bytes = file_states.iter().map(|state| state.downloaded_bytes).sum::<u64>();
     let file_state = match &phase {
         ProgressPhase::File { index, .. } => file_states.get(*index).copied(),
         _ => None,
@@ -1345,19 +1246,14 @@ fn emit_progress<F: FnMut(Progress)>(
     let total_bytes = match phase {
         ProgressPhase::Complete => total_bytes.or(Some(downloaded_bytes)),
         _ => total_bytes.or_else(|| {
-            let total = file_states
-                .iter()
-                .filter_map(|state| state.total_bytes)
-                .sum::<u64>();
+            let total = file_states.iter().filter_map(|state| state.total_bytes).sum::<u64>();
             (total > 0).then_some(total)
         }),
     };
 
     let (label, file_complete) = match phase {
         ProgressPhase::Preparing => ("Preparing downloads", false),
-        ProgressPhase::File {
-            label, complete, ..
-        } => (label, complete),
+        ProgressPhase::File { label, complete, .. } => (label, complete),
         ProgressPhase::Complete => ("Complete", false),
     };
 
@@ -1366,9 +1262,7 @@ fn emit_progress<F: FnMut(Progress)>(
         downloaded_bytes,
         total_bytes,
         file_downloaded_bytes: file_state.map(|state| state.downloaded_bytes).unwrap_or(0),
-        file_elapsed_ms: file_state
-            .map(|state| duration_ms(state.elapsed))
-            .unwrap_or(0),
+        file_elapsed_ms: file_state.map(|state| duration_ms(state.elapsed)).unwrap_or(0),
         file_bytes_per_second: file_state
             .map(|state| bytes_per_second(state.network_downloaded_bytes, state.elapsed))
             .unwrap_or(0.0),
@@ -1383,18 +1277,12 @@ fn duration_ms(duration: Duration) -> u64 {
 
 fn bytes_per_second(bytes: u64, elapsed: Duration) -> f64 {
     let seconds = elapsed.as_secs_f64();
-    if seconds > 0.0 {
-        bytes as f64 / seconds
-    } else {
-        0.0
-    }
+    if seconds > 0.0 { bytes as f64 / seconds } else { 0.0 }
 }
 
 async fn prepare_cached_download(target: &DownloadTarget, destination: &Path) -> bool {
     if file_size(destination) != Some(target.expected_size)
-        || check_sha256(destination, &target.sha256, &target.label)
-            .await
-            .is_err()
+        || check_sha256(destination, &target.sha256, &target.label).await.is_err()
     {
         return false;
     }
@@ -1422,10 +1310,7 @@ fn read_range_download_metadata(path: &Path) -> Option<RangeDownloadMetadata> {
     serde_json::from_str(&text).ok()
 }
 
-fn write_range_download_metadata(
-    path: &Path,
-    metadata: &RangeDownloadMetadata,
-) -> Result<(), Error> {
+fn write_range_download_metadata(path: &Path, metadata: &RangeDownloadMetadata) -> Result<(), Error> {
     let text = serde_json::to_string_pretty(metadata)?;
     fs::write(path, text)?;
     Ok(())
@@ -1517,12 +1402,7 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn existing_download_bytes(
-    target: &DownloadTarget,
-    destination: &Path,
-    probe: &DownloadProbe,
-    cached: bool,
-) -> u64 {
+fn existing_download_bytes(target: &DownloadTarget, destination: &Path, probe: &DownloadProbe, cached: bool) -> u64 {
     if cached {
         return file_size(destination).unwrap_or(0);
     }
@@ -1532,20 +1412,11 @@ fn existing_download_bytes(
 
     if range_metadata_path_for(destination).exists() {
         let total = target.expected_size;
-        if probe
-            .content_length
-            .is_none_or(|reported| reported == total)
-        {
+        if probe.content_length.is_none_or(|reported| reported == total) {
             let ranges = range_download_parts(total, RANGE_DOWNLOAD_CONCURRENCY);
             if let Some(metadata) = read_range_download_metadata(destination)
                 && file_size(&tmp_path_for(destination)) == Some(total)
-                && range_download_metadata_matches(
-                    &metadata,
-                    target,
-                    total,
-                    probe.response_metadata.as_ref(),
-                    &ranges,
-                )
+                && range_download_metadata_matches(&metadata, target, total, probe.response_metadata.as_ref(), &ranges)
             {
                 return metadata
                     .ranges
@@ -1579,10 +1450,7 @@ fn write_all_at(file: &File, mut bytes: &[u8], mut offset: u64) -> std::io::Resu
     while !bytes.is_empty() {
         let written = file.write_at(bytes, offset)?;
         if written == 0 {
-            return Err(std::io::Error::new(
-                ErrorKind::WriteZero,
-                "failed to write range bytes",
-            ));
+            return Err(std::io::Error::new(ErrorKind::WriteZero, "failed to write range bytes"));
         }
         offset = offset.saturating_add(written as u64);
         bytes = &bytes[written..];
@@ -1598,10 +1466,7 @@ fn write_all_at(file: &File, mut bytes: &[u8], mut offset: u64) -> std::io::Resu
     while !bytes.is_empty() {
         let written = file.seek_write(bytes, offset)?;
         if written == 0 {
-            return Err(std::io::Error::new(
-                ErrorKind::WriteZero,
-                "failed to write range bytes",
-            ));
+            return Err(std::io::Error::new(ErrorKind::WriteZero, "failed to write range bytes"));
         }
         offset = offset.saturating_add(written as u64);
         bytes = &bytes[written..];
@@ -1637,9 +1502,7 @@ mod tests {
         if is_cancelled {
             cancellation.cancel();
         }
-        Downloader::new()?
-            .download(targets, on_progress, cancellation)
-            .await
+        Downloader::new()?.download(targets, on_progress, cancellation).await
     }
 
     #[test]
@@ -1671,13 +1534,7 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(
-            ranges
-                .iter()
-                .map(|range| range_download_len(*range))
-                .sum::<u64>(),
-            10
-        );
+        assert_eq!(ranges.iter().map(|range| range_download_len(*range)).sum::<u64>(), 10);
     }
 
     #[test]
@@ -1724,9 +1581,7 @@ mod tests {
         let running = Arc::new(AtomicBool::new(true));
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
-        listener
-            .set_nonblocking(true)
-            .expect("configure test server");
+        listener.set_nonblocking(true).expect("configure test server");
         let address = listener.local_addr().expect("test server address");
         let server = {
             let bytes = Arc::clone(&bytes);
@@ -1744,13 +1599,7 @@ mod tests {
                             let range_get_count = Arc::clone(&range_get_count);
                             let full_get_count = Arc::clone(&full_get_count);
                             thread::spawn(move || {
-                                handle_range_test_request(
-                                    stream,
-                                    bytes,
-                                    head_count,
-                                    range_get_count,
-                                    full_get_count,
-                                );
+                                handle_range_test_request(stream, bytes, head_count, range_get_count, full_get_count);
                             });
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1784,10 +1633,7 @@ mod tests {
         server.join().expect("join test server");
 
         result.expect("range download succeeds");
-        assert_eq!(
-            fs::read(&destination).expect("read downloaded file"),
-            *bytes
-        );
+        assert_eq!(fs::read(&destination).expect("read downloaded file"), *bytes);
         assert_eq!(head_count.load(Ordering::SeqCst), 1);
         assert_eq!(
             range_get_count.load(Ordering::SeqCst),
@@ -1831,10 +1677,7 @@ mod tests {
         .await;
 
         result.expect("single-stream download succeeds");
-        assert_eq!(
-            fs::read(&destination).expect("read downloaded file"),
-            *bytes
-        );
+        assert_eq!(fs::read(&destination).expect("read downloaded file"), *bytes);
         assert_eq!(get_count.load(Ordering::SeqCst), 1);
 
         let _ = fs::remove_dir_all(test_dir);
@@ -1960,10 +1803,7 @@ mod tests {
         .await
         .expect("headerless download succeeds");
 
-        assert_eq!(
-            fs::read(&destination).expect("read downloaded file"),
-            *bytes
-        );
+        assert_eq!(fs::read(&destination).expect("read downloaded file"), *bytes);
         assert_eq!(get_count.load(Ordering::SeqCst), 1);
 
         let _ = fs::remove_dir_all(test_dir);
@@ -2054,8 +1894,7 @@ mod tests {
         download(vec![target.clone()], |_| {}, false)
             .await
             .expect("first download succeeds");
-        let requests_after_first =
-            head_count.load(Ordering::SeqCst) + range_get_count.load(Ordering::SeqCst);
+        let requests_after_first = head_count.load(Ordering::SeqCst) + range_get_count.load(Ordering::SeqCst);
         assert!(requests_after_first > 0);
 
         download(vec![target], |_| {}, false)
@@ -2198,14 +2037,9 @@ mod tests {
         )
         .expect("write partial sidecar");
 
-        download(vec![target], |_| {}, false)
-            .await
-            .expect("resume succeeds");
+        download(vec![target], |_| {}, false).await.expect("resume succeeds");
 
-        assert_eq!(
-            fs::read(&destination).expect("read downloaded file"),
-            *bytes
-        );
+        assert_eq!(fs::read(&destination).expect("read downloaded file"), *bytes);
         assert_eq!(
             range_get_count.load(Ordering::SeqCst),
             1,
@@ -2261,14 +2095,9 @@ mod tests {
         )
         .expect("write stale partial sidecar");
 
-        download(vec![target], |_| {}, false)
-            .await
-            .expect("restart succeeds");
+        download(vec![target], |_| {}, false).await.expect("restart succeeds");
 
-        assert_eq!(
-            fs::read(&destination).expect("read downloaded file"),
-            *bytes
-        );
+        assert_eq!(fs::read(&destination).expect("read downloaded file"), *bytes);
         assert_eq!(
             full_get_count.load(Ordering::SeqCst),
             1,
@@ -2308,10 +2137,7 @@ mod tests {
             .await
             .expect("fresh download succeeds");
 
-        assert_eq!(
-            fs::read(&destination).expect("read downloaded file"),
-            *bytes
-        );
+        assert_eq!(fs::read(&destination).expect("read downloaded file"), *bytes);
         assert_eq!(
             get_count.load(Ordering::SeqCst),
             1,
@@ -2482,11 +2308,7 @@ mod tests {
         let task = tokio::spawn({
             let token = cancellation.clone();
             let target = target.clone();
-            async move {
-                Downloader::new()?
-                    .download(vec![target], |_| {}, token)
-                    .await
-            }
+            async move { Downloader::new()?.download(vec![target], |_| {}, token).await }
         });
         tokio::time::timeout(Duration::from_secs(5), async {
             while file_size(&tmp).unwrap_or(0) == 0 {
@@ -2571,10 +2393,7 @@ mod tests {
         )
         .await
         .expect("sha-pinned download succeeds");
-        assert_eq!(
-            fs::read(&destination).expect("read downloaded file"),
-            *bytes
-        );
+        assert_eq!(fs::read(&destination).expect("read downloaded file"), *bytes);
 
         let _ = fs::remove_dir_all(test_dir);
     }
@@ -2655,10 +2474,7 @@ mod tests {
         assert!(result.is_err());
         assert!(!destination.exists());
         assert!(!tmp_path_for(&destination).exists());
-        assert_eq!(
-            range_get_count.load(Ordering::SeqCst),
-            RANGE_DOWNLOAD_CONCURRENCY
-        );
+        assert_eq!(range_get_count.load(Ordering::SeqCst), RANGE_DOWNLOAD_CONCURRENCY);
         assert_eq!(full_get_count.load(Ordering::SeqCst), 0);
 
         let _ = fs::remove_dir_all(test_dir);
@@ -2695,13 +2511,7 @@ mod tests {
 
     #[tokio::test]
     async fn recoverable_http_failures_still_download() {
-        for (ranged, status) in [
-            (false, 429),
-            (false, 500),
-            (true, 200),
-            (true, 403),
-            (true, 416),
-        ] {
+        for (ranged, status) in [(false, 429), (false, 500), (true, 200), (true, 403), (true, 416)] {
             let bytes = Arc::new(sample_bytes(MIN_RANGE_DOWNLOAD_BYTES as usize));
             let full_gets = Arc::new(AtomicUsize::new(0));
             let server = {
@@ -2712,11 +2522,7 @@ mod tests {
                         return;
                     };
                     if request.line.starts_with("HEAD ") {
-                        let ranges = if ranged {
-                            "Accept-Ranges: bytes\r\n"
-                        } else {
-                            ""
-                        };
+                        let ranges = if ranged { "Accept-Ranges: bytes\r\n" } else { "" };
                         let response = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{ranges}Connection: close\r\n\r\n",
                             bytes.len()
@@ -2724,12 +2530,9 @@ mod tests {
                         let _ = stream.write_all(response.as_bytes());
                         return;
                     }
-                    if request.range.is_some()
-                        || (!ranged && full_gets.fetch_add(1, Ordering::SeqCst) == 0)
-                    {
-                        let response = format!(
-                            "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        );
+                    if request.range.is_some() || (!ranged && full_gets.fetch_add(1, Ordering::SeqCst) == 0) {
+                        let response =
+                            format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         let _ = stream.write_all(response.as_bytes());
                         return;
                     }
@@ -2779,9 +2582,7 @@ mod tests {
                 let path = request.line.split_whitespace().nth(1).unwrap();
                 (path[1..].parse::<u16>().unwrap(), 0)
             };
-            let response = format!(
-                "HTTP/1.1 {status} Test\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
-            );
+            let response = format!("HTTP/1.1 {status} Test\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n");
             let _ = stream.write_all(response.as_bytes());
         });
 
@@ -2815,10 +2616,7 @@ mod tests {
         }
     }
 
-    async fn http_failure_requests(
-        status: u16,
-        ranged: bool,
-    ) -> std::collections::HashMap<Option<String>, usize> {
+    async fn http_failure_requests(status: u16, ranged: bool) -> std::collections::HashMap<Option<String>, usize> {
         let requests = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let server = {
             let requests = Arc::clone(&requests);
@@ -2827,19 +2625,13 @@ mod tests {
                     return;
                 };
                 let response = if request.line.starts_with("HEAD ") {
-                    let ranges = if ranged {
-                        "Accept-Ranges: bytes\r\n"
-                    } else {
-                        ""
-                    };
+                    let ranges = if ranged { "Accept-Ranges: bytes\r\n" } else { "" };
                     format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {MIN_RANGE_DOWNLOAD_BYTES}\r\n{ranges}Connection: close\r\n\r\n"
                     )
                 } else {
                     *requests.lock().unwrap().entry(request.range).or_insert(0) += 1;
-                    format!(
-                        "HTTP/1.1 {status} Failure\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    )
+                    format!("HTTP/1.1 {status} Failure\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 };
                 let _ = stream.write_all(response.as_bytes());
             })
@@ -2939,9 +2731,7 @@ mod tests {
     impl TestServer {
         fn spawn(handler: impl Fn(TcpStream) + Send + Sync + 'static) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
-            listener
-                .set_nonblocking(true)
-                .expect("configure test server");
+            listener.set_nonblocking(true).expect("configure test server");
             let address = listener.local_addr().expect("test server address");
             let running = Arc::new(AtomicBool::new(true));
             let handler: Arc<dyn Fn(TcpStream) + Send + Sync> = Arc::new(handler);
@@ -2985,11 +2775,7 @@ mod tests {
         }
     }
 
-    fn handle_no_range_test_request(
-        mut stream: TcpStream,
-        bytes: Arc<Vec<u8>>,
-        get_count: Arc<AtomicUsize>,
-    ) {
+    fn handle_no_range_test_request(mut stream: TcpStream, bytes: Arc<Vec<u8>>, get_count: Arc<AtomicUsize>) {
         let Some(request) = read_test_request(&stream) else {
             return;
         };
@@ -3006,11 +2792,7 @@ mod tests {
         let _ = stream.write_all(bytes.as_slice());
     }
 
-    fn handle_headerless_test_request(
-        mut stream: TcpStream,
-        bytes: Arc<Vec<u8>>,
-        get_count: Arc<AtomicUsize>,
-    ) {
+    fn handle_headerless_test_request(mut stream: TcpStream, bytes: Arc<Vec<u8>>, get_count: Arc<AtomicUsize>) {
         let Some(request) = read_test_request(&stream) else {
             return;
         };
@@ -3022,11 +2804,7 @@ mod tests {
         let _ = stream.write_all(bytes.as_slice());
     }
 
-    fn handle_stalled_test_request(
-        mut stream: TcpStream,
-        bytes: Arc<Vec<u8>>,
-        release: Arc<AtomicBool>,
-    ) {
+    fn handle_stalled_test_request(mut stream: TcpStream, bytes: Arc<Vec<u8>>, release: Arc<AtomicBool>) {
         let Some(request) = read_test_request(&stream) else {
             return;
         };
@@ -3068,15 +2846,10 @@ mod tests {
             return;
         }
 
-        let resume_allowed = request
-            .if_range
-            .as_deref()
-            .is_none_or(|value| value == "\"test-etag\"");
+        let resume_allowed = request.if_range.as_deref().is_none_or(|value| value == "\"test-etag\"");
         if let Some(range_header) = request.range.filter(|_| resume_allowed) {
-            let Some((start, end)) = parse_test_range_header(&range_header, bytes.len() as u64)
-            else {
-                let _ = stream
-                    .write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nConnection: close\r\n\r\n");
+            let Some((start, end)) = parse_test_range_header(&range_header, bytes.len() as u64) else {
+                let _ = stream.write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nConnection: close\r\n\r\n");
                 return;
             };
             range_get_count.fetch_add(1, Ordering::SeqCst);

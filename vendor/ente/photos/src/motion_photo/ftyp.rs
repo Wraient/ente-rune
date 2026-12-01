@@ -6,14 +6,11 @@ const FTYP_BOX_MIN_SIZE: u32 = 8;
 const FTYP_BOX_MAX_SIZE: u32 = 1024;
 
 const KNOWN_VIDEO_BRANDS: &[[u8; 4]] = &[
-    *b"isom", *b"iso2", *b"iso5", *b"iso6", *b"mp41", *b"mp42", *b"mp71", *b"M4V ", *b"M4VP",
-    *b"avc1", *b"mmp4", *b"3gp4", *b"3gp5", *b"3gp6", *b"qt  ", *b"MSNV", *b"dash", *b"f4v ",
+    *b"isom", *b"iso2", *b"iso5", *b"iso6", *b"mp41", *b"mp42", *b"mp71", *b"M4V ", *b"M4VP", *b"avc1", *b"mmp4",
+    *b"3gp4", *b"3gp5", *b"3gp6", *b"qt  ", *b"MSNV", *b"dash", *b"f4v ",
 ];
 
-pub(super) fn find_largest_ftyp_segment<R: Read>(
-    mut reader: R,
-    size: usize,
-) -> io::Result<Option<VideoIndex>> {
+pub(super) fn find_largest_ftyp_segment<R: Read>(mut reader: R, size: usize) -> io::Result<Option<VideoIndex>> {
     const OVERLAP: usize = 11;
     let mut buffer = vec![0; BUFFER_SIZE + OVERLAP];
     let mut carried = 0;
@@ -34,9 +31,7 @@ pub(super) fn find_largest_ftyp_segment<R: Read>(
             let box_size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
             if start == 0
                 || !(FTYP_BOX_MIN_SIZE..=FTYP_BOX_MAX_SIZE).contains(&box_size)
-                || !KNOWN_VIDEO_BRANDS
-                    .iter()
-                    .any(|brand| header[8..12] == *brand)
+                || !KNOWN_VIDEO_BRANDS.iter().any(|brand| header[8..12] == *brand)
             {
                 continue;
             }
@@ -57,10 +52,7 @@ pub(super) fn find_largest_ftyp_segment<R: Read>(
 }
 
 fn keep_largest(best: &mut Option<VideoIndex>, start: usize, end: usize) {
-    if best
-        .as_ref()
-        .is_none_or(|index| end - start > index.end - index.start)
-    {
+    if best.as_ref().is_none_or(|index| end - start > index.end - index.start) {
         *best = Some(VideoIndex { start, end });
     }
 }
@@ -103,10 +95,7 @@ mod tests {
         }
         let length = BUFFER_SIZE * 3 + 7;
         let mut reader = ShortReads(Cursor::new(vec![0; length]));
-        assert_eq!(
-            find_largest_ftyp_segment(&mut reader, length).unwrap(),
-            None
-        );
+        assert_eq!(find_largest_ftyp_segment(&mut reader, length).unwrap(), None);
         assert_eq!(reader.0.position(), length as u64);
         let error = find_largest_ftyp_segment(Cursor::new([0; 12]), 13).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);

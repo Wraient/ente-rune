@@ -78,10 +78,7 @@ impl fmt::Debug for AuthResponse {
         f.debug_struct("AuthResponse")
             .field("id", &self.id)
             .field("has_key_attributes", &self.key_attributes.is_some())
-            .field(
-                "encrypted_token",
-                &self.encrypted_token.as_ref().map(|_| "[REDACTED]"),
-            )
+            .field("encrypted_token", &self.encrypted_token.as_ref().map(|_| "[REDACTED]"))
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
             .field(
                 "two_factor_session_id",
@@ -106,11 +103,7 @@ impl AuthResponse {
         self.two_factor_session_id
             .as_ref()
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                self.two_factor_session_id_v2
-                    .as_ref()
-                    .filter(|s| !s.is_empty())
-            })
+            .or_else(|| self.two_factor_session_id_v2.as_ref().filter(|s| !s.is_empty()))
     }
 
     pub fn is_mfa_required(&self) -> bool {
@@ -118,9 +111,7 @@ impl AuthResponse {
     }
 
     pub fn is_passkey_required(&self) -> bool {
-        self.passkey_session_id
-            .as_ref()
-            .is_some_and(|s| !s.is_empty())
+        self.passkey_session_id.as_ref().is_some_and(|s| !s.is_empty())
     }
 }
 
@@ -419,9 +410,7 @@ pub struct AccountsTokenResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AuthResponse, ConfigurePasskeyRecoveryRequest, RemoveTwoFactorRequest, TwoFactorType,
-    };
+    use super::{AuthResponse, ConfigurePasskeyRecoveryRequest, RemoveTwoFactorRequest, TwoFactorType};
 
     #[test]
     fn recovery_requests_redact_authentication_material_in_debug_output() {
@@ -450,9 +439,7 @@ mod tests {
 
     #[test]
     fn auth_response_requires_accounts_url_for_passkey() {
-        let error =
-            serde_json::from_str::<AuthResponse>(r#"{"id":1,"passkeySessionID":"session"}"#)
-                .unwrap_err();
+        let error = serde_json::from_str::<AuthResponse>(r#"{"id":1,"passkeySessionID":"session"}"#).unwrap_err();
 
         assert!(error.to_string().contains("accountsUrl is required"));
     }

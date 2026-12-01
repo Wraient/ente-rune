@@ -16,11 +16,7 @@ pub(crate) fn deletion_challenge(plaintext: &str) -> Result<&str> {
         .ok_or_else(|| Error::Protocol("Invalid deletion challenge".into()))
 }
 
-pub(crate) fn recovery_proof(
-    secret: &str,
-    factor: TwoFactorType,
-    session_id: &str,
-) -> Result<String> {
+pub(crate) fn recovery_proof(secret: &str, factor: TwoFactorType, session_id: &str) -> Result<String> {
     let factor = match factor {
         TwoFactorType::Totp => "totp",
         TwoFactorType::Passkey => "passkey",
@@ -51,11 +47,7 @@ mod tests {
     #[test]
     fn deletion_challenge_requires_non_empty_prefix() {
         assert_eq!(deletion_challenge("delete-jwtjwt").unwrap(), "jwt");
-        for plaintext in [
-            "jwt",
-            "delete-jwt",
-            &format!("auth-token{}", "a".repeat(32)),
-        ] {
+        for plaintext in ["jwt", "delete-jwt", &format!("auth-token{}", "a".repeat(32))] {
             assert!(deletion_challenge(plaintext).is_err());
         }
     }

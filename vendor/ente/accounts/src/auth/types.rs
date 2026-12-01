@@ -51,10 +51,7 @@ impl fmt::Debug for KeyAttributes {
             )
             .field(
                 "master_key_decryption_nonce",
-                &self
-                    .master_key_decryption_nonce
-                    .as_ref()
-                    .map(|_| "[REDACTED]"),
+                &self.master_key_decryption_nonce.as_ref().map(|_| "[REDACTED]"),
             )
             .field(
                 "recovery_key_encrypted_with_master_key",
@@ -65,10 +62,7 @@ impl fmt::Debug for KeyAttributes {
             )
             .field(
                 "recovery_key_decryption_nonce",
-                &self
-                    .recovery_key_decryption_nonce
-                    .as_ref()
-                    .map(|_| "[REDACTED]"),
+                &self.recovery_key_decryption_nonce.as_ref().map(|_| "[REDACTED]"),
             )
             .finish()
     }

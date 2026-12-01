@@ -32,10 +32,7 @@ pub fn matches(store: &MlStore, queries: &[DiscoverQuery]) -> Result<Vec<Vec<i64
 }
 
 fn clip_query(query: &DiscoverQuery) -> Option<ClipQuery> {
-    let Some((_, embedding)) = QUERY_EMBEDDINGS
-        .iter()
-        .find(|(text, _)| *text == query.query)
-    else {
+    let Some((_, embedding)) = QUERY_EMBEDDINGS.iter().find(|(text, _)| *text == query.query) else {
         log::warn!("no Discover text embedding for {:?}", query.query);
         return None;
     };
@@ -51,10 +48,7 @@ fn unit(embedding: &TextEmbedding) -> Vec<f32> {
         .map(|&value| f32::from(value).powi(2))
         .sum::<f32>()
         .sqrt();
-    embedding
-        .iter()
-        .map(|&value| f32::from(value) / norm)
-        .collect()
+    embedding.iter().map(|&value| f32::from(value) / norm).collect()
 }
 
 fn index_matches(store: &MlStore, queries: &[ClipQuery]) -> Result<Option<Vec<Vec<i64>>>> {
@@ -84,12 +78,7 @@ fn scan_matches(store: &MlStore, queries: &[ClipQuery]) -> Result<Vec<Vec<i64>>>
     Ok(store
         .scan_clip_similarities(queries)?
         .into_iter()
-        .map(|similarities| {
-            similarities
-                .into_iter()
-                .map(|similarity| similarity.file_id)
-                .collect()
-        })
+        .map(|similarities| similarities.into_iter().map(|similarity| similarity.file_id).collect())
         .collect())
 }
 
@@ -128,20 +117,8 @@ mod tests {
         let prompt = unit(embedding);
         let other = unit(&QUERY_EMBEDDINGS[1].1);
         let overlap: f32 = prompt.iter().zip(&other).map(|(a, b)| a * b).sum();
-        let orthogonal = normalized(
-            other
-                .iter()
-                .zip(&prompt)
-                .map(|(o, p)| o - overlap * p)
-                .collect(),
-        );
-        let between = normalized(
-            prompt
-                .iter()
-                .zip(&orthogonal)
-                .map(|(p, o)| 0.6 * p + 0.8 * o)
-                .collect(),
-        );
+        let orthogonal = normalized(other.iter().zip(&prompt).map(|(o, p)| o - overlap * p).collect());
+        let between = normalized(prompt.iter().zip(&orthogonal).map(|(p, o)| 0.6 * p + 0.8 * o).collect());
         (
             text.to_string(),
             vec![clip(1, orthogonal), clip(2, between), clip(3, prompt)],
@@ -201,10 +178,8 @@ mod tests {
 
     #[test]
     fn every_bundled_discover_prompt_has_an_embedding() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../mobile/apps/photos/assets/discover.json");
-        let prompts: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../mobile/apps/photos/assets/discover.json");
+        let prompts: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let bundled: HashSet<&str> = prompts["prompts"]
             .as_array()
             .unwrap()

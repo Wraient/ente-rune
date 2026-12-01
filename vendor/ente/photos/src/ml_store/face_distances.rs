@@ -45,12 +45,7 @@ impl MlStore {
     ) -> Result<Vec<Vec<MedianSuggestion>>> {
         let cluster_ids: HashSet<String> = queries
             .iter()
-            .flat_map(|query| {
-                query
-                    .person_cluster_ids
-                    .iter()
-                    .chain(&query.candidate_cluster_ids)
-            })
+            .flat_map(|query| query.person_cluster_ids.iter().chain(&query.candidate_cluster_ids))
             .cloned()
             .collect();
         let face_ids_by_cluster = self.db.get_cluster_to_indexed_face_ids(&cluster_ids)?;
@@ -92,10 +87,7 @@ impl MlStore {
         Ok(suggestions)
     }
 
-    pub fn distances_to_person_averages(
-        &self,
-        requests: &[PersonFaces],
-    ) -> Result<Vec<Option<Vec<FaceDistance>>>> {
+    pub fn distances_to_person_averages(&self, requests: &[PersonFaces]) -> Result<Vec<Option<Vec<FaceDistance>>>> {
         let mut averages: HashMap<&str, Option<Vec<f32>>> = HashMap::new();
         let mut distances = Vec::with_capacity(requests.len());
         for request in requests {
@@ -118,10 +110,7 @@ impl MlStore {
         cluster_id: &str,
         person_ids: &HashSet<String>,
     ) -> Result<HashMap<String, f64>> {
-        let Some(average) = self
-            .cluster_centroids(&[cluster_id.to_owned()])?
-            .remove(cluster_id)
-        else {
+        let Some(average) = self.cluster_centroids(&[cluster_id.to_owned()])?.remove(cluster_id) else {
             return Ok(HashMap::new());
         };
         let mut cluster_to_person = self.db.get_cluster_id_to_person_id()?;
@@ -142,15 +131,8 @@ impl MlStore {
         Ok(similarities)
     }
 
-    fn sample_embeddings(
-        &self,
-        face_ids: Vec<&String>,
-        sample_size: usize,
-    ) -> Result<Vec<Vec<f32>>> {
-        let sampled: Vec<String> = random_sample(face_ids, sample_size)
-            .into_iter()
-            .cloned()
-            .collect();
+    fn sample_embeddings(&self, face_ids: Vec<&String>, sample_size: usize) -> Result<Vec<Vec<f32>>> {
+        let sampled: Vec<String> = random_sample(face_ids, sample_size).into_iter().cloned().collect();
         Ok(self
             .db
             .get_face_embedding_rows_for_faces(&sampled)?
@@ -160,11 +142,7 @@ impl MlStore {
     }
 
     fn person_average(&self, person_id: &str) -> Result<Option<Vec<f32>>> {
-        let mut cluster_ids: Vec<String> = self
-            .db
-            .get_person_cluster_ids(person_id)?
-            .into_iter()
-            .collect();
+        let mut cluster_ids: Vec<String> = self.db.get_person_cluster_ids(person_id)?.into_iter().collect();
         cluster_ids.sort_unstable();
         let summaries = self.db.get_cluster_to_cluster_summary(&cluster_ids)?;
         let centroids: Vec<(Vec<f32>, i64)> = cluster_ids
@@ -214,11 +192,7 @@ fn random_sample<T>(mut items: Vec<T>, sample_size: usize) -> Vec<T> {
 fn median_distance(person_sample: &[Vec<f32>], candidate_sample: &[Vec<f32>]) -> Option<f64> {
     let mut distances: Vec<f64> = candidate_sample
         .iter()
-        .flat_map(|candidate| {
-            person_sample
-                .iter()
-                .map(move |person| distance(person, candidate))
-        })
+        .flat_map(|candidate| person_sample.iter().map(move |person| distance(person, candidate)))
         .collect();
     if distances.is_empty() {
         return None;
@@ -232,9 +206,7 @@ fn median_distance(person_sample: &[Vec<f32>], candidate_sample: &[Vec<f32>]) ->
 mod tests {
     use std::collections::{HashMap, HashSet};
 
-    use super::{
-        FaceDistance, MedianQuery, MedianSuggestion, PersonFaces, median_distance, random_sample,
-    };
+    use super::{FaceDistance, MedianQuery, MedianSuggestion, PersonFaces, median_distance, random_sample};
     use crate::ml_db::ClusterSummary;
     use crate::ml_db::vector_encoding::encode_evector;
     use crate::ml_store::tests::{assign, embedding, face, open, seed};
@@ -254,12 +226,7 @@ mod tests {
     fn vectors(degrees: &[f64]) -> Vec<Vec<f32>> {
         degrees
             .iter()
-            .map(|&degrees| {
-                embedding(degrees)
-                    .into_iter()
-                    .map(|value| value as f32)
-                    .collect()
-            })
+            .map(|&degrees| embedding(degrees).into_iter().map(|value| value as f32).collect())
             .collect()
     }
 
@@ -275,12 +242,7 @@ mod tests {
             .map(|suggestions| {
                 suggestions
                     .into_iter()
-                    .map(
-                        |MedianSuggestion {
-                             cluster_id,
-                             distance,
-                         }| (cluster_id, distance),
-                    )
+                    .map(|MedianSuggestion { cluster_id, distance }| (cluster_id, distance))
                     .collect()
             })
             .collect()
@@ -321,10 +283,7 @@ mod tests {
 
     fn assign_to_person(store: &MlStore, person_id: &str, cluster_ids: &[&str]) {
         for cluster_id in cluster_ids {
-            store
-                .db()
-                .assign_cluster_to_person(person_id, cluster_id)
-                .unwrap();
+            store.db().assign_cluster_to_person(person_id, cluster_id).unwrap();
         }
     }
 
@@ -351,15 +310,9 @@ mod tests {
             .collect()
     }
 
-    fn similarities(
-        store: &MlStore,
-        cluster_id: &str,
-        person_ids: &[&str],
-    ) -> HashMap<String, f64> {
+    fn similarities(store: &MlStore, cluster_id: &str, person_ids: &[&str]) -> HashMap<String, f64> {
         let person_ids = person_ids.iter().map(ToString::to_string).collect();
-        store
-            .max_similarities_to_persons(cluster_id, &person_ids)
-            .unwrap()
+        store.max_similarities_to_persons(cluster_id, &person_ids).unwrap()
     }
 
     fn assert_similarities(actual: &HashMap<String, f64>, expected: &[(&str, f64)]) {
@@ -424,14 +377,7 @@ mod tests {
             ],
         );
 
-        let candidates = [
-            "too_far",
-            "close",
-            "closer",
-            "not_closer",
-            "good",
-            "after_good",
-        ];
+        let candidates = ["too_far", "close", "closer", "not_closer", "good", "after_good"];
         assert_distances(
             &suggestions(&store, &[query(&["person_a", "person_b"], &candidates)])[0],
             &[
@@ -448,12 +394,7 @@ mod tests {
         seed(&store, &[(1, 0.0), (2, 180.0), (3, 30.0), (4, 150.0)]);
         assign(
             &store,
-            &[
-                (1, "person_a"),
-                (2, "person_b"),
-                (3, "near_a"),
-                (4, "near_b"),
-            ],
+            &[(1, "person_a"), (2, "person_b"), (3, "near_a"), (4, "near_b")],
         );
 
         let result = suggestions(
@@ -481,10 +422,7 @@ mod tests {
         short.embedding.truncate(3);
         let mut also_invalid = face(6, 0.0);
         also_invalid.embedding[0] = f64::INFINITY;
-        store
-            .db()
-            .bulk_insert_faces(&[invalid, short, also_invalid])
-            .unwrap();
+        store.db().bulk_insert_faces(&[invalid, short, also_invalid]).unwrap();
         assign(
             &store,
             &[
@@ -591,10 +529,7 @@ mod tests {
 
         let result = similarities(&store, "seed", &["closest_second", "other", "no_clusters"]);
 
-        let expected = [
-            ("closest_second", 30.0_f64.to_radians().cos()),
-            ("other", 0.0),
-        ];
+        let expected = [("closest_second", 30.0_f64.to_radians().cos()), ("other", 0.0)];
         assert_similarities(&result, &expected);
     }
 

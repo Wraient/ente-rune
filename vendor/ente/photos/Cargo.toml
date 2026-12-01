@@ -25,8 +25,9 @@ flate2.workspace = true
 futures-util.workspace = true
 rusqlite = { workspace = true, default-features = true }
 
-[lints]
-workspace = true
+[lints.rust]
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(frb_expand)'] }
+unsafe_code = "deny"
 
 [lib]
 test = false

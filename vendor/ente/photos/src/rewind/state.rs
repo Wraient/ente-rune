@@ -40,11 +40,7 @@ pub(super) struct MlReadiness {
 }
 
 impl MlReadiness {
-    pub(super) fn of(
-        request: &RewindRequest,
-        library: &Library<'_>,
-        store: Option<&MlStore>,
-    ) -> Result<Self> {
+    pub(super) fn of(request: &RewindRequest, library: &Library<'_>, store: Option<&MlStore>) -> Result<Self> {
         let Some(store) = store else {
             return Ok(Self {
                 coverage: None,
@@ -57,8 +53,7 @@ impl MlReadiness {
             coverage: Some(library.ml_coverage(store)?),
             earlier_years_indexed,
             earlier_years_clustered: earlier_years_indexed
-                && (request.just_clustered
-                    || !store.has_faces_to_cluster(&library.file_ids_before_year(request))?),
+                && (request.just_clustered || !store.has_faces_to_cluster(&library.file_ids_before_year(request))?),
         })
     }
 
@@ -110,8 +105,7 @@ impl RewindState {
                 return false;
             };
             if previous.is_final {
-                return year_files(previous_report)
-                    .is_some_and(|files| year_files(&report) == Some(files));
+                return year_files(previous_report).is_some_and(|files| year_files(&report) == Some(files));
             }
             library.had_ended_at(previous.computed_at)
                 && request.now - previous.computed_at >= MICROS_PER_DAY

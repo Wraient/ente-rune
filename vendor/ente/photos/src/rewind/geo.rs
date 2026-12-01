@@ -12,8 +12,7 @@ pub(super) fn distance_km(from: Coordinate, to: Coordinate) -> f64 {
     let latitude_to = to.latitude.to_radians();
     let half_latitude = (latitude_to - latitude_from) / 2.0;
     let half_longitude = (to.longitude - from.longitude).to_radians() / 2.0;
-    let a = half_latitude.sin().powi(2)
-        + latitude_from.cos() * latitude_to.cos() * half_longitude.sin().powi(2);
+    let a = half_latitude.sin().powi(2) + latitude_from.cos() * latitude_to.cos() * half_longitude.sin().powi(2);
     EARTH_RADIUS_KM * 2.0 * a.sqrt().atan2((1.0 - a).sqrt())
 }
 
@@ -38,10 +37,7 @@ pub(super) fn cluster(points: &[Coordinate], radius_km: f64) -> Vec<Vec<usize>> 
             }
         }
     }
-    clusters
-        .into_iter()
-        .map(|cluster| cluster.members)
-        .collect()
+    clusters.into_iter().map(|cluster| cluster.members).collect()
 }
 
 struct Cluster {
@@ -73,9 +69,7 @@ impl Cluster {
         let count = self.members.len() as f64;
         self.center = Coordinate::new(
             self.latitude_sum / count,
-            self.longitude_sin_sum
-                .atan2(self.longitude_cos_sum)
-                .to_degrees(),
+            self.longitude_sin_sum.atan2(self.longitude_cos_sum).to_degrees(),
         );
     }
 }
@@ -99,13 +93,12 @@ impl Grid {
     }
 
     fn cell(&self, at: Coordinate) -> Option<(i64, i64)> {
-        (at.latitude.abs() <= GRID_MAX_LATITUDE && at.longitude.abs() <= 180.0 - self.column_width)
-            .then(|| {
-                (
-                    (at.latitude / self.row_height).floor() as i64,
-                    (at.longitude / self.column_width).floor() as i64,
-                )
-            })
+        (at.latitude.abs() <= GRID_MAX_LATITUDE && at.longitude.abs() <= 180.0 - self.column_width).then(|| {
+            (
+                (at.latitude / self.row_height).floor() as i64,
+                (at.longitude / self.column_width).floor() as i64,
+            )
+        })
     }
 
     fn insert(&mut self, id: usize, at: Coordinate) {

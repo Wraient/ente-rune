@@ -42,23 +42,11 @@ impl fmt::Debug for GeneratedSrpSetup {
     }
 }
 
-pub fn derive_kek(
-    password: &str,
-    kek_salt: &str,
-    mem_limit: u64,
-    ops_limit: u32,
-) -> Result<SecretVec> {
+pub fn derive_kek(password: &str, kek_salt: &str, mem_limit: u64, ops_limit: u32) -> Result<SecretVec> {
     let salt_bytes = b64::decode(kek_salt).map_err(|e| Error::Decode(format!("kek_salt: {e}")))?;
     let salt = crypto::Salt::try_from_slice(&salt_bytes)?;
 
-    let key = argon::derive_key(
-        password,
-        &salt,
-        argon::Params {
-            mem_limit,
-            ops_limit,
-        },
-    )?;
+    let key = argon::derive_key(password, &salt, argon::Params { mem_limit, ops_limit })?;
     Ok(SecretVec::new(key.as_bytes().to_vec()))
 }
 
@@ -86,10 +74,7 @@ pub fn generate_srp_setup(kek: &[u8], srp_user_id: &str) -> Result<GeneratedSrpS
     generate_srp_setup_with_login_key(&login_sub_key, srp_user_id)
 }
 
-pub fn generate_srp_setup_with_login_key(
-    login_key: &[u8],
-    srp_user_id: &str,
-) -> Result<GeneratedSrpSetup> {
+pub fn generate_srp_setup_with_login_key(login_key: &[u8], srp_user_id: &str) -> Result<GeneratedSrpSetup> {
     if login_key.len() != 16 {
         return Err(Error::InvalidKey(format!(
             "Login key must be 16 bytes, got {}",
@@ -109,8 +94,8 @@ pub fn generate_srp_setup_with_login_key(
 }
 
 pub fn decrypt_keys_only(kek: &[u8], key_attrs: &KeyAttributes) -> Result<(Key, SecretKey)> {
-    let encrypted_key = b64::decode(&key_attrs.encrypted_key)
-        .map_err(|e| Error::Decode(format!("encrypted_key: {e}")))?;
+    let encrypted_key =
+        b64::decode(&key_attrs.encrypted_key).map_err(|e| Error::Decode(format!("encrypted_key: {e}")))?;
     let key_nonce = b64::decode(&key_attrs.key_decryption_nonce)
         .map_err(|e| Error::Decode(format!("key_decryption_nonce: {e}")))?;
 
@@ -131,8 +116,7 @@ pub(crate) fn decrypt_secret_key(master_key: &Key, key_attrs: &KeyAttributes) ->
         .map_err(|e| Error::Decode(format!("encrypted_secret_key: {e}")))?;
     let secret_key_nonce = b64::decode(&key_attrs.secret_key_decryption_nonce)
         .map_err(|e| Error::Decode(format!("secret_key_decryption_nonce: {e}")))?;
-    let public_key = b64::decode(&key_attrs.public_key)
-        .map_err(|e| Error::Decode(format!("public_key: {e}")))?;
+    let public_key = b64::decode(&key_attrs.public_key).map_err(|e| Error::Decode(format!("public_key: {e}")))?;
     let public_key = crypto::PublicKey::try_from_slice(&public_key)?;
     let secret_key = SecretKey::open(
         &secretbox::EncryptedBox {
@@ -154,9 +138,7 @@ mod tests {
 
     #[test]
     fn test_wrong_password_fails() {
-        let gen_result =
-            generate_keys_with_strength("correct_password", KeyDerivationStrength::Interactive)
-                .unwrap();
+        let gen_result = generate_keys_with_strength("correct_password", KeyDerivationStrength::Interactive).unwrap();
 
         let kek = derive_kek(
             "wrong_password",
@@ -172,10 +154,8 @@ mod tests {
 
     #[test]
     fn test_decrypt_keys_only_rejects_mismatched_public_key() {
-        let mut generated =
-            generate_keys_with_strength("password", KeyDerivationStrength::Interactive).unwrap();
-        generated.key_attributes.public_key =
-            b64::encode(crypto::SecretKey::generate().public_key().as_bytes());
+        let mut generated = generate_keys_with_strength("password", KeyDerivationStrength::Interactive).unwrap();
+        generated.key_attributes.public_key = b64::encode(crypto::SecretKey::generate().public_key().as_bytes());
 
         assert!(matches!(
             decrypt_keys_only(&generated.key_encryption_key, &generated.key_attributes),

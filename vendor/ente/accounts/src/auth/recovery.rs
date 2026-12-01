@@ -7,18 +7,14 @@ use super::KeyAttributes;
 use crate::error::{Error, Result};
 
 pub fn get_recovery_key(master_key: &Key, attributes: &KeyAttributes) -> Result<String> {
-    Ok(hex::encode(
-        get_recovery_key_bytes(master_key, attributes)?.as_bytes(),
-    ))
+    Ok(hex::encode(get_recovery_key_bytes(master_key, attributes)?.as_bytes()))
 }
 
 pub(crate) fn get_recovery_key_bytes(master_key: &Key, attributes: &KeyAttributes) -> Result<Key> {
     let encrypted_recovery_key = attributes
         .recovery_key_encrypted_with_master_key
         .as_ref()
-        .ok_or(Error::MissingField(
-            "recovery_key_encrypted_with_master_key",
-        ))?;
+        .ok_or(Error::MissingField("recovery_key_encrypted_with_master_key"))?;
 
     let nonce = attributes
         .recovery_key_decryption_nonce
@@ -27,8 +23,7 @@ pub(crate) fn get_recovery_key_bytes(master_key: &Key, attributes: &KeyAttribute
 
     let encrypted_bytes = b64::decode(encrypted_recovery_key)
         .map_err(|e| Error::Decode(format!("recovery_key_encrypted_with_master_key: {e}")))?;
-    let nonce_bytes = b64::decode(nonce)
-        .map_err(|e| Error::Decode(format!("recovery_key_decryption_nonce: {e}")))?;
+    let nonce_bytes = b64::decode(nonce).map_err(|e| Error::Decode(format!("recovery_key_decryption_nonce: {e}")))?;
 
     let recovery_key = SecretVec::new(
         secretbox::decrypt(
@@ -95,41 +90,29 @@ mod tests {
     #[test]
     fn test_get_recovery_key() {
         let gen_result = generate_test_keys("password");
-        let master_key =
-            Key::try_from_slice(&b64::decode(&gen_result.private_key_attributes.key).unwrap())
-                .unwrap();
+        let master_key = Key::try_from_slice(&b64::decode(&gen_result.private_key_attributes.key).unwrap()).unwrap();
 
         let recovered = get_recovery_key(&master_key, &gen_result.key_attributes).unwrap();
-        assert_eq!(
-            recovered,
-            gen_result.private_key_attributes.recovery_key.as_ref()
-        );
+        assert_eq!(recovered, gen_result.private_key_attributes.recovery_key.as_ref());
     }
 
     #[test]
     fn test_recovery_key_mnemonic_roundtrip() {
         let gen_result = generate_test_keys("password");
-        let master_key =
-            Key::try_from_slice(&b64::decode(&gen_result.private_key_attributes.key).unwrap())
-                .unwrap();
+        let master_key = Key::try_from_slice(&b64::decode(&gen_result.private_key_attributes.key).unwrap()).unwrap();
         let recovery_key_hex = get_recovery_key(&master_key, &gen_result.key_attributes).unwrap();
         let recovery_key = hex::decode(&recovery_key_hex).unwrap();
 
         let mnemonic = recovery_key_to_mnemonic(&recovery_key).unwrap();
         let decoded = recovery_key_from_mnemonic_or_hex(&mnemonic).unwrap();
 
-        assert_eq!(
-            decoded.as_ref(),
-            hex::decode(&recovery_key_hex).unwrap().as_slice()
-        );
+        assert_eq!(decoded.as_ref(), hex::decode(&recovery_key_hex).unwrap().as_slice());
     }
 
     #[test]
     fn test_recovery_key_from_hex_accepts_legacy_format() {
         let gen_result = generate_test_keys("password");
-        let decoded =
-            recovery_key_from_mnemonic_or_hex(&gen_result.private_key_attributes.recovery_key)
-                .unwrap();
+        let decoded = recovery_key_from_mnemonic_or_hex(&gen_result.private_key_attributes.recovery_key).unwrap();
 
         assert_eq!(
             decoded.as_ref(),

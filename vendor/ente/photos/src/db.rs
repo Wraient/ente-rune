@@ -42,11 +42,7 @@ impl Connection {
         self.0.query_row(sql, parameters, |row| Ok(map(row)))?
     }
 
-    pub fn pragma_query_value<T>(
-        &self,
-        name: &str,
-        map: impl FnOnce(&Row<'_>) -> Result<T>,
-    ) -> Result<T> {
+    pub fn pragma_query_value<T>(&self, name: &str, map: impl FnOnce(&Row<'_>) -> Result<T>) -> Result<T> {
         self.0.pragma_query_value(None, name, |row| Ok(map(row)))?
     }
 
@@ -55,9 +51,9 @@ impl Connection {
     }
 
     pub fn immediate_transaction(&mut self) -> Result<Transaction<'_>> {
-        Ok(Transaction(self.0.transaction_with_behavior(
-            TransactionBehavior::Immediate,
-        )?))
+        Ok(Transaction(
+            self.0.transaction_with_behavior(TransactionBehavior::Immediate)?,
+        ))
     }
 }
 
@@ -76,11 +72,7 @@ impl Statement<'_> {
         Ok(self.0.query_and_then(parameters, map)?)
     }
 
-    pub fn query_row<T>(
-        &mut self,
-        parameters: impl Params,
-        map: impl FnOnce(&Row<'_>) -> Result<T>,
-    ) -> Result<T> {
+    pub fn query_row<T>(&mut self, parameters: impl Params, map: impl FnOnce(&Row<'_>) -> Result<T>) -> Result<T> {
         self.0.query_row(parameters, |row| Ok(map(row)))?
     }
 
@@ -89,10 +81,7 @@ impl Statement<'_> {
         parameters: impl Params,
         map: impl FnOnce(&Row<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
-        self.0
-            .query_row(parameters, |row| Ok(map(row)))
-            .optional()?
-            .transpose()
+        self.0.query_row(parameters, |row| Ok(map(row))).optional()?.transpose()
     }
 }
 
@@ -120,11 +109,7 @@ impl Transaction<'_> {
         self.0.query_row(sql, parameters, |row| Ok(map(row)))?
     }
 
-    pub fn pragma_query_value<T>(
-        &self,
-        name: &str,
-        map: impl FnOnce(&Row<'_>) -> Result<T>,
-    ) -> Result<T> {
+    pub fn pragma_query_value<T>(&self, name: &str, map: impl FnOnce(&Row<'_>) -> Result<T>) -> Result<T> {
         self.0.pragma_query_value(None, name, |row| Ok(map(row)))?
     }
 
@@ -191,10 +176,7 @@ impl Database {
         self.pool.write(write)
     }
 
-    pub fn write_transaction<T>(
-        &self,
-        write: impl FnOnce(&Transaction<'_>) -> Result<T>,
-    ) -> Result<T> {
+    pub fn write_transaction<T>(&self, write: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         self.write(|connection| {
             let transaction = connection.immediate_transaction()?;
             let result = write(&transaction)?;
@@ -205,9 +187,7 @@ impl Database {
 }
 
 fn open_reader(path: &Path, setup: impl Fn(&Connection) -> Result<()>) -> Result<Connection> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-        | OpenFlags::SQLITE_OPEN_URI
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let connection = Connection(rusqlite::Connection::open_with_flags(path, flags)?);
     setup(&connection)?;
     connection.0.busy_timeout(BUSY_TIMEOUT)?;
@@ -247,16 +227,8 @@ impl Pool {
 
     fn read<T>(&self, query: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut reader = self.acquire_reader();
-        #[expect(
-            clippy::expect_used,
-            reason = "acquire_reader returns a guard owning a connection"
-        )]
-        query(
-            reader
-                .connection
-                .as_mut()
-                .expect("acquired reader owns a connection"),
-        )
+        #[expect(clippy::expect_used, reason = "acquire_reader returns a guard owning a connection")]
+        query(reader.connection.as_mut().expect("acquired reader owns a connection"))
     }
 
     fn write<T>(&self, statement: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
@@ -320,9 +292,8 @@ mod tests {
         let (_directory, db) = open();
         db.read(|connection| {
             let mut statement = connection.prepare_cached("SELECT ?1 WHERE ?2")?;
-            let missing: Option<i64> = statement.query_optional((7, false), |_| {
-                panic!("a missing row must not invoke the mapper")
-            })?;
+            let missing: Option<i64> =
+                statement.query_optional((7, false), |_| panic!("a missing row must not invoke the mapper"))?;
             assert_eq!(missing, None);
             assert_eq!(
                 statement.query_optional((7, true), |row| Ok(row.get::<_, i64>(0)?))?,
@@ -350,8 +321,7 @@ mod tests {
     fn mapped_queries_propagate_errors_and_allow_statement_reuse() {
         let (_directory, db) = open();
         db.read(|connection| {
-            let mut statement =
-                connection.prepare_cached("SELECT column1 FROM (VALUES (1), ('invalid'), (3))")?;
+            let mut statement = connection.prepare_cached("SELECT column1 FROM (VALUES (1), ('invalid'), (3))")?;
             {
                 let mut rows = statement.query_map((), |row| Ok(row.get::<_, i64>(0)?))?;
                 assert_eq!(rows.next().unwrap().unwrap(), 1);
@@ -381,10 +351,8 @@ mod tests {
     fn open_initializes_before_readers_and_configures_connections() {
         let (_directory, db) = open();
         db.write(|connection| {
-            let journal: String =
-                connection.pragma_query_value("journal_mode", |row| Ok(row.get(0)?))?;
-            let timeout: i64 =
-                connection.pragma_query_value("busy_timeout", |row| Ok(row.get(0)?))?;
+            let journal: String = connection.pragma_query_value("journal_mode", |row| Ok(row.get(0)?))?;
+            let timeout: i64 = connection.pragma_query_value("busy_timeout", |row| Ok(row.get(0)?))?;
             assert_eq!(journal, "wal");
             assert_eq!(timeout, 30000);
             connection.execute("INSERT INTO items VALUES (7)", ())
@@ -405,7 +373,11 @@ mod tests {
         let path = directory.path().join("items.db");
         {
             let connection = Connection::open(&path).unwrap();
-            connection.execute_batch("CREATE TABLE items (id INTEGER); INSERT INTO items VALUES (7); PRAGMA user_version = 42;").unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE items (id INTEGER); INSERT INTO items VALUES (7); PRAGMA user_version = 42;",
+                )
+                .unwrap();
         }
         let db = Database::open(&path, OpenOptions::default(), |_| Ok::<_, Error>(())).unwrap();
         assert_eq!(value(&db, "PRAGMA user_version"), 42);
@@ -424,14 +396,10 @@ mod tests {
         }
 
         let directory = tempfile::tempdir().unwrap();
-        let result = Database::open(
-            directory.path().join("items.db"),
-            OpenOptions::default(),
-            |_| Err(InitializationError("schema initialization failed".into())),
-        );
-        assert!(
-            matches!(result, Err(InitializationError(message)) if message == "schema initialization failed")
-        );
+        let result = Database::open(directory.path().join("items.db"), OpenOptions::default(), |_| {
+            Err(InitializationError("schema initialization failed".into()))
+        });
+        assert!(matches!(result, Err(InitializationError(message)) if message == "schema initialization failed"));
     }
 
     #[test]
@@ -467,10 +435,7 @@ mod tests {
                 .unwrap()
         };
         let readers = lock(&db.pool.readers);
-        assert_eq!(
-            readers.iter().map(cache_size).collect::<Vec<_>>(),
-            [-1234, -1234]
-        );
+        assert_eq!(readers.iter().map(cache_size).collect::<Vec<_>>(), [-1234, -1234]);
         assert_eq!(cache_size(&lock(&db.pool.writer)), -1234);
     }
 
@@ -522,9 +487,7 @@ mod tests {
             .write_transaction(|transaction| {
                 transaction.execute("INSERT INTO items VALUES (?)", [1])?;
                 transaction.execute("INSERT INTO items VALUES (?)", [2])?;
-                transaction.query_row("SELECT SUM(id) FROM items", (), |row| {
-                    Ok(row.get::<_, i64>(0)?)
-                })
+                transaction.query_row("SELECT SUM(id) FROM items", (), |row| Ok(row.get::<_, i64>(0)?))
             })
             .unwrap();
         assert_eq!(total, 3);
@@ -539,19 +502,10 @@ mod tests {
         let counts = db
             .read(|connection| {
                 connection.execute_batch("BEGIN")?;
-                let before: i64 = connection.query_row(
-                    "SELECT COUNT(*) FROM items",
-                    (),
-                    |row| Ok(row.get(0)?),
-                )?;
+                let before: i64 = connection.query_row("SELECT COUNT(*) FROM items", (), |row| Ok(row.get(0)?))?;
                 db.write(|writer| writer.execute("INSERT INTO items VALUES (?)", [2]))?;
-                let after: i64 = connection
-                    .query_row("SELECT COUNT(*) FROM items", (), |row| Ok(row.get(0)?))?;
-                assert!(
-                    connection
-                        .execute("INSERT INTO items VALUES (?)", [3])
-                        .is_err()
-                );
+                let after: i64 = connection.query_row("SELECT COUNT(*) FROM items", (), |row| Ok(row.get(0)?))?;
+                assert!(connection.execute("INSERT INTO items VALUES (?)", [3]).is_err());
                 connection.execute_batch("COMMIT")?;
                 Ok((before, after))
             })

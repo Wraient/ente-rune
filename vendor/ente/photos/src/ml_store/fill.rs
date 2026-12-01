@@ -100,9 +100,7 @@ pub(super) fn decode_centroid(cluster_id: &str, avg: &[u8]) -> Option<Vec<f32>> 
     match decode_evector(avg) {
         Ok(values) => {
             let vector: Vec<f32> = values.into_iter().map(|value| value as f32).collect();
-            Index::ClusterCentroid
-                .accepts(cluster_id, &vector)
-                .then_some(vector)
+            Index::ClusterCentroid.accepts(cluster_id, &vector).then_some(vector)
         }
         Err(error) => {
             log::warn!("skipping cluster summary {cluster_id}: {error}");
@@ -223,9 +221,8 @@ mod tests {
     use super::{ClipSource, FillOutcome, FillReport, FillRow, FillSource};
     use crate::ml_db::{ClipEmbedding, ClusterSummary, MlDb};
     use crate::ml_store::tests::{
-        all_exist, centroid, clips, create_usearch_files, empty, hot_position, index_path,
-        live_count, lose_index_files, meta, nearest, one_hot, open, open_in,
-        open_with_unusable_clip_index,
+        all_exist, centroid, clips, create_usearch_files, empty, hot_position, index_path, live_count,
+        lose_index_files, meta, nearest, one_hot, open, open_in, open_with_unusable_clip_index,
     };
     use crate::ml_store::{Error, FillState, Index, MlStore, Result};
 
@@ -264,10 +261,7 @@ mod tests {
         assert!(store.contains(Index::Clip, "2500").unwrap());
         assert!(!store.contains(Index::Clip, "2501").unwrap());
         assert!(!store.contains(Index::Clip, "2502").unwrap());
-        assert_eq!(
-            store.fill_clip_index(false).unwrap(),
-            empty(FillOutcome::AlreadyFilled)
-        );
+        assert_eq!(store.fill_clip_index(false).unwrap(), empty(FillOutcome::AlreadyFilled));
         assert_eq!(live_count(&store, Index::Clip), 2500);
     }
 
@@ -307,10 +301,7 @@ mod tests {
         store.fill_clip_index(false).unwrap();
         store.put_clip(&clips([1, 2, 3])).unwrap();
         store.db().delete_clip_rows(&[2]).unwrap();
-        assert_eq!(
-            store.fill_clip_index(false).unwrap(),
-            empty(FillOutcome::AlreadyFilled)
-        );
+        assert_eq!(store.fill_clip_index(false).unwrap(), empty(FillOutcome::AlreadyFilled));
         assert!(store.contains(Index::Clip, "2").unwrap());
 
         let report = store.fill_clip_index(true).unwrap();
@@ -354,10 +345,7 @@ mod tests {
                 resumed: false
             }
         );
-        assert_eq!(
-            store.fill_state(Index::ClusterCentroid).unwrap(),
-            FillState::Filled
-        );
+        assert_eq!(store.fill_state(Index::ClusterCentroid).unwrap(), FillState::Filled);
         assert_eq!(
             nearest(
                 &store,
@@ -367,10 +355,7 @@ mod tests {
             "c2"
         );
         assert!(!store.contains(Index::ClusterCentroid, "c3").unwrap());
-        let stored = store
-            .get_vector(Index::ClusterCentroid, "c1")
-            .unwrap()
-            .unwrap();
+        let stored = store.get_vector(Index::ClusterCentroid, "c1").unwrap().unwrap();
         assert_eq!(hot_position(&stored), Some(1));
     }
 
@@ -429,10 +414,7 @@ mod tests {
         store.db().set_meta("clip.fill", "filling").unwrap();
         store.db().set_meta("clip.cursor", "3").unwrap();
         assert!(matches!(store.fill_clip_index(false), Err(Error::Index(_))));
-        assert!(matches!(
-            store.fill_state(Index::Clip),
-            Err(Error::Index(_))
-        ));
+        assert!(matches!(store.fill_state(Index::Clip), Err(Error::Index(_))));
         assert_eq!(meta(&store, "clip.fill").as_deref(), Some("filling"));
         assert_eq!(meta(&store, "clip.cursor").as_deref(), Some("3"));
     }
@@ -525,11 +507,7 @@ mod tests {
         }
     }
 
-    fn fill_losing_the_index_after_page(
-        store: &MlStore,
-        directory: &TempDir,
-        page: usize,
-    ) -> FillReport {
+    fn fill_losing_the_index_after_page(store: &MlStore, directory: &TempDir, page: usize) -> FillReport {
         let path = index_path(directory, Index::Clip);
         let mut pages = 0;
         PAGE_HOOK.set(Some(Box::new(move |store: &MlStore| {
@@ -631,9 +609,7 @@ mod tests {
                 peer.fill_clip_index(true).unwrap()
             });
             let blocked = blocked_rx.recv().unwrap();
-            let mutation = peer
-                .delete_clip(&[2500])
-                .and_then(|()| peer.put_clip(&clips([6000])));
+            let mutation = peer.delete_clip(&[2500]).and_then(|()| peer.put_clip(&clips([6000])));
             let centroid = peer.fill_cluster_centroid_index(false);
             resume_tx.send(()).unwrap();
             mutation.unwrap();

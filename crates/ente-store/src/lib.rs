@@ -91,18 +91,12 @@ impl Store {
     pub fn cursor(&self, scope: &str) -> Result<i64> {
         Ok(self
             .0
-            .query_row("SELECT value FROM cursors WHERE scope=?", [scope], |r| {
-                r.get(0)
-            })
+            .query_row("SELECT value FROM cursors WHERE scope=?", [scope], |r| r.get(0))
             .optional()?
             .unwrap_or(0))
     }
 
-    pub fn apply_collections(
-        &mut self,
-        changes: &[(i64, Option<Collection>)],
-        cursor: i64,
-    ) -> Result<()> {
+    pub fn apply_collections(&mut self, changes: &[(i64, Option<Collection>)], cursor: i64) -> Result<()> {
         let tx = self.0.transaction()?;
         for (id, collection) in changes {
             if let Some(c) = collection {
@@ -125,19 +119,11 @@ impl Store {
                 }
             }
         }
-        tx.execute(
-            "INSERT OR REPLACE INTO cursors VALUES('collections',?)",
-            [cursor],
-        )?;
+        tx.execute("INSERT OR REPLACE INTO cursors VALUES('collections',?)", [cursor])?;
         tx.commit()
     }
 
-    pub fn apply_files(
-        &mut self,
-        collection_id: i64,
-        changes: &[FileChange],
-        cursor: i64,
-    ) -> Result<()> {
+    pub fn apply_files(&mut self, collection_id: i64, changes: &[FileChange], cursor: i64) -> Result<()> {
         let tx = self.0.transaction()?;
         for change in changes {
             if let Some(f) = &change.file {
@@ -146,15 +132,7 @@ impl Store {
                     VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,
                     creation_time=excluded.creation_time,kind=excluded.kind,width=excluded.width,
                     height=excluded.height,visibility=excluded.visibility",
-                    params![
-                        f.id,
-                        f.title,
-                        f.creation_time,
-                        f.kind,
-                        f.width,
-                        f.height,
-                        f.visibility
-                    ],
+                    params![f.id, f.title, f.creation_time, f.kind, f.width, f.height, f.visibility],
                 )?;
                 tx.execute(
                     "INSERT OR REPLACE INTO memberships VALUES(?,?,?)",
@@ -270,15 +248,9 @@ impl Store {
 
     pub fn counts(&self) -> Result<Counts> {
         Ok(Counts {
-            collections: self
-                .0
-                .query_row("SELECT count(*) FROM collections", [], |r| r.get(0))?,
-            files: self
-                .0
-                .query_row("SELECT count(*) FROM files", [], |r| r.get(0))?,
-            trash: self
-                .0
-                .query_row("SELECT count(*) FROM trash", [], |r| r.get(0))?,
+            collections: self.0.query_row("SELECT count(*) FROM collections", [], |r| r.get(0))?,
+            files: self.0.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?,
+            trash: self.0.query_row("SELECT count(*) FROM trash", [], |r| r.get(0))?,
         })
     }
 
@@ -340,10 +312,7 @@ mod tests {
         db.apply_collections(&[album(1), album(2)], 10)?;
         db.apply_files(1, &[change(11), change(12)], 20)?;
         db.apply_files(2, &[change(11)], 30)?;
-        assert_eq!(
-            db.timeline(10, 0)?.iter().map(|f| f.id).collect::<Vec<_>>(),
-            [12, 11]
-        );
+        assert_eq!(db.timeline(10, 0)?.iter().map(|f| f.id).collect::<Vec<_>>(), [12, 11]);
         db.apply_collections(&[(1, None)], 40)?;
         assert_eq!(db.counts()?.files, 1);
         assert_eq!(db.cursor("files:1")?, 0);
@@ -368,10 +337,7 @@ mod tests {
         db.apply_files(1, &[change(5)], 2)?;
         // A file row without memberships is outside this page's changes; an empty
         // incremental page must not scan or delete unrelated rows.
-        db.0.execute(
-            "INSERT INTO files VALUES(9,'x',0,'image',NULL,NULL,'visible')",
-            [],
-        )?;
+        db.0.execute("INSERT INTO files VALUES(9,'x',0,'image',NULL,NULL,'visible')", [])?;
         db.apply_files(1, &[], 3)?;
         db.apply_collections(&[], 4)?;
         assert_eq!(db.counts()?.files, 2);

@@ -35,9 +35,7 @@ mod tests {
     const ADD_LABEL: &str = "ALTER TABLE items ADD COLUMN label TEXT NOT NULL DEFAULT 'item'";
 
     fn open(path: &Path, scripts: &[&str]) -> Result<Database> {
-        Database::open(path, OpenOptions::default(), |connection| {
-            migrate(connection, scripts)
-        })
+        Database::open(path, OpenOptions::default(), |connection| migrate(connection, scripts))
     }
 
     #[test]
@@ -54,9 +52,7 @@ mod tests {
             .read(|connection| {
                 Ok((
                     connection.pragma_query_value("user_version", |row| Ok(row.get(0)?))?,
-                    connection.query_row("SELECT label FROM items WHERE id = 7", (), |row| {
-                        Ok(row.get(0)?)
-                    })?,
+                    connection.query_row("SELECT label FROM items WHERE id = 7", (), |row| Ok(row.get(0)?))?,
                 ))
             })
             .unwrap();
@@ -64,10 +60,7 @@ mod tests {
         assert_eq!(label, "item");
         assert!(matches!(
             open(&path, &[CREATE_ITEMS]),
-            Err(Error::Downgrade {
-                current: 2,
-                target: 1
-            })
+            Err(Error::Downgrade { current: 2, target: 1 })
         ));
     }
 
@@ -83,11 +76,7 @@ mod tests {
         assert!(
             open(
                 &path,
-                &[
-                    CREATE_ITEMS,
-                    ADD_LABEL,
-                    "INSERT INTO missing_table VALUES (1)"
-                ]
+                &[CREATE_ITEMS, ADD_LABEL, "INSERT INTO missing_table VALUES (1)"]
             )
             .is_err()
         );
@@ -108,8 +97,7 @@ mod tests {
         }
         let db = open(&path, &[CREATE_ITEMS, ADD_LABEL]).unwrap();
         assert_eq!(
-            db.read(|connection| connection
-                .query_row("SELECT id FROM items", (), |row| Ok(row.get::<_, i64>(0)?)))
+            db.read(|connection| connection.query_row("SELECT id FROM items", (), |row| Ok(row.get::<_, i64>(0)?)))
                 .unwrap(),
             7
         );
@@ -130,8 +118,7 @@ mod tests {
                     let db = open(path, &[CREATE_ITEMS, ADD_LABEL]).unwrap();
                     let version = db
                         .read(|connection| {
-                            connection
-                                .pragma_query_value("user_version", |row| Ok(row.get::<_, i64>(0)?))
+                            connection.pragma_query_value("user_version", |row| Ok(row.get::<_, i64>(0)?))
                         })
                         .unwrap();
                     assert_eq!(version, 2);

@@ -30,12 +30,8 @@ impl PublicKey {
     }
 
     fn hpke_key(&self) -> <Kem as HpkeKem>::PublicKey {
-        #[expect(
-            clippy::expect_used,
-            reason = "PublicKey construction validates these bytes"
-        )]
-        <Kem as HpkeKem>::PublicKey::from_bytes(&self.0)
-            .expect("PublicKey is validated when constructed")
+        #[expect(clippy::expect_used, reason = "PublicKey construction validates these bytes")]
+        <Kem as HpkeKem>::PublicKey::from_bytes(&self.0).expect("PublicKey is validated when constructed")
     }
 }
 
@@ -56,11 +52,9 @@ impl SecretKey {
     }
 
     pub fn try_from_slice(bytes: &[u8]) -> Result<Self> {
-        Ok(Self(bytes.try_into().map_err(|_| {
-            Error::InvalidKeyLength {
-                expected: Self::BYTES,
-                actual: bytes.len(),
-            }
+        Ok(Self(bytes.try_into().map_err(|_| Error::InvalidKeyLength {
+            expected: Self::BYTES,
+            actual: bytes.len(),
         })?))
     }
 
@@ -74,12 +68,8 @@ impl SecretKey {
     }
 
     fn hpke_key(&self) -> <Kem as HpkeKem>::PrivateKey {
-        #[expect(
-            clippy::expect_used,
-            reason = "X-Wing accepts every 32-byte private key"
-        )]
-        <Kem as HpkeKem>::PrivateKey::from_bytes(&self.0)
-            .expect("X-Wing accepts every 32-byte private key")
+        #[expect(clippy::expect_used, reason = "X-Wing accepts every 32-byte private key")]
+        <Kem as HpkeKem>::PrivateKey::from_bytes(&self.0).expect("X-Wing accepts every 32-byte private key")
     }
 }
 
@@ -101,14 +91,9 @@ pub const OVERHEAD: usize = 1136;
 const ENCAPSULATED_KEY_BYTES: usize = 1120;
 
 pub fn seal(plaintext: &[u8], public_key: &PublicKey, info: &[u8]) -> Result<Vec<u8>> {
-    let (encapped_key, ciphertext) = ::hpke::single_shot_seal::<Aead, Kdf, Kem>(
-        &OpModeS::Base,
-        &public_key.hpke_key(),
-        info,
-        plaintext,
-        &[],
-    )
-    .map_err(|_| Error::EncryptionFailed)?;
+    let (encapped_key, ciphertext) =
+        ::hpke::single_shot_seal::<Aead, Kdf, Kem>(&OpModeS::Base, &public_key.hpke_key(), info, plaintext, &[])
+            .map_err(|_| Error::EncryptionFailed)?;
 
     let mut sealed = encapped_key.to_bytes().to_vec();
     sealed.extend_from_slice(&ciphertext);
@@ -123,8 +108,7 @@ pub fn open(ciphertext: &[u8], secret_key: &SecretKey, info: &[u8]) -> Result<Ve
         });
     }
     let (encapped_key, ciphertext) = ciphertext.split_at(ENCAPSULATED_KEY_BYTES);
-    let encapped_key = <Kem as HpkeKem>::EncappedKey::from_bytes(encapped_key)
-        .map_err(|_| Error::DecryptionFailed)?;
+    let encapped_key = <Kem as HpkeKem>::EncappedKey::from_bytes(encapped_key).map_err(|_| Error::DecryptionFailed)?;
 
     ::hpke::single_shot_open::<Aead, Kdf, Kem>(
         &OpModeR::Base,
@@ -156,14 +140,8 @@ mod tests {
         assert_eq!(ciphertext.len(), plaintext.len() + OVERHEAD);
         assert_ne!(ciphertext, seal(plaintext, &public_key, INFO).unwrap());
         assert_eq!(open(&ciphertext, &secret_key, INFO).unwrap(), plaintext);
-        assert_eq!(
-            SecretKey::try_from_slice(secret_key.as_bytes()).unwrap(),
-            secret_key
-        );
-        assert_eq!(
-            PublicKey::try_from_slice(public_key.as_bytes()).unwrap(),
-            public_key
-        );
+        assert_eq!(SecretKey::try_from_slice(secret_key.as_bytes()).unwrap(), secret_key);
+        assert_eq!(PublicKey::try_from_slice(public_key.as_bytes()).unwrap(), public_key);
     }
 
     #[test]

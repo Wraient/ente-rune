@@ -30,9 +30,7 @@ pub(super) fn top_percent(files: u32) -> Option<u32> {
         return Some(1);
     }
     let percent = MEASURED.windows(2).find_map(|pair| match pair {
-        [above, below] if files >= below.minimum_files => {
-            Some(interpolated_percent(above, below, files))
-        }
+        [above, below] if files >= below.minimum_files => Some(interpolated_percent(above, below, files)),
         _ => None,
     })?;
     let rounded_up = (percent - ROUNDING_SLACK).ceil().max(1.0) as u32;
@@ -43,8 +41,7 @@ fn interpolated_percent(above: &Measured, below: &Measured, files: u32) -> f64 {
     let ln_files = |files: u32| f64::from(files).ln();
     let share = (ln_files(above.minimum_files) - ln_files(files))
         / (ln_files(above.minimum_files) - ln_files(below.minimum_files));
-    let ln_percent =
-        above.top_percent.ln() + share * (below.top_percent.ln() - above.top_percent.ln());
+    let ln_percent = above.top_percent.ln() + share * (below.top_percent.ln() - above.top_percent.ln());
     ln_percent.exp()
 }
 
@@ -57,10 +54,7 @@ mod tests {
     #[test]
     fn each_measured_library_size_earns_its_own_percent() {
         for measured in &MEASURED[..3] {
-            assert_eq!(
-                top_percent(measured.minimum_files),
-                Some(measured.top_percent as u32)
-            );
+            assert_eq!(top_percent(measured.minimum_files), Some(measured.top_percent as u32));
         }
     }
 
@@ -83,9 +77,7 @@ mod tests {
 
     #[test]
     fn only_the_top_nineteen_percent_are_shown() {
-        let smallest_shown = (0..=20_000)
-            .find(|&files| top_percent(files).is_some())
-            .unwrap();
+        let smallest_shown = (0..=20_000).find(|&files| top_percent(files).is_some()).unwrap();
         assert_eq!(top_percent(smallest_shown), Some(WIDEST_SHOWN_PERCENT));
         assert_eq!(top_percent(smallest_shown - 1), None);
         assert_eq!(top_percent(2_765), None);

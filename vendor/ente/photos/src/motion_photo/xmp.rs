@@ -63,9 +63,8 @@ fn parse_xmp_attributes(xml_bytes: &[u8]) -> Result<HashMap<String, String>, Mot
         match reader.read_event_into(&mut scratch) {
             Ok(Event::Start(element)) | Ok(Event::Empty(element)) => {
                 for attribute in element.attributes() {
-                    let attribute = attribute.map_err(|err| {
-                        MotionPhotoError::Xml(format!("invalid attribute: {err}"))
-                    })?;
+                    let attribute =
+                        attribute.map_err(|err| MotionPhotoError::Xml(format!("invalid attribute: {err}")))?;
                     let key = attribute.key.as_ref().trim().to_string();
                     if key.starts_with("xmlns:") || key.starts_with("xml:") {
                         continue;

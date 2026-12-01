@@ -129,12 +129,8 @@ impl<'a> Specials<'a> {
         let mut others_ahead_of_one_day = 0;
         for format in formats {
             let memory = match format {
-                Format::ThenAndNow => {
-                    then_and_now::memory(&self.pairs, period, history, self.places)
-                }
-                Format::YearInAFlash => {
-                    year_in_a_flash::memory(self.photos, period, history, self.signals, selector)?
-                }
+                Format::ThenAndNow => then_and_now::memory(&self.pairs, period, history, self.places),
+                Format::YearInAFlash => year_in_a_flash::memory(self.photos, period, history, self.signals, selector)?,
                 Format::OneDay => {
                     others_ahead_of_one_day = others.len();
                     None
@@ -149,14 +145,7 @@ impl<'a> Specials<'a> {
                 .flat_map(|memory| memory.file_ids.iter().copied())
                 .chain(shown_elsewhere.iter().copied())
                 .collect();
-            let day = one_day::memory(
-                &self.travel_days,
-                period,
-                history,
-                &shown_beside,
-                self.places,
-                selector,
-            )?;
+            let day = one_day::memory(&self.travel_days, period, history, &shown_beside, self.places, selector)?;
             if let Some(day) = day {
                 others.truncate(SLOTS - 1);
                 others.insert(others_ahead_of_one_day.min(others.len()), day);
@@ -175,12 +164,7 @@ impl<'a> Specials<'a> {
             self.signals,
             selector,
         )?);
-        memories.extend(one_day::all_memories(
-            &self.travel_days,
-            period,
-            self.places,
-            selector,
-        )?);
+        memories.extend(one_day::all_memories(&self.travel_days, period, self.places, selector)?);
         Ok(memories)
     }
 }
@@ -204,8 +188,8 @@ mod tests {
     use crate::memories::calendar::{MICROS_PER_DAY, MICROS_PER_HOUR};
     use crate::memories::tests::{file, located_file, micros, period};
     use crate::memories::{
-        ClipVectors, MemoriesRequest, MemoryFile, MemoryKind, MlInputs, PeopleInputs, ShownSpecial,
-        SpecialFormat, compute_smart_memories,
+        ClipVectors, MemoriesRequest, MemoryFile, MemoryKind, MlInputs, PeopleInputs, ShownSpecial, SpecialFormat,
+        compute_smart_memories,
     };
     use crate::ml_store::Result;
 
@@ -213,8 +197,7 @@ mod tests {
     pub(super) const HOME: (f64, f64) = (52.3676, 4.9041);
     pub(super) const KYOTO: (f64, f64) = (35.0116, 135.7681);
     pub(super) const LISBON: (f64, f64) = (38.7223, -9.1393);
-    pub(super) const FULL_DAY: [i64; 16] =
-        [7, 8, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22];
+    pub(super) const FULL_DAY: [i64; 16] = [7, 8, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22];
     const PARK: (f64, f64) = (52.3580, 4.8686);
     const HOME_UTC_OFFSET_SECONDS: i32 = 3600;
 
@@ -251,22 +234,11 @@ mod tests {
     pub(super) fn year_at_home(first_id: i64, year: i32) -> Vec<MemoryFile> {
         let new_year = micros(&format!("{year}-01-01T12:00:00"));
         (0..61)
-            .map(|index| {
-                located_file(
-                    first_id + index,
-                    new_year + index * 6 * MICROS_PER_DAY,
-                    HOME,
-                )
-            })
+            .map(|index| located_file(first_id + index, new_year + index * 6 * MICROS_PER_DAY, HOME))
             .collect()
     }
 
-    pub(super) fn travel_day(
-        first_id: i64,
-        date: &str,
-        hours: &[i64],
-        place: (f64, f64),
-    ) -> Vec<MemoryFile> {
+    pub(super) fn travel_day(first_id: i64, date: &str, hours: &[i64], place: (f64, f64)) -> Vec<MemoryFile> {
         let utc_offset_hours = (place.1 / 15.0).round() as i64;
         hours
             .iter()
@@ -362,10 +334,7 @@ mod tests {
                     last_time_shown: micros(NOW) - 4 * MICROS_PER_DAY,
                 },
             ];
-            assert_eq!(
-                formats(&request, &[NOW]),
-                [[Format::YearInAFlash, Format::OneDay]]
-            );
+            assert_eq!(formats(&request, &[NOW]), [[Format::YearInAFlash, Format::OneDay]]);
         }
         assert_eq!(shown, HashSet::from(Format::ALL));
     }
@@ -414,11 +383,7 @@ mod tests {
             surface_all: true,
             ..request
         });
-        assert!(
-            everything
-                .iter()
-                .any(|(key, _)| key == "one-day:2023-04-22:1")
-        );
+        assert!(everything.iter().any(|(key, _)| key == "one-day:2023-04-22:1"));
     }
 
     #[test]
@@ -442,10 +407,7 @@ mod tests {
         for memory in &memories[1..3] {
             assert!(matches!(memory.kind, MemoryKind::Special(_)));
             assert_eq!(memory.first_date_to_show, micros(NOW).into());
-            assert_eq!(
-                memory.last_date_to_show,
-                (micros(NOW) + 3 * MICROS_PER_DAY).into()
-            );
+            assert_eq!(memory.last_date_to_show, (micros(NOW) + 3 * MICROS_PER_DAY).into());
         }
         assert!(
             memories[3..]

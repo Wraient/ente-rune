@@ -3,11 +3,9 @@ use crate::ml_db::{MlDb, Result};
 
 impl MlDb {
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
-        self.read_optional(
-            "SELECT value FROM ml_store_meta WHERE key = ?",
-            [key],
-            |row| Ok(row.get(0)?),
-        )
+        self.read_optional("SELECT value FROM ml_store_meta WHERE key = ?", [key], |row| {
+            Ok(row.get(0)?)
+        })
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
@@ -38,10 +36,7 @@ mod tests {
         assert_eq!(db.get_meta("clip.fill").unwrap(), None);
         db.set_meta("clip.fill", "filling").unwrap();
         db.set_meta("clip.cursor", "42").unwrap();
-        assert_eq!(
-            db.get_meta("clip.fill").unwrap().as_deref(),
-            Some("filling")
-        );
+        assert_eq!(db.get_meta("clip.fill").unwrap().as_deref(), Some("filling"));
         assert_eq!(db.get_meta("clip.cursor").unwrap().as_deref(), Some("42"));
         db.set_meta("clip.fill", "filled").unwrap();
         assert_eq!(db.get_meta("clip.fill").unwrap().as_deref(), Some("filled"));

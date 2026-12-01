@@ -7,11 +7,7 @@ use crate::rewind::report::Warp;
 const WARP_PANELS: usize = 240;
 const WARP_MINIMUM_PANELS: usize = 48;
 
-pub(in crate::rewind) fn warp(
-    library: &Library<'_>,
-    ranking: &Ranking<'_>,
-    year_photos: &[i64],
-) -> Option<Warp> {
+pub(in crate::rewind) fn warp(library: &Library<'_>, ranking: &Ranking<'_>, year_photos: &[i64]) -> Option<Warp> {
     let first = library
         .taken()
         .filter(|file| ranking.is_showable(file))
@@ -73,9 +69,6 @@ mod tests {
         let small = request(daily_photos(1, "2026-01-01T10:00:00", 47));
         let library = Library::of_year(&small).unwrap();
         let ranking = Ranking::new(None, None);
-        assert_eq!(
-            warp(&library, &ranking, &year_photos(&library, &ranking)),
-            None
-        );
+        assert_eq!(warp(&library, &ranking, &year_photos(&library, &ranking)), None);
     }
 }

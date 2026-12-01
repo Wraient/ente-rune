@@ -20,11 +20,9 @@ impl Key {
     }
 
     pub fn try_from_slice(bytes: &[u8]) -> Result<Self> {
-        Ok(Self(bytes.try_into().map_err(|_| {
-            Error::InvalidKeyLength {
-                expected: Self::BYTES,
-                actual: bytes.len(),
-            }
+        Ok(Self(bytes.try_into().map_err(|_| Error::InvalidKeyLength {
+            expected: Self::BYTES,
+            actual: bytes.len(),
         })?))
     }
 
@@ -72,11 +70,9 @@ impl Nonce {
     }
 
     pub fn try_from_slice(bytes: &[u8]) -> Result<Self> {
-        Ok(Self(bytes.try_into().map_err(|_| {
-            Error::InvalidNonceLength {
-                expected: Self::BYTES,
-                actual: bytes.len(),
-            }
+        Ok(Self(bytes.try_into().map_err(|_| Error::InvalidNonceLength {
+            expected: Self::BYTES,
+            actual: bytes.len(),
         })?))
     }
 
@@ -102,11 +98,9 @@ impl Salt {
     }
 
     pub fn try_from_slice(bytes: &[u8]) -> Result<Self> {
-        Ok(Self(bytes.try_into().map_err(|_| {
-            Error::InvalidSaltLength {
-                expected: Self::BYTES,
-                actual: bytes.len(),
-            }
+        Ok(Self(bytes.try_into().map_err(|_| Error::InvalidSaltLength {
+            expected: Self::BYTES,
+            actual: bytes.len(),
         })?))
     }
 
@@ -122,11 +116,9 @@ impl Header {
     pub const BYTES: usize = 24;
 
     pub fn try_from_slice(bytes: &[u8]) -> Result<Self> {
-        Ok(Self(bytes.try_into().map_err(|_| {
-            Error::InvalidHeaderLength {
-                expected: Self::BYTES,
-                actual: bytes.len(),
-            }
+        Ok(Self(bytes.try_into().map_err(|_| Error::InvalidHeaderLength {
+            expected: Self::BYTES,
+            actual: bytes.len(),
         })?))
     }
 
@@ -146,11 +138,9 @@ impl PublicKey {
     pub const BYTES: usize = 32;
 
     pub fn try_from_slice(bytes: &[u8]) -> Result<Self> {
-        Ok(Self(bytes.try_into().map_err(|_| {
-            Error::InvalidKeyLength {
-                expected: Self::BYTES,
-                actual: bytes.len(),
-            }
+        Ok(Self(bytes.try_into().map_err(|_| Error::InvalidKeyLength {
+            expected: Self::BYTES,
+            actual: bytes.len(),
         })?))
     }
 
@@ -177,11 +167,9 @@ impl SecretKey {
 
     // Store the seed unchanged; X25519 clamps it during scalar multiplication.
     pub fn from_seed(seed: &[u8]) -> Result<Self> {
-        Ok(Self(seed.try_into().map_err(|_| {
-            Error::InvalidKeyLength {
-                expected: Self::BYTES,
-                actual: seed.len(),
-            }
+        Ok(Self(seed.try_into().map_err(|_| Error::InvalidKeyLength {
+            expected: Self::BYTES,
+            actual: seed.len(),
         })?))
     }
 

@@ -62,26 +62,19 @@ impl Places {
         places
     }
 
-    pub(super) fn trip_name(
-        &self,
-        members: &[Located],
-        excluded_countries: &HashSet<String>,
-    ) -> Option<String> {
+    pub(super) fn trip_name(&self, members: &[Located], excluded_countries: &HashSet<String>) -> Option<String> {
         let tally = self.tally(members)?;
         let biggest = &self.places[tally.biggest];
         if tally.biggest_count as f64 > members.len() as f64 / 2.0 {
             return Some(biggest.city.clone());
         }
-        (tally.place_count > 2
-            && tally.single_country
-            && !excluded_countries.contains(&normalized(&biggest.country)))
-        .then(|| biggest.country.clone())
+        (tally.place_count > 2 && tally.single_country && !excluded_countries.contains(&normalized(&biggest.country)))
+            .then(|| biggest.country.clone())
     }
 
     pub(super) fn base_name(&self, members: &[Located]) -> Option<String> {
         let tally = self.tally(members)?;
-        (tally.biggest_count as f64 > members.len() as f64 / 2.0)
-            .then(|| self.places[tally.biggest].city.clone())
+        (tally.biggest_count as f64 > members.len() as f64 / 2.0).then(|| self.places[tally.biggest].city.clone())
     }
 
     pub(super) fn normalized_country(&self, members: &[Located]) -> Option<String> {
@@ -129,8 +122,7 @@ impl Places {
         absorbs: impl Fn(&Place, &Place, usize, usize) -> bool,
     ) -> HashMap<usize, usize> {
         let mut smallest_first: Vec<usize> = own_photos.keys().copied().collect();
-        smallest_first
-            .sort_by_key(|&place| (self.places[place].rank, own_photos[&place], Reverse(place)));
+        smallest_first.sort_by_key(|&place| (self.places[place].rank, own_photos[&place], Reverse(place)));
         let mut photos = own_photos.clone();
         for (position, &place) in smallest_first.iter().enumerate() {
             if let Some(town) = smallest_first[position + 1..]
@@ -165,9 +157,7 @@ impl Places {
 
     fn tally(&self, members: &[Located]) -> Option<Tally> {
         let counts = self.place_counts(members);
-        let (&biggest, &biggest_count) = counts
-            .iter()
-            .max_by_key(|&(&place, &count)| (count, Reverse(place)))?;
+        let (&biggest, &biggest_count) = counts.iter().max_by_key(|&(&place, &count)| (count, Reverse(place)))?;
         let countries: HashSet<&str> = counts
             .keys()
             .map(|&place| self.places[place].country.as_str())

@@ -5,10 +5,7 @@ use std::io::{Read, Seek};
 
 const MAX_KEYWORD_LEN: usize = 79;
 
-pub(crate) fn read<R: Read + Seek>(
-    reader: &mut Reader<'_, R>,
-    state: &mut State,
-) -> Result<(), Error> {
+pub(crate) fn read<R: Read + Seek>(reader: &mut Reader<'_, R>, state: &mut State) -> Result<(), Error> {
     let mut offset = 8;
     while offset < reader.len {
         state.entries(1)?;
@@ -105,21 +102,19 @@ fn text<R: Read + Seek>(
         } else {
             state.limits.value_bytes
         };
-        decoded = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
-            bytes,
-            state.expansion_limit().min(value_limit),
-        )
-        .map_err(|e| {
-            if e.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput {
-                Error::Limit(if state.expansion_limit() < value_limit {
-                    "expanded bytes"
-                } else {
-                    "compressed PNG text"
-                })
-            } else {
-                Error::Malformed("compressed PNG text")
-            }
-        })?;
+        decoded =
+            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(bytes, state.expansion_limit().min(value_limit))
+                .map_err(|e| {
+                    if e.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput {
+                        Error::Limit(if state.expansion_limit() < value_limit {
+                            "expanded bytes"
+                        } else {
+                            "compressed PNG text"
+                        })
+                    } else {
+                        Error::Malformed("compressed PNG text")
+                    }
+                })?;
         state.expanded(decoded.len())?;
         &decoded[..]
     } else {

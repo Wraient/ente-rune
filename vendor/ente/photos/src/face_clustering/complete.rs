@@ -1,9 +1,6 @@
 use std::collections::HashMap;
 
-use super::{
-    Clustering, Face, add_scaled, distance, new_cluster_id, newest_first, normalized, scaled,
-    summarize,
-};
+use super::{Clustering, Face, add_scaled, distance, new_cluster_id, newest_first, normalized, scaled, summarize};
 
 struct Group {
     cluster_id: String,
@@ -11,11 +8,7 @@ struct Group {
     count: usize,
 }
 
-pub(super) fn cluster(
-    mut faces: Vec<Face>,
-    distance_threshold: f64,
-    merge_threshold: f64,
-) -> Clustering {
+pub(super) fn cluster(mut faces: Vec<Face>, distance_threshold: f64, merge_threshold: f64) -> Clustering {
     faces.sort_by_key(|face| newest_first(face.creation_time));
     let clusters = assign_nearest(&faces, distance_threshold);
     let merged_into = merge_groups(group_means(&faces, &clusters), merge_threshold);
@@ -181,20 +174,13 @@ mod tests {
             0.24,
             0.24,
         );
-        assert_eq!(
-            groups(&clustering),
-            names(&[&["a0", "a1", "m"], &["b0", "b1"]])
-        );
+        assert_eq!(groups(&clustering), names(&[&["a0", "a1", "m"], &["b0", "b1"]]));
     }
 
     #[test]
     fn equally_close_clusters_merge_in_index_order() {
         let clustering = cluster(
-            vec![
-                face("g0", 0.0, 3),
-                face("g1", 30.0, 2),
-                face("g2", -30.0, 1),
-            ],
+            vec![face("g0", 0.0, 3), face("g1", 30.0, 2), face("g2", -30.0, 1)],
             0.0,
             0.2,
         );
@@ -215,10 +201,7 @@ mod tests {
             0.05,
             0.24,
         );
-        assert_eq!(
-            groups(&clustering),
-            names(&[&["a0", "a1", "b0", "b1", "c0", "c1"]])
-        );
+        assert_eq!(groups(&clustering), names(&[&["a0", "a1", "b0", "b1", "c0", "c1"]]));
         assert_eq!(clustering.means.len(), 1);
         assert_eq!(clustering.means[&clustering.assignments["a0"]].count, 6);
     }

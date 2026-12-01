@@ -13,10 +13,7 @@ fn upstream_envelopes_metadata_and_corruption() -> Result<()> {
     let file_key = Key::generate();
     let encrypted_collection_key = secretbox::encrypt(collection_key.as_bytes(), &master);
     let encrypted_file_key = secretbox::encrypt(file_key.as_bytes(), &collection_key);
-    let metadata = blob::encrypt(
-        br#"{"title":"photo.jpg","fileType":0,"creationTime":12345}"#,
-        &file_key,
-    )?;
+    let metadata = blob::encrypt(br#"{"title":"photo.jpg","fileType":0,"creationTime":12345}"#, &file_key)?;
     let full = blob::encrypt(b"full image bytes", &file_key)?;
     let thumb = blob::encrypt(b"thumbnail bytes", &file_key)?;
     let collection: ente_collections::client::Collection = serde_json::from_value(json!({
@@ -99,10 +96,7 @@ fn cache_budget_and_atomic_private_files() -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(dir.path())?.permissions().mode() & 0o777,
-            0o700
-        );
+        assert_eq!(std::fs::metadata(dir.path())?.permissions().mode() & 0o777, 0o700);
     }
     Ok(())
 }
@@ -326,11 +320,7 @@ async fn serve_cached_thumbnail(store: Store) -> Result<Option<Vec<u8>>> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn cached_thumbnail_of_file_deleted_by_sync_is_not_served() -> Result<()> {
-    assert!(
-        serve_cached_thumbnail(replica_with_file(33)?)
-            .await?
-            .is_some()
-    );
+    assert!(serve_cached_thumbnail(replica_with_file(33)?).await?.is_some());
     let mut store = replica_with_file(33)?;
     store.apply_files(
         1,
@@ -383,10 +373,7 @@ fn replica_of_another_endpoint_or_account_is_wiped_before_use() -> Result<()> {
     assert!(claim_replica(&store, cache.path(), "https://b.invalid#7")?);
     assert_eq!(store.lock().unwrap().counts()?.files, 0);
     assert!(!thumb.exists());
-    assert_eq!(
-        store.lock().unwrap().owner()?.as_deref(),
-        Some("https://b.invalid#7")
-    );
+    assert_eq!(store.lock().unwrap().owner()?.as_deref(), Some("https://b.invalid#7"));
     // A legacy replica without a recorded owner is wiped too.
     let legacy = Mutex::new(replica_with_file(33)?);
     assert!(claim_replica(&legacy, cache.path(), "https://b.invalid#7")?);

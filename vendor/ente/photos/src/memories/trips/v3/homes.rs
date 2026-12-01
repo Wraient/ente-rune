@@ -96,11 +96,7 @@ impl<'p> Homes<'p> {
         let countries = lookup.map_or_else(Vec::new, |lookup| lookup.countries(&centers));
         let country_of_photo: HashMap<i64, CountryCode> = points
             .iter()
-            .filter_map(|point| {
-                point
-                    .country
-                    .map(|country| (point.member.photo.id, country))
-            })
+            .filter_map(|point| point.country.map(|country| (point.member.photo.id, country)))
             .collect();
         for (index, home) in homes.iter_mut().enumerate() {
             home.urban_center = urban_centers.get(index).copied().flatten();
@@ -183,10 +179,7 @@ fn days_outside(periods: &[(i64, i64)], day: i64) -> i64 {
 }
 
 fn distinct_days<'p>(members: impl IntoIterator<Item = Located<'p>>) -> Vec<LocalDate> {
-    let mut days: Vec<LocalDate> = members
-        .into_iter()
-        .map(|member| member.photo.date)
-        .collect();
+    let mut days: Vec<LocalDate> = members.into_iter().map(|member| member.photo.date).collect();
     days.sort_by_key(|day| day.days_since_epoch());
     days.dedup();
     days
@@ -213,8 +206,7 @@ fn periods(days: &[i64], runs: &[(i64, i64)], all_days: &[LocalDate]) -> (DayRan
         {
             continue;
         }
-        let all = all_days
-            .partition_point(|other| other.days_since_epoch() <= day + HOME_WINDOW_DAYS)
+        let all = all_days.partition_point(|other| other.days_since_epoch() <= day + HOME_WINDOW_DAYS)
             - all_days.partition_point(|other| other.days_since_epoch() < day - HOME_WINDOW_DAYS);
         let periods = if (end - start) as f64 >= all as f64 * RESIDENCE_DAY_SHARE {
             &mut residence
@@ -229,10 +221,7 @@ fn periods(days: &[i64], runs: &[(i64, i64)], all_days: &[LocalDate]) -> (DayRan
 fn keeps_recurring(runs: &[(i64, i64)], day: i64) -> bool {
     let nearby = &runs[runs.partition_point(|&(_, last)| last < day - HOME_RUN_WINDOW_DAYS)
         ..runs.partition_point(|&(first, _)| first <= day + HOME_RUN_WINDOW_DAYS)];
-    nearby.len() >= HOME_MIN_RUNS
-        || nearby
-            .iter()
-            .any(|&(first, last)| last - first >= HOME_MIN_SPAN_DAYS)
+    nearby.len() >= HOME_MIN_RUNS || nearby.iter().any(|&(first, last)| last - first >= HOME_MIN_SPAN_DAYS)
 }
 
 fn stays(days: &[i64], residence: &[(i64, i64)], regular: &[(i64, i64)]) -> DayRanges {
@@ -252,9 +241,7 @@ fn stays(days: &[i64], residence: &[(i64, i64)], regular: &[(i64, i64)]) -> DayR
         })
         .collect();
     runs(&near_a_night)
-        .filter(|&(first, _)| {
-            days_outside(residence, first) == 0 || days_outside(regular, first) == 0
-        })
+        .filter(|&(first, _)| days_outside(residence, first) == 0 || days_outside(regular, first) == 0)
         .collect()
 }
 
@@ -265,10 +252,7 @@ fn extend(periods: &mut DayRanges, first: i64, last: i64) {
     }
 }
 
-fn most_common_country(
-    members: &[Located],
-    country_of_photo: &HashMap<i64, CountryCode>,
-) -> Option<CountryCode> {
+fn most_common_country(members: &[Located], country_of_photo: &HashMap<i64, CountryCode>) -> Option<CountryCode> {
     let mut counts: HashMap<CountryCode, usize> = HashMap::new();
     for member in members {
         if let Some(&country) = country_of_photo.get(&member.photo.id) {

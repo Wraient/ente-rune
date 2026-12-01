@@ -55,11 +55,8 @@ impl<'r> TripHistory<'r> {
                 MemoryKind::Trip(trip),
                 MemoryBoundary::Timestamp(first_date_to_show),
                 MemoryBoundary::Timestamp(last_date_to_show),
-            ) = (
-                &memory.kind,
-                memory.first_date_to_show,
-                memory.last_date_to_show,
-            ) {
+            ) = (&memory.kind, memory.first_date_to_show, memory.last_date_to_show)
+            {
                 self.cached.push(CachedTrip {
                     identity_key: identity_key(&trip.key),
                     first_date_to_show,
@@ -98,8 +95,7 @@ impl<'r> TripHistory<'r> {
             .cached
             .iter()
             .filter(|cached| {
-                cached.last_date_to_show <= now
-                    && is_same_trip(trip_key(&cached.identity_key), trip, current)
+                cached.last_date_to_show <= now && is_same_trip(trip_key(&cached.identity_key), trip, current)
             })
             .map(|cached| (cached.first_date_to_show, cached.last_date_to_show));
         logged.chain(ended).collect()
@@ -123,18 +119,8 @@ pub(in crate::memories) fn memories(
     if request.surface_all {
         return surface_all(analysis, &trips, period, places, selector);
     }
-    let current: HashSet<&str> = analysis
-        .trips
-        .iter()
-        .map(|trip| trip.key.as_str())
-        .collect();
-    let selected = scheduled(
-        &trips,
-        &current,
-        history,
-        period,
-        request.local_gallery_mode,
-    );
+    let current: HashSet<&str> = analysis.trips.iter().map(|trip| trip.key.as_str()).collect();
+    let selected = scheduled(&trips, &current, history, period, request.local_gallery_mode);
     let last_date_to_show = period.now + TRIP_DISPLAY_DAYS * MICROS_PER_DAY;
     selected
         .into_iter()
@@ -147,11 +133,7 @@ pub(in crate::memories) fn photos_on_screen(
     history: &TripHistory,
     period: Period,
 ) -> HashSet<i64> {
-    let current: HashSet<&str> = analysis
-        .trips
-        .iter()
-        .map(|trip| trip.key.as_str())
-        .collect();
+    let current: HashSet<&str> = analysis.trips.iter().map(|trip| trip.key.as_str()).collect();
     let active = history.active_identity_keys(period.now);
     analysis
         .trips
@@ -161,21 +143,12 @@ pub(in crate::memories) fn photos_on_screen(
         .collect()
 }
 
-pub(in crate::memories) fn all_memories(
-    analysis: &TripAnalysis,
-    places: &Places,
-    period: Period,
-) -> Vec<Memory> {
+pub(in crate::memories) fn all_memories(analysis: &TripAnalysis, places: &Places, period: Period) -> Vec<Memory> {
     let last_date_to_show = period.now + UPDATE_FREQUENCY_DAYS * MICROS_PER_DAY;
     let bases = analysis.bases.iter().map(|base| {
         let mut photos: Vec<&Photo> = base.members.iter().map(|member| member.photo).collect();
         sort_chronologically(&mut photos);
-        Memory::uncapped(
-            base_kind(base, places),
-            &photos,
-            period.now,
-            last_date_to_show,
-        )
+        Memory::uncapped(base_kind(base, places), &photos, period.now, last_date_to_show)
     });
     let trips = analysis.trips.iter().rev().map(|trip| {
         let mut photos: Vec<&Photo> = trip.members.iter().map(|member| member.photo).collect();
@@ -195,12 +168,7 @@ fn surface_all(
     let last_date_to_show = period.now + UPDATE_FREQUENCY_DAYS * MICROS_PER_DAY;
     let bases = analysis.bases.iter().map(|base| {
         let photos: Vec<&Photo> = base.members.iter().map(|member| member.photo).collect();
-        Memory::new(
-            base_kind(base, places),
-            &photos,
-            period.now,
-            last_date_to_show,
-        )
+        Memory::new(base_kind(base, places), &photos, period.now, last_date_to_show)
     });
     let mut memories: Vec<Memory> = bases.collect();
     for trip in trips {
@@ -239,11 +207,7 @@ fn scheduled<'a, 'p>(
                 trip,
                 last_shown,
                 cooldown_expired: waited(last_shown, period.now, TRIP_SHOW_TIMEOUT_DAYS),
-                evergreen_cooldown_expired: waited(
-                    last_shown_evergreen,
-                    period.now,
-                    EVERGREEN_TRIP_SHOW_TIMEOUT_DAYS,
-                ),
+                evergreen_cooldown_expired: waited(last_shown_evergreen, period.now, EVERGREEN_TRIP_SHOW_TIMEOUT_DAYS),
                 anniversary_distance_days: anniversary_distance_days(trip, period),
             }
         })
@@ -252,17 +216,14 @@ fn scheduled<'a, 'p>(
     let mut seasonal: Vec<&Candidate> = candidates
         .iter()
         .filter(|candidate| {
-            candidate.cooldown_expired
-                && candidate.anniversary_distance_days <= SEASONAL_TRIP_BAND_DAYS
+            candidate.cooldown_expired && candidate.anniversary_distance_days <= SEASONAL_TRIP_BAND_DAYS
         })
         .collect();
     seasonal.sort_by_key(|candidate| seasonal_rank(candidate));
     let mut evergreen: Vec<&Candidate> = candidates
         .iter()
         .filter(|candidate| {
-            candidate.cooldown_expired
-                && candidate.evergreen_cooldown_expired
-                && !is_day_trip(candidate.trip)
+            candidate.cooldown_expired && candidate.evergreen_cooldown_expired && !is_day_trip(candidate.trip)
         })
         .collect();
     evergreen.sort_by_key(|candidate| evergreen_rank(candidate));
@@ -293,10 +254,7 @@ fn scheduled<'a, 'p>(
         }
         selected.extend(fallback.into_iter().take(1));
     }
-    selected
-        .into_iter()
-        .map(|candidate| candidate.trip)
-        .collect()
+    selected.into_iter().map(|candidate| candidate.trip).collect()
 }
 
 fn seasonal_rank<'c>(candidate: &'c Candidate) -> (bool, i64, Option<i64>, Reverse<i64>, &'c str) {
@@ -309,9 +267,7 @@ fn seasonal_rank<'c>(candidate: &'c Candidate) -> (bool, i64, Option<i64>, Rever
     )
 }
 
-fn evergreen_rank<'c>(
-    candidate: &'c Candidate,
-) -> (Reverse<i64>, Option<i64>, i64, Reverse<i64>, &'c str) {
+fn evergreen_rank<'c>(candidate: &'c Candidate) -> (Reverse<i64>, Option<i64>, i64, Reverse<i64>, &'c str) {
     (
         Reverse(nights(candidate.trip)),
         candidate.last_shown,
@@ -336,10 +292,7 @@ fn waited(last_shown: Option<i64>, now: i64, days: i64) -> bool {
 }
 
 fn is_evergreen_showing(trip: &Trip, start: i64, period: Period) -> bool {
-    let showing = Period {
-        now: start,
-        ..period
-    };
+    let showing = Period { now: start, ..period };
     anniversary_distance_days(trip, showing) > SEASONAL_TRIP_BAND_DAYS
 }
 
@@ -442,17 +395,13 @@ fn is_same_trip(key: &str, trip: &Trip, current: &HashSet<&str>) -> bool {
     if key == trip.key {
         return true;
     }
-    let (Some((first, last)), Some((trip_first, trip_last))) = (key_days(key), key_days(&trip.key))
-    else {
+    let (Some((first, last)), Some((trip_first, trip_last))) = (key_days(key), key_days(&trip.key)) else {
         return false;
     };
-    let contains =
-        (first <= trip_first && trip_last <= last) || (trip_first <= first && last <= trip_last);
+    let contains = (first <= trip_first && trip_last <= last) || (trip_first <= first && last <= trip_last);
     let overlaps_nearby = first <= trip_last
         && trip_first <= last
-        && key_location(key).is_some_and(|location| {
-            location.distance_km(trip.location) < OLDER_KEY_MAX_DISTANCE_KM
-        });
+        && key_location(key).is_some_and(|location| location.distance_km(trip.location) < OLDER_KEY_MAX_DISTANCE_KM);
     !current.contains(key) && (contains || overlaps_nearby)
 }
 

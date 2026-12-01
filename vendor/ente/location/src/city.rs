@@ -78,12 +78,7 @@ struct Tree {
 }
 
 impl SearchBounds {
-    const fn new(
-        minimum_latitude: f64,
-        maximum_latitude: f64,
-        minimum_longitude: f64,
-        maximum_longitude: f64,
-    ) -> Self {
+    const fn new(minimum_latitude: f64, maximum_latitude: f64, minimum_longitude: f64, maximum_longitude: f64) -> Self {
         Self {
             minimum_latitude,
             maximum_latitude,
@@ -115,10 +110,7 @@ impl SearchPattern {
                 fallback[index] = matched;
             }
         }
-        Some(Self {
-            characters,
-            fallback,
-        })
+        Some(Self { characters, fallback })
     }
 
     pub(crate) fn matches(&self, value: &str) -> bool {
@@ -184,10 +176,7 @@ impl CityIndex {
         let mut cities = Vec::new();
         for point_index in 0..self.layout.point_count {
             let point = self.point(point_index);
-            if matching_names
-                .as_ref()
-                .is_none_or(|matches| matches[point.name])
-            {
+            if matching_names.as_ref().is_none_or(|matches| matches[point.name]) {
                 cities.push(self.city(point_index));
                 if cities.len() == limit {
                     break;
@@ -211,17 +200,8 @@ impl CityIndex {
         self.match_coordinates_in(coordinates, query, self.tree(), MAX_CATCHMENT_KM)
     }
 
-    pub fn match_override_coordinates(
-        &self,
-        coordinates: &[Coordinate],
-        query: &str,
-    ) -> Vec<CityMatch> {
-        self.match_coordinates_in(
-            coordinates,
-            query,
-            self.override_tree(),
-            MAX_OVERRIDE_DISTANCE_KM,
-        )
+    pub fn match_override_coordinates(&self, coordinates: &[Coordinate], query: &str) -> Vec<CityMatch> {
+        self.match_coordinates_in(coordinates, query, self.override_tree(), MAX_OVERRIDE_DISTANCE_KM)
     }
 
     fn match_coordinates_in(
@@ -247,20 +227,11 @@ impl CityIndex {
             if !coordinate.is_valid() {
                 continue;
             }
-            self.range_around(
-                tree,
-                coordinate,
-                maximum_distance_km,
-                &mut candidates,
-                &mut stack,
-            );
+            self.range_around(tree, coordinate, maximum_distance_km, &mut candidates, &mut stack);
             eligible.clear();
             for &point_index in &candidates {
                 let point = self.point(point_index);
-                if matching_names
-                    .as_ref()
-                    .is_some_and(|matches| !matches[point.name])
-                {
+                if matching_names.as_ref().is_some_and(|matches| !matches[point.name]) {
                     continue;
                 }
                 let distance_km = distance_km(
@@ -280,11 +251,7 @@ impl CityIndex {
                 }
             }
 
-            let Some(nearest) = eligible
-                .iter()
-                .map(|candidate| candidate.distance_km)
-                .reduce(f64::min)
-            else {
+            let Some(nearest) = eligible.iter().map(|candidate| candidate.distance_km).reduce(f64::min) else {
                 continue;
             };
             let prominence_window = (0.5 + nearest * 0.25).min(2.0);
@@ -297,10 +264,7 @@ impl CityIndex {
                 .filter(|candidate| candidate.distance_km <= nearest + prominence_window)
                 .min_by(compare_candidates)
                 .expect("eligible candidates are nonempty");
-            matches
-                .entry(best.point)
-                .or_default()
-                .push(coordinate_index as u32);
+            matches.entry(best.point).or_default().push(coordinate_index as u32);
         }
 
         matches
@@ -353,23 +317,13 @@ impl CityIndex {
         if minimum_longitude < -180.0 {
             self.range_into(
                 tree,
-                SearchBounds::new(
-                    minimum_latitude,
-                    maximum_latitude,
-                    minimum_longitude + 360.0,
-                    180.0,
-                ),
+                SearchBounds::new(minimum_latitude, maximum_latitude, minimum_longitude + 360.0, 180.0),
                 result,
                 stack,
             );
             self.range_into(
                 tree,
-                SearchBounds::new(
-                    minimum_latitude,
-                    maximum_latitude,
-                    -180.0,
-                    maximum_longitude,
-                ),
+                SearchBounds::new(minimum_latitude, maximum_latitude, -180.0, maximum_longitude),
                 result,
                 stack,
             );
@@ -382,24 +336,14 @@ impl CityIndex {
             );
             self.range_into(
                 tree,
-                SearchBounds::new(
-                    minimum_latitude,
-                    maximum_latitude,
-                    -180.0,
-                    maximum_longitude - 360.0,
-                ),
+                SearchBounds::new(minimum_latitude, maximum_latitude, -180.0, maximum_longitude - 360.0),
                 result,
                 stack,
             );
         } else {
             self.range_into(
                 tree,
-                SearchBounds::new(
-                    minimum_latitude,
-                    maximum_latitude,
-                    minimum_longitude,
-                    maximum_longitude,
-                ),
+                SearchBounds::new(minimum_latitude, maximum_latitude, minimum_longitude, maximum_longitude),
                 result,
                 stack,
             );
@@ -506,24 +450,14 @@ impl CityIndex {
     }
 
     fn name_parts(&self, index: usize) -> (&str, Option<&str>) {
-        let value = table_entry_u24(
-            &self.bytes,
-            self.layout.name_offsets,
-            self.layout.names,
-            index,
-        );
+        let value = table_entry_u24(&self.bytes, self.layout.name_offsets, self.layout.names, index);
         value
             .split_once('\0')
             .map_or((value, None), |(name, alias)| (name, Some(alias)))
     }
 
     fn country(&self, index: usize) -> &str {
-        table_entry_u32(
-            &self.bytes,
-            self.layout.country_offsets,
-            self.layout.countries,
-            index,
-        )
+        table_entry_u32(&self.bytes, self.layout.country_offsets, self.layout.countries, index)
     }
 
     fn country_code(&self, index: usize) -> CountryCode {
@@ -555,10 +489,7 @@ fn validate(bytes: &[u8]) -> crate::Result<Layout> {
     }
     let version = read_u16(bytes, 4)?;
     if version != VERSION {
-        return Err(Error::invalid(
-            SECTION,
-            format!("unsupported format version {version}"),
-        ));
+        return Err(Error::invalid(SECTION, format!("unsupported format version {version}")));
     }
     if usize::from(read_u16(bytes, 6)?) != HEADER_LEN {
         return Err(invalid("unexpected header length"));
@@ -623,23 +554,16 @@ fn validate_sections(bytes: &[u8], layout: Layout, declared_length: usize) -> cr
     {
         return Err(invalid("invalid section count"));
     }
-    let nodes = range(layout.nodes, layout.point_count, NODE_LEN)
-        .ok_or(invalid("node section overflow"))?;
-    let override_nodes = range(nodes.end, layout.override_count, NODE_LEN)
-        .ok_or(invalid("override-node section overflow"))?;
-    let points = range(layout.points, layout.point_count, POINT_LEN)
-        .ok_or(invalid("point section overflow"))?;
+    let nodes = range(layout.nodes, layout.point_count, NODE_LEN).ok_or(invalid("node section overflow"))?;
+    let override_nodes =
+        range(nodes.end, layout.override_count, NODE_LEN).ok_or(invalid("override-node section overflow"))?;
+    let points = range(layout.points, layout.point_count, POINT_LEN).ok_or(invalid("point section overflow"))?;
     let name_offsets = offset_table_range(layout.name_offsets, layout.name_count, NAME_OFFSET_LEN)?;
-    let name_bytes = terminal_offset(
-        bytes,
-        layout.name_offsets,
-        layout.name_count,
-        NAME_OFFSET_LEN,
-    )?;
+    let name_bytes = terminal_offset(bytes, layout.name_offsets, layout.name_count, NAME_OFFSET_LEN)?;
     let country_offsets = offset_table_range(layout.country_offsets, layout.country_count, 4)?;
     let country_bytes = terminal_offset(bytes, layout.country_offsets, layout.country_count, 4)?;
-    let country_codes = range(layout.country_codes, layout.country_count, 2)
-        .ok_or(invalid("country-code section overflow"))?;
+    let country_codes =
+        range(layout.country_codes, layout.country_count, 2).ok_or(invalid("country-code section overflow"))?;
     let names_end = layout
         .names
         .checked_add(name_bytes)
@@ -732,15 +656,10 @@ fn validate_tree(bytes: &[u8], layout: Layout, tree: Tree) -> crate::Result<()> 
     let mut visited_points = vec![false; layout.point_count];
     let mut stack = vec![(0usize, tree.node_count, 0u8, -90.0, 90.0, -180.0, 180.0)];
     while let Some((node_index, size, axis, min_lat, max_lat, min_lng, max_lng)) = stack.pop() {
-        if size == 0
-            || node_index
-                .checked_add(size)
-                .is_none_or(|end| end > tree.node_count)
-        {
+        if size == 0 || node_index.checked_add(size).is_none_or(|end| end > tree.node_count) {
             return Err(invalid("invalid tree layout"));
         }
-        let point =
-            u24_at(bytes, tree.nodes + node_index * NODE_LEN).ok_or(invalid("truncated"))? as usize;
+        let point = u24_at(bytes, tree.nodes + node_index * NODE_LEN).ok_or(invalid("truncated"))? as usize;
         if point >= layout.point_count || visited_points[point] {
             return Err(invalid("invalid tree node"));
         }
@@ -832,33 +751,18 @@ fn validate_table(
     Ok(())
 }
 
-fn offset_table_range(
-    offset: usize,
-    count: usize,
-    stride: usize,
-) -> crate::Result<std::ops::Range<usize>> {
+fn offset_table_range(offset: usize, count: usize, stride: usize) -> crate::Result<std::ops::Range<usize>> {
     range(
         offset,
-        count
-            .checked_add(1)
-            .ok_or(invalid("offset count overflow"))?,
+        count.checked_add(1).ok_or(invalid("offset count overflow"))?,
         stride,
     )
     .ok_or(invalid("offset table overflow"))
 }
 
-fn terminal_offset(
-    bytes: &[u8],
-    offset: usize,
-    count: usize,
-    stride: usize,
-) -> crate::Result<usize> {
+fn terminal_offset(bytes: &[u8], offset: usize, count: usize, stride: usize) -> crate::Result<usize> {
     let terminal = offset
-        .checked_add(
-            count
-                .checked_mul(stride)
-                .ok_or(invalid("offset table overflow"))?,
-        )
+        .checked_add(count.checked_mul(stride).ok_or(invalid("offset table overflow"))?)
         .ok_or(invalid("offset table overflow"))?;
     string_offset(bytes, terminal, stride)
 }
@@ -926,7 +830,6 @@ pub(crate) fn distance_km(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
     let lat2 = lat2.to_radians();
     let delta_latitude = lat2 - lat1;
     let delta_longitude = (lng2 - lng1).to_radians();
-    let a = (delta_latitude / 2.0).sin().powi(2)
-        + lat1.cos() * lat2.cos() * (delta_longitude / 2.0).sin().powi(2);
+    let a = (delta_latitude / 2.0).sin().powi(2) + lat1.cos() * lat2.cos() * (delta_longitude / 2.0).sin().powi(2);
     6371.0 * 2.0 * a.sqrt().atan2((1.0 - a).sqrt())
 }

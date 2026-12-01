@@ -5,10 +5,7 @@ use crate::rewind::report::Scrapbook;
 const SCRAPBOOK_MINIMUM_CANDIDATES: usize = 6;
 const SCRAPBOOK_CANDIDATES: usize = 12;
 
-pub(in crate::rewind) fn scrapbook(
-    library: &Library<'_>,
-    ranking: &Ranking<'_>,
-) -> Option<Scrapbook> {
+pub(in crate::rewind) fn scrapbook(library: &Library<'_>, ranking: &Ranking<'_>) -> Option<Scrapbook> {
     let file_ids = ranking.best(library.taken(), Spread::Months, SCRAPBOOK_CANDIDATES);
     (file_ids.len() >= SCRAPBOOK_MINIMUM_CANDIDATES).then_some(Scrapbook { file_ids })
 }
@@ -32,9 +29,7 @@ mod tests {
         let scrapbook_request = request(files);
         let library = Library::of_year(&scrapbook_request).unwrap();
 
-        let file_ids = scrapbook(&library, &Ranking::new(None, None))
-            .unwrap()
-            .file_ids;
+        let file_ids = scrapbook(&library, &Ranking::new(None, None)).unwrap().file_ids;
 
         assert_eq!(file_ids[..5], [101, 51, 11, 60, 91]);
         assert_eq!(file_ids.len(), 12);

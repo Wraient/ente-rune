@@ -47,10 +47,29 @@ impl Probe {
     }
 }
 
+/// The probe's whole environment, read once at startup. Login values are only used when the
+/// saved session does not resume.
+struct TestEnv {
+    endpoint: Option<String>,
+    email: Option<String>,
+    password: Option<Zeroizing<String>>,
+}
+impl TestEnv {
+    #[expect(clippy::disallowed_methods)] // reason: the probe's startup boundary reads the environment once
+    fn read() -> Self {
+        Self {
+            endpoint: std::env::var("ENTE_TEST_ENDPOINT").ok(),
+            email: std::env::var("ENTE_TEST_EMAIL").ok(),
+            password: std::env::var("ENTE_TEST_PASSWORD").ok().map(Zeroizing::new),
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let start = Instant::now();
+    let mut env = TestEnv::read();
     let mut config = Config::standard()?;
-    if let Ok(endpoint) = std::env::var("ENTE_TEST_ENDPOINT") {
+    if let Some(endpoint) = env.endpoint.take() {
         config.endpoint = endpoint;
     }
     let mut probe = Probe::start(config.clone())?;
@@ -58,8 +77,7 @@ fn main() -> Result<()> {
     loop {
         match probe.next()? {
             Event::AuthChanged(AuthState::SignedOut) => {
-                let email =
-                    std::env::var("ENTE_TEST_EMAIL").context("ENTE_TEST_EMAIL is required")?;
+                let email = env.email.take().context("ENTE_TEST_EMAIL is required")?;
                 probe.engine.send(Command::LoginStart { email })?;
             }
             Event::AuthChanged(AuthState::Password) => {
@@ -67,10 +85,7 @@ fn main() -> Result<()> {
                     bail!("password was already submitted once; refusing another attempt");
                 }
                 password_submitted = true;
-                let password = Zeroizing::new(
-                    std::env::var("ENTE_TEST_PASSWORD")
-                        .context("ENTE_TEST_PASSWORD is required")?,
-                );
+                let password = env.password.take().context("ENTE_TEST_PASSWORD is required")?;
                 probe.engine.send(Command::SubmitPassword(password))?;
             }
             Event::AuthChanged(AuthState::EmailCode) => bail!(
@@ -78,14 +93,10 @@ fn main() -> Result<()> {
             ),
             Event::AuthChanged(AuthState::SecondFactor { totp, passkey_url }) => {
                 if totp {
-                    bail!(
-                        "TOTP_REQUIRED: account requires an authenticator code. Stopped without retries."
-                    );
+                    bail!("TOTP_REQUIRED: account requires an authenticator code. Stopped without retries.");
                 }
                 if passkey_url.is_some() {
-                    bail!(
-                        "PASSKEY_REQUIRED: interactive browser verification is required. Stopped without retries."
-                    );
+                    bail!("PASSKEY_REQUIRED: interactive browser verification is required. Stopped without retries.");
                 }
                 bail!("unsupported second factor");
             }
@@ -121,10 +132,7 @@ fn main() -> Result<()> {
             break;
         }
     }
-    probe.engine.send(Command::LoadTimeline {
-        limit: 1000,
-        offset: 0,
-    })?;
+    probe.engine.send(Command::LoadTimeline { limit: 1000, offset: 0 })?;
     let files = loop {
         if let Event::Timeline(files) = probe.next()? {
             break files;
@@ -213,12 +221,7 @@ fn main() -> Result<()> {
     // cache file without network access, and the delivered bytes must match it.
     let on_disk = got
         .iter()
-        .map(|id| {
-            Ok((
-                *id,
-                std::fs::read(config.cache_dir.join(format!("{id}.jpg")))?,
-            ))
-        })
+        .map(|id| Ok((*id, std::fs::read(config.cache_dir.join(format!("{id}.jpg")))?)))
         .collect::<Result<std::collections::HashMap<_, _>>>()
         .context("thumbnail missing from disk cache after restart")?;
     let restart_start = Instant::now();
@@ -253,9 +256,7 @@ fn main() -> Result<()> {
         .or_else(|| files.iter().find(|f| f.kind == "image"))
         .context("no image available for full-size check")?;
     let full_start = Instant::now();
-    probe
-        .engine
-        .send(Command::RequestFullFile { id: file.id })?;
+    probe.engine.send(Command::RequestFullFile { id: file.id })?;
     loop {
         if let Event::FullFileReady { path, .. } = probe.next()? {
             let bytes = std::fs::read(&path)?;

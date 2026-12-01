@@ -21,11 +21,7 @@ pub(in crate::rewind) fn people_race(
 ) -> Option<PeopleRace> {
     let mut racers = others_by_photos(request, library, people);
     racers.truncate(RACE_PEOPLE);
-    if racers.len() < RACE_PEOPLE
-        || racers
-            .iter()
-            .any(|(_, files)| files.len() < RACE_MINIMUM_PHOTOS)
-    {
+    if racers.len() < RACE_PEOPLE || racers.iter().any(|(_, files)| files.len() < RACE_MINIMUM_PHOTOS) {
         return None;
     }
     Some(PeopleRace {
@@ -36,11 +32,7 @@ pub(in crate::rewind) fn people_race(
                 photo_count: count(files.len()),
                 monthly_counts: monthly_counts(&files),
                 face_ids: best_faces(ranking, people, person, library, RACE_FACES),
-                file_ids: ranking.pick(
-                    by_prominence(person, people, library),
-                    Spread::Days,
-                    RACE_CANDIDATES,
-                ),
+                file_ids: ranking.pick(by_prominence(person, people, library), Spread::Days, RACE_CANDIDATES),
             })
             .collect(),
     })
@@ -89,11 +81,7 @@ pub(super) fn by_prominence<'l, 'r>(
     library: &'l Library<'r>,
 ) -> Vec<&'l YearFile<'r>> {
     let mut faces: HashMap<i64, (u32, f64)> = HashMap::new();
-    for face in person
-        .face_ids
-        .iter()
-        .filter_map(|face_id| people.face(face_id))
-    {
+    for face in person.face_ids.iter().filter_map(|face_id| people.face(face_id)) {
         let (own_faces, prominence) = faces.entry(face.file_id).or_insert((0, 0.0));
         *own_faces += 1;
         *prominence = prominence.max(booth_fit(face.area) * face.score);
@@ -105,12 +93,7 @@ pub(super) fn by_prominence<'l, 'r>(
             Some((library.get(file_id)?, prominence / f64::from(1 + others)))
         })
         .collect();
-    files.sort_by(|first, second| {
-        second
-            .1
-            .total_cmp(&first.1)
-            .then(first.0.id().cmp(&second.0.id()))
-    });
+    files.sort_by(|first, second| second.1.total_cmp(&first.1).then(first.0.id().cmp(&second.0.id())));
     files.into_iter().map(|(file, _)| file).collect()
 }
 
@@ -121,9 +104,7 @@ fn booth_fit(area: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use crate::ml_store::MlStore;
-    use crate::rewind::fixtures::{
-        add_faces, appear, daily_photos, face_row, person, request, store,
-    };
+    use crate::rewind::fixtures::{add_faces, appear, daily_photos, face_row, person, request, store};
     use crate::rewind::input::{RewindPerson, RewindRequest};
     use crate::rewind::library::Library;
     use crate::rewind::people::People;
@@ -139,12 +120,7 @@ mod tests {
     }
 
     fn racers(store: &MlStore) {
-        appear(
-            store,
-            "alice",
-            Some("alice"),
-            (1..=12).filter(|&id| id != 5 && id != 7),
-        );
+        appear(store, "alice", Some("alice"), (1..=12).filter(|&id| id != 5 && id != 7));
         add_faces(
             store,
             &[
@@ -173,8 +149,7 @@ mod tests {
     fn the_three_most_photographed_people_race_without_me_ignored_or_hidden_people() {
         let (_directory, store) = store();
         racers(&store);
-        let mut race_request =
-            race_request(&["alice", "bob", "carol", "dave", "erin", "frank", "me"]);
+        let mut race_request = race_request(&["alice", "bob", "carol", "dave", "erin", "frank", "me"]);
         race_request.people = hidden_and_ignored(race_request.people);
         let library = Library::of_year(&race_request).unwrap();
         let people = People::load(&race_request, &library, &store).unwrap();
@@ -182,11 +157,7 @@ mod tests {
 
         let race = people_race(&race_request, &library, &people, &ranking).unwrap();
 
-        let ids: Vec<&str> = race
-            .people
-            .iter()
-            .map(|racer| racer.person_id.as_str())
-            .collect();
+        let ids: Vec<&str> = race.people.iter().map(|racer| racer.person_id.as_str()).collect();
         assert_eq!(ids, ["alice", "bob", "carol"]);
         let alice = &race.people[0];
         assert_eq!(alice.photo_count, 12);
@@ -208,12 +179,7 @@ mod tests {
         let library = Library::of_year(&race_request).unwrap();
         let people = People::load(&race_request, &library, &store).unwrap();
 
-        let race = people_race(
-            &race_request,
-            &library,
-            &people,
-            &Ranking::new(Some(&people), None),
-        );
+        let race = people_race(&race_request, &library, &people, &Ranking::new(Some(&people), None));
 
         assert_eq!(race, None);
     }

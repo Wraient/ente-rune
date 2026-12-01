@@ -35,9 +35,7 @@ pub async fn diff(session: &Session, since: i64) -> Result<CollectionPage> {
         .iter()
         .any(|c| c.id <= 0 || c.owner.id <= 0 || c.updation_time < since)
     {
-        return Err(Error::InvalidPage(
-            "invalid collection identity or timestamp",
-        ));
+        return Err(Error::InvalidPage("invalid collection identity or timestamp"));
     }
     let cursor = response
         .collections
@@ -77,17 +75,14 @@ pub async fn files_diff(session: &Session, collection_id: i64, since: i64) -> Re
             .await
     })
     .await?;
-    if response.diff.iter().any(|f| {
-        f.id <= 0 || f.owner_id <= 0 || f.collection_id != collection_id || f.updation_time < since
-    }) {
-        return Err(Error::InvalidPage("invalid file identity or timestamp"));
-    }
-    let cursor = response
+    if response
         .diff
         .iter()
-        .map(|f| f.updation_time)
-        .max()
-        .unwrap_or(since);
+        .any(|f| f.id <= 0 || f.owner_id <= 0 || f.collection_id != collection_id || f.updation_time < since)
+    {
+        return Err(Error::InvalidPage("invalid file identity or timestamp"));
+    }
+    let cursor = response.diff.iter().map(|f| f.updation_time).max().unwrap_or(since);
     if response.has_more && cursor <= since {
         return Err(Error::CursorDidNotAdvance(collection_id));
     }
@@ -159,12 +154,7 @@ pub async fn trash_diff(session: &Session, since: i64) -> Result<TrashPage> {
     {
         return Err(Error::InvalidPage("invalid trash identity or timestamp"));
     }
-    let cursor = response
-        .diff
-        .iter()
-        .map(|e| e.updated_at)
-        .max()
-        .unwrap_or(since);
+    let cursor = response.diff.iter().map(|e| e.updated_at).max().unwrap_or(since);
     if response.has_more && cursor <= since {
         return Err(Error::TrashCursorDidNotAdvance);
     }
@@ -214,20 +204,14 @@ impl Collection {
         if let Some(name) = self.name.as_ref().filter(|name| !name.is_empty()) {
             return Ok(name.as_bytes().to_vec());
         }
-        let encrypted = self
-            .encrypted_name
-            .as_deref()
-            .ok_or(Error::InvalidCollection {
-                id: self.id,
-                reason: "missing name",
-            })?;
-        let nonce = self
-            .name_decryption_nonce
-            .as_deref()
-            .ok_or(Error::InvalidCollection {
-                id: self.id,
-                reason: "missing name nonce",
-            })?;
+        let encrypted = self.encrypted_name.as_deref().ok_or(Error::InvalidCollection {
+            id: self.id,
+            reason: "missing name",
+        })?;
+        let nonce = self.name_decryption_nonce.as_deref().ok_or(Error::InvalidCollection {
+            id: self.id,
+            reason: "missing name nonce",
+        })?;
         Ok(secretbox::decrypt(
             &b64::decode(encrypted)?,
             &Nonce::try_from_slice(&b64::decode(nonce)?)?,

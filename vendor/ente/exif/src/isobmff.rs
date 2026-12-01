@@ -4,10 +4,7 @@ use crate::{CleanAperture, Dimensions, Rational, Transform, tiff, xmp};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek};
 
-pub(crate) fn read<R: Read + Seek>(
-    reader: &mut Reader<'_, R>,
-    state: &mut State,
-) -> Result<(), Error> {
+pub(crate) fn read<R: Read + Seek>(reader: &mut Reader<'_, R>, state: &mut State) -> Result<(), Error> {
     let first = box_at(reader, 0, reader.len)?;
     let brands = reader.bytes(
         first.start,
@@ -59,11 +56,7 @@ struct Meta {
     idat: Option<BoxRange>,
 }
 
-fn metadata<R: Read + Seek>(
-    reader: &mut Reader<'_, R>,
-    state: &mut State,
-    b: BoxRange,
-) -> Result<(), Error> {
+fn metadata<R: Read + Seek>(reader: &mut Reader<'_, R>, state: &mut State, b: BoxRange) -> Result<(), Error> {
     range(b.start, b.len, 0, 4)?;
     let mut meta = Meta::default();
     let mut offset = b.start + 4;
@@ -135,11 +128,7 @@ fn metadata<R: Read + Seek>(
                             return Err(Error::Malformed("clap denominator"));
                         }
                         Ok(Rational {
-                            numerator: if signed {
-                                i64::from(n as i32)
-                            } else {
-                                i64::from(n)
-                            },
+                            numerator: if signed { i64::from(n as i32) } else { i64::from(n) },
                             denominator: i64::from(d),
                         })
                     };
@@ -168,9 +157,7 @@ fn metadata<R: Read + Seek>(
                     )
             }
         });
-        let has_primary = candidates
-            .clone()
-            .any(|item| item.describes.contains(&primary));
+        let has_primary = candidates.clone().any(|item| item.describes.contains(&primary));
         let mut candidates = candidates.filter(|item| {
             if has_primary {
                 item.describes.contains(&primary)
@@ -182,10 +169,7 @@ fn metadata<R: Read + Seek>(
             continue;
         };
         if candidates.next().is_some() {
-            state.recover(
-                b.start,
-                Err(Error::Unsupported("ambiguous primary metadata")),
-            )?;
+            state.recover(b.start, Err(Error::Unsupported("ambiguous primary metadata")))?;
             continue;
         }
         let result = read_item(reader, state, item, meta.idat.as_ref(), is_exif);
@@ -237,8 +221,7 @@ fn read_item<R: Read + Seek>(
         return tiff::exif_block(reader, state, start, len);
     }
     let total = location.extents.iter().try_fold(0u64, |sum, (_, size)| {
-        sum.checked_add(*size)
-            .ok_or(Error::Malformed("extent length overflow"))
+        sum.checked_add(*size).ok_or(Error::Malformed("extent length overflow"))
     })?;
     if total > state.limits.read_bytes as u64 {
         return Err(Error::Limit("item bytes"));
@@ -289,10 +272,7 @@ fn item_info<R: Read + Seek>(
         }
         let id = c.number(if version == 2 { 2 } else { 4 })? as u32;
         let protection = c.number(2)?;
-        #[expect(
-            clippy::expect_used,
-            reason = "take returns exactly the requested four bytes"
-        )]
+        #[expect(clippy::expect_used, reason = "take returns exactly the requested four bytes")]
         let kind: [u8; 4] = c.take(4)?.try_into().expect("item type is four bytes");
         c.string()?;
         let mime = if &kind == b"mime" {

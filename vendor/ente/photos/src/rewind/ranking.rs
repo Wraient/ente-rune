@@ -107,13 +107,7 @@ impl<'a> Ranking<'a> {
         chosen.into_iter().map(|chosen| chosen.id).collect()
     }
 
-    fn spread_into(
-        &self,
-        chosen: &mut Vec<Chosen>,
-        files: Vec<&YearFile<'_>>,
-        spread: Spread,
-        limit: usize,
-    ) {
+    fn spread_into(&self, chosen: &mut Vec<Chosen>, files: Vec<&YearFile<'_>>, spread: Spread, limit: usize) {
         let mut groups: Vec<Vec<&YearFile>> = Vec::new();
         let mut positions: HashMap<i64, usize> = HashMap::new();
         for file in files {
@@ -130,10 +124,7 @@ impl<'a> Ranking<'a> {
                     return;
                 }
                 let vector = self.vector(file.id());
-                if chosen
-                    .iter()
-                    .any(|chosen| chosen.is_near(file, vector.as_deref()))
-                {
+                if chosen.iter().any(|chosen| chosen.is_near(file, vector.as_deref())) {
                     continue;
                 }
                 chosen.push(Chosen {
@@ -146,8 +137,7 @@ impl<'a> Ranking<'a> {
     }
 
     fn named_face_count(&self, file_id: i64) -> u32 {
-        self.people
-            .map_or(0, |people| people.named_face_count(file_id))
+        self.people.map_or(0, |people| people.named_face_count(file_id))
     }
 
     fn vector(&self, file_id: i64) -> Option<Vec<f32>> {
@@ -265,8 +255,7 @@ mod tests {
         let people = People::load(&ranking_request, &library, &store).unwrap();
         let vectors: &dyn ClipVectors = &store;
 
-        let ranked =
-            Ranking::new(Some(&people), Some(vectors)).best(library.files(), Spread::Days, 10);
+        let ranked = Ranking::new(Some(&people), Some(vectors)).best(library.files(), Spread::Days, 10);
 
         assert_eq!(ranked, [1, 4]);
     }

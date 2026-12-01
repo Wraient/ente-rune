@@ -26,9 +26,7 @@ impl FromIterator<(String, Option<Vec<f32>>)> for IndexBatch {
             }
         }
         let accepted: HashSet<&str> = batch.keys.iter().map(String::as_str).collect();
-        batch
-            .rejected_keys
-            .retain(|key| !accepted.contains(key.as_str()));
+        batch.rejected_keys.retain(|key| !accepted.contains(key.as_str()));
         batch
     }
 }
@@ -116,12 +114,7 @@ impl MlStore {
         Ok(state::read(&self.db, index)? == FillState::Stale)
     }
 
-    fn upsert(
-        &self,
-        index: Index,
-        batch: &IndexBatch,
-        write_rows: impl FnOnce() -> ml_db::Result<()>,
-    ) -> Result<()> {
+    fn upsert(&self, index: Index, batch: &IndexBatch, write_rows: impl FnOnce() -> ml_db::Result<()>) -> Result<()> {
         if self.index_is_stale(index)? {
             return write_rows().map_err(Into::into);
         }
@@ -138,11 +131,7 @@ impl MlStore {
         }
     }
 
-    pub(super) fn index_write<T>(
-        &self,
-        index: Index,
-        operation: impl Fn(&VecDb) -> IndexResult<T>,
-    ) -> Result<()> {
+    pub(super) fn index_write<T>(&self, index: Index, operation: impl Fn(&VecDb) -> IndexResult<T>) -> Result<()> {
         let outcome = self.with_index(index, operation);
         if let Err(Error::Index(_)) = &outcome {
             state::mark_stale(&self.db, index)?;
@@ -164,11 +153,7 @@ fn clip_batch(embeddings: &[ClipEmbedding]) -> IndexBatch {
         .iter()
         .map(|embedding| {
             let key = embedding.file_id.to_string();
-            let vector: Vec<f32> = embedding
-                .embedding
-                .iter()
-                .map(|value| *value as f32)
-                .collect();
+            let vector: Vec<f32> = embedding.embedding.iter().map(|value| *value as f32).collect();
             let accepted = Index::Clip.accepts(&key, &vector).then_some(vector);
             (key, accepted)
         })
@@ -178,12 +163,7 @@ fn clip_batch(embeddings: &[ClipEmbedding]) -> IndexBatch {
 fn centroid_batch(summary: &HashMap<String, ClusterSummary>) -> IndexBatch {
     summary
         .iter()
-        .map(|(cluster_id, summary)| {
-            (
-                cluster_id.clone(),
-                decode_centroid(cluster_id, &summary.avg),
-            )
-        })
+        .map(|(cluster_id, summary)| (cluster_id.clone(), decode_centroid(cluster_id, &summary.avg)))
         .collect()
 }
 
@@ -198,8 +178,8 @@ mod tests {
     use crate::ml_db::vector_encoding::encode_evector;
     use crate::ml_db::{CLIP_EMBEDDING_DIMENSIONS, ClusterSummary};
     use crate::ml_store::tests::{
-        DB_FILE, centroid, clips, empty, hot_position, index_path, live_count, meta, nearest,
-        one_hot, open, open_with_unusable_clip_index,
+        DB_FILE, centroid, clips, empty, hot_position, index_path, live_count, meta, nearest, one_hot, open,
+        open_with_unusable_clip_index,
     };
     #[cfg(unix)]
     use crate::ml_store::tests::{degrade_clip_index_through_a_failed_compaction, open_in};
@@ -208,10 +188,7 @@ mod tests {
     #[test]
     fn put_clip_round_trips_through_sql_and_index() {
         let (_directory, store) = open();
-        assert_eq!(
-            store.fill_clip_index(false).unwrap(),
-            empty(FillOutcome::Completed)
-        );
+        assert_eq!(store.fill_clip_index(false).unwrap(), empty(FillOutcome::Completed));
         assert_eq!(store.fill_state(Index::Clip).unwrap(), FillState::Filled);
         store.put_clip(&[]).unwrap();
         store.put_clip(&clips([1, 2, 3])).unwrap();
@@ -240,14 +217,7 @@ mod tests {
         assert_eq!(found[0][0].key, "1");
         assert_eq!(found[1][0].key, "2");
         let stored_matches = store
-            .bulk_search_stored(
-                Index::Clip,
-                &["1".to_string(), "9".to_string()],
-                2,
-                None,
-                true,
-                false,
-            )
+            .bulk_search_stored(Index::Clip, &["1".to_string(), "9".to_string()], 2, None, true, false)
             .unwrap();
         assert_eq!(stored_matches.len(), 1);
         assert_eq!(stored_matches[0].key, "1");
@@ -355,10 +325,7 @@ mod tests {
         assert!(!store.contains(Index::ClusterCentroid, "c1").unwrap());
         assert!(store.contains(Index::ClusterCentroid, "c2").unwrap());
         assert_eq!(live_count(&store, Index::ClusterCentroid), 1);
-        assert_eq!(
-            store.fill_state(Index::ClusterCentroid).unwrap(),
-            FillState::Filled
-        );
+        assert_eq!(store.fill_state(Index::ClusterCentroid).unwrap(), FillState::Filled);
     }
 
     #[test]
@@ -377,20 +344,14 @@ mod tests {
         assert_eq!(live_count(&store, Index::Clip), 0);
         assert_eq!(live_count(&store, Index::ClusterCentroid), 0);
         assert_eq!(store.fill_state(Index::Clip).unwrap(), FillState::Stale);
-        assert_eq!(
-            store.fill_state(Index::ClusterCentroid).unwrap(),
-            FillState::Stale
-        );
+        assert_eq!(store.fill_state(Index::ClusterCentroid).unwrap(), FillState::Stale);
     }
 
     #[test]
     fn cluster_summary_writes_go_through_while_filling() {
         let (_directory, store) = open();
         store.fill_cluster_centroid_index(false).unwrap();
-        store
-            .db()
-            .set_meta("cluster_centroid.fill", "filling")
-            .unwrap();
+        store.db().set_meta("cluster_centroid.fill", "filling").unwrap();
         let mut summaries = HashMap::from([centroid("c1", 1)]);
         summaries.insert(
             "short".to_string(),
@@ -404,27 +365,20 @@ mod tests {
         assert_eq!(store.db().count_cluster_summaries().unwrap(), 2);
         assert!(store.contains(Index::ClusterCentroid, "c1").unwrap());
         assert!(!store.contains(Index::ClusterCentroid, "short").unwrap());
-        assert_eq!(
-            store.fill_state(Index::ClusterCentroid).unwrap(),
-            FillState::Filling
-        );
+        assert_eq!(store.fill_state(Index::ClusterCentroid).unwrap(), FillState::Filling);
 
         store.delete_cluster_summary("c1").unwrap();
         assert_eq!(store.db().count_cluster_summaries().unwrap(), 1);
         assert!(!store.contains(Index::ClusterCentroid, "c1").unwrap());
-        assert_eq!(
-            store.fill_state(Index::ClusterCentroid).unwrap(),
-            FillState::Filling
-        );
+        assert_eq!(store.fill_state(Index::ClusterCentroid).unwrap(), FillState::Filling);
     }
 
     #[test]
     fn failed_cluster_summary_upserts_leave_sql_untouched_and_the_index_ahead() {
         let (directory, store) = open();
         store.fill_cluster_centroid_index(false).unwrap();
-        let summaries: HashMap<String, ClusterSummary> = (0..=400)
-            .map(|hot| centroid(&format!("c{hot:04}"), hot))
-            .collect();
+        let summaries: HashMap<String, ClusterSummary> =
+            (0..=400).map(|hot| centroid(&format!("c{hot:04}"), hot)).collect();
         deny_cluster_summary_inserts_after(&directory.path().join(DB_FILE), 400);
 
         assert!(matches!(
@@ -433,10 +387,7 @@ mod tests {
         ));
         assert_eq!(store.db().count_cluster_summaries().unwrap(), 0);
         assert_eq!(live_count(&store, Index::ClusterCentroid), 401);
-        assert_eq!(
-            store.fill_state(Index::ClusterCentroid).unwrap(),
-            FillState::Filled
-        );
+        assert_eq!(store.fill_state(Index::ClusterCentroid).unwrap(), FillState::Filled);
     }
 
     #[test]
@@ -453,19 +404,13 @@ mod tests {
         };
 
         assert!(matches!(
-            store.cluster_summary_update(&HashMap::from([
-                ("c1".to_string(), malformed),
-                centroid("c2", 2)
-            ])),
+            store.cluster_summary_update(&HashMap::from([("c1".to_string(), malformed), centroid("c2", 2)])),
             Err(Error::Database(_))
         ));
         assert_eq!(store.db().count_cluster_summaries().unwrap(), 1);
         assert!(store.contains(Index::ClusterCentroid, "c1").unwrap());
         assert!(store.contains(Index::ClusterCentroid, "c2").unwrap());
-        assert_eq!(
-            store.fill_state(Index::ClusterCentroid).unwrap(),
-            FillState::Filled
-        );
+        assert_eq!(store.fill_state(Index::ClusterCentroid).unwrap(), FillState::Filled);
     }
 
     #[test]
@@ -537,20 +482,14 @@ mod tests {
             assert!(!index_path(&directory, index).exists(), "{}", index.name());
         }
         assert_eq!(store.fill_state(Index::Clip).unwrap(), FillState::Stale);
-        assert_eq!(
-            store.fill_state(Index::ClusterCentroid).unwrap(),
-            FillState::Stale
-        );
+        assert_eq!(store.fill_state(Index::ClusterCentroid).unwrap(), FillState::Stale);
         assert_eq!(meta(&store, "clip.fill"), None);
         assert_eq!(meta(&store, "cluster_centroid.fill"), None);
         assert_eq!(store.db().count_clip_rows().unwrap(), 0);
         assert_eq!(store.db().count_cluster_summaries().unwrap(), 0);
         assert!(!store.contains(Index::Clip, "1").unwrap());
         assert_eq!(live_count(&store, Index::Clip), 0);
-        assert_eq!(
-            store.fill_clip_index(false).unwrap(),
-            empty(FillOutcome::Completed)
-        );
+        assert_eq!(store.fill_clip_index(false).unwrap(), empty(FillOutcome::Completed));
         assert_eq!(store.fill_state(Index::Clip).unwrap(), FillState::Filled);
     }
 
@@ -573,10 +512,7 @@ mod tests {
             .unwrap();
         store.fill_clip_index(false).unwrap();
         store.fill_cluster_centroid_index(false).unwrap();
-        store
-            .db()
-            .put_repeated_text_embedding_cache("dog", &[0.5])
-            .unwrap();
+        store.db().put_repeated_text_embedding_cache("dog", &[0.5]).unwrap();
         store
             .db()
             .put_face_id_cached_for_person_or_cluster("p1", "1_0")
@@ -644,10 +580,7 @@ mod tests {
         assert_eq!(reopened.db().count_cluster_summaries().unwrap(), 0);
         assert_eq!(pet_rows(), 0);
         assert_eq!(
-            reopened
-                .db()
-                .get_repeated_text_embedding_cache("dog")
-                .unwrap(),
+            reopened.db().get_repeated_text_embedding_cache("dog").unwrap(),
             Some(vec![0.5])
         );
         assert_eq!(
@@ -673,10 +606,7 @@ mod tests {
         store.db().set_meta("clip.fill", "filled").unwrap();
         assert!(matches!(store.put_clip(&clips([1])), Err(Error::Index(_))));
         assert_eq!(store.db().count_clip_rows().unwrap(), 1);
-        assert!(matches!(
-            store.fill_state(Index::Clip),
-            Err(Error::Index(_))
-        ));
+        assert!(matches!(store.fill_state(Index::Clip), Err(Error::Index(_))));
         assert_eq!(meta(&store, "clip.fill"), None);
         store.put_clip(&clips([2])).unwrap();
         assert_eq!(store.db().count_clip_rows().unwrap(), 2);
@@ -708,20 +638,12 @@ mod tests {
         for reader in [&store, &other] {
             assert!(!reader.contains(Index::Clip, "66").unwrap());
             assert!(!reader.contains(Index::Clip, "67").unwrap());
-            assert!(
-                reader
-                    .search(Index::Clip, &query, &params)
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(reader.search(Index::Clip, &query, &params).unwrap().is_empty());
             assert_eq!(live_count(reader, Index::Clip), 0);
         }
 
         let refill = store.fill_clip_index(false).unwrap();
-        assert_eq!(
-            (refill.outcome, refill.indexed),
-            (FillOutcome::Completed, 3)
-        );
+        assert_eq!((refill.outcome, refill.indexed), (FillOutcome::Completed, 3));
         assert_eq!(other.fill_state(Index::Clip).unwrap(), FillState::Filled);
         assert_eq!(live_count(&other, Index::Clip), 3);
         assert!(other.contains(Index::Clip, "65").unwrap());
@@ -745,10 +667,7 @@ mod tests {
         assert_eq!(live_count(&store, Index::Clip), 0);
 
         let refill = store.fill_clip_index(false).unwrap();
-        assert_eq!(
-            (refill.outcome, refill.indexed),
-            (FillOutcome::Completed, 4)
-        );
+        assert_eq!((refill.outcome, refill.indexed), (FillOutcome::Completed, 4));
         assert!(store.contains(Index::Clip, "65").unwrap());
         assert!(!store.contains(Index::Clip, "66").unwrap());
     }

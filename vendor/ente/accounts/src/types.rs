@@ -19,10 +19,7 @@ impl std::fmt::Debug for AccountsClientConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AccountsClientConfig")
             .field("origin", &self.origin)
-            .field(
-                "auth_token",
-                &self.auth_token.as_ref().map(|_| "<redacted>"),
-            )
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
             .field("client_package", &self.client_package)
             .field("client_version", &self.client_version)
             .field("user_agent", &self.user_agent)

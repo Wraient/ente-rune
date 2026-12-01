@@ -58,9 +58,7 @@ impl From<std::io::Error> for MotionPhotoError {
     }
 }
 
-pub fn get_motion_video_index_from_path<P: AsRef<Path>>(
-    file_path: P,
-) -> Result<Option<VideoIndex>, MotionPhotoError> {
+pub fn get_motion_video_index_from_path<P: AsRef<Path>>(file_path: P) -> Result<Option<VideoIndex>, MotionPhotoError> {
     let mut file = File::open(file_path)?;
     let size = file_size(&file)?;
     get_motion_video_index(&mut file, size)
@@ -70,10 +68,7 @@ fn file_size(file: &File) -> Result<usize, MotionPhotoError> {
     usize::try_from(file.metadata()?.len()).map_err(|_| MotionPhotoError::InvalidIndex)
 }
 
-fn get_motion_video_index<R: Read + Seek>(
-    reader: &mut R,
-    size: usize,
-) -> Result<Option<VideoIndex>, MotionPhotoError> {
+fn get_motion_video_index<R: Read + Seek>(reader: &mut R, size: usize) -> Result<Option<VideoIndex>, MotionPhotoError> {
     reader.rewind()?;
     if let Some(index) = find_largest_ftyp_segment(&mut *reader, size)? {
         return Ok(Some(index));
@@ -146,11 +141,7 @@ pub fn extract_motion_video_file_from_path<P: AsRef<Path>, Q: AsRef<Path>>(
     Ok(Some(output))
 }
 
-fn copy_video<R: Read, W: Write>(
-    source: &mut R,
-    destination: &mut W,
-    mut remaining: usize,
-) -> io::Result<()> {
+fn copy_video<R: Read, W: Write>(source: &mut R, destination: &mut W, mut remaining: usize) -> io::Result<()> {
     let mut buffer = vec![0; BUFFER_SIZE];
     while remaining > 0 {
         let length = remaining.min(buffer.len());
@@ -173,18 +164,13 @@ fn validate_output_file_name(file_name: &str) -> Result<(), MotionPhotoError> {
     }
 }
 
-pub fn extract_xmp_from_path<P: AsRef<Path>>(
-    file_path: P,
-) -> Result<HashMap<String, String>, MotionPhotoError> {
+pub fn extract_xmp_from_path<P: AsRef<Path>>(file_path: P) -> Result<HashMap<String, String>, MotionPhotoError> {
     let file = File::open(file_path)?;
     let size = file_size(&file)?;
     xmp::extract_xmp(file.take(size as u64))
 }
 
-fn extract_video_index_from_xmp(
-    xmp_data: &HashMap<String, String>,
-    size: usize,
-) -> Option<VideoIndex> {
+fn extract_video_index_from_xmp(xmp_data: &HashMap<String, String>, size: usize) -> Option<VideoIndex> {
     for offset_key in FILE_OFFSET_KEYS {
         let Some(raw_offset) = xmp_data.get(offset_key) else {
             continue;
@@ -298,9 +284,7 @@ mod tests {
 
     #[test]
     fn detects_various_mp4_brands() {
-        for brand in [
-            b"isom", b"mp41", b"mp42", b"avc1", b"iso2", b"M4V ", b"qt  ",
-        ] {
+        for brand in [b"isom", b"mp41", b"mp42", b"avc1", b"iso2", b"M4V ", b"qt  "] {
             let mut bytes = b"jpeg-prefix-data".to_vec();
             bytes.extend_from_slice(&make_ftyp_box(*brand));
             bytes.extend_from_slice(&[0xDE, 0xAD]);
@@ -398,9 +382,7 @@ mod tests {
         let temp = tempdir().unwrap();
         let image = temp.path().join("motion.jpg");
         fs::write(&image, bytes).unwrap();
-        let video = extract_motion_video_from_path(&image, None)
-            .unwrap()
-            .unwrap();
+        let video = extract_motion_video_from_path(&image, None).unwrap().unwrap();
         assert_eq!(video, vec![0xAB; 20]);
     }
 
@@ -409,11 +391,7 @@ mod tests {
         let temp = tempdir().expect("temp dir");
         let image = temp.path().join("motion.jpg");
         let output_dir = temp.path().join("out");
-        fs::write(
-            &image,
-            bytes_with_xmp_and_video(20, "GCamera:MotionPhoto=\"1\""),
-        )
-        .expect("write motion photo");
+        fs::write(&image, bytes_with_xmp_and_video(20, "GCamera:MotionPhoto=\"1\"")).expect("write motion photo");
 
         let output = extract_motion_video_file_from_path(&image, &output_dir, "clip.mp4", None)
             .expect("extract motion video")
@@ -428,11 +406,7 @@ mod tests {
         let temp = tempdir().expect("temp dir");
         let image = temp.path().join("motion.jpg");
         let output_dir = temp.path().join("out");
-        fs::write(
-            &image,
-            bytes_with_xmp_and_video(20, "GCamera:MotionPhoto=\"1\""),
-        )
-        .expect("write motion photo");
+        fs::write(&image, bytes_with_xmp_and_video(20, "GCamera:MotionPhoto=\"1\"")).expect("write motion photo");
 
         for file_name in [
             "",
@@ -514,15 +488,9 @@ mod tests {
 
     #[test]
     fn extracts_xmp_attributes() {
-        let bytes = bytes_with_xmp_and_video(
-            16,
-            "GPano:ProjectionType=\"equirectangular\" GCamera:MotionPhoto=\"1\"",
-        );
+        let bytes = bytes_with_xmp_and_video(16, "GPano:ProjectionType=\"equirectangular\" GCamera:MotionPhoto=\"1\"");
         let xmp = xmp::extract_xmp(bytes.as_slice()).expect("xmp must parse");
-        assert_eq!(
-            xmp.get("GPano:ProjectionType"),
-            Some(&"equirectangular".to_string())
-        );
+        assert_eq!(xmp.get("GPano:ProjectionType"), Some(&"equirectangular".to_string()));
         assert_eq!(xmp.get("GCamera:MotionPhoto"), Some(&"1".to_string()));
     }
 
@@ -533,17 +501,9 @@ mod tests {
         let heic_motion = temp.path().join("motion.heic");
         let non_motion = temp.path().join("normal.jpg");
 
-        fs::write(
-            &jpeg_motion,
-            bytes_with_xmp_and_video(40, "GCamera:MotionPhoto=\"1\""),
-        )
-        .expect("write jpeg motion");
+        fs::write(&jpeg_motion, bytes_with_xmp_and_video(40, "GCamera:MotionPhoto=\"1\"")).expect("write jpeg motion");
 
-        fs::write(
-            &heic_motion,
-            bytes_with_xmp_and_video(28, "Item:Mime=\"video/mp4\""),
-        )
-        .expect("write heic motion");
+        fs::write(&heic_motion, bytes_with_xmp_and_video(28, "Item:Mime=\"video/mp4\"")).expect("write heic motion");
 
         fs::write(&non_motion, b"non-motion-image").expect("write still");
 
@@ -557,10 +517,7 @@ mod tests {
                 .expect("heic read")
                 .is_some()
         );
-        assert_eq!(
-            get_motion_video_index_from_path(&non_motion).expect("still read"),
-            None
-        );
+        assert_eq!(get_motion_video_index_from_path(&non_motion).expect("still read"), None);
     }
 
     #[test]
@@ -568,10 +525,7 @@ mod tests {
         let temp = tempdir().unwrap();
         let image = temp.path().join("source.jpg");
         let length = MAX_VIDEO_BYTES_SIZE + 1;
-        File::create(&image)
-            .unwrap()
-            .set_len(length as u64 + 1)
-            .unwrap();
+        File::create(&image).unwrap().set_len(length as u64 + 1).unwrap();
         let index = VideoIndex {
             start: 1,
             end: length + 1,
@@ -580,10 +534,9 @@ mod tests {
             extract_motion_video_from_path(&image, Some(index.clone())),
             Err(MotionPhotoError::VideoTooLarge)
         ));
-        let output =
-            extract_motion_video_file_from_path(&image, temp.path(), "clip.mp4", Some(index))
-                .unwrap()
-                .unwrap();
+        let output = extract_motion_video_file_from_path(&image, temp.path(), "clip.mp4", Some(index))
+            .unwrap()
+            .unwrap();
         assert_eq!(fs::metadata(output).unwrap().len(), length as u64);
     }
 

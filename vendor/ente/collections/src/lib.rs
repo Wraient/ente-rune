@@ -28,11 +28,7 @@ pub fn open_collection_key(
             &session.master_key,
         )?
     } else {
-        sealed::open(
-            &encrypted_key,
-            &session.secret_key.public_key(),
-            &session.secret_key,
-        )?
+        sealed::open(&encrypted_key, &session.secret_key.public_key(), &session.secret_key)?
     };
     Ok(Key::try_from_slice(&key)?)
 }
@@ -97,8 +93,7 @@ mod tests {
         );
 
         let shared_key = Key::generate();
-        let encrypted_shared_key =
-            sealed::seal(shared_key.as_bytes(), &session.secret_key.public_key()).unwrap();
+        let encrypted_shared_key = sealed::seal(shared_key.as_bytes(), &session.secret_key.public_key()).unwrap();
         assert_eq!(
             open_collection_key(&session, 7, &b64::encode(&encrypted_shared_key), None).unwrap(),
             shared_key,

@@ -18,13 +18,8 @@ pub fn compute_smart_memories_from_store(
     cities: Option<&dyn CityLookup>,
 ) -> Result<SmartMemories> {
     let started = Instant::now();
-    let ml = store
-        .map(|store| load_ml_inputs(store, request))
-        .transpose()?;
-    log::info!(
-        "loaded memories ML inputs in {} ms",
-        started.elapsed().as_millis()
-    );
+    let ml = store.map(|store| load_ml_inputs(store, request)).transpose()?;
+    log::info!("loaded memories ML inputs in {} ms", started.elapsed().as_millis());
     let started = Instant::now();
     let memories = compute_smart_memories(request, periods, ml.as_ref(), cities)?;
     log::info!(
@@ -70,11 +65,7 @@ struct NamedFaces {
 }
 
 fn named_faces(db: &MlDb, request: &MemoriesRequest) -> Result<NamedFaces> {
-    let person_ids: HashSet<&str> = request
-        .people
-        .iter()
-        .map(|person| person.id.as_str())
-        .collect();
+    let person_ids: HashSet<&str> = request.people.iter().map(|person| person.id.as_str()).collect();
     let mut faces = NamedFaces {
         file_ids_by_person: HashMap::new(),
         face_ids: HashSet::new(),
@@ -123,13 +114,11 @@ fn unnamed_clusters(db: &MlDb, request: &MemoriesRequest) -> Result<Vec<UnnamedC
         if assigned.contains(&cluster_id) {
             return;
         }
-        let cluster = clusters
-            .entry(cluster_id)
-            .or_insert_with_key(|id| UnnamedCluster {
-                id: id.clone(),
-                face_count: 0,
-                file_ids: HashSet::new(),
-            });
+        let cluster = clusters.entry(cluster_id).or_insert_with_key(|id| UnnamedCluster {
+            id: id.clone(),
+            face_count: 0,
+            file_ids: HashSet::new(),
+        });
         cluster.face_count += 1;
         cluster.file_ids.extend(try_file_id_from_face_id(&face_id));
     })?;
@@ -238,9 +227,7 @@ mod tests {
     fn unnamed_clusters_stay_unloaded_once_enough_people_are_named() {
         let (_directory, store) = library();
         let request = MemoriesRequest {
-            people: ["alice", "bob", "carol", "dave", "erin"]
-                .map(person)
-                .to_vec(),
+            people: ["alice", "bob", "carol", "dave", "erin"].map(person).to_vec(),
             shows_unnamed_people: true,
             ..MemoriesRequest::default()
         };
@@ -250,21 +237,13 @@ mod tests {
         assert!(inputs.people.unnamed_clusters.is_empty());
         assert_eq!(inputs.face_weights[&1], 11);
         assert_eq!(inputs.face_weights[&3], 10);
-        assert_eq!(
-            inputs.people.person_file_ids["carol"],
-            HashSet::from([1, 2, 6])
-        );
+        assert_eq!(inputs.people.person_file_ids["carol"], HashSet::from([1, 2, 6]));
     }
 
     #[test]
     fn unusable_clip_index_fails_the_load() {
         let (directory, store) = library();
-        std::fs::create_dir(
-            directory
-                .path()
-                .join(format!("ente.ml.vecdb.{}", Index::Clip.name())),
-        )
-        .unwrap();
+        std::fs::create_dir(directory.path().join(format!("ente.ml.vecdb.{}", Index::Clip.name()))).unwrap();
 
         let result = load_ml_inputs(&store, &MemoriesRequest::default());
 

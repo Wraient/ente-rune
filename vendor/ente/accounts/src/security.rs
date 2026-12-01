@@ -45,9 +45,7 @@ pub async fn set_email_mfa(session: &Session, enabled: bool) -> Result<()> {
     session
         .api
         .put("/users/email-mfa")
-        .json(&Request {
-            is_enabled: enabled,
-        })
+        .json(&Request { is_enabled: enabled })
         .send()
         .await?
         .error_for_code()
@@ -59,11 +57,7 @@ pub async fn set_email_mfa(session: &Session, enabled: bool) -> Result<()> {
     Ok(())
 }
 
-pub async fn setup_srp(
-    session: &Session,
-    password: &str,
-    key_attributes: &KeyAttributes,
-) -> Result<()> {
+pub async fn setup_srp(session: &Session, password: &str, key_attributes: &KeyAttributes) -> Result<()> {
     let kek = auth::derive_kek(
         password,
         &key_attributes.kek_salt,
@@ -111,9 +105,7 @@ pub async fn change_email(session: &Session, email: &str, ott: &str) -> Result<(
         .await
         .map_err(|error| match error {
             http::Error::Api {
-                status: 401,
-                ref code,
-                ..
+                status: 401, ref code, ..
             } if code == "INCORRECT_OTT" => Error::IncorrectEmailVerificationCode,
             error if error.status_code() == Some(401) => Error::SessionInvalid,
             error if error.status_code() == Some(403) => Error::EmailAlreadyInUse,
@@ -138,14 +130,7 @@ mod tests {
     fn session(origin: String) -> Session {
         let mut config = ApiConfig::new(origin);
         config.auth = Some(Auth::User("token".into()));
-        Session::new(
-            config,
-            1,
-            Key::generate(),
-            Key::generate(),
-            SecretKey::generate(),
-        )
-        .unwrap()
+        Session::new(config, 1, Key::generate(), Key::generate(), SecretKey::generate()).unwrap()
     }
 
     #[tokio::test]
@@ -188,8 +173,7 @@ mod tests {
     #[tokio::test]
     async fn disabling_with_a_password_retries_after_any_setup_attempt() {
         let generated =
-            auth::generate_keys_with_strength("password", auth::KeyDerivationStrength::Interactive)
-                .unwrap();
+            auth::generate_keys_with_strength("password", auth::KeyDerivationStrength::Interactive).unwrap();
         type Expected = fn(&Result<()>) -> bool;
         let cases: [(&str, usize, usize, Expected); 3] = [
             ("password", 1, 200, |result| result.is_ok()),
@@ -207,18 +191,12 @@ mod tests {
             let mut server = Server::new_async().await;
             let validity = server
                 .mock("GET", "/users/session-validity/v2")
-                .with_body(
-                    json!({"hasSetKeys": true, "keyAttributes": generated.key_attributes})
-                        .to_string(),
-                )
+                .with_body(json!({"hasSetKeys": true, "keyAttributes": generated.key_attributes}).to_string())
                 .create_async()
                 .await;
             let setup = server
                 .mock("POST", "/users/srp/setup")
-                .with_body(
-                    json!({"setupID": Uuid::new_v4(), "srpB": ente_core::b64::encode(&[7; 512])})
-                        .to_string(),
-                )
+                .with_body(json!({"setupID": Uuid::new_v4(), "srpB": ente_core::b64::encode(&[7; 512])}).to_string())
                 .expect(setups)
                 .create_async()
                 .await;
@@ -248,29 +226,21 @@ mod tests {
     async fn change_email_classifies_verification_failures() {
         type Expected = fn(&Error) -> bool;
         let cases: [(usize, &str, Expected); 5] = [
-            (
-                401,
-                r#"{"code":"INCORRECT_OTT","message":"Incorrect OTT"}"#,
-                |error| matches!(error, Error::IncorrectEmailVerificationCode),
-            ),
+            (401, r#"{"code":"INCORRECT_OTT","message":"Incorrect OTT"}"#, |error| {
+                matches!(error, Error::IncorrectEmailVerificationCode)
+            }),
             (401, r#"{"error":"invalid token"}"#, |error| {
                 matches!(error, Error::SessionInvalid)
             }),
             (403, "{}", |error| matches!(error, Error::EmailAlreadyInUse)),
-            (410, "{}", |error| {
-                matches!(error, Error::EmailVerificationCodeExpired)
-            }),
-            (429, "{}", |error| {
-                matches!(error, Error::EmailVerificationRateLimited)
-            }),
+            (410, "{}", |error| matches!(error, Error::EmailVerificationCodeExpired)),
+            (429, "{}", |error| matches!(error, Error::EmailVerificationRateLimited)),
         ];
         for (status, body, expected) in cases {
             let mut server = Server::new_async().await;
             let change = server
                 .mock("POST", "/users/change-email")
-                .match_body(Matcher::Json(
-                    json!({"email": "b@example.org", "ott": "123456"}),
-                ))
+                .match_body(Matcher::Json(json!({"email": "b@example.org", "ott": "123456"})))
                 .with_status(status)
                 .with_body(body)
                 .expect(1)

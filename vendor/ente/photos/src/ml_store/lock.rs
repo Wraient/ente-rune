@@ -10,13 +10,10 @@ pub(super) struct Locks {
     pub fills: [Mutex<()>; Index::ALL.len()],
 }
 
-static REGISTRY: LazyLock<Mutex<HashMap<PathBuf, Weak<Locks>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static REGISTRY: LazyLock<Mutex<HashMap<PathBuf, Weak<Locks>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub(super) fn for_database(db_path: &Path) -> Arc<Locks> {
-    let key = db_path
-        .canonicalize()
-        .unwrap_or_else(|_| db_path.to_path_buf());
+    let key = db_path.canonicalize().unwrap_or_else(|_| db_path.to_path_buf());
     let mut registry = REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
     registry.retain(|_, lock| lock.strong_count() > 0);
     if let Some(lock) = registry.get(&key).and_then(Weak::upgrade) {

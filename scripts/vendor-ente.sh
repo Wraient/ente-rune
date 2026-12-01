@@ -3,9 +3,9 @@
 set -euo pipefail
 rev=${1:?usage: scripts/vendor-ente.sh <upstream-rev>}
 root=$(cd "$(dirname "$0")/.." && pwd)
-source_dir=${ENTE_UPSTREAM_DIR:-/home/wraient/Projects/ente}
+source_dir=${ENTE_UPSTREAM_DIR:-}
 tmp=
-if ! git -C "$source_dir" cat-file -e "$rev:rust/Cargo.toml" 2>/dev/null; then
+if [ -z "$source_dir" ] || ! git -C "$source_dir" cat-file -e "$rev:rust/Cargo.toml" 2>/dev/null; then
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
     git -C "$tmp" init -q
@@ -30,11 +30,18 @@ from pathlib import Path
 manifest=Path(sys.argv[1])
 text=manifest.read_text().replace('[package]','[package]\nautotests = false\nautoexamples = false',1)
 text=re.sub(r'\[dev-dependencies\]\n.*?(?=^\[|\Z)', '', text, flags=re.S|re.M)
+# Upstream's workspace rustc lints, inlined: this workspace's lints are for first-party crates.
+text=text.replace('[lints]\nworkspace = true\n', '''[lints.rust]
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(frb_expand)'] }
+unsafe_code = "deny"
+''')
 text+='\n[lib]\ntest = false\ndoctest = false\nbench = false\n'
 manifest.write_text(text)
 PYTHON
 done
 git -C "$source_dir" show "$resolved:LICENSE" > "$root/vendor/ente/LICENSE"
+# Clippy reads the nearest clippy.toml: keep upstream's, not this repo's first-party rules.
+git -C "$source_dir" show "$resolved:rust/clippy.toml" > "$root/vendor/ente/clippy.toml"
 cat > "$root/vendor/ente/VENDOR.md" <<DOC
 # Vendored Ente Rust crates
 
@@ -44,11 +51,14 @@ Crates: ente-core, ente-accounts, ente-collections, ente-photos,
 ente-assets, ente-exif, ente-location, ente-vecdb.
 
 Reproduce: scripts/vendor-ente.sh $resolved
-Set ENTE_UPSTREAM_DIR to use a different local checkout; otherwise a filtered,
+Set ENTE_UPSTREAM_DIR to use a local checkout; otherwise a filtered,
 shallow fetch is used if the revision is unavailable locally.
 
 Local patches (all eight manifests): disable upstream lib test/doctest/bench,
-integration-test and example targets, and remove upstream dev-dependencies.
+integration-test and example targets, remove upstream dev-dependencies, and inline
+upstream's workspace rustc lints (unsafe_code, unexpected_cfgs) per crate so the
+root workspace lints stay first-party only.
+vendor/ente/clippy.toml is upstream's rust/clippy.toml, for the same reason.
 This excludes the embedded PostgreSQL Museum harness and keeps workspace
 \`cargo test\`/\`--all-targets\` runs from compiling upstream-only test code.
 Production sources and dependencies are unchanged.

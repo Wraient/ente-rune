@@ -29,8 +29,8 @@ pub(super) fn sort_chronologically(photos: &mut [&Photo]) {
 impl Photo {
     fn new(file: &MemoryFile) -> Self {
         let capture_clock = file.local_date_time.as_deref().and_then(wall_clock_micros);
-        let local_time = capture_clock
-            .unwrap_or(file.creation_time + i64::from(file.utc_offset_seconds) * MICROS_PER_SECOND);
+        let local_time =
+            capture_clock.unwrap_or(file.creation_time + i64::from(file.utc_offset_seconds) * MICROS_PER_SECOND);
         Self {
             id: file.id,
             creation_time: file.creation_time,
@@ -70,17 +70,11 @@ mod tests {
             with_wall_clock("2024-03-10T18:30:00-05:00").date,
             LocalDate::new(2024, 3, 10)
         );
-        assert_eq!(
-            with_wall_clock("not a date").date,
-            LocalDate::new(2024, 3, 11)
-        );
+        assert_eq!(with_wall_clock("not a date").date, LocalDate::new(2024, 3, 11));
 
         let mut without_wall_clock = file(2, "2024-03-10T23:30:00");
         without_wall_clock.utc_offset_seconds = -3600;
-        assert_eq!(
-            prepare(&[without_wall_clock])[0].date,
-            LocalDate::new(2024, 3, 10)
-        );
+        assert_eq!(prepare(&[without_wall_clock])[0].date, LocalDate::new(2024, 3, 10));
     }
 
     #[test]

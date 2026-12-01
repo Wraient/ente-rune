@@ -10,13 +10,11 @@ use ente_core::crypto::random_bytes;
 const RECOMMENDED_DISTANCE_THRESHOLD: f64 = 0.24;
 const CONSERVATIVE_DISTANCE_THRESHOLD: f64 = 0.16;
 
-const CONSERVATIVE_DISTANCE_DELTA: f64 =
-    RECOMMENDED_DISTANCE_THRESHOLD - CONSERVATIVE_DISTANCE_THRESHOLD;
+const CONSERVATIVE_DISTANCE_DELTA: f64 = RECOMMENDED_DISTANCE_THRESHOLD - CONSERVATIVE_DISTANCE_THRESHOLD;
 const COMPLETE_CLUSTERING_FACE_LIMIT: usize = 500;
 
 const CLUSTER_ID_PREFIX: &str = "cluster_";
-const CLUSTER_ID_ALPHABET: &[u8] =
-    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const CLUSTER_ID_ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const CLUSTER_ID_LENGTH: usize = 22;
 const CLUSTER_ID_MASK: u8 = 63;
 const SIMD_LANES: usize = 4;
@@ -53,20 +51,12 @@ pub fn cluster_incrementally(
     distance_threshold: f64,
     previous_means: &HashMap<String, ClusterMean>,
 ) -> Clustering {
-    linear::cluster(
-        faces,
-        linear::Thresholds::new(distance_threshold, true),
-        previous_means,
-    )
+    linear::cluster(faces, linear::Thresholds::new(distance_threshold, true), previous_means)
 }
 
 pub fn recluster(faces: Vec<Face>, distance_threshold: f64) -> Clustering {
     if faces.len() < COMPLETE_CLUSTERING_FACE_LIMIT {
-        return complete::cluster(
-            faces,
-            conservative_threshold(distance_threshold),
-            distance_threshold,
-        );
+        return complete::cluster(faces, conservative_threshold(distance_threshold), distance_threshold);
     }
     let faces = faces
         .into_iter()
@@ -203,8 +193,8 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use super::{
-        CLUSTER_ID_LENGTH, CLUSTER_ID_PREFIX, Clustering, Face, IncrementalFace, dot,
-        new_cluster_id, newest_first, normalized_mean, recluster, weighted_sum,
+        CLUSTER_ID_LENGTH, CLUSTER_ID_PREFIX, Clustering, Face, IncrementalFace, dot, new_cluster_id, newest_first,
+        normalized_mean, recluster, weighted_sum,
     };
 
     pub(super) fn direction(degrees: f32) -> Vec<f32> {
@@ -229,12 +219,7 @@ mod tests {
         }
     }
 
-    pub(super) fn clustered_face(
-        face_id: &str,
-        degrees: f32,
-        creation_time: i64,
-        cluster_id: &str,
-    ) -> IncrementalFace {
+    pub(super) fn clustered_face(face_id: &str, degrees: f32, creation_time: i64, cluster_id: &str) -> IncrementalFace {
         IncrementalFace {
             cluster_id: Some(cluster_id.to_owned()),
             ..new_face(face_id, degrees, creation_time)
@@ -244,10 +229,7 @@ mod tests {
     pub(super) fn groups(clustering: &Clustering) -> Vec<Vec<String>> {
         let mut by_cluster: HashMap<&String, Vec<String>> = HashMap::new();
         for (face_id, cluster_id) in &clustering.assignments {
-            by_cluster
-                .entry(cluster_id)
-                .or_default()
-                .push(face_id.clone());
+            by_cluster.entry(cluster_id).or_default().push(face_id.clone());
         }
         let mut groups: Vec<Vec<String>> = by_cluster
             .into_values()
@@ -361,10 +343,7 @@ mod tests {
 
     #[test]
     fn reclustering_below_500_faces_assigns_conservatively_and_merges_at_the_threshold() {
-        let clustering = recluster(
-            vec![face("a", 0.0, 3), face("b", 34.0, 2), face("c", 68.0, 1)],
-            0.24,
-        );
+        let clustering = recluster(vec![face("a", 0.0, 3), face("b", 34.0, 2), face("c", 68.0, 1)], 0.24);
         assert_eq!(groups(&clustering).len(), 2);
     }
 

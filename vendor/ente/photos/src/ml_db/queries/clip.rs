@@ -34,8 +34,7 @@ pub struct ClipRow {
 
 impl MlDb {
     pub fn get_all_clip_vectors(&self) -> Result<Vec<EmbeddingVector>> {
-        let rows: Vec<(i64, Vec<u8>)> =
-            self.read_all("SELECT file_id, embedding FROM clip", (), pair)?;
+        let rows: Vec<(i64, Vec<u8>)> = self.read_all("SELECT file_id, embedding FROM clip", (), pair)?;
         Ok(rows
             .into_iter()
             .map(|(file_id, embedding)| EmbeddingVector {
@@ -50,11 +49,7 @@ impl MlDb {
         self.read_all("SELECT file_id , ml_version FROM clip", (), pair)
     }
 
-    pub fn get_clip_embeddings_for_file_ids(
-        &self,
-        file_ids: &[i64],
-        ml_version: i64,
-    ) -> Result<Vec<ClipEmbedding>> {
+    pub fn get_clip_embeddings_for_file_ids(&self, file_ids: &[i64], ml_version: i64) -> Result<Vec<ClipEmbedding>> {
         let mut embeddings = Vec::new();
         for chunk in file_ids.chunks(MAX_SQL_BIND_PARAMS_PER_QUERY - 1) {
             let sql = format!(
@@ -124,11 +119,7 @@ impl MlDb {
         )
     }
 
-    pub fn get_clip_rows_before(
-        &self,
-        before_file_id: Option<i64>,
-        limit: NonZeroUsize,
-    ) -> Result<Vec<ClipRow>> {
+    pub fn get_clip_rows_before(&self, before_file_id: Option<i64>, limit: NonZeroUsize) -> Result<Vec<ClipRow>> {
         let limit = limit.get() as i64;
         match before_file_id {
             None => self.read_all(
@@ -266,17 +257,10 @@ pub(in crate::ml_db) mod tests {
         let (_directory, db) = seeded();
         let mut vectors = db.get_all_clip_vectors().unwrap();
         vectors.sort_by_key(|vector| vector.file_id);
-        let dimensions: Vec<(i64, usize)> = vectors
-            .iter()
-            .map(|v| (v.file_id, v.embedding.len()))
-            .collect();
+        let dimensions: Vec<(i64, usize)> = vectors.iter().map(|v| (v.file_id, v.embedding.len())).collect();
         assert_eq!(
             dimensions,
-            vec![
-                (1, CLIP_EMBEDDING_DIMENSIONS),
-                (2, CLIP_EMBEDDING_DIMENSIONS),
-                (3, 2)
-            ]
+            vec![(1, CLIP_EMBEDDING_DIMENSIONS), (2, CLIP_EMBEDDING_DIMENSIONS), (3, 2)]
         );
         assert_eq!(vectors[2].embedding, vec![1.0f32, 2.0]);
         let page = db.get_clip_rows_page(2, 1).unwrap();
@@ -296,14 +280,9 @@ pub(in crate::ml_db) mod tests {
     #[test]
     fn clip_embeddings_for_file_ids_at_exact_version() {
         let (_directory, db) = seeded();
-        let mut embeddings = db
-            .get_clip_embeddings_for_file_ids(&[1, 2, 3, 4, 99], 1)
-            .unwrap();
+        let mut embeddings = db.get_clip_embeddings_for_file_ids(&[1, 2, 3, 4, 99], 1).unwrap();
         embeddings.sort_by_key(|embedding| embedding.file_id);
-        assert_eq!(
-            embeddings,
-            vec![full_clip(1), clip(3, vec![1.0, 2.0]), clip(4, vec![])]
-        );
+        assert_eq!(embeddings, vec![full_clip(1), clip(3, vec![1.0, 2.0]), clip(4, vec![])]);
         assert_eq!(
             db.get_clip_embeddings_for_file_ids(&[1, 2], 2).unwrap(),
             vec![ClipEmbedding {
@@ -311,29 +290,20 @@ pub(in crate::ml_db) mod tests {
                 ..full_clip(2)
             }]
         );
-        assert!(
-            db.get_clip_embeddings_for_file_ids(&[], 1)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(db.get_clip_embeddings_for_file_ids(&[], 1).unwrap().is_empty());
     }
 
     #[test]
     fn clip_rows_page_by_keyset() {
         let (_directory, db) = seeded();
         let page_size = NonZeroUsize::new(2).unwrap();
-        let file_ids =
-            |page: &[ClipRow]| -> Vec<i64> { page.iter().map(|row| row.file_id).collect() };
+        let file_ids = |page: &[ClipRow]| -> Vec<i64> { page.iter().map(|row| row.file_id).collect() };
         let first_page = db.get_clip_rows_before(None, page_size).unwrap();
         assert_eq!(file_ids(&first_page), [4, 3]);
         assert_eq!(first_page[1].embedding, encode_f32([1.0, 2.0]));
         let next_page = db.get_clip_rows_before(Some(3), page_size).unwrap();
         assert_eq!(file_ids(&next_page), [2, 1]);
-        assert!(
-            db.get_clip_rows_before(Some(1), page_size)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(db.get_clip_rows_before(Some(1), page_size).unwrap().is_empty());
     }
 
     #[test]
@@ -341,8 +311,7 @@ pub(in crate::ml_db) mod tests {
         let (_directory, db) = seeded();
         db.insert_clip_rows(&[]).unwrap();
         db.insert_clip_rows(&[clip(1, vec![1.0])]).unwrap();
-        db.insert_clip_rows(&[clip(3, vec![3.0]), full_clip(5)])
-            .unwrap();
+        db.insert_clip_rows(&[clip(3, vec![3.0]), full_clip(5)]).unwrap();
         assert_eq!(
             db.clip_indexed_file_with_version().unwrap(),
             HashMap::from([(1, 1), (2, 2), (3, 1), (4, 1), (5, 1)])

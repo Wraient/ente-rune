@@ -4,13 +4,9 @@ use ente_exif::DateTime;
 use ente_location::{CityMatch, Coordinate, CountryCode};
 use tempfile::TempDir;
 
-use super::input::{
-    RewindFile, RewindFileType, RewindLocation, RewindPerson, RewindRequest, RewindVisibility,
-};
+use super::input::{RewindFile, RewindFileType, RewindLocation, RewindPerson, RewindRequest, RewindVisibility};
 use crate::memories::CityLookup;
-use crate::ml_db::{
-    CLIP_EMBEDDING_DIMENSIONS, CLIP_ML_VERSION, ClipEmbedding, FACE_ML_VERSION, FaceRow,
-};
+use crate::ml_db::{CLIP_EMBEDDING_DIMENSIONS, CLIP_ML_VERSION, ClipEmbedding, FACE_ML_VERSION, FaceRow};
 use crate::ml_store::{CLUSTER_CENTROID_DIMENSIONS, MlStore};
 
 pub(super) const BEFORE_NEW_YEAR: &str = "2026-12-20T10:00:00";
@@ -59,10 +55,7 @@ pub(super) fn photo(id: i64, date_time: &str) -> RewindFile {
 }
 
 pub(super) fn located(mut file: RewindFile, latitude: f64, longitude: f64) -> RewindFile {
-    file.location = Some(RewindLocation {
-        latitude,
-        longitude,
-    });
+    file.location = Some(RewindLocation { latitude, longitude });
     file
 }
 
@@ -70,12 +63,7 @@ pub(super) fn daily_photos(first_id: i64, first_day: &str, days: i64) -> Vec<Rew
     photos_every(first_id, first_day, days, 1)
 }
 
-pub(super) fn photos_every(
-    first_id: i64,
-    first_day: &str,
-    count: i64,
-    days_apart: i64,
-) -> Vec<RewindFile> {
+pub(super) fn photos_every(first_id: i64, first_day: &str, count: i64, days_apart: i64) -> Vec<RewindFile> {
     let start = micros(first_day);
     (0..count)
         .map(|index| {
@@ -121,9 +109,7 @@ pub(super) fn face_row(face_id: &str, score: f64, size: f64) -> FaceRow {
     FaceRow {
         file_id: face_id.split_once('_').unwrap().0.parse().unwrap(),
         face_id: face_id.to_string(),
-        detection_json: format!(
-            r#"{{"box":{{"x":0.1,"y":0.1,"width":{size},"height":{size}}},"landmarks":[]}}"#
-        ),
+        detection_json: format!(r#"{{"box":{{"x":0.1,"y":0.1,"width":{size},"height":{size}}},"landmarks":[]}}"#),
         embedding: vec![0.1; CLUSTER_CENTROID_DIMENSIONS],
         score,
         blur: 300.0,
@@ -155,21 +141,13 @@ pub(super) fn add_clip(store: &MlStore, file_id: i64, vector: &[f32]) {
         .unwrap();
 }
 
-pub(super) fn appear(
-    store: &MlStore,
-    cluster: &str,
-    person: Option<&str>,
-    file_ids: impl IntoIterator<Item = i64>,
-) {
+pub(super) fn appear(store: &MlStore, cluster: &str, person: Option<&str>, file_ids: impl IntoIterator<Item = i64>) {
     let faces: Vec<(FaceRow, &str)> = file_ids
         .into_iter()
         .map(|file_id| (face_row(&format!("{file_id}_{cluster}"), 0.9, 0.2), cluster))
         .collect();
     add_faces(store, &faces);
     if let Some(person) = person {
-        store
-            .db()
-            .assign_cluster_to_person(person, cluster)
-            .unwrap();
+        store.db().assign_cluster_to_person(person, cluster).unwrap();
     }
 }

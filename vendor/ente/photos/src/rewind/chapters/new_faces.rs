@@ -42,42 +42,30 @@ pub(in crate::rewind) fn new_faces(
             let files = people.files_of(entity, library);
             let days: HashSet<i64> = files.iter().map(|file| file.day).collect();
             let photo_count = files.len();
-            (photo_count >= NEW_FACE_MINIMUM_PHOTOS && days.len() >= NEW_FACE_MINIMUM_DAYS)
-                .then_some(Arrival {
-                    entity,
-                    is_named,
-                    photo_count,
-                })
+            (photo_count >= NEW_FACE_MINIMUM_PHOTOS && days.len() >= NEW_FACE_MINIMUM_DAYS).then_some(Arrival {
+                entity,
+                is_named,
+                photo_count,
+            })
         })
         .collect();
     arrivals.sort_by(|first, second| {
-        (
-            Reverse(first.is_named),
-            Reverse(first.photo_count),
-            &first.entity.id,
-        )
-            .cmp(&(
-                Reverse(second.is_named),
-                Reverse(second.photo_count),
-                &second.entity.id,
-            ))
+        (Reverse(first.is_named), Reverse(first.photo_count), &first.entity.id).cmp(&(
+            Reverse(second.is_named),
+            Reverse(second.photo_count),
+            &second.entity.id,
+        ))
     });
     let faces: Vec<NewFace> = arrivals
         .iter()
         .filter_map(|arrival| {
-            let Arrival {
-                entity, is_named, ..
-            } = *arrival;
+            let Arrival { entity, is_named, .. } = *arrival;
             let face_ids = best_faces(ranking, people, entity, library, NEW_FACE_FACES);
             (!face_ids.is_empty()).then(|| NewFace {
                 person_id: is_named.then(|| entity.id.clone()),
                 cluster_id: (!is_named).then(|| entity.id.clone()),
                 face_ids,
-                file_ids: ranking.pick(
-                    by_prominence(entity, people, library),
-                    Spread::Days,
-                    NEW_FACE_PHOTOS,
-                ),
+                file_ids: ranking.pick(by_prominence(entity, people, library), Spread::Days, NEW_FACE_PHOTOS),
             })
         })
         .take(NEW_FACES_SHOWN)
@@ -121,12 +109,7 @@ mod tests {
         faces_request.me_person_id = Some("me".to_string());
         appear(&store, "ana", Some("ana"), 1..=100);
         appear(&store, "ben", Some("ben"), 101..=201);
-        appear(
-            &store,
-            "old",
-            Some("old"),
-            [1000].into_iter().chain(202..=301),
-        );
+        appear(&store, "old", Some("old"), [1000].into_iter().chain(202..=301));
         appear(&store, "me", Some("me"), 302..=401);
         appear(&store, "hidden", Some("hidden"), 402..=501);
         appear(&store, "stranger", None, 502..=601);
@@ -146,25 +129,14 @@ mod tests {
             .collect();
         assert_eq!(
             shown,
-            [
-                (Some("ben"), None),
-                (Some("ana"), None),
-                (None, Some("stranger"))
-            ]
+            [(Some("ben"), None), (Some("ana"), None), (None, Some("stranger"))]
         );
         assert_eq!(new.faces[1].face_ids, ["100_ana", "10_ana", "11_ana"]);
         assert_eq!(new.faces[1].file_ids.len(), 9);
-        assert!(
-            new.faces[1]
-                .file_ids
-                .iter()
-                .all(|id| (1..=100).contains(id))
-        );
+        assert!(new.faces[1].file_ids.iter().all(|id| (1..=100).contains(id)));
 
         let mut fewer = faces_request.clone();
-        fewer
-            .people
-            .retain(|person| person.id != "ana" && person.id != "ben");
+        fewer.people.retain(|person| person.id != "ana" && person.id != "ben");
         let library = Library::of_year(&fewer).unwrap();
         let people = People::load(&fewer, &library, &store).unwrap();
         let ranking = Ranking::new(Some(&people), None);

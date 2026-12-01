@@ -6,11 +6,7 @@ use std::io::{Read, Seek};
 
 pub(crate) const SIGNATURE: &[u8] = b"\0\0\0\x0cJXL \r\n\x87\n";
 
-pub(crate) fn read<R: Read + Seek>(
-    reader: &mut Reader<'_, R>,
-    state: &mut State,
-    bare: bool,
-) -> Result<(), Error> {
+pub(crate) fn read<R: Read + Seek>(reader: &mut Reader<'_, R>, state: &mut State, bare: bool) -> Result<(), Error> {
     let mut prefix = [0; 12];
     if bare {
         let count = reader.len.min(prefix.len() as u64) as usize;
@@ -80,8 +76,7 @@ fn codestream(bytes: &[u8], state: &mut State) -> Result<(), Error> {
     let width = if ratio == 0 {
         bits.dimension(div8)?
     } else {
-        let (numerator, denominator) =
-            [(1, 1), (6, 5), (4, 3), (3, 2), (16, 9), (5, 4), (2, 1)][(ratio - 1) as usize];
+        let (numerator, denominator) = [(1, 1), (6, 5), (4, 3), (3, 2), (16, 9), (5, 4), (2, 1)][(ratio - 1) as usize];
         (u64::from(height) * numerator / denominator) as u32
     };
     let all_default = bits.take(1)? != 0;
@@ -92,10 +87,7 @@ fn codestream(bytes: &[u8], state: &mut State) -> Result<(), Error> {
     };
     state.retain(std::mem::size_of::<Transform>())?;
     state.metadata.dimensions = Dimensions::new(width, height);
-    state
-        .metadata
-        .transforms
-        .push(Transform::Orientation(orientation));
+    state.metadata.transforms.push(Transform::Orientation(orientation));
     Ok(())
 }
 

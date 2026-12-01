@@ -78,41 +78,24 @@ pub(crate) fn load_snapshot(
     }
 }
 
-fn seal_snapshot(
-    encoded: &[u8],
-    generation: &[u8; 16],
-    cipher: &Cipher,
-) -> ente_core::crypto::Result<Vec<u8>> {
+fn seal_snapshot(encoded: &[u8], generation: &[u8; 16], cipher: &Cipher) -> ente_core::crypto::Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(SEALED_BODY_START + encoded.len() + TAG_LEN);
     bytes.extend_from_slice(&SEALED_MAGIC);
     bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
     bytes.resize(SEALED_BODY_START, 0);
     bytes.extend_from_slice(encoded);
-    let (nonce, tag) = cipher.seal(
-        &mut bytes[SEALED_BODY_START..],
-        &sealed_additional_data(generation),
-    )?;
+    let (nonce, tag) = cipher.seal(&mut bytes[SEALED_BODY_START..], &sealed_additional_data(generation))?;
     bytes[SEALED_PREFIX_LEN..SEALED_BODY_START].copy_from_slice(nonce.as_bytes());
     bytes.extend_from_slice(&tag);
     Ok(bytes)
 }
 
-fn open_snapshot<'a>(
-    bytes: &'a mut [u8],
-    generation: &[u8; 16],
-    cipher: &Cipher,
-) -> Result<&'a [u8], String> {
+fn open_snapshot<'a>(bytes: &'a mut [u8], generation: &[u8; 16], cipher: &Cipher) -> Result<&'a [u8], String> {
     if bytes.len() < SEALED_BODY_START + TAG_LEN {
-        return Err(format!(
-            "{} bytes is too short for an encrypted snapshot",
-            bytes.len()
-        ));
+        return Err(format!("{} bytes is too short for an encrypted snapshot", bytes.len()));
     }
     if bytes[0..4] != SEALED_MAGIC {
-        return Err(format!(
-            "bad encrypted snapshot magic {:02x?}",
-            &bytes[0..4]
-        ));
+        return Err(format!("bad encrypted snapshot magic {:02x?}", &bytes[0..4]));
     }
     let version = u16::from_le_bytes([bytes[4], bytes[5]]);
     if version != FORMAT_VERSION {
@@ -153,10 +136,7 @@ fn encode_snapshot(generation: &[u8; 16], covered_log_offset: u64, graph: &Graph
     bytes.extend_from_slice(&graph.insert_ordinal().to_le_bytes());
     let entry_marker = graph.entry_point().unwrap_or(NO_ENTRY_POINT);
     bytes.extend_from_slice(&entry_marker.to_le_bytes());
-    let top_level = graph
-        .entry_point()
-        .and_then(|slot| graph.level_of(slot))
-        .unwrap_or(0);
+    let top_level = graph.entry_point().and_then(|slot| graph.level_of(slot)).unwrap_or(0);
     bytes.push(top_level);
     bytes.extend_from_slice(&(graph.node_count() as u32).to_le_bytes());
     for slot in graph.slots() {
@@ -226,9 +206,7 @@ fn decode_snapshot(bytes: &[u8], expected_generation: &[u8; 16]) -> Result<Loade
         let mut neighbors = Vec::with_capacity(level as usize + 1);
         for _ in 0..=level {
             let count = reader.read_u16().ok_or("truncated neighbor list")? as usize;
-            let raw = reader
-                .take(count * size_of::<u32>())
-                .ok_or("truncated neighbor list")?;
+            let raw = reader.take(count * size_of::<u32>()).ok_or("truncated neighbor list")?;
             neighbors.push(
                 raw.as_chunks::<4>()
                     .0
@@ -237,11 +215,7 @@ fn decode_snapshot(bytes: &[u8], expected_generation: &[u8; 16]) -> Result<Loade
                     .collect(),
             );
         }
-        parts.push(GraphNodeParts {
-            slot,
-            level,
-            neighbors,
-        });
+        parts.push(GraphNodeParts { slot, level, neighbors });
     }
     if !reader.is_exhausted() {
         return Err(format!(
@@ -312,10 +286,8 @@ impl<'a> BodyReader<'a> {
 
 fn write_and_swap(bytes: &[u8], temp: &Path, target: &Path) -> Result<(), VecDbError> {
     let mut file = File::create(temp).map_err(|source| VecDbError::io(temp, source))?;
-    file.write_all(bytes)
-        .map_err(|source| VecDbError::io(temp, source))?;
-    file.sync_all()
-        .map_err(|source| VecDbError::io(temp, source))?;
+    file.write_all(bytes).map_err(|source| VecDbError::io(temp, source))?;
+    file.sync_all().map_err(|source| VecDbError::io(temp, source))?;
     drop(file);
     rename_with_windows_fallback(temp, target)?;
     let _ = sync_parent_dir(target);
@@ -344,12 +316,11 @@ mod tests {
     use super::*;
 
     const GOLDEN: [u8; 94] = [
-        0x45, 0x56, 0x44, 0x47, 0x01, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-        0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x2c, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
-        0x00, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x45, 0x56, 0x44, 0x47, 0x01, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
+        0x0c, 0x0d, 0x0e, 0x0f, 0x2c, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00,
         0x10, 0xe9, 0x5e, 0xe7,
     ];
 
@@ -421,10 +392,7 @@ mod tests {
         let mut arena = VectorArena::new(dims).unwrap();
         for index in 0..count {
             arena
-                .upsert(
-                    &format!("key-{index}"),
-                    &seeded_unit_vector(seed + index as u64, dims),
-                )
+                .upsert(&format!("key-{index}"), &seeded_unit_vector(seed + index as u64, dims))
                 .unwrap();
         }
         arena
@@ -452,9 +420,7 @@ mod tests {
             graph.insert(slot, &arena);
             assert!(!stale_downward_edge_exists(&graph));
         }
-        let UpsertOutcome::NewSlot(slot) = arena
-            .upsert("fresh", &seeded_unit_vector(0x00A3_0000, dims))
-            .unwrap()
+        let UpsertOutcome::NewSlot(slot) = arena.upsert("fresh", &seeded_unit_vector(0x00A3_0000, dims)).unwrap()
         else {
             panic!("expected a new slot");
         };
@@ -473,10 +439,7 @@ mod tests {
 
     #[test]
     fn snapshot_path_appends_the_graph_extension() {
-        assert_eq!(
-            snapshot_path(Path::new("/a/vectors")),
-            Path::new("/a/vectors.graph")
-        );
+        assert_eq!(snapshot_path(Path::new("/a/vectors")), Path::new("/a/vectors.graph"));
         assert_eq!(
             snapshot_path(Path::new("/a/vectors.db")),
             Path::new("/a/vectors.db.graph")
@@ -491,14 +454,7 @@ mod tests {
     fn golden_bytes_pin_format_v1() {
         let dir = TempDir::new().unwrap();
         let written_path = dir.path().join("written");
-        write_snapshot(
-            &written_path,
-            golden_generation(),
-            300,
-            &golden_graph(),
-            None,
-        )
-        .unwrap();
+        write_snapshot(&written_path, golden_generation(), 300, &golden_graph(), None).unwrap();
         assert_eq!(std::fs::read(snapshot_path(&written_path)).unwrap(), GOLDEN);
         let literal_path = dir.path().join("literal");
         std::fs::write(snapshot_path(&literal_path), GOLDEN).unwrap();
@@ -517,8 +473,7 @@ mod tests {
             assert_eq!(part.level, *level);
             assert_eq!(&part.neighbors, neighbors);
         }
-        let rebuilt =
-            Graph::from_parts(loaded.entry_point, loaded.parts, 3, loaded.insert_ordinal).unwrap();
+        let rebuilt = Graph::from_parts(loaded.entry_point, loaded.parts, 3, loaded.insert_ordinal).unwrap();
         assert_identical_graphs(&rebuilt, &golden_graph());
         assert_eq!(rebuilt.insert_ordinal(), 7);
     }
@@ -546,9 +501,7 @@ mod tests {
         assert_identical_graphs(&rebuilt, &graph);
         assert_eq!(rebuilt.insert_ordinal(), graph.insert_ordinal());
         for seed in 0..6u64 {
-            let query = arena
-                .pack_query(&seeded_unit_vector(0x00A4_0000 + seed, dims))
-                .unwrap();
+            let query = arena.pack_query(&seeded_unit_vector(0x00A4_0000 + seed, dims)).unwrap();
             for search_params in [
                 params(Some(10), None),
                 params(None, Some(0.9)),
@@ -567,17 +520,13 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let log_path = dir.path().join("log");
         write_snapshot(&log_path, [3u8; 16], 32, &Graph::new(), None).unwrap();
-        assert_eq!(
-            std::fs::read(snapshot_path(&log_path)).unwrap().len(),
-            MIN_SNAPSHOT_LEN
-        );
+        assert_eq!(std::fs::read(snapshot_path(&log_path)).unwrap().len(), MIN_SNAPSHOT_LEN);
         let loaded = load_snapshot(&log_path, [3u8; 16], None).unwrap();
         assert_eq!(loaded.covered_log_offset, 32);
         assert_eq!(loaded.insert_ordinal, 0);
         assert_eq!(loaded.entry_point, None);
         assert!(loaded.parts.is_empty());
-        let rebuilt =
-            Graph::from_parts(loaded.entry_point, loaded.parts, 0, loaded.insert_ordinal).unwrap();
+        let rebuilt = Graph::from_parts(loaded.entry_point, loaded.parts, 0, loaded.insert_ordinal).unwrap();
         assert_eq!(rebuilt.entry_point(), None);
         assert_eq!(rebuilt.node_count(), 0);
     }
@@ -622,9 +571,7 @@ mod tests {
     fn fuzzed_bytes_never_panic_decode_from_parts_or_search() {
         let dims = 8;
         let arena = build_arena(3, dims, 0x00F0_0000);
-        let query = arena
-            .pack_query(&seeded_unit_vector(0x00F1_0000, dims))
-            .unwrap();
+        let query = arena.pack_query(&seeded_unit_vector(0x00F1_0000, dims)).unwrap();
         let generation = golden_generation();
         let mut decoded = 0usize;
         let mut searched = 0usize;
@@ -689,9 +636,7 @@ mod tests {
         bytes.extend_from_slice(&crc.to_le_bytes());
         let loaded = decode_snapshot(&bytes, &golden_generation()).unwrap();
         assert_eq!(loaded.entry_point, Some(slot));
-        assert!(
-            Graph::from_parts(loaded.entry_point, loaded.parts, 3, loaded.insert_ordinal).is_err()
-        );
+        assert!(Graph::from_parts(loaded.entry_point, loaded.parts, 3, loaded.insert_ordinal).is_err());
     }
 
     #[test]
@@ -871,12 +816,7 @@ mod tests {
         assert!(load_snapshot(&log_path, generation, Some(&other_cipher)).is_none());
         assert!(load_snapshot(&log_path, [9u8; 16], Some(&cipher)).is_none());
         assert!(load_snapshot(&log_path, generation, None).is_none());
-        for index in [
-            5,
-            SEALED_PREFIX_LEN,
-            SEALED_BODY_START + 3,
-            sealed.len() - 1,
-        ] {
+        for index in [5, SEALED_PREFIX_LEN, SEALED_BODY_START + 3, sealed.len() - 1] {
             let mut altered = sealed.clone();
             altered[index] ^= 0x01;
             std::fs::write(snapshot_path(&log_path), &altered).unwrap();

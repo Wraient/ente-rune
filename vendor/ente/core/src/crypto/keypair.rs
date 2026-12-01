@@ -25,8 +25,7 @@ mod tests {
         let secret_key = SecretKey::generate();
         let encrypted_secret_key = secretbox::encrypt(secret_key.as_bytes(), &master_key);
 
-        let opened =
-            SecretKey::open(&encrypted_secret_key, &master_key, &secret_key.public_key()).unwrap();
+        let opened = SecretKey::open(&encrypted_secret_key, &master_key, &secret_key.public_key()).unwrap();
         assert_eq!(opened, secret_key);
 
         let wrong_public_key = SecretKey::generate().public_key();

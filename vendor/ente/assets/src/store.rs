@@ -23,11 +23,7 @@ pub struct Asset {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AssetKind {
     Files(Vec<AssetFile>),
-    TarGz {
-        url: String,
-        size: u64,
-        sha256: String,
-    },
+    TarGz { url: String, size: u64, sha256: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,12 +79,7 @@ impl Asset {
         })
     }
 
-    pub fn tar_gz(
-        components: Vec<String>,
-        url: String,
-        size: u64,
-        sha256: String,
-    ) -> Result<Self, Error> {
+    pub fn tar_gz(components: Vec<String>, url: String, size: u64, sha256: String) -> Result<Self, Error> {
         validate_components(&components)?;
         download::validate_sha256(&sha256)?;
         Ok(Self {
@@ -113,29 +104,19 @@ impl AssetStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         let registry_root = normalized_root(root.clone());
-        static STORES: OnceLock<std::sync::Mutex<HashMap<PathBuf, Weak<StoreCoordination>>>> =
-            OnceLock::new();
-        #[expect(
-            clippy::expect_used,
-            reason = "The registry critical section invokes no caller code"
-        )]
-        let mut stores = STORES
-            .get_or_init(Default::default)
-            .lock()
-            .expect("store registry");
+        static STORES: OnceLock<std::sync::Mutex<HashMap<PathBuf, Weak<StoreCoordination>>>> = OnceLock::new();
+        #[expect(clippy::expect_used, reason = "The registry critical section invokes no caller code")]
+        let mut stores = STORES.get_or_init(Default::default).lock().expect("store registry");
         stores.retain(|_, store| store.strong_count() > 0);
-        let coordination = stores
-            .get(&registry_root)
-            .and_then(Weak::upgrade)
-            .unwrap_or_else(|| {
-                let coordination = Arc::new(StoreCoordination {
-                    downloader: OnceLock::new(),
-                    asset_locks: std::sync::Mutex::new(HashMap::new()),
-                    asset_slots: Semaphore::new(ASSET_CONCURRENCY),
-                });
-                stores.insert(registry_root, Arc::downgrade(&coordination));
-                coordination
+        let coordination = stores.get(&registry_root).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let coordination = Arc::new(StoreCoordination {
+                downloader: OnceLock::new(),
+                asset_locks: std::sync::Mutex::new(HashMap::new()),
+                asset_slots: Semaphore::new(ASSET_CONCURRENCY),
             });
+            stores.insert(registry_root, Arc::downgrade(&coordination));
+            coordination
+        });
         Self { root, coordination }
     }
 
@@ -160,9 +141,7 @@ impl AssetStore {
     pub fn is_downloaded(&self, asset: &Asset) -> bool {
         let directory = self.asset_dir(asset);
         match &asset.kind {
-            AssetKind::Files(files) => files
-                .iter()
-                .all(|file| is_regular_file(&directory.join(&file.name))),
+            AssetKind::Files(files) => files.iter().all(|file| is_regular_file(&directory.join(&file.name))),
             AssetKind::TarGz { .. } => is_directory(&directory),
         }
     }
@@ -222,34 +201,23 @@ impl AssetStore {
         let progress = &progress;
         let import = &import;
         let cancellation = &cancellation;
-        let jobs =
-            assets
-                .iter()
-                .zip(locks)
-                .enumerate()
-                .map(|(asset_index, (asset, lock))| async move {
-                    let result = self
-                        .download_asset(
-                            asset_index,
-                            asset,
-                            lock,
-                            progress,
-                            cancellation.clone(),
-                            import,
-                        )
-                        .await;
-                    let state = if result.is_ok() {
-                        AssetDownloadState::Complete
-                    } else {
-                        AssetDownloadState::Failed
-                    };
-                    #[expect(clippy::expect_used, reason = "A panic unwinds the download")]
-                    progress
-                        .lock()
-                        .expect("progress lock")
-                        .set_state(asset_index, state);
-                    result
-                });
+        let jobs = assets
+            .iter()
+            .zip(locks)
+            .enumerate()
+            .map(|(asset_index, (asset, lock))| async move {
+                let result = self
+                    .download_asset(asset_index, asset, lock, progress, cancellation.clone(), import)
+                    .await;
+                let state = if result.is_ok() {
+                    AssetDownloadState::Complete
+                } else {
+                    AssetDownloadState::Failed
+                };
+                #[expect(clippy::expect_used, reason = "A panic unwinds the download")]
+                progress.lock().expect("progress lock").set_state(asset_index, state);
+                result
+            });
         let results = join_all(jobs).await;
         if cancellation.is_cancelled() {
             return Err(Error::Cancelled);
@@ -298,10 +266,7 @@ impl AssetStore {
             return Ok(());
         }
         import(asset, &self.staging_dir(asset))?;
-        #[expect(
-            clippy::expect_used,
-            reason = "The private asset semaphore is never closed"
-        )]
+        #[expect(clippy::expect_used, reason = "The private asset semaphore is never closed")]
         let _slot = tokio::select! {
             slot = self.coordination.asset_slots.acquire() => slot.expect("asset semaphore closed"),
             _ = cancellation.cancelled() => return Err(Error::Cancelled),
@@ -320,10 +285,7 @@ impl AssetStore {
                         clippy::expect_used,
                         reason = "A panic unwinds the download; its local state is not reused"
                     )]
-                    progress
-                        .lock()
-                        .expect("progress lock")
-                        .update(asset_index, update);
+                    progress.lock().expect("progress lock").update(asset_index, update);
                 },
                 cancellation.clone(),
             )
@@ -340,15 +302,8 @@ impl AssetStore {
     }
 
     fn key_lock(&self, components: &[String]) -> Result<Arc<Mutex<()>>, Error> {
-        #[expect(
-            clippy::expect_used,
-            reason = "The registry critical section invokes no caller code"
-        )]
-        let mut locks = self
-            .coordination
-            .asset_locks
-            .lock()
-            .expect("asset lock registry");
+        #[expect(clippy::expect_used, reason = "The registry critical section invokes no caller code")]
+        let mut locks = self.coordination.asset_locks.lock().expect("asset lock registry");
         if let Some((key, lock)) = locks.iter().find(|(key, _)| keys_overlap(key, components)) {
             if key == components {
                 return Ok(Arc::clone(lock));
@@ -418,10 +373,7 @@ impl AssetStore {
                 )));
             }
         }
-        let expected = files
-            .iter()
-            .map(|file| file.name.as_str())
-            .collect::<HashSet<_>>();
+        let expected = files.iter().map(|file| file.name.as_str()).collect::<HashSet<_>>();
         for entry in fs::read_dir(&staging)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -439,22 +391,14 @@ impl AssetStore {
         self.publish_directory(&staging, &self.asset_dir(asset))
     }
 
-    async fn publish_archive(
-        &self,
-        asset: &Asset,
-        cancellation: CancellationToken,
-    ) -> Result<(), Error> {
+    async fn publish_archive(&self, asset: &Asset, cancellation: CancellationToken) -> Result<(), Error> {
         let staging = self.staging_dir(asset);
         let archive_path = staging.join(ARCHIVE_FILE);
         let extraction_dir = staging.join(EXTRACTION_DIR);
         let extraction_for_task = extraction_dir.clone();
         let extraction_cancellation = cancellation.clone();
         let source = tokio::task::spawn_blocking(move || {
-            let result = archive::extract_tar_gz(
-                &archive_path,
-                &extraction_for_task,
-                &extraction_cancellation,
-            );
+            let result = archive::extract_tar_gz(&archive_path, &extraction_for_task, &extraction_cancellation);
             if result.is_err() {
                 let _ = fs::remove_dir_all(&extraction_for_task);
             }
@@ -532,10 +476,7 @@ where
 
     fn set_state(&mut self, asset_index: usize, state: AssetDownloadState) {
         self.states[asset_index] = state;
-        self.emit(
-            asset_index,
-            self.assets[asset_index].clone().unwrap_or_default(),
-        );
+        self.emit(asset_index, self.assets[asset_index].clone().unwrap_or_default());
     }
 
     fn update(&mut self, asset_index: usize, asset_progress: Progress) {
@@ -588,9 +529,7 @@ fn keys_overlap(left: &[String], right: &[String]) -> bool {
 
 fn validate_components(components: &[String]) -> Result<(), Error> {
     if components.is_empty() {
-        return Err(Error::InvalidTarget(
-            "asset key has no components".to_string(),
-        ));
+        return Err(Error::InvalidTarget("asset key has no components".to_string()));
     }
     for component in components {
         validate_component(component)?;
@@ -607,11 +546,7 @@ fn validate_component(component: &str) -> Result<(), Error> {
         && component != ".."
         && !component.ends_with([' ', '.'])
         && !component.chars().any(|character| {
-            character.is_ascii_control()
-                || matches!(
-                    character,
-                    '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
-                )
+            character.is_ascii_control() || matches!(character, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
         })
     {
         return Ok(());
@@ -682,33 +617,17 @@ mod tests {
         let asset = Asset::file(key(&["models", "shared"]), model).unwrap();
 
         let (left, right) = tokio::join!(
-            first.download(
-                std::slice::from_ref(&asset),
-                |_| {},
-                CancellationToken::default()
-            ),
-            second.download(
-                std::slice::from_ref(&asset),
-                |_| {},
-                CancellationToken::default()
-            ),
+            first.download(std::slice::from_ref(&asset), |_| {}, CancellationToken::default()),
+            second.download(std::slice::from_ref(&asset), |_| {}, CancellationToken::default()),
         );
         left.unwrap();
         right.unwrap();
         assert_eq!(server.transfers.load(Ordering::SeqCst), 1);
         assert!(second.is_downloaded(&asset));
 
-        fs::write(
-            first.asset_dir(&asset).join("model"),
-            b"trusted published bytes",
-        )
-        .unwrap();
+        fs::write(first.asset_dir(&asset).join("model"), b"trusted published bytes").unwrap();
         second
-            .download(
-                std::slice::from_ref(&asset),
-                |_| {},
-                CancellationToken::default(),
-            )
+            .download(std::slice::from_ref(&asset), |_| {}, CancellationToken::default())
             .await
             .unwrap();
         assert_eq!(server.transfers.load(Ordering::SeqCst), 1);
@@ -721,11 +640,7 @@ mod tests {
         server.fail.store(true, Ordering::SeqCst);
         assert!(
             first
-                .download(
-                    std::slice::from_ref(&asset),
-                    |_| {},
-                    CancellationToken::default()
-                )
+                .download(std::slice::from_ref(&asset), |_| {}, CancellationToken::default())
                 .await
                 .is_err()
         );
@@ -733,21 +648,11 @@ mod tests {
         assert!(transfers_after_failure > 1);
         server.fail.store(false, Ordering::SeqCst);
         second
-            .download(
-                std::slice::from_ref(&asset),
-                |_| {},
-                CancellationToken::default(),
-            )
+            .download(std::slice::from_ref(&asset), |_| {}, CancellationToken::default())
             .await
             .unwrap();
-        assert_eq!(
-            server.transfers.load(Ordering::SeqCst),
-            transfers_after_failure + 1
-        );
-        assert_eq!(
-            fs::read(first.asset_dir(&asset).join("model")).unwrap(),
-            b"model"
-        );
+        assert_eq!(server.transfers.load(Ordering::SeqCst), transfers_after_failure + 1);
+        assert_eq!(fs::read(first.asset_dir(&asset).join("model")).unwrap(), b"model");
         drop(server);
         fs::remove_dir_all(root).unwrap();
     }
@@ -796,9 +701,7 @@ mod tests {
                             Err(error) => panic!("test server: {error}"),
                         };
                         stream.set_nonblocking(false).unwrap();
-                        stream
-                            .set_read_timeout(Some(Duration::from_secs(5)))
-                            .unwrap();
+                        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                         let mut request = Vec::new();
                         while !request.ends_with(b"\r\n\r\n") {
                             let mut byte = [0];
@@ -810,9 +713,13 @@ mod tests {
                             transfers.fetch_add(1, Ordering::SeqCst);
                         }
                         if get && fail.load(Ordering::SeqCst) {
-                            stream.write_all(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                            stream
+                                .write_all(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .unwrap();
                         } else {
-                            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n").unwrap();
+                            stream
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n")
+                                .unwrap();
                             if get {
                                 thread::sleep(Duration::from_millis(20));
                                 stream.write_all(b"model").unwrap();
@@ -847,13 +754,8 @@ mod tests {
         assert_send_sync::<CancellationToken>();
 
         let store = AssetStore::new("assets");
-        let asset =
-            Asset::files(key(&["models", "clip"]), vec![file("model.onnx", b"model")]).unwrap();
-        assert_send(store.download(
-            std::slice::from_ref(&asset),
-            |_| {},
-            CancellationToken::default(),
-        ));
+        let asset = Asset::files(key(&["models", "clip"]), vec![file("model.onnx", b"model")]).unwrap();
+        assert_send(store.download(std::slice::from_ref(&asset), |_| {}, CancellationToken::default()));
         assert_send(store.estimated_download_size(std::slice::from_ref(&asset)));
     }
 
@@ -901,19 +803,11 @@ mod tests {
             vec![file("model.onnx", b"model"), file("vocab.txt", b"vocab")],
         )
         .unwrap();
-        stage_files(
-            &store,
-            &asset,
-            &[("model.onnx", b"model"), ("vocab.txt", b"vocab")],
-        );
+        stage_files(&store, &asset, &[("model.onnx", b"model"), ("vocab.txt", b"vocab")]);
 
         let final_dir = store.asset_dir(&asset);
         store
-            .download(
-                std::slice::from_ref(&asset),
-                |_| {},
-                CancellationToken::default(),
-            )
+            .download(std::slice::from_ref(&asset), |_| {}, CancellationToken::default())
             .await
             .unwrap();
 
@@ -929,8 +823,7 @@ mod tests {
         let root = scratch_dir("batch");
         let store = AssetStore::new(&root);
         let first = Asset::files(key(&["models", "first"]), vec![file("model", b"first")]).unwrap();
-        let second =
-            Asset::files(key(&["models", "second"]), vec![file("model", b"second")]).unwrap();
+        let second = Asset::files(key(&["models", "second"]), vec![file("model", b"second")]).unwrap();
         stage_files(&store, &first, &[("model", b"first")]);
         stage_files(&store, &second, &[("model", b"second")]);
         let slots = store
@@ -1042,11 +935,7 @@ mod tests {
         let asset = Asset::files(key(&["models", "same"]), vec![file("model", b"model")]).unwrap();
         assert!(matches!(
             store
-                .download(
-                    &[asset.clone(), asset.clone()],
-                    |_| {},
-                    CancellationToken::default()
-                )
+                .download(&[asset.clone(), asset.clone()], |_| {}, CancellationToken::default())
                 .await,
             Err(Error::InvalidTarget(_))
         ));
@@ -1070,9 +959,11 @@ mod tests {
         let (result, updates) = waiter.await.unwrap();
         assert!(matches!(result, Err(Error::Cancelled)));
         assert!(!updates.last().unwrap().queued);
-        assert!(updates.iter().all(|progress| {
-            progress.batch_total_bytes.is_none() && progress.batch_percentage == 0.0
-        }));
+        assert!(
+            updates
+                .iter()
+                .all(|progress| { progress.batch_total_bytes.is_none() && progress.batch_percentage == 0.0 })
+        );
         drop(guard);
 
         stage_files(&store, &asset, &[("model", b"model")]);
@@ -1086,11 +977,7 @@ mod tests {
         second.unwrap();
         assert!(store.is_downloaded(&asset));
 
-        let nested = Asset::files(
-            key(&["models", "same", "nested"]),
-            vec![file("model", b"model")],
-        )
-        .unwrap();
+        let nested = Asset::files(key(&["models", "same", "nested"]), vec![file("model", b"model")]).unwrap();
         assert!(store.asset_lock(&nested).is_err());
         let _ = fs::remove_dir_all(root);
     }
@@ -1099,18 +986,10 @@ mod tests {
     async fn ignores_derived_files_and_discards_them_when_rebuilding() {
         let root = scratch_dir("derived");
         let store = AssetStore::new(&root);
-        let asset = Asset::files(
-            key(&["onnx-runtime", "macos"]),
-            vec![file("runtime.tgz", b"archive")],
-        )
-        .unwrap();
+        let asset = Asset::files(key(&["onnx-runtime", "macos"]), vec![file("runtime.tgz", b"archive")]).unwrap();
         stage_files(&store, &asset, &[("runtime.tgz", b"archive")]);
         store
-            .download(
-                std::slice::from_ref(&asset),
-                |_| {},
-                CancellationToken::default(),
-            )
+            .download(std::slice::from_ref(&asset), |_| {}, CancellationToken::default())
             .await
             .unwrap();
 
@@ -1122,11 +1001,7 @@ mod tests {
         assert!(!store.is_downloaded(&asset));
         stage_files(&store, &asset, &[("runtime.tgz", b"archive")]);
         store
-            .download(
-                std::slice::from_ref(&asset),
-                |_| {},
-                CancellationToken::default(),
-            )
+            .download(std::slice::from_ref(&asset), |_| {}, CancellationToken::default())
             .await
             .unwrap();
 
@@ -1139,10 +1014,7 @@ mod tests {
     async fn extracts_and_publishes_tar_gz() {
         let root = scratch_dir("archive");
         let store = AssetStore::new(&root);
-        let archive = tar_gz(
-            "parakeet",
-            &[("encoder.onnx", b"encoder"), ("tokens.txt", b"tokens")],
-        );
+        let archive = tar_gz("parakeet", &[("encoder.onnx", b"encoder"), ("tokens.txt", b"tokens")]);
         let asset = Asset::tar_gz(
             key(&["models", "parakeet"]),
             "https://example.invalid/parakeet.tar.gz".to_string(),
@@ -1155,19 +1027,12 @@ mod tests {
         fs::write(staging.join(ARCHIVE_FILE), archive).unwrap();
 
         store
-            .download(
-                std::slice::from_ref(&asset),
-                |_| {},
-                CancellationToken::default(),
-            )
+            .download(std::slice::from_ref(&asset), |_| {}, CancellationToken::default())
             .await
             .unwrap();
 
         let directory = store.asset_dir(&asset);
-        assert_eq!(
-            fs::read(directory.join("encoder.onnx")).unwrap(),
-            b"encoder"
-        );
+        assert_eq!(fs::read(directory.join("encoder.onnx")).unwrap(), b"encoder");
         assert_eq!(fs::read(directory.join("tokens.txt")).unwrap(), b"tokens");
         assert!(!staging.exists());
         let _ = fs::remove_dir_all(root);
@@ -1191,11 +1056,7 @@ mod tests {
 
         assert!(
             store
-                .download(
-                    std::slice::from_ref(&asset),
-                    |_| {},
-                    CancellationToken::default(),
-                )
+                .download(std::slice::from_ref(&asset), |_| {}, CancellationToken::default(),)
                 .await
                 .is_err()
         );
@@ -1208,8 +1069,7 @@ mod tests {
     async fn remove_keys_deletes_published_and_staged_data() {
         let root = scratch_dir("remove");
         let store = AssetStore::new(&root);
-        let asset =
-            Asset::files(key(&["models", "clip"]), vec![file("model.onnx", b"model")]).unwrap();
+        let asset = Asset::files(key(&["models", "clip"]), vec![file("model.onnx", b"model")]).unwrap();
         let final_dir = store.asset_dir(&asset);
         let staging = store.staging_dir(&asset);
         fs::create_dir_all(&final_dir).unwrap();
@@ -1251,10 +1111,7 @@ mod tests {
     }
 
     fn sha(bytes: &[u8]) -> String {
-        Sha256::digest(bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
     fn tar_gz(root: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
@@ -1268,11 +1125,7 @@ mod tests {
                 header.set_mode(0o644);
                 header.set_cksum();
                 archive
-                    .append_data(
-                        &mut header,
-                        format!("{root}/{name}"),
-                        Cursor::new(*contents),
-                    )
+                    .append_data(&mut header, format!("{root}/{name}"), Cursor::new(*contents))
                     .unwrap();
             }
             archive.into_inner().unwrap().finish().unwrap();
@@ -1300,10 +1153,7 @@ mod tests {
     }
 
     fn scratch_dir(name: &str) -> PathBuf {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         std::env::temp_dir().join(format!("ente-assets-{name}-{suffix}"))
     }
 }

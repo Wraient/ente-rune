@@ -56,11 +56,7 @@ impl VectorPayload<'_> {
     pub(crate) fn bitwise_eq(self, other: Self) -> bool {
         match (self, other) {
             (Self::F32(first), Self::F32(second)) => {
-                first.len() == second.len()
-                    && first
-                        .iter()
-                        .zip(second)
-                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                first.len() == second.len() && first.iter().zip(second).all(|(a, b)| a.to_bits() == b.to_bits())
             }
             (
                 Self::I8 {
@@ -100,9 +96,7 @@ pub(crate) enum StoredVector {
 impl StoredVector {
     pub(crate) fn quantize(values: &[f32]) -> Self {
         let finite = values.iter().all(|value| value.is_finite());
-        let max_abs = values
-            .iter()
-            .fold(0.0f32, |acc, value| acc.max(value.abs()));
+        let max_abs = values.iter().fold(0.0f32, |acc, value| acc.max(value.abs()));
         let scale = if finite { max_abs / I8_LIMIT } else { f32::NAN };
         let quantized = if scale > 0.0 {
             values
@@ -121,10 +115,7 @@ impl StoredVector {
     pub(crate) fn as_payload(&self) -> VectorPayload<'_> {
         match self {
             Self::F32(values) => VectorPayload::F32(values),
-            Self::I8 { scale, values } => VectorPayload::I8 {
-                scale: *scale,
-                values,
-            },
+            Self::I8 { scale, values } => VectorPayload::I8 { scale: *scale, values },
         }
     }
 }
@@ -137,26 +128,15 @@ pub(crate) fn quantize_for(storage: StorageKind, values: &[f32]) -> Option<Store
 }
 
 pub(crate) fn dequantize(scale: f32, values: &[i8]) -> Vec<f32> {
-    values
-        .iter()
-        .map(|&value| f32::from(value) * scale)
-        .collect()
+    values.iter().map(|&value| f32::from(value) * scale).collect()
 }
 
 pub(crate) fn validate_dims(dims: usize, storage: StorageKind) -> Result<(), VecDbError> {
     validate_dims_up_to(dims, storage, storage.max_dims())
 }
 
-pub(crate) fn validate_dims_up_to(
-    dims: usize,
-    storage: StorageKind,
-    max_dims: usize,
-) -> Result<(), VecDbError> {
-    if dims == 0
-        || !dims.is_multiple_of(storage.lane_width())
-        || u32::try_from(dims).is_err()
-        || dims > max_dims
-    {
+pub(crate) fn validate_dims_up_to(dims: usize, storage: StorageKind, max_dims: usize) -> Result<(), VecDbError> {
+    if dims == 0 || !dims.is_multiple_of(storage.lane_width()) || u32::try_from(dims).is_err() || dims > max_dims {
         return Err(VecDbError::InvalidDimensions {
             dims,
             storage,
@@ -432,20 +412,12 @@ mod tests {
     fn quantize_bounds_every_value_and_maps_the_extreme_component_to_127() {
         for seed in 0..40u64 {
             let values = seeded_values(seed, 128);
-            let max_abs = values
-                .iter()
-                .fold(0.0f32, |acc, value| acc.max(value.abs()));
+            let max_abs = values.iter().fold(0.0f32, |acc, value| acc.max(value.abs()));
             let (scale, quantized) = quantized_parts(&values);
             assert_eq!(scale.to_bits(), (max_abs / 127.0).to_bits());
             assert!(quantized.iter().all(|&value| (-127..=127).contains(&value)));
-            let extreme = values
-                .iter()
-                .position(|value| value.abs() == max_abs)
-                .unwrap();
-            assert_eq!(
-                quantized[extreme],
-                if values[extreme] > 0.0 { 127 } else { -127 }
-            );
+            let extreme = values.iter().position(|value| value.abs() == max_abs).unwrap();
+            assert_eq!(quantized[extreme], if values[extreme] > 0.0 { 127 } else { -127 });
             for (value, &q) in values.iter().zip(&quantized) {
                 if value.abs() >= scale {
                     assert_eq!(q.signum(), value.signum() as i8);
@@ -460,13 +432,7 @@ mod tests {
         let first = StoredVector::quantize(&values);
         for _ in 0..5 {
             let again = StoredVector::quantize(&values);
-            let (
-                StoredVector::I8 { scale, values: q },
-                StoredVector::I8 {
-                    scale: s2,
-                    values: q2,
-                },
-            ) = (&first, &again)
+            let (StoredVector::I8 { scale, values: q }, StoredVector::I8 { scale: s2, values: q2 }) = (&first, &again)
             else {
                 panic!("quantize must produce i8 storage");
             };
@@ -556,9 +522,7 @@ mod tests {
                 let f32_dot = F32Kernel::dot(&pack_lanes(&a), &pack_lanes(&b));
                 let (scale_a, qa) = quantized_parts(&a);
                 let (scale_b, qb) = quantized_parts(&b);
-                let i8_dot = I8Kernel::dot(&pack_lanes_i8(&qa), &pack_lanes_i8(&qb)) as f32
-                    * scale_a
-                    * scale_b;
+                let i8_dot = I8Kernel::dot(&pack_lanes_i8(&qa), &pack_lanes_i8(&qb)) as f32 * scale_a * scale_b;
                 let delta = (i8_dot - f32_dot).abs();
                 assert!(delta <= 0.01, "dims {dims} pair {pair}: delta {delta}");
                 max_delta = max_delta.max(delta);

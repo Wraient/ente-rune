@@ -53,20 +53,12 @@ pub(crate) fn read(bytes: &[u8], state: &mut State) -> Result<(), Error> {
     reader.resolver_mut().set_max_namespace_bindings(64);
     let mut stack: Vec<Frame> = Vec::new();
     let mut paths = Vec::new();
-    let mut item_id = state
-        .metadata
-        .xmp
-        .iter()
-        .filter_map(|p| p.item)
-        .max()
-        .unwrap_or(0);
+    let mut item_id = state.metadata.xmp.iter().filter_map(|p| p.item).max().unwrap_or(0);
     let mut saw_rdf = false;
     let mut saw_root = false;
     loop {
         state.entries(1)?;
-        let event = reader
-            .read_event()
-            .map_err(|_| Error::Malformed("XMP XML"))?;
+        let event = reader.read_event().map_err(|_| Error::Malformed("XMP XML"))?;
         let empty = matches!(event, Event::Empty(_));
         match event {
             Event::Start(element) | Event::Empty(element) => {
@@ -138,9 +130,7 @@ pub(crate) fn read(bytes: &[u8], state: &mut State) -> Result<(), Error> {
                 for attribute in element.attributes() {
                     state.entries(1)?;
                     let attribute = attribute.map_err(|_| Error::Malformed("XML attribute"))?;
-                    if attribute.key.as_ref() == "xmlns"
-                        || attribute.key.as_ref().starts_with("xmlns:")
-                    {
+                    if attribute.key.as_ref() == "xmlns" || attribute.key.as_ref().starts_with("xmlns:") {
                         continue;
                     }
                     let (ans, aname) = reader.resolver().resolve_attribute(attribute.key);
@@ -270,13 +260,8 @@ pub(crate) fn store(
     if value.len() > state.limits.value_bytes {
         return Err(Error::Limit("property value"));
     }
-    state.retain(
-        std::mem::size_of::<Property>()
-            + ns.len()
-            + name.len()
-            + value.len()
-            + language.map_or(0, str::len),
-    )?;
+    state
+        .retain(std::mem::size_of::<Property>() + ns.len() + name.len() + value.len() + language.map_or(0, str::len))?;
     if let Some(structure) = &mut state.structure {
         state.output.retain(std::mem::size_of::<Option<u32>>())?;
         structure.parents.push(parent);
@@ -323,10 +308,7 @@ fn selected(ns: &str, name: &str) -> bool {
         namespace::GPANO => name == "ProjectionType",
         namespace::CAMERA => matches!(
             name,
-            "MotionPhoto"
-                | "MicroVideo"
-                | "MicroVideoOffset"
-                | "MotionPhotoPresentationTimestampUs"
+            "MotionPhoto" | "MicroVideo" | "MicroVideoOffset" | "MotionPhotoPresentationTimestampUs"
         ),
         namespace::ITEM => matches!(name, "Mime" | "Semantic" | "Length" | "Padding"),
         namespace::NOTE => name == "HasExtendedXMP",
@@ -348,11 +330,7 @@ struct PathFrame {
     ready: bool,
 }
 
-fn path(
-    stack: &mut [PathFrame],
-    nodes: &mut Vec<XmpNode>,
-    output: &mut OutputBudget,
-) -> Result<Option<u32>, Error> {
+fn path(stack: &mut [PathFrame], nodes: &mut Vec<XmpNode>, output: &mut OutputBudget) -> Result<Option<u32>, Error> {
     let Some((frame, rest)) = stack.split_last_mut() else {
         return Ok(None);
     };
@@ -392,11 +370,7 @@ fn append(stack: &mut [Frame], text: &str, state: &State) -> Result<(), Error> {
     Ok(())
 }
 
-fn finish(
-    stack: &mut Vec<Frame>,
-    paths: &mut Vec<PathFrame>,
-    state: &mut State,
-) -> Result<(), Error> {
+fn finish(stack: &mut Vec<Frame>, paths: &mut Vec<PathFrame>, state: &mut State) -> Result<(), Error> {
     let frame = stack.pop().ok_or(Error::Malformed("XML nesting"))?;
     if let Some((ns, name)) = frame.key
         && !frame.text.trim().is_empty()

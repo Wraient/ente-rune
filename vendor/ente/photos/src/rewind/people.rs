@@ -45,11 +45,7 @@ struct FaceBox {
 }
 
 impl People {
-    pub(super) fn load(
-        request: &RewindRequest,
-        library: &Library<'_>,
-        store: &MlStore,
-    ) -> Result<Self> {
+    pub(super) fn load(request: &RewindRequest, library: &Library<'_>, store: &MlStore) -> Result<Self> {
         let db = store.db();
         let mut faces = HashMap::new();
         let mut face_counts = HashMap::new();
@@ -74,11 +70,7 @@ impl People {
             .iter()
             .map(|person| (person.id.as_str(), person))
             .collect();
-        let local_times: HashMap<i64, i64> = request
-            .files
-            .iter()
-            .map(|file| (file.id, local_time(file)))
-            .collect();
+        let local_times: HashMap<i64, i64> = request.files.iter().map(|file| (file.id, local_time(file))).collect();
         let cluster_people = db.get_cluster_id_to_person_id()?;
         let mut hidden_file_ids = HashSet::new();
         let mut named_face_counts = HashMap::new();
@@ -89,9 +81,7 @@ impl People {
                 return;
             };
             let entity = match cluster_people.get(&cluster_id) {
-                None => clusters
-                    .entry(cluster_id)
-                    .or_insert_with_key(|id| Entity::new(id)),
+                None => clusters.entry(cluster_id).or_insert_with_key(|id| Entity::new(id)),
                 Some(person_id) => match people.get(person_id.as_str()) {
                     Some(person) if person.is_hidden_from_memories => {
                         hidden_file_ids.insert(file_id);
@@ -149,11 +139,7 @@ impl People {
         &self.clusters
     }
 
-    pub(super) fn files_of<'l, 'r>(
-        &self,
-        entity: &Entity,
-        library: &'l Library<'r>,
-    ) -> Vec<&'l YearFile<'r>> {
+    pub(super) fn files_of<'l, 'r>(&self, entity: &Entity, library: &'l Library<'r>) -> Vec<&'l YearFile<'r>> {
         let mut seen = HashSet::new();
         entity
             .face_ids
@@ -188,7 +174,6 @@ fn in_year(entities: HashMap<String, Entity>) -> Vec<Entity> {
 }
 
 fn face_area(detection_json: &str) -> f64 {
-    serde_json::from_str::<Detection>(detection_json).map_or(0.0, |detection| {
-        detection.face_box.width * detection.face_box.height
-    })
+    serde_json::from_str::<Detection>(detection_json)
+        .map_or(0.0, |detection| detection.face_box.width * detection.face_box.height)
 }

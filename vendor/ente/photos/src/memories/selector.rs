@@ -49,26 +49,15 @@ impl<'s> Selector<'s> {
         }
     }
 
-    pub(super) fn best<'p>(
-        &mut self,
-        photos: Vec<&'p Photo>,
-        preferred_size: Option<usize>,
-    ) -> Result<Vec<&'p Photo>> {
+    pub(super) fn best<'p>(&mut self, photos: Vec<&'p Photo>, preferred_size: Option<usize>) -> Result<Vec<&'p Photo>> {
         self.select(photos, preferred_size, false)
     }
 
-    pub(super) fn best_over_time<'p>(
-        &mut self,
-        photos: Vec<&'p Photo>,
-        size: usize,
-    ) -> Result<Vec<&'p Photo>> {
+    pub(super) fn best_over_time<'p>(&mut self, photos: Vec<&'p Photo>, size: usize) -> Result<Vec<&'p Photo>> {
         self.select(photos, Some(size), true)
     }
 
-    pub(super) fn best_matches<'p>(
-        &mut self,
-        mut matches: Vec<(&'p Photo, f32)>,
-    ) -> Result<Vec<&'p Photo>> {
+    pub(super) fn best_matches<'p>(&mut self, mut matches: Vec<(&'p Photo, f32)>) -> Result<Vec<&'p Photo>> {
         matches.sort_by(by_similarity);
         matches.truncate(TOP_MATCHES);
         self.rng.shuffle(&mut matches);
@@ -82,9 +71,9 @@ impl<'s> Selector<'s> {
             }
             let rejected = is_too_close(photo, &chosen)
                 || (total - skipped > DEFAULT_SELECTION_SIZE
-                    && self.signals.map_or(Ok(false), |signals| {
-                        is_near_duplicate(photo, &chosen, signals)
-                    })?);
+                    && self
+                        .signals
+                        .map_or(Ok(false), |signals| is_near_duplicate(photo, &chosen, signals))?);
             if rejected {
                 skipped += 1;
                 continue;
@@ -104,11 +93,7 @@ impl<'s> Selector<'s> {
         self.rng.below(bound)
     }
 
-    pub(super) fn sample_across_years<'p>(
-        &mut self,
-        mut photos: Vec<&'p Photo>,
-        size: usize,
-    ) -> Vec<&'p Photo> {
+    pub(super) fn sample_across_years<'p>(&mut self, mut photos: Vec<&'p Photo>, size: usize) -> Vec<&'p Photo> {
         sort_chronologically(&mut photos);
         if photos.len() <= size {
             return photos;
@@ -138,11 +123,7 @@ impl<'s> Selector<'s> {
         if photos.len() <= size {
             return Ok(photos);
         }
-        let year_count = photos
-            .iter()
-            .map(|photo| photo.date.year)
-            .collect::<HashSet<_>>()
-            .len();
+        let year_count = photos.iter().map(|photo| photo.date.year).collect::<HashSet<_>>().len();
         let spread = if over_time {
             Spread::OverTime
         } else if year_count <= 1 {
@@ -188,10 +169,7 @@ impl<'s> Selector<'s> {
         let mut selected = Vec::with_capacity(size);
         for mut bucket in time_buckets(photos, size, |photo| photo.creation_time) {
             self.rng.shuffle(&mut bucket);
-            if let Some(photo) = bucket
-                .into_iter()
-                .find(|photo| !is_too_close(photo, &selected))
-            {
+            if let Some(photo) = bucket.into_iter().find(|photo| !is_too_close(photo, &selected)) {
                 selected.push(photo);
             }
         }
@@ -199,9 +177,7 @@ impl<'s> Selector<'s> {
             if selected.len() >= size {
                 break;
             }
-            if !selected.iter().any(|chosen| chosen.id == photo.id)
-                && !is_too_close(photo, &selected)
-            {
+            if !selected.iter().any(|chosen| chosen.id == photo.id) && !is_too_close(photo, &selected) {
                 selected.push(photo);
             }
         }
@@ -209,10 +185,7 @@ impl<'s> Selector<'s> {
     }
 }
 
-pub(super) fn best_for_person<'p>(
-    mut photos: Vec<&'p Photo>,
-    signals: &dyn PhotoSignals,
-) -> Result<Vec<&'p Photo>> {
+pub(super) fn best_for_person<'p>(mut photos: Vec<&'p Photo>, signals: &dyn PhotoSignals) -> Result<Vec<&'p Photo>> {
     sort_chronologically(&mut photos);
     if photos.len() > DEFAULT_SELECTION_SIZE {
         let candidates = photos
@@ -247,9 +220,7 @@ pub(super) fn first_distinct_and_spaced<'p>(
         if spaced.len() == limit {
             break;
         }
-        if photos.len() - skipped > minimum_distinct
-            && is_near_duplicate(photo, &distinct, signals)?
-        {
+        if photos.len() - skipped > minimum_distinct && is_near_duplicate(photo, &distinct, signals)? {
             skipped += 1;
             continue;
         }
@@ -264,10 +235,7 @@ pub(super) fn first_distinct_and_spaced<'p>(
 pub(super) fn best_first<'p>(photos: &[&'p Photo], signals: &dyn PhotoSignals) -> Vec<&'p Photo> {
     let mut candidates = scored(photos, signals);
     sort_by_score(&mut candidates);
-    candidates
-        .into_iter()
-        .map(|candidate| candidate.photo)
-        .collect()
+    candidates.into_iter().map(|candidate| candidate.photo).collect()
 }
 
 fn scored<'p>(photos: &[&'p Photo], signals: &dyn PhotoSignals) -> Vec<Candidate<'p>> {
@@ -281,12 +249,7 @@ fn scored<'p>(photos: &[&'p Photo], signals: &dyn PhotoSignals) -> Vec<Candidate
         .collect()
 }
 
-fn ranked<'p>(
-    photos: &[&'p Photo],
-    size: usize,
-    spread: Spread,
-    signals: &dyn PhotoSignals,
-) -> Result<Vec<&'p Photo>> {
+fn ranked<'p>(photos: &[&'p Photo], size: usize, spread: Spread, signals: &dyn PhotoSignals) -> Result<Vec<&'p Photo>> {
     let candidates = scored(photos, signals);
     match spread {
         Spread::None => ranked_flat(candidates, size, signals),
@@ -342,11 +305,7 @@ fn ranked_over_time<'p>(
                 distinct.push(candidate);
             }
         }
-        let pool = if distinct.is_empty() {
-            bucket
-        } else {
-            distinct
-        };
+        let pool = if distinct.is_empty() { bucket } else { distinct };
         let spaced: Vec<Candidate> = pool
             .into_iter()
             .filter(|candidate| !is_too_close(candidate.photo, &selected))
@@ -370,9 +329,7 @@ fn ranked_over_time<'p>(
             if selected.len() >= size {
                 break;
             }
-            if !is_too_close(candidate.photo, &selected)
-                && !is_near_duplicate(candidate.photo, &selected, signals)?
-            {
+            if !is_too_close(candidate.photo, &selected) && !is_near_duplicate(candidate.photo, &selected, signals)? {
                 selected.push(candidate.photo);
             }
         }
@@ -390,12 +347,8 @@ fn keep_top_scores(bucket: &mut Vec<Candidate>, signals: &dyn PhotoSignals) {
     }
 }
 
-fn farthest_from<'c, 'p>(
-    candidates: &'c [Candidate<'p>],
-    selected: &[&Photo],
-) -> Option<&'c Candidate<'p>> {
-    let selected_locations: Vec<Coordinate> =
-        selected.iter().filter_map(|photo| photo.location).collect();
+fn farthest_from<'c, 'p>(candidates: &'c [Candidate<'p>], selected: &[&Photo]) -> Option<&'c Candidate<'p>> {
+    let selected_locations: Vec<Coordinate> = selected.iter().filter_map(|photo| photo.location).collect();
     if selected_locations.is_empty() {
         return candidates.first();
     }
@@ -425,10 +378,7 @@ fn ranked_across_years<'p>(
     let total = candidates.len();
     let mut years: BTreeMap<i32, Vec<Candidate>> = BTreeMap::new();
     for candidate in candidates {
-        years
-            .entry(candidate.photo.date.year)
-            .or_default()
-            .push(candidate);
+        years.entry(candidate.photo.date.year).or_default().push(candidate);
     }
     let years: Vec<Vec<&Photo>> = years
         .into_values()
@@ -441,9 +391,7 @@ fn ranked_across_years<'p>(
     let mut skipped = 0;
     round_robin(&years, size, |round, photo, selected| {
         let rejected = is_too_close(photo, selected)
-            || (round > 0
-                && total - skipped > size
-                && is_near_duplicate(photo, selected, signals)?);
+            || (round > 0 && total - skipped > size && is_near_duplicate(photo, selected, signals)?);
         if rejected {
             skipped += 1;
         }
@@ -501,9 +449,9 @@ fn by_similarity((a, a_similarity): &(&Photo, f32), (b, b_similarity): &(&Photo,
 
 fn sort_by_score(candidates: &mut [Candidate]) {
     candidates.sort_by(|a, b| {
-        b.score.total_cmp(&a.score).then_with(|| {
-            (a.photo.creation_time, a.photo.id).cmp(&(b.photo.creation_time, b.photo.id))
-        })
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| (a.photo.creation_time, a.photo.id).cmp(&(b.photo.creation_time, b.photo.id)))
     });
 }
 
@@ -517,11 +465,7 @@ fn is_too_close(photo: &Photo, selected: &[&Photo]) -> bool {
         .any(|other| (photo.creation_time - other.creation_time).abs() < MINIMUM_TIME_GAP)
 }
 
-fn is_near_duplicate(
-    photo: &Photo,
-    selected: &[&Photo],
-    signals: &dyn PhotoSignals,
-) -> Result<bool> {
+fn is_near_duplicate(photo: &Photo, selected: &[&Photo], signals: &dyn PhotoSignals) -> Result<bool> {
     for other in selected {
         if signals
             .similarity(photo.id, other.id)?
@@ -612,10 +556,7 @@ mod tests {
     fn assert_three_per_year(selected: &[&Photo]) {
         assert_eq!(selected.len(), 18);
         for year in 2015..2021 {
-            let from_year = selected
-                .iter()
-                .filter(|photo| photo.id / 10 == year)
-                .count();
+            let from_year = selected.iter().filter(|photo| photo.id / 10 == year).count();
             assert_eq!(from_year, 3, "{year}");
         }
     }
@@ -628,9 +569,7 @@ mod tests {
         let ranked = Selector::new(Some(&signals), 0)
             .best(photos.iter().collect(), None)
             .unwrap();
-        let random = Selector::new(None, 0)
-            .best(photos.iter().collect(), None)
-            .unwrap();
+        let random = Selector::new(None, 0).best(photos.iter().collect(), None).unwrap();
 
         assert_three_per_year(&ranked);
         assert_three_per_year(&random);
@@ -641,9 +580,7 @@ mod tests {
         let photos = prepare(&six_years_of_four_photos());
         let signals = Signals::default();
 
-        let random = Selector::new(None, 0)
-            .best(photos.iter().collect(), Some(20))
-            .unwrap();
+        let random = Selector::new(None, 0).best(photos.iter().collect(), Some(20)).unwrap();
         let ranked = Selector::new(Some(&signals), 0)
             .best(photos.iter().collect(), Some(20))
             .unwrap();

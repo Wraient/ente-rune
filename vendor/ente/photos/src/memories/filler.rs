@@ -15,8 +15,7 @@ pub(super) fn memories(photos: &[&Photo], period: Period) -> Vec<Memory> {
     let mut photos_by_years_ago: BTreeMap<i32, Vec<&Photo>> = BTreeMap::new();
     for &photo in photos {
         if photo.creation_time <= cutoff
-            && let Some(anniversary) =
-                upcoming_anniversary(photo.date, today, UPDATE_FREQUENCY_DAYS)
+            && let Some(anniversary) = upcoming_anniversary(photo.date, today, UPDATE_FREQUENCY_DAYS)
             && (1..=MAXIMUM_YEARS_AGO).contains(&anniversary.years_ago)
         {
             photos_by_years_ago
@@ -74,13 +73,7 @@ mod tests {
                 (MemoryKind::Filler { years_ago: 3 }, vec![60, 20]),
             ]
         );
-        assert_eq!(
-            memories[0].first_date_to_show,
-            micros("2026-10-29T18:00:00").into()
-        );
-        assert_eq!(
-            memories[0].last_date_to_show,
-            micros("2026-11-01T18:00:00").into()
-        );
+        assert_eq!(memories[0].first_date_to_show, micros("2026-10-29T18:00:00").into());
+        assert_eq!(memories[0].last_date_to_show, micros("2026-11-01T18:00:00").into());
     }
 }

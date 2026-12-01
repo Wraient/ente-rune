@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 
 use super::{
-    ClusterMean, Clustering, IncrementalFace, conservative_threshold, distance, new_cluster_id,
-    newest_first, summarize,
+    ClusterMean, Clustering, IncrementalFace, conservative_threshold, distance, new_cluster_id, newest_first, summarize,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -35,18 +34,12 @@ pub(super) fn cluster(
     thresholds: Thresholds,
     previous_means: &HashMap<String, ClusterMean>,
 ) -> Clustering {
-    faces.sort_by_key(|face| {
-        (
-            face.cluster_id.is_none(),
-            newest_first(face.face.creation_time),
-        )
-    });
+    faces.sort_by_key(|face| (face.cluster_id.is_none(), newest_first(face.face.creation_time)));
     let mut clusters: Vec<String> = Vec::with_capacity(faces.len());
     for (index, face) in faces.iter().enumerate() {
         let cluster_id = match &face.cluster_id {
             Some(cluster_id) => cluster_id.clone(),
-            None => nearest_cluster(face, &faces[..index], &clusters, thresholds)
-                .unwrap_or_else(new_cluster_id),
+            None => nearest_cluster(face, &faces[..index], &clusters, thresholds).unwrap_or_else(new_cluster_id),
         };
         clusters.push(cluster_id);
     }
@@ -75,13 +68,7 @@ fn nearest_cluster(
     for (index, candidate) in earlier.iter().enumerate().rev() {
         let candidate_distance = distance(&face.face.embedding, &candidate.face.embedding);
         if candidate_distance < closest_distance
-            && !is_excluded(
-                face,
-                candidate,
-                &clusters[index],
-                candidate_distance,
-                thresholds,
-            )
+            && !is_excluded(face, candidate, &clusters[index], candidate_distance, thresholds)
         {
             closest_distance = candidate_distance;
             closest_index = Some(index);
@@ -100,8 +87,7 @@ fn is_excluded(
     thresholds: Thresholds,
 ) -> bool {
     (candidate.bad && candidate_distance > thresholds.conservative)
-        || (!face.rejected_cluster_ids.is_empty()
-            && face.rejected_cluster_ids.contains(candidate_cluster))
+        || (!face.rejected_cluster_ids.is_empty() && face.rejected_cluster_ids.contains(candidate_cluster))
 }
 
 #[cfg(test)]
@@ -109,12 +95,9 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{Thresholds, cluster};
-    use crate::face_clustering::tests::{
-        assert_close, clustered_face, direction, groups, names, new_face,
-    };
+    use crate::face_clustering::tests::{assert_close, clustered_face, direction, groups, names, new_face};
     use crate::face_clustering::{
-        ClusterMean, Clustering, IncrementalFace, RECOMMENDED_DISTANCE_THRESHOLD,
-        cluster_incrementally,
+        ClusterMean, Clustering, IncrementalFace, RECOMMENDED_DISTANCE_THRESHOLD, cluster_incrementally,
     };
 
     fn cluster_dynamic(faces: Vec<IncrementalFace>) -> Clustering {
@@ -145,10 +128,7 @@ mod tests {
 
     #[test]
     fn only_new_faces_are_assigned() {
-        let clustering = cluster_dynamic(vec![
-            clustered_face("p0", 0.0, 1, "p"),
-            new_face("f", 5.0, 2),
-        ]);
+        let clustering = cluster_dynamic(vec![clustered_face("p0", 0.0, 1, "p"), new_face("f", 5.0, 2)]);
         assert_eq!(clustering.assignments.len(), 1);
         assert_eq!(clustering.assignments["f"], "p");
     }

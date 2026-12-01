@@ -10,8 +10,8 @@ pub use srp::SrpSession;
 pub(crate) use api::decrypt_secret_key;
 pub use api::{GeneratedKek, GeneratedSrpSetup};
 pub use api::{
-    decrypt_keys_only, derive_kek, derive_srp_login_key, generate_interactive_kek,
-    generate_srp_setup, generate_srp_setup_with_login_key,
+    decrypt_keys_only, derive_kek, derive_srp_login_key, generate_interactive_kek, generate_srp_setup,
+    generate_srp_setup_with_login_key,
 };
 
 pub use key_gen::{

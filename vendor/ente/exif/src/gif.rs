@@ -2,10 +2,7 @@ use crate::read::{Error, Reader, State, range};
 use crate::{Dimensions, xmp};
 use std::io::{Read, Seek};
 
-pub(crate) fn read<R: Read + Seek>(
-    reader: &mut Reader<'_, R>,
-    state: &mut State,
-) -> Result<(), Error> {
+pub(crate) fn read<R: Read + Seek>(reader: &mut Reader<'_, R>, state: &mut State) -> Result<(), Error> {
     let data = reader.array::<7>(6)?;
     state.metadata.dimensions = Dimensions::new(
         u32::from(u16::from_le_bytes([data[0], data[1]])),
@@ -49,11 +46,10 @@ pub(crate) fn read<R: Read + Seek>(
                             }
                             packet.extend(reader.bytes(offset, count)?);
                             offset += count as u64;
-                            if let Some(end) = packet[scan..].windows(258).position(|w| {
-                                w[0] == 1
-                                    && w[257] == 0
-                                    && w[1..257].iter().copied().eq((0..=255).rev())
-                            }) {
+                            if let Some(end) = packet[scan..]
+                                .windows(258)
+                                .position(|w| w[0] == 1 && w[257] == 0 && w[1..257].iter().copied().eq((0..=255).rev()))
+                            {
                                 let end = scan + end;
                                 offset = start + end as u64 + 258;
                                 packet.truncate(end);

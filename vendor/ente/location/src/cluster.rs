@@ -54,12 +54,7 @@ pub struct PixelBounds {
 
 impl PixelBounds {
     pub fn new(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Result<Self> {
-        if [min_x, min_y, max_x, max_y]
-            .iter()
-            .any(|value| !value.is_finite())
-            || min_x > max_x
-            || min_y > max_y
-        {
+        if [min_x, min_y, max_x, max_y].iter().any(|value| !value.is_finite()) || min_x > max_x || min_y > max_y {
             return Err(Error::InvalidViewport);
         }
         Ok(Self {
@@ -84,11 +79,7 @@ impl MapViewport {
         if !zoom.is_finite() || !scale.is_finite() || scale == 0.0 {
             return Err(Error::InvalidViewport);
         }
-        Ok(Self {
-            bounds,
-            zoom,
-            markers,
-        })
+        Ok(Self { bounds, zoom, markers })
     }
 }
 
@@ -141,23 +132,18 @@ impl MapClusterer {
         let viewport_center_x = (viewport.markers.min_x + viewport.markers.max_x) / 2.0;
 
         for point in &self.points {
-            let is_visible =
-                longitude_is_visible(point.longitude, viewport.bounds.west, viewport.bounds.east)
-                    && point.latitude >= viewport.bounds.south
-                    && point.latitude <= viewport.bounds.north;
+            let is_visible = longitude_is_visible(point.longitude, viewport.bounds.west, viewport.bounds.east)
+                && point.latitude >= viewport.bounds.south
+                && point.latitude <= viewport.bounds.north;
             if is_visible {
                 visible_item_indices.push(point.item_index);
             }
 
-            let latitude = point
-                .latitude
-                .clamp(-MERCATOR_LATITUDE_LIMIT, MERCATOR_LATITUDE_LIMIT);
+            let latitude = point.latitude.clamp(-MERCATOR_LATITUDE_LIMIT, MERCATOR_LATITUDE_LIMIT);
             let sin_latitude = (latitude * PI / 180.0).sin();
             let canonical_x = (point.longitude + 180.0) / 360.0 * world_size;
-            let x =
-                canonical_x + ((viewport_center_x - canonical_x) / world_size).round() * world_size;
-            let y = (0.5 - ((1.0 + sin_latitude) / (1.0 - sin_latitude)).ln() / (4.0 * PI))
-                * world_size;
+            let x = canonical_x + ((viewport_center_x - canonical_x) / world_size).round() * world_size;
+            let y = (0.5 - ((1.0 + sin_latitude) / (1.0 - sin_latitude)).ln() / (4.0 * PI)) * world_size;
             if x < viewport.markers.min_x
                 || x > viewport.markers.max_x
                 || y < viewport.markers.min_y
@@ -166,11 +152,7 @@ impl MapClusterer {
                 continue;
             }
 
-            let projected = ProjectedPoint {
-                point: *point,
-                x,
-                y,
-            };
+            let projected = ProjectedPoint { point: *point, x, y };
             if is_visible {
                 visible_points.push(projected);
             } else {
@@ -197,17 +179,13 @@ impl MapClusterer {
         groups: &mut Vec<ProjectedGroup>,
     ) {
         let distance = self.minimum_marker_distance;
-        let cell = (
-            (point.x / distance).floor() as i64,
-            (point.y / distance).floor() as i64,
-        );
+        let cell = ((point.x / distance).floor() as i64, (point.y / distance).floor() as i64);
         let mut closest = None;
         let mut closest_distance_squared = f64::INFINITY;
 
         for x_offset in -1..=1 {
             for y_offset in -1..=1 {
-                let Some(nearby) = groups_by_cell.get(&(cell.0 + x_offset, cell.1 + y_offset))
-                else {
+                let Some(nearby) = groups_by_cell.get(&(cell.0 + x_offset, cell.1 + y_offset)) else {
                     continue;
                 };
                 for &group_index in nearby {
@@ -215,9 +193,7 @@ impl MapClusterer {
                     let x_distance = point.x - group.x;
                     let y_distance = point.y - group.y;
                     let distance_squared = x_distance * x_distance + y_distance * y_distance;
-                    if distance_squared <= distance * distance
-                        && distance_squared < closest_distance_squared
-                    {
+                    if distance_squared <= distance * distance && distance_squared < closest_distance_squared {
                         closest = Some(group_index);
                         closest_distance_squared = distance_squared;
                     }
@@ -317,19 +293,11 @@ mod tests {
     #[test]
     fn clusters_visible_points_across_the_antimeridian() {
         let clusterer = MapClusterer::new(
-            vec![
-                point(1, 0.0, 179.9),
-                point(2, 0.0, -179.9),
-                point(3, 0.0, 0.0),
-            ],
+            vec![point(1, 0.0, 179.9), point(2, 0.0, -179.9), point(3, 0.0, 0.0)],
             10.0,
         )
         .unwrap();
-        let viewport = viewport(
-            [10.0, -10.0, -170.0, 170.0],
-            2.0,
-            [0.0, 0.0, 2048.0, 1024.0],
-        );
+        let viewport = viewport([10.0, -10.0, -170.0, 170.0], 2.0, [0.0, 0.0, 2048.0, 1024.0]);
 
         let result = clusterer.cluster(viewport);
 

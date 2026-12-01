@@ -147,10 +147,7 @@ pub(crate) struct OutputBudget {
 
 impl OutputBudget {
     pub fn retain(&mut self, count: usize) -> Result<(), Error> {
-        self.used = self
-            .used
-            .checked_add(count)
-            .ok_or(Error::Limit("output bytes"))?;
+        self.used = self.used.checked_add(count).ok_or(Error::Limit("output bytes"))?;
         if self.used > self.limit {
             return Err(Error::Limit("output bytes"));
         }
@@ -175,10 +172,7 @@ impl State<'_> {
     }
 
     pub fn entries(&mut self, count: usize) -> Result<(), Error> {
-        self.entries = self
-            .entries
-            .checked_add(count)
-            .ok_or(Error::Limit("entries"))?;
+        self.entries = self.entries.checked_add(count).ok_or(Error::Limit("entries"))?;
         if self.entries > self.limits.entries {
             return Err(Error::Limit("entries"));
         }
@@ -218,8 +212,7 @@ pub(crate) fn range(base: u64, length: u64, offset: u64, count: u64) -> Result<u
     if offset > length || count > length - offset {
         return Err(Error::Malformed("offset"));
     }
-    base.checked_add(offset)
-        .ok_or(Error::Malformed("offset overflow"))
+    base.checked_add(offset).ok_or(Error::Malformed("offset overflow"))
 }
 
 pub(crate) fn be16(bytes: &[u8]) -> u16 {
@@ -241,10 +234,7 @@ impl<'a> Cursor<'a> {
         Self { bytes, pos: 0 }
     }
     pub fn take(&mut self, count: usize) -> Result<&'a [u8], Error> {
-        let end = self
-            .pos
-            .checked_add(count)
-            .ok_or(Error::Malformed("length"))?;
+        let end = self.pos.checked_add(count).ok_or(Error::Malformed("length"))?;
         let bytes = self
             .bytes
             .get(self.pos..end)

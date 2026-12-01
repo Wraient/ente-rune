@@ -63,15 +63,11 @@ impl Day<'_> {
     }
 
     fn ended_by(&self, time: i64) -> bool {
-        self.members
-            .iter()
-            .all(|member| member.photo.creation_time <= time)
+        self.members.iter().all(|member| member.photo.creation_time <= time)
     }
 
     fn shows_any(&self, photo_ids: &HashSet<i64>) -> bool {
-        self.members
-            .iter()
-            .any(|member| photo_ids.contains(&member.photo.id))
+        self.members.iter().any(|member| photo_ids.contains(&member.photo.id))
     }
 
     fn location(&self) -> Coordinate {
@@ -166,10 +162,7 @@ pub(super) fn all_memories(
         .collect()
 }
 
-fn old_enough<'d, 'p>(
-    travel_days: &'d [Day<'p>],
-    period: Period,
-) -> impl Iterator<Item = &'d Day<'p>> {
+fn old_enough<'d, 'p>(travel_days: &'d [Day<'p>], period: Period) -> impl Iterator<Item = &'d Day<'p>> {
     let cutoff = period.now - MINIMUM_AGE_DAYS * MICROS_PER_DAY;
     travel_days.iter().filter(move |day| day.ended_by(cutoff))
 }
@@ -190,13 +183,11 @@ mod tests {
     use crate::memories::places::Places;
     use crate::memories::selector::Selector;
     use crate::memories::specials::History;
-    use crate::memories::specials::tests::{
-        FULL_DAY, HOME, KYOTO, LISBON, NOW, travel_day, year_at_home,
-    };
+    use crate::memories::specials::tests::{FULL_DAY, HOME, KYOTO, LISBON, NOW, travel_day, year_at_home};
     use crate::memories::tests::{micros, period};
     use crate::memories::{
-        CachedTrip, CityLookup, LocalDate, MemoriesRequest, Memory, MemoryFile, MemoryKind, OneDay,
-        ShownSpecial, SpecialFormat, compute_smart_memories, geo, photo, trips,
+        CachedTrip, CityLookup, LocalDate, MemoriesRequest, Memory, MemoryFile, MemoryKind, OneDay, ShownSpecial,
+        SpecialFormat, compute_smart_memories, geo, photo, trips,
     };
 
     const HAARLEM: (f64, f64) = (52.3874, 4.6462);
@@ -250,10 +241,7 @@ mod tests {
             .remove(0)
     }
 
-    fn stories(
-        request: &MemoriesRequest,
-        cities: Option<&dyn CityLookup>,
-    ) -> Vec<(OneDay, Memory)> {
+    fn stories(request: &MemoriesRequest, cities: Option<&dyn CityLookup>) -> Vec<(OneDay, Memory)> {
         memories(request, cities)
             .into_iter()
             .filter_map(|memory| match &memory.kind {
@@ -287,10 +275,7 @@ mod tests {
         assert_eq!(story.location_name, None);
         assert!((story.location.latitude - KYOTO.0).abs() < 1e-9);
         assert!((story.location.longitude - KYOTO.1).abs() < 1e-9);
-        assert_eq!(
-            memory.file_ids,
-            (1000..1012).chain([1100, 1101]).collect::<Vec<_>>()
-        );
+        assert_eq!(memory.file_ids, (1000..1012).chain([1100, 1101]).collect::<Vec<_>>());
     }
 
     #[test]
@@ -323,12 +308,7 @@ mod tests {
         travel.extend(travel_day(1100, "2026-04-15", &FULL_DAY[..8], KYOTO));
         travel.extend(travel_day(1200, "2026-04-16", &[5, 5, 6, 6, 7, 7], KYOTO));
         travel.extend(travel_day(1250, "2026-04-16", &[12, 13], HOME));
-        travel.extend(travel_day(
-            1300,
-            "2026-04-16",
-            &[19, 20, 21, 21, 22, 22],
-            LISBON,
-        ));
+        travel.extend(travel_day(1300, "2026-04-16", &[19, 20, 21, 21, 22, 22], LISBON));
         travel.extend(travel_day(1400, "2026-04-17", &FULL_DAY[..8], LISBON));
         travel.extend(travel_day(1500, "2026-04-18", &FULL_DAY[..8], LISBON));
 
@@ -401,14 +381,11 @@ mod tests {
         let short_outing = travel_day(1000, "2026-04-16", &FULL_DAY[..12], KYOTO);
         assert_eq!(dates(&request(short_outing)), []);
 
-        let regular_visits: Vec<MemoryFile> =
-            ["2026-01-10", "2026-02-14", "2026-03-14", "2026-04-16"]
-                .into_iter()
-                .enumerate()
-                .flat_map(|(visit, date)| {
-                    travel_day(1000 + visit as i64 * 100, date, &FULL_DAY, KYOTO)
-                })
-                .collect();
+        let regular_visits: Vec<MemoryFile> = ["2026-01-10", "2026-02-14", "2026-03-14", "2026-04-16"]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(visit, date)| travel_day(1000 + visit as i64 * 100, date, &FULL_DAY, KYOTO))
+            .collect();
         assert_eq!(dates(&request(regular_visits)), []);
 
         let trip = travel_day(1000, "2026-04-16", &FULL_DAY, KYOTO);
@@ -445,16 +422,10 @@ mod tests {
         assert_eq!(dates(&request(few_photos)), []);
 
         let few_hours = [9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12];
-        assert_eq!(
-            dates(&request(travel_day(1000, "2026-04-16", &few_hours, KYOTO))),
-            []
-        );
+        assert_eq!(dates(&request(travel_day(1000, "2026-04-16", &few_hours, KYOTO))), []);
 
         let short_span = [9, 9, 9, 10, 10, 10, 11, 11, 11, 12, 12, 12, 13, 13, 13, 13];
-        assert_eq!(
-            dates(&request(travel_day(1000, "2026-04-16", &short_span, KYOTO))),
-            []
-        );
+        assert_eq!(dates(&request(travel_day(1000, "2026-04-16", &short_span, KYOTO))), []);
 
         let recent = travel_day(1000, "2026-09-01", &FULL_DAY, KYOTO);
         assert_eq!(dates(&request(recent)), []);
@@ -513,10 +484,7 @@ mod tests {
             ..request(travel.to_vec())
         };
 
-        assert_eq!(
-            dates(&request(travel[1..].to_vec())),
-            [LocalDate::new(2026, 4, 16)]
-        );
+        assert_eq!(dates(&request(travel[1..].to_vec())), [LocalDate::new(2026, 4, 16)]);
         assert_eq!(dates(&shown_yesterday(&travel)), []);
         assert_eq!(dates(&shown_yesterday(&travel[1..])), []);
     }

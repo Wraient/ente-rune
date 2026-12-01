@@ -2,9 +2,7 @@
 // A separate 24-byte header precedes the encrypted messages.
 // The final tag is required to distinguish a complete stream from truncation.
 
-use crypto_secretstream::{
-    Header as UpstreamHeader, Key as UpstreamKey, PullStream, PushStream, Stream, Tag,
-};
+use crypto_secretstream::{Header as UpstreamHeader, Key as UpstreamKey, PullStream, PushStream, Stream, Tag};
 use rand_core_06::OsRng;
 use std::io::{Read, Write};
 
@@ -52,9 +50,7 @@ impl Encryptor {
 
     fn push_in_place(&mut self, buffer: &mut Vec<u8>, is_final: bool) -> Result<()> {
         let tag = if is_final { Tag::Final } else { Tag::Message };
-        self.stream
-            .push(buffer, &[], tag)
-            .map_err(|_| Error::StreamPushFailed)
+        self.stream.push(buffer, &[], tag).map_err(|_| Error::StreamPushFailed)
     }
 }
 
@@ -84,10 +80,7 @@ impl Decryptor {
             return Err(Error::StreamPullFailed);
         }
 
-        let tag = self
-            .stream
-            .pull(buffer, &[])
-            .map_err(|_| Error::StreamPullFailed)?;
+        let tag = self.stream.pull(buffer, &[]).map_err(|_| Error::StreamPullFailed)?;
 
         let is_final = matches!(tag, Tag::Final);
         if is_final {
@@ -288,11 +281,7 @@ fn ensure_reader_exhausted<R: Read>(reader: &mut R) -> Result<()> {
     }
 }
 
-pub fn encrypt_file<R: Read, W: Write>(
-    reader: &mut R,
-    writer: &mut W,
-    key: &Key,
-) -> Result<Header> {
+pub fn encrypt_file<R: Read, W: Write>(reader: &mut R, writer: &mut W, key: &Key) -> Result<Header> {
     let mut encryptor = Encryptor::new(key);
     let header = *encryptor.header();
 
@@ -351,12 +340,7 @@ pub fn encrypt_file<R: Read, W: Write>(
     Ok(header)
 }
 
-pub fn decrypt_file<R: Read, W: Write>(
-    reader: &mut R,
-    writer: &mut W,
-    header: &Header,
-    key: &Key,
-) -> Result<()> {
+pub fn decrypt_file<R: Read, W: Write>(reader: &mut R, writer: &mut W, header: &Header, key: &Key) -> Result<()> {
     let mut decryptor = Decryptor::new(header, key);
     let mut read_buffer = vec![0u8; DECRYPTION_CHUNK_SIZE];
     let mut decrypt_buffer = Vec::with_capacity(DECRYPTION_CHUNK_SIZE);
@@ -419,8 +403,7 @@ mod tests {
 
         let mut encrypted = Vec::new();
         {
-            let mut encryptor =
-                StreamingEncryptor::new(&key, &mut encrypted).expect("encryptor creation failed");
+            let mut encryptor = StreamingEncryptor::new(&key, &mut encrypted).expect("encryptor creation failed");
             encryptor.write(plaintext).expect("write failed");
             encryptor.finish().expect("finish failed");
         }
@@ -472,8 +455,7 @@ mod tests {
 
         let mut encrypted = Vec::new();
         {
-            let mut encryptor =
-                StreamingEncryptor::new(&key, &mut encrypted).expect("encryptor creation failed");
+            let mut encryptor = StreamingEncryptor::new(&key, &mut encrypted).expect("encryptor creation failed");
             encryptor.write(&plaintext).expect("write failed");
             encryptor.finish().expect("finish failed");
         }
@@ -493,8 +475,7 @@ mod tests {
 
         let mut encrypted = Vec::new();
         {
-            let mut encryptor =
-                StreamingEncryptor::new(&key, &mut encrypted).expect("encryptor creation failed");
+            let mut encryptor = StreamingEncryptor::new(&key, &mut encrypted).expect("encryptor creation failed");
 
             let small_data: Vec<u8> = (0..1000).map(|i| (i % 256) as u8).collect();
             encryptor.write(&small_data).expect("write small failed");
@@ -519,11 +500,7 @@ mod tests {
             .take(ENCRYPTION_CHUNK_SIZE * 2 + 500)
             .enumerate()
         {
-            assert_eq!(
-                *byte,
-                ((i + 1000) % 256) as u8,
-                "Mismatch at large_data[{i}]"
-            );
+            assert_eq!(*byte, ((i + 1000) % 256) as u8, "Mismatch at large_data[{i}]");
         }
     }
 
@@ -533,8 +510,7 @@ mod tests {
 
         let mut encrypted = Vec::new();
         {
-            let encryptor =
-                StreamingEncryptor::new(&key, &mut encrypted).expect("encryptor creation failed");
+            let encryptor = StreamingEncryptor::new(&key, &mut encrypted).expect("encryptor creation failed");
             encryptor.finish().expect("finish failed");
         }
 
@@ -550,9 +526,7 @@ mod tests {
         let key = test_key();
         let chunk_size = 1024;
         let num_chunks = 3;
-        let plaintext: Vec<u8> = (0..(chunk_size * num_chunks + 500))
-            .map(|i| (i % 256) as u8)
-            .collect();
+        let plaintext: Vec<u8> = (0..(chunk_size * num_chunks + 500)).map(|i| (i % 256) as u8).collect();
 
         let mut encryptor = Encryptor::new(&key);
         let header = *encryptor.header();
@@ -562,9 +536,7 @@ mod tests {
         while offset < plaintext.len() {
             let end = std::cmp::min(offset + chunk_size, plaintext.len());
             let is_final = end == plaintext.len();
-            let chunk_ct = encryptor
-                .push(&plaintext[offset..end], is_final)
-                .expect("push failed");
+            let chunk_ct = encryptor.push(&plaintext[offset..end], is_final).expect("push failed");
             ciphertext.extend_from_slice(&chunk_ct);
             offset = end;
         }
@@ -575,9 +547,7 @@ mod tests {
 
         loop {
             let chunk_end = std::cmp::min(ct_offset + chunk_size + ABYTES, ciphertext.len());
-            let (chunk_pt, is_final) = decryptor
-                .pull(&ciphertext[ct_offset..chunk_end])
-                .expect("pull failed");
+            let (chunk_pt, is_final) = decryptor.pull(&ciphertext[ct_offset..chunk_end]).expect("pull failed");
             decrypted.extend_from_slice(&chunk_pt);
             ct_offset = chunk_end;
 
@@ -693,10 +663,7 @@ mod tests {
 
         assert_eq!(estimate_encrypted_size(100), 100 + ABYTES);
 
-        assert_eq!(
-            estimate_encrypted_size(ENCRYPTION_CHUNK_SIZE),
-            DECRYPTION_CHUNK_SIZE
-        );
+        assert_eq!(estimate_encrypted_size(ENCRYPTION_CHUNK_SIZE), DECRYPTION_CHUNK_SIZE);
 
         let two_chunks_plus = ENCRYPTION_CHUNK_SIZE * 2 + 500;
         let expected = 2 * DECRYPTION_CHUNK_SIZE + 500 + ABYTES;
@@ -754,11 +721,7 @@ mod tests {
         let header = encrypt_file(&mut reader, &mut encrypted, &key).expect("encrypt_file failed");
 
         let expected_ct_size = 2 * DECRYPTION_CHUNK_SIZE + (1000 + ABYTES);
-        assert_eq!(
-            encrypted.len(),
-            expected_ct_size,
-            "Ciphertext size mismatch"
-        );
+        assert_eq!(encrypted.len(), expected_ct_size, "Ciphertext size mismatch");
 
         let mut decrypted = Vec::new();
         let mut enc_reader = Cursor::new(&encrypted);
@@ -772,9 +735,7 @@ mod tests {
     fn test_file_encrypt_decrypt_exact_chunk_boundary() {
         let key = test_key();
 
-        let plaintext: Vec<u8> = (0..ENCRYPTION_CHUNK_SIZE)
-            .map(|i| (i % 256) as u8)
-            .collect();
+        let plaintext: Vec<u8> = (0..ENCRYPTION_CHUNK_SIZE).map(|i| (i % 256) as u8).collect();
 
         let mut encrypted = Vec::new();
         let mut reader = Cursor::new(&plaintext);
@@ -817,8 +778,7 @@ mod tests {
         let mut reader = Cursor::new(plaintext.as_slice());
         let header = encrypt_file(&mut reader, &mut encrypted, &key).expect("encrypt_file failed");
 
-        let decrypted =
-            decrypt_file_data(&encrypted, &header, &key).expect("decrypt_file_data failed");
+        let decrypted = decrypt_file_data(&encrypted, &header, &key).expect("decrypt_file_data failed");
         assert_eq!(decrypted, plaintext);
     }
 
@@ -971,9 +931,7 @@ mod tests {
         let key = test_key();
         let mut encryptor = Encryptor::new(&key);
         let mut writer = DecryptingWriter::new(encryptor.header(), &key, Vec::new());
-        writer
-            .write(&encryptor.push(b"first chunk", false).unwrap())
-            .unwrap();
+        writer.write(&encryptor.push(b"first chunk", false).unwrap()).unwrap();
         assert!(matches!(writer.finish(), Err(Error::StreamTruncated)));
     }
 
@@ -991,9 +949,7 @@ mod tests {
         let mut encryptor = Encryptor::new(&key);
         let mut output = Vec::new();
         let mut writer = DecryptingWriter::new(encryptor.header(), &key, &mut output);
-        writer
-            .write(&encryptor.push(b"last chunk", true).unwrap())
-            .unwrap();
+        writer.write(&encryptor.push(b"last chunk", true).unwrap()).unwrap();
         writer.write(b"trailing").unwrap();
         assert!(matches!(writer.finish(), Err(Error::StreamPullFailed)));
         assert!(output.is_empty());
@@ -1004,26 +960,16 @@ mod tests {
         let key = test_key();
         let mut encryptor = Encryptor::new(&key);
         let mut writer = DecryptingWriter::new(encryptor.header(), &key, Vec::new());
-        let final_chunk = encryptor
-            .push(&vec![0x3C; ENCRYPTION_CHUNK_SIZE], true)
-            .unwrap();
+        let final_chunk = encryptor.push(&vec![0x3C; ENCRYPTION_CHUNK_SIZE], true).unwrap();
         writer.write(&final_chunk).unwrap();
-        assert!(matches!(
-            writer.write(b"trailing"),
-            Err(Error::StreamTrailingData)
-        ));
+        assert!(matches!(writer.write(b"trailing"), Err(Error::StreamTrailingData)));
     }
 
     #[test]
     fn test_encrypt_file_size_matches_estimate() {
         let key = test_key();
 
-        for size in [
-            0usize,
-            1000,
-            ENCRYPTION_CHUNK_SIZE,
-            ENCRYPTION_CHUNK_SIZE * 2,
-        ] {
+        for size in [0usize, 1000, ENCRYPTION_CHUNK_SIZE, ENCRYPTION_CHUNK_SIZE * 2] {
             let plaintext: Vec<u8> = (0..size).map(|i| (i % 256) as u8).collect();
 
             let mut encrypted = Vec::new();
@@ -1061,8 +1007,7 @@ mod tests {
 
                 let mut enc_stream = Vec::new();
                 {
-                    let mut encryptor =
-                        StreamingEncryptor::new(&key, &mut enc_stream).expect("encryptor failed");
+                    let mut encryptor = StreamingEncryptor::new(&key, &mut enc_stream).expect("encryptor failed");
                     encryptor.write(&plaintext).expect("write failed");
                     encryptor.finish().expect("finish failed");
                 }

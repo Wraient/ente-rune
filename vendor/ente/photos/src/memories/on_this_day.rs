@@ -42,12 +42,7 @@ pub(super) fn memories(
         .into_iter()
         .filter(|(_, photos)| {
             photos.len() >= MINIMUM_PHOTOS
-                && photos
-                    .iter()
-                    .map(|photo| photo.date.year)
-                    .collect::<HashSet<_>>()
-                    .len()
-                    >= MINIMUM_YEARS
+                && photos.iter().map(|photo| photo.date.year).collect::<HashSet<_>>().len() >= MINIMUM_YEARS
         })
         .map(|(days_from_today, photos)| {
             let day = today.plus_days(days_from_today);
@@ -130,12 +125,7 @@ mod tests {
             let mut period = period(now);
             period.utc_offset_seconds = offset;
 
-            let memories = memories(
-                &prepare(&files),
-                period,
-                &HashSet::new(),
-                &mut Selector::new(None, 1),
-            );
+            let memories = memories(&prepare(&files), period, &HashSet::new(), &mut Selector::new(None, 1));
 
             assert_eq!(memories.len(), 1);
             assert_eq!(
@@ -163,11 +153,7 @@ mod tests {
     fn large_days_keep_twenty_photos_spread_across_years() {
         let mut files = Vec::new();
         for year in 2001..2004 {
-            files.extend(files_on(
-                i64::from(year) * 100,
-                &format!("{year}-10-29"),
-                30,
-            ));
+            files.extend(files_on(i64::from(year) * 100, &format!("{year}-10-29"), 30));
         }
 
         let memories = on_this_day(&files, "2026-10-29T08:00:00", &[]);
@@ -175,10 +161,7 @@ mod tests {
         let ids = &memories[0].file_ids;
         assert_eq!(ids.len(), 20);
         for year in 2001..2004 {
-            let from_year = ids
-                .iter()
-                .filter(|id| **id / 100 == i64::from(year))
-                .count();
+            let from_year = ids.iter().filter(|id| **id / 100 == i64::from(year)).count();
             assert!((6..=7).contains(&from_year), "{year}: {from_year}");
         }
         assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));

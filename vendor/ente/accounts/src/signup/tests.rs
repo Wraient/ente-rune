@@ -12,8 +12,7 @@ use std::sync::{Arc, Mutex};
 fn verified() -> Signup {
     Signup::verified(
         "new@example.org".into(),
-        serde_json::from_value(json!({"id": 7, "token": b64::encode_url_safe(b"session-token")}))
-            .unwrap(),
+        serde_json::from_value(json!({"id": 7, "token": b64::encode_url_safe(b"session-token")})).unwrap(),
     )
     .unwrap()
 }
@@ -27,37 +26,22 @@ fn restore(signup: &Signup) -> Signup {
 #[tokio::test]
 async fn checkpoints_preserve_keys_and_reconcile_an_accepted_upload() {
     let mut server = Server::new_async().await;
-    let client =
-        AccountsClient::new(AccountsClientConfig::new("io.ente.locker").with_origin(server.url()))
-            .unwrap();
+    let client = AccountsClient::new(AccountsClientConfig::new("io.ente.locker").with_origin(server.url())).unwrap();
     let empty = server
         .mock("GET", "/users/session-validity/v2")
-        .match_header(
-            "x-auth-token",
-            b64::encode_url_safe(b"session-token").as_str(),
-        )
+        .match_header("x-auth-token", b64::encode_url_safe(b"session-token").as_str())
         .with_body(json!({"hasSetKeys": false}).to_string())
         .create_async()
         .await;
     let verified = restore(&verified());
     assert!(verified.recovery_key().unwrap().is_none());
-    assert!(matches!(
-        verified.finish(&client).await,
-        Err(Error::InvalidInput(_))
-    ));
+    assert!(matches!(verified.finish(&client).await, Err(Error::InvalidInput(_))));
     let prepared = verified
-        .prepare_with_strength(
-            &client,
-            "signup-password",
-            KeyDerivationStrength::Interactive,
-        )
+        .prepare_with_strength(&client, "signup-password", KeyDerivationStrength::Interactive)
         .await
         .unwrap();
     let recovered = restore(&prepared);
-    assert_eq!(
-        prepared.recovery_key().unwrap(),
-        recovered.recovery_key().unwrap()
-    );
+    assert_eq!(prepared.recovery_key().unwrap(), recovered.recovery_key().unwrap());
     assert!(matches!(
         recovered.prepare(&client, "different-password").await,
         Err(Error::IncorrectPassword)
@@ -92,10 +76,7 @@ async fn checkpoints_preserve_keys_and_reconcile_an_accepted_upload() {
     let account = restore(&recovered).finish(&client).await.unwrap();
     assert_eq!(account.secrets.master_key, keys.master_key);
     assert_eq!(account.secrets.secret_key, keys.secret_key);
-    assert_eq!(
-        account.recovery_key,
-        recovered.recovery_key().unwrap().unwrap()
-    );
+    assert_eq!(account.recovery_key, recovered.recovery_key().unwrap().unwrap());
     accepted.assert_async().await;
     accepted.remove_async().await;
     let mut different = keys.attributes.clone();
@@ -125,26 +106,14 @@ fn checkpoints_resume_signup_against_museum() -> ente_test_support::TestResult {
     use ente_test_support::{HARDCODED_OTT, HARDCODED_OTT_EMAIL_SUFFIX, Museum};
 
     Museum::run_async(|endpoint| async move {
-        let client =
-            AccountsClient::new(AccountsClientConfig::new("io.ente.photos").with_origin(endpoint))?;
-        let email = format!(
-            "signup-resume-{}{HARDCODED_OTT_EMAIL_SUFFIX}",
-            Uuid::new_v4()
-        );
+        let client = AccountsClient::new(AccountsClientConfig::new("io.ente.photos").with_origin(endpoint))?;
+        let email = format!("signup-resume-{}{HARDCODED_OTT_EMAIL_SUFFIX}", Uuid::new_v4());
         client.send_otp(&email, "signup", false).await?;
-        let response = client
-            .verify_email(&email, HARDCODED_OTT, Some("testAccount"))
-            .await?;
+        let response = client.verify_email(&email, HARDCODED_OTT, Some("testAccount")).await?;
         let verified = Signup::verified(email.clone(), response)?;
-        let prepared = restore(
-            &restore(&verified)
-                .prepare(&client, "signup-password")
-                .await?,
-        );
+        let prepared = restore(&restore(&verified).prepare(&client, "signup-password").await?);
         let keys = prepared.keys.as_ref().unwrap();
-        client
-            .set_user_key_attributes(keys.attributes.clone())
-            .await?;
+        client.set_user_key_attributes(keys.attributes.clone()).await?;
         let account = restore(&prepared).finish(&client).await?;
         let resumed = restore(&prepared).finish(&client).await?;
         assert_eq!(account.secrets.master_key, keys.master_key);
@@ -155,9 +124,7 @@ fn checkpoints_resume_signup_against_museum() -> ente_test_support::TestResult {
             Err(Error::AccountAlreadyExists)
         ));
         let attributes = client.get_srp_attributes(&email).await?;
-        let (response, _) = client
-            .login_with_srp("signup-password", &attributes)
-            .await?;
+        let (response, _) = client.login_with_srp("signup-password", &attributes).await?;
         assert_eq!(response.id, resumed.user_id);
         Ok(())
     })
@@ -243,16 +210,8 @@ async fn create_account_uploads_keys_and_completes_srp_setup() {
             let ops_limit = u64::from(key_attributes.ops_limit);
 
             assert_eq!(mem_limit * ops_limit, 4_294_967_296);
-            assert!(
-                key_attributes
-                    .master_key_encrypted_with_recovery_key
-                    .is_some()
-            );
-            assert!(
-                key_attributes
-                    .recovery_key_encrypted_with_master_key
-                    .is_some()
-            );
+            assert!(key_attributes.master_key_encrypted_with_recovery_key.is_some());
+            assert!(key_attributes.recovery_key_encrypted_with_master_key.is_some());
 
             state.lock().unwrap().uploaded_key_attributes = Some(key_attributes);
             Vec::new()
@@ -326,8 +285,7 @@ async fn create_account_uploads_keys_and_completes_srp_setup() {
         .mock("GET", Matcher::Any)
         .match_request(move |request| {
             request.path() == "/users/srp/attributes"
-                && request.path_and_query()
-                    == format!("/users/srp/attributes?email={encoded_email}")
+                && request.path_and_query() == format!("/users/srp/attributes?email={encoded_email}")
         })
         .with_status(200)
         .with_body_from_request(move |_| {
@@ -344,10 +302,7 @@ async fn create_account_uploads_keys_and_completes_srp_setup() {
     let client = make_client(server.url());
 
     client.send_otp(email, "signup", false).await.unwrap();
-    let verification = client
-        .verify_email(email, "123456", Some("testAccount"))
-        .await
-        .unwrap();
+    let verification = client.verify_email(email, "123456", Some("testAccount")).await.unwrap();
     let created = Signup::verified(email.into(), verification)
         .unwrap()
         .prepare(&client, "CorrectHorseBatteryStaple!")

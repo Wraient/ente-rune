@@ -7,23 +7,14 @@ use crate::rewind::report::{CrowdFavourite, LikedPhoto};
 const CROWD_FAVOURITE_MINIMUM_LIKES: u32 = 3;
 const CROWD_FAVOURITE_PHOTOS: usize = 5;
 
-pub(in crate::rewind) fn crowd_favourite(
-    library: &Library<'_>,
-    ranking: &Ranking<'_>,
-) -> Option<CrowdFavourite> {
+pub(in crate::rewind) fn crowd_favourite(library: &Library<'_>, ranking: &Ranking<'_>) -> Option<CrowdFavourite> {
     let mut liked: Vec<_> = library
         .files()
         .iter()
         .filter(|file| file.file.like_count >= CROWD_FAVOURITE_MINIMUM_LIKES)
         .filter(|file| ranking.is_showable(file))
         .collect();
-    liked.sort_by_key(|file| {
-        (
-            Reverse(file.file.like_count),
-            file.file.creation_time,
-            file.id(),
-        )
-    });
+    liked.sort_by_key(|file| (Reverse(file.file.like_count), file.file.creation_time, file.id()));
     let photos: Vec<LikedPhoto> = liked
         .into_iter()
         .take(CROWD_FAVOURITE_PHOTOS)
@@ -55,15 +46,10 @@ mod tests {
         let liked = request(files);
         let library = Library::of_year(&liked).unwrap();
 
-        let photos = crowd_favourite(&library, &Ranking::new(None, None))
-            .unwrap()
-            .photos;
+        let photos = crowd_favourite(&library, &Ranking::new(None, None)).unwrap().photos;
 
         let expected: Vec<LikedPhoto> = [(3, 9), (4, 5), (5, 5), (6, 4), (2, 3)]
-            .map(|(file_id, like_count)| LikedPhoto {
-                file_id,
-                like_count,
-            })
+            .map(|(file_id, like_count)| LikedPhoto { file_id, like_count })
             .to_vec();
         assert_eq!(photos, expected);
 

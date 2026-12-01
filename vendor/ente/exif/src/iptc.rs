@@ -13,12 +13,7 @@ impl Metadata {
     pub fn iptc_caption(&self, fallback: TextEncoding) -> Option<Cow<'_, str>> {
         self.iptc_text(2, 120, fallback)
     }
-    pub fn iptc_text(
-        &self,
-        record: u8,
-        dataset: u8,
-        fallback: TextEncoding,
-    ) -> Option<Cow<'_, str>> {
+    pub fn iptc_text(&self, record: u8, dataset: u8, fallback: TextEncoding) -> Option<Cow<'_, str>> {
         let encoding = match record {
             1 => TextEncoding::Ascii,
             2..=6 | 8 => match self.iptc.iter().find(|v| v.record == 1 && v.dataset == 90) {
@@ -60,9 +55,7 @@ pub(crate) fn read(data: &[u8], state: &mut State) -> Result<(), Error> {
             size
         };
         let value = cursor.take(size)?;
-        if state.mode == Mode::Details
-            || matches!((record, dataset), (1, 90) | (2, 55 | 60 | 62 | 63 | 120))
-        {
+        if state.mode == Mode::Details || matches!((record, dataset), (1, 90) | (2, 55 | 60 | 62 | 63 | 120)) {
             if size > state.limits.value_bytes {
                 return Err(Error::Limit("IPTC value"));
             }

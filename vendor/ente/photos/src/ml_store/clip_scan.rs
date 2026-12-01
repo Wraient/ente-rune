@@ -19,10 +19,7 @@ pub struct ClipSimilarity {
 }
 
 impl MlStore {
-    pub fn scan_clip_similarities(
-        &self,
-        queries: &[ClipQuery],
-    ) -> Result<Vec<Vec<ClipSimilarity>>> {
+    pub fn scan_clip_similarities(&self, queries: &[ClipQuery]) -> Result<Vec<Vec<ClipSimilarity>>> {
         for query in queries {
             if query.embedding.len() != Index::Clip.dims() {
                 return Err(Error::InvalidArgument(format!(
@@ -93,10 +90,7 @@ mod tests {
     }
 
     fn scored(file_id: i64, similarity: f64) -> ClipSimilarity {
-        ClipSimilarity {
-            file_id,
-            similarity,
-        }
+        ClipSimilarity { file_id, similarity }
     }
 
     fn file_ids(store: &MlStore, query: ClipQuery) -> Vec<i64> {
@@ -111,12 +105,7 @@ mod tests {
         let (_directory, store) = open();
         store
             .db()
-            .insert_clip_rows(&[
-                scoring(1, 0.25),
-                scoring(2, 0.75),
-                scoring(3, 0.5),
-                scoring(4, 0.125),
-            ])
+            .insert_clip_rows(&[scoring(1, 0.25), scoring(2, 0.75), scoring(3, 0.5), scoring(4, 0.125)])
             .unwrap();
 
         assert_eq!(
@@ -155,11 +144,7 @@ mod tests {
         store.db().insert_clip_rows(&clips([1])).unwrap();
 
         assert!(matches!(
-            store.search(
-                Index::Clip,
-                &query(1, 0.5).embedding,
-                &SearchParams::default()
-            ),
+            store.search(Index::Clip, &query(1, 0.5).embedding, &SearchParams::default()),
             Err(Error::Index(_))
         ));
         assert_eq!(file_ids(&store, query(1, 0.5)), [1]);
@@ -194,9 +179,7 @@ mod tests {
         let (_directory, store) = open();
 
         assert_eq!(
-            store
-                .scan_clip_similarities(&[query(0, 0.0), query(1, 0.0)])
-                .unwrap(),
+            store.scan_clip_similarities(&[query(0, 0.0), query(1, 0.0)]).unwrap(),
             [vec![], vec![]]
         );
     }

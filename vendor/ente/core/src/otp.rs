@@ -27,11 +27,7 @@ pub fn decode_secret(secret: &str) -> Result<SecretVec> {
     let mut bytes = Zeroizing::new(Vec::new());
     let mut buffer = 0u32;
     let mut bits = 0;
-    for byte in secret
-        .trim_end_matches('=')
-        .bytes()
-        .map(|b| b.to_ascii_uppercase())
-    {
+    for byte in secret.trim_end_matches('=').bytes().map(|b| b.to_ascii_uppercase()) {
         let value = match byte {
             b'A'..=b'Z' => byte - b'A',
             b'2'..=b'7' => byte - b'2' + 26,
@@ -50,13 +46,7 @@ pub fn decode_secret(secret: &str) -> Result<SecretVec> {
     Ok(SecretVec::new(std::mem::take(&mut *bytes)))
 }
 
-pub fn totp(
-    secret: &[u8],
-    time: u64,
-    period: u64,
-    digits: u32,
-    algorithm: Algorithm,
-) -> Result<String> {
+pub fn totp(secret: &[u8], time: u64, period: u64, digits: u32, algorithm: Algorithm) -> Result<String> {
     if period == 0 || !(1..=10).contains(&digits) {
         return Err(Error::InvalidParameters);
     }
@@ -122,10 +112,7 @@ mod tests {
             }
         }
         assert_eq!(totp(sha1, 59, 30, 1, Algorithm::Sha1).unwrap(), "2");
-        assert_eq!(
-            totp(sha1, 59, 30, 10, Algorithm::Sha1).unwrap(),
-            "1094287082"
-        );
+        assert_eq!(totp(sha1, 59, 30, 10, Algorithm::Sha1).unwrap(), "1094287082");
         assert_eq!(steam(sha1, 59).unwrap(), "PV9M4");
         assert_eq!(steam(sha1, 60).unwrap(), "B26KJ");
         for (period, digits) in [(0, 6), (30, 0), (30, 11)] {

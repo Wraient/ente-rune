@@ -26,30 +26,20 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn byte(&mut self) -> crate::Result<u8> {
-        let value = *self
-            .bytes
-            .get(self.position)
-            .ok_or(self.invalid("truncated"))?;
+        let value = *self.bytes.get(self.position).ok_or(self.invalid("truncated"))?;
         self.position += 1;
         Ok(value)
     }
 
     pub(crate) fn u16(&mut self) -> crate::Result<u16> {
-        let value =
-            crate::binary::u16_at(self.bytes, self.position).ok_or(self.invalid("truncated"))?;
+        let value = crate::binary::u16_at(self.bytes, self.position).ok_or(self.invalid("truncated"))?;
         self.position += 2;
         Ok(value)
     }
 
     pub(crate) fn take(&mut self, count: usize) -> crate::Result<&'a [u8]> {
-        let end = self
-            .position
-            .checked_add(count)
-            .ok_or(self.invalid("truncated"))?;
-        let bytes = self
-            .bytes
-            .get(self.position..end)
-            .ok_or(self.invalid("truncated"))?;
+        let end = self.position.checked_add(count).ok_or(self.invalid("truncated"))?;
+        let bytes = self.bytes.get(self.position..end).ok_or(self.invalid("truncated"))?;
         self.position = end;
         Ok(bytes)
     }
@@ -59,11 +49,7 @@ impl<'a> Reader<'a> {
         if count == 0 {
             return Ok(false);
         }
-        let ring = self.take(
-            count
-                .checked_mul(4)
-                .ok_or(self.invalid("ring size overflow"))?,
-        )?;
+        let ring = self.take(count.checked_mul(4).ok_or(self.invalid("ring size overflow"))?)?;
         let mut winding = 0_i32;
         let mut previous = point_at(ring, count - 1);
         for index in 0..count {

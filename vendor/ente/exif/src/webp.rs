@@ -2,10 +2,7 @@ use crate::read::{Error, Reader, State, le32, range};
 use crate::{Dimensions, tiff, xmp};
 use std::io::{Read, Seek};
 
-pub(crate) fn read<R: Read + Seek>(
-    reader: &mut Reader<'_, R>,
-    state: &mut State,
-) -> Result<(), Error> {
+pub(crate) fn read<R: Read + Seek>(reader: &mut Reader<'_, R>, state: &mut State) -> Result<(), Error> {
     let end = u64::from(le32(&reader.array::<4>(4)?)) + 8;
     if end < 12 {
         return Err(Error::Malformed("RIFF size"));
@@ -28,10 +25,8 @@ pub(crate) fn read<R: Read + Seek>(
             b"XMP " => xmp::read(&reader.bytes(start, len as usize)?, state),
             b"VP8X" if len >= 10 => {
                 let data = reader.array::<10>(start)?;
-                let u24 =
-                    |b: &[u8]| u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16);
-                state.metadata.dimensions =
-                    Dimensions::new(u24(&data[4..]) + 1, u24(&data[7..]) + 1);
+                let u24 = |b: &[u8]| u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16);
+                state.metadata.dimensions = Dimensions::new(u24(&data[4..]) + 1, u24(&data[7..]) + 1);
                 Ok(())
             }
             b"VP8 " if len >= 10 && state.metadata.dimensions.is_none() => {
@@ -51,8 +46,7 @@ pub(crate) fn read<R: Read + Seek>(
                     return Err(Error::Malformed("VP8L frame"));
                 }
                 let bits = le32(&data[1..]);
-                state.metadata.dimensions =
-                    Dimensions::new((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1);
+                state.metadata.dimensions = Dimensions::new((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1);
                 Ok(())
             }
             _ => Ok(()),

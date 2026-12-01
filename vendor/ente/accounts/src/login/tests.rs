@@ -13,10 +13,7 @@ async fn start_email_login(
 ) -> (AccountsClient, LoginFlow) {
     let srp = server
         .mock("GET", "/users/srp/attributes")
-        .match_query(Matcher::UrlEncoded(
-            "email".into(),
-            "user@example.org".into(),
-        ))
+        .match_query(Matcher::UrlEncoded("email".into(), "user@example.org".into()))
         .with_body(
             json!({"attributes": {
                 "srpUserID": Uuid::new_v4(),
@@ -36,12 +33,8 @@ async fn start_email_login(
         .with_body(response.to_string())
         .create_async()
         .await;
-    let client =
-        AccountsClient::new(AccountsClientConfig::new("io.ente.photos").with_origin(server.url()))
-            .unwrap();
-    let (flow, step) = LoginFlow::start(&client, "user@example.org".into())
-        .await
-        .unwrap();
+    let client = AccountsClient::new(AccountsClientConfig::new("io.ente.photos").with_origin(server.url())).unwrap();
+    let (flow, step) = LoginFlow::start(&client, "user@example.org".into()).await.unwrap();
     assert!(matches!(step, LoginStep::EmailCode));
     srp.assert_async().await;
     ott.assert_async().await;
@@ -67,8 +60,7 @@ async fn login_without_srp_requests_an_email_code() {
 
 #[tokio::test]
 async fn login_without_srp_sets_it_up_with_the_new_token_and_ignores_failures() {
-    let generated =
-        auth::generate_keys_with_strength("password", KeyDerivationStrength::Interactive).unwrap();
+    let generated = auth::generate_keys_with_strength("password", KeyDerivationStrength::Interactive).unwrap();
     let token = [255; 32];
     let mut server = Server::new_async().await;
     server
@@ -101,9 +93,7 @@ async fn login_without_srp_sets_it_up_with_the_new_token_and_ignores_failures() 
         .create_async()
         .await;
     let client = make_client(server.url());
-    let (mut flow, _) = LoginFlow::start(&client, "user@example.org".into())
-        .await
-        .unwrap();
+    let (mut flow, _) = LoginFlow::start(&client, "user@example.org".into()).await.unwrap();
     assert!(matches!(
         flow.submit_code(&client, "123456").await.unwrap(),
         LoginStep::Password
@@ -112,8 +102,7 @@ async fn login_without_srp_sets_it_up_with_the_new_token_and_ignores_failures() 
         flow.submit_password(&client, "wrong").await,
         Err(Error::IncorrectPassword)
     ));
-    let LoginStep::Complete(account) = flow.submit_password(&client, "password").await.unwrap()
-    else {
+    let LoginStep::Complete(account) = flow.submit_password(&client, "password").await.unwrap() else {
         panic!("login did not complete");
     };
     assert_eq!(account.secrets.token, token);
@@ -124,8 +113,7 @@ async fn login_without_srp_sets_it_up_with_the_new_token_and_ignores_failures() 
 
 #[tokio::test]
 async fn email_login_retries_password_and_accepts_plain_token() {
-    let generated =
-        auth::generate_keys_with_strength("password", KeyDerivationStrength::Interactive).unwrap();
+    let generated = auth::generate_keys_with_strength("password", KeyDerivationStrength::Interactive).unwrap();
     let attributes = generated.key_attributes;
     let mut initial_attributes = attributes.clone();
     initial_attributes.kek_salt = b64::encode(&[1; 16]);
@@ -137,11 +125,7 @@ async fn email_login_retries_password_and_accepts_plain_token() {
         json!({"id": 77, "keyAttributes": attributes, "token": b64::encode_url_safe(&token)}),
     )
     .await;
-    let setup = server
-        .mock("POST", "/users/srp/setup")
-        .expect(0)
-        .create_async()
-        .await;
+    let setup = server.mock("POST", "/users/srp/setup").expect(0).create_async().await;
 
     assert!(matches!(
         flow.submit_password(&client, "password").await,
@@ -155,8 +139,7 @@ async fn email_login_retries_password_and_accepts_plain_token() {
         flow.submit_password(&client, "wrong").await,
         Err(Error::IncorrectPassword)
     ));
-    let LoginStep::Complete(account) = flow.submit_password(&client, "password").await.unwrap()
-    else {
+    let LoginStep::Complete(account) = flow.submit_password(&client, "password").await.unwrap() else {
         panic!("login did not complete");
     };
     assert_eq!(account.user_id, 77);
@@ -165,10 +148,7 @@ async fn email_login_retries_password_and_accepts_plain_token() {
         account.secrets.master_key,
         b64::decode(&generated.private_key_attributes.key).unwrap()
     );
-    assert_eq!(
-        account.recovery_key,
-        &*generated.private_key_attributes.recovery_key
-    );
+    assert_eq!(account.recovery_key, &*generated.private_key_attributes.recovery_key);
     assert!(matches!(
         flow.submit_password(&client, "password").await,
         Err(Error::InvalidInput(_))
@@ -178,8 +158,7 @@ async fn email_login_retries_password_and_accepts_plain_token() {
 
 #[tokio::test]
 async fn passkey_login_waits_for_verification_before_requesting_password() {
-    let generated =
-        auth::generate_keys_with_strength("password", KeyDerivationStrength::Interactive).unwrap();
+    let generated = auth::generate_keys_with_strength("password", KeyDerivationStrength::Interactive).unwrap();
     let attributes = generated.key_attributes;
     let mut server = Server::new_async().await;
     let (client, mut flow) = start_email_login(
@@ -212,43 +191,30 @@ async fn passkey_login_waits_for_verification_before_requesting_password() {
     let verified = server
         .mock("GET", "/users/two-factor/passkeys/get-token")
         .match_query(Matcher::UrlEncoded("sessionID".into(), "passkey-1".into()))
-        .with_body(
-            json!({"id": 77, "keyAttributes": attributes, "token": b64::encode(&[255; 32])})
-                .to_string(),
-        )
+        .with_body(json!({"id": 77, "keyAttributes": attributes, "token": b64::encode(&[255; 32])}).to_string())
         .create_async()
         .await;
     assert!(matches!(
         flow.poll_passkey(&client).await.unwrap(),
         Some(LoginStep::Password)
     ));
-    let LoginStep::Complete(account) = flow.submit_password(&client, "password").await.unwrap()
-    else {
+    let LoginStep::Complete(account) = flow.submit_password(&client, "password").await.unwrap() else {
         panic!("login did not complete");
     };
     assert_eq!(account.secrets.token, [255; 32]);
-    assert_eq!(
-        account.recovery_key,
-        &*generated.private_key_attributes.recovery_key
-    );
+    assert_eq!(account.recovery_key, &*generated.private_key_attributes.recovery_key);
     verified.assert_async().await;
 }
 
 #[tokio::test]
 async fn login_retries_email_and_totp() {
     let password = "hunter2";
-    let generated =
-        auth::generate_keys_with_strength(password, KeyDerivationStrength::Interactive).unwrap();
+    let generated = auth::generate_keys_with_strength(password, KeyDerivationStrength::Interactive).unwrap();
     let key_attributes = generated.key_attributes;
     let public_key = b64::decode(&key_attributes.public_key).unwrap();
     let token = [b"auth-token".as_slice(), &[7; 32]].concat();
-    let encrypted_token = b64::encode(
-        &crypto::sealed::seal(
-            &token,
-            &crypto::PublicKey::try_from_slice(&public_key).unwrap(),
-        )
-        .unwrap(),
-    );
+    let encrypted_token =
+        b64::encode(&crypto::sealed::seal(&token, &crypto::PublicKey::try_from_slice(&public_key).unwrap()).unwrap());
     let recovery_key = generated.private_key_attributes.recovery_key.into_string();
 
     let mut server = Server::new_async().await;
@@ -342,9 +308,7 @@ async fn login_retries_email_and_totp() {
 
     let client = make_client(server.url());
 
-    let (mut flow, step) = LoginFlow::start(&client, "user@example.org".into())
-        .await
-        .unwrap();
+    let (mut flow, step) = LoginFlow::start(&client, "user@example.org".into()).await.unwrap();
     assert!(matches!(step, LoginStep::EmailCode));
     assert!(matches!(
         flow.submit_code(&client, "expired").await,
@@ -394,10 +358,9 @@ async fn login_retries_email_and_totp() {
 
 #[tokio::test]
 async fn totp_errors_are_preserved() {
-    let attributes =
-        auth::generate_keys_with_strength("password", KeyDerivationStrength::Interactive)
-            .unwrap()
-            .key_attributes;
+    let attributes = auth::generate_keys_with_strength("password", KeyDerivationStrength::Interactive)
+        .unwrap()
+        .key_attributes;
     for status in [400, 404, 429] {
         let mut server = Server::new_async().await;
         let (client, mut flow) = start_email_login(
@@ -427,10 +390,9 @@ async fn totp_errors_are_preserved() {
 
 #[tokio::test]
 async fn passkey_expiry_is_preserved() {
-    let attributes =
-        auth::generate_keys_with_strength("password", KeyDerivationStrength::Interactive)
-            .unwrap()
-            .key_attributes;
+    let attributes = auth::generate_keys_with_strength("password", KeyDerivationStrength::Interactive)
+        .unwrap()
+        .key_attributes;
     let mut server = Server::new_async().await;
     let (client, mut flow) = start_email_login(
         &mut server,
@@ -459,9 +421,7 @@ async fn passkey_expiry_is_preserved() {
 fn recovery_unlocks_the_same_account_for_hex_and_mnemonic() {
     let keys = auth::generate_keys_with_strength("pw", KeyDerivationStrength::Interactive).unwrap();
     let token = [b"auth-token".as_slice(), &[42; 32]].concat();
-    let public_key =
-        crypto::PublicKey::try_from_slice(&b64::decode(&keys.key_attributes.public_key).unwrap())
-            .unwrap();
+    let public_key = crypto::PublicKey::try_from_slice(&b64::decode(&keys.key_attributes.public_key).unwrap()).unwrap();
     let response: AuthResponse = serde_json::from_value(json!({
         "id": 77,
         "keyAttributes": keys.key_attributes,
@@ -492,16 +452,9 @@ fn recovery_unlocks_the_same_account_for_hex_and_mnemonic() {
 fn encrypted_tokens_require_the_login_tag() {
     let keys = auth::generate_keys_with_strength("pw", KeyDerivationStrength::Interactive).unwrap();
     let attributes = &keys.key_attributes;
-    let kek = derive_kek(
-        "pw",
-        &attributes.kek_salt,
-        attributes.mem_limit,
-        attributes.ops_limit,
-    )
-    .unwrap();
+    let kek = derive_kek("pw", &attributes.kek_salt, attributes.mem_limit, attributes.ops_limit).unwrap();
     let master_key = b64::decode(&keys.private_key_attributes.key).unwrap();
-    let public_key =
-        crypto::PublicKey::try_from_slice(&b64::decode(&attributes.public_key).unwrap()).unwrap();
+    let public_key = crypto::PublicKey::try_from_slice(&b64::decode(&attributes.public_key).unwrap()).unwrap();
     for (token, tagged) in [
         ([b"auth-token".as_slice(), &[1; 32]].concat(), true),
         (vec![1; 32], false),

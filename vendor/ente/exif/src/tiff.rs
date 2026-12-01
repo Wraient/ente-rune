@@ -89,10 +89,7 @@ impl Tiff {
         );
         state.entries(count)?;
         let table_size = count * 12 + 4;
-        let table = reader.bytes(
-            range(self.base, self.len, offset + 2, table_size as u64)?,
-            table_size,
-        )?;
+        let table = reader.bytes(range(self.base, self.len, offset + 2, table_size as u64)?, table_size)?;
         for entry in table[..count * 12].as_chunks::<12>().0 {
             let id = self.endian.u16(entry);
             let field_type = self.endian.u16(&entry[2..]);
@@ -103,10 +100,7 @@ impl Tiff {
                 4 | 9 | 11 | 13 => 4,
                 5 | 10 | 12 => 8,
                 _ => {
-                    state.recover(
-                        self.base + offset,
-                        Err(Error::Unsupported("TIFF field type")),
-                    )?;
+                    state.recover(self.base + offset, Err(Error::Unsupported("TIFF field type")))?;
                     continue;
                 }
             };
@@ -150,10 +144,7 @@ impl Tiff {
                             continue;
                         }
                     };
-                    reader.bytes(
-                        position,
-                        usize::try_from(bytes).map_err(|_| Error::Limit("tag value"))?,
-                    )?
+                    reader.bytes(position, usize::try_from(bytes).map_err(|_| Error::Limit("tag value"))?)?
                 }
             };
             if embedded {
@@ -167,10 +158,7 @@ impl Tiff {
             }
             if pointer {
                 if !matches!(field_type, 4 | 13) {
-                    state.recover(
-                        self.base + offset,
-                        Err(Error::Malformed("IFD pointer type")),
-                    )?;
+                    state.recover(self.base + offset, Err(Error::Malformed("IFD pointer type")))?;
                     continue;
                 }
                 for bytes in data.as_chunks::<4>().0 {
@@ -182,16 +170,12 @@ impl Tiff {
                         0x8825 => Ifd::Gps(ifd.image()),
                         0xa005 => Ifd::Interop(ifd.image()),
                         _ => {
-                            self.image_index = self
-                                .image_index
-                                .checked_add(1)
-                                .ok_or(Error::Limit("image indices"))?;
+                            self.image_index = self.image_index.checked_add(1).ok_or(Error::Limit("image indices"))?;
                             Ifd::Image(self.image_index)
                         }
                     };
                     if state.mode == Mode::Details || child.image() == 0 {
-                        self.pending
-                            .push((u64::from(self.endian.u32(bytes)), child, depth + 1));
+                        self.pending.push((u64::from(self.endian.u32(bytes)), child, depth + 1));
                     }
                 }
                 continue;
@@ -207,10 +191,7 @@ impl Tiff {
         }
         let next = self.endian.u32(&table[count * 12..]);
         if next != 0 && state.mode == Mode::Details {
-            self.image_index = self
-                .image_index
-                .checked_add(1)
-                .ok_or(Error::Limit("image indices"))?;
+            self.image_index = self.image_index.checked_add(1).ok_or(Error::Limit("image indices"))?;
             self.pending
                 .push((u64::from(next), Ifd::Image(self.image_index), depth + 1));
         }
@@ -229,13 +210,7 @@ fn decode(endian: Endian, field_type: u16, data: Vec<u8>) -> Value {
                 .map(|b| u32::from(endian.u16(b)))
                 .collect(),
         ),
-        4 | 13 => Value::Unsigned(
-            data.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| endian.u32(b))
-                .collect(),
-        ),
+        4 | 13 => Value::Unsigned(data.as_chunks::<4>().0.iter().map(|b| endian.u32(b)).collect()),
         5 | 10 => Value::Rational(
             data.as_chunks::<8>()
                 .0
@@ -263,13 +238,7 @@ fn decode(endian: Endian, field_type: u16, data: Vec<u8>) -> Value {
                 .map(|b| i32::from(endian.u16(b) as i16))
                 .collect(),
         ),
-        9 => Value::Signed(
-            data.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| endian.u32(b) as i32)
-                .collect(),
-        ),
+        9 => Value::Signed(data.as_chunks::<4>().0.iter().map(|b| endian.u32(b) as i32).collect()),
         11 => Value::Float(
             data.as_chunks::<4>()
                 .0

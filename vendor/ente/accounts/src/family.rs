@@ -65,22 +65,17 @@ pub async fn create(session: &Session) -> Result<()> {
 }
 
 pub async fn invite(session: &Session, email: &str) -> Result<()> {
-    send(
-        session
-            .api
-            .post("/family/add-member")
-            .json(&json!({"email": email})),
-    )
-    .await
-    .map_err(|error| match error.status_code() {
-        Some(400) => Error::NotFamilyAdmin,
-        Some(402) => Error::PaidPlanRequired,
-        Some(404) => Error::NotRegistered,
-        Some(406) => Error::InviteeInFamily,
-        Some(409) => Error::InviteeHasPaidPlan,
-        Some(412) => Error::FamilyFull,
-        _ => error.into(),
-    })?;
+    send(session.api.post("/family/add-member").json(&json!({"email": email})))
+        .await
+        .map_err(|error| match error.status_code() {
+            Some(400) => Error::NotFamilyAdmin,
+            Some(402) => Error::PaidPlanRequired,
+            Some(404) => Error::NotRegistered,
+            Some(406) => Error::InviteeInFamily,
+            Some(409) => Error::InviteeHasPaidPlan,
+            Some(412) => Error::FamilyFull,
+            _ => error.into(),
+        })?;
     Ok(())
 }
 
@@ -136,8 +131,6 @@ fn member_error(error: http::Error) -> Error {
     }
 }
 
-async fn send(
-    request: http::RequestBuilder,
-) -> std::result::Result<http::SuccessResponse, http::Error> {
+async fn send(request: http::RequestBuilder) -> std::result::Result<http::SuccessResponse, http::Error> {
     request.send().await?.error_for_code().await
 }

@@ -23,10 +23,7 @@ impl EncryptedBox {
 pub fn encrypt(data: &[u8], key: &Key) -> EncryptedBox {
     let nonce = Nonce::generate();
     let encrypted_data = encrypt_with_nonce(data, &nonce, key);
-    EncryptedBox {
-        encrypted_data,
-        nonce,
-    }
+    EncryptedBox { encrypted_data, nonce }
 }
 
 fn encrypt_with_nonce(data: &[u8], nonce: &Nonce, key: &Key) -> Vec<u8> {
@@ -54,9 +51,7 @@ pub fn decrypt(data: &[u8], nonce: &Nonce, key: &Key) -> Result<Vec<u8>> {
     let cipher = XSalsa20Poly1305::new(GenericArray::from_slice(key.as_bytes()));
     let nonce_ga = GenericArray::from_slice(nonce.as_bytes());
 
-    cipher
-        .decrypt(nonce_ga, data)
-        .map_err(|_| Error::DecryptionFailed)
+    cipher.decrypt(nonce_ga, data).map_err(|_| Error::DecryptionFailed)
 }
 
 // The MAC || ciphertext body is wire-compatible with libsodium's
@@ -92,13 +87,9 @@ mod tests {
     #[test]
     fn test_nacl_vector() {
         // NaCl's tests/secretbox.c vector.
-        let key = Key::try_from_slice(
-            &crate::b64::decode("GydVZHPphdRizVEZeppGx2AJVJ6sZHTyBsTuCET2g4k=").unwrap(),
-        )
-        .unwrap();
-        let nonce =
-            Nonce::try_from_slice(&crate::b64::decode("aWlu6VW2K3PNYr2odfxz1oIZ4ANregs3").unwrap())
-                .unwrap();
+        let key =
+            Key::try_from_slice(&crate::b64::decode("GydVZHPphdRizVEZeppGx2AJVJ6sZHTyBsTuCET2g4k=").unwrap()).unwrap();
+        let nonce = Nonce::try_from_slice(&crate::b64::decode("aWlu6VW2K3PNYr2odfxz1oIZ4ANregs3").unwrap()).unwrap();
         let plaintext = crate::b64::decode(
             "vgdfxTyB8tXPFBMW6+sMe1IoxSpMYsvUS2aEm2QkT/zl7LqvM711GhrHKNRebGEpbNw8ASM1YfQdtmzOMUrbMQ476CUMRvBtzuo6f6E0gFfi9lVq1rExigJKg48hrx/eBIl360j1n/1JJMocYJAuUvCgibx2iXBA4IL5N3Y4SGReBwU=",
         )
@@ -168,10 +159,7 @@ mod tests {
         let mid = encrypted.encrypted_data.len() / 2;
         encrypted.encrypted_data[mid] ^= 1;
 
-        assert!(matches!(
-            encrypted.decrypt(&key),
-            Err(Error::DecryptionFailed)
-        ));
+        assert!(matches!(encrypted.decrypt(&key), Err(Error::DecryptionFailed)));
     }
 
     #[test]

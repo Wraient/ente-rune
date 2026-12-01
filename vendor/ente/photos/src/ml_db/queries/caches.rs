@@ -36,18 +36,11 @@ impl MlDb {
         if ml_version == CLIP_ML_VERSION && created_at > three_months_ago {
             return Ok(Some(decode_f32(&embedding)));
         }
-        self.execute(
-            "DELETE FROM text_embeddings_cache WHERE text_query = ?",
-            [query],
-        )?;
+        self.execute("DELETE FROM text_embeddings_cache WHERE text_query = ?", [query])?;
         Ok(None)
     }
 
-    pub fn put_face_id_cached_for_person_or_cluster(
-        &self,
-        person_or_cluster_id: &str,
-        face_id: &str,
-    ) -> Result<()> {
+    pub fn put_face_id_cached_for_person_or_cluster(&self, person_or_cluster_id: &str, face_id: &str) -> Result<()> {
         self.execute(
             "INSERT OR REPLACE INTO face_cache (person_or_cluster_id, face_id) VALUES (?, ?)",
             [person_or_cluster_id, face_id],
@@ -55,10 +48,7 @@ impl MlDb {
         Ok(())
     }
 
-    pub fn get_face_id_used_for_person_or_cluster(
-        &self,
-        person_or_cluster_id: &str,
-    ) -> Result<Option<String>> {
+    pub fn get_face_id_used_for_person_or_cluster(&self, person_or_cluster_id: &str) -> Result<Option<String>> {
         self.read_optional(
             "SELECT face_id FROM face_cache WHERE person_or_cluster_id = ?",
             [person_or_cluster_id],
@@ -66,10 +56,7 @@ impl MlDb {
         )
     }
 
-    pub fn remove_face_id_cached_for_person_or_cluster(
-        &self,
-        person_or_cluster_id: &str,
-    ) -> Result<()> {
+    pub fn remove_face_id_cached_for_person_or_cluster(&self, person_or_cluster_id: &str) -> Result<()> {
         self.execute(
             "DELETE FROM face_cache WHERE person_or_cluster_id = ?",
             [person_or_cluster_id],
@@ -93,10 +80,8 @@ pub(in crate::ml_db) mod tests {
     use tempfile::TempDir;
 
     pub(in crate::ml_db) fn seed(db: &MlDb) {
-        db.put_repeated_text_embedding_cache("dog", &[0.5, -1.0])
-            .unwrap();
-        db.put_face_id_cached_for_person_or_cluster("p1", "1_0")
-            .unwrap();
+        db.put_repeated_text_embedding_cache("dog", &[0.5, -1.0]).unwrap();
+        db.put_face_id_cached_for_person_or_cluster("p1", "1_0").unwrap();
     }
 
     fn seeded() -> (TempDir, MlDb) {
@@ -129,10 +114,7 @@ pub(in crate::ml_db) mod tests {
     fn text_embedding_cache_replaces_and_expires() {
         let (directory, db) = seeded();
         db.put_repeated_text_embedding_cache("dog", &[2.0]).unwrap();
-        assert_eq!(
-            db.get_repeated_text_embedding_cache("dog").unwrap(),
-            Some(vec![2.0f32])
-        );
+        assert_eq!(db.get_repeated_text_embedding_cache("dog").unwrap(), Some(vec![2.0f32]));
 
         let connection = Connection::open(directory.path().join("ente.ml.db")).unwrap();
         connection
@@ -143,9 +125,7 @@ pub(in crate::ml_db) mod tests {
             .unwrap();
         assert_eq!(db.get_repeated_text_embedding_cache("dog").unwrap(), None);
         let remaining: i64 = connection
-            .query_row("SELECT COUNT(*) FROM text_embeddings_cache", (), |row| {
-                Ok(row.get(0)?)
-            })
+            .query_row("SELECT COUNT(*) FROM text_embeddings_cache", (), |row| Ok(row.get(0)?))
             .unwrap();
         assert_eq!(remaining, 0);
     }
@@ -153,17 +133,12 @@ pub(in crate::ml_db) mod tests {
     #[test]
     fn face_cache_replaces_and_removes() {
         let (_directory, db) = seeded();
-        db.put_face_id_cached_for_person_or_cluster("p1", "2_0")
-            .unwrap();
+        db.put_face_id_cached_for_person_or_cluster("p1", "2_0").unwrap();
         assert_eq!(
             db.get_face_id_used_for_person_or_cluster("p1").unwrap(),
             Some("2_0".to_string())
         );
-        db.remove_face_id_cached_for_person_or_cluster("p1")
-            .unwrap();
-        assert_eq!(
-            db.get_face_id_used_for_person_or_cluster("p1").unwrap(),
-            None
-        );
+        db.remove_face_id_cached_for_person_or_cluster("p1").unwrap();
+        assert_eq!(db.get_face_id_used_for_person_or_cluster("p1").unwrap(), None);
     }
 }

@@ -31,12 +31,10 @@ pub(in crate::rewind) fn mosaic(
         let face_ids = best_faces(ranking, people, person, library, MOSAIC_FACES);
         (!face_ids.is_empty()).then(|| (person.id.clone(), face_ids))
     };
-    let me = people
-        .zip(request.me_person_id.as_deref())
-        .and_then(|(people, me)| {
-            let person = people.persons().iter().find(|person| person.id == me)?;
-            subject(people, person)
-        });
+    let me = people.zip(request.me_person_id.as_deref()).and_then(|(people, me)| {
+        let person = people.persons().iter().find(|person| person.id == me)?;
+        subject(people, person)
+    });
     let top = people.and_then(|people| {
         others_by_photos(request, library, people)
             .into_iter()
@@ -79,10 +77,7 @@ fn clusters_by_photos<'p>(library: &Library<'_>, people: &'p People) -> Vec<&'p 
                 .then_with(|| first.id.cmp(&second.id))
         },
     );
-    clusters
-        .into_iter()
-        .map(|(cluster, _, _)| cluster)
-        .collect()
+    clusters.into_iter().map(|(cluster, _, _)| cluster).collect()
 }
 
 #[cfg(test)]
@@ -177,13 +172,7 @@ mod tests {
         let library = Library::of_year(&small).unwrap();
         let ranking = Ranking::new(None, None);
         assert_eq!(
-            mosaic(
-                &small,
-                &library,
-                None,
-                &ranking,
-                &year_photos(&library, &ranking)
-            ),
+            mosaic(&small, &library, None, &ranking, &year_photos(&library, &ranking)),
             None
         );
     }

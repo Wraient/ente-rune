@@ -30,11 +30,7 @@ impl Coordinate {
     }
 }
 
-pub fn indices_within_radius_km(
-    points: &[Coordinate],
-    center: Coordinate,
-    radius_km: f64,
-) -> Vec<usize> {
+pub fn indices_within_radius_km(points: &[Coordinate], center: Coordinate, radius_km: f64) -> Vec<usize> {
     points
         .iter()
         .enumerate()
@@ -51,9 +47,8 @@ mod tests {
     #[test]
     fn radius_checks_bound_each_axis_in_degrees_at_the_equator() {
         let center = Coordinate::new(0.0, 0.0);
-        let within = |latitude: f64, longitude: f64| {
-            Coordinate::new(latitude, longitude).is_within_radius_km(center, 111.16)
-        };
+        let within =
+            |latitude: f64, longitude: f64| Coordinate::new(latitude, longitude).is_within_radius_km(center, 111.16);
         assert!(within(0.0, 0.0));
         assert!(within(0.999, 0.0));
         assert!(within(-1.0, 0.0));
@@ -93,10 +88,7 @@ mod tests {
             Coordinate::new(48.80, 2.40),
         ];
         assert_eq!(indices_within_radius_km(&points, paris, 25.0), [0, 2, 4]);
-        assert_eq!(
-            indices_within_radius_km(&points, paris, 400.0),
-            [0, 1, 2, 3, 4]
-        );
+        assert_eq!(indices_within_radius_km(&points, paris, 400.0), [0, 1, 2, 3, 4]);
         assert!(indices_within_radius_km(&points, paris, 0.0).is_empty());
         assert!(indices_within_radius_km(&[], paris, 25.0).is_empty());
     }

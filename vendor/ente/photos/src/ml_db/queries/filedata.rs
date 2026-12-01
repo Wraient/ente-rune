@@ -145,8 +145,7 @@ pub(in crate::ml_db) mod tests {
     fn filedata_upsert() {
         let (_directory, db) = seeded();
         db.put_fd_status(&[]).unwrap();
-        db.put_fd_status(&[status(1, "vid_preview", Some("obj1b"))])
-            .unwrap();
+        db.put_fd_status(&[status(1, "vid_preview", Some("obj1b"))]).unwrap();
         assert_eq!(
             db.get_file_ids_vid_preview().unwrap(),
             HashMap::from([(1, preview("obj1b", 10)), (3, preview("obj3", 30))])

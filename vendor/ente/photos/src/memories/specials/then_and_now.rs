@@ -52,10 +52,7 @@ impl Pair<'_> {
     }
 }
 
-pub(super) fn pairs<'p>(
-    located: &[Located<'p>],
-    signals: &dyn PhotoSignals,
-) -> Result<Vec<Pair<'p>>> {
+pub(super) fn pairs<'p>(located: &[Located<'p>], signals: &dyn PhotoSignals) -> Result<Vec<Pair<'p>>> {
     let mut pairs = Vec::new();
     for spot in cluster_by_location(located.iter().copied(), SPOT_RADIUS_KM) {
         pairs.extend(best_pair(&spot.members, signals)?);
@@ -68,12 +65,7 @@ pub(super) fn pairs<'p>(
     Ok(pairs)
 }
 
-pub(super) fn memory(
-    pairs: &[Pair],
-    period: Period,
-    history: &History,
-    places: &Places,
-) -> Option<Memory> {
+pub(super) fn memory(pairs: &[Pair], period: Period, history: &History, places: &Places) -> Option<Memory> {
     pairs
         .iter()
         .find(|pair| !history.was_shown_within(&pair.key(), PAIR_COOLDOWN_DAYS, period))
@@ -122,10 +114,7 @@ fn best_pair<'p>(members: &[Located<'p>], signals: &dyn PhotoSignals) -> Result<
 fn visits<'p>(members: &[Located<'p>], signals: &dyn PhotoSignals) -> Vec<Vec<&'p Photo>> {
     let mut visits: BTreeMap<LocalDate, Vec<&Photo>> = BTreeMap::new();
     for member in members {
-        visits
-            .entry(member.photo.date)
-            .or_default()
-            .push(member.photo);
+        visits.entry(member.photo.date).or_default().push(member.photo);
     }
     visits
         .into_values()
@@ -155,8 +144,8 @@ mod tests {
     use crate::memories::specials::tests::{Clip, NOW};
     use crate::memories::tests::{located_file, micros, period};
     use crate::memories::{
-        MemoriesRequest, Memory, MemoryFile, MemoryKind, MlInputs, ShownSpecial, SpecialFormat,
-        ThenAndNow, compute_smart_memories,
+        MemoriesRequest, Memory, MemoryFile, MemoryKind, MlInputs, ShownSpecial, SpecialFormat, ThenAndNow,
+        compute_smart_memories,
     };
 
     const BEACH: (f64, f64) = (52.3713, 4.5331);
@@ -238,41 +227,45 @@ mod tests {
         assert_eq!(pair.years_apart, 6);
         assert_eq!(pair.location_name, None);
         assert_eq!(memory.first_date_to_show, micros(NOW).into());
-        assert_eq!(
-            memory.last_date_to_show,
-            (micros(NOW) + 3 * MICROS_PER_DAY).into()
-        );
+        assert_eq!(memory.last_date_to_show, (micros(NOW) + 3 * MICROS_PER_DAY).into());
     }
 
     #[test]
     fn different_scenes_resaved_copies_and_recent_revisits_do_not_pair() {
-        let different_scenes = Library::new()
-            .photo(1, "2019-07-14T15:00:00", BEACH, 0.0)
-            .photo(2, "2025-08-02T11:00:00", BEACH, 45.0);
+        let different_scenes =
+            Library::new()
+                .photo(1, "2019-07-14T15:00:00", BEACH, 0.0)
+                .photo(2, "2025-08-02T11:00:00", BEACH, 45.0);
         assert_eq!(different_scenes.pairs(), Vec::<Vec<i64>>::new());
 
-        let resaved_copy = Library::new()
-            .photo(1, "2019-07-14T15:00:00", BEACH, 0.0)
-            .photo(2, "2025-08-02T11:00:00", BEACH, 0.0);
+        let resaved_copy =
+            Library::new()
+                .photo(1, "2019-07-14T15:00:00", BEACH, 0.0)
+                .photo(2, "2025-08-02T11:00:00", BEACH, 0.0);
         assert_eq!(resaved_copy.pairs(), Vec::<Vec<i64>>::new());
 
-        let recent_revisit = Library::new()
-            .photo(1, "2024-07-14T15:00:00", BEACH, 0.0)
-            .photo(2, "2025-08-02T11:00:00", BEACH, 20.0);
+        let recent_revisit =
+            Library::new()
+                .photo(1, "2024-07-14T15:00:00", BEACH, 0.0)
+                .photo(2, "2025-08-02T11:00:00", BEACH, 20.0);
         assert_eq!(recent_revisit.pairs(), Vec::<Vec<i64>>::new());
 
-        let other_spot = Library::new()
-            .photo(1, "2019-07-14T15:00:00", BEACH, 0.0)
-            .photo(2, "2025-08-02T11:00:00", PARK, 20.0);
+        let other_spot =
+            Library::new()
+                .photo(1, "2019-07-14T15:00:00", BEACH, 0.0)
+                .photo(2, "2025-08-02T11:00:00", PARK, 20.0);
         assert_eq!(other_spot.pairs(), Vec::<Vec<i64>>::new());
     }
 
     #[test]
     fn photos_more_than_a_hundred_metres_apart_do_not_pair() {
         let north_of = |metres: f64| (BEACH.0 + metres / 111_195.0, BEACH.1);
-        let across_the_spot = Library::new()
-            .photo(1, "2019-07-14T15:00:00", BEACH, 0.0)
-            .photo(2, "2025-08-02T11:00:00", north_of(139.0), 20.0);
+        let across_the_spot = Library::new().photo(1, "2019-07-14T15:00:00", BEACH, 0.0).photo(
+            2,
+            "2025-08-02T11:00:00",
+            north_of(139.0),
+            20.0,
+        );
         assert_eq!(across_the_spot.pairs(), Vec::<Vec<i64>>::new());
 
         let around_a_drifting_centre = Library::new()
@@ -295,19 +288,10 @@ mod tests {
         };
 
         assert_eq!(pair("2023-01-01T12:00:00", "2024-12-31T12:00:00"), []);
-        assert_eq!(
-            pair("2023-01-01T12:00:00", "2025-01-01T12:00:00"),
-            [(2023, 2025, 2)]
-        );
-        assert_eq!(
-            pair("2018-12-31T12:00:00", "2021-01-02T12:00:00"),
-            [(2018, 2021, 2)]
-        );
+        assert_eq!(pair("2023-01-01T12:00:00", "2025-01-01T12:00:00"), [(2023, 2025, 2)]);
+        assert_eq!(pair("2018-12-31T12:00:00", "2021-01-02T12:00:00"), [(2018, 2021, 2)]);
         assert_eq!(pair("2020-02-29T12:00:00", "2022-02-28T12:00:00"), []);
-        assert_eq!(
-            pair("2020-02-29T12:00:00", "2022-03-01T12:00:00"),
-            [(2020, 2022, 2)]
-        );
+        assert_eq!(pair("2020-02-29T12:00:00", "2022-03-01T12:00:00"), [(2020, 2022, 2)]);
     }
 
     #[test]

@@ -162,8 +162,8 @@ mod tests {
         assert_eq!(
             bytes,
             [
-                0x0A, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x3F, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x40
+                0x0A, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x40
             ]
         );
         assert_eq!(decode_evector(&bytes).unwrap(), vec![1.0, 2.0]);
@@ -234,10 +234,7 @@ mod tests {
         ];
         let values: Vec<f64> = bits.into_iter().map(f64::from_bits).collect();
         let decoded = decode_evector(&encode_evector(&values)).unwrap();
-        assert_eq!(
-            decoded.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
-            bits
-        );
+        assert_eq!(decoded.into_iter().map(f64::to_bits).collect::<Vec<_>>(), bits);
     }
 
     #[test]
@@ -251,11 +248,7 @@ mod tests {
         ] {
             assert!(decode_evector(bytes).is_err(), "{bytes:?}");
         }
-        assert!(
-            decode_evector(&[0xF8, 0xFF, 0xFF, 0xFF, 0x0F, 0])
-                .unwrap()
-                .is_empty()
-        );
+        assert!(decode_evector(&[0xF8, 0xFF, 0xFF, 0xFF, 0x0F, 0]).unwrap().is_empty());
     }
 
     #[test]

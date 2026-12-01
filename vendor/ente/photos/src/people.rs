@@ -69,8 +69,7 @@ impl Person {
         let wire = WirePerson::deserialize(Value::Object(object))?;
         let name = wire.name.unwrap_or_default();
         Ok(Self {
-            hidden: wire.is_hidden.unwrap_or_default()
-                || matches!(name.as_str(), "" | "(hidden)" | "(ignored)"),
+            hidden: wire.is_hidden.unwrap_or_default() || matches!(name.as_str(), "" | "(hidden)" | "(ignored)"),
             name,
             clusters: wire.assigned,
             rejected_face_ids: wire.rejected_face_ids.unwrap_or_default(),
@@ -110,17 +109,11 @@ struct WirePerson {
     assigned: Vec<Cluster>,
     #[serde(rename = "rejectedFaceIDs")]
     rejected_face_ids: Option<Vec<String>>,
-    #[serde(
-        default,
-        rename = "manuallyAssigned",
-        deserialize_with = "deserialize_file_ids"
-    )]
+    #[serde(default, rename = "manuallyAssigned", deserialize_with = "deserialize_file_ids")]
     manually_assigned: Vec<i64>,
 }
 
-fn deserialize_clusters<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Vec<Cluster>, D::Error> {
+fn deserialize_clusters<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<Cluster>, D::Error> {
     let Value::Array(entries) = Value::deserialize(deserializer)? else {
         return Ok(Vec::new());
     };
@@ -131,9 +124,7 @@ fn deserialize_clusters<'de, D: Deserializer<'de>>(
         .collect()
 }
 
-fn deserialize_file_ids<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Vec<i64>, D::Error> {
+fn deserialize_file_ids<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<i64>, D::Error> {
     let Value::Array(entries) = Value::deserialize(deserializer)? else {
         return Ok(Vec::new());
     };
@@ -259,9 +250,7 @@ fn next_cursor(entities: &[Entity], since: i64, has_more: bool) -> Result<i64> {
         return Ok(newest);
     }
     if entities.iter().all(|entity| entity.updated_at == newest) {
-        return Err(Error::InvalidDiff(
-            "a full page of people shares one timestamp",
-        ));
+        return Err(Error::InvalidDiff("a full page of people shares one timestamp"));
     }
     Ok(newest - 1)
 }
@@ -510,13 +499,8 @@ mod tests {
 
     #[test]
     fn a_full_page_sharing_one_timestamp_is_an_error() {
-        let entities = (0..PAGE_SIZE)
-            .map(|index| tombstone(&index.to_string(), 7))
-            .collect();
-        assert!(matches!(
-            page(entities, 0, None),
-            Err(Error::InvalidDiff(_))
-        ));
+        let entities = (0..PAGE_SIZE).map(|index| tombstone(&index.to_string(), 7)).collect();
+        assert!(matches!(page(entities, 0, None), Err(Error::InvalidDiff(_))));
     }
 
     #[test]
@@ -541,21 +525,14 @@ mod tests {
         let key = Key::generate();
         let mut entity = sealed("p1", 5, b"{}", &key);
         entity.header = None;
-        assert!(matches!(
-            page(vec![entity], 0, Some(&key)),
-            Err(Error::InvalidDiff(_))
-        ));
+        assert!(matches!(page(vec![entity], 0, Some(&key)), Err(Error::InvalidDiff(_))));
     }
 
     #[test]
     fn wrong_key_or_uncompressed_data_fails() {
         let key = Key::generate();
         assert!(matches!(
-            page(
-                vec![sealed("p1", 5, b"{}", &key)],
-                0,
-                Some(&Key::generate())
-            ),
+            page(vec![sealed("p1", 5, b"{}", &key)], 0, Some(&Key::generate())),
             Err(Error::Crypto(_))
         ));
         let encrypted = blob::encrypt(b"{}", &key).unwrap();
@@ -566,9 +543,6 @@ mod tests {
             is_deleted: false,
             updated_at: 5,
         };
-        assert!(matches!(
-            page(vec![plain], 0, Some(&key)),
-            Err(Error::Decompress(_))
-        ));
+        assert!(matches!(page(vec![plain], 0, Some(&key)), Err(Error::Decompress(_))));
     }
 }

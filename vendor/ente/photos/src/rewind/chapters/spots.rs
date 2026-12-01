@@ -27,9 +27,7 @@ pub(in crate::rewind) fn spots(library: &Library<'_>, ranking: &Ranking<'_>) -> 
     let mut spots: Vec<Spot> = spots_of(library)
         .into_iter()
         .filter(|spot| {
-            spot.days >= SPOT_MINIMUM_DAYS
-                && spot.files.len() >= SPOT_MINIMUM_PHOTOS
-                && visited_a_month_apart(spot)
+            spot.days >= SPOT_MINIMUM_DAYS && spot.files.len() >= SPOT_MINIMUM_PHOTOS && visited_a_month_apart(spot)
         })
         .collect();
     if spots.len() < SPOTS {
@@ -49,11 +47,7 @@ pub(in crate::rewind) fn spots(library: &Library<'_>, ranking: &Ranking<'_>) -> 
         .collect();
     let rounds = candidates.iter().map(Vec::len).max().unwrap_or(0);
     let file_ids: Vec<i64> = (0..rounds)
-        .flat_map(|round| {
-            candidates
-                .iter()
-                .filter_map(move |ids| ids.get(round).copied())
-        })
+        .flat_map(|round| candidates.iter().filter_map(move |ids| ids.get(round).copied()))
         .take(SPOTS_CANDIDATES)
         .collect();
     (file_ids.len() >= SPOTS_MINIMUM_CANDIDATES).then(|| Spots {
@@ -83,37 +77,24 @@ pub(in crate::rewind) fn spots_of<'l, 'r>(library: &'l Library<'r>) -> Vec<Spot<
         .map(|members| {
             let files: Vec<&YearFile> = members.iter().map(|&member| located[member].0).collect();
             let center = mean(members.iter().map(|&member| located[member].1));
-            let days = files
-                .iter()
-                .map(|file| file.day)
-                .collect::<HashSet<_>>()
-                .len();
-            Spot {
-                center,
-                files,
-                days,
-            }
+            let days = files.iter().map(|file| file.day).collect::<HashSet<_>>().len();
+            Spot { center, files, days }
         })
         .collect()
 }
 
 fn mean(coordinates: impl ExactSizeIterator<Item = Coordinate>) -> Coordinate {
     let count = coordinates.len() as f64;
-    let (latitude, longitude_sin, longitude_cos) = coordinates.fold(
-        (0.0, 0.0, 0.0),
-        |(latitude, longitude_sin, longitude_cos), point| {
+    let (latitude, longitude_sin, longitude_cos) =
+        coordinates.fold((0.0, 0.0, 0.0), |(latitude, longitude_sin, longitude_cos), point| {
             let (point_sin, point_cos) = point.longitude.to_radians().sin_cos();
             (
                 latitude + point.latitude,
                 longitude_sin + point_sin,
                 longitude_cos + point_cos,
             )
-        },
-    );
-    Coordinate::new(
-        latitude / count,
-        longitude_sin.atan2(longitude_cos).to_degrees(),
-    )
+        });
+    Coordinate::new(latitude / count, longitude_sin.atan2(longitude_cos).to_degrees())
 }
 
 #[cfg(test)]
@@ -138,11 +119,7 @@ mod tests {
                         .into_iter()
                         .enumerate()
                         .map(move |(day, file)| {
-                            located(
-                                file,
-                                latitude,
-                                if day % 2 == 0 { longitude } else { -longitude },
-                            )
+                            located(file, latitude, if day % 2 == 0 { longitude } else { -longitude })
                         })
                 })
                 .collect();
@@ -159,10 +136,7 @@ mod tests {
             let library = Library::of_year(&request).unwrap();
             for spot in spots_of(&library) {
                 assert!(
-                    crate::rewind::geo::distance_km(
-                        spot.center,
-                        Coordinate::new(spot.center.latitude, 180.0)
-                    ) < 0.001
+                    crate::rewind::geo::distance_km(spot.center, Coordinate::new(spot.center.latitude, 180.0)) < 0.001
                 );
             }
         }

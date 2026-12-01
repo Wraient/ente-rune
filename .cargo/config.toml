@@ -1,2 +1,11 @@
-[build]
-target-dir = "/home/wraient/Projects/rune/target"
+# Machine-local overrides (for example `[build] target-dir` pointing at a shared target). The file
+# is gitignored, so CI and other machines build into the default `target/`.
+include = [{ path = "local.toml", optional = true }]
+
+[net]
+# Fetch git dependencies (Rune) with the git CLI's configured credentials.
+git-fetch-with-cli = true
+
+[env]
+# macOS: chained fixups (fewer dyld rebases before `main`), as opencode-rune ships.
+MACOSX_DEPLOYMENT_TARGET = "13.0"

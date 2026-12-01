@@ -27,15 +27,8 @@ impl UrbanCenterIndex {
             .enumerate()
             .filter_map(|(index, &group)| (group != usize::MAX).then_some(index as u32))
             .collect();
-        let mut overrides = cities
-            .match_override_coordinates(&coordinates_at(coordinates, &covered_indices), query);
-        retain_closer_overrides(
-            &mut overrides,
-            &covered_indices,
-            coordinates,
-            &matches,
-            &urban_groups,
-        );
+        let mut overrides = cities.match_override_coordinates(&coordinates_at(coordinates, &covered_indices), query);
+        retain_closer_overrides(&mut overrides, &covered_indices, coordinates, &matches, &urban_groups);
         replace_matches(&mut matches, &covered_indices, overrides, coordinates.len());
         let missing_indices: Vec<u32> = urban_groups
             .iter()
@@ -45,18 +38,14 @@ impl UrbanCenterIndex {
         if missing_indices.is_empty() {
             return matches;
         }
-        let nearby =
-            cities.match_coordinates(&coordinates_at(coordinates, &missing_indices), query);
+        let nearby = cities.match_coordinates(&coordinates_at(coordinates, &missing_indices), query);
         append_fallback(&mut matches, &missing_indices, nearby);
         matches
     }
 }
 
 fn coordinates_at(coordinates: &[Coordinate], indices: &[u32]) -> Vec<Coordinate> {
-    indices
-        .iter()
-        .map(|&index| coordinates[index as usize])
-        .collect()
+    indices.iter().map(|&index| coordinates[index as usize]).collect()
 }
 
 fn retain_closer_overrides(
@@ -78,19 +67,10 @@ fn retain_closer_overrides(
 }
 
 fn distance_to_city(coordinate: Coordinate, city: &City) -> f64 {
-    distance_km(
-        coordinate.latitude,
-        coordinate.longitude,
-        city.latitude,
-        city.longitude,
-    )
+    distance_km(coordinate.latitude, coordinate.longitude, city.latitude, city.longitude)
 }
 
-fn append_fallback(
-    matches: &mut Vec<CityMatch>,
-    original_indices: &[u32],
-    mut fallback: Vec<CityMatch>,
-) {
+fn append_fallback(matches: &mut Vec<CityMatch>, original_indices: &[u32], mut fallback: Vec<CityMatch>) {
     remap_indices(&mut fallback, original_indices);
     append_matches(matches, fallback);
 }
@@ -109,9 +89,7 @@ fn replace_matches(
         }
     }
     for group in matches.iter_mut() {
-        group
-            .coordinate_indices
-            .retain(|&index| !replaced[index as usize]);
+        group.coordinate_indices.retain(|&index| !replaced[index as usize]);
     }
     matches.retain(|group| !group.coordinate_indices.is_empty());
     append_matches(matches, replacements);
@@ -133,9 +111,7 @@ fn append_matches(matches: &mut Vec<CityMatch>, additions: Vec<CityMatch>) {
         .collect();
     for group in additions {
         if let Some(&position) = positions.get(&group.city.source_id) {
-            matches[position]
-                .coordinate_indices
-                .extend(group.coordinate_indices);
+            matches[position].coordinate_indices.extend(group.coordinate_indices);
             matches[position].coordinate_indices.sort_unstable();
         } else {
             positions.insert(group.city.source_id, matches.len());

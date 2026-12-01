@@ -63,11 +63,7 @@ impl LoginFlow {
         ))
     }
 
-    pub async fn submit_password(
-        &mut self,
-        client: &AccountsClient,
-        password: &str,
-    ) -> Result<LoginStep> {
+    pub async fn submit_password(&mut self, client: &AccountsClient, password: &str) -> Result<LoginStep> {
         let State::Password(response) = &self.state else {
             return Err(Error::InvalidInput("Password is not expected".into()));
         };
@@ -83,10 +79,7 @@ impl LoginFlow {
             self.state = State::Complete;
             Ok(LoginStep::Complete(Box::new(account)))
         } else {
-            let attributes = self
-                .attributes
-                .as_ref()
-                .ok_or(Error::MissingField("SRP attributes"))?;
+            let attributes = self.attributes.as_ref().ok_or(Error::MissingField("SRP attributes"))?;
             let (response, kek) = client.login_with_srp(password, attributes).await?;
             self.advance(response, Some(kek))
         }
@@ -96,19 +89,14 @@ impl LoginFlow {
         let (response, kek) = match &self.state {
             State::EmailCode => (client.verify_email(&self.email, code, None).await?, None),
             State::SecondFactor { response, kek } => {
-                let id = response.get_two_factor_session_id().ok_or_else(|| {
-                    Error::InvalidInput("Authenticator code is not expected".into())
-                })?;
+                let id = response
+                    .get_two_factor_session_id()
+                    .ok_or_else(|| Error::InvalidInput("Authenticator code is not expected".into()))?;
                 let verified = client.verify_totp(id, code).await?;
-                (
-                    verified,
-                    kek.as_ref().map(|key| SecretVec::new(key.to_vec())),
-                )
+                (verified, kek.as_ref().map(|key| SecretVec::new(key.to_vec())))
             }
             _ => {
-                return Err(Error::InvalidInput(
-                    "Verification code is not expected".into(),
-                ));
+                return Err(Error::InvalidInput("Verification code is not expected".into()));
             }
         };
         self.advance(response, kek)
@@ -204,10 +192,7 @@ pub fn build_passkey_verification_url(
     format!("{accounts_url}/passkeys/verify?{query}")
 }
 
-pub fn unlock_with_password(
-    auth_response: &AuthResponse,
-    password: &str,
-) -> Result<AuthenticatedAccount> {
+pub fn unlock_with_password(auth_response: &AuthResponse, password: &str) -> Result<AuthenticatedAccount> {
     unlock(auth_response, &password_kek(auth_response, password)?)
 }
 
@@ -220,10 +205,7 @@ pub fn unlock(auth_response: &AuthResponse, kek: &[u8]) -> Result<AuthenticatedA
     finish_unlock(auth_response, key_attributes, master_key, secret_key)
 }
 
-pub fn recover_account(
-    auth_response: &AuthResponse,
-    recovery_key: &str,
-) -> Result<AuthenticatedAccount> {
+pub fn recover_account(auth_response: &AuthResponse, recovery_key: &str) -> Result<AuthenticatedAccount> {
     let attributes = auth_response
         .key_attributes
         .as_ref()
@@ -232,9 +214,7 @@ pub fn recover_account(
     let encrypted = attributes
         .master_key_encrypted_with_recovery_key
         .as_ref()
-        .ok_or(Error::MissingField(
-            "master_key_encrypted_with_recovery_key",
-        ))?;
+        .ok_or(Error::MissingField("master_key_encrypted_with_recovery_key"))?;
     let nonce = attributes
         .master_key_decryption_nonce
         .as_ref()
@@ -250,10 +230,7 @@ pub fn recover_account(
     unlock_with_master_key(auth_response, &master_key)
 }
 
-pub fn unlock_with_master_key(
-    auth_response: &AuthResponse,
-    master_key: &[u8],
-) -> Result<AuthenticatedAccount> {
+pub fn unlock_with_master_key(auth_response: &AuthResponse, master_key: &[u8]) -> Result<AuthenticatedAccount> {
     let key_attributes = auth_response
         .key_attributes
         .as_ref()
@@ -270,18 +247,12 @@ fn finish_unlock(
     secret_key: SecretKey,
 ) -> Result<AuthenticatedAccount> {
     if auth_response.is_mfa_required() || auth_response.is_passkey_required() {
-        return Err(Error::InvalidInput(
-            "Second factor verification is required".into(),
-        ));
+        return Err(Error::InvalidInput("Second factor verification is required".into()));
     }
     let token = if let Some(encrypted_token) = &auth_response.encrypted_token {
         let token = SecretVec::new(
-            sealed::open(
-                &b64::decode(encrypted_token)?,
-                &secret_key.public_key(),
-                &secret_key,
-            )
-            .map_err(|_| Error::InvalidKeyAttributes)?,
+            sealed::open(&b64::decode(encrypted_token)?, &secret_key.public_key(), &secret_key)
+                .map_err(|_| Error::InvalidKeyAttributes)?,
         );
         payload::validate_auth_token(&token)?;
         token

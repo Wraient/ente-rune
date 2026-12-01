@@ -41,11 +41,7 @@ pub struct Deletion {
 
 impl AccountsClient {
     pub async fn admin_user(&self, user: &str) -> Result<UserDetails> {
-        let key = if user.parse::<i64>().is_ok() {
-            "id"
-        } else {
-            "email"
-        };
+        let key = if user.parse::<i64>().is_ok() { "id" } else { "email" };
         Ok(self
             .api
             .get("/admin/user")
@@ -111,11 +107,7 @@ impl AccountsClient {
         Ok(())
     }
 
-    pub async fn admin_update_subscription(
-        &self,
-        user_id: i64,
-        subscription: &Subscription,
-    ) -> Result<()> {
+    pub async fn admin_update_subscription(&self, user_id: i64, subscription: &Subscription) -> Result<()> {
         self.api
             .put("/admin/user/subscription")
             .json(&json!({

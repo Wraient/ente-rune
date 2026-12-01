@@ -10,20 +10,13 @@ const WEEKLY_HABIT_MINIMUM_DATES: usize = 8;
 const WEEKLY_HABIT_CANDIDATES: usize = 36;
 const WEEKLY_HABIT_HOUR_PHOTOS: usize = 3;
 
-pub(in crate::rewind) fn weekly_habit(
-    library: &Library<'_>,
-    ranking: &Ranking<'_>,
-) -> Option<WeeklyHabit> {
+pub(in crate::rewind) fn weekly_habit(library: &Library<'_>, ranking: &Ranking<'_>) -> Option<WeeklyHabit> {
     let taken: Vec<&YearFile> = library.taken().collect();
     if taken.len() < WEEKLY_HABIT_MINIMUM_PHOTOS {
         return None;
     }
     let weekday = most_common(taken.iter().map(|file| file.weekday), 1..=7)?;
-    let on_weekday: Vec<&YearFile> = taken
-        .iter()
-        .copied()
-        .filter(|file| file.weekday == weekday)
-        .collect();
+    let on_weekday: Vec<&YearFile> = taken.iter().copied().filter(|file| file.weekday == weekday).collect();
     let dates: HashSet<i64> = on_weekday.iter().map(|file| file.day).collect();
     if dates.len() < WEEKLY_HABIT_MINIMUM_DATES {
         return None;
@@ -58,10 +51,7 @@ pub(in crate::rewind) fn weekly_habit(
     })
 }
 
-fn most_common(
-    values: impl Iterator<Item = u32>,
-    range: std::ops::RangeInclusive<u32>,
-) -> Option<u32> {
+fn most_common(values: impl Iterator<Item = u32>, range: std::ops::RangeInclusive<u32>) -> Option<u32> {
     let values: Vec<u32> = values.collect();
     range
         .rev()
@@ -84,10 +74,8 @@ mod tests {
             .flat_map(|week| (0..per_week).map(move |shot| (week, shot)))
             .map(|(week, shot)| {
                 let mut file = photo(first_id + week * per_week + shot, "2026-01-04T00:00:00");
-                file.creation_time = first_sunday
-                    + week * 7 * 86_400_000_000
-                    + i64::from(hour) * 3_600_000_000
-                    + shot * 60_000_000;
+                file.creation_time =
+                    first_sunday + week * 7 * 86_400_000_000 + i64::from(hour) * 3_600_000_000 + shot * 60_000_000;
                 file
             })
             .collect()

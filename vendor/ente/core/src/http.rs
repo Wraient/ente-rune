@@ -86,9 +86,7 @@ impl Error {
         match self {
             // reqwest also reports interrupted bodies as decoding errors.
             Error::Network(e) => e.0.is_request() || e.0.is_body() || e.0.is_decode(),
-            Error::Http { status, .. } | Error::Api { status, .. } => {
-                *status == 429 || *status >= 500
-            }
+            Error::Http { status, .. } | Error::Api { status, .. } => *status == 429 || *status >= 500,
             #[cfg(target_os = "ios")]
             Error::TlsConfig(_) => false,
             Error::Parse(_) => false,
@@ -121,12 +119,11 @@ impl Http {
                 .read_timeout(Duration::from_secs(30));
             #[cfg(target_os = "ios")]
             let builder = {
-                let mut tls = rustls::ClientConfig::builder_with_provider(
-                    rustls::crypto::ring::default_provider().into(),
-                )
-                .with_safe_default_protocol_versions()?
-                .with_platform_verifier()?
-                .with_no_client_auth();
+                let mut tls =
+                    rustls::ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+                        .with_safe_default_protocol_versions()?
+                        .with_platform_verifier()?
+                        .with_no_client_auth();
                 tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
                 builder.use_preconfigured_tls(tls)
             };
@@ -134,9 +131,7 @@ impl Http {
         };
         let client = builder()?.build()?;
         #[cfg(not(target_arch = "wasm32"))]
-        let api_client = builder()?
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let api_client = builder()?.redirect(reqwest::redirect::Policy::none()).build()?;
         #[cfg(target_arch = "wasm32")]
         let api_client = client.clone();
 
@@ -204,11 +199,7 @@ impl Auth {
     }
 }
 
-fn sensitive_header(
-    builder: reqwest::RequestBuilder,
-    name: HeaderName,
-    value: &str,
-) -> reqwest::RequestBuilder {
+fn sensitive_header(builder: reqwest::RequestBuilder, name: HeaderName, value: &str) -> reqwest::RequestBuilder {
     match HeaderValue::from_str(value) {
         Ok(mut value) => {
             value.set_sensitive(true);
@@ -291,19 +282,11 @@ impl Api {
     }
 
     pub async fn ping(&self) -> Result<PingResponse, Error> {
-        self.get("/ping")
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await
+        self.get("/ping").send().await?.error_for_status()?.json().await
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        let mut builder = self
-            .http
-            .api_client
-            .request(method, api_url(&self.origin, path));
+        let mut builder = self.http.api_client.request(method, api_url(&self.origin, path));
         if let Some(client_package) = &self.client_package {
             builder = builder.header(CLIENT_PACKAGE, client_package);
         }
@@ -580,13 +563,10 @@ mod tests {
             .create_async()
             .await;
 
-        let response = api(
-            &server,
-            Some(Auth::SpaceSession("space-session-token".into())),
-        )
-        .ping()
-        .await
-        .unwrap();
+        let response = api(&server, Some(Auth::SpaceSession("space-session-token".into())))
+            .ping()
+            .await
+            .unwrap();
 
         mock.assert_async().await;
         assert_eq!(response.message, "pong");
@@ -771,14 +751,7 @@ mod tests {
             .await;
 
         let api = api(&server, None);
-        let err = api
-            .get("/x")
-            .send()
-            .await
-            .unwrap()
-            .error_for_code()
-            .await
-            .unwrap_err();
+        let err = api.get("/x").send().await.unwrap().error_for_code().await.unwrap_err();
 
         assert!(matches!(
             &err,
@@ -800,14 +773,7 @@ mod tests {
             .await;
 
         let api = api(&server, None);
-        let err = api
-            .get("/x")
-            .send()
-            .await
-            .unwrap()
-            .error_for_code()
-            .await
-            .unwrap_err();
+        let err = api.get("/x").send().await.unwrap().error_for_code().await.unwrap_err();
 
         assert!(matches!(
             &err,
@@ -818,32 +784,18 @@ mod tests {
     #[tokio::test]
     async fn error_for_code_passes_a_2xx_through() {
         let mut server = Server::new_async().await;
-        server
-            .mock("GET", "/x")
-            .with_body("ok")
-            .create_async()
-            .await;
+        server.mock("GET", "/x").with_body("ok").create_async().await;
 
         let api = api(&server, None);
         let response = api.get("/x").send().await.unwrap();
-        let body = response
-            .error_for_code()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
+        let body = response.error_for_code().await.unwrap().text().await.unwrap();
         assert_eq!(body, "ok");
     }
 
     #[tokio::test]
     async fn invalid_json_is_a_parse_error() {
         let mut server = Server::new_async().await;
-        server
-            .mock("GET", "/ping")
-            .with_body("not json")
-            .create_async()
-            .await;
+        server.mock("GET", "/ping").with_body("not json").create_async().await;
 
         let api = api(&server, None);
         let err = api.ping().await.unwrap_err();
@@ -861,11 +813,7 @@ mod tests {
             .await;
 
         let api = api(&server, None);
-        api.get("/search")
-            .query(&[("q", "a b&c")])
-            .send()
-            .await
-            .unwrap();
+        api.get("/search").query(&[("q", "a b&c")]).send().await.unwrap();
 
         mock.assert_async().await;
     }
@@ -874,11 +822,7 @@ mod tests {
     async fn bytes_stream_yields_the_body() {
         let body: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
         let mut server = Server::new_async().await;
-        server
-            .mock("GET", "/file")
-            .with_body(&body)
-            .create_async()
-            .await;
+        server.mock("GET", "/file").with_body(&body).create_async().await;
 
         let http = Http::new().unwrap();
         let response = http
@@ -928,10 +872,7 @@ mod tests {
             .create_async()
             .await;
 
-        let api = Api::new(
-            Http::new().unwrap(),
-            ApiConfig::new(format!("{}/", server.url())),
-        );
+        let api = Api::new(Http::new().unwrap(), ApiConfig::new(format!("{}/", server.url())));
         api.ping().await.unwrap();
 
         mock.assert_async().await;
@@ -946,10 +887,7 @@ mod tests {
             .create_async()
             .await;
 
-        let api = Api::new(
-            Http::new().unwrap(),
-            ApiConfig::new(format!("{}/ente", server.url())),
-        );
+        let api = Api::new(Http::new().unwrap(), ApiConfig::new(format!("{}/ente", server.url())));
         api.ping().await.unwrap();
 
         mock.assert_async().await;
@@ -958,18 +896,8 @@ mod tests {
     #[tokio::test]
     async fn retry_retries_retryable_failures() {
         let mut server = Server::new_async().await;
-        let failure = server
-            .mock("GET", "/x")
-            .with_status(500)
-            .expect(1)
-            .create_async()
-            .await;
-        let success = server
-            .mock("GET", "/x")
-            .with_body("ok")
-            .expect(1)
-            .create_async()
-            .await;
+        let failure = server.mock("GET", "/x").with_status(500).expect(1).create_async().await;
+        let success = server.mock("GET", "/x").with_body("ok").expect(1).create_async().await;
 
         let api = api(&server, None);
         let body = retry_with_delays(&[Duration::ZERO; 3], || async {
@@ -986,12 +914,7 @@ mod tests {
     #[tokio::test]
     async fn retry_returns_non_retryable_failures_immediately() {
         let mut server = Server::new_async().await;
-        let mock = server
-            .mock("GET", "/x")
-            .with_status(404)
-            .expect(1)
-            .create_async()
-            .await;
+        let mock = server.mock("GET", "/x").with_status(404).expect(1).create_async().await;
 
         let api = api(&server, None);
         let err = retry_with_delays(&[Duration::ZERO; 3], || async {
@@ -1007,12 +930,7 @@ mod tests {
     #[tokio::test]
     async fn retry_gives_up_once_the_delays_are_exhausted() {
         let mut server = Server::new_async().await;
-        let mock = server
-            .mock("GET", "/x")
-            .with_status(500)
-            .expect(4)
-            .create_async()
-            .await;
+        let mock = server.mock("GET", "/x").with_status(500).expect(4).create_async().await;
 
         let api = api(&server, None);
         let err = retry_with_delays(&[Duration::ZERO; 3], || async {

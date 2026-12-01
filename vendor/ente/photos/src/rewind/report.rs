@@ -253,26 +253,19 @@ impl RewindReport {
         new_faces_ready: bool,
         cities: Option<&dyn CityLookup>,
     ) -> Result<Self> {
-        let people = store
-            .map(|store| People::load(request, library, store))
-            .transpose()?;
+        let people = store.map(|store| People::load(request, library, store)).transpose()?;
         let clip = store.map(|store| Clip::load(library, store)).transpose()?;
         let vectors = store.filter(|store| {
             store
                 .fill_state(Index::Clip)
                 .is_ok_and(|state| state == FillState::Filled)
         });
-        let ranking = Ranking::new(
-            people.as_ref(),
-            vectors.map(|store| store as &dyn ClipVectors),
-        );
+        let ranking = Ranking::new(people.as_ref(), vectors.map(|store| store as &dyn ClipVectors));
         let located_cities = cities.and_then(|cities| chapters::cities(library, cities));
         let year_photos = chapters::year_photos(library, &ranking);
         Ok(Self {
             totals: chapters::totals(library, &ranking),
-            colour: clip
-                .as_ref()
-                .and_then(|clip| chapters::colour(library, clip, &ranking)),
+            colour: clip.as_ref().and_then(|clip| chapters::colour(library, clip, &ranking)),
             places: located_cities
                 .as_deref()
                 .and_then(|cities| chapters::places(cities, &ranking)),
@@ -366,11 +359,7 @@ impl RewindReport {
                     .flat_map(|new_faces| &new_faces.faces)
                     .flat_map(|face| &face.file_ids),
             )
-            .chain(
-                favourites
-                    .iter()
-                    .flat_map(|favourites| &favourites.file_ids),
-            )
+            .chain(favourites.iter().flat_map(|favourites| &favourites.file_ids))
             .chain(
                 weekly_habit
                     .iter()
@@ -393,11 +382,7 @@ impl RewindReport {
             .chain(mosaic.iter().flat_map(|mosaic| &mosaic.file_ids))
             .chain(warp.iter().flat_map(|warp| &warp.file_ids))
             .copied()
-            .chain(
-                face_ids
-                    .map(String::as_str)
-                    .filter_map(try_file_id_from_face_id),
-            )
+            .chain(face_ids.map(String::as_str).filter_map(try_file_id_from_face_id))
             .collect();
         ids.into_iter().collect()
     }
@@ -512,9 +497,7 @@ mod tests {
                 cluster_id: None,
                 cluster_face_ids: vec!["95_face".into(), "not a face".into(), "5_face".into()],
             }),
-            warp: Some(Warp {
-                file_ids: vec![16, 2],
-            }),
+            warp: Some(Warp { file_ids: vec![16, 2] }),
         };
 
         assert_eq!(

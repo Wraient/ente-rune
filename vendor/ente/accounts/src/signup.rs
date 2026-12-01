@@ -10,8 +10,8 @@ use zeroize::ZeroizeOnDrop;
 use crate::{
     AccountSecrets, AccountsClient, AuthenticatedAccount, Error, KeyAttributes, Result,
     auth::{
-        self, GeneratedSrpSetup, KeyDerivationStrength, KeyGenResult, SrpAttributes, SrpSession,
-        decrypt_keys_only, derive_kek, generate_srp_setup_with_login_key, get_recovery_key,
+        self, GeneratedSrpSetup, KeyDerivationStrength, KeyGenResult, SrpAttributes, SrpSession, decrypt_keys_only,
+        derive_kek, generate_srp_setup_with_login_key, get_recovery_key,
     },
     client,
     models::{AuthResponse, SetupSrpRequest},
@@ -39,10 +39,7 @@ struct PreparedKeys {
     srp_verifier: Vec<u8>,
 }
 
-pub fn generate_keys(
-    password: &str,
-    srp_user_id: &str,
-) -> Result<(KeyGenResult, GeneratedSrpSetup)> {
+pub fn generate_keys(password: &str, srp_user_id: &str) -> Result<(KeyGenResult, GeneratedSrpSetup)> {
     generate_keys_with_strength(password, srp_user_id, KeyDerivationStrength::Sensitive)
 }
 
@@ -106,8 +103,7 @@ impl Signup {
             return Err(Error::AccountAlreadyExists);
         }
         let srp_user_id = Uuid::new_v4();
-        let (generated, srp) =
-            generate_keys_with_strength(password, &srp_user_id.to_string(), strength)?;
+        let (generated, srp) = generate_keys_with_strength(password, &srp_user_id.to_string(), strength)?;
         let mut prepared = self.clone();
         prepared.keys = Some(PreparedKeys {
             master_key: b64::decode(&generated.private_key_attributes.key)?,
@@ -159,10 +155,7 @@ impl Signup {
                 secret_key: keys.secret_key.clone(),
                 public_key: b64::decode(&keys.attributes.public_key)?,
             },
-            recovery_key: get_recovery_key(
-                &Key::try_from_slice(&keys.master_key)?,
-                &keys.attributes,
-            )?,
+            recovery_key: get_recovery_key(&Key::try_from_slice(&keys.master_key)?, &keys.attributes)?,
         })
     }
 }
@@ -176,11 +169,7 @@ pub async fn complete_signup(
 ) -> Result<SrpAttributes> {
     let remote = client.get_session_validity().await?;
     match (remote.has_set_keys, remote.key_attributes) {
-        (false, None) => {
-            client
-                .set_user_key_attributes(key_attributes.clone())
-                .await?
-        }
+        (false, None) => client.set_user_key_attributes(key_attributes.clone()).await?,
         (true, Some(attributes)) if attributes == *key_attributes => {}
         _ => return Err(Error::AccountAlreadyExists),
     }
@@ -194,21 +183,12 @@ pub async fn complete_signup(
     Ok(remote)
 }
 
-pub async fn setup_srp(
-    client: &AccountsClient,
-    srp_user_id: Uuid,
-    srp: &GeneratedSrpSetup,
-) -> Result<()> {
+pub async fn setup_srp(client: &AccountsClient, srp_user_id: Uuid, srp: &GeneratedSrpSetup) -> Result<()> {
     register_srp(&client.api, srp_user_id, srp).await
 }
 
-pub(crate) async fn register_srp(
-    api: &Api,
-    srp_user_id: Uuid,
-    srp: &GeneratedSrpSetup,
-) -> Result<()> {
-    let mut srp_session =
-        SrpSession::new(&srp_user_id.to_string(), &srp.srp_salt, &srp.login_sub_key)?;
+pub(crate) async fn register_srp(api: &Api, srp_user_id: Uuid, srp: &GeneratedSrpSetup) -> Result<()> {
+    let mut srp_session = SrpSession::new(&srp_user_id.to_string(), &srp.srp_salt, &srp.login_sub_key)?;
     let srp_a = b64::encode(&srp_session.public_a());
     let response = client::post_srp_setup(
         api,

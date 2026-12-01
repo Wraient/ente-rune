@@ -2,9 +2,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::calendar::{Anniversary, LocalDate, MICROS_PER_DAY, upcoming_anniversary};
-use super::input::{
-    MemoriesRequest, MemoryPerson, PeopleInputs, Period, PhotoSignals, ShownPerson, UnnamedCluster,
-};
+use super::input::{MemoriesRequest, MemoryPerson, PeopleInputs, Period, PhotoSignals, ShownPerson, UnnamedCluster};
 use super::output::{Birthday, Memory, MemoryKind, PeopleActivity, PeopleMemory, PeopleMemoryType};
 use super::photo::{Photo, sort_chronologically};
 use super::selector::{Selector, best_for_person, first_distinct_and_spaced};
@@ -75,8 +73,7 @@ impl<'a> People<'a> {
         inputs: &'a PeopleInputs,
         signals: &'a Signals<'_>,
     ) -> Result<Self> {
-        let photos_by_id: HashMap<i64, &Photo> =
-            photos.iter().map(|photo| (photo.id, photo)).collect();
+        let photos_by_id: HashMap<i64, &Photo> = photos.iter().map(|photo| (photo.id, photo)).collect();
         let no_file_ids = HashSet::new();
         let me = request.me_person_id.as_deref().map(|id| Me {
             id,
@@ -85,9 +82,7 @@ impl<'a> People<'a> {
         let mut important: Vec<&MemoryPerson> = important_people(request).collect();
         important.sort_by_key(|&person| &person.id);
         let activity_file_ids = match me {
-            Some(me) if important.iter().any(|person| person.id != me.id) => {
-                activity_file_ids(signals)?
-            }
+            Some(me) if important.iter().any(|person| person.id != me.id) => activity_file_ids(signals)?,
             _ => Vec::new(),
         };
         let unnamed_people = if shows_unnamed_clusters(request) {
@@ -96,8 +91,7 @@ impl<'a> People<'a> {
             Vec::new()
         };
         Ok(Self {
-            show_timeout_days: PERSON_SHOW_TIMEOUT_DAYS
-                .min(important.len().max(1) as i64 * UPDATE_FREQUENCY_DAYS),
+            show_timeout_days: PERSON_SHOW_TIMEOUT_DAYS.min(important.len().max(1) as i64 * UPDATE_FREQUENCY_DAYS),
             persons: important
                 .into_iter()
                 .map(|person| Person::new(person, inputs, &photos_by_id, me, &activity_file_ids))
@@ -167,12 +161,7 @@ impl<'a> People<'a> {
         Ok(memories)
     }
 
-    fn rotation_memories(
-        &self,
-        persons: &[&Person],
-        period: Period,
-        selector: &mut Selector,
-    ) -> Result<Vec<Memory>> {
+    fn rotation_memories(&self, persons: &[&Person], period: Period, selector: &mut Selector) -> Result<Vec<Memory>> {
         let today = period.today();
         for person in persons {
             if self.was_shown_within(self.show_timeout_days, period, person.id, None) {
@@ -207,9 +196,7 @@ impl<'a> People<'a> {
         let mut eligible: Vec<(&UnnamedPerson, i64)> = self
             .unnamed_people
             .iter()
-            .filter(|person| {
-                !self.was_shown_within(self.show_timeout_days, period, &person.id, None)
-            })
+            .filter(|person| !self.was_shown_within(self.show_timeout_days, period, &person.id, None))
             .map(|person| (person, self.unnamed_weight(person, period)))
             .collect();
         loop {
@@ -270,12 +257,7 @@ impl<'a> People<'a> {
         }))
     }
 
-    fn birthday_memories(
-        &self,
-        candidate: Candidate,
-        birthday: &Anniversary,
-        period: Period,
-    ) -> Result<[Memory; 2]> {
+    fn birthday_memories(&self, candidate: Candidate, birthday: &Anniversary, period: Period) -> Result<[Memory; 2]> {
         let date = period.today().plus_days(birthday.days_from_today);
         let starts_at = date;
         let photos = self.photos(candidate)?;
@@ -292,11 +274,7 @@ impl<'a> People<'a> {
             )
         };
         Ok([
-            memory(
-                true,
-                date.plus_days(-UPCOMING_BIRTHDAY_LEAD_DAYS),
-                starts_at,
-            ),
+            memory(true, date.plus_days(-UPCOMING_BIRTHDAY_LEAD_DAYS), starts_at),
             memory(false, starts_at, date.plus_days(1)),
         ])
     }
@@ -346,11 +324,7 @@ impl<'a> Person<'a> {
         sort_chronologically(&mut photos);
         let face_count = |photo: &Photo| inputs.face_counts.get(&photo.id).copied();
         let enough_matching = |matches: &dyn Fn(&Photo) -> bool| {
-            let matching: Vec<&Photo> = photos
-                .iter()
-                .copied()
-                .filter(|photo| matches(photo))
-                .collect();
+            let matching: Vec<&Photo> = photos.iter().copied().filter(|photo| matches(photo)).collect();
             (matching.len() > MINIMUM_MEMORY_LENGTH).then_some(matching)
         };
         let other_than_me = me.filter(|me| me.id != person.id);
@@ -360,9 +334,7 @@ impl<'a> Person<'a> {
             birth_date: person.birth_date,
             spotlight: enough_matching(&|photo| face_count(photo).is_some_and(|count| count <= 1)),
             you_and_them: other_than_me.and_then(|me| {
-                enough_matching(&|photo| {
-                    me.file_ids.contains(&photo.id) && face_count(photo) == Some(2)
-                })
+                enough_matching(&|photo| me.file_ids.contains(&photo.id) && face_count(photo) == Some(2))
             }),
             activities: other_than_me
                 .iter()
@@ -423,13 +395,7 @@ impl<'a> Person<'a> {
         let activities: Vec<Candidate> = self
             .activities
             .iter()
-            .map(|(activity, photos)| {
-                self.candidate(
-                    PeopleMemoryType::DoingSomethingTogether,
-                    Some(*activity),
-                    photos,
-                )
-            })
+            .map(|(activity, photos)| self.candidate(PeopleMemoryType::DoingSomethingTogether, Some(*activity), photos))
             .collect();
         [
             self.spotlight().into_iter().collect(),
@@ -488,8 +454,7 @@ pub(super) fn shows_unnamed_clusters(request: &MemoriesRequest) -> bool {
 
 fn uses_unnamed_fallback(request: &MemoriesRequest) -> bool {
     request.shows_unnamed_people
-        && (request.local_gallery_mode
-            || important_people(request).count() < NAMED_PEOPLE_DISABLING_UNNAMED_FALLBACK)
+        && (request.local_gallery_mode || important_people(request).count() < NAMED_PEOPLE_DISABLING_UNNAMED_FALLBACK)
 }
 
 fn important_people(request: &MemoriesRequest) -> impl Iterator<Item = &MemoryPerson> {
@@ -500,9 +465,10 @@ fn important_people(request: &MemoriesRequest) -> impl Iterator<Item = &MemoryPe
 }
 
 fn is_last_met_anniversary_near(last_seen: Candidate, today: LocalDate) -> bool {
-    last_seen.photos.last().is_some_and(|photo| {
-        upcoming_anniversary(photo.date, today, LAST_MET_WINDOW_DAYS).is_some()
-    })
+    last_seen
+        .photos
+        .last()
+        .is_some_and(|photo| upcoming_anniversary(photo.date, today, LAST_MET_WINDOW_DAYS).is_some())
 }
 
 fn unnamed_people<'a>(
@@ -541,11 +507,7 @@ fn unnamed_person<'a>(
         .filter_map(|file_id| photos_by_id.get(file_id).copied())
         .collect();
     let enough_with_me = me.is_none_or(|me| {
-        photos
-            .iter()
-            .filter(|photo| me.file_ids.contains(&photo.id))
-            .count()
-            >= MINIMUM_MEMORY_LENGTH
+        photos.iter().filter(|photo| me.file_ids.contains(&photo.id)).count() >= MINIMUM_MEMORY_LENGTH
     });
     let qualifies = enough_with_me
         && photos.len() >= MINIMUM_MEMORY_LENGTH
@@ -557,10 +519,7 @@ fn unnamed_person<'a>(
 }
 
 fn non_consecutive_days(photos: &[&Photo]) -> usize {
-    let days: BTreeSet<i64> = photos
-        .iter()
-        .map(|photo| photo.date.days_since_epoch())
-        .collect();
+    let days: BTreeSet<i64> = photos.iter().map(|photo| photo.date.days_since_epoch()).collect();
     let gaps = days
         .iter()
         .zip(days.iter().skip(1))
@@ -576,9 +535,9 @@ mod tests {
     use crate::memories::calendar::MICROS_PER_DAY;
     use crate::memories::tests::{file, files_on, micros, period};
     use crate::memories::{
-        Birthday, ClipVectors, LocalDate, MemoriesRequest, Memory, MemoryFile, MemoryKind,
-        MemoryPerson, MlInputs, PeopleActivity, PeopleInputs, PeopleMemory, PeopleMemoryType,
-        ShownPerson, UnnamedCluster, compute_smart_memories,
+        Birthday, ClipVectors, LocalDate, MemoriesRequest, Memory, MemoryFile, MemoryKind, MemoryPerson, MlInputs,
+        PeopleActivity, PeopleInputs, PeopleMemory, PeopleMemoryType, ShownPerson, UnnamedCluster,
+        compute_smart_memories,
     };
     use crate::ml_store::Result;
 
@@ -641,25 +600,11 @@ mod tests {
             library
         }
 
-        fn add_photos(
-            &mut self,
-            person_ids: &[&str],
-            first_id: i64,
-            date: &str,
-            count: i64,
-            faces: u32,
-        ) {
+        fn add_photos(&mut self, person_ids: &[&str], first_id: i64, date: &str, count: i64, faces: u32) {
             self.add_files(person_ids, files_on(first_id, date, count), faces);
         }
 
-        fn add_burst(
-            &mut self,
-            person_ids: &[&str],
-            first_id: i64,
-            date: &str,
-            count: i64,
-            faces: u32,
-        ) {
+        fn add_burst(&mut self, person_ids: &[&str], first_id: i64, date: &str, count: i64, faces: u32) {
             let files = (0..count)
                 .map(|index| file(first_id + index, &format!("{date}T08:00:{:02}", index * 5)))
                 .collect();
@@ -723,11 +668,7 @@ mod tests {
         }
     }
 
-    fn summary(
-        person_id: &str,
-        memory_type: PeopleMemoryType,
-        activity: Option<PeopleActivity>,
-    ) -> Summary {
+    fn summary(person_id: &str, memory_type: PeopleMemoryType, activity: Option<PeopleActivity>) -> Summary {
         (person_id.to_owned(), memory_type, activity)
     }
 
@@ -739,11 +680,7 @@ mod tests {
         }
     }
 
-    fn cluster(
-        id: &str,
-        face_count: u32,
-        file_ids: impl IntoIterator<Item = i64>,
-    ) -> UnnamedCluster {
+    fn cluster(id: &str, face_count: u32, file_ids: impl IntoIterator<Item = i64>) -> UnnamedCluster {
         UnnamedCluster {
             id: id.to_owned(),
             face_count,
@@ -813,10 +750,7 @@ mod tests {
         assert_eq!(memory.file_ids, [11, 12, 13]);
         assert_eq!(
             (memory.first_date_to_show, memory.last_date_to_show),
-            (
-                micros(NOW).into(),
-                (micros(NOW) + 3 * MICROS_PER_DAY).into()
-            )
+            (micros(NOW).into(), (micros(NOW) + 3 * MICROS_PER_DAY).into())
         );
     }
 
@@ -906,10 +840,7 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(
-            memories(&library),
-            [(PeopleMemoryType::YouAndThem, None, 1)]
-        );
+        assert_eq!(memories(&library), [(PeopleMemoryType::YouAndThem, None, 1)]);
 
         library.request.people[1].birth_date = Some(LocalDate {
             year: 1990,
@@ -967,10 +898,7 @@ mod tests {
             .flat_map(|seed| library.summaries_for_seed(seed))
             .map(|summary| summary.0)
             .collect();
-        assert_eq!(
-            chosen_people,
-            HashSet::from(["alice".to_owned(), "bob".to_owned()])
-        );
+        assert_eq!(chosen_people, HashSet::from(["alice".to_owned(), "bob".to_owned()]));
     }
 
     #[test]
@@ -1049,8 +977,7 @@ mod tests {
 
     #[test]
     fn unnamed_clusters_stay_away_when_hidden_cooling_down_or_replaced_by_named_people() {
-        let spotlight =
-            |days_ago| shown("cluster:spread_out", PeopleMemoryType::Spotlight, days_ago);
+        let spotlight = |days_ago| shown("cluster:spread_out", PeopleMemoryType::Spotlight, days_ago);
         let named_people = ["a", "b", "c", "d", "e"];
 
         let mut hidden = unnamed_library(&[]);
@@ -1075,11 +1002,7 @@ mod tests {
         local_gallery.request.local_gallery_mode = true;
         assert_eq!(
             local_gallery.summaries(),
-            [summary(
-                "cluster:spread_out",
-                PeopleMemoryType::Spotlight,
-                None
-            )]
+            [summary("cluster:spread_out", PeopleMemoryType::Spotlight, None)]
         );
     }
 
@@ -1111,19 +1034,12 @@ mod tests {
         {
             library.add_burst(&[], 31 + 3 * index as i64, date, 3, 1);
         }
-        library
-            .inputs
-            .unnamed_clusters
-            .push(cluster("bursts", 12, 31..=42));
+        library.inputs.unnamed_clusters.push(cluster("bursts", 12, 31..=42));
 
         for seed in 0..20 {
             assert_eq!(
                 library.summaries_for_seed(seed),
-                [summary(
-                    "cluster:spread_out",
-                    PeopleMemoryType::Spotlight,
-                    None
-                )]
+                [summary("cluster:spread_out", PeopleMemoryType::Spotlight, None)]
             );
         }
     }
@@ -1131,24 +1047,14 @@ mod tests {
     #[test]
     fn unnamed_picks_lean_towards_clusters_not_seen_for_longest() {
         let mut library = unnamed_library(&[]);
-        for (index, date) in [
-            "2025-03-01",
-            "2025-03-03",
-            "2025-03-05",
-            "2025-03-07",
-            "2025-03-09",
-        ]
-        .into_iter()
-        .enumerate()
+        for (index, date) in ["2025-03-01", "2025-03-03", "2025-03-05", "2025-03-07", "2025-03-09"]
+            .into_iter()
+            .enumerate()
         {
             library.add_photos(&[], index as i64 + 31, date, 1, 1);
         }
-        library
-            .inputs
-            .unnamed_clusters
-            .push(cluster("seen_before", 4, 31..=35));
-        library.request.shown_people =
-            vec![shown("cluster:seen_before", PeopleMemoryType::Spotlight, 3)];
+        library.inputs.unnamed_clusters.push(cluster("seen_before", 4, 31..=35));
+        library.request.shown_people = vec![shown("cluster:seen_before", PeopleMemoryType::Spotlight, 3)];
 
         let picks: Vec<String> = (0..300)
             .flat_map(|seed| library.summaries_for_seed(seed))

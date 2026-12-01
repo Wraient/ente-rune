@@ -64,9 +64,7 @@ fn select_neighbors(
     cap: usize,
     selected: &mut [u32; LEVEL_ZERO_NEIGHBOR_CAP],
 ) -> usize {
-    let window = candidates
-        .len()
-        .min(cap.saturating_mul(SELECTION_WINDOW_FACTOR));
+    let window = candidates.len().min(cap.saturating_mul(SELECTION_WINDOW_FACTOR));
     let mut count = 0;
     for candidate in &candidates[..window] {
         if count == cap {
@@ -85,9 +83,7 @@ fn select_neighbors(
             if count == cap {
                 return count;
             }
-            if arena.is_alive(candidate.slot) == alive
-                && !selected[..count].contains(&candidate.slot)
-            {
+            if arena.is_alive(candidate.slot) == alive && !selected[..count].contains(&candidate.slot) {
                 selected[count] = candidate.slot;
                 count += 1;
             }
@@ -277,22 +273,14 @@ impl Graph {
         }
         match entry_point {
             Some(slot) if !slots.contains(&slot) => {
-                return Err(VecDbError::Corrupt(format!(
-                    "graph entry point {slot} has no node"
-                )));
+                return Err(VecDbError::Corrupt(format!("graph entry point {slot} has no node")));
             }
             None if !parts.is_empty() => {
-                return Err(VecDbError::Corrupt(
-                    "non-empty graph has no entry point".to_string(),
-                ));
+                return Err(VecDbError::Corrupt("non-empty graph has no entry point".to_string()));
             }
             _ => {}
         }
-        let capacity = parts
-            .iter()
-            .map(|part| part.slot as usize + 1)
-            .max()
-            .unwrap_or(0);
+        let capacity = parts.iter().map(|part| part.slot as usize + 1).max().unwrap_or(0);
         let mut graph = Self::new();
         graph.entry_point = entry_point;
         graph.insert_ordinal = insert_ordinal;
@@ -388,11 +376,7 @@ impl Graph {
             + self.zero_neighbors.capacity() * size_of::<u32>()
             + self.zero_lengths.capacity() * size_of::<u16>()
             + self.upper.capacity() * size_of::<UpperLevel>()
-            + self
-                .upper
-                .iter()
-                .map(UpperLevel::memory_bytes)
-                .sum::<usize>()
+            + self.upper.iter().map(UpperLevel::memory_bytes).sum::<usize>()
     }
 
     fn slot_span(&self) -> usize {
@@ -446,11 +430,7 @@ impl Graph {
         }
         grow_amortized(&mut self.node_levels, capacity, ABSENT_LEVEL);
         grow_amortized(&mut self.zero_lengths, capacity, 0);
-        grow_amortized(
-            &mut self.zero_neighbors,
-            capacity * LEVEL_ZERO_NEIGHBOR_CAP,
-            0,
-        );
+        grow_amortized(&mut self.zero_neighbors, capacity * LEVEL_ZERO_NEIGHBOR_CAP, 0);
     }
 
     fn attach_empty_node(&mut self, slot: u32, level: usize) {
@@ -498,10 +478,7 @@ impl Graph {
             self.write_level_list(slot, level, &buffer[..count]);
             return;
         }
-        let mut scored = [Scored {
-            distance: 0.0,
-            slot: 0,
-        }; LEVEL_ZERO_NEIGHBOR_CAP + 1];
+        let mut scored = [Scored { distance: 0.0, slot: 0 }; LEVEL_ZERO_NEIGHBOR_CAP + 1];
         for (entry, &neighbor) in scored.iter_mut().zip(&buffer[..count]) {
             *entry = Scored {
                 distance: arena.distance_between_slots(slot, neighbor),
@@ -610,11 +587,7 @@ impl QueryContext<'_> {
             if results.len() >= ef && results.peek().is_some_and(|worst| current > *worst) {
                 break;
             }
-            for chunk in self
-                .graph
-                .level_neighbors(current.slot, level)
-                .chunks(NEIGHBOR_BATCH)
-            {
+            for chunk in self.graph.level_neighbors(current.slot, level).chunks(NEIGHBOR_BATCH) {
                 let count = self.evaluate_batch(chunk, &mut visited, &mut slots, &mut distances);
                 for (&distance, &slot) in distances.iter().zip(slots.iter()).take(count) {
                     let scored = Scored { distance, slot };
@@ -654,13 +627,7 @@ impl QueryContext<'_> {
         self.search_layer(&entries, 0, ef, None, admit)
     }
 
-    fn top_scored_near(
-        &self,
-        slot: u32,
-        ef: usize,
-        fill: usize,
-        admit: &impl Fn(u32) -> bool,
-    ) -> Vec<Scored> {
+    fn top_scored_near(&self, slot: u32, ef: usize, fill: usize, admit: &impl Fn(u32) -> bool) -> Vec<Scored> {
         if self.graph.level_neighbors(slot, 0).is_empty() {
             return self.top_scored(ef, admit);
         }
@@ -697,11 +664,7 @@ impl QueryContext<'_> {
             if current.distance > expansion_bound && trails_frontier(&frontier, current) {
                 break;
             }
-            for chunk in self
-                .graph
-                .level_neighbors(current.slot, 0)
-                .chunks(NEIGHBOR_BATCH)
-            {
+            for chunk in self.graph.level_neighbors(current.slot, 0).chunks(NEIGHBOR_BATCH) {
                 let count = self.evaluate_batch(chunk, &mut visited, &mut slots, &mut distances);
                 for (&distance, &slot) in distances.iter().zip(slots.iter()).take(count) {
                     let scored = Scored { distance, slot };
@@ -791,11 +754,7 @@ fn search_from(
     if graph.entry_point.is_none() {
         return brute_force(arena, query, params, allowed_slots, stored_slot);
     }
-    let context = QueryContext {
-        graph,
-        arena,
-        query,
-    };
+    let context = QueryContext { graph, arena, query };
     match params.limit {
         Some(limit) => approx_limited(&context, limit, params, allowed_slots, stored_slot),
         None => approx_threshold(
@@ -817,9 +776,7 @@ pub(crate) fn uses_graph(params: &SearchParams) -> bool {
 
 fn small_filter_cap(limit: Option<usize>) -> usize {
     limit.map_or(SMALL_FILTER_FLOOR, |limit| {
-        limit
-            .saturating_mul(SMALL_FILTER_LIMIT_FACTOR)
-            .max(SMALL_FILTER_FLOOR)
+        limit.saturating_mul(SMALL_FILTER_LIMIT_FACTOR).max(SMALL_FILTER_FLOOR)
     })
 }
 
@@ -1009,12 +966,7 @@ mod tests {
         )
     }
 
-    fn build_clustered_fixture(
-        count: usize,
-        dims: usize,
-        clusters: u64,
-        seed: u64,
-    ) -> (VectorArena, Graph) {
+    fn build_clustered_fixture(count: usize, dims: usize, clusters: u64, seed: u64) -> (VectorArena, Graph) {
         build_clustered_fixture_with(count, dims, clusters, seed, StorageKind::F32)
     }
 
@@ -1030,11 +982,7 @@ mod tests {
             arena
                 .upsert(
                     &format!("key-{index}"),
-                    &clustered_unit_vector(
-                        seed + index % clusters,
-                        seed + 0x0100_0000 + index,
-                        dims,
-                    ),
+                    &clustered_unit_vector(seed + index % clusters, seed + 0x0100_0000 + index, dims),
                 )
                 .unwrap();
         }
@@ -1061,25 +1009,13 @@ mod tests {
         normalized(values)
     }
 
-    fn build_latent_fixture(
-        count: usize,
-        dims: usize,
-        clusters: u64,
-        seed: u64,
-    ) -> (VectorArena, Graph) {
+    fn build_latent_fixture(count: usize, dims: usize, clusters: u64, seed: u64) -> (VectorArena, Graph) {
         let projection = latent_projection(seed, dims);
         let mut arena = VectorArena::new(dims).unwrap();
         for index in 0..count as u64 {
-            let latent = clustered_unit_vector(
-                seed + index % clusters,
-                seed + 0x0100_0000 + index,
-                LATENT_DIMS,
-            );
+            let latent = clustered_unit_vector(seed + index % clusters, seed + 0x0100_0000 + index, LATENT_DIMS);
             arena
-                .upsert(
-                    &format!("key-{index}"),
-                    &projected_unit_vector(&projection, &latent),
-                )
+                .upsert(&format!("key-{index}"), &projected_unit_vector(&projection, &latent))
                 .unwrap();
         }
         let graph = Graph::rebuild(&arena);
@@ -1090,10 +1026,7 @@ mod tests {
         let mut arena = VectorArena::new(dims).unwrap();
         for index in 0..count {
             arena
-                .upsert(
-                    &format!("key-{index}"),
-                    &seeded_unit_vector(seed + index as u64, dims),
-                )
+                .upsert(&format!("key-{index}"), &seeded_unit_vector(seed + index as u64, dims))
                 .unwrap();
         }
         arena
@@ -1121,9 +1054,7 @@ mod tests {
         groups: usize,
         per_group: usize,
     ) -> (VectorArena, Graph) {
-        build_groups(dims, storage, groups, per_group, |group, _| {
-            group_center(group, dims)
-        })
+        build_groups(dims, storage, groups, per_group, |group, _| group_center(group, dims))
     }
 
     fn build_groups(
@@ -1176,13 +1107,7 @@ mod tests {
         arena.slot_of_key(key).unwrap() as usize / per_group
     }
 
-    fn assert_leading_group(
-        arena: &VectorArena,
-        found: &[Match],
-        count: usize,
-        group: usize,
-        per_group: usize,
-    ) {
+    fn assert_leading_group(arena: &VectorArena, found: &[Match], count: usize, group: usize, per_group: usize) {
         let (head, tail) = found.split_at(count);
         for hit in head {
             assert_eq!(group_of(arena, &hit.key, per_group), group);
@@ -1214,11 +1139,7 @@ mod tests {
         }
     }
 
-    fn reference_ranking(
-        arena: &VectorArena,
-        query: &PackedQuery,
-        allowed: Option<&HashSet<u32>>,
-    ) -> Vec<(f32, u32)> {
+    fn reference_ranking(arena: &VectorArena, query: &PackedQuery, allowed: Option<&HashSet<u32>>) -> Vec<(f32, u32)> {
         let mut scored: Vec<(f32, u32)> = arena
             .live_slots()
             .filter(|slot| allowed.is_none_or(|set| set.contains(slot)))
@@ -1291,15 +1212,10 @@ mod tests {
         let mut arena = VectorArena::new(8).unwrap();
         arena.upsert("a", &axis_vector(8, 0)).unwrap();
         arena
-            .upsert(
-                "b",
-                &two_axis_vector((0, FRAC_1_SQRT_2), (1, FRAC_1_SQRT_2)),
-            )
+            .upsert("b", &two_axis_vector((0, FRAC_1_SQRT_2), (1, FRAC_1_SQRT_2)))
             .unwrap();
         arena.upsert("c", &axis_vector(8, 1)).unwrap();
-        arena
-            .upsert("d", &two_axis_vector((0, -1.0), (1, 0.0)))
-            .unwrap();
+        arena.upsert("d", &two_axis_vector((0, -1.0), (1, 0.0))).unwrap();
         arena
             .upsert("t1", &two_axis_vector((0, 0.5), (2, 0.866_025_4)))
             .unwrap();
@@ -1310,12 +1226,7 @@ mod tests {
         (arena, graph)
     }
 
-    fn measured_recall(
-        arena: &VectorArena,
-        graph: &Graph,
-        queries: u64,
-        make_query: impl Fn(u64) -> Vec<f32>,
-    ) -> f64 {
+    fn measured_recall(arena: &VectorArena, graph: &Graph, queries: u64, make_query: impl Fn(u64) -> Vec<f32>) -> f64 {
         let mut hits = 0usize;
         for index in 0..queries {
             let query = arena.pack_query(&make_query(index)).unwrap();
@@ -1346,29 +1257,11 @@ mod tests {
         }
         let inclusive = search(&graph, &arena, &query, &params(None, Some(0.5), true), None);
         assert_eq!(keys(&inclusive), ["a", "b", "t1", "t2"]);
-        let below_ties = search(
-            &graph,
-            &arena,
-            &query,
-            &params(None, Some(0.499), true),
-            None,
-        );
+        let below_ties = search(&graph, &arena, &query, &params(None, Some(0.499), true), None);
         assert_eq!(keys(&below_ties), ["a", "b"]);
-        let tie_cut = search(
-            &graph,
-            &arena,
-            &query,
-            &params(Some(3), Some(0.5), true),
-            None,
-        );
+        let tie_cut = search(&graph, &arena, &query, &params(Some(3), Some(0.5), true), None);
         assert_eq!(keys(&tie_cut), ["a", "b", "t1"]);
-        let closest = search(
-            &graph,
-            &arena,
-            &query,
-            &params(Some(1), Some(2.0), true),
-            None,
-        );
+        let closest = search(&graph, &arena, &query, &params(Some(1), Some(2.0), true), None);
         assert_eq!(keys(&closest), ["a"]);
     }
 
@@ -1378,29 +1271,11 @@ mod tests {
         let query = arena.pack_query(&axis_vector(8, 0)).unwrap();
         let all = search(&graph, &arena, &query, &params(Some(10), None, false), None);
         assert_eq!(keys(&all), ["a", "b", "t1", "t2", "c", "d"]);
-        let inclusive = search(
-            &graph,
-            &arena,
-            &query,
-            &params(None, Some(0.5), false),
-            None,
-        );
+        let inclusive = search(&graph, &arena, &query, &params(None, Some(0.5), false), None);
         assert_eq!(keys(&inclusive), ["a", "b", "t1", "t2"]);
-        let tie_cut = search(
-            &graph,
-            &arena,
-            &query,
-            &params(Some(3), Some(0.5), false),
-            None,
-        );
+        let tie_cut = search(&graph, &arena, &query, &params(Some(3), Some(0.5), false), None);
         assert_eq!(keys(&tie_cut), ["a", "b", "t1"]);
-        let closest = search(
-            &graph,
-            &arena,
-            &query,
-            &params(Some(1), Some(2.0), false),
-            None,
-        );
+        let closest = search(&graph, &arena, &query, &params(Some(1), Some(2.0), false), None);
         assert_eq!(keys(&closest), ["a"]);
     }
 
@@ -1410,15 +1285,8 @@ mod tests {
         let graph = Graph::new();
         let query = arena.pack_query(&axis_vector(8, 0)).unwrap();
         for exact in [false, true] {
-            for (limit, max_distance) in [(Some(5), None), (None, Some(1.0)), (Some(1), Some(0.5))]
-            {
-                let found = search(
-                    &graph,
-                    &arena,
-                    &query,
-                    &params(limit, max_distance, exact),
-                    None,
-                );
+            for (limit, max_distance) in [(Some(5), None), (None, Some(1.0)), (Some(1), Some(0.5))] {
+                let found = search(&graph, &arena, &query, &params(limit, max_distance, exact), None);
                 assert!(found.is_empty());
             }
         }
@@ -1436,22 +1304,10 @@ mod tests {
             let by_limit = search(&graph, &arena, &query, &params(Some(10), None, exact), None);
             assert_eq!(keys(&by_limit), ["only"]);
             assert_eq!(by_limit[0].distance, 0.0);
-            let by_threshold = search(
-                &graph,
-                &arena,
-                &query,
-                &params(None, Some(0.0), exact),
-                None,
-            );
+            let by_threshold = search(&graph, &arena, &query, &params(None, Some(0.0), exact), None);
             assert_eq!(keys(&by_threshold), ["only"]);
         }
-        let without_graph = search(
-            &Graph::new(),
-            &arena,
-            &query,
-            &params(Some(3), None, false),
-            None,
-        );
+        let without_graph = search(&Graph::new(), &arena, &query, &params(Some(3), None, false), None);
         assert_eq!(keys(&without_graph), ["only"]);
     }
 
@@ -1481,23 +1337,11 @@ mod tests {
         assert!(everything.iter().all(|hit| hit.key != entry_key));
         let large_filter: HashSet<u32> = (0..1200).chain([entry]).collect();
         assert!(large_filter.len() > small_filter_cap(Some(10)));
-        let filtered = search_stored(
-            graph,
-            arena,
-            entry,
-            &params(Some(10), None, false),
-            Some(&large_filter),
-        );
+        let filtered = search_stored(graph, arena, entry, &params(Some(10), None, false), Some(&large_filter));
         assert_eq!(filtered.len(), 10);
         assert!(filtered.iter().all(|hit| hit.key != entry_key));
         let small_filter: HashSet<u32> = reference[..12].iter().map(|&(_, slot)| slot).collect();
-        let brute = search_stored(
-            graph,
-            arena,
-            entry,
-            &params(Some(12), None, false),
-            Some(&small_filter),
-        );
+        let brute = search_stored(graph, arena, entry, &params(Some(12), None, false), Some(&small_filter));
         let expected: Vec<&str> = reference[1..12]
             .iter()
             .map(|&(_, slot)| arena.key_of_slot(slot).unwrap())
@@ -1513,11 +1357,9 @@ mod tests {
         let allowed: HashSet<u32> = [0].into_iter().collect();
         for exact in [true, false] {
             for filter in [None, Some(&allowed)] {
-                let by_limit =
-                    search_stored(&graph, &arena, 0, &params(Some(5), None, exact), filter);
+                let by_limit = search_stored(&graph, &arena, 0, &params(Some(5), None, exact), filter);
                 assert!(by_limit.is_empty());
-                let by_threshold =
-                    search_stored(&graph, &arena, 0, &params(None, Some(2.5), exact), filter);
+                let by_threshold = search_stored(&graph, &arena, 0, &params(None, Some(2.5), exact), filter);
                 assert!(by_threshold.is_empty());
             }
         }
@@ -1562,22 +1404,10 @@ mod tests {
                     arena.remove(&format!("key-{index}"));
                 }
                 let query = arena.pack_query(&near).unwrap();
-                let exact = search(
-                    &graph,
-                    &arena,
-                    &query,
-                    &params(None, Some(0.05), true),
-                    None,
-                );
+                let exact = search(&graph, &arena, &query, &params(None, Some(0.05), true), None);
                 assert_eq!(exact.len(), RANGE_SEARCH_FLOOR - retired + 1);
                 assert_eq!(
-                    search(
-                        &graph,
-                        &arena,
-                        &query,
-                        &params(None, Some(0.05), false),
-                        None,
-                    ),
+                    search(&graph, &arena, &query, &params(None, Some(0.05), false), None,),
                     exact,
                     "storage={storage:?}, retired={retired}",
                 );
@@ -1589,13 +1419,7 @@ mod tests {
     fn stored_key_search_fills_across_duplicate_groups() {
         let (arena, graph) = build_duplicate_groups(4, 80);
         let stored = 120;
-        let found = search_stored(
-            &graph,
-            &arena,
-            stored,
-            &params(Some(100), None, false),
-            None,
-        );
+        let found = search_stored(&graph, &arena, stored, &params(Some(100), None, false), None);
         assert_eq!(found.len(), 100.min(arena.live_count() - 1));
         assert_sorted(&found);
         assert!(found.iter().all(|hit| hit.key != "key-120"));
@@ -1606,12 +1430,7 @@ mod tests {
     fn stored_key_search_reaches_its_own_group_from_a_node_linked_elsewhere() {
         let (arena, graph) = build_duplicate_groups(4, 80);
         let stray = 80;
-        assert!(
-            graph
-                .neighbors_of(stray, 0)
-                .iter()
-                .all(|&neighbor| neighbor / 80 == 0)
-        );
+        assert!(graph.neighbors_of(stray, 0).iter().all(|&neighbor| neighbor / 80 == 0));
         let found = search_stored(&graph, &arena, stray, &params(Some(10), None, false), None);
         assert_eq!(found.len(), 10);
         assert_leading_group(&arena, &found, 10, 1, 80);
@@ -1623,13 +1442,7 @@ mod tests {
         let stored = 600;
         let allowed: HashSet<u32> = arena.live_slots().filter(|slot| slot / 400 != 1).collect();
         assert!(allowed.len() > small_filter_cap(Some(100)));
-        let found = search_stored(
-            &graph,
-            &arena,
-            stored,
-            &params(Some(100), None, false),
-            Some(&allowed),
-        );
+        let found = search_stored(&graph, &arena, stored, &params(Some(100), None, false), Some(&allowed));
         assert_eq!(found.len(), 100);
         assert_sorted(&found);
         for hit in &found {
@@ -1646,13 +1459,7 @@ mod tests {
             for (groups, per_group, limit) in [(4, 40, 60), (8, 40, 60), (4, 80, 100)] {
                 let (arena, graph) = build_duplicate_groups_with(512, storage, groups, per_group);
                 let query = arena.pack_query(&group_center(0, 512)).unwrap();
-                let found = search(
-                    &graph,
-                    &arena,
-                    &query,
-                    &params(Some(limit), None, false),
-                    None,
-                );
+                let found = search(&graph, &arena, &query, &params(Some(limit), None, false), None);
                 assert_eq!(found.len(), limit);
                 assert_sorted(&found);
                 assert_leading_group(&arena, &found, per_group, 0, per_group);
@@ -1663,18 +1470,11 @@ mod tests {
     #[test]
     fn duplicate_groups_of_peaky_vectors_stay_whole_in_int8() {
         for (groups, per_group, limit) in [(4, 40, 60), (8, 40, 60), (4, 80, 10), (4, 80, 80)] {
-            let (arena, graph) =
-                build_groups(512, StorageKind::I8, groups, per_group, |group, _| {
-                    peaky_unit_vector(group, 512)
-                });
+            let (arena, graph) = build_groups(512, StorageKind::I8, groups, per_group, |group, _| {
+                peaky_unit_vector(group, 512)
+            });
             let query = arena.pack_query(&peaky_unit_vector(0, 512)).unwrap();
-            let found = search(
-                &graph,
-                &arena,
-                &query,
-                &params(Some(limit), None, false),
-                None,
-            );
+            let found = search(&graph, &arena, &query, &params(Some(limit), None, false), None);
             assert_eq!(found.len(), limit);
             assert_sorted(&found);
             assert_leading_group(&arena, &found, per_group.min(limit), 0, per_group);
@@ -1697,12 +1497,7 @@ mod tests {
             );
         }
         for index in 0..BURST {
-            apply_upsert(
-                &mut arena,
-                &mut graph,
-                &format!("duplicate-{index}"),
-                &duplicate,
-            );
+            apply_upsert(&mut arena, &mut graph, &format!("duplicate-{index}"), &duplicate);
         }
         let query = arena.pack_query(&duplicate).unwrap();
         assert_whole_burst(&graph, &arena, &query, BURST);
@@ -1716,10 +1511,7 @@ mod tests {
 
     fn assert_whole_burst(graph: &Graph, arena: &VectorArena, query: &PackedQuery, burst: usize) {
         let found = search(graph, arena, query, &params(Some(burst), None, false), None);
-        let members = found
-            .iter()
-            .filter(|hit| hit.key.starts_with("duplicate-"))
-            .count();
+        let members = found.iter().filter(|hit| hit.key.starts_with("duplicate-")).count();
         assert_eq!(members, burst, "{members} of {burst} burst members");
     }
 
@@ -1775,8 +1567,7 @@ mod tests {
             arena.remove("bridge").unwrap();
             let query = arena.pack_query(&survivor).unwrap();
             for round in 0..80 {
-                let UpsertOutcome::NewSlot(slot) = arena.upsert("incoming", &nearby).unwrap()
-                else {
+                let UpsertOutcome::NewSlot(slot) = arena.upsert("incoming", &nearby).unwrap() else {
                     panic!("incoming was not retired");
                 };
                 graph.reserve_slots(arena.slot_count());
@@ -1785,13 +1576,7 @@ mod tests {
                 graph.link_back(0, 0, slot, LEVEL_ZERO_NEIGHBOR_CAP, &arena);
                 assert!(graph.neighbors_of(0, 0).contains(&32), "round {round}");
                 for (limit, distance) in [(Some(1), None), (None, Some(0.05))] {
-                    let found = search(
-                        &graph,
-                        &arena,
-                        &query,
-                        &params(limit, distance, false),
-                        None,
-                    );
+                    let found = search(&graph, &arena, &query, &params(limit, distance, false), None);
                     assert_eq!(keys(&found), ["survivor"]);
                 }
                 arena.remove("incoming").unwrap();
@@ -1811,13 +1596,7 @@ mod tests {
                     )
                 });
                 let query = arena.pack_query(&group_center(0, 512)).unwrap();
-                let found = search(
-                    &graph,
-                    &arena,
-                    &query,
-                    &params(Some(100), None, false),
-                    None,
-                );
+                let found = search(&graph, &arena, &query, &params(Some(100), None, false), None);
                 assert_eq!(found.len(), 100);
                 assert_sorted(&found);
                 assert_leading_group_members(&arena, &found, 80, 0, 80);
@@ -1869,36 +1648,21 @@ mod tests {
             .live_slots()
             .map(|slot| graph.level_neighbors(slot, 0).len())
             .collect();
-        let full = lengths
-            .iter()
-            .filter(|&&len| len == LEVEL_ZERO_NEIGHBOR_CAP)
-            .count();
+        let full = lengths.iter().filter(|&&len| len == LEVEL_ZERO_NEIGHBOR_CAP).count();
         let mean = lengths.iter().sum::<usize>() as f64 / lengths.len() as f64;
         assert!(lengths.iter().all(|&len| len <= LEVEL_ZERO_NEIGHBOR_CAP));
         assert!(mean < 31.0, "mean level-zero degree {mean}");
-        assert!(
-            full * 2 < lengths.len(),
-            "{full} full lists of {}",
-            lengths.len()
-        );
+        assert!(full * 2 < lengths.len(), "{full} full lists of {}", lengths.len());
     }
 
     #[test]
     fn cold_search_fills_across_duplicate_groups() {
         let (arena, graph) = build_duplicate_groups(4, 80);
-        let query = arena
-            .pack_query(&seeded_unit_vector(DUPLICATE_GROUP_SEED, 16))
-            .unwrap();
+        let query = arena.pack_query(&seeded_unit_vector(DUPLICATE_GROUP_SEED, 16)).unwrap();
         let ten = search(&graph, &arena, &query, &params(Some(10), None, false), None);
         assert_eq!(ten.len(), 10);
         assert_leading_group(&arena, &ten, 10, 0, 80);
-        let hundred = search(
-            &graph,
-            &arena,
-            &query,
-            &params(Some(100), None, false),
-            None,
-        );
+        let hundred = search(&graph, &arena, &query, &params(Some(100), None, false), None);
         assert_eq!(hundred.len(), 100);
         assert_sorted(&hundred);
         assert_leading_group(&arena, &hundred, 80, 0, 80);
@@ -1915,13 +1679,7 @@ mod tests {
         for exact in [false, true] {
             let by_limit = search(&graph, &arena, &query, &params(Some(3), None, exact), None);
             assert!(by_limit.is_empty());
-            let by_threshold = search(
-                &graph,
-                &arena,
-                &query,
-                &params(None, Some(2.5), exact),
-                None,
-            );
+            let by_threshold = search(&graph, &arena, &query, &params(None, Some(2.5), exact), None);
             assert!(by_threshold.is_empty());
         }
     }
@@ -1929,9 +1687,7 @@ mod tests {
     #[test]
     fn tombstoned_nearest_neighbors_never_surface() {
         let (mut arena, graph) = build_fixture(300, 16, 0x3000_0000);
-        let query = arena
-            .pack_query(&seeded_unit_vector(0x3111_0000, 16))
-            .unwrap();
+        let query = arena.pack_query(&seeded_unit_vector(0x3111_0000, 16)).unwrap();
         let reference = reference_ranking(&arena, &query, None);
         let removed: Vec<String> = reference[..10]
             .iter()
@@ -1966,13 +1722,7 @@ mod tests {
             assert!(!removed.contains(&hit.key));
         }
         let allowed: HashSet<u32> = reference[..12].iter().map(|&(_, slot)| slot).collect();
-        let filtered = search(
-            &graph,
-            &arena,
-            &query,
-            &params(Some(12), None, false),
-            Some(&allowed),
-        );
+        let filtered = search(&graph, &arena, &query, &params(Some(12), None, false), Some(&allowed));
         assert_eq!(keys(&filtered), survivors[..2]);
     }
 
@@ -1987,36 +1737,18 @@ mod tests {
         assert_eq!(arena.vector_values(7), old_vector);
         let new_query = arena.pack_query(&new_vector).unwrap();
         for exact in [false, true] {
-            let top = search(
-                &graph,
-                &arena,
-                &new_query,
-                &params(Some(1), None, exact),
-                None,
-            );
+            let top = search(&graph, &arena, &new_query, &params(Some(1), None, exact), None);
             assert_eq!(keys(&top), ["key-7"]);
             assert!(top[0].distance < 1e-3);
         }
         let old_query = arena.pack_query(&old_vector).unwrap();
         let moved_distance = arena.distance_to_query(old_query.as_query(), 300);
         assert!(moved_distance > 0.3);
-        let near_old = search(
-            &graph,
-            &arena,
-            &old_query,
-            &params(None, Some(0.3), false),
-            None,
-        );
+        let near_old = search(&graph, &arena, &old_query, &params(None, Some(0.3), false), None);
         for hit in &near_old {
             assert_ne!(hit.key, "key-7");
         }
-        let everything = search(
-            &graph,
-            &arena,
-            &new_query,
-            &params(None, Some(2.5), false),
-            None,
-        );
+        let everything = search(&graph, &arena, &new_query, &params(None, Some(2.5), false), None);
         assert_eq!(everything.len(), 300);
     }
 
@@ -2033,13 +1765,7 @@ mod tests {
         let query = arena.pack_query(&new_vector).unwrap();
         let top = search(&graph, &arena, &query, &params(Some(1), None, false), None);
         assert_eq!(keys(&top), [entry_key.as_str()]);
-        let everything = search(
-            &graph,
-            &arena,
-            &query,
-            &params(None, Some(2.5), false),
-            None,
-        );
+        let everything = search(&graph, &arena, &query, &params(None, Some(2.5), false), None);
         assert_eq!(everything.len(), 300);
     }
 
@@ -2056,13 +1782,7 @@ mod tests {
             let top = search(&graph, &arena, &query, &params(Some(1), None, exact), None);
             assert_eq!(keys(&top), ["fresh"]);
         }
-        let everything = search(
-            &graph,
-            &arena,
-            &query,
-            &params(None, Some(2.5), false),
-            None,
-        );
+        let everything = search(&graph, &arena, &query, &params(None, Some(2.5), false), None);
         assert_eq!(everything.len(), 300);
         assert!(everything.iter().all(|hit| hit.key != "key-3"));
         assert!(everything.iter().any(|hit| hit.key == "fresh"));
@@ -2089,18 +1809,10 @@ mod tests {
         let query = arena
             .pack_query(&seeded_unit_vector(0x00DD_0001, FIXTURE_DIMS))
             .unwrap();
-        let allowed: HashSet<u32> = (0..FIXTURE_COUNT as u32)
-            .filter(|slot| slot % 150 == 3)
-            .collect();
+        let allowed: HashSet<u32> = (0..FIXTURE_COUNT as u32).filter(|slot| slot % 150 == 3).collect();
         assert_eq!(allowed.len(), 10);
         let reference = reference_ranking(arena, &query, Some(&allowed));
-        let found = search(
-            graph,
-            arena,
-            &query,
-            &params(Some(3), None, false),
-            Some(&allowed),
-        );
+        let found = search(graph, arena, &query, &params(Some(3), None, false), Some(&allowed));
         assert_eq!(found.len(), 3);
         for (hit, &(distance, slot)) in found.iter().zip(&reference) {
             assert_eq!(hit.key, arena.key_of_slot(slot).unwrap());
@@ -2124,13 +1836,7 @@ mod tests {
             Some(&allowed),
         );
         assert_eq!(filtered.len(), 3);
-        let unfiltered = search(
-            graph,
-            arena,
-            &query,
-            &params(Some(usize::MAX), None, false),
-            None,
-        );
+        let unfiltered = search(graph, arena, &query, &params(Some(usize::MAX), None, false), None);
         assert_eq!(unfiltered.len(), FIXTURE_COUNT);
     }
 
@@ -2143,13 +1849,7 @@ mod tests {
         let allowed: HashSet<u32> = (0..1200).collect();
         assert!(allowed.len() > small_filter_cap(Some(10)));
         let reference = reference_ranking(arena, &query, Some(&allowed));
-        let found = search(
-            graph,
-            arena,
-            &query,
-            &params(Some(10), None, false),
-            Some(&allowed),
-        );
+        let found = search(graph, arena, &query, &params(Some(10), None, false), Some(&allowed));
         assert_eq!(found.len(), 10);
         assert_sorted(&found);
         for hit in &found {
@@ -2159,18 +1859,9 @@ mod tests {
             .iter()
             .map(|&(_, slot)| arena.key_of_slot(slot).unwrap())
             .collect();
-        let hits = found
-            .iter()
-            .filter(|hit| expected.contains(hit.key.as_str()))
-            .count();
+        let hits = found.iter().filter(|hit| expected.contains(hit.key.as_str())).count();
         assert!(hits >= 9, "filtered recall@10 was {hits}/10");
-        let within = search(
-            graph,
-            arena,
-            &query,
-            &params(None, Some(0.9), false),
-            Some(&allowed),
-        );
+        let within = search(graph, arena, &query, &params(None, Some(0.9), false), Some(&allowed));
         assert!(!within.is_empty());
         assert_sorted(&within);
         for hit in &within {
@@ -2196,13 +1887,7 @@ mod tests {
                         if limit.is_none() && max_distance.is_none() {
                             continue;
                         }
-                        let found = search(
-                            graph,
-                            arena,
-                            &query,
-                            &params(limit, max_distance, exact),
-                            allowed,
-                        );
+                        let found = search(graph, arena, &query, &params(limit, max_distance, exact), allowed);
                         assert_sorted(&found);
                         if let Some(cap) = limit {
                             assert!(found.len() <= cap);
@@ -2216,17 +1901,12 @@ mod tests {
                             if let Some(threshold) = max_distance {
                                 assert!(hit.distance <= threshold);
                             }
-                            assert_eq!(
-                                hit.distance,
-                                arena.distance_to_query(query.as_query(), slot)
-                            );
+                            assert_eq!(hit.distance, arena.distance_to_query(query.as_query(), slot));
                         }
                         let expected: Vec<(f32, u32)> = reference
                             .iter()
                             .copied()
-                            .filter(|(distance, _)| {
-                                max_distance.is_none_or(|threshold| *distance <= threshold)
-                            })
+                            .filter(|(distance, _)| max_distance.is_none_or(|threshold| *distance <= threshold))
                             .take(limit.unwrap_or(usize::MAX))
                             .collect();
                         if exact {
@@ -2265,13 +1945,7 @@ mod tests {
             .unwrap();
         let reference = reference_ranking(arena, &query, None);
         let threshold = reference[4].0;
-        let found = search(
-            graph,
-            arena,
-            &query,
-            &params(None, Some(threshold), false),
-            None,
-        );
+        let found = search(graph, arena, &query, &params(None, Some(threshold), false), None);
         let expected: Vec<&str> = reference
             .iter()
             .take_while(|(distance, _)| *distance <= threshold)
@@ -2311,19 +1985,11 @@ mod tests {
         let (arena, graph) = build_fixture(1500, 16, 0x8100_0000);
         let slots = arena.slot_count();
         assert!(slots >= 1024);
-        let rebuilt = Graph::from_parts(
-            graph.entry_point(),
-            graph_parts(&graph),
-            slots,
-            graph.insert_ordinal(),
-        )
-        .unwrap();
+        let rebuilt =
+            Graph::from_parts(graph.entry_point(), graph_parts(&graph), slots, graph.insert_ordinal()).unwrap();
         assert_eq!(rebuilt.node_levels.capacity(), slots);
         assert_eq!(rebuilt.zero_lengths.capacity(), slots);
-        assert_eq!(
-            rebuilt.zero_neighbors.capacity(),
-            slots * LEVEL_ZERO_NEIGHBOR_CAP
-        );
+        assert_eq!(rebuilt.zero_neighbors.capacity(), slots * LEVEL_ZERO_NEIGHBOR_CAP);
         for upper in &rebuilt.upper {
             assert_eq!(upper.dense_of_slot.capacity(), slots);
         }
@@ -2343,25 +2009,12 @@ mod tests {
         let (arena, graph) = build_fixture(300, 16, 0x8000_0000);
         let parts = graph_parts(&graph);
         assert_eq!(parts.len(), graph.node_count());
-        let rebuilt = Graph::from_parts(
-            graph.entry_point(),
-            parts,
-            arena.slot_count(),
-            graph.insert_ordinal(),
-        )
-        .unwrap();
+        let rebuilt =
+            Graph::from_parts(graph.entry_point(), parts, arena.slot_count(), graph.insert_ordinal()).unwrap();
         assert_identical_graphs(&rebuilt, &graph);
-        let query = arena
-            .pack_query(&seeded_unit_vector(0x8111_0000, 16))
-            .unwrap();
+        let query = arena.pack_query(&seeded_unit_vector(0x8111_0000, 16)).unwrap();
         let from_original = search(&graph, &arena, &query, &params(Some(10), None, false), None);
-        let from_rebuilt = search(
-            &rebuilt,
-            &arena,
-            &query,
-            &params(Some(10), None, false),
-            None,
-        );
+        let from_rebuilt = search(&rebuilt, &arena, &query, &params(Some(10), None, false), None);
         assert_eq!(from_original, from_rebuilt);
     }
 
@@ -2379,11 +2032,7 @@ mod tests {
 
     #[test]
     fn from_parts_rejects_malformed_parts() {
-        let node = |slot: u32, level: u8, neighbors: Vec<Vec<u32>>| GraphNodeParts {
-            slot,
-            level,
-            neighbors,
-        };
+        let node = |slot: u32, level: u8, neighbors: Vec<Vec<u32>>| GraphNodeParts { slot, level, neighbors };
         assert!(Graph::from_parts(None, Vec::new(), 0, 0).is_ok());
         assert!(Graph::from_parts(Some(0), vec![node(0, 0, vec![Vec::new()])], 1, 0).is_ok());
         assert!(Graph::from_parts(Some(0), vec![node(0, 1, vec![Vec::new()])], 1, 0).is_err());
@@ -2402,10 +2051,7 @@ mod tests {
         assert!(
             Graph::from_parts(
                 Some(1),
-                vec![
-                    node(0, 0, vec![vec![1]]),
-                    node(1, 1, vec![vec![0], Vec::new()])
-                ],
+                vec![node(0, 0, vec![vec![1]]), node(1, 1, vec![vec![0], Vec::new()])],
                 2,
                 0
             )
@@ -2415,31 +2061,15 @@ mod tests {
 
     #[test]
     fn from_parts_rejects_slots_beyond_the_arena() {
-        let node = |slot: u32, level: u8, neighbors: Vec<Vec<u32>>| GraphNodeParts {
-            slot,
-            level,
-            neighbors,
-        };
+        let node = |slot: u32, level: u8, neighbors: Vec<Vec<u32>>| GraphNodeParts { slot, level, neighbors };
         assert!(Graph::from_parts(Some(0), vec![node(0, 0, vec![Vec::new()])], 0, 0).is_err());
         assert!(Graph::from_parts(Some(2), vec![node(2, 0, vec![Vec::new()])], 2, 0).is_err());
-        assert!(
-            Graph::from_parts(
-                Some(u32::MAX - 1),
-                vec![node(u32::MAX - 1, 0, vec![Vec::new()])],
-                3,
-                0
-            )
-            .is_err()
-        );
+        assert!(Graph::from_parts(Some(u32::MAX - 1), vec![node(u32::MAX - 1, 0, vec![Vec::new()])], 3, 0).is_err());
     }
 
     #[test]
     fn from_parts_tolerates_stale_edges_to_shrunken_levels() {
-        let node = |slot: u32, level: u8, neighbors: Vec<Vec<u32>>| GraphNodeParts {
-            slot,
-            level,
-            neighbors,
-        };
+        let node = |slot: u32, level: u8, neighbors: Vec<Vec<u32>>| GraphNodeParts { slot, level, neighbors };
         let graph = Graph::from_parts(
             Some(1),
             vec![
@@ -2454,10 +2084,7 @@ mod tests {
         let mut arena = VectorArena::new(8).unwrap();
         arena.upsert("a", &axis_vector(8, 0)).unwrap();
         arena
-            .upsert(
-                "b",
-                &two_axis_vector((0, FRAC_1_SQRT_2), (1, FRAC_1_SQRT_2)),
-            )
+            .upsert("b", &two_axis_vector((0, FRAC_1_SQRT_2), (1, FRAC_1_SQRT_2)))
             .unwrap();
         arena.upsert("c", &axis_vector(8, 1)).unwrap();
         let query = arena.pack_query(&axis_vector(8, 1)).unwrap();
@@ -2471,11 +2098,7 @@ mod tests {
             .map(|slot| GraphNodeParts {
                 slot,
                 level: 0,
-                neighbors: vec![if slot == 0 {
-                    (0..40).collect()
-                } else {
-                    vec![0]
-                }],
+                neighbors: vec![if slot == 0 { (0..40).collect() } else { vec![0] }],
             })
             .collect();
         assert!(Graph::from_parts(Some(0), parts, 40, 0).is_err());
@@ -2494,48 +2117,21 @@ mod tests {
             .collect();
         let graph = Graph::from_parts(Some(0), parts, arena.slot_count(), 0).unwrap();
         assert_eq!(graph.neighbors_of(0, 0), [0, 0, 0, 1]);
-        let query = arena
-            .pack_query(&seeded_unit_vector(0x00E1_0000, dims))
-            .unwrap();
+        let query = arena.pack_query(&seeded_unit_vector(0x00E1_0000, dims)).unwrap();
         let reference = reference_ranking(&arena, &query, None);
         let top = search(&graph, &arena, &query, &params(Some(10), None, false), None);
         for (hit, &(distance, slot)) in top.iter().zip(&reference) {
             assert_eq!(hit.key, arena.key_of_slot(slot).unwrap());
             assert_eq!(hit.distance, distance);
         }
-        let everything = search(
-            &graph,
-            &arena,
-            &query,
-            &params(None, Some(2.5), false),
-            None,
-        );
+        let everything = search(&graph, &arena, &query, &params(None, Some(2.5), false), None);
         assert_eq!(everything.len(), 40);
         let mut graph = graph;
-        apply_upsert(
-            &mut arena,
-            &mut graph,
-            "fresh",
-            &seeded_unit_vector(0x00E2_0000, dims),
-        );
-        let fresh_query = arena
-            .pack_query(&seeded_unit_vector(0x00E2_0000, dims))
-            .unwrap();
-        let found = search(
-            &graph,
-            &arena,
-            &fresh_query,
-            &params(Some(1), None, false),
-            None,
-        );
+        apply_upsert(&mut arena, &mut graph, "fresh", &seeded_unit_vector(0x00E2_0000, dims));
+        let fresh_query = arena.pack_query(&seeded_unit_vector(0x00E2_0000, dims)).unwrap();
+        let found = search(&graph, &arena, &fresh_query, &params(Some(1), None, false), None);
         assert_eq!(keys(&found), ["fresh"]);
-        let all = search(
-            &graph,
-            &arena,
-            &fresh_query,
-            &params(None, Some(2.5), false),
-            None,
-        );
+        let all = search(&graph, &arena, &fresh_query, &params(None, Some(2.5), false), None);
         assert_sorted(&all);
         assert!(all.len() <= 41);
         assert!(all.iter().any(|hit| hit.key == "fresh"));
@@ -2543,11 +2139,7 @@ mod tests {
 
     #[test]
     fn entry_point_below_the_top_level_still_reaches_every_node() {
-        let node = |slot: u32, level: u8, neighbors: Vec<Vec<u32>>| GraphNodeParts {
-            slot,
-            level,
-            neighbors,
-        };
+        let node = |slot: u32, level: u8, neighbors: Vec<Vec<u32>>| GraphNodeParts { slot, level, neighbors };
         let graph = Graph::from_parts(
             Some(1),
             vec![
@@ -2572,21 +2164,12 @@ mod tests {
     #[test]
     fn repeated_replacements_preserve_levels_and_keep_live_nodes_reachable() {
         let (mut arena, mut graph) = build_fixture(600, 16, 0xB000_0000);
-        let original_levels: Vec<_> = graph
-            .slots()
-            .map(|slot| (slot, graph.level_of(slot)))
-            .collect();
-        let key = arena
-            .key_of_slot(graph.entry_point().unwrap())
-            .unwrap()
-            .to_string();
+        let original_levels: Vec<_> = graph.slots().map(|slot| (slot, graph.level_of(slot))).collect();
+        let key = arena.key_of_slot(graph.entry_point().unwrap()).unwrap().to_string();
         for round in 0..40u64 {
             let vector = seeded_unit_vector(0xB100_0000 + round, 16);
             let slot = arena.slot_count() as u32;
-            assert_eq!(
-                arena.upsert(&key, &vector).unwrap(),
-                UpsertOutcome::NewSlot(slot)
-            );
+            assert_eq!(arena.upsert(&key, &vector).unwrap(), UpsertOutcome::NewSlot(slot));
             graph.insert(slot, &arena);
             assert!(!stale_downward_edge_exists(&graph));
             for &(slot, level) in &original_levels {
@@ -2604,13 +2187,7 @@ mod tests {
             let query = arena.pack_query(&vector).unwrap();
             let top = search(&graph, &arena, &query, &params(Some(1), None, false), None);
             assert_eq!(keys(&top), [key.as_str()]);
-            let everything = search(
-                &graph,
-                &arena,
-                &query,
-                &params(None, Some(2.5), false),
-                None,
-            );
+            let everything = search(&graph, &arena, &query, &params(None, Some(2.5), false), None);
             assert_eq!(everything.len(), 600);
         }
         let rebuilt = Graph::from_parts(
@@ -2621,17 +2198,9 @@ mod tests {
         )
         .unwrap();
         assert_identical_graphs(&rebuilt, &graph);
-        let query = arena
-            .pack_query(&seeded_unit_vector(0xB200_0000, 16))
-            .unwrap();
+        let query = arena.pack_query(&seeded_unit_vector(0xB200_0000, 16)).unwrap();
         let from_churned = search(&graph, &arena, &query, &params(Some(10), None, false), None);
-        let from_rebuilt = search(
-            &rebuilt,
-            &arena,
-            &query,
-            &params(Some(10), None, false),
-            None,
-        );
+        let from_rebuilt = search(&rebuilt, &arena, &query, &params(Some(10), None, false), None);
         assert_eq!(from_churned, from_rebuilt);
     }
 
@@ -2697,38 +2266,21 @@ mod tests {
                 for hit in &top {
                     let slot = arena.slot_of_key(&hit.key).unwrap();
                     assert!(arena.is_alive(slot));
-                    assert_eq!(
-                        hit.distance,
-                        arena.distance_to_query(query.as_query(), slot)
-                    );
+                    assert_eq!(hit.distance, arena.distance_to_query(query.as_query(), slot));
                 }
                 let expected: HashSet<&str> = reference
                     .iter()
                     .take(10)
                     .map(|&(_, slot)| arena.key_of_slot(slot).unwrap())
                     .collect();
-                let hits = top
-                    .iter()
-                    .filter(|hit| expected.contains(hit.key.as_str()))
-                    .count();
-                assert!(
-                    hits + 1 >= top.len(),
-                    "churn recall was {hits}/{}",
-                    top.len()
-                );
-                let everything =
-                    search(graph, arena, &query, &params(None, Some(2.5), false), None);
+                let hits = top.iter().filter(|hit| expected.contains(hit.key.as_str())).count();
+                assert!(hits + 1 >= top.len(), "churn recall was {hits}/{}", top.len());
+                let everything = search(graph, arena, &query, &params(None, Some(2.5), false), None);
                 assert_sorted(&everything);
                 assert_eq!(everything.len(), live.len());
                 if reference.len() >= 5 {
                     let threshold = reference[4].0;
-                    let within = search(
-                        graph,
-                        arena,
-                        &query,
-                        &params(None, Some(threshold), false),
-                        None,
-                    );
+                    let within = search(graph, arena, &query, &params(None, Some(threshold), false), None);
                     assert_sorted(&within);
                     let expected_within: HashSet<&str> = reference
                         .iter()
@@ -2740,16 +2292,9 @@ mod tests {
                         assert!(expected_within.contains(hit.key.as_str()));
                     }
                 }
-                let allowed: HashSet<u32> =
-                    arena.live_slots().filter(|slot| slot % 2 == 0).collect();
+                let allowed: HashSet<u32> = arena.live_slots().filter(|slot| slot % 2 == 0).collect();
                 if !allowed.is_empty() {
-                    let filtered = search(
-                        graph,
-                        arena,
-                        &query,
-                        &params(Some(5), None, false),
-                        Some(&allowed),
-                    );
+                    let filtered = search(graph, arena, &query, &params(Some(5), None, false), Some(&allowed));
                     assert_sorted(&filtered);
                     assert_eq!(filtered.len(), allowed.len().min(5));
                     for hit in &filtered {
@@ -2768,17 +2313,9 @@ mod tests {
         )
         .unwrap();
         assert_identical_graphs(&rebuilt, graph);
-        let query = arena
-            .pack_query(&seeded_unit_vector(0xC900_0000, dims))
-            .unwrap();
+        let query = arena.pack_query(&seeded_unit_vector(0xC900_0000, dims)).unwrap();
         let from_churned = search(graph, arena, &query, &params(Some(10), None, false), None);
-        let from_rebuilt = search(
-            &rebuilt,
-            arena,
-            &query,
-            &params(Some(10), None, false),
-            None,
-        );
+        let from_rebuilt = search(&rebuilt, arena, &query, &params(Some(10), None, false), None);
         assert_eq!(from_churned, from_rebuilt);
     }
 
@@ -2791,9 +2328,7 @@ mod tests {
             }
         }
         assert_eq!(arena.live_count(), 5);
-        let query = arena
-            .pack_query(&seeded_unit_vector(0xD100_0000, 16))
-            .unwrap();
+        let query = arena.pack_query(&seeded_unit_vector(0xD100_0000, 16)).unwrap();
         let reference = reference_ranking(&arena, &query, None);
         let expected: Vec<&str> = reference
             .iter()
@@ -2801,13 +2336,7 @@ mod tests {
             .collect();
         let top = search(&graph, &arena, &query, &params(Some(10), None, false), None);
         assert_eq!(keys(&top), expected);
-        let everything = search(
-            &graph,
-            &arena,
-            &query,
-            &params(None, Some(2.5), false),
-            None,
-        );
+        let everything = search(&graph, &arena, &query, &params(None, Some(2.5), false), None);
         assert_eq!(keys(&everything), expected);
     }
 
@@ -2820,13 +2349,7 @@ mod tests {
             let query = arena.pack_query(&bad).unwrap();
             for exact in [false, true] {
                 for (limit, max_distance) in [(Some(3), None), (None, Some(1.0))] {
-                    let found = search(
-                        &graph,
-                        &arena,
-                        &query,
-                        &params(limit, max_distance, exact),
-                        None,
-                    );
+                    let found = search(&graph, &arena, &query, &params(limit, max_distance, exact), None);
                     assert!(found.is_empty());
                 }
             }
@@ -2870,10 +2393,7 @@ mod tests {
             usize::MAX,
         ] {
             let floor = ef_search_floor(live);
-            assert!(
-                floor >= previous,
-                "floor at {live} was {floor}, below {previous}"
-            );
+            assert!(floor >= previous, "floor at {live} was {floor}, below {previous}");
             assert!(
                 floor <= EF_SEARCH_FLOOR_MAX,
                 "floor at {live} was {floor}, above the cap"
@@ -2895,9 +2415,7 @@ mod tests {
     #[test]
     fn uniform_random_recall_stays_above_the_documented_floor() {
         let (arena, graph) = build_fixture(8000, 64, 0x9500_0000);
-        let recall = measured_recall(&arena, &graph, 50, |index| {
-            seeded_unit_vector(0x9511_0000 + index, 64)
-        });
+        let recall = measured_recall(&arena, &graph, 50, |index| seeded_unit_vector(0x9511_0000 + index, 64));
         assert!(recall >= 0.90, "recall@10 was {recall}");
     }
 
@@ -2908,8 +2426,7 @@ mod tests {
         let (arena, graph) = build_latent_fixture(100_000, 512, 512, seed);
         let projection = latent_projection(seed, 512);
         let recall = measured_recall(&arena, &graph, 50, |index| {
-            let latent =
-                clustered_unit_vector(seed + index % 512, seed + 0x0200_0000 + index, LATENT_DIMS);
+            let latent = clustered_unit_vector(seed + index % 512, seed + 0x0200_0000 + index, LATENT_DIMS);
             projected_unit_vector(&projection, &latent)
         });
         assert!(recall >= 0.97, "recall@10 was {recall}");
@@ -2931,16 +2448,11 @@ mod tests {
         let mut arena = VectorArena::with_storage(64, StorageKind::I8).unwrap();
         for index in 0..8000u64 {
             arena
-                .upsert(
-                    &format!("key-{index}"),
-                    &seeded_unit_vector(0x9500_0000 + index, 64),
-                )
+                .upsert(&format!("key-{index}"), &seeded_unit_vector(0x9500_0000 + index, 64))
                 .unwrap();
         }
         let graph = Graph::rebuild(&arena);
-        let recall = measured_recall(&arena, &graph, 50, |index| {
-            seeded_unit_vector(0x9511_0000 + index, 64)
-        });
+        let recall = measured_recall(&arena, &graph, 50, |index| seeded_unit_vector(0x9511_0000 + index, 64));
         assert!(recall >= 0.895, "i8 recall@10 was {recall}");
     }
 
@@ -2948,8 +2460,7 @@ mod tests {
     fn i8_exact_search_recovers_the_f32_ground_truth_at_10() {
         let seed = 0x9000_0000u64;
         let (f32_arena, _) = build_clustered_fixture(8000, 64, 64, seed);
-        let (i8_arena, i8_graph) =
-            build_clustered_fixture_with(8000, 64, 64, seed, StorageKind::I8);
+        let (i8_arena, i8_graph) = build_clustered_fixture_with(8000, 64, 64, seed, StorageKind::I8);
         let mut hits = 0usize;
         for index in 0..50u64 {
             let values = clustered_unit_vector(seed + index % 64, seed + 0x0200_0000 + index, 64);
@@ -2959,28 +2470,16 @@ mod tests {
                 .map(|&(_, slot)| f32_arena.key_of_slot(slot).unwrap())
                 .collect();
             let i8_query = i8_arena.pack_query(&values).unwrap();
-            let exact = search(
-                &i8_graph,
-                &i8_arena,
-                &i8_query,
-                &params(Some(10), None, true),
-                None,
-            );
+            let exact = search(&i8_graph, &i8_arena, &i8_query, &params(Some(10), None, true), None);
             assert_eq!(exact.len(), 10);
             let reference = reference_ranking(&i8_arena, &i8_query, None);
             for (hit, &(distance, slot)) in exact.iter().zip(&reference) {
                 assert_eq!(hit.key, i8_arena.key_of_slot(slot).unwrap());
                 assert_eq!(hit.distance, distance);
             }
-            hits += exact
-                .iter()
-                .filter(|hit| truth.contains(hit.key.as_str()))
-                .count();
+            hits += exact.iter().filter(|hit| truth.contains(hit.key.as_str())).count();
         }
         let recall = hits as f64 / 500.0;
-        assert!(
-            recall >= 0.99,
-            "i8-exact vs f32 truth recall@10 was {recall}"
-        );
+        assert!(recall >= 0.99, "i8-exact vs f32 truth recall@10 was {recall}");
     }
 }

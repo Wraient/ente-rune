@@ -77,30 +77,23 @@ pub fn decrypt_combined(data: &[u8], key: &Key) -> Result<Vec<u8>> {
 }
 
 pub fn encrypt_json<T: serde::Serialize>(value: &T, key: &Key) -> Result<EncryptedBlob> {
-    let json = serde_json::to_vec(value)
-        .map_err(|e| Error::Json(format!("JSON serialization failed: {e}")))?;
+    let json = serde_json::to_vec(value).map_err(|e| Error::Json(format!("JSON serialization failed: {e}")))?;
     encrypt(&json, key)
 }
 
 pub fn encrypt_json_combined<T: serde::Serialize>(value: &T, key: &Key) -> Result<Vec<u8>> {
-    let json = serde_json::to_vec(value)
-        .map_err(|e| Error::Json(format!("JSON serialization failed: {e}")))?;
+    let json = serde_json::to_vec(value).map_err(|e| Error::Json(format!("JSON serialization failed: {e}")))?;
     encrypt_combined(&json, key)
 }
 
 pub fn decrypt_json<T: serde::de::DeserializeOwned>(blob: &EncryptedBlob, key: &Key) -> Result<T> {
     let plaintext = blob.decrypt(key)?;
-    serde_json::from_slice(&plaintext)
-        .map_err(|e| Error::Json(format!("JSON deserialization failed: {e}")))
+    serde_json::from_slice(&plaintext).map_err(|e| Error::Json(format!("JSON deserialization failed: {e}")))
 }
 
-pub fn decrypt_json_combined<T: serde::de::DeserializeOwned>(
-    combined: &[u8],
-    key: &Key,
-) -> Result<T> {
+pub fn decrypt_json_combined<T: serde::de::DeserializeOwned>(combined: &[u8], key: &Key) -> Result<T> {
     let plaintext = decrypt_combined(combined, key)?;
-    serde_json::from_slice(&plaintext)
-        .map_err(|e| Error::Json(format!("JSON deserialization failed: {e}")))
+    serde_json::from_slice(&plaintext).map_err(|e| Error::Json(format!("JSON deserialization failed: {e}")))
 }
 
 #[cfg(test)]
@@ -172,10 +165,7 @@ mod tests {
         let key2 = Key::generate();
 
         let encrypted = encrypt(b"Secret message", &key1).unwrap();
-        assert!(matches!(
-            encrypted.decrypt(&key2),
-            Err(Error::StreamPullFailed)
-        ));
+        assert!(matches!(encrypted.decrypt(&key2), Err(Error::StreamPullFailed)));
     }
 
     #[test]
@@ -259,14 +249,7 @@ mod tests {
         let mut header_bytes = *encrypted.decryption_header.as_bytes();
         header_bytes[5] ^= 1;
 
-        assert!(
-            decrypt(
-                &encrypted.encrypted_data,
-                &Header::from_bytes(header_bytes),
-                &key
-            )
-            .is_err()
-        );
+        assert!(decrypt(&encrypted.encrypted_data, &Header::from_bytes(header_bytes), &key).is_err());
     }
 
     #[test]

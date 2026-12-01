@@ -2,9 +2,7 @@ use std::path::Path;
 
 use ente_assets::download::CancellationToken;
 use ente_assets::{Asset, AssetFile, AssetStore};
-use ente_location::{
-    CityIndex, CityMatch, Coordinate, CountryCode, CountryIndex, CountryView, UrbanCenterIndex,
-};
+use ente_location::{CityIndex, CityMatch, Coordinate, CountryCode, CountryIndex, CountryView, UrbanCenterIndex};
 
 const ASSET_URL: &str = "https://assets.ente.com/location/v2";
 const CITY_FILE: &str = "cities.bin";
@@ -33,16 +31,11 @@ impl LocationIndex {
         let asset = asset()?;
         let store = AssetStore::new(asset_root.as_ref());
         let directory = store.asset_dir(&asset);
-        store
-            .download(&[asset], |_| {}, CancellationToken::new())
-            .await?;
+        store.download(&[asset], |_| {}, CancellationToken::new()).await?;
         Ok(Self {
             cities: CityIndex::from_path(directory.join(CITY_FILE))?,
             urban_centers: UrbanCenterIndex::from_path(directory.join(URBAN_CENTER_FILE))?,
-            countries: CountryIndex::from_paths(
-                directory.join(COUNTRY_FILE),
-                directory.join(DISPUTE_FILE),
-            )?,
+            countries: CountryIndex::from_paths(directory.join(COUNTRY_FILE), directory.join(DISPUTE_FILE))?,
         })
     }
 

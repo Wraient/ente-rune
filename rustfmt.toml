@@ -1,0 +1,2 @@
+# Wide lines keep Rune's builder chains (`el().key(..).size(..).fill(..)`) on few lines.
+max_width = 120

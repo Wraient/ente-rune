@@ -4,8 +4,7 @@ use super::helpers::pair;
 
 use super::clusters::file_id_to_cluster_ids;
 use crate::ml_db::schema::{
-    CREATE_CLUSTER_PERSON_TABLE, CREATE_NOT_PERSON_FEEDBACK_TABLE, DELETE_CLUSTER_PERSON,
-    DELETE_NOT_PERSON_FEEDBACK,
+    CREATE_CLUSTER_PERSON_TABLE, CREATE_NOT_PERSON_FEEDBACK_TABLE, DELETE_CLUSTER_PERSON, DELETE_NOT_PERSON_FEEDBACK,
 };
 use crate::ml_db::{MlDb, Result};
 
@@ -58,10 +57,7 @@ impl MlDb {
     }
 
     pub fn get_person_cluster_ids(&self, person_id: &str) -> Result<HashSet<String>> {
-        self.read_column(
-            "SELECT cluster_id FROM cluster_person WHERE person_id = ?",
-            [person_id],
-        )
+        self.read_column("SELECT cluster_id FROM cluster_person WHERE person_id = ?", [person_id])
     }
 
     pub fn get_persons_cluster_ids(&self, person_ids: &[String]) -> Result<HashSet<String>> {
@@ -95,10 +91,7 @@ impl MlDb {
         Ok(result)
     }
 
-    pub(crate) fn for_each_person_face_id(
-        &self,
-        mut visit: impl FnMut(String, String),
-    ) -> Result<()> {
+    pub(crate) fn for_each_person_face_id(&self, mut visit: impl FnMut(String, String)) -> Result<()> {
         self.read_each(
             r#"
             SELECT person_id, face_id
@@ -118,10 +111,7 @@ impl MlDb {
         self.read_grouped("SELECT person_id, cluster_id FROM cluster_person", ())
     }
 
-    pub fn get_face_id_to_person_id_for_faces(
-        &self,
-        face_ids: &[String],
-    ) -> Result<HashMap<String, String>> {
+    pub fn get_face_id_to_person_id_for_faces(&self, face_ids: &[String]) -> Result<HashMap<String, String>> {
         self.read_chunked_in(
             r#"
                 SELECT face_id, person_id
@@ -135,10 +125,7 @@ impl MlDb {
         )
     }
 
-    pub fn get_cluster_id_to_face_ids_for_person(
-        &self,
-        person_id: &str,
-    ) -> Result<HashMap<String, HashSet<String>>> {
+    pub fn get_cluster_id_to_face_ids_for_person(&self, person_id: &str) -> Result<HashMap<String, HashSet<String>>> {
         self.read_grouped(
             r#"
                 SELECT face_clusters.cluster_id, face_id
@@ -164,11 +151,7 @@ impl MlDb {
         )
     }
 
-    pub fn get_face_ids_for_person_ordered_by_score(
-        &self,
-        person_id: &str,
-        limit: i64,
-    ) -> Result<Vec<String>> {
+    pub fn get_face_ids_for_person_ordered_by_score(&self, person_id: &str, limit: i64) -> Result<Vec<String>> {
         self.read_column(
             r#"
                 SELECT faces.face_id
@@ -188,14 +171,8 @@ impl MlDb {
     pub fn remove_person(&self, person_id: &str) -> Result<()> {
         self.db
             .write_transaction(|transaction| {
-                transaction.execute(
-                    "DELETE FROM cluster_person WHERE person_id = ?",
-                    [person_id],
-                )?;
-                transaction.execute(
-                    "DELETE FROM not_person_feedback WHERE person_id = ?",
-                    [person_id],
-                )?;
+                transaction.execute("DELETE FROM cluster_person WHERE person_id = ?", [person_id])?;
+                transaction.execute("DELETE FROM not_person_feedback WHERE person_id = ?", [person_id])?;
                 Ok(())
             })
             .map_err(Into::into)
@@ -206,10 +183,7 @@ impl MlDb {
         Ok(())
     }
 
-    pub fn bulk_assign_cluster_to_person_id(
-        &self,
-        cluster_to_person_id: &HashMap<String, String>,
-    ) -> Result<()> {
+    pub fn bulk_assign_cluster_to_person_id(&self, cluster_to_person_id: &HashMap<String, String>) -> Result<()> {
         self.write_batch_atomic(
             INSERT_CLUSTER_PERSON,
             cluster_to_person_id
@@ -223,10 +197,7 @@ impl MlDb {
         Ok(())
     }
 
-    pub fn bulk_capture_not_person_feedback(
-        &self,
-        cluster_to_person_id: &HashMap<String, String>,
-    ) -> Result<()> {
+    pub fn bulk_capture_not_person_feedback(&self, cluster_to_person_id: &HashMap<String, String>) -> Result<()> {
         self.write_batch_atomic(
             INSERT_NOT_PERSON_FEEDBACK,
             cluster_to_person_id
@@ -251,10 +222,7 @@ impl MlDb {
         Ok(())
     }
 
-    pub fn get_file_id_to_cluster_id_set(
-        &self,
-        person_id: &str,
-    ) -> Result<HashMap<i64, HashSet<String>>> {
+    pub fn get_file_id_to_cluster_id_set(&self, person_id: &str) -> Result<HashMap<i64, HashSet<String>>> {
         self.read_all(
             r#"
                 SELECT face_clusters.cluster_id, face_id
@@ -270,11 +238,9 @@ impl MlDb {
     }
 
     pub fn get_cluster_id_to_person_id(&self) -> Result<HashMap<String, String>> {
-        self.read_all(
-            "SELECT person_id, cluster_id FROM cluster_person",
-            (),
-            |row| Ok((row.get(1)?, row.get(0)?)),
-        )
+        self.read_all("SELECT person_id, cluster_id FROM cluster_person", (), |row| {
+            Ok((row.get(1)?, row.get(0)?))
+        })
     }
 
     pub fn drop_faces_feedback_tables(&self) -> Result<()> {
@@ -308,9 +274,7 @@ pub(in crate::ml_db) mod tests {
 
     use super::MlDb;
     use crate::ml_db::queries::{clusters, faces};
-    use crate::ml_db::tests::{
-        cases, check, grouped, grouped_by_file, map, open, set, sorted, strings,
-    };
+    use crate::ml_db::tests::{cases, check, grouped, grouped_by_file, map, open, set, sorted, strings};
     use tempfile::TempDir;
 
     pub(in crate::ml_db) fn seed(db: &MlDb) {
@@ -421,27 +385,16 @@ pub(in crate::ml_db) mod tests {
         let (_directory, db) = seeded();
         db.capture_not_person_feedback("p3", "c3").unwrap();
         assert_eq!(
-            db.get_clusters_with_three_or_more_not_person_feedback()
-                .unwrap(),
+            db.get_clusters_with_three_or_more_not_person_feedback().unwrap(),
             set(["c3"])
         );
         db.remove_not_person_feedback("p2", "c1").unwrap();
-        assert_eq!(
-            db.get_person_to_rejected_suggestions().unwrap()["p2"],
-            set(["c3"])
-        );
-        assert_eq!(
-            db.get_person_ignored_clusters("p2").unwrap(),
-            set(["c1", "c2", "c3"])
-        );
+        assert_eq!(db.get_person_to_rejected_suggestions().unwrap()["p2"], set(["c3"]));
+        assert_eq!(db.get_person_ignored_clusters("p2").unwrap(), set(["c1", "c2", "c3"]));
 
         db.remove_person("p1").unwrap();
         assert!(db.get_person_cluster_ids("p1").unwrap().is_empty());
-        assert!(
-            !db.get_person_to_rejected_suggestions()
-                .unwrap()
-                .contains_key("p1")
-        );
+        assert!(!db.get_person_to_rejected_suggestions().unwrap().contains_key("p1"));
         assert_eq!(db.get_person_cluster_ids("p2").unwrap(), set(["c3"]));
         db.remove_cluster_to_person("p2", "c3").unwrap();
         assert!(db.get_person_cluster_ids("p2").unwrap().is_empty());
@@ -450,14 +403,9 @@ pub(in crate::ml_db) mod tests {
         db.assign_cluster_to_person("p5", "c3").unwrap();
         db.bulk_assign_cluster_to_person_id(&map([("c1", "p5"), ("c2", "p5")]))
             .unwrap();
-        db.bulk_assign_cluster_to_person_id(&map([("c1", "p5")]))
-            .unwrap();
-        db.bulk_capture_not_person_feedback(&HashMap::new())
-            .unwrap();
-        assert_eq!(
-            db.get_person_cluster_ids("p5").unwrap(),
-            set(["c1", "c2", "c3"])
-        );
+        db.bulk_assign_cluster_to_person_id(&map([("c1", "p5")])).unwrap();
+        db.bulk_capture_not_person_feedback(&HashMap::new()).unwrap();
+        assert_eq!(db.get_person_cluster_ids("p5").unwrap(), set(["c1", "c2", "c3"]));
         assert_eq!(db.get_cluster_id_to_person_id().unwrap().len(), 3);
 
         db.drop_faces_feedback_tables().unwrap();

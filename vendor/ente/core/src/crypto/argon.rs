@@ -135,10 +135,7 @@ pub fn derive_sensitive_key(password: &str) -> Result<DerivedKey> {
 }
 
 fn derive_sensitive_adaptive(password: &[u8], salt: &Salt) -> Result<DerivedKey> {
-    if !Params::SENSITIVE
-        .mem_limit
-        .is_multiple_of(Params::MODERATE.mem_limit)
-    {
+    if !Params::SENSITIVE.mem_limit.is_multiple_of(Params::MODERATE.mem_limit) {
         return Err(Error::InvalidKeyDerivationParams(format!(
             "Memory limit {} must be divisible by {}",
             Params::SENSITIVE.mem_limit,
@@ -152,9 +149,7 @@ fn derive_sensitive_adaptive(password: &[u8], salt: &Salt) -> Result<DerivedKey>
     let mut ops_limit = Params::SENSITIVE
         .ops_limit
         .checked_mul(factor)
-        .ok_or_else(|| {
-            Error::InvalidKeyDerivationParams("Operations limit overflow".to_string())
-        })?;
+        .ok_or_else(|| Error::InvalidKeyDerivationParams("Operations limit overflow".to_string()))?;
 
     if mem_limit * u64::from(ops_limit) != desired_strength {
         return Err(Error::InvalidKeyDerivationParams(format!(
@@ -166,10 +161,7 @@ fn derive_sensitive_adaptive(password: &[u8], salt: &Salt) -> Result<DerivedKey>
     // and doubling ops matches the web and Flutter fallback policy.
     let mut last_error = None;
     while mem_limit >= MEMLIMIT_SENSITIVE_MIN {
-        let params = Params {
-            mem_limit,
-            ops_limit,
-        };
+        let params = Params { mem_limit, ops_limit };
         match derive_key_impl(password, salt, params) {
             Ok(key) => {
                 return Ok(DerivedKey {
@@ -217,10 +209,7 @@ mod tests {
 
         assert_eq!(
             attempts.first(),
-            Some(&(
-                Params::MODERATE.mem_limit,
-                Params::SENSITIVE.ops_limit * factor
-            ))
+            Some(&(Params::MODERATE.mem_limit, Params::SENSITIVE.ops_limit * factor))
         );
         assert_eq!(attempts.last(), Some(&(MEMLIMIT_SENSITIVE_MIN, 32)));
         assert!(

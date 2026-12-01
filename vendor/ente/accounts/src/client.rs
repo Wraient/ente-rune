@@ -9,13 +9,12 @@ use crate::{
     error::{Error, Result},
     models::{
         AccountsTokenResponse, AuthResponse, CompleteSrpSetupRequest, CompleteSrpSetupResponse,
-        ConfigurePasskeyRecoveryRequest, CreateSrpSessionRequest, CreateSrpSessionResponse,
-        EnableTwoFactorRequest, GetSrpAttributesResponse, KeyAttributes, RemoveTwoFactorRequest,
-        SendOtpRequest, SessionValidityResponse, SetRecoveryKeyRequest, SetUserAttributesRequest,
-        SetupSrpRequest, SetupSrpResponse, SrpAttributes, TwoFactorAuthorizationResponse,
-        TwoFactorRecoveryResponse, TwoFactorRecoveryStatusResponse, TwoFactorSecret,
-        TwoFactorStatusResponse, TwoFactorType, UpdateSrpAndKeysRequest, UpdateSrpAndKeysResponse,
-        VerifyEmailRequest, VerifySrpSessionRequest, VerifyTotpRequest,
+        ConfigurePasskeyRecoveryRequest, CreateSrpSessionRequest, CreateSrpSessionResponse, EnableTwoFactorRequest,
+        GetSrpAttributesResponse, KeyAttributes, RemoveTwoFactorRequest, SendOtpRequest, SessionValidityResponse,
+        SetRecoveryKeyRequest, SetUserAttributesRequest, SetupSrpRequest, SetupSrpResponse, SrpAttributes,
+        TwoFactorAuthorizationResponse, TwoFactorRecoveryResponse, TwoFactorRecoveryStatusResponse, TwoFactorSecret,
+        TwoFactorStatusResponse, TwoFactorType, UpdateSrpAndKeysRequest, UpdateSrpAndKeysResponse, VerifyEmailRequest,
+        VerifySrpSessionRequest, VerifyTotpRequest,
     },
     types::AccountsClientConfig,
 };
@@ -28,10 +27,7 @@ fn require_srp_m2(auth_response: &AuthResponse) -> Result<&str> {
         .ok_or_else(|| Error::Srp("Missing server proof".to_string()))
 }
 
-pub(crate) async fn post_srp_setup(
-    api: &Api,
-    request: &SetupSrpRequest,
-) -> Result<SetupSrpResponse> {
+pub(crate) async fn post_srp_setup(api: &Api, request: &SetupSrpRequest) -> Result<SetupSrpResponse> {
     Ok(http::retry(|| async {
         api.post("/users/srp/setup")
             .json(request)
@@ -111,10 +107,7 @@ impl AccountsClient {
     }
 
     pub fn with_auth_token(&self, auth_token: String) -> Self {
-        Self::with_http(
-            self.api.http().clone(),
-            self.config.clone().with_auth_token(auth_token),
-        )
+        Self::with_http(self.api.http().clone(), self.config.clone().with_auth_token(auth_token))
     }
 
     pub fn client_package(&self) -> &str {
@@ -161,17 +154,8 @@ impl AccountsClient {
         Ok(response.attributes)
     }
 
-    pub async fn login_with_srp(
-        &self,
-        password: &str,
-        srp_attrs: &SrpAttributes,
-    ) -> Result<(AuthResponse, SecretVec)> {
-        let kek = auth::derive_kek(
-            password,
-            &srp_attrs.kek_salt,
-            srp_attrs.mem_limit,
-            srp_attrs.ops_limit,
-        )?;
+    pub async fn login_with_srp(&self, password: &str, srp_attrs: &SrpAttributes) -> Result<(AuthResponse, SecretVec)> {
+        let kek = auth::derive_kek(password, &srp_attrs.kek_salt, srp_attrs.mem_limit, srp_attrs.ops_limit)?;
         let response = self.verify_srp(srp_attrs, &kek).await?;
         Ok((response, kek))
     }
@@ -179,13 +163,10 @@ impl AccountsClient {
     pub async fn verify_srp(&self, srp_attrs: &SrpAttributes, kek: &[u8]) -> Result<AuthResponse> {
         let login_key = auth::derive_srp_login_key(kek)?;
         let srp_salt = b64::decode(&srp_attrs.srp_salt)?;
-        let mut srp_session =
-            SrpSession::new(&srp_attrs.srp_user_id.to_string(), &srp_salt, &login_key)?;
+        let mut srp_session = SrpSession::new(&srp_attrs.srp_user_id.to_string(), &srp_salt, &login_key)?;
         let a_pub = srp_session.public_a();
 
-        let session = self
-            .create_srp_session(&srp_attrs.srp_user_id, &a_pub)
-            .await?;
+        let session = self.create_srp_session(&srp_attrs.srp_user_id, &a_pub).await?;
 
         let server_b = b64::decode(&session.srp_b)?;
         let proof = srp_session.compute_m1(&server_b)?;
@@ -246,9 +227,7 @@ impl AccountsClient {
             .await
             .map_err(|error| match error {
                 http::Error::Api {
-                    status: 410,
-                    ref code,
-                    ..
+                    status: 410, ref code, ..
                 } if code == "SESSION_EXPIRED" => Error::SrpSessionExpired,
                 _ if error.status_code() == Some(401) => Error::IncorrectPassword,
                 _ => error.into(),
@@ -272,34 +251,21 @@ impl AccountsClient {
             .await
             .map_err(|error| match error {
                 http::Error::Api {
-                    status: 404,
-                    ref code,
-                    ..
+                    status: 404, ref code, ..
                 } if code == "USER_NOT_REGISTERED" => Error::NotRegistered,
                 http::Error::Api {
-                    status: 409,
-                    ref code,
-                    ..
+                    status: 409, ref code, ..
                 } if code == "USER_ALREADY_REGISTERED" => Error::AlreadyRegistered,
                 http::Error::Api {
-                    status: 404,
-                    ref code,
-                    ..
+                    status: 404, ref code, ..
                 } if code == "USER_SIGNUP_INCOMPLETE" => Error::SignupIncomplete,
-                _ if purpose == "change" && error.status_code() == Some(403) => {
-                    Error::EmailAlreadyInUse
-                }
+                _ if purpose == "change" && error.status_code() == Some(403) => Error::EmailAlreadyInUse,
                 _ => error.into(),
             })?;
         Ok(())
     }
 
-    pub async fn verify_email(
-        &self,
-        email: &str,
-        ott: &str,
-        source: Option<&str>,
-    ) -> Result<AuthResponse> {
+    pub async fn verify_email(&self, email: &str, ott: &str, source: Option<&str>) -> Result<AuthResponse> {
         let request = VerifyEmailRequest {
             email: email.to_string(),
             ott: ott.to_string(),
@@ -356,11 +322,7 @@ impl AccountsClient {
         post_srp_setup(&self.api, request).await
     }
 
-    pub async fn complete_srp_setup(
-        &self,
-        setup_id: &uuid::Uuid,
-        srp_m1: &str,
-    ) -> Result<CompleteSrpSetupResponse> {
+    pub async fn complete_srp_setup(&self, setup_id: &uuid::Uuid, srp_m1: &str) -> Result<CompleteSrpSetupResponse> {
         post_srp_complete(&self.api, setup_id, srp_m1).await
     }
 
@@ -506,17 +468,12 @@ impl AccountsClient {
         .await
         .map_err(|error| match error.status_code() {
             Some(404) => Error::SecondFactorSessionExpired,
-            Some(400) if matches!(two_factor_type, TwoFactorType::Passkey) => {
-                Error::TwoFactorRecoveryNotConfigured
-            }
+            Some(400) if matches!(two_factor_type, TwoFactorType::Passkey) => Error::TwoFactorRecoveryNotConfigured,
             _ => error.into(),
         })
     }
 
-    pub async fn remove_two_factor(
-        &self,
-        request: &RemoveTwoFactorRequest,
-    ) -> Result<TwoFactorAuthorizationResponse> {
+    pub async fn remove_two_factor(&self, request: &RemoveTwoFactorRequest) -> Result<TwoFactorAuthorizationResponse> {
         Ok(self
             .api
             .post("/users/two-factor/remove")
@@ -547,10 +504,7 @@ impl AccountsClient {
         .await?)
     }
 
-    pub async fn configure_passkey_recovery(
-        &self,
-        request: &ConfigurePasskeyRecoveryRequest,
-    ) -> Result<()> {
+    pub async fn configure_passkey_recovery(&self, request: &ConfigurePasskeyRecoveryRequest) -> Result<()> {
         Ok(http::retry(|| async {
             self.api
                 .post("/users/two-factor/passkeys/configure-recovery")
@@ -636,10 +590,7 @@ mod tests {
         ] {
             let request = server
                 .mock("GET", "/users/details/v2")
-                .match_query(mockito::Matcher::UrlEncoded(
-                    "memoryCount".into(),
-                    "false".into(),
-                ))
+                .match_query(mockito::Matcher::UrlEncoded("memoryCount".into(), "false".into()))
                 .match_header("x-auth-token", auth)
                 .match_header("x-client-package", "io.ente.photos")
                 .match_header("x-client-version", "1.0.0")
@@ -656,24 +607,9 @@ mod tests {
     #[tokio::test]
     async fn send_otp_classifies_account_errors() {
         let cases = [
-            (
-                "login",
-                404,
-                "USER_NOT_REGISTERED",
-                Some(Error::NotRegistered),
-            ),
-            (
-                "signup",
-                409,
-                "USER_ALREADY_REGISTERED",
-                Some(Error::AlreadyRegistered),
-            ),
-            (
-                "login",
-                404,
-                "USER_SIGNUP_INCOMPLETE",
-                Some(Error::SignupIncomplete),
-            ),
+            ("login", 404, "USER_NOT_REGISTERED", Some(Error::NotRegistered)),
+            ("signup", 409, "USER_ALREADY_REGISTERED", Some(Error::AlreadyRegistered)),
+            ("login", 404, "USER_SIGNUP_INCOMPLETE", Some(Error::SignupIncomplete)),
             ("change", 403, "", Some(Error::EmailAlreadyInUse)),
             ("signup", 403, "", None),
             ("login", 404, "UNEXPECTED", None),
@@ -693,14 +629,9 @@ mod tests {
                 .await
                 .unwrap_err();
             if let Some(expected) = expected {
-                assert_eq!(
-                    std::mem::discriminant(&error),
-                    std::mem::discriminant(&expected)
-                );
+                assert_eq!(std::mem::discriminant(&error), std::mem::discriminant(&expected));
             } else {
-                assert!(
-                    matches!(error, Error::Http(http) if http.status_code() == Some(status as u16))
-                );
+                assert!(matches!(error, Error::Http(http) if http.status_code() == Some(status as u16)));
             }
             response.assert_async().await;
         }

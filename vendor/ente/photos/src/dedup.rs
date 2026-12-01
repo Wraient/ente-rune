@@ -2,10 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 mod removal;
 
-pub use removal::{
-    RemovalCollection, RemovalError, RemovalFile, RemovalProgress, execute_removal,
-    remove_duplicates,
-};
+pub use removal::{RemovalCollection, RemovalError, RemovalFile, RemovalProgress, execute_removal, remove_duplicates};
 
 pub struct Collection {
     pub id: i64,
@@ -53,10 +50,7 @@ pub fn find_duplicates(user_id: i64, collections: &[Collection], files: &[File])
     let mut by_hash = HashMap::<&str, usize>::new();
     let mut groups = Vec::<Group>::new();
     for (file_index, file) in files.iter().enumerate() {
-        if file.owner_id != user_id
-            || !allowed.contains(&file.collection_id)
-            || hidden_file_ids.contains(&file.id)
-        {
+        if file.owner_id != user_id || !allowed.contains(&file.collection_id) || hidden_file_ids.contains(&file.id) {
             continue;
         }
         let Some(hash) = file.hash.as_deref().filter(|hash| !hash.is_empty()) else {
@@ -122,11 +116,7 @@ pub fn plan_removal(groups: &[Vec<Duplicate>]) -> RemovalPlan {
         }
         let retained = items
             .iter()
-            .find(|item| {
-                item.caption
-                    .as_ref()
-                    .is_some_and(|caption| !caption.is_empty())
-            })
+            .find(|item| item.caption.as_ref().is_some_and(|caption| !caption.is_empty()))
             .or_else(|| {
                 items.iter().find(|item| {
                     item.edited_name.as_ref().map_or_else(
@@ -257,10 +247,7 @@ mod tests {
         ];
         let groups = find_duplicates(1, &collections(), &files);
         assert_eq!(
-            groups
-                .iter()
-                .map(|group| group.item_size)
-                .collect::<Vec<_>>(),
+            groups.iter().map(|group| group.item_size).collect::<Vec<_>>(),
             vec![150, 90]
         );
         assert_eq!(groups[0].items.len(), 3);
@@ -286,11 +273,7 @@ mod tests {
         for _ in 0..files.len() {
             let groups = find_duplicates(1, &collections, &files);
             assert_eq!(groups.len(), 1);
-            let mut ids: Vec<_> = groups[0]
-                .items
-                .iter()
-                .map(|item| files[item.file_index].id)
-                .collect();
+            let mut ids: Vec<_> = groups[0].items.iter().map(|item| files[item.file_index].id).collect();
             ids.sort();
             assert_eq!(ids, vec![2, 3]);
             files.rotate_left(1);
@@ -343,37 +326,18 @@ mod tests {
 
     #[test]
     fn retention_ties_follow_input_order_and_empty_edits_do_not_win() {
-        let mut items = vec![
-            duplicate(1, &[11]),
-            duplicate(2, &[11]),
-            duplicate(3, &[11]),
-        ];
+        let mut items = vec![duplicate(1, &[11]), duplicate(2, &[11]), duplicate(3, &[11])];
         assert_eq!(plan_removal(&[vec![]]), RemovalPlan::default());
-        assert_eq!(
-            plan_removal(&[vec![duplicate(1, &[11])]]),
-            RemovalPlan::default()
-        );
+        assert_eq!(plan_removal(&[vec![duplicate(1, &[11])]]), RemovalPlan::default());
         items[1].edited_time = Some(123);
-        assert_eq!(
-            plan_removal(std::slice::from_ref(&items)).trash_ids,
-            vec![1, 3]
-        );
+        assert_eq!(plan_removal(std::slice::from_ref(&items)).trash_ids, vec![1, 3]);
         items[1].edited_name = Some(String::new());
-        assert_eq!(
-            plan_removal(std::slice::from_ref(&items)).trash_ids,
-            vec![2, 3]
-        );
+        assert_eq!(plan_removal(std::slice::from_ref(&items)).trash_ids, vec![2, 3]);
         items[1].caption = Some("first caption".into());
         items[2].caption = Some("second caption".into());
-        assert_eq!(
-            plan_removal(std::slice::from_ref(&items)).trash_ids,
-            vec![1, 3]
-        );
+        assert_eq!(plan_removal(std::slice::from_ref(&items)).trash_ids, vec![1, 3]);
         items[1].caption = Some(String::new());
-        assert_eq!(
-            plan_removal(std::slice::from_ref(&items)).trash_ids,
-            vec![1, 2]
-        );
+        assert_eq!(plan_removal(std::slice::from_ref(&items)).trash_ids, vec![1, 2]);
         assert!(plan_removal(&[items]).additions.is_empty());
     }
 
@@ -433,10 +397,7 @@ mod tests {
                         ids.retain(|id| !plan.trash_ids.contains(id));
                         assert_eq!(*ids, HashSet::from([2]));
                     }
-                    assert_eq!(
-                        memberships.keys().copied().collect::<HashSet<_>>(),
-                        expected_albums
-                    );
+                    assert_eq!(memberships.keys().copied().collect::<HashSet<_>>(), expected_albums);
                 }
             }
         }

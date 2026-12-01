@@ -17,7 +17,7 @@ use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     thread,
@@ -38,8 +38,8 @@ pub struct Config {
 
 impl Config {
     pub fn standard() -> Result<Self> {
-        let dirs = directories::ProjectDirs::from("io", "ente", "ente-rune")
-            .context("application directories unavailable")?;
+        let dirs =
+            directories::ProjectDirs::from("io", "ente", "ente-rune").context("application directories unavailable")?;
         Ok(Self {
             endpoint: "https://api.ente.io".into(),
             data_dir: dirs.data_local_dir().into(),
@@ -80,28 +80,20 @@ pub enum Command {
 #[derive(Debug)]
 pub enum Event {
     AuthChanged(AuthState),
-    SessionStorage {
-        file_fallback: bool,
-    },
+    SessionStorage { file_fallback: bool },
     SyncProgress(Counts),
     SyncDone(Counts),
     Timeline(Vec<File>),
-    ThumbnailReady {
-        id: i64,
-        generation: u64,
-        jpeg: Vec<u8>,
-    },
-    FullFileReady {
-        id: i64,
-        path: PathBuf,
-    },
-    Unsupported {
-        url: Option<String>,
-    },
-    Error {
-        operation: &'static str,
-        message: String,
-    },
+    ThumbnailReady { id: i64, generation: u64, jpeg: Vec<u8> },
+    FullFileReady { id: i64, path: PathBuf },
+    Unsupported { url: Option<String> },
+    Error { operation: &'static str, message: String },
+}
+
+/// Every store write is one SQLite transaction and every queue edit is a single call, so a
+/// panicked holder leaves nothing half-written: recover the guard instead of panicking again.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Clone)]
@@ -112,7 +104,7 @@ struct Events {
 }
 impl Events {
     fn push(&self, event: Event) {
-        let mut queue = self.queue.lock().unwrap();
+        let mut queue = lock(&self.queue);
         // Progress is replaceable; never accumulate one event per replica page.
         if matches!(&event, Event::SyncProgress(_)) {
             queue.retain(|e| !matches!(e, Event::SyncProgress(_)));
@@ -160,27 +152,19 @@ impl Engine {
         let generation = Arc::new(AtomicU64::new(0));
         let worker_events = events.clone();
         let worker_generation = generation.clone();
-        let thread = thread::Builder::new()
-            .name("ente-sync".into())
-            .spawn(move || {
-                let result = (|| -> Result<_> {
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .max_blocking_threads(2)
-                        .thread_name("ente-crypto")
-                        .build()?;
-                    runtime.block_on(run(
-                        config,
-                        receiver,
-                        stopped,
-                        worker_events.clone(),
-                        worker_generation,
-                    ))
-                })();
-                if let Err(error) = result {
-                    worker_events.error("engine", error);
-                }
-            })?;
+        let thread = thread::Builder::new().name("ente-sync".into()).spawn(move || {
+            let result = (|| -> Result<_> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .max_blocking_threads(2)
+                    .thread_name("ente-crypto")
+                    .build()?;
+                runtime.block_on(run(config, receiver, stopped, worker_events.clone(), worker_generation))
+            })();
+            if let Err(error) = result {
+                worker_events.error("engine", error);
+            }
+        })?;
         Ok(Self {
             commands,
             events,
@@ -199,8 +183,9 @@ impl Engine {
             .try_reserve()
             .map_err(|_| anyhow::anyhow!("engine command queue full or closed"))?;
         let generation = match &command {
-            Command::RequestThumbnails { generation, .. }
-            | Command::CancelThumbnails { generation } => Some(*generation),
+            Command::RequestThumbnails { generation, .. } | Command::CancelThumbnails { generation } => {
+                Some(*generation)
+            }
             _ => None,
         };
         if let Some(generation) = generation {
@@ -212,7 +197,7 @@ impl Engine {
     }
     pub fn drain_events(&self) -> Vec<Event> {
         let current = self.generation.load(Ordering::Acquire);
-        let events = drain_current(&mut self.events.queue.lock().unwrap(), current);
+        let events = drain_current(&mut lock(&self.events.queue), current);
         self.events.drained.notify_one();
         events
     }
@@ -222,9 +207,7 @@ impl Engine {
             let _ = stop.send(());
         }
         if let Some(thread) = self.thread.take() {
-            thread
-                .join()
-                .map_err(|_| anyhow::anyhow!("engine thread panicked"))?;
+            thread.join().map_err(|_| anyhow::anyhow!("engine thread panicked"))?;
         }
         Ok(())
     }
@@ -279,7 +262,7 @@ fn ensure_separate_dirs(data: &Path, cache: &Path) -> Result<()> {
 }
 
 fn clear_local(store: &Mutex<Store>, cache: &Path) -> Result<()> {
-    store.lock().unwrap().clear()?;
+    lock(store).clear()?;
     std::fs::remove_dir_all(cache)?;
     session::private_dir(cache)
 }
@@ -291,11 +274,11 @@ fn replica_owner(endpoint: &str, user_id: i64) -> String {
 /// Wipes a replica and thumbnail cache that belong to another endpoint or account (or to
 /// an unknown one, from before owners were recorded) before this session uses them.
 fn claim_replica(store: &Mutex<Store>, cache: &Path, owner: &str) -> Result<bool> {
-    if store.lock().unwrap().owner()?.as_deref() == Some(owner) {
+    if lock(store).owner()?.as_deref() == Some(owner) {
         return Ok(false);
     }
     clear_local(store, cache)?;
-    store.lock().unwrap().set_owner(owner)?;
+    lock(store).set_owner(owner)?;
     Ok(true)
 }
 
@@ -312,9 +295,7 @@ async fn run(
     media::clear_full_staging(&config.cache_dir)?;
     trim_cache(&config.cache_dir, config.thumbnail_cache_bytes)?;
     // Photos are scoped to a single account. Logout clears this replica before switching.
-    let store = Arc::new(Mutex::new(Store::open(
-        config.data_dir.join("replica.sqlite3"),
-    )?));
+    let store = Arc::new(Mutex::new(Store::open(config.data_dir.join("replica.sqlite3"))?));
     let vault = Arc::new(session::Vault::new(&config.data_dir, &config.endpoint)?);
     let loaded = {
         let vault = vault.clone();
@@ -356,7 +337,7 @@ async fn run(
     loop {
         pending.retain(|p| p.full || p.generation == generation.load(Ordering::Acquire));
         pending.sort_by_key(|p| std::cmp::Reverse(p.priority));
-        while jobs.len() < 8 && events.queue.lock().unwrap().len() < 48 {
+        while jobs.len() < 8 && lock(&events.queue).len() < 48 {
             let full_active = active.values().any(|(p, _)| p.full);
             let Some(p) = next_pending(&mut pending, full_active) else {
                 break;
@@ -372,7 +353,9 @@ async fn run(
                 let result = if p.full {
                     tokio::task::spawn_blocking(move || {
                         handle.block_on(async move {
-                            if *cancelled.borrow() {return Err(anyhow::anyhow!("full download cancelled"));}
+                            if *cancelled.borrow() {
+                                return Err(anyhow::anyhow!("full download cancelled"));
+                            }
                             tokio::select! {
                                 result=media::full_file(s,store,&cache,p.id)=>result,
                                 _=cancelled.changed()=>Err(anyhow::anyhow!("full download cancelled")),
@@ -432,10 +415,8 @@ async fn run(
                 let old_flow = flow.take();
                 // Upstream SRP/Argon execute synchronously within async methods.
                 // Run the whole flow operation on the bounded blocking pool.
-                let result = tokio::task::spawn_blocking(move || {
-                    handle.block_on(auth_command(c, old_flow, command))
-                })
-                .await?;
+                let result =
+                    tokio::task::spawn_blocking(move || handle.block_on(auth_command(c, old_flow, command))).await?;
                 match result {
                     (new_flow, Ok(step)) => {
                         flow = new_flow;
@@ -445,8 +426,7 @@ async fn run(
                             LoginStep::SecondFactor { totp, passkey } => AuthState::SecondFactor {
                                 totp,
                                 passkey_url: if passkey {
-                                    flow.as_ref()
-                                        .and_then(|f| f.passkey_url(&client, "ente://app").ok())
+                                    flow.as_ref().and_then(|f| f.passkey_url(&client, "ente://app").ok())
                                 } else {
                                     None
                                 },
@@ -456,10 +436,7 @@ async fn run(
                                 // decrypted cache are gone, so a restart never pairs them.
                                 let v = vault.clone();
                                 let saved = match clear_local(&store, &config.cache_dir) {
-                                    Ok(()) => {
-                                        tokio::task::spawn_blocking(move || v.save(&account))
-                                            .await?
-                                    }
+                                    Ok(()) => tokio::task::spawn_blocking(move || v.save(&account)).await?,
                                     Err(e) => Err(e.context("clear previous account data")),
                                 };
                                 match saved {
@@ -467,7 +444,7 @@ async fn run(
                                         let id = s.user_id;
                                         // Unrecorded owners are wiped on the next start.
                                         let owner = replica_owner(&config.endpoint, id);
-                                        if let Err(e) = store.lock().unwrap().set_owner(&owner) {
+                                        if let Err(e) = lock(&store).set_owner(&owner) {
                                             events.error("record replica owner", e);
                                         }
                                         session = Some(Arc::new(s));
@@ -528,7 +505,7 @@ async fn run(
                     events.error("timeline", "login required");
                     continue;
                 }
-                match store.lock().unwrap().timeline(limit.min(1000), offset) {
+                match lock(&store).timeline(limit.min(1000), offset) {
                     Ok(files) => events.push(Event::Timeline(files)),
                     Err(e) => events.error("timeline", e),
                 }
@@ -570,9 +547,7 @@ async fn run(
                     }
                 }
             }
-            Command::CancelThumbnails {
-                generation: requested,
-            } => {
+            Command::CancelThumbnails { generation: requested } => {
                 if requested != generation.load(Ordering::Acquire) {
                     continue;
                 }
@@ -614,7 +589,7 @@ async fn run(
                 active.clear();
                 full_stop.send_replace(false);
                 flow = None;
-                events.queue.lock().unwrap().clear();
+                lock(&events.queue).clear();
                 if let Some(s) = session.take() {
                     // Revoke server session, but always clear local state on network failure.
                     if let Err(e) = s
@@ -623,12 +598,12 @@ async fn run(
                         .json(&serde_json::json!({}))
                         .send()
                         .await
-                        .and_then(|r| r.error_for_status())
+                        .and_then(ente_core::http::Response::error_for_status)
                     {
                         events.error("revoke session", e);
                     }
                 }
-                if let Err(e) = store.lock().unwrap().clear() {
+                if let Err(e) = lock(&store).clear() {
                     events.error("logout replica", e);
                 }
                 if let Err(e) = std::fs::remove_dir_all(&config.cache_dir) {
@@ -704,11 +679,7 @@ fn finish_media(
 /// Publishing a full file releases the previous one: its undrained event is retracted
 /// before its file is deleted, so every delivered path exists until the next request.
 fn publish_full(events: &Events, cache: &Path, id: i64, path: PathBuf) {
-    events
-        .queue
-        .lock()
-        .unwrap()
-        .retain(|e| !matches!(e, Event::FullFileReady { .. }));
+    lock(&events.queue).retain(|e| !matches!(e, Event::FullFileReady { .. }));
     if let Err(e) = media::remove_full_except(cache, &path) {
         events.error("media", e);
     }
@@ -730,10 +701,7 @@ async fn auth_command(
         },
         command => match flow.as_mut() {
             Some(f) => match command {
-                Command::SubmitPassword(password) => f
-                    .submit_password(&client, &password)
-                    .await
-                    .map_err(Into::into),
+                Command::SubmitPassword(password) => f.submit_password(&client, &password).await.map_err(Into::into),
                 Command::SubmitEmailOtp(code) | Command::SubmitTotp(code) => {
                     f.submit_code(&client, &code).await.map_err(Into::into)
                 }
@@ -747,11 +715,10 @@ async fn auth_command(
 
 fn trim_cache(path: &std::path::Path, budget: u64) -> Result<()> {
     let mut entries = std::fs::read_dir(path)?
-        .filter_map(|e| e.ok())
+        .filter_map(std::result::Result::ok)
         .filter_map(|e| {
             let m = e.metadata().ok()?;
-            (e.path().extension()?.to_str()? == "jpg")
-                .then(|| (e.path(), m.len(), m.modified().ok()))
+            (e.path().extension()?.to_str()? == "jpg").then(|| (e.path(), m.len(), m.modified().ok()))
         })
         .collect::<Vec<_>>();
     let mut size: u64 = entries.iter().map(|e| e.1).sum();

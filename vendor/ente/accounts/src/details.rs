@@ -32,8 +32,7 @@ impl AccountDetails {
     }
 
     pub fn plan_storage(&self) -> i64 {
-        self.family()
-            .map_or(self.subscription.storage, |family| family.storage)
+        self.family().map_or(self.subscription.storage, |family| family.storage)
     }
 
     pub fn plan_expiry_time(&self) -> i64 {
@@ -42,9 +41,7 @@ impl AccountDetails {
     }
 
     pub fn family(&self) -> Option<&Family> {
-        self.family_data
-            .as_ref()
-            .filter(|family| !family.members.is_empty())
+        self.family_data.as_ref().filter(|family| !family.members.is_empty())
     }
 
     pub fn family_member(&self) -> Option<&Member> {
@@ -171,17 +168,12 @@ mod tests {
         let mut server = Server::new_async().await;
         let details = server
             .mock("GET", "/users/details/v2")
-            .match_query(mockito::Matcher::UrlEncoded(
-                "memoryCount".into(),
-                "true".into(),
-            ))
+            .match_query(mockito::Matcher::UrlEncoded("memoryCount".into(), "true".into()))
             .match_header("x-auth-token", "token")
             .with_body(
-                serde_json::to_string(
-                    &json!({"email": "alice@example.org", "usage": 1, "storageBonus": 0,
+                serde_json::to_string(&json!({"email": "alice@example.org", "usage": 1, "storageBonus": 0,
                 "subscription": {"productID": "free", "storage": GB, "expiryTime": 1,
-                    "originalTransactionID": "none", "paymentProvider": "", "attributes": {}}}),
-                )
+                    "originalTransactionID": "none", "paymentProvider": "", "attributes": {}}}))
                 .unwrap(),
             )
             .expect(1)

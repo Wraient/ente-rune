@@ -40,12 +40,7 @@ impl MlDb {
         self.read_all(sql, parameters, |row| Ok(row.get(0)?))
     }
 
-    pub(in crate::ml_db) fn read_grouped<
-        K: FromSql + Eq + Hash,
-        V: FromSql,
-        C: FromIterator<V>,
-        P: Params,
-    >(
+    pub(in crate::ml_db) fn read_grouped<K: FromSql + Eq + Hash, V: FromSql, C: FromIterator<V>, P: Params>(
         &self,
         sql: &str,
         parameters: P,
@@ -54,11 +49,7 @@ impl MlDb {
         Ok(group_into(rows))
     }
 
-    pub(in crate::ml_db) fn read_value<T: FromSql>(
-        &self,
-        sql: &str,
-        parameters: impl Params,
-    ) -> Result<T> {
+    pub(in crate::ml_db) fn read_value<T: FromSql>(&self, sql: &str, parameters: impl Params) -> Result<T> {
         self.db
             .read(|connection| {
                 connection
@@ -75,11 +66,7 @@ impl MlDb {
         map: impl FnOnce(&Row<'_>) -> db::Result<T>,
     ) -> Result<Option<T>> {
         self.db
-            .read(|connection| {
-                connection
-                    .prepare_cached(sql)?
-                    .query_optional(parameters, map)
-            })
+            .read(|connection| connection.prepare_cached(sql)?.query_optional(parameters, map))
             .map_err(Into::into)
     }
 
@@ -104,11 +91,7 @@ impl MlDb {
             .map_err(Into::into)
     }
 
-    pub(in crate::ml_db) fn execute_chunked_in<I: ToSql>(
-        &self,
-        sql: &str,
-        ids: &[I],
-    ) -> Result<()> {
+    pub(in crate::ml_db) fn execute_chunked_in<I: ToSql>(&self, sql: &str, ids: &[I]) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
@@ -123,10 +106,7 @@ impl MlDb {
             .map_err(Into::into)
     }
 
-    pub(in crate::ml_db) fn execute_statements<'a>(
-        &self,
-        statements: impl IntoIterator<Item = &'a str>,
-    ) -> Result<()> {
+    pub(in crate::ml_db) fn execute_statements<'a>(&self, statements: impl IntoIterator<Item = &'a str>) -> Result<()> {
         self.db
             .write_transaction(|transaction| {
                 for statement in statements {
@@ -177,9 +157,7 @@ pub(super) fn optional_parameter(value: &Option<impl ToSql>) -> Vec<&dyn ToSql> 
     value.iter().map(|value| value as &dyn ToSql).collect()
 }
 
-pub(super) fn group_into<K: Eq + Hash, V, C: FromIterator<V>>(
-    rows: impl IntoIterator<Item = (K, V)>,
-) -> HashMap<K, C> {
+pub(super) fn group_into<K: Eq + Hash, V, C: FromIterator<V>>(rows: impl IntoIterator<Item = (K, V)>) -> HashMap<K, C> {
     let mut groups: HashMap<K, Vec<V>> = HashMap::new();
     for (key, value) in rows {
         groups.entry(key).or_default().push(value);
@@ -213,13 +191,11 @@ mod tests {
     #[test]
     fn reader_queries_reject_writes() {
         let (_directory, db) = open();
-        db.execute("INSERT INTO items (id) VALUES (?)", [7])
-            .unwrap();
+        db.execute("INSERT INTO items (id) VALUES (?)", [7]).unwrap();
         let deleted: Result<Vec<i64>, _> = db.read_column("DELETE FROM items RETURNING id", ());
         assert!(deleted.is_err());
         assert_eq!(
-            db.read_column::<Vec<i64>, _, _>("SELECT id FROM items", ())
-                .unwrap(),
+            db.read_column::<Vec<i64>, _, _>("SELECT id FROM items", ()).unwrap(),
             [7]
         );
     }
@@ -231,23 +207,11 @@ mod tests {
             db.write_batch_atomic("INSERT INTO items (id) VALUES (?)", [[1], [2], [1]])
                 .is_err()
         );
+        assert_eq!(db.read_value::<i64>("SELECT COUNT(*) FROM items", ()).unwrap(), 0);
+        assert_eq!(db.execute("INSERT INTO items (id) VALUES (?)", [3]).unwrap(), 1);
+        assert_eq!(db.execute("DELETE FROM items WHERE id = ?", [4]).unwrap(), 0);
         assert_eq!(
-            db.read_value::<i64>("SELECT COUNT(*) FROM items", ())
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            db.execute("INSERT INTO items (id) VALUES (?)", [3])
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            db.execute("DELETE FROM items WHERE id = ?", [4]).unwrap(),
-            0
-        );
-        assert_eq!(
-            db.read_column::<Vec<i64>, _, _>("SELECT id FROM items", ())
-                .unwrap(),
+            db.read_column::<Vec<i64>, _, _>("SELECT id FROM items", ()).unwrap(),
             [3]
         );
     }
@@ -256,35 +220,21 @@ mod tests {
     fn statement_sequence_rolls_back_if_a_later_statement_fails() {
         let (_directory, db) = open();
         assert!(
-            db.execute_statements([
-                "INSERT INTO items VALUES (1)",
-                "INSERT INTO missing_table VALUES (2)",
-            ])
-            .is_err()
+            db.execute_statements(["INSERT INTO items VALUES (1)", "INSERT INTO missing_table VALUES (2)",])
+                .is_err()
         );
-        assert_eq!(
-            db.read_value::<i64>("SELECT COUNT(*) FROM items", ())
-                .unwrap(),
-            0
-        );
+        assert_eq!(db.read_value::<i64>("SELECT COUNT(*) FROM items", ()).unwrap(), 0);
     }
 
     #[test]
     fn chunked_delete_handles_empty_lists_and_rolls_back_on_failure() {
         let (_directory, db) = open();
         let ids: Vec<i64> = (0..10_001).collect();
-        db.write_batch_atomic(
-            "INSERT INTO items (id) VALUES (?)",
-            ids.iter().map(|id| [id]),
-        )
-        .unwrap();
+        db.write_batch_atomic("INSERT INTO items (id) VALUES (?)", ids.iter().map(|id| [id]))
+            .unwrap();
         db.execute_chunked_in::<i64>("DELETE FROM items WHERE id IN ({})", &[])
             .unwrap();
-        assert_eq!(
-            db.read_value::<i64>("SELECT COUNT(*) FROM items", ())
-                .unwrap(),
-            10_001
-        );
+        assert_eq!(db.read_value::<i64>("SELECT COUNT(*) FROM items", ()).unwrap(), 10_001);
         db.execute_statements(["CREATE TRIGGER reject_last_delete BEFORE DELETE ON items
              WHEN OLD.id = 10000 BEGIN SELECT RAISE(ABORT, 'cannot delete'); END"])
             .unwrap();
@@ -292,20 +242,11 @@ mod tests {
             db.execute_chunked_in("DELETE FROM items WHERE id IN ({})", &ids)
                 .is_err()
         );
-        assert_eq!(
-            db.read_value::<i64>("SELECT COUNT(*) FROM items", ())
-                .unwrap(),
-            10_001
-        );
-        db.execute_statements(["DROP TRIGGER reject_last_delete"])
-            .unwrap();
+        assert_eq!(db.read_value::<i64>("SELECT COUNT(*) FROM items", ()).unwrap(), 10_001);
+        db.execute_statements(["DROP TRIGGER reject_last_delete"]).unwrap();
         db.execute_chunked_in("DELETE FROM items WHERE id IN ({})", &ids)
             .unwrap();
-        assert_eq!(
-            db.read_value::<i64>("SELECT COUNT(*) FROM items", ())
-                .unwrap(),
-            0
-        );
+        assert_eq!(db.read_value::<i64>("SELECT COUNT(*) FROM items", ()).unwrap(), 0);
     }
 
     #[test]
@@ -319,11 +260,9 @@ mod tests {
         .unwrap();
         let ids: Vec<i64> = (0..=boundary + 1).collect();
         let by_chunk: Vec<i64> = db
-            .read_chunked_in(
-                "SELECT id FROM items WHERE id IN ({}) ORDER BY id DESC",
-                &ids,
-                |row| Ok(row.get(0)?),
-            )
+            .read_chunked_in("SELECT id FROM items WHERE id IN ({}) ORDER BY id DESC", &ids, |row| {
+                Ok(row.get(0)?)
+            })
             .unwrap();
         assert_eq!(by_chunk, [boundary - 1, 2, 1, boundary + 1, boundary]);
         let none: Vec<i64> = db
@@ -341,18 +280,11 @@ mod tests {
         let (_directory, db) = open();
         db.write_batch_atomic("INSERT INTO items (id) VALUES (?)", (1..=5).map(|id| [id]))
             .unwrap();
-        let by_parity: HashMap<i64, Vec<i64>> = db
-            .read_grouped("SELECT id % 2, id FROM items ORDER BY id", ())
-            .unwrap();
-        assert_eq!(
-            by_parity,
-            HashMap::from([(1, vec![1, 3, 5]), (0, vec![2, 4])])
-        );
+        let by_parity: HashMap<i64, Vec<i64>> =
+            db.read_grouped("SELECT id % 2, id FROM items ORDER BY id", ()).unwrap();
+        assert_eq!(by_parity, HashMap::from([(1, vec![1, 3, 5]), (0, vec![2, 4])]));
         let by_label: HashMap<String, HashSet<i64>> = db
-            .read_grouped(
-                "SELECT CASE WHEN id < 3 THEN 'low' ELSE 'high' END, id FROM items",
-                (),
-            )
+            .read_grouped("SELECT CASE WHEN id < 3 THEN 'low' ELSE 'high' END, id FROM items", ())
             .unwrap();
         assert_eq!(
             by_label,
@@ -361,9 +293,7 @@ mod tests {
                 ("high".to_string(), HashSet::from([3, 4, 5]))
             ])
         );
-        let empty: HashMap<i64, Vec<i64>> = db
-            .read_grouped("SELECT id, id FROM items WHERE id > 5", ())
-            .unwrap();
+        let empty: HashMap<i64, Vec<i64>> = db.read_grouped("SELECT id, id FROM items WHERE id > 5", ()).unwrap();
         assert!(empty.is_empty());
     }
 

@@ -145,15 +145,11 @@ struct Scale {
 
 impl Scale {
     const fn new(qualifies: f64, standout: f64) -> Self {
-        Self {
-            qualifies,
-            standout,
-        }
+        Self { qualifies, standout }
     }
 
     fn strength(&self, signal: f64) -> Option<f64> {
-        (signal >= self.qualifies)
-            .then(|| ((signal - self.qualifies) / (self.standout - self.qualifies)).min(1.0))
+        (signal >= self.qualifies).then(|| ((signal - self.qualifies) / (self.standout - self.qualifies)).min(1.0))
     }
 }
 
@@ -184,9 +180,7 @@ impl Reading {
     }
 
     fn score(&self) -> Option<f64> {
-        self.enough
-            .then(|| self.scale.strength(self.signal))
-            .flatten()
+        self.enough.then(|| self.scale.strength(self.signal)).flatten()
     }
 }
 
@@ -276,9 +270,7 @@ pub(in crate::rewind) fn badge_signals(
     busiest_dates.sort_unstable_by(|first, second| second.cmp(first));
     let dates = busiest_dates.len();
     busiest_dates.truncate(BUSIEST_DATES_SHOWN);
-    let classified = clip
-        .map(|clip| classified(&taken, clip))
-        .unwrap_or_default();
+    let classified = clip.map(|clip| classified(&taken, clip)).unwrap_or_default();
     BadgeSignals {
         badge: chosen(request, library, &taken, &readings).map(|badge| badge.id),
         readings: readings
@@ -302,14 +294,8 @@ pub(in crate::rewind) fn badge_signals(
             .iter()
             .filter(|file| file.file.file_type == RewindFileType::Video)
             .count(),
-        screenshots: library
-            .eligible()
-            .filter(|file| file.file.is_screenshot)
-            .count(),
-        located: taken
-            .iter()
-            .filter(|file| file.location().is_some())
-            .count(),
+        screenshots: library.eligible().filter(|file| file.file.is_screenshot).count(),
+        located: taken.iter().filter(|file| file.location().is_some()).count(),
         complete_months: library.complete_months(),
         taken_per_hour,
         taken_per_weekday,
@@ -387,10 +373,7 @@ fn readings(
         guest_star(taken),
         share(
             RewindBadge::ScreenshotCollector,
-            eligible
-                .iter()
-                .filter(|file| file.file.is_screenshot)
-                .count(),
+            eligible.iter().filter(|file| file.file.is_screenshot).count(),
             eligible.len(),
             SCREENSHOT_COLLECTOR,
             SCREENSHOT_COLLECTOR_MINIMUM,
@@ -412,11 +395,7 @@ fn readings(
     }
     if let Some(clip) = clip {
         let classified = classified(taken, clip);
-        readings.extend(
-            SUBJECT_BADGES
-                .iter()
-                .map(|badge| subject_share(badge, &classified)),
-        );
+        readings.extend(SUBJECT_BADGES.iter().map(|badge| subject_share(badge, &classified)));
         readings.extend([
             Some(hobby_hopper(&classified)),
             indoor_kid(&classified),
@@ -475,21 +454,10 @@ fn guest_star(taken: &[&YearFile<'_>]) -> Option<Reading> {
     ))
 }
 
-fn share(
-    id: RewindBadge,
-    matching: usize,
-    base: usize,
-    scale: Scale,
-    minimum: usize,
-) -> Option<Reading> {
+fn share(id: RewindBadge, matching: usize, base: usize, scale: Scale, minimum: usize) -> Option<Reading> {
     (base > 0).then(|| Reading {
         enough: matching >= minimum,
-        ..Reading::new(
-            id,
-            matching as f64 / base as f64,
-            scale,
-            Some(count(matching)),
-        )
+        ..Reading::new(id, matching as f64 / base as f64, scale, Some(count(matching)))
     })
 }
 
@@ -538,35 +506,14 @@ fn unpaid_photographer(taken: &[&YearFile<'_>]) -> Reading {
     )
 }
 
-fn share_of_hours(
-    id: RewindBadge,
-    taken: &[&YearFile<'_>],
-    hours: &[u32],
-    scale: Scale,
-) -> Option<Reading> {
-    let matching = taken
-        .iter()
-        .filter(|file| hours.contains(&file.hour))
-        .count();
-    share(id, matching, taken.len(), scale, 1).map(|reading| Reading {
-        value: None,
-        ..reading
-    })
+fn share_of_hours(id: RewindBadge, taken: &[&YearFile<'_>], hours: &[u32], scale: Scale) -> Option<Reading> {
+    let matching = taken.iter().filter(|file| hours.contains(&file.hour)).count();
+    share(id, matching, taken.len(), scale, 1).map(|reading| Reading { value: None, ..reading })
 }
 
 fn weekend_star(taken: &[&YearFile<'_>]) -> Option<Reading> {
-    let weekend = taken
-        .iter()
-        .filter(|file| WEEKEND_DAYS.contains(&file.weekday))
-        .count();
-    share(
-        RewindBadge::WeekendStar,
-        weekend,
-        taken.len(),
-        WEEKEND_STAR,
-        1,
-    )
-    .map(|reading| Reading {
+    let weekend = taken.iter().filter(|file| WEEKEND_DAYS.contains(&file.weekday)).count();
+    share(RewindBadge::WeekendStar, weekend, taken.len(), WEEKEND_STAR, 1).map(|reading| Reading {
         value: Some(percent(weekend, taken.len())),
         ..reading
     })
@@ -645,13 +592,7 @@ fn subject_share(badge: &SubjectBadge, classified: &Classified<'_, '_>) -> Optio
         .iter()
         .filter(|(_, similarities)| similarities.matches(badge.subject))
         .count();
-    share(
-        badge.id,
-        matching,
-        classified.len(),
-        badge.scale,
-        badge.minimum,
-    )
+    share(badge.id, matching, classified.len(), badge.scale, badge.minimum)
 }
 
 fn hobby_hopper(classified: &Classified<'_, '_>) -> Reading {
@@ -665,11 +606,7 @@ fn hobby_hopper(classified: &Classified<'_, '_>) -> Reading {
             let counts = HOBBIES.map(|subjects| {
                 in_quarter
                     .iter()
-                    .filter(|similarities| {
-                        subjects
-                            .iter()
-                            .any(|&subject| similarities.matches(subject))
-                    })
+                    .filter(|similarities| subjects.iter().any(|&subject| similarities.matches(subject)))
                     .count()
             });
             (0..HOBBIES.len())
@@ -678,43 +615,26 @@ fn hobby_hopper(classified: &Classified<'_, '_>) -> Reading {
                 .filter(|&hobby| counts[hobby] >= HOBBY_HOPPER_QUARTER_MINIMUM)
         })
         .collect();
-    Reading::new(
-        RewindBadge::HobbyHopper,
-        tops.len() as f64,
-        HOBBY_HOPPER,
-        None,
-    )
+    Reading::new(RewindBadge::HobbyHopper, tops.len() as f64, HOBBY_HOPPER, None)
 }
 
 fn indoors(classified: &Classified<'_, '_>) -> usize {
     classified
         .iter()
-        .filter(|(_, similarities)| {
-            similarities.subject(Subject::Indoors) > similarities.subject(Subject::Outdoors)
-        })
+        .filter(|(_, similarities)| similarities.subject(Subject::Indoors) > similarities.subject(Subject::Outdoors))
         .count()
 }
 
 fn indoor_kid(classified: &Classified<'_, '_>) -> Option<Reading> {
     let indoors = indoors(classified);
-    share(
-        RewindBadge::IndoorKid,
-        indoors,
-        classified.len(),
-        INDOOR_KID,
-        1,
-    )
-    .map(|reading| Reading {
+    share(RewindBadge::IndoorKid, indoors, classified.len(), INDOOR_KID, 1).map(|reading| Reading {
         enough: reading.enough && classified.len() >= INDOOR_KID_MINIMUM_CLASSIFIED,
         value: Some(percent(indoors, classified.len())),
         ..reading
     })
 }
 
-fn event_dates(
-    classified: &Classified<'_, '_>,
-    matches: impl Fn(&Similarities, Subject) -> bool,
-) -> usize {
+fn event_dates(classified: &Classified<'_, '_>, matches: impl Fn(&Similarities, Subject) -> bool) -> usize {
     let mut per_date: HashMap<i64, usize> = HashMap::new();
     for (file, similarities) in classified {
         if EVENTS.iter().any(|&subject| matches(similarities, subject)) {
@@ -729,12 +649,7 @@ fn event_dates(
 
 fn event_hopper(classified: &Classified<'_, '_>) -> Reading {
     let dates = event_dates(classified, Similarities::matches);
-    Reading::new(
-        RewindBadge::EventHopper,
-        dates as f64,
-        EVENT_HOPPER,
-        Some(count(dates)),
-    )
+    Reading::new(RewindBadge::EventHopper, dates as f64, EVENT_HOPPER, Some(count(dates)))
 }
 
 #[cfg(test)]
@@ -744,8 +659,7 @@ mod tests {
     use crate::rewind::clip::Subject;
     use crate::rewind::clip::tests::{clip_of, showing};
     use crate::rewind::fixtures::{
-        appear, daily_photos, located, micros, person, photo, photos_every, request, request_at,
-        store,
+        appear, daily_photos, located, micros, person, photo, photos_every, request, request_at, store,
     };
     use crate::rewind::input::{RewindFile, RewindFileType};
     use crate::rewind::library::Library;
@@ -793,9 +707,7 @@ mod tests {
         }
         let signals_request = request(with_history(files));
         let library = Library::of_year(&signals_request).unwrap();
-        let signals =
-            serde_json::to_value(badge_signals(&signals_request, &library, None, None, None))
-                .unwrap();
+        let signals = serde_json::to_value(badge_signals(&signals_request, &library, None, None, None)).unwrap();
 
         assert_eq!(signals["badge"], "LimitedEdition");
         assert_eq!(signals["taken"], 100);
@@ -830,10 +742,7 @@ mod tests {
     fn an_empty_year_has_no_badge_and_small_years_get_a_generic_one() {
         assert_eq!(badge_of(Vec::new()), None);
         assert_eq!(badge_of(with_history(Vec::new())), None);
-        assert_eq!(
-            badge_of(weekday_shots(1, 10, 1)),
-            generic(RewindBadge::OpeningCredits)
-        );
+        assert_eq!(badge_of(weekday_shots(1, 10, 1)), generic(RewindBadge::OpeningCredits));
         assert_eq!(
             badge_of(with_history(weekday_shots(1, 10, 1))),
             generic(RewindBadge::LimitedEdition)
@@ -870,16 +779,12 @@ mod tests {
         let mut files: Vec<RewindFile> = (0..400)
             .map(|position| {
                 let mut file = photo(1 + position, "2026-03-07T12:00:00");
-                file.creation_time =
-                    saturday + position / 80 * 7 * DAY + position % 80 * 60_000_000;
+                file.creation_time = saturday + position / 80 * 7 * DAY + position % 80 * 60_000_000;
                 file
             })
             .collect();
         files.extend(weekday_shots(1000, 10, 5));
-        assert_eq!(
-            badge_of(with_history(files)),
-            generic(RewindBadge::GuestStar)
-        );
+        assert_eq!(badge_of(with_history(files)), generic(RewindBadge::GuestStar));
     }
 
     #[test]
@@ -889,10 +794,7 @@ mod tests {
             file.creation_time += 11 * HOUR;
             file.shared_album_ids = vec![position as i64 / 5];
         }
-        assert_eq!(
-            badge_of(with_history(files.clone())),
-            generic(RewindBadge::NightOwl)
-        );
+        assert_eq!(badge_of(with_history(files.clone())), generic(RewindBadge::NightOwl));
 
         for file in files.iter_mut().skip(30) {
             file.creation_time -= 11 * HOUR;
@@ -976,10 +878,7 @@ mod tests {
         for file in files.iter_mut().take(30) {
             file.is_junk = true;
         }
-        assert_eq!(
-            badge_of(with_history(files)),
-            generic(RewindBadge::LimitedEdition)
-        );
+        assert_eq!(badge_of(with_history(files)), generic(RewindBadge::LimitedEdition));
     }
 
     #[test]
@@ -1000,10 +899,7 @@ mod tests {
             .into_iter()
             .filter(|file| !quiet.contains(&file.creation_time))
             .collect();
-        assert_eq!(
-            badge_of(with_history(quiet_june)),
-            generic(RewindBadge::MixedBag)
-        );
+        assert_eq!(badge_of(with_history(quiet_june)), generic(RewindBadge::MixedBag));
     }
 
     #[test]
@@ -1059,8 +955,7 @@ mod tests {
                     for shot in 0..3 {
                         let id = 1000 + trip * 10 + day * 3 + shot;
                         let mut file = located(photo(id, "2026-06-06T12:00:00"), 48.85, 2.35);
-                        file.creation_time =
-                            first_trip + (trip * 14 + day) * DAY + shot * 60_000_000;
+                        file.creation_time = first_trip + (trip * 14 + day) * DAY + shot * 60_000_000;
                         files.push(file);
                     }
                 }

@@ -23,14 +23,12 @@ use std::time::Instant;
 
 pub use calendar::LocalDate;
 pub use input::{
-    CachedTrip, CityLookup, ClipVectors, MemoriesRequest, MemoryFile, MemoryPerson, MlInputs,
-    PeopleInputs, Period, ShownClipMemory, ShownPerson, ShownSpecial, ShownTrip, TripDetection,
-    UnnamedCluster,
+    CachedTrip, CityLookup, ClipVectors, MemoriesRequest, MemoryFile, MemoryPerson, MlInputs, PeopleInputs, Period,
+    ShownClipMemory, ShownPerson, ShownSpecial, ShownTrip, TripDetection, UnnamedCluster,
 };
 pub use output::{
-    BaseLocation, BaseMemory, Birthday, ClipMemoryType, Memory, MemoryBoundary, MemoryKind, OneDay,
-    PeopleActivity, PeopleMemory, PeopleMemoryType, SmartMemories, Special, SpecialFormat,
-    ThenAndNow, TimeMemory, TripMemory,
+    BaseLocation, BaseMemory, Birthday, ClipMemoryType, Memory, MemoryBoundary, MemoryKind, OneDay, PeopleActivity,
+    PeopleMemory, PeopleMemoryType, SmartMemories, Special, SpecialFormat, ThenAndNow, TimeMemory, TripMemory,
 };
 pub use store::compute_smart_memories_from_store;
 
@@ -58,8 +56,7 @@ pub fn compute_smart_memories(
     cities: Option<&dyn CityLookup>,
 ) -> Result<SmartMemories> {
     let photos = photo::prepare(&request.files);
-    let excluded_collection_ids: HashSet<i64> =
-        request.excluded_collection_ids.iter().copied().collect();
+    let excluded_collection_ids: HashSet<i64> = request.excluded_collection_ids.iter().copied().collect();
     let located = geo::located(&photos);
     let places = Places::new(&located, cities);
     let analysis = periods
@@ -91,42 +88,22 @@ pub fn compute_smart_memories(
     let mut special_selector = Selector::new(photo_signals, request.seed ^ SPECIALS_SEED);
     let mut period_memories = Vec::with_capacity(periods.len());
     for &period in periods {
-        let mut memories =
-            on_this_day::memories(&photos, period, &excluded_collection_ids, &mut selector);
+        let mut memories = on_this_day::memories(&photos, period, &excluded_collection_ids, &mut selector);
         let special_position = memories.len();
         if let Some(people) = &people {
             memories.extend(people.memories(period, &mut selector)?);
         }
         if let Some(analysis) = &analysis {
-            let trip_memories = trips::memories(
-                analysis,
-                &trip_history,
-                period,
-                request,
-                &places,
-                &mut selector,
-            )?;
+            let trip_memories = trips::memories(analysis, &trip_history, period, request, &places, &mut selector)?;
             trip_history.record(&trip_memories);
             memories.extend(trip_memories);
         }
         if let Some(signals) = &signals {
-            let clip_memories = clip::memories(
-                &photos,
-                period,
-                request,
-                &clip_history,
-                signals,
-                &mut selector,
-            )?;
+            let clip_memories = clip::memories(&photos, period, request, &clip_history, signals, &mut selector)?;
             clip_history.record(&clip_memories);
             memories.extend(clip_memories);
         }
-        let time_memories = time::memories(
-            &unused_photos(&photos, &memories),
-            &photos,
-            period,
-            &mut selector,
-        )?;
+        let time_memories = time::memories(&unused_photos(&photos, &memories), &photos, period, &mut selector)?;
         memories.extend(time_memories);
         let filler_memories = filler::memories(&unused_photos(&photos, &memories), period);
         memories.extend(filler_memories);
@@ -135,12 +112,8 @@ pub fn compute_smart_memories(
             if let Some(analysis) = &analysis {
                 shown_elsewhere.extend(trips::photos_on_screen(analysis, &trip_history, period));
             }
-            let special_memories = specials.memories(
-                period,
-                &special_history,
-                &shown_elsewhere,
-                &mut special_selector,
-            )?;
+            let special_memories =
+                specials.memories(period, &special_history, &shown_elsewhere, &mut special_selector)?;
             memories.splice(special_position..special_position, special_memories);
         }
         period_memories.push(memories);
@@ -171,15 +144,13 @@ pub fn compute_simple_memories(request: &MemoriesRequest, period: Period) -> Vec
         request.seed
     );
     let photos = photo::prepare(&request.files);
-    let excluded_collection_ids: HashSet<i64> =
-        request.excluded_collection_ids.iter().copied().collect();
+    let excluded_collection_ids: HashSet<i64> = request.excluded_collection_ids.iter().copied().collect();
     let mut selector = Selector::new(None, request.seed);
-    let mut memories: Vec<Memory> =
-        on_this_day::memories(&photos, period, &excluded_collection_ids, &mut selector)
-            .into_iter()
-            .take(1)
-            .filter(|memory| memory.is_shown_at(period))
-            .collect();
+    let mut memories: Vec<Memory> = on_this_day::memories(&photos, period, &excluded_collection_ids, &mut selector)
+        .into_iter()
+        .take(1)
+        .filter(|memory| memory.is_shown_at(period))
+        .collect();
     let filler_memories = filler::memories(&unused_photos(&photos, &memories), period);
     memories.extend(filler_memories);
     memories
@@ -216,15 +187,9 @@ fn used_file_ids(memories: &[Memory]) -> HashSet<i64> {
         .collect()
 }
 
-fn unused_photos<'p>(
-    photos: impl IntoIterator<Item = &'p Photo>,
-    memories: &[Memory],
-) -> Vec<&'p Photo> {
+fn unused_photos<'p>(photos: impl IntoIterator<Item = &'p Photo>, memories: &[Memory]) -> Vec<&'p Photo> {
     let used = used_file_ids(memories);
-    photos
-        .into_iter()
-        .filter(|photo| !used.contains(&photo.id))
-        .collect()
+    photos.into_iter().filter(|photo| !used.contains(&photo.id)).collect()
 }
 
 #[cfg(test)]
@@ -233,8 +198,8 @@ mod tests {
     use ente_location::Coordinate;
 
     use super::{
-        MemoriesRequest, Memory, MemoryFile, MemoryKind, Period, TimeMemory,
-        compute_simple_memories, compute_smart_memories,
+        MemoriesRequest, Memory, MemoryFile, MemoryKind, Period, TimeMemory, compute_simple_memories,
+        compute_smart_memories,
     };
 
     pub(super) fn micros(date_time: &str) -> i64 {
@@ -255,11 +220,7 @@ mod tests {
         }
     }
 
-    pub(super) fn located_file(
-        id: i64,
-        creation_time: i64,
-        (latitude, longitude): (f64, f64),
-    ) -> MemoryFile {
+    pub(super) fn located_file(id: i64, creation_time: i64, (latitude, longitude): (f64, f64)) -> MemoryFile {
         MemoryFile {
             creation_time,
             location: Some(Coordinate::new(latitude, longitude)),
@@ -351,14 +312,8 @@ mod tests {
                 }),
             ]
         );
-        assert_eq!(
-            next[0].first_date_to_show,
-            super::LocalDate::new(2026, 11, 1).into()
-        );
-        assert_eq!(
-            next[0].last_date_to_show,
-            super::LocalDate::new(2026, 12, 1).into()
-        );
+        assert_eq!(next[0].first_date_to_show, super::LocalDate::new(2026, 11, 1).into());
+        assert_eq!(next[0].last_date_to_show, super::LocalDate::new(2026, 12, 1).into());
     }
 
     #[test]
@@ -372,10 +327,7 @@ mod tests {
         let day_before = compute_simple_memories(&request(), period("2026-10-29T09:00:00"));
         assert_eq!(
             kinds(&day_before),
-            [
-                MemoryKind::Filler { years_ago: 3 },
-                MemoryKind::Filler { years_ago: 5 },
-            ]
+            [MemoryKind::Filler { years_ago: 3 }, MemoryKind::Filler { years_ago: 5 },]
         );
     }
 
@@ -383,12 +335,7 @@ mod tests {
     fn memories_hold_at_most_one_hundred_photos() {
         let request = MemoriesRequest {
             files: (0..150)
-                .map(|index| {
-                    file(
-                        index,
-                        &format!("2020-10-29T{:02}:{:02}:00", index / 60, index % 60),
-                    )
-                })
+                .map(|index| file(index, &format!("2020-10-29T{:02}:{:02}:00", index / 60, index % 60)))
                 .collect(),
             ..MemoriesRequest::default()
         };

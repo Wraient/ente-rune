@@ -1,3 +1,4 @@
+use crate::lock;
 use crate::session::Client;
 use crate::{Event, Events};
 use anyhow::Result;
@@ -6,7 +7,7 @@ use ente_store::{Collection, File, FileChange, Store, TrashChange};
 use std::sync::{Arc, Mutex};
 
 pub async fn sync(session: Arc<Client>, store: Arc<Mutex<Store>>, events: &Events) -> Result<()> {
-    let mut cursor = store.lock().unwrap().cursor("collections")?;
+    let mut cursor = lock(&store).cursor("collections")?;
     loop {
         let page = client::diff(&session, cursor).await?;
         let next = page.cursor;
@@ -20,12 +21,7 @@ pub async fn sync(session: Arc<Client>, store: Arc<Mutex<Store>>, events: &Event
                         return Ok((id, None));
                     }
                     let (key, documents) = ente_photos::collections::decrypt(&remote, &session)?;
-                    let c = ente_photos::collections::interpret(
-                        &remote,
-                        &key,
-                        &documents,
-                        session.user_id,
-                    )?;
+                    let c = ente_photos::collections::interpret(&remote, &key, &documents, session.user_id)?;
                     Ok((
                         id,
                         Some(Collection {
@@ -40,21 +36,18 @@ pub async fn sync(session: Arc<Client>, store: Arc<Mutex<Store>>, events: &Event
                 .collect::<Result<Vec<_>>>()
         })
         .await??;
-        store.lock().unwrap().apply_collections(&changes, next)?;
-        events.push(Event::SyncProgress(store.lock().unwrap().counts()?));
+        lock(&store).apply_collections(&changes, next)?;
+        events.push(Event::SyncProgress(lock(&store).counts()?));
         if next <= cursor {
             break;
         }
         cursor = next;
     }
-    let collections = store.lock().unwrap().collections()?;
+    let collections = lock(&store).collections()?;
     for collection in collections {
         let remote: client::Collection = serde_json::from_str(&collection.remote_json)?;
         let key = Arc::new(remote.open_key(&session)?);
-        let mut cursor = store
-            .lock()
-            .unwrap()
-            .cursor(&format!("files:{}", collection.id))?;
+        let mut cursor = lock(&store).cursor(&format!("files:{}", collection.id))?;
         loop {
             let page = client::files_diff(&session, collection.id, cursor).await?;
             let next = page.cursor;
@@ -71,8 +64,7 @@ pub async fn sync(session: Arc<Client>, store: Arc<Mutex<Store>>, events: &Event
                             None
                         } else {
                             let (key, documents) = ente_photos::files::decrypt(&remote, &key)?;
-                            let f =
-                                ente_photos::files::interpret(&remote, &key, &documents, user_id)?;
+                            let f = ente_photos::files::interpret(&remote, &key, &documents, user_id)?;
                             Some(File {
                                 id,
                                 title: f.name,
@@ -83,27 +75,20 @@ pub async fn sync(session: Arc<Client>, store: Arc<Mutex<Store>>, events: &Event
                                 visibility: f.visibility.map_or("visible", |v| v.name()).into(),
                             })
                         };
-                        Ok(FileChange {
-                            id,
-                            file,
-                            remote_json,
-                        })
+                        Ok(FileChange { id, file, remote_json })
                     })
                     .collect::<Result<Vec<_>>>()
             })
             .await??;
-            store
-                .lock()
-                .unwrap()
-                .apply_files(collection.id, &changes, next)?;
-            events.push(Event::SyncProgress(store.lock().unwrap().counts()?));
+            lock(&store).apply_files(collection.id, &changes, next)?;
+            events.push(Event::SyncProgress(lock(&store).counts()?));
             cursor = next;
             if !more {
                 break;
             }
         }
     }
-    let mut cursor = store.lock().unwrap().cursor("trash")?;
+    let mut cursor = lock(&store).cursor("trash")?;
     loop {
         let page = client::trash_diff(&session, cursor).await?;
         let changes = page
@@ -118,12 +103,12 @@ pub async fn sync(session: Arc<Client>, store: Arc<Mutex<Store>>, events: &Event
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        store.lock().unwrap().apply_trash(&changes, page.cursor)?;
+        lock(&store).apply_trash(&changes, page.cursor)?;
         cursor = page.cursor;
         if !page.has_more {
             break;
         }
     }
-    events.push(Event::SyncDone(store.lock().unwrap().counts()?));
+    events.push(Event::SyncDone(lock(&store).counts()?));
     Ok(())
 }

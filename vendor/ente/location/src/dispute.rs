@@ -93,10 +93,7 @@ impl DisputeIndex {
         })
     }
 
-    pub(crate) fn lookup_prepared(
-        &self,
-        location: PreparedCell,
-    ) -> crate::Result<Vec<DisputeMatch<'_>>> {
+    pub(crate) fn lookup_prepared(&self, location: PreparedCell) -> crate::Result<Vec<DisputeMatch<'_>>> {
         Ok(self
             .geometry
             .lookup_prepared(location)?
@@ -139,11 +136,7 @@ impl<'a> DisputeMatch<'a> {
     }
 
     fn source_default(self) -> Option<CountryCode> {
-        decode_optional_country(
-            &self.index.bytes,
-            self.index.layout,
-            self.record().default_country,
-        )
+        decode_optional_country(&self.index.bytes, self.index.layout, self.record().default_country)
     }
 
     pub fn possible_countries(self) -> impl ExactSizeIterator<Item = CountryCode> + 'a {
@@ -160,14 +153,9 @@ impl<'a> DisputeMatch<'a> {
             CountryView::SourceDefault => self.source_default(),
             CountryView::Region(region) => {
                 if let Some(worldview) = self.index.worldview_index(region) {
-                    let assignment = self.index.layout.assignments
-                        + self.territory * self.index.layout.worldview_count
-                        + worldview;
-                    decode_optional_country(
-                        &self.index.bytes,
-                        self.index.layout,
-                        self.index.bytes[assignment],
-                    )
+                    let assignment =
+                        self.index.layout.assignments + self.territory * self.index.layout.worldview_count + worldview;
+                    decode_optional_country(&self.index.bytes, self.index.layout, self.index.bytes[assignment])
                 } else if self.possible_countries().any(|country| country == region) {
                     Some(region)
                 } else {
@@ -222,14 +210,9 @@ fn validate(bytes: &[u8]) -> crate::Result<Layout> {
     }
     let version = read_u16(bytes, 4)?;
     if version != VERSION {
-        return Err(Error::invalid(
-            SECTION,
-            format!("unsupported format version {version}"),
-        ));
+        return Err(Error::invalid(SECTION, format!("unsupported format version {version}")));
     }
-    if usize::from(read_u16(bytes, 6)?) != HEADER_LEN
-        || usize::from(read_u16(bytes, 14)?) != TERRITORY_LEN
-    {
+    if usize::from(read_u16(bytes, 6)?) != HEADER_LEN || usize::from(read_u16(bytes, 14)?) != TERRITORY_LEN {
         return Err(invalid("unexpected header or territory length"));
     }
     if bytes[48..HEADER_LEN].iter().any(|&byte| byte != 0) {
@@ -259,18 +242,15 @@ fn validate_layout(bytes: &[u8], layout: Layout, declared_length: usize) -> crat
     {
         return Err(invalid("invalid catalog counts"));
     }
-    let countries = range(layout.countries, layout.country_count, 2)
-        .ok_or(invalid("country table overflow"))?;
-    let worldviews = range(layout.worldviews, layout.worldview_count, 1)
-        .ok_or(invalid("worldview table overflow"))?;
-    let territories = range(layout.territories, layout.territory_count, TERRITORY_LEN)
-        .ok_or(invalid("territory table overflow"))?;
+    let countries = range(layout.countries, layout.country_count, 2).ok_or(invalid("country table overflow"))?;
+    let worldviews = range(layout.worldviews, layout.worldview_count, 1).ok_or(invalid("worldview table overflow"))?;
+    let territories =
+        range(layout.territories, layout.territory_count, TERRITORY_LEN).ok_or(invalid("territory table overflow"))?;
     let assignment_count = layout
         .territory_count
         .checked_mul(layout.worldview_count)
         .ok_or(invalid("assignment table overflow"))?;
-    let assignments = range(layout.assignments, assignment_count, 1)
-        .ok_or(invalid("assignment table overflow"))?;
+    let assignments = range(layout.assignments, assignment_count, 1).ok_or(invalid("assignment table overflow"))?;
     if layout.countries != HEADER_LEN
         || layout.worldviews != countries.end
         || layout.territories != worldviews.end
@@ -328,9 +308,7 @@ fn validate_layout(bytes: &[u8], layout: Layout, declared_length: usize) -> crat
         if candidate_end > candidate_length {
             return Err(invalid("candidate range exceeds table"));
         }
-        for &country in
-            &bytes[layout.candidates + candidate_start..layout.candidates + candidate_end]
-        {
+        for &country in &bytes[layout.candidates + candidate_start..layout.candidates + candidate_end] {
             validate_country(country, layout.country_count)?;
         }
         for &country in &bytes[layout.assignments + territory * layout.worldview_count
@@ -344,13 +322,7 @@ fn validate_layout(bytes: &[u8], layout: Layout, declared_length: usize) -> crat
         if name_length == 0 {
             return Err(invalid("empty territory name"));
         }
-        validate_string(
-            bytes,
-            layout.strings,
-            string_length,
-            name_start,
-            name_length,
-        )?;
+        validate_string(bytes, layout.strings, string_length, name_start, name_length)?;
         if bytes[offset + 11] != 0 {
             return Err(invalid("nonzero reserved territory byte"));
         }
@@ -358,11 +330,7 @@ fn validate_layout(bytes: &[u8], layout: Layout, declared_length: usize) -> crat
     Ok(())
 }
 
-fn validate_geometry(
-    geometry: &CountryGeometry,
-    bytes: &[u8],
-    layout: Layout,
-) -> crate::Result<()> {
+fn validate_geometry(geometry: &CountryGeometry, bytes: &[u8], layout: Layout) -> crate::Result<()> {
     if geometry.columns() != 360
         || geometry.rows() != 180
         || geometry.country_count() != layout.territory_count
@@ -382,9 +350,7 @@ fn validate_string(
     start: usize,
     length: usize,
 ) -> crate::Result<()> {
-    let end = start
-        .checked_add(length)
-        .ok_or(invalid("string range overflow"))?;
+    let end = start.checked_add(length).ok_or(invalid("string range overflow"))?;
     if end > string_length {
         return Err(invalid("string exceeds string table"));
     }

@@ -29,11 +29,7 @@ impl<'m> Signals<'m> {
         })
     }
 
-    pub(super) fn matches(
-        &self,
-        embedding: &TextEmbedding,
-        min_similarity: f32,
-    ) -> Result<Vec<(i64, f32)>> {
+    pub(super) fn matches(&self, embedding: &TextEmbedding, min_similarity: f32) -> Result<Vec<(i64, f32)>> {
         self.clip.matches(&query(embedding), min_similarity)
     }
 
@@ -60,8 +56,7 @@ impl PhotoSignals for Signals<'_> {
         self.load_unit_vector(file_id)?;
         self.load_unit_vector(other_file_id)?;
         let unit_vectors = self.unit_vectors.borrow();
-        let (Some(Some(vector)), Some(Some(other))) =
-            (unit_vectors.get(&file_id), unit_vectors.get(&other_file_id))
+        let (Some(Some(vector)), Some(Some(other))) = (unit_vectors.get(&file_id), unit_vectors.get(&other_file_id))
         else {
             return Ok(None);
         };

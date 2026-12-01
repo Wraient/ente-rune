@@ -94,11 +94,7 @@ pub(super) fn analyze<'p>(members: &[Located<'p>], now: i64, places: &Places) ->
     let mut trips = Vec::new();
     for block in segment_away_from_bases(members, &bases) {
         let clusters = merge_chained_clusters(cluster_by_location(block, TRIP_CLUSTER_RADIUS_KM));
-        trips.extend(
-            clusters
-                .into_iter()
-                .filter_map(|cluster| valid_trip(cluster, &bases)),
-        );
+        trips.extend(clusters.into_iter().filter_map(|cluster| valid_trip(cluster, &bases)));
     }
     let mut trips = merge_nearby_trips(trips);
     for trip in &mut trips {
@@ -114,10 +110,8 @@ fn valid_trip<'p>(cluster: Cluster<'p>, bases: &[Base]) -> Option<Trip<'p>> {
     let first = members.first()?.photo;
     let last = members.last()?.photo;
     let span_days = (last.creation_time - first.creation_time) / MICROS_PER_DAY;
-    (members.len() >= MIN_TRIP_PHOTOS
-        && span_days >= MIN_TRIP_DAYS
-        && !is_near_any_base(location, bases))
-    .then(|| Trip::new(members.clone(), members, location, first, last))
+    (members.len() >= MIN_TRIP_PHOTOS && span_days >= MIN_TRIP_DAYS && !is_near_any_base(location, bases))
+        .then(|| Trip::new(members.clone(), members, location, first, last))
 }
 
 fn is_near_any_base(location: Coordinate, bases: &[Base]) -> bool {
@@ -136,8 +130,7 @@ fn segment_away_from_bases<'p>(members: &[Located<'p>], bases: &[Base]) -> Vec<V
             continue;
         }
         if let Some(previous) = block.last() {
-            let gap_days =
-                (member.photo.creation_time - previous.photo.creation_time) / MICROS_PER_DAY;
+            let gap_days = (member.photo.creation_time - previous.photo.creation_time) / MICROS_PER_DAY;
             if gap_days > MAX_TEMPORAL_GAP_DAYS || returned_to_base {
                 blocks.push(mem::take(&mut block));
             }
@@ -180,9 +173,7 @@ fn merge_chained_clusters(clusters: Vec<Cluster<'_>>) -> Vec<Cluster<'_>> {
     for next in chainable {
         let gap_days = (next.first_creation_time() - current.last_creation_time()) / MICROS_PER_DAY;
         let span_days = (next.last_creation_time().max(current.last_creation_time())
-            - next
-                .first_creation_time()
-                .min(current.first_creation_time()))
+            - next.first_creation_time().min(current.first_creation_time()))
             / MICROS_PER_DAY;
         if current.center.distance_km(next.center) <= CHAIN_HOP_DISTANCE_KM
             && gap_days <= MERGE_WINDOW_DAYS
@@ -213,12 +204,8 @@ fn merge_nearby_trips(mut trips: Vec<Trip<'_>>) -> Vec<Trip<'_>> {
 }
 
 fn combined<'p>(other: Trip<'p>, trip: Trip<'p>) -> Trip<'p> {
-    let first = cmp::min_by_key(other.first, trip.first, |photo| {
-        (photo.creation_time, photo.id)
-    });
-    let last = cmp::max_by_key(other.last, trip.last, |photo| {
-        (photo.creation_time, photo.id)
-    });
+    let first = cmp::min_by_key(other.first, trip.first, |photo| (photo.creation_time, photo.id));
+    let last = cmp::max_by_key(other.last, trip.last, |photo| (photo.creation_time, photo.id));
     let mut members = other.members;
     members.extend(trip.members);
     let mut capped_members = other.capped_members;
@@ -244,9 +231,8 @@ mod tests {
     use crate::memories::calendar::MICROS_PER_DAY;
     use crate::memories::tests::{located_file, micros, period};
     use crate::memories::{
-        BaseMemory, CachedTrip, CityLookup, MemoriesRequest, Memory, MemoryFile, MemoryKind,
-        ShownTrip, SmartMemories, TripDetection, TripMemory, compute_all_trip_memories,
-        compute_smart_memories,
+        BaseMemory, CachedTrip, CityLookup, MemoriesRequest, Memory, MemoryFile, MemoryKind, ShownTrip, SmartMemories,
+        TripDetection, TripMemory, compute_all_trip_memories, compute_smart_memories,
     };
 
     const AMSTERDAM: (f64, f64) = (52.37, 4.90);
@@ -266,28 +252,24 @@ mod tests {
             self.0
                 .iter()
                 .enumerate()
-                .map(
-                    |(index, &(name, country, (latitude, longitude)))| CityMatch {
-                        city: City {
-                            point_index: index as u32,
-                            source_id: index as u32,
-                            name: name.to_owned(),
-                            country_name: country.to_owned(),
-                            country_code: CountryCode::from_bytes(*b"FR").unwrap(),
-                            latitude,
-                            longitude,
-                            rank: 0,
-                        },
-                        coordinate_indices: coordinates
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, coordinate)| {
-                                coordinate.distance_km(Coordinate::new(latitude, longitude)) < 30.0
-                            })
-                            .map(|(position, _)| position as u32)
-                            .collect(),
+                .map(|(index, &(name, country, (latitude, longitude)))| CityMatch {
+                    city: City {
+                        point_index: index as u32,
+                        source_id: index as u32,
+                        name: name.to_owned(),
+                        country_name: country.to_owned(),
+                        country_code: CountryCode::from_bytes(*b"FR").unwrap(),
+                        latitude,
+                        longitude,
+                        rank: 0,
                     },
-                )
+                    coordinate_indices: coordinates
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, coordinate)| coordinate.distance_km(Coordinate::new(latitude, longitude)) < 30.0)
+                        .map(|(position, _)| position as u32)
+                        .collect(),
+                })
                 .filter(|group| !group.coordinate_indices.is_empty())
                 .collect()
         }
@@ -337,19 +319,9 @@ mod tests {
             .collect()
     }
 
-    fn compute(
-        request: &MemoriesRequest,
-        periods: &[&str],
-        cities: Option<&Cities>,
-    ) -> SmartMemories {
+    fn compute(request: &MemoriesRequest, periods: &[&str], cities: Option<&Cities>) -> SmartMemories {
         let periods: Vec<_> = periods.iter().map(|now| period(now)).collect();
-        compute_smart_memories(
-            request,
-            &periods,
-            None,
-            cities.map(|cities| cities as &dyn CityLookup),
-        )
-        .unwrap()
+        compute_smart_memories(request, &periods, None, cities.map(|cities| cities as &dyn CityLookup)).unwrap()
     }
 
     fn legacy(request: &MemoriesRequest, cities: Option<&Cities>) -> Vec<Memory> {
@@ -372,10 +344,7 @@ mod tests {
     }
 
     fn trip_keys(memories: &[Memory]) -> Vec<&str> {
-        trips(memories)
-            .into_iter()
-            .map(|trip| trip.key.as_str())
-            .collect()
+        trips(memories).into_iter().map(|trip| trip.key.as_str()).collect()
     }
 
     const PARIS_KEY: &str = "trip_48.86_2.35_20157_20161";
@@ -436,10 +405,7 @@ mod tests {
             last_date_to_show: micros(NOW) + 8 * MICROS_PER_DAY,
         }];
         request.shown_trips = vec![shown(Some(PARIS_KEY), PARIS, 30)];
-        assert_eq!(
-            trip_keys(&compute(&request, &[NOW], None).periods[0]),
-            [LISBON_KEY]
-        );
+        assert_eq!(trip_keys(&compute(&request, &[NOW], None).periods[0]), [LISBON_KEY]);
 
         request.shown_trips.push(shown(None, LISBON, 10));
         assert!(trip_keys(&compute(&request, &[NOW], None).periods[0]).is_empty());
@@ -447,10 +413,7 @@ mod tests {
         request.local_gallery_mode = true;
         request.cached_trips.clear();
         request.shown_trips.push(shown(Some(ROME_KEY), ROME, 5));
-        assert_eq!(
-            trip_keys(&compute(&request, &[NOW], None).periods[0]),
-            [ROME_KEY]
-        );
+        assert_eq!(trip_keys(&compute(&request, &[NOW], None).periods[0]), [ROME_KEY]);
     }
 
     #[test]
@@ -480,10 +443,7 @@ mod tests {
         }];
         request.shown_trips = vec![shown(Some("trip_48.80_2.30_20155_20158"), PARIS, 30)];
 
-        assert_eq!(
-            trip_keys(&compute(&request, &[NOW], None).periods[0]),
-            [LISBON_KEY]
-        );
+        assert_eq!(trip_keys(&compute(&request, &[NOW], None).periods[0]), [LISBON_KEY]);
     }
 
     #[test]
@@ -551,9 +511,7 @@ mod tests {
         let bordeaux_key = "trip_44.84_-0.58_20028_20028";
 
         assert_eq!(
-            trip_keys(
-                &compute(&request(&[&bordeaux, &lyon, &paris, &lisbon]), &[NOW], None).periods[0]
-            ),
+            trip_keys(&compute(&request(&[&bordeaux, &lyon, &paris, &lisbon]), &[NOW], None).periods[0]),
             [bordeaux_key, LISBON_KEY]
         );
         assert_eq!(
@@ -569,10 +527,7 @@ mod tests {
     #[test]
     fn trips_away_from_their_anniversary_show_at_most_once_a_year() {
         let mut request = three_trips();
-        request.shown_trips = vec![
-            shown(Some(PARIS_KEY), PARIS, 150),
-            shown(Some(LISBON_KEY), LISBON, 140),
-        ];
+        request.shown_trips = vec![shown(Some(PARIS_KEY), PARIS, 150), shown(Some(LISBON_KEY), LISBON, 140)];
 
         assert_eq!(
             trip_keys(&compute(&request, &[NOW], None).periods[0]),
@@ -596,10 +551,7 @@ mod tests {
             .collect();
         assert!(matches!(
             places[0],
-            MemoryKind::Base(BaseMemory {
-                is_current: true,
-                ..
-            })
+            MemoryKind::Base(BaseMemory { is_current: true, .. })
         ));
         assert_eq!(trip_keys(memories), [LISBON_KEY, ROME_KEY, PARIS_KEY]);
     }
@@ -659,11 +611,7 @@ mod tests {
             .iter()
             .find(|memory| matches!(memory.kind, MemoryKind::Trip(_)))
             .unwrap();
-        assert!(
-            trip.file_ids.iter().any(|&id| id > 100),
-            "{:?}",
-            trip.file_ids
-        );
+        assert!(trip.file_ids.iter().any(|&id| id > 100), "{:?}", trip.file_ids);
     }
 
     #[test]
@@ -684,11 +632,7 @@ mod tests {
         assert_eq!(keys(equator.clone()), ["trip_-0.00_30.00_20157_20161"]);
 
         let mut files = equator;
-        files.push(located_file(
-            100,
-            micros("2025-03-14T08:00:00"),
-            (5.0, 50.0),
-        ));
+        files.push(located_file(100, micros("2025-03-14T08:00:00"), (5.0, 50.0)));
         assert_eq!(keys(files), ["trip_0.00_30.00_20157_20161"]);
     }
 
@@ -736,11 +680,7 @@ mod tests {
                 ..MemoriesRequest::default()
             }
         };
-        let name = |request: &MemoriesRequest| {
-            trips(&legacy(request, Some(&cities)))[0]
-                .location_name
-                .clone()
-        };
+        let name = |request: &MemoriesRequest| trips(&legacy(request, Some(&cities)))[0].location_name.clone();
 
         assert_eq!(name(&tour(AMSTERDAM)).as_deref(), Some("France"));
         assert_eq!(name(&tour(BORDEAUX)), None);
@@ -768,8 +708,7 @@ mod tests {
             ..MemoriesRequest::default()
         };
 
-        let memories =
-            compute_all_trip_memories(&request, period(NOW), None, TripDetection::Legacy);
+        let memories = compute_all_trip_memories(&request, period(NOW), None, TripDetection::Legacy);
 
         let trips: Vec<(i64, usize)> = memories
             .iter()
@@ -777,10 +716,6 @@ mod tests {
             .map(|memory| (memory.file_ids[0], memory.file_ids.len()))
             .collect();
         assert_eq!(trips, [(1000, 24), (1, 150)]);
-        assert!(
-            memories
-                .iter()
-                .any(|memory| matches!(memory.kind, MemoryKind::Base(_)))
-        );
+        assert!(memories.iter().any(|memory| matches!(memory.kind, MemoryKind::Base(_))));
     }
 }

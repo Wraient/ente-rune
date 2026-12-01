@@ -1,7 +1,4 @@
-use crate::{
-    DateTime, DateTimeKind, DateTimePrecision, DateTimeSource, Dimensions, Metadata, Transform,
-    namespace,
-};
+use crate::{DateTime, DateTimeKind, DateTimePrecision, DateTimeSource, Dimensions, Metadata, Transform, namespace};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureDateTime {

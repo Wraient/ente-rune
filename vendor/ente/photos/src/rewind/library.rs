@@ -4,9 +4,7 @@ use std::ops::Range;
 use ente_exif::DateTime;
 use ente_location::Coordinate;
 
-use super::input::{
-    RewindCoverageFile, RewindFile, RewindFileType, RewindRequest, RewindVisibility,
-};
+use super::input::{RewindCoverageFile, RewindFile, RewindFileType, RewindRequest, RewindVisibility};
 use super::{Error, Result};
 use crate::memories::LocalDate;
 use crate::metadata::wall_clock_micros;
@@ -43,14 +41,10 @@ impl<'r> Library<'r> {
         let Range { start, end } = year;
         let utc_offset = i64::from(request.utc_offset_seconds) * MICROS_PER_SECOND;
         let local_now = request.now + utc_offset;
-        let files: Vec<YearFile<'r>> = files_in_year(
-            request.files.iter(),
-            year,
-            |file| file.id,
-            |file| local_time(file),
-        )
-        .map(|(file, time)| YearFile::new(file, time))
-        .collect();
+        let files: Vec<YearFile<'r>> =
+            files_in_year(request.files.iter(), year, |file| file.id, |file| local_time(file))
+                .map(|(file, time)| YearFile::new(file, time))
+                .collect();
         let positions = files
             .iter()
             .enumerate()
@@ -72,9 +66,7 @@ impl<'r> Library<'r> {
     }
 
     pub(super) fn get(&self, id: i64) -> Option<&YearFile<'r>> {
-        self.positions
-            .get(&id)
-            .and_then(|&position| self.files.get(position))
+        self.positions.get(&id).and_then(|&position| self.files.get(position))
     }
 
     pub(super) fn eligible(&self) -> impl Iterator<Item = &YearFile<'r>> {
@@ -114,19 +106,10 @@ impl<'r> Library<'r> {
     }
 
     pub(super) fn ml_coverage(&self, store: &MlStore) -> Result<f32> {
-        coverage(
-            store,
-            self.files
-                .iter()
-                .map(|file| (file.id(), file.file.file_type)),
-        )
+        coverage(store, self.files.iter().map(|file| (file.id(), file.file.file_type)))
     }
 
-    pub(super) fn earlier_ml_coverage(
-        &self,
-        request: &RewindRequest,
-        store: &MlStore,
-    ) -> Result<f32> {
+    pub(super) fn earlier_ml_coverage(&self, request: &RewindRequest, store: &MlStore) -> Result<f32> {
         coverage(
             store,
             request
@@ -138,11 +121,7 @@ impl<'r> Library<'r> {
     }
 }
 
-pub(super) fn ml_coverage_for_year(
-    year: i32,
-    files: &[RewindCoverageFile],
-    store: &MlStore,
-) -> Result<f32> {
+pub(super) fn ml_coverage_for_year(year: i32, files: &[RewindCoverageFile], store: &MlStore) -> Result<f32> {
     let files = files_in_year(
         files.iter(),
         year_range(year)?,
@@ -216,8 +195,7 @@ impl<'r> YearFile<'r> {
     }
 
     pub(super) fn is_eligible(&self) -> bool {
-        self.file.visibility != RewindVisibility::Hidden
-            && self.file.file_type != RewindFileType::Other
+        self.file.visibility != RewindVisibility::Hidden && self.file.file_type != RewindFileType::Other
     }
 
     pub(super) fn is_taken(&self) -> bool {
@@ -225,10 +203,7 @@ impl<'r> YearFile<'r> {
     }
 
     pub(super) fn is_image(&self) -> bool {
-        matches!(
-            self.file.file_type,
-            RewindFileType::Image | RewindFileType::LivePhoto
-        )
+        matches!(self.file.file_type, RewindFileType::Image | RewindFileType::LivePhoto)
     }
 
     pub(super) fn location(&self) -> Option<Coordinate> {
@@ -247,11 +222,7 @@ pub(super) fn local_time(file: &RewindFile) -> i64 {
     )
 }
 
-fn capture_local_time(
-    creation_time: i64,
-    local_date_time: Option<&str>,
-    utc_offset_seconds: i32,
-) -> i64 {
+fn capture_local_time(creation_time: i64, local_date_time: Option<&str>, utc_offset_seconds: i32) -> i64 {
     local_date_time
         .and_then(wall_clock_micros)
         .unwrap_or(creation_time + i64::from(utc_offset_seconds) * MICROS_PER_SECOND)

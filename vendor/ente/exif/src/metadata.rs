@@ -1,6 +1,6 @@
 use crate::{
-    CaptureDateTime, Dimensions, Format, Ifd, Iptc, Issue, Property, Rational, Statistics, Tag,
-    Transform, Value, VideoRange, XmpStructure, namespace, photo,
+    CaptureDateTime, Dimensions, Format, Ifd, Iptc, Issue, Property, Rational, Statistics, Tag, Transform, Value,
+    VideoRange, XmpStructure, namespace, photo,
 };
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -32,10 +32,7 @@ impl Metadata {
     pub fn capture_date_time(&self) -> Option<CaptureDateTime> {
         photo::capture_date_time(self)
     }
-    pub fn capture_date_time_with(
-        &self,
-        accept: impl FnMut(&mut CaptureDateTime) -> bool,
-    ) -> Option<CaptureDateTime> {
+    pub fn capture_date_time_with(&self, accept: impl FnMut(&mut CaptureDateTime) -> bool) -> Option<CaptureDateTime> {
         photo::capture_date_time_with(self, accept)
     }
     pub fn display_dimensions(&self) -> Option<Dimensions> {
@@ -51,11 +48,7 @@ impl Metadata {
             .map(|p| p.value.as_str())
     }
 
-    pub fn properties<'a>(
-        &'a self,
-        namespace: &'a str,
-        name: &'a str,
-    ) -> impl Iterator<Item = &'a Property> {
+    pub fn properties<'a>(&'a self, namespace: &'a str, name: &'a str) -> impl Iterator<Item = &'a Property> {
         self.xmp
             .iter()
             .filter(move |p| p.namespace == namespace && p.name == name)
@@ -67,10 +60,7 @@ impl Metadata {
         matches!(
             self.property(namespace::GPANO, "ProjectionType"),
             Some("cylindrical" | "equirectangular")
-        ) || self
-            .tag(Ifd::Exif(0), 0xa401)
-            .and_then(|t| t.value.unsigned())
-            == Some(6)
+        ) || self.tag(Ifd::Exif(0), 0xa401).and_then(|t| t.value.unsigned()) == Some(6)
     }
     pub fn width(&self) -> Option<u32> {
         self.dimensions.map(|d| d.width)
@@ -135,11 +125,7 @@ impl Metadata {
             if tag.count != 3 {
                 return None;
             }
-            let parts = [
-                tag.value.number(0)?,
-                tag.value.number(1)?,
-                tag.value.number(2)?,
-            ];
+            let parts = [tag.value.number(0)?, tag.value.number(1)?, tag.value.number(2)?];
             if parts[1].abs() >= 60.0 || parts[2].abs() >= 60.0 {
                 return None;
             }
@@ -180,11 +166,7 @@ impl Metadata {
         let descriptions = || self.properties(namespace::DC, "description");
         language
             .and_then(|language| {
-                descriptions().find(|p| {
-                    p.language
-                        .as_deref()
-                        .is_some_and(|l| l.eq_ignore_ascii_case(language))
-                })
+                descriptions().find(|p| p.language.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(language)))
             })
             .or_else(|| descriptions().find(|p| p.language.as_deref() == Some("x-default")))
             .or_else(|| descriptions().next())
@@ -214,12 +196,8 @@ impl Metadata {
 }
 
 fn location(latitude: f64, longitude: f64) -> Option<Location> {
-    ((-90.0..=90.0).contains(&latitude) && (-180.0..=180.0).contains(&longitude)).then_some(
-        Location {
-            latitude,
-            longitude,
-        },
-    )
+    ((-90.0..=90.0).contains(&latitude) && (-180.0..=180.0).contains(&longitude))
+        .then_some(Location { latitude, longitude })
 }
 
 fn hemisphere(value: &str, positive: u8, negative: u8) -> Option<f64> {

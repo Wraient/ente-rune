@@ -52,11 +52,7 @@ impl CountryGeometry {
         self.layout.rows
     }
 
-    pub(crate) fn prepare_cell(
-        &self,
-        latitude: f64,
-        longitude: f64,
-    ) -> crate::Result<PreparedCell> {
+    pub(crate) fn prepare_cell(&self, latitude: f64, longitude: f64) -> crate::Result<PreparedCell> {
         if !latitude.is_finite()
             || !longitude.is_finite()
             || !(-90.0..=90.0).contains(&latitude)
@@ -66,10 +62,9 @@ impl CountryGeometry {
         }
 
         let longitude = normalize(longitude, -180.0, 360.0);
-        let cell_x = (((longitude + 180.0) * self.layout.columns as f64 / 360.0).floor() as usize)
-            .min(self.layout.columns - 1);
-        let cell_y = ((self.layout.rows as f64 * (90.0 - latitude) / 180.0).ceil() as usize)
-            .saturating_sub(1);
+        let cell_x =
+            (((longitude + 180.0) * self.layout.columns as f64 / 360.0).floor() as usize).min(self.layout.columns - 1);
+        let cell_y = ((self.layout.rows as f64 * (90.0 - latitude) / 180.0).ceil() as usize).saturating_sub(1);
         Ok(PreparedCell {
             latitude,
             longitude,
@@ -79,37 +74,24 @@ impl CountryGeometry {
         })
     }
 
-    pub(crate) fn lookup_prepared(
-        &self,
-        location: PreparedCell,
-    ) -> crate::Result<Vec<CountryCode>> {
+    pub(crate) fn lookup_prepared(&self, location: PreparedCell) -> crate::Result<Vec<CountryCode>> {
         let Some(dense_index) = self.dense_cell_index(location.index) else {
             return Ok(Vec::new());
         };
         let point = Point {
             x: {
-                let cell_longitude =
-                    -180.0 + 360.0 * location.x as f64 / self.layout.columns as f64;
-                ((location.longitude - cell_longitude)
-                    * self.layout.columns as f64
-                    * f64::from(u16::MAX)
-                    / 360.0) as u16
+                let cell_longitude = -180.0 + 360.0 * location.x as f64 / self.layout.columns as f64;
+                ((location.longitude - cell_longitude) * self.layout.columns as f64 * f64::from(u16::MAX) / 360.0)
+                    as u16
             },
             y: {
-                let cell_latitude =
-                    90.0 - 180.0 * (location.y + 1) as f64 / self.layout.rows as f64;
-                ((location.latitude - cell_latitude)
-                    * self.layout.rows as f64
-                    * f64::from(u16::MAX)
-                    / 180.0) as u16
+                let cell_latitude = 90.0 - 180.0 * (location.y + 1) as f64 / self.layout.rows as f64;
+                ((location.latitude - cell_latitude) * self.layout.rows as f64 * f64::from(u16::MAX) / 180.0) as u16
             },
         };
         let start = self.cell_offset(dense_index);
         let end = self.cell_offset(dense_index + 1);
-        self.lookup_cell(
-            &self.bytes[self.layout.cells + start..self.layout.cells + end],
-            point,
-        )
+        self.lookup_cell(&self.bytes[self.layout.cells + start..self.layout.cells + end], point)
     }
 
     fn dense_cell_index(&self, cell_index: usize) -> Option<usize> {
@@ -180,10 +162,7 @@ fn validate(bytes: &[u8]) -> crate::Result<Layout> {
     }
     let version = u16_at(bytes, 4).ok_or(invalid("truncated"))?;
     if version != VERSION {
-        return Err(Error::invalid(
-            SECTION,
-            format!("unsupported format version {version}"),
-        ));
+        return Err(Error::invalid(SECTION, format!("unsupported format version {version}")));
     }
     if usize::from(u16_at(bytes, 6).ok_or(invalid("truncated"))?) != HEADER_LEN
         || usize::from(u16_at(bytes, 14).ok_or(invalid("truncated"))?) != BLOCK_SIZE
@@ -208,11 +187,7 @@ fn validate(bytes: &[u8]) -> crate::Result<Layout> {
 }
 
 fn validate_layout(bytes: &[u8], layout: Layout, declared_length: usize) -> crate::Result<()> {
-    if layout.columns == 0
-        || layout.rows == 0
-        || layout.country_count == 0
-        || layout.country_count > 256
-    {
+    if layout.columns == 0 || layout.rows == 0 || layout.country_count == 0 || layout.country_count > 256 {
         return Err(invalid("invalid grid or country count"));
     }
     if layout.cell_count
@@ -226,10 +201,8 @@ fn validate_layout(bytes: &[u8], layout: Layout, declared_length: usize) -> crat
         return Err(invalid("invalid grid counts"));
     }
 
-    let countries = range(layout.countries, layout.country_count, 2)
-        .ok_or(invalid("country section overflow"))?;
-    let blocks = range(layout.blocks, layout.block_count, BLOCK_LEN)
-        .ok_or(invalid("block section overflow"))?;
+    let countries = range(layout.countries, layout.country_count, 2).ok_or(invalid("country section overflow"))?;
+    let blocks = range(layout.blocks, layout.block_count, BLOCK_LEN).ok_or(invalid("block section overflow"))?;
     let offsets = range(
         layout.cell_offsets,
         layout

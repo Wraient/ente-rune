@@ -53,11 +53,7 @@ pub(super) fn memories(
     Ok(memories)
 }
 
-fn recent_memories(
-    photos: &[Photo],
-    period: Period,
-    selector: &mut Selector,
-) -> Result<Vec<Memory>> {
+fn recent_memories(photos: &[Photo], period: Period, selector: &mut Selector) -> Result<Vec<Memory>> {
     let today = period.today();
     let week_start = today.plus_days(1 - today.weekday());
     let month_start = LocalDate::new(today.year, today.month, 1);
@@ -197,11 +193,7 @@ fn week_memories(
     Ok(memories)
 }
 
-fn month_memories(
-    photos: &[&Photo],
-    period: Period,
-    selector: &mut Selector,
-) -> Result<Vec<Memory>> {
+fn month_memories(photos: &[&Photo], period: Period, selector: &mut Selector) -> Result<Vec<Memory>> {
     let today = period.today();
     let mut years: HashMap<i32, Vec<&Photo>> = HashMap::new();
     for &photo in photos {
@@ -236,10 +228,7 @@ fn month_memories(
             month: today.month,
             years_ago: None,
         };
-        let photos = remaining_years
-            .into_iter()
-            .flat_map(|(_, photos)| photos)
-            .collect();
+        let photos = remaining_years.into_iter().flat_map(|(_, photos)| photos).collect();
         memories.push(Memory::new(
             MemoryKind::Time(kind),
             &selector.best(photos, Some(MONTH_SELECTION_SIZE))?,
@@ -285,13 +274,7 @@ mod tests {
     fn time_memories(files: &[MemoryFile], now: &str) -> Vec<Memory> {
         let photos = prepare(files);
         let available: Vec<_> = photos.iter().collect();
-        memories(
-            &available,
-            &photos,
-            period(now),
-            &mut Selector::new(None, 0),
-        )
-        .unwrap()
+        memories(&available, &photos, period(now), &mut Selector::new(None, 0)).unwrap()
     }
 
     fn day(year: i32, month: i32, day: i32, years_ago: Option<i32>) -> MemoryKind {

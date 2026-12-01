@@ -60,10 +60,7 @@ impl Index {
             return false;
         }
         if let Some(position) = vector.iter().position(|value| !value.is_finite()) {
-            log::warn!(
-                "skipping {} vector {key}: non-finite value at {position}",
-                self.name()
-            );
+            log::warn!("skipping {} vector {key}: non-finite value at {position}", self.name());
             return false;
         }
         true
@@ -96,11 +93,7 @@ impl Slot {
         }
     }
 
-    pub(super) fn with_open<T>(
-        &self,
-        db: &MlDb,
-        operation: impl Fn(&VecDb) -> IndexResult<T>,
-    ) -> Result<T> {
+    pub(super) fn with_open<T>(&self, db: &MlDb, operation: impl Fn(&VecDb) -> IndexResult<T>) -> Result<T> {
         if let Some(outcome) = self.with_open_handle(&operation) {
             return outcome;
         }
@@ -141,10 +134,7 @@ impl Slot {
         remove_files_starting_with(&self.legacy_prefix);
     }
 
-    pub(super) fn with_open_handle<T>(
-        &self,
-        operation: &impl Fn(&VecDb) -> IndexResult<T>,
-    ) -> Option<Result<T>> {
+    pub(super) fn with_open_handle<T>(&self, operation: &impl Fn(&VecDb) -> IndexResult<T>) -> Option<Result<T>> {
         self.read_handle()
             .as_ref()
             .and_then(|vecdb| unless_closed(operation(vecdb)))
@@ -192,9 +182,7 @@ impl Slot {
 fn is_unusable(error: &VecDbError) -> bool {
     matches!(
         error,
-        VecDbError::Corrupt(_)
-            | VecDbError::DimensionMismatch { .. }
-            | VecDbError::StorageMismatch { .. }
+        VecDbError::Corrupt(_) | VecDbError::DimensionMismatch { .. } | VecDbError::StorageMismatch { .. }
     )
 }
 
@@ -248,18 +236,13 @@ fn remove_entry_starting_with(directory: &Path, prefix: &OsStr, entry: io::Resul
 }
 
 fn file_name_starts_with(path: &Path, prefix: &OsStr) -> bool {
-    path.file_name().is_some_and(|name| {
-        name.as_encoded_bytes()
-            .starts_with(prefix.as_encoded_bytes())
-    })
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(prefix.as_encoded_bytes()))
 }
 
 fn warn_unless_not_found(path: &Path, error: &io::Error) {
     if error.kind() != ErrorKind::NotFound {
-        log::warn!(
-            "{}: could not remove legacy usearch files: {error}",
-            path.display()
-        );
+        log::warn!("{}: could not remove legacy usearch files: {error}", path.display());
     }
 }
 
@@ -278,8 +261,8 @@ mod tests {
     use crate::db::Connection;
     use crate::ml_db::CLIP_EMBEDDING_DIMENSIONS;
     use crate::ml_store::tests::{
-        DB_FILE, all_exist, centroid, clips, create_usearch_files, index_path, live_count,
-        lose_index_files, meta, one_hot, open, open_in, open_with_unusable_clip_index,
+        DB_FILE, all_exist, centroid, clips, create_usearch_files, index_path, live_count, lose_index_files, meta,
+        one_hot, open, open_in, open_with_unusable_clip_index,
     };
     use crate::ml_store::{Error, FillOutcome, FillReport, FillState, MlStore};
 
@@ -336,8 +319,7 @@ mod tests {
 
     #[test]
     fn encrypted_store_rebuilds_an_index_it_cannot_decrypt() {
-        let writers: [fn(&TempDir) -> MlStore; 2] =
-            [|directory| open_encrypted(directory, 9), open_in];
+        let writers: [fn(&TempDir) -> MlStore; 2] = [|directory| open_encrypted(directory, 9), open_in];
         for write in writers {
             let directory = tempfile::tempdir().unwrap();
             let store = write(&directory);
@@ -384,11 +366,7 @@ mod tests {
         ));
         assert_eq!(meta(&plaintext, "clip.fill").as_deref(), Some("filled"));
         drop(plaintext);
-        assert!(
-            open_encrypted(&directory, 7)
-                .contains(Index::Clip, "1")
-                .unwrap()
-        );
+        assert!(open_encrypted(&directory, 7).contains(Index::Clip, "1").unwrap());
     }
 
     #[test]
@@ -424,11 +402,8 @@ mod tests {
         store.release().unwrap();
         let path = index_path(&directory, Index::Clip);
         VecDb::purge(&path).unwrap();
-        let foreign =
-            VecDb::open(&path, CLIP_EMBEDDING_DIMENSIONS, Some(StorageKind::F32)).unwrap();
-        foreign
-            .add("7", &one_hot(CLIP_EMBEDDING_DIMENSIONS, 7))
-            .unwrap();
+        let foreign = VecDb::open(&path, CLIP_EMBEDDING_DIMENSIONS, Some(StorageKind::F32)).unwrap();
+        foreign.add("7", &one_hot(CLIP_EMBEDDING_DIMENSIONS, 7)).unwrap();
         foreign.flush().unwrap();
         drop(foreign);
 
@@ -508,11 +483,8 @@ mod tests {
         store.release().unwrap();
         let path = index_path(&directory, Index::Clip);
         VecDb::purge(&path).unwrap();
-        let foreign =
-            VecDb::open(&path, CLIP_EMBEDDING_DIMENSIONS, Some(StorageKind::F32)).unwrap();
-        foreign
-            .add("7", &one_hot(CLIP_EMBEDDING_DIMENSIONS, 7))
-            .unwrap();
+        let foreign = VecDb::open(&path, CLIP_EMBEDDING_DIMENSIONS, Some(StorageKind::F32)).unwrap();
+        foreign.add("7", &one_hot(CLIP_EMBEDDING_DIMENSIONS, 7)).unwrap();
         let connection = Connection::open(directory.path().join(DB_FILE)).unwrap();
         connection
             .execute_batch(
@@ -521,14 +493,8 @@ mod tests {
             )
             .unwrap();
 
-        assert!(matches!(
-            store.contains(Index::Clip, "7"),
-            Err(Error::Database(_))
-        ));
-        assert!(matches!(
-            store.fill_state(Index::Clip),
-            Err(Error::Database(_))
-        ));
+        assert!(matches!(store.contains(Index::Clip, "7"), Err(Error::Database(_))));
+        assert!(matches!(store.fill_state(Index::Clip), Err(Error::Database(_))));
         assert!(foreign.contains("7").unwrap());
         assert_eq!(meta(&store, "clip.fill").as_deref(), Some("filled"));
     }
@@ -552,14 +518,10 @@ mod tests {
     fn completed_fills_remove_their_legacy_usearch_files() {
         let (directory, store) = open();
         let clip = create_usearch_files(&directory, "ente.ml.vectordb.clip.usearch");
-        let centroid =
-            create_usearch_files(&directory, "ente.ml.vectordb.cluster_centroid.usearch");
+        let centroid = create_usearch_files(&directory, "ente.ml.vectordb.cluster_centroid.usearch");
         let offline = create_usearch_files(&directory, "ente.ml.offline.vectordb.clip.usearch");
 
-        assert_eq!(
-            store.fill_clip_index(false).unwrap().outcome,
-            FillOutcome::Completed
-        );
+        assert_eq!(store.fill_clip_index(false).unwrap().outcome, FillOutcome::Completed);
         assert!(clip.iter().all(|path| !path.exists()));
         assert!(all_exist(&centroid));
 
@@ -579,8 +541,7 @@ mod tests {
         assert!(all_exist(&clip));
 
         store.fill_cluster_centroid_index(false).unwrap();
-        let centroid =
-            create_usearch_files(&directory, "ente.ml.vectordb.cluster_centroid.usearch");
+        let centroid = create_usearch_files(&directory, "ente.ml.vectordb.cluster_centroid.usearch");
         assert_eq!(
             store.fill_cluster_centroid_index(false).unwrap().outcome,
             FillOutcome::AlreadyFilled
@@ -595,10 +556,7 @@ mod tests {
         fs::create_dir(&blocker).unwrap();
         let sibling = directory.path().join("ente.ml.vectordb.clip.tmp.1.2");
         fs::write(&sibling, b"usearch").unwrap();
-        assert_eq!(
-            store.fill_clip_index(false).unwrap().outcome,
-            FillOutcome::Completed
-        );
+        assert_eq!(store.fill_clip_index(false).unwrap().outcome, FillOutcome::Completed);
         assert!(blocker.is_dir());
         assert!(!sibling.exists());
         assert_eq!(store.fill_state(Index::Clip).unwrap(), FillState::Filled);
@@ -606,10 +564,7 @@ mod tests {
 
     #[test]
     fn legacy_files_are_scanned_beside_the_prefix() {
-        assert_eq!(
-            scan_directory(Path::new("ente.ml.vectordb.clip.")),
-            Path::new(".")
-        );
+        assert_eq!(scan_directory(Path::new("ente.ml.vectordb.clip.")), Path::new("."));
         assert_eq!(
             scan_directory(Path::new("/data/ente.ml.vectordb.clip.")),
             Path::new("/data")

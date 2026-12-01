@@ -65,8 +65,6 @@ pub async fn delete_account(
     Ok(())
 }
 
-async fn send_request(
-    request: http::RequestBuilder,
-) -> std::result::Result<http::SuccessResponse, http::Error> {
+async fn send_request(request: http::RequestBuilder) -> std::result::Result<http::SuccessResponse, http::Error> {
     request.send().await?.error_for_code().await
 }

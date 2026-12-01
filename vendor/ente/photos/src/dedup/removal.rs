@@ -101,9 +101,7 @@ pub async fn execute_removal(
         let mut addition_files = Vec::with_capacity(addition.file_ids.len());
         for id in &addition.file_ids {
             if trash_ids.contains(id) {
-                return Err(RemovalError::InvalidPlan(
-                    "retained file is also scheduled for trash",
-                ));
+                return Err(RemovalError::InvalidPlan("retained file is also scheduled for trash"));
             }
             let file = files.get(id).ok_or(RemovalError::MissingFile(*id))?;
             addition_files.push(*file);

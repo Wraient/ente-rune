@@ -3,9 +3,7 @@ use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{
-    Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
-};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{Duration, Instant};
 
 use ente_core::crypto::Key;
@@ -16,13 +14,10 @@ use super::graph::{Graph, search as graph_search, search_stored, uses_graph};
 use super::kernel::{StoredVector, VectorPayload, quantize_for};
 use super::lock::WriterLock;
 use super::log::{
-    Log, LogCheckpoint, LogEntry, LogRecord, add_record_len, header_is_complete, header_len,
-    open_writer_file, remove_if_present, remove_stale_temp_sibling, sync_parent_dir,
-    validate_entry, validate_log_dims,
+    Log, LogCheckpoint, LogEntry, LogRecord, add_record_len, header_is_complete, header_len, open_writer_file,
+    remove_if_present, remove_stale_temp_sibling, sync_parent_dir, validate_entry, validate_log_dims,
 };
-use super::snapshot::{
-    LoadedSnapshot, load_snapshot, remove_snapshot, snapshot_path, write_snapshot,
-};
+use super::snapshot::{LoadedSnapshot, load_snapshot, remove_snapshot, snapshot_path, write_snapshot};
 use super::{AttrValue, Attribute, KeyMatches, Match, SearchParams, StorageKind, VecDbError};
 
 const SNAPSHOT_HARD_CAP: usize = 5000;
@@ -39,8 +34,7 @@ const KEY_TABLE_COPIES: usize = 2;
 const KEY_ENTRY_OVERHEAD_BYTES: usize = 48;
 const GRAPH_BUILD_CHUNK: usize = 128;
 
-static REGISTRY: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<PathSlot>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static REGISTRY: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<PathSlot>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static EMPTY_GRAPH: LazyLock<Graph> = LazyLock::new(Graph::new);
 
@@ -50,9 +44,7 @@ struct PathSlot {
 
 impl PathSlot {
     fn holds_live(&self) -> bool {
-        self.live
-            .as_ref()
-            .is_some_and(|weak| weak.strong_count() > 0)
+        self.live.as_ref().is_some_and(|weak| weak.strong_count() > 0)
     }
 }
 
@@ -114,8 +106,7 @@ impl std::ops::Deref for SearchView<'_> {
 impl SearchState {
     fn entry_matches(&self, key: &str, vector: VectorPayload<'_>, attrs: &[Attribute]) -> bool {
         self.arena.slot_of_key(key).is_some_and(|slot| {
-            self.arena.matches_payload(slot, vector)
-                && attrs_match(self.attrs.get(slot).unwrap_or(&[]), attrs)
+            self.arena.matches_payload(slot, vector) && attrs_match(self.attrs.get(slot).unwrap_or(&[]), attrs)
         })
     }
 }
@@ -264,10 +255,7 @@ impl Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        let half = self
-            .writer
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
+        let half = self.writer.get_mut().unwrap_or_else(PoisonError::into_inner);
         half.mode = WriterMode::ReadOnly { log_bytes: 0 };
         let Some(key) = &self.registry_key else {
             return;
@@ -341,8 +329,7 @@ fn registry_key_for(path: &Path) -> Result<PathBuf, VecDbError> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let canonical_parent =
-        std::fs::canonicalize(parent).map_err(|source| VecDbError::io(path, source))?;
+    let canonical_parent = std::fs::canonicalize(parent).map_err(|source| VecDbError::io(path, source))?;
     Ok(canonical_parent.join(file_name))
 }
 
@@ -418,11 +405,7 @@ fn warn_handoff_cap(path: &Path) {
 }
 
 impl VecDb {
-    pub fn open(
-        path: &Path,
-        dims: usize,
-        storage: Option<StorageKind>,
-    ) -> Result<Self, VecDbError> {
+    pub fn open(path: &Path, dims: usize, storage: Option<StorageKind>) -> Result<Self, VecDbError> {
         Self::open_writer(path, dims, storage, None)
     }
 
@@ -435,11 +418,7 @@ impl VecDb {
         Self::open_writer(path, dims, storage, Some(Cipher::new(encryption_key)))
     }
 
-    pub fn open_read_only(
-        path: &Path,
-        dims: usize,
-        storage: Option<StorageKind>,
-    ) -> Result<Self, VecDbError> {
+    pub fn open_read_only(path: &Path, dims: usize, storage: Option<StorageKind>) -> Result<Self, VecDbError> {
         Self::open_reader(path, dims, storage, None)
     }
 
@@ -535,12 +514,7 @@ impl VecDb {
         self.add_with_attrs(key, vector, &[])
     }
 
-    pub fn add_with_attrs(
-        &self,
-        key: &str,
-        vector: &[f32],
-        attrs: &[Attribute],
-    ) -> Result<(), VecDbError> {
+    pub fn add_with_attrs(&self, key: &str, vector: &[f32], attrs: &[Attribute]) -> Result<(), VecDbError> {
         let now = Instant::now();
         let mut half = self.writable_half()?;
         let state = active_state(&mut half)?;
@@ -594,11 +568,8 @@ impl VecDb {
                 vectors: vectors.len(),
             });
         }
-        let attrs_of = |index: usize| -> &[Attribute] {
-            attrs
-                .and_then(|entries| entries[index].as_deref())
-                .unwrap_or(&[])
-        };
+        let attrs_of =
+            |index: usize| -> &[Attribute] { attrs.and_then(|entries| entries[index].as_deref()).unwrap_or(&[]) };
         let now = Instant::now();
         let mut half = self.writable_half()?;
         let state = active_state(&mut half)?;
@@ -610,12 +581,7 @@ impl VecDb {
         }
         let quantized: Option<Vec<StoredVector>> = match self.shared.storage {
             StorageKind::F32 => None,
-            StorageKind::I8 => Some(
-                vectors
-                    .iter()
-                    .map(|vector| StoredVector::quantize(vector))
-                    .collect(),
-            ),
+            StorageKind::I8 => Some(vectors.iter().map(|vector| StoredVector::quantize(vector)).collect()),
         };
         let payload_of = |index: usize| match &quantized {
             Some(stored) => stored[index].as_payload(),
@@ -634,8 +600,7 @@ impl VecDb {
                 validate_entry(&entry, self.shared.dims, self.shared.storage)?;
                 let unchanged = match previous.insert(key, index) {
                     Some(prior) => {
-                        payload_of(prior).bitwise_eq(payload_of(index))
-                            && attrs_match(attrs_of(prior), attrs_of(index))
+                        payload_of(prior).bitwise_eq(payload_of(index)) && attrs_match(attrs_of(prior), attrs_of(index))
                     }
                     None => st.entry_matches(key, payload_of(index), attrs_of(index)),
                 };
@@ -658,12 +623,7 @@ impl VecDb {
             .collect();
         state.log.append(&records)?;
         for &index in &scheduled {
-            apply_add(
-                &self.shared,
-                &keys[index],
-                payload_of(index),
-                attrs_of(index),
-            )?;
+            apply_add(&self.shared, &keys[index], payload_of(index), attrs_of(index))?;
         }
         apply_policy(&self.shared, &mut half, scheduled.len(), now)
     }
@@ -699,10 +659,7 @@ impl VecDb {
         if scheduled.is_empty() {
             return Ok(0);
         }
-        let records: Vec<LogEntry<'_>> = scheduled
-            .iter()
-            .map(|key| LogEntry::Tombstone { key })
-            .collect();
+        let records: Vec<LogEntry<'_>> = scheduled.iter().map(|key| LogEntry::Tombstone { key }).collect();
         state.log.append(&records)?;
         for key in &scheduled {
             apply_remove(&self.shared, key);
@@ -718,10 +675,7 @@ impl VecDb {
 
     pub fn get(&self, key: &str) -> Result<Option<Vec<f32>>, VecDbError> {
         let st = self.open_state()?;
-        Ok(st
-            .arena
-            .slot_of_key(key)
-            .map(|slot| st.arena.vector_values(slot)))
+        Ok(st.arena.slot_of_key(key).map(|slot| st.arena.vector_values(slot)))
     }
 
     pub fn get_attrs(&self, key: &str) -> Result<Option<Vec<Attribute>>, VecDbError> {
@@ -732,10 +686,7 @@ impl VecDb {
             .and_then(|slot| st.attrs.get(slot).map(<[Attribute]>::to_vec)))
     }
 
-    pub fn bulk_get_attrs(
-        &self,
-        keys: &[String],
-    ) -> Result<Vec<Option<Vec<Attribute>>>, VecDbError> {
+    pub fn bulk_get_attrs(&self, keys: &[String]) -> Result<Vec<Option<Vec<Attribute>>>, VecDbError> {
         let st = self.open_state()?;
         Ok(keys
             .iter()
@@ -756,11 +707,7 @@ impl VecDb {
         search_in_state(&view, view.graph(), query, params, allowed_slots.as_ref())
     }
 
-    pub fn bulk_search(
-        &self,
-        queries: &[Vec<f32>],
-        params: &SearchParams,
-    ) -> Result<Vec<Vec<Match>>, VecDbError> {
+    pub fn bulk_search(&self, queries: &[Vec<f32>], params: &SearchParams) -> Result<Vec<Vec<Match>>, VecDbError> {
         self.shared.ensure_open()?;
         if degenerate_distance_cut(params)? {
             return Ok(queries.iter().map(|_| Vec::new()).collect());
@@ -769,9 +716,7 @@ impl VecDb {
         let allowed_slots = resolve_allowed_slots(&view, params.allowed_keys.as_deref());
         queries
             .iter()
-            .map(|query| {
-                search_in_state(&view, view.graph(), query, params, allowed_slots.as_ref())
-            })
+            .map(|query| search_in_state(&view, view.graph(), query, params, allowed_slots.as_ref()))
             .collect()
     }
 
@@ -794,15 +739,8 @@ impl VecDb {
                 if degenerate_distance_cut(query_params)? {
                     return Ok(Vec::new());
                 }
-                let allowed_slots =
-                    resolve_allowed_slots(&view, query_params.allowed_keys.as_deref());
-                search_in_state(
-                    &view,
-                    view.graph(),
-                    query,
-                    query_params,
-                    allowed_slots.as_ref(),
-                )
+                let allowed_slots = resolve_allowed_slots(&view, query_params.allowed_keys.as_deref());
+                search_in_state(&view, view.graph(), query, query_params, allowed_slots.as_ref())
             })
             .collect()
     }
@@ -820,8 +758,7 @@ impl VecDb {
             .iter()
             .filter_map(|key| view.arena.slot_of_key(key).map(|slot| (key, slot)))
             .collect();
-        let degenerate =
-            max_distance.is_some_and(|distance| !distance.is_finite() || distance < 0.0);
+        let degenerate = max_distance.is_some_and(|distance| !distance.is_finite() || distance < 0.0);
         let allowed_slots: Option<HashSet<u32>> =
             restrict_to_input.then(|| resolved.iter().map(|(_, slot)| *slot).collect());
         let params = SearchParams {
@@ -839,13 +776,7 @@ impl VecDb {
                 });
                 continue;
             }
-            let mut matches = search_stored(
-                view.graph(),
-                &view.arena,
-                slot,
-                &params,
-                allowed_slots.as_ref(),
-            );
+            let mut matches = search_stored(view.graph(), &view.arena, slot, &params, allowed_slots.as_ref());
             if let Some(cap) = max_distance {
                 let keep = matches.partition_point(|entry| entry.distance <= cap);
                 matches.truncate(keep);
@@ -861,8 +792,7 @@ impl VecDb {
     pub fn flush(&self) -> Result<(), VecDbError> {
         let mut half = self.writable_half()?;
         let state = active_state(&mut half)?;
-        if state.mutations_since_snapshot == 0 && !self.shared.graph_unsaved.load(Ordering::Acquire)
-        {
+        if state.mutations_since_snapshot == 0 && !self.shared.graph_unsaved.load(Ordering::Acquire) {
             return Ok(());
         }
         write_snapshot_now(&self.shared, &mut half)
@@ -889,24 +819,12 @@ impl VecDb {
         drop(log);
         let dims = self.shared.dims;
         let storage = self.shared.storage;
-        let recreated = remove_data_files(&self.shared.path).and_then(|()| {
-            Log::create(
-                &self.shared.path,
-                dims,
-                storage,
-                self.shared.cipher.as_ref(),
-            )
-        });
+        let recreated = remove_data_files(&self.shared.path)
+            .and_then(|()| Log::create(&self.shared.path, dims, storage, self.shared.cipher.as_ref()));
         let log = match recreated {
             Ok(log) => log,
             Err(error) => {
-                recover_after_failed_reset(
-                    &self.shared,
-                    &mut half,
-                    lock,
-                    old_checkpoint,
-                    mutations_since_snapshot,
-                );
+                recover_after_failed_reset(&self.shared, &mut half, lock, old_checkpoint, mutations_since_snapshot);
                 return Err(error);
             }
         };
@@ -964,8 +882,7 @@ impl VecDb {
                         drop(observed);
                         match wait_for_teardown_handoff(&slot, &key) {
                             SlotHandoff::Join(joined) => drop(joined),
-                            SlotHandoff::Released(reacquired)
-                            | SlotHandoff::Expired(reacquired) => {
+                            SlotHandoff::Released(reacquired) | SlotHandoff::Expired(reacquired) => {
                                 drop(reacquired);
                                 break;
                             }
@@ -985,10 +902,7 @@ impl VecDb {
         let half = self.shared.writer_half();
         self.shared.ensure_open()?;
         let (log_bytes, records_since_snapshot) = match &half.mode {
-            WriterMode::Active(state) => (
-                state.log.current_end_offset(),
-                state.mutations_since_snapshot,
-            ),
+            WriterMode::Active(state) => (state.log.current_end_offset(), state.mutations_since_snapshot),
             WriterMode::ReadOnly { log_bytes } => (*log_bytes, 0),
         };
         let st = self.shared.state_read();
@@ -1070,15 +984,8 @@ fn degenerate_distance_cut(params: &SearchParams) -> Result<bool, VecDbError> {
         .is_some_and(|max_distance| !max_distance.is_finite() || max_distance < 0.0))
 }
 
-fn resolve_allowed_slots(
-    state: &SearchState,
-    allowed_keys: Option<&[String]>,
-) -> Option<HashSet<u32>> {
-    allowed_keys.map(|keys| {
-        keys.iter()
-            .filter_map(|key| state.arena.slot_of_key(key))
-            .collect()
-    })
+fn resolve_allowed_slots(state: &SearchState, allowed_keys: Option<&[String]>) -> Option<HashSet<u32>> {
+    allowed_keys.map(|keys| keys.iter().filter_map(|key| state.arena.slot_of_key(key)).collect())
 }
 
 fn build_pending_graph(shared: &Shared, max_vectors: usize) -> usize {
@@ -1110,13 +1017,7 @@ fn search_in_state(
     allowed_slots: Option<&HashSet<u32>>,
 ) -> Result<Vec<Match>, VecDbError> {
     let packed = state.arena.pack_query(query)?;
-    Ok(graph_search(
-        graph,
-        &state.arena,
-        &packed,
-        params,
-        allowed_slots,
-    ))
+    Ok(graph_search(graph, &state.arena, &packed, params, allowed_slots))
 }
 
 fn close_live_instance(shared: &Arc<Shared>) -> Result<(), VecDbError> {
@@ -1156,12 +1057,7 @@ fn close_live_instance(shared: &Arc<Shared>) -> Result<(), VecDbError> {
     removed
 }
 
-fn apply_add(
-    shared: &Shared,
-    key: &str,
-    vector: VectorPayload<'_>,
-    attrs: &[Attribute],
-) -> Result<(), VecDbError> {
+fn apply_add(shared: &Shared, key: &str, vector: VectorPayload<'_>, attrs: &[Attribute]) -> Result<(), VecDbError> {
     let mut st = shared.state_write();
     let SearchState {
         arena,
@@ -1198,12 +1094,7 @@ fn upsert_entry(
     let previous = arena.slot_of_key(key);
     let outcome = arena.upsert_payload(key, vector)?;
     if let Some(slot) = previous {
-        *live_log_bytes -= add_record_len(
-            key,
-            arena.dims(),
-            arena.storage_kind(),
-            attrs.get(slot).unwrap_or(&[]),
-        );
+        *live_log_bytes -= add_record_len(key, arena.dims(), arena.storage_kind(), attrs.get(slot).unwrap_or(&[]));
         attrs.clear(slot);
     }
     attrs.set(slot_of_outcome(outcome), new_attrs);
@@ -1211,34 +1102,18 @@ fn upsert_entry(
     Ok(outcome)
 }
 
-fn remove_entry(
-    arena: &mut VectorArena,
-    attrs: &mut AttrTable,
-    live_log_bytes: &mut u64,
-    key: &str,
-) {
+fn remove_entry(arena: &mut VectorArena, attrs: &mut AttrTable, live_log_bytes: &mut u64, key: &str) {
     if let Some(slot) = arena.remove(key) {
-        *live_log_bytes -= add_record_len(
-            key,
-            arena.dims(),
-            arena.storage_kind(),
-            attrs.get(slot).unwrap_or(&[]),
-        );
+        *live_log_bytes -= add_record_len(key, arena.dims(), arena.storage_kind(), attrs.get(slot).unwrap_or(&[]));
         attrs.clear(slot);
     }
 }
 
-fn apply_policy(
-    shared: &Shared,
-    half: &mut WriterHalf,
-    count: usize,
-    now: Instant,
-) -> Result<(), VecDbError> {
+fn apply_policy(shared: &Shared, half: &mut WriterHalf, count: usize, now: Instant) -> Result<(), VecDbError> {
     let (dead, retired, slots, live_count, live_record_bytes) = {
         let st = shared.state_read();
         (
-            st.total_records
-                .saturating_sub(st.arena.live_count() as u64),
+            st.total_records.saturating_sub(st.arena.live_count() as u64),
             st.arena.dead_count(),
             st.arena.slot_count(),
             st.arena.live_count() as u64,
@@ -1255,10 +1130,7 @@ fn apply_policy(
         (
             quiet,
             state.mutations_since_snapshot,
-            state
-                .log
-                .current_end_offset()
-                .saturating_sub(state.log.header_len()),
+            state.log.current_end_offset().saturating_sub(state.log.header_len()),
             live_record_bytes + live_count * state.log.record_overhead(),
         )
     };
@@ -1306,12 +1178,8 @@ fn write_snapshot_now(shared: &Shared, half: &mut WriterHalf) -> Result<(), VecD
 
 fn compact(shared: &Shared, half: &mut WriterHalf) -> Result<(), VecDbError> {
     active_state(half)?;
-    let (mut temp_log, temp_path) = Log::create_temp_sibling(
-        &shared.path,
-        shared.dims,
-        shared.storage,
-        shared.cipher.as_ref(),
-    )?;
+    let (mut temp_log, temp_path) =
+        Log::create_temp_sibling(&shared.path, shared.dims, shared.storage, shared.cipher.as_ref())?;
     let staged = {
         let st = shared.state_read();
         stage_live_entries(&st, &mut temp_log)
@@ -1356,8 +1224,7 @@ fn compact(shared: &Shared, half: &mut WriterHalf) -> Result<(), VecDbError> {
         *total_records = arena.live_count() as u64;
         (*total_records as usize, compacted_checkpoint)
     };
-    let restored =
-        restore_writer_mode(shared, half, lock, last_write, pending, expected_checkpoint);
+    let restored = restore_writer_mode(shared, half, lock, last_write, pending, expected_checkpoint);
     promoted?;
     restored?;
     write_snapshot_now(shared, half)
@@ -1383,13 +1250,7 @@ fn restore_writer_mode(
                 "log header was truncated while the writer was closed".to_string(),
             ));
         }
-        let mut log = Log::open(
-            file,
-            &shared.path,
-            shared.dims,
-            shared.storage,
-            shared.cipher.as_ref(),
-        )?;
+        let mut log = Log::open(file, &shared.path, shared.dims, shared.storage, shared.cipher.as_ref())?;
         let mut pending = mutations_since_snapshot;
         if log.checkpoint() != expected_checkpoint {
             let replayed = replay(&mut log, shared.dims, ReplayMode::Writer)?;
@@ -1419,9 +1280,7 @@ fn restore_writer_mode(
             Ok(())
         }
         Err(error) => {
-            let log_bytes = std::fs::metadata(&shared.path)
-                .map(|meta| meta.len())
-                .unwrap_or(0);
+            let log_bytes = std::fs::metadata(&shared.path).map(|meta| meta.len()).unwrap_or(0);
             log::warn!(
                 "degrading {} to read-only after failing to restore its writer: {error}",
                 shared.path.display()
@@ -1490,11 +1349,7 @@ fn build_writer(
     } = replayed;
     let (graph, unsnapshotted_records, snapshot_stale) = match graph {
         Some(graph) => (graph, tail_records, tail_records > 0),
-        None => (
-            Graph::new(),
-            total_records,
-            total_records > 0 || snapshot_present,
-        ),
+        None => (Graph::new(), total_records, total_records > 0 || snapshot_present),
     };
     let mut mutations_since_snapshot = 0;
     if snapshot_stale
@@ -1572,10 +1427,7 @@ fn build_read_only(
         }
         Err(source) => return Err(VecDbError::io(path, source)),
     };
-    let file_len = file
-        .metadata()
-        .map_err(|source| VecDbError::io(path, source))?
-        .len();
+    let file_len = file.metadata().map_err(|source| VecDbError::io(path, source))?.len();
     if !header_is_complete(&mut file, path, file_len, cipher.as_ref())? {
         return empty_read_only(path, dims, storage, cipher);
     }
@@ -1626,13 +1478,7 @@ fn empty_read_only(
     ))
 }
 
-fn read_only_shared(
-    path: &Path,
-    cipher: Option<Cipher>,
-    state: SearchState,
-    graph: Graph,
-    log_bytes: u64,
-) -> Shared {
+fn read_only_shared(path: &Path, cipher: Option<Cipher>, state: SearchState, graph: Graph, log_bytes: u64) -> Shared {
     Shared {
         path: path.to_path_buf(),
         dims: state.arena.dims(),
@@ -1824,8 +1670,7 @@ fn remove_data_files(path: &Path) -> Result<(), VecDbError> {
 }
 
 fn stage_live_entries(source: &SearchState, log: &mut Log) -> Result<(), VecDbError> {
-    let mut batch: Vec<(String, StoredVector, Vec<Attribute>)> =
-        Vec::with_capacity(COMPACTION_BATCH_SIZE);
+    let mut batch: Vec<(String, StoredVector, Vec<Attribute>)> = Vec::with_capacity(COMPACTION_BATCH_SIZE);
     for slot in source.arena.live_slots() {
         let Some(key) = source.arena.key_of_slot(slot) else {
             continue;
@@ -1833,11 +1678,7 @@ fn stage_live_entries(source: &SearchState, log: &mut Log) -> Result<(), VecDbEr
         batch.push((
             key.to_string(),
             source.arena.stored_vector(slot),
-            source
-                .attrs
-                .get(slot)
-                .map(<[Attribute]>::to_vec)
-                .unwrap_or_default(),
+            source.attrs.get(slot).map(<[Attribute]>::to_vec).unwrap_or_default(),
         ));
         if batch.len() == COMPACTION_BATCH_SIZE {
             flush_stage_batch(&mut batch, log)?;
@@ -1846,10 +1687,7 @@ fn stage_live_entries(source: &SearchState, log: &mut Log) -> Result<(), VecDbEr
     flush_stage_batch(&mut batch, log)
 }
 
-fn flush_stage_batch(
-    batch: &mut Vec<(String, StoredVector, Vec<Attribute>)>,
-    log: &mut Log,
-) -> Result<(), VecDbError> {
+fn flush_stage_batch(batch: &mut Vec<(String, StoredVector, Vec<Attribute>)>, log: &mut Log) -> Result<(), VecDbError> {
     if batch.is_empty() {
         return Ok(());
     }
@@ -1949,9 +1787,7 @@ mod tests {
             let replay_path = dir.path().join("replay");
             let db = VecDb::open(&path, 32, Some(storage)).unwrap();
             let keys: Vec<_> = (0..3000).map(|index| format!("key-{index}")).collect();
-            let vectors: Vec<_> = (1..=3000)
-                .map(|index| seeded_unit_vector(index, 32))
-                .collect();
+            let vectors: Vec<_> = (1..=3000).map(|index| seeded_unit_vector(index, 32)).collect();
             db.bulk_add(&keys, &vectors).unwrap();
             for round in 0..48 {
                 let scale = if round % 2 == 0 { 2.0 } else { 1.0 };
@@ -1992,25 +1828,16 @@ mod tests {
             fs::copy(snapshot_path(&path), snapshot_path(&replay_path)).unwrap();
             let read_only = VecDb::open_read_only(&replay_path, 32, Some(storage)).unwrap();
             verify(&read_only);
-            test_support::assert_identical_graphs(
-                &db.shared.graph_read(),
-                &read_only.shared.graph_read(),
-            );
+            test_support::assert_identical_graphs(&db.shared.graph_read(), &read_only.shared.graph_read());
             drop(read_only);
             let replayed = VecDb::open(&replay_path, 32, Some(storage)).unwrap();
             verify(&replayed);
-            test_support::assert_identical_graphs(
-                &db.shared.graph_read(),
-                &replayed.shared.graph_read(),
-            );
+            test_support::assert_identical_graphs(&db.shared.graph_read(), &replayed.shared.graph_read());
             db.flush().unwrap();
             drop(db);
             let reopened = VecDb::open(&path, 32, Some(storage)).unwrap();
             verify(&reopened);
-            test_support::assert_identical_graphs(
-                &reopened.shared.graph_read(),
-                &replayed.shared.graph_read(),
-            );
+            test_support::assert_identical_graphs(&reopened.shared.graph_read(), &replayed.shared.graph_read());
         }
     }
 
@@ -2025,10 +1852,7 @@ mod tests {
         let state = db.shared.state_read();
         assert_eq!(state.arena.slot_of_key("key"), Some(1));
         assert_eq!(state.arena.vector_values(0)[1].to_bits(), 0.0f32.to_bits());
-        assert_eq!(
-            state.arena.vector_values(1)[1].to_bits(),
-            (-0.0f32).to_bits()
-        );
+        assert_eq!(state.arena.vector_values(1)[1].to_bits(), (-0.0f32).to_bits());
     }
 
     #[test]
@@ -2055,10 +1879,7 @@ mod tests {
                 assert_eq!(state.arena.slot_of_key("key"), Some(2));
                 assert_eq!(state.arena.dead_count(), 2);
                 assert_eq!(db.shared.graph_read().insert_ordinal(), 1);
-                assert_eq!(
-                    state.live_log_bytes,
-                    add_record_len("key", 32, storage, &[])
-                );
+                assert_eq!(state.live_log_bytes, add_record_len("key", 32, storage, &[]));
                 assert!(state.attrs.get(0).is_none());
                 assert!(state.attrs.get(1).is_none());
                 assert!(state.attrs.get(2).is_none());
@@ -2083,11 +1904,9 @@ mod tests {
         db.build_pending_graph(usize::MAX).unwrap();
         let generation = generation_of(&path);
         let loaded = load_snapshot(&path, generation, None).unwrap();
-        let graph = Graph::from_parts(loaded.entry_point, loaded.parts, 100, loaded.insert_ordinal)
-            .unwrap();
+        let graph = Graph::from_parts(loaded.entry_point, loaded.parts, 100, loaded.insert_ordinal).unwrap();
         for (index, (key, vector)) in entries.iter().take(64).enumerate() {
-            db.add_with_attrs(key, vector, &sample_attrs(index as i64))
-                .unwrap();
+            db.add_with_attrs(key, vector, &sample_attrs(index as i64)).unwrap();
         }
         assert_ne!(generation_of(&path), generation);
         let state = db.shared.state_read();
@@ -2104,10 +1923,7 @@ mod tests {
         drop(db);
         let reopened = open_writer(&path);
         assert_eq!(reopened.shared.state_read().live_log_bytes, compacted_bytes);
-        assert_eq!(
-            reopened.get_attrs("key-63").unwrap(),
-            Some(sample_attrs(63))
-        );
+        assert_eq!(reopened.get_attrs("key-63").unwrap(), Some(sample_attrs(63)));
     }
 
     #[test]
@@ -2144,10 +1960,7 @@ mod tests {
         let vectors = (0..3000)
             .map(|index| {
                 let mut vector: Vec<_> = (0..32)
-                    .map(|_| {
-                        ((splitmix64(&mut seed) >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0)
-                            * 0.01
-                    })
+                    .map(|_| ((splitmix64(&mut seed) >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * 0.01)
                     .collect();
                 vector[index % clusters] += 1.0;
                 let norm = vector.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -2200,15 +2013,11 @@ mod tests {
                 db.flush().unwrap();
                 let survivors: Vec<_> = (victims * clusters..3000).step_by(clusters).collect();
                 assert_cluster_recall(&db, &vectors, &survivors);
-                let changed_keys: Vec<_> = (0..victims)
-                    .map(|index| keys[index * clusters].clone())
-                    .collect();
+                let changed_keys: Vec<_> = (0..victims).map(|index| keys[index * clusters].clone()).collect();
                 let changed_vectors: Vec<_> = (0..victims)
                     .map(|index| vectors[index * clusters + 1].clone())
                     .collect();
-                let unchanged_vectors: Vec<_> = (0..victims)
-                    .map(|index| vectors[index * clusters].clone())
-                    .collect();
+                let unchanged_vectors: Vec<_> = (0..victims).map(|index| vectors[index * clusters].clone()).collect();
                 let before = db.stats().unwrap();
                 db.bulk_add(&changed_keys, &unchanged_vectors).unwrap();
                 assert_eq!(db.stats().unwrap(), before);
@@ -2224,15 +2033,11 @@ mod tests {
                 db.bulk_add(&changed_keys, &changed_vectors).unwrap();
                 assert_eq!(db.shared.state_read().arena.dead_count(), victims);
                 assert_cluster_recall(&db, &vectors, &survivors);
-                let stored_keys: Vec<_> =
-                    survivors.iter().map(|&index| keys[index].clone()).collect();
-                let stored_before = db
-                    .bulk_search_stored(&stored_keys, 10, None, false, false)
-                    .unwrap();
+                let stored_keys: Vec<_> = survivors.iter().map(|&index| keys[index].clone()).collect();
+                let stored_before = db.bulk_search_stored(&stored_keys, 10, None, false, false).unwrap();
                 assert_eq!(
                     stored_before,
-                    db.bulk_search_stored(&stored_keys, 10, None, true, false)
-                        .unwrap()
+                    db.bulk_search_stored(&stored_keys, 10, None, true, false).unwrap()
                 );
                 db.flush().unwrap();
                 drop(db);
@@ -2252,10 +2057,7 @@ mod tests {
                     exact: true,
                     ..limit_params(10)
                 };
-                let queries: Vec<_> = survivors
-                    .iter()
-                    .map(|&index| vectors[index].clone())
-                    .collect();
+                let queries: Vec<_> = survivors.iter().map(|&index| vectors[index].clone()).collect();
                 let truth = reopened.bulk_search(&queries, &exact).unwrap();
                 compact(&reopened.shared, &mut reopened.shared.writer_half()).unwrap();
                 assert_eq!(reopened.shared.state_read().arena.dead_count(), 0);
@@ -2448,14 +2250,10 @@ mod tests {
                         ("zero", 1.0),
                     ] {
                         let found = matches.iter().find(|found| found.key == key).unwrap();
-                        assert!(
-                            (found.distance - distance).abs() < 0.005,
-                            "{storage}: {found:?}"
-                        );
+                        assert!((found.distance - distance).abs() < 0.005, "{storage}: {found:?}");
                     }
                     assert_eq!(
-                        db.bulk_search(&[query.clone(), query.clone()], &params)
-                            .unwrap(),
+                        db.bulk_search(&[query.clone(), query.clone()], &params).unwrap(),
                         vec![matches.clone(), matches]
                     );
                     for limit in [None, Some(5)] {
@@ -2602,12 +2400,7 @@ mod tests {
 
     fn bulk_entries(start: usize, count: usize, seed: u64) -> Vec<(String, Vec<f32>)> {
         (start..start + count)
-            .map(|index| {
-                (
-                    format!("key-{index}"),
-                    seeded_unit_vector(seed + index as u64, DIMS),
-                )
-            })
+            .map(|index| (format!("key-{index}"), seeded_unit_vector(seed + index as u64, DIMS)))
             .collect()
     }
 
@@ -2757,10 +2550,7 @@ mod tests {
         assert!(db.contains("key-42").unwrap());
         assert!(!db.contains("key-999").unwrap());
         assert_eq!(db.get("probe").unwrap().unwrap(), probe);
-        assert_eq!(
-            db.get("key-7").unwrap().unwrap(),
-            seeded_unit_vector(107, DIMS)
-        );
+        assert_eq!(db.get("key-7").unwrap().unwrap(), seeded_unit_vector(107, DIMS));
         assert!(db.get("missing").unwrap().is_none());
         let stats = db.stats().unwrap();
         assert_eq!(stats.live_count, 151);
@@ -2847,12 +2637,7 @@ mod tests {
         };
         assert!(db.search(&query, &missing_filter).unwrap().is_empty());
         let empty_db = open_writer(&dir.path().join("empty"));
-        assert!(
-            empty_db
-                .search(&query, &limit_params(3))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(empty_db.search(&query, &limit_params(3)).unwrap().is_empty());
     }
 
     #[test]
@@ -2861,11 +2646,8 @@ mod tests {
         let path = dir.path().join("db");
         let db = open_writer(&path);
         for index in 0..4 {
-            db.add(
-                &format!("solo-{index}"),
-                &seeded_unit_vector(index as u64, DIMS),
-            )
-            .unwrap();
+            db.add(&format!("solo-{index}"), &seeded_unit_vector(index as u64, DIMS))
+                .unwrap();
         }
         bulk_add(&db, &bulk_entries(0, 6, 40)).unwrap();
         drop(db);
@@ -2984,22 +2766,10 @@ mod tests {
         bulk_add(&db, &bulk_entries(0, 2, 500)).unwrap();
         db.flush().unwrap();
         drop(db);
-        let mut captured_for_read_only = Log::open(
-            File::open(&path).unwrap(),
-            &path,
-            DIMS,
-            StorageKind::F32,
-            None,
-        )
-        .unwrap();
-        let mut captured_for_writer = Log::open(
-            File::open(&path).unwrap(),
-            &path,
-            DIMS,
-            StorageKind::F32,
-            None,
-        )
-        .unwrap();
+        let mut captured_for_read_only =
+            Log::open(File::open(&path).unwrap(), &path, DIMS, StorageKind::F32, None).unwrap();
+        let mut captured_for_writer =
+            Log::open(File::open(&path).unwrap(), &path, DIMS, StorageKind::F32, None).unwrap();
         let stale_end = captured_for_read_only.current_end_offset();
         let racer = open_writer(&path);
         bulk_add(&racer, &bulk_entries(2, 2, 500)).unwrap();
@@ -3013,12 +2783,7 @@ mod tests {
         assert_eq!(replayed.recoverable_end, grown_end);
         assert!(replayed.graph.is_some());
         for index in 0..4 {
-            assert!(
-                replayed
-                    .arena
-                    .slot_of_key(&format!("key-{index}"))
-                    .is_some()
-            );
+            assert!(replayed.arena.slot_of_key(&format!("key-{index}")).is_some());
         }
         assert!(matches!(
             replay(&mut captured_for_writer, DIMS, ReplayMode::Writer),
@@ -3034,14 +2799,8 @@ mod tests {
         bulk_add(&db, &bulk_entries(0, 2, 700)).unwrap();
         db.flush().unwrap();
         drop(db);
-        let mut captured_for_read_only = Log::open(
-            File::open(&path).unwrap(),
-            &path,
-            DIMS,
-            StorageKind::F32,
-            None,
-        )
-        .unwrap();
+        let mut captured_for_read_only =
+            Log::open(File::open(&path).unwrap(), &path, DIMS, StorageKind::F32, None).unwrap();
         let stale_end = captured_for_read_only.current_end_offset();
         let racer = open_writer(&path);
         bulk_add(&racer, &bulk_entries(2, 2, 700)).unwrap();
@@ -3065,20 +2824,10 @@ mod tests {
         assert_eq!(replayed.tail_records, 0);
         assert!(replayed.graph.is_some());
         for index in 0..4 {
-            assert!(
-                replayed
-                    .arena
-                    .slot_of_key(&format!("key-{index}"))
-                    .is_some()
-            );
+            assert!(replayed.arena.slot_of_key(&format!("key-{index}")).is_some());
         }
         for index in 4..6 {
-            assert!(
-                replayed
-                    .arena
-                    .slot_of_key(&format!("key-{index}"))
-                    .is_none()
-            );
+            assert!(replayed.arena.slot_of_key(&format!("key-{index}")).is_none());
         }
     }
 
@@ -3320,10 +3069,7 @@ mod tests {
         assert_eq!(joined.len().unwrap(), 3);
         joined.add("joined", &seeded_unit_vector(9, DIMS)).unwrap();
         assert!(db.contains("joined").unwrap());
-        assert!(matches!(
-            WriterLock::acquire(&path),
-            Err(VecDbError::Locked(_))
-        ));
+        assert!(matches!(WriterLock::acquire(&path), Err(VecDbError::Locked(_))));
         drop(db);
         drop(joined);
         let reopened = open_writer(&path);
@@ -3343,10 +3089,7 @@ mod tests {
         first.add("via-first", &via_first).unwrap();
         assert!(second.contains("via-first").unwrap());
         assert_eq!(second.get("via-first").unwrap().unwrap(), via_first);
-        assert_eq!(
-            second.search(&via_first, &limit_params(1)).unwrap()[0].key,
-            "via-first"
-        );
+        assert_eq!(second.search(&via_first, &limit_params(1)).unwrap()[0].key, "via-first");
         second.add("via-second", &via_second).unwrap();
         assert!(first.contains("via-second").unwrap());
         assert_eq!(first.len().unwrap(), 2);
@@ -3425,10 +3168,7 @@ mod tests {
             return;
         };
         let path = PathBuf::from(path);
-        match std::env::var("VECDB_HARD_LINK_TEST_ACTION")
-            .unwrap()
-            .as_str()
-        {
+        match std::env::var("VECDB_HARD_LINK_TEST_ACTION").unwrap().as_str() {
             "blocked" => {
                 let result = VecDb::open(&path, DIMS, Some(StorageKind::F32));
                 assert!(matches!(result, Err(VecDbError::Locked(_))));
@@ -3582,9 +3322,7 @@ mod tests {
         first.add("kept", &seeded_unit_vector(3, DIMS)).unwrap();
         drop(first);
         assert!(second.contains("kept").unwrap());
-        second
-            .add("still-open", &seeded_unit_vector(4, DIMS))
-            .unwrap();
+        second.add("still-open", &seeded_unit_vector(4, DIMS)).unwrap();
         drop(second);
         let key = registry_key_for(&path).unwrap();
         assert!(!registry().contains_key(&key));
@@ -3601,9 +3339,7 @@ mod tests {
         const CYCLES: usize = 300;
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("db");
-        open_writer(&path)
-            .add("seed", &seeded_unit_vector(1, DIMS))
-            .unwrap();
+        open_writer(&path).add("seed", &seeded_unit_vector(1, DIMS)).unwrap();
         let barrier = Arc::new(Barrier::new(2));
         let churners: Vec<_> = (0..2)
             .map(|_| {
@@ -3714,9 +3450,7 @@ mod tests {
         let slot = plant_closed_marker(&key, &closed);
         let reopened = open_writer(&path);
         assert!(!Arc::ptr_eq(&reopened.shared, &closed));
-        reopened
-            .add("fresh", &seeded_unit_vector(78, DIMS))
-            .unwrap();
+        reopened.add("fresh", &seeded_unit_vector(78, DIMS)).unwrap();
         assert_eq!(reopened.len().unwrap(), 1);
         assert!(lock_slot(&slot).holds_live());
     }
@@ -3759,9 +3493,7 @@ mod tests {
             drop(frozen);
             deleter.join().unwrap().unwrap();
             let reopened = opener.join().unwrap().unwrap();
-            reopened
-                .add("fresh", &seeded_unit_vector(81, DIMS))
-                .unwrap();
+            reopened.add("fresh", &seeded_unit_vector(81, DIMS)).unwrap();
             assert_eq!(reopened.len().unwrap(), 1);
         }
     }
@@ -3810,9 +3542,7 @@ mod tests {
             .collect();
         assert!(Arc::ptr_eq(&handles[0].shared, &handles[1].shared));
         assert!(!Arc::ptr_eq(&handles[0].shared, &other.shared));
-        handles[0]
-            .add("stalled", &seeded_unit_vector(2, DIMS))
-            .unwrap();
+        handles[0].add("stalled", &seeded_unit_vector(2, DIMS)).unwrap();
         assert!(handles[1].contains("stalled").unwrap());
         assert!(!other.contains("stalled").unwrap());
     }
@@ -3841,10 +3571,7 @@ mod tests {
         assert_eq!(db.bulk_remove(&removals).unwrap(), 64);
         assert_ne!(generation_of(&path), generation_before);
         assert_eq!(db.stats().unwrap().dead_count, 0);
-        assert!(matches!(
-            WriterLock::acquire(&path),
-            Err(VecDbError::Locked(_))
-        ));
+        assert!(matches!(WriterLock::acquire(&path), Err(VecDbError::Locked(_))));
         db.add("post", &seeded_unit_vector(7, DIMS)).unwrap();
         drop(db);
         let reopened = open_writer(&path);
@@ -3860,10 +3587,7 @@ mod tests {
         fs::write(lock_path(&path), [0xAB; 24]).unwrap();
         let db = open_writer(&path);
         db.add("fresh", &seeded_unit_vector(3, DIMS)).unwrap();
-        assert!(matches!(
-            WriterLock::acquire(&path),
-            Err(VecDbError::Locked(_))
-        ));
+        assert!(matches!(WriterLock::acquire(&path), Err(VecDbError::Locked(_))));
         drop(db);
         let reopened = open_writer(&path);
         assert_eq!(reopened.len().unwrap(), 1);
@@ -3885,14 +3609,8 @@ mod tests {
         assert!(read_only.contains("later").unwrap());
         assert_eq!(read_only.get("later").unwrap().unwrap(), later);
         assert_own_nearest(&read_only, "later", &later);
-        assert!(matches!(
-            read_only.add("x", &later),
-            Err(VecDbError::ReadOnly)
-        ));
-        assert!(matches!(
-            read_only.remove("later"),
-            Err(VecDbError::ReadOnly)
-        ));
+        assert!(matches!(read_only.add("x", &later), Err(VecDbError::ReadOnly)));
+        assert!(matches!(read_only.remove("later"), Err(VecDbError::ReadOnly)));
         assert!(matches!(
             read_only.bulk_remove(&["later".to_string()]),
             Err(VecDbError::ReadOnly)
@@ -3946,22 +3664,13 @@ mod tests {
         drop(db);
         let read_only = VecDb::open_read_only(&path, DIMS, Some(StorageKind::F32)).unwrap();
         let vector = seeded_unit_vector(4, DIMS);
-        assert!(matches!(
-            read_only.add("x", &vector),
-            Err(VecDbError::ReadOnly)
-        ));
+        assert!(matches!(read_only.add("x", &vector), Err(VecDbError::ReadOnly)));
         assert!(matches!(
             bulk_add(&read_only, &bulk_entries(0, 2, 5)),
             Err(VecDbError::ReadOnly)
         ));
-        assert!(matches!(
-            bulk_add(&read_only, &[]),
-            Err(VecDbError::ReadOnly)
-        ));
-        assert!(matches!(
-            read_only.remove("kept"),
-            Err(VecDbError::ReadOnly)
-        ));
+        assert!(matches!(bulk_add(&read_only, &[]), Err(VecDbError::ReadOnly)));
+        assert!(matches!(read_only.remove("kept"), Err(VecDbError::ReadOnly)));
         assert!(matches!(
             read_only.bulk_remove(&["kept".to_string()]),
             Err(VecDbError::ReadOnly)
@@ -4014,8 +3723,7 @@ mod tests {
         let db = open_writer(&path);
         db.add("near", &basis_vector(0)).unwrap();
         for axis in 1..11 {
-            db.add(&format!("other-{axis}"), &basis_vector(axis))
-                .unwrap();
+            db.add(&format!("other-{axis}"), &basis_vector(axis)).unwrap();
         }
         let query = basis_vector(0);
         assert_own_nearest(&db, "near", &query);
@@ -4041,10 +3749,7 @@ mod tests {
         checks(&db);
         drop(db);
         let reopened = open_writer(&path);
-        assert_eq!(
-            reopened.get("near").unwrap().unwrap(),
-            negated(&basis_vector(0))
-        );
+        assert_eq!(reopened.get("near").unwrap().unwrap(), negated(&basis_vector(0)));
         checks(&reopened);
     }
 
@@ -4112,16 +3817,10 @@ mod tests {
         assert_eq!(db.len().unwrap(), 3);
         assert!(!db.contains("key-1").unwrap());
         assert!(!db.contains("key-3").unwrap());
-        assert_eq!(
-            db.stats().unwrap().log_bytes,
-            log_bytes + 2 * TOMBSTONE_RECORD_LEN
-        );
+        assert_eq!(db.stats().unwrap().log_bytes, log_bytes + 2 * TOMBSTONE_RECORD_LEN);
         assert_eq!(db.bulk_remove(&[]).unwrap(), 0);
         bulk_add(&db, &[]).unwrap();
-        assert_eq!(
-            db.stats().unwrap().log_bytes,
-            log_bytes + 2 * TOMBSTONE_RECORD_LEN
-        );
+        assert_eq!(db.stats().unwrap().log_bytes, log_bytes + 2 * TOMBSTONE_RECORD_LEN);
     }
 
     #[test]
@@ -4252,11 +3951,7 @@ mod tests {
                 "slot diverges for {key}"
             );
         }
-        assert!(
-            split_graph
-                .slots()
-                .any(|slot| split_graph.level_of(slot).unwrap() > 0)
-        );
+        assert!(split_graph.slots().any(|slot| split_graph.level_of(slot).unwrap() > 0));
         test_support::assert_identical_graphs(split_graph, whole_graph);
     }
 
@@ -4268,11 +3963,8 @@ mod tests {
         bulk_add(&db, &bulk_entries(0, 120, 1000)).unwrap();
         let generation_before = generation_of(&path);
         for index in 0..40u64 {
-            db.add(
-                &format!("key-{index}"),
-                &seeded_unit_vector(5000 + index, DIMS),
-            )
-            .unwrap();
+            db.add(&format!("key-{index}"), &seeded_unit_vector(5000 + index, DIMS))
+                .unwrap();
         }
         assert_eq!(generation_of(&path), generation_before);
         assert_eq!(db.stats().unwrap().dead_count, 40);
@@ -4311,10 +4003,7 @@ mod tests {
         drop(db);
         let reopened = open_writer(&path);
         verify(&reopened);
-        assert_eq!(
-            reopened.search(&query, &limit_params(10)).unwrap(),
-            approx_before
-        );
+        assert_eq!(reopened.search(&query, &limit_params(10)).unwrap(), approx_before);
         drop(reopened);
         fs::remove_file(snapshot_path(&path)).unwrap();
         let replayed = open_writer(&path);
@@ -4335,11 +4024,7 @@ mod tests {
         assert_eq!(stats.live_count, 1080);
         assert_eq!(stats.dead_count, 0);
         for index in (120..1200u64).step_by(97) {
-            assert_own_nearest(
-                &db,
-                &format!("key-{index}"),
-                &seeded_unit_vector(3000 + index, DIMS),
-            );
+            assert_own_nearest(&db, &format!("key-{index}"), &seeded_unit_vector(3000 + index, DIMS));
         }
         drop(db);
         let reopened = open_writer(&path);
@@ -4371,16 +4056,9 @@ mod tests {
         assert_eq!(st.arena.live_count(), 260);
         assert_eq!(st.arena.slot_count(), 260);
         for slot in st.arena.live_slots() {
-            assert_eq!(
-                st.arena.key_of_slot(slot),
-                rebuilt_st.arena.key_of_slot(slot)
-            );
+            assert_eq!(st.arena.key_of_slot(slot), rebuilt_st.arena.key_of_slot(slot));
         }
-        assert!(
-            installed
-                .slots()
-                .any(|slot| installed.level_of(slot).unwrap() > 0)
-        );
+        assert!(installed.slots().any(|slot| installed.level_of(slot).unwrap() > 0));
         test_support::assert_identical_graphs(installed, from_scratch);
     }
 
@@ -4406,11 +4084,8 @@ mod tests {
         let later = bulk_entries(300, 50, 9100);
         bulk_add(&db, &later).unwrap();
         assert_eq!(db.shared.pending_graph_slots(), 50);
-        db.bulk_search_varied(
-            std::slice::from_ref(&later[7].1),
-            std::slice::from_ref(&exact),
-        )
-        .unwrap();
+        db.bulk_search_varied(std::slice::from_ref(&later[7].1), std::slice::from_ref(&exact))
+            .unwrap();
         assert_eq!(db.shared.pending_graph_slots(), 50);
         let stored = db
             .bulk_search_stored(&[later[7].0.clone()], 1, None, false, false)
@@ -4460,10 +4135,7 @@ mod tests {
         assert_own_nearest(&db, &entries[5].0, &entries[5].1);
         db.flush().unwrap();
         assert_eq!(
-            load_snapshot(&path, generation_of(&path), None)
-                .unwrap()
-                .parts
-                .len(),
+            load_snapshot(&path, generation_of(&path), None).unwrap().parts.len(),
             300
         );
         drop(db);
@@ -4486,10 +4158,7 @@ mod tests {
         assert_eq!(matches.len(), 2);
         assert_eq!(matches[0].key, entries[5].0);
         let queries = vec![entries[6].1.clone()];
-        assert_eq!(
-            db.bulk_search(&queries, &filtered).unwrap()[0][0].key,
-            entries[6].0
-        );
+        assert_eq!(db.bulk_search(&queries, &filtered).unwrap()[0][0].key, entries[6].0);
         assert_eq!(
             db.bulk_search_varied(&queries, std::slice::from_ref(&filtered))
                 .unwrap()[0][0]
@@ -4524,8 +4193,7 @@ mod tests {
     fn reopening_a_partially_built_graph_resumes_like_an_uninterrupted_build() {
         let dir = TempDir::new().unwrap();
         let entries = bulk_entries(0, 300, 9600);
-        let dead_before_build: Vec<String> =
-            (95..100).map(|index| format!("key-{index}")).collect();
+        let dead_before_build: Vec<String> = (95..100).map(|index| format!("key-{index}")).collect();
         let start = |path: &Path| {
             let db = open_writer(path);
             bulk_add(&db, &entries).unwrap();
@@ -4544,10 +4212,7 @@ mod tests {
         assert_eq!(reopened.shared.graph_read().node_count(), 95);
         assert_eq!(reopened.shared.pending_graph_slots(), 200);
         assert_eq!(reopened.build_pending_graph(usize::MAX).unwrap(), 200);
-        test_support::assert_identical_graphs(
-            &reopened.shared.graph_read(),
-            &control.shared.graph_read(),
-        );
+        test_support::assert_identical_graphs(&reopened.shared.graph_read(), &control.shared.graph_read());
         assert_own_nearest(&reopened, &entries[250].0, &entries[250].1);
         assert!(reopened.search(&entries[40].1, &limit_params(1)).unwrap()[0].key != "key-40");
     }
@@ -4635,14 +4300,8 @@ mod tests {
         };
         let expected = db.search(&query, &exact).unwrap();
         assert_eq!(expected.len(), 10);
-        let stored_keys = vec![
-            "key-1".to_string(),
-            "key-50".to_string(),
-            "key-100".to_string(),
-        ];
-        let expected_stored = db
-            .bulk_search_stored(&stored_keys, 5, None, true, false)
-            .unwrap();
+        let stored_keys = vec!["key-1".to_string(), "key-50".to_string(), "key-100".to_string()];
+        let expected_stored = db.bulk_search_stored(&stored_keys, 5, None, true, false).unwrap();
         {
             let mut st = db.shared.state_write();
             let SearchState {
@@ -4665,13 +4324,11 @@ mod tests {
         assert_eq!(db.search(&query, &approx).unwrap(), expected);
         assert_eq!(db.search(&query, &exact).unwrap(), expected);
         assert_eq!(
-            db.bulk_search(std::slice::from_ref(&query), &approx)
-                .unwrap(),
+            db.bulk_search(std::slice::from_ref(&query), &approx).unwrap(),
             vec![expected]
         );
         assert_eq!(
-            db.bulk_search_stored(&stored_keys, 5, None, false, false)
-                .unwrap(),
+            db.bulk_search_stored(&stored_keys, 5, None, false, false).unwrap(),
             expected_stored
         );
         for index in 0..200i64 {
@@ -4786,32 +4443,15 @@ mod tests {
         assert_eq!(mutations_since_snapshot, 3);
         assert!(is_degraded(&db));
         let vector = seeded_unit_vector(4, DIMS);
-        assert!(matches!(
-            db.add("blocked", &vector),
-            Err(VecDbError::ReadOnly)
-        ));
-        assert!(matches!(
-            WriterLock::acquire(&path),
-            Err(VecDbError::Locked(_))
-        ));
+        assert!(matches!(db.add("blocked", &vector), Err(VecDbError::ReadOnly)));
+        assert!(matches!(WriterLock::acquire(&path), Err(VecDbError::Locked(_))));
         {
             let mut half = db.shared.writer_half();
-            restore_writer_mode(
-                &db.shared,
-                &mut half,
-                lock,
-                None,
-                mutations_since_snapshot,
-                checkpoint,
-            )
-            .unwrap();
+            restore_writer_mode(&db.shared, &mut half, lock, None, mutations_since_snapshot, checkpoint).unwrap();
         }
         assert_eq!(mutations(&db), 3);
         db.add("after", &vector).unwrap();
-        assert!(matches!(
-            WriterLock::acquire(&path),
-            Err(VecDbError::Locked(_))
-        ));
+        assert!(matches!(WriterLock::acquire(&path), Err(VecDbError::Locked(_))));
         assert_eq!(db.len().unwrap(), 4);
         drop(db);
         let reopened = open_writer(&path);
@@ -4910,10 +4550,7 @@ mod tests {
                 Err(VecDbError::Locked(_))
             ));
         }
-        assert!(matches!(
-            db.add("lost", &basis_vector(2)),
-            Err(VecDbError::ReadOnly)
-        ));
+        assert!(matches!(db.add("lost", &basis_vector(2)), Err(VecDbError::ReadOnly)));
         drop(db);
         foreign.add("after", &basis_vector(2)).unwrap();
         drop(foreign);
@@ -4941,10 +4578,7 @@ mod tests {
                 Err(VecDbError::Corrupt(_))
             ));
         }
-        assert!(matches!(
-            db.add("after", &basis_vector(1)),
-            Err(VecDbError::ReadOnly)
-        ));
+        assert!(matches!(db.add("after", &basis_vector(1)), Err(VecDbError::ReadOnly)));
         drop(db);
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
@@ -4967,9 +4601,7 @@ mod tests {
                 restore_writer_mode(&db.shared, &mut half, lock, None, 3, checkpoint),
                 Err(VecDbError::Corrupt(_))
             ));
-            assert!(
-                matches!(half.mode, WriterMode::ReadOnly { log_bytes } if log_bytes == bytes.len() as u64)
-            );
+            assert!(matches!(half.mode, WriterMode::ReadOnly { log_bytes } if log_bytes == bytes.len() as u64));
         }
         assert_eq!(db.stats().unwrap().log_bytes, bytes.len() as u64);
         let vector = seeded_unit_vector(5, DIMS);
@@ -5008,10 +4640,7 @@ mod tests {
         assert_eq!(db.stats().unwrap().dead_count, 128);
         assert_eq!(generation_of(&path), generation_before);
         db.add("probe", &seeded_unit_vector(7, DIMS)).unwrap();
-        assert!(matches!(
-            WriterLock::acquire(&path),
-            Err(VecDbError::Locked(_))
-        ));
+        assert!(matches!(WriterLock::acquire(&path), Err(VecDbError::Locked(_))));
         fs::remove_dir(temp_sibling(&path)).unwrap();
         bulk_add(&db, &bulk_entries(64, 36, 290)).unwrap();
         assert_eq!(db.stats().unwrap().dead_count, 164);
@@ -5237,10 +4866,7 @@ mod tests {
         };
         let reopened = open_writer(&path);
         assert!(reopened.is_empty().unwrap());
-        assert!(matches!(
-            WriterLock::acquire(&path),
-            Err(VecDbError::Locked(_))
-        ));
+        assert!(matches!(WriterLock::acquire(&path), Err(VecDbError::Locked(_))));
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -5341,8 +4967,7 @@ mod tests {
         let pre = bulk_entries(10_000, 50, 900);
         bulk_add(&writer, &pre).unwrap();
         let bulk = bulk_entries(0, BULK, 700);
-        let expected: Arc<HashMap<String, Vec<f32>>> =
-            Arc::new(pre.iter().chain(bulk.iter()).cloned().collect());
+        let expected: Arc<HashMap<String, Vec<f32>>> = Arc::new(pre.iter().chain(bulk.iter()).cloned().collect());
         let stop = Arc::new(AtomicBool::new(false));
         let barrier = Arc::new(Barrier::new(READERS + 2));
         let mut readers = Vec::new();
@@ -5458,18 +5083,12 @@ mod tests {
         for bad_value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let mut bad = seeded_unit_vector(9, DIMS);
             bad[3] = bad_value;
-            assert!(matches!(
-                db.add("bad", &bad),
-                Err(VecDbError::InvalidVector(_))
-            ));
+            assert!(matches!(db.add("bad", &bad), Err(VecDbError::InvalidVector(_))));
             assert!(!db.contains("bad").unwrap());
         }
         let mut infected = bulk_entries(10, 3, 200);
         infected[1].1[0] = f32::INFINITY;
-        assert!(matches!(
-            bulk_add(&db, &infected),
-            Err(VecDbError::InvalidVector(_))
-        ));
+        assert!(matches!(bulk_add(&db, &infected), Err(VecDbError::InvalidVector(_))));
         assert_eq!(db.len().unwrap(), 1);
         assert!(!db.contains("key-10").unwrap());
         assert!(!db.contains("key-12").unwrap());
@@ -5510,9 +5129,7 @@ mod tests {
             "key-150".to_string(),
             "absent".to_string(),
         ];
-        let queries: Vec<Vec<f32>> = (0..6)
-            .map(|index| seeded_unit_vector(9000 + index, DIMS))
-            .collect();
+        let queries: Vec<Vec<f32>> = (0..6).map(|index| seeded_unit_vector(9000 + index, DIMS)).collect();
         for shape in search_shapes(allowed) {
             let bulk = db.bulk_search(&queries, &shape).unwrap();
             assert_eq!(bulk.len(), queries.len());
@@ -5554,9 +5171,7 @@ mod tests {
         let path = dir.path().join("db");
         let db = open_writer(&path);
         bulk_add(&db, &bulk_entries(0, 200, 640)).unwrap();
-        let queries: Vec<Vec<f32>> = (0..5)
-            .map(|index| seeded_unit_vector(9600 + index, DIMS))
-            .collect();
+        let queries: Vec<Vec<f32>> = (0..5).map(|index| seeded_unit_vector(9600 + index, DIMS)).collect();
         let params = vec![
             SearchParams {
                 limit: Some(8),
@@ -5605,10 +5220,7 @@ mod tests {
         let approx: Vec<SearchParams> = params
             .iter()
             .cloned()
-            .map(|shape| SearchParams {
-                exact: false,
-                ..shape
-            })
+            .map(|shape| SearchParams { exact: false, ..shape })
             .collect();
         let approx_varied = db.bulk_search_varied(&queries, &approx).unwrap();
         for ((query, shape), matches) in queries.iter().zip(&approx).zip(&approx_varied) {
@@ -5623,10 +5235,7 @@ mod tests {
         ));
         assert!(matches!(
             db.bulk_search_varied(&queries, &params[..3]),
-            Err(VecDbError::LengthMismatch {
-                keys: 5,
-                vectors: 3
-            })
+            Err(VecDbError::LengthMismatch { keys: 5, vectors: 3 })
         ));
         assert!(db.bulk_search_varied(&[], &[]).unwrap().is_empty());
     }
@@ -5648,9 +5257,7 @@ mod tests {
             "key-31".to_string(),
         ];
         for exact in [false, true] {
-            let results = db
-                .bulk_search_stored(&input, 4, None, exact, false)
-                .unwrap();
+            let results = db.bulk_search_stored(&input, 4, None, exact, false).unwrap();
             let found: Vec<&str> = results.iter().map(|entry| entry.key.as_str()).collect();
             assert_eq!(found, vec!["key-5", "twin-a", "key-0", "key-31"]);
             for entry in &results {
@@ -5660,17 +5267,9 @@ mod tests {
             assert_eq!(results[1].matches[0].key, "twin-b");
             assert!(results[1].matches[0].distance.abs() < 1.0e-6);
         }
-        assert!(
-            db.bulk_search_stored(&[], 3, None, false, false)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(db.bulk_search_stored(&[], 3, None, false, false).unwrap().is_empty());
         let absent = vec!["nope".to_string(), "nada".to_string()];
-        assert!(
-            db.bulk_search_stored(&absent, 3, None, true, true)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(db.bulk_search_stored(&absent, 3, None, true, true).unwrap().is_empty());
     }
 
     #[test]
@@ -5681,9 +5280,7 @@ mod tests {
         bulk_add(&db, &bulk_entries(0, 30, 860)).unwrap();
         let input: Vec<String> = (1..=4).map(|index| format!("key-{index}")).collect();
         for exact in [false, true] {
-            let restricted = db
-                .bulk_search_stored(&input, 10, None, exact, true)
-                .unwrap();
+            let restricted = db.bulk_search_stored(&input, 10, None, exact, true).unwrap();
             assert_eq!(restricted.len(), 4);
             for entry in &restricted {
                 assert_eq!(entry.matches.len(), 3);
@@ -5694,16 +5291,12 @@ mod tests {
                         .all(|found| input.contains(&found.key) && found.key != entry.key)
                 );
             }
-            let open = db
-                .bulk_search_stored(&input, 10, None, exact, false)
-                .unwrap();
+            let open = db.bulk_search_stored(&input, 10, None, exact, false).unwrap();
             assert!(open.iter().all(|entry| entry.matches.len() == 10));
-            assert!(open.iter().any(|entry| {
-                entry
-                    .matches
-                    .iter()
-                    .any(|found| !input.contains(&found.key))
-            }));
+            assert!(
+                open.iter()
+                    .any(|entry| { entry.matches.iter().any(|found| !input.contains(&found.key)) })
+            );
         }
     }
 
@@ -5722,22 +5315,14 @@ mod tests {
         }
         let center = vec!["center".to_string()];
         for exact in [false, true] {
-            let cut = db
-                .bulk_search_stored(&center, 5, Some(0.5), exact, false)
-                .unwrap();
+            let cut = db.bulk_search_stored(&center, 5, Some(0.5), exact, false).unwrap();
             assert_eq!(cut[0].matches.len(), 1);
             assert_eq!(cut[0].matches[0].key, "close");
-            let uncut = db
-                .bulk_search_stored(&center, 20, Some(0.5), exact, false)
-                .unwrap();
+            let uncut = db.bulk_search_stored(&center, 20, Some(0.5), exact, false).unwrap();
             assert_eq!(uncut[0].matches.len(), 1);
-            let complete = db
-                .bulk_search_stored(&center, 9, None, exact, false)
-                .unwrap();
+            let complete = db.bulk_search_stored(&center, 9, None, exact, false).unwrap();
             assert_eq!(complete[0].matches.len(), 9);
-            let whole_index = db
-                .bulk_search_stored(&center, 10, None, exact, false)
-                .unwrap();
+            let whole_index = db.bulk_search_stored(&center, 10, None, exact, false).unwrap();
             assert_eq!(whole_index[0].matches.len(), 9);
             for bad_distance in [f32::NAN, f32::INFINITY, -0.5] {
                 let degenerate = db
@@ -5758,9 +5343,7 @@ mod tests {
         let input = vec!["solo".to_string()];
         for exact in [false, true] {
             for restrict in [false, true] {
-                let results = db
-                    .bulk_search_stored(&input, 3, None, exact, restrict)
-                    .unwrap();
+                let results = db.bulk_search_stored(&input, 3, None, exact, restrict).unwrap();
                 assert_eq!(results.len(), 1);
                 assert_eq!(results[0].key, "solo");
                 assert!(results[0].matches.is_empty());
@@ -5779,10 +5362,7 @@ mod tests {
         let vectors = vec![seeded_unit_vector(2, DIMS)];
         assert!(matches!(
             db.bulk_add(&keys, &vectors),
-            Err(VecDbError::LengthMismatch {
-                keys: 2,
-                vectors: 1
-            })
+            Err(VecDbError::LengthMismatch { keys: 2, vectors: 1 })
         ));
         assert_eq!(db.len().unwrap(), 1);
         assert!(!db.contains("x").unwrap());
@@ -5867,10 +5447,7 @@ mod tests {
         assert_eq!(first.bulk_remove(&removals).unwrap(), 65);
         fs::remove_dir(&path).unwrap();
         assert!(is_degraded(&first));
-        assert!(matches!(
-            survivor.remove("key-66"),
-            Err(VecDbError::ReadOnly)
-        ));
+        assert!(matches!(survivor.remove("key-66"), Err(VecDbError::ReadOnly)));
         assert_key_reads_open(&survivor, "key-66", 5);
 
         let held = WriterLock::acquire(&path).unwrap();
@@ -5950,12 +5527,8 @@ mod tests {
         let via_path = open_writer(&path);
         std::os::unix::fs::symlink(&path, &alias).unwrap();
         let via_alias = VecDb::open(&alias, DIMS, Some(StorageKind::F32)).unwrap();
-        via_path
-            .add("through-real", &seeded_unit_vector(5, DIMS))
-            .unwrap();
-        via_alias
-            .add("through-alias", &seeded_unit_vector(6, DIMS))
-            .unwrap();
+        via_path.add("through-real", &seeded_unit_vector(5, DIMS)).unwrap();
+        via_alias.add("through-alias", &seeded_unit_vector(6, DIMS)).unwrap();
         assert!(via_path.contains("through-alias").unwrap());
         assert!(via_alias.contains("through-real").unwrap());
         assert_eq!(via_path.len().unwrap(), 2);
@@ -6028,10 +5601,7 @@ mod tests {
             db.add_with_attrs(
                 "k",
                 &vector,
-                &[
-                    attr("dup", AttrValue::Bool(true)),
-                    attr("dup", AttrValue::Bool(false))
-                ]
+                &[attr("dup", AttrValue::Bool(true)), attr("dup", AttrValue::Bool(false))]
             ),
             Err(VecDbError::InvalidAttributes(_))
         ));
@@ -6077,14 +5647,11 @@ mod tests {
         ];
         db.add("plain", &vector).unwrap();
         db.add_with_attrs("rich", &vector, &ordered).unwrap();
-        db.add_with_attrs("cleared", &vector, &sample_attrs(20))
-            .unwrap();
+        db.add_with_attrs("cleared", &vector, &sample_attrs(20)).unwrap();
         db.add("cleared", &vector).unwrap();
-        db.add_with_attrs("removed", &vector, &sample_attrs(21))
-            .unwrap();
+        db.add_with_attrs("removed", &vector, &sample_attrs(21)).unwrap();
         assert!(db.remove("removed").unwrap());
-        db.add_with_attrs("recycled", &vector, &sample_attrs(22))
-            .unwrap();
+        db.add_with_attrs("recycled", &vector, &sample_attrs(22)).unwrap();
         db.flush().unwrap();
         drop(db);
         let verify = |db: &VecDb| {
@@ -6145,8 +5712,7 @@ mod tests {
         let db = open_writer(&path);
         let entries = bulk_entries(0, 120, 910);
         let (keys, vectors): (Vec<String>, Vec<Vec<f32>>) = entries.iter().cloned().unzip();
-        let attrs: Vec<Option<Vec<Attribute>>> =
-            (0..120).map(|index| Some(sample_attrs(index))).collect();
+        let attrs: Vec<Option<Vec<Attribute>>> = (0..120).map(|index| Some(sample_attrs(index))).collect();
         db.bulk_add_with_attrs(&keys, &vectors, &attrs).unwrap();
         let generation_before = generation_of(&path);
         fs::create_dir(temp_sibling(&path)).unwrap();
@@ -6169,13 +5735,8 @@ mod tests {
         fs::remove_dir(temp_sibling(&path)).unwrap();
         let rewrite = |range: std::ops::Range<usize>, seed| {
             let (keys, vectors): (Vec<String>, Vec<Vec<f32>>) =
-                bulk_entries(range.start, range.len(), seed)
-                    .iter()
-                    .cloned()
-                    .unzip();
-            let attrs: Vec<Option<Vec<Attribute>>> = range
-                .map(|index| Some(sample_attrs(index as i64)))
-                .collect();
+                bulk_entries(range.start, range.len(), seed).iter().cloned().unzip();
+            let attrs: Vec<Option<Vec<Attribute>>> = range.map(|index| Some(sample_attrs(index as i64))).collect();
             db.bulk_add_with_attrs(&keys, &vectors, &attrs).unwrap();
         };
         rewrite(64..120, 920);
@@ -6203,10 +5764,7 @@ mod tests {
         let vectors = vec![vector.clone(), vector];
         assert!(matches!(
             db.bulk_add_with_attrs(&keys, &vectors, &[None]),
-            Err(VecDbError::LengthMismatch {
-                keys: 2,
-                vectors: 1
-            })
+            Err(VecDbError::LengthMismatch { keys: 2, vectors: 1 })
         ));
         let poisoned = vec![
             Some(sample_attrs(1)),
@@ -6267,12 +5825,8 @@ mod tests {
         let vector = seeded_unit_vector(7, DIMS);
         db.add("k", &vector).unwrap();
         let without_attrs = db.stats().unwrap().approximate_memory_bytes;
-        db.add_with_attrs(
-            "k",
-            &vector,
-            &[attr("blob", AttrValue::Str("x".repeat(512)))],
-        )
-        .unwrap();
+        db.add_with_attrs("k", &vector, &[attr("blob", AttrValue::Str("x".repeat(512)))])
+            .unwrap();
         let with_attrs = db.stats().unwrap().approximate_memory_bytes;
         assert!(with_attrs > without_attrs + 512);
     }
@@ -6281,12 +5835,7 @@ mod tests {
 
     fn i8_entries(start: usize, count: usize, seed: u64) -> Vec<(String, Vec<f32>)> {
         (start..start + count)
-            .map(|index| {
-                (
-                    format!("key-{index}"),
-                    seeded_unit_vector(seed + index as u64, I8_DIMS),
-                )
-            })
+            .map(|index| (format!("key-{index}"), seeded_unit_vector(seed + index as u64, I8_DIMS)))
             .collect()
     }
 
@@ -6322,8 +5871,7 @@ mod tests {
     }
 
     fn logged_add_records(path: &Path, dims: usize) -> Vec<(String, StoredVector)> {
-        let mut log =
-            Log::open(File::open(path).unwrap(), path, dims, StorageKind::I8, None).unwrap();
+        let mut log = Log::open(File::open(path).unwrap(), path, dims, StorageKind::I8, None).unwrap();
         let mut scanner = log.scan().unwrap();
         let mut records = Vec::new();
         while let Some((record, _)) = scanner.next_record().unwrap() {
@@ -6487,15 +6035,13 @@ mod tests {
         let path = dir.path().join("db");
         let db = open_i8(&path);
         let single = seeded_unit_vector(10, I8_DIMS);
-        db.add_with_attrs("single", &single, &sample_attrs(1))
-            .unwrap();
+        db.add_with_attrs("single", &single, &sample_attrs(1)).unwrap();
         let entries = i8_entries(0, 5, 20);
         bulk_add(&db, &entries).unwrap();
-        let expected: Vec<(String, StoredVector)> =
-            std::iter::once(("single".to_string(), single.clone()))
-                .chain(entries.iter().cloned())
-                .map(|(key, vector)| (key, StoredVector::quantize(&vector)))
-                .collect();
+        let expected: Vec<(String, StoredVector)> = std::iter::once(("single".to_string(), single.clone()))
+            .chain(entries.iter().cloned())
+            .map(|(key, vector)| (key, StoredVector::quantize(&vector)))
+            .collect();
         assert_same_stored(&logged_add_records(&path, I8_DIMS), &expected);
         assert_same_stored(&stored_vectors(&db), &expected);
         assert_eq!(db.get_attrs("single").unwrap().unwrap(), sample_attrs(1));
@@ -6586,9 +6132,7 @@ mod tests {
         };
         let approx_after = db.search(&query, &approx).unwrap();
         let threshold_after = db.search(&query, &threshold).unwrap();
-        let stored_after = db
-            .bulk_search_stored(&stored_keys, 10, None, false, false)
-            .unwrap();
+        let stored_after = db.bulk_search_stored(&stored_keys, 10, None, false, false).unwrap();
         assert_eq!(approx_after.len(), 10);
         assert!(!threshold_after.is_empty());
         assert_eq!(stored_after.len(), 4);
@@ -6602,8 +6146,7 @@ mod tests {
             assert_eq!(db.search(&query, &approx).unwrap(), approx_after);
             assert_eq!(db.search(&query, &threshold).unwrap(), threshold_after);
             assert_eq!(
-                db.bulk_search_stored(&stored_keys, 10, None, false, false)
-                    .unwrap(),
+                db.bulk_search_stored(&stored_keys, 10, None, false, false).unwrap(),
                 stored_after
             );
         };
@@ -6618,10 +6161,7 @@ mod tests {
         verify(&rebuilt);
         let from_copy = open_i8(&copy_path);
         verify(&from_copy);
-        test_support::assert_identical_graphs(
-            &rebuilt.shared.graph_read(),
-            &from_copy.shared.graph_read(),
-        );
+        test_support::assert_identical_graphs(&rebuilt.shared.graph_read(), &from_copy.shared.graph_read());
     }
 
     #[test]
@@ -6663,11 +6203,7 @@ mod tests {
         let whole_graph = &whole.shared.graph_read();
         assert_eq!(split_graph.insert_ordinal(), 42);
         assert_eq!(whole_graph.insert_ordinal(), 42);
-        assert!(
-            split_graph
-                .slots()
-                .any(|slot| split_graph.level_of(slot).unwrap() > 0)
-        );
+        assert!(split_graph.slots().any(|slot| split_graph.level_of(slot).unwrap() > 0));
         test_support::assert_identical_graphs(split_graph, whole_graph);
     }
 
@@ -6693,9 +6229,7 @@ mod tests {
         let key = "key-7".to_string();
         let restored = i8_db.get(&key).unwrap().unwrap();
         let original = &entries[7].1;
-        let max_abs = original
-            .iter()
-            .fold(0.0f32, |acc, value| acc.max(value.abs()));
+        let max_abs = original.iter().fold(0.0f32, |acc, value| acc.max(value.abs()));
         for (original, restored) in original.iter().zip(&restored) {
             assert!((original - restored).abs() <= max_abs / 254.0 + 1.0e-6);
         }
@@ -6724,15 +6258,11 @@ mod tests {
     }
 
     fn assert_encryption_mismatch(opened: Result<VecDb, VecDbError>, expected: EncryptionMismatch) {
-        assert!(
-            matches!(opened, Err(VecDbError::Encryption { mismatch, .. }) if mismatch == expected)
-        );
+        assert!(matches!(opened, Err(VecDbError::Encryption { mismatch, .. }) if mismatch == expected));
     }
 
     fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-        haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
+        haystack.windows(needle.len()).any(|window| window == needle)
     }
 
     #[test]
@@ -6765,17 +6295,11 @@ mod tests {
         };
         let reopened = open_sealed(&path, &key);
         verify(&reopened);
-        assert_eq!(
-            reopened.search(&query, &limit_params(5)).unwrap(),
-            approximate
-        );
+        assert_eq!(reopened.search(&query, &limit_params(5)).unwrap(), approximate);
         drop(reopened);
         let reader = open_sealed_reader(&path, &key).unwrap();
         verify(&reader);
-        assert_eq!(
-            reader.search(&query, &limit_params(5)).unwrap(),
-            approximate
-        );
+        assert_eq!(reader.search(&query, &limit_params(5)).unwrap(), approximate);
         drop(reader);
         fs::remove_file(snapshot_path(&path)).unwrap();
         verify(&open_sealed(&path, &key));
@@ -6787,10 +6311,7 @@ mod tests {
         let key = encryption_key(2);
         let attrs = vec![attr("needle-name", AttrValue::Str("needle-value".into()))];
         let vector = seeded_unit_vector(42, DIMS);
-        let vector_bytes: Vec<u8> = vector[..2]
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect();
+        let vector_bytes: Vec<u8> = vector[..2].iter().flat_map(|value| value.to_le_bytes()).collect();
         for encrypted in [false, true] {
             let path = dir.path().join(format!("db-{encrypted}"));
             let db = if encrypted {
@@ -6803,12 +6324,7 @@ mod tests {
             drop(db);
             let log = fs::read(&path).unwrap();
             let snapshot = fs::read(snapshot_path(&path)).unwrap();
-            for needle in [
-                &b"needle-key"[..],
-                b"needle-name",
-                b"needle-value",
-                &vector_bytes,
-            ] {
+            for needle in [&b"needle-key"[..], b"needle-name", b"needle-value", &vector_bytes] {
                 assert_eq!(contains_bytes(&log, needle), !encrypted);
             }
             assert_eq!(&log[..4], if encrypted { b"EVDE" } else { b"EVDB" });
@@ -6828,26 +6344,15 @@ mod tests {
             bulk_add(&db, &bulk_entries(0, 3, 200)).unwrap();
             db.build_pending_graph(usize::MAX).unwrap();
         }
-        let files = |path: &Path| {
-            (
-                fs::read(path).unwrap(),
-                fs::read(snapshot_path(path)).unwrap(),
-            )
-        };
+        let files = |path: &Path| (fs::read(path).unwrap(), fs::read(snapshot_path(path)).unwrap());
         let plain_files = files(&plain);
         let sealed_files = files(&sealed);
         assert_encryption_mismatch(
             VecDb::open_encrypted(&plain, DIMS, storage, &key),
             EncryptionMismatch::UnexpectedKey,
         );
-        assert_encryption_mismatch(
-            open_sealed_reader(&plain, &key),
-            EncryptionMismatch::UnexpectedKey,
-        );
-        assert_encryption_mismatch(
-            VecDb::open(&sealed, DIMS, storage),
-            EncryptionMismatch::MissingKey,
-        );
+        assert_encryption_mismatch(open_sealed_reader(&plain, &key), EncryptionMismatch::UnexpectedKey);
+        assert_encryption_mismatch(VecDb::open(&sealed, DIMS, storage), EncryptionMismatch::MissingKey);
         assert_encryption_mismatch(
             VecDb::open_read_only(&sealed, DIMS, storage),
             EncryptionMismatch::MissingKey,
@@ -6856,10 +6361,7 @@ mod tests {
             VecDb::open_encrypted(&sealed, DIMS, storage, &wrong_key),
             EncryptionMismatch::WrongKey,
         );
-        assert_encryption_mismatch(
-            open_sealed_reader(&sealed, &wrong_key),
-            EncryptionMismatch::WrongKey,
-        );
+        assert_encryption_mismatch(open_sealed_reader(&sealed, &wrong_key), EncryptionMismatch::WrongKey);
         assert_eq!(files(&plain), plain_files);
         assert_eq!(files(&sealed), sealed_files);
         assert_eq!(open_writer(&plain).len().unwrap(), 3);
@@ -6874,10 +6376,7 @@ mod tests {
         let sealed = dir.path().join("sealed");
         let live = open_sealed(&sealed, &key);
         live.add("key-0", &seeded_unit_vector(1, DIMS)).unwrap();
-        assert_encryption_mismatch(
-            VecDb::open(&sealed, DIMS, storage),
-            EncryptionMismatch::MissingKey,
-        );
+        assert_encryption_mismatch(VecDb::open(&sealed, DIMS, storage), EncryptionMismatch::MissingKey);
         assert_encryption_mismatch(
             VecDb::open_read_only(&sealed, DIMS, storage),
             EncryptionMismatch::MissingKey,
@@ -6886,10 +6385,7 @@ mod tests {
             VecDb::open_encrypted(&sealed, DIMS, storage, &encryption_key(6)),
             EncryptionMismatch::WrongKey,
         );
-        assert!(Arc::ptr_eq(
-            &open_sealed(&sealed, &key).shared,
-            &live.shared
-        ));
+        assert!(Arc::ptr_eq(&open_sealed(&sealed, &key).shared, &live.shared));
         assert!(Arc::ptr_eq(
             &open_sealed_reader(&sealed, &key).unwrap().shared,
             &live.shared
@@ -6901,10 +6397,7 @@ mod tests {
             VecDb::open_encrypted(&plain, DIMS, storage, &key),
             EncryptionMismatch::UnexpectedKey,
         );
-        assert_encryption_mismatch(
-            open_sealed_reader(&plain, &key),
-            EncryptionMismatch::UnexpectedKey,
-        );
+        assert_encryption_mismatch(open_sealed_reader(&plain, &key), EncryptionMismatch::UnexpectedKey);
         drop(live_plain);
     }
 
@@ -6927,10 +6420,7 @@ mod tests {
             VecDb::open_encrypted(&path, DIMS, Some(StorageKind::F32), &key),
             Err(VecDbError::Corrupt(_))
         ));
-        assert!(matches!(
-            open_sealed_reader(&path, &key),
-            Err(VecDbError::Corrupt(_))
-        ));
+        assert!(matches!(open_sealed_reader(&path, &key), Err(VecDbError::Corrupt(_))));
         assert_eq!(fs::read(&path).unwrap(), damaged);
         assert!(!snapshot_exists(&path));
 
@@ -6939,10 +6429,7 @@ mod tests {
         assert_eq!(reopened.len().unwrap(), 2);
         assert!(!reopened.contains("key-2").unwrap());
         drop(reopened);
-        assert_eq!(
-            fs::read(&path).unwrap(),
-            clean[..SEALED_HEADER_LEN + 2 * frame_len]
-        );
+        assert_eq!(fs::read(&path).unwrap(), clean[..SEALED_HEADER_LEN + 2 * frame_len]);
     }
 
     #[test]
@@ -7099,12 +6586,7 @@ mod tests {
                 Some(&key),
                 Some(EncryptionMismatch::UnexpectedKey),
             ),
-            case(
-                "sealed-log",
-                &sealed_log,
-                None,
-                Some(EncryptionMismatch::MissingKey),
-            ),
+            case("sealed-log", &sealed_log, None, Some(EncryptionMismatch::MissingKey)),
             case(
                 "sealed-prefix",
                 &sealed_log[..10],
@@ -7131,24 +6613,9 @@ mod tests {
                 Some(&key),
                 None,
             ),
-            case(
-                "unknown-header-keyed",
-                &[0x01; HEADER_LEN + 8],
-                Some(&key),
-                None,
-            ),
-            case(
-                "relabeled-plain-log",
-                &relabel(&plain_log, b"EVDE"),
-                None,
-                None,
-            ),
-            case(
-                "relabeled-plain-header",
-                &relabel(&plain_header, b"EVDE"),
-                None,
-                None,
-            ),
+            case("unknown-header-keyed", &[0x01; HEADER_LEN + 8], Some(&key), None),
+            case("relabeled-plain-log", &relabel(&plain_log, b"EVDE"), None, None),
+            case("relabeled-plain-header", &relabel(&plain_header, b"EVDE"), None, None),
             case(
                 "sealed-log-wrong-key",
                 &sealed_log,
@@ -7204,9 +6671,7 @@ mod tests {
             )
         };
         let storage = Some(StorageKind::F32);
-        assert!(rejects_too_many(VecDb::open_encrypted(
-            &path, too_many, storage, &key
-        )));
+        assert!(rejects_too_many(VecDb::open_encrypted(&path, too_many, storage, &key)));
         assert!(rejects_too_many(VecDb::open_read_only_encrypted(
             &path, too_many, storage, &key
         )));
@@ -7215,9 +6680,7 @@ mod tests {
 
         let stub = dir.path().join("stub");
         fs::write(&stub, [0u8; 2]).unwrap();
-        assert!(rejects_too_many(VecDb::open_encrypted(
-            &stub, too_many, storage, &key
-        )));
+        assert!(rejects_too_many(VecDb::open_encrypted(&stub, too_many, storage, &key)));
         assert!(rejects_too_many(VecDb::open_read_only_encrypted(
             &stub, too_many, storage, &key
         )));
@@ -7231,12 +6694,7 @@ mod tests {
         let key = encryption_key(14);
         let path = dir.path().join("db");
         let entries: Vec<(String, Vec<f32>)> = (0..40u64)
-            .map(|index| {
-                (
-                    format!("key-{index}"),
-                    seeded_unit_vector(700 + index, I8_DIMS),
-                )
-            })
+            .map(|index| (format!("key-{index}"), seeded_unit_vector(700 + index, I8_DIMS)))
             .collect();
         let db = VecDb::open_encrypted(&path, I8_DIMS, None, &key).unwrap();
         assert_eq!(db.stats().unwrap().storage, StorageKind::I8);

@@ -39,9 +39,7 @@ pub(crate) fn extract_tar_gz(
                 Component::ParentDir | Component::RootDir | Component::Prefix(_)
             )
         }) {
-            return Err(Error::Validation(
-                "tar archive contains an unsafe path".to_string(),
-            ));
+            return Err(Error::Validation("tar archive contains an unsafe path".to_string()));
         }
         let destination = staging_dir.join(path);
         if entry_type.is_dir() {

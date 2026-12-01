@@ -12,8 +12,5 @@ use std::collections::HashSet;
 
 fn unique_in_order(ids: &[String]) -> Vec<&str> {
     let mut seen = HashSet::new();
-    ids.iter()
-        .map(String::as_str)
-        .filter(|id| seen.insert(*id))
-        .collect()
+    ids.iter().map(String::as_str).filter(|id| seen.insert(*id)).collect()
 }

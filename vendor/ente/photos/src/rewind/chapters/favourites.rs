@@ -6,22 +6,12 @@ use crate::rewind::report::Favourites;
 const FAVOURITES_MINIMUM: usize = 3;
 const FAVOURITES_CANDIDATES: usize = 12;
 
-pub(in crate::rewind) fn favourites(
-    library: &Library<'_>,
-    ranking: &Ranking<'_>,
-) -> Option<Favourites> {
-    let favourites: Vec<_> = library
-        .eligible()
-        .filter(|file| file.file.is_favourite)
-        .collect();
+pub(in crate::rewind) fn favourites(library: &Library<'_>, ranking: &Ranking<'_>) -> Option<Favourites> {
+    let favourites: Vec<_> = library.eligible().filter(|file| file.file.is_favourite).collect();
     if favourites.len() < FAVOURITES_MINIMUM {
         return None;
     }
-    let file_ids = ranking.best(
-        favourites.iter().copied(),
-        Spread::Days,
-        FAVOURITES_CANDIDATES,
-    );
+    let file_ids = ranking.best(favourites.iter().copied(), Spread::Days, FAVOURITES_CANDIDATES);
     (file_ids.len() >= FAVOURITES_MINIMUM).then(|| Favourites {
         photo_count: count(favourites.len()),
         file_ids,

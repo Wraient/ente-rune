@@ -5,14 +5,8 @@ pub enum AuthState {
     Busy,
     EmailCode,
     Password,
-    SecondFactor {
-        totp: bool,
-        passkey_url: Option<String>,
-    },
-    SignedIn {
-        user_id: i64,
-        resumed: bool,
-    },
+    SecondFactor { totp: bool, passkey_url: Option<String> },
+    SignedIn { user_id: i64, resumed: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,18 +33,11 @@ pub enum AuthEffect {
 pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffect>) {
     match (state, event) {
         (
-            AuthState::SignedOut
-            | AuthState::EmailCode
-            | AuthState::Password
-            | AuthState::SecondFactor { .. },
+            AuthState::SignedOut | AuthState::EmailCode | AuthState::Password | AuthState::SecondFactor { .. },
             AuthEvent::Start,
         ) => (AuthState::Busy, Some(AuthEffect::Start)),
-        (AuthState::Password, AuthEvent::SubmitPassword) => {
-            (AuthState::Busy, Some(AuthEffect::Password))
-        }
-        (AuthState::EmailCode, AuthEvent::SubmitEmailCode) => {
-            (AuthState::Busy, Some(AuthEffect::EmailCode))
-        }
+        (AuthState::Password, AuthEvent::SubmitPassword) => (AuthState::Busy, Some(AuthEffect::Password)),
+        (AuthState::EmailCode, AuthEvent::SubmitEmailCode) => (AuthState::Busy, Some(AuthEffect::EmailCode)),
         (AuthState::SecondFactor { totp: true, .. }, AuthEvent::SubmitTotp) => {
             (AuthState::Busy, Some(AuthEffect::Totp))
         }
@@ -105,10 +92,7 @@ mod tests {
             (AuthState::SignedOut, None)
         );
         let (state, _) = step(&AuthState::Busy, AuthEvent::Challenge(AuthState::EmailCode));
-        assert_eq!(
-            step(&state, AuthEvent::SubmitEmailCode).1,
-            Some(AuthEffect::EmailCode)
-        );
+        assert_eq!(step(&state, AuthEvent::SubmitEmailCode).1, Some(AuthEffect::EmailCode));
         assert_eq!(step(&state, AuthEvent::SubmitPassword).1, None);
         let passkey = AuthState::SecondFactor {
             totp: false,

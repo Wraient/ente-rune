@@ -1,6 +1,20 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
-# vendor/ente is unmodified upstream Ente (see vendor/ente/VENDOR.md); review it upstream.
+# Keys checked against that schema (2026-12-01).
+# vendor/ente is unmodified upstream Ente (vendor/ente/VENDOR.md); review it upstream.
 reviews:
   path_filters:
     - "!vendor/**"
     - "!**/Cargo.lock"
+    - "!scripts/reference/**"
+  path_instructions:
+    - path: "**/*.rs"
+      instructions: >-
+        Review against AGENTS.md and ARCHITECTURE.md: dependencies point down the tiers,
+        phased behaviour is an explicit State/Event/Effect state machine, idle draws no
+        frames, caches are bounded, UI callbacks never block, every lint suppression has a
+        `// reason:` comment, and user-visible behaviour cites the Electron source it matches.
+knowledge_base:
+  code_guidelines:
+    filePatterns:
+      - "AGENTS.md"
+      - "ARCHITECTURE.md"

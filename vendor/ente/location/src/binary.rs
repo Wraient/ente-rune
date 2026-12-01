@@ -17,10 +17,7 @@ impl<'a> ByteReader<'a> {
             clippy::expect_used,
             reason = "Index validators check field ranges before ByteReader is used"
         )]
-        let (value, rest) = self
-            .bytes
-            .split_first_chunk::<N>()
-            .expect("validated binary field");
+        let (value, rest) = self.bytes.split_first_chunk::<N>().expect("validated binary field");
         self.bytes = rest;
         *value
     }

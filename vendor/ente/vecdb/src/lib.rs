@@ -148,10 +148,7 @@ pub enum VecDbError {
         max_dims: usize,
     },
     #[error("storage mismatch: expected {expected}, found {actual}")]
-    StorageMismatch {
-        expected: StorageKind,
-        actual: StorageKind,
-    },
+    StorageMismatch { expected: StorageKind, actual: StorageKind },
     #[error("search requires a limit or a max distance")]
     UnboundedSearch,
     #[error("length mismatch: {keys} keys, {vectors} vectors")]
@@ -180,18 +177,12 @@ pub(crate) mod test_support {
 
     pub(crate) fn assert_identical_graphs(first: &Graph, second: &Graph) {
         assert_eq!(first.entry_point(), second.entry_point());
-        assert_eq!(
-            first.slots().collect::<Vec<_>>(),
-            second.slots().collect::<Vec<_>>()
-        );
+        assert_eq!(first.slots().collect::<Vec<_>>(), second.slots().collect::<Vec<_>>());
         for slot in first.slots() {
             assert_eq!(first.level_of(slot), second.level_of(slot));
             let level = first.level_of(slot).unwrap();
             for layer in 0..=level {
-                assert_eq!(
-                    first.neighbors_of(slot, layer),
-                    second.neighbors_of(slot, layer)
-                );
+                assert_eq!(first.neighbors_of(slot, layer), second.neighbors_of(slot, layer));
             }
         }
     }

@@ -30,10 +30,7 @@ pub(in crate::rewind) fn globe(
         .flat_map(|(stop, place)| stop.cities.iter().map(move |&city| (city, place)))
         .collect();
     let mut route: Vec<u32> = Vec::new();
-    for place in stays(cities)
-        .iter()
-        .filter_map(|city| place_of.get(city).copied())
-    {
+    for place in stays(cities).iter().filter_map(|city| place_of.get(city).copied()) {
         if route.last() != Some(&place) {
             route.push(place);
         }
@@ -47,12 +44,8 @@ pub(in crate::rewind) fn globe(
         .enumerate()
         .flat_map(|(row, &dots)| {
             let latitude = -90.0 + (row as f64 + 0.5) * 180.0 / GLOBE_ROWS as f64;
-            (0..dots).map(move |dot| {
-                Coordinate::new(
-                    latitude,
-                    -180.0 + (f64::from(dot) + 0.5) * 360.0 / f64::from(dots),
-                )
-            })
+            (0..dots)
+                .map(move |dot| Coordinate::new(latitude, -180.0 + (f64::from(dot) + 0.5) * 360.0 / f64::from(dots)))
         })
         .collect();
     let countries = lookup.countries(&dots);
@@ -72,11 +65,7 @@ pub(in crate::rewind) fn globe(
                 latitude_microdegrees: (stop.city.center.latitude * MICRODEGREES).round() as i32,
                 longitude_microdegrees: (stop.city.center.longitude * MICRODEGREES).round() as i32,
                 photo_count: count(stop.photos),
-                file_ids: ranking.best(
-                    stop.city.files.iter().copied(),
-                    Spread::Days,
-                    GLOBE_PLACE_PHOTOS,
-                ),
+                file_ids: ranking.best(stop.city.files.iter().copied(), Spread::Days, GLOBE_PLACE_PHOTOS),
             })
             .collect(),
         route,
@@ -88,9 +77,7 @@ pub(in crate::rewind) fn globe(
 
 fn dots_in_row(row: usize) -> u32 {
     let latitude = -90.0 + (row as f64 + 0.5) * 180.0 / GLOBE_ROWS as f64;
-    ((2 * GLOBE_ROWS) as f64 * latitude.to_radians().cos())
-        .round()
-        .max(1.0) as u32
+    ((2 * GLOBE_ROWS) as f64 * latitude.to_radians().cos()).round().max(1.0) as u32
 }
 
 fn bits(flags: impl Iterator<Item = bool>) -> Vec<u8> {
@@ -143,8 +130,7 @@ mod tests {
                 .iter()
                 .map(|coordinate| {
                     let within = |south: f64, north: f64, west: f64, east: f64| {
-                        (south..north).contains(&coordinate.latitude)
-                            && (west..east).contains(&coordinate.longitude)
+                        (south..north).contains(&coordinate.latitude) && (west..east).contains(&coordinate.longitude)
                     };
                     let code = if within(50.0, 54.0, 3.0, 8.0) {
                         b"NL"
@@ -194,11 +180,7 @@ mod tests {
 
         let globe = globe(&cities, &lookup, &Ranking::new(None, None)).unwrap();
 
-        let names: Vec<&str> = globe
-            .places
-            .iter()
-            .map(|place| place.name.as_str())
-            .collect();
+        let names: Vec<&str> = globe.places.iter().map(|place| place.name.as_str()).collect();
         assert_eq!(names, ["Amsterdam", "Groningen", "Utrecht"]);
         assert_eq!(globe.route, [0, 1, 0, 2]);
         assert_eq!(globe.places[0].latitude_microdegrees, 52_370_000);
@@ -237,11 +219,7 @@ mod tests {
         let abroad_cities = cities(&library, &lookup).unwrap();
         let abroad = globe(&abroad_cities, &lookup, &Ranking::new(None, None)).unwrap();
 
-        let names: Vec<&str> = abroad
-            .places
-            .iter()
-            .map(|place| place.name.as_str())
-            .collect();
+        let names: Vec<&str> = abroad.places.iter().map(|place| place.name.as_str()).collect();
         assert_eq!(names, ["Nijmegen", "Amsterdam", "Groningen"]);
         assert_eq!((abroad.city_count, abroad.country_count), (3, 2));
         assert!(ones(&abroad.visited) > ones(&home.visited));
@@ -258,11 +236,7 @@ mod tests {
         ]));
         let mut files = Vec::new();
         for trip in 0..90 {
-            let town = if trip % 2 == 0 {
-                (52.37, 4.90)
-            } else {
-                (53.22, 6.57)
-            };
+            let town = if trip % 2 == 0 { (52.37, 4.90) } else { (53.22, 6.57) };
             let date = format!("2026-{:02}-{:02}", 1 + trip / 28, 1 + trip % 28);
             files.extend(visit(1 + 10 * trip, town, &date, 2));
         }
@@ -290,14 +264,10 @@ mod tests {
         let mut files = visit(1, (52.37, 4.90), "2026-02-01", 9);
         files.extend(visit(100, (53.22, 6.57), "2026-03-01", 5));
         files.extend(visit(200, (52.09, 5.12), "2026-04-01", 4));
-        files.extend(
-            visit(300, (51.92, 4.48), "2026-05-01", 6)
-                .into_iter()
-                .map(|mut file| {
-                    file.visibility = RewindVisibility::Archived;
-                    file
-                }),
-        );
+        files.extend(visit(300, (51.92, 4.48), "2026-05-01", 6).into_iter().map(|mut file| {
+            file.visibility = RewindVisibility::Archived;
+            file
+        }));
         let archive = request(files);
         let library = Library::of_year(&archive).unwrap();
         let cities = cities(&library, &lookup).unwrap();
@@ -306,11 +276,7 @@ mod tests {
         let globe = globe(&cities, &lookup, &ranking).unwrap();
         let tee = tour(&cities, &ranking).unwrap();
 
-        let pinned: Vec<&str> = globe
-            .places
-            .iter()
-            .map(|place| place.name.as_str())
-            .collect();
+        let pinned: Vec<&str> = globe.places.iter().map(|place| place.name.as_str()).collect();
         assert_eq!(pinned, ["Amsterdam", "Groningen", "Utrecht"]);
         assert_eq!(globe.route, [0, 1, 2]);
         assert_eq!(globe.city_count, 3);
@@ -327,14 +293,10 @@ mod tests {
             ("Utrecht", 52.09, 5.12),
         ]));
         let mut files = visit(1, (52.37, 4.90), "2026-02-01", 9);
-        files.extend(
-            visit(100, (53.22, 6.57), "2026-01-10", 4)
-                .into_iter()
-                .map(|mut file| {
-                    file.visibility = RewindVisibility::Archived;
-                    file
-                }),
-        );
+        files.extend(visit(100, (53.22, 6.57), "2026-01-10", 4).into_iter().map(|mut file| {
+            file.visibility = RewindVisibility::Archived;
+            file
+        }));
         files.extend(visit(200, (52.09, 5.12), "2026-03-01", 4));
         files.extend(visit(300, (53.22, 6.57), "2026-04-01", 5));
         let archive = request(files);
@@ -349,11 +311,7 @@ mod tests {
             .map(|&place| globe.places[place as usize].name.as_str())
             .collect();
         assert_eq!(flown, ["Amsterdam", "Utrecht", "Groningen"]);
-        let groningen = globe
-            .places
-            .iter()
-            .find(|place| place.name == "Groningen")
-            .unwrap();
+        let groningen = globe.places.iter().find(|place| place.name == "Groningen").unwrap();
         assert_eq!(groningen.photo_count, 5);
     }
 

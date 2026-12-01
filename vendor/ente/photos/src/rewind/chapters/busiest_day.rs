@@ -10,10 +10,7 @@ const BUSIEST_DAY_MINIMUM_PHOTOS: usize = 10;
 const BUSIEST_DAY_MINIMUM_CANDIDATES: usize = 4;
 const BUSIEST_DAY_CANDIDATES: usize = 16;
 
-pub(in crate::rewind) fn busiest_day(
-    library: &Library<'_>,
-    ranking: &Ranking<'_>,
-) -> Option<BusiestDay> {
+pub(in crate::rewind) fn busiest_day(library: &Library<'_>, ranking: &Ranking<'_>) -> Option<BusiestDay> {
     let mut days: BTreeMap<i64, Vec<&YearFile>> = BTreeMap::new();
     for file in library.taken() {
         days.entry(file.day).or_default().push(file);
@@ -67,10 +64,7 @@ mod tests {
 
         let busiest = busiest_day(&library, &Ranking::new(None, None)).unwrap();
 
-        assert_eq!(
-            (busiest.month, busiest.day, busiest.photo_count),
-            (8, 14, 11)
-        );
+        assert_eq!((busiest.month, busiest.day, busiest.photo_count), (8, 14, 11));
         assert_eq!(&busiest.file_ids[..4], [1, 7, 9, 2]);
         assert_eq!(busiest.file_ids.len(), 10);
     }
@@ -83,11 +77,7 @@ mod tests {
         let library = Library::of_year(&tied).unwrap();
         assert!(matches!(
             busiest_day(&library, &Ranking::new(None, None)),
-            Some(BusiestDay {
-                month: 6,
-                day: 1,
-                ..
-            })
+            Some(BusiestDay { month: 6, day: 1, .. })
         ));
 
         let small = request(day(1, "2026-06-02", &[10; 9]));

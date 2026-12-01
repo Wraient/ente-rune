@@ -13,11 +13,7 @@ const MINIMUM_DEVIATION: f32 = 1e-6;
 
 type Scores = [f32; COLOURS.len()];
 
-pub(in crate::rewind) fn colour(
-    library: &Library<'_>,
-    clip: &Clip,
-    ranking: &Ranking<'_>,
-) -> Option<ColourOfTheYear> {
+pub(in crate::rewind) fn colour(library: &Library<'_>, clip: &Clip, ranking: &Ranking<'_>) -> Option<ColourOfTheYear> {
     let classified: Vec<(&YearFile, Scores)> = library
         .taken()
         .filter(|file| file.is_image())
@@ -40,12 +36,7 @@ pub(in crate::rewind) fn colour(
         .filter(|&(_, &colour)| colour == winner)
         .map(|(((file, _), scores), _)| (*file, scores[winner]))
         .collect();
-    candidates.sort_by(|first, second| {
-        second
-            .1
-            .total_cmp(&first.1)
-            .then(first.0.id().cmp(&second.0.id()))
-    });
+    candidates.sort_by(|first, second| second.1.total_cmp(&first.1).then(first.0.id().cmp(&second.0.id())));
     let file_ids = ranking.pick(
         candidates.into_iter().map(|(file, _)| file),
         Spread::Days,
@@ -62,11 +53,7 @@ fn standardize(mut scores: Vec<Scores>) -> Vec<Scores> {
     let count = scores.len() as f32;
     for colour in 0..COLOURS.len() {
         let mean = scores.iter().map(|scores| scores[colour]).sum::<f32>() / count;
-        let variance = scores
-            .iter()
-            .map(|scores| (scores[colour] - mean).powi(2))
-            .sum::<f32>()
-            / count;
+        let variance = scores.iter().map(|scores| (scores[colour] - mean).powi(2)).sum::<f32>() / count;
         let deviation = variance.sqrt();
         for scores in &mut scores {
             scores[colour] = if deviation > MINIMUM_DEVIATION {
@@ -81,13 +68,7 @@ fn standardize(mut scores: Vec<Scores>) -> Vec<Scores> {
 
 fn best_colour(scores: &Scores) -> usize {
     (0..COLOURS.len())
-        .reduce(|best, colour| {
-            if scores[colour] > scores[best] {
-                colour
-            } else {
-                best
-            }
-        })
+        .reduce(|best, colour| if scores[colour] > scores[best] { colour } else { best })
         .unwrap_or(0)
 }
 
@@ -104,23 +85,14 @@ mod tests {
     use super::{COLOURS, best_colour, colour, standardize};
 
     fn direction(colour: RewindColour) -> Vec<f32> {
-        let vectors: Vec<Vec<f32>> = COLOURS
-            .iter()
-            .map(|&colour| colour_vector(colour))
-            .collect();
+        let vectors: Vec<Vec<f32>> = COLOURS.iter().map(|&colour| colour_vector(colour)).collect();
         let own = colour_vector(colour);
         let direction: Vec<f32> = (0..own.len())
             .map(|position| {
-                own[position]
-                    - vectors.iter().map(|vector| vector[position]).sum::<f32>()
-                        / vectors.len() as f32
+                own[position] - vectors.iter().map(|vector| vector[position]).sum::<f32>() / vectors.len() as f32
             })
             .collect();
-        let norm = direction
-            .iter()
-            .map(|value| value * value)
-            .sum::<f32>()
-            .sqrt();
+        let norm = direction.iter().map(|value| value * value).sum::<f32>().sqrt();
         direction.into_iter().map(|value| value / norm).collect()
     }
 

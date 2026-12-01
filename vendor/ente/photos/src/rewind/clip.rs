@@ -100,22 +100,15 @@ pub(super) struct Clip {
 impl Clip {
     pub(super) fn load(library: &Library<'_>, store: &MlStore) -> Result<Self> {
         let mut similarities = HashMap::new();
-        let mut ids = library
-            .taken()
-            .filter(|file| file.is_image())
-            .map(YearFile::id);
+        let mut ids = library.taken().filter(|file| file.is_image()).map(YearFile::id);
         let Some(first_id) = ids.next() else {
             return Ok(Self { similarities });
         };
-        let (min_id, mut max_id) = ids.fold((first_id, first_id), |(min, max), id| {
-            (min.min(id), max.max(id))
-        });
+        let (min_id, mut max_id) = ids.fold((first_id, first_id), |(min, max), id| (min.min(id), max.max(id)));
         let colour_queries = COLOURS.map(|colour| unit(colour.embedding()));
         let subject_queries = SUBJECTS.map(|subject| unit(subject.embedding()));
         loop {
-            let page = store
-                .db()
-                .get_clip_rows_in_range(min_id..=max_id, SCAN_PAGE)?;
+            let page = store.db().get_clip_rows_in_range(min_id..=max_id, SCAN_PAGE)?;
             let Some(last_row) = page.last() else {
                 break;
             };
@@ -128,20 +121,14 @@ impl Clip {
                     continue;
                 }
                 let embedding = decode_f32(&row.embedding);
-                if embedding.len() != CLIP_EMBEDDING_DIMENSIONS
-                    || !embedding.iter().all(|value| value.is_finite())
-                {
+                if embedding.len() != CLIP_EMBEDDING_DIMENSIONS || !embedding.iter().all(|value| value.is_finite()) {
                     continue;
                 }
                 similarities.insert(
                     row.file_id,
                     Similarities {
-                        colours: colour_queries
-                            .each_ref()
-                            .map(|query| similarity(&embedding, query)),
-                        subjects: subject_queries
-                            .each_ref()
-                            .map(|query| similarity(&embedding, query)),
+                        colours: colour_queries.each_ref().map(|query| similarity(&embedding, query)),
+                        subjects: subject_queries.each_ref().map(|query| similarity(&embedding, query)),
                     },
                 );
             }
@@ -164,10 +151,7 @@ fn unit(embedding: &TextEmbedding) -> Vec<f32> {
         .map(|&value| f32::from(value).powi(2))
         .sum::<f32>()
         .sqrt();
-    embedding
-        .iter()
-        .map(|&value| f32::from(value) / norm)
-        .collect()
+    embedding.iter().map(|&value| f32::from(value) / norm).collect()
 }
 
 fn similarity(embedding: &[f32], query: &[f32]) -> f32 {
@@ -201,9 +185,7 @@ pub(super) mod tests {
         similarities
     }
 
-    pub(in crate::rewind) fn clip_of(
-        similarities: impl IntoIterator<Item = (i64, Similarities)>,
-    ) -> Clip {
+    pub(in crate::rewind) fn clip_of(similarities: impl IntoIterator<Item = (i64, Similarities)>) -> Clip {
         Clip {
             similarities: similarities.into_iter().collect::<HashMap<_, _>>(),
         }
@@ -266,16 +248,9 @@ pub(super) mod tests {
     #[test]
     fn scores_every_page_including_the_first_and_last_file_ids() {
         let ids: Vec<_> = [i64::MIN, i64::MAX].into_iter().chain(1..=1000).collect();
-        let request = request(
-            ids.iter()
-                .map(|&id| photo(id, "2026-01-01T10:00:00"))
-                .collect(),
-        );
+        let request = request(ids.iter().map(|&id| photo(id, "2026-01-01T10:00:00")).collect());
         let (_directory, store) = store();
-        let food: Vec<_> = unit(Subject::Food.embedding())
-            .into_iter()
-            .map(f64::from)
-            .collect();
+        let food: Vec<_> = unit(Subject::Food.embedding()).into_iter().map(f64::from).collect();
         let embeddings: Vec<_> = ids
             .iter()
             .map(|&file_id| ClipEmbedding {
@@ -289,9 +264,6 @@ pub(super) mod tests {
         let clip = Clip::load(&Library::of_year(&request).unwrap(), &store).unwrap();
 
         assert_eq!(clip.similarities.len(), ids.len());
-        assert!(
-            ids.iter()
-                .all(|&id| clip.get(id).unwrap().matches(Subject::Food))
-        );
+        assert!(ids.iter().all(|&id| clip.get(id).unwrap().matches(Subject::Food)));
     }
 }

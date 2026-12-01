@@ -40,9 +40,7 @@ pub(crate) struct Crc32 {
 
 impl Crc32 {
     pub(crate) fn new() -> Self {
-        Self {
-            state: INITIAL_STATE,
-        }
+        Self { state: INITIAL_STATE }
     }
 
     pub(crate) fn update(&mut self, bytes: &[u8]) {
@@ -112,11 +110,7 @@ mod tests {
         for len in 0..600usize {
             for offset in 0..8usize {
                 let slice = &buffer[offset..offset + len];
-                assert_eq!(
-                    crc32(slice),
-                    bitwise_crc32(slice),
-                    "len {len} offset {offset}"
-                );
+                assert_eq!(crc32(slice), bitwise_crc32(slice), "len {len} offset {offset}");
             }
         }
     }

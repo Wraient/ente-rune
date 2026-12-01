@@ -19,26 +19,14 @@ pub(super) struct Stop<'c, 'l, 'r> {
     pub(super) cities: Vec<usize>,
 }
 
-pub(super) fn stops<'c, 'l, 'r>(
-    cities: &'c [City<'l, 'r>],
-    ranking: &Ranking<'_>,
-) -> Vec<Stop<'c, 'l, 'r>> {
+pub(super) fn stops<'c, 'l, 'r>(cities: &'c [City<'l, 'r>], ranking: &Ranking<'_>) -> Vec<Stop<'c, 'l, 'r>> {
     let mut stops: Vec<Stop> = Vec::new();
     for (index, city) in cities.iter().enumerate() {
         if !city.files.iter().any(|file| ranking.is_showable(file)) {
             continue;
         }
-        let taken: Vec<&YearFile> = city
-            .files
-            .iter()
-            .copied()
-            .filter(|file| file.is_taken())
-            .collect();
-        let Some(first) = taken
-            .iter()
-            .copied()
-            .min_by_key(|file| (file.local_time, file.id()))
-        else {
+        let taken: Vec<&YearFile> = city.files.iter().copied().filter(|file| file.is_taken()).collect();
+        let Some(first) = taken.iter().copied().min_by_key(|file| (file.local_time, file.id())) else {
             continue;
         };
         if taken.len() < TOUR_MINIMUM_STOP_PHOTOS {
@@ -66,10 +54,7 @@ pub(super) fn stops<'c, 'l, 'r>(
     stops
 }
 
-pub(super) fn countries<'c>(
-    cities: &'c [City<'_, '_>],
-    stops: &[Stop<'c, '_, '_>],
-) -> HashSet<&'c str> {
+pub(super) fn countries<'c>(cities: &'c [City<'_, '_>], stops: &[Stop<'c, '_, '_>]) -> HashSet<&'c str> {
     stops
         .iter()
         .flat_map(|stop| &stop.cities)
@@ -161,11 +146,7 @@ mod tests {
             .collect();
         assert_eq!(
             stops,
-            [
-                ("Amsterdam", 2, 11, 10),
-                ("Utrecht", 5, 4, 6),
-                ("Rotterdam", 9, 20, 4),
-            ]
+            [("Amsterdam", 2, 11, 10), ("Utrecht", 5, 4, 6), ("Rotterdam", 9, 20, 4),]
         );
         assert_eq!(tour.stops[0].country_code, "NL");
         assert_eq!((tour.city_count, tour.country_count), (3, 1));
@@ -196,11 +177,7 @@ mod tests {
             .collect();
         assert_eq!(
             stops,
-            [
-                ("Amsterdam", 2, 3, 12),
-                ("Utrecht", 5, 4, 6),
-                ("Rotterdam", 9, 20, 5),
-            ]
+            [("Amsterdam", 2, 3, 12), ("Utrecht", 5, 4, 6), ("Rotterdam", 9, 20, 5),]
         );
         assert_eq!(tour.city_count, 3);
     }
@@ -232,11 +209,7 @@ mod tests {
             .collect();
         assert_eq!(
             stops,
-            [
-                ("Amsterdam", 2, 11, 5),
-                ("Utrecht", 5, 4, 6),
-                ("Rotterdam", 9, 20, 4),
-            ]
+            [("Amsterdam", 2, 11, 5), ("Utrecht", 5, 4, 6), ("Rotterdam", 9, 20, 4),]
         );
         assert_eq!(tour.city_count, 3);
     }

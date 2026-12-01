@@ -12,11 +12,7 @@ impl BoxRange {
     }
 }
 
-pub(crate) fn box_at<R: Read + Seek>(
-    reader: &mut Reader<'_, R>,
-    offset: u64,
-    end: u64,
-) -> Result<BoxRange, Error> {
+pub(crate) fn box_at<R: Read + Seek>(reader: &mut Reader<'_, R>, offset: u64, end: u64) -> Result<BoxRange, Error> {
     range(0, end, offset, 8)?;
     let header = reader.array::<8>(offset)?;
     let [_, _, _, _, kind @ ..] = header;

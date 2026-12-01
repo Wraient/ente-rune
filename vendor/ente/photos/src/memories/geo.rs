@@ -95,9 +95,7 @@ pub(super) fn cluster_by_location<'p>(
     let mut grid = Grid::for_ellipses(radius_km);
     for member in members {
         let nearby = grid.first_near(member.location, |&id| {
-            member
-                .location
-                .is_within_radius_km(clusters[id].center, radius_km)
+            member.location.is_within_radius_km(clusters[id].center, radius_km)
         });
         match nearby {
             Some(id) => {
@@ -114,10 +112,7 @@ pub(super) fn cluster_by_location<'p>(
     clusters
 }
 
-pub(super) fn merge_nearby_clusters(
-    clusters: Vec<Cluster<'_>>,
-    radius_km: f64,
-) -> Vec<Cluster<'_>> {
+pub(super) fn merge_nearby_clusters(clusters: Vec<Cluster<'_>>, radius_km: f64) -> Vec<Cluster<'_>> {
     let mut centers: Vec<Coordinate> = clusters.iter().map(|cluster| cluster.center).collect();
     let mut grid = Grid::for_great_circles(radius_km);
     for (id, &center) in centers.iter().enumerate() {
@@ -128,8 +123,7 @@ pub(super) fn merge_nearby_clusters(
     while into < clusters.len() {
         let nearby = clusters[into].as_ref().and_then(|_| {
             grid.first_near(centers[into], |&other| {
-                other != into
-                    && centers[into.min(other)].distance_km(centers[into.max(other)]) <= radius_km
+                other != into && centers[into.min(other)].distance_km(centers[into.max(other)]) <= radius_km
             })
         });
         let Some(other) = nearby else {
@@ -159,10 +153,7 @@ struct Grid {
 impl Grid {
     fn for_ellipses(radius_km: f64) -> Self {
         let latitude_reach = radius_km / KILOMETERS_PER_DEGREE;
-        Self::new(
-            latitude_reach,
-            latitude_reach / GRID_MAX_LATITUDE.to_radians().cos(),
-        )
+        Self::new(latitude_reach, latitude_reach / GRID_MAX_LATITUDE.to_radians().cos())
     }
 
     fn for_great_circles(radius_km: f64) -> Self {
@@ -186,13 +177,12 @@ impl Grid {
     }
 
     fn cell(&self, at: Coordinate) -> Option<(i64, i64)> {
-        (at.latitude.abs() <= GRID_MAX_LATITUDE && at.longitude.abs() <= 180.0 - self.column_width)
-            .then(|| {
-                (
-                    (at.latitude / self.row_height).floor() as i64,
-                    (at.longitude / self.column_width).floor() as i64,
-                )
-            })
+        (at.latitude.abs() <= GRID_MAX_LATITUDE && at.longitude.abs() <= 180.0 - self.column_width).then(|| {
+            (
+                (at.latitude / self.row_height).floor() as i64,
+                (at.longitude / self.column_width).floor() as i64,
+            )
+        })
     }
 
     fn insert(&mut self, id: usize, at: Coordinate) {
@@ -222,10 +212,7 @@ impl Grid {
     fn first_near(&self, at: Coordinate, matches: impl FnMut(&usize) -> bool) -> Option<usize> {
         let nearby: Vec<&Vec<usize>> = match self.cell(at) {
             Some((row, column)) => (row.saturating_sub(1)..=row.saturating_add(1))
-                .flat_map(|row| {
-                    (column.saturating_sub(1)..=column.saturating_add(1))
-                        .map(move |column| (row, column))
-                })
+                .flat_map(|row| (column.saturating_sub(1)..=column.saturating_add(1)).map(move |column| (row, column)))
                 .filter_map(|cell| self.cells.get(&cell))
                 .collect(),
             None => self.cells.values().collect(),
@@ -241,15 +228,12 @@ impl Grid {
 }
 
 pub(super) fn mean_location(members: &[Located]) -> Coordinate {
-    let (latitude_sum, longitude_sum) =
-        members
-            .iter()
-            .fold((0.0, 0.0), |(latitude, longitude), member| {
-                (
-                    latitude + member.location.latitude,
-                    longitude + member.location.longitude,
-                )
-            });
+    let (latitude_sum, longitude_sum) = members.iter().fold((0.0, 0.0), |(latitude, longitude), member| {
+        (
+            latitude + member.location.latitude,
+            longitude + member.location.longitude,
+        )
+    });
     let count = members.len() as f64;
     Coordinate::new(latitude_sum / count, longitude_sum / count)
 }
@@ -269,9 +253,7 @@ pub(super) fn two_decimals(value: f64) -> String {
 mod tests {
     use ente_location::Coordinate;
 
-    use super::{
-        Cluster, Located, cluster_by_location, located, merge_nearby_clusters, two_decimals,
-    };
+    use super::{Cluster, Located, cluster_by_location, located, merge_nearby_clusters, two_decimals};
     use crate::memories::calendar::LocalDate;
     use crate::memories::photo::Photo;
     use crate::memories::rng::Rng;
@@ -309,10 +291,7 @@ mod tests {
             .map(|id| {
                 let (latitude, longitude, spread) = anchors[rng.below(anchors.len())];
                 let mut offset = || spread * (rng.below(2_000_001) as f64 / 1_000_000.0 - 1.0);
-                photo(
-                    id,
-                    Coordinate::new(latitude + offset(), longitude + offset()),
-                )
+                photo(id, Coordinate::new(latitude + offset(), longitude + offset()))
             })
             .collect()
     }
@@ -320,11 +299,10 @@ mod tests {
     fn linear_clusters<'p>(members: &[Located<'p>], radius_km: f64) -> Vec<Cluster<'p>> {
         let mut clusters: Vec<Cluster> = Vec::new();
         for &member in members {
-            match clusters.iter_mut().find(|cluster| {
-                member
-                    .location
-                    .is_within_radius_km(cluster.center, radius_km)
-            }) {
+            match clusters
+                .iter_mut()
+                .find(|cluster| member.location.is_within_radius_km(cluster.center, radius_km))
+            {
                 Some(cluster) => cluster.add(member),
                 None => clusters.push(Cluster::new(member)),
             }
@@ -345,11 +323,7 @@ mod tests {
     }
 
     fn member_ids(cluster: &Cluster) -> Vec<i64> {
-        cluster
-            .members
-            .iter()
-            .map(|member| member.photo.id)
-            .collect()
+        cluster.members.iter().map(|member| member.photo.id).collect()
     }
 
     fn summary(clusters: &[Cluster]) -> Vec<(Vec<i64>, [u64; 2])> {
@@ -358,10 +332,7 @@ mod tests {
             .map(|cluster| {
                 (
                     member_ids(cluster),
-                    [
-                        cluster.center.latitude.to_bits(),
-                        cluster.center.longitude.to_bits(),
-                    ],
+                    [cluster.center.latitude.to_bits(), cluster.center.longitude.to_bits()],
                 )
             })
             .collect()

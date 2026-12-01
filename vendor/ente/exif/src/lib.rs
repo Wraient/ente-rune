@@ -36,10 +36,7 @@ use std::io::{Read, Seek};
 pub fn read<R: Read + Seek>(source: &mut R, mode: Mode, limits: Limits) -> Result<Metadata, Error> {
     read_with_structure(source, mode, limits, None)
 }
-pub fn read_structured<R: Read + Seek>(
-    source: &mut R,
-    limits: Limits,
-) -> Result<StructuredMetadata, Error> {
+pub fn read_structured<R: Read + Seek>(source: &mut R, limits: Limits) -> Result<StructuredMetadata, Error> {
     let mut xmp = XmpStructure::default();
     let metadata = read_with_structure(source, Mode::Details, limits, Some(&mut xmp))?;
     Ok(StructuredMetadata { metadata, xmp })
@@ -88,10 +85,7 @@ fn read_with_structure<R: Read + Seek>(
         {
             return Err(Error::Unsupported("format"));
         }
-        let bytes = reader.bytes(
-            0,
-            usize::try_from(reader.len).map_err(|_| Error::Limit("input"))?,
-        )?;
+        let bytes = reader.bytes(0, usize::try_from(reader.len).map_err(|_| Error::Limit("input"))?)?;
         if !utf16
             && !std::str::from_utf8(&bytes)
                 .map_err(|_| Error::Unsupported("format"))?

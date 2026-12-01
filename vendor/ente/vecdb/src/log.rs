@@ -9,8 +9,7 @@ use super::arena::{MAX_KEY_BYTES, validate_key};
 use super::cipher::{Cipher, NONCE_LEN, TAG_LEN};
 use super::crc::{Crc32, crc32};
 use super::kernel::{
-    StoredVector, VectorPayload, is_within_quantized_range, splitmix64, validate_dims,
-    validate_dims_up_to,
+    StoredVector, VectorPayload, is_within_quantized_range, splitmix64, validate_dims, validate_dims_up_to,
 };
 use super::{AttrValue, Attribute, EncryptionMismatch, StorageKind, VecDbError};
 
@@ -19,8 +18,7 @@ const MAGIC: [u8; 4] = *b"EVDB";
 const SEALED_MAGIC: [u8; 4] = *b"EVDE";
 const HEADER_FIELDS_LEN: usize = 28;
 const HEADER_CRC_LEN: usize = 4;
-pub(crate) const SEALED_HEADER_LEN: usize =
-    HEADER_FIELDS_LEN + NONCE_LEN + TAG_LEN + HEADER_CRC_LEN;
+pub(crate) const SEALED_HEADER_LEN: usize = HEADER_FIELDS_LEN + NONCE_LEN + TAG_LEN + HEADER_CRC_LEN;
 const FORMAT_VERSION: u16 = 1;
 const STORAGE_TAG_OFFSET: usize = 6;
 const METRIC_TAG_OFFSET: usize = 7;
@@ -100,9 +98,7 @@ pub(crate) fn open_writer_file(path: &Path, create_new: bool) -> Result<File, Ve
         const FILE_SHARE_DELETE: u32 = 0x00000004;
         options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
     }
-    let file = options
-        .open(path)
-        .map_err(|source| writer_open_error(path, source))?;
+    let file = options.open(path).map_err(|source| writer_open_error(path, source))?;
     #[cfg(unix)]
     {
         use std::fs::TryLockError;
@@ -143,10 +139,7 @@ impl Log {
         requested: StorageKind,
         cipher: Option<&Cipher>,
     ) -> Result<Self, VecDbError> {
-        let file_len = file
-            .metadata()
-            .map_err(|source| VecDbError::io(path, source))?
-            .len();
+        let file_len = file.metadata().map_err(|source| VecDbError::io(path, source))?.len();
         if !header_is_complete(&mut file, path, file_len, cipher)? {
             log::warn!(
                 "reinitializing {} whose {file_len}-byte header was never completed",
@@ -211,10 +204,7 @@ impl Log {
         let (generation, header) = match cipher {
             None => {
                 let generation = fresh_generation();
-                (
-                    generation,
-                    encode_header(dims as u32, &generation, storage).to_vec(),
-                )
+                (generation, encode_header(dims as u32, &generation, storage).to_vec())
             }
             Some(cipher) => {
                 let generation = random_generation();
@@ -225,10 +215,8 @@ impl Log {
         };
         file.seek(SeekFrom::Start(0))
             .map_err(|source| VecDbError::io(path, source))?;
-        file.write_all(&header)
-            .map_err(|source| VecDbError::io(path, source))?;
-        file.sync_all()
-            .map_err(|source| VecDbError::io(path, source))?;
+        file.write_all(&header).map_err(|source| VecDbError::io(path, source))?;
+        file.sync_all().map_err(|source| VecDbError::io(path, source))?;
         sync_parent_dir(path)?;
         Ok(Self {
             file,
@@ -278,10 +266,7 @@ impl Log {
         self.append_records(entries, true)
     }
 
-    pub(crate) fn append_unsynced_for_staging(
-        &mut self,
-        entries: &[LogEntry<'_>],
-    ) -> Result<(), VecDbError> {
+    pub(crate) fn append_unsynced_for_staging(&mut self, entries: &[LogEntry<'_>]) -> Result<(), VecDbError> {
         self.append_records(entries, false)
     }
 
@@ -392,11 +377,7 @@ impl Log {
         self.tail_contains_valid_record_windowed(after, TAIL_PROBE_STEP_BYTES)
     }
 
-    fn tail_contains_valid_record_windowed(
-        &mut self,
-        after: u64,
-        step_bytes: usize,
-    ) -> Result<bool, VecDbError> {
+    fn tail_contains_valid_record_windowed(&mut self, after: u64, step_bytes: usize) -> Result<bool, VecDbError> {
         let start = after + 1;
         if start >= self.end_offset {
             return Ok(false);
@@ -580,10 +561,7 @@ impl LogScanner<'_> {
             return Ok(None);
         }
         let len = (RECORD_PREFIX_LEN + self.scratch.len() + RECORD_CRC_LEN) as u64;
-        Ok(
-            decode_body(record_type, key_len, self.storage, self.dims, &self.scratch)
-                .map(|record| (record, len)),
-        )
+        Ok(decode_body(record_type, key_len, self.storage, self.dims, &self.scratch).map(|record| (record, len)))
     }
 
     fn read_sealed_record(
@@ -630,10 +608,7 @@ impl LogScanner<'_> {
             clippy::expect_used,
             reason = "The add-record header includes an attribute count byte"
         )]
-        let attr_count = *self
-            .scratch
-            .last()
-            .expect("add record includes an attribute count");
+        let attr_count = *self.scratch.last().expect("add record includes an attribute count");
         if attr_count as usize > MAX_ATTR_COUNT {
             return Ok(false);
         }
@@ -642,10 +617,7 @@ impl LogScanner<'_> {
             if !self.extend_within(body_budget, 1)? {
                 return Ok(false);
             }
-            #[expect(
-                clippy::expect_used,
-                reason = "extend_within just appended the name length byte"
-            )]
+            #[expect(clippy::expect_used, reason = "extend_within just appended the name length byte")]
             let name_len = *self.scratch.last().expect("attribute name length was read") as usize;
             if name_len == 0 || name_len > MAX_ATTR_NAME_BYTES {
                 return Ok(false);
@@ -653,19 +625,14 @@ impl LogScanner<'_> {
             if !self.extend_within(body_budget, name_len + 1)? {
                 return Ok(false);
             }
-            #[expect(
-                clippy::expect_used,
-                reason = "extend_within just appended the value tag byte"
-            )]
+            #[expect(clippy::expect_used, reason = "extend_within just appended the value tag byte")]
             let value_len = match *self.scratch.last().expect("attribute value tag was read") {
                 ATTR_TAG_STR => {
                     if !self.extend_within(body_budget, 2)? {
                         return Ok(false);
                     }
                     let len_start = self.scratch.len() - 2;
-                    let str_len =
-                        u16::from_le_bytes([self.scratch[len_start], self.scratch[len_start + 1]])
-                            as usize;
+                    let str_len = u16::from_le_bytes([self.scratch[len_start], self.scratch[len_start + 1]]) as usize;
                     if str_len > MAX_ATTR_STR_BYTES {
                         return Ok(false);
                     }
@@ -731,13 +698,7 @@ fn vector_payload_len(storage: StorageKind, dims: usize) -> usize {
     }
 }
 
-fn decode_body(
-    record_type: u8,
-    key_len: usize,
-    storage: StorageKind,
-    dims: usize,
-    body: &[u8],
-) -> Option<LogRecord> {
+fn decode_body(record_type: u8, key_len: usize, storage: StorageKind, dims: usize, body: &[u8]) -> Option<LogRecord> {
     let (key_bytes, rest) = body.split_at(key_len);
     let key = std::str::from_utf8(key_bytes).ok()?.to_string();
     if record_type == RECORD_TYPE_TOMBSTONE {
@@ -761,20 +722,12 @@ fn decode_vector(storage: StorageKind, payload: &[u8]) -> Option<StoredVector> {
         )),
         StorageKind::I8 => {
             let (scale_bytes, values) = payload.split_at(size_of::<f32>());
-            let values: Vec<i8> = values
-                .iter()
-                .map(|&byte| i8::from_le_bytes([byte]))
-                .collect();
+            let values: Vec<i8> = values.iter().map(|&byte| i8::from_le_bytes([byte])).collect();
             if !values.iter().all(|&value| is_within_quantized_range(value)) {
                 return None;
             }
             Some(StoredVector::I8 {
-                scale: f32::from_le_bytes([
-                    scale_bytes[0],
-                    scale_bytes[1],
-                    scale_bytes[2],
-                    scale_bytes[3],
-                ]),
+                scale: f32::from_le_bytes([scale_bytes[0], scale_bytes[1], scale_bytes[2], scale_bytes[3]]),
                 values,
             })
         }
@@ -806,17 +759,11 @@ fn decode_attrs(bytes: &[u8]) -> Option<Vec<Attribute>> {
             }
             ATTR_TAG_I64 => {
                 let (value_bytes, after) = after.split_at_checked(8)?;
-                (
-                    AttrValue::I64(i64::from_le_bytes(value_bytes.try_into().ok()?)),
-                    after,
-                )
+                (AttrValue::I64(i64::from_le_bytes(value_bytes.try_into().ok()?)), after)
             }
             ATTR_TAG_F64 => {
                 let (value_bytes, after) = after.split_at_checked(8)?;
-                (
-                    AttrValue::F64(f64::from_le_bytes(value_bytes.try_into().ok()?)),
-                    after,
-                )
+                (AttrValue::F64(f64::from_le_bytes(value_bytes.try_into().ok()?)), after)
             }
             _ => return None,
         };
@@ -827,20 +774,15 @@ fn decode_attrs(bytes: &[u8]) -> Option<Vec<Attribute>> {
 }
 
 fn max_record_len(storage: StorageKind, dims: usize) -> usize {
-    vector_payload_len(storage, dims).saturating_add(
-        RECORD_PREFIX_LEN + MAX_KEY_BYTES + 1 + MAX_ATTRS_TOTAL_BYTES + RECORD_CRC_LEN,
-    )
+    vector_payload_len(storage, dims)
+        .saturating_add(RECORD_PREFIX_LEN + MAX_KEY_BYTES + 1 + MAX_ATTRS_TOTAL_BYTES + RECORD_CRC_LEN)
 }
 
 fn max_sealed_frame_len(storage: StorageKind, dims: usize) -> usize {
     max_record_len(storage, dims).saturating_add(FRAME_OVERHEAD)
 }
 
-fn plausible_frame_len(
-    len_bytes: [u8; FRAME_LEN_BYTES],
-    storage: StorageKind,
-    dims: usize,
-) -> Option<usize> {
+fn plausible_frame_len(len_bytes: [u8; FRAME_LEN_BYTES], storage: StorageKind, dims: usize) -> Option<usize> {
     let sealed_len = usize::try_from(u32::from_le_bytes(len_bytes)).ok()?;
     let max_sealed_len = max_record_len(storage, dims).saturating_add(TAG_LEN);
     if !(MIN_RECORD_LEN + TAG_LEN..=max_sealed_len).contains(&sealed_len) {
@@ -857,8 +799,7 @@ fn frame_additional_data(generation: &[u8; 16], frame_offset: u64) -> [u8; 24] {
 }
 
 fn valid_record_at(bytes: &[u8], storage: StorageKind, dims: usize) -> bool {
-    plausible_record_len(bytes, storage, dims)
-        .is_some_and(|record_len| record_crc_matches(&bytes[..record_len]))
+    plausible_record_len(bytes, storage, dims).is_some_and(|record_len| record_crc_matches(&bytes[..record_len]))
 }
 
 fn valid_sealed_frame_at(
@@ -881,12 +822,7 @@ fn valid_sealed_frame_at(
     scratch.try_reserve(sealed.len())?;
     scratch.extend_from_slice(sealed);
     let (record, tag) = scratch.split_at_mut(sealed.len() - TAG_LEN);
-    Ok(cipher.open(
-        record,
-        additional_data,
-        &frame[FRAME_LEN_BYTES..FRAME_PREFIX_LEN],
-        tag,
-    ))
+    Ok(cipher.open(record, additional_data, &frame[FRAME_LEN_BYTES..FRAME_PREFIX_LEN], tag))
 }
 
 fn zeroed_buffer(len: usize) -> Result<Vec<u8>, TryReserveError> {
@@ -1035,12 +971,7 @@ fn read_from_start(file: &mut File, path: &Path, buffer: &mut [u8]) -> Result<()
         .map_err(|source| VecDbError::io(path, source))
 }
 
-fn read_header_prefix(
-    file: &mut File,
-    path: &Path,
-    file_len: u64,
-    header_len: usize,
-) -> Result<Vec<u8>, VecDbError> {
+fn read_header_prefix(file: &mut File, path: &Path, file_len: u64, header_len: usize) -> Result<Vec<u8>, VecDbError> {
     let mut prefix = vec![0u8; file_len.min(header_len as u64) as usize];
     read_from_start(file, path, &mut prefix)?;
     Ok(prefix)
@@ -1058,12 +989,7 @@ fn bad_magic(magic: [u8; 4]) -> VecDbError {
     VecDbError::Corrupt(format!("bad log magic {magic:02x?}"))
 }
 
-fn format_mismatch(
-    prefix: &[u8],
-    header_len: usize,
-    path: &Path,
-    mismatch: EncryptionMismatch,
-) -> VecDbError {
+fn format_mismatch(prefix: &[u8], header_len: usize, path: &Path, mismatch: EncryptionMismatch) -> VecDbError {
     match prefix.get(..header_len).map(verify_header_crc) {
         Some(Err(corrupt)) => corrupt,
         _ => VecDbError::encryption_mismatch(path, mismatch),
@@ -1088,8 +1014,7 @@ fn encode_header_fields(
 
 fn encode_header(dims: u32, generation: &[u8; 16], storage: StorageKind) -> [u8; HEADER_LEN] {
     let mut bytes = [0u8; HEADER_LEN];
-    bytes[..HEADER_FIELDS_LEN]
-        .copy_from_slice(&encode_header_fields(MAGIC, dims, generation, storage));
+    bytes[..HEADER_FIELDS_LEN].copy_from_slice(&encode_header_fields(MAGIC, dims, generation, storage));
     let crc = crc32(&bytes[..HEADER_FIELDS_LEN]);
     bytes[HEADER_FIELDS_LEN..].copy_from_slice(&crc.to_le_bytes());
     bytes
@@ -1126,11 +1051,7 @@ fn decode_header(bytes: &[u8; HEADER_LEN]) -> Result<Header, VecDbError> {
     decode_header_fields(bytes)
 }
 
-fn decode_sealed_header(
-    bytes: &[u8; SEALED_HEADER_LEN],
-    path: &Path,
-    cipher: &Cipher,
-) -> Result<Header, VecDbError> {
+fn decode_sealed_header(bytes: &[u8; SEALED_HEADER_LEN], path: &Path, cipher: &Cipher) -> Result<Header, VecDbError> {
     verify_header_integrity(bytes, SEALED_MAGIC)?;
     let header = decode_header_fields(bytes)?;
     let tag_start = HEADER_FIELDS_LEN + NONCE_LEN;
@@ -1141,29 +1062,19 @@ fn decode_sealed_header(
         &bytes[tag_start..tag_start + TAG_LEN],
     );
     if !authentic {
-        return Err(VecDbError::encryption_mismatch(
-            path,
-            EncryptionMismatch::WrongKey,
-        ));
+        return Err(VecDbError::encryption_mismatch(path, EncryptionMismatch::WrongKey));
     }
     Ok(header)
 }
 
 fn verify_header_integrity(bytes: &[u8], magic: [u8; 4]) -> Result<(), VecDbError> {
     if bytes[0..4] != magic {
-        return Err(VecDbError::Corrupt(format!(
-            "bad log magic {:02x?}",
-            &bytes[0..4]
-        )));
+        return Err(VecDbError::Corrupt(format!("bad log magic {:02x?}", &bytes[0..4])));
     }
     verify_header_crc(bytes)
 }
 
-pub(crate) fn validate_log_dims(
-    dims: usize,
-    storage: StorageKind,
-    cipher: Option<&Cipher>,
-) -> Result<(), VecDbError> {
+pub(crate) fn validate_log_dims(dims: usize, storage: StorageKind, cipher: Option<&Cipher>) -> Result<(), VecDbError> {
     match cipher {
         None => validate_dims(dims, storage),
         Some(_) => validate_dims_up_to(dims, storage, max_sealed_dims(storage)),
@@ -1192,13 +1103,10 @@ fn verify_header_crc(bytes: &[u8]) -> Result<(), VecDbError> {
 fn decode_header_fields(bytes: &[u8]) -> Result<Header, VecDbError> {
     let version = u16::from_le_bytes([bytes[4], bytes[5]]);
     if version != FORMAT_VERSION {
-        return Err(VecDbError::Corrupt(format!(
-            "unsupported log format version {version}"
-        )));
+        return Err(VecDbError::Corrupt(format!("unsupported log format version {version}")));
     }
-    let storage = StorageKind::from_header_tag(bytes[STORAGE_TAG_OFFSET]).ok_or_else(|| {
-        VecDbError::Corrupt(format!("unknown scalar tag {}", bytes[STORAGE_TAG_OFFSET]))
-    })?;
+    let storage = StorageKind::from_header_tag(bytes[STORAGE_TAG_OFFSET])
+        .ok_or_else(|| VecDbError::Corrupt(format!("unknown scalar tag {}", bytes[STORAGE_TAG_OFFSET])))?;
     if bytes[METRIC_TAG_OFFSET] != COSINE_METRIC_TAG {
         return Err(VecDbError::Corrupt(format!(
             "unknown metric tag {}",
@@ -1215,11 +1123,7 @@ fn decode_header_fields(bytes: &[u8]) -> Result<Header, VecDbError> {
     })
 }
 
-pub(crate) fn validate_entry(
-    entry: &LogEntry<'_>,
-    dims: usize,
-    storage: StorageKind,
-) -> Result<(), VecDbError> {
+pub(crate) fn validate_entry(entry: &LogEntry<'_>, dims: usize, storage: StorageKind) -> Result<(), VecDbError> {
     match entry {
         LogEntry::Add { key, vector, attrs } => {
             validate_key(key)?;
@@ -1296,12 +1200,7 @@ fn encoded_attr_len(attr: &Attribute) -> usize {
         }
 }
 
-pub(crate) fn add_record_len(
-    key: &str,
-    dims: usize,
-    storage: StorageKind,
-    attrs: &[Attribute],
-) -> u64 {
+pub(crate) fn add_record_len(key: &str, dims: usize, storage: StorageKind, attrs: &[Attribute]) -> u64 {
     (RECORD_PREFIX_LEN
         + key.len()
         + vector_payload_len(storage, dims)
@@ -1354,8 +1253,7 @@ fn encode_sealed_record_into(
     buffer.resize(record_start, 0);
     encode_record_into(buffer, entry);
     let too_large = || VecDbError::InvalidVector("the record is too large to encrypt".to_string());
-    let sealed_len =
-        u32::try_from(buffer.len() - record_start + TAG_LEN).map_err(|_| too_large())?;
+    let sealed_len = u32::try_from(buffer.len() - record_start + TAG_LEN).map_err(|_| too_large())?;
     let (nonce, tag) = cipher
         .seal(&mut buffer[record_start..], additional_data)
         .map_err(|_| too_large())?;
@@ -1481,10 +1379,7 @@ mod tests {
                 value: AttrValue::F64(0.125),
             },
         ];
-        for stored in [
-            StoredVector::F32(vector.clone()),
-            StoredVector::quantize(&vector),
-        ] {
+        for stored in [StoredVector::F32(vector.clone()), StoredVector::quantize(&vector)] {
             for attrs in [&[][..], attrs.as_slice()] {
                 let payload = stored.as_payload();
                 let entry = LogEntry::Add {
@@ -1595,10 +1490,7 @@ mod tests {
         bytes[28..32].copy_from_slice(&crc.to_le_bytes());
     }
 
-    fn open_with_header(
-        mutate: impl FnOnce(&mut [u8; HEADER_LEN]),
-        expected_dims: usize,
-    ) -> Result<Log, VecDbError> {
+    fn open_with_header(mutate: impl FnOnce(&mut [u8; HEADER_LEN]), expected_dims: usize) -> Result<Log, VecDbError> {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("log");
         let mut bytes = encode_header(8, &[7u8; 16], StorageKind::F32);
@@ -1632,21 +1524,12 @@ mod tests {
         std::fs::hard_link(&path, &alias).unwrap();
         let reader = File::open(&alias).unwrap();
         assert_eq!(reader.metadata().unwrap().len(), HEADER_LEN as u64);
-        assert!(matches!(
-            open_writer_file(&alias, false),
-            Err(VecDbError::Locked(_))
-        ));
+        assert!(matches!(open_writer_file(&alias, false), Err(VecDbError::Locked(_))));
         drop(reader);
-        assert!(matches!(
-            open_writer_file(&alias, false),
-            Err(VecDbError::Locked(_))
-        ));
+        assert!(matches!(open_writer_file(&alias, false), Err(VecDbError::Locked(_))));
         drop(created);
         let reopened = reopen(&alias, 8, StorageKind::F32);
-        assert!(matches!(
-            open_writer_file(&path, false),
-            Err(VecDbError::Locked(_))
-        ));
+        assert!(matches!(open_writer_file(&path, false), Err(VecDbError::Locked(_))));
         drop(reopened);
         assert!(open_writer_file(&path, false).is_ok());
     }
@@ -1658,10 +1541,7 @@ mod tests {
         let path = dir.path().join("log");
         let created = Log::create(&path, 8, StorageKind::F32, None).unwrap();
         let _inherited = created.file.try_clone().unwrap();
-        assert!(matches!(
-            open_writer_file(&path, false),
-            Err(VecDbError::Locked(_))
-        ));
+        assert!(matches!(open_writer_file(&path, false), Err(VecDbError::Locked(_))));
         drop(created);
         assert!(open_writer_file(&path, false).is_ok());
     }
@@ -1814,22 +1694,20 @@ mod tests {
     fn golden_bytes_pin_format_v1() {
         let generation: [u8; 16] = std::array::from_fn(|index| index as u8);
         let golden_header: [u8; 32] = [
-            0x45, 0x56, 0x44, 0x42, 0x01, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x01,
-            0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-            0xc8, 0xb1, 0xb7, 0xce,
+            0x45, 0x56, 0x44, 0x42, 0x01, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
+            0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0xc8, 0xb1, 0xb7, 0xce,
         ];
         let golden_add: [u8; 42] = [
-            0x01, 0x02, 0x00, 0x6b, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3f, 0x00,
-            0x00, 0x80, 0xbf, 0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x00, 0xbf, 0x00, 0x00, 0x00,
-            0x40, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0xc0, 0x3f, 0x00, 0xc7, 0x91, 0x1a, 0x8d,
+            0x01, 0x02, 0x00, 0x6b, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x80, 0xbf, 0x00,
+            0x00, 0x00, 0x3f, 0x00, 0x00, 0x00, 0xbf, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0xc0,
+            0x3f, 0x00, 0xc7, 0x91, 0x1a, 0x8d,
         ];
         let golden_attr_add: [u8; 75] = [
-            0x01, 0x02, 0x00, 0x6b, 0x32, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3f, 0x00,
-            0x00, 0x80, 0xbf, 0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x00, 0xbf, 0x00, 0x00, 0x00,
-            0x40, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0xc0, 0x3f, 0x04, 0x01, 0x6d, 0x00, 0x02,
-            0x00, 0x76, 0x31, 0x01, 0x62, 0x01, 0x01, 0x01, 0x69, 0x02, 0xfe, 0xff, 0xff, 0xff,
-            0xff, 0xff, 0xff, 0xff, 0x01, 0x66, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8,
-            0x3f, 0x4a, 0x4a, 0x73, 0x96,
+            0x01, 0x02, 0x00, 0x6b, 0x32, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x80, 0xbf, 0x00,
+            0x00, 0x00, 0x3f, 0x00, 0x00, 0x00, 0xbf, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0xc0,
+            0x3f, 0x04, 0x01, 0x6d, 0x00, 0x02, 0x00, 0x76, 0x31, 0x01, 0x62, 0x01, 0x01, 0x01, 0x69, 0x02, 0xfe, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x66, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x3f, 0x4a,
+            0x4a, 0x73, 0x96,
         ];
         let golden_tombstone: [u8; 9] = [0x02, 0x02, 0x00, 0x6b, 0x31, 0xa0, 0xde, 0x3c, 0xc1];
         let vector = [0.0f32, 1.0, -1.0, 0.5, -0.5, 2.0, -2.0, 1.5];
@@ -1851,10 +1729,7 @@ mod tests {
                 value: AttrValue::F64(1.5),
             },
         ];
-        assert_eq!(
-            encode_header(8, &generation, StorageKind::F32),
-            golden_header
-        );
+        assert_eq!(encode_header(8, &generation, StorageKind::F32), golden_header);
         let mut encoded = Vec::new();
         encode_record_into(
             &mut encoded,
@@ -1907,12 +1782,7 @@ mod tests {
                     },
                     74
                 ),
-                (
-                    LogRecord::Tombstone {
-                        key: "k1".to_string()
-                    },
-                    149
-                )
+                (LogRecord::Tombstone { key: "k1".to_string() }, 149)
             ]
         );
         assert_eq!(recoverable_end, 158);
@@ -1954,13 +1824,7 @@ mod tests {
         let long256 = "k".repeat(256);
         let multibyte256 = format!("{}🔑", "k".repeat(252));
         assert_eq!(multibyte256.len(), 256);
-        let keys = [
-            "a",
-            long255.as_str(),
-            long256.as_str(),
-            multibyte256.as_str(),
-            "ключ-🗝",
-        ];
+        let keys = ["a", long255.as_str(), long256.as_str(), multibyte256.as_str(), "ключ-🗝"];
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("log");
         let mut log = Log::create(&path, 8, StorageKind::F32, None).unwrap();
@@ -2200,10 +2064,7 @@ mod tests {
         );
         let stale = encoded_add("stale-with-a-much-longer-key", &vector);
         append_raw_bytes(&mut log, &stale);
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().len(),
-            acked_end + stale.len() as u64
-        );
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), acked_end + stale.len() as u64);
         log.rollback_pending = true;
         let fresh = seeded_vector(7, 8);
         let (start, end) = append_bounds(
@@ -2411,10 +2272,7 @@ mod tests {
                 attrs: &[],
             },
         );
-        let payload: Vec<u8> = vector
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect();
+        let payload: Vec<u8> = vector.iter().flat_map(|value| value.to_le_bytes()).collect();
         let malformed = [
             raw_record(3, 4, b"keyy", &[]),
             raw_record(RECORD_TYPE_TOMBSTONE, 0, &[], &[]),
@@ -2529,15 +2387,11 @@ mod tests {
         let log = Log::create(&path, 8, StorageKind::F32, None).unwrap();
         let stale_path = dir.path().join("log.tmp");
         std::fs::write(&stale_path, b"stale leftover").unwrap();
-        let (temp_log, temp_path) =
-            Log::create_temp_sibling(&path, 8, StorageKind::F32, None).unwrap();
+        let (temp_log, temp_path) = Log::create_temp_sibling(&path, 8, StorageKind::F32, None).unwrap();
         assert_eq!(temp_path, stale_path);
         assert_ne!(temp_log.generation(), log.generation());
         assert_eq!(temp_log.current_end_offset(), HEADER_LEN as u64);
-        assert_eq!(
-            std::fs::metadata(&temp_path).unwrap().len(),
-            HEADER_LEN as u64
-        );
+        assert_eq!(std::fs::metadata(&temp_path).unwrap().len(), HEADER_LEN as u64);
         let temp_generation = temp_log.generation();
         drop(temp_log);
         let reopened = reopen(&temp_path, 8, StorageKind::F32);
@@ -2551,9 +2405,7 @@ mod tests {
         let bulk_path = dir.path().join("bulk");
         let sequential_path = dir.path().join("sequential");
         let vectors: Vec<Vec<f32>> = (0..40).map(|seed| seeded_vector(seed, dims)).collect();
-        let keys: Vec<String> = (0..40)
-            .map(|index| format!("bulk-key-{index:03}"))
-            .collect();
+        let keys: Vec<String> = (0..40).map(|index| format!("bulk-key-{index:03}")).collect();
         let entries: Vec<LogEntry<'_>> = keys
             .iter()
             .zip(&vectors)
@@ -2564,8 +2416,7 @@ mod tests {
             })
             .collect();
         let mut bulk_log = Log::create(&bulk_path, dims, StorageKind::F32, None).unwrap();
-        let mut sequential_log =
-            Log::create(&sequential_path, dims, StorageKind::F32, None).unwrap();
+        let mut sequential_log = Log::create(&sequential_path, dims, StorageKind::F32, None).unwrap();
         let (_, bulk_end) = append_bounds(&mut bulk_log, &entries);
         let mut sequential_end = 0;
         for entry in &entries {
@@ -2799,10 +2650,7 @@ mod tests {
                 attrs: &[attr("kept", AttrValue::Bool(true))],
             },
         );
-        let vector_bytes: Vec<u8> = vector
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect();
+        let vector_bytes: Vec<u8> = vector.iter().flat_map(|value| value.to_le_bytes()).collect();
         let encoded_attr = |name: &[u8], tag: u8, value: &[u8]| {
             let mut bytes = vec![name.len() as u8];
             bytes.extend_from_slice(name);
@@ -2870,11 +2718,7 @@ mod tests {
             let (records, recoverable_end) = scan_all(&mut log);
             assert_eq!(records.len(), 1, "case {index}");
             assert_eq!(records[0].1, HEADER_LEN as u64, "case {index}");
-            assert_eq!(
-                recoverable_end,
-                HEADER_LEN as u64 + good.len() as u64,
-                "case {index}"
-            );
+            assert_eq!(recoverable_end, HEADER_LEN as u64 + good.len() as u64, "case {index}");
         }
     }
 
@@ -2947,17 +2791,11 @@ mod tests {
         let dims = 8usize;
         let vector = seeded_vector(22, dims);
         let good = encoded_add("good", &vector);
-        let payload: Vec<u8> = vector
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect();
+        let payload: Vec<u8> = vector.iter().flat_map(|value| value.to_le_bytes()).collect();
         let mut crc_flipped_add = encoded_add("evil", &vector);
         *crc_flipped_add.last_mut().unwrap() ^= 0x01;
         let mut crc_flipped_tombstone = Vec::new();
-        encode_record_into(
-            &mut crc_flipped_tombstone,
-            &LogEntry::Tombstone { key: "gone" },
-        );
+        encode_record_into(&mut crc_flipped_tombstone, &LogEntry::Tombstone { key: "gone" });
         *crc_flipped_tombstone.last_mut().unwrap() ^= 0x01;
         let mut oversized_key_payload = payload.clone();
         oversized_key_payload.push(0);
@@ -3019,10 +2857,7 @@ mod tests {
         assert!(straddler_end > step as u64);
         let tail_len = log.current_end_offset() - recoverable_end - 1;
         assert!(tail_len as usize > step + max_record_len(StorageKind::F32, dims) - 1);
-        assert!(
-            log.tail_contains_valid_record_windowed(recoverable_end, step)
-                .unwrap()
-        );
+        assert!(log.tail_contains_valid_record_windowed(recoverable_end, step).unwrap());
         assert!(log.tail_contains_valid_record(recoverable_end).unwrap());
     }
 
@@ -3033,10 +2868,7 @@ mod tests {
         let vector = seeded_vector(32, dims);
         let good = encoded_add("good", &vector);
         let mut record_bytes = good.clone();
-        record_bytes.extend_from_slice(&vec![
-            0x01;
-            3 * (step + max_record_len(StorageKind::F32, dims))
-        ]);
+        record_bytes.extend_from_slice(&vec![0x01; 3 * (step + max_record_len(StorageKind::F32, dims))]);
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("log");
         write_log_file(&path, dims as u32, &record_bytes);
@@ -3044,10 +2876,7 @@ mod tests {
         let (records, recoverable_end) = scan_all(&mut log);
         assert_eq!(records.len(), 1);
         assert_eq!(recoverable_end, HEADER_LEN as u64 + good.len() as u64);
-        assert!(
-            !log.tail_contains_valid_record_windowed(recoverable_end, step)
-                .unwrap()
-        );
+        assert!(!log.tail_contains_valid_record_windowed(recoverable_end, step).unwrap());
         assert!(!log.tail_contains_valid_record(recoverable_end).unwrap());
     }
 
@@ -3072,10 +2901,7 @@ mod tests {
         assert_eq!(recoverable_end, HEADER_LEN as u64 + good.len() as u64);
         let tail_len = log.current_end_offset() - recoverable_end - 1;
         assert!(tail_len as usize > step + max_record_len(StorageKind::F32, dims) - 1);
-        assert!(
-            log.tail_contains_valid_record_windowed(recoverable_end, step)
-                .unwrap()
-        );
+        assert!(log.tail_contains_valid_record_windowed(recoverable_end, step).unwrap());
         assert!(
             !log.tail_contains_valid_record_windowed(recoverable_end - 1 + tail_len, step)
                 .unwrap()
@@ -3121,10 +2947,7 @@ mod tests {
         assert_eq!(record_tail_start + max_record.len(), step + overlap);
         let tail_len = (log.current_end_offset() - recoverable_end - 1) as usize;
         assert!(tail_len > step + overlap);
-        assert!(
-            log.tail_contains_valid_record_windowed(recoverable_end, step)
-                .unwrap()
-        );
+        assert!(log.tail_contains_valid_record_windowed(recoverable_end, step).unwrap());
         assert!(log.tail_contains_valid_record(recoverable_end).unwrap());
         let mut corrupted_bytes = record_bytes.clone();
         let crc_last = good.len() + step + max_record.len() - 1;
@@ -3216,15 +3039,13 @@ mod tests {
     fn i8_golden_bytes_pin_the_header_and_add_record() {
         let generation: [u8; 16] = std::array::from_fn(|index| index as u8);
         let golden_header: [u8; 32] = [
-            0x45, 0x56, 0x44, 0x42, 0x01, 0x00, 0x01, 0x01, 0x20, 0x00, 0x00, 0x00, 0x00, 0x01,
-            0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-            0xb1, 0x53, 0xb8, 0x5e,
+            0x45, 0x56, 0x44, 0x42, 0x01, 0x00, 0x01, 0x01, 0x20, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
+            0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0xb1, 0x53, 0xb8, 0x5e,
         ];
         let golden_add: [u8; 46] = [
-            0x01, 0x02, 0x00, 0x6b, 0x31, 0x0a, 0xd7, 0x23, 0x3c, 0x81, 0x7f, 0x00, 0xff, 0xa4,
-            0xac, 0xb4, 0xbc, 0xc4, 0xcc, 0xd4, 0xdc, 0xe4, 0xec, 0xf4, 0xfc, 0x04, 0x0c, 0x14,
-            0x1c, 0x24, 0x2c, 0x34, 0x3c, 0x44, 0x4c, 0x54, 0x5c, 0x64, 0x6c, 0x74, 0x7c, 0x00,
-            0x72, 0x96, 0xfc, 0xa0,
+            0x01, 0x02, 0x00, 0x6b, 0x31, 0x0a, 0xd7, 0x23, 0x3c, 0x81, 0x7f, 0x00, 0xff, 0xa4, 0xac, 0xb4, 0xbc, 0xc4,
+            0xcc, 0xd4, 0xdc, 0xe4, 0xec, 0xf4, 0xfc, 0x04, 0x0c, 0x14, 0x1c, 0x24, 0x2c, 0x34, 0x3c, 0x44, 0x4c, 0x54,
+            0x5c, 0x64, 0x6c, 0x74, 0x7c, 0x00, 0x72, 0x96, 0xfc, 0xa0,
         ];
         let scale = 0.01f32;
         assert_eq!(scale.to_bits(), 0x3c23_d70a);
@@ -3239,10 +3060,7 @@ mod tests {
         assert_eq!(encoded, golden_add);
         let mut tombstone = Vec::new();
         encode_record_into(&mut tombstone, &LogEntry::Tombstone { key: "k1" });
-        assert_eq!(
-            tombstone,
-            [0x02, 0x02, 0x00, 0x6b, 0x31, 0xa0, 0xde, 0x3c, 0xc1]
-        );
+        assert_eq!(tombstone, [0x02, 0x02, 0x00, 0x6b, 0x31, 0xa0, 0xde, 0x3c, 0xc1]);
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("log");
         let mut bytes = golden_header.to_vec();
@@ -3264,12 +3082,7 @@ mod tests {
                     },
                     32
                 ),
-                (
-                    LogRecord::Tombstone {
-                        key: "k1".to_string()
-                    },
-                    78
-                )
+                (LogRecord::Tombstone { key: "k1".to_string() }, 78)
             ]
         );
         assert_eq!(recoverable_end, 87);
@@ -3322,10 +3135,7 @@ mod tests {
         let detected = open(&i8_path, StorageKind::I8).unwrap();
         assert_eq!(detected.storage(), StorageKind::I8);
         assert_eq!(detected.generation(), generation);
-        assert_eq!(
-            open(&i8_path, StorageKind::I8).unwrap().storage(),
-            StorageKind::I8
-        );
+        assert_eq!(open(&i8_path, StorageKind::I8).unwrap().storage(), StorageKind::I8);
         assert!(matches!(
             open(&i8_path, StorageKind::F32),
             Err(VecDbError::StorageMismatch {
@@ -3333,10 +3143,7 @@ mod tests {
                 actual: StorageKind::I8
             })
         ));
-        assert_eq!(
-            open(&f32_path, StorageKind::F32).unwrap().storage(),
-            StorageKind::F32
-        );
+        assert_eq!(open(&f32_path, StorageKind::F32).unwrap().storage(), StorageKind::F32);
         assert!(matches!(
             open(&f32_path, StorageKind::I8),
             Err(VecDbError::StorageMismatch {
@@ -3357,17 +3164,12 @@ mod tests {
         let log = Log::open(file, &path, 64, StorageKind::I8, None).unwrap();
         assert_eq!(log.storage(), StorageKind::I8);
         drop(log);
-        assert_eq!(
-            reopen(&path, 64, StorageKind::I8).storage(),
-            StorageKind::I8
-        );
+        assert_eq!(reopen(&path, 64, StorageKind::I8).storage(), StorageKind::I8);
         let other = dir.path().join("other");
         std::fs::write(&other, [1u8; 5]).unwrap();
         let file = File::options().read(true).write(true).open(&other).unwrap();
         assert_eq!(
-            Log::open(file, &other, 64, StorageKind::I8, None)
-                .unwrap()
-                .storage(),
+            Log::open(file, &other, 64, StorageKind::I8, None).unwrap().storage(),
             StorageKind::I8
         );
     }
@@ -3383,15 +3185,7 @@ mod tests {
                     storage: StorageKind::I8, ..
                 }) if rejected == dims
             ));
-            assert!(
-                Log::create(
-                    &dir.path().join(format!("b{dims}")),
-                    dims,
-                    StorageKind::F32,
-                    None
-                )
-                .is_ok()
-            );
+            assert!(Log::create(&dir.path().join(format!("b{dims}")), dims, StorageKind::F32, None).is_ok());
         }
         assert!(Log::create(&dir.path().join("c"), 32, StorageKind::I8, None).is_ok());
         let path = dir.path().join("c");
@@ -3407,11 +3201,7 @@ mod tests {
         refresh_crc(&mut forged);
         let forged_path = dir.path().join("forged");
         std::fs::write(&forged_path, forged).unwrap();
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .open(&forged_path)
-            .unwrap();
+        let file = File::options().read(true).write(true).open(&forged_path).unwrap();
         assert!(matches!(
             Log::open(file, &forged_path, 8, StorageKind::I8, None),
             Err(VecDbError::InvalidDimensions {
@@ -3428,13 +3218,7 @@ mod tests {
             let dir = TempDir::new().unwrap();
             let path = dir.path().join("log");
             let mut log = Log::create(&path, dims, StorageKind::I8, None).unwrap();
-            let scales = [
-                f32::from_bits(0x3a1f_8f3c),
-                0.0,
-                f32::NAN,
-                -2.5,
-                f32::MIN_POSITIVE,
-            ];
+            let scales = [f32::from_bits(0x3a1f_8f3c), 0.0, f32::NAN, -2.5, f32::MIN_POSITIVE];
             let mut expected = Vec::new();
             for (index, scale) in scales.iter().enumerate() {
                 let mut values = seeded_i8_values(index as u64, dims);
@@ -3531,14 +3315,8 @@ mod tests {
         ));
         assert_eq!(i8_log.current_end_offset(), HEADER_LEN as u64);
         assert_eq!(f32_log.current_end_offset(), HEADER_LEN as u64);
-        assert_eq!(
-            std::fs::metadata(&i8_path).unwrap().len(),
-            HEADER_LEN as u64
-        );
-        assert_eq!(
-            std::fs::metadata(&f32_path).unwrap().len(),
-            HEADER_LEN as u64
-        );
+        assert_eq!(std::fs::metadata(&i8_path).unwrap().len(), HEADER_LEN as u64);
+        assert_eq!(std::fs::metadata(&f32_path).unwrap().len(), HEADER_LEN as u64);
     }
 
     #[test]
@@ -3594,11 +3372,7 @@ mod tests {
         let (records, recoverable_end) = scan_all(&mut mixed_log);
         assert_eq!(records.len(), 2);
         assert_eq!(recoverable_end, intact_end);
-        assert!(
-            !mixed_log
-                .tail_contains_valid_record(recoverable_end)
-                .unwrap()
-        );
+        assert!(!mixed_log.tail_contains_valid_record(recoverable_end).unwrap());
     }
 
     #[test]
@@ -3607,10 +3381,7 @@ mod tests {
         let first = encoded_i8_add("first", 0.5, &seeded_i8_values(21, dims));
         let mut tombstone = Vec::new();
         encode_record_into(&mut tombstone, &LogEntry::Tombstone { key: "gone" });
-        let survivors = [
-            encoded_i8_add("second", 0.75, &seeded_i8_values(22, dims)),
-            tombstone,
-        ];
+        let survivors = [encoded_i8_add("second", 0.75, &seeded_i8_values(22, dims)), tombstone];
         let dir = TempDir::new().unwrap();
         for (index, survivor) in survivors.iter().enumerate() {
             for garbage_len in [1usize, 7, 19] {
@@ -3672,10 +3443,7 @@ mod tests {
         assert_eq!(record_tail_start + max_record.len(), step + overlap);
         let tail_len = (log.current_end_offset() - recoverable_end - 1) as usize;
         assert!(tail_len > step + overlap);
-        assert!(
-            log.tail_contains_valid_record_windowed(recoverable_end, step)
-                .unwrap()
-        );
+        assert!(log.tail_contains_valid_record_windowed(recoverable_end, step).unwrap());
         assert!(log.tail_contains_valid_record(recoverable_end).unwrap());
         let mut corrupted_bytes = record_bytes.clone();
         let crc_last = good.len() + step + max_record.len() - 1;
@@ -3710,10 +3478,7 @@ mod tests {
         let (records, recoverable_end) = scan_all(&mut log);
         assert_eq!(records.len(), 1);
         assert_eq!(recoverable_end, HEADER_LEN as u64 + good.len() as u64);
-        assert!(
-            log.tail_contains_valid_record_windowed(recoverable_end, step)
-                .unwrap()
-        );
+        assert!(log.tail_contains_valid_record_windowed(recoverable_end, step).unwrap());
         let tail_len = log.current_end_offset() - recoverable_end - 1;
         assert!(
             !log.tail_contains_valid_record_windowed(recoverable_end - 1 + tail_len, step)
@@ -3731,15 +3496,11 @@ mod tests {
     }
 
     fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-        haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
+        haystack.windows(needle.len()).any(|window| window == needle)
     }
 
     fn assert_mismatch(opened: Result<Log, VecDbError>, expected: EncryptionMismatch) {
-        assert!(
-            matches!(opened, Err(VecDbError::Encryption { mismatch, .. }) if mismatch == expected)
-        );
+        assert!(matches!(opened, Err(VecDbError::Encryption { mismatch, .. }) if mismatch == expected));
     }
 
     fn sealed_log_with_adds(path: &Path, cipher: &Cipher, count: usize) -> Vec<(u64, u64)> {
@@ -3796,10 +3557,7 @@ mod tests {
         let mut reopened = reopen_sealed(&path, 8, Some(&cipher)).unwrap();
         let (records, recoverable_end) = scan_all(&mut reopened);
         assert_eq!(
-            records
-                .iter()
-                .map(|(record, _)| record.clone())
-                .collect::<Vec<_>>(),
+            records.iter().map(|(record, _)| record.clone()).collect::<Vec<_>>(),
             entries.iter().map(expected_record).collect::<Vec<_>>()
         );
         assert_eq!(records[0].1, first);
@@ -3807,18 +3565,8 @@ mod tests {
         assert_eq!(recoverable_end, end);
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(bytes[..4], SEALED_MAGIC);
-        let vector_bytes: Vec<u8> = vector[..2]
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect();
-        for needle in [
-            &b"alpha"[..],
-            b"beta",
-            b"gamma",
-            b"label",
-            b"needle",
-            &vector_bytes,
-        ] {
+        let vector_bytes: Vec<u8> = vector[..2].iter().flat_map(|value| value.to_le_bytes()).collect();
+        for needle in [&b"alpha"[..], b"beta", b"gamma", b"label", b"needle", &vector_bytes] {
             assert!(!contains_bytes(&bytes, needle));
         }
     }
@@ -3834,10 +3582,7 @@ mod tests {
             reopen_sealed(&path, 8, Some(&test_cipher(3))),
             EncryptionMismatch::WrongKey,
         );
-        assert_mismatch(
-            reopen_sealed(&path, 8, None),
-            EncryptionMismatch::MissingKey,
-        );
+        assert_mismatch(reopen_sealed(&path, 8, None), EncryptionMismatch::MissingKey);
         assert_eq!(std::fs::read(&path).unwrap(), clean);
 
         let mut corrupted = clean.clone();
@@ -3854,10 +3599,7 @@ mod tests {
         let crc = crc32(&retagged[..crc_start]);
         retagged[crc_start..SEALED_HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
         std::fs::write(&path, &retagged).unwrap();
-        assert_mismatch(
-            reopen_sealed(&path, 8, Some(&cipher)),
-            EncryptionMismatch::WrongKey,
-        );
+        assert_mismatch(reopen_sealed(&path, 8, Some(&cipher)), EncryptionMismatch::WrongKey);
         assert_eq!(std::fs::read(&path).unwrap(), retagged);
     }
 
@@ -3886,18 +3628,10 @@ mod tests {
         let sealed = dir.path().join("sealed");
         drop(Log::create(&sealed, 8, StorageKind::F32, Some(&cipher)).unwrap());
         let sealed_bytes = std::fs::read(&sealed).unwrap();
-        for cut in [
-            4,
-            14,
-            SEALED_HEADER_LEN - HEADER_CRC_LEN,
-            SEALED_HEADER_LEN - 1,
-        ] {
+        for cut in [4, 14, SEALED_HEADER_LEN - HEADER_CRC_LEN, SEALED_HEADER_LEN - 1] {
             let torn_sealed = dir.path().join(format!("torn-sealed-{cut}"));
             std::fs::write(&torn_sealed, &sealed_bytes[..cut]).unwrap();
-            assert_mismatch(
-                reopen_sealed(&torn_sealed, 8, None),
-                EncryptionMismatch::MissingKey,
-            );
+            assert_mismatch(reopen_sealed(&torn_sealed, 8, None), EncryptionMismatch::MissingKey);
             for key in [&cipher, &test_cipher(5)] {
                 assert!(matches!(
                     reopen_sealed(&torn_sealed, 8, Some(key)),
@@ -3930,11 +3664,7 @@ mod tests {
             assert_eq!(records.len(), 2);
             assert_eq!(records[1].1, boundaries[1].0);
             assert_eq!(recoverable_end, intact_end);
-            assert!(
-                !torn_log
-                    .tail_contains_valid_record(recoverable_end)
-                    .unwrap()
-            );
+            assert!(!torn_log.tail_contains_valid_record(recoverable_end).unwrap());
         }
     }
 
@@ -3959,11 +3689,7 @@ mod tests {
         let (records, recoverable_end) = scan_all(&mut swapped_log);
         assert!(records.is_empty());
         assert_eq!(recoverable_end, SEALED_HEADER_LEN as u64);
-        assert!(
-            swapped_log
-                .tail_contains_valid_record(recoverable_end)
-                .unwrap()
-        );
+        assert!(swapped_log.tail_contains_valid_record(recoverable_end).unwrap());
 
         let other_path = dir.path().join("other");
         drop(Log::create(&other_path, 8, StorageKind::F32, Some(&cipher)).unwrap());
@@ -3973,11 +3699,7 @@ mod tests {
         let mut spliced_log = reopen_sealed(&other_path, 8, Some(&cipher)).unwrap();
         let (records, recoverable_end) = scan_all(&mut spliced_log);
         assert!(records.is_empty());
-        assert!(
-            !spliced_log
-                .tail_contains_valid_record(recoverable_end)
-                .unwrap()
-        );
+        assert!(!spliced_log.tail_contains_valid_record(recoverable_end).unwrap());
     }
 
     #[test]
@@ -4002,15 +3724,9 @@ mod tests {
         let mut log = reopen_sealed(&path, 8, Some(&cipher)).unwrap();
         for step in [1, 7, frame_len - 1, frame_len, 4096] {
             for &(start, _) in &boundaries[1..] {
-                assert!(
-                    log.tail_contains_valid_record_windowed(start - 1, step)
-                        .unwrap()
-                );
+                assert!(log.tail_contains_valid_record_windowed(start - 1, step).unwrap());
             }
-            assert!(
-                !log.tail_contains_valid_record_windowed(last_start, step)
-                    .unwrap()
-            );
+            assert!(!log.tail_contains_valid_record_windowed(last_start, step).unwrap());
         }
     }
 
@@ -4063,12 +3779,7 @@ mod tests {
         let boundaries = sealed_log_with_adds(&path, &cipher, 2);
         let bytes = std::fs::read(&path).unwrap();
         let first_start = boundaries[0].0 as usize;
-        for length in [
-            u32::MAX,
-            u32::MAX - 27,
-            0,
-            (MIN_RECORD_LEN + TAG_LEN - 1) as u32,
-        ] {
+        for length in [u32::MAX, u32::MAX - 27, 0, (MIN_RECORD_LEN + TAG_LEN - 1) as u32] {
             let mut tail = bytes.clone();
             tail.extend_from_slice(&length.to_le_bytes());
             tail.extend_from_slice(&[0xAB; FRAME_PREFIX_LEN]);
@@ -4078,26 +3789,17 @@ mod tests {
             let (records, recoverable_end) = scan_all(&mut tail_log);
             assert_eq!(records.len(), 2);
             assert_eq!(recoverable_end, boundaries[1].1);
-            assert!(
-                !tail_log
-                    .tail_contains_valid_record(recoverable_end)
-                    .unwrap()
-            );
+            assert!(!tail_log.tail_contains_valid_record(recoverable_end).unwrap());
 
             let mut middle = bytes.clone();
-            middle[first_start..first_start + FRAME_LEN_BYTES]
-                .copy_from_slice(&length.to_le_bytes());
+            middle[first_start..first_start + FRAME_LEN_BYTES].copy_from_slice(&length.to_le_bytes());
             let middle_path = dir.path().join(format!("middle-{length}"));
             std::fs::write(&middle_path, &middle).unwrap();
             let mut middle_log = reopen_sealed(&middle_path, 8, Some(&cipher)).unwrap();
             let (records, recoverable_end) = scan_all(&mut middle_log);
             assert!(records.is_empty());
             assert_eq!(recoverable_end, boundaries[0].0);
-            assert!(
-                middle_log
-                    .tail_contains_valid_record(recoverable_end)
-                    .unwrap()
-            );
+            assert!(middle_log.tail_contains_valid_record(recoverable_end).unwrap());
         }
     }
 }

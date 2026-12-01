@@ -9,8 +9,7 @@ use std::path::Path;
 use crate::db::{self, Connection, Database, OpenOptions};
 
 pub use queries::clip::{
-    CLIP_EMBEDDING_BYTES_LENGTH, CLIP_EMBEDDING_DIMENSIONS, CLIP_ML_VERSION, ClipEmbedding,
-    ClipRow, EmbeddingVector,
+    CLIP_EMBEDDING_BYTES_LENGTH, CLIP_EMBEDDING_DIMENSIONS, CLIP_ML_VERSION, ClipEmbedding, ClipRow, EmbeddingVector,
 };
 pub use queries::clusters::{ClusterCentroidRow, ClusterSummary};
 pub(crate) use queries::faces::try_file_id_from_face_id;
@@ -58,10 +57,7 @@ impl MlDb {
         Self::open_with_setup(path, |_| Ok(()))
     }
 
-    pub fn open_with_setup(
-        path: impl AsRef<Path>,
-        setup: impl Fn(&Connection) -> db::Result<()>,
-    ) -> Result<Self> {
+    pub fn open_with_setup(path: impl AsRef<Path>, setup: impl Fn(&Connection) -> db::Result<()>) -> Result<Self> {
         Ok(Self {
             db: Database::open_with_setup(
                 path,
@@ -70,9 +66,7 @@ impl MlDb {
                 },
                 setup,
                 |connection| {
-                    connection.execute_batch(
-                        "PRAGMA synchronous = NORMAL; PRAGMA journal_size_limit = 6291456;",
-                    )?;
+                    connection.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA journal_size_limit = 6291456;")?;
                     migrations::migrate(connection, &schema::MIGRATION_SCRIPTS)
                 },
             )?,
@@ -183,9 +177,7 @@ pub(crate) mod tests {
         pairs(entries.map(|(key, values)| (key, strings_of(values))))
     }
 
-    pub(super) fn grouped_by_file<const N: usize>(
-        entries: [(i64, &[&str]); N],
-    ) -> HashMap<i64, HashSet<String>> {
+    pub(super) fn grouped_by_file<const N: usize>(entries: [(i64, &[&str]); N]) -> HashMap<i64, HashSet<String>> {
         entries
             .into_iter()
             .map(|(file_id, values)| (file_id, strings_of(values)))

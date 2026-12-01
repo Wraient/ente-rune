@@ -65,10 +65,7 @@ impl Visibility {
     }
 }
 
-pub fn decrypt(
-    remote: &RemoteCollection,
-    session: &Session,
-) -> Result<(Key, Documents), ente_collections::Error> {
+pub fn decrypt(remote: &RemoteCollection, session: &Session) -> Result<(Key, Documents), ente_collections::Error> {
     let key = remote.open_key(session)?;
     let original = remote.open_name_bytes(&key)?;
     let documents = Documents {
@@ -78,11 +75,7 @@ pub fn decrypt(
             .as_ref()
             .map(|m| m.decrypt(&key))
             .transpose()?,
-        private: remote
-            .magic_metadata
-            .as_ref()
-            .map(|m| m.decrypt(&key))
-            .transpose()?,
+        private: remote.magic_metadata.as_ref().map(|m| m.decrypt(&key)).transpose()?,
         shared: remote
             .shared_magic_metadata
             .as_ref()
@@ -99,12 +92,8 @@ pub fn interpret(
     user_id: i64,
 ) -> Result<Collection, MetadataError> {
     let owned = remote.owner.id == user_id;
-    let private: PrivateMetadata = source::optional(
-        documents.private.as_deref(),
-        "invalid album private metadata",
-    )?;
-    let shared: ShareeMetadata =
-        source::optional(documents.shared.as_deref(), "invalid album sharee metadata")?;
+    let private: PrivateMetadata = source::optional(documents.private.as_deref(), "invalid album private metadata")?;
+    let shared: ShareeMetadata = source::optional(documents.shared.as_deref(), "invalid album sharee metadata")?;
     let kind = match (
         owned.then_some(private.sub_type).flatten().unwrap_or(0),
         remote.kind.as_str(),
@@ -121,11 +110,7 @@ pub fn interpret(
     let visibility = if kind == Kind::DefaultHidden {
         Visibility::Hidden
     } else {
-        Visibility::from_value(if owned {
-            private.visibility
-        } else {
-            shared.visibility
-        })?
+        Visibility::from_value(if owned { private.visibility } else { shared.visibility })?
     };
     Ok(Collection {
         id: remote.id,
@@ -133,8 +118,7 @@ pub fn interpret(
         name: if kind == Kind::DefaultHidden {
             "Hidden".to_owned()
         } else {
-            String::from_utf8(documents.original.clone())
-                .map_err(|_| MetadataError("album name is not UTF-8"))?
+            String::from_utf8(documents.original.clone()).map_err(|_| MetadataError("album name is not UTF-8"))?
         },
         kind,
         visibility,

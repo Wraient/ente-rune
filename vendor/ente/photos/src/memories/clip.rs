@@ -19,9 +19,7 @@ pub(super) struct ClipHistory {
 
 impl ClipHistory {
     pub(super) fn new(shown: &[ShownClipMemory]) -> Self {
-        Self {
-            shown: shown.to_vec(),
-        }
+        Self { shown: shown.to_vec() }
     }
 
     pub(super) fn record(&mut self, memories: &[Memory]) {
@@ -105,8 +103,8 @@ mod tests {
     use crate::memories::calendar::MICROS_PER_DAY;
     use crate::memories::tests::{files_on, micros, period};
     use crate::memories::{
-        ClipMemoryType, ClipVectors, MemoriesRequest, Memory, MemoryKind, MlInputs, PeopleInputs,
-        ShownClipMemory, compute_smart_memories,
+        ClipMemoryType, ClipVectors, MemoriesRequest, Memory, MemoryKind, MlInputs, PeopleInputs, ShownClipMemory,
+        compute_smart_memories,
     };
     use crate::ml_store::Result;
 
@@ -201,10 +199,7 @@ mod tests {
                 (ClipMemoryType::Beach, scored(1, 12, 0.3)),
                 (ClipMemoryType::Food, scored(21, 15, 0.3)),
                 (ClipMemoryType::Moon, scored(41, 9, 0.3)),
-                (
-                    ClipMemoryType::Mountains,
-                    scored(41, 20, 0.225)[1..].to_vec(),
-                ),
+                (ClipMemoryType::Mountains, scored(41, 20, 0.225)[1..].to_vec()),
                 (ClipMemoryType::City, vec![(41, 0.225); 12]),
             ]),
             ..Clip::default()
@@ -221,9 +216,7 @@ mod tests {
                         seed,
                         ..request.clone()
                     };
-                    clip_memories(&clip, &request)
-                        .into_iter()
-                        .map(|(kind, _)| kind)
+                    clip_memories(&clip, &request).into_iter().map(|(kind, _)| kind)
                 })
                 .collect::<HashSet<_>>()
         };
@@ -232,17 +225,10 @@ mod tests {
         request.shown_clip_memories = vec![shown(ClipMemoryType::Food, 31)];
         assert_eq!(
             kinds_over_seeds(&request),
-            HashSet::from([
-                ClipMemoryType::Beach,
-                ClipMemoryType::Food,
-                ClipMemoryType::Mountains,
-            ])
+            HashSet::from([ClipMemoryType::Beach, ClipMemoryType::Food, ClipMemoryType::Mountains,])
         );
 
-        request.shown_clip_memories = vec![
-            shown(ClipMemoryType::Food, 29),
-            shown(ClipMemoryType::Mountains, -1),
-        ];
+        request.shown_clip_memories = vec![shown(ClipMemoryType::Food, 29), shown(ClipMemoryType::Mountains, -1)];
         let memories = clip_memories(&clip, &request);
         assert_eq!(memories.len(), 1);
         let (kind, memory) = &memories[0];
@@ -251,10 +237,7 @@ mod tests {
         assert!(memory.file_ids.is_sorted_by(|a, b| a > b));
         assert_eq!(
             (memory.first_date_to_show, memory.last_date_to_show),
-            (
-                micros(NOW).into(),
-                (micros(NOW) + 3 * MICROS_PER_DAY).into()
-            )
+            (micros(NOW).into(), (micros(NOW) + 3 * MICROS_PER_DAY).into())
         );
     }
 
@@ -291,11 +274,7 @@ mod tests {
 
         assert_eq!(
             kinds,
-            [
-                ClipMemoryType::Mountains,
-                ClipMemoryType::Beach,
-                ClipMemoryType::Food,
-            ]
+            [ClipMemoryType::Mountains, ClipMemoryType::Beach, ClipMemoryType::Food,]
         );
     }
 
@@ -309,8 +288,7 @@ mod tests {
             vector[hot] = 1.0;
             vector
         };
-        let mut vectors: HashMap<i64, Vec<f32>> =
-            (1..=20).map(|id| (id, one_hot(id as usize))).collect();
+        let mut vectors: HashMap<i64, Vec<f32>> = (1..=20).map(|id| (id, one_hot(id as usize))).collect();
         vectors.insert(6, one_hot(5));
         let clip = Clip {
             matches: HashMap::from([(ClipMemoryType::Beach, scored(1, 20, 0.3))]),
@@ -322,12 +300,7 @@ mod tests {
                 seed,
                 ..request.clone()
             };
-            let ids: HashSet<i64> = clip_memories(&clip, &request)[0]
-                .1
-                .file_ids
-                .iter()
-                .copied()
-                .collect();
+            let ids: HashSet<i64> = clip_memories(&clip, &request)[0].1.file_ids.iter().copied().collect();
             assert_eq!(ids.len(), 10);
             assert!(ids.iter().filter(|id| (2..=4).contains(*id)).count() <= 1);
             assert!(!(ids.contains(&5) && ids.contains(&6)));

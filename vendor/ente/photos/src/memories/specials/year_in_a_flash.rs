@@ -101,11 +101,7 @@ fn frames<'p>(
             continue;
         }
         let frame = match signals {
-            Some(signals) => first_new_scene(
-                &best_first(&stretch, signals),
-                frames.last().copied(),
-                signals,
-            )?,
+            Some(signals) => first_new_scene(&best_first(&stretch, signals), frames.last().copied(), signals)?,
             None => stretch[selector.below(stretch.len())],
         };
         frames.push(frame);
@@ -141,8 +137,7 @@ mod tests {
     use crate::memories::specials::tests::{Clip, NOW};
     use crate::memories::tests::{file, micros, period};
     use crate::memories::{
-        MemoriesRequest, Memory, MemoryFile, MemoryKind, MlInputs, ShownSpecial, SpecialFormat,
-        compute_smart_memories,
+        MemoriesRequest, Memory, MemoryFile, MemoryKind, MlInputs, ShownSpecial, SpecialFormat, compute_smart_memories,
     };
 
     fn every_other_day(year: i64, first_id: i64, photos_per_day: i64) -> Vec<MemoryFile> {
@@ -150,13 +145,8 @@ mod tests {
         (0..183)
             .flat_map(|index| {
                 (0..photos_per_day).map(move |photo| MemoryFile {
-                    creation_time: new_year
-                        + index * 2 * MICROS_PER_DAY
-                        + (10 + photo) * 3_600_000_000,
-                    ..file(
-                        first_id + index * photos_per_day + photo,
-                        "1970-01-01T00:00:00",
-                    )
+                    creation_time: new_year + index * 2 * MICROS_PER_DAY + (10 + photo) * 3_600_000_000,
+                    ..file(first_id + index * photos_per_day + photo, "1970-01-01T00:00:00")
                 })
             })
             .collect()
@@ -200,10 +190,7 @@ mod tests {
         assert_eq!(memory.file_ids.len(), 90);
         let days: Vec<i64> = memory.file_ids.iter().map(|id| (id - 1) / 3 * 2).collect();
         assert!(days.is_sorted());
-        assert!(
-            days.windows(2)
-                .all(|pair| (2..=8).contains(&(pair[1] - pair[0])))
-        );
+        assert!(days.windows(2).all(|pair| (2..=8).contains(&(pair[1] - pair[0]))));
         assert!(days[0] < 5 && days[89] > 353);
     }
 
@@ -240,11 +227,7 @@ mod tests {
         assert_eq!(first_half, HashSet::from([2]));
         let second_half = &memory.file_ids[45..];
         assert!(second_half.iter().any(|id| id % 3 != 2));
-        assert!(
-            second_half
-                .windows(2)
-                .all(|pair| pair[0] % 3 != 2 || pair[1] % 3 != 2)
-        );
+        assert!(second_half.windows(2).all(|pair| pair[0] % 3 != 2 || pair[1] % 3 != 2));
     }
 
     #[test]
@@ -272,10 +255,7 @@ mod tests {
             surface_all: true,
             ..shown(1)
         };
-        let all: Vec<i32> = flashes(&everything, None)
-            .into_iter()
-            .map(|(year, _)| year)
-            .collect();
+        let all: Vec<i32> = flashes(&everything, None).into_iter().map(|(year, _)| year).collect();
         assert_eq!(all, [2023, 2022]);
     }
 
@@ -284,8 +264,7 @@ mod tests {
         let few_days: Vec<MemoryFile> = every_other_day(2023, 1, 1).into_iter().take(39).collect();
         assert!(flashes(&request(few_days), None).is_empty());
 
-        let few_months: Vec<MemoryFile> =
-            every_other_day(2023, 1, 1).into_iter().take(100).collect();
+        let few_months: Vec<MemoryFile> = every_other_day(2023, 1, 1).into_iter().take(100).collect();
         assert!(flashes(&request(few_months), None).is_empty());
     }
 }

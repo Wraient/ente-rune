@@ -97,12 +97,7 @@ impl Vault {
         let counter = fs::read_to_string(self.counter_path())
             .ok()
             .and_then(|t| t.trim().parse().ok());
-        let next = [keyring, fallback, counter]
-            .into_iter()
-            .flatten()
-            .max()
-            .unwrap_or(0)
-            + 1;
+        let next = [keyring, fallback, counter].into_iter().flatten().max().unwrap_or(0) + 1;
         private_write(&self.counter_path(), next.to_string().as_bytes())?;
         Ok(next)
     }
@@ -121,9 +116,7 @@ impl Vault {
             Some(entry) => match entry.get_password() {
                 Ok(value) => Some(parse(value)?),
                 Err(
-                    keyring::Error::NoEntry
-                    | keyring::Error::NoStorageAccess(_)
-                    | keyring::Error::PlatformFailure(_),
+                    keyring::Error::NoEntry | keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_),
                 ) => None,
                 Err(_) if fallback.is_some() => None,
                 Err(_) => bail!("keyring session could not be read"),
@@ -149,10 +142,7 @@ impl Vault {
             token: b64::encode_url_safe(&account.secrets.token),
             master_key: account.secrets.master_key.clone(),
             secret_key: account.secrets.secret_key.clone(),
-            recovery_key: ente_accounts::auth::recovery_key_from_mnemonic_or_hex(
-                &account.recovery_key,
-            )?
-            .to_vec(),
+            recovery_key: ente_accounts::auth::recovery_key_from_mnemonic_or_hex(&account.recovery_key)?.to_vec(),
             generation: self.reserve_generation()?,
         };
         let text = Zeroizing::new(serde_json::to_string(&saved)?);
@@ -205,10 +195,7 @@ impl SavedSession {
         let mut config = ApiConfig::new(self.origin.clone());
         config.client_package = Some("io.ente.rune".into());
         config.auth = Some(Auth::User(self.token.clone()));
-        let production = matches!(
-            self.origin.as_str(),
-            "https://api.ente.io" | "https://api.ente.com"
-        );
+        let production = matches!(self.origin.as_str(), "https://api.ente.io" | "https://api.ente.com");
         let mut thumb_config = ApiConfig::new("https://thumbnails.ente.com".into());
         thumb_config.auth = Some(Auth::User(self.token.clone()));
         thumb_config.client_package = Some("io.ente.rune".into());
@@ -291,10 +278,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&vault.fallback)?.permissions().mode() & 0o777,
-                0o600
-            );
+            assert_eq!(std::fs::metadata(&vault.fallback)?.permissions().mode() & 0o777, 0o600);
         }
         let other = Vault {
             entry: None,
@@ -408,11 +392,7 @@ mod tests {
         let object = future.as_object_mut().unwrap();
         object.remove("generation");
         object.insert("saved_at".into(), u64::MAX.into());
-        vault
-            .entry
-            .as_ref()
-            .unwrap()
-            .set_password(&future.to_string())?;
+        vault.entry.as_ref().unwrap().set_password(&future.to_string())?;
         // That real-world record still resumes.
         assert_eq!(vault.load()?.unwrap().user_id, 1);
         // Keyring outage: account 2 lands in the fallback with a higher generation.

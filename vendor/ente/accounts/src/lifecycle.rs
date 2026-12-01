@@ -10,15 +10,11 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     AccountsClient, Error, Result,
-    auth::{
-        self, GeneratedSrpSetup, KeyDerivationStrength, generate_srp_setup_with_login_key,
-        get_recovery_key_bytes,
-    },
+    auth::{self, GeneratedSrpSetup, KeyDerivationStrength, generate_srp_setup_with_login_key, get_recovery_key_bytes},
     models::{
-        ConfigurePasskeyRecoveryRequest, EnableTwoFactorRequest, KeyAttributes,
-        RemoveTwoFactorRequest, SetRecoveryKeyRequest, SetupSrpRequest, SrpAttributes,
-        TwoFactorAuthorizationResponse, TwoFactorRecoveryResponse, TwoFactorType,
-        UpdateSrpAndKeysRequest, UpdatedKeyAttr,
+        ConfigurePasskeyRecoveryRequest, EnableTwoFactorRequest, KeyAttributes, RemoveTwoFactorRequest,
+        SetRecoveryKeyRequest, SetupSrpRequest, SrpAttributes, TwoFactorAuthorizationResponse,
+        TwoFactorRecoveryResponse, TwoFactorType, UpdateSrpAndKeysRequest, UpdatedKeyAttr,
     },
 };
 
@@ -47,11 +43,7 @@ pub struct CheckSessionValidityParams {
 }
 
 #[derive(Debug, Serialize)]
-#[serde(
-    tag = "status",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
+#[serde(tag = "status", rename_all = "camelCase", rename_all_fields = "camelCase")]
 #[cfg_attr(
     target_pointer_width = "64",
     expect(
@@ -100,11 +92,7 @@ impl TwoFactorSetup {
         })
     }
 
-    pub async fn start(
-        client: &AccountsClient,
-        master_key: &[u8],
-        key_attributes: &KeyAttributes,
-    ) -> Result<Self> {
+    pub async fn start(client: &AccountsClient, master_key: &[u8], key_attributes: &KeyAttributes) -> Result<Self> {
         let master_key = crypto::Key::try_from_slice(master_key)?;
         let recovery_key = get_recovery_key_bytes(&master_key, key_attributes)?;
         let secret = client.setup_two_factor().await?;
@@ -137,10 +125,7 @@ fn verify_totp(secret: &str, code: &str, time: u64) -> Result<()> {
     Err(Error::IncorrectTotp)
 }
 
-pub async fn change_password(
-    client: &AccountsClient,
-    params: ChangePasswordParams,
-) -> Result<KeyAttributes> {
+pub async fn change_password(client: &AccountsClient, params: ChangePasswordParams) -> Result<KeyAttributes> {
     change_password_with_strength(client, params, KeyDerivationStrength::Sensitive).await
 }
 
@@ -150,13 +135,12 @@ async fn change_password_with_strength(
     key_derivation_strength: KeyDerivationStrength,
 ) -> Result<KeyAttributes> {
     let master_key = crypto::Key::try_from_slice(&params.master_key)?;
-    let (updated_key_attributes, login_key) =
-        auth::generate_key_attributes_for_new_password_with_strength(
-            &master_key,
-            &params.key_attributes,
-            &params.password,
-            key_derivation_strength,
-        )?;
+    let (updated_key_attributes, login_key) = auth::generate_key_attributes_for_new_password_with_strength(
+        &master_key,
+        &params.key_attributes,
+        &params.password,
+        key_derivation_strength,
+    )?;
 
     let updated_key_attr = UpdatedKeyAttr::from(&updated_key_attributes);
 
@@ -266,32 +250,19 @@ pub async fn recover_two_factor(
     client.remove_two_factor(&request).await
 }
 
-pub async fn enable_two_factor(
-    client: &AccountsClient,
-    secret: &str,
-    recovery_key: &[u8],
-    code: &str,
-) -> Result<()> {
+pub async fn enable_two_factor(client: &AccountsClient, secret: &str, recovery_key: &[u8], code: &str) -> Result<()> {
     let recovery_key = crypto::Key::try_from_slice(recovery_key)?;
     let request = encrypt_two_factor_secret(secret, &recovery_key, code)?;
-    client
-        .enable_two_factor(&request)
-        .await
-        .map_err(|error| match error {
-            Error::Http(http::Error::Api {
-                status: 401,
-                ref code,
-                ..
-            }) if code == "INCORRECT_TOTP" => Error::IncorrectTotp,
-            Error::Http(error) if error.status_code() == Some(401) => Error::SessionInvalid,
-            error => error,
-        })
+    client.enable_two_factor(&request).await.map_err(|error| match error {
+        Error::Http(http::Error::Api {
+            status: 401, ref code, ..
+        }) if code == "INCORRECT_TOTP" => Error::IncorrectTotp,
+        Error::Http(error) if error.status_code() == Some(401) => Error::SessionInvalid,
+        error => error,
+    })
 }
 
-pub async fn passkey_management_url(
-    client: &AccountsClient,
-    recovery_key: &[u8],
-) -> Result<String> {
+pub async fn passkey_management_url(client: &AccountsClient, recovery_key: &[u8]) -> Result<String> {
     let recovery_key = crypto::Key::try_from_slice(recovery_key)?;
     if !client
         .get_two_factor_recovery_status()
@@ -309,15 +280,8 @@ pub async fn passkey_management_url(
     ))
 }
 
-pub async fn configure_passkey_recovery(
-    client: &AccountsClient,
-    secret: &str,
-    recovery_key: &[u8],
-) -> Result<()> {
-    let encrypted = secretbox::encrypt(
-        &b64::decode(secret)?,
-        &crypto::Key::try_from_slice(recovery_key)?,
-    );
+pub async fn configure_passkey_recovery(client: &AccountsClient, secret: &str, recovery_key: &[u8]) -> Result<()> {
+    let encrypted = secretbox::encrypt(&b64::decode(secret)?, &crypto::Key::try_from_slice(recovery_key)?);
     let request = ConfigurePasskeyRecoveryRequest {
         secret: secret.to_string(),
         user_secret_cipher: b64::encode(&encrypted.encrypted_data),
@@ -333,11 +297,8 @@ async fn complete_srp_update(
     updated_key_attr: &UpdatedKeyAttr,
     log_out_other_devices: bool,
 ) -> Result<crate::models::UpdateSrpAndKeysResponse> {
-    let mut srp_session = auth::SrpSession::new(
-        &srp_user_id.to_string(),
-        &srp_setup.srp_salt,
-        &srp_setup.login_sub_key,
-    )?;
+    let mut srp_session =
+        auth::SrpSession::new(&srp_user_id.to_string(), &srp_setup.srp_salt, &srp_setup.login_sub_key)?;
     let srp_a = b64::encode(&srp_session.public_a());
 
     let setup = client

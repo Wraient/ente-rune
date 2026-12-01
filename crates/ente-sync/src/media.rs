@@ -1,3 +1,4 @@
+use crate::lock;
 use crate::session::{Client, private_write};
 use anyhow::{Context, Result, bail};
 use ente_collections::client::{Collection, File};
@@ -18,11 +19,7 @@ use std::{
 const MAX_THUMB_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn envelope(store: &Mutex<Store>, session: &Session, id: i64) -> Result<(File, Key)> {
-    let (file, collection) = store
-        .lock()
-        .unwrap()
-        .file_envelope(id)?
-        .context("file is not in replica")?;
+    let (file, collection) = lock(store).file_envelope(id)?.context("file is not in replica")?;
     let remote: File = serde_json::from_str(&file)?;
     let collection: Collection = serde_json::from_str(&collection)?;
     let key = remote.open_key(&collection.open_key(session)?)?;
@@ -41,7 +38,7 @@ pub async fn thumbnail(
         return Ok(None);
     }
     // Files deleted, hidden or archived by sync must not be served, even from the cache.
-    if !store.lock().unwrap().is_visible(id)? {
+    if !lock(&store).is_visible(id)? {
         return Ok(None);
     }
     let path = cache.join(format!("{id}.jpg"));
@@ -49,10 +46,7 @@ pub async fn thumbnail(
         return Ok(Some(bytes));
     }
     let (remote, key) = envelope(&store, &session, id)?;
-    let thumb = remote
-        .extra
-        .get("thumbnail")
-        .context("missing thumbnail attributes")?;
+    let thumb = remote.extra.get("thumbnail").context("missing thumbnail attributes")?;
     let header = Header::try_from_slice(&b64::decode(
         thumb
             .get("decryptionHeader")
@@ -65,15 +59,14 @@ pub async fn thumbnail(
         |error: &anyhow::Error| {
             error
                 .downcast_ref::<ente_core::http::Error>()
-                .is_some_and(|e| e.is_retryable())
+                .is_some_and(ente_core::http::Error::is_retryable)
         },
     )
     .await?;
     if current.load(Ordering::Acquire) != generation {
         return Ok(None);
     }
-    let bytes =
-        tokio::task::spawn_blocking(move || blob::decrypt(&encrypted, &header, &key)).await??;
+    let bytes = tokio::task::spawn_blocking(move || blob::decrypt(&encrypted, &header, &key)).await??;
     if current.load(Ordering::Acquire) != generation {
         return Ok(None);
     }
@@ -81,12 +74,7 @@ pub async fn thumbnail(
     Ok(Some(bytes))
 }
 
-pub async fn full_file(
-    session: Arc<Client>,
-    store: Arc<Mutex<Store>>,
-    cache: &Path,
-    id: i64,
-) -> Result<PathBuf> {
+pub async fn full_file(session: Arc<Client>, store: Arc<Mutex<Store>>, cache: &Path, id: i64) -> Result<PathBuf> {
     let (remote, key) = envelope(&store, &session, id)?;
     let header = Header::try_from_slice(&b64::decode(&remote.file.decryption_header)?)?;
     let path = cache.join(format!("{id}.full"));
@@ -121,12 +109,7 @@ pub async fn full_file(
 async fn fetch_thumbnail(session: &Client, id: i64) -> Result<Vec<u8>> {
     let response = if session.production {
         // Same authenticated edge proxy as the Photos web client.
-        session
-            .thumbnails
-            .get("/")
-            .query(&[("fileID", id)])
-            .send()
-            .await?
+        session.thumbnails.get("/").query(&[("fileID", id)]).send().await?
     } else {
         #[derive(Deserialize)]
         struct SignedUrl {

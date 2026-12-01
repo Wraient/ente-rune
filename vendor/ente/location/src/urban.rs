@@ -89,10 +89,7 @@ impl UrbanCenterIndex {
         let mut matches = BTreeMap::<usize, Vec<u32>>::new();
         for (coordinate_index, &coordinate) in coordinates.iter().enumerate() {
             if let Some(feature) = self.lookup(coordinate, matching.as_deref()) {
-                matches
-                    .entry(feature)
-                    .or_default()
-                    .push(coordinate_index as u32);
+                matches.entry(feature).or_default().push(coordinate_index as u32);
             }
         }
         let mut groups = BTreeMap::<u32, CityMatch>::new();
@@ -101,9 +98,7 @@ impl UrbanCenterIndex {
             groups
                 .entry(city.source_id)
                 .and_modify(|group| {
-                    group
-                        .coordinate_indices
-                        .extend_from_slice(&coordinate_indices);
+                    group.coordinate_indices.extend_from_slice(&coordinate_indices);
                     group.coordinate_indices.sort_unstable();
                 })
                 .or_insert(CityMatch {
@@ -118,19 +113,14 @@ impl UrbanCenterIndex {
         if !coordinate.is_valid() {
             return None;
         }
-        let column = (((coordinate.longitude + 180.0) * self.layout.columns as f64 / 360.0).floor()
-            as usize)
+        let column = (((coordinate.longitude + 180.0) * self.layout.columns as f64 / 360.0).floor() as usize)
             .min(self.layout.columns - 1);
-        let row = ((self.layout.rows as f64 * (90.0 - coordinate.latitude) / 180.0).ceil()
-            as usize)
-            .saturating_sub(1);
+        let row = ((self.layout.rows as f64 * (90.0 - coordinate.latitude) / 180.0).ceil() as usize).saturating_sub(1);
         let dense = self.dense_cell_index(row * self.layout.columns + column)?;
         let start = self.cell_offset(dense);
         let end = self.cell_offset(dense + 1);
         for reference in start..end {
-            let feature = usize::from(
-                ByteReader::at(&self.bytes, self.layout.references + reference * 2).u16(),
-            );
+            let feature = usize::from(ByteReader::at(&self.bytes, self.layout.references + reference * 2).u16());
             if matching.is_some_and(|matching| !matching[feature]) {
                 continue;
             }
@@ -164,10 +154,7 @@ impl UrbanCenterIndex {
                 f64::from(feature.maximum_latitude),
             ),
         };
-        let mut reader = GeometryReader::new(
-            &self.bytes[feature.geometry_start..feature.geometry_end],
-            SECTION,
-        );
+        let mut reader = GeometryReader::new(&self.bytes[feature.geometry_start..feature.geometry_end], SECTION);
         #[expect(
             clippy::expect_used,
             reason = "Index construction validates all polygon and ring records"
@@ -219,19 +206,13 @@ impl UrbanCenterIndex {
     }
 
     fn name(&self, offset: usize) -> &str {
-        #[expect(
-            clippy::expect_used,
-            reason = "Index construction validates name terminators"
-        )]
+        #[expect(clippy::expect_used, reason = "Index construction validates name terminators")]
         let end = self.bytes[offset..self.layout.geometry]
             .iter()
             .position(|&byte| byte == 0)
             .map(|length| offset + length)
             .expect("validated name terminator");
-        #[expect(
-            clippy::expect_used,
-            reason = "Index construction validates names as UTF-8"
-        )]
+        #[expect(clippy::expect_used, reason = "Index construction validates names as UTF-8")]
         std::str::from_utf8(&self.bytes[offset..end]).expect("validated name")
     }
 
@@ -275,10 +256,7 @@ fn validate(bytes: &[u8]) -> crate::Result<Layout> {
     }
     let version = u16_at(bytes, 4).ok_or(invalid("truncated"))?;
     if version != VERSION {
-        return Err(Error::invalid(
-            SECTION,
-            format!("unsupported format version {version}"),
-        ));
+        return Err(Error::invalid(SECTION, format!("unsupported format version {version}")));
     }
     if usize::from(u16_at(bytes, 6).ok_or(invalid("truncated"))?) != HEADER_LEN
         || usize::from(u16_at(bytes, 18).ok_or(invalid("truncated"))?) != BLOCK_SIZE
@@ -324,18 +302,16 @@ fn validate_layout(bytes: &[u8], layout: Layout, declared_length: usize) -> crat
     {
         return Err(invalid("invalid index counts"));
     }
-    let records = range(layout.records, layout.feature_count, RECORD_LEN)
-        .ok_or(invalid("record section overflow"))?;
-    let country_offsets = range(layout.country_offsets, layout.country_count + 1, 4)
-        .ok_or(invalid("country offset section overflow"))?;
-    let country_codes = range(layout.country_codes, layout.country_count, 2)
-        .ok_or(invalid("country code section overflow"))?;
-    let blocks = range(layout.blocks, layout.block_count, BLOCK_LEN)
-        .ok_or(invalid("block section overflow"))?;
-    let cell_offsets = range(layout.cell_offsets, layout.nonempty_count + 1, 4)
-        .ok_or(invalid("cell offset section overflow"))?;
-    let references = range(layout.references, layout.reference_count, 2)
-        .ok_or(invalid("reference section overflow"))?;
+    let records = range(layout.records, layout.feature_count, RECORD_LEN).ok_or(invalid("record section overflow"))?;
+    let country_offsets =
+        range(layout.country_offsets, layout.country_count + 1, 4).ok_or(invalid("country offset section overflow"))?;
+    let country_codes =
+        range(layout.country_codes, layout.country_count, 2).ok_or(invalid("country code section overflow"))?;
+    let blocks = range(layout.blocks, layout.block_count, BLOCK_LEN).ok_or(invalid("block section overflow"))?;
+    let cell_offsets =
+        range(layout.cell_offsets, layout.nonempty_count + 1, 4).ok_or(invalid("cell offset section overflow"))?;
+    let references =
+        range(layout.references, layout.reference_count, 2).ok_or(invalid("reference section overflow"))?;
     if layout.records != HEADER_LEN
         || layout.names != records.end
         || layout.names > layout.geometry
@@ -361,10 +337,10 @@ fn validate_countries(bytes: &[u8], layout: Layout) -> crate::Result<()> {
     let mut previous = 0;
     let mut seen_codes = [false; 26 * 26];
     for index in 0..layout.country_count {
-        let offset = u32_at(bytes, layout.country_offsets + index * 4)
-            .ok_or(invalid("truncated country offset"))? as usize;
-        let end = u32_at(bytes, layout.country_offsets + (index + 1) * 4)
-            .ok_or(invalid("truncated country offset"))? as usize;
+        let offset =
+            u32_at(bytes, layout.country_offsets + index * 4).ok_or(invalid("truncated country offset"))? as usize;
+        let end = u32_at(bytes, layout.country_offsets + (index + 1) * 4).ok_or(invalid("truncated country offset"))?
+            as usize;
         if offset != previous || end < offset || end > country_bytes {
             return Err(invalid("invalid country offsets"));
         }
@@ -420,15 +396,10 @@ fn validate_features(bytes: &[u8], layout: Layout) -> crate::Result<()> {
             .iter()
             .position(|&byte| byte == 0)
             .ok_or(invalid("unterminated feature name"))?;
-        std::str::from_utf8(&bytes[name..name + end])
-            .map_err(|_| invalid("feature name is not UTF-8"))?;
-        let geometry_start =
-            u32_at(bytes, offset + 28).ok_or(invalid("truncated feature"))? as usize;
+        std::str::from_utf8(&bytes[name..name + end]).map_err(|_| invalid("feature name is not UTF-8"))?;
+        let geometry_start = u32_at(bytes, offset + 28).ok_or(invalid("truncated feature"))? as usize;
         let geometry_end = u32_at(bytes, offset + 32).ok_or(invalid("truncated feature"))? as usize;
-        if geometry_start < layout.geometry
-            || geometry_end <= geometry_start
-            || geometry_end > layout.country_offsets
-        {
+        if geometry_start < layout.geometry || geometry_end <= geometry_start || geometry_end > layout.country_offsets {
             return Err(invalid("feature geometry is outside the geometry section"));
         }
         validate_geometry(&bytes[geometry_start..geometry_end])?;
@@ -456,11 +427,7 @@ fn validate_geometry(bytes: &[u8]) -> crate::Result<()> {
             if point_count < 4 {
                 return Err(invalid("feature ring is too short"));
             }
-            reader.take(
-                point_count
-                    .checked_mul(4)
-                    .ok_or(invalid("ring size overflow"))?,
-            )?;
+            reader.take(point_count.checked_mul(4).ok_or(invalid("ring size overflow"))?)?;
         }
     }
     if !reader.is_done() {
@@ -512,8 +479,7 @@ fn validate_grid(bytes: &[u8], layout: Layout, cell_count: usize) -> crate::Resu
 }
 
 fn quantize(value: f64, minimum: f64, maximum: f64) -> u16 {
-    (((value - minimum) * f64::from(u16::MAX) / (maximum - minimum))
-        .clamp(0.0, f64::from(u16::MAX))) as u16
+    (((value - minimum) * f64::from(u16::MAX) / (maximum - minimum)).clamp(0.0, f64::from(u16::MAX))) as u16
 }
 
 fn read_usize(bytes: &[u8], offset: usize) -> crate::Result<usize> {

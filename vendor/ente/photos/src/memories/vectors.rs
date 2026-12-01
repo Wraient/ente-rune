@@ -42,11 +42,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = MlStore::open(directory.path().join("ente.ml.db")).unwrap();
         store
-            .put_clip(&[
-                clip(1, [1.0, 0.0]),
-                clip(2, [0.6, 0.8]),
-                clip(3, [0.0, 1.0]),
-            ])
+            .put_clip(&[clip(1, [1.0, 0.0]), clip(2, [0.6, 0.8]), clip(3, [0.0, 1.0])])
             .unwrap();
         store.fill_clip_index(false).unwrap();
         let mut query = vec![0.0; CLIP_EMBEDDING_DIMENSIONS];
@@ -55,13 +51,7 @@ mod tests {
         let mut matches = store.matches(&query, 0.5).unwrap();
         matches.sort_by_key(|&(file_id, _)| file_id);
 
-        assert_eq!(
-            matches
-                .iter()
-                .map(|&(file_id, _)| file_id)
-                .collect::<Vec<_>>(),
-            [1, 2]
-        );
+        assert_eq!(matches.iter().map(|&(file_id, _)| file_id).collect::<Vec<_>>(), [1, 2]);
         assert!((matches[0].1 - 1.0).abs() < 1e-3);
         assert!((matches[1].1 - 0.6).abs() < 1e-2);
         let vector = store.vector(3).unwrap().unwrap();

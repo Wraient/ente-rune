@@ -101,22 +101,12 @@ pub async fn download<W: std::io::Write>(
             let output = output();
             async move {
                 let output = output?;
-                let response = session
-                    .api
-                    .get(&format!("/files/download/v3/{id}"))
-                    .send()
-                    .await?;
+                let response = session.api.get(&format!("/files/download/v3/{id}")).send().await?;
                 if response.status() == 404 {
                     return Err(Error::DownloadApiUnavailable(id));
                 }
                 let signed: DownloadUrl = response.error_for_code().await?.json().await?;
-                let response = session
-                    .api
-                    .http()
-                    .get(&signed.url)
-                    .send()
-                    .await?
-                    .error_for_status()?;
+                let response = session.api.http().get(&signed.url).send().await?.error_for_status()?;
                 let mut body = std::pin::pin!(response.bytes_stream());
                 let mut decryptor = DecryptingWriter::new(header, key, output);
                 while let Some(chunk) = body.next().await {
@@ -149,29 +139,16 @@ pub fn decrypt(remote: &RemoteFile, collection_key: &Key) -> Result<(Key, Docume
             .as_ref()
             .map(|m| m.decrypt(&key))
             .transpose()?,
-        private: remote
-            .magic_metadata
-            .as_ref()
-            .map(|m| m.decrypt(&key))
-            .transpose()?,
+        private: remote.magic_metadata.as_ref().map(|m| m.decrypt(&key)).transpose()?,
         shared: None,
     };
     Ok((key, documents))
 }
 
-pub fn interpret(
-    remote: &RemoteFile,
-    key: &Key,
-    documents: &Documents,
-    user_id: i64,
-) -> Result<File, Error> {
+pub fn interpret(remote: &RemoteFile, key: &Key, documents: &Documents, user_id: i64) -> Result<File, Error> {
     let metadata: Metadata = source::parse(&documents.original, "invalid original file metadata")?;
-    let public: PublicMetadata =
-        source::optional(documents.public.as_deref(), "invalid public file metadata")?;
-    let private: PrivateMetadata = source::optional(
-        documents.private.as_deref(),
-        "invalid private file metadata",
-    )?;
+    let public: PublicMetadata = source::optional(documents.public.as_deref(), "invalid public file metadata")?;
+    let private: PrivateMetadata = source::optional(documents.private.as_deref(), "invalid private file metadata")?;
     let kind = match metadata.file_type {
         Some(0) => Kind::Image,
         Some(1) => Kind::Video,
@@ -193,10 +170,7 @@ pub fn interpret(
         .zip(public.long)
         .or(metadata.latitude.zip(metadata.longitude))
         .filter(|&(lat, long)| lat != 0.0 || long != 0.0)
-        .map(|(latitude, longitude)| Location {
-            latitude,
-            longitude,
-        });
+        .map(|(latitude, longitude)| Location { latitude, longitude });
     Ok(File {
         id: remote.id,
         owner_id: remote.owner_id,

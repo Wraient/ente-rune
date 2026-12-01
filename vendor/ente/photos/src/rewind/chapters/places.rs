@@ -53,10 +53,7 @@ pub(in crate::rewind) fn cities<'l, 'r>(
     Some(cities)
 }
 
-pub(super) fn mentionable<'l, 'r>(
-    cities: &[City<'l, 'r>],
-    ranking: &Ranking<'_>,
-) -> Vec<City<'l, 'r>> {
+pub(super) fn mentionable<'l, 'r>(cities: &[City<'l, 'r>], ranking: &Ranking<'_>) -> Vec<City<'l, 'r>> {
     let mut cities: Vec<City> = cities
         .iter()
         .map(|city| City {
@@ -91,11 +88,7 @@ pub(in crate::rewind) fn places(cities: &[City<'_, '_>], ranking: &Ranking<'_>) 
     let listed: Vec<RewindCity> = cities
         .iter()
         .filter_map(|city| {
-            let file_ids = ranking.best(
-                city.files.iter().copied(),
-                Spread::Days,
-                PLACES_CITY_CANDIDATES,
-            );
+            let file_ids = ranking.best(city.files.iter().copied(), Spread::Days, PLACES_CITY_CANDIDATES);
             (!file_ids.is_empty()).then(|| RewindCity {
                 name: city.name.clone(),
                 country: city.country.clone(),
@@ -251,11 +244,7 @@ pub(in crate::rewind) mod tests {
         let cities = cities(&library, &towns()).unwrap();
         let places = places(&cities, &Ranking::new(None, None)).unwrap();
 
-        let names: Vec<&str> = places
-            .cities
-            .iter()
-            .map(|city| city.name.as_str())
-            .collect();
+        let names: Vec<&str> = places.cities.iter().map(|city| city.name.as_str()).collect();
         assert_eq!(names, ["Amsterdam", "Rotterdam", "Utrecht", "Groningen"]);
         assert_eq!(places.cities[3].photo_count, 3);
         assert_eq!(places.cities[0].photo_count, 12);
@@ -288,11 +277,7 @@ pub(in crate::rewind) mod tests {
         let library = Library::of_year(&enough).unwrap();
         let cities = cities(&library, &towns()).unwrap();
         let places = places(&cities, &Ranking::new(None, None)).unwrap();
-        let names: Vec<&str> = places
-            .cities
-            .iter()
-            .map(|city| city.name.as_str())
-            .collect();
+        let names: Vec<&str> = places.cities.iter().map(|city| city.name.as_str()).collect();
         assert_eq!(names, ["Amsterdam", "Rotterdam", "Utrecht"]);
         assert_eq!(places.cities[1].photo_count, 1);
     }

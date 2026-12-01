@@ -1,8 +1,6 @@
 use base64::{
     Engine, alphabet,
-    engine::general_purpose::{
-        GeneralPurpose, GeneralPurposeConfig, STANDARD, URL_SAFE, URL_SAFE_NO_PAD,
-    },
+    engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
 };
 
 pub use base64::DecodeError;

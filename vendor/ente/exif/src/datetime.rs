@@ -48,9 +48,7 @@ impl Metadata {
                 precision: DateTimePrecision::Second,
             }),
             DateTimeSource::Xmp(ns, name) => xmp_date(self.property(ns, name)?),
-            DateTimeSource::Iptc(date, time) => {
-                iptc_date(self.iptc_value(date)?, self.iptc_value(time))
-            }
+            DateTimeSource::Iptc(date, time) => iptc_date(self.iptc_value(date)?, self.iptc_value(time)),
         }
     }
     pub fn exif_date_time(&self, kind: DateTimeKind) -> Option<DateTime> {
@@ -63,11 +61,7 @@ impl Metadata {
             Some(tag) => Some(tag.value.text()?.trim()),
             None => Some(""),
         };
-        parse(
-            self.text(ifd, date)?,
-            auxiliary(subsecond),
-            auxiliary(offset),
-        )
+        parse(self.text(ifd, date)?, auxiliary(subsecond), auxiliary(offset))
     }
 
     fn iptc_value(&self, dataset: u8) -> Option<&[u8]> {
@@ -89,15 +83,11 @@ impl DateTime {
         let offset = i64::from(self.offset_minutes?);
         let year = i64::from(self.year) - 1;
         let before_year = 365 * year + year / 4 - year / 100 + year / 400;
-        let before_month: i64 = (1..self.month)
-            .map(|m| i64::from(days_in_month(self.year, m)))
-            .sum();
+        let before_month: i64 = (1..self.month).map(|m| i64::from(days_in_month(self.year, m))).sum();
         let days = before_year + before_month + i64::from(self.day) - 1 - 719_162;
-        let seconds = days * 86_400
-            + i64::from(self.hour) * 3600
-            + i64::from(self.minute) * 60
-            + i64::from(self.second)
-            - offset * 60;
+        let seconds =
+            days * 86_400 + i64::from(self.hour) * 3600 + i64::from(self.minute) * 60 + i64::from(self.second)
+                - offset * 60;
         Some(seconds * 1_000_000 + i64::from(self.nanosecond / 1000))
     }
 
@@ -109,9 +99,7 @@ impl DateTime {
             && self.minute < 60
             && self.second < 60
             && self.nanosecond < 1_000_000_000
-            && self
-                .offset_minutes
-                .is_none_or(|v| (-1439..=1439).contains(&v))
+            && self.offset_minutes.is_none_or(|v| (-1439..=1439).contains(&v))
     }
 }
 
@@ -150,26 +138,20 @@ fn xmp_date(value: &str) -> Option<DateTimeValue> {
     if precision != DateTimePrecision::Second {
         let mut complete = *b"0000-01-01T00:00:00";
         complete[..bytes.len()].copy_from_slice(bytes);
-        return DateTime::parse(std::str::from_utf8(&complete).ok()?).map(|date_time| {
-            DateTimeValue {
-                date_time,
-                precision,
-            }
-        });
+        return DateTime::parse(std::str::from_utf8(&complete).ok()?)
+            .map(|date_time| DateTimeValue { date_time, precision });
     }
     if bytes.len() >= 16 && matches!(bytes.get(16), None | Some(b'Z' | b'z' | b'+' | b'-')) {
         let suffix = &bytes[16..];
         let mut complete = *b"0000-00-00T00:00:00      ";
         complete[..16].copy_from_slice(&bytes[..16]);
-        complete
-            .get_mut(19..19 + suffix.len())?
-            .copy_from_slice(suffix);
-        return DateTime::parse(std::str::from_utf8(&complete[..19 + suffix.len()]).ok()?).map(
-            |date_time| DateTimeValue {
+        complete.get_mut(19..19 + suffix.len())?.copy_from_slice(suffix);
+        return DateTime::parse(std::str::from_utf8(&complete[..19 + suffix.len()]).ok()?).map(|date_time| {
+            DateTimeValue {
                 date_time,
                 precision: DateTimePrecision::Minute,
-            },
-        );
+            }
+        });
     }
     DateTime::parse(value).map(|date_time| DateTimeValue {
         date_time,
@@ -253,9 +235,9 @@ fn parse(value: &str, subsecond: Option<&str>, offset: Option<&str>) -> Option<D
 }
 
 fn number(bytes: &[u8]) -> Option<u32> {
-    bytes.iter().try_fold(0, |n, b| {
-        b.is_ascii_digit().then(|| n * 10 + u32::from(b - b'0'))
-    })
+    bytes
+        .iter()
+        .try_fold(0, |n, b| b.is_ascii_digit().then(|| n * 10 + u32::from(b - b'0')))
 }
 
 fn fraction(value: &str) -> Option<u32> {

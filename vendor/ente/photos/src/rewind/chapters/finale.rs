@@ -48,10 +48,7 @@ mod tests {
 
     #[test]
     fn a_single_favourite_is_enough_and_none_skips_the_list() {
-        let mut files = vec![
-            photo(1, "2026-01-03T10:00:00"),
-            photo(2, "2026-05-03T10:00:00"),
-        ];
+        let mut files = vec![photo(1, "2026-01-03T10:00:00"), photo(2, "2026-05-03T10:00:00")];
         files[1].is_favourite = true;
         let one_favourite = request(files.clone());
         let library = Library::of_year(&one_favourite).unwrap();

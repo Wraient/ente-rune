@@ -82,9 +82,7 @@ mod tests {
         };
         let listed = server
             .mock("GET", "/users/sessions")
-            .with_body(
-                json!({"sessions": [entry("th:hash"), entry("raw-bearer-token")]}).to_string(),
-            )
+            .with_body(json!({"sessions": [entry("th:hash"), entry("raw-bearer-token")]}).to_string())
             .create_async()
             .await;
         let session = Session::new(

@@ -29,11 +29,8 @@ struct ConfigurePasskeyRecoveryPayload {
 async fn setup_two_factor_encrypts_secret_with_recovery_key() {
     let password = "pw";
     let secret_code = TOTP_SECRET;
-    let key_gen =
-        auth::generate_keys_with_strength(password, auth::KeyDerivationStrength::Interactive)
-            .unwrap();
-    let expected_recovery_key_bytes =
-        hex::decode(&*key_gen.private_key_attributes.recovery_key).unwrap();
+    let key_gen = auth::generate_keys_with_strength(password, auth::KeyDerivationStrength::Interactive).unwrap();
+    let expected_recovery_key_bytes = hex::decode(&*key_gen.private_key_attributes.recovery_key).unwrap();
     let expected_recovery_key = crypto::Key::try_from_slice(&expected_recovery_key_bytes).unwrap();
     let master_key = b64::decode(&key_gen.private_key_attributes.key).unwrap();
     let key_attributes = key_gen.key_attributes.clone();
@@ -62,10 +59,8 @@ async fn setup_two_factor_encrypts_secret_with_recovery_key() {
         .with_status(200)
         .match_request(move |request| {
             let payload: serde_json::Value = parse_request_body(request);
-            let ciphertext =
-                b64::decode(payload["encryptedTwoFactorSecret"].as_str().unwrap()).unwrap();
-            let nonce =
-                b64::decode(payload["twoFactorSecretDecryptionNonce"].as_str().unwrap()).unwrap();
+            let ciphertext = b64::decode(payload["encryptedTwoFactorSecret"].as_str().unwrap()).unwrap();
+            let nonce = b64::decode(payload["twoFactorSecretDecryptionNonce"].as_str().unwrap()).unwrap();
             let decrypted = secretbox::decrypt(
                 &ciphertext,
                 &crypto::Nonce::try_from_slice(&nonce).unwrap(),
@@ -91,10 +86,7 @@ async fn setup_two_factor_encrypts_secret_with_recovery_key() {
     result.enable(&client, &code).await.unwrap();
 
     assert_eq!(result.secret_code, secret_code);
-    assert_eq!(
-        result.recovery_key.as_bytes(),
-        expected_recovery_key_bytes.as_slice()
-    );
+    assert_eq!(result.recovery_key.as_bytes(), expected_recovery_key_bytes.as_slice());
 
     setup.assert_async().await;
     enable.assert_async().await;
@@ -142,21 +134,14 @@ fn enrollment_verifies_the_supplied_secret_and_window() {
         verify_totp(secret, code, 59).unwrap();
     }
     for code in ["969429", "28708", "0287082", "invalid"] {
-        assert!(matches!(
-            verify_totp(secret, code, 59),
-            Err(Error::IncorrectTotp)
-        ));
+        assert!(matches!(verify_totp(secret, code, 59), Err(Error::IncorrectTotp)));
     }
-    assert!(matches!(
-        verify_totp("MY", "287082", 59),
-        Err(Error::IncorrectTotp)
-    ));
+    assert!(matches!(verify_totp("MY", "287082", 59), Err(Error::IncorrectTotp)));
 }
 
 #[tokio::test]
 async fn configure_passkey_recovery_accepts_raw_recovery_key() {
-    let key_gen =
-        auth::generate_keys_with_strength("pw", auth::KeyDerivationStrength::Interactive).unwrap();
+    let key_gen = auth::generate_keys_with_strength("pw", auth::KeyDerivationStrength::Interactive).unwrap();
     let recovery_key = hex::decode(&*key_gen.private_key_attributes.recovery_key).unwrap();
     let expected_recovery_key = recovery_key.clone();
 
@@ -193,11 +178,9 @@ async fn configure_passkey_recovery_accepts_raw_recovery_key() {
 
 #[tokio::test]
 async fn two_factor_recovery_sends_session_bound_proof() {
-    let keys =
-        auth::generate_keys_with_strength("pw", auth::KeyDerivationStrength::Interactive).unwrap();
+    let keys = auth::generate_keys_with_strength("pw", auth::KeyDerivationStrength::Interactive).unwrap();
     let recovery_key_hex = keys.private_key_attributes.recovery_key.into_string();
-    let recovery_key =
-        crypto::Key::try_from_slice(&hex::decode(&recovery_key_hex).unwrap()).unwrap();
+    let recovery_key = crypto::Key::try_from_slice(&hex::decode(&recovery_key_hex).unwrap()).unwrap();
     let mut server = Server::new_async().await;
     let client = make_client(server.url());
 
@@ -248,24 +231,16 @@ async fn two_factor_recovery_sends_session_bound_proof() {
             .await,
             Err(Error::IncorrectRecoveryKey)
         ));
-        recover_two_factor(
-            &client,
-            factor,
-            "recovery-session",
-            &envelope,
-            &recovery_key_hex,
-        )
-        .await
-        .unwrap();
+        recover_two_factor(&client, factor, "recovery-session", &envelope, &recovery_key_hex)
+            .await
+            .unwrap();
         remove.assert_async().await;
     }
 }
 
 #[tokio::test]
 async fn change_password_updates_srp_and_keys() {
-    let original =
-        auth::generate_keys_with_strength("old-password", auth::KeyDerivationStrength::Interactive)
-            .unwrap();
+    let original = auth::generate_keys_with_strength("old-password", auth::KeyDerivationStrength::Interactive).unwrap();
     let key_attributes = original.key_attributes.clone();
     let master_key = b64::decode(&original.private_key_attributes.key).unwrap();
     let state = Arc::new(Mutex::new(SrpState::default()));
@@ -313,10 +288,7 @@ async fn change_password_updates_srp_and_keys() {
         .with_body_from_request(move |request| {
             let payload: UpdateSrpPayload = parse_request_body(request);
             let state = &mut *state_for_update.lock().unwrap();
-            assert_eq!(
-                payload.setup_id,
-                state.pending_setup_id.unwrap().to_string()
-            );
+            assert_eq!(payload.setup_id, state.pending_setup_id.unwrap().to_string());
             assert_eq!(
                 b64::decode(&payload.srp_m1).unwrap(),
                 state.pending_client_proof.as_ref().unwrap().clone()
@@ -340,10 +312,7 @@ async fn change_password_updates_srp_and_keys() {
 
     let get_srp_attributes = server
         .mock("GET", "/users/srp/attributes")
-        .match_query(Matcher::UrlEncoded(
-            "email".into(),
-            "user@example.org".into(),
-        ))
+        .match_query(Matcher::UrlEncoded("email".into(), "user@example.org".into()))
         .expect(0)
         .create_async()
         .await;
@@ -366,13 +335,7 @@ async fn change_password_updates_srp_and_keys() {
 
     assert_eq!(
         result.kek_salt,
-        state
-            .lock()
-            .unwrap()
-            .remote_srp_attributes
-            .as_ref()
-            .unwrap()
-            .kek_salt
+        state.lock().unwrap().remote_srp_attributes.as_ref().unwrap().kek_salt
     );
 
     setup_srp.assert_async().await;
@@ -381,20 +344,12 @@ async fn change_password_updates_srp_and_keys() {
 }
 
 async fn change_password_with_bad_master_key(master_key: Vec<u8>) -> Error {
-    let original =
-        auth::generate_keys_with_strength("old-password", auth::KeyDerivationStrength::Interactive)
-            .unwrap();
+    let original = auth::generate_keys_with_strength("old-password", auth::KeyDerivationStrength::Interactive).unwrap();
 
     let mut server = Server::new_async().await;
     let mut no_requests = Vec::new();
     for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
-        no_requests.push(
-            server
-                .mock(method, Matcher::Any)
-                .expect(0)
-                .create_async()
-                .await,
-        );
+        no_requests.push(server.mock(method, Matcher::Any).expect(0).create_async().await);
     }
 
     let client = make_client(server.url());
@@ -448,10 +403,7 @@ async fn passkey_management_only_configures_recovery_when_needed() {
                 let payload: ConfigurePasskeyRecoveryPayload = parse_request_body(request);
                 let decrypted = secretbox::decrypt(
                     &b64::decode(&payload.user_secret_cipher).unwrap(),
-                    &crypto::Nonce::try_from_slice(
-                        &b64::decode(&payload.user_secret_nonce).unwrap(),
-                    )
-                    .unwrap(),
+                    &crypto::Nonce::try_from_slice(&b64::decode(&payload.user_secret_nonce).unwrap()).unwrap(),
                     &crypto::Key::try_from_slice(&recovery_key).unwrap(),
                 )
                 .unwrap();
@@ -480,9 +432,7 @@ async fn passkey_management_only_configures_recovery_when_needed() {
 async fn rejects_malformed_recovery_key_bytes() {
     let client = make_client("http://127.0.0.1:9".into());
     for error in [
-        TwoFactorSetup::from_secret(TOTP_SECRET.into(), &[0; 16])
-            .err()
-            .unwrap(),
+        TwoFactorSetup::from_secret(TOTP_SECRET.into(), &[0; 16]).err().unwrap(),
         enable_two_factor(&client, TOTP_SECRET, &[0; 16], "123456")
             .await
             .unwrap_err(),

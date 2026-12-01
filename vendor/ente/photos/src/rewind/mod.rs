@@ -13,13 +13,12 @@ mod report;
 mod state;
 
 pub use input::{
-    RewindCoverageFile, RewindFile, RewindFileType, RewindLocation, RewindPerson, RewindRequest,
-    RewindVisibility,
+    RewindCoverageFile, RewindFile, RewindFileType, RewindLocation, RewindPerson, RewindRequest, RewindVisibility,
 };
 pub use report::{
-    Badge, BusiestDay, ColourOfTheYear, CrowdFavourite, Favourites, Finale, Globe, GlobePlace,
-    LikedPhoto, Mosaic, NewFace, NewFaces, PeopleRace, Places, RacePerson, RewindBadge, RewindCity,
-    RewindColour, RewindReport, Scrapbook, Spots, Totals, Tour, TourStop, Warp, WeeklyHabit,
+    Badge, BusiestDay, ColourOfTheYear, CrowdFavourite, Favourites, Finale, Globe, GlobePlace, LikedPhoto, Mosaic,
+    NewFace, NewFaces, PeopleRace, Places, RacePerson, RewindBadge, RewindCity, RewindColour, RewindReport, Scrapbook,
+    Spots, Totals, Tour, TourStop, Warp, WeeklyHabit,
 };
 pub use state::{REWIND_VERSION, RewindState, RewindStatus};
 
@@ -52,11 +51,8 @@ pub fn compute_rewind(
     previous: Option<&RewindState>,
 ) -> Result<RewindState> {
     let previous = previous.filter(|previous| previous.applies_to(request));
-    let ml_switched_off =
-        |previous: &RewindState| previous.ml_coverage.is_some() && store.is_none();
-    if let Some(previous) =
-        previous.filter(|previous| previous.is_final && !ml_switched_off(previous))
-    {
+    let ml_switched_off = |previous: &RewindState| previous.ml_coverage.is_some() && store.is_none();
+    if let Some(previous) = previous.filter(|previous| previous.is_final && !ml_switched_off(previous)) {
         return Ok(previous.clone());
     }
     let library = Library::of_year(request)?;
@@ -64,31 +60,19 @@ pub fn compute_rewind(
     RewindState::evaluate(request, &library, store, cities, &readiness, previous)
 }
 
-pub fn rewind_has_enough_ml(
-    year: i32,
-    files: &[RewindCoverageFile],
-    store: &MlStore,
-) -> Result<bool> {
-    Ok(has_enough_ml(library::ml_coverage_for_year(
-        year, files, store,
-    )?))
+pub fn rewind_has_enough_ml(year: i32, files: &[RewindCoverageFile], store: &MlStore) -> Result<bool> {
+    Ok(has_enough_ml(library::ml_coverage_for_year(year, files, store)?))
 }
 
 pub fn encode_rewind_state(state: &RewindState) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(state)?)
 }
 
-pub fn decode_rewind_state(
-    bytes: &[u8],
-    year: i32,
-    local_gallery_mode: bool,
-) -> Option<RewindState> {
+pub fn decode_rewind_state(bytes: &[u8], year: i32, local_gallery_mode: bool) -> Option<RewindState> {
     match serde_json::from_slice::<RewindState>(bytes) {
         Ok(mut state) => {
             state.ml_chapters_pending |= !state.ml_coverage.is_none_or(has_enough_ml);
-            (state.version == REWIND_VERSION
-                && state.year == year
-                && state.local_gallery_mode == local_gallery_mode)
+            (state.version == REWIND_VERSION && state.year == year && state.local_gallery_mode == local_gallery_mode)
                 .then_some(state)
         }
         Err(error) => {
@@ -105,17 +89,9 @@ pub fn encode_rewind_request(request: &RewindRequest) -> Result<Vec<u8>> {
 pub fn rewind_badge_signals(request: &RewindRequest, store: Option<&MlStore>) -> Result<String> {
     let library = Library::of_year(request)?;
     let ml_coverage = store.map(|store| library.ml_coverage(store)).transpose()?;
-    let people = store
-        .map(|store| People::load(request, &library, store))
-        .transpose()?;
+    let people = store.map(|store| People::load(request, &library, store)).transpose()?;
     let clip = store.map(|store| Clip::load(&library, store)).transpose()?;
-    let signals = chapters::badge_signals(
-        request,
-        &library,
-        people.as_ref(),
-        clip.as_ref(),
-        ml_coverage,
-    );
+    let signals = chapters::badge_signals(request, &library, people.as_ref(), clip.as_ref(), ml_coverage);
     Ok(serde_json::to_string_pretty(&signals)?)
 }
 
@@ -125,18 +101,14 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::fixtures::{
-        BEFORE_NEW_YEAR, NoCities, appear, daily_photos, located, person, photo, request_at,
-    };
+    use super::fixtures::{BEFORE_NEW_YEAR, NoCities, appear, daily_photos, located, person, photo, request_at};
     use super::library::MICROS_PER_DAY;
     use super::{
-        REWIND_VERSION, RewindColour, RewindCoverageFile, RewindFile, RewindFileType,
-        RewindRequest, RewindState, RewindStatus, RewindVisibility, compute_rewind,
-        decode_rewind_state, encode_rewind_request, encode_rewind_state, rewind_has_enough_ml,
+        REWIND_VERSION, RewindColour, RewindCoverageFile, RewindFile, RewindFileType, RewindRequest, RewindState,
+        RewindStatus, RewindVisibility, compute_rewind, decode_rewind_state, encode_rewind_request,
+        encode_rewind_state, rewind_has_enough_ml,
     };
-    use crate::ml_db::{
-        CLIP_EMBEDDING_DIMENSIONS, CLIP_ML_VERSION, ClipEmbedding, FACE_ML_VERSION, FaceRow,
-    };
+    use crate::ml_db::{CLIP_EMBEDDING_DIMENSIONS, CLIP_ML_VERSION, ClipEmbedding, FACE_ML_VERSION, FaceRow};
     use crate::ml_store::{CLUSTER_CENTROID_DIMENSIONS, MlStore};
 
     const AFTER_NEW_YEAR: &str = "2027-01-02T10:00:00";
@@ -174,9 +146,7 @@ mod tests {
     }
 
     fn photos(count: i64) -> Vec<RewindFile> {
-        (1..=count)
-            .map(|id| photo(id, "2026-06-01T12:00:00"))
-            .collect()
+        (1..=count).map(|id| photo(id, "2026-06-01T12:00:00")).collect()
     }
 
     fn indexed_store(file_ids: impl IntoIterator<Item = i64>) -> (TempDir, MlStore) {
@@ -259,23 +229,17 @@ mod tests {
 
     #[test]
     fn without_ml_the_rewind_is_ready_and_freezes_once_the_year_has_ended() {
-        let before =
-            compute_rewind(&request_at(BEFORE_NEW_YEAR, photos(3)), None, None, None).unwrap();
+        let before = compute_rewind(&request_at(BEFORE_NEW_YEAR, photos(3)), None, None, None).unwrap();
         assert_eq!(total_files(&before), Some(3));
         assert_eq!(before.ml_coverage, None);
         assert!(!before.is_final);
 
         let mut late_in_new_york = request_at("2027-01-01T04:00:00", photos(3));
         late_in_new_york.utc_offset_seconds = -5 * 3600;
-        assert!(
-            !compute_rewind(&late_in_new_york, None, None, None)
-                .unwrap()
-                .is_final
-        );
+        assert!(!compute_rewind(&late_in_new_york, None, None, None).unwrap().is_final);
 
         let after_new_year = request_at(AFTER_NEW_YEAR, photos(3));
-        let first =
-            compute_rewind(&a_day_earlier(&after_new_year), None, Some(&NoCities), None).unwrap();
+        let first = compute_rewind(&a_day_earlier(&after_new_year), None, Some(&NoCities), None).unwrap();
         assert!(!first.is_final);
 
         let without_cities = compute_rewind(&after_new_year, None, None, Some(&first)).unwrap();
@@ -289,8 +253,7 @@ mod tests {
     #[test]
     fn a_first_report_after_new_year_freezes_only_a_day_later_with_the_same_photos() {
         let after_new_year = request_at(AFTER_NEW_YEAR, photos(3));
-        let first =
-            compute_rewind(&a_day_earlier(&after_new_year), None, Some(&NoCities), None).unwrap();
+        let first = compute_rewind(&a_day_earlier(&after_new_year), None, Some(&NoCities), None).unwrap();
         assert!(matches!(first.status, RewindStatus::Ready { .. }));
         assert!(!first.is_final);
 
@@ -320,16 +283,12 @@ mod tests {
         earlier.files[2].id = 4;
         let first = compute_rewind(&earlier, None, Some(&NoCities), None).unwrap();
         let cache = encode_rewind_state(&first).unwrap();
-        let previous =
-            decode_rewind_state(&cache, request.year, request.local_gallery_mode).unwrap();
+        let previous = decode_rewind_state(&cache, request.year, request.local_gallery_mode).unwrap();
 
         let changed = compute_rewind(&request, None, Some(&NoCities), Some(&previous)).unwrap();
         assert_eq!(total_files(&changed), total_files(&previous));
         assert_ne!(changed.status, previous.status);
-        assert!(
-            !changed.is_final,
-            "the report changed without changing its photo count"
-        );
+        assert!(!changed.is_final, "the report changed without changing its photo count");
 
         let mut next_day = request;
         next_day.now += MICROS_PER_DAY;
@@ -347,47 +306,27 @@ mod tests {
         files.push(photo(12, "2025-06-01T12:00:00"));
 
         let (_directory, store) = indexed_store(1..=8);
-        let waiting = compute_rewind(
-            &request_at(BEFORE_NEW_YEAR, files.clone()),
-            Some(&store),
-            None,
-            None,
-        )
-        .unwrap();
+        let waiting = compute_rewind(&request_at(BEFORE_NEW_YEAR, files.clone()), Some(&store), None, None).unwrap();
         assert_eq!(total_files(&waiting), Some(11));
         assert_eq!(waiting.ml_coverage, Some(0.8));
         assert!(waiting.ml_chapters_pending);
         assert!(!waiting.is_final);
 
         let (_directory, store) = indexed_store(1..=9);
-        let ready = compute_rewind(
-            &request_at(BEFORE_NEW_YEAR, files.clone()),
-            Some(&store),
-            None,
-            None,
-        )
-        .unwrap();
+        let ready = compute_rewind(&request_at(BEFORE_NEW_YEAR, files.clone()), Some(&store), None, None).unwrap();
         assert_eq!(total_files(&ready), Some(11));
         assert_eq!(ready.ml_coverage, Some(0.9));
         assert!(!ready.ml_chapters_pending);
         assert!(!ready.is_final);
 
         let after_new_year = request_at(AFTER_NEW_YEAR, files);
-        let first = compute_rewind(
-            &a_day_earlier(&after_new_year),
-            Some(&store),
-            Some(&NoCities),
-            None,
-        )
-        .unwrap();
-        let older_unindexed =
-            compute_rewind(&after_new_year, Some(&store), Some(&NoCities), Some(&first)).unwrap();
+        let first = compute_rewind(&a_day_earlier(&after_new_year), Some(&store), Some(&NoCities), None).unwrap();
+        let older_unindexed = compute_rewind(&after_new_year, Some(&store), Some(&NoCities), Some(&first)).unwrap();
         assert!(!older_unindexed.is_final);
 
         let (_directory, store) = indexed_store((1..=9).chain([12]));
         cluster_indexed_faces(&store, (1..=9).chain([12]));
-        let frozen =
-            compute_rewind(&after_new_year, Some(&store), Some(&NoCities), Some(&first)).unwrap();
+        let frozen = compute_rewind(&after_new_year, Some(&store), Some(&NoCities), Some(&first)).unwrap();
         assert!(frozen.is_final);
     }
 
@@ -446,13 +385,7 @@ mod tests {
         let (_directory, store) = indexed_store(1..=240);
         appear(&store, "partner", None, 1..=120);
         appear(&store, "baby", None, 121..=240);
-        let first = compute_rewind(
-            &a_day_earlier(&request),
-            Some(&store),
-            Some(&NoCities),
-            None,
-        )
-        .unwrap();
+        let first = compute_rewind(&a_day_earlier(&request), Some(&store), Some(&NoCities), None).unwrap();
         let unsure = compute_rewind(&request, Some(&store), Some(&NoCities), Some(&first)).unwrap();
         assert!(matches!(unsure.status, RewindStatus::Ready { .. }));
         assert_eq!(new_face_clusters(&unsure), None);
@@ -467,8 +400,7 @@ mod tests {
         assert!(!known.is_final);
 
         request.now += MICROS_PER_DAY;
-        let settled =
-            compute_rewind(&request, Some(&store), Some(&NoCities), Some(&known)).unwrap();
+        let settled = compute_rewind(&request, Some(&store), Some(&NoCities), Some(&known)).unwrap();
         assert!(settled.is_final);
     }
 
@@ -490,16 +422,12 @@ mod tests {
         appear(&store, "baby", None, 121..=240);
         let mut before_clustering = request.clone();
         before_clustering.just_clustered = false;
-        let unclustered =
-            compute_rewind(&before_clustering, Some(&store), None, Some(&shown)).unwrap();
+        let unclustered = compute_rewind(&before_clustering, Some(&store), None, Some(&shown)).unwrap();
         assert!(!unclustered.ml_chapters_pending);
         assert_eq!(new_face_clusters(&unclustered), None);
 
         let clustered = compute_rewind(&request, Some(&store), None, Some(&unclustered)).unwrap();
-        assert_eq!(
-            new_face_clusters(&clustered),
-            Some(vec!["baby".to_string()])
-        );
+        assert_eq!(new_face_clusters(&clustered), Some(vec!["baby".to_string()]));
     }
 
     #[test]
@@ -509,38 +437,23 @@ mod tests {
         let mut request = request_at(AFTER_NEW_YEAR, files);
         request.just_clustered = false;
 
-        let first = compute_rewind(
-            &a_day_earlier(&request),
-            Some(&store),
-            Some(&NoCities),
-            None,
-        )
-        .unwrap();
+        let first = compute_rewind(&a_day_earlier(&request), Some(&store), Some(&NoCities), None).unwrap();
         assert_eq!(colour(&first), Some(RewindColour::CherryBomb));
         assert!(!first.ml_chapters_pending);
         assert!(!first.is_final);
 
-        let unclustered =
-            compute_rewind(&request, Some(&store), Some(&NoCities), Some(&first)).unwrap();
+        let unclustered = compute_rewind(&request, Some(&store), Some(&NoCities), Some(&first)).unwrap();
         assert_eq!(colour(&unclustered), Some(RewindColour::CherryBomb));
         assert!(!unclustered.is_final);
 
         let mut just_clustered = request.clone();
         just_clustered.just_clustered = true;
-        let claimed =
-            compute_rewind(&just_clustered, Some(&store), Some(&NoCities), Some(&first)).unwrap();
+        let claimed = compute_rewind(&just_clustered, Some(&store), Some(&NoCities), Some(&first)).unwrap();
         assert!(!claimed.is_final);
 
         cluster_indexed_faces(&store, 1..=60);
-        let clustered = compute_rewind(
-            &a_day_earlier(&request),
-            Some(&store),
-            Some(&NoCities),
-            None,
-        )
-        .unwrap();
-        let settled =
-            compute_rewind(&request, Some(&store), Some(&NoCities), Some(&clustered)).unwrap();
+        let clustered = compute_rewind(&a_day_earlier(&request), Some(&store), Some(&NoCities), None).unwrap();
+        let settled = compute_rewind(&request, Some(&store), Some(&NoCities), Some(&clustered)).unwrap();
         assert!(settled.is_final);
     }
 
@@ -554,17 +467,10 @@ mod tests {
         let mut request = request_at(AFTER_NEW_YEAR, files);
         request.just_clustered = false;
 
-        let first = compute_rewind(
-            &a_day_earlier(&request),
-            Some(&store),
-            Some(&NoCities),
-            None,
-        )
-        .unwrap();
+        let first = compute_rewind(&a_day_earlier(&request), Some(&store), Some(&NoCities), None).unwrap();
         assert_eq!(colour(&first), Some(RewindColour::CherryBomb));
         assert!(!first.ml_chapters_pending);
-        let settled =
-            compute_rewind(&request, Some(&store), Some(&NoCities), Some(&first)).unwrap();
+        let settled = compute_rewind(&request, Some(&store), Some(&NoCities), Some(&first)).unwrap();
         assert!(settled.is_final);
     }
 
@@ -579,19 +485,11 @@ mod tests {
             if with_clusterable_face {
                 unclustered_face(&store, 8, vec![0.1; CLUSTER_CENTROID_DIMENSIONS]);
             }
-            let mut request =
-                request_at(AFTER_NEW_YEAR, daily_photos(1, "2026-01-01T12:00:00", 60));
+            let mut request = request_at(AFTER_NEW_YEAR, daily_photos(1, "2026-01-01T12:00:00", 60));
             request.just_clustered = false;
 
-            let first = compute_rewind(
-                &a_day_earlier(&request),
-                Some(&store),
-                Some(&NoCities),
-                None,
-            )
-            .unwrap();
-            let state =
-                compute_rewind(&request, Some(&store), Some(&NoCities), Some(&first)).unwrap();
+            let first = compute_rewind(&a_day_earlier(&request), Some(&store), Some(&NoCities), None).unwrap();
+            let state = compute_rewind(&request, Some(&store), Some(&NoCities), Some(&first)).unwrap();
             assert_eq!(colour(&state), Some(RewindColour::CherryBomb));
             assert!(!state.ml_chapters_pending);
             assert_eq!(state.is_final, freezes);
@@ -616,23 +514,14 @@ mod tests {
         let unseen = compute_rewind(&request, Some(&store), None, None).unwrap();
         assert_eq!(new_face_clusters(&unseen), None);
         let still_shown = compute_rewind(&request, Some(&store), None, Some(&shown)).unwrap();
-        assert_eq!(
-            new_face_clusters(&still_shown),
-            Some(vec!["baby".to_string()])
-        );
+        assert_eq!(new_face_clusters(&still_shown), Some(vec!["baby".to_string()]));
     }
 
     #[test]
     fn unfinished_indexing_keeps_the_rewind_from_freezing() {
         let (_directory, store) = indexed_store(1..=5);
         let request = request_at(AFTER_NEW_YEAR, photos(10));
-        let first = compute_rewind(
-            &a_day_earlier(&request),
-            Some(&store),
-            Some(&NoCities),
-            None,
-        )
-        .unwrap();
+        let first = compute_rewind(&a_day_earlier(&request), Some(&store), Some(&NoCities), None).unwrap();
 
         let state = compute_rewind(&request, Some(&store), Some(&NoCities), Some(&first)).unwrap();
         assert_eq!(total_files(&state), Some(10));
@@ -649,13 +538,7 @@ mod tests {
         files.push(photo(11, "2026-06-01T12:00:00"));
 
         let (_directory, store) = indexed_store(1..=10);
-        let state = compute_rewind(
-            &request_at(BEFORE_NEW_YEAR, files),
-            Some(&store),
-            None,
-            None,
-        )
-        .unwrap();
+        let state = compute_rewind(&request_at(BEFORE_NEW_YEAR, files), Some(&store), None, None).unwrap();
 
         assert_eq!(total_files(&state), Some(11));
         assert_eq!(state.ml_coverage, Some(10.0 / 11.0));
@@ -664,23 +547,11 @@ mod tests {
     #[test]
     fn a_year_without_photos_has_nothing_to_show_and_never_freezes() {
         let (_directory, store) = indexed_store([]);
-        let state = compute_rewind(
-            &request_at(BEFORE_NEW_YEAR, Vec::new()),
-            Some(&store),
-            None,
-            None,
-        )
-        .unwrap();
+        let state = compute_rewind(&request_at(BEFORE_NEW_YEAR, Vec::new()), Some(&store), None, None).unwrap();
         assert_eq!(state.ml_coverage, Some(1.0));
         assert_eq!(state.status, RewindStatus::NothingToShow);
 
-        let after_new_year = compute_rewind(
-            &request_at(AFTER_NEW_YEAR, Vec::new()),
-            Some(&store),
-            None,
-            None,
-        )
-        .unwrap();
+        let after_new_year = compute_rewind(&request_at(AFTER_NEW_YEAR, Vec::new()), Some(&store), None, None).unwrap();
         assert_eq!(after_new_year.status, RewindStatus::NothingToShow);
         assert!(!after_new_year.is_final);
     }
@@ -696,35 +567,23 @@ mod tests {
 
         let without_ml = compute_rewind(&more_photos, None, None, None).unwrap();
         assert!(!without_ml.ml_chapters_pending);
-        let switched_on =
-            compute_rewind(&more_photos, Some(&store), None, Some(&without_ml)).unwrap();
+        let switched_on = compute_rewind(&more_photos, Some(&store), None, Some(&without_ml)).unwrap();
         assert_eq!(total_files(&switched_on), Some(15));
         assert!(switched_on.ml_chapters_pending);
     }
 
     #[test]
     fn a_final_previous_result_is_kept_and_anything_else_is_recomputed() {
-        let provisional =
-            compute_rewind(&request_at(BEFORE_NEW_YEAR, photos(2)), None, None, None).unwrap();
-        let next = compute_rewind(
-            &request_at(BEFORE_NEW_YEAR, photos(3)),
-            None,
-            None,
-            Some(&provisional),
-        )
-        .unwrap();
+        let provisional = compute_rewind(&request_at(BEFORE_NEW_YEAR, photos(2)), None, None, None).unwrap();
+        let next = compute_rewind(&request_at(BEFORE_NEW_YEAR, photos(3)), None, None, Some(&provisional)).unwrap();
         assert_eq!(total_files(&next), Some(3));
 
         let four_photos = request_at(AFTER_NEW_YEAR, photos(4));
-        let first =
-            compute_rewind(&a_day_earlier(&four_photos), None, Some(&NoCities), None).unwrap();
+        let first = compute_rewind(&a_day_earlier(&four_photos), None, Some(&NoCities), None).unwrap();
         let frozen = compute_rewind(&four_photos, None, Some(&NoCities), Some(&first)).unwrap();
         assert!(frozen.is_final);
         let later = request_at("2027-01-10T10:00:00", photos(5));
-        assert_eq!(
-            compute_rewind(&later, None, None, Some(&frozen)).unwrap(),
-            frozen
-        );
+        assert_eq!(compute_rewind(&later, None, None, Some(&frozen)).unwrap(), frozen);
 
         let mut offline = later.clone();
         offline.local_gallery_mode = true;
@@ -732,11 +591,7 @@ mod tests {
         outdated.version = REWIND_VERSION + 1;
         let mut last_year = frozen.clone();
         last_year.year = 2025;
-        for (request, previous) in [
-            (&offline, &frozen),
-            (&later, &outdated),
-            (&later, &last_year),
-        ] {
+        for (request, previous) in [(&offline, &frozen), (&later, &outdated), (&later, &last_year)] {
             let recomputed = compute_rewind(request, None, None, Some(previous)).unwrap();
             assert_eq!(total_files(&recomputed), Some(5));
         }
@@ -744,13 +599,9 @@ mod tests {
 
     #[test]
     fn states_decode_only_for_their_year_mode_and_version() {
-        let state =
-            compute_rewind(&request_at(BEFORE_NEW_YEAR, photos(2)), None, None, None).unwrap();
+        let state = compute_rewind(&request_at(BEFORE_NEW_YEAR, photos(2)), None, None, None).unwrap();
         let bytes = encode_rewind_state(&state).unwrap();
-        assert_eq!(
-            decode_rewind_state(&bytes, 2026, false),
-            Some(state.clone())
-        );
+        assert_eq!(decode_rewind_state(&bytes, 2026, false), Some(state.clone()));
         assert_eq!(decode_rewind_state(&bytes, 2025, false), None);
         assert_eq!(decode_rewind_state(&bytes, 2026, true), None);
 
@@ -763,8 +614,7 @@ mod tests {
 
     #[test]
     fn cached_states_below_ninety_percent_decode_as_pending() {
-        let state =
-            compute_rewind(&request_at(BEFORE_NEW_YEAR, photos(2)), None, None, None).unwrap();
+        let state = compute_rewind(&request_at(BEFORE_NEW_YEAR, photos(2)), None, None, None).unwrap();
         for (coverage, stored, decoded) in [
             (Some(0.6), false, true),
             (Some(0.9), true, true),
@@ -775,9 +625,7 @@ mod tests {
             cached.ml_coverage = coverage;
             cached.ml_chapters_pending = stored;
             let bytes = encode_rewind_state(&cached).unwrap();
-            let pending = decode_rewind_state(&bytes, 2026, false)
-                .unwrap()
-                .ml_chapters_pending;
+            let pending = decode_rewind_state(&bytes, 2026, false).unwrap().ml_chapters_pending;
             assert_eq!(pending, decoded, "{coverage:?} {stored}");
         }
     }
@@ -786,10 +634,7 @@ mod tests {
     fn requests_encode_as_the_harness_reads_them() {
         let request = request_at(BEFORE_NEW_YEAR, photos(2));
         let bytes = encode_rewind_request(&request).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<RewindRequest>(&bytes).unwrap(),
-            request
-        );
+        assert_eq!(serde_json::from_slice::<RewindRequest>(&bytes).unwrap(), request);
     }
 
     #[test]
@@ -807,9 +652,7 @@ mod tests {
         let shown_colour = colour(&ready);
         assert!(shown_colour.is_some());
         let mut cache = serde_json::to_value(&ready).unwrap();
-        let mosaic = cache["status"]["Ready"]["report"]["mosaic"]
-            .as_object_mut()
-            .unwrap();
+        let mosaic = cache["status"]["Ready"]["report"]["mosaic"].as_object_mut().unwrap();
         mosaic.remove("cluster_id");
         mosaic.remove("cluster_face_ids");
         let bytes = serde_json::to_vec(&cache).unwrap();
@@ -839,30 +682,16 @@ mod tests {
         cluster_indexed_faces(&store, 1..=60);
         let request = request_at(AFTER_NEW_YEAR, daily_photos(1, "2026-01-01T12:00:00", 60));
 
-        let earlier_without_ml =
-            compute_rewind(&a_day_earlier(&request), None, Some(&NoCities), None).unwrap();
-        let without_ml =
-            compute_rewind(&request, None, Some(&NoCities), Some(&earlier_without_ml)).unwrap();
+        let earlier_without_ml = compute_rewind(&a_day_earlier(&request), None, Some(&NoCities), None).unwrap();
+        let without_ml = compute_rewind(&request, None, Some(&NoCities), Some(&earlier_without_ml)).unwrap();
         assert!(without_ml.is_final);
         assert_eq!(
             compute_rewind(&request, Some(&store), Some(&NoCities), Some(&without_ml)).unwrap(),
             without_ml
         );
 
-        let earlier_with_ml = compute_rewind(
-            &a_day_earlier(&request),
-            Some(&store),
-            Some(&NoCities),
-            None,
-        )
-        .unwrap();
-        let with_ml = compute_rewind(
-            &request,
-            Some(&store),
-            Some(&NoCities),
-            Some(&earlier_with_ml),
-        )
-        .unwrap();
+        let earlier_with_ml = compute_rewind(&a_day_earlier(&request), Some(&store), Some(&NoCities), None).unwrap();
+        let with_ml = compute_rewind(&request, Some(&store), Some(&NoCities), Some(&earlier_with_ml)).unwrap();
         assert!(with_ml.is_final);
         assert_eq!(colour(&with_ml), Some(RewindColour::CherryBomb));
 

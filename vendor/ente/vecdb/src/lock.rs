@@ -73,9 +73,7 @@ fn lock_is_on_the_linked_sidecar(file: &File, sidecar: &Path) -> Result<bool, Ve
     use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt;
 
-    let held = file
-        .metadata()
-        .map_err(|source| VecDbError::io(sidecar, source))?;
+    let held = file.metadata().map_err(|source| VecDbError::io(sidecar, source))?;
     match std::fs::metadata(sidecar) {
         Ok(linked) => Ok(linked.dev() == held.dev() && linked.ino() == held.ino()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
@@ -96,14 +94,8 @@ mod tests {
 
     #[test]
     fn lock_path_appends_the_lock_extension() {
-        assert_eq!(
-            lock_path(Path::new("/a/vectors")),
-            Path::new("/a/vectors.lock")
-        );
-        assert_eq!(
-            lock_path(Path::new("/a/vectors.db")),
-            Path::new("/a/vectors.db.lock")
-        );
+        assert_eq!(lock_path(Path::new("/a/vectors")), Path::new("/a/vectors.lock"));
+        assert_eq!(lock_path(Path::new("/a/vectors.db")), Path::new("/a/vectors.db.lock"));
     }
 
     #[test]
@@ -140,10 +132,7 @@ mod tests {
         let log_path = dir.path().join("log");
         let holder = WriterLock::acquire(&log_path).unwrap();
         let _inherited = holder.file.try_clone().unwrap();
-        assert!(matches!(
-            WriterLock::acquire(&log_path),
-            Err(VecDbError::Locked(_))
-        ));
+        assert!(matches!(WriterLock::acquire(&log_path), Err(VecDbError::Locked(_))));
         drop(holder);
         assert!(WriterLock::acquire(&log_path).is_ok());
     }

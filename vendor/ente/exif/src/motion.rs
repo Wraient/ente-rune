@@ -8,15 +8,11 @@ pub struct VideoRange {
     pub end: u64,
 }
 
-pub(crate) fn read<R: Read + Seek>(
-    reader: &mut Reader<'_, R>,
-    state: &mut State,
-) -> Result<(), Error> {
+pub(crate) fn read<R: Read + Seek>(reader: &mut Reader<'_, R>, state: &mut State) -> Result<(), Error> {
     if !matches!(state.metadata.format, Format::Jpeg | Format::Heif) || reader.len < 8 {
         return Ok(());
     }
-    if matches!(state.metadata.property(namespace::CAMERA, "MotionPhoto"), Some(value) if value != "1")
-    {
+    if matches!(state.metadata.property(namespace::CAMERA, "MotionPhoto"), Some(value) if value != "1") {
         return Ok(());
     }
     let footer = reader.array::<8>(reader.len - 8)?;
@@ -120,14 +116,10 @@ fn oplus<R: Read + Seek>(
     if len > state.limits.value_bytes as u64 {
         return Err(Error::Limit("JXRS index"));
     }
-    let base = reader
-        .len
-        .checked_sub(len)
-        .ok_or(Error::Malformed("JXRS length"))?;
+    let base = reader.len.checked_sub(len).ok_or(Error::Malformed("JXRS length"))?;
     let bytes = reader.bytes(base, (len - 8) as usize)?;
     let bytes = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
-    let json: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|_| Error::Malformed("JXRS JSON"))?;
+    let json: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| Error::Malformed("JXRS JSON"))?;
     let mut pending = vec![(&json, 0)];
     while let Some((value, depth)) = pending.pop() {
         state.entries(1)?;
@@ -136,28 +128,17 @@ fn oplus<R: Read + Seek>(
         }
         match value {
             serde_json::Value::Array(items) => pending.extend(items.iter().map(|v| (v, depth + 1))),
-            serde_json::Value::Object(items) => {
-                pending.extend(items.values().map(|v| (v, depth + 1)))
-            }
+            serde_json::Value::Object(items) => pending.extend(items.values().map(|v| (v, depth + 1))),
             _ => {}
         }
     }
-    for item in json
-        .as_array()
-        .ok_or(Error::Malformed("JXRS index array"))?
-    {
+    for item in json.as_array().ok_or(Error::Malformed("JXRS index array"))? {
         if item["name"] != "live.subVideo" {
             continue;
         }
-        let offset = item["offset"]
-            .as_u64()
-            .ok_or(Error::Malformed("JXRS offset"))?;
-        let len = item["length"]
-            .as_u64()
-            .ok_or(Error::Malformed("JXRS video length"))?;
-        let start = base
-            .checked_sub(offset)
-            .ok_or(Error::Malformed("JXRS video offset"))?;
+        let offset = item["offset"].as_u64().ok_or(Error::Malformed("JXRS offset"))?;
+        let len = item["length"].as_u64().ok_or(Error::Malformed("JXRS video length"))?;
+        let start = base.checked_sub(offset).ok_or(Error::Malformed("JXRS video offset"))?;
         range(0, base, start, len)?;
         starts.push(start);
     }
@@ -174,10 +155,7 @@ fn samsung<R: Read + Seek>(
         return Ok(());
     }
     let len = u64::from(le32(&footer));
-    let start = reader
-        .len
-        .checked_sub(len + 8)
-        .ok_or(Error::Malformed("SEF footer"))?;
+    let start = reader.len.checked_sub(len + 8).ok_or(Error::Malformed("SEF footer"))?;
     if len < 12 {
         return Err(Error::Malformed("SEF directory"));
     }
@@ -211,10 +189,7 @@ fn samsung<R: Read + Seek>(
             return Err(Error::Malformed("SEF record name"));
         }
         let name = reader.bytes(position + 8, name_len as usize)?;
-        if !matches!(
-            name.as_slice(),
-            b"MotionPhoto_Data" | b"MotionPhoto_AutoPlay"
-        ) {
+        if !matches!(name.as_slice(), b"MotionPhoto_Data" | b"MotionPhoto_AutoPlay") {
             continue;
         }
         let data = position + 8 + name_len;
@@ -231,11 +206,7 @@ fn samsung<R: Read + Seek>(
     Ok(())
 }
 
-fn mpvd<R: Read + Seek>(
-    reader: &mut Reader<'_, R>,
-    state: &mut State,
-    starts: &mut Vec<u64>,
-) -> Result<(), Error> {
+fn mpvd<R: Read + Seek>(reader: &mut Reader<'_, R>, state: &mut State, starts: &mut Vec<u64>) -> Result<(), Error> {
     let mut offset = 0;
     while reader.len - offset >= 8 {
         state.entries(1)?;

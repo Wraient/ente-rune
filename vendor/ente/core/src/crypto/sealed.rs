@@ -82,11 +82,7 @@ pub fn seal(plaintext: &[u8], recipient_pk: &PublicKey) -> Result<Vec<u8>> {
 }
 
 // Wire-compatible with libsodium's `crypto_box_seal_open`.
-pub fn open(
-    ciphertext: &[u8],
-    recipient_pk: &PublicKey,
-    recipient_sk: &SecretKey,
-) -> Result<Vec<u8>> {
+pub fn open(ciphertext: &[u8], recipient_pk: &PublicKey, recipient_sk: &SecretKey) -> Result<Vec<u8>> {
     if ciphertext.len() < SEAL_OVERHEAD {
         return Err(Error::CiphertextTooShort {
             minimum: SEAL_OVERHEAD,
@@ -94,9 +90,7 @@ pub fn open(
         });
     }
 
-    let ephemeral_pk_bytes: [u8; 32] = ciphertext[..32]
-        .try_into()
-        .map_err(|_| Error::ArrayConversion)?;
+    let ephemeral_pk_bytes: [u8; 32] = ciphertext[..32].try_into().map_err(|_| Error::ArrayConversion)?;
     let encrypted = &ciphertext[32..];
 
     let ephemeral_pk = x25519_dalek::PublicKey::from(ephemeral_pk_bytes);

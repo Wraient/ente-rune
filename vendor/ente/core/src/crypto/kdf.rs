@@ -15,12 +15,7 @@ pub const LOGIN_SUBKEY_ID: u64 = 1;
 pub const LOGIN_SUBKEY_CONTEXT: &[u8; CONTEXT_BYTES] = b"loginctx";
 
 // Produces the same subkey as libsodium's `crypto_kdf_derive_from_key`.
-pub fn derive_subkey(
-    key: &Key,
-    subkey_len: usize,
-    subkey_id: u64,
-    context: &[u8; CONTEXT_BYTES],
-) -> Result<SecretVec> {
+pub fn derive_subkey(key: &Key, subkey_len: usize, subkey_id: u64, context: &[u8; CONTEXT_BYTES]) -> Result<SecretVec> {
     if !(SUBKEY_BYTES_MIN..=SUBKEY_BYTES_MAX).contains(&subkey_len) {
         return Err(crate::crypto::Error::InvalidKeyLength {
             expected: SUBKEY_BYTES_MAX,

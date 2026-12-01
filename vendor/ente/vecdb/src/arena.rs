@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 
 use super::kernel::{
-    F32Kernel, I8Kernel, Lane, LaneI8, StoredVector, VectorKernel, VectorPayload, dequantize,
-    pack_lanes, pack_lanes_i8, pack_lanes_i8_into, pack_lanes_into, quantize_for, unpack_lanes,
-    unpack_lanes_i8, validate_dims,
+    F32Kernel, I8Kernel, Lane, LaneI8, StoredVector, VectorKernel, VectorPayload, dequantize, pack_lanes,
+    pack_lanes_i8, pack_lanes_i8_into, pack_lanes_into, quantize_for, unpack_lanes, unpack_lanes_i8, validate_dims,
 };
 use super::{StorageKind, VecDbError};
 
@@ -30,13 +29,8 @@ pub fn validate_key(key: &str) -> Result<(), VecDbError> {
 }
 
 enum Storage {
-    F32 {
-        chunks: Vec<Vec<Lane>>,
-    },
-    I8 {
-        chunks: Vec<Vec<LaneI8>>,
-        scales: Vec<f32>,
-    },
+    F32 { chunks: Vec<Vec<Lane>> },
+    I8 { chunks: Vec<Vec<LaneI8>>, scales: Vec<f32> },
 }
 
 impl Storage {
@@ -68,11 +62,7 @@ impl Storage {
 
 pub(crate) enum PackedQuery {
     F32(Vec<Lane>, f64),
-    I8 {
-        scale: f32,
-        lanes: Vec<LaneI8>,
-        norm: f64,
-    },
+    I8 { scale: f32, lanes: Vec<LaneI8>, norm: f64 },
 }
 
 impl PackedQuery {
@@ -91,11 +81,7 @@ impl PackedQuery {
 #[derive(Clone, Copy)]
 pub(crate) enum Query<'a> {
     F32(&'a [Lane], f64),
-    I8 {
-        scale: f32,
-        lanes: &'a [LaneI8],
-        norm: f64,
-    },
+    I8 { scale: f32, lanes: &'a [LaneI8], norm: f64 },
 }
 
 impl Query<'_> {
@@ -181,11 +167,7 @@ impl VectorArena {
     }
 
     #[cfg(test)]
-    pub(crate) fn upsert(
-        &mut self,
-        key: &str,
-        vector: &[f32],
-    ) -> Result<UpsertOutcome, VecDbError> {
+    pub(crate) fn upsert(&mut self, key: &str, vector: &[f32]) -> Result<UpsertOutcome, VecDbError> {
         match quantize_for(self.storage_kind(), vector) {
             Some(quantized) => self.upsert_payload(key, quantized.as_payload()),
             None => self.upsert_payload(key, VectorPayload::F32(vector)),
@@ -375,10 +357,7 @@ impl VectorArena {
                 },
             ) => {
                 scale.to_bits() == other_scale.to_bits()
-                    && lanes
-                        .iter()
-                        .flat_map(|lane| lane.to_array())
-                        .eq(values.iter().copied())
+                    && lanes.iter().flat_map(|lane| lane.to_array()).eq(values.iter().copied())
             }
             _ => false,
         }
@@ -413,9 +392,7 @@ impl VectorArena {
         match (query, self.stored_query(slot)) {
             (Query::F32(a, norm_a), Query::F32(b, norm_b)) => {
                 let denominator = norm_a * norm_b;
-                let dot = if denominator >= f64::from(f32::MIN_POSITIVE)
-                    && denominator <= f64::from(f32::MAX)
-                {
+                let dot = if denominator >= f64::from(f32::MIN_POSITIVE) && denominator <= f64::from(f32::MAX) {
                     f64::from(F32Kernel::dot(a, b))
                 } else {
                     a.iter()
@@ -428,14 +405,10 @@ impl VectorArena {
             }
             (
                 Query::I8 {
-                    lanes: a,
-                    norm: norm_a,
-                    ..
+                    lanes: a, norm: norm_a, ..
                 },
                 Query::I8 {
-                    lanes: b,
-                    norm: norm_b,
-                    ..
+                    lanes: b, norm: norm_b, ..
                 },
             ) => cosine_distance(f64::from(I8Kernel::dot(a, b)), norm_a * norm_b),
             _ => unreachable!("queries are packed by the arena that searches them"),
@@ -446,9 +419,7 @@ impl VectorArena {
         let lanes = self.lanes_per_vector;
         match &self.storage {
             Storage::F32 { chunks } => f32_lanes_norm(slot_lanes(chunks, lanes, slot)),
-            Storage::I8 { chunks, scales } => {
-                i8_lanes_norm(scales[slot as usize], slot_lanes(chunks, lanes, slot))
-            }
+            Storage::I8 { chunks, scales } => i8_lanes_norm(scales[slot as usize], slot_lanes(chunks, lanes, slot)),
         }
     }
 
@@ -462,8 +433,7 @@ impl VectorArena {
                 pack_lanes_i8_into(values, slot_lanes_mut(chunks, lanes, slot));
                 scales[slot as usize] = scale;
             }
-            (Storage::F32 { .. }, VectorPayload::I8 { .. })
-            | (Storage::I8 { .. }, VectorPayload::F32(_)) => {
+            (Storage::F32 { .. }, VectorPayload::I8 { .. }) | (Storage::I8 { .. }, VectorPayload::F32(_)) => {
                 unreachable!("payload kind is validated before a slot is written")
             }
         }
@@ -521,8 +491,7 @@ fn move_lanes<T: Copy>(chunks: &mut [Vec<T>], lanes: usize, src: u32, dst: u32) 
         chunks[src_chunk].copy_within(src_start..src_start + lanes, dst_start);
     } else {
         let (front, back) = chunks.split_at_mut(src_chunk);
-        front[dst_chunk][dst_start..dst_start + lanes]
-            .copy_from_slice(&back[0][src_start..src_start + lanes]);
+        front[dst_chunk][dst_start..dst_start + lanes].copy_from_slice(&back[0][src_start..src_start + lanes]);
     }
 }
 
@@ -561,9 +530,7 @@ mod tests {
         for dims in [512usize, 768] {
             for storage in [StorageKind::F32, StorageKind::I8] {
                 let mut arena = VectorArena::with_storage(dims, storage).unwrap();
-                let vectors: Vec<Vec<f32>> = (0..16u64)
-                    .map(|seed| seeded_vector(0x5E1F_0000 + seed, dims))
-                    .collect();
+                let vectors: Vec<Vec<f32>> = (0..16u64).map(|seed| seeded_vector(0x5E1F_0000 + seed, dims)).collect();
                 for (index, vector) in vectors.iter().enumerate() {
                     arena.upsert(&format!("key-{index}"), vector).unwrap();
                 }
@@ -602,9 +569,7 @@ mod tests {
     fn arena_with_keys(dims: usize, keys: &[&str]) -> VectorArena {
         let mut arena = VectorArena::new(dims).unwrap();
         for (index, key) in keys.iter().enumerate() {
-            arena
-                .upsert(key, &seeded_vector(index as u64, dims))
-                .unwrap();
+            arena.upsert(key, &seeded_vector(index as u64, dims)).unwrap();
         }
         arena
     }
@@ -662,15 +627,10 @@ mod tests {
             assert_eq!(arena.dims(), dims);
         }
         assert_eq!(
-            VectorArena::with_storage(8, StorageKind::F32)
-                .unwrap()
-                .storage_kind(),
+            VectorArena::with_storage(8, StorageKind::F32).unwrap().storage_kind(),
             StorageKind::F32
         );
-        assert_eq!(
-            VectorArena::new(8).unwrap().storage_kind(),
-            StorageKind::F32
-        );
+        assert_eq!(VectorArena::new(8).unwrap().storage_kind(), StorageKind::F32);
         let Err(error) = VectorArena::with_storage(8, StorageKind::I8) else {
             panic!("expected an invalid dimensions error");
         };
@@ -683,10 +643,7 @@ mod tests {
     fn rejects_invalid_keys() {
         let mut arena = VectorArena::new(8).unwrap();
         let vector = seeded_vector(1, 8);
-        assert!(matches!(
-            arena.upsert("", &vector),
-            Err(VecDbError::InvalidKey(_))
-        ));
+        assert!(matches!(arena.upsert("", &vector), Err(VecDbError::InvalidKey(_))));
         let at_limit = "k".repeat(256);
         assert!(arena.upsert(&at_limit, &vector).is_ok());
         let over_limit = "k".repeat(257);
@@ -762,15 +719,11 @@ mod tests {
         assert!(f32_arena.slot_of_key("k").is_none());
         assert!(i8_arena.slot_of_key("k").is_none());
         assert_eq!(
-            f32_arena
-                .upsert_payload("k", VectorPayload::F32(&values))
-                .unwrap(),
+            f32_arena.upsert_payload("k", VectorPayload::F32(&values)).unwrap(),
             UpsertOutcome::NewSlot(0)
         );
         assert_eq!(
-            i8_arena
-                .upsert_payload("k", quantized.as_payload())
-                .unwrap(),
+            i8_arena.upsert_payload("k", quantized.as_payload()).unwrap(),
             UpsertOutcome::NewSlot(0)
         );
         assert_eq!(f32_arena.vector_values(0), values);
@@ -790,14 +743,8 @@ mod tests {
         let mut arena = VectorArena::new(8).unwrap();
         let first = seeded_vector(1, 8);
         let second = seeded_vector(2, 8);
-        assert_eq!(
-            arena.upsert("key", &first).unwrap(),
-            UpsertOutcome::NewSlot(0)
-        );
-        assert_eq!(
-            arena.upsert("key", &second).unwrap(),
-            UpsertOutcome::NewSlot(1)
-        );
+        assert_eq!(arena.upsert("key", &first).unwrap(), UpsertOutcome::NewSlot(0));
+        assert_eq!(arena.upsert("key", &second).unwrap(), UpsertOutcome::NewSlot(1));
         assert_eq!(arena.vector_values(0), first);
         assert_eq!(arena.vector_values(1), second);
         assert_eq!(arena.slot_of_key("key"), Some(1));
@@ -876,10 +823,7 @@ mod tests {
         let mut arena = arena_with_keys(8, &["a", "b"]);
         assert_eq!(arena.remove("a"), Some(0));
         let vector = seeded_vector(9, 8);
-        assert_eq!(
-            arena.upsert("a", &vector).unwrap(),
-            UpsertOutcome::NewSlot(2)
-        );
+        assert_eq!(arena.upsert("a", &vector).unwrap(), UpsertOutcome::NewSlot(2));
         assert_eq!(arena.key_of_slot(0), None);
         assert_eq!(arena.key_of_slot(2), Some("a"));
         assert_eq!(arena.vector_values(2), vector);
@@ -946,9 +890,7 @@ mod tests {
     fn compact_in_place_repacks_live_entries_densely_in_order() {
         let mut arena = VectorArena::new(8).unwrap();
         for index in 0..10u64 {
-            arena
-                .upsert(&format!("key-{index}"), &seeded_vector(index, 8))
-                .unwrap();
+            arena.upsert(&format!("key-{index}"), &seeded_vector(index, 8)).unwrap();
         }
         assert_eq!(arena.remove("key-0"), Some(0));
         assert_eq!(arena.remove("key-4"), Some(4));
@@ -964,12 +906,7 @@ mod tests {
         assert_eq!(arena.remove("key-2"), Some(2));
         let expected: Vec<(String, Vec<f32>)> = arena
             .live_slots()
-            .map(|slot| {
-                (
-                    arena.key_of_slot(slot).unwrap().to_string(),
-                    arena.vector_values(slot),
-                )
-            })
+            .map(|slot| (arena.key_of_slot(slot).unwrap().to_string(), arena.vector_values(slot)))
             .collect();
         assert_eq!(expected.len(), 7);
         assert_eq!(arena.dead_count(), 5);
@@ -985,10 +922,7 @@ mod tests {
             assert_eq!(&arena.vector_values(slot), vector);
         }
         assert!(!arena.is_alive(7));
-        assert_eq!(
-            arena.live_slots().collect::<Vec<_>>(),
-            (0..7).collect::<Vec<_>>()
-        );
+        assert_eq!(arena.live_slots().collect::<Vec<_>>(), (0..7).collect::<Vec<_>>());
         assert_eq!(
             arena.upsert("fresh", &seeded_vector(70, 8)).unwrap(),
             UpsertOutcome::NewSlot(7)
@@ -1007,9 +941,7 @@ mod tests {
         let mut arena = VectorArena::new(8).unwrap();
         let count = VECTORS_PER_CHUNK + 300;
         for index in 0..count as u64 {
-            arena
-                .upsert(&format!("key-{index}"), &seeded_vector(index, 8))
-                .unwrap();
+            arena.upsert(&format!("key-{index}"), &seeded_vector(index, 8)).unwrap();
         }
         assert_eq!(arena.storage.chunk_count(), 2);
         for index in (0..1000u64).step_by(2) {
@@ -1017,12 +949,7 @@ mod tests {
         }
         let expected: Vec<(String, Vec<f32>)> = arena
             .live_slots()
-            .map(|slot| {
-                (
-                    arena.key_of_slot(slot).unwrap().to_string(),
-                    arena.vector_values(slot),
-                )
-            })
+            .map(|slot| (arena.key_of_slot(slot).unwrap().to_string(), arena.vector_values(slot)))
             .collect();
         arena.compact_in_place();
         let live = count - 500;
@@ -1048,10 +975,7 @@ mod tests {
         assert_eq!(arena.dead_count(), 0);
         for (index, key) in ["a", "b", "c"].iter().enumerate() {
             assert_eq!(arena.key_of_slot(index as u32), Some(*key));
-            assert_eq!(
-                arena.vector_values(index as u32),
-                seeded_vector(index as u64, 8)
-            );
+            assert_eq!(arena.vector_values(index as u32), seeded_vector(index as u64, 8));
         }
         assert_eq!(
             arena.upsert("d", &seeded_vector(9, 8)).unwrap(),
@@ -1083,9 +1007,7 @@ mod tests {
     fn compact_in_place_reclaims_key_map_capacity() {
         let mut arena = VectorArena::new(8).unwrap();
         for index in 0..5000u64 {
-            arena
-                .upsert(&format!("key-{index}"), &seeded_vector(index, 8))
-                .unwrap();
+            arena.upsert(&format!("key-{index}"), &seeded_vector(index, 8)).unwrap();
         }
         for index in 0..4900u64 {
             assert!(arena.remove(&format!("key-{index}")).is_some());
@@ -1117,9 +1039,7 @@ mod tests {
     fn grows_across_chunks_with_correct_addressing() {
         let mut arena = VectorArena::new(8).unwrap();
         for index in 0..4100u64 {
-            arena
-                .upsert(&format!("key-{index}"), &seeded_vector(index, 8))
-                .unwrap();
+            arena.upsert(&format!("key-{index}"), &seeded_vector(index, 8)).unwrap();
         }
         assert_eq!(arena.slot_count(), 4100);
         assert_eq!(arena.live_count(), 4100);
@@ -1202,18 +1122,13 @@ mod tests {
     fn i8_payloads_are_stored_and_returned_bit_for_bit() {
         let dims = 32;
         let mut arena = VectorArena::with_storage(dims, StorageKind::I8).unwrap();
-        let mut values: Vec<i8> = (0..dims as i32)
-            .map(|index| (index * 9 - 127) as i8)
-            .collect();
+        let mut values: Vec<i8> = (0..dims as i32).map(|index| (index * 9 - 127) as i8).collect();
         values[0] = -127;
         values[1] = 127;
         values[2] = 0;
         values[3] = -1;
         let scale = f32::from_bits(0x3a1f_8f3c);
-        let payload = VectorPayload::I8 {
-            scale,
-            values: &values,
-        };
+        let payload = VectorPayload::I8 { scale, values: &values };
         assert_eq!(
             arena.upsert_payload("exact", payload).unwrap(),
             UpsertOutcome::NewSlot(0)
@@ -1251,23 +1166,11 @@ mod tests {
         arena.upsert("b", &b).unwrap();
         let (_, values_a) = stored_i8(&arena, 0);
         let (_, values_b) = stored_i8(&arena, 1);
-        let dot = |x: &[i8], y: &[i8]| -> f64 {
-            x.iter()
-                .zip(y)
-                .map(|(x, y)| f64::from(*x) * f64::from(*y))
-                .sum()
-        };
+        let dot = |x: &[i8], y: &[i8]| -> f64 { x.iter().zip(y).map(|(x, y)| f64::from(*x) * f64::from(*y)).sum() };
         let norm = |values: &[i8]| dot(values, values).sqrt();
-        let expected =
-            (1.0 - dot(&values_a, &values_b) / (norm(&values_a) * norm(&values_b))) as f32;
-        assert_eq!(
-            arena.distance_between_slots(0, 1).to_bits(),
-            expected.to_bits()
-        );
-        assert_eq!(
-            arena.distance_between_slots(1, 0).to_bits(),
-            expected.to_bits()
-        );
+        let expected = (1.0 - dot(&values_a, &values_b) / (norm(&values_a) * norm(&values_b))) as f32;
+        assert_eq!(arena.distance_between_slots(0, 1).to_bits(), expected.to_bits());
+        assert_eq!(arena.distance_between_slots(1, 0).to_bits(), expected.to_bits());
         let query = arena.pack_query(&a).unwrap();
         assert_eq!(
             arena.distance_to_query(query.as_query(), 1).to_bits(),
@@ -1306,23 +1209,11 @@ mod tests {
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let mut values = seeded_vector(1, 32);
             values[7] = bad;
-            assert!(
-                !f32_arena
-                    .pack_query(&values)
-                    .unwrap()
-                    .as_query()
-                    .is_finite()
-            );
+            assert!(!f32_arena.pack_query(&values).unwrap().as_query().is_finite());
             assert!(!i8_arena.pack_query(&values).unwrap().as_query().is_finite());
         }
         let values = seeded_vector(2, 32);
-        assert!(
-            f32_arena
-                .pack_query(&values)
-                .unwrap()
-                .as_query()
-                .is_finite()
-        );
+        assert!(f32_arena.pack_query(&values).unwrap().as_query().is_finite());
         assert!(i8_arena.pack_query(&values).unwrap().as_query().is_finite());
     }
 
@@ -1342,12 +1233,7 @@ mod tests {
         }
         let expected: Vec<(String, StoredVector)> = arena
             .live_slots()
-            .map(|slot| {
-                (
-                    arena.key_of_slot(slot).unwrap().to_string(),
-                    arena.stored_vector(slot),
-                )
-            })
+            .map(|slot| (arena.key_of_slot(slot).unwrap().to_string(), arena.stored_vector(slot)))
             .collect();
         arena.compact_in_place();
         assert_eq!(arena.live_count(), count - 300);

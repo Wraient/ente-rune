@@ -32,10 +32,7 @@ pub struct Coordinate {
 
 impl Coordinate {
     pub const fn new(latitude: f64, longitude: f64) -> Self {
-        Self {
-            latitude,
-            longitude,
-        }
+        Self { latitude, longitude }
     }
 
     pub fn is_valid(self) -> bool {
@@ -63,10 +60,7 @@ impl CountryCode {
     }
 
     pub fn as_str(&self) -> &str {
-        #[expect(
-            clippy::expect_used,
-            reason = "CountryCode construction restricts bytes to ASCII"
-        )]
+        #[expect(clippy::expect_used, reason = "CountryCode construction restricts bytes to ASCII")]
         std::str::from_utf8(&self.0).expect("country code is ASCII")
     }
 
@@ -85,10 +79,7 @@ impl FromStr for CountryCode {
     type Err = InvalidCountryCode;
 
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        let bytes = value
-            .as_bytes()
-            .try_into()
-            .map_err(|_| InvalidCountryCode)?;
+        let bytes = value.as_bytes().try_into().map_err(|_| InvalidCountryCode)?;
         Self::from_bytes(bytes)
     }
 }
@@ -107,28 +98,17 @@ impl CountryIndex {
         Self::from_bytes(fs::read(countries)?, fs::read(disputes)?)
     }
 
-    pub fn from_bytes(
-        countries: impl Into<Box<[u8]>>,
-        disputes: impl Into<Box<[u8]>>,
-    ) -> Result<Self> {
+    pub fn from_bytes(countries: impl Into<Box<[u8]>>, disputes: impl Into<Box<[u8]>>) -> Result<Self> {
         let countries = CountryGeometry::from_bytes(countries)?;
         let disputes = DisputeIndex::from_bytes(disputes)?;
         if countries.columns() != 360 || countries.rows() != 180 {
-            return Err(Error::invalid(
-                "country index",
-                "country grid must be 360 by 180",
-            ));
+            return Err(Error::invalid("country index", "country grid must be 360 by 180"));
         }
-        Ok(Self {
-            countries,
-            disputes,
-        })
+        Ok(Self { countries, disputes })
     }
 
     pub fn lookup(&self, coordinate: Coordinate) -> Result<CountryClassification<'_>> {
-        let cell = self
-            .countries
-            .prepare_cell(coordinate.latitude, coordinate.longitude)?;
+        let cell = self.countries.prepare_cell(coordinate.latitude, coordinate.longitude)?;
         Ok(CountryClassification {
             countries: self.countries.lookup_prepared(cell)?,
             disputes: self.disputes.lookup_prepared(cell)?,

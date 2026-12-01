@@ -35,12 +35,7 @@ fn minimal_collection_json(id: i64, owner_id: i64, updation_time: i64) -> serde_
     })
 }
 
-fn minimal_file_json(
-    id: i64,
-    collection_id: i64,
-    owner_id: i64,
-    updation_time: i64,
-) -> serde_json::Value {
+fn minimal_file_json(id: i64, collection_id: i64, owner_id: i64, updation_time: i64) -> serde_json::Value {
     json!({
         "id": id,
         "collectionID": collection_id,
@@ -201,10 +196,7 @@ fn preserves_unknown_types_roles_and_raw_metadata() -> std::result::Result<(), s
     assert_eq!(encoded_collection["type"], raw_collection["type"]);
     assert_eq!(encoded_collection["owner"], raw_collection["owner"]);
     assert_eq!(encoded_collection["sharees"], raw_collection["sharees"]);
-    assert_eq!(
-        encoded_collection["magicMetadata"],
-        raw_collection["magicMetadata"]
-    );
+    assert_eq!(encoded_collection["magicMetadata"], raw_collection["magicMetadata"]);
     assert_eq!(
         encoded_collection["pubMagicMetadata"],
         raw_collection["pubMagicMetadata"]
@@ -213,10 +205,7 @@ fn preserves_unknown_types_roles_and_raw_metadata() -> std::result::Result<(), s
         encoded_collection["sharedMagicMetadata"],
         raw_collection["sharedMagicMetadata"]
     );
-    assert_eq!(
-        encoded_collection["unmodeledField"],
-        raw_collection["unmodeledField"]
-    );
+    assert_eq!(encoded_collection["unmodeledField"], raw_collection["unmodeledField"]);
 
     let raw_file = json!({
         "id": 88,

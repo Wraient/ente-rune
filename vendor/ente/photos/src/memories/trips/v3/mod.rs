@@ -52,10 +52,7 @@ pub(in crate::memories) fn analyze<'p>(
         .areas()
         .into_iter()
         .map(|area| Base {
-            members: area
-                .iter()
-                .flat_map(|home| home.members.iter().copied())
-                .collect(),
+            members: area.iter().flat_map(|home| home.members.iter().copied()).collect(),
             location: area[0].center,
             is_current: area.iter().any(|home| home.covers(today)),
         })
@@ -79,11 +76,7 @@ pub(in crate::memories) fn analyze<'p>(
     TripAnalysis { bases, trips }
 }
 
-fn placed<'p>(
-    located: &[Located<'p>],
-    places: &Places,
-    lookup: Option<&dyn CityLookup>,
-) -> Vec<Placed<'p>> {
+fn placed<'p>(located: &[Located<'p>], places: &Places, lookup: Option<&dyn CityLookup>) -> Vec<Placed<'p>> {
     let coordinates: Vec<Coordinate> = located.iter().map(|member| member.location).collect();
     let urban_centers = lookup.map(|lookup| lookup.urban_centers(&coordinates));
     let countries = lookup.map(|lookup| lookup.countries(&coordinates));
@@ -114,9 +107,7 @@ fn by_owner(points: Vec<Placed>, has_own_photos: bool) -> (Vec<Placed>, Vec<Plac
     if !has_own_photos {
         return (points, Vec::new());
     }
-    let (shared, own): (Vec<Placed>, Vec<Placed>) = points
-        .into_iter()
-        .partition(|point| point.member.photo.shared);
+    let (shared, own): (Vec<Placed>, Vec<Placed>) = points.into_iter().partition(|point| point.member.photo.shared);
     (own, shared)
 }
 
@@ -159,9 +150,7 @@ fn away_visits<'p>(points: &[Placed<'p>], homes: &Homes) -> Vec<Vec<Placed<'p>>>
             } else {
                 MAX_PHOTO_GAP_DAYS
             };
-            if point.member.photo.creation_time - last.member.photo.creation_time
-                > max_gap_days * MICROS_PER_DAY
-            {
+            if point.member.photo.creation_time - last.member.photo.creation_time > max_gap_days * MICROS_PER_DAY {
                 visits.push(mem::take(&mut visit));
             }
         }
@@ -197,10 +186,7 @@ fn join_shared<'p>(visits: &mut [Vec<Placed<'p>>], shared: &[Placed<'p>]) {
             .min_by_key(|own| (own.member.photo.creation_time - time).abs())
             && nearest.member.location.distance_km(point.member.location) <= SHARED_PHOTO_MAX_KM
         {
-            joined[index].push(Placed {
-                joined: true,
-                ..point
-            });
+            joined[index].push(Placed { joined: true, ..point });
         }
     }
     for (visit, joined) in visits.iter_mut().zip(joined) {
@@ -220,10 +206,9 @@ fn frequent_visits(visits: &[Vec<Placed>]) -> Vec<bool> {
         })
         .collect();
     let mut destination_of: HashMap<i64, usize> = HashMap::new();
-    for (destination, cluster) in
-        cluster_by_location(centers.iter().copied(), DESTINATION_RADIUS_KM)
-            .iter()
-            .enumerate()
+    for (destination, cluster) in cluster_by_location(centers.iter().copied(), DESTINATION_RADIUS_KM)
+        .iter()
+        .enumerate()
     {
         for member in &cluster.members {
             destination_of.insert(member.photo.id, destination);
@@ -253,9 +238,7 @@ fn country_legs(visit: Vec<Placed>) -> Vec<Vec<Placed>> {
     let (Some(first), Some(last)) = (visit.first(), visit.last()) else {
         return Vec::new();
     };
-    if last.member.photo.creation_time - first.member.photo.creation_time
-        <= LONG_TRIP_DAYS * MICROS_PER_DAY
-    {
+    if last.member.photo.creation_time - first.member.photo.creation_time <= LONG_TRIP_DAYS * MICROS_PER_DAY {
         return vec![visit];
     }
     let mut country = visit
@@ -272,9 +255,7 @@ fn country_legs(visit: Vec<Placed>) -> Vec<Vec<Placed>> {
             _ => legs.push((country, vec![point])),
         }
     }
-    let too_short = |leg: &[Placed]| {
-        leg.iter().filter(|point| !point.joined).count() < OVERNIGHT_TRIP_MIN_PHOTOS
-    };
+    let too_short = |leg: &[Placed]| leg.iter().filter(|point| !point.joined).count() < OVERNIGHT_TRIP_MIN_PHOTOS;
     let mut merged: Vec<(Option<CountryCode>, Vec<Placed>)> = Vec::new();
     for (country, leg) in legs {
         match merged.last_mut() {
@@ -291,10 +272,7 @@ fn country_legs(visit: Vec<Placed>) -> Vec<Vec<Placed>> {
     merged.into_iter().map(|(_, leg)| leg).collect()
 }
 
-fn without_home_ends<'p>(
-    leg: Vec<Placed<'p>>,
-    homes: &Homes,
-) -> Vec<(Vec<Placed<'p>>, Vec<Placed<'p>>)> {
+fn without_home_ends<'p>(leg: Vec<Placed<'p>>, homes: &Homes) -> Vec<(Vec<Placed<'p>>, Vec<Placed<'p>>)> {
     let in_home_country: Vec<Option<bool>> = leg
         .iter()
         .map(|point| {
@@ -326,17 +304,10 @@ fn without_home_ends<'p>(
     let mut before = leg;
     let after = before.split_off(end);
     let away = before.split_off(start);
-    vec![
-        (before.clone(), before),
-        (away, whole),
-        (after.clone(), after),
-    ]
+    vec![(before.clone(), before), (away, whole), (after.clone(), after)]
 }
 
-fn without_stray_ends<'p>(
-    mut trip: Vec<Placed<'p>>,
-    qualifying: &[Placed<'p>],
-) -> Option<Vec<Placed<'p>>> {
+fn without_stray_ends<'p>(mut trip: Vec<Placed<'p>>, qualifying: &[Placed<'p>]) -> Option<Vec<Placed<'p>>> {
     let own: Vec<Located> = trip
         .iter()
         .filter(|point| !point.joined)
@@ -369,16 +340,15 @@ fn without_stray_ends<'p>(
     let order = |member: &Located| (member.photo.creation_time, member.photo.id);
     let during = order(first)..=order(last);
     let strictly_during = |member: &Located| {
-        first.photo.creation_time < member.photo.creation_time
-            && member.photo.creation_time < last.photo.creation_time
+        first.photo.creation_time < member.photo.creation_time && member.photo.creation_time < last.photo.creation_time
     };
     let mut left_out = HashSet::new();
     trip.retain(|point| {
         let stays = if point.joined {
             strictly_during(&point.member)
-                || kept.iter().any(|member| {
-                    member.location.distance_km(point.member.location) <= DESTINATION_RADIUS_KM
-                })
+                || kept
+                    .iter()
+                    .any(|member| member.location.distance_km(point.member.location) <= DESTINATION_RADIUS_KM)
         } else {
             during.contains(&order(&point.member))
         };
@@ -503,12 +473,7 @@ mod tests {
 
     type HomeSeries<'a> = (&'a [(f64, f64)], &'a str, &'a str, i64);
 
-    const AMSTERDAM_HOME: [HomeSeries; 1] = [(
-        &[AMSTERDAM],
-        "2023-01-01T12:00:00",
-        "2026-10-25T12:00:00",
-        3,
-    )];
+    const AMSTERDAM_HOME: [HomeSeries; 1] = [(&[AMSTERDAM], "2023-01-01T12:00:00", "2026-10-25T12:00:00", 3)];
 
     struct Atlas;
 
@@ -571,35 +536,32 @@ mod tests {
             CITIES
                 .iter()
                 .enumerate()
-                .map(
-                    |(index, &(name, country, (latitude, longitude)))| CityMatch {
-                        city: City {
-                            point_index: index as u32,
-                            source_id: index as u32,
-                            name: name.to_owned(),
-                            country_name: String::new(),
-                            country_code: CountryCode::from_bytes(country).unwrap(),
-                            latitude,
-                            longitude,
-                            rank: match name {
-                                "Coast Town" => 4,
-                                "District Town" => 3,
-                                "Market Town" => 1,
-                                _ => 0,
-                            },
+                .map(|(index, &(name, country, (latitude, longitude)))| CityMatch {
+                    city: City {
+                        point_index: index as u32,
+                        source_id: index as u32,
+                        name: name.to_owned(),
+                        country_name: String::new(),
+                        country_code: CountryCode::from_bytes(country).unwrap(),
+                        latitude,
+                        longitude,
+                        rank: match name {
+                            "Coast Town" => 4,
+                            "District Town" => 3,
+                            "Market Town" => 1,
+                            _ => 0,
                         },
-                        coordinate_indices: coordinates
-                            .iter()
-                            .enumerate()
-                            .filter(|&(_, &coordinate)| {
-                                nearest_city(coordinate) == index
-                                    && coordinate.distance_km(Coordinate::new(latitude, longitude))
-                                        < 20.0
-                            })
-                            .map(|(position, _)| position as u32)
-                            .collect(),
                     },
-                )
+                    coordinate_indices: coordinates
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &coordinate)| {
+                            nearest_city(coordinate) == index
+                                && coordinate.distance_km(Coordinate::new(latitude, longitude)) < 20.0
+                        })
+                        .map(|(position, _)| position as u32)
+                        .collect(),
+                })
                 .filter(|group| !group.coordinate_indices.is_empty())
                 .collect()
         }
@@ -609,8 +571,7 @@ mod tests {
             coordinates
                 .iter()
                 .map(|&coordinate| {
-                    (coordinate.distance_km(Coordinate::new(latitude, longitude)) < 90.0)
-                        .then_some(LOS_ANGELES_AREA)
+                    (coordinate.distance_km(Coordinate::new(latitude, longitude)) < 90.0).then_some(LOS_ANGELES_AREA)
                 })
                 .collect()
         }
@@ -620,12 +581,11 @@ mod tests {
             coordinates
                 .iter()
                 .map(|&coordinate| {
-                    let country =
-                        if coordinate.distance_km(Coordinate::new(latitude, longitude)) < 3.0 {
-                            *b"IT"
-                        } else {
-                            CITIES[nearest_city(coordinate)].1
-                        };
+                    let country = if coordinate.distance_km(Coordinate::new(latitude, longitude)) < 3.0 {
+                        *b"IT"
+                    } else {
+                        CITIES[nearest_city(coordinate)].1
+                    };
                     CountryCode::from_bytes(country).ok()
                 })
                 .collect()
@@ -643,32 +603,17 @@ mod tests {
         }
     }
 
-    fn stay(
-        first_id: i64,
-        start: &str,
-        count: i64,
-        every_minutes: i64,
-        place: (f64, f64),
-    ) -> Vec<MemoryFile> {
+    fn stay(first_id: i64, start: &str, count: i64, every_minutes: i64, place: (f64, f64)) -> Vec<MemoryFile> {
         let start = micros(start);
         (0..count)
-            .map(|index| {
-                located_file(
-                    first_id + index,
-                    start + index * every_minutes * 60_000_000,
-                    place,
-                )
-            })
+            .map(|index| located_file(first_id + index, start + index * every_minutes * 60_000_000, place))
             .collect()
     }
 
     fn shared(files: Vec<MemoryFile>) -> Vec<MemoryFile> {
         files
             .into_iter()
-            .map(|file| MemoryFile {
-                shared: true,
-                ..file
-            })
+            .map(|file| MemoryFile { shared: true, ..file })
             .collect()
     }
 
@@ -689,9 +634,7 @@ mod tests {
                     .all(|file| (file.creation_time - time).abs() > 2 * MICROS_PER_DAY)
             })
             .enumerate()
-            .map(|(index, time)| {
-                located_file(first_id + index as i64, time, places[index % places.len()])
-            })
+            .map(|(index, time)| located_file(first_id + index as i64, time, places[index % places.len()]))
             .collect()
     }
 
@@ -738,19 +681,14 @@ mod tests {
     }
 
     fn named(trips: &[(i64, &str)]) -> Vec<(i64, Option<String>)> {
-        trips
-            .iter()
-            .map(|&(id, name)| (id, Some(name.to_owned())))
-            .collect()
+        trips.iter().map(|&(id, name)| (id, Some(name.to_owned()))).collect()
     }
 
     fn trip_key(files: &[MemoryFile], name: &str) -> String {
         memories(files.to_vec())
             .into_iter()
             .find_map(|memory| match memory.kind {
-                MemoryKind::Trip(trip) if trip.location_name.as_deref() == Some(name) => {
-                    Some(trip.key)
-                }
+                MemoryKind::Trip(trip) if trip.location_name.as_deref() == Some(name) => Some(trip.key),
                 _ => None,
             })
             .unwrap()
@@ -790,12 +728,7 @@ mod tests {
                 stay(7000, "2024-09-14T10:00:00", 12, 180, ROTTERDAM),
             ],
             &[
-                (
-                    &[AMSTERDAM],
-                    "2023-01-01T12:00:00",
-                    "2026-10-25T12:00:00",
-                    3,
-                ),
+                (&[AMSTERDAM], "2023-01-01T12:00:00", "2026-10-25T12:00:00", 3),
                 (
                     &[GYM_TOWARDS_ROTTERDAM],
                     "2023-01-02T19:00:00",
@@ -805,10 +738,7 @@ mod tests {
             ],
         );
 
-        assert_eq!(
-            trips(files),
-            named(&[(1, "Paris"), (2, "Rotterdam"), (7, "Rotterdam")])
-        );
+        assert_eq!(trips(files), named(&[(1, "Paris"), (2, "Rotterdam"), (7, "Rotterdam")]));
     }
 
     #[test]
@@ -819,12 +749,7 @@ mod tests {
                 stay(2000, "2025-05-09T10:00:00", 12, 180, AMSTERDAM),
             ],
             &[
-                (
-                    &[AMSTERDAM],
-                    "2023-01-01T12:00:00",
-                    "2024-06-30T12:00:00",
-                    3,
-                ),
+                (&[AMSTERDAM], "2023-01-01T12:00:00", "2024-06-30T12:00:00", 3),
                 (&[BERLIN], "2024-07-01T12:00:00", "2026-10-25T12:00:00", 3),
             ],
         );
@@ -868,20 +793,9 @@ mod tests {
                     .collect(),
             );
         }
-        let files = library(
-            away,
-            &[(
-                &[AMSTERDAM],
-                "2023-01-01T12:00:00",
-                "2026-10-25T12:00:00",
-                3,
-            )],
-        );
+        let files = library(away, &[(&[AMSTERDAM], "2023-01-01T12:00:00", "2026-10-25T12:00:00", 3)]);
 
-        assert_eq!(
-            trips(files),
-            named(&[(1, "Zermatt"), (2, "Zermatt"), (3, "Zermatt")])
-        );
+        assert_eq!(trips(files), named(&[(1, "Zermatt"), (2, "Zermatt"), (3, "Zermatt")]));
     }
 
     #[test]
@@ -892,9 +806,9 @@ mod tests {
             stay(3000, "2024-12-23T10:00:00", 30, 80, AMSTERDAM),
         ];
         let during_outing = |time: i64| {
-            outings.iter().any(|outing| {
-                (outing[0].creation_time..=outing[outing.len() - 1].creation_time).contains(&time)
-            })
+            outings
+                .iter()
+                .any(|outing| (outing[0].creation_time..=outing[outing.len() - 1].creation_time).contains(&time))
         };
         let mut away: Vec<Vec<MemoryFile>> = [
             "2024-07-10T08:00:00",
@@ -922,10 +836,7 @@ mod tests {
         })
         .collect();
         away.extend(outings.clone());
-        let files = library(
-            away,
-            &[(&[BERLIN], "2023-01-01T12:00:00", "2026-10-25T12:00:00", 1)],
-        );
+        let files = library(away, &[(&[BERLIN], "2023-01-01T12:00:00", "2026-10-25T12:00:00", 1)]);
 
         assert_eq!(trips(files), named(&[(2, "Rotterdam"), (3, "Amsterdam")]));
     }
@@ -940,23 +851,12 @@ mod tests {
                 shared(stay(2000, "2024-09-05T10:00:00", 30, 240, ROME)),
                 stay(3000, "2024-10-10T10:00:00", 12, 360, ZURICH),
             ],
-            &[(
-                &[AMSTERDAM],
-                "2023-01-01T12:00:00",
-                "2026-10-25T12:00:00",
-                3,
-            )],
+            &[(&[AMSTERDAM], "2023-01-01T12:00:00", "2026-10-25T12:00:00", 3)],
         );
         let friend_start = micros("2023-06-01T05:00:00");
         files.extend(shared(
             (0..1800)
-                .map(|index| {
-                    located_file(
-                        500_000 + index,
-                        friend_start + index * 8 * HOUR,
-                        HO_CHI_MINH_CITY,
-                    )
-                })
+                .map(|index| located_file(500_000 + index, friend_start + index * 8 * HOUR, HO_CHI_MINH_CITY))
                 .collect(),
         ));
         let files_in = |memories: &[Memory], first: i64| {
@@ -982,23 +882,12 @@ mod tests {
     fn sparse_trips_abroad_stay_whole_across_photo_gaps_but_trips_at_home_do_not() {
         let mut america = stay(1000, "2024-04-01T10:00:00", 4, 120, DOWNTOWN_LOS_ANGELES);
         america.extend(stay(1100, "2024-04-06T10:00:00", 4, 120, LAS_VEGAS));
-        america.extend(stay(
-            1200,
-            "2024-04-11T10:00:00",
-            4,
-            120,
-            DOWNTOWN_LOS_ANGELES,
-        ));
+        america.extend(stay(1200, "2024-04-11T10:00:00", 4, 120, DOWNTOWN_LOS_ANGELES));
         let mut rotterdam = stay(2000, "2024-06-01T10:00:00", 6, 60, ROTTERDAM);
         rotterdam.extend(stay(2100, "2024-06-06T10:00:00", 6, 60, ROTTERDAM));
         let files = library(
             vec![america, rotterdam],
-            &[(
-                &[AMSTERDAM],
-                "2023-01-01T12:00:00",
-                "2026-10-25T12:00:00",
-                3,
-            )],
+            &[(&[AMSTERDAM], "2023-01-01T12:00:00", "2026-10-25T12:00:00", 3)],
         );
 
         assert_eq!(trips(files), named(&[(1, "Los Angeles")]));
@@ -1007,22 +896,11 @@ mod tests {
     #[test]
     fn a_month_abroad_stays_one_trip_when_border_photos_disagree_on_the_country() {
         let mut switzerland = stay(1000, "2024-08-01T09:00:00", 45, 480, ZURICH);
-        switzerland.extend(stay(
-            1100,
-            "2024-08-16T09:00:00",
-            15,
-            480,
-            MATTERHORN_BORDER,
-        ));
+        switzerland.extend(stay(1100, "2024-08-16T09:00:00", 15, 480, MATTERHORN_BORDER));
         switzerland.extend(stay(1200, "2024-08-21T09:00:00", 60, 480, ZURICH));
         let files = library(
             vec![switzerland],
-            &[(
-                &[AMSTERDAM],
-                "2023-01-01T12:00:00",
-                "2026-10-25T12:00:00",
-                3,
-            )],
+            &[(&[AMSTERDAM], "2023-01-01T12:00:00", "2026-10-25T12:00:00", 3)],
         );
 
         assert_eq!(trips(files), named(&[(1, "Zurich")]));
@@ -1038,12 +916,7 @@ mod tests {
         france.extend(stay(2200, "2024-06-03T10:00:00", 14, 240, ARDECHE));
         let files = library(
             vec![italy, france],
-            &[(
-                &[AMSTERDAM],
-                "2023-01-01T12:00:00",
-                "2026-10-25T12:00:00",
-                3,
-            )],
+            &[(&[AMSTERDAM], "2023-01-01T12:00:00", "2026-10-25T12:00:00", 3)],
         );
 
         assert_eq!(trips(files), named(&[(1, "Italy"), (2, "France")]));
@@ -1078,12 +951,7 @@ mod tests {
                 benelux,
                 stay(5000, "2025-07-01T09:00:00", 15, 360, LANDMANNALAUGAR),
             ],
-            &[(
-                &[AMSTERDAM],
-                "2023-01-01T12:00:00",
-                "2026-10-25T12:00:00",
-                3,
-            )],
+            &[(&[AMSTERDAM], "2023-01-01T12:00:00", "2026-10-25T12:00:00", 3)],
         );
 
         assert_eq!(
@@ -1136,26 +1004,17 @@ mod tests {
 
     #[test]
     fn a_family_stay_replaces_the_guess_of_a_home_you_no_longer_photograph() {
-        let mut away: Vec<Vec<MemoryFile>> = [
-            "2024-06-01T08:00:00",
-            "2024-10-05T08:00:00",
-            "2024-12-20T08:00:00",
-        ]
-        .iter()
-        .enumerate()
-        .map(|(index, start)| stay(10_000 + index as i64 * 1000, start, 7, 24 * 60, FAMILY_HOME))
-        .collect();
+        let mut away: Vec<Vec<MemoryFile>> = ["2024-06-01T08:00:00", "2024-10-05T08:00:00", "2024-12-20T08:00:00"]
+            .iter()
+            .enumerate()
+            .map(|(index, start)| stay(10_000 + index as i64 * 1000, start, 7, 24 * 60, FAMILY_HOME))
+            .collect();
         away.push(stay(1000, "2024-10-08T10:00:00", 20, 20, HAARLEM));
         away.push(stay(2000, "2024-10-09T10:00:00", 20, 20, NIJMEGEN));
         let files = library(
             away,
             &[
-                (
-                    &[AMSTERDAM],
-                    "2023-01-01T12:00:00",
-                    "2024-08-01T12:00:00",
-                    1,
-                ),
+                (&[AMSTERDAM], "2023-01-01T12:00:00", "2024-08-01T12:00:00", 1),
                 (&[BERLIN], "2025-03-01T12:00:00", "2026-10-25T12:00:00", 2),
             ],
         );
@@ -1192,10 +1051,7 @@ mod tests {
             located_file(1501, micros("2024-06-01T21:00:00"), PARIS),
         ]));
         let all = memories(library(vec![visit], &AMSTERDAM_HOME));
-        let trip = all
-            .iter()
-            .find(|memory| memory.file_ids.contains(&1000))
-            .unwrap();
+        let trip = all.iter().find(|memory| memory.file_ids.contains(&1000)).unwrap();
 
         assert!(trip.file_ids.contains(&1501));
         assert!(!trip.file_ids.contains(&1500));
@@ -1220,20 +1076,11 @@ mod tests {
         let rome_parts: Vec<&str> = rome.split('_').collect();
         let zurich_parts: Vec<&str> = zurich.split('_').collect();
         assert_eq!(rome_parts[4], zurich_parts[3]);
-        let older_rome = format!(
-            "trip_41.91_{}_{}_{}",
-            rome_parts[2], rome_parts[3], rome_parts[4]
-        );
+        let older_rome = format!("trip_41.91_{}_{}_{}", rome_parts[2], rome_parts[3], rome_parts[4]);
         let whole_trip = format!("trip_44.60_10.50_{}_{}", rome_parts[3], zurich_parts[4]);
 
-        assert_eq!(
-            surfaced_after_showing(&files, rome.clone()),
-            [zurich.as_str()]
-        );
-        assert_eq!(
-            surfaced_after_showing(&files, older_rome),
-            [zurich.as_str()]
-        );
+        assert_eq!(surfaced_after_showing(&files, rome.clone()), [zurich.as_str()]);
+        assert_eq!(surfaced_after_showing(&files, older_rome), [zurich.as_str()]);
         assert!(surfaced_after_showing(&files, whole_trip).is_empty());
     }
 
@@ -1246,11 +1093,7 @@ mod tests {
             ],
             &AMSTERDAM_HOME,
         );
-        files.push(located_file(
-            900_000,
-            micros("2024-10-22T10:00:00"),
-            AMSTERDAM,
-        ));
+        files.push(located_file(900_000, micros("2024-10-22T10:00:00"), AMSTERDAM));
         let (paris, groningen) = (trip_key(&files, "Paris"), trip_key(&files, "Groningen"));
 
         assert_eq!(surfaced_after_showing(&files, paris), [groningen.as_str()]);
@@ -1278,21 +1121,11 @@ mod tests {
     fn day_visits_to_a_regular_place_never_make_its_area_home() {
         let mut files = library(
             vec![stay(1000, "2024-06-15T10:00:00", 12, 180, ROTTERDAM)],
-            &[(
-                &[AMSTERDAM],
-                "2023-01-01T12:00:00",
-                "2026-10-25T12:00:00",
-                1,
-            )],
+            &[(&[AMSTERDAM], "2023-01-01T12:00:00", "2026-10-25T12:00:00", 1)],
         );
         let first_visit = micros("2024-03-06T11:00:00");
-        files.extend((0..30).map(|week| {
-            located_file(
-                700_000 + week,
-                first_visit + week * 7 * MICROS_PER_DAY,
-                UTRECHT,
-            )
-        }));
+        files
+            .extend((0..30).map(|week| located_file(700_000 + week, first_visit + week * 7 * MICROS_PER_DAY, UTRECHT)));
         files.push(located_file(700_100, first_visit + MICROS_PER_DAY, UTRECHT));
 
         assert_eq!(trips(files), named(&[(1, "Rotterdam")]));
@@ -1304,11 +1137,7 @@ mod tests {
             days.iter()
                 .enumerate()
                 .map(|(index, day)| {
-                    located_file(
-                        first_id + index as i64,
-                        micros(&format!("{day}T09:00:00")),
-                        FAMILY_HOME,
-                    )
+                    located_file(first_id + index as i64, micros(&format!("{day}T09:00:00")), FAMILY_HOME)
                 })
                 .collect()
         };
@@ -1357,12 +1186,7 @@ mod tests {
         let files = library(
             vec![holiday],
             &[
-                (
-                    &[AMSTERDAM],
-                    "2023-01-01T12:00:00",
-                    "2024-12-31T12:00:00",
-                    1,
-                ),
+                (&[AMSTERDAM], "2023-01-01T12:00:00", "2024-12-31T12:00:00", 1),
                 (&[PASADENA], "2025-01-01T12:00:00", "2026-10-25T12:00:00", 1),
             ],
         );
@@ -1387,10 +1211,7 @@ mod tests {
         second.extend(stay(2100, "2025-01-11T10:00:00", 2, 60, COAST_TOWN));
         let files = library(vec![first, second], &AMSTERDAM_HOME);
 
-        assert_eq!(
-            trips(files),
-            named(&[(1, "Coast Town"), (2, "Beach Village")])
-        );
+        assert_eq!(trips(files), named(&[(1, "Coast Town"), (2, "Beach Village")]));
     }
 
     #[test]
@@ -1407,17 +1228,12 @@ mod tests {
 
         assert_eq!(
             trips(files),
-            named(&[
-                (1, "Porto Belém"),
-                (2, "River Village & Temple Village"),
-                (3, "Italy")
-            ])
+            named(&[(1, "Porto Belém"), (2, "River Village & Temple Village"), (3, "Italy")])
         );
     }
 
     #[test]
-    fn a_trip_across_a_foreign_country_is_named_after_the_country_unless_one_city_has_most_photos()
-    {
+    fn a_trip_across_a_foreign_country_is_named_after_the_country_unless_one_city_has_most_photos() {
         let mut tour = stay(1000, "2023-04-10T09:00:00", 14, 240, ROME);
         tour.extend(stay(1100, "2023-04-14T09:00:00", 8, 240, FLORENCE));
         let mut city_break = stay(2000, "2024-10-10T09:00:00", 18, 240, ROME);
@@ -1426,10 +1242,7 @@ mod tests {
         around_rome.extend(stay(3100, "2026-04-14T09:00:00", 8, 240, TIVOLI));
         let files = library(vec![tour, city_break, around_rome], &AMSTERDAM_HOME);
 
-        assert_eq!(
-            trips(files),
-            named(&[(1, "Italy"), (2, "Rome"), (3, "Rome")])
-        );
+        assert_eq!(trips(files), named(&[(1, "Italy"), (2, "Rome"), (3, "Rome")]));
     }
 
     #[test]
@@ -1455,22 +1268,13 @@ mod tests {
 
         assert!(rome.file_ids.contains(&1100) && rome.file_ids.contains(&1101));
         assert_eq!(newest_first, [4, 3, 1]);
-        assert_eq!(
-            trips(files),
-            named(&[(1, "Rome"), (3, "Groningen"), (4, "Rome")])
-        );
+        assert_eq!(trips(files), named(&[(1, "Rome"), (3, "Groningen"), (4, "Rome")]));
     }
 
     #[test]
     fn towns_and_villages_split_across_entries_are_measured_as_whole_places() {
         let mut split_village = stay(1000, "2024-03-10T09:00:00", 10, 120, BEACH_VILLAGE);
-        split_village.extend(stay(
-            1100,
-            "2024-03-11T09:00:00",
-            10,
-            120,
-            BEACH_VILLAGE_SOUTH,
-        ));
+        split_village.extend(stay(1100, "2024-03-11T09:00:00", 10, 120, BEACH_VILLAGE_SOUTH));
         split_village.extend(stay(1200, "2024-03-12T09:00:00", 4, 60, COAST_TOWN));
         let mut chain = stay(2000, "2025-03-10T09:00:00", 30, 120, TEMPLE_VILLAGE);
         chain.extend(stay(2100, "2025-03-13T09:00:00", 10, 60, MARKET_TOWN));
@@ -1532,10 +1336,7 @@ mod tests {
         let mut drifting = stay(9400, "2023-06-10T20:00:00", 1, 0, ROME_NORTH);
         drifting.extend(shared(stay(4500, "2023-06-10T21:00:00", 1, 0, NEAR_ROME)));
         drifting.extend(stay(4000, "2023-06-11T10:00:00", 30, 180, ROME));
-        let files = library(
-            vec![rome, day_out, barely_a_stray, drifting],
-            &AMSTERDAM_HOME,
-        );
+        let files = library(vec![rome, day_out, barely_a_stray, drifting], &AMSTERDAM_HOME);
         let day_out_trip = trip_with(&files, 2001);
 
         assert!(trip_with(&files, 1000).contains(&1501));
@@ -1561,13 +1362,7 @@ mod tests {
         beside_a_kept_photo.extend(stay(3001, "2024-03-11T11:00:00", 1, 0, NORTH_EDGE_OF_ROME));
         beside_a_kept_photo.extend(stay(3002, "2024-03-11T14:00:00", 30, 180, ROME_NORTH));
         let mut beside_a_photo_from_home = stay(9300, "2024-10-10T18:00:00", 1, 0, DUTCH_COAST);
-        beside_a_photo_from_home.extend(shared(stay(
-            9301,
-            "2024-10-10T18:10:00",
-            1,
-            0,
-            BELGIAN_COAST,
-        )));
+        beside_a_photo_from_home.extend(shared(stay(9301, "2024-10-10T18:10:00", 1, 0, BELGIAN_COAST)));
         beside_a_photo_from_home.extend(stay(4000, "2024-10-11T10:00:00", 30, 180, ROME));
         let mut at_a_last_stop = stay(5000, "2025-05-11T10:00:00", 30, 180, ROME);
         at_a_last_stop.extend(stay(5100, "2025-05-15T09:00:00", 1, 0, FLORENCE));
@@ -1577,8 +1372,7 @@ mod tests {
         let mut at_the_same_moment = stay(600, "2025-12-10T10:00:00", 1, 0, PARIS);
         at_the_same_moment.extend(shared(stay(601, "2025-12-10T10:00:00", 1, 0, PARIS)));
         at_the_same_moment.extend(stay(6100, "2025-12-10T10:00:00", 30, 180, ROME));
-        let mut near_a_stop_only_through_a_stray =
-            stay(9500, "2026-02-10T20:00:00", 1, 0, ROME_NORTH);
+        let mut near_a_stop_only_through_a_stray = stay(9500, "2026-02-10T20:00:00", 1, 0, ROME_NORTH);
         near_a_stop_only_through_a_stray.extend(shared(stay(
             9501,
             "2026-02-10T21:00:00",
@@ -1587,13 +1381,7 @@ mod tests {
             JUST_SOUTH_OF_ROME_NORTH,
         )));
         near_a_stop_only_through_a_stray.extend(stay(7000, "2026-02-11T10:00:00", 20, 180, ROME));
-        near_a_stop_only_through_a_stray.extend(stay(
-            7500,
-            "2026-02-13T23:00:00",
-            1,
-            0,
-            BEYOND_ROME_NORTH,
-        ));
+        near_a_stop_only_through_a_stray.extend(stay(7500, "2026-02-13T23:00:00", 1, 0, BEYOND_ROME_NORTH));
         near_a_stop_only_through_a_stray.extend(stay(7020, "2026-02-14T08:00:00", 20, 180, ROME));
         let files = library(
             vec![
@@ -1658,18 +1446,9 @@ mod tests {
         let mut rome = stay(9300, "2024-10-10T18:00:00", 2, 5, DUTCH_COAST);
         rome.extend(stay(1000, "2024-10-11T10:00:00", 9, 180, ROME));
         let mut with_a_shared_photo = rome.clone();
-        with_a_shared_photo.extend(shared(stay(
-            9302,
-            "2024-10-10T18:10:00",
-            1,
-            0,
-            BELGIAN_COAST,
-        )));
+        with_a_shared_photo.extend(shared(stay(9302, "2024-10-10T18:10:00", 1, 0, BELGIAN_COAST)));
 
-        assert_eq!(
-            trips(library(vec![rome], &AMSTERDAM_HOME)),
-            named(&[(1, "Rome")])
-        );
+        assert_eq!(trips(library(vec![rome], &AMSTERDAM_HOME)), named(&[(1, "Rome")]));
         assert_eq!(
             trips(library(vec![with_a_shared_photo], &AMSTERDAM_HOME)),
             named(&[(1, "Rome")])
@@ -1682,22 +1461,13 @@ mod tests {
         files.extend(shared(stay(2100, "2024-05-10T18:10:00", 13, 5, ROTTERDAM)));
         files.extend(stay(1000, "2024-05-11T10:00:00", 30, 180, ROME));
 
-        assert_eq!(
-            trips(library(vec![files], &AMSTERDAM_HOME)),
-            named(&[(1, "Rome")])
-        );
+        assert_eq!(trips(library(vec![files], &AMSTERDAM_HOME)), named(&[(1, "Rome")]));
     }
 
     #[test]
     fn shared_photos_between_the_countries_of_a_long_trip_never_make_a_trip_of_their_own() {
         let mut long_trip = stay(1000, "2024-07-01T09:00:00", 40, 720, BELGIAN_COAST);
-        long_trip.extend(shared(stay(
-            1500,
-            "2024-07-20T22:00:00",
-            12,
-            100,
-            DUTCH_COAST,
-        )));
+        long_trip.extend(shared(stay(1500, "2024-07-20T22:00:00", 12, 100, DUTCH_COAST)));
         long_trip.extend(stay(2000, "2024-07-22T20:00:00", 30, 720, GRONINGEN));
 
         assert_eq!(
@@ -1720,13 +1490,7 @@ mod tests {
     #[test]
     fn shared_photos_from_abroad_never_turn_a_trip_at_home_into_one_abroad() {
         let mut coast = stay(1000, "2024-08-10T18:00:00", 6, 30, DUTCH_COAST);
-        coast.extend(shared(stay(
-            1500,
-            "2024-08-10T21:00:00",
-            13,
-            20,
-            BELGIAN_COAST,
-        )));
+        coast.extend(shared(stay(1500, "2024-08-10T21:00:00", 13, 20, BELGIAN_COAST)));
         coast.extend(stay(1006, "2024-08-11T08:00:00", 6, 30, DUTCH_COAST));
         let files = library(vec![coast], &AMSTERDAM_HOME);
         let trip = trip_with(&files, 1000);
@@ -1737,13 +1501,7 @@ mod tests {
     #[test]
     fn shared_photos_left_at_home_never_make_the_trip_abroad_a_trip() {
         let mut files = stay(9300, "2024-10-10T18:00:00", 1, 0, DUTCH_COAST);
-        files.extend(shared(stay(
-            9301,
-            "2024-10-10T18:10:00",
-            6,
-            5,
-            BELGIAN_COAST,
-        )));
+        files.extend(shared(stay(9301, "2024-10-10T18:10:00", 6, 5, BELGIAN_COAST)));
         files.extend(stay(9310, "2024-10-10T18:40:00", 1, 0, DUTCH_COAST));
         files.extend(stay(1000, "2024-10-11T10:00:00", 3, 180, ROME));
 
@@ -1771,13 +1529,7 @@ mod tests {
     #[test]
     fn a_trip_left_with_too_few_photos_by_its_shared_photos_is_not_a_trip() {
         let mut files = stay(9300, "2024-10-10T18:00:00", 1, 0, DUTCH_COAST);
-        files.extend(shared(stay(
-            9301,
-            "2024-10-10T18:10:00",
-            13,
-            5,
-            BELGIAN_COAST,
-        )));
+        files.extend(shared(stay(9301, "2024-10-10T18:10:00", 13, 5, BELGIAN_COAST)));
         files.extend(stay(1000, "2024-10-11T10:00:00", 2, 180, ROME));
 
         assert_eq!(trips(library(vec![files], &AMSTERDAM_HOME)), named(&[]));

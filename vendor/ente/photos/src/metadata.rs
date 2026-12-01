@@ -1,8 +1,6 @@
 use std::{fs::File, path::Path};
 
-use ente_exif::{
-    CaptureDateTime, DateTimePrecision, Dimensions, Error, Limits, Location, Mode, VideoRange,
-};
+use ente_exif::{CaptureDateTime, DateTimePrecision, Dimensions, Error, Limits, Location, Mode, VideoRange};
 
 #[derive(Debug)]
 pub struct PhotoMetadata {

@@ -72,8 +72,7 @@ impl MlStore {
             for cluster_id in chunk {
                 let face_count = cluster_face_counts[cluster_id];
                 let current = summaries.get(cluster_id).is_some_and(|summary| {
-                    summary.count == face_count
-                        && decode_centroid(cluster_id, &summary.avg).is_some()
+                    summary.count == face_count && decode_centroid(cluster_id, &summary.avg).is_some()
                 });
                 if current {
                     averaged.insert(cluster_id.clone());
@@ -86,9 +85,7 @@ impl MlStore {
         match self.cluster_summary_update(&summaries(&means)) {
             Ok(()) => {}
             Err(Error::Index(error)) => {
-                log::warn!(
-                    "cluster centroid index write failed while refreshing cluster averages: {error}"
-                );
+                log::warn!("cluster centroid index write failed while refreshing cluster averages: {error}");
             }
             Err(error) => return Err(error),
         }
@@ -114,9 +111,7 @@ impl MlStore {
             exact: false,
             allowed_keys: Some(allowed_cluster_ids),
         };
-        let mut matches = self
-            .bulk_search(Index::ClusterCentroid, &queries, &params)?
-            .into_iter();
+        let mut matches = self.bulk_search(Index::ClusterCentroid, &queries, &params)?.into_iter();
         Ok(cluster_ids
             .iter()
             .map(|cluster_id| {
@@ -162,9 +157,8 @@ impl MlStore {
                     }
                 }
                 if let Some((person_cluster_id, distance)) = nearest {
-                    let position = suggestions.partition_point(|suggestion| {
-                        suggestion.distance.total_cmp(&distance).is_le()
-                    });
+                    let position =
+                        suggestions.partition_point(|suggestion| suggestion.distance.total_cmp(&distance).is_le());
                     if position < MAX_MEAN_SUGGESTIONS {
                         suggestions.insert(
                             position,
@@ -194,10 +188,7 @@ impl MlStore {
             .collect())
     }
 
-    pub(super) fn cluster_centroids(
-        &self,
-        cluster_ids: &[String],
-    ) -> Result<HashMap<String, Vec<f32>>> {
+    pub(super) fn cluster_centroids(&self, cluster_ids: &[String]) -> Result<HashMap<String, Vec<f32>>> {
         Ok(self
             .db
             .get_cluster_to_cluster_summary(cluster_ids)?
@@ -232,9 +223,7 @@ mod tests {
     use super::{MeanSuggestion, largest_within_budget};
     use crate::ml_db::ClusterSummary;
     use crate::ml_db::vector_encoding::encode_evector;
-    use crate::ml_store::tests::{
-        assert_direction, assign, embedding, face, index_path, meta, open, seed, summary_of,
-    };
+    use crate::ml_store::tests::{assert_direction, assign, embedding, face, index_path, meta, open, seed, summary_of};
     use crate::ml_store::{CLUSTER_CENTROID_DIMENSIONS, Index, MlStore};
 
     fn summary(degrees: f64, count: i64) -> ClusterSummary {
@@ -288,10 +277,7 @@ mod tests {
         let (mean, count) = summary_of(&store, "current");
         assert_eq!(count, 1);
         assert_direction(&mean, 45.0);
-        let indexed = store
-            .get_vector(Index::ClusterCentroid, "stale")
-            .unwrap()
-            .unwrap();
+        let indexed = store.get_vector(Index::ClusterCentroid, "stale").unwrap().unwrap();
         assert!(indexed[0] > 0.7 && indexed[1] > 0.7);
     }
 
@@ -300,15 +286,7 @@ mod tests {
         let (_directory, store) = open();
         seed(
             &store,
-            &[
-                (1, 0.0),
-                (2, 0.0),
-                (3, 0.0),
-                (4, 0.0),
-                (5, 0.0),
-                (6, 0.0),
-                (7, 0.0),
-            ],
+            &[(1, 0.0), (2, 0.0), (3, 0.0), (4, 0.0), (5, 0.0), (6, 0.0), (7, 0.0)],
         );
         assign(
             &store,
@@ -323,10 +301,7 @@ mod tests {
             ],
         );
         store
-            .cluster_summary_update(&HashMap::from([(
-                "ignored_current".to_string(),
-                summary(0.0, 2),
-            )]))
+            .cluster_summary_update(&HashMap::from([("ignored_current".to_string(), summary(0.0, 2))]))
             .unwrap();
 
         assert_eq!(
@@ -374,13 +349,7 @@ mod tests {
         store.db().bulk_insert_faces(&[invalid, short]).unwrap();
         assign(
             &store,
-            &[
-                (1, "mixed"),
-                (2, "mixed"),
-                (3, "mixed"),
-                (4, "invalid"),
-                (5, "corrupt"),
-            ],
+            &[(1, "mixed"), (2, "mixed"), (3, "mixed"), (4, "invalid"), (5, "corrupt")],
         );
         store
             .cluster_summary_update(&HashMap::from([(
@@ -418,10 +387,7 @@ mod tests {
         let face_counts = store.db().cluster_id_to_face_count().unwrap();
         assign(&store, &[(2, "new_stale"), (3, "new_current")]);
         store
-            .cluster_summary_update(&HashMap::from([(
-                "new_current".to_string(),
-                summary(0.0, 1),
-            )]))
+            .cluster_summary_update(&HashMap::from([("new_current".to_string(), summary(0.0, 1))]))
             .unwrap();
 
         let averaged = store
@@ -462,10 +428,7 @@ mod tests {
     fn refreshing_keeps_the_averages_when_the_centroid_write_fails() {
         let (directory, store) = open();
         fs::create_dir(index_path(&directory, Index::ClusterCentroid)).unwrap();
-        store
-            .db()
-            .set_meta("cluster_centroid.fill", "filled")
-            .unwrap();
+        store.db().set_meta("cluster_centroid.fill", "filled").unwrap();
         seed(&store, &[(1, 0.0), (2, 90.0)]);
         assign(&store, &[(1, "c"), (2, "c")]);
 
@@ -483,21 +446,10 @@ mod tests {
         store.fill_cluster_centroid_index(false).unwrap();
         put_summaries(
             &store,
-            &[
-                ("p1", 0.0),
-                ("p2", 90.0),
-                ("c1", 10.0),
-                ("c2", 80.0),
-                ("c3", 5.0),
-            ],
+            &[("p1", 0.0), ("p2", 90.0), ("c1", 10.0), ("c2", 80.0), ("c3", 5.0)],
         );
         let results = store
-            .search_cluster_centroids(
-                &ids(&["p2", "missing", "p1"]),
-                ids(&["c1", "c2", "c3"]),
-                2,
-                0.5,
-            )
+            .search_cluster_centroids(&ids(&["p2", "missing", "p1"]), ids(&["c1", "c2", "c3"]), 2, 0.5)
             .unwrap();
 
         let keys: Vec<Vec<&str>> = results
@@ -582,9 +534,7 @@ mod tests {
             .unwrap();
         let counts = clusters.iter().map(|id| (id.clone(), 1)).collect();
 
-        let averaged = store
-            .refresh_cluster_averages(&counts, &HashSet::new(), 1)
-            .unwrap();
+        let averaged = store.refresh_cluster_averages(&counts, &HashSet::new(), 1).unwrap();
 
         let expected = clusters.into_iter().filter(|id| id != "c500").collect();
         assert_eq!(averaged, expected);
@@ -603,9 +553,7 @@ mod tests {
         store
             .db()
             .for_each_face_embedding_for_clusters(&ids(&["large"]), |_, embedding| {
-                valid.extend(crate::ml_store::clustering::clusterable_embedding(
-                    &embedding,
-                ));
+                valid.extend(crate::ml_store::clustering::clusterable_embedding(&embedding));
             })
             .unwrap();
         let expected = crate::face_clustering::normalized_mean(&valid).unwrap();
@@ -614,10 +562,7 @@ mod tests {
 
         let (mean, count) = summary_of(&store, "large");
         assert_eq!(count, 10003);
-        assert_eq!(
-            mean,
-            expected.into_iter().map(f64::from).collect::<Vec<_>>()
-        );
+        assert_eq!(mean, expected.into_iter().map(f64::from).collect::<Vec<_>>());
         assert_eq!(refresh(&store, &[], 1), id_set(&["large"]));
     }
 
@@ -628,10 +573,7 @@ mod tests {
         let summaries: Vec<(&str, f64)> = candidates.iter().map(|id| (id.as_str(), 30.0)).collect();
         put_summaries(&store, &summaries);
         put_summaries(&store, &[("p1", 0.0), ("p2", 0.0), ("c1099", 1.0)]);
-        let ignored = HashMap::from([
-            ("p1".to_owned(), id_set(&["c1"])),
-            ("p2".to_owned(), id_set(&["c1"])),
-        ]);
+        let ignored = HashMap::from([("p1".to_owned(), id_set(&["c1"])), ("p2".to_owned(), id_set(&["c1"]))]);
 
         let found = store
             .suggest_clusters_by_mean(&ids(&["p2", "p1"]), &candidates, 0.5, &ignored)
@@ -641,13 +583,7 @@ mod tests {
             .into_iter()
             .chain((0..20).filter(|&i| i != 1).map(|i| format!("c{i}")))
             .collect();
-        assert_eq!(
-            found
-                .iter()
-                .map(|s| s.cluster_id.clone())
-                .collect::<Vec<_>>(),
-            expected
-        );
+        assert_eq!(found.iter().map(|s| s.cluster_id.clone()).collect::<Vec<_>>(), expected);
         assert!(found.iter().all(|s| s.person_cluster_id == "p2"));
     }
 }

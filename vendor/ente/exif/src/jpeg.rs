@@ -5,10 +5,7 @@ use std::io::{Read, Seek};
 const XMP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const EXTENDED: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
 
-pub(crate) fn read<R: Read + Seek>(
-    reader: &mut Reader<'_, R>,
-    state: &mut State,
-) -> Result<(), Error> {
+pub(crate) fn read<R: Read + Seek>(reader: &mut Reader<'_, R>, state: &mut State) -> Result<(), Error> {
     let mut offset = 2;
     let mut fragments = Vec::new();
     while offset < reader.len {
@@ -45,8 +42,7 @@ pub(crate) fn read<R: Read + Seek>(
                     let bytes = reader.bytes(start + XMP.len() as u64, len as usize - XMP.len())?;
                     xmp::read(&bytes, state)
                 } else if header.starts_with(EXTENDED) {
-                    let bytes = reader
-                        .bytes(start + EXTENDED.len() as u64, len as usize - EXTENDED.len())?;
+                    let bytes = reader.bytes(start + EXTENDED.len() as u64, len as usize - EXTENDED.len())?;
                     if bytes.len() < 40 {
                         Err(Error::Malformed("extended XMP header"))
                     } else {
@@ -85,10 +81,7 @@ pub(crate) fn read<R: Read + Seek>(
 }
 
 fn extended_xmp(mut fragments: Vec<Vec<u8>>, state: &mut State) -> Result<(), Error> {
-    let Some(id) = state
-        .metadata
-        .property(xmp::namespace::NOTE, "HasExtendedXMP")
-    else {
+    let Some(id) = state.metadata.property(xmp::namespace::NOTE, "HasExtendedXMP") else {
         return Err(Error::Malformed("unreferenced extended XMP"));
     };
     fragments.retain(|f| f.get(..32) == Some(id.as_bytes()));

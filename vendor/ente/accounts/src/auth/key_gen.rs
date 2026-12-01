@@ -32,17 +32,12 @@ fn encrypt_to_b64(plaintext: &[u8], key: &Key) -> Result<(String, String)> {
     ))
 }
 
-pub fn generate_keys_with_strength(
-    password: &str,
-    strength: KeyDerivationStrength,
-) -> Result<KeyGenResult> {
+pub fn generate_keys_with_strength(password: &str, strength: KeyDerivationStrength) -> Result<KeyGenResult> {
     let master_key = Key::generate();
     let recovery_key = Key::generate();
 
-    let (enc_master_with_recovery, nonce_master_recovery) =
-        encrypt_to_b64(master_key.as_bytes(), &recovery_key)?;
-    let (enc_recovery_with_master, nonce_recovery_master) =
-        encrypt_to_b64(recovery_key.as_bytes(), &master_key)?;
+    let (enc_master_with_recovery, nonce_master_recovery) = encrypt_to_b64(master_key.as_bytes(), &recovery_key)?;
+    let (enc_recovery_with_master, nonce_recovery_master) = encrypt_to_b64(recovery_key.as_bytes(), &master_key)?;
 
     let derived = strength.derive(password)?;
     let login_key = kdf::derive_login_key(&derived.key);
@@ -120,28 +115,21 @@ pub fn generate_key_attributes_for_new_password_with_strength(
         public_key: existing_attributes.public_key.clone(),
         encrypted_secret_key: existing_attributes.encrypted_secret_key.clone(),
         secret_key_decryption_nonce: existing_attributes.secret_key_decryption_nonce.clone(),
-        master_key_encrypted_with_recovery_key: existing_attributes
-            .master_key_encrypted_with_recovery_key
-            .clone(),
+        master_key_encrypted_with_recovery_key: existing_attributes.master_key_encrypted_with_recovery_key.clone(),
         master_key_decryption_nonce: existing_attributes.master_key_decryption_nonce.clone(),
-        recovery_key_encrypted_with_master_key: existing_attributes
-            .recovery_key_encrypted_with_master_key
-            .clone(),
+        recovery_key_encrypted_with_master_key: existing_attributes.recovery_key_encrypted_with_master_key.clone(),
         recovery_key_decryption_nonce: existing_attributes.recovery_key_decryption_nonce.clone(),
     };
 
     Ok((key_attributes, login_key))
 }
 
-pub fn create_new_recovery_key(
-    master_key: &[u8],
-) -> Result<(String, String, String, String, String)> {
+pub fn create_new_recovery_key(master_key: &[u8]) -> Result<(String, String, String, String, String)> {
     let recovery_key = Key::generate();
     let master_key_typed = Key::try_from_slice(master_key)?;
 
     let (enc_master, nonce_master) = encrypt_to_b64(master_key, &recovery_key)?;
-    let (enc_recovery, nonce_recovery) =
-        encrypt_to_b64(recovery_key.as_bytes(), &master_key_typed)?;
+    let (enc_recovery, nonce_recovery) = encrypt_to_b64(recovery_key.as_bytes(), &master_key_typed)?;
 
     Ok((
         hex::encode(recovery_key.as_bytes()),
@@ -183,14 +171,7 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        let nonce = b64::decode(
-            result
-                .key_attributes
-                .master_key_decryption_nonce
-                .as_ref()
-                .unwrap(),
-        )
-        .unwrap();
+        let nonce = b64::decode(result.key_attributes.master_key_decryption_nonce.as_ref().unwrap()).unwrap();
         let decrypted = decrypt_raw(&encrypted, &nonce, &recovery_key);
 
         let original = b64::decode(&result.private_key_attributes.key).unwrap();
@@ -210,14 +191,7 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        let nonce = b64::decode(
-            result
-                .key_attributes
-                .recovery_key_decryption_nonce
-                .as_ref()
-                .unwrap(),
-        )
-        .unwrap();
+        let nonce = b64::decode(result.key_attributes.recovery_key_decryption_nonce.as_ref().unwrap()).unwrap();
         let decrypted = decrypt_raw(&encrypted, &nonce, &master_key);
 
         let original = hex::decode(&*result.private_key_attributes.recovery_key).unwrap();

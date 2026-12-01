@@ -6,11 +6,10 @@ use crate::db::{self, Row, params_from_iter};
 use super::faces::{file_id_from_face_id, is_bad_face_for_clustering};
 use super::unique_in_order;
 use crate::ml_db::schema::{
-    CREATE_CLUSTER_CENTROID_VECTOR_ID_MAPPING_TABLE, CREATE_CLUSTER_PERSON_TABLE,
-    CREATE_CLUSTER_SUMMARY_TABLE, CREATE_FACE_CLUSTERS_TABLE, CREATE_FACES_TABLE,
-    CREATE_NOT_PERSON_FEEDBACK_TABLE, DELETE_CLUSTER_CENTROID_VECTOR_ID_MAPPING,
-    DELETE_CLUSTER_PERSON, DELETE_CLUSTER_SUMMARY, DELETE_FACE_CLUSTERS, DELETE_FACES,
-    DELETE_NOT_PERSON_FEEDBACK, FC_CLUSTER_ID_INDEX,
+    CREATE_CLUSTER_CENTROID_VECTOR_ID_MAPPING_TABLE, CREATE_CLUSTER_PERSON_TABLE, CREATE_CLUSTER_SUMMARY_TABLE,
+    CREATE_FACE_CLUSTERS_TABLE, CREATE_FACES_TABLE, CREATE_NOT_PERSON_FEEDBACK_TABLE,
+    DELETE_CLUSTER_CENTROID_VECTOR_ID_MAPPING, DELETE_CLUSTER_PERSON, DELETE_CLUSTER_SUMMARY, DELETE_FACE_CLUSTERS,
+    DELETE_FACES, DELETE_NOT_PERSON_FEEDBACK, FC_CLUSTER_ID_INDEX,
 };
 use crate::ml_db::{MlDb, Result};
 
@@ -42,10 +41,7 @@ const UPSERT_CLUSTER_SUMMARY: &str = r#"
 "#;
 
 impl MlDb {
-    pub fn update_face_id_to_cluster_id(
-        &self,
-        face_id_to_cluster_id: &HashMap<String, String>,
-    ) -> Result<()> {
+    pub fn update_face_id_to_cluster_id(&self, face_id_to_cluster_id: &HashMap<String, String>) -> Result<()> {
         self.write_batch_atomic(UPSERT_FACE_CLUSTER, face_id_to_cluster_id.iter())
     }
 
@@ -77,17 +73,12 @@ impl MlDb {
         )?;
         Ok(rows
             .into_iter()
-            .filter(|(_, score, blur, is_sideways)| {
-                is_bad_face_for_clustering(*score, *blur, *is_sideways == 1)
-            })
+            .filter(|(_, score, blur, is_sideways)| is_bad_face_for_clustering(*score, *blur, *is_sideways == 1))
             .map(|(cluster_id, _, _, _)| cluster_id)
             .collect())
     }
 
-    pub fn get_cluster_to_face_ids(
-        &self,
-        cluster_ids: &HashSet<String>,
-    ) -> Result<HashMap<String, Vec<String>>> {
+    pub fn get_cluster_to_face_ids(&self, cluster_ids: &HashSet<String>) -> Result<HashMap<String, Vec<String>>> {
         if cluster_ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -134,10 +125,7 @@ impl MlDb {
         self.read_grouped("SELECT cluster_id, face_id FROM face_clusters", ())
     }
 
-    pub(crate) fn for_each_cluster_face_id(
-        &self,
-        mut visit: impl FnMut(String, String),
-    ) -> Result<()> {
+    pub(crate) fn for_each_cluster_face_id(&self, mut visit: impl FnMut(String, String)) -> Result<()> {
         self.read_each("SELECT cluster_id, face_id FROM face_clusters", (), |row| {
             visit(row.get(0)?, row.get(1)?);
             Ok(())
@@ -151,11 +139,7 @@ impl MlDb {
         )
     }
 
-    pub fn get_face_ids_for_cluster_ordered_by_score(
-        &self,
-        cluster_id: &str,
-        limit: i64,
-    ) -> Result<Vec<String>> {
+    pub fn get_face_ids_for_cluster_ordered_by_score(&self, cluster_id: &str, limit: i64) -> Result<Vec<String>> {
         self.read_column(
             r#"
                 SELECT faces.face_id
@@ -170,10 +154,7 @@ impl MlDb {
         )
     }
 
-    pub fn get_face_ids_to_cluster_ids(
-        &self,
-        face_ids: &[String],
-    ) -> Result<HashMap<String, Option<String>>> {
+    pub fn get_face_ids_to_cluster_ids(&self, face_ids: &[String]) -> Result<HashMap<String, Option<String>>> {
         self.read_chunked_in(
             "SELECT face_id, cluster_id FROM face_clusters where face_id IN ({})",
             face_ids,
@@ -186,17 +167,11 @@ impl MlDb {
             .and_then(file_id_to_cluster_ids)
     }
 
-    pub fn force_update_cluster_ids(
-        &self,
-        face_id_to_cluster_id: &HashMap<String, String>,
-    ) -> Result<()> {
+    pub fn force_update_cluster_ids(&self, face_id_to_cluster_id: &HashMap<String, String>) -> Result<()> {
         self.update_face_id_to_cluster_id(face_id_to_cluster_id)
     }
 
-    pub fn remove_face_id_to_cluster_id(
-        &self,
-        face_id_to_cluster_id: &HashMap<String, String>,
-    ) -> Result<()> {
+    pub fn remove_face_id_to_cluster_id(&self, face_id_to_cluster_id: &HashMap<String, String>) -> Result<()> {
         self.write_batch_atomic(
             "DELETE FROM face_clusters WHERE face_id = ? AND cluster_id = ?",
             face_id_to_cluster_id.iter(),
@@ -266,10 +241,7 @@ impl MlDb {
         self.execute_statements([DELETE_CLUSTER_CENTROID_VECTOR_ID_MAPPING])
     }
 
-    pub fn upsert_cluster_summary_rows(
-        &self,
-        summary: &HashMap<String, ClusterSummary>,
-    ) -> Result<()> {
+    pub fn upsert_cluster_summary_rows(&self, summary: &HashMap<String, ClusterSummary>) -> Result<()> {
         self.write_batch_atomic(
             UPSERT_CLUSTER_SUMMARY,
             summary
@@ -297,17 +269,11 @@ impl MlDb {
     }
 
     pub fn delete_cluster_summary_row(&self, cluster_id: &str) -> Result<()> {
-        self.execute(
-            "DELETE FROM cluster_summary WHERE cluster_id = ?",
-            [cluster_id],
-        )?;
+        self.execute("DELETE FROM cluster_summary WHERE cluster_id = ?", [cluster_id])?;
         Ok(())
     }
 
-    pub fn get_all_cluster_summary(
-        &self,
-        min_cluster_size: Option<i64>,
-    ) -> Result<HashMap<String, ClusterSummary>> {
+    pub fn get_all_cluster_summary(&self, min_cluster_size: Option<i64>) -> Result<HashMap<String, ClusterSummary>> {
         let sql = format!(
             "SELECT * FROM cluster_summary{}",
             if min_cluster_size.is_some() {
@@ -323,10 +289,7 @@ impl MlDb {
         )
     }
 
-    pub fn get_cluster_to_cluster_summary(
-        &self,
-        cluster_ids: &[String],
-    ) -> Result<HashMap<String, ClusterSummary>> {
+    pub fn get_cluster_to_cluster_summary(&self, cluster_ids: &[String]) -> Result<HashMap<String, ClusterSummary>> {
         self.read_chunked_in(
             "SELECT * FROM cluster_summary WHERE cluster_id IN ({})",
             cluster_ids,
@@ -390,10 +353,7 @@ impl MlDb {
         ]))
     }
 
-    pub fn get_clusters_for_memory_lane(
-        &self,
-        assigned: &HashSet<String>,
-    ) -> Result<HashSet<String>> {
+    pub fn get_clusters_for_memory_lane(&self, assigned: &HashSet<String>) -> Result<HashSet<String>> {
         let batch_size: i64 = 256;
         let mut clusters = HashSet::new();
         let mut offset: i64 = 0;
@@ -631,12 +591,8 @@ pub(in crate::ml_db) mod tests {
     fn seeded_face_clusters() {
         let (_directory, db) = seeded();
         assert_eq!(
-            db.get_face_ids_to_cluster_ids(&strings(["1_0", "1_1", "4_0"]))
-                .unwrap(),
-            pairs([
-                ("1_0", Some("c1".to_string())),
-                ("1_1", Some("c2".to_string()))
-            ])
+            db.get_face_ids_to_cluster_ids(&strings(["1_0", "1_1", "4_0"])).unwrap(),
+            pairs([("1_0", Some("c1".to_string())), ("1_1", Some("c2".to_string()))])
         );
         assert!(db.get_face_ids_to_cluster_ids(&[]).unwrap().is_empty());
     }
@@ -646,27 +602,15 @@ pub(in crate::ml_db) mod tests {
         let (_directory, db) = seeded();
         db.update_face_id_to_cluster_id(&map([("1_1", "c5"), ("4_0", "c5")]))
             .unwrap();
-        assert_eq!(
-            db.get_cluster_id_for_face_id("1_1").unwrap(),
-            Some("c5".to_string())
-        );
+        assert_eq!(db.get_cluster_id_for_face_id("1_1").unwrap(), Some("c5".to_string()));
         db.force_update_cluster_ids(&map([("1_0", "c9"), ("5_0", "c9")]))
             .unwrap();
-        assert_eq!(
-            db.get_cluster_id_for_face_id("1_0").unwrap(),
-            Some("c9".to_string())
-        );
-        assert_eq!(
-            db.get_cluster_id_for_face_id("5_0").unwrap(),
-            Some("c9".to_string())
-        );
+        assert_eq!(db.get_cluster_id_for_face_id("1_0").unwrap(), Some("c9".to_string()));
+        assert_eq!(db.get_cluster_id_for_face_id("5_0").unwrap(), Some("c9".to_string()));
         db.remove_face_id_to_cluster_id(&map([("2_0", "c1"), ("5_0", "c1")]))
             .unwrap();
         assert_eq!(db.get_cluster_id_for_face_id("2_0").unwrap(), None);
-        assert_eq!(
-            db.get_cluster_id_for_face_id("5_0").unwrap(),
-            Some("c9".to_string())
-        );
+        assert_eq!(db.get_cluster_id_for_face_id("5_0").unwrap(), Some("c9".to_string()));
         let sizes = db.cluster_id_to_face_count().unwrap();
         assert_eq!((sizes.get("c1"), sizes["c5"], sizes["c9"]), (None, 2, 3));
     }
@@ -699,8 +643,7 @@ pub(in crate::ml_db) mod tests {
             rows.insert(format!("c{index:04}"), summary(index));
         }
         db.upsert_cluster_summary_rows(&rows).unwrap();
-        db.upsert_cluster_summary_rows(&summaries([("c0001", 77)]))
-            .unwrap();
+        db.upsert_cluster_summary_rows(&summaries([("c0001", 77)])).unwrap();
 
         assert_eq!(db.count_cluster_summaries().unwrap(), 1000);
         let all = db.get_all_cluster_summary(None).unwrap();
@@ -714,26 +657,17 @@ pub(in crate::ml_db) mod tests {
         );
 
         let first_page = db.get_cluster_summary_page(None, 2).unwrap();
-        let ids = |page: &[ClusterCentroidRow]| -> Vec<String> {
-            page.iter().map(|row| row.cluster_id.clone()).collect()
-        };
+        let ids =
+            |page: &[ClusterCentroidRow]| -> Vec<String> { page.iter().map(|row| row.cluster_id.clone()).collect() };
         assert_eq!(ids(&first_page), strings(["c0999", "c0998"]));
         assert_eq!(first_page[0].avg, encode_evector(&[999.0]));
         let next_page = db.get_cluster_summary_page(Some("c0998"), 2).unwrap();
         assert_eq!(ids(&next_page), strings(["c0997", "c0996"]));
-        assert!(
-            db.get_cluster_summary_page(Some("c0000"), 2)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(db.get_cluster_summary_page(Some("c0000"), 2).unwrap().is_empty());
 
         db.delete_cluster_summary_row("c0999").unwrap();
         assert_eq!(db.count_cluster_summaries().unwrap(), 999);
-        assert!(
-            !db.get_all_cluster_summary(None)
-                .unwrap()
-                .contains_key("c0999")
-        );
+        assert!(!db.get_all_cluster_summary(None).unwrap().contains_key("c0999"));
     }
 
     #[test]
@@ -752,42 +686,28 @@ pub(in crate::ml_db) mod tests {
     #[test]
     fn face_clusters_and_summaries_are_written_in_one_transaction() {
         let (directory, db) = open();
-        db.update_face_clusters_and_summaries(
-            &map([("1_0", "c1"), ("2_0", "c1")]),
-            &summaries([("c1", 2)]),
-        )
-        .unwrap();
+        db.update_face_clusters_and_summaries(&map([("1_0", "c1"), ("2_0", "c1")]), &summaries([("c1", 2)]))
+            .unwrap();
         deny_cluster_summary_inserts_after(&directory.path().join("ente.ml.db"), 1);
 
         assert!(
-            db.update_face_clusters_and_summaries(
-                &map([("2_0", "c2"), ("3_0", "c2")]),
-                &summaries([("c2", 2)]),
-            )
-            .is_err()
+            db.update_face_clusters_and_summaries(&map([("2_0", "c2"), ("3_0", "c2")]), &summaries([("c2", 2)]),)
+                .is_err()
         );
         assert_eq!(
-            db.get_face_ids_to_cluster_ids(&strings(["1_0", "2_0", "3_0"]))
-                .unwrap(),
+            db.get_face_ids_to_cluster_ids(&strings(["1_0", "2_0", "3_0"])).unwrap(),
             HashMap::from([
                 ("1_0".to_string(), Some("c1".to_string())),
                 ("2_0".to_string(), Some("c1".to_string())),
             ])
         );
-        assert_eq!(
-            db.get_all_cluster_summary(None).unwrap(),
-            summaries([("c1", 2)])
-        );
+        assert_eq!(db.get_all_cluster_summary(None).unwrap(), summaries([("c1", 2)]));
     }
 
     #[test]
     fn cluster_centroid_vector_ids() {
         let (_directory, db) = seeded();
-        assert!(
-            db.get_cluster_centroid_vector_id_map(&[], true)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(db.get_cluster_centroid_vector_id_map(&[], true).unwrap().is_empty());
         let created = db
             .get_cluster_centroid_vector_id_map(&strings(["c2", "c3", "c2"]), true)
             .unwrap();
@@ -818,9 +738,7 @@ pub(in crate::ml_db) mod tests {
             }
         }
         db.update_face_id_to_cluster_id(&mapping).unwrap();
-        let clusters = db
-            .get_clusters_for_memory_lane(&set(["c29", "c27"]))
-            .unwrap();
+        let clusters = db.get_clusters_for_memory_lane(&set(["c29", "c27"])).unwrap();
         assert_eq!(clusters.len(), 20);
         assert!(!clusters.contains("c29"));
         assert!(!clusters.contains("c27"));

@@ -4,9 +4,7 @@ use std::ops::Range;
 
 use super::fill::decode_centroid;
 use super::{CLUSTER_CENTROID_DIMENSIONS, Error, MlStore, Result};
-use crate::face_clustering::{
-    ClusterMean, Face, IncrementalFace, cluster_incrementally, new_cluster_id, recluster,
-};
+use crate::face_clustering::{ClusterMean, Face, IncrementalFace, cluster_incrementally, new_cluster_id, recluster};
 use crate::ml_db::vector_encoding::{decode_evector, encode_evector};
 use crate::ml_db::{ClusterSummary, try_file_id_from_face_id};
 
@@ -52,10 +50,7 @@ impl FaceClusteringRun {
         while let Some(offset) = self.next_offset {
             let end = (offset + self.bucket_size).min(self.faces.len());
             self.next_offset = (end < self.faces.len()).then_some(offset + self.bucket_step);
-            if self.faces[offset..end]
-                .iter()
-                .any(|face| face.cluster_id.is_none())
-            {
+            if self.faces[offset..end].iter().any(|face| face.cluster_id.is_none()) {
                 return Some(offset..end);
             }
         }
@@ -74,18 +69,13 @@ impl FaceClusteringRun {
 impl MlStore {
     pub(crate) fn has_faces_to_cluster(&self, file_ids: &HashSet<i64>) -> Result<bool> {
         let mut found = false;
-        self.db
-            .for_each_unclustered_face_embedding(|file_id, embedding| {
-                found = found
-                    || (file_ids.contains(&file_id) && clusterable_embedding(embedding).is_some());
-            })?;
+        self.db.for_each_unclustered_face_embedding(|file_id, embedding| {
+            found = found || (file_ids.contains(&file_id) && clusterable_embedding(embedding).is_some());
+        })?;
         Ok(found)
     }
 
-    pub fn start_face_clustering(
-        &self,
-        mut request: FaceClusteringRequest,
-    ) -> Result<FaceClusteringRun> {
+    pub fn start_face_clustering(&self, mut request: FaceClusteringRequest) -> Result<FaceClusteringRun> {
         check_distance_threshold(request.distance_threshold)?;
         let mut faces = Vec::new();
         let mut missing_files = HashSet::new();
@@ -95,15 +85,11 @@ impl MlStore {
                 missing_files.insert(face.file_id);
                 continue;
             };
-            let Some(embedding) = face.embedding.filter(|embedding| is_clusterable(embedding))
-            else {
+            let Some(embedding) = face.embedding.filter(|embedding| is_clusterable(embedding)) else {
                 invalid_faces += 1;
                 continue;
             };
-            let rejected_cluster_ids = request
-                .rejected_cluster_ids
-                .remove(&face.face_id)
-                .unwrap_or_default();
+            let rejected_cluster_ids = request.rejected_cluster_ids.remove(&face.face_id).unwrap_or_default();
             faces.push(IncrementalFace {
                 face: Face {
                     face_id: face.face_id,
@@ -116,14 +102,10 @@ impl MlStore {
             });
         }
         let missing_files: Vec<i64> = missing_files.into_iter().collect();
-        self.db
-            .delete_unclustered_face_index_for_files(&missing_files)?;
+        self.db.delete_unclustered_face_index_for_files(&missing_files)?;
         faces.sort_by_key(|face| Reverse(face.face.creation_time));
 
-        let unclustered_faces = faces
-            .iter()
-            .filter(|face| face.cluster_id.is_none())
-            .count();
+        let unclustered_faces = faces.iter().filter(|face| face.cluster_id.is_none()).count();
         let cluster_means = if unclustered_faces == 0 {
             HashMap::new()
         } else {
@@ -145,10 +127,7 @@ impl MlStore {
         })
     }
 
-    pub fn cluster_next_bucket(
-        &self,
-        run: &mut FaceClusteringRun,
-    ) -> Result<Option<ClusteredBucket>> {
+    pub fn cluster_next_bucket(&self, run: &mut FaceClusteringRun) -> Result<Option<ClusteredBucket>> {
         let Some(bucket) = run.next_bucket() else {
             return Ok(None);
         };
@@ -157,8 +136,7 @@ impl MlStore {
             run.distance_threshold,
             &run.cluster_means,
         );
-        let written =
-            self.assign_face_clusters(&clustering.assignments, &summaries(&clustering.means));
+        let written = self.assign_face_clusters(&clustering.assignments, &summaries(&clustering.means));
         if let Ok(()) | Err(Error::Index(_)) = written {
             run.record(bucket.clone(), &clustering.assignments);
             run.cluster_means.extend(clustering.means);
@@ -232,8 +210,7 @@ fn check_distance_threshold(distance_threshold: f64) -> Result<()> {
 }
 
 pub(super) fn is_clusterable(embedding: &[f32]) -> bool {
-    embedding.len() == CLUSTER_CENTROID_DIMENSIONS
-        && embedding.iter().all(|value| value.is_finite())
+    embedding.len() == CLUSTER_CENTROID_DIMENSIONS && embedding.iter().all(|value| value.is_finite())
 }
 
 pub(super) fn clusterable_embedding(embedding: &[u8]) -> Option<Vec<f32>> {
@@ -265,19 +242,14 @@ mod tests {
     use super::{ClusteredBucket, FaceClusteringPlan, FaceClusteringRequest, FaceClusteringRun};
     use crate::ml_db::ClusterSummary;
     use crate::ml_db::vector_encoding::encode_evector;
-    use crate::ml_store::tests::{
-        assert_direction, assign, embedding, face, index_path, meta, open, seed, summary_of,
-    };
+    use crate::ml_store::tests::{assert_direction, assign, embedding, face, index_path, meta, open, seed, summary_of};
     use crate::ml_store::{Error, Index, MlStore};
 
     const THRESHOLD: f64 = 0.24;
 
     fn request(file_ids: impl IntoIterator<Item = i64>) -> FaceClusteringRequest {
         FaceClusteringRequest {
-            file_creation_times: file_ids
-                .into_iter()
-                .map(|file_id| (file_id, file_id))
-                .collect(),
+            file_creation_times: file_ids.into_iter().map(|file_id| (file_id, file_id)).collect(),
             rejected_cluster_ids: HashMap::new(),
             distance_threshold: THRESHOLD,
         }
@@ -307,29 +279,20 @@ mod tests {
     }
 
     fn face_ids(file_ids: impl IntoIterator<Item = i64>) -> Vec<String> {
-        let mut face_ids: Vec<String> = file_ids
-            .into_iter()
-            .map(|file_id| format!("{file_id}_0"))
-            .collect();
+        let mut face_ids: Vec<String> = file_ids.into_iter().map(|file_id| format!("{file_id}_0")).collect();
         face_ids.sort();
         face_ids
     }
 
     fn cluster_of(store: &MlStore, file_id: i64) -> Option<String> {
-        store
-            .db()
-            .get_cluster_id_for_face_id(&format!("{file_id}_0"))
-            .unwrap()
+        store.db().get_cluster_id_for_face_id(&format!("{file_id}_0")).unwrap()
     }
 
     #[test]
     fn new_faces_are_clustered_and_written_with_summaries_and_centroids() {
         let (_directory, store) = open();
         store.fill_cluster_centroid_index(false).unwrap();
-        seed(
-            &store,
-            &[(1, 0.0), (2, 2.0), (3, 0.0), (4, 90.0), (5, 92.0)],
-        );
+        seed(&store, &[(1, 0.0), (2, 2.0), (3, 0.0), (4, 90.0), (5, 92.0)]);
 
         let mut run = store.start_face_clustering(request(1..=5)).unwrap();
         assert_eq!(
@@ -412,13 +375,7 @@ mod tests {
         );
         run_to_end(&store, &mut run);
 
-        assert!(
-            store
-                .db()
-                .get_faces_for_given_file_id(2)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(store.db().get_faces_for_given_file_id(2).unwrap().is_empty());
         assert_eq!(cluster_of(&store, 1).as_deref(), Some("p"));
         assert_eq!(cluster_of(&store, 3), None);
         assert_eq!(cluster_of(&store, 5), None);
@@ -441,10 +398,7 @@ mod tests {
     #[test]
     fn overlapping_buckets_continue_from_faces_clustered_in_earlier_buckets() {
         let (_directory, store) = open();
-        seed(
-            &store,
-            &(1..=7).map(|file_id| (file_id, 0.0)).collect::<Vec<_>>(),
-        );
+        seed(&store, &(1..=7).map(|file_id| (file_id, 0.0)).collect::<Vec<_>>());
         let mut run = store.start_face_clustering(request(1..=7)).unwrap();
         run.bucket_size = 4;
         run.bucket_step = 3;
@@ -462,10 +416,7 @@ mod tests {
     #[test]
     fn fully_clustered_buckets_are_skipped() {
         let (_directory, store) = open();
-        seed(
-            &store,
-            &(1..=7).map(|file_id| (file_id, 0.0)).collect::<Vec<_>>(),
-        );
+        seed(&store, &(1..=7).map(|file_id| (file_id, 0.0)).collect::<Vec<_>>());
         assign(&store, &[(7, "p"), (6, "p"), (5, "p"), (4, "p")]);
         let mut run = store.start_face_clustering(request(1..=7)).unwrap();
         run.bucket_size = 4;
@@ -486,53 +437,32 @@ mod tests {
     fn buckets_committed_despite_a_failed_centroid_write_are_kept() {
         let (directory, store) = open();
         fs::create_dir(index_path(&directory, Index::ClusterCentroid)).unwrap();
-        store
-            .db()
-            .set_meta("cluster_centroid.fill", "filled")
-            .unwrap();
-        seed(
-            &store,
-            &(1..=7).map(|file_id| (file_id, 0.0)).collect::<Vec<_>>(),
-        );
+        store.db().set_meta("cluster_centroid.fill", "filled").unwrap();
+        seed(&store, &(1..=7).map(|file_id| (file_id, 0.0)).collect::<Vec<_>>());
         let mut run = store.start_face_clustering(request(1..=7)).unwrap();
         run.bucket_size = 4;
         run.bucket_step = 3;
 
-        assert!(matches!(
-            store.cluster_next_bucket(&mut run),
-            Err(Error::Index(_))
-        ));
+        assert!(matches!(store.cluster_next_bucket(&mut run), Err(Error::Index(_))));
         assert_eq!(meta(&store, "cluster_centroid.fill"), None);
         run_to_end(&store, &mut run);
         assert_eq!(groups(&store), [face_ids(1..=7)]);
     }
 
     fn times(file_ids: impl IntoIterator<Item = i64>) -> HashMap<i64, i64> {
-        file_ids
-            .into_iter()
-            .map(|file_id| (file_id, file_id))
-            .collect()
+        file_ids.into_iter().map(|file_id| (file_id, file_id)).collect()
     }
 
     fn face_id_list(file_ids: impl IntoIterator<Item = i64>) -> Vec<String> {
-        file_ids
-            .into_iter()
-            .map(|file_id| format!("{file_id}_0"))
-            .collect()
+        file_ids.into_iter().map(|file_id| format!("{file_id}_0")).collect()
     }
 
     #[test]
     fn reclustering_moves_the_given_faces_into_new_clusters() {
         let (_directory, store) = open();
         store.fill_cluster_centroid_index(false).unwrap();
-        seed(
-            &store,
-            &[(1, 0.0), (2, 2.0), (3, 0.0), (4, 90.0), (5, 92.0), (6, 0.0)],
-        );
-        assign(
-            &store,
-            &[(1, "p"), (2, "p"), (3, "p"), (4, "p"), (5, "p"), (6, "p")],
-        );
+        seed(&store, &[(1, 0.0), (2, 2.0), (3, 0.0), (4, 90.0), (5, 92.0), (6, 0.0)]);
+        assign(&store, &[(1, "p"), (2, "p"), (3, "p"), (4, "p"), (5, "p"), (6, "p")]);
 
         let assignments = store
             .recluster_faces(&face_id_list(1..=5), &times(1..=4), THRESHOLD)
@@ -540,10 +470,7 @@ mod tests {
 
         assert_eq!(assignments.len(), 5);
         assert!(assignments.values().all(|cluster_id| cluster_id != "p"));
-        assert_eq!(
-            groups(&store),
-            [face_ids([1, 2, 3]), face_ids([4, 5]), face_ids([6])]
-        );
+        assert_eq!(groups(&store), [face_ids([1, 2, 3]), face_ids([4, 5]), face_ids([6])]);
         for (file_id, members) in [(1, 3), (4, 2)] {
             let cluster_id = cluster_of(&store, file_id).unwrap();
             assert_eq!(assignments[&format!("{file_id}_0")], cluster_id);
@@ -571,10 +498,7 @@ mod tests {
         let mut moved: Vec<&String> = assignments.keys().collect();
         moved.sort();
         assert_eq!(moved, face_ids(1..=4).iter().collect::<Vec<_>>());
-        assert_eq!(
-            groups(&store),
-            [face_ids([1, 2]), face_ids([3]), face_ids([4])]
-        );
+        assert_eq!(groups(&store), [face_ids([1, 2]), face_ids([3]), face_ids([4])]);
         assert!(store.db().get_face_ids_for_cluster("p").unwrap().is_empty());
         for file_id in [3, 4] {
             let cluster_id = cluster_of(&store, file_id).unwrap();
@@ -599,10 +523,7 @@ mod tests {
     fn reclustering_keeps_its_assignments_when_the_centroid_write_fails() {
         let (directory, store) = open();
         fs::create_dir(index_path(&directory, Index::ClusterCentroid)).unwrap();
-        store
-            .db()
-            .set_meta("cluster_centroid.fill", "filled")
-            .unwrap();
+        store.db().set_meta("cluster_centroid.fill", "filled").unwrap();
         seed(&store, &[(1, 0.0), (2, 0.0)]);
 
         let assignments = store

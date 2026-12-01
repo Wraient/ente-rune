@@ -19,9 +19,7 @@ use crate::ml_db::MlDb;
 
 pub use clip_scan::{ClipQuery, ClipSimilarity};
 pub use cluster_averages::MeanSuggestion;
-pub use clustering::{
-    ClusteredBucket, FaceClusteringPlan, FaceClusteringRequest, FaceClusteringRun,
-};
+pub use clustering::{ClusteredBucket, FaceClusteringPlan, FaceClusteringRequest, FaceClusteringRun};
 pub use ente_vecdb::{KeyMatches, Match, SearchParams, Stats};
 pub use face_distances::{FaceDistance, MedianQuery, MedianSuggestion, PersonFaces};
 pub use fill::{FillOutcome, FillReport};
@@ -74,8 +72,7 @@ impl MlStore {
         Ok(Self {
             db,
             locks: lock::for_database(db_path),
-            indexes: Index::ALL
-                .map(|index| index::Slot::new(index, db_path, &db_stem, index_key.clone())),
+            indexes: Index::ALL.map(|index| index::Slot::new(index, db_path, &db_stem, index_key.clone())),
         })
     }
 
@@ -114,12 +111,7 @@ impl MlStore {
         self.read_index(index, |vecdb| vecdb.search(query, params))
     }
 
-    pub fn bulk_search(
-        &self,
-        index: Index,
-        queries: &[Vec<f32>],
-        params: &SearchParams,
-    ) -> Result<Vec<Vec<Match>>> {
+    pub fn bulk_search(&self, index: Index, queries: &[Vec<f32>], params: &SearchParams) -> Result<Vec<Vec<Match>>> {
         self.read_index(index, |vecdb| vecdb.bulk_search(queries, params))
     }
 
@@ -150,10 +142,7 @@ impl MlStore {
     }
 
     fn lock_mutations(&self) -> MutexGuard<'_, ()> {
-        self.locks
-            .mutations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.locks.mutations.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn lock_fill(&self, index: Index) -> MutexGuard<'_, ()> {
@@ -162,11 +151,7 @@ impl MlStore {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn with_index<T>(
-        &self,
-        index: Index,
-        operation: impl Fn(&VecDb) -> IndexResult<T>,
-    ) -> Result<T> {
+    fn with_index<T>(&self, index: Index, operation: impl Fn(&VecDb) -> IndexResult<T>) -> Result<T> {
         self.indexes[index.position()].with_open(&self.db, operation)
     }
 
@@ -179,11 +164,7 @@ impl MlStore {
         slot.reopen(&self.db)
     }
 
-    fn read_index<T>(
-        &self,
-        index: Index,
-        operation: impl Fn(&VecDb) -> IndexResult<T>,
-    ) -> Result<T> {
+    fn read_index<T>(&self, index: Index, operation: impl Fn(&VecDb) -> IndexResult<T>) -> Result<T> {
         let slot = &self.indexes[index.position()];
         if let Some(outcome) = slot.with_open_handle(&operation) {
             return outcome;
@@ -232,9 +213,7 @@ mod tests {
     }
 
     pub(super) fn index_path(directory: &TempDir, index: Index) -> PathBuf {
-        directory
-            .path()
-            .join(format!("ente.ml.vecdb.{}", index.name()))
+        directory.path().join(format!("ente.ml.vecdb.{}", index.name()))
     }
 
     pub(super) fn one_hot(dims: usize, hot: usize) -> Vec<f32> {
@@ -294,10 +273,7 @@ mod tests {
     }
 
     pub(super) fn seed(store: &MlStore, faces: &[(i64, f64)]) {
-        let rows: Vec<FaceRow> = faces
-            .iter()
-            .map(|&(file_id, degrees)| face(file_id, degrees))
-            .collect();
+        let rows: Vec<FaceRow> = faces.iter().map(|&(file_id, degrees)| face(file_id, degrees)).collect();
         store.db().bulk_insert_faces(&rows).unwrap();
     }
 
@@ -306,10 +282,7 @@ mod tests {
             .iter()
             .map(|&(file_id, cluster_id)| (format!("{file_id}_0"), cluster_id.to_string()))
             .collect();
-        store
-            .db()
-            .update_face_id_to_cluster_id(&assignments)
-            .unwrap();
+        store.db().update_face_id_to_cluster_id(&assignments).unwrap();
     }
 
     pub(super) fn summary_of(store: &MlStore, cluster_id: &str) -> (Vec<f64>, i64) {
@@ -360,10 +333,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    pub(super) fn degrade_clip_index_through_a_failed_compaction(
-        directory: &TempDir,
-        store: &MlStore,
-    ) {
+    pub(super) fn degrade_clip_index_through_a_failed_compaction(directory: &TempDir, store: &MlStore) {
         store.put_clip(&clips(0..70)).unwrap();
         let log = index_path(directory, Index::Clip);
         fs::remove_file(&log).unwrap();
@@ -403,18 +373,12 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert!(
-            names.iter().all(|name| name.starts_with(DB_FILE)),
-            "{names:?}"
-        );
+        assert!(names.iter().all(|name| name.starts_with(DB_FILE)), "{names:?}");
         for index in Index::ALL {
             assert!(!index_path(&directory, index).exists());
         }
         assert_eq!(store.fill_state(Index::Clip).unwrap(), FillState::Stale);
-        assert_eq!(
-            store.fill_state(Index::ClusterCentroid).unwrap(),
-            FillState::Stale
-        );
+        assert_eq!(store.fill_state(Index::ClusterCentroid).unwrap(), FillState::Stale);
     }
 
     #[test]
@@ -473,12 +437,7 @@ mod tests {
         writer.fill_clip_index(false).unwrap();
         writer.put_clip(&clips([1])).unwrap();
         assert!(contains_reader.contains(Index::Clip, "1").unwrap());
-        assert!(
-            vector_reader
-                .get_vector(Index::Clip, "1")
-                .unwrap()
-                .is_some()
-        );
+        assert!(vector_reader.get_vector(Index::Clip, "1").unwrap().is_some());
 
         writer.clear_all().unwrap();
         writer.put_clip(&clips([2])).unwrap();
@@ -488,12 +447,7 @@ mod tests {
         let vector = vector_reader.get_vector(Index::Clip, "2").unwrap().unwrap();
         assert_eq!(hot_position(&vector), Some(2));
         assert!(!contains_reader.contains(Index::Clip, "1").unwrap());
-        assert!(
-            vector_reader
-                .get_vector(Index::Clip, "1")
-                .unwrap()
-                .is_none()
-        );
+        assert!(vector_reader.get_vector(Index::Clip, "1").unwrap().is_none());
     }
 
     #[test]
@@ -583,10 +537,7 @@ mod tests {
             })
             .unwrap();
         assert!(found);
-        assert_eq!(
-            *lock_free_per_invocation.borrow(),
-            [true, true, false, false]
-        );
+        assert_eq!(*lock_free_per_invocation.borrow(), [true, true, false, false]);
     }
 
     #[test]

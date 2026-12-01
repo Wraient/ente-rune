@@ -28,8 +28,7 @@ impl LocalDate {
         let days = days_since_epoch + DAYS_FROM_ERA_START_TO_UNIX_EPOCH;
         let era = days.div_euclid(DAYS_PER_ERA);
         let day_of_era = days.rem_euclid(DAYS_PER_ERA);
-        let year_of_era =
-            (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+        let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
         let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
         let shifted_month = (5 * day_of_year + 2) / 153;
         let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
@@ -91,19 +90,13 @@ pub(super) struct Anniversary {
     pub(super) years_ago: i32,
 }
 
-pub(super) fn upcoming_anniversary(
-    date: LocalDate,
-    today: LocalDate,
-    window_days: i64,
-) -> Option<Anniversary> {
+pub(super) fn upcoming_anniversary(date: LocalDate, today: LocalDate, window_days: i64) -> Option<Anniversary> {
     [today.year, today.year + 1].into_iter().find_map(|year| {
         let days_from_today = today.days_until(LocalDate::new(year, date.month, date.day));
-        (0..window_days)
-            .contains(&days_from_today)
-            .then_some(Anniversary {
-                days_from_today,
-                years_ago: year - date.year,
-            })
+        (0..window_days).contains(&days_from_today).then_some(Anniversary {
+            days_from_today,
+            years_ago: year - date.year,
+        })
     })
 }
 

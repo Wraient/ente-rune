@@ -50,9 +50,7 @@ impl MemoryBoundary {
     fn compare_to(self, period: Period) -> Ordering {
         match self {
             Self::Timestamp(timestamp) => timestamp.cmp(&period.now),
-            Self::CalendarDate(date) => {
-                (date.days_since_epoch() * MICROS_PER_DAY).cmp(&period.local_now())
-            }
+            Self::CalendarDate(date) => (date.days_since_epoch() * MICROS_PER_DAY).cmp(&period.local_now()),
         }
     }
 }
@@ -314,8 +312,7 @@ impl Memory {
     }
 
     pub(super) fn is_shown_at(&self, period: Period) -> bool {
-        self.first_date_to_show.compare_to(period).is_le()
-            && self.last_date_to_show.compare_to(period).is_ge()
+        self.first_date_to_show.compare_to(period).is_le() && self.last_date_to_show.compare_to(period).is_ge()
     }
 }
 

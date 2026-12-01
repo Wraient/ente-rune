@@ -21,11 +21,7 @@ pub(super) fn trip_name(
     let foreign: Vec<Placed> = points
         .iter()
         .copied()
-        .filter(|point| {
-            point
-                .country
-                .is_some_and(|country| !home_countries.contains(&country))
-        })
+        .filter(|point| point.country.is_some_and(|country| !home_countries.contains(&country)))
         .collect();
     let points: &[Placed] = if foreign.len() * 2 > points.len() {
         &foreign
@@ -53,8 +49,7 @@ pub(super) fn trip_name(
     if top.photos * 2 > points.len() {
         return Some(top.name.to_owned());
     }
-    let pair_covers_trip = significant.len() == 2
-        && (significant[0].photos + significant[1].photos) * 2 > points.len();
+    let pair_covers_trip = significant.len() == 2 && (significant[0].photos + significant[1].photos) * 2 > points.len();
     if !pair_covers_trip && let Some(country) = foreign_country {
         return Some(country);
     }
@@ -67,11 +62,7 @@ pub(super) fn trip_name(
 fn spread_km(cities: &[&CityPhotos]) -> f64 {
     cities
         .iter()
-        .flat_map(|city| {
-            cities
-                .iter()
-                .map(|other| city.location.distance_km(other.location))
-        })
+        .flat_map(|city| cities.iter().map(|other| city.location.distance_km(other.location)))
         .fold(0.0, f64::max)
 }
 
