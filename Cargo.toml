@@ -13,7 +13,6 @@ edition = "2024"
 # Rune's pinned toolchain (rune/rust-toolchain.toml); CI builds with 1.100.0.
 rust-version = "1.99"
 license = "AGPL-3.0-only"
-repository = "https://github.com/Wraient/ente-rune"
 publish = false
 
 # Keep alphabetized. Every anomalyco/rune line uses the same rev (scripts/check_rune_pins.py).

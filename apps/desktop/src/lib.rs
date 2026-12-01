@@ -41,12 +41,12 @@ pub struct State {
     pub section: Section,
 }
 
-/// Scenes for `--snap <png> --scene <name>`; `--theme light|dark` picks the appearance.
-const SCENES: &[(&str, fn(&mut State))] =
-    &[("timeline", |s| s.section = Section::Photos), ("albums", |s| s.section = Section::Albums)];
-
 pub fn spec() -> AppSpec<State> {
-    AppSpec { scenes: SCENES, ..AppSpec::new("Ente Photos", space::WINDOW, State::default, view) }
+    AppSpec {
+        // `--snap <png> --scene <name>`; `--theme light|dark` picks the appearance.
+        scenes: &[("timeline", |s| s.section = Section::Photos), ("albums", |s| s.section = Section::Albums)],
+        ..AppSpec::new("Ente Photos", space::WINDOW, State::default, view)
+    }
 }
 
 pub fn run() {
@@ -67,11 +67,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn rail(s: &State, p: &Palette) -> El {
-    let top = col()
-        .items_center()
-        .gap(space::RAIL_GAP)
-        .child(rail_button(Section::Photos, s, p))
-        .child(rail_button(Section::Albums, s, p));
+    let top = col().items_center().gap(space::RAIL_GAP).child(rail_button(Section::Photos, s, p)).child(rail_button(
+        Section::Albums,
+        s,
+        p,
+    ));
     col()
         .key("rail")
         .role("navigation")
