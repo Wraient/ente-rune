@@ -1,0 +1,48 @@
+#!/bin/sh
+# Fast push gate (seconds, no compile): the mechanical checks CI's `guardrails` job and fmt run.
+# The full loop is scripts/pre-pr.sh (AGENTS.md "Pre-PR loop"). Enable once per clone:
+#   git config core.hooksPath .githooks
+# Checks every pushed commit, not the checked-out tree: HEAD in place (it must be clean), any other
+# pushed commit in a throwaway detached worktree.
+set -eu
+top=$(git rev-parse --show-toplevel)
+head=$(git rev-parse HEAD)
+
+# Called as `check dir || failed=1`, where set -e is off: every step must fail explicitly.
+check() (
+  cd "$1" || exit 1
+  scripts/guardrails.sh || exit 1
+  cargo fmt --all --check || { echo "pre-push: run 'cargo fmt --all'" >&2; exit 1; }
+)
+
+tmp=
+cleanup() {
+  if [ -n "$tmp" ]; then
+    git -C "$top" worktree remove --force "$tmp/wt" 2>/dev/null || true
+    rm -rf "$tmp"
+  fi
+}
+trap cleanup EXIT
+
+failed=0
+# stdin: <local ref> <local sha> <remote ref> <remote sha>, one line per pushed ref (githooks(5)).
+while read -r _local_ref local_sha _remote_ref _remote_sha; do
+  case "$local_sha" in *[!0]*) ;; *) continue ;; esac # all zeros: a branch deletion, nothing to check
+  if [ "$local_sha" = "$head" ]; then
+    if ! git -C "$top" diff --quiet || ! git -C "$top" diff --cached --quiet; then
+      echo "pre-push: uncommitted changes; commit or stash so the checks see what you push" >&2
+      exit 1
+    fi
+    echo "pre-push: checking HEAD ${local_sha%"${local_sha#???????????}"}" >&2
+    check "$top" || failed=1
+  else
+    echo "pre-push: checking ${local_sha%"${local_sha#???????????}"} in a temporary worktree" >&2
+    cleanup
+    tmp=$(mktemp -d)
+    git -C "$top" worktree add -q --detach "$tmp/wt" "$local_sha"
+    check "$tmp/wt" || failed=1
+    cleanup
+    tmp=
+  fi
+done
+exit "$failed"

@@ -66,5 +66,7 @@ line in the same PR that fixes it: the list only grows from real escapes.
     reviews flag base-PR code, route it to the base PR (or a tracking issue).
 22. **Docs and code agree** (design docs, README "Verification", ledger). *(#4 thumbnails.md)*
 23. **Scripts fail loudly.** Under `set -e`, a failing command inside `$(…)`/pipes is easy to lose,
-    and `test && cmd` as a loop's last statement returns failure on a normal skip. Check every external
-    command's status and test the failure path (bad ref, missing dir, signed-out tool). *(#12 pre-pr.sh)*
+    and `test && cmd` as a loop's last statement returns failure on a normal skip, and `f || x` turns `set -e` off inside `f`. Check every external
+    command's status and test the failure path (bad ref, missing dir, signed-out tool). *(#12 pre-pr.sh, #15 pre-push)*
+24. **The loop ran on the commit you push.** `scripts/pre-pr.sh` exited 0 on exactly this HEAD, with a
+    clean tree; a fix after the last pass means another pass. *(#4 pushed an 830-line file past guardrails)*
