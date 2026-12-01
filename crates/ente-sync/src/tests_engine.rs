@@ -145,3 +145,47 @@ fn drain_events_reads_generation_while_holding_event_queue_lock() {
         "gen-2 thumbnail pushed before queue lock acquisition must not be dropped as stale: {drained:?}"
     );
 }
+
+#[test]
+fn failed_request_thumbnails_send_preserves_current_generation() {
+    let (commands, _rx) = mpsc::channel(1);
+    let events = test_events();
+    events.push(Event::ThumbnailReady {
+        id: 7,
+        generation: 1,
+        jpeg: vec![1],
+    });
+    let engine = Engine {
+        commands,
+        events,
+        generation: Arc::new(AtomicU64::new(1)),
+        stop: None,
+        thread: None,
+    };
+    engine
+        .send(Command::Sync)
+        .expect("first command fills capacity-1 queue");
+    assert!(
+        engine
+            .send(Command::RequestThumbnails {
+                ids: vec![8],
+                priority: 1,
+                generation: 2,
+            })
+            .is_err(),
+        "queue is full"
+    );
+    assert_eq!(engine.generation.load(Ordering::Acquire), 1);
+    let drained = engine.drain_events();
+    assert!(
+        matches!(
+            drained.as_slice(),
+            [Event::ThumbnailReady {
+                id: 7,
+                generation: 1,
+                ..
+            }]
+        ),
+        "failed RequestThumbnails(2) must not drop gen-1 answers: {drained:?}"
+    );
+}
