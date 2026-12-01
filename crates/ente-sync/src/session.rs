@@ -51,7 +51,7 @@ pub struct Vault {
 }
 
 fn hex(text: &str) -> String {
-    text.bytes().map(|b| format!("{b:02x}")).collect()
+    hex_bytes(text.as_bytes())
 }
 
 impl Vault {
@@ -127,7 +127,9 @@ impl Vault {
             .max()
             .unwrap_or(0)
             + 1;
-        private_write(&self.counter_path(), next.to_string().as_bytes())?;
+        // Durable before the keyring can hold this generation: a counter rolled back by a
+        // power loss would let an older record outrank the newest save.
+        durable_write(&self.counter_path(), next.to_string().as_bytes())?;
         Ok(next)
     }
 
@@ -230,14 +232,7 @@ impl Vault {
 
     /// Durable record that a logout started; written before any credential is removed.
     pub fn mark_signed_out(&self) -> Result<()> {
-        let path = self.tombstone();
-        private_write(&path, b"")?;
-        // Persist the rename itself. Windows has no directory fsync; NTFS journals the rename.
-        #[cfg(unix)]
-        if let Some(dir) = path.parent() {
-            fs::File::open(dir)?.sync_all()?;
-        }
-        Ok(())
+        durable_write(&self.tombstone(), b"")
     }
 
     /// False when the OS keyring could not be opened: clearing then cannot confirm that a
@@ -262,8 +257,12 @@ impl Vault {
             // The previous fallback survives until its replacement is durable.
             match entry.set_password(text) {
                 Ok(()) => {
-                    if self.fallback.exists() {
-                        fs::remove_file(&self.fallback)?;
+                    if self.fallback.exists()
+                        && let Err(e) = fs::remove_file(&self.fallback)
+                    {
+                        // All or nothing: a failed save must not resume at the next start.
+                        let _ = entry.delete_credential();
+                        return Err(anyhow::Error::from(e).context("remove the previous plaintext session"));
                     }
                     return Ok(CredentialStorage::Keyring);
                 }
@@ -275,6 +274,10 @@ impl Vault {
         // window's session storage (web/packages/base/session-storage.ts,
         // saveMasterKeyInSessionAndSafeStore), credentials stay in memory unless the user opted in.
         if !self.allow_fallback {
+            // A plaintext session from when the user had opted in is superseded: remove it.
+            if self.fallback.exists() {
+                fs::remove_file(&self.fallback)?;
+            }
             return Ok(CredentialStorage::MemoryOnly);
         }
         // Restrictive permissions at creation, never a chmod-after-write window.
@@ -378,8 +381,29 @@ pub fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Separate origins and separate application profiles never share credentials. The
 /// directory is canonical, so every spelling of one profile (relative, `..`, symlinks)
 /// names the one keyring entry that its sign-out record and fallback file belong to.
+/// UTF-8 paths keep their earlier, readable form so saved sessions still resolve; any other
+/// path is hex-encoded losslessly, because a lossy rendering could map two profiles to one.
 fn identity(data_dir: &Path, origin: &str) -> Result<String> {
-    Ok(format!("{origin}:{}", data_dir.canonicalize()?.display()))
+    let dir = data_dir.canonicalize()?;
+    Ok(match dir.to_str() {
+        Some(text) => format!("{origin}:{text}"),
+        None => format!("{origin}:raw:{}", hex_bytes(dir.as_os_str().as_encoded_bytes())),
+    })
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `private_write` plus the directory entry: the rename itself survives a power loss.
+/// Windows has no directory fsync; NTFS journals the rename.
+fn durable_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    private_write(path, bytes)?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// A vault without a keyring whose plaintext fallback holds a session for `user_id`.

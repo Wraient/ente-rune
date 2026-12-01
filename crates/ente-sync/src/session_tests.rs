@@ -315,11 +315,7 @@ fn without_keyring_or_opt_in_the_session_stays_in_memory_and_never_resumes() -> 
     private_write(&vault.fallback, saved(1, 1)?.as_bytes())?;
     assert!(vault.load()?.is_none(), "opted-out vault read the plaintext file");
     assert_eq!(vault.store(&saved(2, 2)?)?, CredentialStorage::MemoryOnly);
-    assert_eq!(
-        fs::read_to_string(&vault.fallback)?,
-        saved(1, 1)?,
-        "memory-only save wrote plaintext"
-    );
+    assert!(!vault.fallback.exists(), "superseded plaintext session left on disk");
     // `save` marks memory-only sessions signed out, so nothing older resumes later.
     vault.mark_signed_out()?;
     let opted_in = Vault::with_entry(None, dir.path(), "https://test.invalid", true);
@@ -431,5 +427,48 @@ fn fallback_files_are_per_origin() -> Result<()> {
         "endpoint B's logout removed endpoint A's session"
     );
     assert!(b.load()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn keyring_save_is_rolled_back_when_the_old_fallback_cannot_be_removed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = mock_vault(dir.path());
+    // A non-empty directory where the fallback file is makes its removal fail.
+    fs::create_dir(&vault.fallback)?;
+    fs::write(vault.fallback.join("x"), b"")?;
+    assert!(vault.store(&saved(1, vault.reserve_generation()?)?).is_err());
+    assert!(
+        matches!(
+            vault.entry.as_ref().unwrap().get_password(),
+            Err(keyring::Error::NoEntry)
+        ),
+        "a failed save left its credential in the keyring"
+    );
+    Ok(())
+}
+
+#[test]
+fn utf8_identity_is_unchanged_and_other_paths_never_collide() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let profile = dir.path().join("profile");
+    fs::create_dir(&profile)?;
+    let canonical = profile.canonicalize()?;
+    assert_eq!(
+        identity(&profile, "https://test.invalid")?,
+        format!("https://test.invalid:{}", canonical.display())
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        // Both names render as the same replacement character under a lossy display.
+        let a = dir.path().join(std::ffi::OsStr::from_bytes(b"p\xff"));
+        let b = dir.path().join(std::ffi::OsStr::from_bytes(b"p\xfe"));
+        fs::create_dir(&a)?;
+        fs::create_dir(&b)?;
+        let (a, b) = (identity(&a, "o")?, identity(&b, "o")?);
+        assert_ne!(a, b);
+        assert!(a.starts_with("o:raw:") && a.ends_with("ff"), "{a}");
+    }
     Ok(())
 }
