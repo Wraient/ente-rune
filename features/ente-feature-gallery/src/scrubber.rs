@@ -208,10 +208,32 @@ mod tests {
         assert_eq!(live.thumb_opacity.get(), ACTIVE);
     }
 
+    /// Drive the runtime until the gallery is quiescent: settled with no animation and no
+    /// armed tile timer for `STABLE` consecutive frames. There are no wall-clock sleeps:
+    /// background decode threads get their time from the frames themselves, so a loaded
+    /// machine settles later but still settles — the virtual budget only trips on a real
+    /// deadlock (no worker progress across thousands of scheduling quanta).
+    fn settle(rt: &mut rune::Runtime<crate::Gallery>) {
+        const STABLE: u32 = 30;
+        const BUDGET: u32 = 30_000;
+        let mut stable = 0;
+        for _ in 0..BUDGET {
+            rt.frame(1.0 / 60.0);
+            if rt.state.settled() && !rt.animating && rt.state.model.tiles.next_wake().is_none() {
+                stable += 1;
+                if stable >= STABLE {
+                    return;
+                }
+            } else {
+                stable = 0;
+            }
+        }
+        panic!("gallery did not settle within {BUDGET} frames");
+    }
+
     #[test]
     fn dragging_scrubber_scrolls_and_loads_tiles_then_back_to_top_returns_home() {
         use rune::{App, AppSpec, Cx, Env};
-        use std::time::Duration;
 
         let spec = AppSpec {
             setup: Some(|g: &mut crate::Gallery, waker| g.start(&waker)),
@@ -236,17 +258,7 @@ mod tests {
             )
         };
         let mut rt = App::new(spec).headless_runtime((1063.0, 623.0), Env::new(true, 1.0));
-        let settle = |rt: &mut rune::Runtime<crate::Gallery>| {
-            for _ in 0..600 {
-                rt.frame(1.0 / 60.0);
-                if rt.state.settled() && !rt.animating {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
         settle(&mut rt);
-        assert!(rt.state.settled());
         let initial_visible = rt.state.model.visible.clone().unwrap();
         assert_eq!(initial_visible.start, 0);
         let initial_painted = rt.state.stats().painted;
@@ -296,19 +308,11 @@ mod tests {
         assert!(checked > 0, "no scrolled tiles to check");
         assert!(rt.state.stats().painted > initial_painted);
 
-        // Press `back-to-top` and let the scroll return to offset 0.
+        // Press `back-to-top` and let the scroll glide return to offset 0.
         let (bx, by) = rt.find("back-to-top").expect("back-to-top mounted");
         rt.pointer_down(bx, by);
         rt.pointer_up(bx, by);
-        for _ in 0..600 {
-            rt.frame(1.0 / 60.0);
-            if rt.state.scroll.at.get()[0] < 1.0 && !rt.animating && rt.state.settled() {
-                break;
-            }
-            if !rt.state.settled() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
+        settle(&mut rt);
 
         assert!(
             rt.state.scroll.at.get()[0] < 1.0,
