@@ -284,8 +284,16 @@ def write_atomic(dest: Path, data: bytes) -> None:
 
 
 def slot_candidates(candidate_ids: list[int], slot_index: int, slot_count: int) -> list[int]:
-    """Picsum IDs a slot may use, in order: disjoint per slot and independent of download timing."""
-    return candidate_ids[slot_index::slot_count]
+    """Picsum IDs a slot may use, in order, independent of download timing.
+
+    The slot's own disjoint stride comes first. If every one of those is missing, the slot falls
+    back to the rest of the shuffled list, rotated by slot index, so no slot can run dry; that rare
+    fallback may repeat another slot's photo, which is harmless for test data.
+    """
+    own = candidate_ids[slot_index::slot_count]
+    rotated = candidate_ids[slot_index:] + candidate_ids[:slot_index]
+    taken = set(own)
+    return own + [pid for pid in rotated if pid not in taken]
 
 
 GENERATED_PATTERNS = ("IMG_*.jpg", "Screenshot_*.png", "VID_*.mp4", "*.part")
@@ -298,6 +306,9 @@ def claim_out_dir(out_dir: Path, seed: int, force: bool) -> bool:
     Filenames come from the seed's plan, so files from another seed (or from an unmarked older
     run) would be reused for the wrong slots or left over beside the new plan.
     """
+    # Any run may change files, so the old manifest stops vouching for them before work starts;
+    # it is rewritten only after the whole library validates again.
+    (out_dir / "manifest.json").unlink(missing_ok=True)
     marker = out_dir / SEED_MARKER
     try:
         recorded: int | None = int(marker.read_text().strip())
@@ -313,9 +324,6 @@ def claim_out_dir(out_dir: Path, seed: int, force: bool) -> bool:
             file=sys.stderr,
         )
         return False
-    # The old manifest describes the deleted files; drop it first so an interrupted run
-    # never leaves a manifest claiming a complete library.
-    (out_dir / "manifest.json").unlink(missing_ok=True)
     for path in generated:
         path.unlink()
     write_atomic(marker, f"{seed}\n".encode())
