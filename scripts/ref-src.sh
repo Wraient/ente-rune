@@ -8,7 +8,12 @@ if [ -z "$p" ]; then
   common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
   cfg="$(dirname "$common")/.cargo/local.toml"
   if [ -f "$cfg" ]; then
-    p=$(sed -n 's/^ENTE_REF_SRC *= *"\(.*\)"/\1/p' "$cfg" | head -n 1)
+    # A real TOML parse (python3 is already required by guardrails), so quoting, indentation and
+    # Cargo's `{ value = "..." }` form all work.
+    p=$(python3 -c 'import sys, tomllib
+v = tomllib.load(open(sys.argv[1], "rb")).get("env", {}).get("ENTE_REF_SRC", "")
+print(v.get("value", "") if isinstance(v, dict) else v)' "$cfg" 2>/dev/null) \
+      || { echo "ref-src: cannot parse $cfg" >&2; exit 1; }
   fi
 fi
 if [ -z "$p" ] || [ ! -d "$p/web" ]; then
