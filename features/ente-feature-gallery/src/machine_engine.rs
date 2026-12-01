@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 
 use ente_store::File;
-use ente_sync::Event as EngineEvent;
 use ente_sync::auth::AuthState;
+use ente_sync::{Event as EngineEvent, Operation};
 
 use super::{
     FailedPhase, FeedState, GalleryEffect, Model, PAGE, Purpose, TileEvent, TileState, refresh_viewport, relayout,
@@ -35,7 +35,6 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
             step_tiles(m, TileEvent::Clear, fx);
             m.items.clear();
             m.feed = FeedState::Failed {
-                operation: "logout",
                 phase: FailedPhase::Logout,
                 message: "could not sign out cleanly; try signing out again".into(),
             };
@@ -50,7 +49,7 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
             }
         }
         EngineEvent::Timeline(files) => timeline(m, files, fx),
-        // Sync skips undecryptable items via `Error { operation: "sync" }` before `SyncDone`;
+        // Sync skips undecryptable items via `Error { operation: Operation::Sync }` before `SyncDone`;
         // still reload the timeline so every readable synced item becomes visible.
         EngineEvent::SyncDone(_)
             if matches!(
@@ -102,25 +101,23 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
                         purpose: Purpose::Cached,
                         ..
                     },
-                    "timeline",
+                    Operation::Timeline,
                 ) => Some(FailedPhase::CachedTimeline),
                 (
                     FeedState::Loading {
                         purpose: Purpose::Synced,
                         ..
                     },
-                    "timeline",
+                    Operation::Timeline,
                 ) => Some(FailedPhase::SyncedTimeline),
-                (FeedState::Syncing, "sync" | "sync worker") => Some(FailedPhase::Sync),
-                (FeedState::Connecting, "engine" | "resume" | "resume replica") => Some(FailedPhase::Connect),
+                (FeedState::Syncing, Operation::Sync | Operation::SyncWorker) => Some(FailedPhase::Sync),
+                (FeedState::Connecting, Operation::Engine | Operation::Resume | Operation::ResumeReplica) => {
+                    Some(FailedPhase::Connect)
+                }
                 _ => None,
             };
             if let Some(phase) = phase {
-                m.feed = FeedState::Failed {
-                    operation,
-                    phase,
-                    message,
-                };
+                m.feed = FeedState::Failed { phase, message };
                 fx.push(GalleryEffect::Rebuild);
             }
         }

@@ -48,6 +48,17 @@ pub enum FailedPhase {
     Logout,
 }
 
+impl FailedPhase {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Connect => "connect",
+            Self::CachedTimeline | Self::SyncedTimeline => "timeline",
+            Self::Sync => "sync",
+            Self::Logout => "logout",
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum FeedState {
     /// Waiting for the engine's first `AuthChanged`.
@@ -65,11 +76,7 @@ pub enum FeedState {
     /// Synced timeline shown (or the fixture library). Nothing in flight.
     Live,
     /// A stage failed; cached items remain shown if any were loaded.
-    Failed {
-        operation: &'static str,
-        phase: FailedPhase,
-        message: String,
-    },
+    Failed { phase: FailedPhase, message: String },
     /// The decode worker pool failed to start; no thumbnails can be decoded.
     DecoderUnavailable(String),
 }

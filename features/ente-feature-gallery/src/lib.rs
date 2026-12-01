@@ -145,7 +145,6 @@ impl Gallery {
     pub fn set_sync_degraded(&mut self, message: impl Into<String>) {
         if !self.model.items.is_empty() {
             self.model.feed = FeedState::Failed {
-                operation: "sync",
                 phase: FailedPhase::Sync,
                 message: message.into(),
             };
@@ -161,14 +160,14 @@ impl Gallery {
             FeedState::SignedOut => Screen::SignedOut,
             FeedState::Connecting => Screen::Starting,
             FeedState::DecoderUnavailable(message) => Screen::Failed(format!("decode: {message}")),
-            FeedState::Failed { operation, message, .. } if self.model.items.is_empty() => {
-                Screen::Failed(format!("{operation}: {message}"))
+            FeedState::Failed { phase, message } if self.model.items.is_empty() => {
+                Screen::Failed(format!("{}: {message}", phase.label()))
             }
             FeedState::Failed {
-                operation,
-                phase: FailedPhase::Sync | FailedPhase::SyncedTimeline,
+                phase: phase @ (FailedPhase::Sync | FailedPhase::SyncedTimeline),
                 message,
-            } => Screen::Degraded(format!("{operation}: {message}")),
+            } => Screen::Degraded(format!("{}: {message}", phase.label())),
+            FeedState::Failed { phase, message } => Screen::Failed(format!("{}: {message}", phase.label())),
             _ => Screen::Grid,
         }
     }
@@ -195,8 +194,8 @@ impl Gallery {
 mod tests {
     use super::*;
     use crate::view;
-    use ente_sync::Event as EngineEvent;
     use ente_sync::auth::AuthState;
+    use ente_sync::{Event as EngineEvent, Operation};
     use ente_ui::tokens::{Palette, space};
     use rune::{App, AppSpec, Env};
 
@@ -262,7 +261,7 @@ mod tests {
             })),
             GalleryEvent::Engine(EngineEvent::Timeline(files(4))),
             GalleryEvent::Engine(EngineEvent::Error {
-                operation: "sync",
+                operation: Operation::Sync,
                 message: "network timeout".into(),
             }),
         ]);
@@ -283,7 +282,6 @@ mod tests {
             matches!(
                 &rt.state.gallery.model.feed,
                 FeedState::Failed {
-                    operation: "sync",
                     phase: FailedPhase::Sync,
                     message,
                 } if message == "the engine is not running"
@@ -301,7 +299,7 @@ mod tests {
         // Also recovers directly via SyncDone -> synced Timeline, and Retry on SyncedTimeline
         // failure restarts Loading(Synced) cleanly.
         rt.state.queue.push(GalleryEvent::Engine(EngineEvent::Error {
-            operation: "sync",
+            operation: Operation::Sync,
             message: "offline".into(),
         }));
         rt.frame(5.0 / 60.0);
@@ -313,7 +311,7 @@ mod tests {
                 trash: 0,
             })),
             GalleryEvent::Engine(EngineEvent::Error {
-                operation: "timeline",
+                operation: Operation::Timeline,
                 message: "db locked".into(),
             }),
         ]);

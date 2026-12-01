@@ -1,4 +1,5 @@
 use ente_media::Rgba;
+use ente_sync::Operation;
 
 use super::*;
 use crate::fixture;
@@ -175,12 +176,30 @@ fn engine_feed_shows_cache_then_syncs_then_reloads() {
 
 #[test]
 fn engine_errors_fail_only_the_phase_they_belong_to_and_retry_is_explicit() {
+    for op in [Operation::Engine, Operation::Resume, Operation::ResumeReplica] {
+        let mut c = engine_model();
+        step(
+            &mut c,
+            GalleryEvent::Engine(EngineEvent::Error {
+                operation: op,
+                message: "connect failed".into(),
+            }),
+        );
+        assert!(matches!(
+            c.feed,
+            FeedState::Failed {
+                phase: FailedPhase::Connect,
+                ..
+            }
+        ));
+    }
+
     let mut m = engine_model();
     step(&mut m, signed_in());
     let media = step(
         &mut m,
         GalleryEvent::Engine(EngineEvent::Error {
-            operation: "media",
+            operation: Operation::Media,
             message: "x".into(),
         }),
     );
@@ -189,7 +208,7 @@ fn engine_errors_fail_only_the_phase_they_belong_to_and_retry_is_explicit() {
     step(
         &mut m,
         GalleryEvent::Engine(EngineEvent::Error {
-            operation: "timeline",
+            operation: Operation::Timeline,
             message: "disk".into(),
         }),
     );
@@ -211,8 +230,8 @@ fn engine_errors_fail_only_the_phase_they_belong_to_and_retry_is_explicit() {
     step(
         &mut m,
         GalleryEvent::Engine(EngineEvent::Error {
-            operation: "sync",
-            message: "net".into(),
+            operation: Operation::SyncWorker,
+            message: "worker".into(),
         }),
     );
     assert!(matches!(
@@ -224,6 +243,22 @@ fn engine_errors_fail_only_the_phase_they_belong_to_and_retry_is_explicit() {
     ));
     let sync_retry = step(&mut m, GalleryEvent::RetrySync);
     assert!(matches!(sync_retry[0], GalleryEffect::Sync));
+    assert_eq!(m.feed, FeedState::Syncing);
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::Error {
+            operation: Operation::Sync,
+            message: "net".into(),
+        }),
+    );
+    assert!(matches!(
+        m.feed,
+        FeedState::Failed {
+            phase: FailedPhase::Sync,
+            ..
+        }
+    ));
+    step(&mut m, GalleryEvent::RetrySync);
     assert_eq!(m.feed, FeedState::Syncing);
 
     step(
@@ -237,7 +272,7 @@ fn engine_errors_fail_only_the_phase_they_belong_to_and_retry_is_explicit() {
     step(
         &mut m,
         GalleryEvent::Engine(EngineEvent::Error {
-            operation: "timeline",
+            operation: Operation::Timeline,
             message: "db locked".into(),
         }),
     );
@@ -354,7 +389,7 @@ fn sync_with_skipped_items_reloads_timeline_when_sync_done_arrives() {
     let fx = step(
         &mut m,
         GalleryEvent::Engine(EngineEvent::Error {
-            operation: "sync",
+            operation: Operation::Sync,
             message: "skipped 1 file".into(),
         }),
     );

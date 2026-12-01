@@ -116,9 +116,65 @@ pub enum Event {
         url: Option<String>,
     },
     Error {
-        operation: &'static str,
+        operation: Operation,
         message: String,
     },
+}
+
+/// Which subsystem emitted [`Event::Error`], kept typed for state machines and printable for logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Engine,
+    Resume,
+    ResumeReplica,
+    Cache,
+    Timeline,
+    Auth,
+    RecordReplicaOwner,
+    SaveSession,
+    Sync,
+    SyncWorker,
+    Media,
+    MediaWorker,
+    Thumbnail,
+    Download,
+    Logout,
+    RevokeSession,
+    LogoutStorage,
+    LogoutReplica,
+    LogoutCache,
+}
+
+impl Operation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Engine => "engine",
+            Self::Resume => "resume",
+            Self::ResumeReplica => "resume replica",
+            Self::Cache => "cache",
+            Self::Timeline => "timeline",
+            Self::Auth => "auth",
+            Self::RecordReplicaOwner => "record replica owner",
+            Self::SaveSession => "save session",
+            Self::Sync => "sync",
+            Self::SyncWorker => "sync worker",
+            Self::Media => "media",
+            Self::MediaWorker => "media worker",
+            Self::Thumbnail => "thumbnail",
+            Self::Download => "download",
+            Self::Logout => "logout",
+            Self::RevokeSession => "revoke session",
+            Self::LogoutStorage => "logout storage",
+            Self::LogoutReplica => "logout replica",
+            Self::LogoutCache => "logout cache",
+        }
+    }
+}
+
+impl std::fmt::Display for Operation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,7 +279,7 @@ impl Events {
         drop(queue);
         (self.waker)();
     }
-    fn error(&self, operation: &'static str, error: impl std::fmt::Display) {
+    fn error(&self, operation: Operation, error: impl std::fmt::Display) {
         self.push(Event::Error {
             operation,
             message: error.to_string(),
@@ -291,7 +347,7 @@ impl Engine {
             // Released only after every task that touches the replica or cache has stopped.
             drop(owner);
             if let Err(error) = result {
-                worker_events.error("engine", error);
+                worker_events.error(Operation::Engine, error);
             }
         })?;
         Ok(Self {
@@ -507,10 +563,10 @@ fn publish_full(events: &Events, store: &Mutex<Store>, id: i64, path: PathBuf) {
         Ok(true) => {}
         visible => {
             if let Err(e) = visible {
-                events.error("media", e);
+                events.error(Operation::Media, e);
             }
             if let Err(e) = std::fs::remove_file(&path) {
-                events.error("media", e);
+                events.error(Operation::Media, e);
             }
             return;
         }
@@ -519,7 +575,7 @@ fn publish_full(events: &Events, store: &Mutex<Store>, id: i64, path: PathBuf) {
     if let Some(cache) = path.parent()
         && let Err(e) = media::remove_full_except(cache, &path)
     {
-        events.error("media", e);
+        events.error(Operation::Media, e);
     }
     events.push(Event::FullFileReady { id, path });
 }

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use ente_media::DecodePool;
-use ente_sync::{Command, Config, Engine};
+use ente_sync::{Command, Config, Engine, Operation};
 use rune::{Tx, Waker};
 
 use crate::machine::{GalleryEffect, GalleryEvent, PAGE, Source};
@@ -80,7 +80,7 @@ impl Services {
                     } else {
                         e.to_string()
                     };
-                    events.push(failure("engine", message));
+                    events.push(failure(Operation::Engine, message));
                 }
             }
         }
@@ -113,12 +113,12 @@ impl Services {
             match effect {
                 GalleryEffect::LoadTimeline { offset } => {
                     if let Err(e) = self.send(Command::LoadTimeline { limit: PAGE, offset }) {
-                        events.push(failure("timeline", e));
+                        events.push(failure(Operation::Timeline, e));
                     }
                 }
                 GalleryEffect::Sync => {
                     if let Err(e) = self.send(Command::Sync) {
-                        events.push(failure("sync", e));
+                        events.push(failure(Operation::Sync, e));
                     }
                 }
                 GalleryEffect::RequestThumbnails { ids, generation } => {
@@ -202,7 +202,7 @@ impl Default for Services {
     }
 }
 
-fn failure(operation: &'static str, error: impl std::fmt::Display) -> GalleryEvent {
+fn failure(operation: Operation, error: impl std::fmt::Display) -> GalleryEvent {
     GalleryEvent::Engine(ente_sync::Event::Error {
         operation,
         message: error.to_string(),

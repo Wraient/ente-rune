@@ -718,7 +718,7 @@ fn full_event_queue_never_evicts_an_answer_to_an_admitted_request() {
         jpeg: vec![],
     };
     events.push(Event::Error {
-        operation: "sync",
+        operation: Operation::Sync,
         message: "old".into(),
     });
     for id in 0..40 {
@@ -788,4 +788,13 @@ fn undrained_overload_notices_stay_bounded_and_say_when_they_overflowed() {
         events.push(overloaded(2, (chunk * 300..chunk * 300 + 300).collect()));
     }
     assert_eq!(notice(&events), [(2, engine::MAX_PENDING, true)]);
+}
+
+#[test]
+fn operation_display_preserves_subsystem_names() {
+    assert_eq!(Operation::Engine.to_string(), "engine");
+    assert_eq!(Operation::ResumeReplica.to_string(), "resume replica");
+    assert_eq!(Operation::SyncWorker.to_string(), "sync worker");
+    assert_eq!(Operation::Timeline.to_string(), "timeline");
+    assert_eq!(Operation::LogoutStorage.to_string(), "logout storage");
 }

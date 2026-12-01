@@ -3,8 +3,8 @@
 use crate::engine::{EngineEffect, EngineEvent, Job, Media, Scheduler, Ticket};
 use crate::session::{Client, Vault};
 use crate::{
-    Command, Config, Event, Events, auth, claim_replica, clear_cache, clear_local, enter_owner_cache, lock, media,
-    owner_cache, publish_full, publish_thumbnail, replica, replica_owner, trim_cache,
+    Command, Config, Event, Events, Operation, auth, claim_replica, clear_cache, clear_local, enter_owner_cache, lock,
+    media, owner_cache, publish_full, publish_thumbnail, replica, replica_owner, trim_cache,
 };
 use anyhow::Result;
 use auth::{AuthEvent, AuthState};
@@ -114,7 +114,7 @@ pub(crate) async fn run(
                 if let Err(e) = done
                     && !e.is_cancelled()
                 {
-                    runner.events.error("sync worker", e);
+                    runner.events.error(Operation::SyncWorker, e);
                 }
                 if let Some(attempt) = runner.sync_attempts.remove(&id) {
                     runner.apply(EngineEvent::SyncFinished { attempt }).await;
@@ -180,7 +180,7 @@ impl Runner {
     async fn resume(&mut self) -> Result<()> {
         if self.vault.signed_out() {
             if let Err(e) = self.finish_sign_out().await {
-                self.events.error("logout storage", e);
+                self.events.error(Operation::LogoutStorage, e);
                 self.auth = AuthState::SignOutFailed;
             }
             self.events.push(Event::AuthChanged(self.auth.clone()));
@@ -193,7 +193,7 @@ impl Runner {
         let mut session = match loaded {
             Ok(s) => s.map(Arc::new),
             Err(e) => {
-                self.events.error("resume", e);
+                self.events.error(Operation::Resume, e);
                 None
             }
         };
@@ -202,11 +202,11 @@ impl Runner {
             match claim_replica(&self.store, &self.config.cache_dir, &owner) {
                 Ok(_) => {
                     if let Err(e) = self.trim(s.user_id).await {
-                        self.events.error("cache", e);
+                        self.events.error(Operation::Cache, e);
                     }
                 }
                 Err(e) => {
-                    self.events.error("resume replica", e);
+                    self.events.error(Operation::ResumeReplica, e);
                     session = None;
                 }
             }
@@ -238,12 +238,12 @@ impl Runner {
             Command::Sync => self.apply(EngineEvent::SyncRequested).await,
             Command::LoadTimeline { limit, offset } => {
                 if self.scheduler.session().is_none() {
-                    self.events.error("timeline", "login required");
+                    self.events.error(Operation::Timeline, "login required");
                     return Ok(());
                 }
                 match lock(&self.store).timeline(limit.min(1000), offset) {
                     Ok(files) => self.events.push(Event::Timeline(files)),
-                    Err(e) => self.events.error("timeline", e),
+                    Err(e) => self.events.error(Operation::Timeline, e),
                 }
             }
             Command::RequestThumbnails {
@@ -279,7 +279,7 @@ impl Runner {
         let (next, effect) = auth::step(&self.auth, event);
         if effect.is_none() {
             self.events
-                .error("auth", "input is not expected in the current auth step");
+                .error(Operation::Auth, "input is not expected in the current auth step");
             return Ok(());
         }
         self.auth = next;
@@ -296,7 +296,7 @@ impl Runner {
             Ok(step) => step,
             Err(e) => {
                 self.auth = previous;
-                self.events.error("auth", e);
+                self.events.error(Operation::Auth, e);
                 self.events.push(Event::AuthChanged(self.auth.clone()));
                 return Ok(());
             }
@@ -326,10 +326,10 @@ impl Runner {
                         // Unrecorded owners are wiped on the next start.
                         let owner = replica_owner(&self.config.endpoint, id);
                         if let Err(e) = lock(&self.store).set_owner(&owner) {
-                            self.events.error("record replica owner", e);
+                            self.events.error(Operation::RecordReplicaOwner, e);
                         }
                         if let Err(e) = enter_owner_cache(&self.config.cache_dir, &owner) {
-                            self.events.error("cache", e);
+                            self.events.error(Operation::Cache, e);
                         }
                         self.apply(EngineEvent::SignedIn(Arc::new(s))).await;
                         self.events.push(Event::SessionStorage(storage));
@@ -339,7 +339,7 @@ impl Runner {
                         }
                     }
                     Err(e) => {
-                        self.events.error("save session", e);
+                        self.events.error(Operation::SaveSession, e);
                         AuthState::SignedOut
                     }
                 }
@@ -370,7 +370,7 @@ impl Runner {
                     let events = self.events.clone();
                     let handle = self.sync.spawn(async move {
                         if let Err(e) = replica::sync(session, store, &events).await {
-                            events.error("sync", e);
+                            events.error(Operation::Sync, e);
                         }
                     });
                     self.sync_attempts.insert(handle.id(), attempt);
@@ -407,7 +407,7 @@ impl Runner {
                         continue;
                     };
                     if let Err(e) = self.trim(user_id).await {
-                        self.events.error("cache", e);
+                        self.events.error(Operation::Cache, e);
                     }
                 }
                 EngineEffect::SignedOut { session } => self.sign_out(session).await,
@@ -469,7 +469,7 @@ impl Runner {
                     return;
                 };
                 if !e.is_cancelled() {
-                    self.events.error("media worker", e);
+                    self.events.error(Operation::MediaWorker, e);
                 }
                 (task.ticket, None)
             }
@@ -499,7 +499,7 @@ impl Runner {
                 // The UI can mark this tile failed and offer a retry.
                 (Media::Thumbnail, Some(Err(e))) => self.events.push(failed(format!("{e:#}"))),
                 (Media::Thumbnail, None) => self.events.push(failed("media worker stopped".into())),
-                (Media::Full, Some(Err(e))) => self.events.error("media", e),
+                (Media::Full, Some(Err(e))) => self.events.error(Operation::Media, e),
                 // Not visible, superseded or wiped: still a terminal answer for the tile (a
                 // superseded generation's answer is dropped by `drain_events`).
                 (Media::Thumbnail, Some(Ok(None))) => self.events.push(failed("thumbnail is not available".into())),
@@ -522,7 +522,7 @@ impl Runner {
         // would resume this session at the next start. Change nothing; `Logout` retries.
         if let Err(e) = self.vault.mark_signed_out() {
             self.events.error(
-                "logout",
+                Operation::Logout,
                 e.context("could not record the sign-out; nothing was removed"),
             );
             if let Some(s) = session {
@@ -542,13 +542,13 @@ impl Runner {
                 .await
                 .and_then(ente_core::http::Response::error_for_status)
             {
-                self.events.error("revoke session", e);
+                self.events.error(Operation::RevokeSession, e);
             }
         }
         let event = match self.finish_sign_out().await {
             Ok(()) => AuthEvent::Logout,
             Err(e) => {
-                self.events.error("logout storage", e);
+                self.events.error(Operation::LogoutStorage, e);
                 AuthEvent::SignOutFailed
             }
         };
@@ -563,12 +563,12 @@ impl Runner {
     async fn finish_sign_out(&self) -> Result<()> {
         let mut complete = true;
         if let Err(e) = lock(&self.store).clear() {
-            self.events.error("logout replica", e);
+            self.events.error(Operation::LogoutReplica, e);
             complete = false;
         }
         // Waits for thumbnail writes still running on blocking workers; later ones are dropped.
         if let Err(e) = self.gate.wipe(|| clear_cache(&self.config.cache_dir)) {
-            self.events.error("logout cache", e);
+            self.events.error(Operation::LogoutCache, e);
             complete = false;
         }
         let v = self.vault.clone();
@@ -586,7 +586,7 @@ impl Runner {
         if self.vault.keyring_available()
             && let Err(e) = self.vault.unmark_signed_out()
         {
-            self.events.error("logout", e);
+            self.events.error(Operation::Logout, e);
         }
         Ok(())
     }
