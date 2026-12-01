@@ -198,8 +198,21 @@ impl Events {
                         | Event::FullFileReady { .. }
                 )
             };
+            let is_auth = |e: &Event| matches!(e, Event::AuthChanged(_));
+            // Ordinary responses (notably `Timeline`) must never evict the latest
+            // authentication state: it is the only notification that login succeeded.
+            // Older auth states coalesce away first, and an all-auth backlog drops its
+            // oldest, so the latest state is kept and the queue stays bounded.
+            let last_auth = queue.iter().rposition(&is_auth);
             let evict = (queue.iter().position(|e| matches!(e, Event::SyncProgress(_))))
-                .or_else(|| queue.iter().position(|e| !terminal(e)));
+                .or_else(|| queue.iter().position(|e| !terminal(e) && !is_auth(e)))
+                .or_else(|| {
+                    queue
+                        .iter()
+                        .enumerate()
+                        .position(|(i, e)| is_auth(e) && Some(i) != last_auth)
+                })
+                .or_else(|| queue.iter().position(&is_auth));
             if let Some(i) = evict {
                 queue.remove(i);
             }

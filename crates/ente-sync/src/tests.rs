@@ -652,6 +652,42 @@ fn unusable_cache_dir_still_finishes_a_pending_logouts_credential_cleanup() -> R
 }
 
 #[test]
+fn full_event_queue_never_evicts_the_latest_auth_state() {
+    let events = test_events();
+    events.push(Event::AuthChanged(AuthState::SignedIn {
+        user_id: 7,
+        resumed: true,
+    }));
+    for _ in 0..64 {
+        events.push(Event::Timeline(vec![]));
+    }
+    let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
+    assert!(
+        queued
+            .iter()
+            .any(|e| matches!(e, Event::AuthChanged(AuthState::SignedIn { user_id: 7, .. }))),
+        "signed-in auth state was evicted by timeline responses: {queued:?}"
+    );
+    assert!(queued.len() <= 65);
+    // An auth backlog stays bounded too, keeping the latest state.
+    for user_id in 0..65 {
+        events.push(Event::AuthChanged(AuthState::SignedIn {
+            user_id,
+            resumed: false,
+        }));
+    }
+    let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
+    assert_eq!(queued.len(), 64);
+    assert!(
+        matches!(
+            queued.last(),
+            Some(Event::AuthChanged(AuthState::SignedIn { user_id: 64, .. }))
+        ),
+        "latest auth state was not kept: {queued:?}"
+    );
+}
+
+#[test]
 fn full_event_queue_never_evicts_an_answer_to_an_admitted_request() {
     let events = test_events();
     let ready = |id| Event::ThumbnailReady {
