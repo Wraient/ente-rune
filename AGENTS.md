@@ -1,0 +1,128 @@
+# ente-rune
+
+Native Ente Photos desktop client (Linux, macOS, Windows) on the Rune UI framework. Decisions D1–D10
+live in [docs/PLAN.md](docs/PLAN.md); tiers and dependency rules in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Where code goes
+
+| Tier | Path | Holds | May depend on |
+|---|---|---|---|
+| App | `apps/desktop` (`ente-desktop`) | Thin `main.rs`; `lib.rs` composes the window shell, features and `--scene` list | everything below |
+| Feature | `features/ente-feature-<id>` | One user flow (auth, gallery, viewer…): its state machine, view, keys | `crates/*`, never another feature |
+| UI | `crates/ente-ui` | Ente tokens (colour, spacing, radius, type) and shared Rune widgets | Rune |
+| Headless | `crates/ente-sync`, `ente-store`, `ente-media` | Network, sync, login, SQLite, decode, caches | `vendor/ente/*`; never Rune or `ente-ui`, even transitively |
+| Vendor | `vendor/ente/*` | Upstream Ente Rust crates, vendored by script with a recorded rev and patch list | vendored code only |
+
+Shared behaviour moves down a tier; it never travels sideways between features. No Ente logic in
+the app shell. Names: `ente-<thing>` crates, `ente-feature-<id>` features, kebab-case dirs.
+
+## Rune pin
+
+Every Rune git line (the `rune` dependency and all eight `[patch.crates-io]` entries) uses one
+exact `rev`. To bump: change every rev together, refresh `scripts/reference/rune-Cargo.toml` with
+`git -C <rune-clone> show <rev>:Cargo.toml` (keep its first comment line), and run
+`scripts/guardrails.sh`, which runs Rune's `check_rune_pins.py`. Framework bugs are fixed in Rune
+first; don't work around them here.
+
+## Parity with the Electron app
+
+The official app ([ente/ente](https://github.com/ente/ente): `web/apps/photos`, `web/packages`,
+`desktop/`) is the reference for behaviour and look.
+
+- **Match it:** before changing what a user sees or does, read the official source, match it, and
+  cite the file (`web/apps/photos/src/...`) in a comment at the site.
+- **Ledger:** record each implemented area, or an intentional difference with its evidence, in
+  [docs/parity/ledger.md](docs/parity/ledger.md).
+- **Don't copy bugs:** keep a difference only where the official behaviour is plainly a bug; say so
+  in a comment and in the ledger.
+
+## Explicit state machines
+
+No implicit state machines. Any behaviour with modes or phases is an explicit state machine:
+login and session, sync and retry, thumbnail loading, viewer, dialogs, focus, quit, animation.
+
+- **No encoded state:** don't encode state in combinations of `bool`s, `Option`s, timestamps,
+  counters, `loading`/`pending`/`dismissed` flags or high-water marks.
+- **Shape:** one `enum <Name>State` whose variants carry only the data valid in that state, so
+  illegal states can't be represented; one transition `step(&mut <Name>State, <Name>Event) ->
+  Vec<<Name>Effect>`. Effects (I/O, timers, redraws, focus moves) are returned for the caller to
+  run, never performed inside `step`.
+- **Async:** timers and async completions arrive as events carrying the attempt they answer; an
+  answer for an attempt the state no longer holds changes nothing.
+- **Upstream machines:** where the official app or a vendored crate (e.g. `LoginFlow`) already has a
+  machine for the same behaviour, match its states and transitions.
+- **Touched code:** if you touch code containing an implicit state machine, convert it in the same
+  change.
+
+## Performance
+
+- **Idle is zero frames:** `poll` returns true only when visible state changed; a loop stops asking
+  for frames when its work ends. Background results wake the UI through Rune's waker.
+- **Never block the UI thread:** no filesystem, network, crypto or decode work in view, input or frame
+  callbacks. Start slow work after the first frame. One tokio runtime, on a background thread owned
+  by `ente-sync` (PLAN D3); none on the UI thread.
+- **Bound every cache** in entries and in decoded bytes (thumbnail pixels start at 48 MiB active /
+  24 MiB idle, PLAN D6). Build only mounted rows (`virtual_rows`).
+- **No idle churn:** no periodic log or state writes while idle.
+- Perf claims come from measured, paired runs; say what a headless number leaves out.
+
+## Tests
+
+- Headless crates (sync, store, media, vendored crypto) get focused unit and integration tests;
+  label fixtures/mocks versus the real service, and never put credentials in tests or fixtures.
+- UI is verified with named headless scenes: `cargo run -p ente-desktop -- --snap out.png --scene
+  shell` (`--theme light|dark`). Look at the PNG. Add a `--scene` for every new screen state.
+- Test behaviour, not wiring: no tests that restate a view's builder calls.
+- Vendored crates keep their upstream tests and lint policy; `scripts/clippy.sh` and
+  `scripts/test.sh` select first-party packages only.
+
+## Before pushing
+
+1. `scripts/guardrails.sh` — seconds, no compile: layering, crate names, `#![forbid(unsafe_code)]` on
+   every crate root, `[lints] workspace = true`, 800-line `.rs` cap (ratchet:
+   `scripts/file-size-exceptions.json` ceilings only go down), `// reason:` on every
+   `#[allow(`/`#[expect(`, no machine home paths, Rune pins.
+2. `cargo fmt --all --check`, `scripts/clippy.sh` (`-D warnings`), `scripts/test.sh`.
+3. CI repeats all of this plus a release-quick build, a headless snapshot (artifact `snapshots`), and
+   macOS/Windows builds.
+
+## Hygiene
+
+- Never commit machine paths (`/home/<user>`, `/Users/<user>`), hostnames, session IDs, credentials
+  or tokens; write repo-relative paths. Never print secrets in output or logs. Test-account
+  credentials live outside the repo; source them, never echo them.
+- Lint suppressions are a last resort, each with `// reason:` explaining the specific exception.
+
+## Pull requests and the merge gate
+
+- Small PRs, one concern each; [Conventional Commits](https://www.conventionalcommits.org/) titles
+  (`feat:`, `fix:`, `chore:`, `docs:`, `refactor:`, `test:`, `perf:`, `ci:`). No AI attribution or
+  co-author lines in commits or PR bodies.
+- **Merge gate:** squash-merge only when every CI check is green **and** every CodeRabbit (and
+  Greptile / Codex-bot, when present) finding is fixed or rebutted with evidence, and its thread is
+  resolved. Never force-push `main`.
+- `main` is branch-protected, admins included: changes land by PR with the `guardrails`, `linux`,
+  `build (macos-latest)` and `build (windows-latest)` checks green on an up-to-date branch, every
+  conversation resolved, linear history, no force pushes or deletion. Bot findings still need a
+  human-checked fix or evidence-backed rebuttal; protection can't judge that.
+
+## Disk and machine etiquette
+
+- Prefer `cargo check`; run one cargo build at a time and wait for the cargo lock rather than
+  starting a parallel build. Check free disk (`df -h ~`) before a build. Never `cargo clean` a
+  shared target directory.
+- Machine-local overrides go in the gitignored `.cargo/local.toml`, which `.cargo/config.toml`
+  includes when present. A low-disk example that shares Rune's build artifacts:
+
+  ```toml
+  [build]
+  target-dir = "/path/to/rune/target"  # shared with a Rune checkout at the same rev
+  jobs = 6
+
+  [profile.dev]
+  debug = "line-tables-only"
+  incremental = false                  # trades rebuild speed for disk; drop it if disk allows
+  ```
+
+- Release builds use fat LTO, one codegen unit and `strip`; `--profile release-quick` (no LTO) is
+  for CI and local smoke runs. Panics unwind so a crashed worker can be isolated from the window.

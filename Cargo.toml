@@ -1,11 +1,35 @@
-[package]
-name = "ente-gallery-proto"
+[workspace]
+resolver = "3"
+members = [
+    "apps/*",
+    "crates/*",
+    "features/*",
+    # "vendor/ente/*", # S1: vendored upstream Ente crates (scripts/vendor-ente.sh)
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+# Rune's pinned toolchain (rune/rust-toolchain.toml); CI builds with 1.100.0.
+rust-version = "1.99"
+license = "AGPL-3.0-only"
+publish = false
 
-[dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91", default-features = true }
+# Keep alphabetized. Every anomalyco/rune line uses the same rev (scripts/check_rune_pins.py).
+[workspace.dependencies]
+ente-ui = { path = "crates/ente-ui" }
+# Rune's defaults less what a photo gallery has no task for:
+# - `hunspell`: spellchecking text fields (Linux/web); Ente has no free-text editing that needs it.
+# - `ogg-audio`: macOS Ogg/Opus audio for video; video is out of the MVP (PLAN D8).
+# - `png`: wasm-only codec switch; native targets always link the raster decoders and ICC conversion.
+# Kept: `accessibility` (screen readers), `dbus` (Linux dark/light preference, tray, Secret Service
+# for the session key), `embedded-fonts` (Inter, Ente's UI font, until we bundle Inter Variable),
+# `metal-backend` (macOS renderer), `svg` (Ente's icons are SVG), `wayland-csd-title` (window title
+# on GNOME's client-side frame).
+rune = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91", default-features = false, features = ["accessibility", "dbus", "embedded-fonts", "metal-backend", "svg", "wayland-csd-title"] }
 
+# Exactly Rune's own patch list at the pinned rev (scripts/check_rune_pins.py checks it). Keep every
+# rev equal to the `rune` rev.
 [patch.crates-io]
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
@@ -15,3 +39,65 @@ parley_engine = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e6
 accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+
+# Members opt in with `[lints] workspace = true`; vendored upstream code does not.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+# Rune's shared lints (rune/Cargo.toml, opencode-rune/Cargo.toml).
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
+disallowed_methods = "deny"
+disallowed_types = "deny"
+expect_used = "warn"
+todo = "warn"
+unwrap_used = "warn"
+# A pedantic subset that catches real mistakes without style churn.
+cloned_instead_of_copied = "warn"
+explicit_iter_loop = "warn"
+implicit_clone = "warn"
+inefficient_to_string = "warn"
+manual_let_else = "warn"
+needless_pass_by_value = "warn"
+redundant_closure_for_method_calls = "warn"
+semicolon_if_nothing_returned = "warn"
+uninlined_format_args = "warn"
+unnested_or_patterns = "warn"
+
+# Dependencies at opt-level 1 keep cold builds and target/ small; the crates that draw every frame
+# stay at 3 so debug `--snap` runs and tests aren't dominated by unoptimised rendering.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
+
+[profile.dev.package.rune]
+opt-level = 3
+[profile.dev.package.rune-text]
+opt-level = 3
+[profile.dev.package.rune-image]
+opt-level = 3
+[profile.dev.package.parley_engine]
+opt-level = 3
+
+# What ships and what benches measure: whole-program optimisation for the smallest, fastest exe.
+# Panics unwind (the default): Rune isolates a panicking worker or service thread instead of taking
+# the whole app down (opencode-rune's `--unwind-check` smoke relies on the same), and a crashed sync
+# thread must not lose the window.
+[profile.release]
+codegen-units = 1
+incremental = false
+lto = "fat"
+strip = true
+
+# CI smoke and local iteration: optimised in minutes, no cross-crate LTO.
+[profile.release-quick]
+inherits = "release"
+codegen-units = 16
+lto = false

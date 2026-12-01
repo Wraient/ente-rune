@@ -1,4 +1,7 @@
-target/
-assets/thumbs/
-*.AppImage
+/target/
+/.cargo/local.toml
+# Generated assets and bench outputs.
+/assets/thumbs/
 /bench/out/
+/snapshots/
+*.AppImage

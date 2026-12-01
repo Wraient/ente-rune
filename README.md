@@ -1,6 +1,14 @@
-# ente-rune (gallery prototype, Phase 1 of port evaluation)
+# ente-rune
 
-Rune rev: 45e2375524e64ba4b45ea3f1800056c8a6774f91 (macOS-tests green 2026-11-30).
-Toolchain: system cargo 1.100 (Rune pins 1.99.1; 1.100 builds fine).
-Shared target dir: ~/Projects/rune/target (saves disk; do not cargo clean lightly).
-Run headless: cargo run -- --snap out.png --scene on
+A native [Ente Photos](https://ente.io) desktop client for Linux, macOS and Windows, written in Rust on
+the [Rune](https://github.com/anomalyco/rune) UI framework. Early work: the window shell renders;
+login, sync and the gallery are in progress ([plan](docs/PLAN.md)).
+
+```sh
+cargo run -p ente-desktop                                   # open the window
+cargo run -p ente-desktop -- --snap shell.png --scene shell # render headless to a PNG
+scripts/guardrails.sh                                       # repo invariants, seconds
+```
+
+Contributor rules: [AGENTS.md](AGENTS.md). Layout: [ARCHITECTURE.md](ARCHITECTURE.md).
+Licensed AGPL-3.0-only ([LICENSE](LICENSE)), as is the upstream Ente code it builds on.
