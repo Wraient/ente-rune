@@ -15,7 +15,8 @@ if [ -z "$p" ]; then
     [ -f "$cfg" ] || continue
     # A real TOML parse (python3 is already required by guardrails), so quoting, indentation and
     # Cargo's `{ value = "..." }` form all work.
-    p=$(python3 -c 'import sys, tomllib
+    # -I: isolated mode, so a tomllib.py planted in the checkout can't be imported.
+    p=$(python3 -I -c 'import sys, tomllib
 import os
 v = tomllib.load(open(sys.argv[1], "rb")).get("env", {}).get("ENTE_REF_SRC", "")
 if isinstance(v, dict):
