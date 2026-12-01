@@ -5,7 +5,9 @@ rev=${1:?usage: scripts/vendor-ente.sh <upstream-rev>}
 root=$(cd "$(dirname "$0")/.." && pwd)
 source_dir=${ENTE_UPSTREAM_DIR:-}
 tmp=
-if [ -z "$source_dir" ] || ! git -C "$source_dir" cat-file -e "$rev:rust/Cargo.toml" 2>/dev/null; then
+if [ -n "$source_dir" ] && git -C "$source_dir" cat-file -e "$rev:rust/Cargo.toml" 2>/dev/null; then
+    resolved=$(git -C "$source_dir" rev-parse "$rev^{commit}")
+else
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
     git -C "$tmp" init -q
@@ -13,9 +15,10 @@ if [ -z "$source_dir" ] || ! git -C "$source_dir" cat-file -e "$rev:rust/Cargo.t
     git -C "$tmp" config core.sparseCheckout true
     printf 'rust/crates/\nrust/Cargo.toml\nLICENSE\n' > "$tmp/.git/info/sparse-checkout"
     git -C "$tmp" fetch --depth=1 --filter=blob:none origin "$rev"
+    # A fetched branch name creates no local ref of that name; FETCH_HEAD names the commit.
+    resolved=$(git -C "$tmp" rev-parse "FETCH_HEAD^{commit}")
     source_dir=$tmp
 fi
-resolved=$(git -C "$source_dir" rev-parse "$rev^{commit}")
 mkdir -p "$root/vendor/ente"
 # git archive reads the requested revision, never uncommitted upstream files.
 for crate in core accounts collections photos assets exif location vecdb; do
