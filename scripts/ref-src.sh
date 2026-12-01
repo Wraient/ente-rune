@@ -5,16 +5,22 @@
 set -eu
 p="${ENTE_REF_SRC:-}"
 if [ -z "$p" ]; then
-  common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
-  cfg="$(dirname "$common")/.cargo/local.toml"
-  if [ -f "$cfg" ]; then
+  # Candidate checkouts, in order: this one, the main worktree, the parent of the shared git dir.
+  # (With --separate-git-dir, git reports the git dir as the main worktree, so no single query works.)
+  here=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "ref-src: not inside a git checkout" >&2; exit 1; }
+  main=$(git worktree list --porcelain | sed -n '1s/^worktree //p')
+  common=$(git rev-parse --path-format=absolute --git-common-dir)
+  for dir in "$here" "$main" "$(dirname "$common")"; do
+    cfg="$dir/.cargo/local.toml"
+    [ -f "$cfg" ] || continue
     # A real TOML parse (python3 is already required by guardrails), so quoting, indentation and
     # Cargo's `{ value = "..." }` form all work.
     p=$(python3 -c 'import sys, tomllib
 v = tomllib.load(open(sys.argv[1], "rb")).get("env", {}).get("ENTE_REF_SRC", "")
 print(v.get("value", "") if isinstance(v, dict) else v)' "$cfg" 2>/dev/null) \
       || { echo "ref-src: cannot parse $cfg" >&2; exit 1; }
-  fi
+    if [ -n "$p" ]; then break; fi
+  done
 fi
 if [ -z "$p" ] || [ ! -d "$p/web" ]; then
   echo "ref-src: set ENTE_REF_SRC (environment, or [env] in the main checkout's .cargo/local.toml) to a clone of ente-io/ente" >&2
