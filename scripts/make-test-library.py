@@ -313,6 +313,9 @@ def claim_out_dir(out_dir: Path, seed: int, force: bool) -> bool:
             file=sys.stderr,
         )
         return False
+    # The old manifest describes the deleted files; drop it first so an interrupted run
+    # never leaves a manifest claiming a complete library.
+    (out_dir / "manifest.json").unlink(missing_ok=True)
     for path in generated:
         path.unlink()
     write_atomic(marker, f"{seed}\n".encode())
