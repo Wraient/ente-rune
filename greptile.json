@@ -1,6 +1,6 @@
 {
   "ignorePatterns": "vendor/**\n**/Cargo.lock\nscripts/reference/**",
-  "instructions": "Native Ente Photos desktop client in Rust on the Rune UI framework. Review against AGENTS.md and ARCHITECTURE.md. Before raising a finding, check docs/garden/decisions.md: settled product rules, tracked follow-up issues and intentional parity differences are not findings; reply with the entry or issue instead. Code outside the PR's diff belongs in an issue, not the PR.",
+  "instructions": "Native Ente Photos desktop client in Rust on the Rune UI framework. Review against AGENTS.md and ARCHITECTURE.md. Before raising a finding, check docs/garden/decisions.md: an unchanged instance of a settled product rule, tracked follow-up issue or intentional parity difference is not a finding (reply with the entry or issue); a change that worsens, widens or newly depends on one is. Code outside the PR's diff belongs in an issue, not the PR.",
   "customContext": {
     "files": [
       {

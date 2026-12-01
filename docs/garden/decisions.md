@@ -26,7 +26,9 @@ rebut a finding with evidence, so the next push doesn't get the same finding aga
 | #17 | Keep fetched payloads when the decode pool is full (re-fetch under decoder saturation) |
 | #18 | Cancel thumbnails by id set, not by global generation (visible downloads restart on Rest) |
 
-A finding that matches one of these gets a reply linking the issue; don't fix it in an unrelated PR.
+A finding about an unchanged instance of one of these gets a reply linking the issue; don't fix it in
+an unrelated PR. A change that makes one worse (e.g. raises the visible-set bytes behind #10) or adds
+new code relying on it **is** a finding.
 
 ## Intentional differences from the official app
 
