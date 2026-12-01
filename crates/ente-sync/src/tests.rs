@@ -798,3 +798,33 @@ fn operation_display_preserves_subsystem_names() {
     assert_eq!(Operation::Timeline.to_string(), "timeline");
     assert_eq!(Operation::LogoutStorage.to_string(), "logout storage");
 }
+
+#[test]
+fn cancel_thumbnails_advances_generation_even_when_command_queue_is_full() {
+    let (commands, _rx) = mpsc::channel(1);
+    let events = test_events();
+    events.push(Event::ThumbnailReady {
+        id: 7,
+        generation: 1,
+        jpeg: vec![1],
+    });
+    let engine = Engine {
+        commands,
+        events,
+        generation: Arc::new(AtomicU64::new(1)),
+        stop: None,
+        thread: None,
+    };
+    engine
+        .send(Command::Sync)
+        .expect("first command fills capacity-1 queue");
+    assert!(
+        engine.send(Command::CancelThumbnails { generation: 2 }).is_err(),
+        "queue is full"
+    );
+    assert_eq!(engine.generation.load(Ordering::Acquire), 2);
+    assert!(
+        engine.drain_events().is_empty(),
+        "stale gen-1 answer must be dropped even when CancelThumbnails hit a full queue"
+    );
+}

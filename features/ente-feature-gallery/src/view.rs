@@ -32,6 +32,8 @@ pub fn view<S: 'static>(
             .w_full()
             .child(sync_warning(p, &why, lens_mut))
             .child(grid(g, p, lens, lens_mut)),
+        // Signed-out placeholder until login UI lands (docs/parity/ledger.md); Starting mirrors
+        // web/apps/photos/src/pages/gallery.tsx:53 (`if (!state.user) return <div />`).
         Screen::SignedOut => message(p, "Sign in to see your photos"),
         Screen::Starting => message(p, ""),
         // Web's FeedSection (web/apps/photos/src/components/gallery/sections/feed/FeedSection.tsx:156-171)

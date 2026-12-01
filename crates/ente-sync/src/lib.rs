@@ -360,10 +360,6 @@ impl Engine {
     }
     /// Nonblocking bounded channel. A full queue is reported to the caller.
     pub fn send(&self, command: Command) -> Result<()> {
-        let permit = self
-            .commands
-            .try_reserve()
-            .map_err(|_| anyhow::anyhow!("engine command queue full or closed"))?;
         let generation = match &command {
             Command::RequestThumbnails { generation, .. } | Command::CancelThumbnails { generation } => {
                 Some(*generation)
@@ -371,9 +367,13 @@ impl Engine {
             _ => None,
         };
         if let Some(generation) = generation {
-            // Cancellation takes effect immediately, even while auth/sync is busy.
+            // Cancellation takes effect immediately, even while auth/sync or the command queue is busy.
             self.generation.fetch_max(generation, Ordering::AcqRel);
         }
+        let permit = self
+            .commands
+            .try_reserve()
+            .map_err(|_| anyhow::anyhow!("engine command queue full or closed"))?;
         permit.send(command);
         Ok(())
     }

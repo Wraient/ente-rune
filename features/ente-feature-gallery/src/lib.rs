@@ -369,6 +369,7 @@ mod tests {
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
+        let first_wake = rt.wake_deadline().expect("retry must schedule a host wake in Rune");
         assert!(rt.state.model.tiles.next_wake().is_some());
         assert!(
             rt.state
@@ -386,6 +387,8 @@ mod tests {
                 .iter()
                 .all(|(_, t)| matches!(t.state, TileState::Backoff { attempt: 2, .. }))
         );
+        let second_wake = rt.wake_deadline().expect("second backoff must arm a later host wake");
+        assert!(second_wake > first_wake);
     }
 
     #[test]

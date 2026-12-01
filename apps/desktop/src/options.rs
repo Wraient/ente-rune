@@ -52,6 +52,8 @@ impl Options {
     }
 }
 
+const MAX_FIXTURE: usize = 10_000_000;
+
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     let mut out = Options::default();
     let mut args = args.into_iter().peekable();
@@ -59,7 +61,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
         match arg.as_str() {
             "--fixture" => {
                 let n = args.next().ok_or("--fixture needs an item count")?;
-                out.fixture = Some(n.parse().map_err(|_| format!("--fixture: `{n}` is not a count"))?);
+                let count: usize = n.parse().map_err(|_| format!("--fixture: `{n}` is not a count"))?;
+                if count > MAX_FIXTURE {
+                    return Err(format!("--fixture: `{n}` exceeds maximum ({MAX_FIXTURE})"));
+                }
+                out.fixture = Some(count);
             }
             "--bench" => {
                 let path = match args.peek() {
@@ -106,6 +112,7 @@ mod tests {
     fn bad_counts_are_errors() {
         assert!(parse(args("--fixture")).is_err());
         assert!(parse(args("--fixture many")).is_err());
+        assert!(parse(args("--fixture 18446744073709551615")).is_err());
     }
 
     #[test]

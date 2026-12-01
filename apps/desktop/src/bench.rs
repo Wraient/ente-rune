@@ -118,8 +118,10 @@ fn frame(rt: &mut Runtime<State>, next: &mut Instant) -> f64 {
     let now = Instant::now();
     if *next > now {
         std::thread::sleep(*next - now);
+        *next += FRAME;
+    } else {
+        *next = now + FRAME;
     }
-    *next += FRAME;
     let t = Instant::now();
     rt.frame(FRAME.as_secs_f64());
     ms(t.elapsed())

@@ -156,8 +156,9 @@ fn check_step(tiles: &mut Tiles, now: f64, event: TileEvent, oracle: &mut TestOr
     }
 
     // 4. No Request or Decode for a tile already Requested or Decoding (unless superseded by generation bump
-    //    or ThumbReady moving Requested -> Decoding).
+    //    or ThumbReady moving Requested -> Decoding), and at most one Decode per (id, generation) per step.
     let bumped = tiles.generation() != pre_gen;
+    let mut decode_seen = HashSet::new();
     for effect in &fx {
         match effect {
             TileEffect::RequestThumbnails { ids, .. } => {
@@ -174,7 +175,18 @@ fn check_step(tiles: &mut Tiles, now: f64, event: TileEvent, oracle: &mut TestOr
                 }
             }
             TileEffect::Decode(job) => {
-                if !bumped && was_thumb_ready != Some((job.id, job.generation)) {
+                assert!(
+                    decode_seen.insert((job.id, job.generation)),
+                    "duplicate Decode effect for ({}, {}) in one step",
+                    job.id,
+                    job.generation
+                );
+                let ready_for_requested = was_thumb_ready == Some((job.id, job.generation))
+                    && matches!(
+                        pre_in_flight.get(&job.id),
+                        Some(TileState::Requested { generation, .. }) if *generation == job.generation
+                    );
+                if !bumped && !ready_for_requested {
                     assert!(
                         !pre_in_flight.contains_key(&job.id),
                         "invariant 4: re-decoded in-flight tile {} without generation bump",
