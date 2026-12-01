@@ -558,11 +558,36 @@ fn corrupt_counter_blocks_resume_but_not_a_fresh_login() -> Result<()> {
     private_write(&vault.counter_path(), b"not-a-number")?;
     assert!(vault.load().is_err());
     // A fresh login after a successful server authentication repairs the counter: the
-    // new save outranks every readable record, and the new session resumes afterwards.
+    // floor jumps far ahead of every record ever issued, and the new session resumes
+    // afterwards.
     let (client, storage) = vault.save(&test_account(2))?;
     assert_eq!(client.user_id, 2);
     assert_eq!(storage, CredentialStorage::Keyring);
-    assert_eq!(fs::read_to_string(vault.counter_path())?.trim(), "2");
+    assert_eq!(
+        fs::read_to_string(vault.counter_path())?.trim(),
+        ((1u64 << 62) + 1).to_string()
+    );
+    assert_eq!(vault.load()?.unwrap().user_id, 2);
+    Ok(())
+}
+
+#[test]
+fn repair_outranks_a_keyring_record_hidden_during_save() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = mock_vault(dir.path());
+    // Account A in the keyring, but the keyring is unreadable while B logs in.
+    vault.entry.as_ref().unwrap().set_password(&saved(1, 7)?)?;
+    private_write(&vault.counter_path(), b"not-a-number")?;
+    fail_keyring_once(&vault);
+    let generation = vault.reserve_generation()?;
+    fail_keyring_once(&vault);
+    assert_eq!(
+        vault.store(&saved(2, generation)?)?,
+        CredentialStorage::PlaintextFile,
+        "B should land in the fallback while the keyring is out"
+    );
+    // Restart with the keyring readable again: B resumes, A never does, although A
+    // outranks anything the repair could have computed from readable records alone.
     assert_eq!(vault.load()?.unwrap().user_id, 2);
     Ok(())
 }

@@ -146,12 +146,13 @@ impl Vault {
             .and_then(|e| e.get_password().ok())
             .map(generation);
         let fallback = self.read_fallback().ok().flatten().map(generation);
-        // A corrupt counter is repaired here: the new save outranks every readable
-        // record, and its generation is written back durably below. An unreadable
-        // counter still fails the save — unlike corrupt contents, there is nothing
-        // trustworthy to repair it from.
+        // A corrupt counter is repaired here by jumping far ahead of every generation
+        // ever issued (see REPAIR_FLOOR): the new save outranks even records in a
+        // backend that cannot be read right now, and the jump is written back durably
+        // below. An unreadable counter still fails the save — unlike corrupt contents,
+        // there is nothing trustworthy to repair it from.
         let issued = match self.read_counter()? {
-            Some(text) => text.trim().parse().unwrap_or(0),
+            Some(text) => text.trim().parse().unwrap_or(Self::REPAIR_FLOOR),
             None => 0,
         };
         let next = [keyring, fallback, Some(issued)]
@@ -175,6 +176,13 @@ impl Vault {
             Some(text) => text.trim().parse().context("saved generation counter is not a number"),
         }
     }
+
+    /// Floor a repaired counter jumps to. Legitimately issued generations increment by
+    /// one per save from small numbers and so stay far below this forever; every record
+    /// predating the repair is then below the floor and can never resume, even records
+    /// in a backend that was unreadable while the repair was issued. Incrementing by one
+    /// per save from here cannot reach `u64::MAX`.
+    const REPAIR_FLOOR: u64 = 1 << 62;
 
     /// Raw counter contents: None when no save was ever issued here.
     fn read_counter(&self) -> Result<Option<String>> {
