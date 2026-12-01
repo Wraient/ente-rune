@@ -509,6 +509,21 @@ fn newer_unrestorable_record_does_not_hide_older_session() -> Result<()> {
 }
 
 #[test]
+fn superseded_session_below_the_issued_floor_never_resumes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = mock_vault(dir.path());
+    // Previous account in the keyring, newer account in the fallback with damaged keys.
+    vault.entry.as_ref().unwrap().set_password(&saved(1, 20)?)?;
+    let mut bad: serde_json::Value = serde_json::from_str(&saved(2, 30)?)?;
+    bad["master_key"] = vec![1; 31].into();
+    private_write(&vault.fallback, bad.to_string().as_bytes())?;
+    // The counter saw generation 30 issued: account 1 is superseded either way.
+    private_write(&vault.counter_path(), b"30")?;
+    assert!(vault.load().is_err(), "superseded account resumed");
+    Ok(())
+}
+
+#[test]
 fn undecodable_fallback_does_not_hide_keyring_session() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let vault = mock_vault(dir.path());

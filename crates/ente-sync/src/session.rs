@@ -93,7 +93,8 @@ impl Vault {
         // A newer save may sit in a backend that cannot be read right now: a keyring during an
         // outage, or a fallback file that is now disabled. Never resume below the newest issued
         // generation; signing in again is the safe outcome.
-        if candidates[0].generation < self.issued_generation() {
+        let floor = self.issued_generation();
+        if candidates[0].generation < floor {
             log::warn!("not resuming a saved session older than the newest save");
             return Ok(None);
         }
@@ -102,6 +103,11 @@ impl Vault {
         // the failure stays loud instead of silently signing out.
         let mut error = None;
         for saved in candidates {
+            // Newest-first, so everything after the first record below the floor is older
+            // still: a superseded account is never resumed, whatever failed above it.
+            if saved.generation < floor {
+                break;
+            }
             if saved.origin != self.origin {
                 error = Some(anyhow::anyhow!("session endpoint mismatch"));
                 continue;
