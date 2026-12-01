@@ -1,0 +1,428 @@
+use crate::CredentialStorage;
+use anyhow::{Result, bail};
+use ente_accounts::AuthenticatedAccount;
+use ente_core::{
+    Session, b64,
+    crypto::{Key, SecretKey},
+    http::{Api, ApiConfig, Auth, Http},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
+
+#[derive(Serialize, Deserialize, ZeroizeOnDrop)]
+struct SavedSession {
+    origin: String,
+    user_id: i64,
+    token: String,
+    master_key: Vec<u8>,
+    secret_key: Vec<u8>,
+    recovery_key: Vec<u8>,
+    /// One more than the newest generation in either backend at save time, so the
+    /// newest save wins without trusting the wall clock. Older records lack it (0).
+    #[serde(default)]
+    generation: u64,
+}
+
+pub struct Client {
+    pub session: Session,
+    pub thumbnails: Api,
+    pub production: bool,
+}
+
+impl std::ops::Deref for Client {
+    type Target = Session;
+    fn deref(&self) -> &Session {
+        &self.session
+    }
+}
+
+pub struct Vault {
+    entry: Option<keyring::Entry>,
+    /// Plaintext fallback, one file per origin like the keyring entry.
+    fallback: PathBuf,
+    /// `Config::plaintext_session_fallback`: without it the fallback is never read or
+    /// written (only removed), and a keyring outage keeps the session in memory only.
+    allow_fallback: bool,
+    origin: String,
+}
+
+fn hex(text: &str) -> String {
+    hex_bytes(text.as_bytes())
+}
+
+impl Vault {
+    pub fn new(data_dir: &Path, origin: &str, allow_fallback: bool) -> Result<Self> {
+        let entry = match keyring::Entry::new("io.ente.rune", &identity(data_dir, origin)?) {
+            Ok(entry) => Some(entry),
+            Err(keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)) => None,
+            Err(_) => bail!("keyring entry could not be initialized"),
+        };
+        Ok(Self::with_entry(entry, data_dir, origin, allow_fallback))
+    }
+
+    pub fn with_entry(entry: Option<keyring::Entry>, data_dir: &Path, origin: &str, allow_fallback: bool) -> Self {
+        Self {
+            entry,
+            fallback: data_dir.join(format!("session-{}.json", hex(origin))),
+            allow_fallback,
+            origin: origin.into(),
+        }
+    }
+
+    pub fn load(&self) -> Result<Option<Client>> {
+        // A logout that has not finished never resumes, whatever credentials survived it.
+        if self.signed_out() {
+            return Ok(None);
+        }
+        let (keyring, fallback) = self.read_both()?;
+        // Either backend can hold a stale copy after an outage; resume the newest save.
+        // Ties (records without `generation`) keep the old rule: a fallback is only left
+        // beside a keyring entry when it was written after the keyring failed.
+        let saved = match (keyring, fallback) {
+            (Some(k), Some(f)) if f.generation >= k.generation => f,
+            (Some(k), _) => k,
+            (None, Some(f)) => f,
+            (None, None) => return Ok(None),
+        };
+        // A newer save may sit in a backend that cannot be read right now: a keyring during an
+        // outage, or a fallback file that is now disabled. Never resume below the newest issued
+        // generation; signing in again is the safe outcome.
+        if saved.generation < self.issued_generation() {
+            log::warn!("not resuming a saved session older than the newest save");
+            return Ok(None);
+        }
+        if saved.origin != self.origin {
+            bail!("session endpoint mismatch");
+        }
+        saved.to_session().map(Some)
+    }
+
+    /// Issues the next save generation. The highest issued one is also kept in a
+    /// non-secret counter file, so a keyring that is unreadable right now cannot hold a
+    /// higher generation than the next save. Damaged records count as 0 and never
+    /// block a fresh login from replacing them.
+    fn reserve_generation(&self) -> Result<u64> {
+        // Only `generation` is deserialized: serde skips the token and keys without copying
+        // them, so the zeroized input stays their only plaintext.
+        #[derive(Deserialize)]
+        struct Generation {
+            #[serde(default)]
+            generation: u64,
+        }
+        let generation = |text: String| {
+            let text = Zeroizing::new(text);
+            serde_json::from_str::<Generation>(&text).map_or(0, |g| g.generation)
+        };
+        let keyring = (self.entry.as_ref())
+            .and_then(|e| e.get_password().ok())
+            .map(generation);
+        let fallback = self.read_fallback().ok().flatten().map(generation);
+        let next = [keyring, fallback, Some(self.issued_generation())]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(0)
+            + 1;
+        // Durable before the keyring can hold this generation: a counter rolled back by a
+        // power loss would let an older record outrank the newest save.
+        durable_write(&self.counter_path(), next.to_string().as_bytes())?;
+        Ok(next)
+    }
+
+    /// The highest generation ever reserved (0 when unknown).
+    fn issued_generation(&self) -> u64 {
+        fs::read_to_string(self.counter_path())
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    fn counter_path(&self) -> PathBuf {
+        // Per endpoint, like the keyring entry and fallback file it orders: another endpoint's
+        // saves must never make this endpoint's newest record look stale.
+        self.fallback.with_extension("generation")
+    }
+
+    /// Each backend is parsed on its own: a damaged record counts as absent, so it never
+    /// hides a usable session in the other backend. Only when neither is usable is the
+    /// damage an error.
+    fn read_both(&self) -> Result<(Option<SavedSession>, Option<SavedSession>)> {
+        let mut damaged = false;
+        let mut parse = |text: String, backend: &str| -> Option<SavedSession> {
+            let text = Zeroizing::new(text);
+            match serde_json::from_str(&text) {
+                Ok(saved) => Some(saved),
+                Err(e) => {
+                    // Only the category and position: a type error's text quotes the
+                    // offending value, which can be a token or key.
+                    log::warn!(
+                        "ignoring damaged saved session in {backend}: {:?} error at line {} column {}",
+                        e.classify(),
+                        e.line(),
+                        e.column()
+                    );
+                    damaged = true;
+                    None
+                }
+            }
+        };
+        let fallback = self.read_fallback()?.and_then(|text| parse(text, "fallback file"));
+        let keyring = match &self.entry {
+            Some(entry) => match entry.get_password() {
+                Ok(value) => parse(value, "OS keyring"),
+                Err(
+                    keyring::Error::NoEntry | keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_),
+                ) => None,
+                Err(_) if fallback.is_some() => None,
+                Err(_) => bail!("keyring session could not be read"),
+            },
+            None => None,
+        };
+        if damaged && keyring.is_none() && fallback.is_none() {
+            bail!("invalid saved session");
+        }
+        Ok((keyring, fallback))
+    }
+
+    fn read_fallback(&self) -> Result<Option<String>> {
+        if !self.allow_fallback {
+            return Ok(None);
+        }
+        match fs::read_to_string(&self.fallback) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Reports where the session was saved, if anywhere.
+    pub fn save(&self, account: &AuthenticatedAccount) -> Result<(Client, CredentialStorage)> {
+        let saved = SavedSession {
+            origin: self.origin.clone(),
+            user_id: account.user_id,
+            token: b64::encode_url_safe(&account.secrets.token),
+            master_key: account.secrets.master_key.clone(),
+            secret_key: account.secrets.secret_key.clone(),
+            recovery_key: ente_accounts::auth::recovery_key_from_mnemonic_or_hex(&account.recovery_key)?.to_vec(),
+            generation: self.reserve_generation()?,
+        };
+        let text = Zeroizing::new(serde_json::to_string(&saved)?);
+        let storage = self.store(&text)?;
+        if storage == CredentialStorage::MemoryOnly {
+            // Nothing was saved: an older credential for this endpoint, perhaps in a keyring
+            // that is unreachable right now, must not resume at the next start either.
+            self.mark_signed_out()?;
+        } else {
+            // Removed only after the new session is durable: a crash in between signs out.
+            self.unmark_signed_out()?;
+        }
+        Ok((saved.to_session()?, storage))
+    }
+
+    /// One record per endpoint, like the keyring entry: cleaning up another endpoint's
+    /// session in the same data directory never clears this endpoint's record.
+    fn tombstone(&self) -> PathBuf {
+        self.fallback
+            .with_file_name(format!("signed-out-{}", hex(&self.origin)))
+    }
+
+    /// Durable record that a logout started; written before any credential is removed.
+    pub fn mark_signed_out(&self) -> Result<()> {
+        durable_write(&self.tombstone(), b"")
+    }
+
+    /// False when the OS keyring could not be opened: clearing then cannot confirm that a
+    /// saved keyring credential is gone, so the sign-out record must stay.
+    pub fn keyring_available(&self) -> bool {
+        self.entry.is_some()
+    }
+
+    pub fn signed_out(&self) -> bool {
+        self.tombstone().exists()
+    }
+
+    pub fn unmark_signed_out(&self) -> Result<()> {
+        match fs::remove_file(self.tombstone()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn store(&self, text: &str) -> Result<CredentialStorage> {
+        if let Some(entry) = &self.entry {
+            // The previous fallback survives until its replacement is durable.
+            match entry.set_password(text) {
+                Ok(()) => {
+                    if self.fallback.exists()
+                        && let Err(e) = fs::remove_file(&self.fallback)
+                    {
+                        // All or nothing: a failed save must not resume at the next start.
+                        let _ = entry.delete_credential();
+                        return Err(anyhow::Error::from(e).context("remove the previous plaintext session"));
+                    }
+                    return Ok(CredentialStorage::Keyring);
+                }
+                Err(keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)) => (),
+                Err(_) => bail!("keyring session could not be saved"),
+            }
+        }
+        // Like Electron's safeStorage failure path, which keeps the master key only in the
+        // window's session storage (web/packages/base/session-storage.ts,
+        // saveMasterKeyInSessionAndSafeStore), credentials stay in memory unless the user opted in.
+        if !self.allow_fallback {
+            // A plaintext session from when the user had opted in is superseded: remove it.
+            if self.fallback.exists() {
+                fs::remove_file(&self.fallback)?;
+            }
+            return Ok(CredentialStorage::MemoryOnly);
+        }
+        // Restrictive permissions at creation, never a chmod-after-write window.
+        private_write(&self.fallback, text.as_bytes())?;
+        Ok(CredentialStorage::PlaintextFile)
+    }
+
+    pub fn clear(&self) -> Result<()> {
+        let mut keyring_error = false;
+        if let Some(entry) = &self.entry {
+            match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => (),
+                Err(_) => keyring_error = true,
+            }
+        }
+        if self.fallback.exists() {
+            fs::remove_file(&self.fallback)?;
+        }
+        // An interrupted private_write can leave the plaintext session in a staging file.
+        // The data directory is locked to this engine, so no other write is in flight.
+        if let Some(dir) = self.fallback.parent() {
+            for entry in fs::read_dir(dir)? {
+                let name = entry?.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("session") && name.ends_with(".tmp") {
+                    fs::remove_file(dir.join(name.as_ref()))?;
+                }
+            }
+        }
+        if keyring_error {
+            bail!("could not remove OS keyring credential; local replica was cleared");
+        }
+        Ok(())
+    }
+}
+
+impl SavedSession {
+    fn to_session(&self) -> Result<Client> {
+        let mut config = ApiConfig::new(self.origin.clone());
+        config.client_package = Some("io.ente.rune".into());
+        config.auth = Some(Auth::User(self.token.clone()));
+        let production = matches!(self.origin.as_str(), "https://api.ente.io" | "https://api.ente.com");
+        let mut thumb_config = ApiConfig::new("https://thumbnails.ente.com".into());
+        thumb_config.auth = Some(Auth::User(self.token.clone()));
+        thumb_config.client_package = Some("io.ente.rune".into());
+        Ok(Client {
+            session: Session::new(
+                config,
+                self.user_id,
+                Key::try_from_slice(&self.master_key)?,
+                Key::try_from_slice(&self.recovery_key)?,
+                SecretKey::try_from_slice(&self.secret_key)?,
+            )?,
+            thumbnails: Api::new(Http::new()?, thumb_config),
+            production,
+        })
+    }
+}
+
+pub fn private_dir(path: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        builder.mode(0o700);
+        builder.create(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    builder.create(path)?;
+    Ok(())
+}
+
+pub fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // A unique staging file per write: an aborted job's write may still be running beside a
+    // newer write of the same destination, and neither may touch the other's file.
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let unique = WRITES.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_extension(format!("{}-{unique}.tmp", std::process::id()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    // std::fs::rename replaces an existing destination on Unix and Windows.
+    let result = written.and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    Ok(result?)
+}
+
+/// Separate origins and separate application profiles never share credentials. The
+/// directory is canonical, so every spelling of one profile (relative, `..`, symlinks)
+/// names the one keyring entry that its sign-out record and fallback file belong to.
+/// UTF-8 paths keep their earlier, readable form so saved sessions still resolve; any other
+/// path is hex-encoded losslessly, because a lossy rendering could map two profiles to one.
+fn identity(data_dir: &Path, origin: &str) -> Result<String> {
+    let dir = data_dir.canonicalize()?;
+    Ok(match dir.to_str() {
+        Some(text) => format!("{origin}:{text}"),
+        None => format!("{origin}:raw:{}", hex_bytes(dir.as_os_str().as_encoded_bytes())),
+    })
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `private_write` plus the directory entry: the rename itself survives a power loss.
+/// Windows has no directory fsync; NTFS journals the rename.
+fn durable_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    private_write(path, bytes)?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// A vault without a keyring whose plaintext fallback holds a session for `user_id`.
+#[cfg(test)]
+pub(crate) fn test_vault_with_session(data_dir: &Path, origin: &str, user_id: i64) -> Result<Vault> {
+    let vault = Vault::with_entry(None, data_dir, origin, true);
+    let saved = SavedSession {
+        origin: origin.into(),
+        user_id,
+        token: "test-token".into(),
+        master_key: vec![1; 32],
+        secret_key: vec![2; 32],
+        recovery_key: vec![3; 32],
+        generation: 1,
+    };
+    vault.store(&serde_json::to_string(&saved)?)?;
+    Ok(vault)
+}
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;

@@ -1,0 +1,23 @@
+[package]
+autotests = false
+autoexamples = false
+name = "ente-collections"
+edition.workspace = true
+
+[features]
+museum = []
+
+[dependencies]
+ente-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(frb_expand)'] }
+unsafe_code = "deny"
+
+[lib]
+test = false
+doctest = false
+bench = false

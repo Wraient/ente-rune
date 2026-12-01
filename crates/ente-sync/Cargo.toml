@@ -1,0 +1,35 @@
+[package]
+name = "ente-sync"
+description = "Ente Photos login, session, diff sync and downloads on one background runtime."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+directories.workspace = true
+ente-accounts.workspace = true
+ente-collections.workspace = true
+ente-core.workspace = true
+ente-photos.workspace = true
+ente-store.workspace = true
+futures-util.workspace = true
+keyring.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "macros", "time", "net"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+image = { workspace = true, features = ["jpeg", "png", "webp"] }
+tempfile.workspace = true
+
+[[example]]
+name = "ente-sync-probe"
+path = "examples/probe.rs"
+
+[lints]
+workspace = true

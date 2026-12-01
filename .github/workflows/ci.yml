@@ -33,10 +33,12 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Native dependencies (mesa-vulkan-drivers = lavapipe, a CPU Vulkan for headless snapshots)
+      # mesa-vulkan-drivers = lavapipe, a CPU Vulkan for headless snapshots; libdbus-1-dev for the
+      # Secret Service session store (keyring, crates/ente-sync).
+      - name: Native dependencies
         run: |
           sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libwayland-dev libxkbcommon-dev mesa-vulkan-drivers libvulkan1
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libwayland-dev libxkbcommon-dev libdbus-1-dev mesa-vulkan-drivers libvulkan1
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

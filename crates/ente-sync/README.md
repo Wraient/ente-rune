@@ -1,0 +1,193 @@
+# Headless Ente engine (S1)
+
+`Engine::start(Config::standard()?, waker)` starts one current-thread Tokio runtime
+on `ente-sync`. It has two blocking workers for upstream Argon/SRP and decryption;
+headless crates have no Rune dependency. The waker must schedule UI work and must
+not block. Call `drain_events()` on the UI thread. `send()` is nonblocking and
+reports a full/closed 32-command queue. Password and code commands take
+`zeroize::Zeroizing<String>` and intentionally have no Debug implementation.
+
+## UI contract
+
+Start at `AuthChanged`: signed out → `LoginStart` → password or email OTP →
+optional TOTP → signed in. The pure `auth::step` state machine rejects unexpected
+inputs. Passkey state includes its verification URL; `Passkey` emits
+`Unsupported { url }`. Browser/passkey polling is deferred.
+
+After signed in, send `Sync`; observe progress and `SyncDone(Counts)`, then use
+`LoadTimeline { limit, offset }` (maximum 1000 rows per event). Hidden/archived
+files and collections are excluded. Memberships deduplicate files across albums.
+The replica owns migrations and commits each page with its cursor; interrupted
+sync resumes from the last committed page. Trash envelopes and their cursor are
+persisted separately; a trash browsing UI and decrypted trash metadata are deferred.
+
+At most 256 thumbnails are pending at once; ids that do not fit are returned in one
+`ThumbnailsOverloaded { generation, ids, overflowed }` event (never dropped silently;
+undrained notices merge into unique ids capped at 256, and `overflowed` then means
+"re-request everything still wanted"), so request them again as earlier ones arrive. Every admitted request of the current generation ends in
+`ThumbnailReady` or `ThumbnailFailed { id, generation, message }` (fetch/decrypt error, or the
+file is no longer visible), so the UI can mark that tile and retry it.
+Higher `priority` runs first. Increment
+`generation` monotonically when the visible range changes, and use that generation
+in `RequestThumbnails`/`CancelThumbnails`. Cancellation immediately suppresses stale
+results (`drain_events` drops queued thumbnails from older generations), cancels stale network futures, and discards queued stale IDs. Eight media
+jobs run concurrently; CPU work is capped at two workers. Thumbnails are returned
+as decrypted JPEG bytes, never decoded pixels. The UI owns decoding and image memory.
+The 64-event queue applies media backpressure at 48 events; draining it resumes
+queued work. Progress is coalesced and old control/error events may be replaced
+if a consumer never drains them; answers to media requests (ready, failed, overloaded,
+full file) are never evicted, and overload notices merge into one.
+
+Full-file downloads stream upstream secretstream decryption to a private staging
+file, then emit `FullFileReady { id, path }`. Only one full download runs and only
+the latest pending full-file request is kept. The UI must read/decode/copy that path
+before requesting another full file; a later full download replaces the previous
+file and retracts its event if still undrained, so a drained path always exists. Staging files are removed at startup and logout. Engine shutdown preserves
+the session and thumbnails. `shutdown()` waits for teardown and should run outside
+the UI render path; Drop signals shutdown without waiting.
+
+## Files and credentials
+
+| Location | Contents |
+|---|---|
+| OS keyring service `io.ente.rune` | Serialized session token, master/secret/recovery keys; account entry scoped by endpoint and data directory |
+| `ProjectDirs::data_local_dir()/replica.sqlite3` | Decrypted timeline metadata; encrypted collection/file key envelopes, remote object keys and decryption headers; cursors; replica owner (endpoint + user id) |
+| Data directory `session-<hex origin>.json` | **Only when the keyring is unavailable and `Config::plaintext_session_fallback` is on:** plaintext session, one file per endpoint |
+| Data directory `signed-out-<hex origin>` | Empty; present only while a logout for that endpoint has not finished |
+| Data and cache directory `engine.lock` | Empty; locked by the engine that owns this profile |
+| Data directory `session-<hex origin>.generation` | Non-secret, per-endpoint counter of the newest session save, so the newest of keyring/fallback resumes without relying on the clock |
+| `ProjectDirs::cache_dir()/owner-<hash>/{id}.jpg` | Decrypted thumbnails, same at-rest behavior as desktop OPFS. `<hash>` is BLAKE2b-128 of endpoint + user id |
+| Owner directory `{id}-{request}.full[.part]` | Transient full-size plaintext, one path per request; a delivered path stays valid until the next `FullFileReady`, and all are swept at engine start |
+| `~/.config/ente-rune/env` | Local probe credentials only; never read by the library, logged, or committed |
+
+On this Linux host the directories are `~/.local/share/ente-rune` and
+`~/.cache/ente-rune`. Directories are 0700, fallback/thumbnail/staging files are 0600
+on Unix at creation. Windows uses the user's Local AppData directory and inherited
+user-profile ACLs. macOS uses Keychain; Windows uses Credential Manager; Linux uses
+Secret Service via `keyring`'s synchronous backend (requires D-Bus development
+libraries when compiling on Linux). Permission/corruption errors are reported, not
+silently treated as a new account.
+
+Every login reports `SessionStorage(Keyring | PlaintextFile | MemoryOnly)`. Without a
+keyring the default is `MemoryOnly`: the session lasts until the engine stops, a sign-out
+record keeps any older saved session for that endpoint from resuming, and the UI can ask
+the user whether to restart the engine with `plaintext_session_fallback` on. This matches
+Electron, which keeps the master key only in session storage when `safeStorage` fails
+(web/packages/base/session-storage.ts `saveMasterKeyInSessionAndSafeStore`). With the
+fallback off, an existing plaintext file is never read, only removed at logout. Windows
+always has Credential Manager, so the plaintext fallback is in practice a Linux/macOS path
+(Linux without a Secret Service provider) where 0600 applies; no Windows ACL is set for it.
+
+Thumbnails have a configurable disk budget (default 512 MiB), trimmed oldest-first on
+the blocking pool at resume, after each 8 MiB of completions, and on batch completion. Budget
+overshoot is bounded by that interval plus in-flight requests. Responses over 4 MiB
+are rejected. File IDs key the cache; thumbnails do not contain session keys.
+Logout cancels downloads and waits for active full-file and thumbnail writes (a
+thumbnail write that started before the wipe is dropped), writes a durable per-endpoint
+`signed-out-<hex origin>` record in the data directory (file and directory fsynced) before
+anything else, attempts server revocation, then clears
+SQLite, the cache and the keys. `AuthChanged(SignedOut)` is emitted only once the
+credentials, replica and cache are gone; if any of them cannot be removed the state is
+`SignOutFailed`, the record stays, and sending `Logout` again retries. While the record exists no saved
+session is resumed for that endpoint; the next start removes the credentials first,
+then finishes the cleanup. The record is removed once cleanup is complete or a new login is saved.
+It is kept when the OS keyring could not be opened, because a keyring credential then
+cannot be confirmed gone. Cleanup errors remain visible to the UI. If the record itself
+cannot be written, logout changes nothing (no revocation, no cleanup), reports
+`SignOutFailed` and keeps the session so that sending `Logout` again revokes it. If the
+cache directory cannot be created at start, `Engine::start` still removes an unfinished
+logout's credentials (it needs only the locked data directory) before returning the error.
+
+Renames are crash-durable on Unix (file and directory fsync). On Windows, Rust's
+`std::fs::rename` is `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` without
+`MOVEFILE_WRITE_THROUGH` (library/std/src/sys/fs/windows.rs, Rust 1.100.0), and the
+directory cannot be fsynced, so durability across a power loss is best effort there; the
+crates forbid `unsafe`, so no FFI is used to add write-through.
+This is logical deletion, not a promise of forensic erasure on SSDs.
+
+`data_dir` must not be `cache_dir` or inside it; login and logout delete the cache
+directory, so startup rejects that layout. A new account's session is saved only
+after the previous replica and cache are cleared. Saved sessions carry a save
+generation (not a timestamp); the newest of the keyring entry and file fallback is
+resumed. A record older than the newest issued generation is never resumed, whichever backend
+holds it (a newer save may be in a keyring that is unreadable now, or in a fallback file
+that is now disabled). The keyring entry is keyed by the canonical data directory, so every
+spelling of one profile shares its entry, sign-out record and fallback file. A damaged record in one backend is logged (without its contents) and treated
+as absent; it is an error only when neither backend holds a usable session.
+
+There is no daemon/service or periodic idle timer to configure. One engine owns a
+data directory and a cache directory: `Engine::start` takes an exclusive OS advisory
+lock on `engine.lock` in each (std `File::try_lock`; released when the engine thread
+ends or the process dies) and fails with `AlreadyRunning` while another engine, in
+this or another process, holds either. Logout and account switches empty the cache
+but keep its lock file. Each account's media lives in its own `owner-<hash>` subdirectory;
+claiming a session deletes every other owner's directory and files from older layouts, so
+profiles that share a cache directory one after another never serve each other's files.
+
+Sync skips an item whose keys or metadata cannot be decrypted, commits the rest of
+its page and reports the skipped ids once per sync as `Error { operation: "sync" }`.
+Skipped ids are recorded with the page and fail closed: the unread update may have hidden,
+archived or deleted the item, so a skipped file (and every file reached only through a
+skipped album) is left out of the timeline and is not served from the cache until a later
+readable update for it or a full resync clears the record. The web client instead fails
+the whole pull (see the ledger).
+Do not back up this regenerable replica/cache. Credential backups belong in the
+user's encrypted recovery system, never a repository.
+
+## Endpoints and upstream
+
+Default `https://api.ente.io`; `Config.endpoint` overrides it for self-hosting/tests.
+Production thumbnails use `https://thumbnails.ente.com/?fileID=...` with sensitive
+`x-auth-token` headers, matching upstream web. Custom origins use authenticated
+`/files/thumbnail/v3/{id}` → signed URL without credentials. Full downloads use
+upstream `/files/download/v3/{id}` → signed URL + streaming decrypt. Old servers
+without the v3 endpoints are unsupported. Transient thumbnail errors use upstream's
+bounded interactive retry profile. No OpenSSL or SQLCipher dependency is enabled;
+SQLite is bundled, HTTP uses rustls. The vendor manifest patches disable upstream
+test harnesses; production Ente sources are unmodified.
+
+## Rebuild and verification
+
+```sh
+scripts/vendor-ente.sh 82415edd33928745d9b0ac1b2eccbe6755d7ee7d   # reproduce vendor/ente
+scripts/test.sh && scripts/clippy.sh                               # CI's linux job runs both
+cargo run -p ente-sync --example ente-sync-probe                   # real account, saved session
+```
+
+Tests use no network and no real keyring (mock credential). They cover the auth and
+scheduler state machines (sync re-entrancy, generation supersede/cancel, one full
+file at a time, sign-out ordering), the data-directory lock, unfinished logout,
+skipped undecryptable items (and their fail-closed visibility), sign-out that cannot be
+recorded, owner-scoped caches, memory-only sessions, per-endpoint fallback files, thumbnail
+failure and overload events, atomic cursor rollback, memberships, visibility (including files hidden
+mid-fetch), trash restore, session backends and generations, upstream envelope,
+metadata and thumbnail crypto with corruption rejection, disk reuse, eviction and stale
+cancellation. macOS Keychain and Windows Credential Manager are built in CI, not run.
+
+The probe resumes the saved session; only when that fails does it log in, with
+`ENTE_TEST_EMAIL`/`ENTE_TEST_PASSWORD` sourced from `~/.config/ente-rune/env`
+(`set -a; . ~/.config/ente-rune/env; set +a`). It submits a password at most once,
+stops on email OTP, TOTP or passkey, and never prints credentials. It syncs, decodes
+20 thumbnails, restarts without login, checks the restarted engine serves the same
+bytes from disk, then fetches and decodes one full file (deleted afterwards).
+`ENTE_TEST_ENDPOINT` overrides the endpoint.
+
+Real account, Linux, debug build, 2026-12-01 (resumed session; no login issued):
+
+| Measure | Cold replica and cache | Warm |
+|---|---|---|
+| Resume | 93 ms | 34 ms |
+| Sync (4 collections, 406 files, 0 trash) | 3520 ms | 2954 ms (incremental) |
+| 20 thumbnails, bytes min/median/max | 11 442 / 43 502 / 95 821 (813 KB total) | same files |
+| Thumbnail latency from request, min/median/max (8 concurrent) | 1201 / 2150 / 2671 ms | 8 / 25 / 38 ms (disk) |
+| After restart, all 20 from disk, byte-identical | 52 ms | 41 ms |
+| Full file, 1080×1350 image | 343 150 B, 2275 ms | 343 150 B, 2385 ms |
+
+"Cold" deleted only the regenerable `replica.sqlite3`, which also wipes the thumbnail
+cache on the next start. Latencies include network to Ente's production servers from
+one home connection; they are single runs, not a benchmark.
+
+Troubleshooting: `EMAIL_OTP_REQUIRED`/`TOTP_REQUIRED` need an interactive UI; never
+retry or guess codes. A library with fewer than 20 visible photos stops before the
+media stage. `cargo` waiting on the shared build lock is expected; do not start more
+compilers.
