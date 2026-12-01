@@ -1,5 +1,6 @@
 [package]
 autotests = false
+autoexamples = false
 name = "ente-location"
 edition.workspace = true
 
@@ -13,3 +14,4 @@ workspace = true
 [lib]
 test = false
 doctest = false
+bench = false

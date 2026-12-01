@@ -1,0 +1,6 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# vendor/ente is unmodified upstream Ente (see vendor/ente/VENDOR.md); review it upstream.
+reviews:
+  path_filters:
+    - "!vendor/**"
+    - "!**/Cargo.lock"
