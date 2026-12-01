@@ -193,6 +193,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn lock_with<T>(mutex: &Mutex<T>, on_lock: impl FnOnce()) -> MutexGuard<'_, T> {
+    on_lock();
+    lock(mutex)
+}
+
 #[derive(Clone)]
 struct Events {
     queue: Arc<Mutex<VecDeque<Event>>>,
@@ -378,10 +383,14 @@ impl Engine {
         Ok(())
     }
     pub fn drain_events(&self) -> Vec<Event> {
+        self.drain_events_with(|| {})
+    }
+
+    fn drain_events_with(&self, on_lock: impl FnOnce()) -> Vec<Event> {
         // The generation is read under the queue lock: a newer generation's answer pushed
         // between the read and the lock would otherwise be dropped as stale.
         let events = {
-            let mut queue = lock(&self.events.queue);
+            let mut queue = lock_with(&self.events.queue, on_lock);
             drain_current(&mut queue, self.generation.load(Ordering::Acquire))
         };
         self.events.drained.notify_one();
