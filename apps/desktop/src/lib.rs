@@ -178,6 +178,11 @@ enum MidnightEffect {
     WakeAfter(Duration),
 }
 
+/// Stored and fresh midnight deadlines agree within this while wall and logical clocks advance
+/// together; a wider gap means the wall clock was corrected (NTP, suspend/resume) and the
+/// stored deadline no longer fires at midnight.
+const CLOCK_JUMP_TOLERANCE_SECS: f64 = 1.0;
+
 /// Pure midnight transition: next timer state plus the wake effects the caller must run. The
 /// gallery calendar's current day and time to its next midnight arrive as inputs (read after the
 /// caller feeds the gallery its `RefreshDate`), so deadline changes are testable without a
@@ -194,7 +199,18 @@ fn midnight_step(
     let needs_arm = match *state {
         MidnightState::Fixed => return (*state, Vec::new()),
         MidnightState::Unarmed => true,
-        MidnightState::Armed { for_day, due_clock } => for_day != today || clock >= due_clock,
+        MidnightState::Armed { for_day, due_clock } => {
+            if for_day != today || clock >= due_clock {
+                true
+            } else {
+                // Clock-change detection: the stored deadline assumed wall and logical time
+                // advance together. When a forward/backward correction moves the wall-based
+                // midnight away from it, re-arm from the current wall clock instead of firing
+                // late (stale headers on an idle window) or early (a wasted wake).
+                until_midnight
+                    .is_some_and(|delay| (clock + delay.as_secs_f64() - due_clock).abs() > CLOCK_JUMP_TOLERANCE_SECS)
+            }
+        }
     };
     match (needs_arm, until_midnight) {
         (true, Some(delay)) => {
@@ -650,6 +666,62 @@ mod tests {
         assert_eq!(
             midnight_step(&MidnightState::Fixed, poll(0.0), today, Some(Duration::from_secs(5))),
             (MidnightState::Fixed, Vec::new())
+        );
+    }
+
+    #[test]
+    fn midnight_step_rearms_when_the_wall_clock_jumps_on_the_same_day() {
+        use jiff::civil::date;
+
+        let today = date(2026, 12, 1);
+        // Armed at logical 100 for a midnight 24h out.
+        let armed = MidnightState::Armed {
+            for_day: today,
+            due_clock: 86_500.0,
+        };
+        // Sub-second drift is not a jump: stays quiet.
+        assert_eq!(
+            midnight_step(
+                &armed,
+                MidnightEvent::Poll { clock: 200.0 },
+                today,
+                Some(Duration::from_secs_f64(86_299.7)),
+            ),
+            (armed, Vec::new())
+        );
+        // The wall jumps forward an hour on the same day (NTP/suspend): the fresh deadline
+        // is an hour earlier than stored, so re-arm from the current wall clock instead of
+        // firing an hour after midnight.
+        assert_eq!(
+            midnight_step(
+                &armed,
+                MidnightEvent::Poll { clock: 200.0 },
+                today,
+                Some(Duration::from_secs(82_700)),
+            ),
+            (
+                MidnightState::Armed {
+                    for_day: today,
+                    due_clock: 82_900.0,
+                },
+                vec![MidnightEffect::WakeAfter(Duration::from_secs(82_700))],
+            )
+        );
+        // A backward jump re-arms later by the same rule (a power resume sees it too).
+        assert_eq!(
+            midnight_step(
+                &armed,
+                MidnightEvent::Power { clock: 200.0 },
+                today,
+                Some(Duration::from_secs(90_000)),
+            ),
+            (
+                MidnightState::Armed {
+                    for_day: today,
+                    due_clock: 90_200.0,
+                },
+                vec![MidnightEffect::WakeAfter(Duration::from_secs(90_000))],
+            )
         );
     }
 }
