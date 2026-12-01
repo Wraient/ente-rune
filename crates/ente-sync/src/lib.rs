@@ -648,7 +648,7 @@ fn finish_media(
             match c.result {
                 Ok(Some(Payload::Thumbnail(jpeg))) => publish_thumbnail(events, store, c.id, c.generation, jpeg),
                 Ok(Some(Payload::Full(path))) => {
-                    publish_full(events, cache, c.id, path);
+                    publish_full(events, store, cache, c.id, path);
                     0
                 }
                 Err(e) => {
@@ -688,7 +688,21 @@ fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation:
 
 /// Publishing a full file releases the previous one: its undrained event is retracted
 /// before its file is deleted, so every delivered path exists until the next request.
-fn publish_full(events: &Events, cache: &Path, id: i64, path: PathBuf) {
+/// Like thumbnails, a file that sync deleted, hid or archived during the download is not
+/// published; its decrypted copy is deleted so no plaintext of it stays in the cache.
+fn publish_full(events: &Events, store: &Mutex<Store>, cache: &Path, id: i64, path: PathBuf) {
+    match lock(store).is_visible(id) {
+        Ok(true) => {}
+        visible => {
+            if let Err(e) = visible {
+                events.error("media", e);
+            }
+            if let Err(e) = std::fs::remove_file(&path) {
+                events.error("media", e);
+            }
+            return;
+        }
+    }
     lock(&events.queue).retain(|e| !matches!(e, Event::FullFileReady { .. }));
     if let Err(e) = media::remove_full_except(cache, &path) {
         events.error("media", e);

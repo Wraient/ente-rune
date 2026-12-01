@@ -220,11 +220,24 @@ fn superseded_full_file_event_never_points_to_a_deleted_file() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (first, second) = (dir.path().join("1.full"), dir.path().join("2.full"));
     std::fs::write(&first, b"a")?;
+    let mut replica = replica_with_file(1)?;
+    let mut file = replica.timeline(1, 0)?.remove(0);
+    file.id = 2;
+    replica.apply_files(
+        1,
+        &[ente_store::FileChange {
+            id: 2,
+            file: Some(file),
+            remote_json: "{}".into(),
+        }],
+        3,
+    )?;
+    let store = Mutex::new(replica);
     let events = test_events();
-    publish_full(&events, dir.path(), 1, first.clone());
+    publish_full(&events, &store, dir.path(), 1, first.clone());
     std::fs::write(&second, b"b")?;
     // The consumer has not drained the first result when the second completes.
-    publish_full(&events, dir.path(), 2, second.clone());
+    publish_full(&events, &store, dir.path(), 2, second.clone());
     let queued = events.queue.lock().unwrap().drain(..).collect::<Vec<_>>();
     assert_eq!(queued.len(), 1);
     for event in queued {
@@ -399,5 +412,31 @@ fn thumbnail_of_file_hidden_during_fetch_is_not_published() -> Result<()> {
     assert_eq!(publish_thumbnail(&events, &store, 33, 1, vec![1, 2]), 0);
     let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
     assert_eq!(queued.len(), 1, "only the thumbnail published while visible is queued");
+    Ok(())
+}
+
+#[test]
+fn full_file_of_photo_hidden_during_download_is_not_published() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("33.full");
+    std::fs::write(&path, b"plaintext")?;
+    let store = Mutex::new(replica_with_file(33)?);
+    let events = test_events();
+    // Sync hides the file while its full download is in flight.
+    let mut file = lock(&store).timeline(1, 0)?.remove(0);
+    file.visibility = "hidden".into();
+    lock(&store).apply_files(
+        1,
+        &[ente_store::FileChange {
+            id: 33,
+            file: Some(file),
+            remote_json: "{}".into(),
+        }],
+        3,
+    )?;
+    publish_full(&events, &store, dir.path(), 33, path.clone());
+    let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
+    assert!(queued.is_empty(), "nothing is published for a hidden file: {queued:?}");
+    assert!(!path.exists(), "the decrypted copy of a hidden file is deleted");
     Ok(())
 }
