@@ -1,10 +1,12 @@
-# Process-wide inputs go through one owner so tests, `--scene` runs and benches can substitute them.
-# The single sanctioned call site takes `#[expect(clippy::disallowed_methods, reason = "...")]`.
+# Adapted from anomalyco/opencode-rune clippy.toml. Process-wide inputs and outward side effects go
+# through one owner so tests, `--scene` runs and benches can substitute them. The sanctioned call
+# site takes `#[expect(clippy::disallowed_methods)] // reason: ...`.
 disallowed-methods = [
-  { path = "std::env::var", reason = "read the environment once, in the app's config module, and pass values down" },
-  { path = "std::env::var_os", reason = "read the environment once, in the app's config module, and pass values down" },
-  { path = "std::time::SystemTime::now", reason = "take wall time from the clock owner so scenes and tests can fix it" },
+  { path = "std::env::var", reason = "read the environment once at the startup/platform boundary and pass values down" },
+  { path = "std::env::var_os", reason = "read the environment once at the startup/platform boundary and pass values down" },
+  { path = "std::time::SystemTime::now", reason = "take wall time from the injected clock so scenes and tests can fix it" },
   { path = "std::thread::spawn", reason = "use a named, long-lived worker (std::thread::Builder) or rune::task; never a thread per item" },
+  { path = "rune::Tx::open_url", reason = "route external side effects through a platform boundary that fixture runs can record" },
 ]
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true

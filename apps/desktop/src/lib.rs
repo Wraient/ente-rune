@@ -1,8 +1,9 @@
 //! Ente Photos desktop app: the window shell (navigation rail, top bar, content area).
 //!
 //! Layout follows the Electron app's `PhotosNavigationShell.tsx` (ente
-//! `web/apps/photos/src/components/gallery/navigation/`): a 72pt rail on the left whose active
-//! button is filled with the accent, and a 76pt top bar over the content.
+//! `web/apps/photos/src/components/gallery/navigation/`): a rail on the left whose active button is
+//! filled with the accent, and a top bar over the content. S0 uses a compact 56pt rail and 60pt top
+//! bar instead of the web app's 72/76pt (docs/parity/ledger.md).
 
 #![forbid(unsafe_code)]
 
@@ -44,7 +45,10 @@ pub struct State {
 pub fn spec() -> AppSpec<State> {
     AppSpec {
         // `--snap <png> --scene <name>`; `--theme light|dark` picks the appearance.
-        scenes: &[("timeline", |s| s.section = Section::Photos), ("albums", |s| s.section = Section::Albums)],
+        scenes: &[
+            ("shell", |s| s.section = Section::Photos),
+            ("albums", |s| s.section = Section::Albums),
+        ],
         ..AppSpec::new("Ente Photos", space::WINDOW, State::default, view)
     }
 }
@@ -67,11 +71,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn rail(s: &State, p: &Palette) -> El {
-    let top = col().items_center().gap(space::RAIL_GAP).child(rail_button(Section::Photos, s, p)).child(rail_button(
-        Section::Albums,
-        s,
-        p,
-    ));
+    let top = col()
+        .items_center()
+        .gap(space::RAIL_GAP)
+        .child(rail_button(Section::Photos, s, p))
+        .child(rail_button(Section::Albums, s, p));
     col()
         .key("rail")
         .role("navigation")
@@ -99,7 +103,11 @@ fn rail_button(section: Section, s: &State, p: &Palette) -> El {
         .center()
         .fill(if active { p.accent } else { p.fill_faint })
         .on_press(move |s: &mut State| s.section = section)
-        .child(text(glyph).font(type_::SMALL).color(if active { p.on_accent } else { p.text_muted }));
+        .child(
+            text(glyph)
+                .font(type_::SMALL)
+                .color(if active { p.on_accent } else { p.text_muted }),
+        );
     if active {
         button = button.current(Current::Page);
     }
@@ -117,13 +125,11 @@ fn top_bar(s: &State, p: &Palette) -> El {
 }
 
 fn content(p: &Palette) -> El {
-    col()
-        .key("content")
-        .grow(1.0)
-        .min_h(0.0)
-        .w_full()
-        .center()
-        .child(text("Your library will appear here").font(type_::BODY).color(p.text_faint))
+    col().key("content").grow(1.0).min_h(0.0).w_full().center().child(
+        text("Your library will appear here")
+            .font(type_::BODY)
+            .color(p.text_faint),
+    )
 }
 
 #[cfg(test)]
@@ -133,7 +139,10 @@ mod tests {
 
     #[test]
     fn pressing_a_rail_button_switches_section() {
-        let env = Env { system_dark: true, scale: 1.0 };
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
         let mut rt = Runtime::new(State::default(), view, space::WINDOW, env);
         rt.frame(0.0);
         assert_eq!(rt.state.section, Section::Photos);

@@ -1,0 +1,5 @@
+# CI and rustup users build with this exact toolchain (Rune itself pins 1.99.1; 1.100.0 is verified here).
+[toolchain]
+channel = "1.100.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

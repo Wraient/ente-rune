@@ -2,7 +2,7 @@
 
 Audited 2026-12-01. **Conditional GO for the native UI and a photo-first prototype; NO-GO for declaring full three-platform Electron parity today.** Linux video playback and encrypted video sources need substantial additional work. The performance architecture is promising, but no Ente-vs-Electron performance claim has been validated.
 
-Scope: read-only inspection of `/home/wraient/Projects/rune` at `45e2375524e64ba4b45ea3f1800056c8a6774f91`, identical to this app's pinned rev. No compilation, app launches, dependency changes, or upstream modifications. References below are relative to that Rune root unless prefixed `ente-rune/`. Source and repository measurements are evidence of implementation/intention, not fresh benchmark results. No live CI status or Electron UX inspection was performed.
+Scope: read-only inspection of `~/Projects/rune` at `45e2375524e64ba4b45ea3f1800056c8a6774f91`, identical to this app's pinned rev. No compilation, app launches, dependency changes, or upstream modifications. References below are relative to that Rune root unless prefixed `ente-rune/`. Source and repository measurements are evidence of implementation/intention, not fresh benchmark results. No live CI status or Electron UX inspection was performed.
 
 ## 1. Architecture and app model
 

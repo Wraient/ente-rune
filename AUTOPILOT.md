@@ -1,12 +1,15 @@
 # AUTOPILOT — Ente Photos Rune prototype + benchmark vs Desktop v2.0.0
 
+> **Historical.** The original prototype brief, kept for context. Superseded by
+> [docs/PLAN.md](docs/PLAN.md); [AGENTS.md](AGENTS.md) holds the current rules.
+
 Paste everything below the line into an autonomous coding agent. It assumes
 shell + `gh` (authed) + `browse` on Wraient's Arch/Hyprland laptop.
 
 ---
 
 You are an autonomous coding agent. Mission: build the Rune gallery
-prototype in /home/wraient/Projects/ente-rune, benchmark it against Ente
+prototype in ~/Projects/ente-rune, benchmark it against Ente
 Photos Desktop v2.0.0, and leave garden discipline + CI/CD + Colab-overflow
 behind. Work start to finish without asking questions unless a HARD RULE
 forces you to stop.
@@ -43,18 +46,18 @@ forces you to stop.
 5. VERIFY every claim: inspect headless PNG snapshots yourself, quote real
    measured numbers with the command used. Fabricating MB/ms/FPS fails
    the run. Report LoC of all new code at the end.
-6. Do NOT modify /home/wraient/Projects/ente (upstream fork checkout).
-   Read it freely. All work goes in /home/wraient/Projects/ente-rune.
+6. Do NOT modify ~/Projects/ente (upstream fork checkout).
+   Read it freely. All work goes in ~/Projects/ente-rune.
 
 ## STARTING STATE (verified 2026-12-01, reuse it, don't redo it)
 
-- Framework ref: /home/wraient/Projects/rune @
+- Framework ref: ~/Projects/rune @
   45e2375524e64ba4b45ea3f1800056c8a6774f91 (dev HEAD, macos-tests
   green same day). Shallow clone, 229MB. Do NOT re-clone.
-- Proto repo: /home/wraient/Projects/ente-rune = Cargo.toml (rune git
+- Proto repo: ~/Projects/ente-rune = Cargo.toml (rune git
   dep + the exact 8 [patch.crates-io] entries @ same rev, edition 2024),
   src/main.rs (Rune hello copy), .cargo/config.toml
-  (build.target-dir = /home/wraient/Projects/rune/target, shared to save
+  (build.target-dir = ~/Projects/rune/target, shared to save
   disk), README.md.
 - Toolchain: system cargo/rustc 1.100, NO rustup. Rune pins 1.99.1 but
   1.100 builds fine. Do not install toolchains unless a failure proves

@@ -11,7 +11,12 @@ use rune::color::srgb_decode;
 /// An opaque sRGB colour written `0xRRGGBB`, as the web theme writes it.
 fn srgb(rgb: u32) -> Color {
     let channel = |shift: u32| srgb_decode(f32::from(((rgb >> shift) & 0xff) as u8) / 255.0);
-    Color { r: channel(16), g: channel(8), b: channel(0), a: 1.0 }
+    Color {
+        r: channel(16),
+        g: channel(8),
+        b: channel(0),
+        a: 1.0,
+    }
 }
 
 /// Semantic colours for one appearance.
@@ -93,12 +98,12 @@ pub mod space {
     pub const TILE_MAX: f32 = 180.0;
     /// Date header row height (`dateListItemHeight`).
     pub const DATE_HEADER: f32 = 48.0;
-    /// Left navigation rail width (`sm` and up) and its buttons.
-    pub const RAIL_WIDTH: f32 = 72.0;
+    /// Navigation rail at the web app's `xs` size (`sm`+ is 72pt; docs/parity/ledger.md) and its buttons.
+    pub const RAIL_WIDTH: f32 = 56.0;
     pub const RAIL_BUTTON: f32 = 38.0;
     pub const RAIL_GAP: f32 = 12.0;
-    /// Top bar height (`sm` and up), its icon buttons and icons.
-    pub const TOP_BAR: f32 = 76.0;
+    /// Top bar at the web app's `xs` size (`sm`+ is 76pt; docs/parity/ledger.md), its buttons and icons.
+    pub const TOP_BAR: f32 = 60.0;
     pub const ICON_BUTTON: f32 = 44.0;
     pub const ICON: f32 = 22.0;
     /// Desktop window on first launch (`desktop/src/main.ts`).

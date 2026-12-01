@@ -1,6 +1,6 @@
 # Ente Photos Desktop + Web UX & Feature Inventory
 
-Read-only inventory of `/home/wraient/Projects/ente` (`desktop/src`, `web/apps/photos/src`, `web/packages/*`, `rust/bindings/napi/photos`) as the UI/UX, behavioral, and native-feature reference for **ente-rune**.
+Read-only inventory of `~/Projects/ente` (`desktop/src`, `web/apps/photos/src`, `web/packages/*`, `rust/bindings/napi/photos`) as the UI/UX, behavioral, and native-feature reference for **ente-rune**.
 
 > [!NOTE]
 > Every path, symbol, hex color, pixel dimension, and constant below is directly from observed source files. Items inferred from framework defaults (e.g., standard MUI v9 breakpoint thresholds where `theme.ts` omits `breakpoints.values`) are explicitly marked **`[Inferred]`**.
@@ -10,15 +10,15 @@ Read-only inventory of `/home/wraient/Projects/ente` (`desktop/src`, `web/apps/p
 ## 0. Shared Architecture & Design Tokens
 
 ### 0.1 Runtime Topology
-- **Electron shell**: `desktop/` (`electron: 42.11.18`, `electron-builder` v2.0.1-beta) registers privileged scheme `ente://app` (`/home/wraient/Projects/ente/desktop/src/main.ts:121-140`, `/home/wraient/Projects/ente/desktop/src/main/renderer.ts:8-11`) serving `out/` in production or proxying `http://localhost:3008` in dev, plus `stream://` (`/home/wraient/Projects/ente/desktop/src/main/stream.ts:19`).
-- **Web app**: Next.js + React `19.3.1` + MUI `9.5.0` (`/home/wraient/Projects/ente/web/apps/photos/package.json`).
-- **Default desktop window**: `1170 × 710` px (maximized on first launch unless saved unmaximized), minimum `200 × 200` px, `titleBarStyle: "hidden"`, closes via `window.hide()` to keep tray/watch folders/exports alive (`/home/wraient/Projects/ente/desktop/src/main.ts:199-243,374-396`).
-- **Desktop viewport height offset**: Auth shell subtracts macOS/Windows/Linux titlebar overlay height via `calc(100svh - env(titlebar-area-height, 30px))` (`/home/wraient/Projects/ente/web/apps/photos/src/components/PhotosAuthShell.tsx`).
+- **Electron shell**: `desktop/` (`electron: 42.11.18`, `electron-builder` v2.0.1-beta) registers privileged scheme `ente://app` (`~/Projects/ente/desktop/src/main.ts:121-140`, `~/Projects/ente/desktop/src/main/renderer.ts:8-11`) serving `out/` in production or proxying `http://localhost:3008` in dev, plus `stream://` (`~/Projects/ente/desktop/src/main/stream.ts:19`).
+- **Web app**: Next.js + React `19.3.1` + MUI `9.5.0` (`~/Projects/ente/web/apps/photos/package.json`).
+- **Default desktop window**: `1170 × 710` px (maximized on first launch unless saved unmaximized), minimum `200 × 200` px, `titleBarStyle: "hidden"`, closes via `window.hide()` to keep tray/watch folders/exports alive (`~/Projects/ente/desktop/src/main.ts:199-243,374-396`).
+- **Desktop viewport height offset**: Auth shell subtracts macOS/Windows/Linux titlebar overlay height via `calc(100svh - env(titlebar-area-height, 30px))` (`~/Projects/ente/web/apps/photos/src/components/PhotosAuthShell.tsx`).
 
 ### 0.2 Colors & Theme Tokens
 
 #### Main Photos App Theme (`photosTheme`)
-Source: `/home/wraient/Projects/ente/web/packages/base/components/utils/theme.ts:63-411,777` (tokens injected as `--mui-palette-*` CSS variables + MUI theme).
+Source: `~/Projects/ente/web/packages/base/components/utils/theme.ts:63-411,777` (tokens injected as `--mui-palette-*` CSS variables + MUI theme).
 
 | Token Group | Light Hex / RGBA | Dark Hex / RGBA | Source Line(s) |
 |---|---|---|---|
@@ -36,20 +36,20 @@ Source: `/home/wraient/Projects/ente/web/packages/base/components/utils/theme.ts
 | `boxShadow.{paper, menu}` | `0px 0px 10px rgba(0 0 0 / 0.25)` / `0px 0px 6px rgba(0 0 0 / 0.16), 0px 3px 6px rgba(0 0 0 / 0.12)` | `0px 2px 12px rgba(0 0 0 / 0.75)` / `0px 0px 6px rgba(0 0 0 / 0.50), 0px 3px 6px rgba(0 0 0 / 0.25)` | `theme.ts` (`_colors.light` / `_colors.dark`) |
 
 #### Settings / Sidebar Theme Override (`sidebar/theme.ts`)
-Source: `/home/wraient/Projects/ente/web/apps/photos/src/components/sidebar/theme.ts:11-98`
+Source: `~/Projects/ente/web/apps/photos/src/components/sidebar/theme.ts:11-98`
 - **Light**: `background.default: #F4F4F4`, `background.paper/paper2: #FFFFFF`, `text.muted/secondary: #666666`, `text.faint: #969696`, `fill.faint/fainter/faintHover: #F4F4F4`, `fill.muted: #D2D2D2`, `stroke.muted: #E0E0E0`, `stroke.faint/divider: #EBEBEB`, `secondary.main/dark: #F4F4F4 / #EAEAEA`, `primary/accent: #08C225` (`dark: #069D1E`), `critical/error: #F63A3A` (`dark: #DD3434`).
 - **Dark**: `background.default: #161616`, `background.paper/paper2: #212121`, `text.muted/secondary: #999999`, `fill.faint/fainter/faintHover: #161616`, `fill.muted: #292929`, `stroke.muted: #3E3E3E`, `stroke.faint/divider: #2A2A2A`, `secondary.main/dark: #161616 / #0A0A0A`.
 
 #### Auth & Onboarding Tokens (`PhotosAuthShell` & `accounts/components/auth/styles.ts`)
-Sources: `/home/wraient/Projects/ente/web/apps/photos/src/components/PhotosAuthShell.tsx:14-34`, `/home/wraient/Projects/ente/web/packages/accounts/components/auth/styles.ts:28-79`, `/home/wraient/Projects/ente/web/packages/accounts/components/auth/AuthPageShell.tsx:214-250`
+Sources: `~/Projects/ente/web/apps/photos/src/components/PhotosAuthShell.tsx:14-34`, `~/Projects/ente/web/packages/accounts/components/auth/styles.ts:28-79`, `~/Projects/ente/web/packages/accounts/components/auth/AuthPageShell.tsx:214-250`
 - **Photos brand accents**: `primary/focus/link: #08c225`, `primaryHover: #069d1e`, `primaryActive: #057c18`, `wideGamutPrimary: color(display-p3 0.03137 0.76078 0.1451)`, `warning: #f63a3a`, `caution: #f08a1e`.
 - **Light**: canvas bg `#f4f4f4`, card bg `#fff` (`lightContentBackground: #f4f4f4` for `/plan`), `--auth-ui-text: #000`, `-muted: #666`, `-faint: #969696`, `-disabled: #d6d6d6`, `-field: #fff`, `-fill: #eaeaea` / `-hover: #dedede` / `-active: #d2d2d2`, `-stroke: #e0e0e0`.
 - **Dark**: canvas bg `#0a0a0a`, card bg `#252525` (`darkContentBackground: #171717` for `/plan`), `--auth-ui-text: #fff`, `-muted: #999`, `textDisabledDark: #4d4d4d`, `-field: #1a1a1a`, `-fill: #0a0a0a` / `-hover: #1a1a1a` / `-active: #292929`, `-stroke: #3e3e3e`, `-button-secondary: #1e1e1e` / `-hover: #1a1a1a` / `-active: #161616`.
-- **Delete Account Dialog** (`/home/wraient/Projects/ente/web/apps/photos/src/components/sidebar/account/DeleteAccount.tsx:48-67`): `surface: #161616`, `fieldFill: #212121`, `subtitle: #999`, `placeholder: #969696`, `disabledFill: #0a0a0a` (`#eaeaea` light), `disabledText: #d6d6d6`.
-- **Titlebar Window Controls Overlay (Windows/Linux)** (`/home/wraient/Projects/ente/desktop/src/main/ipc.ts:309-314`): Dark or viewer open -> `color: "black"`, `symbolColor: "#cdcdcd"`; Light -> `color: "white"`, `symbolColor: "black"`.
+- **Delete Account Dialog** (`~/Projects/ente/web/apps/photos/src/components/sidebar/account/DeleteAccount.tsx:48-67`): `surface: #161616`, `fieldFill: #212121`, `subtitle: #999`, `placeholder: #969696`, `disabledFill: #0a0a0a` (`#eaeaea` light), `disabledText: #d6d6d6`.
+- **Titlebar Window Controls Overlay (Windows/Linux)** (`~/Projects/ente/desktop/src/main/ipc.ts:309-314`): Dark or viewer open -> `color: "black"`, `symbolColor: "#cdcdcd"`; Light -> `color: "white"`, `symbolColor: "black"`.
 
 ### 0.3 Typography & Scrollbars
-- **Primary font**: `"Inter Variable", sans-serif` (`letter-spacing: -0.011em` on `body`, weights `500/500/600/700` light/reg/med/bold) (`/home/wraient/Projects/ente/web/packages/base/components/utils/theme.ts:414-418,456`, loaded via `@fontsource-variable/inter` in `/home/wraient/Projects/ente/web/apps/photos/src/pages/_app.tsx`).
+- **Primary font**: `"Inter Variable", sans-serif` (`letter-spacing: -0.011em` on `body`, weights `500/500/600/700` light/reg/med/bold) (`~/Projects/ente/web/packages/base/components/utils/theme.ts:414-418,456`, loaded via `@fontsource-variable/inter` in `~/Projects/ente/web/apps/photos/src/pages/_app.tsx`).
 - **Type scale** (`theme.ts:419-428`):
   - `h1`: `48px / 58px` (600)
   - `h2`: `32px / 39px` (500)
@@ -61,19 +61,19 @@ Sources: `/home/wraient/Projects/ente/web/apps/photos/src/components/PhotosAuthS
   - `small`: `14px / 17px`
   - `mini`: `12px / 15px`
   - `tiny`: `10px / 12px`
-- **Sidebar / Settings typography override** (`/home/wraient/Projects/ente/web/apps/photos/src/components/sidebar/theme.ts:57-141`): `Inter` weights `400/500`; `h2`/headings use `@fontsource-variable/outfit` at `24px / 32px` (600); `h4`: `18px / 24px`; `body`: `14px` (400); `small`/`mini`: `12px / 16px` (400); buttons `14px` (600).
-- **Scrollbars** (`/home/wraient/Projects/ente/web/apps/photos/src/styles/global.css:1-83`): `4px` thin thumb (`text.base` at 20% opacity) shown on hover / `focus-within`.
+- **Sidebar / Settings typography override** (`~/Projects/ente/web/apps/photos/src/components/sidebar/theme.ts:57-141`): `Inter` weights `400/500`; `h2`/headings use `@fontsource-variable/outfit` at `24px / 32px` (600); `h4`: `18px / 24px`; `body`: `14px` (400); `small`/`mini`: `12px / 16px` (400); buttons `14px` (600).
+- **Scrollbars** (`~/Projects/ente/web/apps/photos/src/styles/global.css:1-83`): `4px` thin thumb (`text.base` at 20% opacity) shown on hover / `focus-within`.
 
 ### 0.4 Responsive Breakpoints
 - **App / Gallery** (`theme.ts` defines no custom `breakpoints.values`, so MUI v9 defaults apply **`[Inferred]`**: `xs: 0`, `sm: 600px`, `md: 900px`, `lg: 1200px`, `xl: 1536px`). Key layout switches:
   - `down("sm")` (`<600px`): compact album headers (hide cover), single-row navbar sizing, hides `BackToTopButton`, fullscreen `PlanSelector`.
   - `down("md")` / `up("md")` (`900px`): **major desktop vs compact switch** across `PhotosNavigationShell`, `AlbumsNavigation`, `AlbumsOverview`, `SelectedFileOptions`, `FileList` (`DateScrubber`), `Sidebar` (`Dialog` vs `Drawer`), `CollectionMap`.
-  - Gallery grid threshold: `containerWidth > 4 * 180` (`720px`) separates compact single-date rows (`isSmallerLayout`) from multi-date row packing (`/home/wraient/Projects/ente/web/packages/new/photos/components/utils/thumbnail-grid-layout.ts`).
-- **Auth Shell**: `<640px` mobile sheet (`authMobileCutoffPx = 640`, `/home/wraient/Projects/ente/web/packages/accounts/components/auth/styles.ts:83`), `640–1023px` tablet, `>=1024px` desktop two-column card (`1032px`), `>=1600px` wide desktop card (`1240px`) (`/home/wraient/Projects/ente/web/packages/accounts/components/auth/AuthPageShell.tsx:253-271`).
+  - Gallery grid threshold: `containerWidth > 4 * 180` (`720px`) separates compact single-date rows (`isSmallerLayout`) from multi-date row packing (`~/Projects/ente/web/packages/new/photos/components/utils/thumbnail-grid-layout.ts`).
+- **Auth Shell**: `<640px` mobile sheet (`authMobileCutoffPx = 640`, `~/Projects/ente/web/packages/accounts/components/auth/styles.ts:83`), `640–1023px` tablet, `>=1024px` desktop two-column card (`1032px`), `>=1600px` wide desktop card (`1240px`) (`~/Projects/ente/web/packages/accounts/components/auth/AuthPageShell.tsx:253-271`).
 
 ### 0.5 Iconography & Custom Visuals
 - **Dual icon set**: **Hugeicons** (`@hugeicons/react` + `@hugeicons/core-free-icons` v4.4.0, in ~57 files) is used across the main rail, viewer controls, file context menu, and selection bar (`Home01Icon`, `Settings01Icon`, `Upload01Icon`, `DashboardSquare01Icon`, `FavouriteIcon`, `User02Icon`, `Link04Icon`, `Location01Icon`, `Search01Icon`, `Add01Icon`, `Archive02Icon`, `Unarchive03Icon`, `Delete02Icon`, `Download01Icon`/`Download05Icon`, `Edit02Icon`, `Copy01Icon`, `FullScreenIcon`, `MinimizeScreenIcon`, `KeyboardIcon`, `StarIcon`, `StarOffIcon`, `ViewIcon`, `ViewOffSlashIcon`, etc.); **MUI Icons** (`@mui/icons-material` v9.5.0, in ~78 files) still powers checkboxes/utility/settings icons (`CloseIcon`, `CheckCircleIcon`, `CheckCircleOutlinedIcon`, `MoreHorizIcon`, `ArrowBackIcon`, `ChevronRightIcon`, `AddIcon`, `RemoveIcon`, `RefreshIcon`, `DevicesIcon`, `ErrorOutlinedIcon`, `StarIcon` favorite badge, `AlbumOutlinedIcon` live photo badge, `PlayArrowRoundedIcon` video badge).
-- **Rive & SVG**: Auth hero uses `ente-login-ducky.riv` (stateMachine `"Ducky"`, fallback `/images/auth-ducky.svg`); Upload dialog uses `ente-sleeping-ducky.riv` (`/home/wraient/Projects/ente/web/packages/gallery/components/upload-progress/UploadProgressDialog.tsx`).
+- **Rive & SVG**: Auth hero uses `ente-login-ducky.riv` (stateMachine `"Ducky"`, fallback `/images/auth-ducky.svg`); Upload dialog uses `ente-sleeping-ducky.riv` (`~/Projects/ente/web/packages/gallery/components/upload-progress/UploadProgressDialog.tsx`).
 
 ---
 
@@ -83,21 +83,21 @@ Sources: `/home/wraient/Projects/ente/web/apps/photos/src/components/PhotosAuthS
 
 | Screen / Flow | Key Component & Page Paths | Behavior, Inputs & Navigation |
 |---|---|---|
-| **Root Router / Landing** | `/home/wraient/Projects/ente/web/apps/photos/src/pages/index.tsx:1-197` | Redirects to `/gallery` if `masterKey` + `authToken` exist; to `/verify` if partial local user email exists; preserves `?joinAlbum=`; `TappableContainer` triggers `DevSettingsDialog` after 7 background taps on non-prod hosts. |
-| **Auth Config Wiring** | `/home/wraient/Projects/ente/web/apps/photos/src/auth-page-config.ts:1-15` | Binds `decryptBox` from `ente-photos-wasm`, `PhotosAuthShell`, Desktop `PasskeyVerificationPresentation`, and post-recovery-key destination `/plan`. |
-| **Auth Shell Layout & Motion** | `/home/wraient/Projects/ente/web/packages/accounts/components/auth/AuthPageShell.tsx`, `LoginContents.tsx`, `SignUpContents.tsx` | Responsive card: desktop `1032 × min(780px, 100%)` (440px brand panel + 592px form) at `>=1024px`; `1240 × min(900px, 100%)` (496px brand + 744px `padding: 56px 172px`) at `>=1600px`. Entry animations: `shellReveal` `620ms`, `brandCopyReveal` `520ms`, `illustrationReveal` `500ms` (`840ms` desktop delay), `cameraSparkle` `520ms`, easing `cubic-bezier(0.22, 1, 0.36, 1)` (`AuthPageShell.tsx:141,249,503,536`). |
-| **Login & SignUp** | `/home/wraient/Projects/ente/web/packages/accounts/components/auth/LoginForm.tsx`, `SignUpForm.tsx` | Login collects email (triggers OTT -> `/verify`). SignUp collects name, email, passphrase + confirm + ToS checkbox + optional referral code. |
-| **Email OTP Verify** | `/home/wraient/Projects/ente/web/packages/accounts/pages/verify.tsx`, `VerifyEmailForm.tsx` | 6-digit OTT (`/^\d{6}$/` auto-submits); dispatches to TOTP `/two-factor/verify`, passkey `/passkeys/finish`, or key derivation `/credentials`. |
-| **Passphrase / SRP Login** | `/home/wraient/Projects/ente/web/packages/accounts/pages/credentials.tsx`, `CredentialsForm.tsx`, `services/srp.ts` | SRP authentication + Argon2/kek decryption of `encryptedKey` -> stores `masterKey` in OS `safeStorage` (Desktop) or ephemeral-key `sessionStorage` (`session-storage.ts`), supports "Forgot password?" -> `/recover`. |
-| **2FA TOTP & 2FA Recovery** | `/home/wraient/Projects/ente/web/packages/accounts/pages/two-factor/verify.tsx`, `TwoFactorForm.tsx`, `two-factor/recover.tsx` | 6-digit TOTP verification or recovery flow using 2FA recovery key / secret. |
-| **Passkeys (Desktop Browser Handoff)** | `/home/wraient/Projects/ente/web/apps/photos/src/components/auth/PasskeyVerificationForm.tsx`, `packages/accounts/pages/passkeys/{finish.tsx,recover.tsx}`, `services/passkey.ts` | Opens system browser for WebAuthn, displays polling status card with Reopen & Check Status controls, returns via `ente://app/passkeys/finish` deep link. |
-| **Account Recovery** | `/home/wraient/Projects/ente/web/packages/accounts/pages/recover.tsx`, `RecoveryForm.tsx` | Restores `masterKey` from 24-word mnemonic / hex recovery key -> re-encrypts or prompts new password. |
-| **Recovery Key Generation & Plan** | `/home/wraient/Projects/ente/web/packages/accounts/pages/generate.tsx`, `RecoveryKeyForm.tsx`; `/home/wraient/Projects/ente/web/apps/photos/src/pages/plan.tsx` | Generates & verifies saving 24-word recovery key, then navigates to `/plan` (`#f4f4f4`/`#171717` content card) before entering `/gallery`. |
-| **Device / App Lock Screen** | `/home/wraient/Projects/ente/web/apps/photos/src/components/app-lock/LockScreenContents.tsx`, `pages/_app.tsx` | On Desktop, `DesktopMainContent` gates renderer until PIN / OS biometric (`promptDeviceLock` TouchID/system lock) unlocks. |
+| **Root Router / Landing** | `~/Projects/ente/web/apps/photos/src/pages/index.tsx:1-197` | Redirects to `/gallery` if `masterKey` + `authToken` exist; to `/verify` if partial local user email exists; preserves `?joinAlbum=`; `TappableContainer` triggers `DevSettingsDialog` after 7 background taps on non-prod hosts. |
+| **Auth Config Wiring** | `~/Projects/ente/web/apps/photos/src/auth-page-config.ts:1-15` | Binds `decryptBox` from `ente-photos-wasm`, `PhotosAuthShell`, Desktop `PasskeyVerificationPresentation`, and post-recovery-key destination `/plan`. |
+| **Auth Shell Layout & Motion** | `~/Projects/ente/web/packages/accounts/components/auth/AuthPageShell.tsx`, `LoginContents.tsx`, `SignUpContents.tsx` | Responsive card: desktop `1032 × min(780px, 100%)` (440px brand panel + 592px form) at `>=1024px`; `1240 × min(900px, 100%)` (496px brand + 744px `padding: 56px 172px`) at `>=1600px`. Entry animations: `shellReveal` `620ms`, `brandCopyReveal` `520ms`, `illustrationReveal` `500ms` (`840ms` desktop delay), `cameraSparkle` `520ms`, easing `cubic-bezier(0.22, 1, 0.36, 1)` (`AuthPageShell.tsx:141,249,503,536`). |
+| **Login & SignUp** | `~/Projects/ente/web/packages/accounts/components/auth/LoginForm.tsx`, `SignUpForm.tsx` | Login collects email (triggers OTT -> `/verify`). SignUp collects name, email, passphrase + confirm + ToS checkbox + optional referral code. |
+| **Email OTP Verify** | `~/Projects/ente/web/packages/accounts/pages/verify.tsx`, `VerifyEmailForm.tsx` | 6-digit OTT (`/^\d{6}$/` auto-submits); dispatches to TOTP `/two-factor/verify`, passkey `/passkeys/finish`, or key derivation `/credentials`. |
+| **Passphrase / SRP Login** | `~/Projects/ente/web/packages/accounts/pages/credentials.tsx`, `CredentialsForm.tsx`, `services/srp.ts` | SRP authentication + Argon2/kek decryption of `encryptedKey` -> stores `masterKey` in OS `safeStorage` (Desktop) or ephemeral-key `sessionStorage` (`session-storage.ts`), supports "Forgot password?" -> `/recover`. |
+| **2FA TOTP & 2FA Recovery** | `~/Projects/ente/web/packages/accounts/pages/two-factor/verify.tsx`, `TwoFactorForm.tsx`, `two-factor/recover.tsx` | 6-digit TOTP verification or recovery flow using 2FA recovery key / secret. |
+| **Passkeys (Desktop Browser Handoff)** | `~/Projects/ente/web/apps/photos/src/components/auth/PasskeyVerificationForm.tsx`, `packages/accounts/pages/passkeys/{finish.tsx,recover.tsx}`, `services/passkey.ts` | Opens system browser for WebAuthn, displays polling status card with Reopen & Check Status controls, returns via `ente://app/passkeys/finish` deep link. |
+| **Account Recovery** | `~/Projects/ente/web/packages/accounts/pages/recover.tsx`, `RecoveryForm.tsx` | Restores `masterKey` from 24-word mnemonic / hex recovery key -> re-encrypts or prompts new password. |
+| **Recovery Key Generation & Plan** | `~/Projects/ente/web/packages/accounts/pages/generate.tsx`, `RecoveryKeyForm.tsx`; `~/Projects/ente/web/apps/photos/src/pages/plan.tsx` | Generates & verifies saving 24-word recovery key, then navigates to `/plan` (`#f4f4f4`/`#171717` content card) before entering `/gallery`. |
+| **Device / App Lock Screen** | `~/Projects/ente/web/apps/photos/src/components/app-lock/LockScreenContents.tsx`, `pages/_app.tsx` | On Desktop, `DesktopMainContent` gates renderer until PIN / OS biometric (`promptDeviceLock` TouchID/system lock) unlocks. |
 
 ### 1.2 Gallery Shell, Top Header & Navigation Rail
 
-Sources: `/home/wraient/Projects/ente/web/apps/photos/src/pages/gallery.tsx`, `components/gallery/index.tsx`, `navigation/PhotosNavigationShell.tsx`, `navigation/GallerySectionLayout.tsx`, `navigation/NavigationPrimitives.tsx`, `navigation/NavigationSlide.tsx`, `header-styles.ts`, `sections/registry.tsx`
+Sources: `~/Projects/ente/web/apps/photos/src/pages/gallery.tsx`, `components/gallery/index.tsx`, `navigation/PhotosNavigationShell.tsx`, `navigation/GallerySectionLayout.tsx`, `navigation/NavigationPrimitives.tsx`, `navigation/NavigationSlide.tsx`, `header-styles.ts`, `sections/registry.tsx`
 
 | UI Element | Exact Dimensions / Tokens | Components & Behavior |
 |---|---|---|
@@ -109,7 +109,7 @@ Sources: `/home/wraient/Projects/ente/web/apps/photos/src/pages/gallery.tsx`, `c
 
 ### 1.3 Timeline Grid, Date Scrubber, Selection Mode & Context Menu
 
-Sources: `/home/wraient/Projects/ente/web/apps/photos/src/components/FileList.tsx`, `/home/wraient/Projects/ente/web/packages/new/photos/components/utils/thumbnail-grid-layout.ts:1-69`, `date-scrubber/DateScrubber.tsx`, `SelectedFileOptions.tsx`, `FileContextMenu.tsx`, `gallery/media/use-selection-shortcuts.ts`
+Sources: `~/Projects/ente/web/apps/photos/src/components/FileList.tsx`, `~/Projects/ente/web/packages/new/photos/components/utils/thumbnail-grid-layout.ts:1-69`, `date-scrubber/DateScrubber.tsx`, `SelectedFileOptions.tsx`, `FileContextMenu.tsx`, `gallery/media/use-selection-shortcuts.ts`
 
 - **Grid Layout Formula** (`thumbnail-grid-layout.ts:1-69`):
   - Constants: `thumbnailGap = 4px`, `thumbnailGridPadding = 24px`, `thumbnailMaxWidth = 180px`, `thumbnailMaxHeight = 180px`, `thumbnailLayoutMinColumns = 4`.
@@ -132,7 +132,7 @@ Sources: `/home/wraient/Projects/ente/web/apps/photos/src/components/FileList.ts
 
 ### 1.4 Photo Viewer, Zoom/Swipe, EXIF/Info Drawer, Video & Live Photos
 
-Sources: `/home/wraient/Projects/ente/web/packages/gallery/components/viewer/FileViewer.tsx`, `photoswipe-core.ts`, `photoswipe.ts`, `styles/photoswipe.css`, `components/FileInfo.tsx`
+Sources: `~/Projects/ente/web/packages/gallery/components/viewer/FileViewer.tsx`, `photoswipe-core.ts`, `photoswipe.ts`, `styles/photoswipe.css`, `components/FileInfo.tsx`
 
 - **Floating Island Layout** (`photoswipe-core.ts:123-170`, `photoswipe.css:4-487`):
   - PhotoSwipe (`z-index: calc(var(--mui-zIndex-drawer) - 1)`) opens with `showHideAnimationType: "fade"`, `bgOpacity: 1`, `bgClickAction: "toggle-controls"`, `wheelToZoom: true`, `trapFocus: false` (avoids conflicts with MUI drawers).
@@ -168,24 +168,24 @@ Sources: `/home/wraient/Projects/ente/web/packages/gallery/components/viewer/Fil
 
 | Section / View | Key Paths | UI & Functional Details |
 |---|---|---|
-| **Albums Overview & Tree** | `/home/wraient/Projects/ente/web/apps/photos/src/components/gallery/sections/albums/{AlbumsSection.tsx,AlbumsOverview.tsx,AlbumsNavigation.tsx,AlbumTile.tsx}` | Desktop `AlbumsOverview`: `tileWidth: 140px`, `columnGap: 22px`, `rowGap: 24px`, `borderRadius: 20px`; compact `<md`: `tileWidth: 104px`, `columnGap: 12px`, `rowGap: 16px`; `FixedSizeList` (`overscanCount=1`). Navigation filters (`albumFilter`: `ente`, shared, etc.), sort (`updation-time-desc` default), search box. |
+| **Albums Overview & Tree** | `~/Projects/ente/web/apps/photos/src/components/gallery/sections/albums/{AlbumsSection.tsx,AlbumsOverview.tsx,AlbumsNavigation.tsx,AlbumTile.tsx}` | Desktop `AlbumsOverview`: `tileWidth: 140px`, `columnGap: 22px`, `rowGap: 24px`, `borderRadius: 20px`; compact `<md`: `tileWidth: 104px`, `columnGap: 12px`, `rowGap: 16px`; `FixedSizeList` (`overscanCount=1`). Navigation filters (`albumFilter`: `ente`, shared, etc.), sort (`updation-time-desc` default), search box. |
 | **Pseudo-Collections (Uncategorized, Hidden, Archive, Trash)** | `AlbumsNavigation.tsx:152-177,351-368`, `gallery/sections/registry.tsx` | Routed via `PseudoCollectionID`: `uncategorized`, `hiddenItems` (`section_hidden`, switches `AlbumsNavigation` into `hidden-albums` mode, gated by re-auth/device lock), `archiveItems` (`section_archive`, `archive-albums` mode), `trash` (`section_trash`, Restore & Empty Trash actions). |
-| **Album Sharing & Public Links** | `/home/wraient/Projects/ente/web/apps/photos/src/components/collections/CollectionShare.tsx`, `sections/links/{LinksSection.tsx,LinksNavigation.tsx,LinksView.tsx,PublicLinkDetails.tsx}` | Add collaborators (view/collaborate roles), create/copy public link, manage password/expiry/download/device-limit settings (`intent="manage-link"`), Leave/Delete shared album. |
+| **Album Sharing & Public Links** | `~/Projects/ente/web/apps/photos/src/components/collections/CollectionShare.tsx`, `sections/links/{LinksSection.tsx,LinksNavigation.tsx,LinksView.tsx,PublicLinkDetails.tsx}` | Add collaborators (view/collaborate roles), create/copy public link, manage password/expiry/download/device-limit settings (`intent="manage-link"`), Leave/Delete shared album. |
 | **Feed** | `sections/feed/{FeedSection.tsx,FeedItemRow.tsx,FeedIcons.tsx,use-feed.ts}` | Chronological activity stream across shared albums (new uploads, reactions, comments) with dedicated full-width canvas (`hasNavigation: false`). |
 | **People (Faces)** | `sections/people/{PeopleSection.tsx,PeopleOverview.tsx,PeopleNavigation.tsx,PersonPhotos.tsx,PeopleHeader.tsx}` | Only in rail when `isMLSupported`; clusters face crops, allows naming, merging, hiding, setting cover face, filtering timeline. |
-| **Places / Map** | `sections/places/{PlacesSection.tsx,PlacesList.tsx}`, `/home/wraient/Projects/ente/web/apps/photos/src/components/collections/CollectionMap.tsx:339-1446` | Leaflet + OpenStreetMap tiles + `Supercluster` (`radius: 80`, `maxZoom: MAX_MAP_ZOOM`) photo thumbnail markers (`skeleton-pulse` 1.5s while loading), split sidebar + interactive map + filtered grid. |
+| **Places / Map** | `sections/places/{PlacesSection.tsx,PlacesList.tsx}`, `~/Projects/ente/web/apps/photos/src/components/collections/CollectionMap.tsx:339-1446` | Leaflet + OpenStreetMap tiles + `Supercluster` (`radius: 80`, `maxZoom: MAX_MAP_ZOOM`) photo thumbnail markers (`skeleton-pulse` 1.5s while loading), split sidebar + interactive map + filtered grid. |
 | **Cleanup Views** | `sections/cleanup/{DuplicatesView.tsx,LargeFilesView.tsx}` | Invoked from Storage/Settings: groups exact/perceptual duplicates or sorts largest files with multi-select deletion. |
 
 ### 1.6 Search Bar & Suggestions
 
-Sources: `/home/wraient/Projects/ente/web/apps/photos/src/components/SearchBar.tsx:52-780`, `sections/search/{SearchSection.tsx,use-search-results.ts}`
+Sources: `~/Projects/ente/web/apps/photos/src/components/SearchBar.tsx:52-780`, `sections/search/{SearchSection.tsx,use-search-results.ts}`
 - **Trigger & Shortcut**: Rail Search icon or `Ctrl/Cmd + K` opens modal (`SearchBar.tsx:101-106`), `Escape` closes.
 - **Dimensions & Timing**: Modal width `621px`, `padding: 20px`, `borderRadius: 20px`; input `minHeight: 52px`; suggestion query debounced `250ms` (`pDebounce` at `SearchBar.tsx:546`); suggestion listbox height `clamp(120px, calc(100dvh - 280px - env(titlebar-area-height, 0px)), 320px)` (`SearchBar.tsx:581-584`).
 - **Search Types**: Structured filters (albums, people, dates, locations/cities, file types, cameras, favorites) + on-device CLIP natural-language semantic search (`ml/index.ts`, `search/index.ts`).
 
 ### 1.7 Upload UI (Drag-Drop & Progress)
 
-Sources: `/home/wraient/Projects/ente/web/packages/gallery/components/{FullScreenDropZone.tsx,upload-progress/UploadProgress.tsx,upload-progress/MinimizedUploadProgress.tsx,upload-progress/UploadProgressDialog.tsx}`, `/home/wraient/Projects/ente/web/apps/photos/src/components/Upload.tsx`, `/home/wraient/Projects/ente/web/packages/gallery/services/upload/upload-service.ts`
+Sources: `~/Projects/ente/web/packages/gallery/components/{FullScreenDropZone.tsx,upload-progress/UploadProgress.tsx,upload-progress/MinimizedUploadProgress.tsx,upload-progress/UploadProgressDialog.tsx}`, `~/Projects/ente/web/apps/photos/src/components/Upload.tsx`, `~/Projects/ente/web/packages/gallery/services/upload/upload-service.ts`
 - **Dropzone**: Full-viewport overlay (`FullScreenDropZone.tsx`) accepts dropped files, directories, and Google Takeout `.zip` archives (`upload.ts:13`).
 - **Minimized Progress Pill** (`MinimizedUploadProgress.tsx`): `min(400px, 100svw - 32px)`, `borderRadius: 20px`, `#fff` (light) / `#2b2b2b` (dark) or `critical.main` on failures, user-draggable floating snackbar.
 - **Expanded Upload Dialog** (`UploadProgressDialog.tsx`): `min(714px, 100svw - 32px)`, `#f4f4f4` (light) / `#1b1b1b` (dark), `borderRadius: 20px`, animated sleeping ducky (`ente-sleeping-ducky.riv`), per-status tabs (completed/skipped/failed/remaining) + Pause/Cancel/Retry actions.
@@ -193,7 +193,7 @@ Sources: `/home/wraient/Projects/ente/web/packages/gallery/components/{FullScree
 
 ### 1.8 Settings / Preferences, Watch Folders, Export & Logout
 
-Sources: `/home/wraient/Projects/ente/web/apps/photos/src/components/sidebar/{Sidebar.tsx,theme.ts,SettingsSearch.tsx,WatchFolder.tsx,preferences/Preferences.tsx,preferences/MLSettings.tsx,preferences/AppLockSettings.tsx,accounts/Account.tsx,account/SessionsSettings.tsx,account/DeleteAccount.tsx}`, `/home/wraient/Projects/ente/web/apps/photos/src/components/Export.tsx`, `/home/wraient/Projects/ente/web/apps/photos/src/services/logout.ts`
+Sources: `~/Projects/ente/web/apps/photos/src/components/sidebar/{Sidebar.tsx,theme.ts,SettingsSearch.tsx,WatchFolder.tsx,preferences/Preferences.tsx,preferences/MLSettings.tsx,preferences/AppLockSettings.tsx,accounts/Account.tsx,account/SessionsSettings.tsx,account/DeleteAccount.tsx}`, `~/Projects/ente/web/apps/photos/src/components/Export.tsx`, `~/Projects/ente/web/apps/photos/src/services/logout.ts`
 - **Container Layout** (`Sidebar.tsx:462-596`): On `md+`, renders a centered `Dialog` (`min(1200px, 100vw - 48px)` × `min(900px, 100% - 48px)`) with a `360px` left category column (`minmax(0, 1fr)` right detail pane rendered via React portal); on `<md`, uses `SidebarDrawer` (`maxWidth: 440px`) + `TitledNestedSidebarDrawer` stack. Uses `sidebar/theme.ts` (`Outfit Variable` 24px headers, `#08C225` / `#069D1E` accents).
 - **Settings Search** (`SettingsSearch.tsx:20-23`): Filters registered settings actions when query length `>= 2`.
 - **Sections**:
@@ -210,7 +210,7 @@ Sources: `/home/wraient/Projects/ente/web/apps/photos/src/components/sidebar/{Si
 ## 2. Electron-Only Native Features (`desktop/src`)
 
 ### 2.1 Security Boundary & Preload Bridge
-Every IPC handler in `/home/wraient/Projects/ente/desktop/src/main/ipc.ts:105-135` validates `event.senderFrame?.url` against `rendererURL` (`"ente://app"`) before executing, exposed cleanly in renderer as `window.ElectronAPIs` (`/home/wraient/Projects/ente/desktop/src/preload.ts:28-278`, typed in `/home/wraient/Projects/ente/desktop/src/types/ipc.ts`).
+Every IPC handler in `~/Projects/ente/desktop/src/main/ipc.ts:105-135` validates `event.senderFrame?.url` against `rendererURL` (`"ente://app"`) before executing, exposed cleanly in renderer as `window.ElectronAPIs` (`~/Projects/ente/desktop/src/preload.ts:28-278`, typed in `~/Projects/ente/desktop/src/types/ipc.ts`).
 
 ### 2.2 Complete Desktop IPC & Protocol Table
 
@@ -246,42 +246,42 @@ Every IPC handler in `/home/wraient/Projects/ente/desktop/src/main/ipc.ts:105-13
 ## 3. Prioritized Feature Parity Checklist (P0–P3)
 
 ### P0 — MVP (Login -> Fast Timeline Grid -> Full Viewer -> Logout)
-- [ ] Email + OTT verify + SRP passphrase login & session/master-key decryption ([verify.tsx](file:///home/wraient/Projects/ente/web/packages/accounts/pages/verify.tsx), [credentials.tsx](file:///home/wraient/Projects/ente/web/packages/accounts/pages/credentials.tsx), [srp.ts](file:///home/wraient/Projects/ente/web/packages/accounts/services/srp.ts))
-- [ ] OS keychain (`safeStorage`) secret persistence & retrieval ([store.ts](file:///home/wraient/Projects/ente/desktop/src/main/services/store.ts))
-- [ ] Local metadata DB sync & decryption (`ente-files`, collections + files delta sync) ([photos-fdb.ts](file:///home/wraient/Projects/ente/web/packages/new/photos/services/photos-fdb.ts), [collection.ts](file:///home/wraient/Projects/ente/web/packages/new/photos/services/collection.ts))
-- [ ] Virtualized responsive timeline grid with date-group headers & multi-date row packing ([FileList.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/FileList.tsx), [thumbnail-grid-layout.ts](file:///home/wraient/Projects/ente/web/packages/new/photos/components/utils/thumbnail-grid-layout.ts))
-- [ ] Fast encrypted thumbnail fetch, decryption & disk cache ([download-core.ts](file:///home/wraient/Projects/ente/web/packages/gallery/services/download-core.ts), [blob-cache.ts](file:///home/wraient/Projects/ente/web/packages/base/blob-cache.ts))
-- [ ] Main shell: top bar, left navigation rail (`72px`), timeline scrubber & back-to-top ([PhotosNavigationShell.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/gallery/navigation/PhotosNavigationShell.tsx), [DateScrubber.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/date-scrubber/DateScrubber.tsx))
-- [ ] Full-resolution photo viewer: progressive thumb->full load, zoom/pan, keyboard/swipe nav, Esc close ([FileViewer.tsx](file:///home/wraient/Projects/ente/web/packages/gallery/components/viewer/FileViewer.tsx), [photoswipe-core.ts](file:///home/wraient/Projects/ente/web/packages/gallery/components/viewer/photoswipe-core.ts))
-- [ ] Clean logout wiping keys, disk caches, metadata store & background tasks ([logout.ts](file:///home/wraient/Projects/ente/web/apps/photos/src/services/logout.ts), [desktop/src/main/services/logout.ts](file:///home/wraient/Projects/ente/desktop/src/main/services/logout.ts))
+- [ ] Email + OTT verify + SRP passphrase login & session/master-key decryption ([verify.tsx](file://~/Projects/ente/web/packages/accounts/pages/verify.tsx), [credentials.tsx](file://~/Projects/ente/web/packages/accounts/pages/credentials.tsx), [srp.ts](file://~/Projects/ente/web/packages/accounts/services/srp.ts))
+- [ ] OS keychain (`safeStorage`) secret persistence & retrieval ([store.ts](file://~/Projects/ente/desktop/src/main/services/store.ts))
+- [ ] Local metadata DB sync & decryption (`ente-files`, collections + files delta sync) ([photos-fdb.ts](file://~/Projects/ente/web/packages/new/photos/services/photos-fdb.ts), [collection.ts](file://~/Projects/ente/web/packages/new/photos/services/collection.ts))
+- [ ] Virtualized responsive timeline grid with date-group headers & multi-date row packing ([FileList.tsx](file://~/Projects/ente/web/apps/photos/src/components/FileList.tsx), [thumbnail-grid-layout.ts](file://~/Projects/ente/web/packages/new/photos/components/utils/thumbnail-grid-layout.ts))
+- [ ] Fast encrypted thumbnail fetch, decryption & disk cache ([download-core.ts](file://~/Projects/ente/web/packages/gallery/services/download-core.ts), [blob-cache.ts](file://~/Projects/ente/web/packages/base/blob-cache.ts))
+- [ ] Main shell: top bar, left navigation rail (`72px`), timeline scrubber & back-to-top ([PhotosNavigationShell.tsx](file://~/Projects/ente/web/apps/photos/src/components/gallery/navigation/PhotosNavigationShell.tsx), [DateScrubber.tsx](file://~/Projects/ente/web/apps/photos/src/components/date-scrubber/DateScrubber.tsx))
+- [ ] Full-resolution photo viewer: progressive thumb->full load, zoom/pan, keyboard/swipe nav, Esc close ([FileViewer.tsx](file://~/Projects/ente/web/packages/gallery/components/viewer/FileViewer.tsx), [photoswipe-core.ts](file://~/Projects/ente/web/packages/gallery/components/viewer/photoswipe-core.ts))
+- [ ] Clean logout wiping keys, disk caches, metadata store & background tasks ([logout.ts](file://~/Projects/ente/web/apps/photos/src/services/logout.ts), [desktop/src/main/services/logout.ts](file://~/Projects/ente/desktop/src/main/services/logout.ts))
 
 ### P1 — Core Daily Library, Auth Methods & Media Operations
-- [ ] Signup, 2FA TOTP, recovery key generation & account recovery ([SignUpContents.tsx](file:///home/wraient/Projects/ente/web/packages/accounts/components/SignUpContents.tsx), [TwoFactorForm.tsx](file:///home/wraient/Projects/ente/web/packages/accounts/components/auth/TwoFactorForm.tsx), [recover.tsx](file:///home/wraient/Projects/ente/web/packages/accounts/pages/recover.tsx), [generate.tsx](file:///home/wraient/Projects/ente/web/packages/accounts/pages/generate.tsx))
-- [ ] Browser-redirect Passkey auth + `ente://app` deep-link return ([PasskeyVerificationForm.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/auth/PasskeyVerificationForm.tsx), [main.ts](file:///home/wraient/Projects/ente/desktop/src/main.ts))
-- [ ] Albums overview grid, album sidebar list, Uncategorized, Archive & Trash views ([AlbumsSection.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/gallery/sections/albums/AlbumsSection.tsx), [AlbumsOverview.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/gallery/sections/albums/AlbumsOverview.tsx), [AlbumsNavigation.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/gallery/sections/albums/AlbumsNavigation.tsx))
-- [ ] Multi-select mode (`Ctrl/Cmd+A`, shift-range, long-press), context menu & batch actions ([SelectedFileOptions.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/SelectedFileOptions.tsx), [FileContextMenu.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/FileContextMenu.tsx))
-- [ ] Upload pipeline: drag-drop overlay, streaming XChaCha20-Poly1305 chunked/multipart upload & progress pill/dialog ([FullScreenDropZone.tsx](file:///home/wraient/Projects/ente/web/packages/gallery/components/FullScreenDropZone.tsx), [upload-service.ts](file:///home/wraient/Projects/ente/web/packages/gallery/services/upload/upload-service.ts), [MinimizedUploadProgress.tsx](file:///home/wraient/Projects/ente/web/packages/gallery/components/upload-progress/MinimizedUploadProgress.tsx), [UploadProgressDialog.tsx](file:///home/wraient/Projects/ente/web/packages/gallery/components/upload-progress/UploadProgressDialog.tsx))
-- [ ] Native image/HEIC conversion & 720p/100KiB thumbnail generation ([image.ts](file:///home/wraient/Projects/ente/desktop/src/main/services/image.ts), [thumbnail.ts](file:///home/wraient/Projects/ente/web/packages/gallery/services/upload/thumbnail.ts))
-- [ ] Video playback, audio controls (`Space`/`M`/`↑`/`↓`) & Info/EXIF drawer + raw tags ([FileInfo.tsx](file:///home/wraient/Projects/ente/web/packages/gallery/components/FileInfo.tsx))
-- [ ] Search modal (`Ctrl/Cmd+K`) with structured metadata filters ([SearchBar.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/SearchBar.tsx))
-- [ ] Album sharing with users & public link management + Links section ([CollectionShare.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/collections/CollectionShare.tsx), [LinksSection.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/gallery/sections/links/LinksSection.tsx))
+- [ ] Signup, 2FA TOTP, recovery key generation & account recovery ([SignUpContents.tsx](file://~/Projects/ente/web/packages/accounts/components/SignUpContents.tsx), [TwoFactorForm.tsx](file://~/Projects/ente/web/packages/accounts/components/auth/TwoFactorForm.tsx), [recover.tsx](file://~/Projects/ente/web/packages/accounts/pages/recover.tsx), [generate.tsx](file://~/Projects/ente/web/packages/accounts/pages/generate.tsx))
+- [ ] Browser-redirect Passkey auth + `ente://app` deep-link return ([PasskeyVerificationForm.tsx](file://~/Projects/ente/web/apps/photos/src/components/auth/PasskeyVerificationForm.tsx), [main.ts](file://~/Projects/ente/desktop/src/main.ts))
+- [ ] Albums overview grid, album sidebar list, Uncategorized, Archive & Trash views ([AlbumsSection.tsx](file://~/Projects/ente/web/apps/photos/src/components/gallery/sections/albums/AlbumsSection.tsx), [AlbumsOverview.tsx](file://~/Projects/ente/web/apps/photos/src/components/gallery/sections/albums/AlbumsOverview.tsx), [AlbumsNavigation.tsx](file://~/Projects/ente/web/apps/photos/src/components/gallery/sections/albums/AlbumsNavigation.tsx))
+- [ ] Multi-select mode (`Ctrl/Cmd+A`, shift-range, long-press), context menu & batch actions ([SelectedFileOptions.tsx](file://~/Projects/ente/web/apps/photos/src/components/SelectedFileOptions.tsx), [FileContextMenu.tsx](file://~/Projects/ente/web/apps/photos/src/components/FileContextMenu.tsx))
+- [ ] Upload pipeline: drag-drop overlay, streaming XChaCha20-Poly1305 chunked/multipart upload & progress pill/dialog ([FullScreenDropZone.tsx](file://~/Projects/ente/web/packages/gallery/components/FullScreenDropZone.tsx), [upload-service.ts](file://~/Projects/ente/web/packages/gallery/services/upload/upload-service.ts), [MinimizedUploadProgress.tsx](file://~/Projects/ente/web/packages/gallery/components/upload-progress/MinimizedUploadProgress.tsx), [UploadProgressDialog.tsx](file://~/Projects/ente/web/packages/gallery/components/upload-progress/UploadProgressDialog.tsx))
+- [ ] Native image/HEIC conversion & 720p/100KiB thumbnail generation ([image.ts](file://~/Projects/ente/desktop/src/main/services/image.ts), [thumbnail.ts](file://~/Projects/ente/web/packages/gallery/services/upload/thumbnail.ts))
+- [ ] Video playback, audio controls (`Space`/`M`/`↑`/`↓`) & Info/EXIF drawer + raw tags ([FileInfo.tsx](file://~/Projects/ente/web/packages/gallery/components/FileInfo.tsx))
+- [ ] Search modal (`Ctrl/Cmd+K`) with structured metadata filters ([SearchBar.tsx](file://~/Projects/ente/web/apps/photos/src/components/SearchBar.tsx))
+- [ ] Album sharing with users & public link management + Links section ([CollectionShare.tsx](file://~/Projects/ente/web/apps/photos/src/components/collections/CollectionShare.tsx), [LinksSection.tsx](file://~/Projects/ente/web/apps/photos/src/components/gallery/sections/links/LinksSection.tsx))
 
 ### P2 — Desktop Power Features & Secondary Gallery Flows
-- [ ] Light / Dark / System theme switching & custom window titlebar overlay ([theme.ts](file:///home/wraient/Projects/ente/web/packages/base/components/utils/theme.ts), [ipc.ts](file:///home/wraient/Projects/ente/desktop/src/main/ipc.ts))
-- [ ] Watch folders (Chokidar live sync -> mapped albums) ([WatchFolder.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/sidebar/WatchFolder.tsx), [watch.ts](file:///home/wraient/Projects/ente/desktop/src/main/services/watch.ts))
-- [ ] Resumable local folder Export ([Export.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/Export.tsx), [export.ts](file:///home/wraient/Projects/ente/web/apps/photos/src/services/export.ts))
-- [ ] Google Takeout `.zip` streaming import ([zip.ts](file:///home/wraient/Projects/ente/desktop/src/main/services/zip.ts), [upload.ts](file:///home/wraient/Projects/ente/desktop/src/main/services/upload.ts))
-- [ ] Live Photos paired playback & animated/HEIC handling ([FileViewer.tsx](file:///home/wraient/Projects/ente/web/packages/gallery/components/viewer/FileViewer.tsx))
-- [ ] Hidden items vault & App Lock screen (PIN / TouchID biometric prompt) ([LockScreenContents.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/app-lock/LockScreenContents.tsx), [device-lock.ts](file:///home/wraient/Projects/ente/desktop/src/main/services/device-lock.ts))
-- [ ] Shared Activity Feed & Interactive Places Map (OSM + Supercluster) ([FeedSection.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/gallery/sections/feed/FeedSection.tsx), [CollectionMap.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/collections/CollectionMap.tsx))
-- [ ] Settings search, active sessions list, delete account & system tray minimize-on-close ([Sidebar.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/sidebar/Sidebar.tsx), [SessionsSettings.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/sidebar/account/SessionsSettings.tsx), [menu.ts](file:///home/wraient/Projects/ente/desktop/src/main/menu.ts))
+- [ ] Light / Dark / System theme switching & custom window titlebar overlay ([theme.ts](file://~/Projects/ente/web/packages/base/components/utils/theme.ts), [ipc.ts](file://~/Projects/ente/desktop/src/main/ipc.ts))
+- [ ] Watch folders (Chokidar live sync -> mapped albums) ([WatchFolder.tsx](file://~/Projects/ente/web/apps/photos/src/components/sidebar/WatchFolder.tsx), [watch.ts](file://~/Projects/ente/desktop/src/main/services/watch.ts))
+- [ ] Resumable local folder Export ([Export.tsx](file://~/Projects/ente/web/apps/photos/src/components/Export.tsx), [export.ts](file://~/Projects/ente/web/apps/photos/src/services/export.ts))
+- [ ] Google Takeout `.zip` streaming import ([zip.ts](file://~/Projects/ente/desktop/src/main/services/zip.ts), [upload.ts](file://~/Projects/ente/desktop/src/main/services/upload.ts))
+- [ ] Live Photos paired playback & animated/HEIC handling ([FileViewer.tsx](file://~/Projects/ente/web/packages/gallery/components/viewer/FileViewer.tsx))
+- [ ] Hidden items vault & App Lock screen (PIN / TouchID biometric prompt) ([LockScreenContents.tsx](file://~/Projects/ente/web/apps/photos/src/components/app-lock/LockScreenContents.tsx), [device-lock.ts](file://~/Projects/ente/desktop/src/main/services/device-lock.ts))
+- [ ] Shared Activity Feed & Interactive Places Map (OSM + Supercluster) ([FeedSection.tsx](file://~/Projects/ente/web/apps/photos/src/components/gallery/sections/feed/FeedSection.tsx), [CollectionMap.tsx](file://~/Projects/ente/web/apps/photos/src/components/collections/CollectionMap.tsx))
+- [ ] Settings search, active sessions list, delete account & system tray minimize-on-close ([Sidebar.tsx](file://~/Projects/ente/web/apps/photos/src/components/sidebar/Sidebar.tsx), [SessionsSettings.tsx](file://~/Projects/ente/web/apps/photos/src/components/sidebar/account/SessionsSettings.tsx), [menu.ts](file://~/Projects/ente/desktop/src/main/menu.ts))
 
 ### P3 — On-Device ML, Advanced Transcoding & Housekeeping
-- [ ] On-device ML indexing (`utilityProcess` + ONNX `1.31.0`): face clustering, People view & CLIP semantic search ([ml-worker.ts](file:///home/wraient/Projects/ente/desktop/src/main/services/ml-worker.ts), [ml/worker.ts](file:///home/wraient/Projects/ente/web/packages/new/photos/services/ml/worker.ts), [PeopleSection.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/gallery/sections/people/PeopleSection.tsx))
-- [ ] Native FFmpeg HLS transcoding for uploaded/preview videos (`stream://video`) ([ffmpeg-worker.ts](file:///home/wraient/Projects/ente/desktop/src/main/services/ffmpeg-worker.ts), [stream.ts](file:///home/wraient/Projects/ente/desktop/src/main/stream.ts))
-- [ ] Cleanup tools: Duplicate finder & Large files sorter ([DuplicatesView.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/gallery/sections/cleanup/DuplicatesView.tsx), [LargeFilesView.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/components/gallery/sections/cleanup/LargeFilesView.tsx))
-- [ ] Auto-updater notifications & auto-launch login toggle ([app-update.ts](file:///home/wraient/Projects/ente/desktop/src/main/services/app-update.ts), [auto-launcher.ts](file:///home/wraient/Projects/ente/desktop/src/main/services/auto-launcher.ts))
-- [ ] Frame / Cast integration & non-prod DevSettings (`?joinAlbum=`, 7-tap trigger) ([cast.ts](file:///home/wraient/Projects/ente/web/apps/photos/src/services/cast.ts), [index.tsx](file:///home/wraient/Projects/ente/web/apps/photos/src/pages/index.tsx))
+- [ ] On-device ML indexing (`utilityProcess` + ONNX `1.31.0`): face clustering, People view & CLIP semantic search ([ml-worker.ts](file://~/Projects/ente/desktop/src/main/services/ml-worker.ts), [ml/worker.ts](file://~/Projects/ente/web/packages/new/photos/services/ml/worker.ts), [PeopleSection.tsx](file://~/Projects/ente/web/apps/photos/src/components/gallery/sections/people/PeopleSection.tsx))
+- [ ] Native FFmpeg HLS transcoding for uploaded/preview videos (`stream://video`) ([ffmpeg-worker.ts](file://~/Projects/ente/desktop/src/main/services/ffmpeg-worker.ts), [stream.ts](file://~/Projects/ente/desktop/src/main/stream.ts))
+- [ ] Cleanup tools: Duplicate finder & Large files sorter ([DuplicatesView.tsx](file://~/Projects/ente/web/apps/photos/src/components/gallery/sections/cleanup/DuplicatesView.tsx), [LargeFilesView.tsx](file://~/Projects/ente/web/apps/photos/src/components/gallery/sections/cleanup/LargeFilesView.tsx))
+- [ ] Auto-updater notifications & auto-launch login toggle ([app-update.ts](file://~/Projects/ente/desktop/src/main/services/app-update.ts), [auto-launcher.ts](file://~/Projects/ente/desktop/src/main/services/auto-launcher.ts))
+- [ ] Frame / Cast integration & non-prod DevSettings (`?joinAlbum=`, 7-tap trigger) ([cast.ts](file://~/Projects/ente/web/apps/photos/src/services/cast.ts), [index.tsx](file://~/Projects/ente/web/apps/photos/src/pages/index.tsx))
 
 ---
 
