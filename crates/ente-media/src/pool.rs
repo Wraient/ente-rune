@@ -1,0 +1,339 @@
+//! A fixed set of named decode threads behind a bounded queue, with generation-based
+//! cancellation: work queued for an older generation is dropped unstarted, and results for an
+//! older generation are never delivered.
+
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+
+use crate::decode::{DecodeError, Rgba, decode_cover};
+
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// What to decode.
+#[derive(Clone, PartialEq, Eq)]
+pub enum JobSource {
+    /// Encoded JPEG, PNG or WebP bytes (a decrypted Ente thumbnail).
+    Encoded(Vec<u8>),
+    /// A deterministic synthetic thumbnail (`--fixture` libraries); see [`crate::synthetic`].
+    Synthetic { seed: u64 },
+}
+
+impl std::fmt::Debug for JobSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            JobSource::Encoded(bytes) => write!(f, "Encoded({} bytes)", bytes.len()),
+            JobSource::Synthetic { seed } => write!(f, "Synthetic({seed})"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    pub id: i64,
+    pub generation: u64,
+    /// Longest side of the decoded square, in device pixels.
+    pub target_px: u32,
+    pub source: JobSource,
+}
+
+#[derive(Debug)]
+pub struct Decoded {
+    pub id: i64,
+    pub generation: u64,
+    pub result: Result<Rgba, DecodeError>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SubmitError {
+    /// The queue holds `capacity` jobs; the caller may ask again later.
+    Full,
+    /// The job's generation is older than the pool's; it would be dropped anyway.
+    Stale,
+}
+
+struct Inner {
+    queue: VecDeque<Job>,
+    results: Vec<Decoded>,
+    generation: u64,
+    running: usize,
+    closed: bool,
+}
+
+struct Shared {
+    inner: Mutex<Inner>,
+    work: Condvar,
+    wake: Mutex<Wake>,
+    capacity: usize,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // Every critical section is a few field edits; a panicked holder leaves them consistent.
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn wake(&self) {
+        let wake = self.wake.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        wake();
+    }
+}
+
+pub struct DecodePool {
+    shared: Arc<Shared>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl DecodePool {
+    /// Starts `workers` decode threads (at least one) for a queue of at most `capacity` jobs.
+    /// `wake` runs on a worker thread after each delivered result; it must not block.
+    pub fn new(workers: usize, capacity: usize, wake: Wake) -> std::io::Result<Self> {
+        let shared = Arc::new(Shared {
+            inner: Mutex::new(Inner {
+                queue: VecDeque::new(),
+                results: Vec::new(),
+                generation: 0,
+                running: 0,
+                closed: false,
+            }),
+            work: Condvar::new(),
+            wake: Mutex::new(wake),
+            capacity: capacity.max(1),
+        });
+        let workers = (0..workers.max(1))
+            .map(|i| {
+                let shared = shared.clone();
+                std::thread::Builder::new()
+                    .name(format!("ente-decode-{i}"))
+                    .spawn(move || worker(&shared))
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
+        Ok(Self { shared, workers })
+    }
+
+    /// Replaces the wake callback (a UI hands over its waker once its window exists).
+    pub fn set_wake(&self, wake: Wake) {
+        *self.shared.wake.lock().unwrap_or_else(PoisonError::into_inner) = wake;
+    }
+
+    /// Makes `generation` current: queued jobs and undelivered results from older generations
+    /// are dropped, and a job already decoding for one is discarded when it finishes.
+    /// Generations only move forward; an older value is ignored.
+    pub fn set_generation(&self, generation: u64) {
+        let mut inner = self.shared.lock();
+        if generation <= inner.generation {
+            return;
+        }
+        inner.generation = generation;
+        inner.queue.retain(|j| j.generation >= generation);
+        inner.results.retain(|r| r.generation >= generation);
+    }
+
+    pub fn submit(&self, job: Job) -> Result<(), SubmitError> {
+        let mut inner = self.shared.lock();
+        if job.generation < inner.generation {
+            return Err(SubmitError::Stale);
+        }
+        if inner.queue.len() >= self.shared.capacity {
+            return Err(SubmitError::Full);
+        }
+        inner.queue.push_back(job);
+        drop(inner);
+        self.shared.work.notify_one();
+        Ok(())
+    }
+
+    /// Results for the current generation, in completion order.
+    pub fn drain(&self) -> Vec<Decoded> {
+        let mut inner = self.shared.lock();
+        let generation = inner.generation;
+        let mut out = std::mem::take(&mut inner.results);
+        out.retain(|r| r.generation >= generation);
+        out
+    }
+
+    /// Jobs queued or decoding, for tools that wait until thumbnails settle.
+    pub fn busy(&self) -> usize {
+        let inner = self.shared.lock();
+        inner.queue.len() + inner.running
+    }
+}
+
+impl Drop for DecodePool {
+    fn drop(&mut self) {
+        self.shared.lock().closed = true;
+        self.shared.work.notify_all();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn worker(shared: &Shared) {
+    loop {
+        let job = {
+            let mut inner = shared.lock();
+            loop {
+                if inner.closed {
+                    return;
+                }
+                match inner.queue.pop_front() {
+                    Some(job) if job.generation >= inner.generation => break job,
+                    Some(_) => continue,
+                    None => {
+                        inner = shared.work.wait(inner).unwrap_or_else(PoisonError::into_inner);
+                    }
+                }
+            }
+        };
+        shared.lock().running += 1;
+        let result = catch_unwind(AssertUnwindSafe(|| run(&job)))
+            .unwrap_or_else(|_| Err(DecodeError::Malformed("decoder panicked".into())));
+        let delivered = {
+            let mut inner = shared.lock();
+            inner.running -= 1;
+            let current = job.generation >= inner.generation && !inner.closed;
+            if current {
+                inner.results.push(Decoded {
+                    id: job.id,
+                    generation: job.generation,
+                    result,
+                });
+            }
+            current
+        };
+        if delivered {
+            shared.wake();
+        }
+    }
+}
+
+fn run(job: &Job) -> Result<Rgba, DecodeError> {
+    match &job.source {
+        JobSource::Encoded(bytes) => decode_cover(bytes, job.target_px),
+        JobSource::Synthetic { seed } => decode_cover(&crate::synthetic::jpeg(*seed), job.target_px),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn job(id: i64, generation: u64) -> Job {
+        Job {
+            id,
+            generation,
+            target_px: 32,
+            source: JobSource::Synthetic { seed: id as u64 },
+        }
+    }
+
+    /// Waits for `n` wakes, then drains.
+    fn collect(pool: &DecodePool, wakes: &mpsc::Receiver<()>, n: usize) -> Vec<Decoded> {
+        for _ in 0..n {
+            wakes.recv_timeout(Duration::from_secs(20)).expect("decode finished");
+        }
+        pool.drain()
+    }
+
+    fn pool(workers: usize, capacity: usize) -> (DecodePool, mpsc::Receiver<()>) {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let wake: Wake = Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        (DecodePool::new(workers, capacity, wake).unwrap(), rx)
+    }
+
+    #[test]
+    fn decodes_submitted_jobs_and_wakes_once_per_result() {
+        let (pool, wakes) = pool(2, 16);
+        for id in 0..4 {
+            pool.submit(job(id, 0)).unwrap();
+        }
+        let mut done = collect(&pool, &wakes, 4);
+        done.sort_by_key(|d| d.id);
+        assert_eq!(done.iter().map(|d| d.id).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        for d in &done {
+            let rgba = d.result.as_ref().unwrap();
+            assert_eq!((rgba.width, rgba.height), (32, 32));
+        }
+        assert_eq!(pool.busy(), 0);
+    }
+
+    #[test]
+    fn a_newer_generation_drops_queued_and_undelivered_work() {
+        // One worker blocked behind a gate would need test hooks; instead fill the queue faster
+        // than one worker drains it and check nothing stale is delivered after the switch.
+        let (pool, wakes) = pool(1, 512);
+        for id in 0..200 {
+            pool.submit(job(id, 1)).unwrap();
+        }
+        pool.set_generation(2);
+        pool.submit(job(1000, 2)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut seen = Vec::new();
+        while !seen.iter().any(|d: &Decoded| d.id == 1000) {
+            assert!(std::time::Instant::now() < deadline, "current job never delivered");
+            let _ = wakes.recv_timeout(Duration::from_millis(200));
+            seen.extend(pool.drain());
+        }
+        assert!(seen.iter().all(|d| d.generation == 2), "stale results leaked: {seen:?}");
+        // At most the one job that was mid-decode at the switch ran for generation 1, and its
+        // result was discarded: far fewer than 200 decodes happened.
+        assert_eq!(pool.busy(), 0);
+    }
+
+    #[test]
+    fn stale_submissions_are_refused_and_generations_never_go_back() {
+        let (pool, _wakes) = pool(1, 4);
+        pool.set_generation(5);
+        pool.set_generation(3);
+        assert_eq!(pool.submit(job(1, 4)), Err(SubmitError::Stale));
+        assert_eq!(pool.submit(job(1, 5)), Ok(()));
+    }
+
+    #[test]
+    fn the_queue_is_bounded() {
+        let (pool, _wakes) = pool(1, 3);
+        // The worker may already have taken the first job; at most capacity + 1 are accepted.
+        let accepted = (0..10).filter(|&id| pool.submit(job(id, 0)).is_ok()).count();
+        assert!((3..=4).contains(&accepted), "accepted {accepted}");
+    }
+
+    #[test]
+    fn corrupt_input_is_an_error_result_not_a_dead_worker() {
+        let (pool, wakes) = pool(1, 4);
+        pool.submit(Job {
+            id: 1,
+            generation: 0,
+            target_px: 16,
+            source: JobSource::Encoded(b"garbage".to_vec()),
+        })
+        .unwrap();
+        pool.submit(job(2, 0)).unwrap();
+        let mut done = collect(&pool, &wakes, 2);
+        done.sort_by_key(|d| d.id);
+        assert!(done[0].result.is_err());
+        assert!(done[1].result.is_ok(), "the worker survived the bad job");
+    }
+
+    #[test]
+    fn dropping_the_pool_joins_its_workers() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = wakes.clone();
+        let pool = DecodePool::new(
+            3,
+            8,
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }),
+        )
+        .unwrap();
+        pool.submit(job(1, 0)).unwrap();
+        drop(pool); // must return, not hang
+    }
+}

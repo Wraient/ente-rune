@@ -42,6 +42,15 @@ pub struct Palette {
     pub on_accent: Color,
     /// `critical.main`: destructive actions and errors.
     pub danger: Color,
+    /// The shell behind the rail, top bar and content card (PhotosNavigationShell.tsx: `#161616`
+    /// dark, `#F4F4F4` light).
+    pub shell: Color,
+    /// The rounded content card the gallery sits on (measured `rgb(33,33,33)` dark, white light;
+    /// docs/reference/web-ui README).
+    pub card: Color,
+    /// Resting fill of rail buttons (measured `rgb(43,43,43)` dark; `#FFFFFF` light, from the
+    /// shell's `--mui-palette-secondary-main` override).
+    pub rail_button: Color,
 }
 
 impl Palette {
@@ -61,6 +70,9 @@ impl Palette {
             accent: srgb(0x1db954),
             on_accent: white,
             danger: srgb(0xea3f3f),
+            shell: srgb(0x161616),
+            card: srgb(0x212121),
+            rail_button: srgb(0x2b2b2b),
         }
     }
 
@@ -80,6 +92,9 @@ impl Palette {
             accent: srgb(0x1db954),
             on_accent: srgb(0xffffff),
             danger: srgb(0xea3f3f),
+            shell: srgb(0xf4f4f4),
+            card: srgb(0xffffff),
+            rail_button: srgb(0xffffff),
         }
     }
 
@@ -90,20 +105,24 @@ impl Palette {
 
 /// Spacing and sizes in points.
 pub mod space {
-    /// Gap between grid thumbnails (`thumbnailGap`).
-    pub const GRID_GAP: f32 = 4.0;
-    /// Padding around the thumbnail grid (`thumbnailGridPadding`).
+    /// Padding around page content (`thumbnailGridPadding`); the grid's own numbers live in
+    /// `ente-feature-gallery`'s layout module.
     pub const GRID_PADDING: f32 = 24.0;
-    /// Largest thumbnail tile edge (`thumbnailMaxWidth`/`Height`).
-    pub const TILE_MAX: f32 = 180.0;
-    /// Date header row height (`dateListItemHeight`).
-    pub const DATE_HEADER: f32 = 48.0;
-    /// Navigation rail at the web app's `xs` size (`sm`+ is 72pt; docs/parity/ledger.md) and its buttons.
-    pub const RAIL_WIDTH: f32 = 56.0;
+    /// Navigation rail at the web app's `sm`+ size (PhotosNavigationShell.tsx `width={{ xs: 56,
+    /// sm: 72 }}`; the 1170 px desktop window is `sm`+), its buttons, their gap and top inset.
+    pub const RAIL_WIDTH: f32 = 72.0;
     pub const RAIL_BUTTON: f32 = 38.0;
     pub const RAIL_GAP: f32 = 12.0;
-    /// Top bar at the web app's `xs` size (`sm`+ is 76pt; docs/parity/ledger.md), its buttons and icons.
-    pub const TOP_BAR: f32 = 60.0;
+    pub const RAIL_TOP: f32 = 4.0;
+    /// Top bar at `sm`+ (`flexBasis: { xs: "60px", sm: "76px" }`) and its inline padding.
+    pub const TOP_BAR: f32 = 76.0;
+    pub const TOP_BAR_PADDING: f32 = 16.0;
+    /// Gap between the content card and the window's right and bottom edges (`p: "0 11px 11px 0"`).
+    pub const CARD_MARGIN: f32 = 11.0;
+    /// Inset of the scrolling list inside the card from the `md` (900 pt) window width up;
+    /// measured, docs/reference/web-ui README (list 1063 wide in a 1087 card at 1170×710).
+    pub const CARD_INSET: f32 = 12.0;
+    pub const CARD_INSET_MIN_WINDOW: f32 = 900.0;
     pub const ICON_BUTTON: f32 = 44.0;
     pub const ICON: f32 = 22.0;
     /// Desktop window on first launch (`desktop/src/main.ts`).
@@ -116,6 +135,8 @@ pub mod radius {
     pub const THUMB: f32 = 6.0;
     pub const BUTTON: f32 = 12.0;
     pub const DIALOG: f32 = 20.0;
+    /// The content card (measured `border-radius: 20px`).
+    pub const CARD: f32 = 20.0;
 }
 
 /// Type scale: Inter, `letter-spacing: -0.011em`, Ente's regular weight is 500.
@@ -132,6 +153,13 @@ pub mod type_ {
     pub const BODY: TextStyle = inter(16.0, 500.0, 20.0);
     pub const SMALL: TextStyle = inter(14.0, 500.0, 17.0);
     pub const MINI: TextStyle = inter(12.0, 500.0, 15.0);
+    /// Gallery title ("All"): the web app sets it in Outfit 24/32 600; Inter stands in until
+    /// Outfit is bundled (docs/parity/ledger.md).
+    pub const H3_GALLERY: TextStyle = inter(24.0, 600.0, 32.0);
+    /// The memory count under the title: 14 px, 500, on a 20 px line.
+    pub const SMALL_LINE: TextStyle = inter(14.0, 500.0, 20.0);
+    /// Timeline date headers: Inter 16/24, 500 (measured).
+    pub const DATE_HEADER: TextStyle = inter(16.0, 500.0, 24.0);
 }
 
 #[cfg(test)]
