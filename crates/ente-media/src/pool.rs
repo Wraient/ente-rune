@@ -88,6 +88,16 @@ impl DecodePool {
     /// Starts `workers` decode threads (at least one) for a queue of at most `capacity` jobs.
     /// `wake` runs on a worker thread after each delivered result; it must not block.
     pub fn new(workers: usize, capacity: usize, wake: Wake) -> std::io::Result<Self> {
+        Self::new_with(workers, capacity, wake, |i, task| {
+            std::thread::Builder::new().name(format!("ente-decode-{i}")).spawn(task)
+        })
+    }
+
+    fn new_with<S>(workers: usize, capacity: usize, wake: Wake, mut spawn: S) -> std::io::Result<Self>
+    where
+        S: FnMut(usize, Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>>,
+    {
+        let count = workers.max(1);
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner {
                 queue: VecDeque::new(),
@@ -100,15 +110,18 @@ impl DecodePool {
             wake: Mutex::new(wake),
             capacity: capacity.max(1),
         });
-        let workers = (0..workers.max(1))
-            .map(|i| {
-                let shared = shared.clone();
-                std::thread::Builder::new()
-                    .name(format!("ente-decode-{i}"))
-                    .spawn(move || worker(&shared))
-            })
-            .collect::<std::io::Result<Vec<_>>>()?;
-        Ok(Self { shared, workers })
+        // Build `DecodePool` incrementally so a partial spawn failure triggers `Drop`, which
+        // closes the channel, wakes started workers and joins them before returning `Err`.
+        let mut pool = Self {
+            shared,
+            workers: Vec::with_capacity(count),
+        };
+        for i in 0..count {
+            let shared = pool.shared.clone();
+            let handle = spawn(i, Box::new(move || worker(&shared)))?;
+            pool.workers.push(handle);
+        }
+        Ok(pool)
     }
 
     /// Replaces the wake callback (a UI hands over its waker once its window exists).
@@ -335,5 +348,29 @@ mod tests {
         .unwrap();
         pool.submit(job(1, 0)).unwrap();
         drop(pool); // must return, not hang
+    }
+
+    #[test]
+    fn partial_spawn_failure_closes_and_joins_started_workers() {
+        use std::sync::atomic::AtomicBool;
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_worker = exited.clone();
+        let res = DecodePool::new_with(2, 8, Arc::new(|| {}), move |i, task| {
+            if i == 1 {
+                return Err(std::io::Error::other("injected spawn failure"));
+            }
+            let exited_worker = exited_worker.clone();
+            std::thread::Builder::new()
+                .name(format!("test-decode-{i}"))
+                .spawn(move || {
+                    task();
+                    exited_worker.store(true, Ordering::Release);
+                })
+        });
+        assert!(res.is_err());
+        assert!(
+            exited.load(Ordering::Acquire),
+            "already-spawned worker must be closed and joined before returning Err"
+        );
     }
 }
