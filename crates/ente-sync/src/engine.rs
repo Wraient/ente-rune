@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 
+use crate::Operation;
+
 /// Media jobs in flight, including aborted ones not yet joined.
 pub(crate) const MAX_ACTIVE: usize = 8;
 pub(crate) const MAX_PENDING: usize = 256;
@@ -110,7 +112,7 @@ pub(crate) enum EngineEvent<S> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum EngineEffect<S> {
-    LoginRequired(&'static str),
+    LoginRequired(Operation),
     StartSync {
         attempt: u64,
         session: S,
@@ -187,9 +189,9 @@ impl<S: Clone> Scheduler<S> {
                 Vec::new()
             }
             (EngineState::SignedOut | EngineState::SignOutAborted(_), event) => match event {
-                Ev::SyncRequested => vec![Fx::LoginRequired("sync")],
-                Ev::Thumbnails { .. } => vec![Fx::LoginRequired("thumbnail")],
-                Ev::FullFile { .. } => vec![Fx::LoginRequired("download")],
+                Ev::SyncRequested => vec![Fx::LoginRequired(Operation::Sync)],
+                Ev::Thumbnails { .. } => vec![Fx::LoginRequired(Operation::Thumbnail)],
+                Ev::FullFile { .. } => vec![Fx::LoginRequired(Operation::Download)],
                 _ => Vec::new(),
             },
             (EngineState::SignedIn(work), Ev::SyncRequested) => {
@@ -395,9 +397,15 @@ mod tests {
     #[test]
     fn signed_out_requests_report_login_required_and_start_nothing() {
         let mut engine = Scheduler::<&str>::new(None);
-        assert_eq!(engine.step(Ev::SyncRequested), vec![Fx::LoginRequired("sync")]);
-        assert_eq!(engine.step(thumbs(&[1], 0)), vec![Fx::LoginRequired("thumbnail")]);
-        assert_eq!(engine.step(Ev::FullFile { id: 1 }), vec![Fx::LoginRequired("download")]);
+        assert_eq!(engine.step(Ev::SyncRequested), vec![Fx::LoginRequired(Operation::Sync)]);
+        assert_eq!(
+            engine.step(thumbs(&[1], 0)),
+            vec![Fx::LoginRequired(Operation::Thumbnail)]
+        );
+        assert_eq!(
+            engine.step(Ev::FullFile { id: 1 }),
+            vec![Fx::LoginRequired(Operation::Download)]
+        );
         assert!(engine.step(Ev::Pump { current: 0, backlog: 0 }).is_empty());
     }
 
@@ -625,8 +633,11 @@ mod tests {
         engine.step(Ev::SignOut);
         engine.step(Ev::SignOutAborted("session"));
         assert!(engine.session().is_none());
-        assert_eq!(engine.step(Ev::SyncRequested), vec![Fx::LoginRequired("sync")]);
-        assert_eq!(engine.step(thumbs(&[1], 0)), vec![Fx::LoginRequired("thumbnail")]);
+        assert_eq!(engine.step(Ev::SyncRequested), vec![Fx::LoginRequired(Operation::Sync)]);
+        assert_eq!(
+            engine.step(thumbs(&[1], 0)),
+            vec![Fx::LoginRequired(Operation::Thumbnail)]
+        );
         // The retry revokes the kept session; a further retry has nothing left to revoke.
         assert_eq!(
             engine.step(Ev::SignOut),

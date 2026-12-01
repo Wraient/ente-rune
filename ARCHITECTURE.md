@@ -37,7 +37,7 @@ vendor/ente/*            upstream Ente Rust crates (ente-core, accounts, collect
 | Colours, spacing, type, shared widgets | `crates/ente-ui` | Values cite the Electron source (`docs/research/ux-inventory.md`) |
 | Login, session, diff sync, downloads | `crates/ente-sync` | One background tokio runtime; command channel in, events + Rune waker out |
 | Persistent metadata | `crates/ente-store` | SQLite; headless |
-| Decode, thumbnails, pixel caches | `crates/ente-media` (planned) | Bounded worker pool and decoded-byte budget |
+| Decode, thumbnails, pixel caches | `crates/ente-media` | Two-thread decode pool with bounded queues, result budget (`ACTIVE_BYTES + 16 MiB`), and generation cancellation; active `48 MiB` / visible-area window cache in gallery ([thumbnails.md](docs/design/thumbnails.md)) |
 | Protocol and crypto | `vendor/ente/*` | Pinned upstream rev + recorded patches; upstream lints and tests |
 
 ## Runtime shape

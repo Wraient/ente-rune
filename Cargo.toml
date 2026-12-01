@@ -26,8 +26,10 @@ ente-collections = { path = "vendor/ente/collections" }
 ente-core = { path = "vendor/ente/core" }
 ente-exif = { path = "vendor/ente/exif" }
 ente-location = { path = "vendor/ente/location" }
+ente-media = { path = "crates/ente-media" }
 ente-photos = { path = "vendor/ente/photos" }
 ente-store = { path = "crates/ente-store" }
+ente-sync = { path = "crates/ente-sync" }
 ente-ui = { path = "crates/ente-ui" }
 ente-vecdb = { path = "vendor/ente/vecdb" }
 flate2 = "1.1.10"
@@ -36,6 +38,8 @@ getrandom = { version = "0.4.0", features = ["wasm_js"] }
 hex = "0.4.0"
 hmac = "0.13.0"
 image = { version = "0.25.10", default-features = false }
+# Civil dates and the system time zone for timeline date headers.
+jiff = "1.0.3"
 # Session key store: macOS Keychain, Windows Credential Manager, Linux Secret Service (pure-Rust
 # D-Bus crypto, no libdbus/OpenSSL to install).
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }

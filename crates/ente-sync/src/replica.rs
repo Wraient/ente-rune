@@ -1,6 +1,6 @@
 use crate::lock;
 use crate::session::Client;
-use crate::{Event, Events};
+use crate::{Event, Events, Operation};
 use anyhow::Result;
 use ente_collections::client;
 use ente_core::crypto::Key;
@@ -33,7 +33,7 @@ impl Skipped {
         // Ids only: no names, keys or error text that could carry decrypted content.
         let sample = |ids: &[i64]| ids.iter().take(20).map(i64::to_string).collect::<Vec<_>>().join(",");
         events.error(
-            "sync",
+            Operation::Sync,
             format!(
                 "skipped {} collections [{}] and {} files [{}] that could not be decrypted",
                 self.collections.len(),

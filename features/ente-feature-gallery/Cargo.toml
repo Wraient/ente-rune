@@ -1,0 +1,19 @@
+[package]
+name = "ente-feature-gallery"
+description = "The Photos \"All\" timeline: date-grouped virtual thumbnail grid."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ente-media.workspace = true
+ente-store.workspace = true
+ente-sync.workspace = true
+ente-ui.workspace = true
+jiff.workspace = true
+rune.workspace = true
+
+[lints]
+workspace = true

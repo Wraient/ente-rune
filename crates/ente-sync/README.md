@@ -125,7 +125,7 @@ claiming a session deletes every other owner's directory and files from older la
 profiles that share a cache directory one after another never serve each other's files.
 
 Sync skips an item whose keys or metadata cannot be decrypted, commits the rest of
-its page and reports the skipped ids once per sync as `Error { operation: "sync" }`.
+its page and reports the skipped ids once per sync as `Error { operation: Operation::Sync }`.
 Skipped ids are recorded with the page and fail closed: the unread update may have hidden,
 archived or deleted the item, so a skipped file (and every file reached only through a
 skipped album) is left out of the timeline and is not served from the cache until a later

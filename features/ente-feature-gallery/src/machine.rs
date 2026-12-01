@@ -1,0 +1,418 @@
+//! The gallery's state machines and their pure transition, `step`.
+//!
+//! - [`FeedState`]: where the item list is in its life (engine connect → cached timeline → sync →
+//!   synced timeline), matching the engine's `AuthChanged`/`Timeline`/`SyncDone` contract
+//!   (crates/ente-sync/README.md, "UI contract").
+//! - [`Tiles`]: explicit thumbnail working set, byte reservations and backoff timer
+//!   (docs/design/thumbnails.md).
+//! - [`LayoutState`]: unmeasured until the viewport reports its width; then the grid and rows.
+//!
+//! `step` performs no I/O: it returns [`GalleryEffect`]s for `crate::services` to run.
+
+use std::ops::Range;
+
+use ente_media::{Decoded, Job};
+use ente_store::File;
+use ente_sync::Event as EngineEvent;
+#[cfg(test)]
+use ente_sync::auth::AuthState;
+use rune::Pixels;
+
+#[path = "machine_engine.rs"]
+mod engine;
+
+use crate::Item;
+use crate::dates::Calendar;
+use crate::layout::{self, Grid, Row};
+use crate::tiles::{self, ScrollDir, TileEffect, TileEvent};
+pub use crate::tiles::{Activity, Source, Tile, TileState, Tiles};
+
+/// Timeline rows per `LoadTimeline` (the engine's maximum).
+pub const PAGE: usize = 1000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// The replica as it was at startup: shown at once, then a sync follows.
+    Cached,
+    /// After `SyncDone`: the final list for this session.
+    Synced,
+}
+
+/// Which stage failed when `FeedState::Failed` is active, so Retry acts explicitly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailedPhase {
+    Connect,
+    CachedTimeline,
+    Sync,
+    SyncedTimeline,
+    Logout,
+}
+
+impl FailedPhase {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Connect => "connect",
+            Self::CachedTimeline | Self::SyncedTimeline => "timeline",
+            Self::Sync => "sync",
+            Self::Logout => "logout",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum FeedState {
+    /// Waiting for the engine's first `AuthChanged`.
+    Connecting,
+    /// No session (sign-in arrives in S3).
+    SignedOut,
+    /// Reading the timeline page by page; `pages` accumulates until a short page ends it.
+    Loading {
+        purpose: Purpose,
+        offset: usize,
+        pages: Vec<File>,
+    },
+    /// The cached timeline is shown; a diff sync runs.
+    Syncing,
+    /// Synced timeline shown (or the fixture library). Nothing in flight.
+    Live,
+    /// A stage failed; cached items remain shown if any were loaded.
+    Failed { phase: FailedPhase, message: String },
+    /// The decode worker pool failed to start; no thumbnails can be decoded.
+    DecoderUnavailable(String),
+}
+
+pub struct Layout {
+    pub width: f32,
+    pub scale: f32,
+    pub grid: Grid,
+    pub rows: Vec<Row>,
+    /// Bumped whenever rows change (items or width), for `virtual_rows_version`.
+    pub version: u64,
+    /// Edge of decoded thumbnails in device pixels.
+    pub target_px: u32,
+}
+
+pub enum LayoutState {
+    Unmeasured,
+    Measured(Layout),
+}
+
+/// A one-shot scroll a scene asks for (`gallery-mid`): to a fraction of the rows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum JumpState {
+    Idle,
+    Pending(f32),
+}
+
+pub struct Model {
+    pub feed: FeedState,
+    pub calendar: Calendar,
+    pub items: Vec<Item>,
+    pub layout: LayoutState,
+    /// Rows the viewport shows; `None` until the list first reports them.
+    pub visible: Option<Range<usize>>,
+    pub scroll_dir: ScrollDir,
+    pub tiles: Tiles,
+    pub jump: JumpState,
+    /// Latest poll clock timestamp in seconds, passed into `Tiles::step`.
+    pub now: f64,
+}
+
+#[derive(Debug)]
+pub enum GalleryEvent {
+    Resized {
+        width: f32,
+        scale: f32,
+    },
+    VisibleRows(Range<usize>),
+    Engine(EngineEvent),
+    Decoded(Decoded),
+    /// Sending `RequestThumbnails` failed at the engine command queue.
+    RequestFailed {
+        ids: Vec<i64>,
+        generation: u64,
+    },
+    /// Submitting a `Decode` job to the pool was rejected (e.g. decoder unavailable).
+    DecodeRejected {
+        ids: Vec<i64>,
+        generation: u64,
+    },
+    /// Submitting a `Decode` job hit transient pool backpressure (`SubmitError::Full`).
+    DecodeFull {
+        ids: Vec<i64>,
+        generation: u64,
+    },
+    /// Backoff timer became due for retryable tiles.
+    Wake,
+    /// User asked to retry a failed sync or post-sync timeline load from the degraded banner.
+    RetrySync,
+    /// Starting the background decode worker pool failed.
+    DecoderUnavailable(String),
+    /// The background decode worker pool is ready.
+    DecoderReady,
+    /// The window has been at rest (Rune's `on_rest`): drop ring to visible cost.
+    Rest,
+    /// Start of a frame with a `Tx`: runs a pending jump once rows exist.
+    Frame,
+}
+
+#[derive(Debug)]
+pub enum GalleryEffect {
+    LoadTimeline {
+        offset: usize,
+    },
+    Sync,
+    RequestThumbnails {
+        ids: Vec<i64>,
+        generation: u64,
+    },
+    CancelThumbnails {
+        generation: u64,
+    },
+    Decode(Job),
+    DecodeGeneration(u64),
+    /// Hand decoded pixels to their tile's handle (wakes only windows showing it).
+    Paint {
+        pixels: Pixels,
+        image: ente_media::Rgba,
+    },
+    /// Scroll the grid so this row key is at the top.
+    ScrollTo {
+        key: String,
+    },
+    /// Arm the backoff wakeup timer for `due` seconds (or poke the waker when outside `poll`).
+    WakeAt(f64),
+    /// The view reads something that changed (rows, feed, a new tile handle).
+    Rebuild,
+}
+
+impl Model {
+    pub fn new(source: Source, calendar: Calendar, items: Vec<Item>) -> Self {
+        let feed = match source {
+            Source::Fixture => FeedState::Live,
+            Source::Engine => FeedState::Connecting,
+        };
+        Self {
+            feed,
+            calendar,
+            items,
+            layout: LayoutState::Unmeasured,
+            visible: None,
+            scroll_dir: ScrollDir::Down,
+            tiles: Tiles::new(source),
+            jump: JumpState::Idle,
+            now: 0.0,
+        }
+    }
+
+    pub fn source(&self) -> Source {
+        self.tiles.source
+    }
+
+    /// The key `virtual_rows` gives row `i`: stable across relayouts for the same first item.
+    pub fn row_key(&self, i: usize) -> String {
+        let LayoutState::Measured(l) = &self.layout else {
+            return format!("r{i}");
+        };
+        match &l.rows[i] {
+            Row::Title => "title".into(),
+            Row::Dates(cells) => format!("d{}", cells.first().map_or(0, |c| self.items[c.first].id)),
+            Row::Tiles(groups) => format!("t{}", groups.first().map_or(0, |g| self.items[g.start].id)),
+        }
+    }
+
+    /// Window tiles not yet `Ready` or `Failed`: zero once settled.
+    pub fn loading(&self) -> usize {
+        if matches!(self.feed, FeedState::DecoderUnavailable(_)) {
+            return 0;
+        }
+        self.tiles.pending()
+    }
+
+    /// Ready for a `--settle` snapshot: the list is final, measured, reported and loaded.
+    pub fn settled(&self) -> bool {
+        let feed_done = matches!(
+            self.feed,
+            FeedState::Live | FeedState::SignedOut | FeedState::Failed { .. } | FeedState::DecoderUnavailable(_)
+        );
+        let measured = matches!(self.layout, LayoutState::Measured(_));
+        // Signed-out, decoder-unavailable and failed-empty screens show a message, not the grid.
+        let message_only = matches!(self.feed, FeedState::DecoderUnavailable(_))
+            || (matches!(self.feed, FeedState::SignedOut | FeedState::Failed { .. }) && self.items.is_empty());
+        message_only
+            || (feed_done && measured && (self.visible.is_some() || self.items.is_empty()) && self.loading() == 0)
+    }
+}
+
+pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
+    let mut fx = Vec::new();
+    match event {
+        GalleryEvent::Resized { width, scale } => resized(m, width, scale, &mut fx),
+        GalleryEvent::VisibleRows(range) => {
+            if let Some(prev) = &m.visible {
+                if range.start < prev.start {
+                    m.scroll_dir = ScrollDir::Up;
+                } else if range.start > prev.start {
+                    m.scroll_dir = ScrollDir::Down;
+                }
+            }
+            m.visible = Some(range);
+            refresh_viewport(m, &mut fx);
+        }
+        GalleryEvent::Engine(event) => engine::handle_engine(m, event, &mut fx),
+        GalleryEvent::Decoded(Decoded { id, generation, result }) => {
+            step_tiles(m, TileEvent::Decoded { id, generation, result }, &mut fx);
+        }
+        GalleryEvent::RequestFailed { ids, generation } => {
+            step_tiles(m, TileEvent::RequestFailed { generation, ids }, &mut fx);
+        }
+        GalleryEvent::DecodeRejected { ids, generation } => {
+            step_tiles(m, TileEvent::DecodeRejected { generation, ids }, &mut fx);
+        }
+        GalleryEvent::DecodeFull { ids, generation } => {
+            step_tiles(m, TileEvent::DecodeFull { generation, ids }, &mut fx);
+        }
+        GalleryEvent::Wake => step_tiles(m, TileEvent::Wake, &mut fx),
+        GalleryEvent::RetrySync => match m.feed {
+            FeedState::Failed {
+                phase: FailedPhase::Sync,
+                ..
+            } => {
+                m.feed = FeedState::Syncing;
+                fx.push(GalleryEffect::Sync);
+                fx.push(GalleryEffect::Rebuild);
+            }
+            FeedState::Failed {
+                phase: FailedPhase::SyncedTimeline,
+                ..
+            } => {
+                m.feed = FeedState::Loading {
+                    purpose: Purpose::Synced,
+                    offset: 0,
+                    pages: Vec::new(),
+                };
+                fx.push(GalleryEffect::LoadTimeline { offset: 0 });
+                fx.push(GalleryEffect::Rebuild);
+            }
+            _ => {}
+        },
+        GalleryEvent::DecoderUnavailable(message) => {
+            m.feed = FeedState::DecoderUnavailable(message);
+            step_tiles(m, TileEvent::Clear, &mut fx);
+            fx.push(GalleryEffect::Rebuild);
+        }
+        GalleryEvent::DecoderReady => {
+            if matches!(m.feed, FeedState::DecoderUnavailable(_)) {
+                m.feed = match m.source() {
+                    Source::Fixture => FeedState::Live,
+                    Source::Engine => FeedState::Connecting,
+                };
+                fx.push(GalleryEffect::Rebuild);
+                refresh_viewport(m, &mut fx);
+            }
+        }
+        GalleryEvent::Rest => step_tiles(m, TileEvent::Rest, &mut fx),
+        GalleryEvent::Frame => {
+            if let (JumpState::Pending(fraction), LayoutState::Measured(l)) = (m.jump, &m.layout)
+                && l.rows.len() > 1
+            {
+                let row = ((l.rows.len() as f32 * fraction) as usize).min(l.rows.len() - 1);
+                fx.push(GalleryEffect::ScrollTo { key: m.row_key(row) });
+                m.jump = JumpState::Idle;
+            }
+        }
+    }
+    fx
+}
+
+/// Thumbnail edge in device pixels, rounded up to a 64 px step so small resizes reuse decodes.
+pub fn target_px(tile: f32, scale: f32) -> u32 {
+    let px = (tile * scale.max(0.5)).ceil().max(1.0) as u32;
+    px.div_ceil(64) * 64
+}
+
+fn step_tiles(m: &mut Model, event: TileEvent, fx: &mut Vec<GalleryEffect>) {
+    for effect in m.tiles.step(m.now, event) {
+        fx.push(match effect {
+            TileEffect::RequestThumbnails { ids, generation } => GalleryEffect::RequestThumbnails { ids, generation },
+            TileEffect::CancelThumbnails { generation } => GalleryEffect::CancelThumbnails { generation },
+            TileEffect::Decode(job) => GalleryEffect::Decode(job),
+            TileEffect::DecodeGeneration(generation) => GalleryEffect::DecodeGeneration(generation),
+            TileEffect::Paint { pixels, image } => GalleryEffect::Paint { pixels, image },
+            TileEffect::WakeAt(due) => GalleryEffect::WakeAt(due),
+            TileEffect::Rebuild => GalleryEffect::Rebuild,
+        });
+    }
+}
+
+fn refresh_viewport(m: &mut Model, fx: &mut Vec<GalleryEffect>) {
+    let _ = step_measured_viewport(m, None, fx);
+}
+
+fn reconcile_timeline_viewport(m: &mut Model, clear_failed: bool, fx: &mut Vec<GalleryEffect>) -> bool {
+    step_measured_viewport(m, Some(clear_failed), fx)
+}
+
+fn step_measured_viewport(m: &mut Model, timeline_clear_failed: Option<bool>, fx: &mut Vec<GalleryEffect>) -> bool {
+    if matches!(m.feed, FeedState::DecoderUnavailable(_)) {
+        return false;
+    }
+    let (LayoutState::Measured(l), Some(visible)) = (&m.layout, &m.visible) else {
+        return false;
+    };
+    let target_px = l.target_px;
+    let (visible_ids, ring) = tiles::candidates(&l.rows, &m.items, visible, m.scroll_dir, target_px);
+    let event = match timeline_clear_failed {
+        Some(clear_failed) => TileEvent::TimelineViewport {
+            visible: visible_ids,
+            ring,
+            target_px,
+            clear_failed,
+        },
+        None => TileEvent::Viewport {
+            visible: visible_ids,
+            ring,
+            target_px,
+        },
+    };
+    step_tiles(m, event, fx);
+    true
+}
+
+fn resized(m: &mut Model, width: f32, scale: f32, fx: &mut Vec<GalleryEffect>) {
+    let grid = Grid::for_width(width);
+    let target = target_px(grid.tile, scale);
+    let version = match &m.layout {
+        LayoutState::Measured(l) if l.width == width && l.scale == scale => return,
+        LayoutState::Measured(l) => l.version + 1,
+        LayoutState::Unmeasured => 1,
+    };
+    let days: Vec<_> = m.items.iter().map(|i| i.day).collect();
+    m.layout = LayoutState::Measured(Layout {
+        width,
+        scale,
+        grid,
+        rows: layout::rows(&days, &grid),
+        version,
+        target_px: target,
+    });
+    fx.push(GalleryEffect::Rebuild);
+    refresh_viewport(m, fx);
+}
+
+fn relayout(m: &mut Model, fx: &mut Vec<GalleryEffect>) {
+    if let LayoutState::Measured(l) = &mut m.layout {
+        let days: Vec<_> = m.items.iter().map(|i| i.day).collect();
+        l.rows = layout::rows(&days, &l.grid);
+        l.version += 1;
+    }
+    fx.push(GalleryEffect::Rebuild);
+}
+
+#[cfg(test)]
+#[path = "machine_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "machine_followup_tests.rs"]
+mod followup_tests;
