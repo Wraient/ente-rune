@@ -53,7 +53,7 @@ the UI render path; Drop signals shutdown without waiting.
 | Data directory `session-<hex origin>.json` | **Only when the keyring is unavailable and `Config::plaintext_session_fallback` is on:** plaintext session, one file per endpoint |
 | Data directory `signed-out-<hex origin>` | Empty; present only while a logout for that endpoint has not finished |
 | Data and cache directory `engine.lock` | Empty; locked by the engine that owns this profile |
-| Data directory `session.generation` | Non-secret counter of the newest session save, so the newest of keyring/fallback resumes without relying on the clock |
+| Data directory `session-<hex origin>.generation` | Non-secret, per-endpoint counter of the newest session save, so the newest of keyring/fallback resumes without relying on the clock |
 | `ProjectDirs::cache_dir()/owner-<hash>/{id}.jpg` | Decrypted thumbnails, same at-rest behavior as desktop OPFS. `<hash>` is BLAKE2b-128 of endpoint + user id |
 | Owner directory `{id}-{request}.full[.part]` | Transient full-size plaintext, one path per request; a delivered path stays valid until the next `FullFileReady`, and all are swept at engine start |
 | `~/.config/ente-rune/env` | Local probe credentials only; never read by the library, logged, or committed |

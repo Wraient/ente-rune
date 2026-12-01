@@ -142,7 +142,9 @@ impl Vault {
     }
 
     fn counter_path(&self) -> PathBuf {
-        self.fallback.with_file_name("session.generation")
+        // Per endpoint, like the keyring entry and fallback file it orders: another endpoint's
+        // saves must never make this endpoint's newest record look stale.
+        self.fallback.with_extension("generation")
     }
 
     /// Each backend is parsed on its own: a damaged record counts as absent, so it never
@@ -395,6 +397,7 @@ pub(crate) fn test_vault_with_session(data_dir: &Path, origin: &str, user_id: i6
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
     #[test]
     fn private_fallback_roundtrip_endpoint_binding_and_clear() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -745,6 +748,24 @@ mod tests {
         fail_keyring_once(&vault);
         assert!(vault.load()?.is_none(), "older account resumed");
         assert_eq!(vault.load()?.unwrap().user_id, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn another_endpoints_save_never_makes_this_endpoints_fallback_stale() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = Vault::with_entry(None, dir.path(), "https://test.invalid", true);
+        let b = Vault::with_entry(None, dir.path(), "https://other.invalid", true);
+        let record = |origin: &str, user_id: i64, generation: u64| -> Result<String> {
+            let mut value: serde_json::Value = serde_json::from_str(&saved(user_id, generation)?)?;
+            value["origin"] = origin.into();
+            Ok(value.to_string())
+        };
+        a.store(&record("https://test.invalid", 1, a.reserve_generation()?)?)?;
+        b.store(&record("https://other.invalid", 2, b.reserve_generation()?)?)?;
+        b.store(&record("https://other.invalid", 2, b.reserve_generation()?)?)?;
+        assert_eq!(a.load()?.context("endpoint A's session looked stale")?.user_id, 1);
+        assert_eq!(b.load()?.unwrap().user_id, 2);
         Ok(())
     }
 
