@@ -6,12 +6,14 @@
 
 use std::borrow::Cow;
 
+use ente_ui::icons;
 use ente_ui::tokens::{Palette, radius, space, type_};
-use rune::{El, GrowthSpec, ScrollSpec, col, el, row, text};
+use rune::{El, GrowthSpec, ScrollSpec, col, el, icon, row, text};
 
 use crate::dates::memories;
 use crate::layout::{GAP, GROUP_SPACER, Row};
 use crate::machine::{GalleryEvent, LayoutState};
+use crate::scrubber::{self, Overlays};
 use crate::{Gallery, Screen};
 
 /// The scroll viewport's key; its width drives the grid.
@@ -23,17 +25,19 @@ pub fn view<S: 'static>(
     p: &Palette,
     lens: fn(&S) -> &Gallery,
     lens_mut: fn(&mut S) -> &mut Gallery,
+    overlays: Overlays,
 ) -> El {
     match g.screen() {
-        Screen::Grid => grid(g, p, lens, lens_mut),
+        Screen::Grid => grid(g, p, lens, lens_mut, overlays, None),
         Screen::Degraded(why) => col()
             .grow(1.0)
             .min_h(0.0)
             .w_full()
             .child(sync_warning(p, &why, lens_mut))
-            .child(grid(g, p, lens, lens_mut)),
+            .child(grid(g, p, lens, lens_mut, overlays, None)),
         // Signed-out placeholder until login UI lands (docs/parity/ledger.md); Starting mirrors
         // web/apps/photos/src/pages/gallery.tsx:53 (`if (!state.user) return <div />`).
+        Screen::Empty => grid(g, p, lens, lens_mut, overlays, Some(empty_state(p))),
         Screen::SignedOut => message(p, "Sign in to see your photos"),
         Screen::Starting => message(p, ""),
         // Web's FeedSection (web/apps/photos/src/components/gallery/sections/feed/FeedSection.tsx:156-171)
@@ -119,7 +123,32 @@ fn failed_screen<S: 'static>(p: &Palette, why: &str, retryable: bool, lens_mut: 
     }
 }
 
-fn grid<S: 'static>(g: &Gallery, p: &Palette, lens: fn(&S) -> &Gallery, lens_mut: fn(&mut S) -> &mut Gallery) -> El {
+/// The timeline viewport with the scrubber and back-to-top over it; `after` follows the rows
+/// inside the viewport (the empty state).
+fn grid<S: 'static>(
+    g: &Gallery,
+    p: &Palette,
+    lens: fn(&S) -> &Gallery,
+    lens_mut: fn(&mut S) -> &mut Gallery,
+    overlays: Overlays,
+    after: Option<El>,
+) -> El {
+    let live = g.scroll.clone();
+    let viewport = list(g, p, lens, lens_mut).on_scroll_offset(move |at| live.follow(at));
+    let viewport = match after {
+        Some(after) => viewport.child(after),
+        None => viewport,
+    };
+    col()
+        .key("gallery")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .child(viewport)
+        .children(scrubber::overlays(&g.scroll, p, overlays))
+}
+
+fn list<S: 'static>(g: &Gallery, p: &Palette, lens: fn(&S) -> &Gallery, lens_mut: fn(&mut S) -> &mut Gallery) -> El {
     let viewport = col()
         .key(VIEWPORT)
         .grow(1.0)
@@ -154,6 +183,37 @@ fn grid<S: 'static>(g: &Gallery, p: &Palette, lens: fn(&S) -> &Gallery, lens_mut
     viewport.child(rows)
 }
 
+/// No photos yet: the duck on its backdrop over "Nothing to see here", centred in the room
+/// under the title (AlbumEmptyState.tsx at `sm`+, its assets in web/apps/photos/public/images/
+/// empty-album/; FileList.tsx gives it at least 340). The "Add photos" button waits for upload.
+fn empty_state(p: &Palette) -> El {
+    // The 265.209 × 215.196 artwork box, its two layers placed by the web's percentages. Each
+    // icon draws its viewBox fitted and centred in a square, so its top moves up by half the
+    // square's spare height.
+    const BOX: (f32, f32) = (265.209, 215.196);
+    const BACKDROP: (f32, f32) = (275.979, 204.628);
+    const DUCK: (f32, f32) = (215.775, 187.569);
+    let art = el()
+        .size(BOX.0, BOX.1)
+        .a11y_hidden()
+        .child(
+            icon(&icons::DUCK_BACKDROP, BACKDROP.0)
+                .absolute(-0.020305 * BOX.0, 0.050024 * BOX.1 - (BACKDROP.0 - BACKDROP.1) / 2.0),
+        )
+        .child(icon(&icons::DUCK, DUCK.0).absolute(0.081219 * BOX.0, 0.1079 * BOX.1 - (DUCK.0 - DUCK.1) / 2.0));
+    col()
+        .key("gallery-empty")
+        .w_full()
+        .grow(1.0)
+        .min_h(340.0)
+        .items_center()
+        .justify_center()
+        .gap(30.31)
+        .py(24.0)
+        .child(art)
+        .child(text("Nothing to see here").font(type_::EMPTY_TITLE).color(p.text))
+}
+
 fn build_row(g: &Gallery, p: &Palette, i: usize) -> El {
     let LayoutState::Measured(l) = &g.model.layout else {
         return el();
@@ -165,7 +225,6 @@ fn build_row(g: &Gallery, p: &Palette, i: usize) -> El {
             .w_full()
             .h(l.rows[i].height(grid))
             .px(grid.padding)
-            .pt(24.0)
             .child(text("All").font(type_::H3_GALLERY).color(p.text))
             .child(
                 text(memories(g.model.items.len()))

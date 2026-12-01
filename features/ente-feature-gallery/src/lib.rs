@@ -10,6 +10,7 @@ pub mod dates;
 pub mod fixture;
 pub mod layout;
 pub mod machine;
+pub mod scrubber;
 pub mod services;
 pub mod tiles;
 pub mod view;
@@ -21,6 +22,7 @@ use dates::Calendar;
 #[cfg(test)]
 use machine::TileState;
 use machine::{FailedPhase, FeedState, GalleryEvent, JumpState, Model, Source, step};
+use scrubber::ScrollLive;
 use services::Services;
 
 /// One timeline entry: a file id and the local day it was taken.
@@ -37,6 +39,8 @@ pub enum Screen {
     Grid,
     /// Sync failed while cached items remain available; show an unobtrusive warning over the grid.
     Degraded(String),
+    /// The library is loaded and has nothing in it.
+    Empty,
     /// No session; sign-in arrives in S3.
     SignedOut,
     /// Waiting for the engine before anything can be shown.
@@ -61,6 +65,8 @@ pub struct Stats {
 
 pub struct Gallery {
     pub model: Model,
+    /// What the scrubber and back-to-top draw from as the list scrolls.
+    pub scroll: ScrollLive,
     services: Services,
 }
 
@@ -71,6 +77,7 @@ impl Gallery {
         let items = fixture::library(n, &calendar);
         Self {
             model: Model::new(Source::Fixture, calendar, items),
+            scroll: ScrollLive::default(),
             services: Services::new(),
         }
     }
@@ -79,6 +86,7 @@ impl Gallery {
     pub fn library(calendar: Calendar) -> Self {
         Self {
             model: Model::new(Source::Engine, calendar, Vec::new()),
+            scroll: ScrollLive::default(),
             services: Services::new(),
         }
     }
@@ -168,6 +176,7 @@ impl Gallery {
                 message: format!("{}: {message}", phase.label()),
                 retryable: matches!(phase, FailedPhase::Sync | FailedPhase::SyncedTimeline),
             },
+            FeedState::Live if self.model.items.is_empty() => Screen::Empty,
             _ => Screen::Grid,
         }
     }

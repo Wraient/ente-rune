@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod bench;
+mod chrome;
 pub mod options;
 mod report;
 
@@ -16,18 +17,24 @@ use std::time::Duration;
 
 use ente_feature_gallery::Gallery;
 use ente_feature_gallery::dates::Calendar;
+use ente_feature_gallery::scrubber::Overlays;
 use ente_ui::tokens::{Palette, radius, space, type_};
-use rune::{App, AppSpec, Current, Cx, El, TextStyle, col, el, row, text};
+use rune::{App, AppSpec, Cx, El, col, row, text};
 
 use options::Options;
 use report::Report;
 
-/// A top-level destination on the navigation rail.
+/// A top-level destination on the navigation rail. Only Photos (Home), Albums and Settings have
+/// screens yet; the rest open the placeholder.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Section {
     #[default]
     Photos,
+    Search,
     Albums,
+    Feed,
+    Links,
+    Map,
     Settings,
 }
 
@@ -35,16 +42,34 @@ impl Section {
     fn key(self) -> &'static str {
         match self {
             Section::Photos => "rail-photos",
+            Section::Search => "rail-search",
             Section::Albums => "rail-albums",
+            Section::Feed => "rail-feed",
+            Section::Links => "rail-links",
+            Section::Map => "rail-map",
             Section::Settings => "rail-settings",
         }
     }
 
+    /// The button's accessible name and tooltip (registry.ts `rail.label`, en-US strings).
     fn title(self) -> &'static str {
         match self {
-            Section::Photos => "Photos",
+            Section::Photos => "Home",
+            Section::Search => "Search",
             Section::Albums => "Albums",
+            Section::Feed => "Feed",
+            Section::Links => "Links",
+            Section::Map => "Map",
             Section::Settings => "Settings",
+        }
+    }
+
+    fn tooltip(self) -> &'static str {
+        match self {
+            // SearchBar.tsx: `Search (${shortcut})`.
+            Section::Search if cfg!(target_os = "macos") => "Search (\u{2318}K)",
+            Section::Search => "Search (Ctrl+K)",
+            _ => self.title(),
         }
     }
 }
@@ -91,6 +116,11 @@ pub fn spec() -> AppSpec<State> {
                 s.gallery.set_sync_degraded("network timeout");
             }),
             ("albums", |s| s.section = Section::Albums),
+            ("search", |s| s.section = Section::Search),
+            ("gallery-empty", |s| {
+                s.section = Section::Photos;
+                s.gallery = Gallery::fixture(0);
+            }),
             ("settings", |s| s.section = Section::Settings),
         ],
         setup: Some(|s, waker| {
@@ -125,6 +155,7 @@ pub fn app(options: &Options) -> App<State> {
         StartupSource::Fixture(_) => 30,
         StartupSource::Engine(_) => 120,
     });
+    ente_ui::fonts::register();
     App::new(spec())
         .init(move || {
             let gallery = match source {
@@ -181,17 +212,40 @@ fn local_zone() -> jiff::tz::TimeZone {
     jiff::tz::TimeZone::system()
 }
 
+/// The window widths the shell changes at: MUI `sm` (600) and `md` (900).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Width {
+    /// Under 600: Upload folds to an icon button.
+    Narrow,
+    /// 600 to 900: no list inset inside the card.
+    Medium,
+    /// 900 and up: the list sits 12 pt inside the card.
+    Wide,
+}
+
+impl Width {
+    fn of(width: f32) -> Width {
+        if width >= space::CARD_INSET_MIN_WINDOW {
+            Width::Wide
+        } else if width >= chrome::SMALL_WIDTH {
+            Width::Medium
+        } else {
+            Width::Narrow
+        }
+    }
+}
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let p = Palette::for_dark(cx.system_dark());
-    let inset = cx
-        .layout_with("root", |r| r[2] >= space::CARD_INSET_MIN_WINDOW)
-        .unwrap_or(true);
+    let dark = cx.system_dark();
+    let p = Palette::for_dark(dark);
+    cx.help_look(chrome::help_look(dark, &p));
+    let width = cx.layout_with("root", |r| Width::of(r[2])).unwrap_or(Width::Wide);
     col()
         .key("root")
         .w_full()
         .h_full()
         .fill(p.shell)
-        .child(top_bar(&p))
+        .child(chrome::top_bar(&p, width))
         .child(
             row()
                 .grow(1.0)
@@ -199,76 +253,29 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .w_full()
                 .pr(space::CARD_MARGIN)
                 .pb(space::CARD_MARGIN)
-                .child(rail(s, &p))
-                .child(card(s, &p, inset)),
+                .child(chrome::rail(s, &p))
+                .child(card(s, &p, width)),
         )
 }
 
-/// The web wordmark is an SVG; bold Inter stands in for it until the asset is ported.
-const WORDMARK: TextStyle = TextStyle::new(30.0, 800.0).lh(30.0).tracking(-1.2);
-
-fn top_bar(p: &Palette) -> El {
-    row()
-        .key("top-bar")
-        .w_full()
-        .h(space::TOP_BAR)
-        .px(space::TOP_BAR_PADDING)
-        .items_center()
-        .justify_center()
-        .child(text("ente").font(WORDMARK).color(p.text))
-}
-
-fn rail(s: &State, p: &Palette) -> El {
-    let top = col()
-        .items_center()
-        .gap(space::RAIL_GAP)
-        .child(rail_button(Section::Photos, s, p))
-        .child(rail_button(Section::Albums, s, p));
-    col()
-        .key("rail")
-        .role("navigation")
-        .label("Sections")
-        .w(space::RAIL_WIDTH)
-        .h_full()
-        .items_center()
-        .justify_between()
-        .pt(space::RAIL_TOP)
-        .pb(14.0)
-        .child(top)
-        .child(rail_button(Section::Settings, s, p))
-}
-
-fn rail_button(section: Section, s: &State, p: &Palette) -> El {
-    let active = s.section == section;
-    let glyph = &section.title()[..1];
-    let mut button = el()
-        .key(section.key())
-        .role("button")
-        .label(section.title())
-        .focusable(true)
-        .size(space::RAIL_BUTTON, space::RAIL_BUTTON)
-        .radius(radius::BUTTON)
-        .center()
-        .fill(if active { p.accent } else { p.rail_button })
-        .on_press(move |s: &mut State| s.section = section)
-        .child(
-            text(glyph)
-                .font(type_::SMALL)
-                .color(if active { p.on_accent } else { p.text_muted }),
-        );
-    if active {
-        button = button.current(Current::Page);
-    }
-    button
-}
-
-fn card(s: &State, p: &Palette, inset: bool) -> El {
+fn card(s: &State, p: &Palette, width: Width) -> El {
+    let inset = width == Width::Wide;
     let content = match s.section {
         Section::Photos => {
-            ente_feature_gallery::view::view(&s.gallery, p, |s: &State| &s.gallery, |s: &mut State| &mut s.gallery)
+            let overlays = Overlays {
+                scrubber: width == Width::Wide,
+                back_to_top: width != Width::Narrow,
+            };
+            ente_feature_gallery::view::view(
+                &s.gallery,
+                p,
+                |s: &State| &s.gallery,
+                |s: &mut State| &mut s.gallery,
+                overlays,
+            )
         }
-        Section::Albums | Section::Settings => col().key("placeholder").grow(1.0).min_h(0.0).w_full().center().child(
-            text(format!("{} arrive in a later slice", s.section.title()))
+        _ => col().key("placeholder").grow(1.0).min_h(0.0).w_full().center().child(
+            text(format!("{}: coming in a later slice", s.section.title()))
                 .font(type_::BODY)
                 .color(p.text_faint),
         ),
@@ -281,7 +288,8 @@ fn card(s: &State, p: &Palette, inset: bool) -> El {
         .radius(radius::CARD)
         .clip_rounded(radius::CARD)
         .fill(p.card)
-        .padding(if inset { space::CARD_INSET } else { 0.0 })
+        .pt(if inset { space::CARD_TOP } else { space::CARD_TOP_NARROW })
+        .px(if inset { space::CARD_INSET } else { 0.0 })
         .child(content)
 }
 
