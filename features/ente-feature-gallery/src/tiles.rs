@@ -239,31 +239,37 @@ impl Tiles {
 
     pub fn step(&mut self, now: f64, event: TileEvent) -> Vec<TileEffect> {
         let mut fx = Vec::new();
-        match event {
+        let mut requeue = match event {
             TileEvent::Viewport {
                 visible,
                 ring,
                 target_px,
-            } => self.viewport(visible, ring, target_px, now, &mut fx),
-            TileEvent::Rest => self.rest(now, &mut fx),
-            TileEvent::Wake => self.wake_armed = None,
+            } => self.viewport(visible, ring, target_px, &mut fx),
+            TileEvent::Rest => self.rest(&mut fx),
+            TileEvent::Wake => {
+                self.wake_armed = None;
+                HashMap::new()
+            }
             TileEvent::ThumbReady { id, generation, jpeg } => {
                 if generation != self.generation {
                     return fx;
                 }
                 self.thumb_ready(id, generation, jpeg, &mut fx);
+                HashMap::new()
             }
             TileEvent::ThumbFailed { id, generation } => {
                 if generation != self.generation {
                     return fx;
                 }
                 self.thumb_failed(id, generation);
+                HashMap::new()
             }
             TileEvent::Decoded { id, generation, result } => {
                 if generation != self.generation {
                     return fx;
                 }
                 self.decoded(id, generation, result, &mut fx);
+                HashMap::new()
             }
             TileEvent::Overloaded {
                 generation,
@@ -274,30 +280,39 @@ impl Tiles {
                     return fx;
                 }
                 self.overloaded(generation, &ids, overflowed, now);
+                HashMap::new()
             }
             TileEvent::RequestFailed { generation, ids } => {
                 if generation != self.generation {
                     return fx;
                 }
                 self.reject(generation, &ids, true, now);
+                HashMap::new()
             }
             TileEvent::DecodeRejected { generation, ids } => {
                 if generation != self.generation {
                     return fx;
                 }
                 self.reject(generation, &ids, false, now);
+                HashMap::new()
             }
             TileEvent::Clear => {
                 self.clear_all(&mut fx);
                 return fx;
             }
-        }
-        self.admit(now, &mut fx);
+        };
+        self.admit(now, &mut requeue, &mut fx);
         self.emit_timer(now, &mut fx);
         fx
     }
 
-    fn viewport(&mut self, visible: Vec<i64>, ring: Vec<i64>, target_px: u32, now: f64, fx: &mut Vec<TileEffect>) {
+    fn viewport(
+        &mut self,
+        visible: Vec<i64>,
+        ring: Vec<i64>,
+        target_px: u32,
+        fx: &mut Vec<TileEffect>,
+    ) -> HashMap<i64, Tile> {
         self.activity = Activity::Active;
         let cost = pixel_cost(target_px);
         let mut seen = HashSet::new();
@@ -350,11 +365,13 @@ impl Tiles {
         self.visible_bytes = visible_bytes;
         in_flight_left |= self.trim_to_budget();
         if in_flight_left {
-            self.cancel_in_flight(now, fx);
+            self.cancel_in_flight(fx)
+        } else {
+            HashMap::new()
         }
     }
 
-    fn rest(&mut self, now: f64, fx: &mut Vec<TileEffect>) {
+    fn rest(&mut self, fx: &mut Vec<TileEffect>) -> HashMap<i64, Tile> {
         self.activity = Activity::Resting;
         self.window.truncate(self.visible_count);
         let mut in_flight_left = false;
@@ -369,7 +386,9 @@ impl Tiles {
         });
         in_flight_left |= self.trim_to_budget();
         if in_flight_left {
-            self.cancel_in_flight(now, fx);
+            self.cancel_in_flight(fx)
+        } else {
+            HashMap::new()
         }
     }
 
@@ -390,7 +409,7 @@ impl Tiles {
         in_flight_left
     }
 
-    fn cancel_in_flight(&mut self, now: f64, fx: &mut Vec<TileEffect>) {
+    fn cancel_in_flight(&mut self, fx: &mut Vec<TileEffect>) -> HashMap<i64, Tile> {
         self.generation += 1;
         if self.source == Source::Engine {
             fx.push(TileEffect::CancelThumbnails {
@@ -399,30 +418,26 @@ impl Tiles {
         }
         fx.push(TileEffect::DecodeGeneration(self.generation));
         let generation = self.generation;
-        for tile in self.entries.values_mut() {
-            if let TileState::Requested {
-                generation: g,
-                attempt,
-                bytes,
-            }
-            | TileState::Decoding {
-                generation: g,
-                attempt,
-                bytes,
-            } = tile.state
-                && g < generation
-            {
-                self.reserved -= bytes;
-                tile.state = if attempt < MAX_ATTEMPTS {
-                    TileState::Backoff {
-                        attempt: attempt + 1,
-                        due: now,
-                    }
-                } else {
-                    TileState::Failed
-                };
+        let cancelled_ids: Vec<i64> = self
+            .entries
+            .iter()
+            .filter_map(|(&id, tile)| match tile.state {
+                TileState::Requested { generation: g, .. } | TileState::Decoding { generation: g, .. }
+                    if g < generation =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            })
+            .collect();
+        let mut requeue = HashMap::with_capacity(cancelled_ids.len());
+        for id in cancelled_ids {
+            if let Some(tile) = self.entries.remove(&id) {
+                self.reserved -= tile.state.reserved_bytes();
+                requeue.insert(id, tile);
             }
         }
+        requeue
     }
 
     fn clear_all(&mut self, fx: &mut Vec<TileEffect>) {
@@ -562,7 +577,7 @@ impl Tiles {
         }
     }
 
-    fn admit(&mut self, now: f64, fx: &mut Vec<TileEffect>) {
+    fn admit(&mut self, now: f64, requeue: &mut HashMap<i64, Tile>, fx: &mut Vec<TileEffect>) {
         if self.cost == 0 || self.window.is_empty() {
             return;
         }
@@ -586,10 +601,18 @@ impl Tiles {
         let mut fetch_ids = Vec::new();
         let mut created = false;
         for &id in &self.window {
-            let attempt = match self.entries.get(&id).map(|t| t.state) {
-                None => 0,
-                Some(TileState::Backoff { attempt, due }) if now >= due => attempt,
-                _ => continue,
+            let requeued = requeue.remove(&id);
+            let attempt = if let Some(ref tile) = requeued {
+                match tile.state {
+                    TileState::Requested { attempt, .. } | TileState::Decoding { attempt, .. } => attempt,
+                    _ => 0,
+                }
+            } else {
+                match self.entries.get(&id).map(|t| t.state) {
+                    None => 0,
+                    Some(TileState::Backoff { attempt, due }) if now >= due => attempt,
+                    _ => continue,
+                }
             };
             if self.reserved + self.cost > budget {
                 continue;
@@ -628,7 +651,10 @@ impl Tiles {
             };
             self.reserved += self.cost;
             self.peak_bytes = self.peak_bytes.max(self.reserved);
-            if let Some(tile) = self.entries.get_mut(&id) {
+            if let Some(mut tile) = requeued {
+                tile.state = state;
+                self.entries.insert(id, tile);
+            } else if let Some(tile) = self.entries.get_mut(&id) {
                 tile.state = state;
             } else {
                 self.entries.insert(

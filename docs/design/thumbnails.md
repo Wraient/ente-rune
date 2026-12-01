@@ -42,11 +42,17 @@ Transitions (`step(model, now, event) -> Vec<Effect>`; `now` is passed in):
 - `ThumbnailsOverloaded{ids}`, engine send failure, pool `Full`/`Stale`: → `Backoff{attempt+1,
   due = now + 50 ms·2^attempt (cap 2 s)}`; after 5 attempts → Failed. `overflowed = true` ⇒ every
   `Requested` tile → Backoff.
-- `Viewport` / `Rest` / `Wake`: recompute the window; every tile outside it → Absent (free pixels,
+- `Viewport` / `Rest`: recompute the window; every tile outside it → Absent (free pixels,
   release reservation, late answers ignored by `gen`); emit `CancelThumbnails(gen+1)` if in-flight
-  tiles left.
-- A Failed or Absent tile is retried only when a later scroll brings it back into the window (the
-  web app drops the failed promise the same way).
+  tiles left. Retained in-window tiles whose request/decode is superseded by `gen+1` re-request
+  immediately under the new generation with `attempt` unchanged (window cancellations are never
+  counted as failures).
+- `Wake`: clear the armed timer and admit `Backoff` tiles whose `due` time has passed, without
+  recomputing the window or needing a scroll.
+- An Absent or Failed tile in a static view is not polled again until a later scroll moves it out
+  and back into the window (the web app drops the failed promise the same way), or a synced
+  timeline reload clears `Failed` entries and emits `Rebuild` so they are requested without a
+  scroll.
 
 **Admission** — one pass at the end of every `step`: walk the window in priority order (visible
 first) and admit tiles that are Absent, or Backoff with `due ≤ now`, while
@@ -61,11 +67,13 @@ generation releases them. Results can never exceed the pool's byte limit.
 
 ## Invariants (property-tested over random event sequences)
 
-1. `reserved ≤ ACTIVE` always; after `Rest`, `reserved ≤ visible_bytes`. Tiles ≤ `ENTRY_BUDGET`.
+1. `reserved ≤ max(ACTIVE, visible_bytes)` always; after `Rest`, `reserved ≤ visible_bytes`. Tiles ≤
+   `ENTRY_BUDGET`.
 2. `#Requested ≤ MAX_PENDING`.
 3. Every non-Absent tile is in the window.
 4. No request for a tile already Requested or Decoding.
-5. A tile is requested at most `MAX_ATTEMPTS + 1` times per stay in the window.
+5. A tile fails at most `MAX_ATTEMPTS` overload/reject retries per stay in the window; generation
+   cancels keep `attempt` unchanged and never move a retained tile to `Failed`.
 6. An answer with a stale `gen` changes nothing.
 7. A repeated identical `Viewport` emits no Request or Decode.
 8. Quiescence: once all answers have arrived and no events come, every visible tile is Ready or
