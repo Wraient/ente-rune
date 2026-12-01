@@ -71,8 +71,10 @@ logical deletion, not a promise of forensic erasure on SSDs.
 
 `data_dir` must not be `cache_dir` or inside it; login and logout delete the cache
 directory, so startup rejects that layout. A new account's session is saved only
-after the previous replica and cache are cleared. Saved sessions carry a timestamp;
-the newest of the keyring entry and file fallback is resumed.
+after the previous replica and cache are cleared. Saved sessions carry a save
+generation (not a timestamp); the newest of the keyring entry and file fallback is
+resumed. A damaged record in one backend is logged (without its contents) and treated
+as absent; it is an error only when neither backend holds a usable session.
 
 There is no daemon/service or periodic idle timer to configure. Run one engine per
 profile; simultaneous processes sharing one cache/data directory are unsupported.
@@ -94,35 +96,41 @@ test harnesses; production Ente sources are unmodified.
 ## Rebuild and verification
 
 ```sh
-scripts/vendor-ente.sh 82415edd33928745d9b0ac1b2eccbe6755d7ee7d
-cargo test -p ente-store -p ente-sync -j 2
-cargo clippy -p ente-store -p ente-sync --all-targets -j 2 -- -D warnings
-set -a
-. ~/.config/ente-rune/env
-set +a
-cargo run -p ente-sync --example ente-sync-probe -j 2
+scripts/vendor-ente.sh 82415edd33928745d9b0ac1b2eccbe6755d7ee7d   # reproduce vendor/ente
+scripts/test.sh && scripts/clippy.sh                               # CI's linux job runs both
+cargo run -p ente-sync --example ente-sync-probe                   # real account, saved session
 ```
 
-Vendoring requires git, tar, Bash and Python 3. Root `[workspace.dependencies]`
-contains upstream-compatible inherited versions; update those deliberately if a
-future Ente revision changes the dependency closure. Keep the shared target-dir;
-never `cargo clean`. No test uses network or a real keyring. Tests cover state
-transitions, atomic cursor rollback, memberships, visibility, trash restore,
-private fallback roundtrip, upstream envelope/metadata/thumbnail crypto with
-corruption rejection, disk image reuse, eviction and stale cancellation.
+Tests use no network and no real keyring (mock credential). They cover state
+transitions, atomic cursor rollback, memberships, visibility (including files hidden
+mid-fetch), trash restore, session backends and generations, upstream envelope,
+metadata and thumbnail crypto with corruption rejection, disk reuse, eviction and stale
+cancellation. macOS Keychain and Windows Credential Manager are built in CI, not run.
 
-The probe submits a password only once per run, stops on email OTP/TOTP/passkey,
-syncs, decodes 20 thumbnails, restarts without login, verifies disk reuse, then
-fetches/decodes one full file. On a small/empty library it still proves restart and
-resumed sync before failing the media requirement. Maximum two login attempts
-per verification session; a rerun using the persisted session does not log in.
-The probe leaves the session/cache for the next slice and removes its full-file
-staging output. `ENTE_TEST_ENDPOINT` can override its endpoint.
+The probe resumes the saved session; only when that fails does it log in, with
+`ENTE_TEST_EMAIL`/`ENTE_TEST_PASSWORD` sourced from `~/.config/ente-rune/env`
+(`set -a; . ~/.config/ente-rune/env; set +a`). It submits a password at most once,
+stops on email OTP, TOTP or passkey, and never prints credentials. It syncs, decodes
+20 thumbnails, restarts without login, checks the restarted engine serves the same
+bytes from disk, then fetches and decodes one full file (deleted afterwards).
+`ENTE_TEST_ENDPOINT` overrides the endpoint.
 
-Troubleshooting: an empty library needs at least 20 visible photos before the media
-acceptance stage can run. `EMAIL_OTP_REQUIRED`/`TOTP_REQUIRED` needs an interactive
-UI or explicit code handling; never retry/guess codes. Keyring unavailable triggers
-the documented fallback; a corrupt session emits an error. Logout before switching
-accounts or endpoints. `cargo` waiting on the shared build lock is expected: wait
-for it, do not start more compilers. macOS/Windows backends are configured but were
-not run on this Linux machine.
+Real account, Linux, debug build, 2026-12-01 (resumed session; no login issued):
+
+| Measure | Cold replica and cache | Warm |
+|---|---|---|
+| Resume | 93 ms | 34 ms |
+| Sync (4 collections, 406 files, 0 trash) | 3520 ms | 2954 ms (incremental) |
+| 20 thumbnails, bytes min/median/max | 11 442 / 43 502 / 95 821 (813 KB total) | same files |
+| Thumbnail latency from request, min/median/max (8 concurrent) | 1201 / 2150 / 2671 ms | 8 / 25 / 38 ms (disk) |
+| After restart, all 20 from disk, byte-identical | 52 ms | 41 ms |
+| Full file, 1080×1350 image | 343 150 B, 2275 ms | 343 150 B, 2385 ms |
+
+"Cold" deleted only the regenerable `replica.sqlite3`, which also wipes the thumbnail
+cache on the next start. Latencies include network to Ente's production servers from
+one home connection; they are single runs, not a benchmark.
+
+Troubleshooting: `EMAIL_OTP_REQUIRED`/`TOTP_REQUIRED` need an interactive UI; never
+retry or guess codes. A library with fewer than 20 visible photos stops before the
+media stage. `cargo` waiting on the shared build lock is expected; do not start more
+compilers.
