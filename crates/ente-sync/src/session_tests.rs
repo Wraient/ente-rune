@@ -493,17 +493,32 @@ fn failed_save_with_failed_rollback_never_resumes() -> Result<()> {
 }
 
 #[test]
-fn newer_unrestorable_record_does_not_hide_older_session() -> Result<()> {
+fn newer_unrestorable_record_does_not_resurrect_another_account() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let vault = mock_vault(dir.path());
     // A newer keyring record with truncated keys deserializes but cannot be restored.
     let mut bad: serde_json::Value = serde_json::from_str(&saved(9, 30)?)?;
     bad["master_key"] = vec![1; 31].into();
     vault.entry.as_ref().unwrap().set_password(&bad.to_string())?;
+    // An older record for another account is never resurrected by that failure.
     private_write(&vault.fallback, saved(2, 20)?.as_bytes())?;
-    assert_eq!(vault.load()?.unwrap().user_id, 2);
+    assert!(vault.load().is_err(), "superseded account resumed");
+    // The same account in the older record still recovers (a keyring-outage copy).
+    private_write(&vault.fallback, saved(9, 20)?.as_bytes())?;
+    assert_eq!(vault.load()?.unwrap().user_id, 9);
     // With nothing usable the failure stays loud instead of silently signing out.
     private_write(&vault.fallback, b"not json")?;
+    assert!(vault.load().is_err());
+    Ok(())
+}
+
+#[test]
+fn unreadable_issued_counter_fails_closed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = mock_vault(dir.path());
+    vault.entry.as_ref().unwrap().set_password(&saved(1, 1)?)?;
+    // The counter exists but cannot be read: with no trustworthy floor, nothing resumes.
+    fs::create_dir(vault.counter_path())?;
     assert!(vault.load().is_err());
     Ok(())
 }

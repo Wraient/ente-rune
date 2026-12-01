@@ -93,20 +93,26 @@ impl Vault {
         // A newer save may sit in a backend that cannot be read right now: a keyring during an
         // outage, or a fallback file that is now disabled. Never resume below the newest issued
         // generation; signing in again is the safe outcome.
-        let floor = self.issued_generation();
+        let floor = self.issued_generation()?;
         if candidates[0].generation < floor {
             log::warn!("not resuming a saved session older than the newest save");
             return Ok(None);
         }
         // A record that cannot be restored (truncated keys, or another endpoint's record
-        // copied over this one) never hides an older usable record; with nothing usable
-        // the failure stays loud instead of silently signing out.
+        // copied over this one) never hides an older usable record of the same account;
+        // with nothing usable the failure stays loud instead of silently signing out.
+        // Only the newest record's account is ever resumed: a failed newer record must
+        // not resurrect a superseded account from the other backend.
+        let newest_user = candidates[0].user_id;
         let mut error = None;
         for saved in candidates {
             // Newest-first, so everything after the first record below the floor is older
             // still: a superseded account is never resumed, whatever failed above it.
             if saved.generation < floor {
                 break;
+            }
+            if saved.user_id != newest_user {
+                continue;
             }
             if saved.origin != self.origin {
                 error = Some(anyhow::anyhow!("session endpoint mismatch"));
@@ -140,7 +146,7 @@ impl Vault {
             .and_then(|e| e.get_password().ok())
             .map(generation);
         let fallback = self.read_fallback().ok().flatten().map(generation);
-        let next = [keyring, fallback, Some(self.issued_generation())]
+        let next = [keyring, fallback, Some(self.issued_generation()?)]
             .into_iter()
             .flatten()
             .max()
@@ -152,12 +158,15 @@ impl Vault {
         Ok(next)
     }
 
-    /// The highest generation ever reserved (0 when unknown).
-    fn issued_generation(&self) -> u64 {
-        fs::read_to_string(self.counter_path())
-            .ok()
-            .and_then(|t| t.trim().parse().ok())
-            .unwrap_or(0)
+    /// The highest generation ever reserved. Absent when no save was ever issued here;
+    /// any other read failure is an error, so a floor that cannot be established never
+    /// silently becomes 0 and resumes a superseded session.
+    fn issued_generation(&self) -> Result<u64> {
+        match fs::read_to_string(self.counter_path()) {
+            Ok(text) => Ok(text.trim().parse().unwrap_or(0)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn counter_path(&self) -> PathBuf {
@@ -295,7 +304,11 @@ impl Vault {
                             // The new keyring record may have survived the rollback: block
                             // its resume with the durable sign-out record, so the failed
                             // save stays failed. The next login replaces the record.
-                            self.mark_signed_out()?;
+                            if let Err(mark) = self.mark_signed_out() {
+                                return Err(mark.context(format!(
+                                    "failed save could not be recorded as signed out; remove the previous plaintext session failed: {e:#}; keyring rollback also failed: {rollback:#}"
+                                )));
+                            }
                             bail!(
                                 "remove the previous plaintext session: {e:#} (keyring rollback also failed: {rollback:#})"
                             );
