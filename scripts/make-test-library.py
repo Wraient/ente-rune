@@ -296,6 +296,11 @@ def slot_candidates(candidate_ids: list[int], slot_index: int, slot_count: int) 
     return own + [pid for pid in rotated if pid not in taken]
 
 
+# Bounds network work when Picsum fails permanently (e.g. HTTP 403 for every ID): each slot tries
+# at most MAX_TRIES_PER_SLOT IDs and the run gives up after MAX_SKIPPED_IDS bad IDs in total.
+MAX_TRIES_PER_SLOT = 8
+MAX_SKIPPED_IDS = 200
+
 GENERATED_PATTERNS = ("IMG_*.jpg", "Screenshot_*.png", "VID_*.mp4", "*.part")
 SEED_MARKER = ".ente-test-library-seed"
 
@@ -306,15 +311,16 @@ def claim_out_dir(out_dir: Path, seed: int, force: bool) -> bool:
     Filenames come from the seed's plan, so files from another seed (or from an unmarked older
     run) would be reused for the wrong slots or left over beside the new plan.
     """
-    # Any run may change files, so the old manifest stops vouching for them before work starts;
-    # it is rewritten only after the whole library validates again.
-    (out_dir / "manifest.json").unlink(missing_ok=True)
     marker = out_dir / SEED_MARKER
     try:
         recorded: int | None = int(marker.read_text().strip())
     except (FileNotFoundError, ValueError):
         recorded = None
+    manifest = out_dir / "manifest.json"
     if recorded == seed:
+        # A rerun may change files, so the manifest stops vouching for them before work starts;
+        # it is rewritten only after the whole library validates again.
+        manifest.unlink(missing_ok=True)
         return True
     generated = [p for album in ALBUMS for pattern in GENERATED_PATTERNS for p in (out_dir / album).glob(pattern)]
     if generated and not force:
@@ -323,7 +329,8 @@ def claim_out_dir(out_dir: Path, seed: int, force: bool) -> bool:
             "use another --out-dir or pass --force to delete them",
             file=sys.stderr,
         )
-        return False
+        return False  # refused: the existing library and its manifest stay untouched
+    manifest.unlink(missing_ok=True)
     for path in generated:
         path.unlink()
     write_atomic(marker, f"{seed}\n".encode())
@@ -482,7 +489,10 @@ def main() -> int:
 
         # Transient errors retry the same ID (inside download_with_retry); only a permanently
         # missing or invalid image moves on to the slot's next candidate.
-        for pid in slot_candidates(candidate_ids, slot.index, len(plan)):
+        for pid in slot_candidates(candidate_ids, slot.index, len(plan))[:MAX_TRIES_PER_SLOT]:
+            with skipped_lock:
+                if len(skipped_ids) >= MAX_SKIPPED_IDS:
+                    raise RuntimeError(f"gave up: {len(skipped_ids)} picsum IDs unusable; is picsum.photos reachable?")
             url = f"https://picsum.photos/id/{pid}/{slot.width}/{slot.height}.jpg"
             data = download_with_retry(url, MAX_PHOTO_BYTES)
             if data is None or not is_valid_jpeg(data):
