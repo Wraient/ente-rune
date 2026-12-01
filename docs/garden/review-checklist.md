@@ -68,3 +68,5 @@ line in the same PR that fixes it: the list only grows from real escapes.
 23. **Scripts fail loudly.** Under `set -e`, a failing command inside `$(…)`/pipes is easy to lose,
     and `test && cmd` as a loop's last statement returns failure on a normal skip. Check every external
     command's status and test the failure path (bad ref, missing dir, signed-out tool). *(#12 pre-pr.sh)*
+24. **The loop ran on the commit you push.** `scripts/pre-pr.sh` exited 0 on exactly this HEAD, with a
+    clean tree; a fix after the last pass means another pass. *(#4 pushed an 830-line file past guardrails)*

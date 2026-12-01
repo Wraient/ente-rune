@@ -102,6 +102,9 @@ full pass changes nothing (at most 3 passes, then report what remains):
 4. In the PR body, list what the loop caught and fixed, plus anything deliberately left (with
    evidence) under **Pre-PR loop**.
 
+`.githooks/pre-push` runs the no-compile half (guardrails, fmt) on every push; enable it once per
+clone with `git config core.hooksPath .githooks`, and never bypass it with `--no-verify`.
+
 **Gardening:** every bot or reviewer finding that this loop missed adds a checklist line, or a
 `scripts/guardrails.py` check if it is mechanical, in the PR that fixes it.
 
