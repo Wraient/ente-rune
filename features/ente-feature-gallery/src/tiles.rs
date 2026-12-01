@@ -12,13 +12,10 @@ use rune::Pixels;
 use crate::Item;
 use crate::layout::Row;
 
-pub const ACTIVE_BYTES: usize = 48 * 1024 * 1024;
+pub use ente_media::ACTIVE_BYTES;
 pub const ENTRY_BUDGET: usize = 4096;
 pub const MAX_PENDING: usize = 256;
 pub const MAX_ATTEMPTS: u8 = 5;
-/// Admission headroom below `DecodePool`'s 24 MiB result limit so up to two in-flight
-/// cancelled jobs cannot trigger spurious `SubmitError::Full` rejections on a generation jump.
-const POOL_RESULT_BYTES: usize = 16 * 1024 * 1024;
 const BACKOFF_BASE_SECS: f64 = 0.050;
 const BACKOFF_CAP_SECS: f64 = 2.0;
 
@@ -104,6 +101,11 @@ pub enum TileEvent {
         ids: Vec<i64>,
     },
     DecodeRejected {
+        generation: u64,
+        ids: Vec<i64>,
+    },
+    /// Pool backpressure (`SubmitError::Full`): back off without counting as a tile failure.
+    DecodeFull {
         generation: u64,
         ids: Vec<i64>,
     },
@@ -307,14 +309,21 @@ impl Tiles {
                 if generation != self.generation {
                     return fx;
                 }
-                self.reject(generation, &ids, true, now);
+                self.reject(generation, &ids, true, true, now);
                 HashMap::new()
             }
             TileEvent::DecodeRejected { generation, ids } => {
                 if generation != self.generation {
                     return fx;
                 }
-                self.reject(generation, &ids, false, now);
+                self.reject(generation, &ids, false, true, now);
+                HashMap::new()
+            }
+            TileEvent::DecodeFull { generation, ids } => {
+                if generation != self.generation {
+                    return fx;
+                }
+                self.reject(generation, &ids, false, false, now);
                 HashMap::new()
             }
             TileEvent::Clear => {
@@ -556,11 +565,18 @@ impl Tiles {
                 }
             }
         } else {
-            self.reject(generation, ids, true, now);
+            self.reject(generation, ids, true, true, now);
         }
     }
 
-    fn reject(&mut self, generation: u64, ids: &[i64], requested: bool, now: f64) {
+    fn reject(&mut self, generation: u64, ids: &[i64], requested: bool, count_attempt: bool, now: f64) {
+        let next_state = |attempt| {
+            if count_attempt {
+                backoff_or_fail(attempt, now)
+            } else {
+                backoff_defer(attempt, now)
+            }
+        };
         for id in ids {
             let Some(tile) = self.entries.get_mut(id) else { continue };
             match tile.state {
@@ -570,7 +586,7 @@ impl Tiles {
                     bytes,
                 } if requested && g == generation => {
                     self.reserved -= bytes;
-                    tile.state = backoff_or_fail(attempt, now);
+                    tile.state = next_state(attempt);
                 }
                 TileState::Decoding {
                     generation: g,
@@ -578,7 +594,7 @@ impl Tiles {
                     bytes,
                 } if !requested && g == generation => {
                     self.reserved -= bytes;
-                    tile.state = backoff_or_fail(attempt, now);
+                    tile.state = next_state(attempt);
                 }
                 _ => {}
             }
@@ -595,17 +611,6 @@ impl Tiles {
             .values()
             .filter(|t| matches!(t.state, TileState::Requested { .. }))
             .count();
-        let mut pending_decode_bytes: usize = if self.source == Source::Fixture {
-            self.entries
-                .values()
-                .filter_map(|t| match t.state {
-                    TileState::Decoding { bytes, .. } => Some(bytes),
-                    _ => None,
-                })
-                .sum()
-        } else {
-            0
-        };
         let mut fetch_ids = Vec::new();
         let mut created = false;
         for &id in &self.window {
@@ -625,12 +630,8 @@ impl Tiles {
             if self.reserved + self.cost > budget {
                 continue;
             }
-            match self.source {
-                Source::Engine if pending_engine >= MAX_PENDING => break,
-                Source::Fixture if pending_decode_bytes > 0 && pending_decode_bytes + self.cost > POOL_RESULT_BYTES => {
-                    break;
-                }
-                _ => {}
+            if self.source == Source::Engine && pending_engine >= MAX_PENDING {
+                break;
             }
             let state = match self.source {
                 Source::Engine => {
@@ -643,7 +644,6 @@ impl Tiles {
                     }
                 }
                 Source::Fixture => {
-                    pending_decode_bytes += self.cost;
                     fx.push(TileEffect::Decode(Job {
                         id,
                         generation: self.generation,
@@ -713,14 +713,24 @@ fn pixel_cost(target_px: u32) -> usize {
     side.saturating_mul(side).saturating_mul(4).max(1)
 }
 
+fn backoff_delay(attempt: u8) -> f64 {
+    (BACKOFF_BASE_SECS * f64::from(1u32 << attempt)).min(BACKOFF_CAP_SECS)
+}
+
+fn backoff_defer(attempt: u8, now: f64) -> TileState {
+    TileState::Backoff {
+        attempt,
+        due: now + backoff_delay(attempt),
+    }
+}
+
 fn backoff_or_fail(attempt: u8, now: f64) -> TileState {
     if attempt >= MAX_ATTEMPTS {
         return TileState::Failed;
     }
-    let delay = (BACKOFF_BASE_SECS * f64::from(1u32 << attempt)).min(BACKOFF_CAP_SECS);
     TileState::Backoff {
         attempt: attempt + 1,
-        due: now + delay,
+        due: now + backoff_delay(attempt),
     }
 }
 

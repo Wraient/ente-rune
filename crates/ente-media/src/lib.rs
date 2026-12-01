@@ -8,4 +8,4 @@ mod pool;
 pub mod synthetic;
 
 pub use decode::{DecodeError, Rgba, decode_cover};
-pub use pool::{DecodePool, Decoded, Job, JobSource, SubmitError};
+pub use pool::{ACTIVE_BYTES, DecodePool, Decoded, Job, JobSource, MAX_RESULT_BYTES, SubmitError};

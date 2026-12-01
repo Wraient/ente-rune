@@ -132,8 +132,13 @@ pub enum GalleryEvent {
         ids: Vec<i64>,
         generation: u64,
     },
-    /// Submitting a `Decode` job to the pool was rejected (`Full` or `Stale`).
+    /// Submitting a `Decode` job to the pool was rejected (e.g. decoder unavailable).
     DecodeRejected {
+        ids: Vec<i64>,
+        generation: u64,
+    },
+    /// Submitting a `Decode` job hit transient pool backpressure (`SubmitError::Full`).
+    DecodeFull {
         ids: Vec<i64>,
         generation: u64,
     },
@@ -263,6 +268,9 @@ pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
         }
         GalleryEvent::DecodeRejected { ids, generation } => {
             step_tiles(m, TileEvent::DecodeRejected { generation, ids }, &mut fx);
+        }
+        GalleryEvent::DecodeFull { ids, generation } => {
+            step_tiles(m, TileEvent::DecodeFull { generation, ids }, &mut fx);
         }
         GalleryEvent::Wake => step_tiles(m, TileEvent::Wake, &mut fx),
         GalleryEvent::RetrySync => match m.feed {

@@ -387,4 +387,175 @@ mod tests {
                 .all(|(_, t)| matches!(t.state, TileState::Backoff { attempt: 2, .. }))
         );
     }
+
+    #[test]
+    fn burst_of_300_ready_answers_never_moves_a_visible_tile_toward_failed() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        // Same day so all 300 items sit in 60 tile rows (62 rows total) and are visible at once.
+        let batch_files: Vec<ente_store::File> = (1..=300)
+            .map(|id| ente_store::File {
+                id,
+                title: format!("{id}.jpg"),
+                creation_time: 1_764_590_400_000_000,
+                kind: "image".into(),
+                width: None,
+                height: None,
+                visibility: "visible".into(),
+            })
+            .collect();
+        let jpeg = ente_media::synthetic::jpeg(1);
+
+        // Route Decode/DecodeGeneration/Paint through real Services + DecodePool while stubbing
+        // only the network Engine's RequestThumbnails queue.
+        fn dispatch(
+            model: &mut Model,
+            services: &mut Services,
+            pending_fetches: &mut Vec<(i64, u64)>,
+            event: GalleryEvent,
+        ) {
+            let mut queue = vec![event];
+            while let Some(ev) = queue.pop() {
+                let mut local = Vec::new();
+                for fx in step(model, ev) {
+                    match fx {
+                        machine::GalleryEffect::RequestThumbnails { ids, generation } => {
+                            pending_fetches.extend(ids.into_iter().map(|id| (id, generation)));
+                        }
+                        machine::GalleryEffect::CancelThumbnails { .. }
+                        | machine::GalleryEffect::LoadTimeline { .. }
+                        | machine::GalleryEffect::Sync => {}
+                        other => local.push(other),
+                    }
+                }
+                let (_, more) = services.run(local, None);
+                queue.extend(more);
+            }
+        }
+
+        for (scale, expect_full) in [(0.75f32, false), (1.0f32, true)] {
+            let (wake_tx, wake_rx) = mpsc::channel();
+            let waker: Waker = Arc::new(move || {
+                let _ = wake_tx.send(());
+            });
+            let mut model = Model::new(Source::Engine, fixture::calendar(), Vec::new());
+            let mut services = Services::new();
+            for ev in services.start_with(Source::Fixture, &waker, |wake| {
+                ente_media::DecodePool::new(2, 512, wake)
+            }) {
+                dispatch(&mut model, &mut services, &mut Vec::new(), ev);
+            }
+            let mut pending_fetches = Vec::new();
+            dispatch(
+                &mut model,
+                &mut services,
+                &mut pending_fetches,
+                GalleryEvent::Engine(EngineEvent::AuthChanged(AuthState::SignedIn {
+                    user_id: 1,
+                    resumed: true,
+                })),
+            );
+            dispatch(
+                &mut model,
+                &mut services,
+                &mut pending_fetches,
+                GalleryEvent::Engine(EngineEvent::Timeline(batch_files.clone())),
+            );
+            dispatch(
+                &mut model,
+                &mut services,
+                &mut pending_fetches,
+                GalleryEvent::Resized { width: 1063.0, scale },
+            );
+            dispatch(
+                &mut model,
+                &mut services,
+                &mut pending_fetches,
+                GalleryEvent::VisibleRows(0..62),
+            );
+
+            // Deliver all 300 ThumbnailReady answers in a burst before draining the pool.
+            let mut sent = 0usize;
+            while sent < 300 {
+                let batch = std::mem::take(&mut pending_fetches);
+                assert!(!batch.is_empty(), "stalled after {sent}/300 ready answers");
+                for (id, generation) in batch {
+                    dispatch(
+                        &mut model,
+                        &mut services,
+                        &mut pending_fetches,
+                        GalleryEvent::Engine(EngineEvent::ThumbnailReady {
+                            id,
+                            generation,
+                            jpeg: jpeg.clone(),
+                        }),
+                    );
+                    sent += 1;
+                }
+            }
+
+            let saw_backoff = model
+                .tiles
+                .iter()
+                .any(|(_, t)| matches!(t.state, TileState::Backoff { .. }));
+            if !expect_full {
+                assert!(
+                    !saw_backoff,
+                    "192px burst of 300 (~42 MiB) should fit in pool without backpressure"
+                );
+            } else {
+                assert!(
+                    saw_backoff,
+                    "256px burst of 300 (75 MiB) should trigger DecodePool::Full"
+                );
+            }
+
+            for _ in 0..20 {
+                for (_, tile) in model.tiles.iter() {
+                    match tile.state {
+                        TileState::Failed => panic!("visible tile failed after burst"),
+                        TileState::Requested { attempt, .. }
+                        | TileState::Decoding { attempt, .. }
+                        | TileState::Backoff { attempt, .. } => {
+                            assert_eq!(attempt, 0, "pool backpressure incremented attempt: {:?}", tile.state);
+                        }
+                        TileState::Ready { .. } => {}
+                    }
+                }
+                while services.decoding() > 0 {
+                    wake_rx.recv_timeout(Duration::from_secs(20)).expect("decode result");
+                    for ev in services.drain() {
+                        dispatch(&mut model, &mut services, &mut pending_fetches, ev);
+                    }
+                }
+                for ev in services.drain() {
+                    dispatch(&mut model, &mut services, &mut pending_fetches, ev);
+                }
+                if model.loading() == 0 {
+                    break;
+                }
+                if let Some(due) = model.tiles.next_wake() {
+                    model.now = model.now.max(due);
+                    dispatch(&mut model, &mut services, &mut pending_fetches, GalleryEvent::Wake);
+                    let batch = std::mem::take(&mut pending_fetches);
+                    for (id, generation) in batch {
+                        dispatch(
+                            &mut model,
+                            &mut services,
+                            &mut pending_fetches,
+                            GalleryEvent::Engine(EngineEvent::ThumbnailReady {
+                                id,
+                                generation,
+                                jpeg: jpeg.clone(),
+                            }),
+                        );
+                    }
+                }
+            }
+
+            assert_eq!(model.tiles.ready_count(), 300, "scale={scale}");
+            assert_eq!(model.loading(), 0, "scale={scale}");
+        }
+    }
 }

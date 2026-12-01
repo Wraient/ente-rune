@@ -148,12 +148,13 @@ impl Services {
                                     result: Err(ente_media::DecodeError::TooLarge),
                                 }));
                             }
-                            Err(ente_media::SubmitError::Full | ente_media::SubmitError::Stale) => {
-                                events.push(GalleryEvent::DecodeRejected {
+                            Err(ente_media::SubmitError::Full) => {
+                                events.push(GalleryEvent::DecodeFull {
                                     ids: vec![id],
                                     generation,
                                 });
                             }
+                            Err(ente_media::SubmitError::Stale) => {}
                         },
                         None => events.push(GalleryEvent::DecodeRejected {
                             ids: vec![id],

@@ -88,7 +88,7 @@ fn scenario_overscan_ping_pong_never_loops() {
             target_px: 512,
         },
     );
-    assert_eq!((tiles.window.len(), tiles.reserved()), (48, 16 * 1024 * 1024));
+    assert_eq!((tiles.window.len(), tiles.reserved()), (48, 48 * 1024 * 1024));
     let mut queue: Vec<_> = fx
         .into_iter()
         .filter_map(|e| match e {
@@ -277,4 +277,49 @@ fn scenario_rest_drops_ring_and_keeps_visible_within_idle_budget() {
             .all(|id| matches!(tiles.get(id).map(|t| t.state), Some(TileState::Ready { .. })))
     );
     assert!(tiles.step(2.0, TileEvent::Wake).is_empty());
+}
+
+#[test]
+fn decode_full_backs_off_without_incrementing_attempt() {
+    let mut tiles = Tiles::new(Source::Engine);
+    let mut now = 0.0f64;
+    tiles.step(
+        now,
+        TileEvent::Viewport {
+            visible: vec![1],
+            ring: Vec::new(),
+            target_px: 192,
+        },
+    );
+    for _ in 0..=MAX_ATTEMPTS + 2 {
+        tiles.step(
+            now,
+            TileEvent::ThumbReady {
+                id: 1,
+                generation: 0,
+                jpeg: vec![1],
+            },
+        );
+        tiles.step(
+            now,
+            TileEvent::DecodeFull {
+                generation: 0,
+                ids: vec![1],
+            },
+        );
+        assert!(
+            matches!(
+                tiles.get(&1).map(|t| t.state),
+                Some(TileState::Backoff { attempt: 0, .. })
+            ),
+            "DecodeFull must not increment attempt: {:?}",
+            tiles.get(&1).map(|t| t.state)
+        );
+        now = tiles.next_wake().expect("tile 1 scheduled for backoff wake");
+        tiles.step(now, TileEvent::Wake);
+        assert!(matches!(
+            tiles.get(&1).map(|t| t.state),
+            Some(TileState::Requested { attempt: 0, .. })
+        ));
+    }
 }

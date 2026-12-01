@@ -11,10 +11,14 @@ use crate::decode::{DecodeError, Rgba, decode_cover};
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
+/// Active decoded thumbnail budget shared with the gallery working-set machine (PLAN D6).
+pub const ACTIVE_BYTES: usize = 48 * 1024 * 1024;
 /// Matches `ente-sync`'s 4 MiB encrypted thumbnail cap so cache hits are bounded too.
 const MAX_ENCODED_BYTES: usize = 4 * 1024 * 1024;
 const MAX_QUEUED_ENCODED_BYTES: usize = 32 * 1024 * 1024;
-const MAX_RESULT_BYTES: usize = 24 * 1024 * 1024;
+/// Undrained decoded result limit: exceeds [`ACTIVE_BYTES`] with headroom so a full active burst
+/// plus cancelled in-flight jobs does not trigger `SubmitError::Full`.
+pub const MAX_RESULT_BYTES: usize = ACTIVE_BYTES + 16 * 1024 * 1024;
 
 fn encoded_bytes(source: &JobSource) -> usize {
     match source {
@@ -597,5 +601,28 @@ mod tests {
             .map(Rgba::bytes)
             .sum();
         assert!(total <= 8192, "completed results totaled {total} bytes > 8192");
+    }
+
+    #[test]
+    fn result_budget_covers_active_bytes_with_headroom() {
+        const { assert!(MAX_RESULT_BYTES > ACTIVE_BYTES) };
+        let (pool, wakes) = pool(2, 512);
+        // 300 x 192px RGBA = ~42.2 MiB: exceeds the old 24 MiB pool limit, fits under ACTIVE_BYTES + headroom.
+        for id in 0..300 {
+            pool.submit(Job {
+                id,
+                generation: 0,
+                target_px: 192,
+                source: JobSource::Synthetic { seed: id as u64 },
+            })
+            .expect("300 x 192px burst should fit without Full backpressure");
+        }
+        let mut received = 0;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while received < 300 {
+            assert!(std::time::Instant::now() < deadline, "timed out after {received}/300");
+            let _ = wakes.recv_timeout(Duration::from_millis(200));
+            received += pool.drain().len();
+        }
     }
 }
