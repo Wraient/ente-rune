@@ -21,7 +21,7 @@ step test
 scripts/test.sh
 
 # Crates whose files changed since the base (first-party only). A bad BASE is an error, not "nothing changed".
-changed=$(git diff --name-only "$base"...HEAD -- apps crates features) \
+changed=$(git diff --name-only --no-renames "$base"...HEAD -- apps crates features) \
   || { echo "pre-pr: cannot diff against BASE=$base (fetch it or set BASE)"; exit 1; }
 crates=$(printf '%s\n' "$changed" | awk -F/ 'NF > 2 {print $1"/"$2}' | sort -u \
   | while read -r dir; do
