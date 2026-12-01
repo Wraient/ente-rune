@@ -101,9 +101,10 @@ login and session, sync and retry, thumbnail loading, viewer, dialogs, focus, qu
 - **Merge gate:** squash-merge only when every CI check is green **and** every CodeRabbit (and
   Greptile / Codex-bot, when present) finding is fixed or rebutted with evidence, and its thread is
   resolved. Never force-push `main`.
-- `main` is meant to be protected (PR + green checks, no force push). GitHub rejects branch
-  protection on this private repository's free plan (`403 Upgrade to GitHub Pro or make this
-  repository public`), so the gate above is enforced by hand until the plan changes.
+- `main` is branch-protected, admins included: changes land by PR with the `guardrails`, `linux`,
+  `build (macos-latest)` and `build (windows-latest)` checks green on an up-to-date branch, every
+  conversation resolved, linear history, no force pushes or deletion. Bot findings still need a
+  human-checked fix or evidence-backed rebuttal; protection can't judge that.
 
 ## Disk and machine etiquette
 
