@@ -440,3 +440,37 @@ fn full_file_of_photo_hidden_during_download_is_not_published() -> Result<()> {
     assert!(!path.exists(), "the decrypted copy of a hidden file is deleted");
     Ok(())
 }
+
+#[test]
+fn repeated_full_request_never_loses_queued_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (first, _) = media::full_paths(dir.path(), 33, 1);
+    let (second, _) = media::full_paths(dir.path(), 33, 2);
+    assert_ne!(first, second, "each request for the same file writes its own path");
+    let store = Mutex::new(replica_with_file(33)?);
+    let events = test_events();
+    std::fs::write(&first, b"first")?;
+    publish_full(&events, &store, dir.path(), 33, first.clone());
+    // The first result is still queued when sync hides the file during a second download.
+    let mut file = lock(&store).timeline(1, 0)?.remove(0);
+    file.visibility = "hidden".into();
+    lock(&store).apply_files(
+        1,
+        &[ente_store::FileChange {
+            id: 33,
+            file: Some(file),
+            remote_json: "{}".into(),
+        }],
+        3,
+    )?;
+    std::fs::write(&second, b"second")?;
+    publish_full(&events, &store, dir.path(), 33, second.clone());
+    assert!(!second.exists());
+    let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
+    assert_eq!(queued.len(), 1);
+    let Event::FullFileReady { path, .. } = &queued[0] else {
+        panic!("unexpected event {:?}", queued[0])
+    };
+    assert_eq!((path, std::fs::read(path)?), (&first, b"first".to_vec()));
+    Ok(())
+}

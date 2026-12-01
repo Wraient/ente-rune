@@ -77,6 +77,8 @@ pub enum Command {
     },
 }
 
+/// A `FullFileReady` path stays valid until the next `FullFileReady` is published; each request
+/// writes its own path, so a repeated request for the same id never touches a delivered one.
 #[derive(Debug)]
 pub enum Event {
     AuthChanged(AuthState),
@@ -223,6 +225,7 @@ impl Drop for Engine {
 #[derive(Clone)]
 struct Pending {
     id: i64,
+    /// Thumbnail generation; for a full file, the request number that names its output path.
     generation: u64,
     priority: u8,
     full: bool,
@@ -333,6 +336,7 @@ async fn run(
     let mut active: HashMap<tokio::task::Id, (Pending, tokio::task::AbortHandle)> = HashMap::new();
     let (full_stop, _) = watch::channel(false);
     let mut cache_since_trim = 0usize;
+    let mut full_requests = 0u64;
     let mut sync_job: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         pending.retain(|p| p.full || p.generation == generation.load(Ordering::Acquire));
@@ -357,7 +361,7 @@ async fn run(
                                 return Err(anyhow::anyhow!("full download cancelled"));
                             }
                             tokio::select! {
-                                result=media::full_file(s,store,&cache,p.id)=>result,
+                                result=media::full_file(s,store,&cache,p.id,p.generation)=>result,
                                 _=cancelled.changed()=>Err(anyhow::anyhow!("full download cancelled")),
                             }
                         })
@@ -565,9 +569,10 @@ async fn run(
                 }
                 pending.retain(|p| !p.full);
                 if !active.values().any(|(p, _)| p.full && p.id == id) {
+                    full_requests += 1;
                     pending.push(Pending {
                         id,
-                        generation: 0,
+                        generation: full_requests,
                         priority: 255,
                         full: true,
                     });

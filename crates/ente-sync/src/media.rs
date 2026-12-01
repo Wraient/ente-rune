@@ -74,11 +74,25 @@ pub async fn thumbnail(
     Ok(Some(bytes))
 }
 
-pub async fn full_file(session: Arc<Client>, store: Arc<Mutex<Store>>, cache: &Path, id: i64) -> Result<PathBuf> {
+/// Output and staging paths of one full-file request. Every request gets its own pair, so a
+/// repeated request for the same file never overwrites or deletes a path already delivered.
+pub fn full_paths(cache: &Path, id: i64, request: u64) -> (PathBuf, PathBuf) {
+    (
+        cache.join(format!("{id}-{request}.full")),
+        cache.join(format!("{id}-{request}.full.part")),
+    )
+}
+
+pub async fn full_file(
+    session: Arc<Client>,
+    store: Arc<Mutex<Store>>,
+    cache: &Path,
+    id: i64,
+    request: u64,
+) -> Result<PathBuf> {
     let (remote, key) = envelope(&store, &session, id)?;
     let header = Header::try_from_slice(&b64::decode(&remote.file.decryption_header)?)?;
-    let path = cache.join(format!("{id}.full"));
-    let staging = cache.join(format!("{id}.full.part"));
+    let (path, staging) = full_paths(cache, id, request);
     let _cleanup = StagingCleanup(staging.clone());
     let result = ente_photos::files::download(&session, id, &key, &header, || {
         let mut options = std::fs::OpenOptions::new();

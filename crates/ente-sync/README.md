@@ -48,7 +48,7 @@ the UI render path; Drop signals shutdown without waiting.
 | Data directory `session.json` | **Only when OS keyring storage is unavailable:** plaintext session fallback |
 | Data directory `session.generation` | Non-secret counter of the newest session save, so the newest of keyring/fallback resumes without relying on the clock |
 | `ProjectDirs::cache_dir()/{id}.jpg` | Decrypted thumbnails, same at-rest behavior as desktop OPFS |
-| Cache directory `{id}.full[.part]` | Transient full-size plaintext; viewer owns consuming the emitted path |
+| Cache directory `{id}-{request}.full[.part]` | Transient full-size plaintext, one path per request; a delivered path stays valid until the next `FullFileReady`, and all are swept at engine start |
 | `~/.config/ente-rune/env` | Local probe credentials only; never read by the library, logged, or committed |
 
 On this Linux host the directories are `~/.local/share/ente-rune` and
