@@ -1,14 +1,26 @@
-//! Ente Photos desktop app: the window shell (navigation rail, top bar, content area).
+//! Ente Photos desktop app: the window shell (top bar, navigation rail, content card) composed
+//! with the gallery feature.
 //!
 //! Layout follows the Electron app's `PhotosNavigationShell.tsx` (ente
-//! `web/apps/photos/src/components/gallery/navigation/`): a rail on the left whose active button is
-//! filled with the accent, and a top bar over the content. S0 uses a compact 56pt rail and 60pt top
-//! bar instead of the web app's 72/76pt (docs/parity/ledger.md).
+//! `web/apps/photos/src/components/gallery/navigation/`) at its `sm`+ sizes, which the 1170 pt
+//! desktop window uses: a 76 pt top bar over a 72 pt rail and a rounded content card inset
+//! 11 pt from the window's right and bottom edges.
 
 #![forbid(unsafe_code)]
 
+mod bench;
+pub mod options;
+mod report;
+
+use std::time::Duration;
+
+use ente_feature_gallery::Gallery;
+use ente_feature_gallery::dates::Calendar;
 use ente_ui::tokens::{Palette, radius, space, type_};
-use rune::{AppSpec, Current, Cx, El, col, el, row, text};
+use rune::{App, AppSpec, Current, Cx, El, TextStyle, col, el, row, text};
+
+use options::Options;
+use report::Report;
 
 /// A top-level destination on the navigation rail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,38 +49,173 @@ impl Section {
     }
 }
 
-#[derive(Debug, Default)]
 pub struct State {
     pub section: Section,
+    pub gallery: Gallery,
+    report: Report,
+}
+
+impl State {
+    fn new(gallery: Gallery, report: Report) -> Self {
+        Self {
+            section: Section::Photos,
+            gallery,
+            report,
+        }
+    }
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self::new(Gallery::fixture(0), Report::Off)
+    }
 }
 
 pub fn spec() -> AppSpec<State> {
     AppSpec {
-        // `--snap <png> --scene <name>`; `--theme light|dark` picks the appearance.
+        // `--snap <png> --scene <name>`; `--theme light|dark` picks the appearance, `--size WxH`
+        // the window; `--fixture N` swaps the account for N synthetic items (when omitted,
+        // `--scene` and headless runs use a synthetic fixture instead of the account engine).
         scenes: &[
             ("shell", |s| s.section = Section::Photos),
+            ("gallery", |s| s.section = Section::Photos),
+            ("gallery-mid", |s| {
+                s.section = Section::Photos;
+                s.gallery.jump_to(0.42);
+            }),
+            ("gallery-degraded", |s| {
+                s.section = Section::Photos;
+                if s.gallery.model.items.is_empty() {
+                    s.gallery = Gallery::fixture(30);
+                }
+                s.gallery.set_sync_degraded("network timeout");
+            }),
             ("albums", |s| s.section = Section::Albums),
             ("settings", |s| s.section = Section::Settings),
         ],
+        setup: Some(|s, waker| {
+            s.gallery.start(&waker);
+            s.report.set_waker(&waker);
+        }),
+        poll: Some(|s, now, tx| {
+            let changed = s.gallery.poll(now, tx);
+            s.report.observe(&s.gallery);
+            changed
+        }),
         ..AppSpec::new("Ente Photos", space::WINDOW, State::default, view)
     }
 }
 
+/// The app for `options`, before Rune flags are applied.
+pub fn app(options: &Options) -> App<State> {
+    enum StartupSource {
+        Fixture(usize),
+        Engine(Calendar),
+    }
+
+    // Headless scenes without `--fixture` stay offline on an empty fixture; resolved before the
+    // window exists, never inside `init` or a frame.
+    let source = match options.fixture {
+        Some(n) => StartupSource::Fixture(n),
+        None if options.is_scene_or_headless() => StartupSource::Fixture(0),
+        None => StartupSource::Engine(local_calendar()),
+    };
+    let report = if options.report { Report::start() } else { Report::Off };
+    let settle = Duration::from_secs(match source {
+        StartupSource::Fixture(_) => 30,
+        StartupSource::Engine(_) => 120,
+    });
+    App::new(spec())
+        .init(move || {
+            let gallery = match source {
+                StartupSource::Fixture(n) => Gallery::fixture(n),
+                StartupSource::Engine(calendar) => Gallery::library(calendar),
+            };
+            State::new(gallery, report)
+        })
+        .on_rest(|s, _| {
+            s.gallery.rest();
+            false
+        })
+        .settle_ready(settle, |s| {
+            (s.section != Section::Photos || s.gallery.settled()) && !s.report.is_sampling()
+        })
+}
+
 pub fn run() {
-    rune::run(spec());
+    let options = match options::parse(std::env::args().skip(1)) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("ente-desktop: {e}\nusage: {}", options::USAGE);
+            std::process::exit(2);
+        }
+    };
+    if let Some(out) = &options.bench {
+        std::process::exit(bench::run(&options, out));
+    }
+    app(&options).args(options.rune.clone()).run();
+}
+
+/// The user's time zone and today's date, read once at startup (the clock boundary).
+fn local_calendar() -> Calendar {
+    #[expect(clippy::disallowed_methods)] // reason: the app's startup boundary reads wall time once
+    let now = std::time::SystemTime::now();
+    let now = jiff::Timestamp::try_from(now).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    Calendar::new(local_zone(), now)
+}
+
+/// The system time zone. On Unix one small file, `/etc/localtime`, is enough; jiff's general
+/// lookup also walks the whole zoneinfo tree, which costs up to a second on a cold disk.
+/// A `TZ` override still goes through jiff, which honours it.
+fn local_zone() -> jiff::tz::TimeZone {
+    #[expect(clippy::disallowed_methods)] // reason: startup boundary; only checks for an override
+    let overridden = std::env::var_os("TZ").is_some();
+    #[cfg(unix)]
+    if !overridden
+        && let Ok(bytes) = std::fs::read("/etc/localtime")
+        && let Ok(tz) = jiff::tz::TimeZone::tzif("Local", &bytes)
+    {
+        return tz;
+    }
+    let _ = overridden;
+    jiff::tz::TimeZone::system()
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let p = Palette::for_dark(cx.system_dark());
-    row().w_full().h_full().fill(p.bg).child(rail(s, &p)).child(
-        col()
-            .grow(1.0)
-            .min_w(0.0)
-            .h_full()
-            .child(top_bar(s, &p))
-            .child(el().w_full().h(1.0).fill(p.divider))
-            .child(content(&p)),
-    )
+    let inset = cx
+        .layout_with("root", |r| r[2] >= space::CARD_INSET_MIN_WINDOW)
+        .unwrap_or(true);
+    col()
+        .key("root")
+        .w_full()
+        .h_full()
+        .fill(p.shell)
+        .child(top_bar(&p))
+        .child(
+            row()
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .pr(space::CARD_MARGIN)
+                .pb(space::CARD_MARGIN)
+                .child(rail(s, &p))
+                .child(card(s, &p, inset)),
+        )
+}
+
+/// The web wordmark is an SVG; bold Inter stands in for it until the asset is ported.
+const WORDMARK: TextStyle = TextStyle::new(30.0, 800.0).lh(30.0).tracking(-1.2);
+
+fn top_bar(p: &Palette) -> El {
+    row()
+        .key("top-bar")
+        .w_full()
+        .h(space::TOP_BAR)
+        .px(space::TOP_BAR_PADDING)
+        .items_center()
+        .justify_center()
+        .child(text("ente").font(WORDMARK).color(p.text))
 }
 
 fn rail(s: &State, p: &Palette) -> El {
@@ -85,8 +232,8 @@ fn rail(s: &State, p: &Palette) -> El {
         .h_full()
         .items_center()
         .justify_between()
-        .py(space::GRID_PADDING)
-        .fill(p.paper)
+        .pt(space::RAIL_TOP)
+        .pb(14.0)
         .child(top)
         .child(rail_button(Section::Settings, s, p))
 }
@@ -102,7 +249,7 @@ fn rail_button(section: Section, s: &State, p: &Palette) -> El {
         .size(space::RAIL_BUTTON, space::RAIL_BUTTON)
         .radius(radius::BUTTON)
         .center()
-        .fill(if active { p.accent } else { p.fill_faint })
+        .fill(if active { p.accent } else { p.rail_button })
         .on_press(move |s: &mut State| s.section = section)
         .child(
             text(glyph)
@@ -115,43 +262,136 @@ fn rail_button(section: Section, s: &State, p: &Palette) -> El {
     button
 }
 
-fn top_bar(s: &State, p: &Palette) -> El {
-    row()
-        .key("top-bar")
-        .w_full()
-        .h(space::TOP_BAR)
-        .items_center()
-        .px(space::GRID_PADDING)
-        .child(text(s.section.title()).font(type_::H5).color(p.text))
-}
-
-fn content(p: &Palette) -> El {
-    col().key("content").grow(1.0).min_h(0.0).w_full().center().child(
-        text("Your library will appear here")
-            .font(type_::BODY)
-            .color(p.text_faint),
-    )
+fn card(s: &State, p: &Palette, inset: bool) -> El {
+    let content = match s.section {
+        Section::Photos => {
+            ente_feature_gallery::view::view(&s.gallery, p, |s: &State| &s.gallery, |s: &mut State| &mut s.gallery)
+        }
+        Section::Albums | Section::Settings => col().key("placeholder").grow(1.0).min_h(0.0).w_full().center().child(
+            text(format!("{} arrive in a later slice", s.section.title()))
+                .font(type_::BODY)
+                .color(p.text_faint),
+        ),
+    };
+    col()
+        .key("content")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .radius(radius::CARD)
+        .clip_rounded(radius::CARD)
+        .fill(p.card)
+        .padding(if inset { space::CARD_INSET } else { 0.0 })
+        .child(content)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Env, Runtime};
+    use rune::Env;
 
-    #[test]
-    fn pressing_a_rail_button_switches_section() {
+    fn runtime() -> rune::Runtime<State> {
         let env = Env {
             system_dark: true,
             scale: 1.0,
         };
-        let mut rt = Runtime::new(State::default(), view, space::WINDOW, env);
+        let mut rt = app(&Options {
+            fixture: Some(300),
+            ..Options::default()
+        })
+        .headless_runtime(space::WINDOW, env);
         rt.frame(0.0);
-        assert_eq!(rt.state.section, Section::Photos);
+        rt
+    }
 
+    #[test]
+    fn pressing_a_rail_button_switches_section() {
+        let mut rt = runtime();
+        assert_eq!(rt.state.section, Section::Photos);
         let (x, y) = rt.find("rail-albums").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.section, Section::Albums);
+    }
+
+    #[test]
+    fn the_fixture_gallery_lays_out_at_the_measured_tile_size_and_loads_its_thumbnails() {
+        let mut rt = runtime();
+        for _ in 0..600 {
+            rt.frame(1.0 / 60.0);
+            if rt.state.gallery.settled() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stats = rt.state.gallery.stats();
+        assert!(rt.state.gallery.settled(), "{stats:?}");
+        assert_eq!(stats.items, 300);
+        assert!(
+            stats.tiles_ready > 10 && stats.painted as usize >= stats.tiles_ready,
+            "{stats:?}"
+        );
+        let ente_feature_gallery::machine::LayoutState::Measured(l) = &rt.state.gallery.model.layout else {
+            panic!("viewport never measured");
+        };
+        // 1170×710: list 1063 wide → five 199.8 pt columns (docs/reference/web-ui README).
+        assert_eq!(l.grid.columns, 5);
+        assert!((l.grid.tile - 199.8).abs() < 0.01, "{}", l.grid.tile);
+    }
+
+    #[test]
+    fn headless_scene_without_fixture_uses_empty_fixture_instead_of_engine() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = app(&Options {
+            rune: vec!["--scene".into(), "gallery".into(), "--snap".into(), "out.png".into()],
+            ..Options::default()
+        })
+        .headless_runtime(space::WINDOW, env);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.gallery.model.source(),
+            ente_feature_gallery::machine::Source::Fixture
+        );
+        assert!(rt.state.gallery.model.items.is_empty());
+        assert!(rt.state.gallery.settled());
+    }
+
+    #[test]
+    fn gallery_degraded_scene_without_fixture_shows_degraded_warning() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = app(&Options {
+            rune: vec![
+                "--scene".into(),
+                "gallery-degraded".into(),
+                "--snap".into(),
+                "out.png".into(),
+            ],
+            ..Options::default()
+        })
+        .headless_runtime(space::WINDOW, env);
+        let (_, apply_scene) = spec()
+            .scenes
+            .iter()
+            .find(|(name, _)| *name == "gallery-degraded")
+            .expect("gallery-degraded scene");
+        apply_scene(&mut rt.state);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.gallery.model.items.len(), 30);
+        assert!(matches!(
+            rt.state.gallery.screen(),
+            ente_feature_gallery::Screen::Degraded(_)
+        ));
+        assert!(rt.find("gallery-sync-error").is_some());
+        assert!(rt.find("gallery-sync-retry").is_some());
+        assert!(rt.find(ente_feature_gallery::view::VIEWPORT).is_some());
     }
 }

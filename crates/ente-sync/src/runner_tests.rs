@@ -176,9 +176,13 @@ async fn cancelled_thumbnail_write_counts_toward_byte_budget() -> Result<()> {
         )))
         .await;
     assert!(
-        drain(&runner)
-            .iter()
-            .any(|e| matches!(e, Event::Error { operation: "cache", .. })),
+        drain(&runner).iter().any(|e| matches!(
+            e,
+            Event::Error {
+                operation: Operation::Cache,
+                ..
+            }
+        )),
         "folded bytes did not reach the trim budget after the generation change"
     );
     Ok(())

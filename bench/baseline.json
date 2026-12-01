@@ -1,0 +1,25 @@
+{
+  "fixture_items": 10000,
+  "window": [1170, 710],
+  "scale": 2,
+  "cold_start_to_first_frame_ms": 2.8,
+  "frames": 1326,
+  "frame_ms_p50": 0.842,
+  "frame_ms_p95": 1.531,
+  "frame_ms_max": 3.678,
+  "frames_over_16_6ms": 0,
+  "phases": {
+    "initial-load": {"frames": 3, "p50": 1.817, "p95": 3.678, "over_budget": 0},
+    "read": {"frames": 600, "p50": 0.303, "p95": 1.028, "over_budget": 0},
+    "fling-down": {"frames": 600, "p50": 1.084, "p95": 1.620, "over_budget": 0},
+    "fling-up": {"frames": 120, "p50": 0.918, "p95": 1.159, "over_budget": 0},
+    "final-load": {"frames": 3, "p50": 0.267, "p95": 0.592, "over_budget": 0}
+  },
+  "peak_rss_mib": 90.5,
+  "final_rss_mib": 90.5,
+  "decoded_cache_peak_mib": 48.00,
+  "decoded_cache_final_mib": 48.00,
+  "tiles_painted": 6455,
+  "cancel_generations": 508,
+  "settled": true
+}
