@@ -181,13 +181,29 @@ impl Vault {
         Ok((saved.to_session()?, fallback))
     }
 
+    /// One record per endpoint, like the keyring entry: cleaning up another endpoint's
+    /// session in the same data directory never clears this endpoint's record.
     fn tombstone(&self) -> PathBuf {
-        self.fallback.with_file_name("signed-out")
+        let origin: String = self.origin.bytes().map(|b| format!("{b:02x}")).collect();
+        self.fallback.with_file_name(format!("signed-out-{origin}"))
     }
 
     /// Durable record that a logout started; written before any credential is removed.
     pub fn mark_signed_out(&self) -> Result<()> {
-        private_write(&self.tombstone(), b"")
+        let path = self.tombstone();
+        private_write(&path, b"")?;
+        // Persist the rename itself. Windows has no directory fsync; NTFS journals the rename.
+        #[cfg(unix)]
+        if let Some(dir) = path.parent() {
+            fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// False when the OS keyring could not be opened: clearing then cannot confirm that a
+    /// saved keyring credential is gone, so the sign-out record must stay.
+    pub fn keyring_available(&self) -> bool {
+        self.entry.is_some()
     }
 
     pub fn signed_out(&self) -> bool {
@@ -228,10 +244,17 @@ impl Vault {
                 Err(_) => keyring_error = true,
             }
         }
-        // An interrupted private_write can leave the plaintext session in its staging file.
-        for path in [self.fallback.clone(), self.fallback.with_extension("tmp")] {
-            if path.exists() {
-                fs::remove_file(path)?;
+        if self.fallback.exists() {
+            fs::remove_file(&self.fallback)?;
+        }
+        // An interrupted private_write can leave the plaintext session in a staging file.
+        if let Some(dir) = self.fallback.parent() {
+            for entry in fs::read_dir(dir)? {
+                let name = entry?.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("session.") && name.ends_with(".tmp") {
+                    fs::remove_file(dir.join(name.as_ref()))?;
+                }
             }
         }
         if keyring_error {
@@ -281,7 +304,12 @@ pub fn private_dir(path: &Path) -> Result<()> {
 
 pub fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
-    let temporary = path.with_extension("tmp");
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // A unique staging file per write: an aborted job's write may still be running beside a
+    // newer write of the same destination, and neither may touch the other's file.
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let unique = WRITES.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_extension(format!("{}-{unique}.tmp", std::process::id()));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -289,17 +317,15 @@ pub fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    // Remove only our interrupted atomic-write staging file.
-    if temporary.exists() {
-        fs::remove_file(&temporary)?;
-    }
     let mut file = options.open(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     // std::fs::rename replaces an existing destination on Unix and Windows.
-    fs::rename(temporary, path)?;
-    Ok(())
+    let result = written.and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    Ok(result?)
 }
 
 #[cfg(test)]
@@ -547,6 +573,47 @@ mod tests {
         vault.unmark_signed_out()?;
         assert!(!vault.signed_out());
         assert!(vault.load()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn another_endpoints_cleanup_never_clears_this_endpoints_sign_out_record() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = mock_vault(dir.path());
+        let b = Vault {
+            origin: "https://other.invalid".into(),
+            ..mock_vault(dir.path())
+        };
+        a.mark_signed_out()?;
+        assert!(!b.signed_out());
+        b.mark_signed_out()?;
+        b.unmark_signed_out()?;
+        assert!(a.signed_out(), "endpoint B removed endpoint A's record");
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_writes_of_one_destination_use_separate_staging_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("33.jpg");
+        let writers: Vec<_> = (0..8u8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::Builder::new()
+                    .name(format!("writer-{i}"))
+                    .spawn(move || private_write(&path, &[i; 4096]))
+            })
+            .collect();
+        for writer in writers {
+            writer?.join().expect("writer panicked")?;
+        }
+        let bytes = fs::read(&path)?;
+        assert_eq!(bytes.len(), 4096);
+        assert!(
+            bytes.iter().all(|b| *b == bytes[0]),
+            "a torn or mixed write was renamed into place"
+        );
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1, "a staging file was left behind");
         Ok(())
     }
 

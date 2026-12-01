@@ -46,8 +46,8 @@ the UI render path; Drop signals shutdown without waiting.
 | OS keyring service `io.ente.rune` | Serialized session token, master/secret/recovery keys; account entry scoped by endpoint and data directory |
 | `ProjectDirs::data_local_dir()/replica.sqlite3` | Decrypted timeline metadata; encrypted collection/file key envelopes, remote object keys and decryption headers; cursors; replica owner (endpoint + user id) |
 | Data directory `session.json` | **Only when OS keyring storage is unavailable:** plaintext session fallback |
-| Data directory `signed-out` | Empty; present only while a logout has not finished |
-| Data directory `engine.lock` | Empty; locked by the engine that owns this profile |
+| Data directory `signed-out-<hex origin>` | Empty; present only while a logout for that endpoint has not finished |
+| Data and cache directory `engine.lock` | Empty; locked by the engine that owns this profile |
 | Data directory `session.generation` | Non-secret counter of the newest session save, so the newest of keyring/fallback resumes without relying on the clock |
 | `ProjectDirs::cache_dir()/{id}.jpg` | Decrypted thumbnails, same at-rest behavior as desktop OPFS |
 | Cache directory `{id}-{request}.full[.part]` | Transient full-size plaintext, one path per request; a delivered path stays valid until the next `FullFileReady`, and all are swept at engine start |
@@ -67,13 +67,16 @@ Thumbnails have a configurable disk budget (default 512 MiB), trimmed oldest-fir
 at startup, after each 8 MiB of completions, and on batch completion. Budget
 overshoot is bounded by that interval plus in-flight requests. Responses over 4 MiB
 are rejected. File IDs key the cache; thumbnails do not contain session keys.
-Logout cancels downloads and waits for active full-file writes, writes a durable
-`signed-out` record in the data directory, attempts server revocation, then clears
+Logout cancels downloads and waits for active full-file and thumbnail writes (a
+thumbnail write that started before the wipe is dropped), writes a durable per-endpoint
+`signed-out-<hex origin>` record in the data directory (file and directory fsynced), attempts server revocation, then clears
 SQLite, the cache and the keys. `AuthChanged(SignedOut)` is emitted only once the
 credentials are gone; if the keyring or fallback cannot be removed the state is
 `SignOutFailed` and sending `Logout` again retries. While the record exists no saved
-session is resumed; the next start finishes the cleanup. The record is removed once
-cleanup is complete or a new login is saved. Cleanup errors remain visible to the UI.
+session is resumed for that endpoint; the next start removes the credentials first,
+then finishes the cleanup. The record is removed once cleanup is complete or a new login is saved.
+It is kept when the OS keyring could not be opened, because a keyring credential then
+cannot be confirmed gone. Cleanup errors remain visible to the UI.
 This is logical deletion, not a promise of forensic erasure on SSDs.
 
 `data_dir` must not be `cache_dir` or inside it; login and logout delete the cache
@@ -84,10 +87,11 @@ resumed. A damaged record in one backend is logged (without its contents) and tr
 as absent; it is an error only when neither backend holds a usable session.
 
 There is no daemon/service or periodic idle timer to configure. One engine owns a
-data directory: `Engine::start` takes an exclusive OS advisory lock on
-`engine.lock` there (std `File::try_lock`; released when the engine thread ends or
-the process dies) and fails with `AlreadyRunning` while another engine, in this or
-another process, holds it. Give each profile its own cache directory too.
+data directory and a cache directory: `Engine::start` takes an exclusive OS advisory
+lock on `engine.lock` in each (std `File::try_lock`; released when the engine thread
+ends or the process dies) and fails with `AlreadyRunning` while another engine, in
+this or another process, holds either. Logout and account switches empty the cache
+but keep its lock file.
 
 Sync skips an item whose keys or metadata cannot be decrypted, commits the rest of
 its page and reports the skipped ids once per sync as `Error { operation: "sync" }`.

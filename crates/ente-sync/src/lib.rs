@@ -138,9 +138,13 @@ pub struct Engine {
 
 impl Engine {
     /// Returns immediately. Startup and resume results arrive through events.
-    /// Fails with [`AlreadyRunning`] while another engine owns `config.data_dir`.
+    /// Fails with [`AlreadyRunning`] while another engine owns `config.data_dir` or
+    /// `config.cache_dir`.
     pub fn start(config: Config, waker: Arc<dyn Fn() + Send + Sync>) -> Result<Self> {
-        let owner = lock_data_dir(&config.data_dir)?;
+        session::private_dir(&config.data_dir)?;
+        session::private_dir(&config.cache_dir)?;
+        ensure_separate_dirs(&config.data_dir, &config.cache_dir)?;
+        let owner = (lock_dir(&config.data_dir)?, lock_dir(&config.cache_dir)?);
         let (commands, receiver) = mpsc::channel(32);
         let (stop, stopped) = oneshot::channel();
         let events = Events {
@@ -246,23 +250,25 @@ impl std::fmt::Display for AlreadyRunning {
 }
 impl std::error::Error for AlreadyRunning {}
 
-/// One engine per profile: the replica, cache and credentials have a single owner. The OS
-/// releases this advisory lock when the file is closed, including when the process dies.
-fn lock_data_dir(data_dir: &Path) -> Result<std::fs::File> {
-    session::private_dir(data_dir)?;
+const LOCK_FILE: &str = "engine.lock";
+
+/// One engine per profile: the replica, cache and credentials have a single owner. Both the
+/// data and the cache directory are locked, so profiles cannot share decrypted thumbnails.
+/// The OS releases this advisory lock when the file is closed, including when the process dies.
+fn lock_dir(dir: &Path) -> Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(data_dir.join("engine.lock"))?;
+        .open(dir.join(LOCK_FILE))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err(AlreadyRunning.into()),
-        Err(std::fs::TryLockError::Error(e)) => Err(anyhow::Error::from(e).context("lock data directory")),
+        Err(std::fs::TryLockError::Error(e)) => Err(anyhow::Error::from(e).context("lock engine directory")),
     }
 }
 
-/// Logout and account switches delete the cache directory, so it must not contain data.
+/// Logout and account switches empty the cache directory, so it must not contain data.
 fn ensure_separate_dirs(data: &Path, cache: &Path) -> Result<()> {
     let (data, cache) = (data.canonicalize()?, cache.canonicalize()?);
     if data.starts_with(&cache) {
@@ -273,8 +279,25 @@ fn ensure_separate_dirs(data: &Path, cache: &Path) -> Result<()> {
 
 fn clear_local(store: &Mutex<Store>, cache: &Path) -> Result<()> {
     lock(store).clear()?;
-    std::fs::remove_dir_all(cache)?;
-    session::private_dir(cache)
+    clear_cache(cache)
+}
+
+/// Empties the cache but keeps its lock file: removing a locked file would let a second
+/// engine lock a new one.
+fn clear_cache(cache: &Path) -> Result<()> {
+    session::private_dir(cache)?;
+    for entry in std::fs::read_dir(cache)? {
+        let entry = entry?;
+        if entry.file_name() == LOCK_FILE {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn replica_owner(endpoint: &str, user_id: i64) -> String {

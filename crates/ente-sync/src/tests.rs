@@ -120,7 +120,11 @@ async fn stale_thumbnail_generation_never_touches_disk_or_network() -> Result<()
     let result = media::thumbnail(
         Arc::new(session),
         Arc::new(Mutex::new(Store::memory()?)),
-        PathBuf::from("/does-not-exist"),
+        media::ThumbnailCache {
+            dir: PathBuf::from("/does-not-exist"),
+            gate: media::CacheGate::default(),
+            epoch: 0,
+        },
         1,
         1,
         Arc::new(AtomicU64::new(2)),
@@ -154,7 +158,11 @@ async fn cached_thumbnail_uses_private_disk_without_network() -> Result<()> {
     let cached = media::thumbnail(
         Arc::new(client),
         Arc::new(Mutex::new(replica_with_file(33)?)),
-        dir.path().into(),
+        media::ThumbnailCache {
+            dir: dir.path().into(),
+            gate: media::CacheGate::default(),
+            epoch: 0,
+        },
         33,
         1,
         Arc::new(AtomicU64::new(1)),
@@ -308,7 +316,11 @@ async fn serve_cached_thumbnail(store: Store) -> Result<Option<Vec<u8>>> {
     media::thumbnail(
         Arc::new(client),
         Arc::new(Mutex::new(store)),
-        dir.path().into(),
+        media::ThumbnailCache {
+            dir: dir.path().into(),
+            gate: media::CacheGate::default(),
+            epoch: 0,
+        },
         33,
         1,
         Arc::new(AtomicU64::new(1)),
@@ -461,22 +473,30 @@ fn repeated_full_request_never_loses_queued_file() -> Result<()> {
 }
 
 #[test]
-fn second_engine_on_the_same_data_dir_is_refused_until_the_first_stops() -> Result<()> {
+fn second_engine_on_the_same_data_or_cache_dir_is_refused_until_the_first_stops() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let data = dir.path().join("data");
-    let owner = lock_data_dir(&data)?;
-    let config = Config {
+    let config = |data: &str, cache: &str| Config {
         endpoint: "https://test.invalid".into(),
-        data_dir: data.clone(),
-        cache_dir: dir.path().join("cache"),
+        data_dir: dir.path().join(data),
+        cache_dir: dir.path().join(cache),
         thumbnail_cache_bytes: 0,
     };
-    let refused = Engine::start(config, Arc::new(|| ()))
-        .err()
-        .context("second engine started")?;
-    assert!(refused.downcast_ref::<AlreadyRunning>().is_some(), "{refused:#}");
+    for (data, cache) in [("a", "cache-b"), ("data-b", "cache-a")] {
+        session::private_dir(&dir.path().join(data))?;
+        session::private_dir(&dir.path().join(cache))?;
+    }
+    let owner = (lock_dir(&dir.path().join("a"))?, lock_dir(&dir.path().join("cache-a"))?);
+    for (data, cache) in [("a", "cache-b"), ("data-b", "cache-a")] {
+        let refused = Engine::start(config(data, cache), Arc::new(|| ()))
+            .err()
+            .context("second engine started")?;
+        assert!(refused.downcast_ref::<AlreadyRunning>().is_some(), "{refused:#}");
+    }
+    // Emptying the cache keeps its lock file, so the lock still excludes a second engine.
+    clear_cache(&dir.path().join("cache-a"))?;
+    assert!(lock_dir(&dir.path().join("cache-a")).is_err());
     drop(owner);
-    drop(lock_data_dir(&data)?);
+    drop(lock_dir(&dir.path().join("cache-a"))?);
     Ok(())
 }
 
@@ -517,5 +537,19 @@ fn undecryptable_file_is_skipped_and_the_rest_of_its_page_commits() -> Result<()
     store.apply_files(1, &changes, 50)?;
     assert_eq!(store.cursor("files:1")?, 50);
     assert_eq!(store.counts()?.files, 3);
+    Ok(())
+}
+
+#[test]
+fn thumbnail_write_from_before_a_cache_wipe_is_dropped() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("33.jpg");
+    let gate = media::CacheGate::default();
+    let started = gate.epoch();
+    // Logout wipes the cache while an aborted job's blocking write is still queued.
+    gate.wipe(|| clear_cache(dir.path()))?;
+    assert!(!gate.write(started, &path, b"old account")?);
+    assert!(!path.exists(), "a pre-wipe write reached the new cache");
+    assert!(gate.write(gate.epoch(), &path, b"jpeg")?);
     Ok(())
 }

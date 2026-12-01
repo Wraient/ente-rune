@@ -1,9 +1,9 @@
 //! Executes the engine: feeds commands and task completions to the pure machines
 //! (`auth::step`, `engine::Scheduler::step`) and performs the effects they return.
 use crate::engine::{EngineEffect, EngineEvent, Job, Media, Scheduler, Ticket};
-use crate::session::{self, Client, Vault};
+use crate::session::{Client, Vault};
 use crate::{
-    Command, Config, Event, Events, auth, claim_replica, clear_local, ensure_separate_dirs, lock, media, publish_full,
+    Command, Config, Event, Events, auth, claim_replica, clear_cache, clear_local, lock, media, publish_full,
     publish_thumbnail, replica, replica_owner, trim_cache,
 };
 use anyhow::Result;
@@ -66,6 +66,7 @@ pub(crate) struct Runner {
     tasks: HashMap<task::Id, Task>,
     sync: JoinSet<()>,
     sync_attempts: HashMap<task::Id, u64>,
+    gate: media::CacheGate,
 }
 
 pub(crate) async fn run(
@@ -75,14 +76,18 @@ pub(crate) async fn run(
     events: Events,
     generation: Arc<AtomicU64>,
 ) -> Result<()> {
-    session::private_dir(&config.data_dir)?;
-    session::private_dir(&config.cache_dir)?;
-    ensure_separate_dirs(&config.data_dir, &config.cache_dir)?;
+    // `Engine::start` created both directories and checked they are separate.
+    let vault = Arc::new(Vault::new(&config.data_dir, &config.endpoint)?);
+    if vault.signed_out() {
+        // An unfinished logout removes credentials before any cache step that could fail.
+        // `resume` repeats this, reports its error and finishes the rest of the cleanup.
+        let v = vault.clone();
+        let _ = tokio::task::spawn_blocking(move || v.clear()).await?;
+    }
     media::clear_full_staging(&config.cache_dir)?;
     trim_cache(&config.cache_dir, config.thumbnail_cache_bytes)?;
     // Photos are scoped to a single account. Logout clears this replica before switching.
     let store = Arc::new(Mutex::new(Store::open(config.data_dir.join("replica.sqlite3"))?));
-    let vault = Arc::new(Vault::new(&config.data_dir, &config.endpoint)?);
     let client = Arc::new(AccountsClient::new(
         AccountsClientConfig::new("io.ente.rune").with_origin(&config.endpoint),
     )?);
@@ -100,6 +105,7 @@ pub(crate) async fn run(
         tasks: HashMap::new(),
         sync: JoinSet::new(),
         sync_attempts: HashMap::new(),
+        gate: media::CacheGate::default(),
     };
     runner.resume().await?;
     loop {
@@ -272,7 +278,7 @@ impl Runner {
                 // Persist the new account only once any previous replica and
                 // decrypted cache are gone, so a restart never pairs them.
                 let v = self.vault.clone();
-                let saved = match clear_local(&self.store, &self.config.cache_dir) {
+                let saved = match self.gate.wipe(|| clear_local(&self.store, &self.config.cache_dir)) {
                     Ok(()) => tokio::task::spawn_blocking(move || v.save(&account)).await?,
                     Err(e) => Err(e.context("clear previous account data")),
                 };
@@ -363,6 +369,11 @@ impl Runner {
     fn start_media(&mut self, ticket: Ticket, job: Job, session: Arc<Client>) {
         let store = self.store.clone();
         let cache = self.config.cache_dir.clone();
+        let thumbnails = media::ThumbnailCache {
+            dir: cache.clone(),
+            gate: self.gate.clone(),
+            epoch: self.gate.epoch(),
+        };
         let current = self.generation.clone();
         let (cancel, cancelled) = match job.media {
             Media::Full => {
@@ -388,7 +399,7 @@ impl Runner {
                 .map_err(anyhow::Error::from)
                 .and_then(|r| r)
                 .map(|p| Some(Payload::Full(p))),
-                None => media::thumbnail(session, store, cache, job.id, job.generation, current)
+                None => media::thumbnail(session, store, thumbnails, job.id, job.generation, current)
                     .await
                     .map(|v| v.map(Payload::Thumbnail)),
             };
@@ -478,18 +489,16 @@ impl Runner {
             self.events.error("logout replica", e);
             complete = false;
         }
-        if let Err(e) = std::fs::remove_dir_all(&self.config.cache_dir)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
+        // Waits for thumbnail writes still running on blocking workers; later ones are dropped.
+        if let Err(e) = self.gate.wipe(|| clear_cache(&self.config.cache_dir)) {
             self.events.error("logout cache", e);
-            complete = false;
-        }
-        if let Err(e) = session::private_dir(&self.config.cache_dir) {
-            self.events.error("logout cache directory", e);
             complete = false;
         }
         let v = self.vault.clone();
         tokio::task::spawn_blocking(move || v.clear()).await??;
+        // Without a keyring handle a saved keyring credential cannot be confirmed gone; the
+        // record keeps blocking its resume until a new login replaces it.
+        complete &= self.vault.keyring_available();
         if complete && let Err(e) = self.vault.unmark_signed_out() {
             self.events.error("logout", e);
         }

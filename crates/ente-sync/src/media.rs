@@ -11,7 +11,7 @@ use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -26,10 +26,44 @@ pub fn envelope(store: &Mutex<Store>, session: &Session, id: i64) -> Result<(Fil
     Ok((remote, key))
 }
 
+/// Orders thumbnail cache writes against cache wipes. A write already on a blocking worker
+/// outlives its aborted task, so each write holds a read guard and is dropped when a wipe
+/// (logout, account switch) happened after its job started; a wipe waits for running writes.
+#[derive(Clone, Default)]
+pub struct CacheGate(Arc<RwLock<u64>>);
+
+impl CacheGate {
+    pub fn epoch(&self) -> u64 {
+        *self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn write(&self, epoch: u64, path: &Path, bytes: &[u8]) -> Result<bool> {
+        let current = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        if *current != epoch {
+            return Ok(false);
+        }
+        private_write(path, bytes)?;
+        Ok(true)
+    }
+
+    pub fn wipe<R>(&self, wipe: impl FnOnce() -> R) -> R {
+        let mut epoch = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        *epoch += 1;
+        wipe()
+    }
+}
+
+/// The thumbnail cache directory as seen by one job: writes land only in the epoch it started in.
+pub struct ThumbnailCache {
+    pub dir: PathBuf,
+    pub gate: CacheGate,
+    pub epoch: u64,
+}
+
 pub async fn thumbnail(
     session: Arc<Client>,
     store: Arc<Mutex<Store>>,
-    cache: PathBuf,
+    cache: ThumbnailCache,
     id: i64,
     generation: u64,
     current: Arc<AtomicU64>,
@@ -41,7 +75,7 @@ pub async fn thumbnail(
     if !lock(&store).is_visible(id)? {
         return Ok(None);
     }
-    let path = cache.join(format!("{id}.jpg"));
+    let path = cache.dir.join(format!("{id}.jpg"));
     // Disk I/O runs on the bounded blocking pool, never on the engine's only runtime thread.
     let cached = {
         let path = path.clone();
@@ -75,9 +109,13 @@ pub async fn thumbnail(
     if current.load(Ordering::Acquire) != generation {
         return Ok(None);
     }
-    let bytes = tokio::task::spawn_blocking(move || private_write(&path, &bytes).map(|()| bytes)).await??;
-    // The UI may have moved on while the write was fsynced.
-    if current.load(Ordering::Acquire) != generation {
+    let (written, bytes) = tokio::task::spawn_blocking(move || {
+        let written = cache.gate.write(cache.epoch, &path, &bytes)?;
+        anyhow::Ok((written, bytes))
+    })
+    .await??;
+    // The cache was wiped, or the UI moved on, while the write was fsynced.
+    if !written || current.load(Ordering::Acquire) != generation {
         return Ok(None);
     }
     Ok(Some(bytes))

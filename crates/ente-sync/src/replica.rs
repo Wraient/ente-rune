@@ -114,9 +114,18 @@ pub fn file_changes(
     Ok(changes)
 }
 
+/// Skips committed before a later stage fails are reported too: the next sync starts after them.
 pub async fn sync(session: Arc<Client>, store: Arc<Mutex<Store>>, events: &Events) -> Result<()> {
     let mut skipped = Skipped::default();
-    let mut cursor = lock(&store).cursor("collections")?;
+    let result = sync_stages(session, &store, events, &mut skipped).await;
+    skipped.report(events);
+    result?;
+    events.push(Event::SyncDone(lock(&store).counts()?));
+    Ok(())
+}
+
+async fn sync_stages(session: Arc<Client>, store: &Mutex<Store>, events: &Events, skipped: &mut Skipped) -> Result<()> {
+    let mut cursor = lock(store).cursor("collections")?;
     loop {
         let page = client::diff(&session, cursor).await?;
         let next = page.cursor;
@@ -126,19 +135,19 @@ pub async fn sync(session: Arc<Client>, store: Arc<Mutex<Store>>, events: &Event
             collection_changes(page.collections, &session, &mut skipped_here).map(|c| (c, skipped_here))
         })
         .await??;
+        lock(store).apply_collections(&changes, next)?;
         skipped.collections.extend(skipped_here);
-        lock(&store).apply_collections(&changes, next)?;
-        events.push(Event::SyncProgress(lock(&store).counts()?));
+        events.push(Event::SyncProgress(lock(store).counts()?));
         if next <= cursor {
             break;
         }
         cursor = next;
     }
-    let collections = lock(&store).collections()?;
+    let collections = lock(store).collections()?;
     for collection in collections {
         let remote: client::Collection = serde_json::from_str(&collection.remote_json)?;
         let key = Arc::new(remote.open_key(&session)?);
-        let mut cursor = lock(&store).cursor(&format!("files:{}", collection.id))?;
+        let mut cursor = lock(store).cursor(&format!("files:{}", collection.id))?;
         loop {
             let page = client::files_diff(&session, collection.id, cursor).await?;
             let next = page.cursor;
@@ -150,16 +159,16 @@ pub async fn sync(session: Arc<Client>, store: Arc<Mutex<Store>>, events: &Event
                 file_changes(page.files, &key, user_id, &mut skipped_here).map(|c| (c, skipped_here))
             })
             .await??;
+            lock(store).apply_files(collection.id, &changes, next)?;
             skipped.files.extend(skipped_here);
-            lock(&store).apply_files(collection.id, &changes, next)?;
-            events.push(Event::SyncProgress(lock(&store).counts()?));
+            events.push(Event::SyncProgress(lock(store).counts()?));
             cursor = next;
             if !more {
                 break;
             }
         }
     }
-    let mut cursor = lock(&store).cursor("trash")?;
+    let mut cursor = lock(store).cursor("trash")?;
     loop {
         let page = client::trash_diff(&session, cursor).await?;
         let changes = page
@@ -174,13 +183,11 @@ pub async fn sync(session: Arc<Client>, store: Arc<Mutex<Store>>, events: &Event
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        lock(&store).apply_trash(&changes, page.cursor)?;
+        lock(store).apply_trash(&changes, page.cursor)?;
         cursor = page.cursor;
         if !page.has_more {
             break;
         }
     }
-    skipped.report(events);
-    events.push(Event::SyncDone(lock(&store).counts()?));
     Ok(())
 }
