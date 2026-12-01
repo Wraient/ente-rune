@@ -65,3 +65,6 @@ line in the same PR that fixes it: the list only grows from real escapes.
 21. **Scope matches the PR.** Don't fix another PR's crate inside this one; when a stacked PR's bot
     reviews flag base-PR code, route it to the base PR (or a tracking issue).
 22. **Docs and code agree** (design docs, README "Verification", ledger). *(#4 thumbnails.md)*
+23. **Scripts fail loudly.** Under `set -e`, a failing command inside `$(…)`/pipes is easy to lose,
+    and `test && cmd` as a loop's last statement returns failure on a normal skip. Check every external
+    command's status and test the failure path (bad ref, missing dir, signed-out tool). *(#12 pre-pr.sh)*
