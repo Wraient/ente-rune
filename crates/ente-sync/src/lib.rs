@@ -141,20 +141,44 @@ struct Events {
     drained: Arc<Notify>,
 }
 impl Events {
-    fn push(&self, event: Event) {
+    /// Bounded at 64 events. Answers to media requests (`ThumbnailReady`, `ThumbnailFailed`,
+    /// the single `ThumbnailsOverloaded`, `FullFileReady`) are never evicted: each request
+    /// must get one. They stay bounded on their own: no media job starts at `MAX_BACKLOG`
+    /// (48) undrained events and at most `MAX_ACTIVE` (8) run, so fewer than 64 are queued.
+    fn push(&self, mut event: Event) {
         let mut queue = lock(&self.queue);
         // Progress is replaceable; never accumulate one event per replica page.
         if matches!(&event, Event::SyncProgress(_)) {
             queue.retain(|e| !matches!(e, Event::SyncProgress(_)));
         }
-        if queue.len() >= 64 {
-            if let Some(i) = queue
-                .iter()
-                .position(|e| matches!(e, Event::ThumbnailReady { .. } | Event::SyncProgress(_)))
+        // At most one overload notice is queued: one generation's notices merge, and an older
+        // generation's notice is stale (generations only grow; `drain_events` drops it anyway).
+        if let Event::ThumbnailsOverloaded { generation, ids } = &mut event {
+            queue.retain(|e| !matches!(e, Event::ThumbnailsOverloaded { generation: g, .. } if g < generation));
+            if let Some(Event::ThumbnailsOverloaded { ids: queued, .. }) = queue
+                .iter_mut()
+                .find(|e| matches!(e, Event::ThumbnailsOverloaded { .. }))
             {
+                queued.append(ids);
+                drop(queue);
+                (self.waker)();
+                return;
+            }
+        }
+        if queue.len() >= 64 {
+            let terminal = |e: &Event| {
+                matches!(
+                    e,
+                    Event::ThumbnailReady { .. }
+                        | Event::ThumbnailFailed { .. }
+                        | Event::ThumbnailsOverloaded { .. }
+                        | Event::FullFileReady { .. }
+                )
+            };
+            let evict = (queue.iter().position(|e| matches!(e, Event::SyncProgress(_))))
+                .or_else(|| queue.iter().position(|e| !terminal(e)));
+            if let Some(i) = evict {
                 queue.remove(i);
-            } else {
-                queue.pop_front();
             }
         }
         queue.push_back(event);

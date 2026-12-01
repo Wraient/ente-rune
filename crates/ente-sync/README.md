@@ -34,7 +34,8 @@ jobs run concurrently; CPU work is capped at two workers. Thumbnails are returne
 as decrypted JPEG bytes, never decoded pixels. The UI owns decoding and image memory.
 The 64-event queue applies media backpressure at 48 events; draining it resumes
 queued work. Progress is coalesced and old control/error events may be replaced
-if a consumer never drains them.
+if a consumer never drains them; answers to media requests (ready, failed, overloaded,
+full file) are never evicted, and overload notices merge into one.
 
 Full-file downloads stream upstream secretstream decryption to a private staging
 file, then emit `FullFileReady { id, path }`. Only one full download runs and only
@@ -107,8 +108,10 @@ This is logical deletion, not a promise of forensic erasure on SSDs.
 directory, so startup rejects that layout. A new account's session is saved only
 after the previous replica and cache are cleared. Saved sessions carry a save
 generation (not a timestamp); the newest of the keyring entry and file fallback is
-resumed. While the keyring is unreadable, a fallback record older than the newest issued
-generation is not resumed (a newer save may be in the keyring). A damaged record in one backend is logged (without its contents) and treated
+resumed. A record older than the newest issued generation is never resumed, whichever backend
+holds it (a newer save may be in a keyring that is unreadable now, or in a fallback file
+that is now disabled). The keyring entry is keyed by the canonical data directory, so every
+spelling of one profile shares its entry, sign-out record and fallback file. A damaged record in one backend is logged (without its contents) and treated
 as absent; it is an error only when neither backend holds a usable session.
 
 There is no daemon/service or periodic idle timer to configure. One engine owns a

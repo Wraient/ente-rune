@@ -124,6 +124,14 @@ impl Store {
                     .prepare("SELECT file_id FROM memberships WHERE collection_id=?")?
                     .query_map([id], |r| r.get::<_, i64>(0))?
                     .collect::<Result<Vec<_>>>()?;
+                // A skip recorded in this album keeps hiding the file through the memberships
+                // that survive, until a readable update for it arrives there.
+                tx.execute(
+                    "INSERT OR IGNORE INTO skipped_files SELECT s.file_id, m.collection_id
+                    FROM skipped_files s JOIN memberships m ON m.file_id=s.file_id
+                    WHERE s.collection_id=?1 AND m.collection_id<>?1",
+                    [id],
+                )?;
                 tx.execute("DELETE FROM collections WHERE id=?", [id])?;
                 tx.execute("DELETE FROM cursors WHERE scope=?", [format!("files:{id}")])?;
                 tx.execute("DELETE FROM skipped_files WHERE collection_id=?", [id])?;
@@ -513,6 +521,15 @@ mod tests {
         assert!(!db.is_visible(7)?);
         db.apply_collections(&[album(2)], &[], 6)?;
         assert!(db.is_visible(7)?);
+        // Deleting the album that recorded a skip keeps the file hidden through its other album.
+        db.apply_files(2, &[change(5)], &[], 8)?;
+        db.apply_files(1, &[], &[5], 9)?;
+        assert!(!db.is_visible(5)?);
+        db.apply_collections(&[(1, None)], &[], 10)?;
+        assert!(!db.is_visible(5)?, "skip lost when its album was deleted");
+        db.apply_files(2, &[change(5)], &[], 11)?;
+        assert!(db.is_visible(5)?);
+        db.apply_collections(&[album(1)], &[], 12)?;
         // A resync (clear) forgets every skip.
         db.apply_files(1, &[], &[6], 7)?;
         db.clear()?;

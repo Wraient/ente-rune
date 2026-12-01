@@ -167,8 +167,15 @@ fn main() -> Result<()> {
     let mut got = HashSet::new();
     let mut sizes = Vec::new();
     let mut latencies = Vec::new();
-    while got.len() < 20 {
-        if let Event::ThumbnailReady { id, jpeg, .. } = probe.next()? {
+    let mut failed = Vec::new();
+    // Every request ends in ThumbnailReady or ThumbnailFailed; a failure is counted, never waited on.
+    while got.len() + failed.len() < ids.len() {
+        let event = probe.next()?;
+        if let Event::ThumbnailFailed { id, message, .. } = &event {
+            println!("thumbnail_failed: id={id} reason={message}");
+            failed.push(*id);
+        }
+        if let Event::ThumbnailReady { id, jpeg, .. } = event {
             let image = image::load_from_memory(&jpeg).context("thumbnail image decode failed")?;
             println!(
                 "thumbnail: bytes={} dimensions={}x{}",
@@ -180,6 +187,9 @@ fn main() -> Result<()> {
             sizes.push(jpeg.len());
             latencies.push(thumbs_start.elapsed().as_millis());
         }
+    }
+    if !failed.is_empty() {
+        bail!("{} of {} thumbnails failed", failed.len(), ids.len());
     }
     sizes.sort_unstable();
     // Latency from the batch request until each thumbnail arrived (8 run concurrently).
@@ -226,7 +236,11 @@ fn main() -> Result<()> {
     })?;
     let mut cached = HashSet::new();
     while cached.len() < on_disk.len() {
-        if let Event::ThumbnailReady { id, jpeg, .. } = probe.next()? {
+        let event = probe.next()?;
+        if let Event::ThumbnailFailed { id, message, .. } = &event {
+            bail!("thumbnail {id} failed after restart: {message}");
+        }
+        if let Event::ThumbnailReady { id, jpeg, .. } = event {
             if on_disk.get(&id) != Some(&jpeg) {
                 bail!("thumbnail {id} was not served from the disk cache");
             }

@@ -649,3 +649,50 @@ fn unusable_cache_dir_still_finishes_a_pending_logouts_credential_cleanup() -> R
     assert_eq!(credentials()?, 0, "credentials survived a pending logout");
     Ok(())
 }
+
+#[test]
+fn full_event_queue_never_evicts_an_answer_to_an_admitted_request() {
+    let events = test_events();
+    let ready = |id| Event::ThumbnailReady {
+        id,
+        generation: 1,
+        jpeg: vec![],
+    };
+    events.push(Event::Error {
+        operation: "sync",
+        message: "old".into(),
+    });
+    for id in 0..40 {
+        events.push(ready(id));
+    }
+    // Overload notices of one generation merge instead of filling the queue.
+    for id in 100..140 {
+        events.push(Event::ThumbnailsOverloaded {
+            generation: 1,
+            ids: vec![id],
+        });
+    }
+    for id in 40..63 {
+        events.push(ready(id));
+    }
+    events.push(Event::ThumbnailFailed {
+        id: 63,
+        generation: 1,
+        message: "x".into(),
+    });
+    let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
+    let answered = queued
+        .iter()
+        .filter(|e| matches!(e, Event::ThumbnailReady { .. } | Event::ThumbnailFailed { .. }))
+        .count();
+    assert_eq!(answered, 64, "a terminal thumbnail answer was evicted");
+    let overloaded: Vec<_> = queued
+        .iter()
+        .filter_map(|e| match e {
+            Event::ThumbnailsOverloaded { ids, .. } => Some(ids.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(overloaded, [40]);
+    assert!(queued.len() <= 65);
+}
