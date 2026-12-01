@@ -16,8 +16,14 @@ if [ -z "$p" ]; then
     # A real TOML parse (python3 is already required by guardrails), so quoting, indentation and
     # Cargo's `{ value = "..." }` form all work.
     p=$(python3 -c 'import sys, tomllib
+import os
 v = tomllib.load(open(sys.argv[1], "rb")).get("env", {}).get("ENTE_REF_SRC", "")
-print(v.get("value", "") if isinstance(v, dict) else v)' "$cfg" 2>/dev/null) \
+if isinstance(v, dict):
+    # Cargo: relative = true resolves against the directory that contains .cargo/.
+    rel, v = v.get("relative", False), v.get("value", "")
+    if rel and v:
+        v = os.path.normpath(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[1]))), v))
+print(v)' "$cfg" 2>/dev/null) \
       || { echo "ref-src: cannot parse $cfg" >&2; exit 1; }
     if [ -n "$p" ]; then break; fi
   done
