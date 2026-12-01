@@ -144,15 +144,25 @@ async fn cancelled_thumbnail_write_counts_toward_byte_budget() -> Result<()> {
             _ => None,
         })
         .context("no thumbnail started")?;
-    // A detached write from an aborted job lands with no task left to report it. Its
-    // completion carries no payload; the gate still saw every byte.
+    // Detached writes from aborted jobs land with no task left to report them. Their
+    // completions carry no payload; the gate still saw every byte.
     let cache = runner.cache_of(7)?;
-    let bytes = vec![0; crate::engine::TRIM_EVERY_BYTES];
-    runner.gate.write(runner.gate.epoch(), &cache.join("9.jpg"), &bytes)?;
-    let on_disk = std::fs::metadata(cache.join("9.jpg"))?.len() as usize;
-    assert_eq!(on_disk, bytes.len(), "detached write did not land whole");
-    // Later trims fail loudly. The gate was fresh, so a trim proves the folded
-    // Published carried exactly the bytes on disk: tracked == on-disk.
+    let epoch = runner.gate.epoch();
+    let bytes = vec![7u8; crate::engine::TRIM_EVERY_BYTES];
+    runner.gate.write(epoch, &cache.join("9.jpg"), &bytes)?;
+    runner.gate.write(epoch, &cache.join("10.jpg"), &[1u8; 1024])?;
+    // The tracked total (the gate's accounting) equals the summed on-disk size.
+    let on_disk: u64 = std::fs::read_dir(&cache)?
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            (path.extension()?.to_str()? == "jpg").then(|| std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0))
+        })
+        .sum();
+    assert_eq!(runner.gate.take_unclaimed() as u64, on_disk);
+    assert_eq!(on_disk, bytes.len() as u64 + 1024);
+    // A later completion folds newly completed bytes the same way: land another
+    // detached write, then prove the trim it triggers through a loud failure.
+    runner.gate.write(epoch, &cache.join("11.jpg"), &bytes)?;
     std::fs::remove_dir_all(cache)?;
     runner.generation.store(2, Ordering::Release); // the UI moved on mid-write
     let id = runner.media.spawn(std::future::pending()).id();
@@ -169,7 +179,7 @@ async fn cancelled_thumbnail_write_counts_toward_byte_budget() -> Result<()> {
         drain(&runner)
             .iter()
             .any(|e| matches!(e, Event::Error { operation: "cache", .. })),
-        "tracked bytes did not match the bytes on disk after the generation change"
+        "folded bytes did not reach the trim budget after the generation change"
     );
     Ok(())
 }
