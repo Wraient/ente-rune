@@ -2,6 +2,10 @@
 # Keys checked against that schema (2026-12-01).
 # vendor/ente is unmodified upstream Ente (vendor/ente/VENDOR.md); review it upstream.
 reviews:
+  auto_review:
+    # CodeRabbit is a required check: an auto-paused review would block merges. Agents push
+    # once per pre-PR pass, so unpaused incremental reviews stay within the rate limit.
+    auto_pause_after_reviewed_commits: 0
   path_filters:
     - "!vendor/**"
     - "!**/Cargo.lock"
