@@ -86,6 +86,25 @@ login and session, sync and retry, thumbnail loading, viewer, dialogs, focus, qu
 3. CI repeats all of this plus a release-quick build, a headless snapshot (artifact `snapshots`), and
    macOS/Windows builds.
 
+## Pre-PR loop (every agent, every push)
+
+Bots and reviewers must find nothing new. Run this loop *before* opening or pushing a PR, until a
+full pass changes nothing (at most 3 passes, then report what remains):
+
+1. `scripts/pre-pr.sh`: guardrails, fmt, clippy, tests, a stress re-run of the touched crates' tests
+   (flake detector), and a local CodeRabbit review gated at `major` when the CLI is signed in.
+2. **Independent self-review.** Re-read the whole diff against
+   [docs/garden/review-checklist.md](docs/garden/review-checklist.md) with fresh eyes. If your harness
+   can spawn a reviewer sub-agent, give it the diff, the checklist and the task, with no access to your
+   reasoning, and ask for file:line findings. Otherwise go file by file and answer every checklist
+   question.
+3. Fix every finding, with a test that fails without the fix, then go back to step 1.
+4. In the PR body, list what the loop caught and fixed, plus anything deliberately left (with
+   evidence) under **Pre-PR loop**.
+
+**Gardening:** every bot or reviewer finding that this loop missed adds a checklist line, or a
+`scripts/guardrails.py` check if it is mechanical, in the PR that fixes it.
+
 ## Hygiene
 
 - Never commit machine paths (`/home/<user>`, `/Users/<user>`), hostnames, session IDs, credentials

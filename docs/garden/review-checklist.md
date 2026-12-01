@@ -1,0 +1,67 @@
+# Pre-PR review checklist
+
+Every line here is a failure class that a review bot (CodeRabbit, Greptile, Codex) or the orchestrator's
+verifier caught on an earlier PR. The author answers each question for its own diff **before**
+pushing (AGENTS.md "Pre-PR loop"). When a bot finds something this list would not have caught, add a
+line in the same PR that fixes it: the list only grows from real escapes.
+
+## Fail closed
+
+1. **Error = unknown, never zero.** Does any `unwrap_or(0)`, `unwrap_or_default()`, `.ok()` or
+   `Err(_) => default` turn an I/O, parse or decode error into a value that unlocks something
+   (resume a session, skip a check, pass a floor)? Treat only `NotFound` as "absent". *(#9 counter floor)*
+2. **Recovery can't resurrect the past.** After a repair, reset or migration, can any record from
+   before it still win? Prefer a fresh epoch/nonce over number tuning. *(#9 epoch)*
+3. **Report success only after the side effect is durable.** Write → fsync file → rename → fsync
+   parent dir (Unix). Don't emit `SignedOut`/`Saved` until local state is actually gone/persisted. *(#1 logout)*
+4. **Two failures in one operation.** If step B fails and the rollback of A also fails, what state
+   is left, and does restart do the right thing? *(#6)*
+5. **Identity keys are lossless and scoped.** Paths → canonicalize, non-UTF-8 → lossless encoding;
+   per-endpoint/per-account scoping is applied to *every* related record (keyring entry, fallback
+   file, counters, cache dir). *(#1 CWE-176, endpoint scoping)*
+6. **No secrets in logs or error text**, including serde error messages that echo input. *(#1)*
+
+## State and concurrency
+
+7. **Explicit state machine.** Any new mode/phase expressed as a combination of `bool`/`Option`/sets/
+   "absent from map" is an implicit state machine — convert it (AGENTS.md). One meaning per state;
+   "absent" means exactly one thing. *(#4 thumbnails)*
+8. **Stale answers.** Every async completion carries the attempt/generation it answers; is it checked
+   before *publishing*, not just before starting? Re-check visibility/ownership at publish time. *(#1 media, #4)*
+9. **Cancel ≠ failure.** A cancellation caused by our own window change/supersede must not consume a
+   retry or mark something Failed. Only real rejections count. *(#4 tiles)*
+10. **Retry is per item, bounded, single path.** No global retry timer, no reset of one item's
+    backoff by another item's success, no second code path that re-requests. *(#4)*
+11. **Overlapping work on one resource.** Two requests for the same id/path at once: unique staging
+    names, atomic rename, ownership of delivered files explicit. *(#1 full-file path, thumbnail writes)*
+12. **Lock lifetimes.** `let _ = lock()` drops immediately; bind guards by name. Locks held across
+    `.await` or blocking I/O? *(#9)*
+
+## Bounds and performance
+
+13. **Every queue/cache/list has a hard bound in entries *and* bytes**, enforced at admission
+    (reserve before work), not after the work is done. What happens at the bound — drop silently?
+    (never) evict what? (never the latest/terminal answer) *(#1 event queue, #4 pool)*
+14. **No blocking I/O on the async runtime thread or the UI thread** (`fs::*`, SQLite `VACUUM`,
+    directory walks) — use `spawn_blocking`/the worker pool. *(#1 TrimCache, cache I/O)*
+15. **Idle is zero work.** After all answers arrive, is any timer still armed, any loop still
+    re-requesting (evict → re-request ping-pong), any frame still requested? *(#4 prefetch loop)*
+16. **Sizes match across layers.** Does the consumer's budget exceed the producer's limit (e.g.
+    gallery 48 MiB vs decode pool 24 MiB) so backpressure becomes "failure"? *(#4)*
+
+## Tests
+
+17. **Fails without the fix.** Revert the fix locally; the new test must fail. Name it after the bug.
+18. **No tautological oracle.** The test must not compute its expectation with the implementation's
+    own helper; use literals or an independent model. *(#4 followup tests)*
+19. **Deterministic.** No wall-clock sleeps, no "wait until settled" on real threads, no `HashMap`
+    iteration order feeding a seeded RNG. Fake clock, synchronous executor, bounded step-until-quiescent.
+    `scripts/pre-pr.sh` stress-runs changed crates' tests to catch flakes. *(#5 scrubber test)*
+20. **Reaches the edge paths.** Property/scenario inputs large enough to hit caps
+    (`MAX_PENDING`, budgets, queue limits) and the `break`/`continue` branches. *(#4)*
+
+## Scope and hygiene
+
+21. **Scope matches the PR.** Don't fix another PR's crate inside this one; when a stacked PR's bot
+    reviews flag base-PR code, route it to the base PR (or a tracking issue).
+22. **Docs and code agree** (design docs, README "Verification", ledger). *(#4 thumbnails.md)*
