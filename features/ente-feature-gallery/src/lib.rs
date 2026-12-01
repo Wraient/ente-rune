@@ -182,10 +182,10 @@ impl Gallery {
             },
             tiles_ready: m.tiles.ready_count(),
             tiles_loading: m.loading(),
-            cache_bytes: m.tiles.reserved,
+            cache_bytes: m.tiles.reserved(),
             cache_peak_bytes: m.tiles.peak_bytes,
             painted: self.services.painted,
-            generation: m.tiles.generation,
+            generation: m.tiles.generation(),
         }
     }
 }
@@ -374,9 +374,8 @@ mod tests {
             rt.state
                 .model
                 .tiles
-                .entries
-                .values()
-                .all(|t| matches!(t.state, TileState::Backoff { attempt: 1, .. }))
+                .iter()
+                .all(|(_, t)| matches!(t.state, TileState::Backoff { attempt: 1, .. }))
         );
         // Advance beyond the 50 ms backoff with zero scroll or completion events.
         rt.frame(0.06);
@@ -384,9 +383,8 @@ mod tests {
             rt.state
                 .model
                 .tiles
-                .entries
-                .values()
-                .all(|t| matches!(t.state, TileState::Backoff { attempt: 2, .. }))
+                .iter()
+                .all(|(_, t)| matches!(t.state, TileState::Backoff { attempt: 2, .. }))
         );
     }
 }

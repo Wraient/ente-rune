@@ -7,8 +7,7 @@ use ente_sync::auth::AuthState;
 use ente_sync::{Event as EngineEvent, Operation};
 
 use super::{
-    FailedPhase, FeedState, GalleryEffect, Model, PAGE, Purpose, TileEvent, TileState, refresh_viewport, relayout,
-    step_tiles,
+    FailedPhase, FeedState, GalleryEffect, Model, PAGE, Purpose, TileEvent, refresh_viewport, relayout, step_tiles,
 };
 use crate::Item;
 
@@ -147,17 +146,16 @@ fn timeline(m: &mut Model, files: Vec<File>, fx: &mut Vec<GalleryEffect>) {
         })
         .collect();
     let present: HashSet<i64> = m.items.iter().map(|i| i.id).collect();
-    let mut cleared_failed = false;
-    m.tiles.entries.retain(|id, tile| {
-        let keep = present.contains(id) && !(purpose == Purpose::Synced && tile.state == TileState::Failed);
-        if !keep {
-            m.tiles.reserved -= tile.state.reserved_bytes();
-            if purpose == Purpose::Synced && tile.state == TileState::Failed {
-                cleared_failed = true;
-            }
-        }
-        keep
-    });
+    // Pruning runs inside `Tiles::step` so removed in-flight tiles advance the generation and
+    // cancel upstream/decode work, while a synced reload also clears `Failed` tiles for retry.
+    step_tiles(
+        m,
+        TileEvent::Retain {
+            present,
+            clear_failed: purpose == Purpose::Synced,
+        },
+        fx,
+    );
     m.feed = match purpose {
         Purpose::Cached => {
             fx.push(GalleryEffect::Sync);
@@ -165,10 +163,6 @@ fn timeline(m: &mut Model, files: Vec<File>, fx: &mut Vec<GalleryEffect>) {
         }
         Purpose::Synced => FeedState::Live,
     };
-    if cleared_failed {
-        // Bumping generation avoids stale answers from cleared items interfering after resync.
-        fx.push(GalleryEffect::Rebuild);
-    }
     relayout(m, fx);
     refresh_viewport(m, fx);
 }

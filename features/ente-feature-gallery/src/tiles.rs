@@ -1,7 +1,7 @@
 //! Explicit thumbnail working-set state machine (docs/design/thumbnails.md).
 //!
 //! No entry in `entries` means Absent (not requested in this window). Admission never evicts:
-//! only a window change (`Viewport`, `Rest`, or `Clear`) frees space.
+//! only a window change (`Viewport`, `Rest`, `Retain`, or `Clear`) frees space.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -107,6 +107,10 @@ pub enum TileEvent {
         generation: u64,
         ids: Vec<i64>,
     },
+    Retain {
+        present: HashSet<i64>,
+        clear_failed: bool,
+    },
     Clear,
 }
 
@@ -124,15 +128,15 @@ pub enum TileEffect {
 pub struct Tiles {
     pub source: Source,
     pub activity: Activity,
-    pub generation: u64,
+    generation: u64,
     pub target_px: u32,
     pub cost: usize,
     pub visible_count: usize,
     pub visible_bytes: usize,
     pub window: Vec<i64>,
     pub visible: HashSet<i64>,
-    pub entries: HashMap<i64, Tile>,
-    pub reserved: usize,
+    entries: HashMap<i64, Tile>,
+    reserved: usize,
     pub peak_bytes: usize,
     wake_armed: Option<f64>,
 }
@@ -193,12 +197,28 @@ impl Tiles {
         }
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn reserved(&self) -> usize {
+        self.reserved
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     pub fn get(&self, id: &i64) -> Option<&Tile> {
         self.entries.get(id)
     }
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&i64, &Tile)> {
+        self.entries.iter()
     }
 
     pub fn ready_count(&self) -> usize {
@@ -246,6 +266,7 @@ impl Tiles {
                 target_px,
             } => self.viewport(visible, ring, target_px, &mut fx),
             TileEvent::Rest => self.rest(&mut fx),
+            TileEvent::Retain { present, clear_failed } => self.retain(&present, clear_failed, &mut fx),
             TileEvent::Wake => {
                 self.wake_armed = None;
                 HashMap::new()
@@ -363,7 +384,6 @@ impl Tiles {
         self.target_px = target_px;
         self.cost = cost;
         self.visible_bytes = visible_bytes;
-        in_flight_left |= self.trim_to_budget();
         if in_flight_left {
             self.cancel_in_flight(fx)
         } else {
@@ -384,7 +404,6 @@ impl Tiles {
             }
             keep
         });
-        in_flight_left |= self.trim_to_budget();
         if in_flight_left {
             self.cancel_in_flight(fx)
         } else {
@@ -392,21 +411,25 @@ impl Tiles {
         }
     }
 
-    fn trim_to_budget(&mut self) -> bool {
-        let budget = self.budget();
+    fn retain(&mut self, present: &HashSet<i64>, clear_failed: bool, fx: &mut Vec<TileEffect>) -> HashMap<i64, Tile> {
+        self.window.retain(|id| present.contains(id));
+        self.visible.retain(|id| present.contains(id));
+        self.visible_count = self.visible.len();
+        self.visible_bytes = self.visible_count.saturating_mul(self.cost);
         let mut in_flight_left = false;
-        for &id in self.window.iter().rev() {
-            if self.reserved <= budget {
-                break;
-            }
-            if self.entries.get(&id).is_some_and(|t| t.state.reserved_bytes() > 0)
-                && let Some(tile) = self.entries.remove(&id)
-            {
+        self.entries.retain(|id, tile| {
+            let keep = present.contains(id) && !(clear_failed && tile.state == TileState::Failed);
+            if !keep {
                 self.reserved -= tile.state.reserved_bytes();
                 in_flight_left |= tile.state.in_flight();
             }
+            keep
+        });
+        if in_flight_left {
+            self.cancel_in_flight(fx)
+        } else {
+            HashMap::new()
         }
-        in_flight_left
     }
 
     fn cancel_in_flight(&mut self, fx: &mut Vec<TileEffect>) -> HashMap<i64, Tile> {
@@ -461,9 +484,6 @@ impl Tiles {
     }
 
     fn thumb_ready(&mut self, id: i64, generation: u64, jpeg: Vec<u8>, fx: &mut Vec<TileEffect>) {
-        if generation != self.generation {
-            return;
-        }
         let Some(tile) = self.entries.get_mut(&id) else { return };
         if let TileState::Requested {
             generation: g,
@@ -487,9 +507,6 @@ impl Tiles {
     }
 
     fn thumb_failed(&mut self, id: i64, generation: u64) {
-        if generation != self.generation {
-            return;
-        }
         let Some(tile) = self.entries.get_mut(&id) else { return };
         if let TileState::Requested {
             generation: g, bytes, ..
@@ -502,9 +519,6 @@ impl Tiles {
     }
 
     fn decoded(&mut self, id: i64, generation: u64, result: Result<Rgba, DecodeError>, fx: &mut Vec<TileEffect>) {
-        if generation != self.generation {
-            return;
-        }
         let Some(tile) = self.entries.get_mut(&id) else { return };
         if let TileState::Decoding {
             generation: g, bytes, ..
@@ -528,9 +542,6 @@ impl Tiles {
     }
 
     fn overloaded(&mut self, generation: u64, ids: &[i64], overflowed: bool, now: f64) {
-        if generation != self.generation {
-            return;
-        }
         if overflowed {
             for tile in self.entries.values_mut() {
                 if let TileState::Requested {
@@ -550,9 +561,6 @@ impl Tiles {
     }
 
     fn reject(&mut self, generation: u64, ids: &[i64], requested: bool, now: f64) {
-        if generation != self.generation {
-            return;
-        }
         for id in ids {
             let Some(tile) = self.entries.get_mut(id) else { continue };
             match tile.state {
@@ -715,3 +723,7 @@ fn backoff_or_fail(attempt: u8, now: f64) -> TileState {
         due: now + delay,
     }
 }
+
+#[cfg(test)]
+#[path = "tiles_tests.rs"]
+mod tests;

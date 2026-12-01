@@ -63,39 +63,34 @@ impl TestOracle {
 
 fn assert_common_invariants(tiles: &Tiles, oracle: &TestOracle) {
     // 1. reserved <= max(48 MiB, expected_visible_bytes); after Rest, reserved <= expected_visible_bytes; entries <= 4096.
-    assert!(
-        tiles.entries.len() <= MAX_ENTRIES,
-        "entries {} > {MAX_ENTRIES}",
-        tiles.entries.len()
-    );
-    let actual_sum: usize = tiles.entries.values().map(|t| t.state.reserved_bytes()).sum();
-    assert_eq!(tiles.reserved, actual_sum, "reserved accounting drifted");
+    assert!(tiles.len() <= MAX_ENTRIES, "entries {} > {MAX_ENTRIES}", tiles.len());
+    let actual_sum: usize = tiles.iter().map(|(_, t)| t.state.reserved_bytes()).sum();
+    assert_eq!(tiles.reserved(), actual_sum, "reserved accounting drifted");
     let expected_vis_bytes = oracle.expected_visible_bytes();
     assert!(
-        tiles.reserved <= ACTIVE_LIMIT.max(expected_vis_bytes),
+        tiles.reserved() <= ACTIVE_LIMIT.max(expected_vis_bytes),
         "reserved {} > max budget {}",
-        tiles.reserved,
+        tiles.reserved(),
         ACTIVE_LIMIT.max(expected_vis_bytes)
     );
     if oracle.after_rest {
         assert!(
-            tiles.reserved <= expected_vis_bytes,
+            tiles.reserved() <= expected_vis_bytes,
             "at rest reserved {} > expected visible_bytes {expected_vis_bytes}",
-            tiles.reserved,
+            tiles.reserved(),
         );
     }
 
     // 2. #Requested <= MAX_PENDING.
     let requested = tiles
-        .entries
-        .values()
-        .filter(|t| matches!(t.state, TileState::Requested { .. }))
+        .iter()
+        .filter(|(_, t)| matches!(t.state, TileState::Requested { .. }))
         .count();
     assert!(requested <= MAX_PENDING, "requested {requested} > {MAX_PENDING}");
 
     // 3. Every non-Absent tile is in the window, and attempt never exceeds MAX_ATTEMPTS.
     let window_set: HashSet<i64> = tiles.window.iter().copied().collect();
-    for (&id, tile) in &tiles.entries {
+    for (&id, tile) in tiles.iter() {
         assert!(window_set.contains(&id), "tile {id} outside window");
         if let TileState::Requested { attempt, .. }
         | TileState::Decoding { attempt, .. }
@@ -116,10 +111,9 @@ fn assert_common_invariants(tiles: &Tiles, oracle: &TestOracle) {
 }
 
 fn check_step(tiles: &mut Tiles, now: f64, event: TileEvent, oracle: &mut TestOracle) -> Vec<TileEffect> {
-    let pre_gen = tiles.generation;
+    let pre_gen = tiles.generation();
     let pre_px = oracle.target_px;
     let pre_in_flight: HashMap<i64, TileState> = tiles
-        .entries
         .iter()
         .filter(|(_, t)| matches!(t.state, TileState::Requested { .. } | TileState::Decoding { .. }))
         .map(|(&id, t)| (id, t.state))
@@ -144,7 +138,7 @@ fn check_step(tiles: &mut Tiles, now: f64, event: TileEvent, oracle: &mut TestOr
 
     // 4. No Request or Decode for a tile already Requested or Decoding (unless superseded by generation bump
     //    or ThumbReady moving Requested -> Decoding).
-    let bumped = tiles.generation != pre_gen;
+    let bumped = tiles.generation() != pre_gen;
     for effect in &fx {
         match effect {
             TileEffect::RequestThumbnails { ids, .. } => {
@@ -194,7 +188,7 @@ fn check_step(tiles: &mut Tiles, now: f64, event: TileEvent, oracle: &mut TestOr
             else {
                 unreachable!()
             };
-            if let Some(tile) = tiles.entries.get(&id) {
+            if let Some(tile) = tiles.get(&id) {
                 assert!(
                     !matches!(tile.state, TileState::Failed),
                     "window cancel must not mark retained tile {id} Failed"
@@ -297,17 +291,15 @@ fn run_property_suite(vary_target_px: bool) {
                     }
                     6..=8 => {
                         let req_id = tiles
-                            .entries
                             .iter()
                             .find(|(_, t)| matches!(t.state, TileState::Requested { .. }))
                             .map(|(&id, _)| id);
                         let dec_id = tiles
-                            .entries
                             .iter()
                             .find(|(_, t)| matches!(t.state, TileState::Decoding { .. }))
                             .map(|(&id, _)| id);
                         if let Some(id) = dec_id {
-                            let generation = tiles.generation;
+                            let generation = tiles.generation();
                             let target_px = oracle.target_px.max(1);
                             let result = if rng.range(5) == 0 {
                                 Err(DecodeError::Malformed("bad".into()))
@@ -321,7 +313,7 @@ fn run_property_suite(vary_target_px: bool) {
                                 &mut oracle,
                             );
                         } else if let Some(id) = req_id {
-                            let generation = tiles.generation;
+                            let generation = tiles.generation();
                             let ev = if rng.range(6) == 0 {
                                 TileEvent::ThumbFailed { id, generation }
                             } else {
@@ -336,7 +328,6 @@ fn run_property_suite(vary_target_px: bool) {
                     }
                     9 => {
                         let req_ids: Vec<i64> = tiles
-                            .entries
                             .iter()
                             .filter(|(_, t)| matches!(t.state, TileState::Requested { .. }))
                             .take(4)
@@ -345,20 +336,19 @@ fn run_property_suite(vary_target_px: bool) {
                         let overflowed = rng.range(2) == 0;
                         let ev = if source == Source::Engine && !req_ids.is_empty() {
                             TileEvent::Overloaded {
-                                generation: tiles.generation,
+                                generation: tiles.generation(),
                                 ids: req_ids,
                                 overflowed,
                             }
                         } else {
                             let dec_ids: Vec<i64> = tiles
-                                .entries
                                 .iter()
                                 .filter(|(_, t)| matches!(t.state, TileState::Decoding { .. }))
                                 .take(2)
                                 .map(|(&id, _)| id)
                                 .collect();
                             TileEvent::DecodeRejected {
-                                generation: tiles.generation,
+                                generation: tiles.generation(),
                                 ids: dec_ids,
                             }
                         };
@@ -366,9 +356,9 @@ fn run_property_suite(vary_target_px: bool) {
                     }
                     10 => {
                         // 6. Stale generation answer changes nothing.
-                        let stale_gen = tiles.generation + 1 + (rng.range(3) as u64);
-                        let before_reserved = tiles.reserved;
-                        let before_len = tiles.entries.len();
+                        let stale_gen = tiles.generation() + 1 + (rng.range(3) as u64);
+                        let before_reserved = tiles.reserved();
+                        let before_len = tiles.len();
                         let before_wake = tiles.next_wake();
                         let any_id = (rng.range(200) as i64) + 1;
                         let stale_fx = check_step(
@@ -382,20 +372,19 @@ fn run_property_suite(vary_target_px: bool) {
                             &mut oracle,
                         );
                         assert!(stale_fx.is_empty(), "stale generation must emit nothing: {stale_fx:?}");
-                        assert_eq!(tiles.entries.len(), before_len);
-                        assert_eq!(tiles.reserved, before_reserved);
+                        assert_eq!(tiles.len(), before_len);
+                        assert_eq!(tiles.reserved(), before_reserved);
                         assert_eq!(tiles.next_wake(), before_wake);
                     }
                     _ => {
                         let req_ids: Vec<i64> = tiles
-                            .entries
                             .iter()
                             .filter(|(_, t)| matches!(t.state, TileState::Requested { .. }))
                             .take(3)
                             .map(|(&id, _)| id)
                             .collect();
                         if !req_ids.is_empty() {
-                            let generation = tiles.generation;
+                            let generation = tiles.generation();
                             check_step(
                                 &mut tiles,
                                 now,
@@ -412,10 +401,9 @@ fn run_property_suite(vary_target_px: bool) {
 
             // 8. Quiescence: deliver all pending work and fire all backoff timers.
             for _ in 0..2_000 {
-                let generation = tiles.generation;
+                let generation = tiles.generation();
                 let target_px = oracle.target_px.max(1);
                 let req: Option<i64> = tiles
-                    .entries
                     .iter()
                     .find(|(_, t)| matches!(t.state, TileState::Requested { .. }))
                     .map(|(&id, _)| id);
@@ -433,7 +421,6 @@ fn run_property_suite(vary_target_px: bool) {
                     continue;
                 }
                 let dec: Option<i64> = tiles
-                    .entries
                     .iter()
                     .find(|(_, t)| matches!(t.state, TileState::Decoding { .. }))
                     .map(|(&id, _)| id);
@@ -468,10 +455,7 @@ fn run_property_suite(vary_target_px: bool) {
                 );
             }
             assert!(
-                !tiles
-                    .entries
-                    .values()
-                    .any(|t| matches!(t.state, TileState::Backoff { .. })),
+                !tiles.iter().any(|(_, t)| matches!(t.state, TileState::Backoff { .. })),
                 "backoff tile left at quiescence"
             );
             assert!(tiles.next_wake().is_none());
@@ -502,7 +486,7 @@ fn scenario_n_scrolls_with_delayed_answers_never_fails_and_preserves_attempt() {
         );
         let mut now = 0.0f64;
         for expected in 1u8..=2 {
-            let cur_gen = tiles.generation;
+            let cur_gen = tiles.generation();
             let ev = if source == Source::Engine {
                 TileEvent::Overloaded {
                     generation: cur_gen,
@@ -534,7 +518,7 @@ fn scenario_n_scrolls_with_delayed_answers_never_fails_and_preserves_attempt() {
                     target_px: 128,
                 },
             );
-            let cur_gen = tiles.generation;
+            let cur_gen = tiles.generation();
             assert_eq!(cur_gen, scroll as u64);
             let re_requested = fx.iter().any(|e| match e {
                 TileEffect::RequestThumbnails { generation, ids } => *generation == cur_gen && ids.contains(&10),
@@ -576,7 +560,7 @@ fn scenario_n_scrolls_with_delayed_answers_never_fails_and_preserves_attempt() {
                 )
                 .is_empty()
         );
-        let final_gen = tiles.generation;
+        let final_gen = tiles.generation();
         for &id in &visible {
             if source == Source::Engine {
                 tiles.step(
