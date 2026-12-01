@@ -2,6 +2,10 @@
 # Keys checked against that schema (2026-12-01).
 # vendor/ente is unmodified upstream Ente (vendor/ente/VENDOR.md); review it upstream.
 reviews:
+  auto_review:
+    # CodeRabbit is a required check: an auto-paused review would block merges. Agents push
+    # once per pre-PR pass, so unpaused incremental reviews stay within the rate limit.
+    auto_pause_after_reviewed_commits: 0
   path_filters:
     - "!vendor/**"
     - "!**/Cargo.lock"
@@ -13,8 +17,19 @@ reviews:
         phased behaviour is an explicit State/Event/Effect state machine, idle draws no
         frames, caches are bounded, UI callbacks never block, every lint suppression has a
         `// reason:` comment, and user-visible behaviour cites the Electron source it matches.
+        Before raising a finding, check docs/garden/decisions.md: an unchanged instance of a settled
+        product rule, tracked follow-up issue or intentional parity difference is not a finding
+        (reply with the entry or issue); a change that worsens, widens or newly depends on one is. Code outside this PR's diff goes to an issue, not this PR.
+    - path: "docs/**/*.md"
+      instructions: >-
+        Design docs are checked for: a total transition table (every state x event handled or
+        explicitly ignored), attempt ids on every async answer, secrets never in Debug/Clone
+        events, and claims about the official app cited to a file. Unchanged instances of settled
+        decisions in docs/garden/decisions.md are not findings; making one worse is.
 knowledge_base:
   code_guidelines:
     filePatterns:
       - "AGENTS.md"
       - "ARCHITECTURE.md"
+      - files: "docs/garden/decisions.md, docs/garden/review-checklist.md"
+        applyTo: "**"

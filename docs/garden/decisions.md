@@ -1,0 +1,48 @@
+# Settled decisions
+
+Review bots (CodeRabbit, Greptile, Codex) and reviewers read this file. Each entry was decided with
+evidence on a PR; don't re-raise it as a finding. To challenge one, show new evidence; otherwise a
+finding that repeats an entry here is answered with a link to it. Authors add an entry whenever they
+rebut a finding with evidence, so the next push doesn't get the same finding again.
+
+## Product rules
+
+- **Visible thumbnails are always sharp.** The decoded-pixel target (48 MiB active, PLAN D6) bounds
+  the prefetch ring, not the visible set: the visible set is bounded by window pixel area and an entry
+  cap and may exceed 48 MiB on large, high-density windows. At rest, only visible tiles are held.
+  Not a defect. *(docs/design/thumbnails.md; #4)* Capping the visible set on 5K screens is tracked in
+  #10.
+- **Idle is zero frames** and zero periodic work (AGENTS.md "Performance").
+
+## Known follow-ups (tracked; out of scope for other PRs)
+
+| Issue | Topic |
+|---|---|
+| #10 | Cap visible decoded bytes on high-DPI/5K screens |
+| #11 | Sign-out and retry actions in the desktop shell (S3) |
+| #13 | Scrubber parity: year ticks, month pill, keyboard seeking |
+| #14 | Scrubber drag desyncs if the window resizes mid-drag |
+| #16 | Prune tiles as soon as a sync commit makes them ineligible (stale tiles after a partial sync failure) |
+| #17 | Keep fetched payloads when the decode pool is full (re-fetch under decoder saturation) |
+| #18 | Cancel thumbnails by id set, not by global generation (visible downloads restart on Rest) |
+
+A finding about an unchanged instance of one of these gets a reply linking the issue; don't fix it in
+an unrelated PR. A change that makes one worse (e.g. raises the visible-set bytes behind #10) or adds
+new code relying on it **is** a finding.
+
+## Intentional differences from the official app
+
+Recorded with evidence in [docs/parity/ledger.md](../parity/ledger.md). Current auth-flow ones
+(docs/design/auth.md §8):
+
+- No sign-up in S3: link out to the web app.
+- No custom-server field in S3 (the official app hides it behind a developer dialog); deferred to the
+  settings slice.
+- Resend code and code submission are mutually exclusive (the official app allows Verify during a
+  resend); simpler machine, no user-visible loss.
+- Post-recovery key re-encryption deferred.
+
+## Review scope
+
+- `vendor/ente/**` is unmodified upstream code (vendor/ente/VENDOR.md); review it upstream.
+- Findings about code outside a PR's diff go to an issue, not into that PR (review-checklist #21).
