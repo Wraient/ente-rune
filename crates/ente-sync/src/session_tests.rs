@@ -509,6 +509,16 @@ fn newer_unrestorable_record_does_not_hide_older_session() -> Result<()> {
 }
 
 #[test]
+fn undecodable_fallback_does_not_hide_keyring_session() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = mock_vault(dir.path());
+    vault.entry.as_ref().unwrap().set_password(&saved(6, 6)?)?;
+    fs::write(&vault.fallback, b"\xff\xfe not utf-8")?;
+    assert_eq!(vault.load()?.unwrap().user_id, 6);
+    Ok(())
+}
+
+#[test]
 fn utf8_identity_is_unchanged_and_other_paths_never_collide() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let profile = dir.path().join("profile");

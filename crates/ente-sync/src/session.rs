@@ -183,7 +183,18 @@ impl Vault {
                 }
             }
         };
-        let fallback = self.read_fallback()?.and_then(|text| parse(text, "fallback file"));
+        // Each backend is read on its own: an unreadable fallback file (invalid UTF-8,
+        // permissions) never hides a usable keyring session. Only the fact that it could
+        // not be read is logged, never its contents.
+        let mut fallback_unreadable = false;
+        let fallback = match self.read_fallback() {
+            Ok(text) => text.and_then(|t| parse(t, "fallback file")),
+            Err(e) => {
+                log::warn!("ignoring unreadable fallback session file: {e:#}");
+                fallback_unreadable = true;
+                None
+            }
+        };
         let keyring = match &self.entry {
             Some(entry) => match entry.get_password() {
                 Ok(value) => parse(value, "OS keyring"),
@@ -195,7 +206,7 @@ impl Vault {
             },
             None => None,
         };
-        if damaged && keyring.is_none() && fallback.is_none() {
+        if (damaged || fallback_unreadable) && keyring.is_none() && fallback.is_none() {
             bail!("invalid saved session");
         }
         Ok((keyring, fallback))
