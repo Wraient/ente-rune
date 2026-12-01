@@ -609,6 +609,10 @@ mod tests {
                         &p,
                         |h: &SyncHarness| &h.gallery,
                         |h: &mut SyncHarness| &mut h.gallery,
+                        scrubber::Overlays {
+                            scrubber: false,
+                            back_to_top: false,
+                        },
                     )
                 },
             )
