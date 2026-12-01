@@ -448,3 +448,289 @@ fn window_cancel_past_max_pending_preserves_attempt_as_backoff() {
         tiles.get(&300).map(|t| t.state)
     );
 }
+
+#[test]
+fn scenario_n_scrolls_with_delayed_answers_never_fails_and_preserves_attempt() {
+    for &source in &[Source::Engine, Source::Fixture] {
+        let mut tiles = Tiles::new(source);
+        let visible: Vec<i64> = (1..=20).collect();
+        tiles.step(
+            0.0,
+            TileEvent::Viewport {
+                visible: visible.clone(),
+                ring: (1000..=1030).collect(),
+                target_px: 128,
+            },
+        );
+        let mut now = 0.0f64;
+        for expected in 1u8..=2 {
+            let cur_gen = tiles.generation();
+            let ev = if source == Source::Engine {
+                TileEvent::Overloaded {
+                    generation: cur_gen,
+                    ids: vec![10],
+                    overflowed: false,
+                }
+            } else {
+                TileEvent::DecodeRejected {
+                    generation: cur_gen,
+                    ids: vec![10],
+                }
+            };
+            tiles.step(now, ev);
+            now = tiles.next_wake().expect("tile 10 in backoff");
+            tiles.step(now, TileEvent::Wake);
+            let got = match tiles.get(&10).expect("tile 10").state {
+                TileState::Requested { attempt, .. } | TileState::Decoding { attempt, .. } => attempt,
+                other => panic!("expected in-flight after wake, got {other:?}"),
+            };
+            assert_eq!(got, expected);
+        }
+        for scroll in 1i64..=25 {
+            now += 0.016;
+            let fx = tiles.step(
+                now,
+                TileEvent::Viewport {
+                    visible: visible.clone(),
+                    ring: (1000 + scroll..1030 + scroll).collect(),
+                    target_px: 128,
+                },
+            );
+            let cur_gen = tiles.generation();
+            assert_eq!(cur_gen, scroll as u64);
+            let re_requested = fx.iter().any(|e| match e {
+                TileEffect::RequestThumbnails { generation, ids } => *generation == cur_gen && ids.contains(&10),
+                TileEffect::Decode(j) => j.generation == cur_gen && j.id == 10,
+                _ => false,
+            });
+            assert!(
+                re_requested,
+                "scroll {scroll} must re-request tile 10 under gen {cur_gen}"
+            );
+            for &id in &visible {
+                let want = if id == 10 { 2 } else { 0 };
+                match tiles.get(&id).expect("visible").state {
+                    TileState::Requested {
+                        generation, attempt, ..
+                    }
+                    | TileState::Decoding {
+                        generation, attempt, ..
+                    } => {
+                        assert_eq!(
+                            (generation, attempt),
+                            (cur_gen, want),
+                            "tile {id} drifted on scroll {scroll}"
+                        );
+                    }
+                    other => panic!("scroll {scroll} left visible tile {id} in {other:?}"),
+                }
+            }
+        }
+        assert!(
+            tiles
+                .step(
+                    now,
+                    TileEvent::Decoded {
+                        id: 1,
+                        generation: 1,
+                        result: Ok(rgba(128))
+                    }
+                )
+                .is_empty()
+        );
+        let final_gen = tiles.generation();
+        for &id in &visible {
+            if source == Source::Engine {
+                tiles.step(
+                    now,
+                    TileEvent::ThumbReady {
+                        id,
+                        generation: final_gen,
+                        jpeg: vec![1],
+                    },
+                );
+            }
+            tiles.step(
+                now,
+                TileEvent::Decoded {
+                    id,
+                    generation: final_gen,
+                    result: Ok(rgba(128)),
+                },
+            );
+            assert!(matches!(tiles.get(&id).map(|t| t.state), Some(TileState::Ready { .. })));
+        }
+    }
+}
+
+#[test]
+fn synced_reload_resets_visible_failed_only_and_keeps_ring_failed() {
+    let mut tiles = Tiles::new(Source::Engine);
+    let visible = vec![1];
+    let ring = vec![2];
+    tiles.step(
+        0.0,
+        TileEvent::Viewport {
+            visible: visible.clone(),
+            ring: ring.clone(),
+            target_px: 64,
+        },
+    );
+    let mut now = 0.0f64;
+    for _ in 0..=crate::tiles::MAX_ATTEMPTS {
+        let generation = tiles.generation();
+        tiles.step(
+            now,
+            TileEvent::RequestFailed {
+                generation,
+                ids: vec![1, 2],
+            },
+        );
+        if let Some(due) = tiles.next_wake() {
+            now = due;
+            tiles.step(now, TileEvent::Wake);
+        }
+    }
+    assert_eq!(tiles.get(&1).map(|t| t.state), Some(TileState::Failed));
+    assert_eq!(tiles.get(&2).map(|t| t.state), Some(TileState::Failed));
+
+    let fx = tiles.step(
+        now + 0.1,
+        TileEvent::TimelineViewport {
+            visible,
+            ring,
+            target_px: 64,
+            clear_failed: true,
+        },
+    );
+    let requested: Vec<i64> = fx
+        .iter()
+        .flat_map(|e| match e {
+            TileEffect::RequestThumbnails { ids, .. } => ids.clone(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(requested, vec![1], "only visible Failed tile may restart");
+    assert_eq!(
+        tiles.get(&1).map(|t| t.state),
+        Some(TileState::Requested {
+            generation: tiles.generation(),
+            attempt: 0,
+            bytes: 64 * 64 * 4,
+        }),
+        "visible Failed tile must restart at attempt 0"
+    );
+    assert_eq!(
+        tiles.get(&2).map(|t| t.state),
+        Some(TileState::Failed),
+        "ring Failed tile must stay Failed across synced reload"
+    );
+}
+
+#[test]
+fn retain_resets_visible_failed_only_and_keeps_ring_failed() {
+    let mut tiles = Tiles::new(Source::Engine);
+    tiles.step(
+        0.0,
+        TileEvent::Viewport {
+            visible: vec![1],
+            ring: vec![2],
+            target_px: 64,
+        },
+    );
+    let generation = tiles.generation();
+    tiles.step(0.0, TileEvent::ThumbFailed { id: 1, generation });
+    tiles.step(0.0, TileEvent::ThumbFailed { id: 2, generation });
+    assert_eq!(tiles.get(&1).map(|t| t.state), Some(TileState::Failed));
+    assert_eq!(tiles.get(&2).map(|t| t.state), Some(TileState::Failed));
+
+    let present: std::collections::HashSet<i64> = [1, 2].into_iter().collect();
+    let fx = tiles.step(
+        0.1,
+        TileEvent::Retain {
+            present,
+            clear_failed: true,
+        },
+    );
+    let requested: Vec<i64> = fx
+        .iter()
+        .flat_map(|e| match e {
+            TileEffect::RequestThumbnails { ids, .. } => ids.clone(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(requested, vec![1]);
+    assert!(matches!(
+        tiles.get(&1).map(|t| t.state),
+        Some(TileState::Requested { attempt: 0, .. })
+    ));
+    assert_eq!(tiles.get(&2).map(|t| t.state), Some(TileState::Failed));
+}
+
+#[test]
+fn synced_reload_at_rest_stays_resting_and_skips_ring_prefetch() {
+    for &source in &[Source::Engine, Source::Fixture] {
+        for &clear_failed in &[false, true] {
+            let mut tiles = Tiles::new(source);
+            tiles.step(
+                0.0,
+                TileEvent::Viewport {
+                    visible: vec![1, 2],
+                    ring: vec![10, 11],
+                    target_px: 64,
+                },
+            );
+            let generation = tiles.generation();
+            for id in [1, 2] {
+                if source == Source::Engine {
+                    tiles.step(
+                        0.01,
+                        TileEvent::ThumbReady {
+                            id,
+                            generation,
+                            jpeg: vec![1],
+                        },
+                    );
+                }
+                tiles.step(
+                    0.02,
+                    TileEvent::Decoded {
+                        id,
+                        generation,
+                        result: Ok(rgba(64)),
+                    },
+                );
+            }
+            tiles.step(0.03, TileEvent::Rest);
+            assert!(tiles.get(&10).is_none());
+
+            let fx = tiles.step(
+                0.04,
+                TileEvent::TimelineViewport {
+                    visible: vec![1, 2, 3],
+                    ring: vec![10, 11, 12],
+                    target_px: 64,
+                    clear_failed,
+                },
+            );
+            let mut requested_or_decoded = Vec::new();
+            for effect in &fx {
+                match effect {
+                    TileEffect::RequestThumbnails { ids, .. } => requested_or_decoded.extend(ids.iter().copied()),
+                    TileEffect::Decode(job) => requested_or_decoded.push(job.id),
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                requested_or_decoded,
+                vec![3],
+                "synced reload at rest ({source:?}, clear_failed={clear_failed}) must admit only visible tile 3, not ring"
+            );
+            assert_eq!(tiles.window, vec![1, 2, 3]);
+            assert!(tiles.get(&10).is_none());
+            assert!(tiles.get(&11).is_none());
+            assert!(tiles.get(&12).is_none());
+            assert!(tiles.reserved() <= 3 * 64 * 64 * 4);
+        }
+    }
+}

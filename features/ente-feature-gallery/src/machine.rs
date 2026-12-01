@@ -346,10 +346,14 @@ fn step_tiles(m: &mut Model, event: TileEvent, fx: &mut Vec<GalleryEffect>) {
 }
 
 fn refresh_viewport(m: &mut Model, fx: &mut Vec<GalleryEffect>) {
-    let _ = refresh_viewport_reconciling(m, false, fx);
+    let _ = step_measured_viewport(m, None, fx);
 }
 
-fn refresh_viewport_reconciling(m: &mut Model, clear_failed: bool, fx: &mut Vec<GalleryEffect>) -> bool {
+fn reconcile_timeline_viewport(m: &mut Model, clear_failed: bool, fx: &mut Vec<GalleryEffect>) -> bool {
+    step_measured_viewport(m, Some(clear_failed), fx)
+}
+
+fn step_measured_viewport(m: &mut Model, timeline_clear_failed: Option<bool>, fx: &mut Vec<GalleryEffect>) -> bool {
     if matches!(m.feed, FeedState::DecoderUnavailable(_)) {
         return false;
     }
@@ -358,24 +362,20 @@ fn refresh_viewport_reconciling(m: &mut Model, clear_failed: bool, fx: &mut Vec<
     };
     let target_px = l.target_px;
     let (visible_ids, ring) = tiles::candidates(&l.rows, &m.items, visible, m.scroll_dir, target_px);
-    step_tiles(
-        m,
-        if clear_failed {
-            TileEvent::TimelineViewport {
-                visible: visible_ids,
-                ring,
-                target_px,
-                clear_failed: true,
-            }
-        } else {
-            TileEvent::Viewport {
-                visible: visible_ids,
-                ring,
-                target_px,
-            }
+    let event = match timeline_clear_failed {
+        Some(clear_failed) => TileEvent::TimelineViewport {
+            visible: visible_ids,
+            ring,
+            target_px,
+            clear_failed,
         },
-        fx,
-    );
+        None => TileEvent::Viewport {
+            visible: visible_ids,
+            ring,
+            target_px,
+        },
+    };
+    step_tiles(m, event, fx);
     true
 }
 

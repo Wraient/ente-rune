@@ -124,15 +124,59 @@ fn check_step(tiles: &mut Tiles, now: f64, event: TileEvent, oracle: &mut TestOr
     if let TileEvent::ThumbReady { id, generation, .. } = &event {
         was_thumb_ready = Some((*id, *generation));
     }
-    let res_changed = matches!(&event, TileEvent::Viewport { target_px, .. } if pre_px > 0 && *target_px != pre_px);
+    let res_changed = matches!(
+        &event,
+        TileEvent::Viewport { target_px, .. } | TileEvent::TimelineViewport { target_px, .. }
+        if pre_px > 0 && *target_px != pre_px
+    );
+    let mut cleared = false;
+    let mut pre_visible_failed = Vec::new();
+    let mut pre_ring_failed = Vec::new();
     match &event {
         TileEvent::Viewport { visible, target_px, .. } => {
             oracle.visible = visible.iter().copied().take(MAX_ENTRIES).collect();
             oracle.target_px = (*target_px).max(1);
             oracle.after_rest = false;
         }
+        TileEvent::TimelineViewport {
+            visible,
+            target_px,
+            clear_failed,
+            ..
+        } => {
+            oracle.visible = visible.iter().copied().take(MAX_ENTRIES).collect();
+            oracle.target_px = (*target_px).max(1);
+            if *clear_failed && !res_changed {
+                for (&id, tile) in tiles.iter() {
+                    if tile.state == TileState::Failed {
+                        if oracle.visible.contains(&id) {
+                            pre_visible_failed.push(id);
+                        } else {
+                            pre_ring_failed.push(id);
+                        }
+                    }
+                }
+            }
+        }
         TileEvent::Rest => oracle.after_rest = true,
-        TileEvent::Clear => oracle.visible.clear(),
+        TileEvent::Retain { present, clear_failed } => {
+            oracle.visible.retain(|id| present.contains(id));
+            if *clear_failed {
+                for (&id, tile) in tiles.iter() {
+                    if present.contains(&id) && tile.state == TileState::Failed {
+                        if oracle.visible.contains(&id) {
+                            pre_visible_failed.push(id);
+                        } else {
+                            pre_ring_failed.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        TileEvent::Clear => {
+            oracle.visible.clear();
+            cleared = true;
+        }
         _ => {}
     }
 
@@ -141,11 +185,32 @@ fn check_step(tiles: &mut Tiles, now: f64, event: TileEvent, oracle: &mut TestOr
         _ => Vec::new(),
     };
     let fx = tiles.step(now, event);
-    if res_changed {
+    if cleared || res_changed {
         oracle.stays.clear();
         oracle.cancels.clear();
         oracle.defers.clear();
         oracle.attempts.clear();
+    } else {
+        for &id in &pre_visible_failed {
+            oracle.stays.remove(&id);
+            oracle.cancels.remove(&id);
+            oracle.defers.remove(&id);
+            oracle.attempts.remove(&id);
+        }
+        for id in pre_ring_failed {
+            if tiles.window.contains(&id) {
+                assert_eq!(
+                    tiles.get(&id).map(|t| t.state),
+                    Some(TileState::Failed),
+                    "ring Failed tile {id} must stay Failed across reload/retain"
+                );
+            }
+        }
+    }
+    if cleared {
+        assert!(tiles.is_empty() && tiles.window.is_empty());
+        assert_eq!(tiles.reserved(), 0);
+        assert!(tiles.next_wake().is_none());
     }
     for id in decode_full_ids {
         if matches!(pre_in_flight.get(&id), Some(TileState::Decoding { .. }))
@@ -261,6 +326,38 @@ fn check_step(tiles: &mut Tiles, now: f64, event: TileEvent, oracle: &mut TestOr
     fx
 }
 
+fn random_window(
+    rng: &mut Rng,
+    large_seed: bool,
+    vary_target_px: bool,
+    keep_px: Option<u32>,
+    near_start: Option<i64>,
+    base_px: u32,
+) -> (Vec<i64>, Vec<i64>, u32) {
+    let target_px = if let Some(px) = keep_px.filter(|_| rng.range(2) == 0) {
+        px
+    } else if vary_target_px {
+        [64u32, 128, 192, 256][rng.range(4)]
+    } else {
+        base_px
+    };
+    let start = match near_start {
+        Some(prev) => (prev + (rng.range(7) as i64) - 3).max(1),
+        None => (rng.range(200) as i64) + 1,
+    };
+    let count = if large_seed && rng.range(2) == 0 {
+        (rng.range(341) as i64) + 260
+    } else {
+        (rng.range(36) as i64) + 4
+    };
+    let visible: Vec<i64> = (start..start + count).collect();
+    let ring: Vec<i64> = (1..=60)
+        .flat_map(|d| [start + count + d - 1, start - d])
+        .filter(|&id| id >= 1)
+        .collect();
+    (visible, ring, target_px)
+}
+
 fn run_property_suite(vary_target_px: bool) {
     for &source in &[Source::Engine, Source::Fixture] {
         for seed in 0..48u64 {
@@ -274,25 +371,11 @@ fn run_property_suite(vary_target_px: bool) {
 
             for step_idx in 0..100 {
                 now += 0.02;
-                let choice = rng.range(12);
+                let choice = rng.range(16);
                 match choice {
                     0..=2 => {
-                        let target_px = if vary_target_px {
-                            [64u32, 128, 192, 256][rng.range(4)]
-                        } else {
-                            base_px
-                        };
-                        let start = (rng.range(200) as i64) + 1;
-                        let count = if large_seed && rng.range(2) == 0 {
-                            (rng.range(341) as i64) + 260
-                        } else {
-                            (rng.range(36) as i64) + 4
-                        };
-                        let visible: Vec<i64> = (start..start + count).collect();
-                        let ring: Vec<i64> = (1..=60)
-                            .flat_map(|d| [start + count + d - 1, start - d])
-                            .filter(|&id| id >= 1)
-                            .collect();
+                        let (visible, ring, target_px) =
+                            random_window(&mut rng, large_seed, vary_target_px, None, None, base_px);
                         last_vp = Some((visible.clone(), ring.clone(), target_px));
                         let pre_gen = tiles.generation();
                         check_step(
@@ -499,7 +582,7 @@ fn run_property_suite(vary_target_px: bool) {
                             tiles.iter().map(|(&id, t)| (id, t.state)).collect();
                         assert_eq!(after_states, before_states, "stale generation changed tile state");
                     }
-                    _ => {
+                    11 => {
                         let req_ids: Vec<i64> = tiles
                             .window
                             .iter()
@@ -522,6 +605,47 @@ fn run_property_suite(vary_target_px: bool) {
                                 },
                                 &mut oracle,
                             );
+                        }
+                    }
+                    12..=13 => {
+                        let keep_px = (oracle.target_px > 0).then_some(oracle.target_px);
+                        let near = (!oracle.visible.is_empty() && rng.range(2) == 0)
+                            .then(|| *oracle.visible.iter().min().unwrap_or(&1));
+                        let (visible, ring, target_px) =
+                            random_window(&mut rng, large_seed, vary_target_px, keep_px, near, base_px);
+                        let clear_failed = rng.range(2) == 0;
+                        last_vp = (!oracle.after_rest).then(|| (visible.clone(), ring.clone(), target_px));
+                        check_step(
+                            &mut tiles,
+                            now,
+                            TileEvent::TimelineViewport {
+                                visible,
+                                ring,
+                                target_px,
+                                clear_failed,
+                            },
+                            &mut oracle,
+                        );
+                    }
+                    14 => {
+                        let mut present: HashSet<i64> =
+                            tiles.window.iter().copied().filter(|_| rng.range(4) != 0).collect();
+                        present.insert(601 + (rng.range(10) as i64));
+                        last_vp = None;
+                        check_step(
+                            &mut tiles,
+                            now,
+                            TileEvent::Retain {
+                                present,
+                                clear_failed: rng.range(2) == 0,
+                            },
+                            &mut oracle,
+                        );
+                    }
+                    _ => {
+                        if rng.range(3) == 0 {
+                            last_vp = None;
+                            check_step(&mut tiles, now, TileEvent::Clear, &mut oracle);
                         }
                     }
                 }
@@ -613,120 +737,6 @@ fn run_property_suite(vary_target_px: bool) {
 fn property_tests_over_random_event_sequences_hold_all_8_invariants() {
     run_property_suite(false);
     run_property_suite(true);
-}
-
-#[test]
-fn scenario_n_scrolls_with_delayed_answers_never_fails_and_preserves_attempt() {
-    for &source in &[Source::Engine, Source::Fixture] {
-        let mut tiles = Tiles::new(source);
-        let visible: Vec<i64> = (1..=20).collect();
-        tiles.step(
-            0.0,
-            TileEvent::Viewport {
-                visible: visible.clone(),
-                ring: (1000..=1030).collect(),
-                target_px: 128,
-            },
-        );
-        let mut now = 0.0f64;
-        for expected in 1u8..=2 {
-            let cur_gen = tiles.generation();
-            let ev = if source == Source::Engine {
-                TileEvent::Overloaded {
-                    generation: cur_gen,
-                    ids: vec![10],
-                    overflowed: false,
-                }
-            } else {
-                TileEvent::DecodeRejected {
-                    generation: cur_gen,
-                    ids: vec![10],
-                }
-            };
-            tiles.step(now, ev);
-            now = tiles.next_wake().expect("tile 10 in backoff");
-            tiles.step(now, TileEvent::Wake);
-            let got = match tiles.get(&10).expect("tile 10").state {
-                TileState::Requested { attempt, .. } | TileState::Decoding { attempt, .. } => attempt,
-                other => panic!("expected in-flight after wake, got {other:?}"),
-            };
-            assert_eq!(got, expected);
-        }
-        for scroll in 1i64..=25 {
-            now += 0.016;
-            let fx = tiles.step(
-                now,
-                TileEvent::Viewport {
-                    visible: visible.clone(),
-                    ring: (1000 + scroll..1030 + scroll).collect(),
-                    target_px: 128,
-                },
-            );
-            let cur_gen = tiles.generation();
-            assert_eq!(cur_gen, scroll as u64);
-            let re_requested = fx.iter().any(|e| match e {
-                TileEffect::RequestThumbnails { generation, ids } => *generation == cur_gen && ids.contains(&10),
-                TileEffect::Decode(j) => j.generation == cur_gen && j.id == 10,
-                _ => false,
-            });
-            assert!(
-                re_requested,
-                "scroll {scroll} must re-request tile 10 under gen {cur_gen}"
-            );
-            for &id in &visible {
-                let want = if id == 10 { 2 } else { 0 };
-                match tiles.get(&id).expect("visible").state {
-                    TileState::Requested {
-                        generation, attempt, ..
-                    }
-                    | TileState::Decoding {
-                        generation, attempt, ..
-                    } => {
-                        assert_eq!(
-                            (generation, attempt),
-                            (cur_gen, want),
-                            "tile {id} drifted on scroll {scroll}"
-                        );
-                    }
-                    other => panic!("scroll {scroll} left visible tile {id} in {other:?}"),
-                }
-            }
-        }
-        assert!(
-            tiles
-                .step(
-                    now,
-                    TileEvent::Decoded {
-                        id: 1,
-                        generation: 1,
-                        result: Ok(rgba(128))
-                    }
-                )
-                .is_empty()
-        );
-        let final_gen = tiles.generation();
-        for &id in &visible {
-            if source == Source::Engine {
-                tiles.step(
-                    now,
-                    TileEvent::ThumbReady {
-                        id,
-                        generation: final_gen,
-                        jpeg: vec![1],
-                    },
-                );
-            }
-            tiles.step(
-                now,
-                TileEvent::Decoded {
-                    id,
-                    generation: final_gen,
-                    result: Ok(rgba(128)),
-                },
-            );
-            assert!(matches!(tiles.get(&id).map(|t| t.state), Some(TileState::Ready { .. })));
-        }
-    }
 }
 
 #[test]

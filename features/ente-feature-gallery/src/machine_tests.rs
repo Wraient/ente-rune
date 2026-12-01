@@ -655,3 +655,82 @@ fn synced_reload_does_not_request_failed_tile_that_moved_out_of_window_or_churn_
         })
     ));
 }
+
+#[test]
+fn reloading_timeline_at_rest_does_not_restart_ring_prefetch() {
+    const DAY: i64 = 86_400 * 1_000_000;
+    let mut m = engine_model();
+    step(&mut m, signed_in());
+    // 20 items on one day => date header row 0 + 5 photo rows (items 20..1).
+    let initial: Vec<_> = (1i64..=20).rev().map(|id| file(id, DAY)).collect();
+    step(&mut m, GalleryEvent::Engine(EngineEvent::Timeline(initial)));
+    step(
+        &mut m,
+        GalleryEvent::Resized {
+            width: 600.0,
+            scale: 1.0,
+        },
+    );
+    // Title row 0 + date header row 1 + first photo row 2 are visible; later photo rows are in the ring.
+    step(&mut m, GalleryEvent::VisibleRows(0..3));
+    assert_eq!(
+        m.tiles.window.len(),
+        20,
+        "active window should include all 20 items via ring"
+    );
+
+    step(&mut m, GalleryEvent::Rest);
+    let vis_len = m.tiles.window.len();
+    assert!(
+        vis_len > 0 && vis_len < 20,
+        "rest must keep only visible row ({vis_len})"
+    );
+    // Complete visible tiles so none remain in-flight when an older tile leaves the visible row.
+    let generation = m.tiles.generation();
+    let px = m.tiles.target_px;
+    for id in m.tiles.window.clone() {
+        step(
+            &mut m,
+            GalleryEvent::Engine(EngineEvent::ThumbnailReady {
+                id,
+                generation,
+                jpeg: vec![1],
+            }),
+        );
+        step(
+            &mut m,
+            GalleryEvent::Decoded(Decoded {
+                id,
+                generation,
+                result: Ok(ente_media::Rgba {
+                    width: px,
+                    height: px,
+                    pixels: vec![0; (px as usize) * (px as usize) * 4],
+                }),
+            }),
+        );
+    }
+
+    // Synced timeline reload while at rest must keep ring_cap = 0 and request only new visible tile 21.
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::SyncDone(ente_store::Counts {
+            collections: 1,
+            files: 21,
+            trash: 0,
+        })),
+    );
+    let synced_reload: Vec<_> = (1i64..=21).rev().map(|id| file(id, DAY)).collect();
+    let fx = step(&mut m, GalleryEvent::Engine(EngineEvent::Timeline(synced_reload)));
+    let synced_reqs: Vec<i64> = fx
+        .iter()
+        .filter_map(|e| match e {
+            GalleryEffect::RequestThumbnails { ids, .. } => Some(ids.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(synced_reqs, vec![21]);
+    assert_eq!(m.tiles.window.len(), vis_len);
+}

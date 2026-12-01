@@ -58,7 +58,9 @@ line in the same PR that fixes it: the list only grows from real escapes.
     iteration order feeding a seeded RNG. Fake clock, synchronous executor, bounded step-until-quiescent.
     `scripts/pre-pr.sh` stress-runs changed crates' tests to catch flakes. *(#5 scrubber test)*
 20. **Reaches the edge paths.** Property/scenario inputs large enough to hit caps
-    (`MAX_PENDING`, budgets, queue limits) and the `break`/`continue` branches. *(#4)*
+    (`MAX_PENDING`, budgets, queue limits) and the `break`/`continue` branches. Property generators
+    produce every event variant, especially the ones this PR adds or changes; the oracle models each
+    independently. *(#4, #4 reload/prune)*
 
 ## Scope and hygiene
 

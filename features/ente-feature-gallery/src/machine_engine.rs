@@ -7,7 +7,7 @@ use ente_sync::auth::AuthState;
 use ente_sync::{Event as EngineEvent, Operation};
 
 use super::{
-    FailedPhase, FeedState, GalleryEffect, Model, PAGE, Purpose, TileEvent, refresh_viewport_reconciling, relayout,
+    FailedPhase, FeedState, GalleryEffect, Model, PAGE, Purpose, TileEvent, reconcile_timeline_viewport, relayout,
     step_tiles,
 };
 use crate::Item;
@@ -155,9 +155,10 @@ fn timeline(m: &mut Model, files: Vec<File>, fx: &mut Vec<GalleryEffect>) {
         Purpose::Synced => FeedState::Live,
     };
     relayout(m, fx);
-    // Reconcile pruned items and visible `Failed` entries against the new timeline window before
-    // admitting so evicted failed tiles are not requested and healthy work is not churned.
-    if !refresh_viewport_reconciling(m, purpose == Purpose::Synced, fx) {
+    // Live timeline reloads reconcile on measured layouts via `TimelineViewport` (keeping `Resting`
+    // intact and clearing only visible `Failed` entries when synced) before admitting new requests;
+    // `Retain` is only the unmeasured-layout (or pre-`VisibleRows`, no-entries) fallback.
+    if !reconcile_timeline_viewport(m, purpose == Purpose::Synced, fx) {
         step_tiles(
             m,
             TileEvent::Retain {

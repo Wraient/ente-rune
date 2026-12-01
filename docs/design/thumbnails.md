@@ -56,7 +56,15 @@ Transitions (`step(model, now, event) -> Vec<Effect>`; `now` is passed in):
   any that cannot be admitted immediately (e.g. past `MAX_PENDING`) remain in `entries` as
   `Backoff{attempt, due: now}` so their retry count is never lost (window cancellations are never
   counted as failures).
-- `Retain{present, clear_failed}` / synced `TimelineViewport`: reconcile removed items (`!present`) and stale out-of-window entries (plus visible `Failed` tiles on a synced reload) against the updated timeline window **before** admitting new requests, so failed tiles that leave the window are never re-requested and healthy requests are not churned; if any removed tile was in flight, advance `gen+1` and cancel/requeue remaining in-flight tiles via the same path as a window change.
+- `TimelineViewport{visible, ring, target_px, clear_failed}` (live prune path on a measured layout):
+  reconcile removed items and stale out-of-window entries against the updated timeline window
+  **before** admitting new requests, preserving `Resting` activity (so an idle gallery at rest
+  admits only visible tiles and never restarts ring prefetch) and clearing only still-**visible**
+  `Failed` entries when `clear_failed` is set (ring `Failed` entries stay `Failed`), so failed
+  tiles that leave the window are never re-requested and healthy requests are not churned; if any
+  removed tile was in flight, advance `gen+1` and cancel/requeue remaining in-flight tiles via the
+  same path as a window change. `Retain{present, clear_failed}` only runs as the unmeasured-layout
+  fallback when no measured viewport rows exist yet (before any tile entries are created).
 - `Wake`: clear the armed timer and admit `Backoff` tiles whose `due` time has passed, without
   recomputing the window or needing a scroll.
 - An `Absent` tile in the window waiting for capacity (because `MAX_PENDING` was full) is admitted
@@ -64,7 +72,7 @@ Transitions (`step(model, now, event) -> Vec<Effect>`; `now` is passed in):
 - A `Failed` tile in a static view is terminal while it stays in the window and is not polled again
   until a later scroll moves it out and back into the window (the web app drops the failed promise
   the same way), or a synced timeline reload (`clear_failed: true`) clears still-visible `Failed`
-  entries so they retry at attempt 0 without a scroll.
+  entries (leaving ring `Failed` entries failed) so they retry at attempt 0 without a scroll.
 
 **Admission** — one pass at the end of every `step`: walk the window in priority order (visible
 first) and admit tiles that are Absent, or Backoff with `due ≤ now`, while

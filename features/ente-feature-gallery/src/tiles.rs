@@ -1,7 +1,7 @@
 //! Explicit thumbnail working-set state machine (docs/design/thumbnails.md).
 //!
 //! No entry in `entries` means Absent (not requested in this window). Admission never evicts:
-//! only a window change (`Viewport`, `Rest`, `Retain`, or `Clear`) frees space.
+//! only a window change (`Viewport`, `TimelineViewport`, `Rest`, `Retain` fallback, or `Clear`) frees space.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -131,6 +131,12 @@ pub enum TileEffect {
     Paint { pixels: Pixels, image: Rgba },
     WakeAt(f64),
     Rebuild,
+}
+
+#[derive(Clone, Copy)]
+enum ViewportUpdate {
+    Scroll,
+    Timeline { clear_failed: bool },
 }
 
 pub struct Tiles {
@@ -299,13 +305,19 @@ impl Tiles {
                 visible,
                 ring,
                 target_px,
-            } => self.viewport(visible, ring, target_px, false, &mut fx),
+            } => self.viewport(visible, ring, target_px, ViewportUpdate::Scroll, &mut fx),
             TileEvent::TimelineViewport {
                 visible,
                 ring,
                 target_px,
                 clear_failed,
-            } => self.viewport(visible, ring, target_px, clear_failed, &mut fx),
+            } => self.viewport(
+                visible,
+                ring,
+                target_px,
+                ViewportUpdate::Timeline { clear_failed },
+                &mut fx,
+            ),
             TileEvent::Rest => self.rest(&mut fx),
             TileEvent::Retain { present, clear_failed } => self.retain(&present, clear_failed, &mut fx),
             TileEvent::Wake => {
@@ -380,10 +392,14 @@ impl Tiles {
         visible: Vec<i64>,
         ring: Vec<i64>,
         target_px: u32,
-        clear_failed: bool,
+        update: ViewportUpdate,
         fx: &mut Vec<TileEffect>,
     ) -> HashMap<i64, Tile> {
-        self.activity = Activity::Active;
+        // Only user/layout Viewport wakes an idle gallery back into ring prefetch.
+        if matches!(update, ViewportUpdate::Scroll) {
+            self.activity = Activity::Active;
+        }
+        let clear_failed = matches!(update, ViewportUpdate::Timeline { clear_failed: true });
         let cost = pixel_cost(target_px);
         let mut seen = HashSet::new();
         let mut new_window = Vec::new();
@@ -398,8 +414,12 @@ impl Tiles {
         let visible_count = new_window.len();
         let visible_set = seen.clone();
         let visible_bytes = visible_count.saturating_mul(cost);
-        let ring_cap =
-            (ACTIVE_BYTES.saturating_sub(visible_bytes) / cost).min(ENTRY_BUDGET.saturating_sub(visible_count));
+        let ring_cap = match self.activity {
+            Activity::Active => {
+                (ACTIVE_BYTES.saturating_sub(visible_bytes) / cost).min(ENTRY_BUDGET.saturating_sub(visible_count))
+            }
+            Activity::Resting => 0,
+        };
         let mut ring_added = 0;
         for id in ring {
             if ring_added >= ring_cap {
@@ -419,7 +439,8 @@ impl Tiles {
             self.reserved = 0;
         } else {
             self.entries.retain(|id, tile| {
-                let keep = seen.contains(id) && !(clear_failed && tile.state == TileState::Failed);
+                let keep =
+                    seen.contains(id) && !(clear_failed && visible_set.contains(id) && tile.state == TileState::Failed);
                 if !keep {
                     self.reserved -= tile.state.reserved_bytes();
                     in_flight_left |= tile.state.in_flight();
@@ -460,6 +481,7 @@ impl Tiles {
         }
     }
 
+    /// Prunes entries after a timeline update when layout is unmeasured (no measured viewport yet).
     fn retain(&mut self, present: &HashSet<i64>, clear_failed: bool, fx: &mut Vec<TileEffect>) -> HashMap<i64, Tile> {
         self.window.retain(|id| present.contains(id));
         self.visible.retain(|id| present.contains(id));
@@ -467,7 +489,8 @@ impl Tiles {
         self.visible_bytes = self.visible_count.saturating_mul(self.cost);
         let mut in_flight_left = false;
         self.entries.retain(|id, tile| {
-            let keep = present.contains(id) && !(clear_failed && tile.state == TileState::Failed);
+            let keep =
+                present.contains(id) && !(clear_failed && self.visible.contains(id) && tile.state == TileState::Failed);
             if !keep {
                 self.reserved -= tile.state.reserved_bytes();
                 in_flight_left |= tile.state.in_flight();
