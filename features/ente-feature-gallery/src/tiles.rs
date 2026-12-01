@@ -252,6 +252,33 @@ impl Tiles {
             .reduce(f64::min)
     }
 
+    pub(crate) fn pending_wake(&mut self, now: f64) -> Option<f64> {
+        let Some(due) = self.next_wake() else {
+            self.wake_armed = None;
+            return None;
+        };
+        let in_flight = match self.source {
+            Source::Engine => self
+                .entries
+                .values()
+                .any(|t| matches!(t.state, TileState::Requested { .. })),
+            Source::Fixture => self
+                .entries
+                .values()
+                .any(|t| matches!(t.state, TileState::Decoding { .. })),
+        };
+        if (due > now || !in_flight) && self.wake_armed != Some(due) {
+            self.wake_armed = Some(due);
+            Some(due)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn disarm_wake(&mut self) {
+        self.wake_armed = None;
+    }
+
     fn budget(&self) -> usize {
         match self.activity {
             Activity::Active => ACTIVE_BYTES.max(self.visible_bytes),
@@ -614,16 +641,16 @@ impl Tiles {
         let mut fetch_ids = Vec::new();
         let mut created = false;
         for &id in &self.window {
-            let requeued = requeue.remove(&id);
-            let attempt = if let Some(ref tile) = requeued {
-                match tile.state {
+            let (is_requeued, attempt) = if let Some(tile) = requeue.get(&id) {
+                let attempt = match tile.state {
                     TileState::Requested { attempt, .. } | TileState::Decoding { attempt, .. } => attempt,
                     _ => 0,
-                }
+                };
+                (true, attempt)
             } else {
                 match self.entries.get(&id).map(|t| t.state) {
-                    None => 0,
-                    Some(TileState::Backoff { attempt, due }) if now >= due => attempt,
+                    None => (false, 0),
+                    Some(TileState::Backoff { attempt, due }) if now >= due => (false, attempt),
                     _ => continue,
                 }
             };
@@ -633,6 +660,7 @@ impl Tiles {
             if self.source == Source::Engine && pending_engine >= MAX_PENDING {
                 break;
             }
+            let requeued = if is_requeued { requeue.remove(&id) } else { None };
             let state = match self.source {
                 Source::Engine => {
                     pending_engine += 1;
@@ -675,6 +703,16 @@ impl Tiles {
                 created = true;
             }
         }
+        // Keep unadmitted requeued tiles in `entries` with their preserved attempt count so a
+        // later completion resumes retrying from that attempt rather than resetting to 0.
+        for (id, mut tile) in requeue.drain() {
+            let attempt = match tile.state {
+                TileState::Requested { attempt, .. } | TileState::Decoding { attempt, .. } => attempt,
+                _ => 0,
+            };
+            tile.state = TileState::Backoff { attempt, due: now };
+            self.entries.insert(id, tile);
+        }
         if !fetch_ids.is_empty() {
             fx.push(TileEffect::RequestThumbnails {
                 ids: fetch_ids,
@@ -687,22 +725,7 @@ impl Tiles {
     }
 
     fn emit_timer(&mut self, now: f64, fx: &mut Vec<TileEffect>) {
-        let Some(due) = self.next_wake() else {
-            self.wake_armed = None;
-            return;
-        };
-        let in_flight = match self.source {
-            Source::Engine => self
-                .entries
-                .values()
-                .any(|t| matches!(t.state, TileState::Requested { .. })),
-            Source::Fixture => self
-                .entries
-                .values()
-                .any(|t| matches!(t.state, TileState::Decoding { .. })),
-        };
-        if (due > now || !in_flight) && self.wake_armed != Some(due) {
-            self.wake_armed = Some(due);
+        if let Some(due) = self.pending_wake(now) {
             fx.push(TileEffect::WakeAt(due));
         }
     }

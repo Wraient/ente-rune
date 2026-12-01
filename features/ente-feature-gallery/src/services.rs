@@ -106,7 +106,7 @@ impl Services {
 
     /// Runs `effects`. Returns whether the view must run again, and events for work that could
     /// not be queued.
-    pub fn run(&mut self, effects: Vec<GalleryEffect>, mut tx: Option<&mut Tx>) -> (bool, Vec<GalleryEvent>) {
+    pub fn run(&mut self, effects: Vec<GalleryEffect>, now: f64, mut tx: Option<&mut Tx>) -> (bool, Vec<GalleryEvent>) {
         let mut rebuild = false;
         let mut events = Vec::new();
         for effect in effects {
@@ -176,10 +176,10 @@ impl Services {
                         tx.scroll_key_to(key, 0.0);
                     }
                 }
-                GalleryEffect::Wake => {
-                    if tx.is_none()
-                        && let Some(waker) = &self.waker
-                    {
+                GalleryEffect::WakeAt(due) => {
+                    if let Some(tx) = tx.as_deref_mut() {
+                        tx.wake_after(std::time::Duration::from_secs_f64((due - now).max(0.0)));
+                    } else if let Some(waker) = &self.waker {
                         waker();
                     }
                 }

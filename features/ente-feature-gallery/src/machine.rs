@@ -180,8 +180,8 @@ pub enum GalleryEffect {
     ScrollTo {
         key: String,
     },
-    /// Wake the UI loop so `poll(now, tx)` can schedule or run the next tile timer.
-    Wake,
+    /// Arm the backoff wakeup timer for `due` seconds (or poke the waker when outside `poll`).
+    WakeAt(f64),
     /// The view reads something that changed (rows, feed, a new tile handle).
     Rebuild,
 }
@@ -339,7 +339,7 @@ fn step_tiles(m: &mut Model, event: TileEvent, fx: &mut Vec<GalleryEffect>) {
             TileEffect::Decode(job) => GalleryEffect::Decode(job),
             TileEffect::DecodeGeneration(generation) => GalleryEffect::DecodeGeneration(generation),
             TileEffect::Paint { pixels, image } => GalleryEffect::Paint { pixels, image },
-            TileEffect::WakeAt(_) => GalleryEffect::Wake,
+            TileEffect::WakeAt(due) => GalleryEffect::WakeAt(due),
             TileEffect::Rebuild => GalleryEffect::Rebuild,
         });
     }

@@ -60,7 +60,6 @@ pub struct Stats {
 pub struct Gallery {
     pub model: Model,
     services: Services,
-    last_wake: Option<f64>,
 }
 
 impl Gallery {
@@ -71,7 +70,6 @@ impl Gallery {
         Self {
             model: Model::new(Source::Fixture, calendar, items),
             services: Services::new(),
-            last_wake: None,
         }
     }
 
@@ -80,7 +78,6 @@ impl Gallery {
         Self {
             model: Model::new(Source::Engine, calendar, Vec::new()),
             services: Services::new(),
-            last_wake: None,
         }
     }
 
@@ -99,7 +96,10 @@ impl Gallery {
         let mut queue = vec![event];
         while let Some(event) = queue.pop() {
             let effects = step(&mut self.model, event);
-            let (changed, more) = self.services.run(effects, tx.as_deref_mut());
+            if tx.is_none() && effects.iter().any(|e| matches!(e, machine::GalleryEffect::WakeAt(_))) {
+                self.model.tiles.disarm_wake();
+            }
+            let (changed, more) = self.services.run(effects, self.model.now, tx.as_deref_mut());
             rebuild |= changed;
             queue.extend(more);
         }
@@ -120,13 +120,8 @@ impl Gallery {
         if self.model.jump != JumpState::Idle {
             rebuild |= self.handle(GalleryEvent::Frame, Some(tx));
         }
-        match self.model.tiles.next_wake() {
-            Some(due) if self.last_wake != Some(due) => {
-                tx.wake_after(std::time::Duration::from_secs_f64((due - now).max(0.0)));
-                self.last_wake = Some(due);
-            }
-            None => self.last_wake = None,
-            _ => {}
+        if let Some(due) = self.model.tiles.pending_wake(now) {
+            tx.wake_after(std::time::Duration::from_secs_f64((due - now).max(0.0)));
         }
         rebuild
     }
@@ -429,7 +424,7 @@ mod tests {
                         other => local.push(other),
                     }
                 }
-                let (_, more) = services.run(local, None);
+                let (_, more) = services.run(local, model.now, None);
                 queue.extend(more);
             }
         }

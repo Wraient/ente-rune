@@ -541,3 +541,35 @@ fn timeline_prune_cancels_removed_in_flight_tile_and_advances_generation() {
             .any(|e| matches!(e, GalleryEffect::RequestThumbnails { generation: 1, ids } if ids.contains(&6)))
     );
 }
+
+#[test]
+fn wake_at_effect_preserves_backoff_deadline() {
+    let mut m = engine_model();
+    step(&mut m, signed_in());
+    step(&mut m, GalleryEvent::Engine(EngineEvent::Timeline(vec![file(1, 1)])));
+    step(
+        &mut m,
+        GalleryEvent::Resized {
+            width: 1063.0,
+            scale: 1.0,
+        },
+    );
+    step(&mut m, GalleryEvent::VisibleRows(0..3));
+    m.now = 1.25;
+    let fx = step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::ThumbnailsOverloaded {
+            generation: 0,
+            ids: vec![1],
+            overflowed: false,
+        }),
+    );
+    let due = fx
+        .iter()
+        .find_map(|e| match e {
+            GalleryEffect::WakeAt(due) => Some(*due),
+            _ => None,
+        })
+        .expect("GalleryEffect::WakeAt must keep the deadline");
+    assert!((due - 1.30).abs() < 1e-9);
+}
