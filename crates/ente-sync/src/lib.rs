@@ -100,10 +100,13 @@ pub enum Event {
         message: String,
     },
     /// These requested ids were not queued because 256 thumbnails are already pending;
-    /// nothing is dropped silently. Request them again once earlier ones arrive.
+    /// nothing is dropped silently. Request them again once earlier ones arrive. Undrained
+    /// notices merge into one with unique ids, at most 256; `overflowed` means more were
+    /// rejected than listed, so re-request every thumbnail still wanted.
     ThumbnailsOverloaded {
         generation: u64,
         ids: Vec<i64>,
+        overflowed: bool,
     },
     FullFileReady {
         id: i64,
@@ -153,13 +156,33 @@ impl Events {
         }
         // At most one overload notice is queued: one generation's notices merge, and an older
         // generation's notice is stale (generations only grow; `drain_events` drops it anyway).
-        if let Event::ThumbnailsOverloaded { generation, ids } = &mut event {
+        // Its ids are unique and at most `MAX_PENDING`; past that it only says `overflowed`.
+        if let Event::ThumbnailsOverloaded {
+            generation,
+            ids,
+            overflowed,
+        } = &mut event
+        {
             queue.retain(|e| !matches!(e, Event::ThumbnailsOverloaded { generation: g, .. } if g < generation));
-            if let Some(Event::ThumbnailsOverloaded { ids: queued, .. }) = queue
-                .iter_mut()
-                .find(|e| matches!(e, Event::ThumbnailsOverloaded { .. }))
-            {
-                queued.append(ids);
+            let queued = queue.iter_mut().find_map(|e| match e {
+                Event::ThumbnailsOverloaded { ids, overflowed, .. } => Some((ids, overflowed)),
+                _ => None,
+            });
+            let merged = queued.is_some();
+            let (target, flag) = match queued {
+                Some((queued, flag)) => {
+                    queued.append(ids);
+                    (queued, flag)
+                }
+                None => (ids, overflowed),
+            };
+            let mut seen = std::collections::HashSet::new();
+            target.retain(|id| seen.insert(*id));
+            if target.len() > engine::MAX_PENDING {
+                target.truncate(engine::MAX_PENDING);
+                *flag = true;
+            }
+            if merged {
                 drop(queue);
                 (self.waker)();
                 return;

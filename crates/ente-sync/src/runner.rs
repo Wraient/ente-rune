@@ -396,7 +396,11 @@ impl Runner {
                 // Only `media_finished` has a payload to deliver; it handles this itself.
                 EngineEffect::Deliver(_) => {}
                 EngineEffect::Overloaded { generation, ids } => {
-                    self.events.push(Event::ThumbnailsOverloaded { generation, ids });
+                    self.events.push(Event::ThumbnailsOverloaded {
+                        generation,
+                        ids,
+                        overflowed: false,
+                    });
                 }
                 EngineEffect::TrimCache => {
                     let Some(user_id) = self.scheduler.session().map(|s| s.user_id) else {

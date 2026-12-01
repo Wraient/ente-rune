@@ -211,6 +211,7 @@ fn stale_thumbnail_queued_before_newer_generation_is_not_drained() {
         Event::ThumbnailsOverloaded {
             generation: 1,
             ids: vec![4],
+            overflowed: false,
         },
     ]);
     let drained = drain_current(&mut queue, 2);
@@ -670,6 +671,7 @@ fn full_event_queue_never_evicts_an_answer_to_an_admitted_request() {
         events.push(Event::ThumbnailsOverloaded {
             generation: 1,
             ids: vec![id],
+            overflowed: false,
         });
     }
     for id in 40..63 {
@@ -695,4 +697,37 @@ fn full_event_queue_never_evicts_an_answer_to_an_admitted_request() {
         .collect();
     assert_eq!(overloaded, [40]);
     assert!(queued.len() <= 65);
+}
+
+#[test]
+fn undrained_overload_notices_stay_bounded_and_say_when_they_overflowed() {
+    let events = test_events();
+    let overloaded = |generation, ids: Vec<i64>| Event::ThumbnailsOverloaded {
+        generation,
+        ids,
+        overflowed: false,
+    };
+    events.push(overloaded(1, vec![1, 2]));
+    // A newer generation replaces the stale notice; repeats of one id are listed once.
+    events.push(overloaded(2, vec![3, 3, 4]));
+    events.push(overloaded(2, vec![4, 5]));
+    let notice = |events: &Events| -> Vec<(u64, usize, bool)> {
+        lock(&events.queue)
+            .iter()
+            .filter_map(|e| match e {
+                Event::ThumbnailsOverloaded {
+                    generation,
+                    ids,
+                    overflowed,
+                } => Some((*generation, ids.len(), *overflowed)),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(notice(&events), [(2, 3, false)]);
+    // The UI does not drain while thousands more are rejected: the list stays capped.
+    for chunk in 0..20 {
+        events.push(overloaded(2, (chunk * 300..chunk * 300 + 300).collect()));
+    }
+    assert_eq!(notice(&events), [(2, engine::MAX_PENDING, true)]);
 }

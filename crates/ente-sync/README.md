@@ -22,8 +22,9 @@ sync resumes from the last committed page. Trash envelopes and their cursor are
 persisted separately; a trash browsing UI and decrypted trash metadata are deferred.
 
 At most 256 thumbnails are pending at once; ids that do not fit are returned in one
-`ThumbnailsOverloaded { generation, ids }` event (never dropped silently, memory stays
-bounded), so request them again as earlier ones arrive. Every admitted request of the current generation ends in
+`ThumbnailsOverloaded { generation, ids, overflowed }` event (never dropped silently;
+undrained notices merge into unique ids capped at 256, and `overflowed` then means
+"re-request everything still wanted"), so request them again as earlier ones arrive. Every admitted request of the current generation ends in
 `ThumbnailReady` or `ThumbnailFailed { id, generation, message }` (fetch/decrypt error, or the
 file is no longer visible), so the UI can mark that tile and retry it.
 Higher `priority` runs first. Increment
