@@ -1,5 +1,5 @@
 use crate::CredentialStorage;
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use ente_accounts::AuthenticatedAccount;
 use ente_core::{
     Session, b64,
@@ -25,6 +25,29 @@ struct SavedSession {
     /// newest save wins without trusting the wall clock. Older records lack it (0).
     #[serde(default)]
     generation: u64,
+    /// Hex epoch the record was issued under. A record resumes only under the
+    /// counter's epoch; repairs and upgrades mint a fresh one that kills every
+    /// older record at once. Pre-epoch records lack it (None).
+    #[serde(default)]
+    epoch: Option<String>,
+}
+
+/// Durable save-ordering state, one file per endpoint beside the fallback session.
+#[derive(Serialize, Deserialize)]
+struct CounterFile {
+    epoch: String,
+    generation: u64,
+}
+
+/// Save-ordering state from the counter file.
+enum CounterState {
+    /// Current form: records resume only under this epoch at or above this generation.
+    Intact { epoch: String, generation: u64 },
+    /// No file, or a legacy bare number: pre-epoch layout where records without an
+    /// epoch resume below this generation. The next save upgrades to `Intact`.
+    Legacy { generation: u64 },
+    /// Present but neither form. Load fails closed; the next save repairs it.
+    Corrupt,
 }
 
 pub struct Client {
@@ -52,6 +75,12 @@ pub struct Vault {
 
 fn hex(text: &str) -> String {
     hex_bytes(text.as_bytes())
+}
+
+/// A fresh save-ordering epoch: 16 random bytes hex-encoded. Unpredictable so two
+/// repairs never share one, and unrelated to any record contents.
+fn fresh_epoch() -> String {
+    hex_bytes(&ente_core::crypto::random_bytes(16))
 }
 
 impl Vault {
@@ -90,10 +119,18 @@ impl Vault {
             (None, Some(f)) => candidates.push(f),
             (None, None) => return Ok(None),
         };
+        // A record resumes only under the counter's epoch and at or above its
+        // generation. A repair or upgrade mints a fresh epoch that every older record
+        // mismatches, however many times corruption happens; missing on both sides
+        // (legacy records under a legacy counter) matches only itself.
+        let (counter_epoch, floor) = match self.counter_state()? {
+            CounterState::Intact { epoch, generation } => (Some(epoch), generation),
+            CounterState::Legacy { generation } => (None, generation),
+            CounterState::Corrupt => bail!("saved generation counter is corrupt"),
+        };
         // A newer save may sit in a backend that cannot be read right now: a keyring during an
         // outage, or a fallback file that is now disabled. Never resume below the newest issued
         // generation; signing in again is the safe outcome.
-        let floor = self.issued_generation()?;
         if candidates[0].generation < floor {
             log::warn!("not resuming a saved session older than the newest save");
             return Ok(None);
@@ -101,9 +138,11 @@ impl Vault {
         // A record that cannot be restored (truncated keys, or another endpoint's record
         // copied over this one) never hides an older usable record of the same account;
         // with nothing usable the failure stays loud instead of silently signing out.
-        // Only the newest record's account is ever resumed: a failed newer record must
-        // not resurrect a superseded account from the other backend.
-        let newest_user = candidates[0].user_id;
+        // Only the newest viable record's account is ever resumed: anchoring on the
+        // newest record overall would strand a live record behind a dead-epoch leftover
+        // with a higher generation, while a failed newer record still must not resurrect
+        // a superseded account from the other backend.
+        let newest_user = candidates.iter().find(|s| s.epoch == counter_epoch).map(|s| s.user_id);
         let mut error = None;
         for saved in candidates {
             // Newest-first, so everything after the first record below the floor is older
@@ -111,7 +150,10 @@ impl Vault {
             if saved.generation < floor {
                 break;
             }
-            if saved.user_id != newest_user {
+            if saved.epoch != counter_epoch {
+                continue;
+            }
+            if Some(saved.user_id) != newest_user {
                 continue;
             }
             if saved.origin != self.origin {
@@ -126,11 +168,12 @@ impl Vault {
         Err(error.unwrap_or_else(|| anyhow::anyhow!("invalid saved session")))
     }
 
-    /// Issues the next save generation. The highest issued one is also kept in a
-    /// non-secret counter file, so a keyring that is unreadable right now cannot hold a
-    /// higher generation than the next save. Damaged records count as 0 and never
-    /// block a fresh login from replacing them.
-    fn reserve_generation(&self) -> Result<u64> {
+    /// Issues the next save generation and writes the counter durably before any
+    /// backend can hold it, so a keyring that is unreadable right now cannot hold a
+    /// higher generation than the next save. Returns the epoch the new record must
+    /// carry. Damaged records count as 0 and never block a fresh login from
+    /// replacing them.
+    fn reserve_generation(&self) -> Result<(String, u64)> {
         // Only `generation` is deserialized: serde skips the token and keys without copying
         // them, so the zeroized input stays their only plaintext.
         #[derive(Deserialize)]
@@ -146,43 +189,55 @@ impl Vault {
             .and_then(|e| e.get_password().ok())
             .map(generation);
         let fallback = self.read_fallback().ok().flatten().map(generation);
-        // A corrupt counter is repaired here by jumping far ahead of every generation
-        // ever issued (see REPAIR_FLOOR): the new save outranks even records in a
-        // backend that cannot be read right now, and the jump is written back durably
-        // below. An unreadable counter still fails the save — unlike corrupt contents,
-        // there is nothing trustworthy to repair it from.
-        let issued = match self.read_counter()? {
-            Some(text) => text.trim().parse().unwrap_or(Self::REPAIR_FLOOR),
-            None => 0,
+        let (epoch, next) = match self.counter_state()? {
+            // Keep the epoch and stay above everything issued: the counter participates
+            // so a deleted record never lets the next save reuse its generation.
+            CounterState::Intact { epoch, generation } => {
+                let next = [keyring, fallback, Some(generation)]
+                    .into_iter()
+                    .flatten()
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                (epoch, next)
+            }
+            // Absent, legacy, or corrupt: mint a fresh epoch. Every pre-existing record
+            // mismatches it at load, so the next generation only needs to outrank
+            // readable records — the repair needs no knowledge of backends that cannot
+            // be read right now. An unreadable counter still fails here: unlike
+            // present-but-wrong contents, there is nothing trustworthy to replace it.
+            CounterState::Legacy { .. } | CounterState::Corrupt => {
+                let next = [keyring, fallback].into_iter().flatten().max().unwrap_or(0) + 1;
+                (fresh_epoch(), next)
+            }
         };
-        let next = [keyring, fallback, Some(issued)]
-            .into_iter()
-            .flatten()
-            .max()
-            .unwrap_or(0)
-            + 1;
-        // Durable before the keyring can hold this generation: a counter rolled back by a
-        // power loss would let an older record outrank the newest save.
-        durable_write(&self.counter_path(), next.to_string().as_bytes())?;
-        Ok(next)
+        // Durable before any backend can hold this generation: a counter rolled back by
+        // a power loss would let an older record outrank the newest save.
+        let counter = CounterFile {
+            epoch: epoch.clone(),
+            generation: next,
+        };
+        durable_write(&self.counter_path(), serde_json::to_string(&counter)?.as_bytes())?;
+        Ok((epoch, next))
     }
 
-    /// The highest generation ever reserved. Absent when no save was ever issued here;
-    /// an unreadable or corrupt counter is an error, so a floor that cannot be
-    /// established never silently becomes 0 and resumes a superseded session.
-    fn issued_generation(&self) -> Result<u64> {
-        match self.read_counter()? {
-            None => Ok(0),
-            Some(text) => text.trim().parse().context("saved generation counter is not a number"),
+    /// Save-ordering state from the counter file. I/O failures propagate so a floor
+    /// that cannot be established never silently becomes 0.
+    fn counter_state(&self) -> Result<CounterState> {
+        let Some(text) = self.read_counter()? else {
+            return Ok(CounterState::Legacy { generation: 0 });
+        };
+        if let Ok(counter) = serde_json::from_str::<CounterFile>(&text) {
+            return Ok(CounterState::Intact {
+                epoch: counter.epoch,
+                generation: counter.generation,
+            });
         }
+        if let Ok(generation) = text.trim().parse::<u64>() {
+            return Ok(CounterState::Legacy { generation });
+        }
+        Ok(CounterState::Corrupt)
     }
-
-    /// Floor a repaired counter jumps to. Legitimately issued generations increment by
-    /// one per save from small numbers and so stay far below this forever; every record
-    /// predating the repair is then below the floor and can never resume, even records
-    /// in a backend that was unreadable while the repair was issued. Incrementing by one
-    /// per save from here cannot reach `u64::MAX`.
-    const REPAIR_FLOOR: u64 = 1 << 62;
 
     /// Raw counter contents: None when no save was ever issued here.
     fn read_counter(&self) -> Result<Option<String>> {
@@ -264,6 +319,7 @@ impl Vault {
 
     /// Reports where the session was saved, if anywhere.
     pub fn save(&self, account: &AuthenticatedAccount) -> Result<(Client, CredentialStorage)> {
+        let (epoch, generation) = self.reserve_generation()?;
         let saved = SavedSession {
             origin: self.origin.clone(),
             user_id: account.user_id,
@@ -271,7 +327,8 @@ impl Vault {
             master_key: account.secrets.master_key.clone(),
             secret_key: account.secrets.secret_key.clone(),
             recovery_key: ente_accounts::auth::recovery_key_from_mnemonic_or_hex(&account.recovery_key)?.to_vec(),
-            generation: self.reserve_generation()?,
+            generation,
+            epoch: Some(epoch),
         };
         let text = Zeroizing::new(serde_json::to_string(&saved)?);
         let storage = self.store(&text)?;
@@ -493,6 +550,7 @@ pub(crate) fn test_vault_with_session(data_dir: &Path, origin: &str, user_id: i6
         secret_key: vec![2; 32],
         recovery_key: vec![3; 32],
         generation: 1,
+        epoch: None,
     };
     vault.store(&serde_json::to_string(&saved)?)?;
     Ok(vault)
