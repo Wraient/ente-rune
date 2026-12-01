@@ -76,3 +76,5 @@ line in the same PR that fixes it: the list only grows from real escapes.
     command's status and test the failure path (bad ref, missing dir, signed-out tool). *(#12 pre-pr.sh, #15 pre-push)*
 24. **The loop ran on the commit you push.** `scripts/pre-pr.sh` exited 0 on exactly this HEAD, with a
     clean tree; a fix after the last pass means another pass. *(#4 pushed an 830-line file past guardrails)*
+26. **Scripts don't trust the checkout.** Interpreters run isolated (`python3 -I`) so a module planted
+    in the working tree can't be imported; untrusted paths are arguments, never code. *(#20 ref-src.sh)*
