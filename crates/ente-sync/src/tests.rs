@@ -296,20 +296,9 @@ fn replica_with_file(id: i64) -> Result<Store> {
     Ok(store)
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn cached_thumbnail_of_file_deleted_by_sync_is_not_served() -> Result<()> {
+async fn serve_cached_thumbnail(store: Store) -> Result<Option<Vec<u8>>> {
     let dir = tempfile::tempdir()?;
     session::private_write(&dir.path().join("33.jpg"), b"jpeg")?;
-    let mut store = replica_with_file(33)?;
-    store.apply_files(
-        1,
-        &[ente_store::FileChange {
-            id: 33,
-            file: None,
-            remote_json: "{}".into(),
-        }],
-        3,
-    )?;
     let client = session::Client {
         session: Session::new(
             ApiConfig::new("https://test.invalid".into()),
@@ -324,7 +313,7 @@ async fn cached_thumbnail_of_file_deleted_by_sync_is_not_served() -> Result<()> 
         ),
         production: false,
     };
-    let result = media::thumbnail(
+    media::thumbnail(
         Arc::new(client),
         Arc::new(Mutex::new(store)),
         dir.path().into(),
@@ -332,7 +321,75 @@ async fn cached_thumbnail_of_file_deleted_by_sync_is_not_served() -> Result<()> 
         1,
         Arc::new(AtomicU64::new(1)),
     )
-    .await?;
-    assert!(result.is_none());
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cached_thumbnail_of_file_deleted_by_sync_is_not_served() -> Result<()> {
+    assert!(
+        serve_cached_thumbnail(replica_with_file(33)?)
+            .await?
+            .is_some()
+    );
+    let mut store = replica_with_file(33)?;
+    store.apply_files(
+        1,
+        &[ente_store::FileChange {
+            id: 33,
+            file: None,
+            remote_json: "{}".into(),
+        }],
+        3,
+    )?;
+    assert!(serve_cached_thumbnail(store).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cached_thumbnail_of_file_hidden_or_archived_by_sync_is_not_served() -> Result<()> {
+    let mut hidden = replica_with_file(33)?;
+    let mut file = hidden.timeline(1, 0)?.remove(0);
+    file.visibility = "hidden".into();
+    hidden.apply_files(
+        1,
+        &[ente_store::FileChange {
+            id: 33,
+            file: Some(file),
+            remote_json: "{}".into(),
+        }],
+        3,
+    )?;
+    assert!(serve_cached_thumbnail(hidden).await?.is_none());
+    let mut archived = replica_with_file(33)?;
+    let mut album = archived.collections()?.remove(0);
+    album.visibility = "archived".into();
+    archived.apply_collections(&[(1, Some(album))], 3)?;
+    assert!(serve_cached_thumbnail(archived).await?.is_none());
+    Ok(())
+}
+
+#[test]
+fn replica_of_another_endpoint_or_account_is_wiped_before_use() -> Result<()> {
+    let cache = tempfile::tempdir()?;
+    let thumb = cache.path().join("33.jpg");
+    session::private_write(&thumb, b"jpeg")?;
+    let store = Mutex::new(replica_with_file(33)?);
+    store.lock().unwrap().set_owner("https://a.invalid#7")?;
+    // Same owner: the replica and cache are reused.
+    assert!(!claim_replica(&store, cache.path(), "https://a.invalid#7")?);
+    assert_eq!(store.lock().unwrap().counts()?.files, 1);
+    assert!(thumb.exists());
+    // Another endpoint with the same user id must not see the old replica or cache.
+    assert!(claim_replica(&store, cache.path(), "https://b.invalid#7")?);
+    assert_eq!(store.lock().unwrap().counts()?.files, 0);
+    assert!(!thumb.exists());
+    assert_eq!(
+        store.lock().unwrap().owner()?.as_deref(),
+        Some("https://b.invalid#7")
+    );
+    // A legacy replica without a recorded owner is wiped too.
+    let legacy = Mutex::new(replica_with_file(33)?);
+    assert!(claim_replica(&legacy, cache.path(), "https://b.invalid#7")?);
+    assert_eq!(legacy.lock().unwrap().counts()?.files, 0);
     Ok(())
 }

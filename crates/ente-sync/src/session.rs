@@ -20,9 +20,10 @@ struct SavedSession {
     master_key: Vec<u8>,
     secret_key: Vec<u8>,
     recovery_key: Vec<u8>,
-    /// Milliseconds since the Unix epoch; the newest save wins across backends.
+    /// One more than the newest generation in either backend at save time, so the
+    /// newest save wins without trusting the wall clock. Older records lack it (0).
     #[serde(default)]
-    saved_at: u64,
+    generation: u64,
 }
 
 pub struct Client {
@@ -61,6 +62,34 @@ impl Vault {
     }
 
     pub fn load(&self) -> Result<Option<Client>> {
+        let (keyring, fallback) = self.read_both()?;
+        // Either backend can hold a stale copy after an outage; resume the newest save.
+        // Ties (records without `generation`) keep the old rule: a fallback is only left
+        // beside a keyring entry when it was written after the keyring failed.
+        let saved = match (keyring, fallback) {
+            (Some(k), Some(f)) if f.generation >= k.generation => f,
+            (Some(k), _) => k,
+            (None, Some(f)) => f,
+            (None, None) => return Ok(None),
+        };
+        if saved.origin != self.origin {
+            bail!("session endpoint mismatch");
+        }
+        saved.to_session().map(Some)
+    }
+
+    fn next_generation(&self) -> Result<u64> {
+        let (keyring, fallback) = self.read_both()?;
+        let newest = [keyring, fallback]
+            .iter()
+            .flatten()
+            .map(|s| s.generation)
+            .max()
+            .unwrap_or(0);
+        Ok(newest + 1)
+    }
+
+    fn read_both(&self) -> Result<(Option<SavedSession>, Option<SavedSession>)> {
         let parse = |text: String| -> Result<SavedSession> {
             let text = Zeroizing::new(text);
             serde_json::from_str(&text).context("invalid saved session")
@@ -79,19 +108,7 @@ impl Vault {
             },
             None => None,
         };
-        // Either backend can hold a stale copy after an outage; resume the newest save.
-        // Ties (records without `saved_at`) keep the old rule: a fallback is only left
-        // beside a keyring entry when it was written after the keyring failed.
-        let saved = match (keyring, fallback) {
-            (Some(k), Some(f)) if f.saved_at >= k.saved_at => f,
-            (Some(k), _) => k,
-            (None, Some(f)) => f,
-            (None, None) => return Ok(None),
-        };
-        if saved.origin != self.origin {
-            bail!("session endpoint mismatch");
-        }
-        saved.to_session().map(Some)
+        Ok((keyring, fallback))
     }
 
     fn read_fallback(&self) -> Result<Option<String>> {
@@ -114,9 +131,7 @@ impl Vault {
                 &account.recovery_key,
             )?
             .to_vec(),
-            saved_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_millis() as u64,
+            generation: self.next_generation()?,
         };
         let text = Zeroizing::new(serde_json::to_string(&saved)?);
         let fallback = self.store(&text)?;
@@ -245,7 +260,7 @@ mod tests {
             master_key: vec![1; 32],
             secret_key: vec![2; 32],
             recovery_key: vec![3; 32],
-            saved_at: 0,
+            generation: 0,
         };
         private_write(&vault.fallback, serde_json::to_string(&saved)?.as_bytes())?;
         let loaded = vault.load()?.unwrap();
@@ -273,7 +288,7 @@ mod tests {
         Ok(())
     }
 
-    fn saved(user_id: i64, saved_at: u64) -> Result<String> {
+    fn saved(user_id: i64, generation: u64) -> Result<String> {
         Ok(serde_json::to_string(&SavedSession {
             origin: "https://test.invalid".into(),
             user_id,
@@ -281,7 +296,7 @@ mod tests {
             master_key: vec![1; 32],
             secret_key: vec![2; 32],
             recovery_key: vec![3; 32],
-            saved_at,
+            generation,
         })?)
     }
 
@@ -320,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_sessions_without_saved_at_prefer_the_fallback() -> Result<()> {
+    fn legacy_sessions_without_generation_prefer_the_fallback() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let credential = keyring::mock::MockCredential::default();
         let vault = Vault {
@@ -330,10 +345,10 @@ mod tests {
         };
         let legacy = |user_id: i64| -> Result<String> {
             let mut value: serde_json::Value = serde_json::from_str(&saved(user_id, 0)?)?;
-            value.as_object_mut().unwrap().remove("saved_at");
+            value.as_object_mut().unwrap().remove("generation");
             Ok(value.to_string())
         };
-        // Pre-saved_at code left a fallback beside the keyring only after a keyring outage.
+        // Pre-generation code left a fallback beside the keyring only after a keyring outage.
         vault.entry.as_ref().unwrap().set_password(&legacy(1)?)?;
         private_write(&vault.fallback, legacy(2)?.as_bytes())?;
         assert_eq!(vault.load()?.unwrap().user_id, 2);
@@ -352,6 +367,49 @@ mod tests {
         assert!(!vault.store(&saved(3, 30)?)?);
         // Even if removing the old fallback had failed, it cannot shadow the newer save.
         private_write(&vault.fallback, saved(2, 20)?.as_bytes())?;
+        assert_eq!(vault.load()?.unwrap().user_id, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn clock_step_back_does_not_resume_older_account() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let credential = keyring::mock::MockCredential::default();
+        let vault = Vault {
+            entry: Some(keyring::Entry::new_with_credential(Box::new(credential))),
+            fallback: dir.path().join("session.json"),
+            origin: "https://test.invalid".into(),
+        };
+        // Account 1 was saved by the previous build with a wall-clock stamp far in the
+        // future relative to the next save (the clock later stepped backwards).
+        let mut future: serde_json::Value = serde_json::from_str(&saved(1, 0)?)?;
+        let object = future.as_object_mut().unwrap();
+        object.remove("generation");
+        object.insert("saved_at".into(), u64::MAX.into());
+        vault
+            .entry
+            .as_ref()
+            .unwrap()
+            .set_password(&future.to_string())?;
+        // That real-world record still resumes.
+        assert_eq!(vault.load()?.unwrap().user_id, 1);
+        assert_eq!(vault.next_generation()?, 1);
+        // Keyring outage: account 2 lands in the fallback with a higher generation.
+        let generation = vault.next_generation()?;
+        vault
+            .entry
+            .as_ref()
+            .unwrap()
+            .get_credential()
+            .downcast_ref::<keyring::mock::MockCredential>()
+            .unwrap()
+            .set_error(keyring::Error::PlatformFailure("outage".into()));
+        assert!(vault.store(&saved(2, generation)?)?);
+        assert_eq!(vault.load()?.unwrap().user_id, 2);
+        // Keyring back: the next save outranks both, regardless of any timestamp.
+        let generation = vault.next_generation()?;
+        assert_eq!(generation, 2);
+        assert!(!vault.store(&saved(3, generation)?)?);
         assert_eq!(vault.load()?.unwrap().user_id, 3);
         Ok(())
     }

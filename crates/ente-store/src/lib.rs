@@ -7,6 +7,12 @@ use std::path::Path;
 
 const MIGRATION_1: &str = include_str!("migration_001.sql");
 const MIGRATION_2: &str = include_str!("migration_002.sql");
+const MIGRATION_3: &str = include_str!("migration_003.sql");
+
+/// The one rule for what the user may see: a visible file in at least one visible album.
+const VISIBLE_FILE: &str = "f.visibility='visible' AND EXISTS
+    (SELECT 1 FROM memberships m JOIN collections c ON c.id=m.collection_id
+     WHERE m.file_id=f.id AND c.visibility='visible')";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Collection {
@@ -69,9 +75,14 @@ impl Store {
             0 => {
                 connection.execute_batch(MIGRATION_1)?;
                 connection.execute_batch(MIGRATION_2)?;
+                connection.execute_batch(MIGRATION_3)?;
             }
-            1 => connection.execute_batch(MIGRATION_2)?,
-            2 => (),
+            1 => {
+                connection.execute_batch(MIGRATION_2)?;
+                connection.execute_batch(MIGRATION_3)?;
+            }
+            2 => connection.execute_batch(MIGRATION_3)?,
+            3 => (),
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
         Ok(Self(connection))
@@ -201,13 +212,11 @@ impl Store {
     /// Stable timeline ordering with hidden/archived collections and files excluded.
     pub fn timeline(&self, limit: usize, offset: usize) -> Result<Vec<File>> {
         self.0
-            .prepare(
+            .prepare(&format!(
                 "SELECT f.id,f.title,f.creation_time,f.kind,f.width,f.height,f.visibility
-            FROM files f WHERE f.visibility='visible' AND EXISTS
-            (SELECT 1 FROM memberships m JOIN collections c ON c.id=m.collection_id
-             WHERE m.file_id=f.id AND c.visibility='visible')
-            ORDER BY creation_time DESC,id DESC LIMIT ? OFFSET ?",
-            )?
+            FROM files f WHERE {VISIBLE_FILE}
+            ORDER BY creation_time DESC,id DESC LIMIT ? OFFSET ?"
+            ))?
             .query_map(params![limit as i64, offset as i64], |r| {
                 Ok(File {
                     id: r.get(0)?,
@@ -222,11 +231,29 @@ impl Store {
             .collect()
     }
 
-    pub fn contains(&self, id: i64) -> Result<bool> {
+    /// Whether the timeline may show this file (same predicate as `timeline`).
+    pub fn is_visible(&self, id: i64) -> Result<bool> {
         self.0
-            .query_row("SELECT 1 FROM files WHERE id=?", [id], |_| Ok(()))
+            .query_row(
+                &format!("SELECT 1 FROM files f WHERE f.id=? AND {VISIBLE_FILE}"),
+                [id],
+                |_| Ok(()),
+            )
             .optional()
             .map(|r| r.is_some())
+    }
+
+    /// Endpoint and account this replica was synced for; None for a fresh or legacy replica.
+    pub fn owner(&self) -> Result<Option<String>> {
+        self.0
+            .query_row("SELECT value FROM meta WHERE key='owner'", [], |r| r.get(0))
+            .optional()
+    }
+
+    pub fn set_owner(&self, owner: &str) -> Result<()> {
+        self.0
+            .execute("INSERT OR REPLACE INTO meta VALUES('owner',?)", [owner])?;
+        Ok(())
     }
 
     /// A file's encrypted envelope and the matching collection's encrypted key.
@@ -260,7 +287,8 @@ impl Store {
         let tx = self.0.transaction()?;
         tx.execute_batch(
             "DELETE FROM memberships; DELETE FROM files;
-            DELETE FROM collections; DELETE FROM cursors; DELETE FROM trash;",
+            DELETE FROM collections; DELETE FROM cursors; DELETE FROM trash;
+            DELETE FROM meta;",
         )?;
         tx.commit()?;
         self.0.execute_batch("VACUUM")
@@ -382,13 +410,55 @@ mod tests {
         connection.execute_batch(MIGRATION_1)?;
         let db = Store::from_connection(connection)?;
         let version: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         let plan: String = db.0.query_row(
             "EXPLAIN QUERY PLAN SELECT file_id FROM memberships WHERE collection_id=1",
             [],
             |r| r.get(3),
         )?;
         assert!(plan.contains("memberships_collection"), "{plan}");
+        Ok(())
+    }
+    #[test]
+    fn version_2_replica_keeps_data_and_has_no_owner() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replica.sqlite3");
+        {
+            let connection = Connection::open(&path)?;
+            connection.execute_batch(MIGRATION_1)?;
+            connection.execute_batch(MIGRATION_2)?;
+            connection.execute_batch(
+                "INSERT INTO collections VALUES(1,'Album','album','visible','{}');
+                INSERT INTO cursors VALUES('collections',5);",
+            )?;
+        }
+        let mut db = Store::open(&path)?;
+        let version: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(version, 3);
+        assert_eq!(db.counts()?.collections, 1);
+        assert_eq!(db.owner()?, None);
+        db.set_owner("https://api.ente.io#7")?;
+        drop(db);
+        db = Store::open(&path)?;
+        assert_eq!(db.owner()?.as_deref(), Some("https://api.ente.io#7"));
+        db.clear()?;
+        assert_eq!(db.owner()?, None);
+        Ok(())
+    }
+    #[test]
+    fn hidden_or_archived_file_is_not_visible_outside_timeline() -> Result<()> {
+        let mut db = Store::memory()?;
+        db.apply_collections(&[album(1)], 1)?;
+        let mut hidden = change(2);
+        hidden.file.as_mut().unwrap().visibility = "hidden".into();
+        db.apply_files(1, &[change(1), hidden], 2)?;
+        assert!(db.is_visible(1)?);
+        assert!(!db.is_visible(2)?, "hidden file");
+        let mut archived = album(1);
+        archived.1.as_mut().unwrap().visibility = "archived".into();
+        db.apply_collections(&[archived], 3)?;
+        assert!(!db.is_visible(1)?, "file whose only album is archived");
+        assert!(db.timeline(10, 0)?.is_empty());
         Ok(())
     }
     #[test]

@@ -165,6 +165,7 @@ fn main() -> Result<()> {
     })?;
     let mut got = HashSet::new();
     let mut sizes = Vec::new();
+    let mut latencies = Vec::new();
     while got.len() < 20 {
         if let Event::ThumbnailReady { id, jpeg, .. } = probe.next()? {
             let image = image::load_from_memory(&jpeg).context("thumbnail image decode failed")?;
@@ -176,14 +177,23 @@ fn main() -> Result<()> {
             );
             got.insert(id);
             sizes.push(jpeg.len());
+            latencies.push(thumbs_start.elapsed().as_millis());
         }
     }
+    sizes.sort_unstable();
+    // Latency from the batch request until each thumbnail arrived (8 run concurrently).
+    latencies.sort_unstable();
     println!(
-        "thumbnails: decoded={} min_bytes={} max_bytes={} total_bytes={} elapsed_ms={}",
+        "thumbnails: decoded={} bytes min/median/max={}/{}/{} total_bytes={} \
+         latency_ms min/median/max={}/{}/{} elapsed_ms={}",
         got.len(),
-        sizes.iter().min().unwrap(),
-        sizes.iter().max().unwrap(),
+        sizes[0],
+        sizes[sizes.len() / 2],
+        sizes[sizes.len() - 1],
         sizes.iter().sum::<usize>(),
+        latencies[0],
+        latencies[latencies.len() / 2],
+        latencies[latencies.len() - 1],
         thumbs_start.elapsed().as_millis()
     );
     probe.engine.shutdown()?;

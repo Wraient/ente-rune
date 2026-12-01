@@ -284,6 +284,21 @@ fn clear_local(store: &Mutex<Store>, cache: &Path) -> Result<()> {
     session::private_dir(cache)
 }
 
+fn replica_owner(endpoint: &str, user_id: i64) -> String {
+    format!("{endpoint}#{user_id}")
+}
+
+/// Wipes a replica and thumbnail cache that belong to another endpoint or account (or to
+/// an unknown one, from before owners were recorded) before this session uses them.
+fn claim_replica(store: &Mutex<Store>, cache: &Path, owner: &str) -> Result<bool> {
+    if store.lock().unwrap().owner()?.as_deref() == Some(owner) {
+        return Ok(false);
+    }
+    clear_local(store, cache)?;
+    store.lock().unwrap().set_owner(owner)?;
+    Ok(true)
+}
+
 async fn run(
     config: Config,
     mut commands: mpsc::Receiver<Command>,
@@ -312,6 +327,13 @@ async fn run(
             None
         }
     };
+    if let Some(s) = &session {
+        let owner = replica_owner(&config.endpoint, s.user_id);
+        if let Err(e) = claim_replica(&store, &config.cache_dir, &owner) {
+            events.error("resume replica", e);
+            session = None;
+        }
+    }
     let mut state = if let Some(s) = &session {
         AuthState::SignedIn {
             user_id: s.user_id,
@@ -443,6 +465,11 @@ async fn run(
                                 match saved {
                                     Ok((s, fallback)) => {
                                         let id = s.user_id;
+                                        // Unrecorded owners are wiped on the next start.
+                                        let owner = replica_owner(&config.endpoint, id);
+                                        if let Err(e) = store.lock().unwrap().set_owner(&owner) {
+                                            events.error("record replica owner", e);
+                                        }
                                         session = Some(Arc::new(s));
                                         events.push(Event::SessionStorage {
                                             file_fallback: fallback,
