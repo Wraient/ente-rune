@@ -56,24 +56,25 @@ Transitions (`step(model, now, event) -> Vec<Effect>`; `now` is passed in):
   any that cannot be admitted immediately (e.g. past `MAX_PENDING`) remain in `entries` as
   `Backoff{attempt, due: now}` so their retry count is never lost (window cancellations are never
   counted as failures).
-- `Retain{present, clear_failed}`: prune items removed from the timeline (and `Failed` tiles on a
-  synced reload); if any removed tile was in flight, advance `gen+1` and cancel/requeue remaining
-  in-flight tiles via the same path as a window change.
+- `Retain{present, clear_failed}` / synced `TimelineViewport`: reconcile removed items (`!present`) and stale out-of-window entries (plus visible `Failed` tiles on a synced reload) against the updated timeline window **before** admitting new requests, so failed tiles that leave the window are never re-requested and healthy requests are not churned; if any removed tile was in flight, advance `gen+1` and cancel/requeue remaining in-flight tiles via the same path as a window change.
 - `Wake`: clear the armed timer and admit `Backoff` tiles whose `due` time has passed, without
   recomputing the window or needing a scroll.
 - An `Absent` tile in the window waiting for capacity (because `MAX_PENDING` was full) is admitted
   automatically as completions free capacity, without needing to leave the viewport.
 - A `Failed` tile in a static view is terminal while it stays in the window and is not polled again
   until a later scroll moves it out and back into the window (the web app drops the failed promise
-  the same way), or a synced timeline reload (`Retain{clear_failed: true}`) clears `Failed` entries
-  so they are requested without a scroll.
+  the same way), or a synced timeline reload (`clear_failed: true`) clears still-visible `Failed`
+  entries so they retry at attempt 0 without a scroll.
 
 **Admission** — one pass at the end of every `step`: walk the window in priority order (visible
 first) and admit tiles that are Absent, or Backoff with `due ≤ now`, while
 `reserved + cost ≤ budget(activity)` and `#Requested < MAX_PENDING (256)` on `Engine`. Admission
 reserves `cost` and emits one batched `RequestThumbnails` (or `Decode` on `Fixture`); leftover
-requeued tiles stay in `entries` as `Backoff{attempt, due: now}`. **Admission never evicts**; only
-a window change frees space.
+requeued tiles stay in `entries` as `Backoff{attempt, due: now}`. Within the same `Tiles::step`,
+`ThumbFailed`, `Decoded Err`, overload/reject backoff (`Overloaded`, `RequestFailed`,
+`DecodeRejected`), and `DecodeFull` release their tile's byte reservation without changing the
+window, so `admit` may start waiting work afterward; **admission never evicts** existing entries—only
+a window change or timeline prune drops entries to free space.
 
 **Timer** — one tracker (`wake_armed`), emitting at most one `WakeAt(min due over Backoff tiles)`
 carrying the deadline; none when no tile is in Backoff.
@@ -89,9 +90,10 @@ dropping a stale generation releases them. Results can never exceed the pool's b
 2. `#Requested ≤ MAX_PENDING`.
 3. Every non-Absent tile is in the window.
 4. No request for a tile already Requested or Decoding.
-5. A tile fails at most `MAX_ATTEMPTS` overload/reject retries per stay in the window; generation
-   cancels and pool `Full` backpressure keep `attempt` unchanged and never move a retained tile to
-   `Failed`.
+5. Between explicit resets (leaving the window, a target-size change, or a synced reload clearing a
+   visible `Failed` entry with `clear_failed: true` to restart at attempt 0 without leaving the
+   window), a tile uses at most `MAX_ATTEMPTS` overload/reject retries; generation cancels and pool
+   `Full` backpressure keep `attempt` unchanged and never move a retained tile to `Failed`.
 6. An answer with a stale `gen` (both older-than-current after a cancel and future) changes nothing.
 7. A repeated identical active `Viewport` (with no `Backoff` tile whose `due` time has arrived) emits
    no Request or Decode.

@@ -346,23 +346,37 @@ fn step_tiles(m: &mut Model, event: TileEvent, fx: &mut Vec<GalleryEffect>) {
 }
 
 fn refresh_viewport(m: &mut Model, fx: &mut Vec<GalleryEffect>) {
+    let _ = refresh_viewport_reconciling(m, false, fx);
+}
+
+fn refresh_viewport_reconciling(m: &mut Model, clear_failed: bool, fx: &mut Vec<GalleryEffect>) -> bool {
     if matches!(m.feed, FeedState::DecoderUnavailable(_)) {
-        return;
+        return false;
     }
     let (LayoutState::Measured(l), Some(visible)) = (&m.layout, &m.visible) else {
-        return;
+        return false;
     };
     let target_px = l.target_px;
     let (visible_ids, ring) = tiles::candidates(&l.rows, &m.items, visible, m.scroll_dir, target_px);
     step_tiles(
         m,
-        TileEvent::Viewport {
-            visible: visible_ids,
-            ring,
-            target_px,
+        if clear_failed {
+            TileEvent::TimelineViewport {
+                visible: visible_ids,
+                ring,
+                target_px,
+                clear_failed: true,
+            }
+        } else {
+            TileEvent::Viewport {
+                visible: visible_ids,
+                ring,
+                target_px,
+            }
         },
         fx,
     );
+    true
 }
 
 fn resized(m: &mut Model, width: f32, scale: f32, fx: &mut Vec<GalleryEffect>) {

@@ -573,3 +573,85 @@ fn wake_at_effect_preserves_backoff_deadline() {
         .expect("GalleryEffect::WakeAt must keep the deadline");
     assert!((due - 1.30).abs() < 1e-9);
 }
+
+#[test]
+fn synced_reload_does_not_request_failed_tile_that_moved_out_of_window_or_churn_healthy_requests() {
+    const DAY: i64 = 86_400 * 1_000_000;
+    let mut m = engine_model();
+    step(&mut m, signed_in());
+    let initial: Vec<_> = (3i64..=12).rev().map(|id| file(id, id * DAY)).collect();
+    step(&mut m, GalleryEvent::Engine(EngineEvent::Timeline(initial)));
+    // At width 600, scale 8.0, 10 visible tiles fill 47.3 MiB of the 48 MiB active budget (`ring_cap = 0`).
+    step(
+        &mut m,
+        GalleryEvent::Resized {
+            width: 600.0,
+            scale: 8.0,
+        },
+    );
+    step(&mut m, GalleryEvent::VisibleRows(0..21));
+    assert_eq!(m.tiles.window.len(), 10);
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::ThumbnailFailed {
+            id: 3,
+            generation: 0,
+            message: "missing".into(),
+        }),
+    );
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::ThumbnailFailed {
+            id: 4,
+            generation: 0,
+            message: "transient".into(),
+        }),
+    );
+    assert_eq!(m.tiles.get(&3).map(|t| t.state), Some(TileState::Failed));
+    assert_eq!(m.tiles.get(&4).map(|t| t.state), Some(TileState::Failed));
+
+    // Sync completes and prepends one newer item (13), pushing failed item 3 out of the 10-tile window
+    // while failed item 4 remains visible inside the new window.
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::SyncDone(ente_store::Counts {
+            collections: 1,
+            files: 11,
+            trash: 0,
+        })),
+    );
+    let updated: Vec<_> = (3i64..=13).rev().map(|id| file(id, id * DAY)).collect();
+    let fx = step(&mut m, GalleryEvent::Engine(EngineEvent::Timeline(updated)));
+
+    let requested: Vec<i64> = fx
+        .iter()
+        .filter_map(|e| match e {
+            GalleryEffect::RequestThumbnails { ids, .. } => Some(ids.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(
+        requested,
+        vec![13, 4],
+        "only new tile 13 and still-visible failed tile 4 should request, without requesting evicted tile 3 or re-requesting healthy tiles: {fx:?}"
+    );
+    assert!(
+        !fx.iter().any(|e| matches!(
+            e,
+            GalleryEffect::CancelThumbnails { .. } | GalleryEffect::DecodeGeneration(_)
+        )),
+        "synced reload that evicts only a non-in-flight Failed tile must not churn generations: {fx:?}"
+    );
+    assert_eq!(m.tiles.generation(), 0);
+    assert!(m.tiles.get(&3).is_none());
+    assert!(matches!(
+        m.tiles.get(&12).map(|t| t.state),
+        Some(TileState::Requested {
+            generation: 0,
+            attempt: 0,
+            ..
+        })
+    ));
+}

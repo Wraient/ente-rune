@@ -7,7 +7,8 @@ use ente_sync::auth::AuthState;
 use ente_sync::{Event as EngineEvent, Operation};
 
 use super::{
-    FailedPhase, FeedState, GalleryEffect, Model, PAGE, Purpose, TileEvent, refresh_viewport, relayout, step_tiles,
+    FailedPhase, FeedState, GalleryEffect, Model, PAGE, Purpose, TileEvent, refresh_viewport_reconciling, relayout,
+    step_tiles,
 };
 use crate::Item;
 
@@ -146,16 +147,6 @@ fn timeline(m: &mut Model, files: Vec<File>, fx: &mut Vec<GalleryEffect>) {
         })
         .collect();
     let present: HashSet<i64> = m.items.iter().map(|i| i.id).collect();
-    // Pruning runs inside `Tiles::step` so removed in-flight tiles advance the generation and
-    // cancel upstream/decode work, while a synced reload also clears `Failed` tiles for retry.
-    step_tiles(
-        m,
-        TileEvent::Retain {
-            present,
-            clear_failed: purpose == Purpose::Synced,
-        },
-        fx,
-    );
     m.feed = match purpose {
         Purpose::Cached => {
             fx.push(GalleryEffect::Sync);
@@ -164,5 +155,16 @@ fn timeline(m: &mut Model, files: Vec<File>, fx: &mut Vec<GalleryEffect>) {
         Purpose::Synced => FeedState::Live,
     };
     relayout(m, fx);
-    refresh_viewport(m, fx);
+    // Reconcile pruned items and visible `Failed` entries against the new timeline window before
+    // admitting so evicted failed tiles are not requested and healthy work is not churned.
+    if !refresh_viewport_reconciling(m, purpose == Purpose::Synced, fx) {
+        step_tiles(
+            m,
+            TileEvent::Retain {
+                present,
+                clear_failed: purpose == Purpose::Synced,
+            },
+            fx,
+        );
+    }
 }

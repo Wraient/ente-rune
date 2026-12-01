@@ -113,6 +113,12 @@ pub enum TileEvent {
         present: HashSet<i64>,
         clear_failed: bool,
     },
+    TimelineViewport {
+        visible: Vec<i64>,
+        ring: Vec<i64>,
+        target_px: u32,
+        clear_failed: bool,
+    },
     Clear,
 }
 
@@ -293,7 +299,13 @@ impl Tiles {
                 visible,
                 ring,
                 target_px,
-            } => self.viewport(visible, ring, target_px, &mut fx),
+            } => self.viewport(visible, ring, target_px, false, &mut fx),
+            TileEvent::TimelineViewport {
+                visible,
+                ring,
+                target_px,
+                clear_failed,
+            } => self.viewport(visible, ring, target_px, clear_failed, &mut fx),
             TileEvent::Rest => self.rest(&mut fx),
             TileEvent::Retain { present, clear_failed } => self.retain(&present, clear_failed, &mut fx),
             TileEvent::Wake => {
@@ -368,6 +380,7 @@ impl Tiles {
         visible: Vec<i64>,
         ring: Vec<i64>,
         target_px: u32,
+        clear_failed: bool,
         fx: &mut Vec<TileEffect>,
     ) -> HashMap<i64, Tile> {
         self.activity = Activity::Active;
@@ -406,7 +419,7 @@ impl Tiles {
             self.reserved = 0;
         } else {
             self.entries.retain(|id, tile| {
-                let keep = seen.contains(id);
+                let keep = seen.contains(id) && !(clear_failed && tile.state == TileState::Failed);
                 if !keep {
                     self.reserved -= tile.state.reserved_bytes();
                     in_flight_left |= tile.state.in_flight();
