@@ -723,5 +723,19 @@ mod tests {
                 vec![MidnightEffect::WakeAfter(Duration::from_secs(90_000))],
             )
         );
+        // No readable midnight (DST gap): keep the stored state and arm nothing.
+        assert_eq!(
+            midnight_step(
+                &MidnightState::Unarmed,
+                MidnightEvent::Poll { clock: 200.0 },
+                today,
+                None,
+            ),
+            (MidnightState::Unarmed, Vec::new())
+        );
+        assert_eq!(
+            midnight_step(&armed, MidnightEvent::Power { clock: 200.0 }, today, None,),
+            (armed, Vec::new())
+        );
     }
 }
