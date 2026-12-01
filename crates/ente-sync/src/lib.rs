@@ -15,7 +15,7 @@ use ente_accounts::{
 use ente_store::{Counts, File, Store};
 use std::{
     collections::{HashMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -211,7 +211,8 @@ impl Engine {
         Ok(())
     }
     pub fn drain_events(&self) -> Vec<Event> {
-        let events = self.events.queue.lock().unwrap().drain(..).collect();
+        let current = self.generation.load(Ordering::Acquire);
+        let events = drain_current(&mut self.events.queue.lock().unwrap(), current);
         self.events.drained.notify_one();
         events
     }
@@ -254,6 +255,35 @@ enum Payload {
     Full(PathBuf),
 }
 
+/// Thumbnails queued before a newer generation was requested are never delivered.
+fn drain_current(queue: &mut VecDeque<Event>, generation: u64) -> Vec<Event> {
+    queue
+        .drain(..)
+        .filter(|e| !matches!(e, Event::ThumbnailReady { generation: g, .. } if *g != generation))
+        .collect()
+}
+
+/// Next runnable job. Full downloads are serialized: one runs, the latest one waits.
+fn next_pending(pending: &mut Vec<Pending>, full_active: bool) -> Option<Pending> {
+    let i = pending.iter().position(|p| !(p.full && full_active))?;
+    Some(pending.remove(i))
+}
+
+/// Logout and account switches delete the cache directory, so it must not contain data.
+fn ensure_separate_dirs(data: &Path, cache: &Path) -> Result<()> {
+    let (data, cache) = (data.canonicalize()?, cache.canonicalize()?);
+    if data.starts_with(&cache) {
+        anyhow::bail!("data_dir must not be the cache_dir or inside it");
+    }
+    Ok(())
+}
+
+fn clear_local(store: &Mutex<Store>, cache: &Path) -> Result<()> {
+    store.lock().unwrap().clear()?;
+    std::fs::remove_dir_all(cache)?;
+    session::private_dir(cache)
+}
+
 async fn run(
     config: Config,
     mut commands: mpsc::Receiver<Command>,
@@ -263,6 +293,7 @@ async fn run(
 ) -> Result<()> {
     session::private_dir(&config.data_dir)?;
     session::private_dir(&config.cache_dir)?;
+    ensure_separate_dirs(&config.data_dir, &config.cache_dir)?;
     media::clear_full_staging(&config.cache_dir)?;
     trim_cache(&config.cache_dir, config.thumbnail_cache_bytes)?;
     // Photos are scoped to a single account. Logout clears this replica before switching.
@@ -303,8 +334,11 @@ async fn run(
     loop {
         pending.retain(|p| p.full || p.generation == generation.load(Ordering::Acquire));
         pending.sort_by_key(|p| std::cmp::Reverse(p.priority));
-        while jobs.len() < 8 && !pending.is_empty() && events.queue.lock().unwrap().len() < 48 {
-            let p = pending.remove(0);
+        while jobs.len() < 8 && events.queue.lock().unwrap().len() < 48 {
+            let full_active = active.values().any(|(p, _)| p.full);
+            let Some(p) = next_pending(&mut pending, full_active) else {
+                break;
+            };
             let Some(s) = session.clone() else { continue };
             let store = store.clone();
             let cache = config.cache_dir.clone();
@@ -345,7 +379,7 @@ async fn run(
             _=&mut stopped=>break,
             _=events.drained.notified()=>continue,
             completed=jobs.join_next_with_id(),if !jobs.is_empty()=>{
-                cache_since_trim+=finish_media(completed,&mut active,&events,generation.load(Ordering::Acquire));
+                cache_since_trim+=finish_media(completed,&mut active,&events,generation.load(Ordering::Acquire),&config.cache_dir);
                 if cache_since_trim>=8*1024*1024 || (jobs.is_empty()&&pending.is_empty()) {if let Err(e)=trim_cache(&config.cache_dir,config.thumbnail_cache_bytes) {events.error("cache",e);} cache_since_trim=0;}
                 continue;
             },
@@ -396,12 +430,18 @@ async fn run(
                                 },
                             },
                             LoginStep::Complete(account) => {
+                                // Persist the new account only once any previous replica and
+                                // decrypted cache are gone, so a restart never pairs them.
                                 let v = vault.clone();
-                                match tokio::task::spawn_blocking(move || v.save(&account)).await? {
+                                let saved = match clear_local(&store, &config.cache_dir) {
+                                    Ok(()) => {
+                                        tokio::task::spawn_blocking(move || v.save(&account))
+                                            .await?
+                                    }
+                                    Err(e) => Err(e.context("clear previous account data")),
+                                };
+                                match saved {
                                     Ok((s, fallback)) => {
-                                        store.lock().unwrap().clear()?;
-                                        std::fs::remove_dir_all(&config.cache_dir)?;
-                                        session::private_dir(&config.cache_dir)?;
                                         let id = s.user_id;
                                         session = Some(Arc::new(s));
                                         events.push(Event::SessionStorage {
@@ -521,8 +561,8 @@ async fn run(
                     events.error("download", "login required");
                     continue;
                 }
+                pending.retain(|p| !p.full);
                 if !active.values().any(|(p, _)| p.full && p.id == id) {
-                    pending.retain(|p| !p.full);
                     pending.push(Pending {
                         id,
                         generation: 0,
@@ -594,6 +634,7 @@ fn finish_media(
     active: &mut HashMap<tokio::task::Id, (Pending, tokio::task::AbortHandle)>,
     events: &Events,
     generation: u64,
+    cache: &Path,
 ) -> usize {
     match completed {
         Some(Ok((task_id, c))) => {
@@ -612,7 +653,7 @@ fn finish_media(
                     size
                 }
                 Ok(Some(Payload::Full(path))) => {
-                    events.push(Event::FullFileReady { id: c.id, path });
+                    publish_full(events, cache, c.id, path);
                     0
                 }
                 Err(e) => {
@@ -631,6 +672,20 @@ fn finish_media(
         }
         None => 0,
     }
+}
+
+/// Publishing a full file releases the previous one: its undrained event is retracted
+/// before its file is deleted, so every delivered path exists until the next request.
+fn publish_full(events: &Events, cache: &Path, id: i64, path: PathBuf) {
+    events
+        .queue
+        .lock()
+        .unwrap()
+        .retain(|e| !matches!(e, Event::FullFileReady { .. }));
+    if let Err(e) = media::remove_full_except(cache, &path) {
+        events.error("media", e);
+    }
+    events.push(Event::FullFileReady { id, path });
 }
 
 async fn auth_command(

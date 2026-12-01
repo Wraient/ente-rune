@@ -172,3 +172,91 @@ async fn cached_thumbnail_uses_private_disk_without_network() -> Result<()> {
     assert_eq!((image.width(), image.height()), (16, 12));
     Ok(())
 }
+
+fn test_events() -> Events {
+    Events {
+        queue: Arc::new(Mutex::new(VecDeque::new())),
+        waker: Arc::new(|| ()),
+        drained: Arc::new(Notify::new()),
+    }
+}
+
+#[test]
+fn stale_thumbnail_queued_before_newer_generation_is_not_drained() {
+    let mut queue = VecDeque::from([
+        Event::ThumbnailReady {
+            id: 1,
+            generation: 1,
+            jpeg: vec![1],
+        },
+        Event::SyncDone(Counts {
+            collections: 0,
+            files: 0,
+            trash: 0,
+        }),
+        Event::ThumbnailReady {
+            id: 2,
+            generation: 2,
+            jpeg: vec![2],
+        },
+    ]);
+    let drained = drain_current(&mut queue, 2);
+    assert!(queue.is_empty());
+    assert_eq!(drained.len(), 2);
+    assert!(matches!(drained[1], Event::ThumbnailReady { id: 2, .. }));
+}
+
+#[test]
+fn overlapping_full_downloads_run_one_at_a_time() {
+    let job = |id, full| Pending {
+        id,
+        generation: 0,
+        priority: if full { 255 } else { 1 },
+        full,
+    };
+    let mut pending = vec![job(2, true), job(7, false)];
+    // A different full file is already downloading: the thumbnail may start, the full waits.
+    assert_eq!(next_pending(&mut pending, true).map(|p| p.id), Some(7));
+    assert!(next_pending(&mut pending, true).is_none());
+    assert_eq!(next_pending(&mut pending, false).map(|p| p.id), Some(2));
+}
+
+#[test]
+fn superseded_full_file_event_never_points_to_a_deleted_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (first, second) = (dir.path().join("1.full"), dir.path().join("2.full"));
+    std::fs::write(&first, b"a")?;
+    let events = test_events();
+    publish_full(&events, dir.path(), 1, first.clone());
+    std::fs::write(&second, b"b")?;
+    // The consumer has not drained the first result when the second completes.
+    publish_full(&events, dir.path(), 2, second.clone());
+    let queued = events.queue.lock().unwrap().drain(..).collect::<Vec<_>>();
+    assert_eq!(queued.len(), 1);
+    for event in queued {
+        let Event::FullFileReady { id, path } = event else {
+            panic!("unexpected event {event:?}")
+        };
+        assert_eq!((id, path.exists()), (2, true));
+    }
+    assert!(!first.exists());
+    Ok(())
+}
+
+#[test]
+fn data_dir_inside_cache_dir_is_rejected() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cache = dir.path().join("cache");
+    let data = cache.join("data");
+    std::fs::create_dir_all(&data)?;
+    assert!(ensure_separate_dirs(&data, &cache).is_err());
+    assert!(ensure_separate_dirs(&cache, &cache).is_err());
+    let separate = dir.path().join("data");
+    std::fs::create_dir_all(&separate)?;
+    ensure_separate_dirs(&separate, &cache)?;
+    // A cache inside the data directory is safe: deleting it leaves the replica intact.
+    let nested = separate.join("cache");
+    std::fs::create_dir_all(&nested)?;
+    ensure_separate_dirs(&separate, &nested)?;
+    Ok(())
+}

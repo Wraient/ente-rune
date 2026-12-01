@@ -103,12 +103,7 @@ pub async fn full_file(
         Ok(file) => {
             file.sync_all()?;
             drop(file);
-            for entry in std::fs::read_dir(cache)? {
-                let entry = entry?;
-                if entry.path().extension().is_some_and(|ext| ext == "full") {
-                    std::fs::remove_file(entry.path())?;
-                }
-            }
+            // Older results are removed by the engine when this one is published.
             std::fs::rename(&staging, &path)?;
             Ok(path)
         }
@@ -156,6 +151,16 @@ async fn fetch_thumbnail(session: &Client, id: i64) -> Result<Vec<u8>> {
         encrypted.extend_from_slice(&chunk);
     }
     Ok(encrypted)
+}
+
+pub fn remove_full_except(cache: &Path, keep: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(cache)? {
+        let path = entry?.path();
+        if path != keep && path.extension().is_some_and(|ext| ext == "full") {
+            std::fs::remove_file(path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Full-size plaintext is transient; thumbnails alone survive engine restarts.

@@ -198,20 +198,40 @@ fn main() -> Result<()> {
             _ => (),
         }
     }
-    // Cache reuse is verified after restart, with no login or sync command.
+    // Cache reuse is verified after restart, with no login or sync command. Every
+    // requested thumbnail must already be on disk; the engine serves an existing
+    // cache file without network access, and the delivered bytes must match it.
+    let on_disk = got
+        .iter()
+        .map(|id| {
+            Ok((
+                *id,
+                std::fs::read(config.cache_dir.join(format!("{id}.jpg")))?,
+            ))
+        })
+        .collect::<Result<std::collections::HashMap<_, _>>>()
+        .context("thumbnail missing from disk cache after restart")?;
+    let restart_start = Instant::now();
     probe.engine.send(Command::RequestThumbnails {
-        ids,
+        ids: got.iter().copied().collect(),
         priority: 1,
         generation: 2,
     })?;
     let mut cached = HashSet::new();
-    while cached.len() < 20 {
+    while cached.len() < on_disk.len() {
         if let Event::ThumbnailReady { id, jpeg, .. } = probe.next()? {
+            if on_disk.get(&id) != Some(&jpeg) {
+                bail!("thumbnail {id} was not served from the disk cache");
+            }
             image::load_from_memory(&jpeg)?;
             cached.insert(id);
         }
     }
-    println!("restart: disk thumbnails decoded={}", cached.len());
+    println!(
+        "restart: disk-cache thumbnails decoded={} elapsed_ms={}",
+        cached.len(),
+        restart_start.elapsed().as_millis()
+    );
     let file = files
         .iter()
         .find(|f| {

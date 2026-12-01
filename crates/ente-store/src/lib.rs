@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 const MIGRATION_1: &str = include_str!("migration_001.sql");
+const MIGRATION_2: &str = include_str!("migration_002.sql");
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Collection {
@@ -65,8 +66,12 @@ impl Store {
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            0 => connection.execute_batch(MIGRATION_1)?,
-            1 => (),
+            0 => {
+                connection.execute_batch(MIGRATION_1)?;
+                connection.execute_batch(MIGRATION_2)?;
+            }
+            1 => connection.execute_batch(MIGRATION_2)?,
+            2 => (),
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
         Ok(Self(connection))
@@ -97,14 +102,18 @@ impl Store {
                     params![c.id, c.name, c.kind, c.visibility, c.remote_json],
                 )?;
             } else {
+                // Only files that lose this album's membership can become orphans.
+                let affected = tx
+                    .prepare("SELECT file_id FROM memberships WHERE collection_id=?")?
+                    .query_map([id], |r| r.get::<_, i64>(0))?
+                    .collect::<Result<Vec<_>>>()?;
                 tx.execute("DELETE FROM collections WHERE id=?", [id])?;
                 tx.execute("DELETE FROM cursors WHERE scope=?", [format!("files:{id}")])?;
+                for file_id in affected {
+                    delete_if_orphan(&tx, file_id)?;
+                }
             }
         }
-        tx.execute(
-            "DELETE FROM files WHERE id NOT IN (SELECT file_id FROM memberships)",
-            [],
-        )?;
         tx.execute(
             "INSERT OR REPLACE INTO cursors VALUES('collections',?)",
             [cursor],
@@ -145,12 +154,9 @@ impl Store {
                     "DELETE FROM memberships WHERE file_id=? AND collection_id=?",
                     params![change.id, collection_id],
                 )?;
+                delete_if_orphan(&tx, change.id)?;
             }
         }
-        tx.execute(
-            "DELETE FROM files WHERE id NOT IN (SELECT file_id FROM memberships)",
-            [],
-        )?;
         tx.execute(
             "INSERT OR REPLACE INTO cursors VALUES(?,?)",
             params![format!("files:{collection_id}"), cursor],
@@ -243,11 +249,24 @@ impl Store {
     }
 
     pub fn clear(&mut self) -> Result<()> {
-        self.0.execute_batch(
-            "BEGIN; DELETE FROM memberships; DELETE FROM files;
-            DELETE FROM collections; DELETE FROM cursors; DELETE FROM trash; COMMIT; VACUUM;",
-        )
+        // A failed COMMIT (e.g. SQLITE_BUSY) rolls back on drop, so a retry can BEGIN again.
+        let tx = self.0.transaction()?;
+        tx.execute_batch(
+            "DELETE FROM memberships; DELETE FROM files;
+            DELETE FROM collections; DELETE FROM cursors; DELETE FROM trash;",
+        )?;
+        tx.commit()?;
+        self.0.execute_batch("VACUUM")
     }
+}
+
+fn delete_if_orphan(tx: &rusqlite::Transaction, file_id: i64) -> Result<()> {
+    tx.execute(
+        "DELETE FROM files WHERE id=?1 AND NOT EXISTS
+        (SELECT 1 FROM memberships WHERE file_id=?1)",
+        [file_id],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -305,6 +324,64 @@ mod tests {
         assert_eq!(db.counts()?.files, 0);
         db.clear()?;
         assert_eq!(db.cursor("collections")?, 0);
+        Ok(())
+    }
+    #[test]
+    fn orphan_cleanup_only_removes_files_that_lost_a_membership() -> Result<()> {
+        let mut db = Store::memory()?;
+        db.apply_collections(&[album(1)], 1)?;
+        db.apply_files(1, &[change(5)], 2)?;
+        // A file row without memberships is outside this page's changes; an empty
+        // incremental page must not scan or delete unrelated rows.
+        db.0.execute(
+            "INSERT INTO files VALUES(9,'x',0,'image',NULL,NULL,'visible')",
+            [],
+        )?;
+        db.apply_files(1, &[], 3)?;
+        db.apply_collections(&[], 4)?;
+        assert_eq!(db.counts()?.files, 2);
+        db.apply_files(
+            1,
+            &[FileChange {
+                id: 5,
+                file: None,
+                remote_json: "{}".into(),
+            }],
+            5,
+        )?;
+        assert_eq!(db.counts()?.files, 1);
+        assert_eq!(db.cursor("files:1")?, 5);
+        Ok(())
+    }
+    #[test]
+    fn clear_after_busy_commit_rolls_back_and_retries() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replica.sqlite3");
+        let mut db = Store::open(&path)?;
+        db.0.busy_timeout(std::time::Duration::from_millis(10))?;
+        db.apply_collections(&[album(1)], 1)?;
+        let reader = Connection::open(&path)?;
+        reader.execute_batch("BEGIN; SELECT count(*) FROM files;")?;
+        assert!(db.clear().is_err());
+        assert!(db.0.is_autocommit(), "failed clear left a transaction open");
+        reader.execute_batch("COMMIT")?;
+        db.clear()?;
+        assert_eq!(db.counts()?.collections, 0);
+        Ok(())
+    }
+    #[test]
+    fn version_1_replica_gains_membership_collection_index() -> Result<()> {
+        let connection = Connection::open_in_memory()?;
+        connection.execute_batch(MIGRATION_1)?;
+        let db = Store::from_connection(connection)?;
+        let version: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(version, 2);
+        let plan: String = db.0.query_row(
+            "EXPLAIN QUERY PLAN SELECT file_id FROM memberships WHERE collection_id=1",
+            [],
+            |r| r.get(3),
+        )?;
+        assert!(plan.contains("memberships_collection"), "{plan}");
         Ok(())
     }
     #[test]

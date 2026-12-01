@@ -24,7 +24,7 @@ persisted separately; a trash browsing UI and decrypted trash metadata are defer
 Request at most 256 thumbnails per command. Higher `priority` runs first. Increment
 `generation` monotonically when the visible range changes, and use that generation
 in `RequestThumbnails`/`CancelThumbnails`. Cancellation immediately suppresses stale
-results, cancels stale network futures, and discards queued stale IDs. Eight media
+results (`drain_events` drops queued thumbnails from older generations), cancels stale network futures, and discards queued stale IDs. Eight media
 jobs run concurrently; CPU work is capped at two workers. Thumbnails are returned
 as decrypted JPEG bytes, never decoded pixels. The UI owns decoding and image memory.
 The 64-event queue applies media backpressure at 48 events; draining it resumes
@@ -35,7 +35,7 @@ Full-file downloads stream upstream secretstream decryption to a private staging
 file, then emit `FullFileReady { id, path }`. Only one full download runs and only
 the latest pending full-file request is kept. The UI must read/decode/copy that path
 before requesting another full file; a later full download replaces the previous
-file. Staging files are removed at startup and logout. Engine shutdown preserves
+file and retracts its event if still undrained, so a drained path always exists. Staging files are removed at startup and logout. Engine shutdown preserves
 the session and thumbnails. `shutdown()` waits for teardown and should run outside
 the UI render path; Drop signals shutdown without waiting.
 
@@ -67,6 +67,11 @@ are rejected. File IDs key the cache; thumbnails do not contain session keys.
 Logout cancels downloads and waits for active full-file writes before clearing keys, SQLite, and cache,
 and attempts server revocation. Cleanup errors remain visible to the UI. This is
 logical deletion, not a promise of forensic erasure on SSDs.
+
+`data_dir` must not be `cache_dir` or inside it; login and logout delete the cache
+directory, so startup rejects that layout. A new account's session is saved only
+after the previous replica and cache are cleared. A session file fallback, when
+present, is the newest save and wins over a keyring entry.
 
 There is no daemon/service or periodic idle timer to configure. Run one engine per
 profile; simultaneous processes sharing one cache/data directory are unsupported.
