@@ -70,8 +70,8 @@ logical deletion, not a promise of forensic erasure on SSDs.
 
 `data_dir` must not be `cache_dir` or inside it; login and logout delete the cache
 directory, so startup rejects that layout. A new account's session is saved only
-after the previous replica and cache are cleared. A session file fallback, when
-present, is the newest save and wins over a keyring entry.
+after the previous replica and cache are cleared. Saved sessions carry a timestamp;
+the newest of the keyring entry and file fallback is resumed.
 
 There is no daemon/service or periodic idle timer to configure. Run one engine per
 profile; simultaneous processes sharing one cache/data directory are unsupported.

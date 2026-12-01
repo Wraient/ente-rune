@@ -20,6 +20,9 @@ struct SavedSession {
     master_key: Vec<u8>,
     secret_key: Vec<u8>,
     recovery_key: Vec<u8>,
+    /// Milliseconds since the Unix epoch; the newest save wins across backends.
+    #[serde(default)]
+    saved_at: u64,
 }
 
 pub struct Client {
@@ -58,25 +61,31 @@ impl Vault {
     }
 
     pub fn load(&self) -> Result<Option<Client>> {
-        // `save` removes the fallback before writing the keyring, so a fallback that
-        // exists is the most recent successful save and supersedes a stale keyring entry.
-        let text = match self.read_fallback()? {
-            Some(text) => text,
-            None => match &self.entry {
-                Some(entry) => match entry.get_password() {
-                    Ok(value) => value,
-                    Err(
-                        keyring::Error::NoEntry
-                        | keyring::Error::NoStorageAccess(_)
-                        | keyring::Error::PlatformFailure(_),
-                    ) => return Ok(None),
-                    Err(_) => bail!("keyring session could not be read"),
-                },
-                None => return Ok(None),
-            },
+        let parse = |text: String| -> Result<SavedSession> {
+            let text = Zeroizing::new(text);
+            serde_json::from_str(&text).context("invalid saved session")
         };
-        let text = Zeroizing::new(text);
-        let saved: SavedSession = serde_json::from_str(&text).context("invalid saved session")?;
+        let fallback = self.read_fallback()?.map(parse).transpose()?;
+        let keyring = match &self.entry {
+            Some(entry) => match entry.get_password() {
+                Ok(value) => Some(parse(value)?),
+                Err(
+                    keyring::Error::NoEntry
+                    | keyring::Error::NoStorageAccess(_)
+                    | keyring::Error::PlatformFailure(_),
+                ) => None,
+                Err(_) if fallback.is_some() => None,
+                Err(_) => bail!("keyring session could not be read"),
+            },
+            None => None,
+        };
+        // Either backend can hold a stale copy after an outage; resume the newest save.
+        let saved = match (keyring, fallback) {
+            (Some(k), Some(f)) if f.saved_at > k.saved_at => f,
+            (Some(k), _) => k,
+            (None, Some(f)) => f,
+            (None, None) => return Ok(None),
+        };
         if saved.origin != self.origin {
             bail!("session endpoint mismatch");
         }
@@ -103,6 +112,9 @@ impl Vault {
                 &account.recovery_key,
             )?
             .to_vec(),
+            saved_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis() as u64,
         };
         let text = Zeroizing::new(serde_json::to_string(&saved)?);
         let fallback = self.store(&text)?;
@@ -111,12 +123,14 @@ impl Vault {
 
     fn store(&self, text: &str) -> Result<bool> {
         if let Some(entry) = &self.entry {
-            // Drop an older fallback first; `load` treats an existing fallback as newest.
-            if self.fallback.exists() {
-                fs::remove_file(&self.fallback)?;
-            }
+            // The previous fallback survives until its replacement is durable.
             match entry.set_password(text) {
-                Ok(()) => return Ok(false),
+                Ok(()) => {
+                    if self.fallback.exists() {
+                        fs::remove_file(&self.fallback)?;
+                    }
+                    return Ok(false);
+                }
                 Err(keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)) => (),
                 Err(_) => bail!("keyring session could not be saved"),
             }
@@ -226,6 +240,7 @@ mod tests {
             master_key: vec![1; 32],
             secret_key: vec![2; 32],
             recovery_key: vec![3; 32],
+            saved_at: 0,
         };
         private_write(&vault.fallback, serde_json::to_string(&saved)?.as_bytes())?;
         let loaded = vault.load()?.unwrap();
@@ -250,7 +265,7 @@ mod tests {
         Ok(())
     }
 
-    fn saved(user_id: i64) -> Result<String> {
+    fn saved(user_id: i64, saved_at: u64) -> Result<String> {
         Ok(serde_json::to_string(&SavedSession {
             origin: "https://test.invalid".into(),
             user_id,
@@ -258,6 +273,7 @@ mod tests {
             master_key: vec![1; 32],
             secret_key: vec![2; 32],
             recovery_key: vec![3; 32],
+            saved_at,
         })?)
     }
 
@@ -279,14 +295,21 @@ mod tests {
                 .downcast_ref::<keyring::mock::MockCredential>()
                 .unwrap()
         };
-        assert!(!vault.store(&saved(1)?)?);
+        assert!(!vault.store(&saved(1, 10)?)?);
         // Keyring outage: account 2 is saved only to the fallback, account 1 stays in the keyring.
         mock().set_error(keyring::Error::PlatformFailure("outage".into()));
-        assert!(vault.store(&saved(2)?)?);
+        assert!(vault.store(&saved(2, 20)?)?);
         assert_eq!(vault.load()?.unwrap().user_id, 2);
-        // Keyring available again: the fallback is replaced, never left to shadow account 3.
-        assert!(!vault.store(&saved(3)?)?);
+        // A rejected keyring write keeps the last successful fallback.
+        mock().set_error(keyring::Error::Invalid("entry".into(), "rejected".into()));
+        assert!(vault.store(&saved(9, 25)?).is_err());
+        assert_eq!(vault.load()?.unwrap().user_id, 2);
+        // Keyring available again: the newer keyring save wins and the fallback is removed.
+        assert!(!vault.store(&saved(3, 30)?)?);
         assert!(!vault.fallback.exists());
+        assert_eq!(vault.load()?.unwrap().user_id, 3);
+        // Even if removing the old fallback had failed, it cannot shadow the newer save.
+        private_write(&vault.fallback, saved(2, 20)?.as_bytes())?;
         assert_eq!(vault.load()?.unwrap().user_id, 3);
         Ok(())
     }

@@ -50,7 +50,7 @@ shallow fetch is used if the revision is unavailable locally.
 Local patches (all eight manifests): disable upstream lib test/doctest/bench,
 integration-test and example targets, and remove upstream dev-dependencies.
 This excludes the embedded PostgreSQL Museum harness and keeps workspace
-`cargo test`/`--all-targets` runs from compiling upstream-only test code.
+\`cargo test\`/\`--all-targets\` runs from compiling upstream-only test code.
 Production sources and dependencies are unchanged.
 Application tests exercise the reused APIs directly; run upstream tests in Ente.
 Workspace-inherited versions are defined in the root Cargo.toml.
