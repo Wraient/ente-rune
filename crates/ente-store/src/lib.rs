@@ -222,6 +222,13 @@ impl Store {
             .collect()
     }
 
+    pub fn contains(&self, id: i64) -> Result<bool> {
+        self.0
+            .query_row("SELECT 1 FROM files WHERE id=?", [id], |_| Ok(()))
+            .optional()
+            .map(|r| r.is_some())
+    }
+
     /// A file's encrypted envelope and the matching collection's encrypted key.
     pub fn file_envelope(&self, id: i64) -> Result<Option<(String, String)>> {
         self.0

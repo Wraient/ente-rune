@@ -159,7 +159,7 @@ async fn cached_thumbnail_uses_private_disk_without_network() -> Result<()> {
     };
     let cached = media::thumbnail(
         Arc::new(client),
-        Arc::new(Mutex::new(Store::memory()?)),
+        Arc::new(Mutex::new(replica_with_file(33)?)),
         dir.path().into(),
         33,
         1,
@@ -258,5 +258,81 @@ fn data_dir_inside_cache_dir_is_rejected() -> Result<()> {
     let nested = separate.join("cache");
     std::fs::create_dir_all(&nested)?;
     ensure_separate_dirs(&separate, &nested)?;
+    Ok(())
+}
+
+fn replica_with_file(id: i64) -> Result<Store> {
+    let mut store = Store::memory()?;
+    store.apply_collections(
+        &[(
+            1,
+            Some(ente_store::Collection {
+                id: 1,
+                name: "Album".into(),
+                kind: "album".into(),
+                visibility: "visible".into(),
+                remote_json: "{}".into(),
+            }),
+        )],
+        1,
+    )?;
+    store.apply_files(
+        1,
+        &[ente_store::FileChange {
+            id,
+            file: Some(File {
+                id,
+                title: "photo.jpg".into(),
+                creation_time: 1,
+                kind: "image".into(),
+                width: None,
+                height: None,
+                visibility: "visible".into(),
+            }),
+            remote_json: "{}".into(),
+        }],
+        2,
+    )?;
+    Ok(store)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cached_thumbnail_of_file_deleted_by_sync_is_not_served() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    session::private_write(&dir.path().join("33.jpg"), b"jpeg")?;
+    let mut store = replica_with_file(33)?;
+    store.apply_files(
+        1,
+        &[ente_store::FileChange {
+            id: 33,
+            file: None,
+            remote_json: "{}".into(),
+        }],
+        3,
+    )?;
+    let client = session::Client {
+        session: Session::new(
+            ApiConfig::new("https://test.invalid".into()),
+            7,
+            Key::generate(),
+            Key::generate(),
+            SecretKey::try_from_slice(&[4; 32])?,
+        )?,
+        thumbnails: ente_core::http::Api::new(
+            ente_core::http::Http::new()?,
+            ApiConfig::new("https://test.invalid".into()),
+        ),
+        production: false,
+    };
+    let result = media::thumbnail(
+        Arc::new(client),
+        Arc::new(Mutex::new(store)),
+        dir.path().into(),
+        33,
+        1,
+        Arc::new(AtomicU64::new(1)),
+    )
+    .await?;
+    assert!(result.is_none());
     Ok(())
 }

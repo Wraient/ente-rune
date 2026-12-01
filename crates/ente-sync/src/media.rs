@@ -40,6 +40,10 @@ pub async fn thumbnail(
     if current.load(Ordering::Acquire) != generation {
         return Ok(None);
     }
+    // Files removed from the replica by sync must not be served from the cache.
+    if !store.lock().unwrap().contains(id)? {
+        return Ok(None);
+    }
     let path = cache.join(format!("{id}.jpg"));
     if let Ok(bytes) = std::fs::read(&path) {
         return Ok(Some(bytes));

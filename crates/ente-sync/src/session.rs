@@ -80,8 +80,10 @@ impl Vault {
             None => None,
         };
         // Either backend can hold a stale copy after an outage; resume the newest save.
+        // Ties (records without `saved_at`) keep the old rule: a fallback is only left
+        // beside a keyring entry when it was written after the keyring failed.
         let saved = match (keyring, fallback) {
-            (Some(k), Some(f)) if f.saved_at > k.saved_at => f,
+            (Some(k), Some(f)) if f.saved_at >= k.saved_at => f,
             (Some(k), _) => k,
             (None, Some(f)) => f,
             (None, None) => return Ok(None),
@@ -148,8 +150,11 @@ impl Vault {
                 Err(_) => keyring_error = true,
             }
         }
-        if self.fallback.exists() {
-            fs::remove_file(&self.fallback)?;
+        // An interrupted private_write can leave the plaintext session in its staging file.
+        for path in [self.fallback.clone(), self.fallback.with_extension("tmp")] {
+            if path.exists() {
+                fs::remove_file(path)?;
+            }
         }
         if keyring_error {
             bail!("could not remove OS keyring credential; local replica was cleared");
@@ -260,8 +265,11 @@ mod tests {
             origin: "https://other.invalid".into(),
         };
         assert!(other.load().is_err());
+        let staging = vault.fallback.with_extension("tmp");
+        std::fs::write(&staging, b"interrupted plaintext session")?;
         vault.clear()?;
         assert!(vault.load()?.is_none());
+        assert!(!staging.exists(), "clear left the fallback staging file");
         Ok(())
     }
 
@@ -308,6 +316,40 @@ mod tests {
         assert!(!vault.store(&saved(3, 30)?)?);
         assert!(!vault.fallback.exists());
         assert_eq!(vault.load()?.unwrap().user_id, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_sessions_without_saved_at_prefer_the_fallback() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let credential = keyring::mock::MockCredential::default();
+        let vault = Vault {
+            entry: Some(keyring::Entry::new_with_credential(Box::new(credential))),
+            fallback: dir.path().join("session.json"),
+            origin: "https://test.invalid".into(),
+        };
+        let legacy = |user_id: i64| -> Result<String> {
+            let mut value: serde_json::Value = serde_json::from_str(&saved(user_id, 0)?)?;
+            value.as_object_mut().unwrap().remove("saved_at");
+            Ok(value.to_string())
+        };
+        // Pre-saved_at code left a fallback beside the keyring only after a keyring outage.
+        vault.entry.as_ref().unwrap().set_password(&legacy(1)?)?;
+        private_write(&vault.fallback, legacy(2)?.as_bytes())?;
+        assert_eq!(vault.load()?.unwrap().user_id, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn older_fallback_never_shadows_newer_keyring_save() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let credential = keyring::mock::MockCredential::default();
+        let vault = Vault {
+            entry: Some(keyring::Entry::new_with_credential(Box::new(credential))),
+            fallback: dir.path().join("session.json"),
+            origin: "https://test.invalid".into(),
+        };
+        assert!(!vault.store(&saved(3, 30)?)?);
         // Even if removing the old fallback had failed, it cannot shadow the newer save.
         private_write(&vault.fallback, saved(2, 20)?.as_bytes())?;
         assert_eq!(vault.load()?.unwrap().user_id, 3);
