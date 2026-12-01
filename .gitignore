@@ -5,3 +5,4 @@
 /bench/out/
 /snapshots/
 *.AppImage
+__pycache__/
