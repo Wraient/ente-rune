@@ -120,8 +120,14 @@ impl Vault {
             match serde_json::from_str(&text) {
                 Ok(saved) => Some(saved),
                 Err(e) => {
-                    // serde_json errors name a position and category, never the input.
-                    log::warn!("ignoring damaged saved session in {backend}: {e}");
+                    // Only the category and position: a type error's text quotes the
+                    // offending value, which can be a token or key.
+                    log::warn!(
+                        "ignoring damaged saved session in {backend}: {:?} error at line {} column {}",
+                        e.classify(),
+                        e.line(),
+                        e.column()
+                    );
                     damaged = true;
                     None
                 }
