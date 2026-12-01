@@ -470,3 +470,58 @@ fn row_keys_are_unique() {
     let keys: HashSet<String> = (0..rows(&m).len()).map(|i| m.row_key(i)).collect();
     assert_eq!(keys.len(), rows(&m).len());
 }
+
+#[test]
+fn a_larger_target_restarts_in_flight_decodes_under_a_new_generation() {
+    let (mut m, fx) = shown(100);
+    let (id, old) = decode_jobs(&fx)[0];
+    let fx = step(
+        &mut m,
+        GalleryEvent::Resized {
+            width: 1063.0,
+            scale: 2.0,
+        },
+    );
+    assert!(fx.iter().any(|e| matches!(e, GalleryEffect::DecodeGeneration(1))));
+    let late = step(
+        &mut m,
+        GalleryEvent::Decoded(Decoded {
+            id,
+            generation: old,
+            result: Ok(rgba(64)),
+        }),
+    );
+    assert!(late.is_empty(), "a small decode from before the resize is not accepted");
+    assert!(
+        decode_jobs(&fx).iter().any(|&(i, g)| i == id && g == 1),
+        "re-requested at the new size"
+    );
+}
+
+#[test]
+fn failed_tiles_are_forgotten_once_scrolled_away() {
+    let (mut m, fx) = shown(10_000);
+    let (id, generation) = decode_jobs(&fx)[0];
+    step(
+        &mut m,
+        GalleryEvent::Decoded(Decoded {
+            id,
+            generation,
+            result: Err(DecodeError::TooLarge),
+        }),
+    );
+    let far = rows(&m).len() / 2;
+    step(&mut m, GalleryEvent::VisibleRows(far..far + 5));
+    assert!(!m.tiles.contains_key(&id));
+}
+
+#[test]
+fn signed_out_settles_without_a_measured_grid() {
+    let mut m = engine_model();
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::AuthChanged(AuthState::SignedOut)),
+    );
+    assert!(matches!(m.layout, LayoutState::Unmeasured));
+    assert!(m.settled());
+}

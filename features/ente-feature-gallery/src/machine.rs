@@ -27,8 +27,9 @@ use crate::layout::{self, Grid, Row};
 pub const PAGE: usize = 1000;
 /// The engine accepts at most this many ids per `RequestThumbnails`.
 const REQUEST_CHUNK: usize = 256;
-/// Upper bound on tiles wanted at once (visible rows plus overscan).
-const MAX_WANTED: usize = 400;
+/// Upper bound on tiles wanted at once (visible rows plus overscan). Equal to the engine's
+/// pending-thumbnail cap, so one generation's requests are never silently truncated there.
+const MAX_WANTED: usize = 256;
 /// A scroll that leaves at least this many in-flight tiles behind (or most of them) starts a
 /// new generation, cancelling them; smaller drifts let in-flight work finish.
 const STALE_CANCEL: usize = 16;
@@ -225,7 +226,11 @@ impl Model {
             FeedState::Live | FeedState::SignedOut | FeedState::Failed { .. }
         );
         let measured = matches!(self.layout, LayoutState::Measured(_));
-        feed_done && measured && (self.visible.is_some() || self.items.is_empty()) && self.loading() == 0
+        // Signed-out and failed-empty screens show a message, not the grid: nothing to measure.
+        let message_only =
+            matches!(self.feed, FeedState::SignedOut | FeedState::Failed { .. }) && self.items.is_empty();
+        message_only
+            || (feed_done && measured && (self.visible.is_some() || self.items.is_empty()) && self.loading() == 0)
     }
 }
 
@@ -284,9 +289,25 @@ fn resized(m: &mut Model, width: f32, scale: f32, fx: &mut Vec<GalleryEffect>) {
         LayoutState::Unmeasured => (1, target),
     };
     if target > old_target {
-        // Sharper tiles are needed: drop decoded ones so they are decoded again at the new size.
+        // Sharper tiles are needed: drop decoded ones, and restart in-flight ones under a new
+        // generation so a smaller decode already queued can't land as `Ready`.
         for id in m.cache.clear() {
             m.tiles.remove(&id);
+        }
+        let in_flight = m
+            .tiles
+            .values()
+            .any(|t| matches!(t.state, TileState::Fetching { .. } | TileState::Decoding { .. }));
+        if in_flight {
+            m.tiles
+                .retain(|_, t| !matches!(t.state, TileState::Fetching { .. } | TileState::Decoding { .. }));
+            m.generation += 1;
+            if m.source == Source::Engine {
+                fx.push(GalleryEffect::CancelThumbnails {
+                    generation: m.generation,
+                });
+            }
+            fx.push(GalleryEffect::DecodeGeneration(m.generation));
         }
     }
     let days: Vec<_> = m.items.iter().map(|i| i.day).collect();
@@ -341,6 +362,10 @@ fn request_visible(m: &mut Model, fx: &mut Vec<GalleryEffect>) {
         .filter(|(_, t)| matches!(t.state, TileState::Fetching { .. } | TileState::Decoding { .. }))
         .map(|(id, _)| *id)
         .collect();
+    // Failed tiles hold no pixels, but their entries must not accumulate past the wanted set.
+    let wanted_now = &m.wanted;
+    m.tiles
+        .retain(|id, t| t.state != TileState::Failed || wanted_now.contains(id));
     let stale: Vec<i64> = in_flight.iter().copied().filter(|id| !m.wanted.contains(id)).collect();
     let mut again = Vec::new();
     if !stale.is_empty() && (stale.len() >= STALE_CANCEL || stale.len() * 2 > in_flight.len()) {
