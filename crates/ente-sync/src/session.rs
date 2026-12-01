@@ -146,7 +146,15 @@ impl Vault {
             .and_then(|e| e.get_password().ok())
             .map(generation);
         let fallback = self.read_fallback().ok().flatten().map(generation);
-        let next = [keyring, fallback, Some(self.issued_generation()?)]
+        // A corrupt counter is repaired here: the new save outranks every readable
+        // record, and its generation is written back durably below. An unreadable
+        // counter still fails the save — unlike corrupt contents, there is nothing
+        // trustworthy to repair it from.
+        let issued = match self.read_counter()? {
+            Some(text) => text.trim().parse().unwrap_or(0),
+            None => 0,
+        };
+        let next = [keyring, fallback, Some(issued)]
             .into_iter()
             .flatten()
             .max()
@@ -162,9 +170,17 @@ impl Vault {
     /// an unreadable or corrupt counter is an error, so a floor that cannot be
     /// established never silently becomes 0 and resumes a superseded session.
     fn issued_generation(&self) -> Result<u64> {
+        match self.read_counter()? {
+            None => Ok(0),
+            Some(text) => text.trim().parse().context("saved generation counter is not a number"),
+        }
+    }
+
+    /// Raw counter contents: None when no save was ever issued here.
+    fn read_counter(&self) -> Result<Option<String>> {
         match fs::read_to_string(self.counter_path()) {
-            Ok(text) => text.trim().parse().context("saved generation counter is not a number"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
     }

@@ -523,6 +523,50 @@ fn corrupt_issued_counter_fails_closed() -> Result<()> {
     Ok(())
 }
 
+fn test_account(user_id: i64) -> ente_accounts::AuthenticatedAccount {
+    ente_accounts::AuthenticatedAccount {
+        user_id,
+        key_attributes: ente_accounts::KeyAttributes {
+            kek_salt: String::new(),
+            encrypted_key: String::new(),
+            key_decryption_nonce: String::new(),
+            public_key: String::new(),
+            encrypted_secret_key: String::new(),
+            secret_key_decryption_nonce: String::new(),
+            mem_limit: 0,
+            ops_limit: 0,
+            master_key_encrypted_with_recovery_key: None,
+            master_key_decryption_nonce: None,
+            recovery_key_encrypted_with_master_key: None,
+            recovery_key_decryption_nonce: None,
+        },
+        secrets: ente_accounts::AccountSecrets {
+            token: b"test-token".to_vec(),
+            master_key: vec![1; 32],
+            secret_key: vec![2; 32],
+            public_key: vec![],
+        },
+        recovery_key: "ab".repeat(32),
+    }
+}
+
+#[test]
+fn corrupt_counter_blocks_resume_but_not_a_fresh_login() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = mock_vault(dir.path());
+    vault.entry.as_ref().unwrap().set_password(&saved(1, 1)?)?;
+    private_write(&vault.counter_path(), b"not-a-number")?;
+    assert!(vault.load().is_err());
+    // A fresh login after a successful server authentication repairs the counter: the
+    // new save outranks every readable record, and the new session resumes afterwards.
+    let (client, storage) = vault.save(&test_account(2))?;
+    assert_eq!(client.user_id, 2);
+    assert_eq!(storage, CredentialStorage::Keyring);
+    assert_eq!(fs::read_to_string(vault.counter_path())?.trim(), "2");
+    assert_eq!(vault.load()?.unwrap().user_id, 2);
+    Ok(())
+}
+
 #[test]
 fn unreadable_issued_counter_fails_closed() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -531,6 +575,8 @@ fn unreadable_issued_counter_fails_closed() -> Result<()> {
     // The counter exists but cannot be read: with no trustworthy floor, nothing resumes.
     fs::create_dir(vault.counter_path())?;
     assert!(vault.load().is_err());
+    // And a fresh login cannot issue a generation either: the save fails loudly.
+    assert!(vault.save(&test_account(2)).is_err());
     Ok(())
 }
 
