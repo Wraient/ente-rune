@@ -201,21 +201,6 @@ fn stale_thumbnail_queued_before_newer_generation_is_not_drained() {
 }
 
 #[test]
-fn overlapping_full_downloads_run_one_at_a_time() {
-    let job = |id, full| Pending {
-        id,
-        generation: 0,
-        priority: if full { 255 } else { 1 },
-        full,
-    };
-    let mut pending = vec![job(2, true), job(7, false)];
-    // A different full file is already downloading: the thumbnail may start, the full waits.
-    assert_eq!(next_pending(&mut pending, true).map(|p| p.id), Some(7));
-    assert!(next_pending(&mut pending, true).is_none());
-    assert_eq!(next_pending(&mut pending, false).map(|p| p.id), Some(2));
-}
-
-#[test]
 fn superseded_full_file_event_never_points_to_a_deleted_file() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (first, second) = (dir.path().join("1.full"), dir.path().join("2.full"));
@@ -472,6 +457,26 @@ fn repeated_full_request_never_loses_queued_file() -> Result<()> {
         panic!("unexpected event {:?}", queued[0])
     };
     assert_eq!((path, std::fs::read(path)?), (&first, b"first".to_vec()));
+    Ok(())
+}
+
+#[test]
+fn second_engine_on_the_same_data_dir_is_refused_until_the_first_stops() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let owner = lock_data_dir(&data)?;
+    let config = Config {
+        endpoint: "https://test.invalid".into(),
+        data_dir: data.clone(),
+        cache_dir: dir.path().join("cache"),
+        thumbnail_cache_bytes: 0,
+    };
+    let refused = Engine::start(config, Arc::new(|| ()))
+        .err()
+        .context("second engine started")?;
+    assert!(refused.downcast_ref::<AlreadyRunning>().is_some(), "{refused:#}");
+    drop(owner);
+    drop(lock_data_dir(&data)?);
     Ok(())
 }
 

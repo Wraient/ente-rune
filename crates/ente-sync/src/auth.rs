@@ -5,8 +5,17 @@ pub enum AuthState {
     Busy,
     EmailCode,
     Password,
-    SecondFactor { totp: bool, passkey_url: Option<String> },
-    SignedIn { user_id: i64, resumed: bool },
+    SecondFactor {
+        totp: bool,
+        passkey_url: Option<String>,
+    },
+    SignedIn {
+        user_id: i64,
+        resumed: bool,
+    },
+    /// Logout could not remove the local credentials. The session is never resumed (a
+    /// durable sign-out record stays); sending `Logout` again retries the cleanup.
+    SignOutFailed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,6 +27,7 @@ pub enum AuthEvent {
     Challenge(AuthState),
     Authenticated { user_id: i64, resumed: bool },
     Logout,
+    SignOutFailed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +56,7 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             (AuthState::SignedIn { user_id, resumed }, None)
         }
         (_, AuthEvent::Logout) => (AuthState::SignedOut, Some(AuthEffect::Logout)),
+        (_, AuthEvent::SignOutFailed) => (AuthState::SignOutFailed, None),
         _ => (state.clone(), None),
     }
 }
@@ -99,5 +110,12 @@ mod tests {
             passkey_url: Some("https://accounts.ente.io".into()),
         };
         assert_eq!(step(&passkey, AuthEvent::SubmitTotp).1, None);
+    }
+    #[test]
+    fn failed_sign_out_blocks_login_until_logout_is_retried() {
+        let failed = step(&AuthState::SignedOut, AuthEvent::SignOutFailed).0;
+        assert_eq!(failed, AuthState::SignOutFailed);
+        assert_eq!(step(&failed, AuthEvent::Start), (AuthState::SignOutFailed, None));
+        assert_eq!(step(&failed, AuthEvent::Logout).0, AuthState::SignedOut);
     }
 }

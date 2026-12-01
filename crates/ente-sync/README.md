@@ -46,6 +46,8 @@ the UI render path; Drop signals shutdown without waiting.
 | OS keyring service `io.ente.rune` | Serialized session token, master/secret/recovery keys; account entry scoped by endpoint and data directory |
 | `ProjectDirs::data_local_dir()/replica.sqlite3` | Decrypted timeline metadata; encrypted collection/file key envelopes, remote object keys and decryption headers; cursors; replica owner (endpoint + user id) |
 | Data directory `session.json` | **Only when OS keyring storage is unavailable:** plaintext session fallback |
+| Data directory `signed-out` | Empty; present only while a logout has not finished |
+| Data directory `engine.lock` | Empty; locked by the engine that owns this profile |
 | Data directory `session.generation` | Non-secret counter of the newest session save, so the newest of keyring/fallback resumes without relying on the clock |
 | `ProjectDirs::cache_dir()/{id}.jpg` | Decrypted thumbnails, same at-rest behavior as desktop OPFS |
 | Cache directory `{id}-{request}.full[.part]` | Transient full-size plaintext, one path per request; a delivered path stays valid until the next `FullFileReady`, and all are swept at engine start |
@@ -65,9 +67,14 @@ Thumbnails have a configurable disk budget (default 512 MiB), trimmed oldest-fir
 at startup, after each 8 MiB of completions, and on batch completion. Budget
 overshoot is bounded by that interval plus in-flight requests. Responses over 4 MiB
 are rejected. File IDs key the cache; thumbnails do not contain session keys.
-Logout cancels downloads and waits for active full-file writes before clearing keys, SQLite, and cache,
-and attempts server revocation. Cleanup errors remain visible to the UI. This is
-logical deletion, not a promise of forensic erasure on SSDs.
+Logout cancels downloads and waits for active full-file writes, writes a durable
+`signed-out` record in the data directory, attempts server revocation, then clears
+SQLite, the cache and the keys. `AuthChanged(SignedOut)` is emitted only once the
+credentials are gone; if the keyring or fallback cannot be removed the state is
+`SignOutFailed` and sending `Logout` again retries. While the record exists no saved
+session is resumed; the next start finishes the cleanup. The record is removed once
+cleanup is complete or a new login is saved. Cleanup errors remain visible to the UI.
+This is logical deletion, not a promise of forensic erasure on SSDs.
 
 `data_dir` must not be `cache_dir` or inside it; login and logout delete the cache
 directory, so startup rejects that layout. A new account's session is saved only
@@ -76,8 +83,16 @@ generation (not a timestamp); the newest of the keyring entry and file fallback 
 resumed. A damaged record in one backend is logged (without its contents) and treated
 as absent; it is an error only when neither backend holds a usable session.
 
-There is no daemon/service or periodic idle timer to configure. Run one engine per
-profile; simultaneous processes sharing one cache/data directory are unsupported.
+There is no daemon/service or periodic idle timer to configure. One engine owns a
+data directory: `Engine::start` takes an exclusive OS advisory lock on
+`engine.lock` there (std `File::try_lock`; released when the engine thread ends or
+the process dies) and fails with `AlreadyRunning` while another engine, in this or
+another process, holds it. Give each profile its own cache directory too.
+
+Sync skips an item whose keys or metadata cannot be decrypted, commits the rest of
+its page and reports the skipped ids once per sync as `Error { operation: "sync" }`.
+Skipped ids are not persisted: an item is retried when the server changes it again
+or on a full resync. The web client instead fails the whole pull (see the ledger).
 Do not back up this regenerable replica/cache. Credential backups belong in the
 user's encrypted recovery system, never a repository.
 
@@ -101,8 +116,10 @@ scripts/test.sh && scripts/clippy.sh                               # CI's linux 
 cargo run -p ente-sync --example ente-sync-probe                   # real account, saved session
 ```
 
-Tests use no network and no real keyring (mock credential). They cover state
-transitions, atomic cursor rollback, memberships, visibility (including files hidden
+Tests use no network and no real keyring (mock credential). They cover the auth and
+scheduler state machines (sync re-entrancy, generation supersede/cancel, one full
+file at a time, sign-out ordering), the data-directory lock, unfinished logout,
+skipped undecryptable items, atomic cursor rollback, memberships, visibility (including files hidden
 mid-fetch), trash restore, session backends and generations, upstream envelope,
 metadata and thumbnail crypto with corruption rejection, disk reuse, eviction and stale
 cancellation. macOS Keychain and Windows Credential Manager are built in CI, not run.

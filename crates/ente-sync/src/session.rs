@@ -62,6 +62,10 @@ impl Vault {
     }
 
     pub fn load(&self) -> Result<Option<Client>> {
+        // A logout that has not finished never resumes, whatever credentials survived it.
+        if self.signed_out() {
+            return Ok(None);
+        }
         let (keyring, fallback) = self.read_both()?;
         // Either backend can hold a stale copy after an outage; resume the newest save.
         // Ties (records without `generation`) keep the old rule: a fallback is only left
@@ -172,7 +176,29 @@ impl Vault {
         };
         let text = Zeroizing::new(serde_json::to_string(&saved)?);
         let fallback = self.store(&text)?;
+        // Removed only after the new session is durable: a crash in between signs out.
+        self.unmark_signed_out()?;
         Ok((saved.to_session()?, fallback))
+    }
+
+    fn tombstone(&self) -> PathBuf {
+        self.fallback.with_file_name("signed-out")
+    }
+
+    /// Durable record that a logout started; written before any credential is removed.
+    pub fn mark_signed_out(&self) -> Result<()> {
+        private_write(&self.tombstone(), b"")
+    }
+
+    pub fn signed_out(&self) -> bool {
+        self.tombstone().exists()
+    }
+
+    pub fn unmark_signed_out(&self) -> Result<()> {
+        match fs::remove_file(self.tombstone()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
     }
 
     fn store(&self, text: &str) -> Result<bool> {
@@ -502,6 +528,25 @@ mod tests {
         future.as_object_mut().unwrap().remove("token");
         vault.entry.as_ref().unwrap().set_password(&future.to_string())?;
         assert_eq!(vault.reserve_generation()?, 42);
+        Ok(())
+    }
+
+    #[test]
+    fn unfinished_logout_never_resumes_and_a_new_login_clears_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = mock_vault(dir.path());
+        assert!(!vault.store(&saved(1, vault.reserve_generation()?)?)?);
+        vault.mark_signed_out()?;
+        // The keyring delete failed (or the process died) after the record was written.
+        fail_keyring_once(&vault);
+        assert!(vault.clear().is_err());
+        assert!(vault.signed_out());
+        assert!(vault.load()?.is_none(), "surviving credential resumed after logout");
+        // Retrying finishes the cleanup; the record goes only when the caller says so.
+        vault.clear()?;
+        vault.unmark_signed_out()?;
+        assert!(!vault.signed_out());
+        assert!(vault.load()?.is_none());
         Ok(())
     }
 
