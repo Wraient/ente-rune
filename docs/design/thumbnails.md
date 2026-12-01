@@ -13,8 +13,9 @@ sets, soft budgets and global retry timer kept producing review findings (PR #4 
   covers visible + prefetch ring while scrolling. If visible tiles alone exceed `48 MiB`, the
   budget grows to `visible_bytes` and no ring tiles are admitted (`ring = 0`). At rest the ring is
   dropped and only visible tiles stay (`budget = visible_bytes`), whether that is below or above
-  `48 MiB`. The Electron app keeps every thumbnail as a session-long `blob:` URL; we keep only
-  what is on screen.
+  `48 MiB` or `PLAN D6`'s initial `24 MiB` idle sketch (which this rule supersedes so visible tiles
+  never drop below sharp resolution). The Electron app keeps every thumbnail as a session-long
+  `blob:` URL; we keep only what is on screen.
 
 ## Model
 

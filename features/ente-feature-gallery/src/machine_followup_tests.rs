@@ -148,7 +148,9 @@ fn check_step(tiles: &mut Tiles, now: f64, event: TileEvent, oracle: &mut TestOr
         oracle.attempts.clear();
     }
     for id in decode_full_ids {
-        if matches!(tiles.get(&id).map(|t| t.state), Some(TileState::Backoff { .. })) {
+        if matches!(pre_in_flight.get(&id), Some(TileState::Decoding { .. }))
+            && matches!(tiles.get(&id).map(|t| t.state), Some(TileState::Backoff { .. }))
+        {
             *oracle.defers.entry(id).or_insert(0) += 1;
         }
     }
@@ -306,11 +308,16 @@ fn run_property_suite(vary_target_px: bool) {
                                     overflowed: rng.range(2) == 0,
                                 }
                             };
+                            let before_states: HashMap<i64, TileState> =
+                                tiles.iter().map(|(&id, t)| (id, t.state)).collect();
                             let stale_fx = check_step(&mut tiles, now, stale_ev, &mut oracle);
                             assert!(
                                 stale_fx.is_empty(),
                                 "older-gen answer after cancel must emit nothing: {stale_fx:?}"
                             );
+                            let after_states: HashMap<i64, TileState> =
+                                tiles.iter().map(|(&id, t)| (id, t.state)).collect();
+                            assert_eq!(after_states, before_states, "older-gen answer changed tile state");
                         }
                     }
                     3 => {
@@ -469,11 +476,16 @@ fn run_property_suite(vary_target_px: bool) {
                         let before_reserved = tiles.reserved();
                         let before_len = tiles.len();
                         let before_wake = tiles.next_wake();
+                        let before_states: HashMap<i64, TileState> =
+                            tiles.iter().map(|(&id, t)| (id, t.state)).collect();
                         let stale_fx = check_step(&mut tiles, now, stale_ev, &mut oracle);
                         assert!(stale_fx.is_empty(), "stale generation must emit nothing: {stale_fx:?}");
                         assert_eq!(tiles.len(), before_len);
                         assert_eq!(tiles.reserved(), before_reserved);
                         assert_eq!(tiles.next_wake(), before_wake);
+                        let after_states: HashMap<i64, TileState> =
+                            tiles.iter().map(|(&id, t)| (id, t.state)).collect();
+                        assert_eq!(after_states, before_states, "stale generation changed tile state");
                     }
                     _ => {
                         let req_ids: Vec<i64> = tiles

@@ -93,7 +93,10 @@ pub fn spec() -> AppSpec<State> {
             ("albums", |s| s.section = Section::Albums),
             ("settings", |s| s.section = Section::Settings),
         ],
-        setup: Some(|s, waker| s.gallery.start(&waker)),
+        setup: Some(|s, waker| {
+            s.gallery.start(&waker);
+            s.report.set_waker(&waker);
+        }),
         poll: Some(|s, now, tx| {
             let changed = s.gallery.poll(now, tx);
             s.report.observe(&s.gallery);
@@ -134,7 +137,9 @@ pub fn app(options: &Options) -> App<State> {
             s.gallery.rest();
             false
         })
-        .settle_ready(settle, |s| s.section != Section::Photos || s.gallery.settled())
+        .settle_ready(settle, |s| {
+            (s.section != Section::Photos || s.gallery.settled()) && !s.report.is_sampling()
+        })
 }
 
 pub fn run() {

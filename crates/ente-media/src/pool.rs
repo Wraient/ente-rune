@@ -399,10 +399,42 @@ mod tests {
 
     #[test]
     fn the_queue_is_bounded() {
-        let (pool, _wakes) = pool(1, 3);
-        // The worker may already have taken the first job; at most capacity + 1 are accepted.
+        let (tx, wakes) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let wake: Wake = Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_gate = gate.clone();
+        let pool = DecodePool::new_with(
+            1,
+            3,
+            MAX_QUEUED_ENCODED_BYTES,
+            MAX_RESULT_BYTES,
+            wake,
+            move |i, task| {
+                let gate = worker_gate.clone();
+                std::thread::Builder::new()
+                    .name(format!("test-queue-cap-{i}"))
+                    .spawn(move || {
+                        let (lock, cv) = &*gate;
+                        let mut open = lock.lock().unwrap();
+                        while !*open {
+                            open = cv.wait(open).unwrap();
+                        }
+                        drop(open);
+                        task();
+                    })
+            },
+        )
+        .unwrap();
+        let _open = OpenOnDrop(&gate);
+
         let accepted = (0..10).filter(|&id| pool.submit(job(id, 0)).is_ok()).count();
-        assert!((3..=4).contains(&accepted), "accepted {accepted}");
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        assert_eq!(accepted, 3, "accepted {accepted}");
+        let _ = collect(&pool, &wakes, 3);
     }
 
     #[test]
