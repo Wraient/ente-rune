@@ -252,6 +252,10 @@ mod tests {
                         &p,
                         |h: &SyncHarness| &h.gallery,
                         |h: &mut SyncHarness| &mut h.gallery,
+                        scrubber::Overlays {
+                            scrubber: false,
+                            back_to_top: false,
+                        },
                     )
                 },
             )
@@ -362,7 +366,16 @@ mod tests {
                 || Gallery::fixture(20),
                 |g, cx| {
                     let p = Palette::for_dark(cx.system_dark());
-                    view::view(g, &p, |g| g, |g| g)
+                    view::view(
+                        g,
+                        &p,
+                        |g| g,
+                        |g| g,
+                        scrubber::Overlays {
+                            scrubber: false,
+                            back_to_top: false,
+                        },
+                    )
                 },
             )
         };
