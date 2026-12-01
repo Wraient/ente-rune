@@ -493,6 +493,22 @@ fn failed_save_with_failed_rollback_never_resumes() -> Result<()> {
 }
 
 #[test]
+fn newer_unrestorable_record_does_not_hide_older_session() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = mock_vault(dir.path());
+    // A newer keyring record with truncated keys deserializes but cannot be restored.
+    let mut bad: serde_json::Value = serde_json::from_str(&saved(9, 30)?)?;
+    bad["master_key"] = vec![1; 31].into();
+    vault.entry.as_ref().unwrap().set_password(&bad.to_string())?;
+    private_write(&vault.fallback, saved(2, 20)?.as_bytes())?;
+    assert_eq!(vault.load()?.unwrap().user_id, 2);
+    // With nothing usable the failure stays loud instead of silently signing out.
+    private_write(&vault.fallback, b"not json")?;
+    assert!(vault.load().is_err());
+    Ok(())
+}
+
+#[test]
 fn utf8_identity_is_unchanged_and_other_paths_never_collide() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let profile = dir.path().join("profile");

@@ -79,26 +79,39 @@ impl Vault {
             return Ok(None);
         }
         let (keyring, fallback) = self.read_both()?;
-        // Either backend can hold a stale copy after an outage; resume the newest save.
+        // Either backend can hold a stale copy after an outage; try records newest-first.
         // Ties (records without `generation`) keep the old rule: a fallback is only left
         // beside a keyring entry when it was written after the keyring failed.
-        let saved = match (keyring, fallback) {
-            (Some(k), Some(f)) if f.generation >= k.generation => f,
-            (Some(k), _) => k,
-            (None, Some(f)) => f,
+        let mut candidates = Vec::new();
+        match (keyring, fallback) {
+            (Some(k), Some(f)) if f.generation >= k.generation => candidates.extend([f, k]),
+            (Some(k), Some(f)) => candidates.extend([k, f]),
+            (Some(k), None) => candidates.push(k),
+            (None, Some(f)) => candidates.push(f),
             (None, None) => return Ok(None),
         };
         // A newer save may sit in a backend that cannot be read right now: a keyring during an
         // outage, or a fallback file that is now disabled. Never resume below the newest issued
         // generation; signing in again is the safe outcome.
-        if saved.generation < self.issued_generation() {
+        if candidates[0].generation < self.issued_generation() {
             log::warn!("not resuming a saved session older than the newest save");
             return Ok(None);
         }
-        if saved.origin != self.origin {
-            bail!("session endpoint mismatch");
+        // A record that cannot be restored (truncated keys, or another endpoint's record
+        // copied over this one) never hides an older usable record; with nothing usable
+        // the failure stays loud instead of silently signing out.
+        let mut error = None;
+        for saved in candidates {
+            if saved.origin != self.origin {
+                error = Some(anyhow::anyhow!("session endpoint mismatch"));
+                continue;
+            }
+            match saved.to_session() {
+                Ok(client) => return Ok(Some(client)),
+                Err(e) => error = Some(e),
+            }
         }
-        saved.to_session().map(Some)
+        Err(error.unwrap_or_else(|| anyhow::anyhow!("invalid saved session")))
     }
 
     /// Issues the next save generation. The highest issued one is also kept in a
