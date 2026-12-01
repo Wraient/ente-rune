@@ -13,8 +13,19 @@ reviews:
         phased behaviour is an explicit State/Event/Effect state machine, idle draws no
         frames, caches are bounded, UI callbacks never block, every lint suppression has a
         `// reason:` comment, and user-visible behaviour cites the Electron source it matches.
+        Before raising a finding, check docs/garden/decisions.md: settled product rules, tracked
+        follow-up issues and intentional parity differences are not findings; reply with the
+        entry or issue instead. Code outside this PR's diff goes to an issue, not this PR.
+    - path: "docs/**/*.md"
+      instructions: >-
+        Design docs are checked for: a total transition table (every state x event handled or
+        explicitly ignored), attempt ids on every async answer, secrets never in Debug/Clone
+        events, and claims about the official app cited to a file. Settled decisions in
+        docs/garden/decisions.md are not findings.
 knowledge_base:
   code_guidelines:
     filePatterns:
       - "AGENTS.md"
       - "ARCHITECTURE.md"
+      - files: "docs/garden/decisions.md, docs/garden/review-checklist.md"
+        applyTo: "**"

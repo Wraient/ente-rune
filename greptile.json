@@ -1,3 +1,24 @@
 {
-  "ignorePatterns": "vendor/**\n**/Cargo.lock\nscripts/reference/**"
+  "ignorePatterns": "vendor/**\n**/Cargo.lock\nscripts/reference/**",
+  "instructions": "Native Ente Photos desktop client in Rust on the Rune UI framework. Review against AGENTS.md and ARCHITECTURE.md. Before raising a finding, check docs/garden/decisions.md: settled product rules, tracked follow-up issues and intentional parity differences are not findings; reply with the entry or issue instead. Code outside the PR's diff belongs in an issue, not the PR.",
+  "customContext": {
+    "files": [
+      {
+        "path": "AGENTS.md",
+        "description": "Repository contract: tiers, explicit state machines, performance, tests, merge gate"
+      },
+      {
+        "path": "ARCHITECTURE.md",
+        "description": "Tiers and dependency rules"
+      },
+      {
+        "path": "docs/garden/decisions.md",
+        "description": "Settled decisions and tracked follow-ups; do not re-raise"
+      },
+      {
+        "path": "docs/garden/review-checklist.md",
+        "description": "Failure classes found on earlier PRs"
+      }
+    ]
+  }
 }

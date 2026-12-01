@@ -31,6 +31,9 @@ The official app ([ente/ente](https://github.com/ente/ente): `web/apps/photos`, 
 
 - **Match it:** before changing what a user sees or does, read the official source, match it, and
   cite the file (`web/apps/photos/src/...`) in a comment at the site.
+- **Local source:** `scripts/ref-src.sh` prints this machine's clone of the official repo from any
+  worktree (set `ENTE_REF_SRC` under `[env]` in the main checkout's `.cargo/local.toml`). Read it;
+  never modify it. Behaviour claims cite `path:line` at a recorded rev, not second-hand notes.
 - **Ledger:** record each implemented area, or an intentional difference with its evidence, in
   [docs/parity/ledger.md](docs/parity/ledger.md).
 - **Don't copy bugs:** keep a difference only where the official behaviour is plainly a bug; say so
@@ -53,6 +56,11 @@ login and session, sync and retry, thumbnail loading, viewer, dialogs, focus, qu
   machine for the same behaviour, match its states and transitions.
 - **Touched code:** if you touch code containing an implicit state machine, convert it in the same
   change.
+- **Designs are code:** a new machine is specified as Rust, not prose: the first PR ships the
+  `State`/`Event`/`Effect` enums, a `step` whose `match` names every state × event pair (no wildcard
+  arms over these enums; unhandled pairs are written out and return no effects), and named test
+  stubs, with a short prose doc beside it. Secrets use a redacting, zeroizing type from that first
+  commit, never a `String` in a `Debug`/`Clone` event.
 
 ## Performance
 
@@ -92,12 +100,16 @@ Bots and reviewers must find nothing new. Run this loop *before* opening or push
 full pass changes nothing (at most 3 passes, then report what remains):
 
 1. `scripts/pre-pr.sh`: guardrails, fmt, clippy, tests, a stress re-run of the touched crates' tests
-   (flake detector), and a local CodeRabbit review gated at `major` when the CLI is signed in.
-2. **Independent self-review.** Re-read the whole diff against
-   [docs/garden/review-checklist.md](docs/garden/review-checklist.md) with fresh eyes. If your harness
-   can spawn a reviewer sub-agent, give it the diff, the checklist and the task, with no access to your
-   reasoning, and ask for file:line findings. Otherwise go file by file and answer every checklist
-   question.
+   (flake detector), and a local CodeRabbit review gated at `major` when the CLI is signed in. Fix
+   **every** CodeRabbit finding it prints, minor included, or rebut it in the PR body (and add the
+   decision to [docs/garden/decisions.md](docs/garden/decisions.md)): each leaked minor costs a full
+   CI and review round.
+2. **Cross-model review.** A reviewer that is a *different model* from the author reviews the whole
+   diff against [docs/garden/review-checklist.md](docs/garden/review-checklist.md) and
+   [docs/garden/decisions.md](docs/garden/decisions.md), given the diff, the checklist and the task,
+   with no access to the author's reasoning, and returns file:line findings. Spawn it yourself if your
+   harness can; otherwise the orchestrator runs it before you push. Same-model self-review missed every
+   gap in #19.
 3. Fix every finding, with a test that fails without the fix, then go back to step 1.
 4. In the PR body, list what the loop caught and fixed, plus anything deliberately left (with
    evidence) under **Pre-PR loop**.
@@ -117,6 +129,10 @@ clone with `git config core.hooksPath .githooks`, and never bypass it with `--no
 
 ## Pull requests and the merge gate
 
+- **Size budget:** about 1,000 changed lines per PR, excluding tests, fixtures, docs and `vendor/`;
+  split larger work by capability. (#4 at +7.5k lines took 20 commits, 44 threads and 16 hours.)
+- **No stacking:** branch from `main`, never from another open PR. If work depends on an unmerged
+  PR, land that PR first; run independent slices in parallel instead.
 - Small PRs, one concern each; [Conventional Commits](https://www.conventionalcommits.org/) titles
   (`feat:`, `fix:`, `chore:`, `docs:`, `refactor:`, `test:`, `perf:`, `ci:`). No AI attribution or
   co-author lines in commits or PR bodies.
@@ -124,15 +140,18 @@ clone with `git config core.hooksPath .githooks`, and never bypass it with `--no
   Greptile / Codex-bot, when present) finding is fixed or rebutted with evidence, and its thread is
   resolved. Never force-push `main`.
 - `main` is branch-protected, admins included: changes land by PR with the `guardrails`, `linux`,
-  `build (macos-latest)` and `build (windows-latest)` checks green on an up-to-date branch, every
+  `build (macos-latest)`, `build (windows-latest)`, `CodeRabbit` and `Greptile Review` checks green
+  on an up-to-date branch (so auto-merge waits for the bots' reviews), every
   conversation resolved, linear history, no force pushes or deletion. Bot findings still need a
   human-checked fix or evidence-backed rebuttal; protection can't judge that.
 
 ## Disk and machine etiquette
 
-- Prefer `cargo check`; run one cargo build at a time and wait for the cargo lock rather than
-  starting a parallel build. Check free disk (`df -h ~`) before a build. Never `cargo clean` a
-  shared target directory.
+- Prefer `cargo check`. Check free disk (`df -h ~`) and memory before a build: at most two cargo
+  builds at once on this class of machine (about 14 GB RAM), only while at least 10 GB of disk and
+  6 GB of RAM are free; otherwise one at a time, waiting for the cargo lock. Stop below 5 GB of disk.
+  Agents in separate worktrees may use their own target dir when sharing one serialises them. Never
+  `cargo clean` a shared target directory.
 - Machine-local overrides go in the gitignored `.cargo/local.toml`, which `.cargo/config.toml`
   includes when present. A low-disk example that shares Rune's build artifacts:
 
