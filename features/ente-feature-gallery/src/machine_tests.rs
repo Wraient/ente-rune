@@ -232,9 +232,12 @@ fn the_decoded_cache_stays_within_budget_sparing_visible_tiles() {
     for id in &m.wanted {
         assert_eq!(m.tiles[id].state, TileState::Ready, "visible tile {id} evicted");
     }
-    // At rest the cache shrinks to the idle budget, still sparing what is shown.
+    // At rest the cache strictly obeys the idle budget, sparing visible tiles that fit.
     step(&mut m, GalleryEvent::Rest);
-    assert!(m.cache.bytes() <= Budget::IDLE.bytes.max(m.wanted.len() * tile_bytes));
+    assert!(m.cache.bytes() <= Budget::IDLE.bytes);
+    for id in &m.on_screen {
+        assert_eq!(m.tiles[id].state, TileState::Ready, "on-screen tile {id} evicted");
+    }
 }
 
 #[test]

@@ -11,6 +11,22 @@ use crate::decode::{DecodeError, Rgba, decode_cover};
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
+/// Matches `ente-sync`'s 4 MiB encrypted thumbnail cap so cache hits are bounded too.
+const MAX_ENCODED_BYTES: usize = 4 * 1024 * 1024;
+const MAX_QUEUED_ENCODED_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RESULT_BYTES: usize = 24 * 1024 * 1024;
+
+fn encoded_bytes(source: &JobSource) -> usize {
+    match source {
+        JobSource::Encoded(bytes) => bytes.len(),
+        JobSource::Synthetic { .. } => 0,
+    }
+}
+
+fn result_bytes(decoded: &Decoded) -> usize {
+    decoded.result.as_ref().map_or(0, Rgba::bytes)
+}
+
 /// What to decode.
 #[derive(Clone, PartialEq, Eq)]
 pub enum JobSource {
@@ -47,17 +63,22 @@ pub struct Decoded {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SubmitError {
-    /// The queue holds `capacity` jobs; the caller may ask again later.
+    /// The queue holds `capacity` jobs or hits its byte budget; the caller may ask again later.
     Full,
     /// The job's generation is older than the pool's; it would be dropped anyway.
     Stale,
+    /// Encoded input exceeds the per-thumbnail limit.
+    TooLarge,
 }
 
 struct Inner {
     queue: VecDeque<Job>,
+    queued_bytes: usize,
     results: Vec<Decoded>,
+    result_bytes: usize,
     generation: u64,
     running: usize,
+    running_bytes: usize,
     closed: bool,
 }
 
@@ -66,6 +87,8 @@ struct Shared {
     work: Condvar,
     wake: Mutex<Wake>,
     capacity: usize,
+    max_queued_bytes: usize,
+    max_result_bytes: usize,
 }
 
 impl Shared {
@@ -88,12 +111,24 @@ impl DecodePool {
     /// Starts `workers` decode threads (at least one) for a queue of at most `capacity` jobs.
     /// `wake` runs on a worker thread after each delivered result; it must not block.
     pub fn new(workers: usize, capacity: usize, wake: Wake) -> std::io::Result<Self> {
-        Self::new_with(workers, capacity, wake, |i, task| {
-            std::thread::Builder::new().name(format!("ente-decode-{i}")).spawn(task)
-        })
+        Self::new_with(
+            workers,
+            capacity,
+            MAX_QUEUED_ENCODED_BYTES,
+            MAX_RESULT_BYTES,
+            wake,
+            |i, task| std::thread::Builder::new().name(format!("ente-decode-{i}")).spawn(task),
+        )
     }
 
-    fn new_with<S>(workers: usize, capacity: usize, wake: Wake, mut spawn: S) -> std::io::Result<Self>
+    fn new_with<S>(
+        workers: usize,
+        capacity: usize,
+        max_queued_bytes: usize,
+        max_result_bytes: usize,
+        wake: Wake,
+        mut spawn: S,
+    ) -> std::io::Result<Self>
     where
         S: FnMut(usize, Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>>,
     {
@@ -101,14 +136,19 @@ impl DecodePool {
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner {
                 queue: VecDeque::new(),
+                queued_bytes: 0,
                 results: Vec::new(),
+                result_bytes: 0,
                 generation: 0,
                 running: 0,
+                running_bytes: 0,
                 closed: false,
             }),
             work: Condvar::new(),
             wake: Mutex::new(wake),
             capacity: capacity.max(1),
+            max_queued_bytes,
+            max_result_bytes,
         });
         // Build `DecodePool` incrementally so a partial spawn failure triggers `Drop`, which
         // closes the channel, wakes started workers and joins them before returning `Err`.
@@ -139,7 +179,9 @@ impl DecodePool {
         }
         inner.generation = generation;
         inner.queue.retain(|j| j.generation >= generation);
+        inner.queued_bytes = inner.queue.iter().map(|j| encoded_bytes(&j.source)).sum();
         inner.results.retain(|r| r.generation >= generation);
+        inner.result_bytes = inner.results.iter().map(result_bytes).sum();
     }
 
     pub fn submit(&self, job: Job) -> Result<(), SubmitError> {
@@ -147,9 +189,17 @@ impl DecodePool {
         if job.generation < inner.generation {
             return Err(SubmitError::Stale);
         }
-        if inner.queue.len() >= self.shared.capacity {
+        let job_bytes = encoded_bytes(&job.source);
+        if job_bytes > MAX_ENCODED_BYTES {
+            return Err(SubmitError::TooLarge);
+        }
+        if inner.queue.len() >= self.shared.capacity
+            || inner.queued_bytes + inner.running_bytes + job_bytes > self.shared.max_queued_bytes
+            || inner.result_bytes >= self.shared.max_result_bytes
+        {
             return Err(SubmitError::Full);
         }
+        inner.queued_bytes += job_bytes;
         inner.queue.push_back(job);
         drop(inner);
         self.shared.work.notify_one();
@@ -160,6 +210,7 @@ impl DecodePool {
     pub fn drain(&self) -> Vec<Decoded> {
         let mut inner = self.shared.lock();
         let generation = inner.generation;
+        inner.result_bytes = 0;
         let mut out = std::mem::take(&mut inner.results);
         out.retain(|r| r.generation >= generation);
         out
@@ -184,34 +235,43 @@ impl Drop for DecodePool {
 
 fn worker(shared: &Shared) {
     loop {
-        let job = {
+        let (job, job_bytes) = {
             let mut inner = shared.lock();
             loop {
                 if inner.closed {
                     return;
                 }
                 match inner.queue.pop_front() {
-                    Some(job) if job.generation >= inner.generation => break job,
-                    Some(_) => continue,
+                    Some(job) => {
+                        let bytes = encoded_bytes(&job.source);
+                        inner.queued_bytes -= bytes;
+                        if job.generation >= inner.generation {
+                            inner.running += 1;
+                            inner.running_bytes += bytes;
+                            break (job, bytes);
+                        }
+                    }
                     None => {
                         inner = shared.work.wait(inner).unwrap_or_else(PoisonError::into_inner);
                     }
                 }
             }
         };
-        shared.lock().running += 1;
         let result = catch_unwind(AssertUnwindSafe(|| run(&job)))
             .unwrap_or_else(|_| Err(DecodeError::Malformed("decoder panicked".into())));
         let delivered = {
             let mut inner = shared.lock();
             inner.running -= 1;
+            inner.running_bytes -= job_bytes;
             let current = job.generation >= inner.generation && !inner.closed;
             if current {
-                inner.results.push(Decoded {
+                let decoded = Decoded {
                     id: job.id,
                     generation: job.generation,
                     result,
-                });
+                };
+                inner.result_bytes += result_bytes(&decoded);
+                inner.results.push(decoded);
             }
             current
         };
@@ -355,22 +415,98 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         let exited = Arc::new(AtomicBool::new(false));
         let exited_worker = exited.clone();
-        let res = DecodePool::new_with(2, 8, Arc::new(|| {}), move |i, task| {
-            if i == 1 {
-                return Err(std::io::Error::other("injected spawn failure"));
-            }
-            let exited_worker = exited_worker.clone();
-            std::thread::Builder::new()
-                .name(format!("test-decode-{i}"))
-                .spawn(move || {
-                    task();
-                    exited_worker.store(true, Ordering::Release);
-                })
-        });
+        let res = DecodePool::new_with(
+            2,
+            8,
+            MAX_QUEUED_ENCODED_BYTES,
+            MAX_RESULT_BYTES,
+            Arc::new(|| {}),
+            move |i, task| {
+                if i == 1 {
+                    return Err(std::io::Error::other("injected spawn failure"));
+                }
+                let exited_worker = exited_worker.clone();
+                std::thread::Builder::new()
+                    .name(format!("test-decode-{i}"))
+                    .spawn(move || {
+                        task();
+                        exited_worker.store(true, Ordering::Release);
+                    })
+            },
+        );
         assert!(res.is_err());
         assert!(
             exited.load(Ordering::Acquire),
             "already-spawned worker must be closed and joined before returning Err"
         );
+    }
+
+    #[test]
+    fn enforces_per_job_queued_and_undrained_result_byte_budgets() {
+        let (tx, wakes) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let wake: Wake = Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_gate = gate.clone();
+        let pool = DecodePool::new_with(1, 32, 100, 4096, wake, move |i, task| {
+            let gate = worker_gate.clone();
+            std::thread::Builder::new()
+                .name(format!("test-budget-{i}"))
+                .spawn(move || {
+                    let (lock, cv) = &*gate;
+                    let mut open = lock.lock().unwrap();
+                    while !*open {
+                        open = cv.wait(open).unwrap();
+                    }
+                    drop(open);
+                    task();
+                })
+        })
+        .unwrap();
+
+        assert_eq!(
+            pool.submit(Job {
+                id: 1,
+                generation: 0,
+                target_px: 32,
+                source: JobSource::Encoded(vec![0; MAX_ENCODED_BYTES + 1]),
+            }),
+            Err(SubmitError::TooLarge)
+        );
+        assert_eq!(
+            pool.submit(Job {
+                id: 2,
+                generation: 0,
+                target_px: 32,
+                source: JobSource::Encoded(vec![0; 60]),
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            pool.submit(Job {
+                id: 3,
+                generation: 0,
+                target_px: 32,
+                source: JobSource::Encoded(vec![0; 60]),
+            }),
+            Err(SubmitError::Full),
+            "queued encoded bytes exceed cap"
+        );
+
+        // Unblock worker, finish one 32x32 decode (4096 bytes), then check undrained result cap.
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        assert_eq!(collect(&pool, &wakes, 1).len(), 1);
+        assert_eq!(pool.submit(job(4, 0)), Ok(()));
+        wakes.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(
+            pool.submit(job(5, 0)),
+            Err(SubmitError::Full),
+            "undrained decoded pixel bytes block further submission until drained"
+        );
+        assert_eq!(pool.drain().len(), 1);
+        assert_eq!(pool.submit(job(5, 0)), Ok(()));
     }
 }

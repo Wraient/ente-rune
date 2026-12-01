@@ -83,12 +83,16 @@ pub fn spec() -> AppSpec<State> {
                 s.section = Section::Photos;
                 s.gallery.jump_to(0.42);
             }),
+            ("gallery-degraded", |s| {
+                s.section = Section::Photos;
+                s.gallery.set_sync_degraded("network timeout");
+            }),
             ("albums", |s| s.section = Section::Albums),
             ("settings", |s| s.section = Section::Settings),
         ],
         setup: Some(|s, waker| s.gallery.start(&waker)),
-        poll: Some(|s, _, tx| {
-            let changed = s.gallery.poll(tx);
+        poll: Some(|s, now, tx| {
+            let changed = s.gallery.poll(now, tx);
             s.report.observe(&s.gallery);
             changed
         }),

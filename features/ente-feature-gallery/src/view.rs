@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use ente_ui::tokens::{Palette, radius, type_};
+use ente_ui::tokens::{Palette, radius, space, type_};
 use rune::{El, GrowthSpec, ScrollSpec, col, el, row, text};
 
 use crate::dates::memories;
@@ -26,10 +26,67 @@ pub fn view<S: 'static>(
 ) -> El {
     match g.screen() {
         Screen::Grid => grid(g, p, lens, lens_mut),
+        Screen::Degraded(why) => col()
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .child(sync_warning(p, &why, lens_mut))
+            .child(grid(g, p, lens, lens_mut)),
         Screen::SignedOut => message(p, "Sign in to see your photos"),
         Screen::Starting => message(p, ""),
         Screen::Failed(why) => message(p, &format!("Couldn't load your library ({why})")),
     }
+}
+
+/// Unobtrusive status banner above the cached timeline when sync fails, keeping cached items
+/// visible with a Retry action (web/apps/photos/src/components/gallery/sections/feed/FeedSection.tsx:156-171).
+fn sync_warning<S: 'static>(p: &Palette, why: &str, lens_mut: fn(&mut S) -> &mut Gallery) -> El {
+    let retry = el()
+        .key("gallery-sync-retry")
+        .role("button")
+        .label("Retry sync")
+        .focusable(true)
+        .px(10.0)
+        .py(4.0)
+        .radius(radius::TILE)
+        .fill(p.fill_faint)
+        .hover_fill(p.fill_faint_hover)
+        .on_press(move |s: &mut S| {
+            lens_mut(s).handle(GalleryEvent::RetrySync, None);
+        })
+        .child(text("Retry").font(type_::MINI).color(p.text));
+    row()
+        .key("gallery-sync-error")
+        .role("status")
+        .w_full()
+        .px(space::GRID_PADDING)
+        .pt(8.0)
+        .child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(12.0)
+                .items_center()
+                .justify_between()
+                .radius(radius::BUTTON)
+                .fill(p.paper2)
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .items_center()
+                        .child(el().size(6.0, 6.0).radius(3.0).fill(p.danger))
+                        .child(
+                            text(format!("Couldn't refresh library ({why}) — showing cached photos"))
+                                .font(type_::SMALL)
+                                .color(p.text_muted)
+                                .truncate(),
+                        ),
+                )
+                .child(retry),
+        )
 }
 
 fn message(p: &Palette, s: &str) -> El {

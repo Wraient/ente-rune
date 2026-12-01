@@ -26,6 +26,7 @@ pub enum EngineState {
 pub struct Services {
     pub engine: EngineState,
     pool: Option<DecodePool>,
+    waker: Option<Waker>,
     /// Tiles painted since start: tools report time to first thumbnails from it.
     pub painted: u64,
 }
@@ -35,6 +36,7 @@ impl Services {
         Self {
             engine: EngineState::Off,
             pool: None,
+            waker: None,
             painted: 0,
         }
     }
@@ -55,6 +57,7 @@ impl Services {
     ) -> Vec<GalleryEvent> {
         let mut events = Vec::new();
         let wake: Arc<dyn Fn() + Send + Sync> = waker.clone();
+        self.waker = Some(wake.clone());
         let mut pool_ready = self.pool.is_some();
         match &self.pool {
             Some(pool) => pool.set_wake(wake.clone()),
@@ -135,12 +138,27 @@ impl Services {
                 }
                 GalleryEffect::Decode(job) => {
                     let (id, generation) = (job.id, job.generation);
-                    let queued = self.pool.as_ref().is_some_and(|pool| pool.submit(job).is_ok());
-                    if !queued {
-                        events.push(GalleryEvent::Rejected {
+                    match self.pool.as_ref() {
+                        Some(pool) => match pool.submit(job) {
+                            Ok(()) => {}
+                            Err(ente_media::SubmitError::TooLarge) => {
+                                events.push(GalleryEvent::Decoded(ente_media::Decoded {
+                                    id,
+                                    generation,
+                                    result: Err(ente_media::DecodeError::TooLarge),
+                                }));
+                            }
+                            Err(ente_media::SubmitError::Full | ente_media::SubmitError::Stale) => {
+                                events.push(GalleryEvent::Rejected {
+                                    ids: vec![id],
+                                    generation,
+                                });
+                            }
+                        },
+                        None => events.push(GalleryEvent::Rejected {
                             ids: vec![id],
                             generation,
-                        });
+                        }),
                     }
                 }
                 GalleryEffect::DecodeGeneration(generation) => {
@@ -155,6 +173,20 @@ impl Services {
                 GalleryEffect::ScrollTo { key } => {
                     if let Some(tx) = tx.as_deref_mut() {
                         tx.scroll_key_to(key, 0.0);
+                    }
+                }
+                GalleryEffect::Wake => {
+                    if tx.is_none()
+                        && let Some(waker) = &self.waker
+                    {
+                        waker();
+                    }
+                }
+                GalleryEffect::WakeAfter(delay) => {
+                    if let Some(tx) = tx.as_deref_mut() {
+                        tx.wake_after(delay);
+                    } else if let Some(waker) = &self.waker {
+                        waker();
                     }
                 }
                 GalleryEffect::Rebuild => rebuild = true,

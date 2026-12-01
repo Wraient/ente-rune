@@ -75,6 +75,10 @@ impl<K: Hash + Eq + Clone> ByteLru<K> {
         self.entries.contains_key(key)
     }
 
+    pub fn entry_bytes(&self, key: &K) -> Option<usize> {
+        self.entries.get(key).map(|&(bytes, _)| bytes)
+    }
+
     fn stamp(&mut self) -> u64 {
         self.next_stamp += 1;
         self.next_stamp
