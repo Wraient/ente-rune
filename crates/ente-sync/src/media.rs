@@ -38,6 +38,9 @@ impl CacheGate {
     }
 
     pub fn write(&self, epoch: u64, path: &Path, bytes: &[u8]) -> Result<bool> {
+        // The read guard is held across the whole open/write/rename below (`current` is
+        // a named binding, so it lives until the end of this scope): `wipe` waits for an
+        // in-flight write instead of clearing the cache under it.
         let current = self.0.read().unwrap_or_else(PoisonError::into_inner);
         if *current != epoch {
             return Ok(false);
@@ -114,10 +117,13 @@ pub async fn thumbnail(
         anyhow::Ok((written, bytes))
     })
     .await??;
-    // The cache was wiped, or the UI moved on, while the write was fsynced.
-    if !written || current.load(Ordering::Acquire) != generation {
+    if !written {
+        // The cache was wiped while the write was in flight: nothing landed on disk.
         return Ok(None);
     }
+    // The bytes are on disk even when the UI moved on mid-write. Report them so the
+    // runner counts them toward the trim budget; stale answers are still dropped by
+    // `drain_events`, only publishing is generation-gated.
     Ok(Some(bytes))
 }
 

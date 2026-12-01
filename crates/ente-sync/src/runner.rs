@@ -506,6 +506,10 @@ impl Runner {
                 (Media::Thumbnail, Some(Ok(None))) => self.events.push(failed("thumbnail is not available".into())),
                 (Media::Full, Some(Ok(None)) | None) => {}
             }
+        } else if let Some(Ok(Some(Payload::Thumbnail(jpeg)))) = &result {
+            // A stale answer is never published, but its bytes reached the disk cache while
+            // the UI moved on: count them so the trim budget tracks what is on disk.
+            bytes = jpeg.len();
         }
         self.apply(EngineEvent::Published { bytes }).await;
     }

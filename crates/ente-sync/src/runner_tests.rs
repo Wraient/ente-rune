@@ -124,6 +124,50 @@ async fn sign_out_stays_retryable_until_decrypted_cache_is_removed() -> Result<(
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn cancelled_thumbnail_write_counts_toward_byte_budget() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = signed_in_runner(dir.path())?;
+    runner.scheduler.step(EngineEvent::Thumbnails {
+        ids: vec![1, 2],
+        priority: 1,
+        generation: 1,
+        current: 1,
+    });
+    // The effects are deliberately not performed: no job runs, two stay active so the
+    // batch is not idle and only a counted write can trigger the trim below.
+    let ticket = runner
+        .scheduler
+        .step(EngineEvent::Pump { current: 1, backlog: 0 })
+        .into_iter()
+        .find_map(|e| match e {
+            EngineEffect::StartMedia { ticket, .. } => Some(ticket),
+            _ => None,
+        })
+        .context("no thumbnail started")?;
+    // Later trims fail loudly, so a trim proves the stale bytes were counted.
+    std::fs::remove_dir_all(runner.cache_of(7)?)?;
+    runner.generation.store(2, Ordering::Release); // the UI moved on mid-write
+    let id = runner.media.spawn(std::future::pending()).id();
+    let jpeg = vec![0; crate::engine::TRIM_EVERY_BYTES];
+    runner
+        .media_finished(Ok((
+            id,
+            Completed {
+                ticket,
+                result: Ok(Some(Payload::Thumbnail(jpeg))),
+            },
+        )))
+        .await;
+    assert!(
+        drain(&runner)
+            .iter()
+            .any(|e| matches!(e, Event::Error { operation: "cache", .. })),
+        "stale write's bytes never reached the trim budget"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn failed_thumbnail_reports_its_id_and_generation() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut runner = signed_in_runner(dir.path())?;
