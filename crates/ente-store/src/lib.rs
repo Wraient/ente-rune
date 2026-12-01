@@ -8,11 +8,16 @@ use std::path::Path;
 const MIGRATION_1: &str = include_str!("migration_001.sql");
 const MIGRATION_2: &str = include_str!("migration_002.sql");
 const MIGRATION_3: &str = include_str!("migration_003.sql");
+const MIGRATION_4: &str = include_str!("migration_004.sql");
 
 /// The one rule for what the user may see: a visible file in at least one visible album.
-const VISIBLE_FILE: &str = "f.visibility='visible' AND EXISTS
-    (SELECT 1 FROM memberships m JOIN collections c ON c.id=m.collection_id
-     WHERE m.file_id=f.id AND c.visibility='visible')";
+/// Fail closed on skipped updates: a file with an undecryptable update, or an album with one,
+/// may have been hidden, archived or deleted by it, so it does not count as visible.
+const VISIBLE_FILE: &str = "f.visibility='visible'
+    AND NOT EXISTS (SELECT 1 FROM skipped_files s WHERE s.file_id=f.id)
+    AND EXISTS (SELECT 1 FROM memberships m JOIN collections c ON c.id=m.collection_id
+     WHERE m.file_id=f.id AND c.visibility='visible'
+     AND NOT EXISTS (SELECT 1 FROM skipped_collections k WHERE k.id=c.id))";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Collection {
@@ -72,17 +77,13 @@ impl Store {
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            0 => {
-                connection.execute_batch(MIGRATION_1)?;
-                connection.execute_batch(MIGRATION_2)?;
-                connection.execute_batch(MIGRATION_3)?;
+            0..=3 => {
+                let pending = [MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4];
+                for migration in &pending[usize::try_from(version).unwrap_or_default()..] {
+                    connection.execute_batch(migration)?;
+                }
             }
-            1 => {
-                connection.execute_batch(MIGRATION_2)?;
-                connection.execute_batch(MIGRATION_3)?;
-            }
-            2 => connection.execute_batch(MIGRATION_3)?,
-            3 => (),
+            4 => (),
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
         Ok(Self(connection))
@@ -96,9 +97,20 @@ impl Store {
             .unwrap_or(0))
     }
 
-    pub fn apply_collections(&mut self, changes: &[(i64, Option<Collection>)], cursor: i64) -> Result<()> {
+    /// `skipped` are ids in this page whose update could not be decrypted; they stay
+    /// recorded (and their memberships invisible) until a readable update for them arrives.
+    pub fn apply_collections(
+        &mut self,
+        changes: &[(i64, Option<Collection>)],
+        skipped: &[i64],
+        cursor: i64,
+    ) -> Result<()> {
         let tx = self.0.transaction()?;
+        for id in skipped {
+            tx.execute("INSERT OR IGNORE INTO skipped_collections VALUES(?)", [id])?;
+        }
         for (id, collection) in changes {
+            tx.execute("DELETE FROM skipped_collections WHERE id=?", [id])?;
             if let Some(c) = collection {
                 tx.execute(
                     "INSERT INTO collections(id,name,kind,visibility,remote_json) VALUES(?,?,?,?,?)
@@ -114,6 +126,7 @@ impl Store {
                     .collect::<Result<Vec<_>>>()?;
                 tx.execute("DELETE FROM collections WHERE id=?", [id])?;
                 tx.execute("DELETE FROM cursors WHERE scope=?", [format!("files:{id}")])?;
+                tx.execute("DELETE FROM skipped_files WHERE collection_id=?", [id])?;
                 for file_id in affected {
                     delete_if_orphan(&tx, file_id)?;
                 }
@@ -123,9 +136,27 @@ impl Store {
         tx.commit()
     }
 
-    pub fn apply_files(&mut self, collection_id: i64, changes: &[FileChange], cursor: i64) -> Result<()> {
+    /// `skipped` are file ids in this page whose update could not be decrypted; each file stays
+    /// invisible until a readable update for it arrives in this collection.
+    pub fn apply_files(
+        &mut self,
+        collection_id: i64,
+        changes: &[FileChange],
+        skipped: &[i64],
+        cursor: i64,
+    ) -> Result<()> {
         let tx = self.0.transaction()?;
+        for id in skipped {
+            tx.execute(
+                "INSERT OR IGNORE INTO skipped_files VALUES(?,?)",
+                params![id, collection_id],
+            )?;
+        }
         for change in changes {
+            tx.execute(
+                "DELETE FROM skipped_files WHERE file_id=? AND collection_id=?",
+                params![change.id, collection_id],
+            )?;
             if let Some(f) = &change.file {
                 tx.execute(
                     "INSERT INTO files(id,title,creation_time,kind,width,height,visibility)
@@ -260,7 +291,7 @@ impl Store {
         tx.execute_batch(
             "DELETE FROM memberships; DELETE FROM files;
             DELETE FROM collections; DELETE FROM cursors; DELETE FROM trash;
-            DELETE FROM meta;",
+            DELETE FROM meta; DELETE FROM skipped_files; DELETE FROM skipped_collections;",
         )?;
         tx.commit()?;
         self.0.execute_batch("VACUUM")
@@ -309,11 +340,11 @@ mod tests {
     #[test]
     fn memberships_deletion_ordering_and_logout() -> Result<()> {
         let mut db = Store::memory()?;
-        db.apply_collections(&[album(1), album(2)], 10)?;
-        db.apply_files(1, &[change(11), change(12)], 20)?;
-        db.apply_files(2, &[change(11)], 30)?;
+        db.apply_collections(&[album(1), album(2)], &[], 10)?;
+        db.apply_files(1, &[change(11), change(12)], &[], 20)?;
+        db.apply_files(2, &[change(11)], &[], 30)?;
         assert_eq!(db.timeline(10, 0)?.iter().map(|f| f.id).collect::<Vec<_>>(), [12, 11]);
-        db.apply_collections(&[(1, None)], 40)?;
+        db.apply_collections(&[(1, None)], &[], 40)?;
         assert_eq!(db.counts()?.files, 1);
         assert_eq!(db.cursor("files:1")?, 0);
         db.apply_files(
@@ -323,6 +354,7 @@ mod tests {
                 file: None,
                 remote_json: "{}".into(),
             }],
+            &[],
             50,
         )?;
         assert_eq!(db.counts()?.files, 0);
@@ -333,13 +365,13 @@ mod tests {
     #[test]
     fn orphan_cleanup_only_removes_files_that_lost_a_membership() -> Result<()> {
         let mut db = Store::memory()?;
-        db.apply_collections(&[album(1)], 1)?;
-        db.apply_files(1, &[change(5)], 2)?;
+        db.apply_collections(&[album(1)], &[], 1)?;
+        db.apply_files(1, &[change(5)], &[], 2)?;
         // A file row without memberships is outside this page's changes; an empty
         // incremental page must not scan or delete unrelated rows.
         db.0.execute("INSERT INTO files VALUES(9,'x',0,'image',NULL,NULL,'visible')", [])?;
-        db.apply_files(1, &[], 3)?;
-        db.apply_collections(&[], 4)?;
+        db.apply_files(1, &[], &[], 3)?;
+        db.apply_collections(&[], &[], 4)?;
         assert_eq!(db.counts()?.files, 2);
         db.apply_files(
             1,
@@ -348,6 +380,7 @@ mod tests {
                 file: None,
                 remote_json: "{}".into(),
             }],
+            &[],
             5,
         )?;
         assert_eq!(db.counts()?.files, 1);
@@ -360,7 +393,7 @@ mod tests {
         let path = dir.path().join("replica.sqlite3");
         let mut db = Store::open(&path)?;
         db.0.busy_timeout(std::time::Duration::from_millis(10))?;
-        db.apply_collections(&[album(1)], 1)?;
+        db.apply_collections(&[album(1)], &[], 1)?;
         let reader = Connection::open(&path)?;
         reader.execute_batch("BEGIN; SELECT count(*) FROM files;")?;
         assert!(db.clear().is_err());
@@ -376,7 +409,7 @@ mod tests {
         connection.execute_batch(MIGRATION_1)?;
         let db = Store::from_connection(connection)?;
         let version: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         let plan: String = db.0.query_row(
             "EXPLAIN QUERY PLAN SELECT file_id FROM memberships WHERE collection_id=1",
             [],
@@ -400,7 +433,7 @@ mod tests {
         }
         let mut db = Store::open(&path)?;
         let version: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         assert_eq!(db.counts()?.collections, 1);
         assert_eq!(db.owner()?, None);
         db.set_owner("https://api.ente.io#7")?;
@@ -414,15 +447,15 @@ mod tests {
     #[test]
     fn hidden_or_archived_file_is_not_visible_outside_timeline() -> Result<()> {
         let mut db = Store::memory()?;
-        db.apply_collections(&[album(1)], 1)?;
+        db.apply_collections(&[album(1)], &[], 1)?;
         let mut hidden = change(2);
         hidden.file.as_mut().unwrap().visibility = "hidden".into();
-        db.apply_files(1, &[change(1), hidden], 2)?;
+        db.apply_files(1, &[change(1), hidden], &[], 2)?;
         assert!(db.is_visible(1)?);
         assert!(!db.is_visible(2)?, "hidden file");
         let mut archived = album(1);
         archived.1.as_mut().unwrap().visibility = "archived".into();
-        db.apply_collections(&[archived], 3)?;
+        db.apply_collections(&[archived], &[], 3)?;
         assert!(!db.is_visible(1)?, "file whose only album is archived");
         assert!(db.timeline(10, 0)?.is_empty());
         Ok(())
@@ -430,7 +463,7 @@ mod tests {
     #[test]
     fn failed_page_rolls_back_cursor_and_data() -> Result<()> {
         let mut db = Store::memory()?;
-        assert!(db.apply_files(999, &[change(1)], 100).is_err());
+        assert!(db.apply_files(999, &[change(1)], &[], 100).is_err());
         assert_eq!(db.cursor("files:999")?, 0);
         assert_eq!(db.counts()?.files, 0);
         Ok(())
@@ -438,10 +471,10 @@ mod tests {
     #[test]
     fn trash_restore_and_hidden_timeline() -> Result<()> {
         let mut db = Store::memory()?;
-        db.apply_collections(&[album(1)], 1)?;
+        db.apply_collections(&[album(1)], &[], 1)?;
         let mut hidden = change(2);
         hidden.file.as_mut().unwrap().visibility = "hidden".into();
-        db.apply_files(1, &[change(1), hidden], 2)?;
+        db.apply_files(1, &[change(1), hidden], &[], 2)?;
         assert_eq!(db.timeline(10, 0)?.len(), 1);
         let mut t = TrashChange {
             id: 1,
@@ -460,6 +493,32 @@ mod tests {
         db.apply_trash(&[t], 4)?;
         assert_eq!(db.counts()?.trash, 0);
         assert_eq!(db.cursor("trash")?, 4);
+        Ok(())
+    }
+    #[test]
+    fn skipped_updates_hide_until_a_readable_update_or_resync() -> Result<()> {
+        let mut db = Store::memory()?;
+        db.apply_collections(&[album(1), album(2)], &[], 1)?;
+        db.apply_files(1, &[change(5), change(6)], &[], 2)?;
+        db.apply_files(2, &[change(7)], &[], 2)?;
+        // An unreadable update to file 5 may have hidden it: fail closed until it is readable.
+        db.apply_files(1, &[], &[5], 3)?;
+        assert_eq!(db.cursor("files:1")?, 3);
+        assert!(!db.is_visible(5)?);
+        assert_eq!(db.timeline(10, 0)?.iter().map(|f| f.id).collect::<Vec<_>>(), [7, 6]);
+        db.apply_files(1, &[change(5)], &[], 4)?;
+        assert!(db.is_visible(5)?, "a readable update clears the skip");
+        // An unreadable update to album 2 may have archived it: its files are not visible.
+        db.apply_collections(&[], &[2], 5)?;
+        assert!(!db.is_visible(7)?);
+        db.apply_collections(&[album(2)], &[], 6)?;
+        assert!(db.is_visible(7)?);
+        // A resync (clear) forgets every skip.
+        db.apply_files(1, &[], &[6], 7)?;
+        db.clear()?;
+        db.apply_collections(&[album(1)], &[], 1)?;
+        db.apply_files(1, &[change(6)], &[], 2)?;
+        assert!(db.is_visible(6)?);
         Ok(())
     }
 }

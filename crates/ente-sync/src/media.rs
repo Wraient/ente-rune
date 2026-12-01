@@ -211,11 +211,14 @@ pub fn remove_full_except(cache: &Path, keep: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Full-size plaintext is transient; thumbnails alone survive engine restarts.
+/// Full-size plaintext is transient; thumbnails alone survive engine restarts. Sweeps the
+/// cache root and each owner's subdirectory.
 pub fn clear_full_staging(cache: &Path) -> Result<()> {
     for entry in std::fs::read_dir(cache)? {
         let entry = entry?;
-        if entry
+        if entry.file_type()?.is_dir() {
+            clear_full_staging(&entry.path())?;
+        } else if entry
             .path()
             .extension()
             .is_some_and(|ext| ext == "full" || ext == "part" || ext == "tmp")

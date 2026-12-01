@@ -1,3 +1,4 @@
+use crate::CredentialStorage;
 use anyhow::{Result, bail};
 use ente_accounts::AuthenticatedAccount;
 use ente_core::{
@@ -41,12 +42,20 @@ impl std::ops::Deref for Client {
 
 pub struct Vault {
     entry: Option<keyring::Entry>,
+    /// Plaintext fallback, one file per origin like the keyring entry.
     fallback: PathBuf,
+    /// `Config::plaintext_session_fallback`: without it the fallback is never read or
+    /// written (only removed), and a keyring outage keeps the session in memory only.
+    allow_fallback: bool,
     origin: String,
 }
 
+fn hex(text: &str) -> String {
+    text.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
 impl Vault {
-    pub fn new(data_dir: &Path, origin: &str) -> Result<Self> {
+    pub fn new(data_dir: &Path, origin: &str, allow_fallback: bool) -> Result<Self> {
         // Separate origins and separate application profiles never share credentials.
         let identity = format!("{origin}:{}", data_dir.display());
         let entry = match keyring::Entry::new("io.ente.rune", &identity) {
@@ -54,11 +63,16 @@ impl Vault {
             Err(keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)) => None,
             Err(_) => bail!("keyring entry could not be initialized"),
         };
-        Ok(Self {
+        Ok(Self::with_entry(entry, data_dir, origin, allow_fallback))
+    }
+
+    pub fn with_entry(entry: Option<keyring::Entry>, data_dir: &Path, origin: &str, allow_fallback: bool) -> Self {
+        Self {
             entry,
-            fallback: data_dir.join("session.json"),
+            fallback: data_dir.join(format!("session-{}.json", hex(origin))),
+            allow_fallback,
             origin: origin.into(),
-        })
+        }
     }
 
     pub fn load(&self) -> Result<Option<Client>> {
@@ -73,6 +87,13 @@ impl Vault {
         let saved = match (keyring, fallback) {
             (Some(k), Some(f)) if f.generation >= k.generation => f,
             (Some(k), _) => k,
+            // A newer save may sit in a keyring that cannot be read right now (e.g. its write
+            // succeeded but removing this older file failed). Never resume below the newest
+            // issued generation; signing in again is the safe outcome.
+            (None, Some(f)) if f.generation < self.issued_generation() => {
+                log::warn!("not resuming a plaintext session older than the newest save");
+                return Ok(None);
+            }
             (None, Some(f)) => f,
             (None, None) => return Ok(None),
         };
@@ -102,12 +123,22 @@ impl Vault {
             .and_then(|e| e.get_password().ok())
             .map(generation);
         let fallback = self.read_fallback().ok().flatten().map(generation);
-        let counter = fs::read_to_string(self.counter_path())
-            .ok()
-            .and_then(|t| t.trim().parse().ok());
-        let next = [keyring, fallback, counter].into_iter().flatten().max().unwrap_or(0) + 1;
+        let next = [keyring, fallback, Some(self.issued_generation())]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(0)
+            + 1;
         private_write(&self.counter_path(), next.to_string().as_bytes())?;
         Ok(next)
+    }
+
+    /// The highest generation ever reserved (0 when unknown).
+    fn issued_generation(&self) -> u64 {
+        fs::read_to_string(self.counter_path())
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+            .unwrap_or(0)
     }
 
     fn counter_path(&self) -> PathBuf {
@@ -156,6 +187,9 @@ impl Vault {
     }
 
     fn read_fallback(&self) -> Result<Option<String>> {
+        if !self.allow_fallback {
+            return Ok(None);
+        }
         match fs::read_to_string(&self.fallback) {
             Ok(text) => Ok(Some(text)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -163,8 +197,8 @@ impl Vault {
         }
     }
 
-    /// Returns true when OS storage is unavailable and a private file was used.
-    pub fn save(&self, account: &AuthenticatedAccount) -> Result<(Client, bool)> {
+    /// Reports where the session was saved, if anywhere.
+    pub fn save(&self, account: &AuthenticatedAccount) -> Result<(Client, CredentialStorage)> {
         let saved = SavedSession {
             origin: self.origin.clone(),
             user_id: account.user_id,
@@ -175,17 +209,23 @@ impl Vault {
             generation: self.reserve_generation()?,
         };
         let text = Zeroizing::new(serde_json::to_string(&saved)?);
-        let fallback = self.store(&text)?;
-        // Removed only after the new session is durable: a crash in between signs out.
-        self.unmark_signed_out()?;
-        Ok((saved.to_session()?, fallback))
+        let storage = self.store(&text)?;
+        if storage == CredentialStorage::MemoryOnly {
+            // Nothing was saved: an older credential for this endpoint, perhaps in a keyring
+            // that is unreachable right now, must not resume at the next start either.
+            self.mark_signed_out()?;
+        } else {
+            // Removed only after the new session is durable: a crash in between signs out.
+            self.unmark_signed_out()?;
+        }
+        Ok((saved.to_session()?, storage))
     }
 
     /// One record per endpoint, like the keyring entry: cleaning up another endpoint's
     /// session in the same data directory never clears this endpoint's record.
     fn tombstone(&self) -> PathBuf {
-        let origin: String = self.origin.bytes().map(|b| format!("{b:02x}")).collect();
-        self.fallback.with_file_name(format!("signed-out-{origin}"))
+        self.fallback
+            .with_file_name(format!("signed-out-{}", hex(&self.origin)))
     }
 
     /// Durable record that a logout started; written before any credential is removed.
@@ -217,7 +257,7 @@ impl Vault {
         }
     }
 
-    fn store(&self, text: &str) -> Result<bool> {
+    fn store(&self, text: &str) -> Result<CredentialStorage> {
         if let Some(entry) = &self.entry {
             // The previous fallback survives until its replacement is durable.
             match entry.set_password(text) {
@@ -225,15 +265,21 @@ impl Vault {
                     if self.fallback.exists() {
                         fs::remove_file(&self.fallback)?;
                     }
-                    return Ok(false);
+                    return Ok(CredentialStorage::Keyring);
                 }
                 Err(keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)) => (),
                 Err(_) => bail!("keyring session could not be saved"),
             }
         }
+        // Like Electron's safeStorage failure path, which keeps the master key only in the
+        // window's session storage (web/packages/base/session-storage.ts,
+        // saveMasterKeyInSessionAndSafeStore), credentials stay in memory unless the user opted in.
+        if !self.allow_fallback {
+            return Ok(CredentialStorage::MemoryOnly);
+        }
         // Restrictive permissions at creation, never a chmod-after-write window.
         private_write(&self.fallback, text.as_bytes())?;
-        Ok(true)
+        Ok(CredentialStorage::PlaintextFile)
     }
 
     pub fn clear(&self) -> Result<()> {
@@ -248,11 +294,12 @@ impl Vault {
             fs::remove_file(&self.fallback)?;
         }
         // An interrupted private_write can leave the plaintext session in a staging file.
+        // The data directory is locked to this engine, so no other write is in flight.
         if let Some(dir) = self.fallback.parent() {
             for entry in fs::read_dir(dir)? {
                 let name = entry?.file_name();
                 let name = name.to_string_lossy();
-                if name.starts_with("session.") && name.ends_with(".tmp") {
+                if name.starts_with("session") && name.ends_with(".tmp") {
                     fs::remove_file(dir.join(name.as_ref()))?;
                 }
             }
@@ -328,17 +375,30 @@ pub fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(result?)
 }
 
+/// A vault without a keyring whose plaintext fallback holds a session for `user_id`.
+#[cfg(test)]
+pub(crate) fn test_vault_with_session(data_dir: &Path, origin: &str, user_id: i64) -> Result<Vault> {
+    let vault = Vault::with_entry(None, data_dir, origin, true);
+    let saved = SavedSession {
+        origin: origin.into(),
+        user_id,
+        token: "test-token".into(),
+        master_key: vec![1; 32],
+        secret_key: vec![2; 32],
+        recovery_key: vec![3; 32],
+        generation: 1,
+    };
+    vault.store(&serde_json::to_string(&saved)?)?;
+    Ok(vault)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn private_fallback_roundtrip_endpoint_binding_and_clear() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let vault = Vault {
-            entry: None,
-            fallback: dir.path().join("session.json"),
-            origin: "https://test.invalid".into(),
-        };
+        let vault = Vault::with_entry(None, dir.path(), "https://test.invalid", true);
         let saved = SavedSession {
             origin: vault.origin.clone(),
             user_id: 7,
@@ -357,12 +417,11 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&vault.fallback)?.permissions().mode() & 0o777, 0o600);
         }
-        let other = Vault {
-            entry: None,
-            fallback: vault.fallback.clone(),
-            origin: "https://other.invalid".into(),
-        };
+        // A record of another origin, copied over this origin's file, is still refused.
+        let other = Vault::with_entry(None, dir.path(), "https://other.invalid", true);
+        fs::copy(&vault.fallback, &other.fallback)?;
         assert!(other.load().is_err());
+        fs::remove_file(&other.fallback)?;
         let staging = vault.fallback.with_extension("tmp");
         std::fs::write(&staging, b"interrupted plaintext session")?;
         vault.clear()?;
@@ -387,11 +446,12 @@ mod tests {
     fn stale_keyring_entry_does_not_shadow_newer_fallback_session() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let credential = keyring::mock::MockCredential::default();
-        let vault = Vault {
-            entry: Some(keyring::Entry::new_with_credential(Box::new(credential))),
-            fallback: dir.path().join("session.json"),
-            origin: "https://test.invalid".into(),
-        };
+        let vault = Vault::with_entry(
+            Some(keyring::Entry::new_with_credential(Box::new(credential))),
+            dir.path(),
+            "https://test.invalid",
+            true,
+        );
         let mock = || {
             vault
                 .entry
@@ -401,17 +461,17 @@ mod tests {
                 .downcast_ref::<keyring::mock::MockCredential>()
                 .unwrap()
         };
-        assert!(!vault.store(&saved(1, 10)?)?);
+        assert_eq!(CredentialStorage::Keyring, vault.store(&saved(1, 10)?)?);
         // Keyring outage: account 2 is saved only to the fallback, account 1 stays in the keyring.
         mock().set_error(keyring::Error::PlatformFailure("outage".into()));
-        assert!(vault.store(&saved(2, 20)?)?);
+        assert_eq!(CredentialStorage::PlaintextFile, vault.store(&saved(2, 20)?)?);
         assert_eq!(vault.load()?.unwrap().user_id, 2);
         // A rejected keyring write keeps the last successful fallback.
         mock().set_error(keyring::Error::Invalid("entry".into(), "rejected".into()));
         assert!(vault.store(&saved(9, 25)?).is_err());
         assert_eq!(vault.load()?.unwrap().user_id, 2);
         // Keyring available again: the newer keyring save wins and the fallback is removed.
-        assert!(!vault.store(&saved(3, 30)?)?);
+        assert_eq!(CredentialStorage::Keyring, vault.store(&saved(3, 30)?)?);
         assert!(!vault.fallback.exists());
         assert_eq!(vault.load()?.unwrap().user_id, 3);
         Ok(())
@@ -421,11 +481,12 @@ mod tests {
     fn legacy_sessions_without_generation_prefer_the_fallback() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let credential = keyring::mock::MockCredential::default();
-        let vault = Vault {
-            entry: Some(keyring::Entry::new_with_credential(Box::new(credential))),
-            fallback: dir.path().join("session.json"),
-            origin: "https://test.invalid".into(),
-        };
+        let vault = Vault::with_entry(
+            Some(keyring::Entry::new_with_credential(Box::new(credential))),
+            dir.path(),
+            "https://test.invalid",
+            true,
+        );
         let legacy = |user_id: i64| -> Result<String> {
             let mut value: serde_json::Value = serde_json::from_str(&saved(user_id, 0)?)?;
             value.as_object_mut().unwrap().remove("generation");
@@ -442,12 +503,13 @@ mod tests {
     fn older_fallback_never_shadows_newer_keyring_save() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let credential = keyring::mock::MockCredential::default();
-        let vault = Vault {
-            entry: Some(keyring::Entry::new_with_credential(Box::new(credential))),
-            fallback: dir.path().join("session.json"),
-            origin: "https://test.invalid".into(),
-        };
-        assert!(!vault.store(&saved(3, 30)?)?);
+        let vault = Vault::with_entry(
+            Some(keyring::Entry::new_with_credential(Box::new(credential))),
+            dir.path(),
+            "https://test.invalid",
+            true,
+        );
+        assert_eq!(CredentialStorage::Keyring, vault.store(&saved(3, 30)?)?);
         // Even if removing the old fallback had failed, it cannot shadow the newer save.
         private_write(&vault.fallback, saved(2, 20)?.as_bytes())?;
         assert_eq!(vault.load()?.unwrap().user_id, 3);
@@ -458,11 +520,12 @@ mod tests {
     fn clock_step_back_does_not_resume_older_account() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let credential = keyring::mock::MockCredential::default();
-        let vault = Vault {
-            entry: Some(keyring::Entry::new_with_credential(Box::new(credential))),
-            fallback: dir.path().join("session.json"),
-            origin: "https://test.invalid".into(),
-        };
+        let vault = Vault::with_entry(
+            Some(keyring::Entry::new_with_credential(Box::new(credential))),
+            dir.path(),
+            "https://test.invalid",
+            true,
+        );
         // Account 1 was saved by the previous build with a wall-clock stamp far in the
         // future relative to the next save (the clock later stepped backwards).
         let mut future: serde_json::Value = serde_json::from_str(&saved(1, 0)?)?;
@@ -483,24 +546,25 @@ mod tests {
             .downcast_ref::<keyring::mock::MockCredential>()
             .unwrap()
             .set_error(keyring::Error::PlatformFailure("outage".into()));
-        assert!(vault.store(&saved(2, generation)?)?);
+        assert_eq!(CredentialStorage::PlaintextFile, vault.store(&saved(2, generation)?)?);
         assert_eq!(vault.load()?.unwrap().user_id, 2);
         // Keyring back: the next save outranks both, regardless of any timestamp.
         let generation = vault.reserve_generation()?;
         assert_eq!(generation, 2);
-        assert!(!vault.store(&saved(3, generation)?)?);
+        assert_eq!(CredentialStorage::Keyring, vault.store(&saved(3, generation)?)?);
         assert_eq!(vault.load()?.unwrap().user_id, 3);
         Ok(())
     }
 
     fn mock_vault(dir: &Path) -> Vault {
-        Vault {
-            entry: Some(keyring::Entry::new_with_credential(Box::new(
+        Vault::with_entry(
+            Some(keyring::Entry::new_with_credential(Box::new(
                 keyring::mock::MockCredential::default(),
             ))),
-            fallback: dir.join("session.json"),
-            origin: "https://test.invalid".into(),
-        }
+            dir,
+            "https://test.invalid",
+            true,
+        )
     }
 
     fn fail_keyring_once(vault: &Vault) {
@@ -518,14 +582,20 @@ mod tests {
     fn unreadable_keyring_at_login_does_not_resume_older_session_later() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let vault = mock_vault(dir.path());
-        assert!(!vault.store(&saved(1, vault.reserve_generation()?)?)?);
-        assert!(!vault.store(&saved(2, vault.reserve_generation()?)?)?);
+        assert_eq!(
+            CredentialStorage::Keyring,
+            vault.store(&saved(1, vault.reserve_generation()?)?)?
+        );
+        assert_eq!(
+            CredentialStorage::Keyring,
+            vault.store(&saved(2, vault.reserve_generation()?)?)?
+        );
         // Outage during login: the keyring (generation 2) can be neither read nor written.
         fail_keyring_once(&vault);
         let generation = vault.reserve_generation()?;
         assert_eq!(generation, 3);
         fail_keyring_once(&vault);
-        assert!(vault.store(&saved(3, generation)?)?);
+        assert_eq!(CredentialStorage::PlaintextFile, vault.store(&saved(3, generation)?)?);
         // Keyring readable again with its older record: the newest login still wins.
         assert_eq!(vault.load()?.unwrap().user_id, 3);
         Ok(())
@@ -561,7 +631,10 @@ mod tests {
     fn unfinished_logout_never_resumes_and_a_new_login_clears_it() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let vault = mock_vault(dir.path());
-        assert!(!vault.store(&saved(1, vault.reserve_generation()?)?)?);
+        assert_eq!(
+            CredentialStorage::Keyring,
+            vault.store(&saved(1, vault.reserve_generation()?)?)?
+        );
         vault.mark_signed_out()?;
         // The keyring delete failed (or the process died) after the record was written.
         fail_keyring_once(&vault);
@@ -580,10 +653,7 @@ mod tests {
     fn another_endpoints_cleanup_never_clears_this_endpoints_sign_out_record() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let a = mock_vault(dir.path());
-        let b = Vault {
-            origin: "https://other.invalid".into(),
-            ..mock_vault(dir.path())
-        };
+        let b = Vault::with_entry(None, dir.path(), "https://other.invalid", true);
         a.mark_signed_out()?;
         assert!(!b.signed_out());
         b.mark_signed_out()?;
@@ -624,8 +694,80 @@ mod tests {
         vault.entry.as_ref().unwrap().set_password("{damaged")?;
         private_write(&vault.fallback, b"not json")?;
         assert!(vault.load().is_err());
-        assert!(!vault.store(&saved(4, vault.reserve_generation()?)?)?);
+        assert_eq!(
+            CredentialStorage::Keyring,
+            vault.store(&saved(4, vault.reserve_generation()?)?)?
+        );
         assert_eq!(vault.load()?.unwrap().user_id, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn without_keyring_or_opt_in_the_session_stays_in_memory_and_never_resumes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::with_entry(None, dir.path(), "https://test.invalid", false);
+        // An older plaintext record from when the user had opted in.
+        private_write(&vault.fallback, saved(1, 1)?.as_bytes())?;
+        assert!(vault.load()?.is_none(), "opted-out vault read the plaintext file");
+        assert_eq!(vault.store(&saved(2, 2)?)?, CredentialStorage::MemoryOnly);
+        assert_eq!(
+            fs::read_to_string(&vault.fallback)?,
+            saved(1, 1)?,
+            "memory-only save wrote plaintext"
+        );
+        // `save` marks memory-only sessions signed out, so nothing older resumes later.
+        vault.mark_signed_out()?;
+        let opted_in = Vault::with_entry(None, dir.path(), "https://test.invalid", true);
+        assert!(opted_in.load()?.is_none());
+        // Logout removes the plaintext file even when the fallback is off.
+        vault.clear()?;
+        assert!(!vault.fallback.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn older_fallback_is_not_resumed_while_a_newer_keyring_save_is_unreadable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = mock_vault(dir.path());
+        // Keyring outage at the first login: account 1 lands in the fallback.
+        fail_keyring_once(&vault);
+        let first = vault.reserve_generation()?;
+        fail_keyring_once(&vault);
+        assert_eq!(vault.store(&saved(1, first)?)?, CredentialStorage::PlaintextFile);
+        // Account 2 is saved to the keyring, but removing the older fallback failed.
+        let fallback = fs::read(&vault.fallback)?;
+        assert_eq!(
+            vault.store(&saved(2, vault.reserve_generation()?)?)?,
+            CredentialStorage::Keyring
+        );
+        private_write(&vault.fallback, &fallback)?;
+        // The keyring is unreadable at the next start: account 1 must not come back.
+        fail_keyring_once(&vault);
+        assert!(vault.load()?.is_none(), "older account resumed");
+        assert_eq!(vault.load()?.unwrap().user_id, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_files_are_per_origin() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = Vault::with_entry(None, dir.path(), "https://test.invalid", true);
+        let b = Vault::with_entry(None, dir.path(), "https://other.invalid", true);
+        let record = |origin: &str, user_id: i64| -> Result<String> {
+            let mut value: serde_json::Value = serde_json::from_str(&saved(user_id, 1)?)?;
+            value["origin"] = origin.into();
+            Ok(value.to_string())
+        };
+        a.store(&record("https://test.invalid", 1)?)?;
+        b.store(&record("https://other.invalid", 2)?)?;
+        assert_eq!(a.load()?.unwrap().user_id, 1);
+        b.clear()?;
+        assert_eq!(
+            a.load()?.unwrap().user_id,
+            1,
+            "endpoint B's logout removed endpoint A's session"
+        );
+        assert!(b.load()?.is_none());
         Ok(())
     }
 }

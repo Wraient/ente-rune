@@ -13,8 +13,9 @@ pub enum AuthState {
         user_id: i64,
         resumed: bool,
     },
-    /// Logout could not remove the local credentials. The session is never resumed (a
-    /// durable sign-out record stays); sending `Logout` again retries the cleanup.
+    /// Logout could not finish. Either the durable sign-out record could not be written, so
+    /// nothing was revoked or removed, or the local credentials could not be removed (the
+    /// record stays, so the session is never resumed). Sending `Logout` again retries.
     SignOutFailed,
 }
 

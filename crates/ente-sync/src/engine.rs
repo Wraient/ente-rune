@@ -50,6 +50,9 @@ pub(crate) struct Work<S> {
 pub(crate) enum EngineState<S> {
     SignedOut,
     SignedIn(Work<S>),
+    /// Logout stopped all work but could not record the sign-out durably, so nothing was
+    /// revoked or cleared. The session is kept only to revoke it when `SignOut` is retried.
+    SignOutAborted(S),
 }
 
 /// Id sources that must stay monotonic across sign-ins, so an answer for an attempt of a
@@ -70,6 +73,8 @@ pub(crate) enum EngineEvent<S> {
     SignedIn(S),
     /// Logout: stop and await all work, then clean up local state.
     SignOut,
+    /// The `SignedOut` effect could not write its durable record and changed nothing.
+    SignOutAborted(S),
     SyncRequested,
     SyncFinished {
         attempt: u64,
@@ -123,6 +128,11 @@ pub(crate) enum EngineEffect<S> {
     DrainMedia,
     /// Publish the result of this finished job (errors included).
     Deliver(Job),
+    /// These requested thumbnails were not queued: the pending queue is full.
+    Overloaded {
+        generation: u64,
+        ids: Vec<i64>,
+    },
     TrimCache,
     /// All work has stopped; clean up local state, revoking `session` if there was one.
     SignedOut {
@@ -141,7 +151,7 @@ impl<S: Clone> Scheduler<S> {
     pub fn session(&self) -> Option<&S> {
         match &self.state {
             EngineState::SignedIn(work) => Some(&work.session),
-            EngineState::SignedOut => None,
+            EngineState::SignedOut | EngineState::SignOutAborted(_) => None,
         }
     }
 
@@ -153,7 +163,7 @@ impl<S: Clone> Scheduler<S> {
             (state, Ev::SignedIn(session)) => {
                 let mut effects = match state {
                     EngineState::SignedIn(work) => work.stop(),
-                    EngineState::SignedOut => Vec::new(),
+                    EngineState::SignedOut | EngineState::SignOutAborted(_) => Vec::new(),
                 };
                 *state = EngineState::SignedIn(Work::new(session));
                 effects.retain(|e| !matches!(e, Fx::SignedOut { .. }));
@@ -163,14 +173,25 @@ impl<S: Clone> Scheduler<S> {
                 let effects = match state {
                     EngineState::SignedIn(work) => work.stop(),
                     EngineState::SignedOut => vec![Fx::SignedOut { session: None }],
+                    EngineState::SignOutAborted(session) => vec![Fx::SignedOut {
+                        session: Some(session.clone()),
+                    }],
                 };
                 *state = EngineState::SignedOut;
                 effects
             }
-            (EngineState::SignedOut, Ev::SyncRequested) => vec![Fx::LoginRequired("sync")],
-            (EngineState::SignedOut, Ev::Thumbnails { .. }) => vec![Fx::LoginRequired("thumbnail")],
-            (EngineState::SignedOut, Ev::FullFile { .. }) => vec![Fx::LoginRequired("download")],
-            (EngineState::SignedOut, _) => Vec::new(),
+            (state, Ev::SignOutAborted(session)) => {
+                if matches!(state, EngineState::SignedOut) {
+                    *state = EngineState::SignOutAborted(session);
+                }
+                Vec::new()
+            }
+            (EngineState::SignedOut | EngineState::SignOutAborted(_), event) => match event {
+                Ev::SyncRequested => vec![Fx::LoginRequired("sync")],
+                Ev::Thumbnails { .. } => vec![Fx::LoginRequired("thumbnail")],
+                Ev::FullFile { .. } => vec![Fx::LoginRequired("download")],
+                _ => Vec::new(),
+            },
             (EngineState::SignedIn(work), Ev::SyncRequested) => {
                 if work.sync != SyncPhase::Idle {
                     return Vec::new();
@@ -201,24 +222,34 @@ impl<S: Clone> Scheduler<S> {
                 if generation != current {
                     return Vec::new();
                 }
-                let effects = work.supersede(generation);
-                for id in ids.into_iter().take(MAX_PENDING) {
-                    if work.pending.len() >= MAX_PENDING {
-                        break;
-                    }
+                let mut effects = work.supersede(generation);
+                // Pending work stays bounded; what does not fit is reported, never dropped.
+                let mut rejected = Vec::new();
+                for id in ids {
                     let queued = work.pending.iter().any(|p| p.id == id && p.media == Media::Thumbnail);
                     let running = work
                         .active
                         .values()
                         .any(|p| p.id == id && p.media == Media::Thumbnail && p.generation == generation);
-                    if !queued && !running {
-                        work.pending.push(Job {
-                            id,
-                            generation,
-                            priority,
-                            media: Media::Thumbnail,
-                        });
+                    if queued || running {
+                        continue;
                     }
+                    if work.pending.len() >= MAX_PENDING {
+                        rejected.push(id);
+                        continue;
+                    }
+                    work.pending.push(Job {
+                        id,
+                        generation,
+                        priority,
+                        media: Media::Thumbnail,
+                    });
+                }
+                if !rejected.is_empty() {
+                    effects.push(Fx::Overloaded {
+                        generation,
+                        ids: rejected,
+                    });
                 }
                 effects
             }
@@ -558,6 +589,52 @@ mod tests {
                 session: "next"
             }]
         ));
+    }
+
+    #[test]
+    fn thumbnails_beyond_the_pending_bound_are_reported_not_dropped() {
+        let mut engine = signed_in();
+        let ids: Vec<i64> = (0..300).collect();
+        let effects = engine.step(thumbs(&ids, 1));
+        assert_eq!(
+            effects,
+            vec![Fx::Overloaded {
+                generation: 1,
+                ids: (256..300).collect()
+            }]
+        );
+        // Repeats of queued ids are not rejected; the queue is still full for new ones.
+        assert_eq!(
+            engine.step(thumbs(&[5, 400], 1)),
+            vec![Fx::Overloaded {
+                generation: 1,
+                ids: vec![400]
+            }]
+        );
+        let started = started(&engine.step(Ev::Pump { current: 1, backlog: 0 }));
+        assert_eq!(started.len(), MAX_ACTIVE);
+        assert!(
+            engine.step(thumbs(&[400], 1)).is_empty(),
+            "room again once jobs started"
+        );
+    }
+
+    #[test]
+    fn aborted_sign_out_keeps_the_session_for_the_retry_and_blocks_work() {
+        let mut engine = signed_in();
+        engine.step(Ev::SignOut);
+        engine.step(Ev::SignOutAborted("session"));
+        assert!(engine.session().is_none());
+        assert_eq!(engine.step(Ev::SyncRequested), vec![Fx::LoginRequired("sync")]);
+        assert_eq!(engine.step(thumbs(&[1], 0)), vec![Fx::LoginRequired("thumbnail")]);
+        // The retry revokes the kept session; a further retry has nothing left to revoke.
+        assert_eq!(
+            engine.step(Ev::SignOut),
+            vec![Fx::SignedOut {
+                session: Some("session")
+            }]
+        );
+        assert_eq!(engine.step(Ev::SignOut), vec![Fx::SignedOut { session: None }]);
     }
 
     #[test]

@@ -29,6 +29,11 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub thumbnail_cache_bytes: u64,
+    /// Opt-in: when no OS keyring is available, save the session (token and keys) to a
+    /// plaintext 0600 file in `data_dir`. Off by default: the session is then kept in memory
+    /// only and [`Event::SessionStorage`] reports [`CredentialStorage::MemoryOnly`], so the
+    /// UI can ask the user before enabling this.
+    pub plaintext_session_fallback: bool,
 }
 
 impl Config {
@@ -40,6 +45,7 @@ impl Config {
             data_dir: dirs.data_local_dir().into(),
             cache_dir: dirs.cache_dir().into(),
             thumbnail_cache_bytes: 512 * 1024 * 1024,
+            plaintext_session_fallback: false,
         })
     }
 }
@@ -77,14 +83,49 @@ pub enum Command {
 #[derive(Debug)]
 pub enum Event {
     AuthChanged(AuthState),
-    SessionStorage { file_fallback: bool },
+    /// Where a new login's session was saved.
+    SessionStorage(CredentialStorage),
     SyncProgress(Counts),
     SyncDone(Counts),
     Timeline(Vec<File>),
-    ThumbnailReady { id: i64, generation: u64, jpeg: Vec<u8> },
-    FullFileReady { id: i64, path: PathBuf },
-    Unsupported { url: Option<String> },
-    Error { operation: &'static str, message: String },
+    ThumbnailReady {
+        id: i64,
+        generation: u64,
+        jpeg: Vec<u8>,
+    },
+    /// This requested thumbnail could not be fetched or decrypted; requesting it again retries.
+    ThumbnailFailed {
+        id: i64,
+        generation: u64,
+        message: String,
+    },
+    /// These requested ids were not queued because 256 thumbnails are already pending;
+    /// nothing is dropped silently. Request them again once earlier ones arrive.
+    ThumbnailsOverloaded {
+        generation: u64,
+        ids: Vec<i64>,
+    },
+    FullFileReady {
+        id: i64,
+        path: PathBuf,
+    },
+    Unsupported {
+        url: Option<String>,
+    },
+    Error {
+        operation: &'static str,
+        message: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialStorage {
+    /// macOS Keychain, Windows Credential Manager or Linux Secret Service.
+    Keyring,
+    /// No keyring; saved to a plaintext file because `plaintext_session_fallback` is on.
+    PlaintextFile,
+    /// No keyring and no opt-in: signed in until the engine stops, then signed out.
+    MemoryOnly,
 }
 
 /// Every store write is one SQLite transaction and every queue edit is a single call, so a
@@ -142,9 +183,24 @@ impl Engine {
     /// `config.cache_dir`.
     pub fn start(config: Config, waker: Arc<dyn Fn() + Send + Sync>) -> Result<Self> {
         session::private_dir(&config.data_dir)?;
-        session::private_dir(&config.cache_dir)?;
-        ensure_separate_dirs(&config.data_dir, &config.cache_dir)?;
-        let owner = (lock_dir(&config.data_dir)?, lock_dir(&config.cache_dir)?);
+        let data_lock = lock_dir(&config.data_dir)?;
+        let cache_lock = (|| {
+            session::private_dir(&config.cache_dir)?;
+            ensure_separate_dirs(&config.data_dir, &config.cache_dir)?;
+            lock_dir(&config.cache_dir)
+        })();
+        let cache_lock = match cache_lock {
+            Ok(lock) => lock,
+            Err(e) => {
+                // An unfinished logout's credentials are removed even when the cache is
+                // unusable: that cleanup needs only the (locked) data directory.
+                if let Err(cleanup) = runner::finish_pending_credential_cleanup(&config) {
+                    return Err(e.context(format!("pending logout cleanup also failed: {cleanup:#}")));
+                }
+                return Err(e);
+            }
+        };
+        let owner = (data_lock, cache_lock);
         let (commands, receiver) = mpsc::channel(32);
         let (stop, stopped) = oneshot::channel();
         let events = Events {
@@ -185,10 +241,7 @@ impl Engine {
         })
     }
     /// Nonblocking bounded channel. A full queue is reported to the caller.
-    pub fn send(&self, mut command: Command) -> Result<()> {
-        if let Command::RequestThumbnails { ids, .. } = &mut command {
-            ids.truncate(256);
-        }
+    pub fn send(&self, command: Command) -> Result<()> {
         let permit = self
             .commands
             .try_reserve()
@@ -207,8 +260,12 @@ impl Engine {
         Ok(())
     }
     pub fn drain_events(&self) -> Vec<Event> {
-        let current = self.generation.load(Ordering::Acquire);
-        let events = drain_current(&mut lock(&self.events.queue), current);
+        // The generation is read under the queue lock: a newer generation's answer pushed
+        // between the read and the lock would otherwise be dropped as stale.
+        let events = {
+            let mut queue = lock(&self.events.queue);
+            drain_current(&mut queue, self.generation.load(Ordering::Acquire))
+        };
         self.events.drained.notify_one();
         events
     }
@@ -231,11 +288,16 @@ impl Drop for Engine {
     }
 }
 
-/// Thumbnails queued before a newer generation was requested are never delivered.
+/// Thumbnail answers queued before a newer generation was requested are never delivered.
 fn drain_current(queue: &mut VecDeque<Event>, generation: u64) -> Vec<Event> {
     queue
         .drain(..)
-        .filter(|e| !matches!(e, Event::ThumbnailReady { generation: g, .. } if *g != generation))
+        .filter(|e| match e {
+            Event::ThumbnailReady { generation: g, .. }
+            | Event::ThumbnailFailed { generation: g, .. }
+            | Event::ThumbnailsOverloaded { generation: g, .. } => *g == generation,
+            _ => true,
+        })
         .collect()
 }
 
@@ -304,15 +366,45 @@ fn replica_owner(endpoint: &str, user_id: i64) -> String {
     format!("{endpoint}#{user_id}")
 }
 
-/// Wipes a replica and thumbnail cache that belong to another endpoint or account (or to
-/// an unknown one, from before owners were recorded) before this session uses them.
-fn claim_replica(store: &Mutex<Store>, cache: &Path, owner: &str) -> Result<bool> {
-    if lock(store).owner()?.as_deref() == Some(owner) {
-        return Ok(false);
+/// Decrypted media of one owner (endpoint and account) lives in its own subdirectory of the
+/// cache, so a profile that shares the cache root can never serve another owner's file that
+/// has the same id. The name is a hash, so the cache does not list endpoints or user ids.
+fn owner_cache(root: &Path, owner: &str) -> Result<PathBuf> {
+    let digest = ente_core::crypto::hash::hash(owner.as_bytes(), Some(16), None)?;
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(root.join(format!("owner-{hex}")))
+}
+
+/// Creates this owner's cache directory and deletes everything else in the cache root
+/// except the lock file: other owners' directories and files from older layouts.
+fn enter_owner_cache(root: &Path, owner: &str) -> Result<PathBuf> {
+    let dir = owner_cache(root, owner)?;
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_name() == LOCK_FILE || entry.path() == dir {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
     }
-    clear_local(store, cache)?;
-    lock(store).set_owner(owner)?;
-    Ok(true)
+    session::private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Wipes a replica that belongs to another endpoint or account (or to an unknown one, from
+/// before owners were recorded) before this session uses it, and every cache but this owner's.
+/// Returns whether the replica was wiped.
+fn claim_replica(store: &Mutex<Store>, cache: &Path, owner: &str) -> Result<bool> {
+    let foreign = lock(store).owner()?.as_deref() != Some(owner);
+    if foreign {
+        clear_local(store, cache)?;
+        lock(store).set_owner(owner)?;
+    }
+    enter_owner_cache(cache, owner)?;
+    Ok(foreign)
 }
 
 /// Sync can delete, hide or archive a file while its thumbnail is fetched or decrypted, so
@@ -324,9 +416,20 @@ fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation:
             events.push(Event::ThumbnailReady { id, generation, jpeg });
             size
         }
-        Ok(false) => 0,
+        Ok(false) => {
+            events.push(Event::ThumbnailFailed {
+                id,
+                generation,
+                message: "file is no longer visible".into(),
+            });
+            0
+        }
         Err(e) => {
-            events.error("media", e);
+            events.push(Event::ThumbnailFailed {
+                id,
+                generation,
+                message: format!("{e:#}"),
+            });
             0
         }
     }
@@ -336,7 +439,7 @@ fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation:
 /// before its file is deleted, so every delivered path exists until the next request.
 /// Like thumbnails, a file that sync deleted, hid or archived during the download is not
 /// published; its decrypted copy is deleted so no plaintext of it stays in the cache.
-fn publish_full(events: &Events, store: &Mutex<Store>, cache: &Path, id: i64, path: PathBuf) {
+fn publish_full(events: &Events, store: &Mutex<Store>, id: i64, path: PathBuf) {
     match lock(store).is_visible(id) {
         Ok(true) => {}
         visible => {
@@ -350,7 +453,9 @@ fn publish_full(events: &Events, store: &Mutex<Store>, cache: &Path, id: i64, pa
         }
     }
     lock(&events.queue).retain(|e| !matches!(e, Event::FullFileReady { .. }));
-    if let Err(e) = media::remove_full_except(cache, &path) {
+    if let Some(cache) = path.parent()
+        && let Err(e) = media::remove_full_except(cache, &path)
+    {
         events.error("media", e);
     }
     events.push(Event::FullFileReady { id, path });

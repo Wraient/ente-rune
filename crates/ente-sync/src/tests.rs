@@ -58,6 +58,7 @@ fn upstream_envelopes_metadata_and_corruption() -> Result<()> {
                 remote_json: serde_json::to_string(&collection)?,
             }),
         )],
+        &[],
         100,
     )?;
     store.apply_files(
@@ -75,6 +76,7 @@ fn upstream_envelopes_metadata_and_corruption() -> Result<()> {
             }),
             remote_json: serde_json::to_string(&file)?,
         }],
+        &[],
         200,
     )?;
     let (remote, reopened) = media::envelope(&Mutex::new(store), &session, 33)?;
@@ -201,6 +203,15 @@ fn stale_thumbnail_queued_before_newer_generation_is_not_drained() {
             generation: 2,
             jpeg: vec![2],
         },
+        Event::ThumbnailFailed {
+            id: 3,
+            generation: 1,
+            message: "stale".into(),
+        },
+        Event::ThumbnailsOverloaded {
+            generation: 1,
+            ids: vec![4],
+        },
     ]);
     let drained = drain_current(&mut queue, 2);
     assert!(queue.is_empty());
@@ -223,14 +234,15 @@ fn superseded_full_file_event_never_points_to_a_deleted_file() -> Result<()> {
             file: Some(file),
             remote_json: "{}".into(),
         }],
+        &[],
         3,
     )?;
     let store = Mutex::new(replica);
     let events = test_events();
-    publish_full(&events, &store, dir.path(), 1, first.clone());
+    publish_full(&events, &store, 1, first.clone());
     std::fs::write(&second, b"b")?;
     // The consumer has not drained the first result when the second completes.
-    publish_full(&events, &store, dir.path(), 2, second.clone());
+    publish_full(&events, &store, 2, second.clone());
     let queued = events.queue.lock().unwrap().drain(..).collect::<Vec<_>>();
     assert_eq!(queued.len(), 1);
     for event in queued {
@@ -261,7 +273,7 @@ fn data_dir_inside_cache_dir_is_rejected() -> Result<()> {
     Ok(())
 }
 
-fn replica_with_file(id: i64) -> Result<Store> {
+pub(crate) fn replica_with_file(id: i64) -> Result<Store> {
     let mut store = Store::memory()?;
     store.apply_collections(
         &[(
@@ -274,6 +286,7 @@ fn replica_with_file(id: i64) -> Result<Store> {
                 remote_json: "{}".into(),
             }),
         )],
+        &[],
         1,
     )?;
     store.apply_files(
@@ -291,6 +304,7 @@ fn replica_with_file(id: i64) -> Result<Store> {
             }),
             remote_json: "{}".into(),
         }],
+        &[],
         2,
     )?;
     Ok(store)
@@ -339,6 +353,7 @@ async fn cached_thumbnail_of_file_deleted_by_sync_is_not_served() -> Result<()> 
             file: None,
             remote_json: "{}".into(),
         }],
+        &[],
         3,
     )?;
     assert!(serve_cached_thumbnail(store).await?.is_none());
@@ -357,13 +372,14 @@ async fn cached_thumbnail_of_file_hidden_or_archived_by_sync_is_not_served() -> 
             file: Some(file),
             remote_json: "{}".into(),
         }],
+        &[],
         3,
     )?;
     assert!(serve_cached_thumbnail(hidden).await?.is_none());
     let mut archived = replica_with_file(33)?;
     let mut album = archived.collections()?.remove(0);
     album.visibility = "archived".into();
-    archived.apply_collections(&[(1, Some(album))], 3)?;
+    archived.apply_collections(&[(1, Some(album))], &[], 3)?;
     assert!(serve_cached_thumbnail(archived).await?.is_none());
     Ok(())
 }
@@ -371,7 +387,7 @@ async fn cached_thumbnail_of_file_hidden_or_archived_by_sync_is_not_served() -> 
 #[test]
 fn replica_of_another_endpoint_or_account_is_wiped_before_use() -> Result<()> {
     let cache = tempfile::tempdir()?;
-    let thumb = cache.path().join("33.jpg");
+    let thumb = enter_owner_cache(cache.path(), "https://a.invalid#7")?.join("33.jpg");
     session::private_write(&thumb, b"jpeg")?;
     let store = Mutex::new(replica_with_file(33)?);
     store.lock().unwrap().set_owner("https://a.invalid#7")?;
@@ -404,11 +420,25 @@ fn thumbnail_of_file_hidden_during_fetch_is_not_published() -> Result<()> {
             file: None,
             remote_json: "{}".into(),
         }],
+        &[],
         3,
     )?;
     assert_eq!(publish_thumbnail(&events, &store, 33, 1, vec![1, 2]), 0);
     let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
-    assert_eq!(queued.len(), 1, "only the thumbnail published while visible is queued");
+    assert!(
+        matches!(
+            queued[..],
+            [
+                Event::ThumbnailReady { id: 33, .. },
+                Event::ThumbnailFailed {
+                    id: 33,
+                    generation: 1,
+                    ..
+                }
+            ]
+        ),
+        "only the thumbnail published while visible is delivered; the second gets a terminal failure: {queued:?}"
+    );
     Ok(())
 }
 
@@ -429,9 +459,10 @@ fn full_file_of_photo_hidden_during_download_is_not_published() -> Result<()> {
             file: Some(file),
             remote_json: "{}".into(),
         }],
+        &[],
         3,
     )?;
-    publish_full(&events, &store, dir.path(), 33, path.clone());
+    publish_full(&events, &store, 33, path.clone());
     let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
     assert!(queued.is_empty(), "nothing is published for a hidden file: {queued:?}");
     assert!(!path.exists(), "the decrypted copy of a hidden file is deleted");
@@ -447,7 +478,7 @@ fn repeated_full_request_never_loses_queued_file() -> Result<()> {
     let store = Mutex::new(replica_with_file(33)?);
     let events = test_events();
     std::fs::write(&first, b"first")?;
-    publish_full(&events, &store, dir.path(), 33, first.clone());
+    publish_full(&events, &store, 33, first.clone());
     // The first result is still queued when sync hides the file during a second download.
     let mut file = lock(&store).timeline(1, 0)?.remove(0);
     file.visibility = "hidden".into();
@@ -458,10 +489,11 @@ fn repeated_full_request_never_loses_queued_file() -> Result<()> {
             file: Some(file),
             remote_json: "{}".into(),
         }],
+        &[],
         3,
     )?;
     std::fs::write(&second, b"second")?;
-    publish_full(&events, &store, dir.path(), 33, second.clone());
+    publish_full(&events, &store, 33, second.clone());
     assert!(!second.exists());
     let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
     assert_eq!(queued.len(), 1);
@@ -480,6 +512,7 @@ fn second_engine_on_the_same_data_or_cache_dir_is_refused_until_the_first_stops(
         data_dir: dir.path().join(data),
         cache_dir: dir.path().join(cache),
         thumbnail_cache_bytes: 0,
+        plaintext_session_fallback: false,
     };
     for (data, cache) in [("a", "cache-b"), ("data-b", "cache-a")] {
         session::private_dir(&dir.path().join(data))?;
@@ -532,11 +565,15 @@ fn undecryptable_file_is_skipped_and_the_rest_of_its_page_commits() -> Result<()
         changes.iter().map(|c| (c.id, c.file.is_some())).collect::<Vec<_>>(),
         [(1, true), (3, true), (4, false)]
     );
-    // The page, minus the skipped item, applies and its cursor advances past it.
-    let mut store = replica_with_file(99)?;
-    store.apply_files(1, &changes, 50)?;
+    // The page, minus the skipped item, applies and its cursor advances past it. The skipped
+    // update could have hidden the earlier, readable version of file 2: it is not served.
+    let mut store = replica_with_file(2)?;
+    assert!(store.is_visible(2)?);
+    store.apply_files(1, &changes, &skipped, 50)?;
     assert_eq!(store.cursor("files:1")?, 50);
     assert_eq!(store.counts()?.files, 3);
+    assert!(!store.is_visible(2)?, "stale version of a skipped file stayed visible");
+    assert!(store.is_visible(1)? && store.is_visible(3)?);
     Ok(())
 }
 
@@ -551,5 +588,64 @@ fn thumbnail_write_from_before_a_cache_wipe_is_dropped() -> Result<()> {
     assert!(!gate.write(started, &path, b"old account")?);
     assert!(!path.exists(), "a pre-wipe write reached the new cache");
     assert!(gate.write(gate.epoch(), &path, b"jpeg")?);
+    Ok(())
+}
+
+#[test]
+fn profiles_sharing_a_cache_root_never_see_each_others_thumbnails() -> Result<()> {
+    let cache = tempfile::tempdir()?;
+    let lock_file = cache.path().join(LOCK_FILE);
+    std::fs::write(&lock_file, b"")?;
+    // A thumbnail from the older flat layout, whose owner is unknown.
+    let legacy = cache.path().join("33.jpg");
+    session::private_write(&legacy, b"unknown owner")?;
+    let (owner_a, owner_b) = ("https://a.invalid#7", "https://a.invalid#8");
+    let a = Mutex::new(replica_with_file(33)?);
+    lock(&a).set_owner(owner_a)?;
+    let b = Mutex::new(replica_with_file(33)?);
+    lock(&b).set_owner(owner_b)?;
+    assert!(!claim_replica(&a, cache.path(), owner_a)?);
+    assert!(!legacy.exists(), "flat-layout thumbnail survived the claim");
+    let a_dir = owner_cache(cache.path(), owner_a)?;
+    session::private_write(&a_dir.join("33.jpg"), b"account 7")?;
+    // Profile B's own replica already matches its owner, so it is kept, but file 33 of
+    // profile A must not be served as B's file 33.
+    assert!(!claim_replica(&b, cache.path(), owner_b)?);
+    assert_eq!(lock(&b).counts()?.files, 1);
+    assert!(!a_dir.exists(), "another owner's decrypted thumbnails survived");
+    let b_dir = owner_cache(cache.path(), owner_b)?;
+    assert_eq!(std::fs::read_dir(&b_dir)?.count(), 0);
+    assert!(lock_file.exists());
+    Ok(())
+}
+
+#[test]
+fn unusable_cache_dir_still_finishes_a_pending_logouts_credential_cleanup() -> Result<()> {
+    keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    session::private_dir(&data)?;
+    let vault = session::test_vault_with_session(&data, "https://test.invalid", 7)?;
+    vault.mark_signed_out()?;
+    let credentials = || -> Result<usize> {
+        Ok(std::fs::read_dir(&data)?
+            .filter(|e| {
+                e.as_ref()
+                    .is_ok_and(|e| e.file_name().to_string_lossy().starts_with("session-"))
+            })
+            .count())
+    };
+    assert_eq!(credentials()?, 1);
+    let cache = dir.path().join("cache");
+    std::fs::write(&cache, b"a file where the cache directory should be")?;
+    let config = Config {
+        endpoint: "https://test.invalid".into(),
+        data_dir: data.clone(),
+        cache_dir: cache,
+        thumbnail_cache_bytes: 0,
+        plaintext_session_fallback: true,
+    };
+    assert!(Engine::start(config, Arc::new(|| ())).is_err());
+    assert_eq!(credentials()?, 0, "credentials survived a pending logout");
     Ok(())
 }

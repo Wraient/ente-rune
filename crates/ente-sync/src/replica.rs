@@ -14,10 +14,11 @@ use std::sync::{Arc, Mutex};
 /// `pullCollectionFiles` rethrow `collectionDecryptionError`), so the cursor never advances
 /// and every later item, collection and the trash stay unsynced. That is treated as a bug
 /// (docs/parity/ledger.md): here the item is skipped, the page's cursor still commits, and
-/// the ids are reported once per sync through `Event::Error`. Skipped ids are not persisted.
-/// An item is retried when the server changes it again (it reappears in a later diff) or on
-/// a full resync (logout and login, or a replica reset). An earlier, readable version of a
-/// skipped file stays in the replica until then.
+/// the ids are reported once per sync through `Event::Error`. Skipped ids are recorded in the
+/// replica with the page, and fail closed: the skipped update could have hidden, archived or
+/// deleted the item, so a skipped file, and every membership in a skipped collection, is not
+/// visible (timeline, thumbnails, full files) until a later readable update for it arrives or
+/// a full resync (logout and login, or a replica reset) clears the record.
 #[derive(Default)]
 pub struct Skipped {
     pub collections: Vec<i64>,
@@ -135,7 +136,7 @@ async fn sync_stages(session: Arc<Client>, store: &Mutex<Store>, events: &Events
             collection_changes(page.collections, &session, &mut skipped_here).map(|c| (c, skipped_here))
         })
         .await??;
-        lock(store).apply_collections(&changes, next)?;
+        lock(store).apply_collections(&changes, &skipped_here, next)?;
         skipped.collections.extend(skipped_here);
         events.push(Event::SyncProgress(lock(store).counts()?));
         if next <= cursor {
@@ -159,7 +160,7 @@ async fn sync_stages(session: Arc<Client>, store: &Mutex<Store>, events: &Events
                 file_changes(page.files, &key, user_id, &mut skipped_here).map(|c| (c, skipped_here))
             })
             .await??;
-            lock(store).apply_files(collection.id, &changes, next)?;
+            lock(store).apply_files(collection.id, &changes, &skipped_here, next)?;
             skipped.files.extend(skipped_here);
             events.push(Event::SyncProgress(lock(store).counts()?));
             cursor = next;

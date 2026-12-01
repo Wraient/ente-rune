@@ -107,14 +107,7 @@ fn main() -> Result<()> {
                 );
                 break;
             }
-            Event::SessionStorage { file_fallback } => println!(
-                "session_storage: {}",
-                if file_fallback {
-                    "private file fallback"
-                } else {
-                    "OS keyring"
-                }
-            ),
+            Event::SessionStorage(storage) => println!("session_storage: {storage:?}"),
             _ => (),
         }
     }
@@ -219,9 +212,10 @@ fn main() -> Result<()> {
     // Cache reuse is verified after restart, with no login or sync command. Every
     // requested thumbnail must already be on disk; the engine serves an existing
     // cache file without network access, and the delivered bytes must match it.
+    let owner_dir = owner_cache_dir(&config.cache_dir)?;
     let on_disk = got
         .iter()
-        .map(|id| Ok((*id, std::fs::read(config.cache_dir.join(format!("{id}.jpg")))?)))
+        .map(|id| Ok((*id, std::fs::read(owner_dir.join(format!("{id}.jpg")))?)))
         .collect::<Result<std::collections::HashMap<_, _>>>()
         .context("thumbnail missing from disk cache after restart")?;
     let restart_start = Instant::now();
@@ -279,4 +273,28 @@ fn main() -> Result<()> {
         start.elapsed().as_millis()
     );
     Ok(())
+}
+
+/// The signed-in owner's cache directory. The cache root must hold only it and the lock file:
+/// thumbnails from the older flat layout and other owners' directories are removed on resume.
+fn owner_cache_dir(root: &std::path::Path) -> Result<std::path::PathBuf> {
+    let mut owners = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == "engine.lock" {
+            continue;
+        }
+        if !(entry.file_type()?.is_dir() && name.to_string_lossy().starts_with("owner-")) {
+            bail!("unexpected entry left in the cache root: {}", name.to_string_lossy());
+        }
+        owners.push(entry.path());
+    }
+    match <[_; 1]>::try_from(owners) {
+        Ok([dir]) => {
+            println!("cache: one owner directory, nothing else in the cache root");
+            Ok(dir)
+        }
+        Err(owners) => bail!("expected one owner cache directory, found {}", owners.len()),
+    }
 }
