@@ -294,3 +294,64 @@ fn rejected_and_overloaded_batches_retry_on_wake_without_scroll() {
     let retry_fx = step(&mut em, GalleryEvent::RetryWake { attempt: 0 });
     assert!(!thumbnail_requests(&retry_fx).is_empty());
 }
+
+#[test]
+fn visible_plus_prefetch_over_active_budget_settles_without_reload_loop() {
+    // 256 px tiles estimate at 256 KiB, so visible + overscan admits prefetch tiles; if actual
+    // decoded results exceed Budget::ACTIVE (48 MiB), evicted/overflowed prefetch tiles leave
+    // `wanted` rather than triggering an infinite reload loop via `retry_idle`.
+    let calendar = fixture::calendar();
+    let day = calendar.today();
+    let items: Vec<Item> = (1..=80).map(|id| Item { id, day }).collect();
+    let mut m = Model::new(Source::Fixture, calendar, items);
+    step(
+        &mut m,
+        GalleryEvent::Resized {
+            width: 1063.0,
+            scale: 1.0,
+        },
+    );
+    let fx = step(&mut m, GalleryEvent::VisibleRows(2..8));
+    let jobs = decode_jobs(&fx);
+    assert!(
+        jobs.len() > m.on_screen.len(),
+        "expected overscan tiles alongside visible"
+    );
+    assert!(jobs.len() >= 30 && jobs.len() <= 55);
+
+    // Each tile holds 1.5 MiB: visible (~30 tiles = 45 MiB) + overscan (>10 tiles) > 48 MiB.
+    // Decode overscan BEFORE visible too, exercising eviction of prefetched tiles by visible ones.
+    let overscan_jobs: Vec<_> = jobs
+        .iter()
+        .copied()
+        .filter(|(id, _)| !m.on_screen.contains(id))
+        .collect();
+    let visible_jobs: Vec<_> = jobs
+        .iter()
+        .copied()
+        .filter(|(id, _)| m.on_screen.contains(id))
+        .collect();
+    let tile_bytes = 1_536 * 1_024;
+    for (id, generation) in overscan_jobs.into_iter().chain(visible_jobs) {
+        let dfx = step(
+            &mut m,
+            GalleryEvent::Decoded(Decoded {
+                id,
+                generation,
+                result: Ok(rgba_bytes(tile_bytes)),
+            }),
+        );
+        assert!(decode_jobs(&dfx).is_empty(), "must never re-request evicted prefetch");
+        assert!(
+            !dfx.iter()
+                .any(|e| matches!(e, GalleryEffect::Wake | GalleryEffect::WakeAfter(_))),
+            "no retry wakes expected"
+        );
+    }
+    assert!(m.cache.bytes() <= Budget::ACTIVE.bytes);
+    for id in &m.on_screen {
+        assert_eq!(m.tiles[id].state, TileState::Ready, "visible tile {id} stayed ready");
+    }
+    assert_eq!(m.loading(), 0);
+    assert!(m.settled());
+}

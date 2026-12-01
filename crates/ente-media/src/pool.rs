@@ -27,6 +27,11 @@ fn result_bytes(decoded: &Decoded) -> usize {
     decoded.result.as_ref().map_or(0, Rgba::bytes)
 }
 
+fn result_estimate(target_px: u32) -> usize {
+    let side = (target_px.max(1) as usize).min(crate::decode::MAX_SIDE as usize);
+    side.saturating_mul(side).saturating_mul(4)
+}
+
 /// What to decode.
 #[derive(Clone, PartialEq, Eq)]
 pub enum JobSource {
@@ -74,11 +79,13 @@ pub enum SubmitError {
 struct Inner {
     queue: VecDeque<Job>,
     queued_bytes: usize,
+    queued_result_bytes: usize,
     results: Vec<Decoded>,
     result_bytes: usize,
     generation: u64,
     running: usize,
     running_bytes: usize,
+    running_result_bytes: usize,
     closed: bool,
 }
 
@@ -137,11 +144,13 @@ impl DecodePool {
             inner: Mutex::new(Inner {
                 queue: VecDeque::new(),
                 queued_bytes: 0,
+                queued_result_bytes: 0,
                 results: Vec::new(),
                 result_bytes: 0,
                 generation: 0,
                 running: 0,
                 running_bytes: 0,
+                running_result_bytes: 0,
                 closed: false,
             }),
             work: Condvar::new(),
@@ -180,6 +189,7 @@ impl DecodePool {
         inner.generation = generation;
         inner.queue.retain(|j| j.generation >= generation);
         inner.queued_bytes = inner.queue.iter().map(|j| encoded_bytes(&j.source)).sum();
+        inner.queued_result_bytes = inner.queue.iter().map(|j| result_estimate(j.target_px)).sum();
         inner.results.retain(|r| r.generation >= generation);
         inner.result_bytes = inner.results.iter().map(result_bytes).sum();
     }
@@ -190,16 +200,19 @@ impl DecodePool {
             return Err(SubmitError::Stale);
         }
         let job_bytes = encoded_bytes(&job.source);
-        if job_bytes > MAX_ENCODED_BYTES {
+        let est_result = result_estimate(job.target_px);
+        if job_bytes > MAX_ENCODED_BYTES || est_result > self.shared.max_result_bytes {
             return Err(SubmitError::TooLarge);
         }
         if inner.queue.len() >= self.shared.capacity
             || inner.queued_bytes + inner.running_bytes + job_bytes > self.shared.max_queued_bytes
-            || inner.result_bytes >= self.shared.max_result_bytes
+            || inner.queued_result_bytes + inner.running_result_bytes + inner.result_bytes + est_result
+                > self.shared.max_result_bytes
         {
             return Err(SubmitError::Full);
         }
         inner.queued_bytes += job_bytes;
+        inner.queued_result_bytes += est_result;
         inner.queue.push_back(job);
         drop(inner);
         self.shared.work.notify_one();
@@ -235,7 +248,7 @@ impl Drop for DecodePool {
 
 fn worker(shared: &Shared) {
     loop {
-        let (job, job_bytes) = {
+        let (job, job_bytes, est_result) = {
             let mut inner = shared.lock();
             loop {
                 if inner.closed {
@@ -244,11 +257,14 @@ fn worker(shared: &Shared) {
                 match inner.queue.pop_front() {
                     Some(job) => {
                         let bytes = encoded_bytes(&job.source);
+                        let est = result_estimate(job.target_px);
                         inner.queued_bytes -= bytes;
+                        inner.queued_result_bytes -= est;
                         if job.generation >= inner.generation {
                             inner.running += 1;
                             inner.running_bytes += bytes;
-                            break (job, bytes);
+                            inner.running_result_bytes += est;
+                            break (job, bytes, est);
                         }
                     }
                     None => {
@@ -263,6 +279,7 @@ fn worker(shared: &Shared) {
             let mut inner = shared.lock();
             inner.running -= 1;
             inner.running_bytes -= job_bytes;
+            inner.running_result_bytes -= est_result;
             let current = job.generation >= inner.generation && !inner.closed;
             if current {
                 let decoded = Decoded {
@@ -270,10 +287,17 @@ fn worker(shared: &Shared) {
                     generation: job.generation,
                     result,
                 };
-                inner.result_bytes += result_bytes(&decoded);
-                inner.results.push(decoded);
+                let bytes = result_bytes(&decoded);
+                if inner.result_bytes + bytes <= shared.max_result_bytes {
+                    inner.result_bytes += bytes;
+                    inner.results.push(decoded);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
             }
-            current
         };
         if delivered {
             shared.wake();
@@ -479,7 +503,7 @@ mod tests {
             pool.submit(Job {
                 id: 2,
                 generation: 0,
-                target_px: 32,
+                target_px: 1,
                 source: JobSource::Encoded(vec![0; 60]),
             }),
             Ok(())
@@ -488,7 +512,7 @@ mod tests {
             pool.submit(Job {
                 id: 3,
                 generation: 0,
-                target_px: 32,
+                target_px: 1,
                 source: JobSource::Encoded(vec![0; 60]),
             }),
             Err(SubmitError::Full),
@@ -508,5 +532,61 @@ mod tests {
         );
         assert_eq!(pool.drain().len(), 1);
         assert_eq!(pool.submit(job(5, 0)), Ok(()));
+    }
+
+    #[test]
+    fn in_flight_jobs_cannot_overshoot_undrained_result_budget() {
+        let (tx, wakes) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let wake: Wake = Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_gate = gate.clone();
+        // Two 32x32 decodes fit in 8192 bytes; submitting a third while those two are still
+        // queued/running must be rejected so workers cannot finish >8192 bytes without draining.
+        let pool = DecodePool::new_with(1, 32, MAX_QUEUED_ENCODED_BYTES, 8192, wake, move |i, task| {
+            let gate = worker_gate.clone();
+            std::thread::Builder::new()
+                .name(format!("test-result-cap-{i}"))
+                .spawn(move || {
+                    let (lock, cv) = &*gate;
+                    let mut open = lock.lock().unwrap();
+                    while !*open {
+                        open = cv.wait(open).unwrap();
+                    }
+                    drop(open);
+                    task();
+                })
+        })
+        .unwrap();
+
+        assert_eq!(pool.submit(job(1, 0)), Ok(()));
+        assert_eq!(pool.submit(job(2, 0)), Ok(()));
+        assert_eq!(
+            pool.submit(job(3, 0)),
+            Err(SubmitError::Full),
+            "reserved decoded output of in-flight jobs fills result budget"
+        );
+        assert_eq!(
+            pool.submit(Job {
+                id: 4,
+                generation: 0,
+                target_px: 64,
+                source: JobSource::Synthetic { seed: 4 },
+            }),
+            Err(SubmitError::TooLarge),
+            "single job whose target_px exceeds max_result_bytes returns TooLarge"
+        );
+
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        let done = collect(&pool, &wakes, 2);
+        let total: usize = done
+            .iter()
+            .filter_map(|d| d.result.as_ref().ok())
+            .map(Rgba::bytes)
+            .sum();
+        assert!(total <= 8192, "completed results totaled {total} bytes > 8192");
     }
 }

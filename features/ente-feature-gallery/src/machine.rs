@@ -128,8 +128,10 @@ pub struct Model {
     pub visible: Option<Range<usize>>,
     /// Tiles currently inside `visible` rows, ordered top-to-bottom priority at rest.
     pub on_screen: HashSet<i64>,
-    /// Tiles for the visible rows and capped overscan.
+    /// Tiles for the visible rows and budget-bounded overscan.
     pub wanted: HashSet<i64>,
+    /// `wanted` ordered visible rows first, then overscan below/above.
+    pub(super) wanted_order: Vec<i64>,
     pub generation: u64,
     pub tiles: HashMap<i64, Tile>,
     pub cache: ByteLru<i64>,
@@ -219,6 +221,7 @@ impl Model {
             visible: None,
             on_screen: HashSet::new(),
             wanted: HashSet::new(),
+            wanted_order: Vec::new(),
             generation: 0,
             tiles: HashMap::new(),
             cache: ByteLru::new(Budget::ACTIVE),
@@ -315,6 +318,7 @@ pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
             }
             m.visible = Some(range);
             step_retry(m, RetryEvent::Progress, &mut fx);
+            refresh_wanted(m);
             request_visible(m, &mut fx);
         }
         GalleryEvent::Engine(event) => engine::handle_engine(m, event, &mut fx),
@@ -352,6 +356,7 @@ pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
             step_retry(m, RetryEvent::Cancel, &mut fx);
             m.on_screen.clear();
             m.wanted.clear();
+            m.wanted_order.clear();
             m.tiles.clear();
             m.cache.clear();
             fx.push(GalleryEffect::Rebuild);
@@ -363,6 +368,7 @@ pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
                     Source::Engine => FeedState::Connecting,
                 };
                 fx.push(GalleryEffect::Rebuild);
+                refresh_wanted(m);
                 request_visible(m, &mut fx);
             }
         }
@@ -432,6 +438,7 @@ fn resized(m: &mut Model, width: f32, scale: f32, fx: &mut Vec<GalleryEffect>) {
         target_px: target,
     });
     fx.push(GalleryEffect::Rebuild);
+    refresh_wanted(m);
     request_visible(m, fx);
 }
 
@@ -485,9 +492,9 @@ fn idle_keep(m: &Model, exclude: Option<i64>, reserve_bytes: usize) -> HashSet<i
     keep
 }
 
-/// Visible-row item ids (never truncated), plus overscan below then above capped so the total
-/// stays within `MAX_WANTED` whenever fewer than `MAX_WANTED` items are visible.
-fn wanted_ids(rows: &[Row], items: &[Item], visible: &Range<usize>) -> (Vec<i64>, HashSet<i64>) {
+/// Visible-row item ids (never truncated), plus overscan below then above capped to both
+/// `MAX_WANTED` and the active pixel budget at `target_px`.
+fn wanted_ids(rows: &[Row], items: &[Item], visible: &Range<usize>, target_px: u32) -> (Vec<i64>, HashSet<i64>) {
     let visible = visible.start.min(rows.len())..visible.end.min(rows.len());
     let mut wanted: Vec<i64> = visible
         .clone()
@@ -498,7 +505,12 @@ fn wanted_ids(rows: &[Row], items: &[Item], visible: &Range<usize>) -> (Vec<i64>
     let over = (visible.len() / 2).max(2);
     let below = visible.end..(visible.end + over).min(rows.len());
     let above = visible.start.saturating_sub(over)..visible.start;
-    let extra = MAX_WANTED.saturating_sub(wanted.len());
+    let tile_bytes = (target_px.max(1) as usize)
+        .saturating_mul(target_px.max(1) as usize)
+        .saturating_mul(4)
+        .max(1);
+    let budget_tiles = Budget::ACTIVE.bytes / tile_bytes;
+    let extra = MAX_WANTED.min(budget_tiles).saturating_sub(wanted.len());
     wanted.extend(
         below
             .chain(above.rev())
@@ -509,17 +521,27 @@ fn wanted_ids(rows: &[Row], items: &[Item], visible: &Range<usize>) -> (Vec<i64>
     (wanted, on_screen)
 }
 
+fn refresh_wanted(m: &mut Model) {
+    let (LayoutState::Measured(l), Some(visible)) = (&m.layout, &m.visible) else {
+        m.wanted.clear();
+        m.wanted_order.clear();
+        m.on_screen.clear();
+        return;
+    };
+    let (wanted, on_screen) = wanted_ids(&l.rows, &m.items, visible, l.target_px);
+    m.wanted = wanted.iter().copied().collect();
+    m.wanted_order = wanted;
+    m.on_screen = on_screen;
+}
+
 fn request_visible(m: &mut Model, fx: &mut Vec<GalleryEffect>) {
     if matches!(m.feed, FeedState::DecoderUnavailable(_)) {
         return;
     }
-    let (LayoutState::Measured(l), Some(visible)) = (&m.layout, &m.visible) else {
+    let (LayoutState::Measured(l), Some(_)) = (&m.layout, &m.visible) else {
         return;
     };
     let target_px = l.target_px;
-    let (wanted, on_screen) = wanted_ids(&l.rows, &m.items, visible);
-    m.wanted = wanted.iter().copied().collect();
-    m.on_screen = on_screen;
 
     let in_flight: Vec<i64> = m
         .tiles
@@ -562,7 +584,10 @@ fn request_visible(m: &mut Model, fx: &mut Vec<GalleryEffect>) {
     };
     let mut fetch = Vec::new();
     let mut created = false;
-    for id in wanted {
+    for &id in &m.wanted_order {
+        if !m.wanted.contains(&id) {
+            continue;
+        }
         let restart = again.contains(&id);
         let at_engine_cap = m.source == Source::Engine && kept_fetching + fetch.len() >= REQUEST_CHUNK;
         match m.tiles.get_mut(&id) {
@@ -630,6 +655,16 @@ fn decoded(
                 m.tiles.remove(&id);
                 return;
             }
+            // Drop overscan tiles that wouldn't fit within the active budget so decoding never
+            // triggers an evict/re-request cycle while the viewport stays stationary.
+            if m.cache.budget() == Budget::ACTIVE
+                && !m.on_screen.contains(&id)
+                && m.cache.bytes() + bytes > Budget::ACTIVE.bytes
+            {
+                m.tiles.remove(&id);
+                m.wanted.remove(&id);
+                return;
+            }
             if let Some(tile) = m.tiles.get_mut(&id) {
                 tile.state = TileState::Ready;
                 fx.push(GalleryEffect::Paint {
@@ -647,6 +682,9 @@ fn decoded(
             };
             for evicted in m.cache.insert(id, bytes, |k| keep.contains(k)) {
                 m.tiles.remove(&evicted);
+                if !m.on_screen.contains(&evicted) {
+                    m.wanted.remove(&evicted);
+                }
             }
         }
         Err(_) => {

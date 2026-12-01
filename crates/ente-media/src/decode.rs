@@ -44,7 +44,7 @@ impl std::error::Error for DecodeError {}
 
 /// Ente thumbnails are at most 720 px on a side (web/packages/gallery/services/upload/thumbnail.ts
 /// `maxThumbnailDimension`); anything far larger is not a thumbnail and is refused before decode.
-const MAX_SIDE: u32 = 4096;
+pub(crate) const MAX_SIDE: u32 = 4096;
 /// Decoder working memory cap, so one hostile file cannot balloon a worker.
 const MAX_ALLOC: u64 = 64 * 1024 * 1024;
 

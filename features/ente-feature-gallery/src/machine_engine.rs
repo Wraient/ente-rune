@@ -8,8 +8,8 @@ use ente_sync::Event as EngineEvent;
 use ente_sync::auth::AuthState;
 
 use super::{
-    FeedState, GalleryEffect, LayoutState, Model, PAGE, Purpose, RetryEvent, TileState, relayout, request_visible,
-    retry_idle, step_retry,
+    FeedState, GalleryEffect, LayoutState, Model, PAGE, Purpose, RetryEvent, TileState, refresh_wanted, relayout,
+    request_visible, retry_idle, step_retry,
 };
 use crate::Item;
 
@@ -37,6 +37,7 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
             m.items.clear();
             m.on_screen.clear();
             m.wanted.clear();
+            m.wanted_order.clear();
             m.tiles.clear();
             m.cache.clear();
             m.feed = FeedState::Failed {
@@ -52,6 +53,7 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
                 m.items.clear();
                 m.on_screen.clear();
                 m.wanted.clear();
+                m.wanted_order.clear();
                 m.tiles.clear();
                 m.cache.clear();
                 relayout(m, fx);
@@ -198,5 +200,6 @@ fn timeline(m: &mut Model, files: Vec<File>, fx: &mut Vec<GalleryEffect>) {
     };
     step_retry(m, RetryEvent::Progress, fx);
     relayout(m, fx);
+    refresh_wanted(m);
     request_visible(m, fx);
 }
