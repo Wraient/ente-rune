@@ -17,9 +17,6 @@ use tokio::task;
 
 type HookFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub(crate) trait CommitBarrier: Send + Sync {
-    fn started(&self) -> HookFuture {
-        Box::pin(std::future::ready(()))
-    }
     fn during(&self) -> HookFuture {
         Box::pin(std::future::ready(()))
     }
@@ -108,9 +105,8 @@ pub(crate) async fn supervise(
             return;
         }
         let cancelled_fence = work_fence.clone();
-        let operation_env = env.clone();
         let output = handle.block_on(async move {
-            tokio::select! { biased; _ = cancelled => None, _ = cancelled_fence.cancelled.notified() => None, result = async {operation_env.barrier.started().await;operation.await} => Some(result) }
+            tokio::select! { biased; _ = cancelled => None, _ = cancelled_fence.cancelled.notified() => None, result = operation => Some(result) }
         });
         match output {
             None => (),

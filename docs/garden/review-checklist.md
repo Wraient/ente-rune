@@ -171,3 +171,8 @@ line in the same PR that fixes it: the list only grows from real escapes.
     actually starts; consume identities even for Busy refusals. Do tests distinguish
     executed backend results from timeout results, and attempt wrong-generation
     retirement against a genuinely active job? *(#28 local review)*
+
+42. **Browser targets and retained challenges.** Are passkey targets absolute HTTP(S)
+    URLs with zeroizing, redacted Debug ownership? Does expiry/deep-link acceptance
+    prove the original live challenge survives, rather than installing a replacement
+    state or accepting an error that an empty flow would also produce? *(#28 final local review)*

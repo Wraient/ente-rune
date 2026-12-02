@@ -66,7 +66,11 @@ logout variants currently return typed `Unsupported` under the same request boun
 Structured backend error classification and UI/app wiring belong to PR-2b. This slice
 uses redacted retryable errors and does not claim recovery protocol parity.
 
+Browser targets are parsed as absolute HTTP(S) URLs before being exposed. Their
+session-bearing values live in a zeroizing, Debug-redacted `PasskeyUrl` wrapper.
+
 Tests use an injected watch-based monotonic clock, explicit pre/post commit barriers,
 and an offline account fixture through the real supervisor, durable vault, fence and
-runner result emitter. No real service or timing sleeps are involved. The named race
+runner result emitter. No real service or timing sleeps are involved. The live-challenge test uses a small
+in-process loopback mock of the accounts API, including the original poll session ID. The named race
 stub has moved from the feature to this runnable headless integration suite.

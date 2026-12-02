@@ -78,19 +78,13 @@ fn second_factor(totp: bool, passkey: bool, url: impl FnOnce() -> ente_accounts:
     // (82415edd): a browser handoff failure must not discard the valid challenge.
     AuthState::SecondFactor {
         totp,
-        passkey_url: if passkey { url().ok() } else { None },
+        passkey_url: if passkey {
+            url().ok().and_then(crate::auth::PasskeyUrl::parse)
+        } else {
+            None
+        },
     }
 }
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn unavailable_browser_url_preserves_successful_second_factor_challenge() {
-        assert_eq!(
-            super::second_factor(true, true, || Err(ente_accounts::Error::MissingField("accountsUrl"))),
-            crate::auth::AuthState::SecondFactor {
-                totp: true,
-                passkey_url: None
-            }
-        );
-    }
-}
+#[path = "auth_backend_tests.rs"]
+mod tests;

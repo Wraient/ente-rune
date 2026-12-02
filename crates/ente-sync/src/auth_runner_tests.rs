@@ -54,17 +54,12 @@ impl Drop for ReleaseOnDrop {
 
 #[derive(Default)]
 struct Barrier {
-    started: Arc<Notify>,
     before: Option<Arc<Gate>>,
     during: Option<Arc<Gate>>,
     after: Option<Arc<Gate>>,
     finished: Arc<Notify>,
 }
 impl CommitBarrier for Barrier {
-    fn started(&self) -> HookFuture {
-        self.started.notify_one();
-        Box::pin(std::future::ready(()))
-    }
     fn during(&self) -> HookFuture {
         let gate = self.during.clone();
         Box::pin(async move {
@@ -332,7 +327,7 @@ async fn every_auth_command_has_an_absolute_tagged_queued_deadline() -> Result<(
             2 | 3 => AuthState::EmailCode,
             4 | 5 => AuthState::SecondFactor {
                 totp: false,
-                passkey_url: Some("https://test.invalid".into()),
+                passkey_url: crate::auth::PasskeyUrl::parse("https://test.invalid".into()),
             },
             _ => AuthState::SignedOut,
         };
@@ -418,56 +413,6 @@ async fn pending_and_error_completions_each_suppress_later_expiry() -> Result<()
 }
 
 #[tokio::test]
-async fn queued_deep_link_gets_a_fresh_deadline_after_expired_poll() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let mut runner = fixture(dir.path())?;
-    let clock = FakeClock::new();
-    let block = Arc::new(Gate::default());
-    let _release = ReleaseOnDrop(block.clone());
-    let op = block.clone();
-    let barrier = Arc::new(Barrier::default());
-    let fence = start(&mut runner, clock.clone(), barrier.clone(), async move {
-        op.pass().await;
-        Ok(Output::Answer(Answer::Outcome(AuthOutcome::PasskeyPending)))
-    });
-    block.entered.notified().await;
-    clock.advance();
-    finish(&mut runner).await;
-    assert!(
-        matches!(drain(&runner).as_slice(), [Event::AuthResult {ticket,outcome:AuthOutcome::PasskeyPollExpired}] if *ticket==fence.ticket)
-    );
-    barrier.finished.notified().await;
-    runner.auth = AuthState::SecondFactor {
-        totp: false,
-        passkey_url: Some("https://test.invalid".into()),
-    };
-    runner.clock = clock.clone();
-    let observed = Arc::new(Barrier::default());
-    runner.barrier = observed.clone();
-    let ticket = AuthTicket {
-        generation: 1,
-        attempt: 2,
-    };
-    // The surviving challenge is not part of the deadline fence. A fresh deep-link
-    // request gets its own terminal answer (here: no live challenge, offline fixture).
-    runner
-        .command(Command::Auth {
-            ticket,
-            deadline: clock.now() + Duration::from_secs(45),
-            command: AuthCommand::PasskeyDeepLink(Zeroizing::new("ente://app/passkeys/finish".into())),
-        })
-        .await?;
-    tokio::time::timeout(Duration::from_secs(5), observed.started.notified()).await?;
-    finish(&mut runner).await;
-    assert!(
-        matches!(drain(&runner).as_slice(),[Event::AuthResult {ticket:t,outcome:AuthOutcome::Retryable{message}}] if *t==ticket && message=="auth request failed")
-    );
-    assert!(!fence.expire().await);
-    assert!(runner.vault.load()?.is_none());
-    Ok(())
-}
-
-#[tokio::test]
 async fn resume_retires_inflight_work_before_untagged_signin() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut runner = tests::signed_in_runner(dir.path())?;
@@ -503,3 +448,6 @@ async fn resume_retires_inflight_work_before_untagged_signin() -> Result<()> {
 
 #[path = "auth_boundary_tests.rs"]
 mod boundary;
+
+#[path = "auth_flow_tests.rs"]
+mod flow_tests;
