@@ -298,6 +298,8 @@ impl Tiles {
         }
     }
 
+    // New State/Event variants must be answered here explicitly, never by a wildcard.
+    #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
     pub fn step(&mut self, now: f64, event: TileEvent) -> Vec<TileEffect> {
         let mut fx = Vec::new();
         let mut requeue = match event {

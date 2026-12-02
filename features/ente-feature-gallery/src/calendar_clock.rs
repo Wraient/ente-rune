@@ -84,6 +84,8 @@ fn midnight_step(
 
 /// Sample a fresh calendar without changing the gallery before the transition permits it.
 /// Fixed scenes return no effects. The caller executes returned refresh and timer effects.
+// New State/Event variants must be answered here explicitly, never by a wildcard.
+#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub fn step(
     state: &MidnightState,
     event: MidnightEvent,

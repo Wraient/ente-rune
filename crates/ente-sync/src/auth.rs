@@ -41,24 +41,82 @@ pub enum AuthEffect {
 }
 
 /// Invalid inputs have no effect; the caller may present a validation error.
+// New State/Event variants must be answered here explicitly, never by a wildcard:
+// the outer match is on the event enum and every inner match is on the state
+// enum, so a new variant fails to compile instead of falling through.
+#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffect>) {
-    match (state, event) {
-        (
-            AuthState::SignedOut | AuthState::EmailCode | AuthState::Password | AuthState::SecondFactor { .. },
-            AuthEvent::Start,
-        ) => (AuthState::Busy, Some(AuthEffect::Start)),
-        (AuthState::Password, AuthEvent::SubmitPassword) => (AuthState::Busy, Some(AuthEffect::Password)),
-        (AuthState::EmailCode, AuthEvent::SubmitEmailCode) => (AuthState::Busy, Some(AuthEffect::EmailCode)),
-        (AuthState::SecondFactor { totp: true, .. }, AuthEvent::SubmitTotp) => {
-            (AuthState::Busy, Some(AuthEffect::Totp))
-        }
-        (AuthState::Busy, AuthEvent::Challenge(next)) => (next, None),
-        (AuthState::Busy, AuthEvent::Authenticated { user_id, resumed }) => {
-            (AuthState::SignedIn { user_id, resumed }, None)
-        }
-        (_, AuthEvent::Logout) => (AuthState::SignedOut, Some(AuthEffect::Logout)),
-        (_, AuthEvent::SignOutFailed) => (AuthState::SignOutFailed, None),
-        _ => (state.clone(), None),
+    match event {
+        AuthEvent::Start => match state {
+            AuthState::SignedOut | AuthState::EmailCode | AuthState::Password | AuthState::SecondFactor { .. } => {
+                (AuthState::Busy, Some(AuthEffect::Start))
+            }
+            AuthState::Busy | AuthState::SignedIn { .. } | AuthState::SignOutFailed => (state.clone(), None),
+        },
+        AuthEvent::SubmitPassword => match state {
+            AuthState::Password => (AuthState::Busy, Some(AuthEffect::Password)),
+            AuthState::SignedOut
+            | AuthState::Busy
+            | AuthState::EmailCode
+            | AuthState::SecondFactor { .. }
+            | AuthState::SignedIn { .. }
+            | AuthState::SignOutFailed => (state.clone(), None),
+        },
+        AuthEvent::SubmitEmailCode => match state {
+            AuthState::EmailCode => (AuthState::Busy, Some(AuthEffect::EmailCode)),
+            AuthState::SignedOut
+            | AuthState::Busy
+            | AuthState::Password
+            | AuthState::SecondFactor { .. }
+            | AuthState::SignedIn { .. }
+            | AuthState::SignOutFailed => (state.clone(), None),
+        },
+        AuthEvent::SubmitTotp => match state {
+            AuthState::SecondFactor { totp: true, .. } => (AuthState::Busy, Some(AuthEffect::Totp)),
+            AuthState::SignedOut
+            | AuthState::Busy
+            | AuthState::EmailCode
+            | AuthState::Password
+            | AuthState::SecondFactor { .. }
+            | AuthState::SignedIn { .. }
+            | AuthState::SignOutFailed => (state.clone(), None),
+        },
+        AuthEvent::Challenge(next) => match state {
+            AuthState::Busy => (next, None),
+            AuthState::SignedOut
+            | AuthState::EmailCode
+            | AuthState::Password
+            | AuthState::SecondFactor { .. }
+            | AuthState::SignedIn { .. }
+            | AuthState::SignOutFailed => (state.clone(), None),
+        },
+        AuthEvent::Authenticated { user_id, resumed } => match state {
+            AuthState::Busy => (AuthState::SignedIn { user_id, resumed }, None),
+            AuthState::SignedOut
+            | AuthState::EmailCode
+            | AuthState::Password
+            | AuthState::SecondFactor { .. }
+            | AuthState::SignedIn { .. }
+            | AuthState::SignOutFailed => (state.clone(), None),
+        },
+        AuthEvent::Logout => match state {
+            AuthState::SignedOut
+            | AuthState::Busy
+            | AuthState::EmailCode
+            | AuthState::Password
+            | AuthState::SecondFactor { .. }
+            | AuthState::SignedIn { .. }
+            | AuthState::SignOutFailed => (AuthState::SignedOut, Some(AuthEffect::Logout)),
+        },
+        AuthEvent::SignOutFailed => match state {
+            AuthState::SignedOut
+            | AuthState::Busy
+            | AuthState::EmailCode
+            | AuthState::Password
+            | AuthState::SecondFactor { .. }
+            | AuthState::SignedIn { .. }
+            | AuthState::SignOutFailed => (AuthState::SignOutFailed, None),
+        },
     }
 }
 

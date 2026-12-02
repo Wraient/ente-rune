@@ -28,8 +28,8 @@ def fail(msg):
     problems.append(msg)
 
 
-def git(*args):
-    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True)
+def git(*args, raw=False):
+    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=not raw)
 
 
 def tier(rel):
@@ -132,9 +132,107 @@ def check_files(files):
                 fail(f"{path}:{i + 1}: lint suppression needs a `// reason:` comment on or above it")
 
 
+# PR size budget (warn-only): PRs stay reviewable when they split by capability.
+# BASE selects the comparison base (default origin/main); PR_SIZE_BUDGET the line
+# budget (default 1000). Counts added+deleted lines vs the merge base, excluding
+# tests, fixtures, docs, vendor, benches and Cargo.lock. Never fails: it prints a
+# WARNING naming the largest files. When the base cannot be resolved (shallow
+# clone, missing remote) it reports that the check was skipped.
+PR_SIZE_BUDGET = 1000
+PR_SIZE_TOP = 10
+
+
+def _size_counted(path):
+    if path.startswith(("docs/", "vendor/", "bench/")):
+        return False
+    parts = path.split("/")
+    if parts[-1] == "Cargo.lock":
+        return False
+    if any(seg in ("tests", "benches", "fixtures", "fixture") for seg in parts[:-1]):
+        return False
+    name = parts[-1]
+    if name == "tests.rs" or (name.endswith(".rs") and (name.startswith("tests_") or name.endswith("_tests.rs"))):
+        return False
+    if "fixture" in name:
+        return False
+    return True
+
+
+def _parse_numstat_z(raw):
+    """{path: added+deleted} from `git diff --numstat -z` output (bytes in, NUL-split).
+
+    `-z` disables Git's quoting, so non-ASCII paths arrive raw instead of
+    `"docs/caf\303\251.md"` and the exclusion filter sees the real path.
+    Binary files report `- -` and are skipped (uncountable).
+    """
+    counts = {}
+    for record in raw.split(b"\0"):
+        if not record.strip():
+            continue
+        try:
+            added, deleted, path = record.split(b"\t", 2)
+            total = int(added) + int(deleted)
+        except ValueError:
+            continue
+        counts[path.decode("utf-8", "surrogateescape")] = total
+    return counts
+
+
+def check_pr_size():
+    base_ref = os.environ.get("BASE", "origin/main")
+    try:
+        budget = int(os.environ.get("PR_SIZE_BUDGET", str(PR_SIZE_BUDGET)))
+    except ValueError:
+        # Warn-only check: a bad budget falls back to the default, never fails.
+        print(
+            f"guardrails: WARNING: bad PR_SIZE_BUDGET={os.environ.get('PR_SIZE_BUDGET')!r}; "
+            f"using default {PR_SIZE_BUDGET}"
+        )
+        budget = PR_SIZE_BUDGET
+    mb = git("merge-base", base_ref, "HEAD")
+    if mb.returncode != 0:
+        print(f"guardrails: PR size check skipped (cannot resolve base {base_ref})")
+        return
+    # Measured at HEAD, not the worktree: the same commit reports the same
+    # number in a clean or dirty checkout (the outgoing PR is what counts).
+    diff = git("diff", "--numstat", "--no-renames", "-z", mb.stdout.strip(), "HEAD", "--", raw=True)
+    if diff.returncode != 0:
+        print(f"guardrails: PR size check skipped (cannot diff against the merge base)")
+        return
+    counts = {p: n for p, n in _parse_numstat_z(diff.stdout).items() if _size_counted(p)}
+    total = sum(counts.values())
+    if total <= budget:
+        return
+    top = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:PR_SIZE_TOP]
+    largest = ", ".join(f"{p} ({n})" for p, n in top)
+    print(
+        f"guardrails: WARNING: PR touches {total} non-test lines (budget {budget}); "
+        f"split by capability. Largest: {largest}"
+    )
+
+
+# This checks our rustfmt source convention, not Rust syntax. Clippy supplies the
+# type-aware wildcard check; tuple matches still require review (checklist #25).
+# Keep one unconditional deny immediately before each step; no custom Rust lexer.
+STEP = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+step\b", re.M)
+STEP_DENY = "#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]"
+
+
+def check_exhaustive_steps(files):
+    for path in files:
+        if not (path.endswith(".rs") and path.startswith(("apps/", "crates/", "features/"))):
+            continue
+        lines = (ROOT / path).read_text().splitlines()
+        for i, line in enumerate(lines):
+            if STEP.match(line) and (i == 0 or lines[i - 1].strip() != STEP_DENY):
+                fail(f"{path}:{i + 1}: `fn step` needs `{STEP_DENY}` immediately above it")
+
+
 def main():
     check_packages()
     check_files(repo_files())
+    check_pr_size()
+    check_exhaustive_steps(repo_files())
     for p in problems:
         print(f"guardrails: {p}")
     print(f"guardrails: {'FAILED' if problems else 'ok'} ({len(problems)} problem(s))")
