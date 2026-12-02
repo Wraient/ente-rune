@@ -13,6 +13,9 @@ use crate::error::{AuthError, AuthErrorKind};
 /// Correlation id for one server round-trip. Attempts start at 1; 0 is never issued.
 pub type Attempt = u64;
 
+/// Worker-enforced absolute bound for a manual passkey poll.
+pub const PASSKEY_POLL_DEADLINE_SECS: u64 = 45;
+
 static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
 
 /// Allocates a fresh [`Attempt`]. Increasing until u64 wrap (then nonzero IDs may repeat), including across
@@ -394,7 +397,7 @@ pub enum AuthEvent {
     }, // 3s cooldown timer fired for arming attempt
     OpenPasskey,
     CheckPasskeyStatus, // manual "Check status" button
-    /// The shell's absolute poll deadline, correlated independently of engine answers.
+    /// The worker selected deadline expiry as this poll's sole terminal outcome.
     PasskeyPollExpired {
         attempt: Attempt,
     },
@@ -432,7 +435,7 @@ pub enum AuthEffect {
     SendResend {
         attempt: Attempt,
     },
-    /// Start one poll plus its absolute deadline; the shell posts PasskeyPollExpired.
+    /// Start a worker-owned poll; atomically select its completion or PasskeyPollExpired.
     SendPollPasskey {
         attempt: Attempt,
         deadline_secs: u64,

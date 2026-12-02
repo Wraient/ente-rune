@@ -351,7 +351,7 @@ pub fn expected_command(pre: &AuthState, event: &AuthEvent) -> Option<&'static s
                     },
                 ..
             },
-            AuthEvent::EnginePasskeyPending { attempt },
+            AuthEvent::EnginePasskeyPending { attempt } | AuthEvent::PasskeyPollExpired { attempt },
         ) if attempt == expected => Some("SendPasskeyDeepLink"),
         (
             AuthState::PasskeyWaiting {
@@ -467,7 +467,11 @@ pub fn commands_of(fx: &[AuthEffect]) -> Vec<Cmd> {
 pub fn check_poll_lifetime(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx: &[AuthEffect]) {
     for effect in fx {
         if let AuthEffect::SendPollPasskey { deadline_secs, .. } = effect {
-            assert_eq!(*deadline_secs, 45, "polls require an absolute deadline");
+            assert_eq!(
+                *deadline_secs,
+                ente_feature_auth::PASSKEY_POLL_DEADLINE_SECS,
+                "polls require an absolute deadline"
+            );
         }
     }
     let retired: Vec<_> = fx
@@ -492,25 +496,52 @@ pub fn check_poll_lifetime(pre: &AuthState, event: &AuthEvent, post: &AuthState,
     if let AuthEvent::PasskeyPollExpired { attempt } = event {
         if let AuthState::PasskeyWaiting {
             prior,
-            phase: PasskeyPhase::Checking { attempt: active, .. },
+            phase:
+                PasskeyPhase::Checking {
+                    attempt: active,
+                    deep_link_queued,
+                },
         } = pre
             && attempt == active
         {
-            assert_eq!(
-                post,
-                &AuthState::PasskeyWaiting {
-                    prior: prior.clone(),
-                    phase: PasskeyPhase::Stalled
-                }
-            );
-            assert_eq!(
-                fx,
-                [
-                    AuthEffect::RetirePasskeyPoll { attempt: *attempt },
-                    AuthEffect::DropDeepLink,
-                    AuthEffect::Redraw
-                ]
-            );
+            if *deep_link_queued {
+                let AuthState::Busy {
+                    attempt: follow,
+                    return_to,
+                } = post
+                else {
+                    panic!("queued expiry must consume handoff")
+                };
+                assert_ne!(follow, attempt);
+                assert_eq!(
+                    &**return_to,
+                    &FormSnapshot::PasskeyWaiting {
+                        prior: prior.clone(),
+                        phase: PasskeyPhase::Waiting
+                    }
+                );
+                assert_eq!(
+                    fx,
+                    [
+                        AuthEffect::RetirePasskeyPoll { attempt: *attempt },
+                        AuthEffect::SendPasskeyDeepLink { attempt: *follow },
+                        AuthEffect::ClearSecrets,
+                        AuthEffect::Redraw
+                    ]
+                );
+            } else {
+                assert_eq!(
+                    post,
+                    &AuthState::PasskeyWaiting {
+                        prior: prior.clone(),
+                        phase: PasskeyPhase::Stalled
+                    }
+                );
+                assert_eq!(
+                    fx,
+                    [AuthEffect::RetirePasskeyPoll { attempt: *attempt }, AuthEffect::Redraw]
+                );
+            }
         } else {
             assert_eq!(post, pre, "expired old poll cannot change a later flow");
             assert!(fx.is_empty());

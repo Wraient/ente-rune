@@ -170,7 +170,7 @@ fn check_status_starts_single_poll() {
                 [
                     AuthEffect::SendPollPasskey {
                         attempt,
-                        deadline_secs: 45
+                        deadline_secs: ente_feature_auth::PASSKEY_POLL_DEADLINE_SECS
                     },
                     AuthEffect::Redraw
                 ]
@@ -609,52 +609,43 @@ fn direct_deep_link_sends_before_clearing() {
 
 #[test]
 fn poll_deadline_recovers_from_silence_and_untagged_nonfatal_errors() {
-    for queued in [false, true] {
-        let (checking, attempt) = checking(queued);
-        let (unchanged, fx) = run(
-            checking.clone(),
-            AuthEvent::EngineError {
-                attempt: None,
-                error: AuthError::new(AuthErrorKind::NetworkUnavailable),
+    let (checking, attempt) = checking(false);
+    let (unchanged, fx) = run(
+        checking.clone(),
+        AuthEvent::EngineError {
+            attempt: None,
+            error: AuthError::new(AuthErrorKind::NetworkUnavailable),
+        },
+    );
+    assert_eq!(unchanged, checking);
+    assert!(fx.is_empty(), "unrelated background error must not answer this poll");
+    let (stalled, fx) = run(unchanged, AuthEvent::PasskeyPollExpired { attempt });
+    assert_eq!(
+        stalled,
+        AuthState::PasskeyWaiting {
+            prior: both_opts(),
+            phase: PasskeyPhase::Stalled
+        }
+    );
+    assert_eq!(fx, [AuthEffect::RetirePasskeyPoll { attempt }, AuthEffect::Redraw]);
+    let (back, _) = run(stalled.clone(), AuthEvent::Back);
+    assert_eq!(back, AuthState::SecondFactor(both_opts()));
+    let (new_poll, _) = run(stalled, AuthEvent::CheckPasskeyStatus);
+    let (same, fx) = run(new_poll.clone(), AuthEvent::PasskeyPollExpired { attempt });
+    assert_eq!(same, new_poll);
+    assert!(fx.is_empty());
+    let (same, fx) = run(
+        same,
+        AuthEvent::EngineAuthChanged {
+            attempt: Some(attempt),
+            state: EngineAuthState::SignedIn {
+                user_id: 99,
+                resumed: false,
             },
-        );
-        assert_eq!(unchanged, checking);
-        assert!(fx.is_empty(), "unrelated background error must not answer this poll");
-        let (stalled, fx) = run(unchanged, AuthEvent::PasskeyPollExpired { attempt });
-        assert_eq!(
-            stalled,
-            AuthState::PasskeyWaiting {
-                prior: both_opts(),
-                phase: PasskeyPhase::Stalled
-            }
-        );
-        assert_eq!(
-            fx,
-            [
-                AuthEffect::RetirePasskeyPoll { attempt },
-                AuthEffect::DropDeepLink,
-                AuthEffect::Redraw
-            ]
-        );
-        let (back, _) = run(stalled.clone(), AuthEvent::Back);
-        assert_eq!(back, AuthState::SecondFactor(both_opts()));
-        let (new_poll, _) = run(stalled, AuthEvent::CheckPasskeyStatus);
-        let (same, fx) = run(new_poll.clone(), AuthEvent::PasskeyPollExpired { attempt });
-        assert_eq!(same, new_poll);
-        assert!(fx.is_empty());
-        let (same, fx) = run(
-            same,
-            AuthEvent::EngineAuthChanged {
-                attempt: Some(attempt),
-                state: EngineAuthState::SignedIn {
-                    user_id: 99,
-                    resumed: false,
-                },
-            },
-        );
-        assert_eq!(same, new_poll, "retired answer cannot replace the active flow");
-        assert!(fx.is_empty());
-    }
+        },
+    );
+    assert_eq!(same, new_poll, "retired answer cannot replace the active flow");
+    assert!(fx.is_empty());
 }
 
 #[test]
@@ -685,4 +676,45 @@ fn resumed_sign_in_retires_poll_before_clearing_handoff() {
     let (same, fx) = run(same, AuthEvent::EnginePasskeyPending { attempt });
     assert_eq!(same, signed_in);
     assert!(fx.is_empty());
+}
+
+#[test]
+fn poll_expiry_consumes_queued_deep_link_after_retiring_poll() {
+    let (checking, attempt) = checking(true);
+    let (busy, fx) = run(checking, AuthEvent::PasskeyPollExpired { attempt });
+    let AuthState::Busy {
+        attempt: follow,
+        ref return_to,
+    } = busy
+    else {
+        panic!("queued expiry must enter Busy")
+    };
+    assert_ne!(follow, attempt);
+    assert_eq!(
+        &**return_to,
+        &FormSnapshot::PasskeyWaiting {
+            prior: both_opts(),
+            phase: PasskeyPhase::Waiting
+        }
+    );
+    assert_eq!(
+        fx,
+        [
+            AuthEffect::RetirePasskeyPoll { attempt },
+            AuthEffect::SendPasskeyDeepLink { attempt: follow },
+            AuthEffect::ClearSecrets,
+            AuthEffect::Redraw
+        ]
+    );
+    let (same, fx) = run(busy.clone(), AuthEvent::PasskeyPollExpired { attempt });
+    assert_eq!(same, busy);
+    assert!(fx.is_empty());
+}
+
+#[test]
+#[ignore = "Runner wiring issue #28: controlled completion/deadline race and commit-fence integration"]
+fn wiring_runner_resolves_poll_completion_vs_deadline_atomically() {
+    // Wiring PR: exercise both orderings with a controlled clock and commit barrier.
+    // Exactly one success or expiry event; a deadline winner fences the losing completion.
+    panic!("Replace this stub with the runner race/commit-fence integration from issue #28");
 }

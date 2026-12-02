@@ -92,8 +92,8 @@ pub fn step(state: &mut AuthState, event: AuthEvent) -> Vec<AuthEffect> {
 /// Terminal transition for a dead engine worker, from any state: the worker that
 /// owned every in-flight attempt has exited (the `?` paths out of
 /// `crates/ente-sync/src/runner.rs::run`, reported as `Event::Error { operation: Engine }`
-/// before the thread ends), so no answer can ever arrive and `Retry` would submit
-/// commands to a closed channel while `Busy` waits forever (it owns no timeout timer).
+/// before the thread ends). A dead worker cannot execute Retry; restart is required.
+/// The wiring runner bounds all live commands with attempt-tagged absolute deadlines.
 /// The only action restarts the engine; resume then replays into `Booting`. The cooldown
 /// disarm is unconditional: the abandoned flow may hold the shell's resend timer, and a
 /// shell-side disarm with nothing armed is a no-op.

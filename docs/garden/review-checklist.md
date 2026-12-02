@@ -123,7 +123,8 @@ line in the same PR that fixes it: the list only grows from real escapes.
     error kind and replay issued replies after the command slot is released. Check live
     command ownership in the post-state after every event, including resend Sending. *(#26)*
 
-39. **Bound waits and retire superseded work.** Does every non-cancelable wait own an
-    absolute, attempt-tagged deadline independent of engine replies? Do resume, timeout
-    and every exit retire the old attempt before follow-up effects, with commit fencing
-    and worker-generation isolation specified at the execution boundary? *(#26)*
+39. **Runner deadlines and commit arbitration.** Does the wiring runner give EVERY
+    engine command an absolute, attempt-tagged deadline and turn expiry into a tagged
+    retryable error, so Busy/Sending receive terminal answers? Does the worker atomically
+    resolve poll completion versus deadline and publish exactly one outcome, with
+    retirement and attempt/generation fencing before follow-up work? *(#26, #28)*

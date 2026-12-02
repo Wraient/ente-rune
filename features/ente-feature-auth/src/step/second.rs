@@ -164,13 +164,10 @@ pub(super) fn passkey_waiting(
                         deep_link_queued: false,
                     },
                 },
-                // Official navigation stays disabled during a check:
-                // web/apps/photos/src/components/auth/PasskeyVerificationForm.tsx:52-57,120-125.
-                // The absolute deadline is deliberate hardening over that screen.
                 vec![
                     AuthEffect::SendPollPasskey {
                         attempt,
-                        deadline_secs: 45,
+                        deadline_secs: crate::PASSKEY_POLL_DEADLINE_SECS,
                     },
                     AuthEffect::Redraw,
                 ],
@@ -208,16 +205,7 @@ pub(super) fn passkey_waiting(
                 (here(), vec![])
             }
         }
-        AuthEvent::PasskeyPollExpired { attempt } if matches!(phase, PasskeyPhase::Checking { attempt: active, .. } if active == attempt) => {
-            (
-                AuthState::PasskeyWaiting {
-                    prior: prior.clone(),
-                    phase: PasskeyPhase::Stalled,
-                },
-                vec![AuthEffect::DropDeepLink, AuthEffect::Redraw],
-            )
-        }
-        AuthEvent::EnginePasskeyPending { attempt }
+        AuthEvent::EnginePasskeyPending { attempt } | AuthEvent::PasskeyPollExpired { attempt }
             if matches!(
                 phase,
                 PasskeyPhase::Checking { attempt: e, .. } if e == attempt
@@ -231,7 +219,7 @@ pub(super) fn passkey_waiting(
                 }
             ) {
                 // reason: the queued deep link arrived while the poll was in flight; the
-                // poll answered "still pending", so complete via the deep link now.
+                // poll answered pending or expired, so consume the queued handoff now.
                 let follow = next_attempt();
                 (
                     AuthState::Busy {
@@ -348,6 +336,8 @@ pub(super) fn passkey_waiting(
                 AuthEffect::Focus(Field::Email),
             ],
         ),
+        // Official navigation stays disabled during a check:
+        // web/apps/photos/src/components/auth/PasskeyVerificationForm.tsx:52-57,120-125.
         AuthEvent::OpenPasskey
         | AuthEvent::CheckPasskeyStatus
         | AuthEvent::RecoverTwoFactor(_)

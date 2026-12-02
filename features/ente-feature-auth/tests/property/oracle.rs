@@ -487,7 +487,7 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
             }
         );
         let dequeues = queued
-            && (matches!(event, AuthEvent::EnginePasskeyPending { attempt } if *attempt == poll)
+            && (matches!(event, AuthEvent::EnginePasskeyPending { attempt } | AuthEvent::PasskeyPollExpired { attempt } if *attempt == poll)
                 || matches!(
                     event,
                     AuthEvent::EngineError { attempt: Some(a), error }

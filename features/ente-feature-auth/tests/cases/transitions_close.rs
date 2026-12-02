@@ -584,9 +584,9 @@ fn sign_out_failed_retries_logout_and_ignores_restart() {
 
 #[test]
 fn engine_fatal_from_any_state_is_terminal() {
-    // reason: the worker that owned every in-flight attempt has exited, so no answer
-    // can ever arrive; `Retry` would submit to a closed channel while `Busy` waits
-    // forever. Every state goes terminal regardless of attempt.
+    // reason: the worker owning in-flight attempts exited. Live commands have
+    // runner deadlines, but an exited worker cannot execute Retry and needs restart.
+    // Every state goes terminal regardless of the fatal event's attempt.
     let states = vec![
         AuthState::Booting,
         AuthState::Email(EmailField::unchecked("user@example.com".into())),

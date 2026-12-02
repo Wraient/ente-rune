@@ -223,6 +223,7 @@ error and consumes no retry (review-checklist 9).
 
 ```rust
 pub type Attempt = u64; // 1, 2, 3…; 0 is never issued
+pub const PASSKEY_POLL_DEADLINE_SECS: u64 = 45;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmailValidity { Unchecked, Empty, Invalid }
@@ -473,8 +474,9 @@ Retirement runs before secret clearing, new commands or browser navigation (exec
 | `SecondFactor(opts)` | `Back` | `Email(EmailField { text: opts.email, validity: Unchecked })` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
 | `SecondFactor` | `Restart` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
 | `PasskeyWaiting { prior, phase: Waiting or Stalled }` | `OpenPasskey` | `PasskeyWaiting { prior, phase: Waiting }` | `OpenBrowser { url }`, `Redraw` |
-| `PasskeyWaiting { prior, phase: Waiting or Stalled }` | `CheckPasskeyStatus` | `PasskeyWaiting { prior, phase: Checking { attempt: a, deep_link_queued: false } }` | `SendPollPasskey { attempt: a, deadline_secs: 45 }`, `Redraw` |
-| `PasskeyWaiting { prior, phase: Checking { attempt: a, .. } }` | `PasskeyPollExpired { attempt: a }` | `PasskeyWaiting { prior, phase: Stalled }` | `DropDeepLink`, `Redraw` (after retirement prefix) |
+| `PasskeyWaiting { prior, phase: Waiting or Stalled }` | `CheckPasskeyStatus` | `PasskeyWaiting { prior, phase: Checking { attempt: a, deep_link_queued: false } }` | `SendPollPasskey { attempt: a, deadline_secs: PASSKEY_POLL_DEADLINE_SECS }`, `Redraw` |
+| `PasskeyWaiting { prior, phase: Checking { attempt: a, deep_link_queued: false } }` | `PasskeyPollExpired { attempt: a }` | `PasskeyWaiting { prior, phase: Stalled }` | `Redraw` (after retirement prefix; no payload to drop) |
+| `PasskeyWaiting { prior, phase: Checking { attempt: a, deep_link_queued: true } }` | `PasskeyPollExpired { attempt: a }` | `Busy { attempt: a2, return_to: PasskeyWaiting { prior, phase: Waiting } }` | `SendPasskeyDeepLink { attempt: a2 }`, `ClearSecrets`, `Redraw` (after retirement prefix) |
 | `PasskeyWaiting { prior, phase: Waiting or Stalled }` | `PasskeyDeepLinkArrived` | `Busy { attempt: a, return_to: PasskeyWaiting { prior, phase: original idle phase } }` | `SendPasskeyDeepLink { attempt: a }`, `ClearSecrets`, `Redraw` |
 | `PasskeyWaiting { prior, phase: Checking { attempt: e, .. } }` | `PasskeyDeepLinkArrived` | `PasskeyWaiting { prior, phase: Checking { attempt: e, deep_link_queued: true } }` (keeps poll `e` active) | `Redraw` |
 | `PasskeyWaiting { prior, phase: Checking { attempt: e, deep_link_queued: false } }` | `EnginePasskeyPending { attempt: a }` (`a == e`) | `PasskeyWaiting { prior, phase: Stalled }` | `Redraw` |
@@ -743,7 +745,7 @@ Property test (model-based over §3 enums, codes drawn from `{"12345", "123456",
   `Busy.return_to` / `Failed.return_to` holds `EmailCode { resend: IdleResend::Cooldown { timer }, .. }`;
   leaving the email-code stage for any other screen always emits `DisarmResendCooldown`;
   `ResendTick { timer: t }` with `t != timer` is always a no-op; `Busy`/`Failed` never hold
-  `ResendPhase::Sending`; no periodic passkey poll is armed. A single absolute deadline is owned only by `Checking`.
+  `ResendPhase::Sending`; no periodic passkey poll is armed. Poll expiry is selected by the worker; all engine commands receive runner-owned deadlines (see #28).
 - (b) Every `Send*` that allocates an attempt (`SendLoginStart`, `SendPassword`,
   `SendCode`, `SendResend`, `SendPollPasskey`, `SendPasskeyDeepLink`,
   `SendStartAccountRecovery`, `SendStartTwoFactorRecovery`, `SendRecovery`) carries a
@@ -906,28 +908,48 @@ but `Http::new` supplies only 15-second connect and 30-second read timeouts
 resets after each successful read (`src/async_impl/client.rs:1446-1450`), so those
 settings do not prove an absolute completion bound or attempt correlation.
 
-- `SendPollPasskey { attempt, deadline_secs: 45 }` starts one background poll and one
-  absolute deadline. The deadline posts `PasskeyPollExpired { attempt }` independently
-  of engine completion. No periodic polling or idle timer is introduced.
-- A matching expiry enters `Stalled`, retires the poll, drops only its queued OS
-  payload and redraws. Back, Restart and another manual check are then usable. Old
-  expiry events and tagged results cannot affect later flows. An untagged nonfatal
-  background error remains unrelated to the poll; expiry still releases `Checking`.
+Execution work is tracked by [auth wiring: runner deadlines and commit fencing (#28)](https://github.com/Wraient/ente-rune/issues/28).
+
+- The wiring runner gives **EVERY engine command** an absolute, attempt-tagged
+  deadline. Expiry becomes a tagged retryable error, so `Busy` and resend `Sending`
+  always receive a terminal answer. There is no additional feature-owned Busy timer.
+- `SendPollPasskey { attempt, deadline_secs: PASSKEY_POLL_DEADLINE_SECS }` asks the
+  worker to run the poll under the public 45-second deadline constant. The deadline
+  is enforced in the worker, **not by an independent UI timer**. No periodic polling
+  or idle timer is introduced.
+- The worker resolves poll completion versus deadline **atomically** and publishes
+  exactly one terminal outcome. For success racing expiry, this is exactly one of
+  success or `PasskeyPollExpired { attempt }`. If the session already committed before
+  the deadline, success wins and expiry is suppressed even if the UI has not received
+  that success yet; the persisted session and UI therefore agree. If deadline wins,
+  commit authority is fenced first and the losing completion cannot persist a session.
+  Pending and error completions likewise compete with expiry, never producing a second
+  terminal result for the same attempt.
+- A matching expiry retires the old poll first. If a deep link is queued, consume it
+  exactly like a pending answer: `SendPasskeyDeepLink` enters `Busy` on a fresh attempt,
+  then `ClearSecrets` clears the consumed payload. The runner bounds that command too.
+  Without a queued link, expiry enters `Stalled` with `Redraw`; it emits no `DropDeepLink`
+  because no payload was dropped. Old expiry events and tagged results leave later flows
+  unchanged. An untagged nonfatal background error does not answer the poll.
 - Every exit from `Checking` emits `RetirePasskeyPoll` first, including resumed
-  sign-in, fatal failure, a normal answer and a fresh challenge. It is idempotent for
-  a completed poll and cancels the deadline as well as any remaining work.
-- The wiring PR must fence session commits by active auth attempt and worker
+  sign-in, fatal failure, a normal answer and a fresh challenge. Retirement is
+  idempotent for completed work and cancels its deadline and remaining work.
+- The wiring runner fences session commits by active auth attempt and worker
   generation **before** cancellation/abort. Aborting a future alone is insufficient.
-  Retired results must not persist or publish a session. The runner must also retire
-  superseded auth work before publishing untagged resumed `SignedIn`; the UI effect
-  repeats that retirement safely before clearing secrets. Events from a retired
-  worker must not be mapped into this machine.
-- Poll execution must leave the command dispatcher available to process retirement;
-  it cannot await an unbounded poll inline. Each poll success, pending result, HTTP
-  timeout and nonfatal failure echoes its attempt exactly once. Clock events and
-  retirement use the same active worker generation and one existing background runtime.
+  Retired results cannot persist or publish a session. Retire superseded auth work
+  before publishing untagged resumed `SignedIn`; the UI effect repeats that retirement
+  before clearing secrets. Events from retired worker generations are filtered out.
+- Poll execution leaves the dispatcher available for retirement. All command terminal
+  answers echo their attempt, use the current worker generation and the existing
+  background runtime. Dead-worker failure still requires restart; live command deadlines
+  are not a reason to issue Retry to an exited worker.
+
+The named ignored stub `wiring_runner_resolves_poll_completion_vs_deadline_atomically`
+in `features/ente-feature-auth/tests/cases/transitions_second.rs` tracks #28. The wiring PR must replace it with
+controlled-clock/commit-barrier integration tests for both race orderings, exactly one
+terminal event and no session persistence by the loser; no timing sleeps.
 
 This PR verifies deadline/event/effect ordering with deterministic events, including
-no answer, untagged error, resume, stale expiry and stale success. Actual clock
-scheduling, HTTP cancellation and durable commit fencing belong to the unwired
+no answer, untagged error, resume, stale expiry and stale success. Worker deadline
+scheduling, atomic outcome selection, HTTP cancellation and durable commit fencing belong to the unwired
 runner and require integration tests there before the feature is connected to views.

@@ -208,7 +208,8 @@ pub(super) fn sign_out_failed(event: &AuthEvent) -> (AuthState, Vec<AuthEffect>)
 
 /// PR-1 addition over the merged design (`docs/design/auth.md` §3): a fatal boot error
 /// (engine worker exited) lands here, and the only action restarts the engine — never
-/// `Retry`, which would submit commands to a dead worker and hang `Busy` forever.
+/// `Retry`, which cannot execute on a dead worker. Live command deadlines belong to
+/// the wiring runner; restarting is required after the worker itself exits.
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub(super) fn boot_failed(error: &crate::error::AuthError, event: &AuthEvent) -> (AuthState, Vec<AuthEffect>) {
     match event {
