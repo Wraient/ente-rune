@@ -221,7 +221,10 @@ both the permit and issued bytes reserved. New submissions receive typed
 transitions back to `Ready`. There is **no replacement thread** while wedged.
 Ordinary `Handoff` saturation is `Busy`: the runner may wait under its original
 absolute deadline. Close enters `Closing { ticket, bytes }` while storage is
-live; the worker/lease's eventual release enters `Closed`, without publishing.
+live; the worker/lease's eventual release enters `Closed`, without publishing. Completion linearizes in `Complete`: if it wins before
+retirement/close, its tagged callback may already be in flight. The owning runner
+must retire its consumer fence before closing, so that earlier handoff cannot
+publish into a reopened viewer. `Handoff` retirement alone never frees pixels.
 
 The runner must share the lane across engine generations, including restarts;
 creating another lane beside a hung one would invalidate this bound. A permanent
@@ -254,7 +257,7 @@ Every admitted operation ends as follows (offline tests use gates, no sleeps):
 | Codec error or panic | One typed error; permit released before callback |
 | Deadline before start | Admission denies allocation; caller owns the timeout answer |
 | Retire/timeout during decode | No late callback; buffer and reservation held until worker exit |
-| Close/shutdown | No late callback; Closing retains reservation until worker/lease exits |
+| Close/shutdown before completion | No callback; Closing retains reservation until worker/lease exits |
 
 Lane tests gate inside worker admission and inside running decode, prove handoff
 ownership, exercise 1,000 refused replacements, and compare all eight in-place
