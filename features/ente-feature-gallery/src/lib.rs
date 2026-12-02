@@ -43,7 +43,8 @@ pub enum Screen {
     Empty,
     /// No session; sign-in arrives in S3.
     SignedOut,
-    /// Waiting for the engine before anything can be shown.
+    /// The first page is still in flight (engine connecting, or timeline loading with nothing
+    /// cached yet): shows the loading skeleton, never the welcome card.
     Starting,
     /// No cached items can be shown for this failure; `retryable` offers Retry for sync and
     /// post-sync timeline failures while keeping terminal errors message-only.
@@ -164,6 +165,10 @@ impl Gallery {
         match &self.model.feed {
             FeedState::SignedOut => Screen::SignedOut,
             FeedState::Connecting => Screen::Starting,
+            // Loading more pages over a cached timeline keeps the grid; loading the very
+            // first page with nothing to show yet is the skeleton (the official
+            // `isFirstLoad` branch in AlbumsSection.tsx:344-351).
+            FeedState::Loading { .. } | FeedState::Syncing if self.model.items.is_empty() => Screen::Starting,
             FeedState::DecoderUnavailable(message) => Screen::Failed {
                 message: format!("decode: {message}"),
                 retryable: false,
@@ -177,7 +182,7 @@ impl Gallery {
                 retryable: matches!(phase, FailedPhase::Sync | FailedPhase::SyncedTimeline),
             },
             FeedState::Live if self.model.items.is_empty() => Screen::Empty,
-            _ => Screen::Grid,
+            FeedState::Live | FeedState::Loading { .. } | FeedState::Syncing => Screen::Grid,
         }
     }
 
@@ -256,6 +261,7 @@ mod tests {
                             scrubber: false,
                             back_to_top: false,
                         },
+                        false,
                     )
                 },
             )
@@ -375,6 +381,7 @@ mod tests {
                             scrubber: false,
                             back_to_top: false,
                         },
+                        false,
                     )
                 },
             )
@@ -613,6 +620,7 @@ mod tests {
                             scrubber: false,
                             back_to_top: false,
                         },
+                        false,
                     )
                 },
             )
@@ -703,3 +711,6 @@ mod tests {
         assert!(rt.find("gallery-sync-retry").is_none());
     }
 }
+
+#[cfg(test)]
+mod empty_tests;

@@ -31,6 +31,14 @@ pub fn help_look(dark: bool, p: &Palette) -> HelpLook {
         .delay(0.1)
 }
 
+/// The wordmark's icon-box side for a header logo 18 tall under 600 and 20 tall from
+/// `sm` up (ente 82415ed, web/apps/photos/src/components/gallery/navigation/
+/// PhotosNavigationShell.tsx:316: `"& svg": { height: { xs: "18px", sm: "20px" } }`).
+fn wordmark_side(width: Width) -> f32 {
+    let height = if width == Width::Narrow { 18.0 } else { 20.0 };
+    height * 844.0 / 264.0
+}
+
 /// The top bar: toggle at the start, the wordmark centred on the window, Upload at the end.
 /// The toggle and Upload have no flow behind them yet (docs/parity/ledger.md); they draw and
 /// take focus as the web's do, and do nothing when pressed.
@@ -46,7 +54,7 @@ pub fn top_bar(p: &Palette, width: Width) -> El {
         .items_center()
         .child(side().child(nav_toggle(p)))
         .child(
-            icon(&icons::WORDMARK, icons::WORDMARK_WIDTH)
+            icon(&icons::WORDMARK, wordmark_side(width))
                 .key("wordmark")
                 .role("image")
                 .label("ente")

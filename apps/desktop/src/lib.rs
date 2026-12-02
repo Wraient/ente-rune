@@ -145,6 +145,11 @@ pub fn spec() -> AppSpec<State> {
                 s.gallery = Gallery::fixture(0);
                 s.midnight = MidnightState::Fixed;
             }),
+            ("gallery-loading", |s| {
+                s.section = Section::Photos;
+                s.gallery = Gallery::library(ente_feature_gallery::fixture::calendar());
+                s.midnight = MidnightState::Fixed;
+            }),
             ("settings", |s| s.section = Section::Settings),
         ],
         setup: Some(|s, waker| {
@@ -395,6 +400,7 @@ fn card(s: &State, p: &Palette, width: Width) -> El {
                 |s: &State| &s.gallery,
                 |s: &mut State| &mut s.gallery,
                 overlays,
+                width == Width::Narrow,
             )
         }
         _ => col().key("placeholder").grow(1.0).min_h(0.0).w_full().center().child(

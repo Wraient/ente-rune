@@ -378,6 +378,7 @@ mod tests {
                             scrubber: true,
                             back_to_top: true,
                         },
+                        false,
                     )
                 },
             )

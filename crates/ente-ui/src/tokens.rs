@@ -199,6 +199,15 @@ pub mod type_ {
     pub const H3_GALLERY: TextStyle = inter(24.0, 600.0, 32.0).family(OUTFIT);
     /// Empty-state heading: Outfit 36.372, 600, line height 1.333 (AlbumEmptyState.tsx, `sm`+).
     pub const EMPTY_TITLE: TextStyle = inter(36.372, 600.0, 48.5).family(OUTFIT);
+    /// Empty-library welcome title: Outfit 700, 36/28 from `sm` up and 28/22 below 600
+    /// (ente 82415ed, web/apps/photos/src/components/gallery/sections/albums/
+    /// GalleryEmptyState.tsx:94-114, with the wordmark logo inline).
+    pub const WELCOME_TITLE: TextStyle = inter(36.0, 700.0, 28.0).family(OUTFIT);
+    pub const WELCOME_TITLE_NARROW: TextStyle = inter(28.0, 700.0, 22.0).family(OUTFIT);
+    /// Empty-library welcome subtitle: Inter 600, 20/20 from `sm` up and 16/18 below 600
+    /// (GalleryEmptyState.tsx `gallery_empty_state_subtitle`).
+    pub const WELCOME_SUBTITLE: TextStyle = inter(20.0, 600.0, 20.0);
+    pub const WELCOME_SUBTITLE_NARROW: TextStyle = inter(16.0, 600.0, 18.0);
     /// Header Upload label: 14/20, 600.
     pub const BUTTON_SMALL: TextStyle = inter(14.0, 600.0, 20.0);
     /// Tooltips: 11 px, 500 (MUI `pxToRem(11)`, `fontWeightMedium`), on a 1.4 line.

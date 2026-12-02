@@ -3,12 +3,15 @@
 //!
 //! Row anatomy follows web/apps/photos/src/components/FileList.tsx `FileListRow`: inline padding,
 //! 4 pt column gap, date groups joined by a 44 pt column, date headers 48 pt high in muted text.
+//! Empty Home: ente 82415ed, web/apps/photos/src/components/gallery/sections/albums/
+//! GalleryEmptyState.tsx:43-164,248-258; GalleryLoadingSkeleton.tsx:10-83.
+//! Strings: web/packages/base/locales/en-US/translation.json:53,117-118,211.
 
 use std::borrow::Cow;
 
 use ente_ui::icons;
 use ente_ui::tokens::{Palette, radius, space, type_};
-use rune::{El, GrowthSpec, ScrollSpec, col, el, icon, row, text};
+use rune::{El, GrowthSpec, Icon, ScrollSpec, col, el, icon, row, text};
 
 use crate::dates::memories;
 use crate::layout::{GAP, GROUP_SPACER, Row};
@@ -19,27 +22,28 @@ use crate::{Gallery, Screen};
 /// The scroll viewport's key; its width drives the grid.
 pub const VIEWPORT: &str = "gallery-viewport";
 
-/// The gallery for app state `S`, reached through `lens` (handlers get `&mut S`).
+/// The gallery for app state `S`, reached through `lens` (handlers get `&mut S`); `narrow`
+/// is the under-600 window, which uses the official `xs` sizes.
 pub fn view<S: 'static>(
     g: &Gallery,
     p: &Palette,
     lens: fn(&S) -> &Gallery,
     lens_mut: fn(&mut S) -> &mut Gallery,
     overlays: Overlays,
+    narrow: bool,
 ) -> El {
     match g.screen() {
-        Screen::Grid => grid(g, p, lens, lens_mut, overlays, None),
+        Screen::Grid => grid(g, p, lens, lens_mut, overlays),
         Screen::Degraded(why) => col()
             .grow(1.0)
             .min_h(0.0)
             .w_full()
             .child(sync_warning(p, &why, lens_mut))
-            .child(grid(g, p, lens, lens_mut, overlays, None)),
-        // Signed-out placeholder until login UI lands (docs/parity/ledger.md); Starting mirrors
-        // web/apps/photos/src/pages/gallery.tsx:53 (`if (!state.user) return <div />`).
-        Screen::Empty => grid(g, p, lens, lens_mut, overlays, Some(empty_state(p))),
+            .child(grid(g, p, lens, lens_mut, overlays)),
+        // Signed-out placeholder until login UI lands (docs/parity/ledger.md).
+        Screen::Empty => welcome(p, narrow, overlays.scrubber),
         Screen::SignedOut => message(p, "Sign in to see your photos"),
-        Screen::Starting => message(p, ""),
+        Screen::Starting => loading_screen(p),
         // Web's FeedSection (web/apps/photos/src/components/gallery/sections/feed/FeedSection.tsx:156-171)
         // keeps the Retry control visible even when `items.length === 0`; unlike the main gallery's
         // silent 5-minute `setInterval` pull (use-gallery-library.ts:215-226), we avoid idle polling
@@ -123,22 +127,16 @@ fn failed_screen<S: 'static>(p: &Palette, why: &str, retryable: bool, lens_mut: 
     }
 }
 
-/// The timeline viewport with the scrubber and back-to-top over it; `after` follows the rows
-/// inside the viewport (the empty state).
+/// The timeline viewport with its scrubber and back-to-top overlays.
 fn grid<S: 'static>(
     g: &Gallery,
     p: &Palette,
     lens: fn(&S) -> &Gallery,
     lens_mut: fn(&mut S) -> &mut Gallery,
     overlays: Overlays,
-    after: Option<El>,
 ) -> El {
     let live = g.scroll.clone();
     let viewport = list(g, p, lens, lens_mut).on_scroll_offset(move |at| live.follow(at));
-    let viewport = match after {
-        Some(after) => viewport.child(after),
-        None => viewport,
-    };
     col()
         .key("gallery")
         .grow(1.0)
@@ -183,35 +181,205 @@ fn list<S: 'static>(g: &Gallery, p: &Palette, lens: fn(&S) -> &Gallery, lens_mut
     viewport.child(rows)
 }
 
-/// No photos yet: the duck on its backdrop over "Nothing to see here", centred in the room
-/// under the title (AlbumEmptyState.tsx at `sm`+, its assets in web/apps/photos/public/images/
-/// empty-album/; FileList.tsx gives it at least 340). The "Add photos" button waits for upload.
-fn empty_state(p: &Palette) -> El {
-    // The 265.209 × 215.196 artwork box, its two layers placed by the web's percentages. Each
-    // icon draws its viewBox fitted and centred in a square, so its top moves up by half the
-    // square's spare height.
-    const BOX: (f32, f32) = (265.209, 215.196);
-    const BACKDROP: (f32, f32) = (275.979, 204.628);
-    const DUCK: (f32, f32) = (215.775, 187.569);
-    let art = el()
-        .size(BOX.0, BOX.1)
-        .a11y_hidden()
-        .child(
-            icon(&icons::DUCK_BACKDROP, BACKDROP.0)
-                .absolute(-0.020305 * BOX.0, 0.050024 * BOX.1 - (BACKDROP.0 - BACKDROP.1) / 2.0),
+/// The loaded library is empty: the official welcome card over a dimmed skeleton.
+/// GalleryEmptyState.tsx at ente 82415ed, shown when the active collection is `all` with zero
+/// files and the first load is done (AlbumsSection.tsx:344-351). The artwork overlaps the
+/// card's top (`top: -96`, 300 wide from `sm` up; `-80`, 256 wide below 600); the card is at
+/// most 600 wide, 538 tall with radius 42 (`xs`: 478, 30), centred with `mt` 88 (`xs`: 72).
+/// The official `translateY(-28px)` optical shift is a Rune offset. The title centres "Welcome to" with the
+/// wordmark logo inline (Outfit 700, 36/28, logo 24 tall; `xs`: 28/22, logo 19), then
+/// `gallery_empty_state_subtitle` (Inter 600, 20/20; `xs`: 16/18). The live "memories
+/// secured" count is omitted: it needs the service's production-wide files count.
+/// The duck (AlbumEmptyState.tsx) is not this screen: FileList.tsx:373-385 only shows it for
+/// an empty album or file list, which this client has no UI for yet.
+fn welcome(p: &Palette, narrow: bool, wide: bool) -> El {
+    let (card_h, card_r, card_pt, card_mt, art_w, art_top, title, subtitle, pad_x) = if narrow {
+        (
+            478.0,
+            30.0,
+            180.0,
+            72.0,
+            256.0,
+            -80.0,
+            type_::WELCOME_TITLE_NARROW,
+            type_::WELCOME_SUBTITLE_NARROW,
+            20.0,
         )
-        .child(icon(&icons::DUCK, DUCK.0).absolute(0.081219 * BOX.0, 0.1079 * BOX.1 - (DUCK.0 - DUCK.1) / 2.0));
+    } else {
+        (
+            538.0,
+            42.0,
+            232.0,
+            88.0,
+            300.0,
+            -96.0,
+            type_::WELCOME_TITLE,
+            type_::WELCOME_SUBTITLE,
+            32.0,
+        )
+    };
+    let art_h = art_w * 305.183 / 351.0;
+    let logo_h = if narrow { 19.0 } else { 24.0 };
+    let logo_w = logo_h * 844.0 / 264.0;
+    // Out of flow: a negative top margin would pull the content up with the wrapper, so the
+    // artwork hangs from a zero-height, artwork-wide anchor box riding at the content's top.
+    // Icons draw their viewBox fitted and centred, so the box is exactly the artwork's size.
+    let art = row().w_full().justify_center().h(0.0).a11y_hidden().child(
+        el().w(art_w).h(0.0).child(
+            icon(&icons::EMPTY_STATE_ART, art_w)
+                .size(art_w, art_h)
+                .absolute(0.0, art_top - card_pt)
+                .key("welcome-art"),
+        ),
+    );
+    // The logo is monochrome, so it draws at the box's smaller side: a square box keeps it
+    // at the official height, and the row's fixed text line-height keeps the row tight while
+    // the box's invisible padding overflows.
+    let heading = row()
+        .w_full()
+        .h(if narrow { 22.0 } else { 28.0 })
+        .justify_center()
+        .items_center()
+        .gap(if narrow { 6.0 } else { 8.0 })
+        .mt(if narrow { 6.0 } else { 8.0 })
+        .child(text("Welcome to ").font(title).color(p.text))
+        .child(
+            el().size(if narrow { 64.0 } else { 80.0 }, if narrow { 22.0 } else { 28.0 })
+                .center()
+                .child(
+                    icon(&icons::WORDMARK, logo_w)
+                        .color(p.text)
+                        .offset(0.0, if narrow { 1.0 } else { 2.0 })
+                        .key("welcome-wordmark"),
+                ),
+        );
+    let buttons = col()
+        .w_full()
+        .max_w(334.0)
+        .mt(40.0)
+        .gap(8.0)
+        .child(upload_button(
+            p,
+            "welcome-upload-existing",
+            &icons::DOWNLOAD,
+            "Upload your existing library",
+        ))
+        .child(upload_button(
+            p,
+            "welcome-upload-first",
+            &icons::IMAGE_ADD,
+            "Upload your first photo",
+        ));
+    let card = col()
+        .key("welcome-card")
+        .w_full()
+        .max_w(600.0)
+        .h(card_h)
+        .mt(card_mt)
+        .offset(0.0, -28.0)
+        .fill(p.paper)
+        .radius(card_r)
+        .px(pad_x)
+        .pt(card_pt)
+        .pb(20.0)
+        .items_center()
+        .child(art)
+        .child(heading)
+        .child(
+            text("Store and share your memories with full privacy")
+                .font(subtitle)
+                .color(p.text)
+                .mt(28.0),
+        )
+        .child(buttons);
+    // The outer `px` switches at `md` (900), like the scrubber strip: reuse its flag.
     col()
         .key("gallery-empty")
+        .justify_center()
+        // GallerySectionLayout.tsx:80-86 overrides background.default inside the card.
+        .fill(p.card)
         .w_full()
         .grow(1.0)
-        .min_h(340.0)
+        .min_h(0.0)
+        .px(if wide { 24.0 } else { 16.0 })
+        .items_center()
+        .child(backdrop(p))
+        .child(card)
+}
+
+/// One of the welcome card's upload buttons, drawn disabled: there is no upload flow yet
+/// (docs/parity/ledger.md), so it takes no focus and runs nothing.
+fn upload_button(p: &Palette, key: &'static str, glyph: &'static Icon, label: &str) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .disabled(true)
+        .w_full()
+        .h(52.0)
+        .radius(20.0)
+        .fill(p.fill_faint)
+        .opacity(0.55)
         .items_center()
         .justify_center()
-        .gap(30.31)
-        .py(24.0)
-        .child(art)
-        .child(text("Nothing to see here").font(type_::EMPTY_TITLE).color(p.text))
+        .gap(14.0)
+        .child(icon(glyph, 20.0).color(p.text_muted))
+        .child(text(label).font(type_::SMALL).color(p.text_muted))
+}
+
+/// The dimmed skeleton behind the welcome card: GalleryEmptyState.tsx renders
+/// GalleryLoadingSkeleton as its backdrop (its bottom fade mask has no Rune equivalent yet).
+fn backdrop(p: &Palette) -> El {
+    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .opacity(0.3)
+        .a11y_hidden()
+        .child(skeleton(p))
+}
+
+/// The first load is still running: the title and grid skeleton the official app shows while
+/// `isFirstLoad` (GalleryLoadingSkeleton.tsx: 104×24 and 64×14 header blocks, a 112×14 date
+/// row, then square tiles at the timeline's width-dependent column count and 4 pt gap).
+/// Its blocks use `fill.faint` here; the light first-load fainter fill and pulse are deferred.
+fn loading_screen(p: &Palette) -> El {
+    col()
+        .key("gallery-loading")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(skeleton(p))
+}
+
+fn skeleton(p: &Palette) -> El {
+    // GalleryLoadingSkeleton.tsx:38-82 uses the same grid sizing as the real timeline,
+    // covering the measured viewport with square tiles (not a fixed 4×5 stretched grid).
+    let [width, height] = rune::memo::layout_size("gallery-skeleton").unwrap_or([0.0; 2]);
+    let layout = crate::layout::Grid::for_width(width);
+    let block = |w: f32, h: f32| el().w(w).h(h).radius(radius::TILE).fill(p.fill_faint);
+    let mut grid = col().w_full().gap(GAP);
+    for _ in 0..(height / layout.tile_row()).ceil() as usize {
+        let mut lane = row().w_full().h(layout.tile).gap(GAP);
+        for _ in 0..layout.columns {
+            lane = lane.child(block(layout.tile, layout.tile));
+        }
+        grid = grid.child(lane);
+    }
+    col()
+        .key("gallery-skeleton")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .clip_rounded(0.0)
+        .px(layout.padding)
+        .child(
+            col()
+                .h(72.0)
+                .pt(4.0)
+                .gap(8.0)
+                .child(block(104.0, 24.0))
+                .child(block(64.0, 14.0)),
+        )
+        .child(block(112.0, 14.0).mb(12.0))
+        .child(grid)
 }
 
 fn build_row(g: &Gallery, p: &Palette, i: usize) -> El {

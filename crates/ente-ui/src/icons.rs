@@ -9,6 +9,10 @@
 //! - Back-to-top chevron: `@mui/icons-material` `KeyboardArrowUp` (MIT), as FileList.tsx uses.
 //! - Wordmark: web/packages/base/components/ente-wordmark.ts (AGPL-3.0, as this repository).
 //! - Empty-state duck: web/apps/photos/public/images/empty-album/duck.svg (AGPL-3.0).
+//! - Empty-library artwork: web/apps/photos/public/images/empty-state/ente_empty_state_figma.svg
+//!   (AGPL-3.0).
+//! - Empty-library buttons: Hugeicons `ImageAdd02Icon` (MIT) and MUI `FileDownloadOutlined` (MIT),
+//!   as GalleryEmptyState.tsx draws them.
 
 use rune::Icon;
 
@@ -86,3 +90,23 @@ pub const WORDMARK_WIDTH: f32 = 20.0 * 844.0 / 264.0;
 pub static DUCK: Icon = Icon::svg("ente-duck", include_str!("../assets/duck.svg"));
 /// The cut-paper backdrop behind the duck (275.979×204.628).
 pub static DUCK_BACKDROP: Icon = Icon::svg("ente-duck-backdrop", include_str!("../assets/background.svg"));
+/// The empty-library artwork (viewBox 351×305.183), in its own colours. Vendored with one
+/// mechanical transform: `fill="var(--fill-0, X)"` resolved to its `X` fallback (and the same
+/// for the single `stroke`), because Rune classifies colour icons by literal `fill="#` fills
+/// and would otherwise draw the whole scene as a monochrome silhouette. The `style="fill:…"`
+/// twins agree with the fallbacks, so the pixels match the official file.
+pub static EMPTY_STATE_ART: Icon = Icon::svg("ente-empty-state", include_str!("../assets/empty-state-figma.svg"));
+
+/// Hugeicons `ImageAdd02Icon` (`@hugeicons/core-free-icons` 4.4.0), drawn at `strokeWidth={2}`
+/// as GalleryEmptyState.tsx draws its upload button's glyph.
+pub static IMAGE_ADD: Icon = hugeicon(
+    "ente-image-add",
+    r#"<path d="M3 16L7.46967 11.5303C7.80923 11.1908 8.26978 11 8.75 11C9.23022 11 9.69077 11.1908 10.0303 11.5303L14 15.5M15.5 17L14 15.5M21 16L18.5303 13.5303C18.1908 13.1908 17.7302 13 17.25 13C16.7698 13 16.3092 13.1908 15.9697 13.5303L14 15.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" fill="none"/><path d="M12 2.5C7.77027 2.5 5.6554 2.5 4.25276 3.69797C4.05358 3.86808 3.86808 4.05358 3.69797 4.25276C2.5 5.6554 2.5 7.77027 2.5 12C2.5 16.2297 2.5 18.3446 3.69797 19.7472C3.86808 19.9464 4.05358 20.1319 4.25276 20.302C5.6554 21.5 7.77027 21.5 12 21.5C16.2297 21.5 18.3446 21.5 19.7472 20.302C19.9464 20.1319 20.1319 19.9464 20.302 19.7472C21.5 18.3446 21.5 16.2297 21.5 12" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" fill="none"/><path d="M21.5 6H18M18 6H14.5M18 6V2.5M18 6V9.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" fill="none"/>"#,
+);
+
+/// MUI `FileDownloadOutlined` (`@mui/icons-material` 9.5.0), the GalleryEmptyState import
+/// button's glyph.
+pub static DOWNLOAD: Icon = hugeicon(
+    "ente-download",
+    r#"<path d="M18 15v3H6v-3H4v3c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2v-3zm-1-4-1.41-1.41L13 12.17V4h-2v8.17L8.41 9.59 7 11l5 5z" fill="currentColor"/>"#,
+);

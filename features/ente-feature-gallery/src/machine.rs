@@ -238,9 +238,12 @@ impl Model {
             FeedState::Live | FeedState::SignedOut | FeedState::Failed { .. } | FeedState::DecoderUnavailable(_)
         );
         let measured = matches!(self.layout, LayoutState::Measured(_));
-        // Signed-out, decoder-unavailable and failed-empty screens show a message, not the grid.
+        // Empty welcome, signed-out and terminal error screens do not mount a timeline viewport.
         let message_only = matches!(self.feed, FeedState::DecoderUnavailable(_))
-            || (matches!(self.feed, FeedState::SignedOut | FeedState::Failed { .. }) && self.items.is_empty());
+            || (matches!(
+                self.feed,
+                FeedState::Live | FeedState::SignedOut | FeedState::Failed { .. }
+            ) && self.items.is_empty());
         message_only
             || (feed_done && measured && (self.visible.is_some() || self.items.is_empty()) && self.loading() == 0)
     }
