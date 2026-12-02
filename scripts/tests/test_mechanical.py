@@ -355,7 +355,8 @@ else:
         self.assertEqual(sentinel.read_text(), "preserve current vendor tree")
 
         # A compatible revision follows the same staged path and publishes the patch.
-        login.write_bytes(subprocess.check_output(["git", "show", "origin/main:vendor/ente/accounts/src/login.rs"], cwd=ROOT, env=self.git_env))
+        # Fixed unpatched context: independent of branch refs and safe after merge.
+        login.write_text("impl LoginFlow {\n    pub async fn start(client: &AccountsClient, email: String) -> Result<(Self, LoginStep)> {\n")
         (self.root / "LICENSE").write_text("fixture license\n")
         (self.root / "rust/clippy.toml").write_text("# fixture\n")
         self.git("add", "rust", "LICENSE")

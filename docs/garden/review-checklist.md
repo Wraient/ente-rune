@@ -182,3 +182,7 @@ line in the same PR that fixes it: the list only grows from real escapes.
     durable save before clearing credentials. Bound retained command allocation bytes,
     stage vendor patches before replacement, and watchdog mock EOF/storage waits.
     *(#32 review)*
+
+44. **Fixtures survive merge.** Fixed upstream patch input must not come from a
+    moving branch such as origin/main; after merge it may already contain the patch.
+    Keep reproduction fixtures self-contained and independent of fetch depth. *(#32)*
