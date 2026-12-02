@@ -93,11 +93,12 @@ impl Gallery {
         }
     }
 
-    /// Injects a custom decode executor factory before [`Self::start`] runs.
+    /// Injects a custom decode executor factory before [`Self::start`] runs. The factory is
+    /// `Fn` so a failed start keeps it and a retry reuses it; installing after `start` panics.
     pub fn with_decode_executor<E, F>(mut self, make: F) -> Self
     where
         E: ente_media::DecodeExecutor + 'static,
-        F: FnOnce(ente_media::Wake) -> std::io::Result<E> + Send + 'static,
+        F: Fn(ente_media::Wake) -> std::io::Result<E> + Send + 'static,
     {
         self.services.set_executor_factory(make);
         self
@@ -493,9 +494,8 @@ mod tests {
             let waker: Waker = Arc::new(|| {});
             let mut model = Model::new(Source::Engine, fixture::calendar(), Vec::new());
             let mut services = Services::new();
-            for ev in services.start_with(Source::Fixture, &waker, |wake| {
-                Ok(ente_media::ManualDecodePool::new(512, wake))
-            }) {
+            services.set_executor_factory(|wake| Ok(ente_media::ManualDecodePool::new(512, wake)));
+            for ev in services.start(Source::Fixture, &waker) {
                 dispatch(&mut model, &mut services, &mut Vec::new(), ev);
             }
             let mut pending_fetches = Vec::new();

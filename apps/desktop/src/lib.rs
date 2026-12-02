@@ -421,6 +421,30 @@ mod tests {
     }
 
     #[test]
+    fn app_with_fixture_wires_the_production_fixture_path() {
+        // Covers the `Options { fixture: Some(n) }` -> `Gallery::fixture(n)` wiring in `app()`
+        // that `runtime()` bypasses with its hand-built manual-decoder gallery. Asserts wiring
+        // only: decodes run on the production background pool here, so nothing settles.
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = app(&Options {
+            fixture: Some(300),
+            ..Options::default()
+        })
+        .headless_runtime(space::WINDOW, env);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.gallery.model.source(),
+            ente_feature_gallery::machine::Source::Fixture
+        );
+        assert_eq!(rt.state.gallery.model.items.len(), 300);
+        assert_eq!(rt.state.gallery.screen(), ente_feature_gallery::Screen::Grid);
+    }
+
+    #[test]
     fn gallery_degraded_scene_without_fixture_shows_degraded_warning() {
         let env = Env {
             system_dark: true,
