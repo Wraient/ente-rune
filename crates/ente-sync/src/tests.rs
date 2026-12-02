@@ -473,6 +473,34 @@ fn full_event_queue_never_evicts_the_latest_auth_state() {
 }
 
 #[test]
+fn full_event_queue_never_evicts_the_session_storage_report() {
+    // reason: the report belongs to the latest authentication state; evicting it
+    // would leave the new session with `storage: None` forever.
+    let events = test_events();
+    events.push(Event::SessionStorage(CredentialStorage::MemoryOnly));
+    for _ in 0..64 {
+        events.push(Event::Timeline(vec![]));
+    }
+    let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
+    assert!(
+        queued.iter().any(|e| matches!(e, Event::SessionStorage(_))),
+        "session storage report was evicted: {queued:?}"
+    );
+    // A newer report replaces the older one instead of accumulating.
+    events.push(Event::SessionStorage(CredentialStorage::MemoryOnly));
+    events.push(Event::SessionStorage(CredentialStorage::Keyring));
+    let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
+    assert_eq!(
+        queued.iter().filter(|e| matches!(e, Event::SessionStorage(_))).count(),
+        1
+    );
+    assert!(matches!(
+        queued.last(),
+        Some(Event::SessionStorage(CredentialStorage::Keyring))
+    ));
+}
+
+#[test]
 fn full_event_queue_never_evicts_an_answer_to_an_admitted_request() {
     let events = test_events();
     let ready = |id| Event::ThumbnailReady {

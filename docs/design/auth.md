@@ -164,15 +164,12 @@ PR-1 fixes required in `crates/ente-sync` (identified against current `runner.rs
    `Failed`/`Busy` state. On save failure (`runner.rs:341-344`), it emits
    `Event::Error { attempt: Some(a), operation: "save session", code: SaveSessionFailed, .. }`
    alone (keeping internal `self.auth = SignedOut` without a duplicate `AuthChanged(SignedOut)`).
-2. **`Event::SessionStorage` ordering & resume** (`runner.rs:214-221,334-354`):
-   today `runner.rs:335` pushes `Event::SessionStorage(storage)` **before**
-   `runner.rs:354` pushes `Event::AuthChanged(SignedIn)`, and `resume()` pushes no
-   `SessionStorage` at all. PR-1 pushes `Event::SessionStorage(storage)` **after**
-   `Event::AuthChanged(SignedIn { .. })` on login, and returns the durable storage backend
-   (`Keyring | PlaintextFile`) from `Vault::load` so `resume()` also emits
-   `Event::SessionStorage(storage)` right after `AuthChanged(SignedIn { resumed: true })`.
-   Because ordering is enforced in `runner.rs`, pre-`SignedIn` UI states require no pending
-   `SessionStorage` buffer and explicitly ignore any out-of-order `SessionStorage` (§3.1.1).
+2. **`Event::SessionStorage` ordering & resume** (implemented in the independent sync fix):
+   Login emits `AuthChanged(SignedIn)` before `SessionStorage`. `Vault::load_with_backend`
+   reports the durable backend so resume emits the same ordered pair. Storage reports
+   replace older queued storage reports, avoiding loss under capacity pressure.
+   `finish_login` is the production emitter tested through a fixture runner without a network;
+   `resume_reports_storage_after_sign_in` exercises resume with a fixture vault.
 3. **Recovery + Passkey + Resend commands**: `LoginFlow::state` (`login.rs:33`) is private
    and has no getter for `AuthResponse`, `two_factor_session_id`, or `kek`. Rather than
    patching vendored `vendor/ente/accounts/src/login.rs` (`VENDOR.md:19`), PR-1 maintains

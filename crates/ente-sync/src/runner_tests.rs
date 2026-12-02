@@ -1,4 +1,5 @@
 use super::*;
+use crate::CredentialStorage;
 use crate::session::test_vault_with_session;
 use crate::tests::replica_with_file;
 use anyhow::Context;
@@ -217,5 +218,79 @@ async fn failed_thumbnail_reports_its_id_and_generation() -> Result<()> {
         )),
         "{events:?}"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn resume_reports_storage_after_sign_in() -> Result<()> {
+    // the UI leaves `Booting` on `AuthChanged` and records the storage backend
+    // from the event that follows; the reverse order would be dropped on the boot
+    // screen, leaving the new session without its storage status.
+    let dir = tempfile::tempdir()?;
+    let config = Config {
+        endpoint: ORIGIN.into(),
+        data_dir: dir.path().join("data"),
+        cache_dir: dir.path().join("cache"),
+        thumbnail_cache_bytes: 1 << 20,
+        plaintext_session_fallback: true,
+    };
+    crate::session::private_dir(&config.data_dir)?;
+    crate::session::private_dir(&config.cache_dir)?;
+    let vault = Arc::new(test_vault_with_session(&config.data_dir, ORIGIN, 7)?);
+    let events = Events {
+        queue: Arc::new(Mutex::new(VecDeque::new())),
+        waker: Arc::new(|| ()),
+        drained: Arc::new(tokio::sync::Notify::new()),
+    };
+    let mut runner = Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)))?;
+    runner.resume().await?;
+    assert!(matches!(
+        runner.auth,
+        AuthState::SignedIn {
+            user_id: 7,
+            resumed: true
+        }
+    ));
+    let drained = drain(&runner);
+    let kinds: Vec<&str> = drained
+        .iter()
+        .map(|e| match e {
+            Event::AuthChanged(_) => "auth",
+            Event::SessionStorage(_) => "storage",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(kinds, ["auth", "storage"]);
+    assert!(matches!(
+        drained[1],
+        Event::SessionStorage(CredentialStorage::PlaintextFile)
+    ));
+    Ok(())
+}
+
+#[test]
+fn login_reports_storage_after_sign_in_without_network() -> Result<()> {
+    // Exercise the actual emitter called by LoginStep::Complete, using a fixture runner.
+    for storage in [
+        CredentialStorage::Keyring,
+        CredentialStorage::PlaintextFile,
+        CredentialStorage::MemoryOnly,
+    ] {
+        let dir = tempfile::tempdir()?;
+        let mut runner = signed_in_runner(dir.path())?;
+        runner.auth = AuthState::Busy;
+        runner.finish_login(7, storage);
+        let events = drain(&runner);
+        assert!(
+            matches!(events.as_slice(), [Event::AuthChanged(AuthState::SignedIn { user_id: 7, resumed: false }), Event::SessionStorage(s)] if *s == storage)
+        );
+        assert!(matches!(
+            runner.auth,
+            AuthState::SignedIn {
+                user_id: 7,
+                resumed: false
+            }
+        ));
+    }
     Ok(())
 }

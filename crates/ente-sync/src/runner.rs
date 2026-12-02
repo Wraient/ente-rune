@@ -188,16 +188,16 @@ impl Runner {
         }
         let loaded = {
             let vault = self.vault.clone();
-            tokio::task::spawn_blocking(move || vault.load()).await?
+            tokio::task::spawn_blocking(move || vault.load_with_backend()).await?
         };
         let mut session = match loaded {
-            Ok(s) => s.map(Arc::new),
+            Ok(s) => s.map(|(client, backend)| (Arc::new(client), backend)),
             Err(e) => {
                 self.events.error(Operation::Resume, e);
                 None
             }
         };
-        if let Some(s) = &session {
+        if let Some((s, _)) = &session {
             let owner = replica_owner(&self.config.endpoint, s.user_id);
             match claim_replica(&self.store, &self.config.cache_dir, &owner) {
                 Ok(_) => {
@@ -211,14 +211,20 @@ impl Runner {
                 }
             }
         }
-        if let Some(s) = session {
+        if let Some((s, backend)) = session {
             self.auth = AuthState::SignedIn {
                 user_id: s.user_id,
                 resumed: true,
             };
             self.apply(EngineEvent::SignedIn(s)).await;
+            self.events.push(Event::AuthChanged(self.auth.clone()));
+            // The UI leaves `Booting` on `AuthChanged` and records the storage
+            // backend from this event; the reverse order would be dropped while the UI
+            // still shows the boot screen.
+            self.events.push(Event::SessionStorage(backend));
+        } else {
+            self.events.push(Event::AuthChanged(self.auth.clone()));
         }
-        self.events.push(Event::AuthChanged(self.auth.clone()));
         Ok(())
     }
 
@@ -301,6 +307,9 @@ impl Runner {
                 return Ok(());
             }
         };
+        // `SessionStorage` is reported only for a completed login, and only after
+        // the matching `AuthChanged(SignedIn)`: the UI leaves its login screen on
+        // `AuthChanged` and records the backend from this event.
         let next = match step {
             LoginStep::Password => AuthState::Password,
             LoginStep::EmailCode => AuthState::EmailCode,
@@ -321,7 +330,7 @@ impl Runner {
                     Err(e) => Err(e.context("clear previous account data")),
                 };
                 match saved {
-                    Ok((s, storage)) => {
+                    Ok((s, saved_storage)) => {
                         let id = s.user_id;
                         // Unrecorded owners are wiped on the next start.
                         let owner = replica_owner(&self.config.endpoint, id);
@@ -332,11 +341,8 @@ impl Runner {
                             self.events.error(Operation::Cache, e);
                         }
                         self.apply(EngineEvent::SignedIn(Arc::new(s))).await;
-                        self.events.push(Event::SessionStorage(storage));
-                        AuthState::SignedIn {
-                            user_id: id,
-                            resumed: false,
-                        }
+                        self.finish_login(id, saved_storage);
+                        return Ok(());
                     }
                     Err(e) => {
                         self.events.error(Operation::SaveSession, e);
@@ -353,6 +359,21 @@ impl Runner {
         };
         self.events.push(Event::AuthChanged(self.auth.clone()));
         Ok(())
+    }
+
+    /// The login Complete arm delegates all auth/storage publication here. Tested
+    /// through a fixture runner so reversing the real emission order is observable.
+    fn finish_login(&mut self, user_id: i64, storage: crate::CredentialStorage) {
+        self.auth = auth::step(
+            &self.auth,
+            AuthEvent::Authenticated {
+                user_id,
+                resumed: false,
+            },
+        )
+        .0;
+        self.events.push(Event::AuthChanged(self.auth.clone()));
+        self.events.push(Event::SessionStorage(storage));
     }
 
     async fn apply(&mut self, event: EngineEvent<Arc<Client>>) {

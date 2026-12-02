@@ -711,3 +711,29 @@ fn utf8_identity_is_unchanged_and_other_paths_never_collide() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn load_with_backend_reports_the_winning_backend() -> Result<()> {
+    // reason: resume reports this backend in `Event::SessionStorage` right after
+    // `Event::AuthChanged(SignedIn)`; the UI ignores a pre-sign-in storage event, so
+    // the value must name the record that actually resumed.
+    let dir = tempfile::tempdir()?;
+    let fallback = Vault::with_entry(None, dir.path(), "https://test.invalid", true);
+    private_write(&fallback.fallback, saved(7, 10)?.as_bytes())?;
+    let (client, backend) = fallback.load_with_backend()?.unwrap();
+    assert_eq!(client.user_id, 7);
+    assert_eq!(backend, CredentialStorage::PlaintextFile);
+
+    let credential = keyring::mock::MockCredential::default();
+    let vault = Vault::with_entry(
+        Some(keyring::Entry::new_with_credential(Box::new(credential))),
+        dir.path(),
+        "https://test.invalid",
+        true,
+    );
+    vault.store(&saved(8, 10)?)?;
+    let (client, backend) = vault.load_with_backend()?.unwrap();
+    assert_eq!(client.user_id, 8);
+    assert_eq!(backend, CredentialStorage::Keyring);
+    Ok(())
+}

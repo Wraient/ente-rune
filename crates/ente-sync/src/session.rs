@@ -102,7 +102,14 @@ impl Vault {
         }
     }
 
+    #[cfg(test)]
     pub fn load(&self) -> Result<Option<Client>> {
+        Ok(self.load_with_backend()?.map(|(client, _)| client))
+    }
+
+    /// The saved session plus the durable backend that holds its winning record, so
+    /// resume can report [`CredentialStorage`] without re-ranking either backend.
+    pub fn load_with_backend(&self) -> Result<Option<(Client, CredentialStorage)>> {
         // A logout that has not finished never resumes, whatever credentials survived it.
         if self.signed_out() {
             return Ok(None);
@@ -111,12 +118,16 @@ impl Vault {
         // Either backend can hold a stale copy after an outage; try records newest-first.
         // Ties (records without `generation`) keep the old rule: a fallback is only left
         // beside a keyring entry when it was written after the keyring failed.
-        let mut candidates = Vec::new();
+        let mut candidates: Vec<(SavedSession, CredentialStorage)> = Vec::new();
         match (keyring, fallback) {
-            (Some(k), Some(f)) if f.generation >= k.generation => candidates.extend([f, k]),
-            (Some(k), Some(f)) => candidates.extend([k, f]),
-            (Some(k), None) => candidates.push(k),
-            (None, Some(f)) => candidates.push(f),
+            (Some(k), Some(f)) if f.generation >= k.generation => {
+                candidates.extend([(f, CredentialStorage::PlaintextFile), (k, CredentialStorage::Keyring)]);
+            }
+            (Some(k), Some(f)) => {
+                candidates.extend([(k, CredentialStorage::Keyring), (f, CredentialStorage::PlaintextFile)]);
+            }
+            (Some(k), None) => candidates.push((k, CredentialStorage::Keyring)),
+            (None, Some(f)) => candidates.push((f, CredentialStorage::PlaintextFile)),
             (None, None) => return Ok(None),
         };
         // A record resumes only under the counter's epoch and at or above its
@@ -131,7 +142,7 @@ impl Vault {
         // A newer save may sit in a backend that cannot be read right now: a keyring during an
         // outage, or a fallback file that is now disabled. Never resume below the newest issued
         // generation; signing in again is the safe outcome.
-        if candidates[0].generation < floor {
+        if candidates[0].0.generation < floor {
             log::warn!("not resuming a saved session older than the newest save");
             return Ok(None);
         }
@@ -142,9 +153,12 @@ impl Vault {
         // newest record overall would strand a live record behind a dead-epoch leftover
         // with a higher generation, while a failed newer record still must not resurrect
         // a superseded account from the other backend.
-        let newest_user = candidates.iter().find(|s| s.epoch == counter_epoch).map(|s| s.user_id);
+        let newest_user = candidates
+            .iter()
+            .find(|(s, _)| s.epoch == counter_epoch)
+            .map(|(s, _)| s.user_id);
         let mut error = None;
-        for saved in candidates {
+        for (saved, backend) in candidates {
             // Newest-first, so everything after the first record below the floor is older
             // still: a superseded account is never resumed, whatever failed above it.
             if saved.generation < floor {
@@ -161,7 +175,7 @@ impl Vault {
                 continue;
             }
             match saved.to_session() {
-                Ok(client) => return Ok(Some(client)),
+                Ok(client) => return Ok(Some((client, backend))),
                 Err(e) => error = Some(e),
             }
         }
