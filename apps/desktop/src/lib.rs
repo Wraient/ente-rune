@@ -452,11 +452,9 @@ mod tests {
         assert_eq!(rt.state.section, Section::Albums);
     }
 
-    /// Drive the runtime until the gallery is quiescent: settled with no animation and no
-    /// armed tile timer for `STABLE` consecutive frames. No wall-clock sleeps (the old
-    /// fixed-iteration budget flaked under load when decode workers starved): background
-    /// decode threads get their time from the frames themselves, so a loaded machine
-    /// settles later but still settles.
+    /// Fixture integration helper: observe quiescence for `STABLE` frames, with a finite
+    /// failure budget. Real decode workers still depend on OS scheduling; virtual frames
+    /// do not guarantee their completion. A synchronous test executor is tracked in #22.
     fn settle_gallery(rt: &mut rune::Runtime<State>) {
         const STABLE: u32 = 30;
         const BUDGET: u32 = 30_000;
