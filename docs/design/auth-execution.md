@@ -74,9 +74,17 @@ only when `mark_signed_out` succeeds. A late supervisor cannot publish a signed-
 session after logout. If recording the sign-out fails, logout still emits
 `Superseded` for the displaced attempt but removes nothing: it reports the
 `Logout` error, enters `SignOutFailed`, and the caller must retry `Logout`.
-Because no tombstone was recorded, the next start resumes the still-saved
-session as `SignedIn` instead of finishing cleanup. Existing tagged terminal
-answers are retained when logout clears obsolete queued state.
+What the next start does depends on how far `mark_signed_out` got: if the
+tombstone was never written, it resumes the still-saved session as `SignedIn`;
+if the tombstone was written but a later step (the parent-directory sync) failed,
+it sees the tombstone and finishes cleanup instead of resuming. `Superseded` is
+the same terminal answer whether logout stopped a login before it saved or took
+over one that had already saved a resumable credential; in the second case, a
+crash or tombstone-less failure before the sign-out is recorded can leave a
+session that startup resumes although its login ticket never reported success.
+The UI must therefore treat a post-restart `SignedIn` from resume as
+authoritative, not the ticket's last answer. Existing tagged terminal answers
+are retained when logout clears obsolete queued state.
 
 Admission caps each auth input allocation at 8 KiB (capacity, not just length),
 and undrained protected auth results at 16 before queueing (plus the
