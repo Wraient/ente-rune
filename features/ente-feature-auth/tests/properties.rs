@@ -86,7 +86,7 @@ fn walk(seed: u64, start: AuthState, mut issued: Vec<Attempt>, mut shell: Option
     let mut rng = Rng::new(seed);
     let mut state = start;
     for _ in 0..steps {
-        let event = random_event(&mut rng, &state, shell);
+        let event = random_event(&mut rng, &state, shell, &issued);
         let pre = state.clone();
         let fx = step(&mut state, event.clone());
         issued_in(&fx, &mut issued);
@@ -358,5 +358,109 @@ fn oracle_rejects_clearing_typed_password_for_ignored_link() {
         &pre,
         &[AuthEffect::ClearSecrets],
         &[],
+    );
+}
+
+#[test]
+#[should_panic(expected = "untagged resume must complete outstanding auth work")]
+fn oracle_rejects_ignored_resume_while_busy() {
+    let pre = AuthState::Busy {
+        attempt: 14,
+        return_to: Box::new(FormSnapshot::Password {
+            email: "user@example.com".into(),
+        }),
+    };
+    check_invariants(
+        &pre,
+        &AuthEvent::EngineAuthChanged {
+            attempt: None,
+            state: EngineAuthState::SignedIn {
+                user_id: 7,
+                resumed: true,
+            },
+        },
+        &pre,
+        &[],
+        &[10, 14],
+    );
+}
+
+#[test]
+fn delayed_answers_replay_an_actually_issued_attempt() {
+    let pre = AuthState::Busy {
+        attempt: 14,
+        return_to: Box::new(FormSnapshot::Password {
+            email: "user@example.com".into(),
+        }),
+    };
+    let mut rng = Rng::new(23);
+    assert!((0..100).any(|_| answer_for(&mut rng, &pre, &[10, 14]) == Some(10)));
+}
+
+#[test]
+#[should_panic(expected = "BootFailed is terminal until Restart")]
+fn oracle_rejects_late_resume_after_fatal_exit() {
+    let pre = AuthState::BootFailed {
+        error: ente_feature_auth::AuthError::new(ente_feature_auth::AuthErrorKind::EngineFatal),
+    };
+    check_invariants(
+        &pre,
+        &AuthEvent::EngineAuthChanged {
+            attempt: None,
+            state: EngineAuthState::SignedIn {
+                user_id: 7,
+                resumed: true,
+            },
+        },
+        &AuthState::SignedIn(SignedInSession {
+            user_id: 7,
+            resumed: true,
+            storage: None,
+        }),
+        &[AuthEffect::Redraw],
+        &[],
+    );
+}
+
+#[test]
+#[should_panic(expected = "Restart must abandon the armed cooldown")]
+fn oracle_rejects_ignored_restart_with_armed_cooldown() {
+    let pre = AuthState::EmailCode {
+        email: "user@example.com".into(),
+        purpose: FlowPurpose::Login,
+        resend: ResendPhase::Cooldown { timer: 7 },
+        wrong: 0,
+    };
+    check_invariants(&pre, &AuthEvent::Restart, &pre, &[], &[7]);
+}
+
+#[test]
+#[should_panic(expected = "wrong command kind")]
+fn oracle_requires_queued_handoff_after_network_error() {
+    let (pre, issued, _) = drive_to_checking_queued();
+    let AuthState::PasskeyWaiting {
+        prior,
+        phase: PasskeyPhase::Checking { attempt, .. },
+    } = &pre
+    else {
+        panic!("not checking")
+    };
+    let error = ente_feature_auth::AuthError::new(ente_feature_auth::AuthErrorKind::NetworkUnavailable);
+    let post = AuthState::Failed {
+        error: error.clone(),
+        return_to: Box::new(FormSnapshot::PasskeyWaiting {
+            prior: prior.clone(),
+            phase: PasskeyPhase::Waiting,
+        }),
+    };
+    check_invariants(
+        &pre,
+        &AuthEvent::EngineError {
+            attempt: Some(*attempt),
+            error,
+        },
+        &post,
+        &[AuthEffect::ClearSecrets, AuthEffect::Redraw],
+        &issued,
     );
 }

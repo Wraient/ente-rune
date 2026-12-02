@@ -18,8 +18,10 @@ impl Secret {
     }
 
     /// Borrow the plaintext to feed one engine `Command`. The caller must [`clear`](Self::clear)
-    /// (or drop) the buffer immediately after; `step` emits `ClearSecrets` on every `Send*`
-    /// so the shell never has to remember.
+    /// (or drop) the buffer immediately after. Secret-consuming `SendPassword`,
+    /// `SendCode`, `SendRecovery` and `SendPasskeyDeepLink` precede `ClearSecrets`:
+    /// the shell must read the buffer while executing the send, before clearing it.
+    /// A handoff queued during a poll remains buffered until that poll resolves.
     #[must_use]
     pub fn expose(&self) -> &str {
         &self.0

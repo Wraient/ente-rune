@@ -124,7 +124,7 @@ defaults to `https://api.ente.io` at `crates/ente-sync/src/lib.rs:44` while upst
 `vendor/ente/core/src/urls.rs:1`; `AccountsClientConfig::with_origin` passes it in, and
 every vault record is per-endpoint scoped at `session.rs:87-103,251-255,346-351`).
 
-## 2. Headless side (already exists + deltas; item 2 is split into the independent sync ordering PR, the rest move to the wiring PR)
+## 2. Headless side (already exists + deltas; item 2 landed separately in merged PR #27, the rest move to the wiring PR)
 
 Engine API: `crates/ente-sync/src/lib.rs:53-132` (`Command`, `Event`,
 `CredentialStorage`); runner: `crates/ente-sync/src/runner.rs`; vault:
@@ -151,7 +151,7 @@ Already implemented invariants:
   `Debug` (`vendor/ente/accounts/src/types.rs:70-97`,
   `vendor/ente/accounts/src/models.rs:76-99,134-142,309-316,346-354,394-402`).
 
-Engine changes required (identified against current `runner.rs`/`lib.rs`; item 2 is split into the independent sync ordering PR, the rest move to the wiring PR — see §7 status):
+Engine changes required (identified against current `runner.rs`/`lib.rs`; item 2 landed separately in merged PR #27, the rest move to the wiring PR — see §7 status):
 1. **Attempt correlation on every auth command and result** (review-checklist 8, wiring PR):
    current `Command` auth variants and `Event::AuthChanged` / `Event::Error` carry no
    `attempt` ID (`lib.rs:54-62,84-122`). The wiring PR adds `attempt: u64` to every auth `Command`
@@ -164,11 +164,12 @@ Engine changes required (identified against current `runner.rs`/`lib.rs`; item 2
    `Failed`/`Busy` state. On save failure (`runner.rs:341-344`), it emits
    `Event::Error { attempt: Some(a), operation: "save session", code: SaveSessionFailed, .. }`
    alone (keeping internal `self.auth = SignedOut` without a duplicate `AuthChanged(SignedOut)`).
-2. **`Event::SessionStorage` ordering & resume** (independent sync ordering PR):
-   The independent sync PR emits `SessionStorage` after `AuthChanged(SignedIn)` on
-   login and reports the loaded backend on resume. Its pure login event helper and
-   resume integration tests pin both producer paths. The wiring PR requires that fix;
-   this feature-only machine does not change the engine.
+2. **`Event::SessionStorage` ordering & resume** (implemented in merged [PR #27](https://github.com/Wraient/ente-rune/pull/27)):
+   Login emits `AuthChanged(SignedIn)` before `SessionStorage`. `Vault::load_with_backend`
+   reports the durable backend so resume emits the same ordered pair. Storage reports
+   replace older queued storage reports, avoiding loss under capacity pressure.
+   `finish_login` is the production emitter tested through a fixture runner without a network;
+   `resume_reports_storage_after_sign_in` exercises resume with a fixture vault.
    Pre-`SignedIn` UI states explicitly ignore out-of-order storage reports (§3.1.1).
 3. **Recovery + Passkey + Resend commands** (wiring PR): `LoginFlow::state` (`login.rs:33`) is private
    and has no getter for `AuthResponse`, `two_factor_session_id`, or `kek`. Rather than
@@ -478,7 +479,7 @@ instead of signing the wrong session in.
 | `Recovery { email, kind, origin }` | `SubmitRecovery { non_empty: true }` | `Busy { attempt: a, return_to: Recovery { email, kind, origin } }` | `SendRecovery { attempt: a, kind }`, `ClearSecrets`, `Redraw` |
 | `Recovery` | `SubmitRecovery { non_empty: false }` | unchanged (+ inline `"Required"` hint) | `Redraw` |
 | `Recovery { email, kind, origin }` | `ShowNoRecoveryKeyHelp` | `RecoveryHelp { kind, return_to: Recovery { email, kind, origin } }` | `Redraw` |
-| `Recovery { origin, .. }` | `Back` | restores `origin` (`Password`, `Email`, `SecondFactor`, or `PasskeyWaiting(Waiting)`) | `ClearSecrets`, `Redraw`, `Focus(...)` (no `Focus` for the button-only `PasskeyWaiting` origin) |
+| `Recovery { origin, .. }` | `Back` | restores `origin` (`Password`, `Email`, `SecondFactor`, or `PasskeyWaiting` with its captured idle phase) | `ClearSecrets`, `Redraw`, `Focus(...)` (no `Focus` for the button-only `PasskeyWaiting` origin) |
 | `Recovery` | `Restart` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
 | `RecoveryHelp { return_to, .. }` | `DismissHelp` or `Back` | restores `Recovery` from `return_to` | `Redraw` |
 | `RecoveryHelp` | `Restart` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
@@ -779,12 +780,12 @@ and `Disarm` whenever an answer drops an armed cooldown even onto another email-
 `Password` answers fail closed into `Failed(Transient)` except where the flow purpose
 is login (account recovery always rejects; §3.1), and
 `Focus(...)` targets are pinned down (§3.1 intro). Of the headless `crates/ente-sync` changes
-listed in step 1 below, the `SessionStorage` ordering is split into an independent sync PR; the attempt echo on `Command`/`Event` and the auth-session runner over
+listed in step 1 below, the `SessionStorage` ordering landed separately in merged PR #27; the attempt echo on `Command`/`Event` and the auth-session runner over
 `ente_accounts` pub APIs move to the wiring PR (PR-3), whose shell maps engine events onto this
 machine's attempt-carrying `AuthEvent`s; the machine already consumes them. No `Event`/`Command`
 shapes changed, so `ente-feature-gallery` keeps compiling.
 
-1. **Engine auth & correlation (`crates/ente-sync`, wiring PR — was step PR-1, see §7 status; `SessionStorage` ordering split into an independent PR)**:
+1. **Engine auth & correlation (`crates/ente-sync`, wiring PR — was step PR-1, see §7 status; `SessionStorage` ordering landed in PR #27)**:
    - Add `attempt: u64` to auth `Command`s and `attempt: Option<u64>` + typed
      `AuthErrorCode` to `Event::AuthChanged` / `Event::Error` (no trailing `Busy` or
      `AuthChanged(previous)` on error; single terminal event on save fail).

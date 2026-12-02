@@ -98,7 +98,7 @@ pub fn error_kind(rng: &mut Rng) -> AuthErrorKind {
 
 /// The attempt the event answers: usually the live one (exercises the transition),
 /// sometimes stale (exercises the no-op path).
-pub fn answer_for(rng: &mut Rng, state: &AuthState) -> Option<Attempt> {
+pub fn answer_for(rng: &mut Rng, state: &AuthState, issued: &[Attempt]) -> Option<Attempt> {
     let live = match state {
         AuthState::Busy { attempt, .. } => Some(*attempt),
         AuthState::EmailCode {
@@ -114,6 +114,14 @@ pub fn answer_for(rng: &mut Rng, state: &AuthState) -> Option<Attempt> {
     match (live, rng.below(10)) {
         (Some(a), 0..=6) => Some(a),
         (Some(a), 7) => Some(a + 1 + rng.below(3)),
+        (Some(a), 8) => {
+            let older: Vec<_> = issued.iter().copied().filter(|id| *id != a).collect();
+            if older.is_empty() {
+                Some(a.saturating_sub(1))
+            } else {
+                Some(*rng.pick(&older))
+            }
+        }
         (Some(a), _) => Some(a.saturating_sub(1 + rng.below(2))),
         (None, _) => {
             if rng.below(2) == 0 {
@@ -125,7 +133,7 @@ pub fn answer_for(rng: &mut Rng, state: &AuthState) -> Option<Attempt> {
     }
 }
 
-pub fn random_event(rng: &mut Rng, state: &AuthState, shell_timer: Option<Attempt>) -> AuthEvent {
+pub fn random_event(rng: &mut Rng, state: &AuthState, shell_timer: Option<Attempt>, issued: &[Attempt]) -> AuthEvent {
     let email: String = (*rng.pick(&EMAILS)).into();
     match rng.below(26) {
         0 => {
@@ -167,19 +175,19 @@ pub fn random_event(rng: &mut Rng, state: &AuthState, shell_timer: Option<Attemp
                     opts.purpose = purpose;
                 }
                 AuthEvent::EngineAuthChanged {
-                    attempt: answer_for(rng, state),
+                    attempt: answer_for(rng, state, issued),
                     state: answer,
                 }
             }
         }
         1 => AuthEvent::EngineResendSent {
-            attempt: answer_for(rng, state).unwrap_or(999),
+            attempt: answer_for(rng, state, issued).unwrap_or(999),
         },
         2 => AuthEvent::EnginePasskeyPending {
-            attempt: answer_for(rng, state).unwrap_or(999),
+            attempt: answer_for(rng, state, issued).unwrap_or(999),
         },
         3 => AuthEvent::EngineTwoFactorRecoveryReady {
-            attempt: answer_for(rng, state).unwrap_or(999),
+            attempt: answer_for(rng, state, issued).unwrap_or(999),
             kind: if rng.below(2) == 0 {
                 TwoFactorKind::Totp
             } else {
@@ -187,7 +195,7 @@ pub fn random_event(rng: &mut Rng, state: &AuthState, shell_timer: Option<Attemp
             },
         },
         4 => AuthEvent::EngineError {
-            attempt: answer_for(rng, state),
+            attempt: answer_for(rng, state, issued),
             error: AuthError::new(error_kind(rng)),
         },
         5 => AuthEvent::SessionStorage(CredentialStorage::MemoryOnly),
@@ -209,7 +217,7 @@ pub fn random_event(rng: &mut Rng, state: &AuthState, shell_timer: Option<Attemp
             let timer = match (shell_timer, rng.below(2)) {
                 (Some(t), 0) => t,
                 _ => {
-                    let a = answer_for(rng, state).unwrap_or(999);
+                    let a = answer_for(rng, state, issued).unwrap_or(999);
                     match shell_timer {
                         Some(t) if a == t => t.wrapping_add(1),
                         _ => a,

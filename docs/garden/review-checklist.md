@@ -90,20 +90,27 @@ line in the same PR that fixes it: the list only grows from real escapes.
     delete archived model sessions; discover system config/MDM as well as project
     config before claiming isolated context. *(#25)*
 
+30. **Every event producer owns ordering tests.** When login and resume publish the same events, does each path verify order through the pure helper or real fixture path it actually executes? Revert each ordering fix and require its own test to fail. *(#26)*
+
 ## Auth review escapes (#26)
 
-30. **Secret ownership across effects.** Does every secret-consuming command precede
+31. **Secret ownership across effects.** Does every secret-consuming command precede
     the first `ClearSecrets`, verified by exact sequences and the independent oracle?
     Do ignored OS handoffs drop only their payload without wiping typed credentials,
     and browser navigation clear unused input? *(#26)*
-31. **Terminal and logout exits.** Are terminal states terminal even for late untagged
+32. **Terminal and logout exits.** Are terminal states terminal even for late untagged
     lifecycle answers? Does logout progress exit only on engine completion/failure or
     fatal exit? *(#26)*
-32. **Recovery restores idle phase.** Does recovery preserve the actual prior idle
+33. **Recovery restores idle phase.** Does recovery preserve the actual prior idle
     phase after pending work, on Back and retry, without reviving an in-flight operation? *(#26)*
-33. **Property edge fixtures.** Do generators cover recovery-purpose second factors
-    and untagged resume during outstanding work? Do oracle tests use an older issued
+34. **Property edge fixtures.** Do generators cover recovery-purpose second factors
+    and untagged resume during outstanding work, with forward assertions requiring
+    its successful completion? Do generated delayed replies replay an actually issued
+    older attempt, and do oracle tests use an older issued
     attempt, distinct challenge URLs, and Restart with an armed cooldown? *(#26)*
-34. **Shared tests and secret copies.** Are helper modules outside implicit Cargo
+35. **Shared tests and secret copies.** Are helper modules outside implicit Cargo
     targets, compiled once, with no unused helper suppressions? Are secret buffers
     move-only and copy provenance explicit? *(#26)*
+36. **Property expectations own policy.** Does the oracle rederive retryability from
+    error kinds instead of calling the production helper, and require terminal/Restart
+    outcomes rather than merely accepting them when they happen? *(#26)*

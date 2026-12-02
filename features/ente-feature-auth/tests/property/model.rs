@@ -8,6 +8,28 @@ use ente_feature_auth::{
     RecoveryOrigin, ResendPhase, SecondFactorMethods, SecondFactorOptions, TwoFactorKind,
 };
 
+/// Test-owned policy from the S3 error table; never consult the reducer's helper.
+pub fn retryable(kind: AuthErrorKind) -> bool {
+    match kind {
+        AuthErrorKind::IncorrectPassword
+        | AuthErrorKind::IncorrectEmailCode
+        | AuthErrorKind::EmailCodeExpired
+        | AuthErrorKind::EmailRateLimited
+        | AuthErrorKind::IncorrectTotp
+        | AuthErrorKind::TwoFactorRecoveryNotConfigured
+        | AuthErrorKind::IncorrectRecoveryKey
+        | AuthErrorKind::NotRegistered
+        | AuthErrorKind::SignupIncomplete
+        | AuthErrorKind::KeyDerivationFailed
+        | AuthErrorKind::NetworkUnavailable
+        | AuthErrorKind::Transient => true,
+        AuthErrorKind::TotpRateLimited
+        | AuthErrorKind::SessionExpired
+        | AuthErrorKind::SaveFailed
+        | AuthErrorKind::EngineFatal => false,
+    }
+}
+
 pub fn issued_in(fx: &[AuthEffect], out: &mut Vec<Attempt>) {
     for e in fx {
         let attempt = match e {
@@ -307,7 +329,7 @@ pub fn expected_command(pre: &AuthState, event: &AuthEvent) -> Option<&'static s
                 attempt: Some(a),
                 error,
             },
-        ) if a == expected && error.retryable() && error.kind() != AuthErrorKind::EngineFatal => {
+        ) if a == expected && retryable(error.kind()) && error.kind() != AuthErrorKind::EngineFatal => {
             Some("SendPasskeyDeepLink")
         }
         (AuthState::Recovery { .. }, AuthEvent::SubmitRecovery { non_empty: true }) => Some("SendRecovery"),

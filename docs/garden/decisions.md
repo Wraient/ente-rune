@@ -98,3 +98,12 @@ An ignored deep link returns only `DropDeepLink`, not `ClearSecrets`: any web pa
 can invoke the registered scheme, so rejecting a link must preserve the user's typed
 password, code and recovery key. Accepted secret-consuming sends still precede
 `ClearSecrets`; the shell routes `DropDeepLink` only to its handoff payload buffer.
+
+## Session-storage producer split (#26)
+
+The feature's pre-sign-in states intentionally do not buffer `SessionStorage`.
+Merged [PR #27](https://github.com/Wraient/ente-rune/pull/27) changes login's `finish_login` emitter
+and resume to publish `AuthChanged(SignedIn)` before the backend report, with offline
+fixture tests for each producer. The feature has no shell wiring in this PR; that
+wiring uses the merged producer fix. A finding that inspects this branch's unchanged
+engine in isolation should be assessed with that independent PR and the §2 plan.

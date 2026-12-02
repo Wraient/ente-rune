@@ -19,6 +19,26 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
             "ignored deep link preserves typed credentials"
         );
     }
+    if let (
+        AuthState::Busy { .. },
+        AuthEvent::EngineAuthChanged {
+            attempt: None,
+            state: EngineAuthState::SignedIn { user_id, resumed: true },
+        },
+    ) = (pre, event)
+    {
+        assert_eq!(
+            post,
+            &AuthState::SignedIn(ente_feature_auth::SignedInSession {
+                user_id: *user_id,
+                resumed: true,
+                storage: None
+            }),
+            "untagged resume must complete outstanding auth work"
+        );
+        assert!(fx.contains(&AuthEffect::ClearSecrets));
+        assert!(fx.contains(&AuthEffect::Redraw));
+    }
     for (at, effect) in fx.iter().enumerate() {
         if matches!(
             effect,
@@ -45,6 +65,45 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
                 }
             ) || matches!(event, AuthEvent::EngineError { error, .. } if error.kind() == AuthErrorKind::EngineFatal),
             "logout progress requires engine completion"
+        );
+    }
+    if matches!(pre, AuthState::BootFailed { .. }) {
+        match event {
+            AuthEvent::Restart => {
+                assert_eq!(post, &AuthState::Booting);
+                assert_eq!(fx, [AuthEffect::RestartEngine, AuthEffect::Redraw]);
+            }
+            AuthEvent::PasskeyDeepLinkArrived => {
+                assert_eq!(post, pre);
+                assert_eq!(fx, [AuthEffect::DropDeepLink]);
+            }
+            _ => {
+                assert_eq!(post, pre, "BootFailed is terminal until Restart");
+                assert!(fx.is_empty());
+            }
+        }
+    }
+    if matches!(
+        pre,
+        AuthState::EmailCode {
+            resend: ResendPhase::Cooldown { .. },
+            ..
+        }
+    ) && matches!(event, AuthEvent::Restart)
+    {
+        assert_eq!(
+            post,
+            &AuthState::Email(ente_feature_auth::EmailField::empty()),
+            "Restart must abandon the armed cooldown"
+        );
+        assert_eq!(
+            fx,
+            [
+                AuthEffect::ClearSecrets,
+                AuthEffect::DisarmResendCooldown,
+                AuthEffect::Redraw,
+                AuthEffect::Focus(ente_feature_auth::Field::Email)
+            ]
         );
     }
     // (b) every `Send*` attempt is nonzero and the walk's minted attempts strictly increase.
@@ -413,7 +472,7 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
                 || matches!(
                     event,
                     AuthEvent::EngineError { attempt: Some(a), error }
-                    if *a == poll && error.retryable() && error.kind() != AuthErrorKind::EngineFatal
+                    if *a == poll && retryable(error.kind()) && error.kind() != AuthErrorKind::EngineFatal
                 ));
         if dequeues {
             match post {
