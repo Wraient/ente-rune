@@ -240,6 +240,8 @@ bitset (at most 4 MiB). A 16-bit native buffer larger than RGBA must also reserv
 space for its exact-capacity handoff before allocation; a reduced cap may reject
 it, allowing the machine's existing full-cap promotion. Output `Vec` capacity
 matches length, so the cache does not retain unaccounted spare native capacity.
+Encoded files are separately capped at 128 MiB before codec construction (the
+JPEG constructor otherwise reads the entire file before accepting image limits).
 The issued bound covers pixel storage, **not process RSS**: codec scratch has a
 separate best-effort `image::Limits.max_alloc`, and file buffers, thread stacks,
 the orientation bitset and later GPU textures are outside the RGBA cache budget.

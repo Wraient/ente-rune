@@ -386,3 +386,15 @@ fn completion_owns_the_permit_while_retirement_contends_under_its_lock() {
     drop(image);
     assert_eq!(lane.state(), LaneState::Ready);
 }
+
+#[test]
+fn oversized_encoded_file_is_refused_before_jpeg_reads_it_into_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("huge.jpg");
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(134_217_729).unwrap(); // sparse; the test never reads/allocates it
+    assert!(matches!(
+        decode_full(&FullSource::Path(path), 128),
+        Err(DecodeError::TooLarge)
+    ));
+}

@@ -302,8 +302,12 @@ pub fn decode_full(source: &FullSource, max_bytes: usize) -> Result<Rgba, Decode
         }
     };
     let malformed = |e: std::io::Error| DecodeError::Malformed(e.to_string());
-    let mut reader = image::ImageReader::open(path)
-        .map_err(malformed)?
+    let input = std::fs::File::open(path).map_err(malformed)?;
+    // JPEG's constructor reads its entire input before accepting image limits.
+    if input.metadata().map_err(malformed)?.len() > MAX_FULL_BYTES as u64 {
+        return Err(DecodeError::TooLarge);
+    }
+    let mut reader = image::ImageReader::new(std::io::BufReader::new(input))
         .with_guessed_format()
         .map_err(malformed)?;
     let mut limits = image::Limits::default();
