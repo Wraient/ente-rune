@@ -6,8 +6,9 @@
 # Run only while builds are stopped. Holds existing profiles' Cargo locks;
 # exit 3 means contention. Never cargo clean, never follow directory symlinks.
 set -eu
+caller_dir="$(pwd -P)"
 cd "$(dirname "$0")/.."
-python3 -I - <<'PY'
+python3 -I - "$caller_dir" <<'PY'
 import errno
 import fcntl
 import json
@@ -29,12 +30,20 @@ def run():
     if dry not in ("0", "1"):
         raise ValueError("DRY_RUN must be 0 or 1")
     target = os.environ.get("TARGET_DIR")
-    if not target:
+    if target == "":
+        raise ValueError("TARGET_DIR is set but empty")
+    if target is None:
         meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--no-deps"]))
         target = meta.get("build_directory", meta["target_directory"])
-    target = Path(target).resolve(strict=True)
+    target = (Path(sys.argv[1]) / target).resolve(strict=True)
     if not target.is_dir() or target == Path(target.anchor):
         raise ValueError("TARGET_DIR must be a non-root directory")
+    tag = target / "CACHEDIR.TAG"
+    if tag.is_symlink() or not tag.is_file():
+        raise ValueError("TARGET_DIR lacks Cargo CACHEDIR.TAG")
+    with tag.open("rb") as stream:
+        if stream.read(43) != b"Signature: 8a477f597d28d172789f06886806bc55":
+            raise ValueError("TARGET_DIR has an invalid CACHEDIR.TAG")
 
     # Native profiles and <target-triple>/<profile>, without following symlinks.
     profiles = []
@@ -46,12 +55,18 @@ def run():
         else:
             profiles.extend(p for p in entry.iterdir() if not p.is_symlink() and p.is_dir() and (p / "build").exists())
     locks = []
+    locked_profiles = []
     for profile in profiles:
+        profile_locks = []
         for name in (".cargo-lock", ".cargo-build-lock"):
             path = profile / name
             # O_NOFOLLOW also prevents an externally linked lock being opened.
-            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                continue
             locks.append(fd)
+            profile_locks.append(fd)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as error:
@@ -59,17 +74,29 @@ def run():
                     raise
                 print("prune-target: cargo holds a build lock; skipped", file=sys.stderr)
                 return 3
+        if profile_locks:
+            locked_profiles.append(profile)
 
-    def size(path):
-        total = 0
-        def failed(error):
-            raise error
-        for root, _, files in os.walk(path, followlinks=False, onerror=failed):
-            total += sum((Path(root) / name).lstat().st_size for name in files)
-        return total
+    def failed(error):
+        raise error
+
+    def entries(path):
+        yield path.lstat()
+        for root, dirs, files in os.walk(path, followlinks=False, onerror=failed):
+            for name in dirs + files:
+                yield (Path(root) / name).lstat()
+
+    # Count allocated storage once per inode. References inside surviving paths
+    # keep a hardlinked artifact charged when a build hash is removed.
+    inodes = {}
+    for stat in entries(target):
+        key = stat.st_dev, stat.st_ino
+        if key not in inodes:
+            inodes[key] = [stat.st_blocks * 512, 0]
+        inodes[key][1] += 1
 
     candidates = []
-    for profile in profiles:
+    for profile in locked_profiles:
         build = profile / "build"
         if build.is_symlink():
             continue
@@ -79,16 +106,20 @@ def run():
             for path in crate.iterdir():
                 if not path.is_symlink() and path.is_dir() and re.fullmatch(r"[0-9a-fA-F]+", path.name):
                     candidates.append((path.stat().st_mtime, path))
-    total = size(target)
+    total = sum(size for size, _ in inodes.values())
     print(f"prune-target: {total} bytes (cap {cap}); {'dry run' if dry == '1' else 'deleting'}")
     for _, path in sorted(candidates):
         if total <= cap:
             break
-        amount = size(path)
+        removed = list(entries(path))
         print(f"{'would delete' if dry == '1' else 'deleting'} {path}")
         if dry == "0":
             shutil.rmtree(path)
-        total -= amount
+        for stat in removed:
+            key = stat.st_dev, stat.st_ino
+            inodes[key][1] -= 1
+            if inodes[key][1] == 0:
+                total -= inodes[key][0]
     print(f"prune-target: {'projected' if dry == '1' else 'remaining'} {total} bytes")
     if total > cap:
         print("prune-target: WARNING: retained files exceed cap; no more recognized build hashes", file=sys.stderr)

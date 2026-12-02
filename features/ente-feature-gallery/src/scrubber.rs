@@ -95,6 +95,7 @@ impl ThumbState {
     }
 }
 
+#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 fn interaction_step(state: InteractionState, event: ThumbEvent) -> InteractionState {
     use InteractionState::{Dragging, Pointed, Resting};
     use PointerState::{Inside, Outside};
@@ -111,6 +112,7 @@ fn interaction_step(state: InteractionState, event: ThumbEvent) -> InteractionSt
     }
 }
 
+#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 fn thumb_step(state: &mut ThumbState, event: ThumbEvent) -> Vec<ThumbEffect> {
     *state = match (*state, event) {
         (ThumbState::Hidden(i) | ThumbState::Visible(i), ThumbEvent::Overflow(false)) => ThumbState::Hidden(i),

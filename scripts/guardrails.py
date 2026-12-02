@@ -214,7 +214,7 @@ def check_pr_size():
 # This checks our rustfmt source convention, not Rust syntax. Clippy supplies the
 # type-aware wildcard check; tuple matches still require review (checklist #25).
 # Keep one unconditional deny immediately before each step; no custom Rust lexer.
-STEP = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+step\b", re.M)
+STEP = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|const|unsafe)\s+)*fn\s+(?:[A-Za-z_][A-Za-z0-9_]*_)?step\b", re.M)
 STEP_DENY = "#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]"
 
 
