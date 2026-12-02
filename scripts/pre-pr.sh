@@ -15,6 +15,7 @@ step guardrails
 scripts/guardrails.sh
 step "script fixtures"
 python3 -I scripts/tests/test_mechanical.py
+python3 -I scripts/tests/test_visual_compare.py
 step fmt
 cargo fmt --all --check
 step clippy

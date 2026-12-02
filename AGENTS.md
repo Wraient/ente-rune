@@ -80,6 +80,9 @@ login and session, sync and retry, thumbnail loading, viewer, dialogs, focus, qu
   label fixtures/mocks versus the real service, and never put credentials in tests or fixtures.
 - UI is verified with named headless scenes: `cargo run -p ente-desktop -- --snap out.png --scene
   shell` (`--theme light|dark`). Look at the PNG. Add a `--scene` for every new screen state.
+- CI compares rendered scenes against the golden baselines in `tests/visual/baselines/`; when the UI
+  intentionally changes, regenerate them with the `visual-baselines` workflow and commit the update in
+  the same PR (procedure in `docs/garden/mechanical-checks.md`).
 - Test behaviour, not wiring: no tests that restate a view's builder calls.
 - Vendored crates keep their upstream tests and lint policy; `scripts/clippy.sh` and
   `scripts/test.sh` select first-party packages only.

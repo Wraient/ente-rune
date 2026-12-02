@@ -1,0 +1,58 @@
+# Regenerate the golden baselines for the visual-regression gate (CI's lavapipe
+# renderer, so local GPU renders can't drift from what the gate compares).
+#
+# Run from a branch whose UI change is intentional, then commit the result:
+#   gh workflow run visual-baselines.yml --ref <branch>
+#   vb=$(mktemp -d) && gh run download <run-id> --name visual-baselines --dir "$vb" \
+#     && ls "$vb"/*.png >/dev/null \
+#     && rm -f tests/visual/baselines/*.png && cp "$vb"/*.png tests/visual/baselines/
+# (A fresh mktemp dir per refresh keeps a stale or concurrent download from sneaking
+# in. Exact sync: deleting first drops baselines of renamed or removed scenes, which
+# would otherwise fail the gate as baselines with no render. The `&&` chain stops before
+# deleting anything if the download fails or brings no PNGs.)
+# Commit the updated baselines in the same PR as the UI change (AGENTS.md "Tests").
+name: visual-baselines
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # No later step pushes or needs git credentials; don't persist the token.
+          persist-credentials: false
+      # Same renderer and dependencies as the ci.yml linux job (mesa-vulkan-drivers
+      # = lavapipe, a CPU Vulkan for headless snapshots; libdbus-1-dev for the
+      # Secret Service session store).
+      - name: Native dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libwayland-dev libxkbcommon-dev libdbus-1-dev mesa-vulkan-drivers libvulkan1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build (release-quick, with Rune's headless tooling)
+        run: cargo build --locked -p ente-desktop --profile release-quick --features tooling
+      - name: Render baselines
+        run: |
+          scripts/render_snapshots.sh target/release-quick/ente-desktop renders
+          python3 -I scripts/visual_compare.py --prepare --src renders --dst baselines --downscale 10
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: visual-baselines
+          path: baselines/
+          retention-days: 7
+          if-no-files-found: error

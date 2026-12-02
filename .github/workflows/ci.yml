@@ -27,6 +27,7 @@ jobs:
       - run: rustup toolchain install
       - run: scripts/guardrails.sh
       - run: python3 -I scripts/tests/test_mechanical.py
+      - run: python3 -I scripts/tests/test_visual_compare.py
 
   linux:
     needs: guardrails
@@ -50,27 +51,36 @@ jobs:
       - run: scripts/test.sh
       - name: Build (release-quick, with Rune's headless tooling)
         run: cargo build --locked -p ente-desktop --profile release-quick --features tooling
-      # The synthetic --fixture library needs no network or credentials; --settle waits until
-      # the visible thumbnails are decoded (App::settle_ready).
       - name: Headless snapshots of the gallery
-        run: |
-          mkdir -p snapshots
-          bin=target/release-quick/ente-desktop
-          snap() { "$bin" --fixture 10000 --settle --snap "snapshots/$1.png" "${@:2}"; test "$(stat -c %s "snapshots/$1.png")" -gt 10000; }
-          for theme in dark light; do
-            snap "gallery-$theme" --scene gallery --theme "$theme"
-          done
-          snap gallery-1920x1080 --scene gallery --size 1920x1080
-          snap gallery-600x710 --scene gallery --size 600x710
-          snap gallery-mid --scene gallery-mid
-          snap albums --scene albums
-          snap gallery-empty --scene gallery-empty
+        run: scripts/render_snapshots.sh target/release-quick/ente-desktop snapshots
+      # The visual-regression gate: each render is box-downscaled by 10 and must match
+      # its golden baseline in tests/visual/baselines/ (per-channel tolerance 2, at
+      # most 0.02% differing pixels). Lavapipe is bit-identical run to run, so the
+      # tolerance absorbs only the measured ±2 local-GPU variance while a +8 global
+      # shift, a +40 full-width hairline (averages to +4) and an 80x80 erasure
+      # (0.077% of gallery-1920x1080) all fail. Intentional UI changes regenerate
+      # baselines in the same PR via the visual-baselines workflow
+      # (docs/garden/mechanical-checks.md).
+      - name: Compare snapshots against golden baselines
+        run: >-
+          python3 -I scripts/visual_compare.py --baselines tests/visual/baselines
+          --actual snapshots --diffs diffs --tolerance 2 --max-ratio 0.0002 --downscale 10
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: snapshots
           path: snapshots/
           retention-days: 7
           if-no-files-found: error
+      - name: Upload visual diffs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: visual-diffs
+          path: |
+            diffs/
+            snapshots/
+          retention-days: 7
+          if-no-files-found: warn
 
   build:
     needs: guardrails

@@ -95,3 +95,14 @@ and resume to publish `AuthChanged(SignedIn)` before the backend report, with of
 fixture tests for each producer. The feature has no shell wiring in this PR; that
 wiring uses the merged producer fix. A finding that inspects this branch's unchanged
 engine in isolation should be assessed with that independent PR and the §2 plan.
+
+## Visual baselines are committed in the gate PR (visual-regression)
+
+A CodeRabbit `major` claimed `tests/visual/baselines/` is missing from the
+visual-regression branch and every Linux CI run fails on an empty baseline set. Evidence:
+`git ls-files tests/visual` on the branch lists all seven committed baselines
+(`albums`, `gallery-1920x1080`, `gallery-600x710`, `gallery-dark`, `gallery-empty`,
+`gallery-light`, `gallery-mid`), and the workflow's compare step reads that same
+directory — a fresh checkout of the branch has the inputs. The reviewer's own
+`excludedBinaryFiles` listed those PNGs while claiming they are absent, so the finding
+inspected the base ref, not the PR head. Do not re-raise it without checking the head.

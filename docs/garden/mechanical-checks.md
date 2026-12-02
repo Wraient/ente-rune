@@ -90,6 +90,45 @@ its database records. No persistent configuration is changed. OpenCode's install
 [config](https://opencode.ai/docs/config/) and
 [instructions](https://opencode.ai/docs/instructions/) were checked 2026-12-02.
 
+## Visual-regression gate
+
+The `linux` job renders every scene in `scripts/render_snapshots.sh` (that script is the
+scene list's single source of truth; the baselines workflow shares it) and compares each
+PNG against its golden baseline in `tests/visual/baselines/` with
+`scripts/visual_compare.py` (stdlib only): each render is box-downscaled by `--downscale`
+(10, exact integer averages; every scene size is a multiple of 10) and compared against
+its stored baseline. A pixel differs when any channel is more than `--tolerance` (2)
+out, and a scene fails past `--max-ratio` (0.0002) differing pixels or on a scaled size
+change. The gate is this tight because CI's lavapipe renderer is bit-identical run to
+run (0 differing pixels at tolerance 0, measured against real CI snapshots): tolerance 2
+absorbs only the measured ±2 local-GPU variance, while a +8 global colour-token shift
+(100% of pixels), a full-width 1-px hairline at +40 (averages to +4 per downscaled
+pixel, 0.46% of gallery-1920x1080) and an 80x80 full-size erasure (8x8 downscaled
+pixels, 0.077%) all fail — each passes under the old tolerance 8 / ratio 0.001 gate.
+Failures write red-highlight diffs, upload them with the renders as the
+`visual-diffs` artifact, and fail the job. The comparator's own fixtures live in
+`scripts/tests/test_visual_compare.py` (identical → pass at CI thresholds, the three
+regressions above → fail under both the explicit CI flags and the shipped defaults
+while passing under the old flags, sub-tolerance noise → pass, moved block → fail
+with an exact red-pixel count, greyscale baseline → decodes, missing-IEND and
+zero-dimension inputs → fail closed, plus corrupt/missing inputs, empty
+baselines and non-divisible renders → fail closed); the `guardrails` job and
+`scripts/pre-pr.sh` run them.
+
+Baselines come from CI's lavapipe renderer, never from a local GPU: `gh workflow run
+visual-baselines.yml --ref <branch>`, clear the download dir and fetch the
+`visual-baselines` artifact (`vb=$(mktemp -d) && gh run download <run-id> --name
+visual-baselines --dir "$vb"`: a fresh directory per refresh, so a stale or concurrent
+download cannot sneak in), sync it exactly over `tests/visual/baselines/` (delete the directory's PNGs
+first, then copy: a renamed or removed scene must leave no stale baseline behind, since
+a baseline with no render fails the gate; chain it with `&&` after the download and a
+`ls "$vb"/*.png` check, so a failed or empty download deletes nothing), and commit it in the same PR as the
+intentional UI change. The workflow's prepare step (`visual_compare.py --prepare`, same downscale)
+keeps each baseline under 300 KB; if a new scene outgrows that, raise the downscale
+instead of committing a bigger file. Lavapipe renders are bit-identical run to run,
+and a local GPU differs only within ±2 levels (measured 2026-12-03), inside the
+tolerance — but GPUs still vary by vendor, so CI stays the source of truth.
+
 ## Fixture verification
 
 `python3 -I scripts/tests/test_mechanical.py` uses temporary Git repositories,
