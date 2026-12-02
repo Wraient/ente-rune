@@ -298,8 +298,13 @@ impl Runner {
                 };
                 self.apply(event).await;
             }
-            Command::CancelThumbnails { generation } => {
-                self.apply(EngineEvent::CancelThumbnails { generation, current }).await;
+            Command::CancelThumbnails { ids, generation } => {
+                self.apply(EngineEvent::CancelThumbnails {
+                    ids,
+                    generation,
+                    current,
+                })
+                .await;
             }
             Command::RequestFullFile { id } => self.apply(EngineEvent::FullFile { id }).await,
             Command::Logout => self.apply(EngineEvent::SignOut).await,

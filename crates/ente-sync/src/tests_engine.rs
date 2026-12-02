@@ -99,7 +99,12 @@ fn cancel_thumbnails_advances_generation_even_when_command_queue_is_full() {
         .send(Command::Sync)
         .expect("first command fills capacity-1 queue");
     assert!(
-        engine.send(Command::CancelThumbnails { generation: 2 }).is_err(),
+        engine
+            .send(Command::CancelThumbnails {
+                ids: vec![7],
+                generation: 2
+            })
+            .is_err(),
         "queue is full"
     );
     assert_eq!(engine.generation.load(Ordering::Acquire), 2);

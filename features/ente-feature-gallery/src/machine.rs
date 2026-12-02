@@ -169,7 +169,11 @@ pub enum GalleryEffect {
         generation: u64,
     },
     CancelThumbnails {
+        ids: Vec<i64>,
         generation: u64,
+    },
+    CancelDecodes {
+        ids: Vec<i64>,
     },
     Decode(Job),
     DecodeGeneration(u64),
@@ -362,7 +366,8 @@ fn step_tiles(m: &mut Model, event: TileEvent, fx: &mut Vec<GalleryEffect>) {
     for effect in m.tiles.step(m.now, event) {
         fx.push(match effect {
             TileEffect::RequestThumbnails { ids, generation } => GalleryEffect::RequestThumbnails { ids, generation },
-            TileEffect::CancelThumbnails { generation } => GalleryEffect::CancelThumbnails { generation },
+            TileEffect::CancelThumbnails { ids, generation } => GalleryEffect::CancelThumbnails { ids, generation },
+            TileEffect::CancelDecodes { ids } => GalleryEffect::CancelDecodes { ids },
             TileEffect::Decode(job) => GalleryEffect::Decode(job),
             TileEffect::DecodeGeneration(generation) => GalleryEffect::DecodeGeneration(generation),
             TileEffect::Paint { pixels, image } => GalleryEffect::Paint { pixels, image },

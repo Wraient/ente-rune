@@ -50,20 +50,23 @@ Transitions (`step(model, now, event) -> Vec<Effect>`; `now` is passed in):
   without incrementing `attempt`, so transient decode-pool backpressure never moves a visible tile
   toward `Failed`. Pool `Stale` is ignored because a newer generation already superseded that job.
 - `Viewport` / `Rest`: recompute the window; every tile outside it → Absent (free pixels,
-  release reservation, late answers ignored by `gen`); emit `CancelThumbnails(gen+1)` and
-  `DecodeGeneration(gen+1)` if in-flight tiles left. Retained in-window tiles whose request/decode
-  is superseded by `gen+1` re-request immediately under the new generation with `attempt` unchanged;
-  any that cannot be admitted immediately (e.g. past `MAX_PENDING`) remain in `entries` as
-  `Backoff{attempt, due: now}` so their retry count is never lost (window cancellations are never
-  counted as failures).
+  release reservation, late answers ignored by `gen`); emit `CancelThumbnails{ids}` for dropped
+  `Requested` tiles and `CancelDecodes{ids}` for dropped `Decoding` tiles, with **no generation
+  bump**: retained in-window tiles keep their `Requested`/`Decoding` state, generation and
+  attempt, so a `Rest` that drops the prefetch ring — or a scroll reversal — never restarts
+  visible tiles' in-flight fetches (issue #18). A `Viewport`/`Rest` that drops no in-flight
+  tile emits no cancel at all.
+  Only a `target_px` change (wrong-resolution bytes) or `Clear` bumps the generation (`gen+1`)
+  with `CancelThumbnails{ids, gen+1}` + `DecodeGeneration(gen+1)`; every entry is dropped on
+  that path so nothing is retained or re-requested under the new generation.
 - `TimelineViewport{visible, ring, target_px, clear_failed}` (live prune path on a measured layout):
   reconcile removed items and stale out-of-window entries against the updated timeline window
   **before** admitting new requests, preserving `Resting` activity (so an idle gallery at rest
   admits only visible tiles and never restarts ring prefetch) and clearing only still-**visible**
   `Failed` entries when `clear_failed` is set (ring `Failed` entries stay `Failed`), so failed
-  tiles that leave the window are never re-requested and healthy requests are not churned; if any
-  removed tile was in flight, advance `gen+1` and cancel/requeue remaining in-flight tiles via the
-  same path as a window change. `Retain{present, clear_failed}` only runs as the unmeasured-layout
+  tiles that leave the window are never re-requested and healthy requests are not churned; removed
+  in-flight tiles cancel by id through `CancelThumbnails`/`CancelDecodes` with no generation bump,
+  so retained tiles keep their fetches. `Retain{present, clear_failed}` only runs as the unmeasured-layout
   fallback when no measured viewport rows exist yet (before any tile entries are created).
 - `Wake`: clear the armed timer and admit `Backoff` tiles whose `due` time has passed, without
   recomputing the window or needing a scroll.
@@ -77,8 +80,8 @@ Transitions (`step(model, now, event) -> Vec<Effect>`; `now` is passed in):
 **Admission** — one pass at the end of every `step`: walk the window in priority order (visible
 first) and admit tiles that are Absent, or Backoff with `due ≤ now`, while
 `reserved + cost ≤ budget(activity)` and `#Requested < MAX_PENDING (256)` on `Engine`. Admission
-reserves `cost` and emits one batched `RequestThumbnails` (or `Decode` on `Fixture`); leftover
-requeued tiles stay in `entries` as `Backoff{attempt, due: now}`. Within the same `Tiles::step`,
+reserves `cost` and emits one batched `RequestThumbnails` (or `Decode` on `Fixture`); tiles that do
+not fit stay Absent and are admitted as completions free capacity. Within the same `Tiles::step`,
 `ThumbFailed`, `Decoded Err`, overload/reject backoff (`Overloaded`, `RequestFailed`,
 `DecodeRejected`), and `DecodeFull` release their tile's byte reservation without changing the
 window, so `admit` may start waiting work afterward; **admission never evicts** existing entries—only
@@ -88,8 +91,10 @@ a window change or timeline prune drops entries to free space.
 carrying the deadline; none when no tile is in Backoff.
 
 **Decode pool** — shares `ACTIVE_BYTES` (48 MiB) with the gallery and enforces a result limit ≥
-`ACTIVE_BYTES` + headroom (`64 MiB`). `submit` reserves `target_px² × 4` result bytes; `drain` or
-dropping a stale generation releases them. Results can never exceed the pool's byte limit.
+`ACTIVE_BYTES` + headroom (`64 MiB`). `submit` reserves `target_px² × 4` result bytes; `drain`,
+dropping a stale generation, or `cancel(ids)` for tiles that left the window releases them.
+A decode already running when `cancel` lands is discarded at completion, so a late decode
+can never paint a re-admitted tile. Results can never exceed the pool's byte limit.
 
 ## Invariants (property-tested over random event sequences)
 
@@ -100,8 +105,9 @@ dropping a stale generation releases them. Results can never exceed the pool's b
 4. No request for a tile already Requested or Decoding.
 5. Between explicit resets (leaving the window, a target-size change, or a synced reload clearing a
    visible `Failed` entry with `clear_failed: true` to restart at attempt 0 without leaving the
-   window), a tile uses at most `MAX_ATTEMPTS` overload/reject retries; generation cancels and pool
-   `Full` backpressure keep `attempt` unchanged and never move a retained tile to `Failed`.
+   window), a tile uses at most `MAX_ATTEMPTS` overload/reject retries; window changes never bump
+   the generation, so retained tiles keep `attempt` unchanged and are never moved to `Failed` by a
+   cancel; pool `Full` backpressure also keeps `attempt` unchanged.
 6. An answer with a stale `gen` (both older-than-current after a cancel and future) changes nothing.
 7. A repeated identical active `Viewport` (with no `Backoff` tile whose `due` time has arrived) emits
    no Request or Decode.

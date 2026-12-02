@@ -89,6 +89,7 @@ pub(crate) enum EngineEvent<S> {
         current: u64,
     },
     CancelThumbnails {
+        ids: Vec<i64>,
         generation: u64,
         current: u64,
     },
@@ -267,11 +268,18 @@ impl<S: Clone> Scheduler<S> {
                 }
                 effects
             }
-            (EngineState::SignedIn(work), Ev::CancelThumbnails { generation, current }) => {
+            (
+                EngineState::SignedIn(work),
+                Ev::CancelThumbnails {
+                    ids,
+                    generation,
+                    current,
+                },
+            ) => {
                 if generation != current {
                     return Vec::new();
                 }
-                work.supersede(generation)
+                work.cancel_ids(&ids, generation)
             }
             (EngineState::SignedIn(work), Ev::FullFile { id }) => {
                 // Only the latest pending full-file request is kept.
@@ -351,6 +359,27 @@ impl<S: Clone> Work<S> {
             .map(|(t, _)| *t)
             .collect();
         stale.sort_unstable();
+        stale.into_iter().map(EngineEffect::Abort).collect()
+    }
+
+    /// Aborts only dropped thumbnails: queued/running jobs for `ids`, plus any
+    /// stale-generation thumbnails left by a target-size change (which bumps the
+    /// generation and drops every entry). Retained tiles keep their in-flight fetch,
+    /// so a `Rest` or scroll reversal never restarts visible downloads (issue #18).
+    /// Aborted tickets leave `active` at once, so a late completion for one is a
+    /// no-op (its bytes still fold into the trim budget via the gate); only retained
+    /// jobs can still deliver.
+    fn cancel_ids(&mut self, ids: &[i64], generation: u64) -> Vec<EngineEffect<S>> {
+        self.pending
+            .retain(|p| p.media == Media::Full || (p.generation == generation && !ids.contains(&p.id)));
+        let mut stale: Vec<Ticket> = (self.active.iter())
+            .filter(|(_, p)| p.media == Media::Thumbnail && (p.generation != generation || ids.contains(&p.id)))
+            .map(|(t, _)| *t)
+            .collect();
+        stale.sort_unstable();
+        for ticket in &stale {
+            self.active.remove(ticket);
+        }
         stale.into_iter().map(EngineEffect::Abort).collect()
     }
 
@@ -486,6 +515,7 @@ mod tests {
         assert!(
             engine
                 .step(Ev::CancelThumbnails {
+                    ids: vec![1],
                     generation: 0,
                     current: 1
                 })
@@ -502,6 +532,7 @@ mod tests {
         // The UI already bumped to 2 (the atomic moved first): the queued id is dropped too.
         assert_eq!(
             engine.step(Ev::CancelThumbnails {
+                ids: vec![1, 2],
                 generation: 2,
                 current: 2
             }),
@@ -517,6 +548,77 @@ mod tests {
                 })
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn cancel_by_ids_aborts_only_dropped_thumbnails_without_a_generation_bump() {
+        // Issue #18: a Rest that drops the prefetch ring must not restart visible tiles.
+        let mut engine = signed_in();
+        // All four start running (4 < MAX_ACTIVE): visible 1, 2 and ring 3, 4.
+        engine.step(thumbs(&[1, 2, 3, 4], 0));
+        let running = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
+        assert_eq!(running.len(), 4.min(MAX_ACTIVE));
+        // Drop only ring tiles 3 and 4 at the same generation.
+        let effects = engine.step(Ev::CancelThumbnails {
+            ids: vec![3, 4],
+            generation: 0,
+            current: 0,
+        });
+        let aborted: Vec<Ticket> = effects
+            .iter()
+            .filter_map(|e| match e {
+                Fx::Abort(t) => Some(*t),
+                _ => None,
+            })
+            .collect();
+        let running_ids: std::collections::HashMap<Ticket, i64> =
+            running.into_iter().map(|(t, id, _)| (t, id)).collect();
+        for t in &aborted {
+            assert!(
+                matches!(running_ids.get(t), Some(3 | 4)),
+                "cancel must abort only dropped ids, got ticket {t:?}"
+            );
+        }
+        assert_eq!(aborted.len(), 2, "both dropped thumbnails must abort: {effects:?}");
+        // Visible tiles were not aborted: no further abort, and their answers still deliver.
+        assert!(
+            engine
+                .step(Ev::CancelThumbnails {
+                    ids: vec![],
+                    generation: 0,
+                    current: 0
+                })
+                .is_empty()
+        );
+        for (ticket, id) in &running_ids {
+            if *id == 1 || *id == 2 {
+                assert_eq!(
+                    engine.step(Ev::MediaFinished {
+                        ticket: *ticket,
+                        current: 0
+                    }),
+                    vec![Fx::Deliver(Job {
+                        id: *id,
+                        generation: 0,
+                        priority: 1,
+                        media: Media::Thumbnail
+                    })]
+                );
+            }
+        }
+        // A late answer for an aborted drop is never delivered.
+        for (ticket, id) in &running_ids {
+            if *id == 3 || *id == 4 {
+                assert!(
+                    engine
+                        .step(Ev::MediaFinished {
+                            ticket: *ticket,
+                            current: 0
+                        })
+                        .is_empty()
+                );
+            }
+        }
     }
 
     #[test]

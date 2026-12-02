@@ -32,6 +32,10 @@ impl ManualDecodePool {
         self.shared.set_generation(generation);
     }
 
+    pub fn cancel(&self, ids: &[i64]) {
+        self.shared.cancel(ids);
+    }
+
     pub fn submit(&self, job: Job) -> Result<(), SubmitError> {
         self.shared.submit(job)
     }
@@ -78,6 +82,10 @@ impl DecodeExecutor for ManualDecodePool {
 
     fn set_generation(&self, generation: u64) {
         self.set_generation(generation);
+    }
+
+    fn cancel(&self, ids: &[i64]) {
+        self.cancel(ids);
     }
 
     fn submit(&self, job: Job) -> Result<(), SubmitError> {

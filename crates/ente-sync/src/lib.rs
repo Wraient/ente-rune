@@ -78,6 +78,10 @@ pub enum Command {
         generation: u64,
     },
     CancelThumbnails {
+        /// In-flight thumbnails to drop: ids that left the window. Retained tiles keep
+        /// their fetch, so a `Rest` or scroll reversal never restarts visible downloads
+        /// (issue #18). Stale generations are still rejected by `generation`.
+        ids: Vec<i64>,
         generation: u64,
     },
     RequestFullFile {
@@ -425,7 +429,7 @@ impl Engine {
         {
             anyhow::bail!("drain auth results before sending more requests");
         }
-        if let Command::CancelThumbnails { generation } = &command {
+        if let Command::CancelThumbnails { generation, .. } = &command {
             // Explicit cancellations take effect immediately even if the command queue is full.
             self.generation.fetch_max(*generation, Ordering::AcqRel);
         }

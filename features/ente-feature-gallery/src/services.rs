@@ -174,10 +174,17 @@ impl Services {
                         events.push(GalleryEvent::RequestFailed { ids, generation });
                     }
                 }
-                GalleryEffect::CancelThumbnails { generation } => {
-                    // A full queue only delays cancellation: the next request carries the
-                    // generation, and the engine drops older results on drain regardless.
-                    let _ = self.send(Command::CancelThumbnails { generation });
+                GalleryEffect::CancelThumbnails { ids, generation } => {
+                    // A full queue only delays cancellation of dropped tiles: their late
+                    // answers find no entry and are ignored, so correctness holds and only
+                    // the dropped batch's bandwidth is wasted. Retained tiles are never
+                    // named here, so their fetches keep running (issue #18).
+                    let _ = self.send(Command::CancelThumbnails { ids, generation });
+                }
+                GalleryEffect::CancelDecodes { ids } => {
+                    if let ExecutorSlot::Started(pool) = &self.executor {
+                        pool.cancel(&ids);
+                    }
                 }
                 GalleryEffect::Decode(job) => {
                     let (id, generation) = (job.id, job.generation);

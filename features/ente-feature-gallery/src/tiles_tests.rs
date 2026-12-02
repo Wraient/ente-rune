@@ -276,12 +276,30 @@ fn scenario_rest_drops_ring_and_keeps_visible_within_idle_budget() {
             },
         );
     }
+    // Tiles 13..=50 are still Requested (in flight); 1..=12 are Ready.
     let fx = tiles.step(1.0, TileEvent::Rest);
     assert_eq!(tiles.activity, Activity::Resting);
+    assert_eq!(tiles.generation(), 0, "Rest must not bump the generation (#18)");
     assert_eq!((tiles.reserved(), tiles.len()), (10 * 256 * 256 * 4, 10));
+    let mut cancelled: Vec<i64> = fx
+        .iter()
+        .flat_map(|e| match e {
+            TileEffect::CancelThumbnails { ids, generation } => {
+                assert_eq!(*generation, 0);
+                ids.clone()
+            }
+            _ => Vec::new(),
+        })
+        .collect();
+    cancelled.sort_unstable();
+    assert_eq!(
+        cancelled,
+        (13..=50).collect::<Vec<_>>(),
+        "only dropped ring fetches may cancel, never visible tiles"
+    );
     assert!(
-        fx.iter()
-            .any(|e| matches!(e, TileEffect::CancelThumbnails { generation: 1 }))
+        !fx.iter().any(|e| matches!(e, TileEffect::DecodeGeneration(_))),
+        "no Decoding tile left the window, so the pool generation must not move: {fx:?}"
     );
     assert!(
         visible
@@ -333,233 +351,6 @@ fn decode_full_backs_off_without_incrementing_attempt() {
             tiles.get(&1).map(|t| t.state),
             Some(TileState::Requested { attempt: 0, .. })
         ));
-    }
-}
-
-#[test]
-fn window_cancel_past_max_pending_preserves_attempt_as_backoff() {
-    let mut tiles = Tiles::new(Source::Engine);
-    let mut now = 0.0f64;
-    // 300 visible tiles: 1..=256 request immediately, 257..=300 wait for capacity.
-    tiles.step(
-        now,
-        TileEvent::Viewport {
-            visible: (1..=300).collect(),
-            ring: Vec::new(),
-            target_px: 64,
-        },
-    );
-    // Complete 1..=50 so 257..=300 are admitted.
-    for id in 1..=50 {
-        let generation = tiles.generation();
-        tiles.step(
-            now,
-            TileEvent::ThumbReady {
-                id,
-                generation,
-                jpeg: vec![1],
-            },
-        );
-        tiles.step(
-            now,
-            TileEvent::Decoded {
-                id,
-                generation,
-                result: Ok(rgba(64)),
-            },
-        );
-    }
-    // Fail tile 300 twice via Overloaded so its attempt reaches 2.
-    for expected in 1u8..=2 {
-        let generation = tiles.generation();
-        tiles.step(
-            now,
-            TileEvent::Overloaded {
-                generation,
-                ids: vec![300],
-                overflowed: false,
-            },
-        );
-        now = tiles.next_wake().expect("tile 300 backoff");
-        tiles.step(now, TileEvent::Wake);
-        assert!(matches!(
-            tiles.get(&300).map(|t| t.state),
-            Some(TileState::Requested { attempt, .. }) if attempt == expected
-        ));
-    }
-
-    // Shift the window so in-flight tile 51 leaves (triggering cancel_in_flight) while
-    // 20 new front tiles push tile 300 beyond MAX_PENDING during re-admission.
-    let mut next_visible: Vec<i64> = (1001..=1020).collect();
-    next_visible.extend(52..=300);
-    tiles.step(
-        now,
-        TileEvent::Viewport {
-            visible: next_visible,
-            ring: Vec::new(),
-            target_px: 64,
-        },
-    );
-    assert!(
-        matches!(
-            tiles.get(&300).map(|t| t.state),
-            Some(TileState::Backoff { attempt: 2, due }) if (due - now).abs() < 1e-12
-        ),
-        "unadmitted requeued tile 300 must remain Backoff {{ attempt: 2 }}, got {:?}",
-        tiles.get(&300).map(|t| t.state)
-    );
-
-    // Free capacity by completing enough active tiles until tile 300 is re-admitted.
-    let mut completed = 0usize;
-    let generation = tiles.generation();
-    for id in 1001..=1020 {
-        tiles.step(
-            now,
-            TileEvent::ThumbReady {
-                id,
-                generation,
-                jpeg: vec![1],
-            },
-        );
-        tiles.step(
-            now,
-            TileEvent::Decoded {
-                id,
-                generation,
-                result: Ok(rgba(64)),
-            },
-        );
-        completed += 1;
-        if matches!(tiles.get(&300).map(|t| t.state), Some(TileState::Requested { .. })) {
-            break;
-        }
-    }
-    assert!(completed > 0);
-    assert!(
-        matches!(
-            tiles.get(&300).map(|t| t.state),
-            Some(TileState::Requested {
-                generation: g,
-                attempt: 2,
-                ..
-            }) if g == generation
-        ),
-        "re-admitted tile 300 must resume attempt 2, got {:?}",
-        tiles.get(&300).map(|t| t.state)
-    );
-}
-
-#[test]
-fn scenario_n_scrolls_with_delayed_answers_never_fails_and_preserves_attempt() {
-    for &source in &[Source::Engine, Source::Fixture] {
-        let mut tiles = Tiles::new(source);
-        let visible: Vec<i64> = (1..=20).collect();
-        tiles.step(
-            0.0,
-            TileEvent::Viewport {
-                visible: visible.clone(),
-                ring: (1000..=1030).collect(),
-                target_px: 128,
-            },
-        );
-        let mut now = 0.0f64;
-        for expected in 1u8..=2 {
-            let cur_gen = tiles.generation();
-            let ev = if source == Source::Engine {
-                TileEvent::Overloaded {
-                    generation: cur_gen,
-                    ids: vec![10],
-                    overflowed: false,
-                }
-            } else {
-                TileEvent::DecodeRejected {
-                    generation: cur_gen,
-                    ids: vec![10],
-                }
-            };
-            tiles.step(now, ev);
-            now = tiles.next_wake().expect("tile 10 in backoff");
-            tiles.step(now, TileEvent::Wake);
-            let got = match tiles.get(&10).expect("tile 10").state {
-                TileState::Requested { attempt, .. } | TileState::Decoding { attempt, .. } => attempt,
-                other => panic!("expected in-flight after wake, got {other:?}"),
-            };
-            assert_eq!(got, expected);
-        }
-        for scroll in 1i64..=25 {
-            now += 0.016;
-            let fx = tiles.step(
-                now,
-                TileEvent::Viewport {
-                    visible: visible.clone(),
-                    ring: (1000 + scroll..1030 + scroll).collect(),
-                    target_px: 128,
-                },
-            );
-            let cur_gen = tiles.generation();
-            assert_eq!(cur_gen, scroll as u64);
-            let re_requested = fx.iter().any(|e| match e {
-                TileEffect::RequestThumbnails { generation, ids } => *generation == cur_gen && ids.contains(&10),
-                TileEffect::Decode(j) => j.generation == cur_gen && j.id == 10,
-                _ => false,
-            });
-            assert!(
-                re_requested,
-                "scroll {scroll} must re-request tile 10 under gen {cur_gen}"
-            );
-            for &id in &visible {
-                let want = if id == 10 { 2 } else { 0 };
-                match tiles.get(&id).expect("visible").state {
-                    TileState::Requested {
-                        generation, attempt, ..
-                    }
-                    | TileState::Decoding {
-                        generation, attempt, ..
-                    } => {
-                        assert_eq!(
-                            (generation, attempt),
-                            (cur_gen, want),
-                            "tile {id} drifted on scroll {scroll}"
-                        );
-                    }
-                    other => panic!("scroll {scroll} left visible tile {id} in {other:?}"),
-                }
-            }
-        }
-        assert!(
-            tiles
-                .step(
-                    now,
-                    TileEvent::Decoded {
-                        id: 1,
-                        generation: 1,
-                        result: Ok(rgba(128))
-                    }
-                )
-                .is_empty()
-        );
-        let final_gen = tiles.generation();
-        for &id in &visible {
-            if source == Source::Engine {
-                tiles.step(
-                    now,
-                    TileEvent::ThumbReady {
-                        id,
-                        generation: final_gen,
-                        jpeg: vec![1],
-                    },
-                );
-            }
-            tiles.step(
-                now,
-                TileEvent::Decoded {
-                    id,
-                    generation: final_gen,
-                    result: Ok(rgba(128)),
-                },
-            );
-            assert!(matches!(tiles.get(&id).map(|t| t.state), Some(TileState::Ready { .. })));
-        }
     }
 }
 

@@ -456,7 +456,7 @@ fn decoder_unavailable_is_terminal_and_stops_thumbnail_requests() {
 }
 
 #[test]
-fn timeline_prune_cancels_removed_in_flight_tile_and_advances_generation() {
+fn timeline_prune_cancels_removed_decode_by_id_without_generation_churn() {
     let mut m = engine_model();
     step(&mut m, signed_in());
     step(
@@ -516,29 +516,34 @@ fn timeline_prune_cancels_removed_in_flight_tile_and_advances_generation() {
         &mut m,
         GalleryEvent::Engine(EngineEvent::Timeline(vec![file(6, 2), file(5, 1)])),
     );
-    assert_eq!(m.tiles.generation(), 1);
+    // Issue #18: only the removed decode is cancelled, by id; retained tiles keep
+    // their fetch at the same generation, so nothing is re-requested.
+    assert_eq!(m.tiles.generation(), 0);
     assert!(m.tiles.get(&7).is_none(), "deleted tile must be removed");
     assert_eq!(m.tiles.reserved(), 2 * m.tiles.cost);
     assert!(
         fx.iter()
-            .any(|e| matches!(e, GalleryEffect::CancelThumbnails { generation: 1 })),
-        "removing an in-flight tile on timeline prune must cancel upstream thumbnails: {fx:?}"
+            .any(|e| matches!(e, GalleryEffect::CancelDecodes { ids } if ids == &vec![7])),
+        "removing an in-flight decode on timeline prune must cancel it by id: {fx:?}"
     );
     assert!(
-        fx.iter().any(|e| matches!(e, GalleryEffect::DecodeGeneration(1))),
-        "removing an in-flight tile on timeline prune must advance decode pool generation: {fx:?}"
+        !fx.iter().any(|e| matches!(
+            e,
+            GalleryEffect::CancelThumbnails { .. } | GalleryEffect::DecodeGeneration(_)
+        )),
+        "pruning a Decoding tile must not cancel upstream fetches or bump the generation: {fx:?}"
     );
     assert!(matches!(
         m.tiles.get(&6).map(|t| t.state),
         Some(TileState::Requested {
-            generation: 1,
+            generation: 0,
             attempt: 1,
             ..
         })
     ));
     assert!(
-        fx.iter()
-            .any(|e| matches!(e, GalleryEffect::RequestThumbnails { generation: 1, ids } if ids.contains(&6)))
+        !fx.iter().any(|e| matches!(e, GalleryEffect::RequestThumbnails { .. })),
+        "retained tiles must not be re-requested: {fx:?}"
     );
 }
 

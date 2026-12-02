@@ -124,11 +124,26 @@ pub enum TileEvent {
 
 #[derive(Debug)]
 pub enum TileEffect {
-    RequestThumbnails { ids: Vec<i64>, generation: u64 },
-    CancelThumbnails { generation: u64 },
+    RequestThumbnails {
+        ids: Vec<i64>,
+        generation: u64,
+    },
+    /// Drop in-flight engine fetches for `ids` only; retained tiles keep theirs
+    /// (issue #18). `generation` only rejects stale commands, never aborts by itself.
+    CancelThumbnails {
+        ids: Vec<i64>,
+        generation: u64,
+    },
+    /// Drop queued/undelivered pool decodes for `ids` without a generation bump.
+    CancelDecodes {
+        ids: Vec<i64>,
+    },
     Decode(Job),
     DecodeGeneration(u64),
-    Paint { pixels: Pixels, image: Rgba },
+    Paint {
+        pixels: Pixels,
+        image: Rgba,
+    },
     WakeAt(f64),
     Rebuild,
 }
@@ -302,7 +317,7 @@ impl Tiles {
     #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
     pub fn step(&mut self, now: f64, event: TileEvent) -> Vec<TileEffect> {
         let mut fx = Vec::new();
-        let mut requeue = match event {
+        match event {
             TileEvent::Viewport {
                 visible,
                 ring,
@@ -324,28 +339,24 @@ impl Tiles {
             TileEvent::Retain { present, clear_failed } => self.retain(&present, clear_failed, &mut fx),
             TileEvent::Wake => {
                 self.wake_armed = None;
-                HashMap::new()
             }
             TileEvent::ThumbReady { id, generation, jpeg } => {
                 if generation != self.generation {
                     return fx;
                 }
                 self.thumb_ready(id, generation, jpeg, &mut fx);
-                HashMap::new()
             }
             TileEvent::ThumbFailed { id, generation } => {
                 if generation != self.generation {
                     return fx;
                 }
                 self.thumb_failed(id, generation);
-                HashMap::new()
             }
             TileEvent::Decoded { id, generation, result } => {
                 if generation != self.generation {
                     return fx;
                 }
                 self.decoded(id, generation, result, &mut fx);
-                HashMap::new()
             }
             TileEvent::Overloaded {
                 generation,
@@ -356,35 +367,31 @@ impl Tiles {
                     return fx;
                 }
                 self.overloaded(generation, &ids, overflowed, now);
-                HashMap::new()
             }
             TileEvent::RequestFailed { generation, ids } => {
                 if generation != self.generation {
                     return fx;
                 }
                 self.reject(generation, &ids, true, true, now);
-                HashMap::new()
             }
             TileEvent::DecodeRejected { generation, ids } => {
                 if generation != self.generation {
                     return fx;
                 }
                 self.reject(generation, &ids, false, true, now);
-                HashMap::new()
             }
             TileEvent::DecodeFull { generation, ids } => {
                 if generation != self.generation {
                     return fx;
                 }
                 self.reject(generation, &ids, false, false, now);
-                HashMap::new()
             }
             TileEvent::Clear => {
                 self.clear_all(&mut fx);
                 return fx;
             }
         };
-        self.admit(now, &mut requeue, &mut fx);
+        self.admit(now, &mut fx);
         self.emit_timer(now, &mut fx);
         fx
     }
@@ -396,7 +403,7 @@ impl Tiles {
         target_px: u32,
         update: ViewportUpdate,
         fx: &mut Vec<TileEffect>,
-    ) -> HashMap<i64, Tile> {
+    ) {
         // Only user/layout Viewport wakes an idle gallery back into ring prefetch.
         if matches!(update, ViewportUpdate::Scroll) {
             self.activity = Activity::Active;
@@ -433,22 +440,13 @@ impl Tiles {
             }
         }
 
-        let mut in_flight_left = false;
-        if self.target_px > 0 && target_px != self.target_px {
-            for tile in self.entries.drain().map(|(_, t)| t) {
-                in_flight_left |= tile.state.in_flight();
-            }
-            self.reserved = 0;
+        let size_changed = self.target_px > 0 && target_px != self.target_px;
+        if size_changed {
+            // Wrong-resolution bytes: drop everything and bump; nothing is retained.
+            self.reset_for_bump(fx);
         } else {
-            self.entries.retain(|id, tile| {
-                let keep =
-                    seen.contains(id) && !(clear_failed && visible_set.contains(id) && tile.state == TileState::Failed);
-                if !keep {
-                    self.reserved -= tile.state.reserved_bytes();
-                    in_flight_left |= tile.state.in_flight();
-                }
-                keep
-            });
+            let drop = ids_to_drop(&self.entries, &seen, &visible_set, clear_failed);
+            self.remove_dropped(fx, &drop);
         }
         self.window = new_window;
         self.visible_count = visible_count;
@@ -456,105 +454,94 @@ impl Tiles {
         self.target_px = target_px;
         self.cost = cost;
         self.visible_bytes = visible_bytes;
-        if in_flight_left {
-            self.cancel_in_flight(fx)
-        } else {
-            HashMap::new()
-        }
     }
 
-    fn rest(&mut self, fx: &mut Vec<TileEffect>) -> HashMap<i64, Tile> {
+    fn rest(&mut self, fx: &mut Vec<TileEffect>) {
         self.activity = Activity::Resting;
         self.window.truncate(self.visible_count);
-        let mut in_flight_left = false;
         let visible = &self.visible;
-        self.entries.retain(|id, tile| {
-            let keep = visible.contains(id);
-            if !keep {
-                self.reserved -= tile.state.reserved_bytes();
-                in_flight_left |= tile.state.in_flight();
-            }
-            keep
-        });
-        if in_flight_left {
-            self.cancel_in_flight(fx)
-        } else {
-            HashMap::new()
-        }
+        let drop = ids_to_drop(&self.entries, visible, visible, false);
+        self.remove_dropped(fx, &drop);
     }
 
     /// Prunes entries after a timeline update when layout is unmeasured (no measured viewport yet).
-    fn retain(&mut self, present: &HashSet<i64>, clear_failed: bool, fx: &mut Vec<TileEffect>) -> HashMap<i64, Tile> {
+    fn retain(&mut self, present: &HashSet<i64>, clear_failed: bool, fx: &mut Vec<TileEffect>) {
         self.window.retain(|id| present.contains(id));
         self.visible.retain(|id| present.contains(id));
         self.visible_count = self.visible.len();
         self.visible_bytes = self.visible_count.saturating_mul(self.cost);
-        let mut in_flight_left = false;
-        self.entries.retain(|id, tile| {
-            let keep =
-                present.contains(id) && !(clear_failed && self.visible.contains(id) && tile.state == TileState::Failed);
-            if !keep {
-                self.reserved -= tile.state.reserved_bytes();
-                in_flight_left |= tile.state.in_flight();
-            }
-            keep
-        });
-        if in_flight_left {
-            self.cancel_in_flight(fx)
-        } else {
-            HashMap::new()
-        }
+        let visible = &self.visible;
+        let drop = ids_to_drop(&self.entries, present, visible, clear_failed);
+        self.remove_dropped(fx, &drop);
     }
 
-    fn cancel_in_flight(&mut self, fx: &mut Vec<TileEffect>) -> HashMap<i64, Tile> {
-        self.generation += 1;
-        if self.source == Source::Engine {
-            fx.push(TileEffect::CancelThumbnails {
-                generation: self.generation,
-            });
-        }
-        fx.push(TileEffect::DecodeGeneration(self.generation));
+    /// Removes `drop` entries: frees bytes and cancels in-flight drops by id. The generation
+    /// is untouched so retained tiles keep fetch and attempt (issue #18); window cancellations
+    /// are never counted as failures, and late answers for removed entries are ignored.
+    fn remove_dropped(&mut self, fx: &mut Vec<TileEffect>, drop: &[i64]) {
         let generation = self.generation;
-        let cancelled_ids: Vec<i64> = self
-            .entries
-            .iter()
-            .filter_map(|(&id, tile)| match tile.state {
-                TileState::Requested { generation: g, .. } | TileState::Decoding { generation: g, .. }
-                    if g < generation =>
-                {
-                    Some(id)
+        let source = self.source;
+        let mut engine = Vec::new();
+        let mut decodes = Vec::new();
+        let mut freed = 0usize;
+        for id in drop {
+            if let Some(tile) = self.entries.remove(id) {
+                freed += tile.state.reserved_bytes();
+                match tile.state {
+                    TileState::Requested { .. } => engine.push(*id),
+                    TileState::Decoding { .. } => decodes.push(*id),
+                    TileState::Ready { .. } | TileState::Backoff { .. } | TileState::Failed => {}
                 }
-                _ => None,
-            })
-            .collect();
-        let mut requeue = HashMap::with_capacity(cancelled_ids.len());
-        for id in cancelled_ids {
-            if let Some(tile) = self.entries.remove(&id) {
-                self.reserved -= tile.state.reserved_bytes();
-                requeue.insert(id, tile);
             }
         }
-        requeue
+        self.reserved -= freed;
+        if !engine.is_empty() && source == Source::Engine {
+            fx.push(TileEffect::CancelThumbnails {
+                ids: engine,
+                generation,
+            });
+        }
+        if !decodes.is_empty() {
+            fx.push(TileEffect::CancelDecodes { ids: decodes });
+        }
     }
 
     fn clear_all(&mut self, fx: &mut Vec<TileEffect>) {
-        let had_in_flight = self.entries.values().any(|t| t.state.in_flight());
-        self.entries.clear();
         self.window.clear();
         self.visible.clear();
         self.visible_count = 0;
         self.visible_bytes = 0;
-        self.reserved = 0;
         self.wake_armed = None;
-        if had_in_flight {
-            self.generation += 1;
-            if self.source == Source::Engine {
-                fx.push(TileEffect::CancelThumbnails {
-                    generation: self.generation,
-                });
+        self.reset_for_bump(fx);
+    }
+
+    /// Resolution changed (or everything cleared): every byte is stale. Drops all entries,
+    /// bumps the generation and cancels dropped fetches by id plus the pool generation.
+    /// No-ops when nothing was in flight, so an empty or settled gallery stays silent.
+    fn reset_for_bump(&mut self, fx: &mut Vec<TileEffect>) {
+        let mut dropped = Vec::new();
+        let mut had_in_flight = false;
+        for (id, tile) in self.entries.drain() {
+            if !tile.state.in_flight() {
+                continue;
             }
-            fx.push(TileEffect::DecodeGeneration(self.generation));
+            had_in_flight = true;
+            if matches!(tile.state, TileState::Requested { .. }) {
+                dropped.push(id);
+            }
         }
+        self.reserved = 0;
+        if !had_in_flight {
+            return;
+        }
+        self.generation += 1;
+        if !dropped.is_empty() && self.source == Source::Engine {
+            fx.push(TileEffect::CancelThumbnails {
+                ids: dropped,
+                generation: self.generation,
+            });
+        }
+        fx.push(TileEffect::DecodeGeneration(self.generation));
     }
 
     fn thumb_ready(&mut self, id: i64, generation: u64, jpeg: Vec<u8>, fx: &mut Vec<TileEffect>) {
@@ -666,7 +653,7 @@ impl Tiles {
         }
     }
 
-    fn admit(&mut self, now: f64, requeue: &mut HashMap<i64, Tile>, fx: &mut Vec<TileEffect>) {
+    fn admit(&mut self, now: f64, fx: &mut Vec<TileEffect>) {
         if self.cost == 0 || self.window.is_empty() {
             return;
         }
@@ -678,19 +665,14 @@ impl Tiles {
             .count();
         let mut fetch_ids = Vec::new();
         let mut created = false;
+        // Retained in-flight tiles keep their state, generation and attempt: only Absent
+        // tiles and due Backoff tiles are admitted. Tiles that do not fit stay Absent
+        // and are admitted as completions free capacity (issue #18).
         for &id in &self.window {
-            let (is_requeued, attempt) = if let Some(tile) = requeue.get(&id) {
-                let attempt = match tile.state {
-                    TileState::Requested { attempt, .. } | TileState::Decoding { attempt, .. } => attempt,
-                    _ => 0,
-                };
-                (true, attempt)
-            } else {
-                match self.entries.get(&id).map(|t| t.state) {
-                    None => (false, 0),
-                    Some(TileState::Backoff { attempt, due }) if now >= due => (false, attempt),
-                    _ => continue,
-                }
+            let attempt = match self.entries.get(&id).map(|t| t.state) {
+                None => 0,
+                Some(TileState::Backoff { attempt, due }) if now >= due => attempt,
+                _ => continue,
             };
             if self.reserved + self.cost > budget {
                 continue;
@@ -698,7 +680,6 @@ impl Tiles {
             if self.source == Source::Engine && pending_engine >= MAX_PENDING {
                 break;
             }
-            let requeued = if is_requeued { requeue.remove(&id) } else { None };
             let state = match self.source {
                 Source::Engine => {
                     pending_engine += 1;
@@ -725,10 +706,7 @@ impl Tiles {
             };
             self.reserved += self.cost;
             self.peak_bytes = self.peak_bytes.max(self.reserved);
-            if let Some(mut tile) = requeued {
-                tile.state = state;
-                self.entries.insert(id, tile);
-            } else if let Some(tile) = self.entries.get_mut(&id) {
+            if let Some(tile) = self.entries.get_mut(&id) {
                 tile.state = state;
             } else {
                 self.entries.insert(
@@ -740,16 +718,6 @@ impl Tiles {
                 );
                 created = true;
             }
-        }
-        // Keep unadmitted requeued tiles in `entries` with their preserved attempt count so a
-        // later completion resumes retrying from that attempt rather than resetting to 0.
-        for (id, mut tile) in requeue.drain() {
-            let attempt = match tile.state {
-                TileState::Requested { attempt, .. } | TileState::Decoding { attempt, .. } => attempt,
-                _ => 0,
-            };
-            tile.state = TileState::Backoff { attempt, due: now };
-            self.entries.insert(id, tile);
         }
         if !fetch_ids.is_empty() {
             fx.push(TileEffect::RequestThumbnails {
@@ -772,6 +740,23 @@ impl Tiles {
 fn pixel_cost(target_px: u32) -> usize {
     let side = target_px.max(1) as usize;
     side.saturating_mul(side).saturating_mul(4).max(1)
+}
+
+/// Ids that leave the window: outside `keep`, or still-visible `Failed` tiles cleared by a
+/// synced reload. Pure: the removal and its cancels happen in [`Tiles::remove_dropped`].
+fn ids_to_drop(
+    entries: &HashMap<i64, Tile>,
+    keep: &HashSet<i64>,
+    visible: &HashSet<i64>,
+    clear_failed: bool,
+) -> Vec<i64> {
+    entries
+        .iter()
+        .filter(|(id, tile)| {
+            !keep.contains(id) || (clear_failed && visible.contains(id) && tile.state == TileState::Failed)
+        })
+        .map(|(id, _)| *id)
+        .collect()
 }
 
 fn backoff_delay(attempt: u8) -> f64 {
@@ -798,3 +783,7 @@ fn backoff_or_fail(attempt: u8, now: f64) -> TileState {
 #[cfg(test)]
 #[path = "tiles_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tiles_cancel_tests.rs"]
+mod cancel_tests;

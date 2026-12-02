@@ -32,10 +32,14 @@ undrained notices merge into unique ids capped at 256, and `overflowed` then mea
 "re-request everything still wanted"), so request them again as earlier ones arrive. Every admitted request of the current generation ends in
 `ThumbnailReady` or `ThumbnailFailed { id, generation, message }` (fetch/decrypt error, or the
 file is no longer visible), so the UI can mark that tile and retry it.
-Higher `priority` runs first. Increment
-`generation` monotonically when the visible range changes, and use that generation
-in `RequestThumbnails`/`CancelThumbnails`. Cancellation immediately suppresses stale
-results (`drain_events` drops queued thumbnails from older generations), cancels stale network futures, and discards queued stale IDs. Eight media
+Higher `priority` runs first. The gallery keeps one `generation` for stale-answer rejection and
+passes it in `RequestThumbnails`/`CancelThumbnails`; it bumps the generation only when the decoded
+resolution changes. `CancelThumbnails { ids, generation }` aborts only the listed thumbnails (plus
+any stale-generation ones), so a `Rest` or scroll reversal never restarts visible fetches. If the
+cancel command itself hits a full queue and is dropped, the orphaned jobs still run, but their
+late answers find no tile entry and are ignored — only the dropped batch's bandwidth is wasted.
+Stale generations are suppressed at `drain_events`, and aborts cancel stale network futures and
+discard queued stale IDs. Eight media
 jobs run concurrently; CPU work is capped at two workers. Thumbnails are returned
 as decrypted JPEG bytes, never decoded pixels. The UI owns decoding and image memory.
 The 64-event queue applies media backpressure at 48 events; draining it resumes
