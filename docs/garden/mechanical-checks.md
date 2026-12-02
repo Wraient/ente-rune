@@ -121,7 +121,8 @@ visual-baselines.yml --ref <branch>`, clear the download dir and fetch the
 visual-baselines --dir /tmp/vb`, so a stale PNG from an earlier download cannot sneak
 back in), sync it exactly over `tests/visual/baselines/` (delete the directory's PNGs
 first, then copy: a renamed or removed scene must leave no stale baseline behind, since
-a baseline with no render fails the gate), and commit it in the same PR as the
+a baseline with no render fails the gate; chain it with `&&` after the download and a
+`ls /tmp/vb/*.png` check, so a failed or empty download deletes nothing), and commit it in the same PR as the
 intentional UI change. The workflow's prepare step (`visual_compare.py --prepare`, same downscale)
 keeps each baseline under 300 KB; if a new scene outgrows that, raise the downscale
 instead of committing a bigger file. Lavapipe renders are bit-identical run to run,
