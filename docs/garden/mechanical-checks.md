@@ -90,6 +90,31 @@ its database records. No persistent configuration is changed. OpenCode's install
 [config](https://opencode.ai/docs/config/) and
 [instructions](https://opencode.ai/docs/instructions/) were checked 2026-12-02.
 
+## Visual-regression gate
+
+The `linux` job renders every scene in `scripts/render_snapshots.sh` (that script is the
+scene list's single source of truth; the baselines workflow shares it) and compares each
+PNG against its golden baseline in `tests/visual/baselines/` with
+`scripts/visual_compare.py` (stdlib only): each render is box-downscaled by `--downscale`
+(10, exact integer averages; every scene size is a multiple of 10) and compared against
+its stored baseline. A pixel differs when any channel is more than `--tolerance` (8)
+out, and a scene fails past `--max-ratio` (0.001) differing pixels or on a scaled size
+change. Failures write red-highlight diffs, upload them with the renders as the
+`visual-diffs` artifact, and fail the job. The comparator's own fixtures live in
+`scripts/tests/test_visual_compare.py` (identical → pass, sub-tolerance noise → pass,
+moved block → fail with an exact red-pixel count, corrupt/missing inputs, empty
+baselines and non-divisible renders → fail closed); the `guardrails` job and
+`scripts/pre-pr.sh` run them.
+
+Baselines come from CI's lavapipe renderer, never from a local GPU: `gh workflow run
+visual-baselines.yml --ref <branch>`, download the `visual-baselines` artifact, copy it
+over `tests/visual/baselines/`, and commit it in the same PR as the intentional UI
+change. The workflow's prepare step (`visual_compare.py --prepare`, same downscale)
+keeps each baseline under 300 KB; if a new scene outgrows that, raise the downscale
+instead of committing a bigger file. Lavapipe renders are bit-identical run to run,
+and a local GPU differs only within ±2 levels (measured 2026-12-03), inside the
+tolerance — but GPUs still vary by vendor, so CI stays the source of truth.
+
 ## Fixture verification
 
 `python3 -I scripts/tests/test_mechanical.py` uses temporary Git repositories,
