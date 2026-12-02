@@ -27,7 +27,8 @@ they never relax these.
    error and empty states too; render light and dark and look at the PNGs. *(#34: footer
    links vanished after an error.)*
 8. **Finish the turn.** Never end a turn while a build or test runs; poll it to completion.
-   At most two local review passes, then push and list leftovers in the PR body.
+   Stay within the pre-PR loop's pass cap (AGENTS.md: at most 3 passes); when it is spent,
+   push and list what remains, with evidence, under **Pre-PR loop** in the PR body.
 
 ## Reviewing
 
