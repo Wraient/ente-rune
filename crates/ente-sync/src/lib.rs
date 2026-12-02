@@ -215,6 +215,11 @@ impl Events {
         if matches!(&event, Event::SyncProgress(_)) {
             queue.retain(|e| !matches!(e, Event::SyncProgress(_)));
         }
+        // The storage report belongs to the latest authentication state: at most one
+        // is queued, so a resumed session can never lose it to a full event queue.
+        if matches!(&event, Event::SessionStorage(_)) {
+            queue.retain(|e| !matches!(e, Event::SessionStorage(_)));
+        }
         // At most one overload notice is queued: one generation's notices merge, and an older
         // generation's notice is stale (generations only grow; `drain_events` drops it anyway).
         // Its ids are unique and at most `MAX_PENDING`; past that it only says `overflowed`.
@@ -262,14 +267,16 @@ impl Events {
             let is_auth = |e: &Event| matches!(e, Event::AuthChanged(_));
             // Ordinary responses (notably `Timeline`) must never evict the latest
             // authentication state: it is the only notification that login succeeded.
+            // The storage report is protected the same way: it belongs to that state.
             // An incoming auth state replaces the oldest queued one, so an auth backlog
             // stays bounded; anything else coalesces older auth states away but keeps
             // the latest, even if the queue then exceeds its bound by that one event
             // (as it already can for never-evicted media answers).
+            let is_storage = |e: &Event| matches!(e, Event::SessionStorage(_));
             let incoming_auth = is_auth(&event);
             let last_auth = queue.iter().rposition(&is_auth);
             let evict = (queue.iter().position(|e| matches!(e, Event::SyncProgress(_))))
-                .or_else(|| queue.iter().position(|e| !terminal(e) && !is_auth(e)))
+                .or_else(|| queue.iter().position(|e| !terminal(e) && !is_auth(e) && !is_storage(e)))
                 .or_else(|| {
                     queue
                         .iter()

@@ -26,6 +26,16 @@ use tokio::{
     task::{self, JoinError, JoinSet},
 };
 
+/// The UI must enter SignedIn before it receives the storage report. Kept pure so
+/// the login Complete path's contract is verified without a live accounts service.
+fn login_completion_events(auth: AuthState, storage: Option<crate::CredentialStorage>) -> Vec<Event> {
+    let mut events = vec![Event::AuthChanged(auth)];
+    if let Some(storage) = storage {
+        events.push(Event::SessionStorage(storage));
+    }
+    events
+}
+
 type Effect = EngineEffect<Arc<Client>>;
 
 struct Completed {
@@ -188,16 +198,16 @@ impl Runner {
         }
         let loaded = {
             let vault = self.vault.clone();
-            tokio::task::spawn_blocking(move || vault.load()).await?
+            tokio::task::spawn_blocking(move || vault.load_with_backend()).await?
         };
         let mut session = match loaded {
-            Ok(s) => s.map(Arc::new),
+            Ok(s) => s.map(|(client, backend)| (Arc::new(client), backend)),
             Err(e) => {
                 self.events.error(Operation::Resume, e);
                 None
             }
         };
-        if let Some(s) = &session {
+        if let Some((s, _)) = &session {
             let owner = replica_owner(&self.config.endpoint, s.user_id);
             match claim_replica(&self.store, &self.config.cache_dir, &owner) {
                 Ok(_) => {
@@ -211,14 +221,20 @@ impl Runner {
                 }
             }
         }
-        if let Some(s) = session {
+        if let Some((s, backend)) = session {
             self.auth = AuthState::SignedIn {
                 user_id: s.user_id,
                 resumed: true,
             };
             self.apply(EngineEvent::SignedIn(s)).await;
+            self.events.push(Event::AuthChanged(self.auth.clone()));
+            // reason: the UI leaves `Booting` on `AuthChanged` and records the storage
+            // backend from this event; the reverse order would be dropped while the UI
+            // still shows the boot screen.
+            self.events.push(Event::SessionStorage(backend));
+        } else {
+            self.events.push(Event::AuthChanged(self.auth.clone()));
         }
-        self.events.push(Event::AuthChanged(self.auth.clone()));
         Ok(())
     }
 
@@ -301,6 +317,10 @@ impl Runner {
                 return Ok(());
             }
         };
+        // `SessionStorage` is reported only for a completed login, and only after
+        // the matching `AuthChanged(SignedIn)`: the UI leaves its login screen on
+        // `AuthChanged` and records the backend from this event.
+        let mut storage = None;
         let next = match step {
             LoginStep::Password => AuthState::Password,
             LoginStep::EmailCode => AuthState::EmailCode,
@@ -321,7 +341,7 @@ impl Runner {
                     Err(e) => Err(e.context("clear previous account data")),
                 };
                 match saved {
-                    Ok((s, storage)) => {
+                    Ok((s, saved_storage)) => {
                         let id = s.user_id;
                         // Unrecorded owners are wiped on the next start.
                         let owner = replica_owner(&self.config.endpoint, id);
@@ -332,7 +352,7 @@ impl Runner {
                             self.events.error(Operation::Cache, e);
                         }
                         self.apply(EngineEvent::SignedIn(Arc::new(s))).await;
-                        self.events.push(Event::SessionStorage(storage));
+                        storage = Some(saved_storage);
                         AuthState::SignedIn {
                             user_id: id,
                             resumed: false,
@@ -351,7 +371,9 @@ impl Runner {
             }
             next => auth::step(&self.auth, AuthEvent::Challenge(next)).0,
         };
-        self.events.push(Event::AuthChanged(self.auth.clone()));
+        for event in login_completion_events(self.auth.clone(), storage) {
+            self.events.push(event);
+        }
         Ok(())
     }
 

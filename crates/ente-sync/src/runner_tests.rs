@@ -1,4 +1,5 @@
 use super::*;
+use crate::CredentialStorage;
 use crate::session::test_vault_with_session;
 use crate::tests::replica_with_file;
 use anyhow::Context;
@@ -56,6 +57,53 @@ fn drain(runner: &Runner) -> Vec<Event> {
     lock(&runner.events.queue).drain(..).collect()
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn resume_reports_storage_after_sign_in() -> Result<()> {
+    // reason: the UI leaves `Booting` on `AuthChanged` and records the storage backend
+    // from the event that follows; the reverse order would be dropped on the boot
+    // screen, leaving the new session without its storage status.
+    let dir = tempfile::tempdir()?;
+    let config = Config {
+        endpoint: ORIGIN.into(),
+        data_dir: dir.path().join("data"),
+        cache_dir: dir.path().join("cache"),
+        thumbnail_cache_bytes: 1 << 20,
+        plaintext_session_fallback: true,
+    };
+    crate::session::private_dir(&config.data_dir)?;
+    crate::session::private_dir(&config.cache_dir)?;
+    let vault = Arc::new(test_vault_with_session(&config.data_dir, ORIGIN, 7)?);
+    let events = Events {
+        queue: Arc::new(Mutex::new(VecDeque::new())),
+        waker: Arc::new(|| ()),
+        drained: Arc::new(tokio::sync::Notify::new()),
+    };
+    let mut runner = Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)))?;
+    runner.resume().await?;
+    assert!(matches!(
+        runner.auth,
+        AuthState::SignedIn {
+            user_id: 7,
+            resumed: true
+        }
+    ));
+    let drained = drain(&runner);
+    let kinds: Vec<&str> = drained
+        .iter()
+        .map(|e| match e {
+            Event::AuthChanged(_) => "auth",
+            Event::SessionStorage(_) => "storage",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(kinds, ["auth", "storage"]);
+    assert!(matches!(
+        drained[1],
+        Event::SessionStorage(CredentialStorage::PlaintextFile)
+    ));
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn sign_out_that_cannot_be_recorded_changes_nothing_and_can_be_retried() -> Result<()> {
@@ -80,7 +128,15 @@ async fn sign_out_that_cannot_be_recorded_changes_nothing_and_can_be_retried() -
         "{events:?}"
     );
     // Nothing was half-cleaned: credentials, replica and cache are intact.
-    assert_eq!(runner.vault.load()?.context("credentials removed")?.user_id, 7);
+    assert_eq!(
+        runner
+            .vault
+            .load_with_backend()?
+            .context("credentials removed")?
+            .0
+            .user_id,
+        7
+    );
     assert_eq!(lock(&runner.store).counts()?.files, 1);
     assert!(thumb.exists());
     // The session is kept so that the retry can revoke it.
@@ -91,7 +147,7 @@ async fn sign_out_that_cannot_be_recorded_changes_nothing_and_can_be_retried() -
     // The retry (here without revocation, which needs the network) completes the logout.
     runner.sign_out(None).await;
     assert_eq!(runner.auth, AuthState::SignedOut);
-    assert!(runner.vault.load()?.is_none());
+    assert!(runner.vault.load_with_backend()?.is_none());
     assert_eq!(lock(&runner.store).counts()?.files, 0);
     assert!(!thumb.exists());
     Ok(())
@@ -116,7 +172,7 @@ async fn sign_out_stays_retryable_until_decrypted_cache_is_removed() -> Result<(
         runner.vault.signed_out(),
         "sign-out record removed before cleanup finished"
     );
-    assert!(runner.vault.load()?.is_none());
+    assert!(runner.vault.load_with_backend()?.is_none());
     runner.sign_out(None).await;
     assert_eq!(runner.auth, AuthState::SignedOut);
     assert!(!owner.exists());
@@ -218,4 +274,28 @@ async fn failed_thumbnail_reports_its_id_and_generation() -> Result<()> {
         "{events:?}"
     );
     Ok(())
+}
+
+#[test]
+fn login_reports_storage_after_sign_in_without_network() {
+    for storage in [
+        crate::CredentialStorage::Keyring,
+        crate::CredentialStorage::PlaintextFile,
+        crate::CredentialStorage::MemoryOnly,
+    ] {
+        let events = login_completion_events(
+            AuthState::SignedIn {
+                user_id: 7,
+                resumed: false,
+            },
+            Some(storage),
+        );
+        assert!(
+            matches!(events.as_slice(), [Event::AuthChanged(AuthState::SignedIn { user_id: 7, resumed: false }), Event::SessionStorage(s)] if *s == storage)
+        );
+    }
+    assert!(matches!(
+        login_completion_events(AuthState::SignedOut, None).as_slice(),
+        [Event::AuthChanged(AuthState::SignedOut)]
+    ));
 }
