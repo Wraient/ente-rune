@@ -4,6 +4,7 @@
 use super::support::*;
 use super::*;
 use crate::Viewport;
+use crate::open::WakeTracker;
 use crate::slots::{FetchFailure, SlotState};
 
 #[test]
@@ -187,6 +188,113 @@ fn moving_to_a_backed_off_slide_preempts_the_in_flight_neighbour() {
     assert!(
         fx.iter()
             .any(|e| matches!(e, ViewerEffect::FetchFullFile { file_id: 1, .. }))
+    );
+}
+
+#[test]
+fn due_retry_behind_a_retained_decode_goes_silent_until_it_answers() {
+    // A is Ready, B fails into Backoff, C's fetch completes; selecting B while
+    // C still decodes must not loop the timer. The due retry arms nothing
+    // while the retained decode blocks the fetch (re-arming its past due on
+    // every Wake is a busy loop on the UI thread); the decode's answer admits
+    // B instead.
+    let (mut state, fx) = opened(3, 0);
+    let a0 = fetch_attempt(&fx, 0);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchReady {
+            file_id: 0,
+            attempt: a0,
+            source: ready_source(0),
+        },
+    );
+    let decode_a = decode_attempt(&fx, 0);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::Decoded {
+            file_id: 0,
+            attempt: decode_a,
+            result: Ok(fixture_image(64, 64)),
+        },
+    );
+    // B admits next and fails into Backoff; the same step admits C behind it,
+    // so B's retry parks without arming (the neighbour rule).
+    let b0 = fetch_attempt(&fx, 1);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchFailed {
+            file_id: 1,
+            attempt: b0,
+            failure: FetchFailure::Transient("b".into()),
+        },
+    );
+    let due_b = match slot_state(&state, 1) {
+        SlotState::Backoff { due, .. } => due,
+        other => panic!("B must back off, got {other:?}"),
+    };
+    assert!((due_b - 0.05).abs() < 1e-9, "B backs off to 0.05, got {due_b}");
+    let c0 = fetch_attempt(&fx, 2);
+    assert!(
+        fx.iter().all(|e| !matches!(e, ViewerEffect::WakeAt { .. })),
+        "B parks behind C's fresh fetch: {fx:?}"
+    );
+    // C's fetch completes: C decodes, and B's timer is cancelled behind it.
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchReady {
+            file_id: 2,
+            attempt: c0,
+            source: ready_source(2),
+        },
+    );
+    let decode_c = decode_attempt(&fx, 2);
+    assert!(matches!(slot_state(&state, 2), SlotState::Decoding { .. }));
+    assert_eq!(open_state(&state).next_wake(), None);
+    // Selecting B while C still decodes arms nothing: the retry is blocked by
+    // the retained decode, so there is no actionable due to arm. (Before the
+    // fix this armed B's past-due retry, and every live Wake past the due
+    // cleared the timer and re-armed it under a fresh id — a busy loop.)
+    let fx = step(&mut state, 0.0, ViewerEvent::Next);
+    assert_eq!(open_state(&state).index, 1);
+    assert!(matches!(slot_state(&state, 2), SlotState::Decoding { .. }));
+    assert!(
+        matches!(open_state(&state).wake, WakeTracker::Unarmed),
+        "blocked retry must leave the timer disarmed"
+    );
+    assert!(
+        fx.iter().all(|e| !matches!(e, ViewerEffect::WakeAt { .. })),
+        "blocked retry must not arm behind a live decode: {fx:?}"
+    );
+    assert!(
+        fx.iter().all(|e| !matches!(e, ViewerEffect::FetchFullFile { .. })),
+        "no fetch admits while the decode flies: {fx:?}"
+    );
+    assert_eq!(open_state(&state).next_wake(), None);
+    // Past the due, every Wake stays silent while C decodes: nothing is
+    // armed, so each delivery is a stale no-op — no re-arm churn, no fetch.
+    for at in [due_b + 0.001, due_b + 0.002, due_b + 0.003] {
+        let fx = step(&mut state, at, ViewerEvent::Wake { timer: 999 });
+        assert!(fx.is_empty(), "wake at {at} must stay silent: {fx:?}");
+    }
+    assert_eq!(open_state(&state).next_wake(), None);
+    // C answers past B's due: B's retry proceeds at once.
+    let fx = step(
+        &mut state,
+        due_b + 0.004,
+        ViewerEvent::Decoded {
+            file_id: 2,
+            attempt: decode_c,
+            result: Ok(fixture_image(64, 64)),
+        },
+    );
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, ViewerEffect::FetchFullFile { file_id: 1, .. })),
+        "C's answer must admit B's due retry: {fx:?}"
     );
 }
 

@@ -175,6 +175,7 @@ fn oracle_reserved(open: &OpenViewer) -> usize {
 
 fn check_invariants(
     state: &ViewerState,
+    now: f64,
     items: &[ViewerItem],
     fx: &[ViewerEffect],
     out_fetch: &HashMap<u64, i64>,
@@ -226,6 +227,25 @@ fn check_invariants(
                 .sum();
             assert!(*max_bytes <= 134_217_728);
             assert!(others + max_bytes <= 150_994_944);
+        }
+    }
+    // I9: drive to silence — a WakeAt armed for a deadline at or behind now
+    // must be actionable. A backoff retry the retained decode blocks can never
+    // admit on its Wake (the serial guard defers the fetch until the decode
+    // answers), so arming it re-arms every delivery into a busy timer loop.
+    // The fullscreen hide is exempt: it acts on the controls, not the lane.
+    for effect in fx {
+        if let ViewerEffect::WakeAt { deadline, .. } = effect
+            && *deadline <= now
+            && !open
+                .controls
+                .hide_deadline()
+                .is_some_and(|hide| (hide - deadline).abs() < 1e-9)
+        {
+            assert!(
+                !open.slots.iter().any(|s| matches!(s.state, SlotState::Decoding { .. })),
+                "past-due WakeAt at {deadline} (now {now}) while a decode blocks admission"
+            );
         }
     }
     // I4: hard budget — Ready-time growth evicts non-current slots first, so the
@@ -596,7 +616,7 @@ fn run_seed(seed: u64) {
                 "seed {seed} step {step_no}: close leaked work: {fx:?}"
             );
         }
-        check_invariants(&state, &items, &fx, &out_fetch, &out_decode, &host_timer);
+        check_invariants(&state, now, &items, &fx, &out_fetch, &out_decode, &host_timer);
         // The rejection outcome the probe above captured: below the cap the
         // slot backs off with exactly the next count; at the cap it fails
         // retryable. A regression that permanently failed the slide on its
@@ -711,7 +731,7 @@ fn run_seed(seed: u64) {
                 );
                 assert_eq!(state.reserved_bytes(), before_decode, "stale decode moved bytes");
             }
-            check_invariants(&state, &items, &fx, &out_fetch, &out_decode, &host_timer);
+            check_invariants(&state, now, &items, &fx, &out_fetch, &out_decode, &host_timer);
         }
     }
 }

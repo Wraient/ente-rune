@@ -189,12 +189,17 @@ impl OpenViewer {
 
     pub fn next_wake(&self) -> Option<f64> {
         // Only actionable dues arm the timer, mirroring `reconcile_and_admit`'s
-        // gates. The current slide's retry always counts: at its due the Wake
-        // preempts any in-flight neighbour and admits it, so dropping that due
-        // would strand the retry behind unrelated work. Neighbours count only
-        // with nothing in flight, a non-backing-off current, and room left in
-        // the budget; otherwise an unactionable due would arm a wake that fires
-        // at once, starving the fullscreen hide or looping on re-arm.
+        // gates. The current slide's retry counts while the serial lane is free
+        // or holds a preemptible fetch: at its due the Wake cancels that fetch
+        // and admits the visible slide, so dropping that due would strand the
+        // retry behind unrelated work. A retained neighbour decode is
+        // non-cancelable, and the serial guard defers the new fetch until it
+        // answers — arming the current retry behind it re-arms every Wake into
+        // a busy loop, so that due stays silent and the decode's completion
+        // re-runs admission instead. Neighbours count only with nothing in
+        // flight, a non-backing-off current, and room left in the budget;
+        // otherwise an unactionable due would arm a wake that fires at once,
+        // starving the fullscreen hide or looping on re-arm.
         let current_id = self.current_item().id;
         let current_backs_off = self
             .current_slot()
@@ -208,9 +213,14 @@ impl OpenViewer {
                 _ => None,
             })
             .filter(|(id, _)| {
-                // The current slide's retry always counts: eviction makes room for it.
+                // The current slide's retry preempts an in-flight fetch
+                // (eviction makes room for it), but a live decode is retained,
+                // not cancelled: the serial guard defers the fetch until the
+                // decode answers, so the retry counts only with no decode in
+                // flight. Arming it behind a decode would re-arm its past due
+                // on every Wake — a busy timer loop on the UI thread.
                 if *id == current_id {
-                    return true;
+                    return !self.slots.iter().any(|s| matches!(s.state, SlotState::Decoding { .. }));
                 }
                 if flying || current_backs_off {
                     return false;
