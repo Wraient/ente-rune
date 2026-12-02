@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod auth_esc_tests;
 mod bench;
 mod chrome;
 pub mod options;
@@ -16,13 +18,14 @@ mod report;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ente_feature_auth::{AuthState, EmailField, LoginView};
 use ente_feature_gallery::Gallery;
 use ente_feature_gallery::calendar_clock::{self, MidnightEffect, MidnightEvent, MidnightState};
 use ente_feature_gallery::dates::Calendar;
 use ente_feature_gallery::machine::GalleryEvent;
 use ente_feature_gallery::scrubber::Overlays;
-use ente_ui::tokens::{Palette, radius, space, type_};
-use rune::{App, AppSpec, Cx, El, PowerEvent, Tx, col, row, text};
+use ente_ui::tokens::{Palette, auth::AuthPalette, radius, space, type_};
+use rune::{App, AppSpec, Cx, El, KeyEvent, PowerEvent, Tx, col, row, text};
 
 use options::Options;
 use report::Report;
@@ -79,9 +82,19 @@ impl Section {
 
 type Now = Arc<dyn Fn() -> jiff::Timestamp + Send + Sync>;
 
+/// Which top-level UI fills the window: the gallery shell or the auth card.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Root {
+    #[default]
+    Main,
+    Auth,
+}
+
 pub struct State {
     pub section: Section,
+    pub root: Root,
     pub gallery: Gallery,
+    pub auth: LoginView,
     report: Report,
     midnight: MidnightState,
     now: Now,
@@ -91,7 +104,9 @@ impl State {
     fn new(gallery: Gallery, report: Report, midnight: MidnightState, now: Now) -> Self {
         Self {
             section: Section::Photos,
+            root: Root::Main,
             gallery,
+            auth: LoginView::default(),
             report,
             midnight,
             now,
@@ -142,6 +157,18 @@ pub fn spec() -> AppSpec<State> {
                 s.midnight = MidnightState::Fixed;
             }),
             ("settings", |s| s.section = Section::Settings),
+            ("auth-booting", |s| {
+                s.root = Root::Auth;
+                s.auth = LoginView::default();
+            }),
+            ("auth-shell", |s| {
+                // Non-booting card: two-column with the brand panel at 1024+,
+                // padded single column below (same `view` wide switch). The
+                // placeholder stands in until the email/code screens land in
+                // PR B.
+                s.root = Root::Auth;
+                s.auth = LoginView::new(AuthState::Email(EmailField::empty()));
+            }),
         ],
         setup: Some(|s, waker| {
             s.gallery.start(&waker);
@@ -153,8 +180,22 @@ pub fn spec() -> AppSpec<State> {
             s.report.observe(&s.gallery);
             changed
         }),
+        on_key: Some(auth_esc),
         ..AppSpec::new("Ente Photos", space::WINDOW, State::default, view)
     }
+}
+
+/// `Esc` while the auth tree shows and nothing inside it has focus. The card's
+/// `on_key_preview` (`features/ente-feature-auth/src/screen.rs`) only runs for
+/// a focused subtree, so unfocused screens would swallow it; Rune routes keys
+/// no focused handler consumed here, and every key while nothing has focus
+/// (rune rev `45e2375`, `crates/rune/src/runtime/input/keys.rs` `route_key`),
+/// so this never double-fires with the preview.
+fn auth_esc(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.root == Root::Auth {
+        return ente_feature_auth::screen::esc_unfocused(&mut s.auth, ev, tx);
+    }
+    false
 }
 
 /// Execute the gallery calendar-clock effects through Rune. The feature owns the date and
@@ -216,9 +257,14 @@ fn configure_app(app: App<State>, settle: Duration) -> App<State> {
         s.gallery.rest();
         false
     })
-    .settle_ready(settle, |s| {
-        (s.section != Section::Photos || s.gallery.settled()) && !s.report.is_sampling()
-    })
+    .settle_ready(settle, ready)
+}
+
+/// Snapshot/bench readiness: the gallery must be laid out and settled while it
+/// shows, but the auth tree builds no gallery, so an auth scene with a nonempty
+/// fixture is ready once sampling ends instead of waiting out the settle limit.
+fn ready(s: &State) -> bool {
+    (s.root == Root::Auth || s.section != Section::Photos || s.gallery.settled()) && !s.report.is_sampling()
 }
 
 pub fn run() {
@@ -269,6 +315,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
     let p = Palette::for_dark(dark);
     cx.help_look(chrome::help_look(dark, &p));
+    if s.root == Root::Auth {
+        // The auth tree's own root carries the width; the main shell's `root` key
+        // does not exist while it shows.
+        let px = cx.layout_with("auth-root", |r| r[2]).unwrap_or(space::WINDOW.0);
+        let ap = AuthPalette::for_dark(dark);
+        return ente_feature_auth::screen::view(
+            &s.auth,
+            &ap,
+            |s: &mut State| &mut s.auth,
+            px >= ente_ui::tokens::auth::space::TWO_COLUMN_MIN,
+        );
+    }
     let width = cx.layout_with("root", |r| Width::of(r[2])).unwrap_or(Width::Wide);
     col()
         .key("root")
@@ -476,6 +534,106 @@ mod tests {
         assert!(rt.find("gallery-sync-error").is_some());
         assert!(rt.find("gallery-sync-retry").is_some());
         assert!(rt.find(ente_feature_gallery::view::VIEWPORT).is_some());
+    }
+
+    #[test]
+    fn escape_without_focus_on_email_code_returns_to_email() {
+        // `Esc` on an unfocused auth screen must still trigger `Back`: the
+        // card's `on_key_preview` only runs while a descendant has focus, and
+        // the `EmailCode` placeholder has no focusable control.
+        use ente_feature_auth::{AuthState, FlowPurpose, ResendPhase};
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = app(&Options {
+            rune: vec![
+                "--scene".into(),
+                "auth-booting".into(),
+                "--snap".into(),
+                "out.png".into(),
+            ],
+            ..Options::default()
+        })
+        .headless_runtime(space::WINDOW, env);
+        rt.state.root = Root::Auth;
+        rt.state.auth = LoginView::new(AuthState::EmailCode {
+            email: "user@example.com".into(),
+            purpose: FlowPurpose::Login,
+            resend: ResendPhase::Ready,
+            wrong: 0,
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        match rt.state.auth.auth() {
+            AuthState::Email(field) => assert_eq!(field.text, "user@example.com"),
+            other => panic!("Escape on EmailCode must return to Email, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn auth_booting_shows_splash_without_card() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = app(&Options {
+            rune: vec![
+                "--scene".into(),
+                "auth-booting".into(),
+                "--snap".into(),
+                "out.png".into(),
+            ],
+            ..Options::default()
+        })
+        .headless_runtime(space::WINDOW, env);
+        let (_, apply_scene) = spec()
+            .scenes
+            .iter()
+            .find(|(name, _)| *name == "auth-booting")
+            .expect("auth-booting scene");
+        apply_scene(&mut rt.state);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        // Anti-flash: the splash is the page, never the card (`docs/design/auth.md` §2).
+        assert!(rt.find("auth-splash").is_some());
+        assert!(rt.find("auth-card").is_none());
+    }
+
+    #[test]
+    fn auth_root_is_ready_without_a_gallery_layout() {
+        // A nonempty fixture never measures a timeline layout under the auth tree,
+        // so readiness must not wait for it (local CodeRabbit pre-pr finding).
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = app(&Options {
+            fixture: Some(300),
+            rune: vec![
+                "--scene".into(),
+                "auth-booting".into(),
+                "--snap".into(),
+                "out.png".into(),
+            ],
+            ..Options::default()
+        })
+        .headless_runtime(space::WINDOW, env);
+        let (_, apply_scene) = spec()
+            .scenes
+            .iter()
+            .find(|(name, _)| *name == "auth-booting")
+            .expect("auth-booting scene");
+        apply_scene(&mut rt.state);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.gallery.settled(), "the auth tree builds no gallery layout");
+        assert!(ready(&rt.state));
     }
 
     #[test]

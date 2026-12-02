@@ -13,6 +13,8 @@
 //!   (AGPL-3.0).
 //! - Empty-library buttons: Hugeicons `ImageAdd02Icon` (MIT) and MUI `FileDownloadOutlined` (MIT),
 //!   as GalleryEmptyState.tsx draws them.
+//! - Login screens: Hugeicons `ViewIcon`, `ViewOffSlashIcon`, `AlertCircleIcon` and `Tick02Icon`
+//!   (MIT), as the auth `TextField.tsx`, `Message.tsx` and `AuthPageShell.tsx` draw them.
 
 use rune::Icon;
 
@@ -109,4 +111,31 @@ pub static IMAGE_ADD: Icon = hugeicon(
 pub static DOWNLOAD: Icon = hugeicon(
     "ente-download",
     r#"<path d="M18 15v3H6v-3H4v3c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2v-3zm-1-4-1.41-1.41L13 12.17V4h-2v8.17L8.41 9.59 7 11l5 5z" fill="currentColor"/>"#,
+);
+
+/// Hugeicons `ViewIcon`: the password field's show toggle, drawn at `strokeWidth={2}` as
+/// `TextField.tsx:155-163` draws it.
+pub static EYE: Icon = hugeicon(
+    "ente-eye",
+    r#"<path d="M21.544 11.045C21.848 11.4713 22 11.6845 22 12C22 12.3155 21.848 12.5287 21.544 12.955C20.1779 14.8706 16.6892 19 12 19C7.31078 19 3.8221 14.8706 2.45604 12.955C2.15201 12.5287 2 12.3155 2 12C2 11.6845 2.15201 11.4713 2.45604 11.045C3.8221 9.12944 7.31078 5 12 5C16.6892 5 20.1779 9.12944 21.544 11.045Z" stroke="currentColor" stroke-width="2" fill="none"/><path d="M15 12C15 10.3431 13.6569 9 12 9C10.3431 9 9 10.3431 9 12C9 13.6569 10.3431 15 12 15C13.6569 15 15 13.6569 15 12Z" stroke="currentColor" stroke-width="2" fill="none"/>"#,
+);
+
+/// Hugeicons `ViewOffSlashIcon`: the password field's hide toggle, at `strokeWidth={2}`.
+pub static EYE_OFF: Icon = hugeicon(
+    "ente-eye-off",
+    r#"<path d="M19.439 15.439C20.3636 14.5212 21.0775 13.6091 21.544 12.955C21.848 12.5287 22 12.3155 22 12C22 11.6845 21.848 11.4713 21.544 11.045C20.1779 9.12944 16.6892 5 12 5C11.0922 5 10.2294 5.15476 9.41827 5.41827M6.74742 6.74742C4.73118 8.1072 3.24215 9.94266 2.45604 11.045C2.15201 11.4713 2 11.6845 2 12C2 12.3155 2.15201 12.5287 2.45604 12.955C3.8221 14.8706 7.31078 19 12 19C13.9908 19 15.7651 18.2557 17.2526 17.2526" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" fill="none"/><path d="M9.85786 10C9.32783 10.53 9 11.2623 9 12.0711C9 13.6887 10.3113 15 11.9289 15C12.7377 15 13.47 14.6722 14 14.1421" stroke="currentColor" stroke-linecap="round" stroke-width="2" fill="none"/><path d="M3 3L21 21" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" fill="none"/>"#,
+);
+
+/// Hugeicons `AlertCircleIcon`: inline error messages, at `strokeWidth={2}` as
+/// `Message.tsx:50-55` draws them.
+pub static ALERT_CIRCLE: Icon = hugeicon(
+    "ente-alert-circle",
+    r#"<circle cx="12" cy="12" r="10" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" fill="none"/><path d="M12 8V12" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" fill="none"/><path d="M12.125 15.75H12M12.25 15.75C12.25 15.8881 12.1381 16 12 16C11.8619 16 11.75 15.8881 11.75 15.75C11.75 15.6119 11.8619 15.5 12 15.5C12.1381 15.5 12.25 15.6119 12.25 15.75Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" fill="none"/>"#,
+);
+
+/// Hugeicons `Tick02Icon`: the brand panel's bullets, at `strokeWidth={3}` as
+/// `AuthPageShell.tsx:176-183` draws them.
+pub static CHECK: Icon = hugeicon(
+    "ente-check",
+    r#"<path d="M5 14L8.5 17.5L19 6.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="3" fill="none"/>"#,
 );
