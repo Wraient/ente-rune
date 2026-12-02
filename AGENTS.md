@@ -97,7 +97,9 @@ login and session, sync and retry, thumbnail loading, viewer, dialogs, focus, qu
 ## Pre-PR loop (every agent, every push)
 
 Bots and reviewers must find nothing new. Run this loop *before* opening or pushing a PR, until a
-full pass changes nothing (at most 3 passes, then report what remains):
+full pass changes nothing (at most 3 passes, then report what remains). Implementers and reviewers
+also follow [docs/garden/agent-protocols.md](docs/garden/agent-protocols.md): prove every fix,
+scan for regressions, mutation-verify claimed test pins.
 
 1. `scripts/pre-pr.sh`: guardrails, fmt, clippy, tests, a stress re-run of the touched crates' tests
    (flake detector), and a local CodeRabbit review gated at `major` when the CLI is signed in. Fix
