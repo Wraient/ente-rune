@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod decode;
+pub mod full;
 mod manual;
 mod pool;
 pub mod synthetic;

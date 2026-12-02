@@ -82,6 +82,7 @@ pub(crate) struct Runner {
     sync: JoinSet<()>,
     sync_attempts: HashMap<task::Id, u64>,
     gate: media::CacheGate,
+    viewer: crate::viewer::ViewerRunner,
 }
 
 pub(crate) async fn run(
@@ -173,6 +174,7 @@ impl Runner {
             config,
             store,
             vault,
+            viewer: crate::viewer::ViewerRunner::new(events.clone(), Arc::new(TokioClock))?,
             events,
             generation,
             client,
@@ -264,6 +266,15 @@ impl Runner {
     async fn command(&mut self, command: Command) -> Result<()> {
         let current = self.generation.load(Ordering::Acquire);
         match command {
+            Command::Viewer(command) => {
+                let session = self.scheduler.session().cloned();
+                let cache = match &session {
+                    Some(s) => self.cache_of(s.user_id)?,
+                    None => self.config.cache_dir.clone(),
+                };
+                self.viewer
+                    .command(command, session, self.store.clone(), cache, self.worker_generation);
+            }
             Command::Auth {
                 ticket,
                 deadline,
@@ -635,6 +646,7 @@ impl Runner {
     /// All work has stopped. A durable record is written first, so an interrupted or failed
     /// logout is finished at the next start instead of resuming the session.
     async fn sign_out(&mut self, mut session: Option<Arc<Client>>) {
+        self.viewer.close();
         let displaced = self.auth_job.as_ref().map(|job| job.fence.ticket);
         if !self.retire_auth().await
             && let Some(job) = self.auth_job.take()
@@ -725,6 +737,7 @@ impl Runner {
     }
 
     async fn teardown(&mut self) {
+        self.viewer.close();
         // Stop ends the consumer's generation, unlike logout. Drop its replies;
         // Engine's runtime drop awaits entered saves before releasing profile locks.
         // A replacement consumer reconciles their durable state through resume.

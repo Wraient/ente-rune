@@ -319,3 +319,182 @@ fn login_reports_storage_after_sign_in_without_network() -> Result<()> {
     }
     Ok(())
 }
+
+/// Real production command -> streaming HTTP/decryption -> lease -> native decode.
+/// Both HTTP endpoints are a loopback mock; this never contacts an Ente account.
+#[tokio::test(flavor = "current_thread")]
+async fn viewer_engine_command_fetches_with_progress_then_decodes_the_leased_file() -> Result<()> {
+    use crate::{
+        ViewerAnswer, ViewerTicket,
+        viewer::{DecodeSource, ViewerCommand},
+    };
+    use ente_core::{
+        b64,
+        crypto::{blob, secretbox},
+    };
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir()?;
+    let mut runner = signed_in_runner(dir.path())?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let master = Key::generate();
+    let collection_key = Key::generate();
+    let file_key = Key::generate();
+    let ck = secretbox::encrypt(collection_key.as_bytes(), &master);
+    let fk = secretbox::encrypt(file_key.as_bytes(), &collection_key);
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(8, 6).write_to(&mut png, image::ImageFormat::Png)?;
+    let encrypted = blob::encrypt(&png.into_inner(), &file_key)?;
+    let collection = serde_json::json!({ "id":1,"owner":{"id":7},"encryptedKey":b64::encode(&ck.encrypted_data),"keyDecryptionNonce":b64::encode(ck.nonce.as_bytes()),"name":"Album","type":"album","updationTime":1 });
+    let remote = serde_json::json!({"id":33,"ownerID":7,"collectionID":1,"encryptedKey":b64::encode(&fk.encrypted_data),"keyDecryptionNonce":b64::encode(fk.nonce.as_bytes()),"file":{"decryptionHeader":b64::encode(encrypted.decryption_header.as_bytes()),"objectKey":"full"},"metadata":{"decryptionHeader":"","encryptedData":""},"isDeleted":false,"updationTime":1 });
+    let mut store = replica_with_file(33)?;
+    store.apply_collections(
+        &[(
+            1,
+            Some(ente_store::Collection {
+                id: 1,
+                name: "Album".into(),
+                kind: "album".into(),
+                visibility: "visible".into(),
+                remote_json: collection.to_string(),
+            }),
+        )],
+        &[],
+        2,
+    )?;
+    let file = store.timeline(1, 0)?.remove(0);
+    store.apply_files(
+        1,
+        &[ente_store::FileChange {
+            id: 33,
+            file: Some(file),
+            remote_json: remote.to_string(),
+        }],
+        &[],
+        2,
+    )?;
+    runner.store = Arc::new(Mutex::new(store));
+    let client = Arc::new(Client {
+        session: Session::new(
+            ApiConfig::new(origin.clone()),
+            7,
+            master,
+            Key::generate(),
+            SecretKey::try_from_slice(&[4; 32])?,
+        )?,
+        thumbnails: Api::new(Http::new()?, ApiConfig::new(origin.clone())),
+        production: false,
+    });
+    runner.scheduler = Scheduler::new(Some(client));
+    let (release, blocked) = std::sync::mpsc::sync_channel(0);
+    let during = Arc::new(tokio::sync::Notify::new());
+    let entered = during.clone();
+    let server = std::thread::Builder::new()
+        .name("viewer-loopback".into())
+        .spawn(move || -> Result<()> {
+            // Watchdogs bound EOF/read failures; the gate, rather than elapsed time,
+            // synchronizes the actual downloading step against the dispatcher.
+            for body in [
+                serde_json::json!({"url":format!("{origin}/blob")})
+                    .to_string()
+                    .into_bytes(),
+                encrypted.encrypted_data,
+            ] {
+                let (mut stream, _) = listener.accept()?;
+                stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+                let mut request = vec![];
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte)?;
+                    request.push(byte[0]);
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )?;
+                let split = body.len() / 2;
+                stream.write_all(&body[..split])?;
+                if request.starts_with(b"GET /blob ") {
+                    entered.notify_one();
+                    blocked.recv_timeout(Duration::from_secs(10))?;
+                }
+                stream.write_all(&body[split..])?;
+            }
+            Ok(())
+        })?;
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let w = wake.clone();
+    runner.events.waker = Arc::new(move || w.notify_one());
+    runner.viewer = crate::viewer::ViewerRunner::new(runner.events.clone(), Arc::new(TokioClock))?;
+    let ticket = ViewerTicket {
+        generation: 1,
+        attempt: 1,
+        file_id: 33,
+    };
+    runner
+        .command(Command::Viewer(ViewerCommand::Fetch {
+            ticket,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+        }))
+        .await?;
+    tokio::time::timeout(Duration::from_secs(10), during.notified()).await?;
+    // Dispatcher remains usable DURING the streamed fetch, and progress is real.
+    runner.command(Command::LoadTimeline { limit: 1, offset: 0 }).await?;
+    let before = drain(&runner);
+    assert!(
+        before
+            .iter()
+            .any(|e| matches!(e, Event::Timeline(files) if files.len() == 1))
+    );
+    release.send(())?;
+    async fn reply(runner: &Runner, wake: &tokio::sync::Notify) -> crate::ViewerReply {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let notified = wake.notified();
+                let index = {
+                    lock(&runner.events.queue)
+                        .iter()
+                        .position(|e| matches!(e, Event::Viewer(_)))
+                };
+                if let Some(i) = index {
+                    let Some(Event::Viewer(reply)) = lock(&runner.events.queue).remove(i) else {
+                        unreachable!()
+                    };
+                    return reply;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+    let answer = reply(&runner, &wake).await.take().context("retired")?;
+    let ViewerAnswer::Fetched(file) = answer else {
+        anyhow::bail!("fetch failed: {answer:?}")
+    };
+    assert!(
+        drain(&runner)
+            .iter()
+            .any(|e| matches!(e, Event::ViewerProgress { ticket: t, .. } if *t == ticket))
+    );
+    let path = file.path().to_owned();
+    assert!(path.exists());
+    runner
+        .command(Command::Viewer(ViewerCommand::Decode {
+            ticket,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+            max_bytes: 192,
+            source: DecodeSource::Fetched(file),
+        }))
+        .await?;
+    let ViewerAnswer::Decoded(image) = reply(&runner, &wake).await.take().context("retired")? else {
+        anyhow::bail!("decode failed")
+    };
+    let rgba = image.into_rgba();
+    assert_eq!((rgba.width, rgba.height, rgba.bytes()), (8, 6, 192));
+    runner.command(Command::Viewer(ViewerCommand::Close)).await?;
+    runner.teardown().await;
+    server.join().expect("loopback worker panicked")?;
+    Ok(())
+}

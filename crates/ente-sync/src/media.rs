@@ -241,7 +241,7 @@ pub fn clear_full_staging(cache: &Path) -> Result<()> {
         } else if entry
             .path()
             .extension()
-            .is_some_and(|ext| ext == "full" || ext == "part" || ext == "tmp")
+            .is_some_and(|ext| ext == "full" || ext == "part" || ext == "tmp" || ext == "viewer")
         {
             std::fs::remove_file(entry.path())?;
         }

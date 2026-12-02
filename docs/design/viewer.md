@@ -197,3 +197,64 @@ official single tap toggles controls without H's persistent lock, while
 a click on a zoomable still zooms, else nothing (upstream `imageClickAction`
 default `zoom-or-close`, close disabled by ente at `photoswipe-core.ts:149`); a
 background click toggles visibility lock-free (`bgClickAction` at `:151`).
+
+### Full-image lane (S4 PR-2a, media slice)
+
+`ente_media::full` provides a dedicated bounded lane, separate from the gallery's
+64 MiB thumbnail pool. It owns one named thread, one queued/running/result permit,
+and at most the issued `max_bytes` (clamped to 128 MiB) of native/output pixel
+storage. `FullTicket { generation, attempt, file_id }` follows every handoff.
+`LaneState` / `LaneEvent` / `LaneEffect` and the total `step` arbitrate admission,
+begin, retirement, completion, release and close. The caller's admission closure
+rechecks the absolute deadline on the worker, before decoding; retiring during
+that check prevents the decoder from starting. No lock crosses decode or I/O.
+
+A `FullImage` retains the permit through the result queue. Dropping it frees its
+buffer **before** releasing the lane; `into_rgba` transfers ownership into the
+consumer's already-reserved cache. Never clone/unaccount those pixels in the
+adapter. A stale completion cannot release another ticket's reservation.
+
+Hard timeout policy for #31 item 3: the supervisor retires the ticket and answers
+its owning machine with a tagged terminal rejection. `Running -> Wedged` keeps
+both the permit and issued bytes reserved. New submissions receive typed
+`FullBusy::Wedged` immediately until that worker exits, drops its result, and
+transitions back to `Ready`. There is **no replacement thread** while wedged.
+Ordinary `Handoff` saturation is `Busy`: the runner may wait under its original
+absolute deadline. Close enters `Closing { ticket, bytes }` while storage is
+live; the worker/lease's eventual release enters `Closed`, without publishing.
+
+The runner must share the lane across engine generations, including restarts;
+creating another lane beside a hung one would invalidate this bound. A permanent
+hang therefore disables full-size decoding for this desktop process (gallery
+thumbnails and network dispatch remain separate). Retry may fetch again but
+cannot repair that decoder until it exits; process restart is the recovery for a
+truly permanent hang. Process isolation is deferred to [#40](https://github.com/Wraient/ente-rune/issues/40),
+only if observed hangs justify three-platform packaging, IPC/security and large
+pixel-transfer costs. This media slice does not implement the timeout supervisor,
+engine fetch, consumer adapter, or UI; those follow after it lands.
+
+The codec preserves native resolution for JPEG, PNG and WebP, with EXIF
+orientation. RGB/greyscale/16-bit conversion and rotation do not duplicate a full
+RGBA buffer: conversion reuses the native allocation; orientation uses a visited
+bitset (at most 4 MiB). A 16-bit native buffer larger than RGBA must also reserve
+space for its exact-capacity handoff before allocation; a reduced cap may reject
+it, allowing the machine's existing full-cap promotion. Output `Vec` capacity
+matches length, so the cache does not retain unaccounted spare native capacity.
+The issued bound covers pixel storage, **not process RSS**: codec scratch has a
+separate best-effort `image::Limits.max_alloc`, and file buffers, thread stacks,
+the orientation bitset and later GPU textures are outside the RGBA cache budget.
+
+Every admitted operation ends as follows (offline tests use gates, no sleeps):
+
+| Exit | Result ownership |
+|---|---|
+| Success | One `FullImage`; permit stays with it through handoff |
+| Codec error or panic | One typed error; permit released before callback |
+| Deadline before start | Admission denies allocation; caller owns the timeout answer |
+| Retire/timeout during decode | No late callback; buffer and reservation held until worker exit |
+| Close/shutdown | No late callback; Closing retains reservation until worker/lease exits |
+
+Lane tests gate inside worker admission and inside running decode, prove handoff
+ownership, exercise 1,000 refused replacements, and compare all eight in-place
+EXIF transforms against the image library. They do not claim engine deadline,
+network, UI or real-service validation.
