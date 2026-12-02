@@ -23,7 +23,7 @@ rebut a finding with evidence, so the next push doesn't get the same finding aga
 | #13 | Scrubber parity: year ticks, month pill, keyboard seeking |
 | #14 | Scrubber drag desyncs if the window resizes mid-drag |
 | #16 | Prune tiles as soon as a sync commit makes them ineligible (stale tiles after a partial sync failure) |
-| #22 | A synchronous decode executor for tests instead of settle-spins |
+| #22 | A synchronous decode executor for tests instead of settle-spins; the tracked #5 instances are desktop `settle_gallery` and scrubber `settle`. New settle-spins remain findings |
 | #23 | A stale midnight wake after a clock jump |
 | #24 | The narrow-window mobile layout |
 | #17 | Keep fetched payloads when the decode pool is full (re-fetch under decoder saturation) |
