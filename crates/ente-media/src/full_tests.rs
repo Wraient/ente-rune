@@ -350,7 +350,7 @@ fn sixteen_bit_png_converts_in_one_reserved_allocation_and_releases_excess_capac
 }
 
 #[test]
-fn completion_owns_the_permit_while_retirement_contends_during_its_step() {
+fn completion_owns_the_permit_while_retirement_contends_under_its_lock() {
     let lane = Arc::new(FullDecodeLane::with_decoder(Arc::new(|| {}), |_, _| Ok(pixels())).unwrap());
     let (entered, during) = mpsc::channel();
     let (release, blocked) = mpsc::channel();
