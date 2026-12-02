@@ -115,3 +115,17 @@ It matches the official `--auth-ui-link` token
 exactly, so this client keeps it for parity: the brand-green link is an upstream
 design choice, not a behavior bug, and the parity rules only diverge for plain
 bugs. Revisit if upstream changes the token.
+
+## Shutdown retires the reply consumer, not the durable session (#32)
+
+An entered auth save may complete after teardown discards its tagged reply. This is
+intentional lifecycle behavior: `Engine::shutdown(self)` consumes the old consumer;
+shutdown is not logout. Runtime drop waits for blocking work before profile locks
+are released, and the joined worker cannot overlap a replacement engine. The next
+generation must reconcile through startup resume instead of assuming a missing
+old attempt reply means no credentials were saved.
+
+The offline restart fixture `shutdown_reconciles_entered_save_on_new_generation_startup`
+verifies stop before commit entry stays signed out and stop after entry resumes the
+saved session, with no stale tagged reply. Profile exclusion is also tested through
+the public Engine API. See `docs/design/auth-execution.md` for the lifetime contract.

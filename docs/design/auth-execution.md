@@ -73,7 +73,29 @@ session-bearing values live in a zeroizing, Debug-redacted `PasskeyUrl` wrapper.
 Tests use an injected watch-based monotonic clock, explicit pre/post commit barriers,
 and an offline account fixture through the real supervisor, durable vault, fence and
 runner result emitter. No real service is involved. Deadline tests use the controlled clock; the
-logout-during-commit probe intentionally delays its barrier release by 100 ms,
-with watchdog timeouts around operations that must remain responsive. The live-challenge test uses a small
+logout-during-commit probe polls logout to an explicit wait checkpoint and proves
+cleanup has not started before releasing storage. Watchdog timeouts bound failure paths. The live-challenge test uses a small
 in-process loopback mock of the accounts API, including the original poll session ID. The named race
 stub has moved from the feature to this runnable headless integration suite.
+
+## Shutdown and startup reconciliation
+
+Shutdown ends the consumer/worker generation; it does not log out. `Engine::shutdown(self)`
+consumes the Engine, and `Drop` abandons that consumer. A UI that restarts the engine must
+retire its old auth attempt and enter Booting; it must not treat a missing old answer as
+proof that no session was saved. Per-attempt terminal delivery is a live-generation
+contract, not an exit acknowledgment.
+
+Before commit entry, teardown fences/aborts auth work and no session can be saved.
+After entry, the save may finish while its tagged reply is discarded. This is deliberate:
+the old consumer no longer exists. In `Engine::start`, the runtime goes out of scope
+before `drop(owner)` releases profile locks; Tokio runtime drop waits for its blocking
+workers. `Engine::shutdown` joins that thread. A replacement can therefore acquire the
+profile only after the save has finished and reconciles through the ordinary untagged
+startup `SignedIn { resumed: true }` or `SignedOut` result.
+
+`shutdown_reconciles_entered_save_on_new_generation_startup` gates both sides of commit
+entry and checks the replacement generation's exact startup state. The existing
+`second_engine_on_the_same_data_or_cache_dir_is_refused_until_the_first_stops` test
+covers the profile-lock ownership boundary. This handles process exit and explicit
+restart without persisting an obsolete attempt acknowledgment or changing logout.

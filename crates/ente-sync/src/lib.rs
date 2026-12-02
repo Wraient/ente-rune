@@ -440,7 +440,9 @@ impl Engine {
         self.events.drained.notify_one();
         events
     }
-    /// Wait for shutdown outside the UI render path (useful for restart probes).
+    /// Ends this consumer/worker generation and waits outside the UI render path.
+    /// Shutdown is not logout: an entered save may finish without its old tagged
+    /// reply. This consumes the Engine; a replacement reconciles via startup resume.
     pub fn shutdown(mut self) -> Result<()> {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());

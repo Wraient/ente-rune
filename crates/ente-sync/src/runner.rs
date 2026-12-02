@@ -639,6 +639,7 @@ impl Runner {
         if !self.retire_auth().await
             && let Some(job) = self.auth_job.take()
         {
+            self.barrier.logout_waiting();
             job.fence.wait_commit().await;
             if let Some(Answer::SignedIn(client, _)) = job.fence.take().await {
                 session = Some(client);
@@ -647,6 +648,7 @@ impl Runner {
         if let Some(ticket) = displaced {
             self.refuse(ticket, crate::AuthRefusal::Superseded);
         }
+        self.barrier.logout_cleanup();
         self.flow = FlowState::Empty;
         lock(&self.events.queue).retain(|e| matches!(e, Event::AuthResult { .. }));
         // Without the record, a cleanup that failed or a process that died mid-revocation
@@ -723,6 +725,9 @@ impl Runner {
     }
 
     async fn teardown(&mut self) {
+        // Stop ends the consumer's generation, unlike logout. Drop its replies;
+        // Engine's runtime drop awaits entered saves before releasing profile locks.
+        // A replacement consumer reconciles their durable state through resume.
         self.retire_auth().await;
         self.auth_tasks.abort_all();
         while self.auth_tasks.join_next().await.is_some() {}

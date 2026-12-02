@@ -172,17 +172,22 @@ line in the same PR that fixes it: the list only grows from real escapes.
     executed backend results from timeout results, and attempt wrong-generation
     retirement against a genuinely active job? *(#28 local review)*
 
-42. **Browser targets and retained challenges.** Are passkey targets absolute HTTP(S)
+50. **Browser targets and retained challenges.** Are passkey targets absolute HTTP(S)
     URLs with zeroizing, redacted Debug ownership? Does expiry/deep-link acceptance
     prove the original live challenge survives, rather than installing a replacement
     state or accepting an error that an empty flow would also produce? *(#28 final local review)*
 
-43. **Retirement releases ownership.** Clear retained auth snapshots after delivery
+51. **Retirement releases ownership.** Clear retained auth snapshots after delivery
     or retirement; logout must settle displaced tagged work and wait for an entered
     durable save before clearing credentials. Bound retained command allocation bytes,
     stage vendor patches before replacement, and watchdog mock EOF/storage waits.
     *(#32 review)*
 
-44. **Fixtures survive merge.** Fixed upstream patch input must not come from a
+52. **Fixtures survive merge.** Fixed upstream patch input must not come from a
     moving branch such as origin/main; after merge it may already contain the patch.
     Keep reproduction fixtures self-contained and independent of fetch depth. *(#32)*
+
+53. **Lifecycle race checkpoints.** Establish the wait and cleanup boundaries with
+    explicit notifications, not a delayed release. An ended consumer generation may
+    discard replies only with documented startup reconciliation and tests on both
+    sides of durable commit entry. *(#32)*

@@ -54,12 +54,20 @@ impl Drop for ReleaseOnDrop {
 
 #[derive(Default)]
 struct Barrier {
+    logout_waiting: Notify,
+    logout_cleanup: Notify,
     before: Option<Arc<Gate>>,
     during: Option<Arc<Gate>>,
     after: Option<Arc<Gate>>,
     finished: Arc<Notify>,
 }
 impl CommitBarrier for Barrier {
+    fn logout_waiting(&self) {
+        self.logout_waiting.notify_one();
+    }
+    fn logout_cleanup(&self) {
+        self.logout_cleanup.notify_one();
+    }
     fn during(&self) -> HookFuture {
         let gate = self.during.clone();
         Box::pin(async move {

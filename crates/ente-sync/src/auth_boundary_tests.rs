@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::FutureExt;
 
 #[tokio::test]
 async fn signed_in_login_is_refused_without_launching_or_wiping_replica() -> Result<()> {
@@ -471,18 +472,18 @@ async fn logout_waits_for_in_progress_durable_commit_before_clearing_vault() -> 
         Ok(Output::Commit(Box::new(dummy_account(9))))
     });
     gate.entered.notified().await;
-    // Opus's race probe: give Logout time to reach cleanup if its wait is removed.
-    let (_, logout) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(
-            async {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                gate.release.notify_one();
-            },
-            runner.command(Command::Logout)
-        )
-    })
-    .await?;
-    logout?;
+    // One explicit poll reaches wait_commit while the durable save stays gated.
+    // Without that wait, this same poll crosses the cleanup checkpoint and fails.
+    runner.barrier = barrier.clone();
+    let mut logout = Box::pin(runner.command(Command::Logout));
+    assert!(futures_util::poll!(logout.as_mut()).is_pending());
+    assert!(barrier.logout_waiting.notified().now_or_never().is_some());
+    assert!(
+        barrier.logout_cleanup.notified().now_or_never().is_none(),
+        "logout crossed cleanup before the commit settled"
+    );
+    gate.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), logout).await??;
     barrier.finished.notified().await;
     finish(&mut runner).await;
     assert!(
@@ -546,5 +547,64 @@ async fn logout_answers_a_displaced_uncommitted_login_exactly_once() -> Result<(
     assert!(drain(&runner).is_empty());
     assert!(runner.auth_job.is_none());
     assert!(runner.vault.load()?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_reconciles_entered_save_on_new_generation_startup() -> Result<()> {
+    for entered_commit in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let mut runner = fixture(dir.path())?;
+        let gate = Arc::new(Gate::default());
+        let _release = ReleaseOnDrop(gate.clone());
+        let barrier = Arc::new(if entered_commit {
+            Barrier {
+                during: Some(gate.clone()),
+                ..Barrier::default()
+            }
+        } else {
+            Barrier {
+                before: Some(gate.clone()),
+                ..Barrier::default()
+            }
+        });
+        start(&mut runner, FakeClock::new(), barrier.clone(), async {
+            Ok(Output::Commit(Box::new(dummy_account(9))))
+        });
+        gate.entered.notified().await;
+        tokio::time::timeout(Duration::from_secs(5), runner.teardown()).await?;
+        assert!(
+            drain(&runner).is_empty(),
+            "the retiring consumer must not receive a stale answer"
+        );
+        gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), barrier.finished.notified()).await?;
+        let config = runner.config.clone();
+        let vault = runner.vault.clone();
+        drop(runner);
+        let events = Events {
+            queue: Arc::new(Mutex::new(VecDeque::new())),
+            waker: Arc::new(|| ()),
+            drained: Arc::new(Notify::new()),
+        };
+        let mut replacement = Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)), 2)?;
+        replacement.resume().await?;
+        let events = drain(&replacement);
+        if entered_commit {
+            assert!(matches!(
+                events.as_slice(),
+                [
+                    Event::AuthChanged(AuthState::SignedIn {
+                        user_id: 9,
+                        resumed: true
+                    }),
+                    Event::SessionStorage(CredentialStorage::PlaintextFile)
+                ]
+            ));
+        } else {
+            assert!(matches!(events.as_slice(), [Event::AuthChanged(AuthState::SignedOut)]));
+        }
+        replacement.teardown().await;
+    }
     Ok(())
 }

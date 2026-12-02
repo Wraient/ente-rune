@@ -17,6 +17,8 @@ use tokio::task;
 
 type HookFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub(crate) trait CommitBarrier: Send + Sync {
+    fn logout_waiting(&self) {}
+    fn logout_cleanup(&self) {}
     fn during(&self) -> HookFuture {
         Box::pin(std::future::ready(()))
     }
