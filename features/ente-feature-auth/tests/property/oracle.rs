@@ -11,6 +11,14 @@ use ente_feature_auth::{
 };
 
 pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx: &[AuthEffect], issued: &[Attempt]) {
+    if matches!(event, AuthEvent::PasskeyDeepLinkArrived) && !matches!(pre, AuthState::PasskeyWaiting { .. }) {
+        assert_eq!(post, pre, "ignored deep link changes no form state");
+        assert_eq!(
+            fx,
+            [AuthEffect::DropDeepLink],
+            "ignored deep link preserves typed credentials"
+        );
+    }
     for (at, effect) in fx.iter().enumerate() {
         if matches!(
             effect,

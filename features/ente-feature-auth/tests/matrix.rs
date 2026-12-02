@@ -432,7 +432,7 @@ fn ignored_cells_are_no_ops() {
         let fx: Vec<AuthEffect> = step(&mut s, event.clone());
         assert_eq!(s, *state, "{state_want} + {event_want} changed state");
         if matches!(event, AuthEvent::PasskeyDeepLinkArrived) {
-            assert_eq!(fx, [AuthEffect::ClearSecrets]);
+            assert_eq!(fx, [AuthEffect::DropDeepLink]);
         } else {
             assert!(fx.is_empty(), "{state_want} + {event_want} emitted {fx:?}");
         }
@@ -454,7 +454,7 @@ fn boot_failed_restart_is_the_only_action() {
 }
 
 #[test]
-fn ignored_deep_links_clear_the_shell_buffer_without_redrawing() {
+fn ignored_deep_links_drop_only_their_payload_without_redrawing() {
     for before in states() {
         if matches!(before, AuthState::PasskeyWaiting { .. }) {
             continue;
@@ -462,7 +462,7 @@ fn ignored_deep_links_clear_the_shell_buffer_without_redrawing() {
         let mut after = before.clone();
         assert_eq!(
             step(&mut after, AuthEvent::PasskeyDeepLinkArrived),
-            [AuthEffect::ClearSecrets]
+            [AuthEffect::DropDeepLink]
         );
         assert_eq!(after, before);
     }

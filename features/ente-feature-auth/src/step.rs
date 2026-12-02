@@ -4,7 +4,7 @@
 //! active transitions first, then or-pattern arms listing the ignored variants (no change,
 //! no effects, not even `Redraw`, so idle stays at zero frames). Stale completions fall
 //! through their guarded arms into those no-op arms. Ignored OS deep links additionally
-//! clear the shell secret buffer, without a redraw.
+//! discard only their deep-link payload, without a redraw.
 
 mod busy;
 mod login;
@@ -56,7 +56,7 @@ pub fn step(state: &mut AuthState, event: AuthEvent) -> Vec<AuthEffect> {
         (AuthState::BootFailed { error }, event) => session::boot_failed(error, &event),
     };
     if deep_link && fx.is_empty() {
-        fx.push(AuthEffect::ClearSecrets);
+        fx.push(AuthEffect::DropDeepLink);
     }
     *state = next;
     fx
@@ -238,7 +238,7 @@ pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthSt
                 AuthState::SecondFactor(opts.clone())
             }
         }
-        // Official recover.tsx:37-59 also admits direct recovery via OTT verification.
+        // Official web/packages/accounts/pages/recover.tsx:37-59 also admits direct recovery via OTT verification.
         Engine::AccountRecoveryReady { email } => {
             fx.push(AuthEffect::Focus(Field::RecoveryKey));
             AuthState::Recovery {

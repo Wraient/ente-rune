@@ -140,21 +140,31 @@ pub fn random_event(rng: &mut Rng, state: &AuthState, shell_timer: Option<Attemp
             } else {
                 let mut answer = engine_state(rng, &email);
                 if let EngineAuthState::SecondFactor(opts) = &mut answer {
-                    let snapshot = match state {
-                        AuthState::Busy { return_to, .. } => Some(&**return_to),
-                        _ => None,
-                    };
-                    if let Some(
-                        ente_feature_auth::FormSnapshot::EmailCode { purpose, .. }
-                        | ente_feature_auth::FormSnapshot::SecondFactor(SecondFactorOptions { purpose, .. })
-                        | ente_feature_auth::FormSnapshot::PasskeyWaiting {
-                            prior: SecondFactorOptions { purpose, .. },
-                            ..
+                    use ente_feature_auth::{FormSnapshot, RecoveryKind, RecoveryOrigin};
+                    let purpose = match state {
+                        AuthState::Busy { return_to, .. } => match &**return_to {
+                            FormSnapshot::EmailCode { purpose, .. } => *purpose,
+                            FormSnapshot::SecondFactor(opts) | FormSnapshot::PasskeyWaiting { prior: opts, .. } => {
+                                opts.purpose
+                            }
+                            FormSnapshot::Recovery {
+                                kind: RecoveryKind::Account,
+                                ..
+                            } => FlowPurpose::AccountRecovery,
+                            FormSnapshot::Recovery {
+                                origin:
+                                    RecoveryOrigin::SecondFactor(opts) | RecoveryOrigin::PasskeyWaiting { prior: opts, .. },
+                                ..
+                            } => opts.purpose,
+                            FormSnapshot::Email(_) | FormSnapshot::Password { .. } | FormSnapshot::Recovery { .. } => {
+                                FlowPurpose::Login
+                            }
                         },
-                    ) = snapshot
-                    {
-                        opts.purpose = *purpose;
-                    }
+                        AuthState::PasskeyWaiting { prior, .. } | AuthState::SecondFactor(prior) => prior.purpose,
+                        AuthState::EmailCode { purpose, .. } => *purpose,
+                        _ => opts.purpose,
+                    };
+                    opts.purpose = purpose;
                 }
                 AuthEvent::EngineAuthChanged {
                     attempt: answer_for(rng, state),

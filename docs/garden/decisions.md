@@ -87,7 +87,14 @@ A matching `AccountRecoveryReady` is not restricted to the password snapshot.
 At official rev `82415edd33928745d9b0ac1b2eccbe6755d7ee7d`,
 `web/packages/accounts/pages/recover.tsx:37-59` accepts direct recovery, sending OTT
 and routing through `/verify` when no token is held. Password recovery is one
-entry (`web/packages/accounts/pages/credentials.tsx:321-323,373`), not the only one.
+entry (`web/packages/accounts/pages/credentials.tsx:322-324,373`), not the only one.
 The engine owns the verified recovery context; the feature correlates its answer
 and preserves the originating form. A blanket password-only guard would reject
 that official path.
+
+## Ignored passkey OS handoffs (#26)
+
+An ignored deep link returns only `DropDeepLink`, not `ClearSecrets`: any web page
+can invoke the registered scheme, so rejecting a link must preserve the user's typed
+password, code and recovery key. Accepted secret-consuming sends still precede
+`ClearSecrets`; the shell routes `DropDeepLink` only to its handoff payload buffer.

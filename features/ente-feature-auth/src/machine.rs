@@ -1,7 +1,8 @@
 //! S3 auth machine types (`docs/design/auth.md` §3).
 //!
 //! Every async completion carries the [`Attempt`] it answers; a stale completion
-//! (`attempt` not equal to the expected one) changes nothing. A crate-global static counter mints attempts in `step`; attempts start at 1 and 0 is never issued.
+//! (`attempt` not equal to the expected one) changes nothing. A crate-global static
+//! counter mints attempts in `step`; attempts start at 1 and 0 is never issued.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -458,5 +459,7 @@ pub enum AuthEffect {
     RestartEngine,
     Redraw,
     Focus(Field),
+    /// Discard only the OS handoff payload; preserve unrelated typed credentials.
+    DropDeepLink,
     ClearSecrets, // zeroize + clear password/code/mnemonic/deeplink buffers
 }

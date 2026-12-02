@@ -92,17 +92,18 @@ line in the same PR that fixes it: the list only grows from real escapes.
 
 ## Auth review escapes (#26)
 
-- Does every secret-consuming command precede the first `ClearSecrets`, verified by
-  both exact effect sequences and the independent oracle? Do ignored OS handoffs
-  clear their shell buffers without redraw, and browser navigation clear unused input?
-- Are documented terminal states terminal even for late untagged lifecycle answers?
-  Does logout progress exit only on the engine's completion/failure or fatal exit?
-- Does recovery restore the actual prior idle phase after pending work, on both Back
-  and retry, without reviving an in-flight operation?
-- Do generators cover recovery-purpose second factors and untagged resume during
-  outstanding work? Do oracle tests use a previously issued older attempt, distinct
-  old/new challenge URLs, and restart with an actually armed cooldown?
-- Are shared test modules outside implicit Cargo targets, compiled only once, with
-  no unused helper suppressions? Are secret buffers move-only and copy provenance explicit?
-- Is event ordering verified on each producer path (login and resume), using the
-  same pure ordering function the production path executes, without live credentials?
+30. **Secret ownership across effects.** Does every secret-consuming command precede
+    the first `ClearSecrets`, verified by exact sequences and the independent oracle?
+    Do ignored OS handoffs drop only their payload without wiping typed credentials,
+    and browser navigation clear unused input? *(#26)*
+31. **Terminal and logout exits.** Are terminal states terminal even for late untagged
+    lifecycle answers? Does logout progress exit only on engine completion/failure or
+    fatal exit? *(#26)*
+32. **Recovery restores idle phase.** Does recovery preserve the actual prior idle
+    phase after pending work, on Back and retry, without reviving an in-flight operation? *(#26)*
+33. **Property edge fixtures.** Do generators cover recovery-purpose second factors
+    and untagged resume during outstanding work? Do oracle tests use an older issued
+    attempt, distinct challenge URLs, and Restart with an armed cooldown? *(#26)*
+34. **Shared tests and secret copies.** Are helper modules outside implicit Cargo
+    targets, compiled once, with no unused helper suppressions? Are secret buffers
+    move-only and copy provenance explicit? *(#26)*

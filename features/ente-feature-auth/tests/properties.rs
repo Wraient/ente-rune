@@ -7,9 +7,8 @@
 //! machine's helpers, uses literals for expectations, performs zero I/O/sleeps, and
 //! generates every event variant (incl. stale attempts and both 6-digit branches).
 
-#[path = "property/mod.rs"]
-mod support;
-use support::*;
+mod property;
+use property::*;
 
 use ente_feature_auth::{
     Attempt, AuthEffect, AuthEvent, AuthState, EngineAuthState, FlowPurpose, FormSnapshot, IdleResend, PasskeyPhase,
@@ -344,5 +343,20 @@ fn oracle_rejects_old_browser_url_for_new_challenge() {
             AuthEffect::Redraw,
         ],
         &issued,
+    );
+}
+
+#[test]
+#[should_panic(expected = "ignored deep link preserves typed credentials")]
+fn oracle_rejects_clearing_typed_password_for_ignored_link() {
+    let pre = AuthState::Password {
+        email: "user@example.com".into(),
+    };
+    check_invariants(
+        &pre,
+        &AuthEvent::PasskeyDeepLinkArrived,
+        &pre,
+        &[AuthEffect::ClearSecrets],
+        &[],
     );
 }
