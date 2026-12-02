@@ -5,7 +5,10 @@
 //! live values set from the viewport's `on_scroll_offset`, so scrolling never runs the view.
 //! The scrubber's year ticks and month pill are not drawn yet (docs/parity/ledger.md).
 //!
-//! Rune owns the drag origin in `Drag::data`. The explicit thumb machine consumes overflow,
+//! Rune owns the drag gesture in `Drag::data`, which carries the previous `dy` across its
+//! phases. Each Move applies only its own step to the live offset, so a resize mid-drag
+//! changes max/height and the steps absorb it instead of anchoring at the press offset
+//! and clamping at the new end. The explicit thumb machine consumes overflow,
 //! pointer and drag events and returns opacity effects; live values only publish its output.
 
 use std::{cell::Cell, rc::Rc};
@@ -189,7 +192,8 @@ fn thumb_centre(offset: f32, max: f32, height: f32) -> f32 {
     INSET + fraction * (height - 2.0 * INSET).max(1.0)
 }
 
-/// The scroll offset a thumb dragged `dy` from where it caught the list at `from` asks for.
+/// The scroll offset a thumb step of `dy` from the live offset `from` asks for, with the
+/// live maximum and height: each Move passes its own step, never the whole gesture.
 fn dragged_offset(from: f32, dy: f32, max: f32, height: f32) -> f32 {
     let track = (height - 2.0 * INSET).max(1.0);
     (from + dy / track * max).clamp(0.0, max.max(0.0))
@@ -227,11 +231,19 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
             let [offset, max] = dragged.at.get();
             let height = dragged.height.get();
             match d.phase {
+                // `d.data` carries the previous `dy`, so each Move scrolls from the live
+                // offset by its own step with the live maximum and height: a resize
+                // mid-drag is absorbed step by step instead of re-anchoring the whole
+                // gesture at the press offset and clamping at the new end.
                 Phase::Down => {
-                    d.data = offset;
+                    d.data = d.dy;
                     dragged.transition(ThumbEvent::Grab);
                 }
-                Phase::Move => tx.scroll_to_instant(VIEWPORT, 0.0, dragged_offset(d.data, d.dy, max, height)),
+                Phase::Move => {
+                    let request = dragged_offset(offset, d.dy - d.data, max, height);
+                    d.data = d.dy;
+                    tx.scroll_to_instant(VIEWPORT, 0.0, request);
+                }
                 Phase::Up => {
                     dragged.transition(ThumbEvent::Release);
                 }
@@ -443,5 +455,87 @@ mod tests {
         assert_eq!(rt.state.scroll.back_to_top.get(), 0.0);
         assert_eq!(rt.state.model.visible.as_ref().map(|r| r.start), Some(0));
         assert!(rt.state.settled());
+    }
+
+    #[test]
+    fn scrubber_drag_keeps_tracking_across_a_mid_drag_resize() {
+        use rune::{App, AppSpec, Cx, Env};
+
+        let spec = AppSpec {
+            setup: Some(|g: &mut crate::Gallery, waker| g.start(&waker)),
+            poll: Some(|g: &mut crate::Gallery, now, tx| g.poll(now, tx)),
+            ..AppSpec::new(
+                "scrubber-resize-test",
+                (1063.0, 623.0),
+                || crate::Gallery::fixture(600).with_manual_decoder(),
+                |g: &crate::Gallery, cx: &mut Cx<crate::Gallery>| {
+                    let p = Palette::for_dark(cx.system_dark());
+                    crate::view::view(
+                        g,
+                        &p,
+                        |g| g,
+                        |g| g,
+                        Overlays {
+                            scrubber: true,
+                            back_to_top: false,
+                        },
+                        ente_ui::tokens::Width::Wide,
+                    )
+                },
+            )
+        };
+        let mut rt = App::new(spec).headless_runtime((1063.0, 623.0), Env::new(true, 1.0));
+        settle(&mut rt);
+
+        // Sit at the end so the press offset ends up above the widened maximum.
+        rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 1e9));
+        rt.frame(1.0 / 60.0);
+        settle(&mut rt);
+        let [deep, max_old] = rt.state.scroll.at.get();
+        assert!(max_old > 0.0, "fixture must overflow");
+        assert!((deep - max_old).abs() < 1.0, "deep={deep} max={max_old}");
+
+        // Press the thumb; the gesture now starts from the deep offset.
+        let (sx, sy) = rt.find("scrubber-thumb").expect("scrubber-thumb mounted");
+        rt.pointer_move(sx, sy);
+        rt.pointer_down(sx, sy);
+        rt.frame(1.0 / 60.0);
+
+        // Widen mid-drag: more columns shorten the content, so the maximum
+        // shrinks below the press offset and the scroll clamps to the new end.
+        rt.set_viewport((2000.0, 623.0), 1.0);
+        rt.frame(1.0 / 60.0);
+        settle(&mut rt);
+        let [clamped, max_new] = rt.state.scroll.at.get();
+        let height_new = rt.state.scroll.height.get();
+        assert!(
+            max_new < deep - 1.0,
+            "resize must shrink the maximum below the press offset: max_new={max_new} press={deep}"
+        );
+        assert!((clamped - max_new).abs() < 1.0, "clamped={clamped} max={max_new}");
+
+        // Walk the pointer back up: each step must move the offset with it, from
+        // the live offset with that step alone. The press-anchored encoding stays
+        // clamped at the new end for both steps.
+        rt.pointer_move(sx, sy - 40.0);
+        rt.frame(1.0 / 60.0);
+        let after_first = rt.state.scroll.at.get()[0];
+        rt.pointer_move(sx, sy - 80.0);
+        rt.frame(1.0 / 60.0);
+        let after_second = rt.state.scroll.at.get()[0];
+        assert!(
+            after_first < clamped - 1.0,
+            "thumb stopped following the pointer after resize: {after_first} vs {clamped}"
+        );
+        assert!(
+            after_second < after_first - 1.0,
+            "thumb stopped following the pointer on the second step: {after_second} vs {after_first}"
+        );
+        let track = (height_new - 2.0 * INSET).max(1.0);
+        let expect_first = (clamped - 40.0 / track * max_new).clamp(0.0, max_new);
+        assert!(
+            (after_first - expect_first).abs() < 2.0,
+            "first step skipped the incremental offset: {after_first} vs {expect_first}"
+        );
     }
 }
