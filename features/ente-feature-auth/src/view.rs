@@ -1,28 +1,95 @@
-//! The login screens' view state over the auth machine (`docs/design/auth.md` §4).
+//! Email and verification-code screens: view state over the auth machine (`docs/design/auth.md` §4).
 //!
-//! `LoginView` owns the [`AuthState`]. The typed buffers land with their screens —
-//! the OTP digits and the password live in shell-owned [`Secret`](crate::secret::Secret)s
-//! in PR B/C — so this shell only maps `Esc` to [`AuthEvent::Back`] and runs
-//! [`step`](crate::step) through [`LoginView::dispatch`], which consumes `Redraw`
-//! (Rune redraws on the state change) and returns the rest for the wiring shell to
-//! execute (`Focus` now, engine commands in the wiring PR).
+//! `LoginView` owns the [`AuthState`] plus the typed buffers the machine must never see:
+//! the OTP digits live in a [`Secret`], while the email lives in a Rune `TextEdit` (the
+//! machine already holds email as a plain `String`). Input mapping is pure — key and
+//! click handlers return [`AuthEvent`]s — and [`LoginView::dispatch`] runs
+//! [`step`](crate::step) and applies the view-owned effects (`ClearSecrets`, email
+//! resync), returning the rest for the wiring shell to execute (`Focus` now, engine
+//! commands in the wiring PR). The password buffer and its screens arrive in PR C.
+//!
+//! View-owned modes are explicit: [`CodeValidity`] is an enum with a total `step`
+//! transition, never a `bool` flag. `LoginView` itself implements neither `Debug` nor
+//! `Clone`, so the secrets it holds can never leak through either.
 
-use crate::machine::{AuthEffect, AuthEvent, AuthState};
+use rune::{Key, KeyEvent, TextEdit};
 
-/// OTP length (`VerifyEmailForm.tsx:32-36`, `/^\d{6}$/`).
+use crate::machine::{AuthEffect, AuthEvent, AuthState, EmailField, FormSnapshot, IdleResend, ResendPhase};
+use crate::secret::Secret;
+
+/// OTP length (`VerifyEmailForm.tsx:17`, `/^\d{6}$/`).
 pub const CODE_LEN: usize = 6;
 
-/// The login screens' view state: machine state; secret buffers arrive with the
-/// email/code (PR B) and password (PR C) screens.
+/// Whether the code form shows its local incomplete hint. The machine stays on
+/// `EmailCode` for an incomplete submit (`docs/design/auth.md` §3.1, `+ inline
+/// "Required" hint`), so the view tracks the attempt: armed by a submit while the
+/// buffer holds fewer than six digits, cleared by any edit that completes it (which
+/// auto-submits and leaves the screen) or by emptying the buffer. Official formik
+/// behaves the same: `errors.code` is set on submit and revalidates on every change
+/// (`VerifyEmailForm.tsx:26-44`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeValidity {
+    Unchecked,
+    Incomplete,
+}
+
+/// [`CodeValidity`] transitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeValidityEvent {
+    /// A digit edit, Backspace/Delete, or paste changed the buffer.
+    Edited { complete: bool },
+    /// A submit was attempted (primary button, `Enter`, or sixth digit).
+    Submitted { complete: bool },
+}
+
+/// Total transition for [`CodeValidity`].
+pub fn step_validity(hint: &mut CodeValidity, event: CodeValidityEvent) {
+    match (*hint, event) {
+        // reason: typing the first digits never hints; only a submit attempt arms it.
+        (CodeValidity::Unchecked, CodeValidityEvent::Edited { .. }) => {}
+        (CodeValidity::Unchecked, CodeValidityEvent::Submitted { complete: false }) => {
+            *hint = CodeValidity::Incomplete;
+        }
+        (CodeValidity::Unchecked, CodeValidityEvent::Submitted { complete: true }) => {}
+        (CodeValidity::Incomplete, CodeValidityEvent::Edited { complete: false }) => {}
+        // reason: completing the buffer auto-submits and leaves the screen, so the
+        // hint resets instead of following the user onto `Busy`.
+        (CodeValidity::Incomplete, CodeValidityEvent::Edited { complete: true }) => {
+            *hint = CodeValidity::Unchecked;
+        }
+        (CodeValidity::Incomplete, CodeValidityEvent::Submitted { complete: false }) => {}
+        (CodeValidity::Incomplete, CodeValidityEvent::Submitted { complete: true }) => {
+            *hint = CodeValidity::Unchecked;
+        }
+    }
+}
+
+/// The login screens' view state: machine state plus typed buffers and the code hint.
 pub struct LoginView {
     auth: AuthState,
+    email: TextEdit,
+    code: Secret,
+    hint: CodeValidity,
 }
 
 impl LoginView {
-    /// A view over any machine state.
+    /// A view over any machine state with empty buffers.
     #[must_use]
     pub fn new(auth: AuthState) -> Self {
-        Self { auth }
+        Self {
+            auth,
+            email: TextEdit::new(""),
+            code: Secret::new(String::new()),
+            hint: CodeValidity::Unchecked,
+        }
+    }
+
+    /// An email screen with `text` already typed (scene fixture).
+    #[must_use]
+    pub fn email(text: &str) -> Self {
+        let mut view = Self::new(AuthState::Email(EmailField::unchecked(text.into())));
+        view.email = TextEdit::new(text);
+        view
     }
 
     #[must_use]
@@ -30,22 +97,288 @@ impl LoginView {
         &self.auth
     }
 
-    /// `Back` for `Esc` (`docs/design/auth.md` §4); the machine ignores it where it
-    /// does not apply.
+    #[must_use]
+    pub fn email_edit(&self) -> &TextEdit {
+        &self.email
+    }
+
+    pub fn email_edit_mut(&mut self) -> &mut TextEdit {
+        &mut self.email
+    }
+
+    #[must_use]
+    pub fn code(&self) -> &Secret {
+        &self.code
+    }
+
+    #[must_use]
+    pub fn code_hint(&self) -> CodeValidity {
+        self.hint
+    }
+
+    /// Preset the OTP buffer (scene fixture): ASCII digits only, at most six. Fixtures
+    /// never arm the hint — the screens must render clean until a submit attempt.
+    pub fn set_code(&mut self, digits: &str) {
+        let digits: String = digits.chars().filter(char::is_ascii_digit).take(CODE_LEN).collect();
+        self.code.set(digits);
+        self.hint = CodeValidity::Unchecked;
+    }
+
+    #[must_use]
+    pub fn is_six_digits(&self) -> bool {
+        let code = self.code.expose();
+        code.len() == CODE_LEN && code.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    /// The OTP box `Focus(Code)` should land on: the first empty box.
+    #[must_use]
+    pub fn code_focus_box(&self) -> usize {
+        self.code.expose().len().min(CODE_LEN - 1)
+    }
+
+    /// The primary button's events for the current screen. `Failed` chains `Retry`
+    /// before the form's own submit, so fix-and-resubmit takes one click; restart-only
+    /// failures offer `Restart`. The button keeps the official label (`LoginContents.tsx:69-95`
+    /// submits from the same form, whose button always reads `Login`); only the events
+    /// chain silently.
+    #[must_use]
+    pub fn primary_events(&mut self) -> Vec<AuthEvent> {
+        let events = match &self.auth {
+            AuthState::Email(_) => vec![self.edit_email(), AuthEvent::SubmitEmail],
+            // reason: submit and resend are mutually exclusive (`docs/design/auth.md`
+            // §1.1); the machine would ignore the submit, so the disabled button emits
+            // nothing instead of a dead event.
+            AuthState::EmailCode {
+                resend: ResendPhase::Sending { .. },
+                ..
+            } => Vec::new(),
+            AuthState::EmailCode { .. } => vec![self.submit_code()],
+            // reason: the password screen lands in PR C; its placeholder has no submit.
+            AuthState::Password { .. } => Vec::new(),
+            AuthState::Failed { error, return_to } if error.retryable() => {
+                let mut events = vec![AuthEvent::Retry];
+                match return_to.as_ref() {
+                    FormSnapshot::Email(_) => {
+                        events.push(self.edit_email());
+                        events.push(AuthEvent::SubmitEmail);
+                    }
+                    FormSnapshot::EmailCode { .. } => events.push(self.submit_code()),
+                    // reason: the password screen lands in PR C; second-factor, passkey
+                    // and recovery screens in PR 3b. Their `Failed` primary retries
+                    // without resubmitting.
+                    FormSnapshot::Password { .. }
+                    | FormSnapshot::SecondFactor(_)
+                    | FormSnapshot::PasskeyWaiting { .. }
+                    | FormSnapshot::Recovery { .. } => {}
+                }
+                events
+            }
+            AuthState::Failed { .. } => vec![AuthEvent::Restart],
+            AuthState::Booting
+            | AuthState::SecondFactor(_)
+            | AuthState::PasskeyWaiting { .. }
+            | AuthState::Recovery { .. }
+            | AuthState::RecoveryHelp { .. }
+            | AuthState::Busy { .. }
+            | AuthState::SignedIn(_)
+            | AuthState::SigningOutConfirm(_)
+            | AuthState::SigningOutInProgress
+            | AuthState::SignOutFailed
+            | AuthState::BootFailed { .. } => Vec::new(),
+        };
+        if events.iter().any(|event| matches!(event, AuthEvent::SubmitCode { .. })) {
+            self.note_submit();
+        }
+        events
+    }
+
+    /// The resend link's events, and its only enablement rule
+    /// (`VerifyEmailForm.tsx:102-107` enables the link while `resend == "enable"`).
+    /// A live code form at `Ready`/`Failed` resends directly; a retryable failure over
+    /// one chains `Retry` first like the primary button, so the link stays live after
+    /// an error. Empty means disabled — the screen renders the link regardless, never
+    /// hiding it (`VerifyEmailForm.tsx:101-111`).
+    #[must_use]
+    pub fn resend_event(&self) -> Vec<AuthEvent> {
+        match &self.auth {
+            AuthState::EmailCode {
+                resend: ResendPhase::Ready | ResendPhase::Failed(_),
+                ..
+            } => vec![AuthEvent::ResendCode],
+            AuthState::Failed { error, return_to } if error.retryable() => match return_to.as_ref() {
+                FormSnapshot::EmailCode {
+                    resend: IdleResend::Ready | IdleResend::Failed(_),
+                    ..
+                } => vec![AuthEvent::Retry, AuthEvent::ResendCode],
+                FormSnapshot::EmailCode { .. }
+                | FormSnapshot::Email(_)
+                | FormSnapshot::Password { .. }
+                | FormSnapshot::SecondFactor(_)
+                | FormSnapshot::PasskeyWaiting { .. }
+                | FormSnapshot::Recovery { .. } => Vec::new(),
+            },
+            AuthState::Email(_)
+            | AuthState::EmailCode { .. }
+            | AuthState::Password { .. }
+            | AuthState::SecondFactor(_)
+            | AuthState::PasskeyWaiting { .. }
+            | AuthState::Recovery { .. }
+            | AuthState::RecoveryHelp { .. }
+            | AuthState::Booting
+            | AuthState::Busy { .. }
+            | AuthState::Failed { .. }
+            | AuthState::SignedIn(_)
+            | AuthState::SigningOutConfirm(_)
+            | AuthState::SigningOutInProgress
+            | AuthState::SignOutFailed
+            | AuthState::BootFailed { .. } => Vec::new(),
+        }
+    }
+
+    /// `Back` for change-email links and `Esc` (`docs/design/auth.md` §4); the machine
+    /// ignores it where it does not apply.
     #[must_use]
     pub fn back_event(&self) -> AuthEvent {
         AuthEvent::Back
     }
 
-    /// Run one machine transition and return the shell effects in order. Only `Redraw`
-    /// is consumed here (Rune redraws on the state change); everything else runs in
-    /// the shell (`screen::run`).
-    pub fn dispatch(&mut self, event: AuthEvent) -> Vec<AuthEffect> {
-        let mut pending = Vec::new();
-        for effect in crate::step::step(&mut self.auth, event) {
-            if !matches!(effect, AuthEffect::Redraw) {
-                pending.push(effect);
+    /// One key on OTP box `index`: digits replace and advance, Backspace clears and
+    /// steps back, arrows move (`OTPField.tsx:122-148`). Returns the events plus the
+    /// box to focus next. The sixth digit auto-submits
+    /// (`VerifyEmailForm.tsx:47-57`).
+    pub fn code_key(&mut self, index: usize, key: &KeyEvent) -> (Vec<AuthEvent>, usize) {
+        let index = index.min(CODE_LEN - 1);
+        let mut focus = index;
+        let mut events = Vec::new();
+        match &key.key {
+            Key::Text(text) => {
+                if let Some(digit) = single_digit(text) {
+                    let was_complete = self.is_six_digits();
+                    let at = index.min(self.code.expose().len());
+                    let mut next = String::with_capacity(CODE_LEN);
+                    next.push_str(self.code.expose());
+                    if at < next.len() {
+                        next.replace_range(at..at + 1, &digit.to_string());
+                    } else {
+                        next.insert(at, digit);
+                    }
+                    self.code.set(next);
+                    self.note_edited();
+                    focus = (index + 1).min(CODE_LEN - 1);
+                    if !was_complete && self.is_six_digits() {
+                        events = self.submit_code_chain();
+                    }
+                }
             }
+            Key::Backspace => {
+                if index < self.code.expose().len() {
+                    let mut next = String::with_capacity(CODE_LEN);
+                    next.push_str(self.code.expose());
+                    next.remove(index);
+                    self.code.set(next);
+                    self.note_edited();
+                }
+                focus = index.saturating_sub(1);
+            }
+            Key::Delete => {
+                if index < self.code.expose().len() {
+                    let mut next = String::with_capacity(CODE_LEN);
+                    next.push_str(self.code.expose());
+                    next.remove(index);
+                    self.code.set(next);
+                    self.note_edited();
+                }
+            }
+            Key::Left => focus = index.saturating_sub(1),
+            Key::Right => focus = (index + 1).min(CODE_LEN - 1),
+            Key::Enter => events = self.submit_code_chain(),
+            Key::Command(_)
+            | Key::Up
+            | Key::Down
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Insert
+            | Key::PrintScreen
+            | Key::ScrollLock
+            | Key::Pause
+            | Key::Tab
+            | Key::Escape
+            | Key::Function(_)
+            | Key::ContextMenu
+            | Key::Modifier { .. }
+            | Key::Media(_)
+            | Key::BrowserBack
+            | Key::BrowserForward => {}
+            // reason: `rune::Key` is `#[non_exhaustive]`; future keys must not type.
+            _ => {}
+        }
+        (events, focus)
+    }
+
+    /// Empty the OTP buffer. The shell runs this for `ClearSecrets` after any
+    /// secret-consuming send has read it (`docs/garden/decisions.md`). Emptying the
+    /// buffer disarms the incomplete hint with it.
+    pub fn clear_secrets(&mut self) {
+        self.code.clear();
+        self.hint = CodeValidity::Unchecked;
+    }
+
+    /// Paste `text` into the OTP boxes from the first empty box while a code screen
+    /// shows (Rune routes paste to the tree root, which cannot see which box holds
+    /// focus, so a mid-code focus pastes at the end). A paste that completes the code
+    /// auto-submits (`VerifyEmailForm.tsx:47-57`). Returns the submit events plus the
+    /// OTP box to focus, if any.
+    pub fn paste(&mut self, text: &str) -> (Vec<AuthEvent>, Option<usize>) {
+        if !self.on_code_form() {
+            return (Vec::new(), None);
+        }
+        let was_complete = self.is_six_digits();
+        let room = CODE_LEN.saturating_sub(self.code.expose().len());
+        if room == 0 {
+            return (Vec::new(), Some(CODE_LEN - 1));
+        }
+        let mut next = String::with_capacity(CODE_LEN);
+        next.push_str(self.code.expose());
+        next.extend(text.chars().filter(char::is_ascii_digit).take(room));
+        self.code.set(next);
+        self.note_edited();
+        let focus = self.code_focus_box();
+        let events = if !was_complete && self.is_six_digits() {
+            self.submit_code_chain()
+        } else {
+            Vec::new()
+        };
+        (events, Some(focus))
+    }
+
+    /// Whether the OTP boxes show and take input.
+    fn on_code_form(&self) -> bool {
+        matches!(&self.auth, AuthState::EmailCode { .. })
+            || matches!(&self.auth, AuthState::Failed { error, return_to } if error.retryable() && matches!(return_to.as_ref(), FormSnapshot::EmailCode { .. }))
+    }
+
+    /// Run one machine transition and return the shell effects in order. Only `Redraw`
+    /// is consumed here (Rune redraws on the state change); notably `ClearSecrets`
+    /// stays in the returned list so a secret-consuming send earlier in the same list
+    /// reads the buffers before the shell clears them.
+    pub fn dispatch(&mut self, event: AuthEvent) -> Vec<AuthEffect> {
+        let restart = matches!(event, AuthEvent::Restart);
+        let effects = crate::step::step(&mut self.auth, event);
+        let mut pending = Vec::with_capacity(effects.len());
+        for effect in effects {
+            match effect {
+                AuthEffect::Redraw => {}
+                other => pending.push(other),
+            }
+        }
+        // `Restart` lands on a fresh empty email while the `TextEdit` still holds
+        // the abandoned address; the field follows the machine. Everywhere else the
+        // view is the fresher copy (the user may have typed while `Failed`), so the
+        // `TextEdit` wins and the next submit's `EditEmail` syncs the machine.
+        if restart && matches!(&self.auth, AuthState::Email(field) if field.text.is_empty()) {
+            self.email.replace_text(String::new());
         }
         pending
     }
@@ -57,6 +390,70 @@ impl LoginView {
             pending.extend(self.dispatch(event));
         }
         pending
+    }
+
+    fn edit_email(&self) -> AuthEvent {
+        AuthEvent::EditEmail(self.email.text.clone())
+    }
+
+    fn submit_code(&self) -> AuthEvent {
+        AuthEvent::SubmitCode {
+            is_six_digits: self.is_six_digits(),
+        }
+    }
+
+    /// A code submit from the boxes or `Enter`: plain on `EmailCode`, chained after
+    /// `Retry` on `Failed`, and nothing anywhere else.
+    fn submit_code_chain(&mut self) -> Vec<AuthEvent> {
+        let events = match &self.auth {
+            AuthState::EmailCode { .. } => vec![self.submit_code()],
+            AuthState::Failed { error, return_to }
+                if error.retryable() && matches!(return_to.as_ref(), FormSnapshot::EmailCode { .. }) =>
+            {
+                vec![AuthEvent::Retry, self.submit_code()]
+            }
+            // reason: `EmailCode` is handled above; repeating it here would be
+            // unreachable.
+            AuthState::Email(_)
+            | AuthState::Password { .. }
+            | AuthState::SecondFactor(_)
+            | AuthState::PasskeyWaiting { .. }
+            | AuthState::Recovery { .. }
+            | AuthState::RecoveryHelp { .. }
+            | AuthState::Booting
+            | AuthState::Busy { .. }
+            | AuthState::Failed { .. }
+            | AuthState::SignedIn(_)
+            | AuthState::SigningOutConfirm(_)
+            | AuthState::SigningOutInProgress
+            | AuthState::SignOutFailed
+            | AuthState::BootFailed { .. } => Vec::new(),
+        };
+        if events.iter().any(|event| matches!(event, AuthEvent::SubmitCode { .. })) {
+            self.note_submit();
+        }
+        events
+    }
+
+    /// Record a code submit attempt against the incomplete hint.
+    fn note_submit(&mut self) {
+        let complete = self.is_six_digits();
+        step_validity(&mut self.hint, CodeValidityEvent::Submitted { complete });
+    }
+
+    /// Record a buffer mutation against the incomplete hint.
+    fn note_edited(&mut self) {
+        let complete = self.is_six_digits();
+        step_validity(&mut self.hint, CodeValidityEvent::Edited { complete });
+    }
+}
+
+/// The single ASCII digit in `text`, if that is all it holds.
+fn single_digit(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(digit), None) if digit.is_ascii_digit() => Some(digit),
+        _ => None,
     }
 }
 

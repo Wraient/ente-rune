@@ -20,6 +20,13 @@ for theme in dark light; do
   snap "gallery-$theme" --scene gallery --theme "$theme"
   snap "auth-shell-$theme" --scene auth-shell --theme "$theme"
   snap "auth-shell-narrow-$theme" --scene auth-shell --size 800x700 --theme "$theme"
+  snap "auth-email-$theme" --scene auth-email --theme "$theme"
+  snap "auth-email-busy-$theme" --scene auth-email-busy --theme "$theme"
+  snap "auth-email-error-$theme" --scene auth-email-error --theme "$theme"
+  snap "auth-code-$theme" --scene auth-code --theme "$theme"
+  snap "auth-code-busy-$theme" --scene auth-code-busy --theme "$theme"
+  snap "auth-code-cooldown-$theme" --scene auth-code-cooldown --theme "$theme"
+  snap "auth-code-error-$theme" --scene auth-code-error --theme "$theme"
 done
 snap gallery-1920x1080 --scene gallery --size 1920x1080
 snap gallery-600x710 --scene gallery --size 600x710

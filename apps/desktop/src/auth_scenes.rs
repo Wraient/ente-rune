@@ -1,0 +1,78 @@
+//! Auth card scenes for headless snapshots: the email and verification-code
+//! screens in their live, busy and failed presentations (the password screen's
+//! scenes land in PR C).
+
+use ente_feature_auth::{
+    AuthError, AuthErrorKind, AuthState, EmailField, FlowPurpose, FormSnapshot, IdleResend, LoginView, ResendPhase,
+};
+
+use super::{Root, Scene};
+
+/// The auth scenes, appended to the gallery ones in [`super::spec`].
+pub fn scenes() -> [Scene; 7] {
+    [
+        ("auth-email", |s| {
+            s.root = Root::Auth;
+            s.auth = LoginView::email("");
+        }),
+        ("auth-email-busy", |s| {
+            s.root = Root::Auth;
+            s.auth = LoginView::new(AuthState::Busy {
+                attempt: 1,
+                return_to: Box::new(FormSnapshot::Email(EmailField::unchecked("user@example.com".into()))),
+            });
+            s.auth.email_edit_mut().replace_text("user@example.com");
+        }),
+        ("auth-email-error", |s| {
+            s.root = Root::Auth;
+            s.auth = LoginView::new(AuthState::Failed {
+                error: AuthError::new(AuthErrorKind::NotRegistered),
+                return_to: Box::new(FormSnapshot::Email(EmailField::unchecked("user@example.com".into()))),
+            });
+            s.auth.email_edit_mut().replace_text("user@example.com");
+        }),
+        ("auth-code", |s| {
+            s.root = Root::Auth;
+            s.auth = LoginView::new(AuthState::EmailCode {
+                email: "user@example.com".into(),
+                purpose: FlowPurpose::Login,
+                resend: ResendPhase::Ready,
+                wrong: 0,
+            });
+        }),
+        ("auth-code-busy", |s| {
+            s.root = Root::Auth;
+            s.auth = LoginView::new(AuthState::Busy {
+                attempt: 1,
+                return_to: Box::new(FormSnapshot::EmailCode {
+                    email: "user@example.com".into(),
+                    purpose: FlowPurpose::Login,
+                    resend: IdleResend::Ready,
+                    wrong: 0,
+                }),
+            });
+        }),
+        ("auth-code-error", |s| {
+            s.root = Root::Auth;
+            s.auth = LoginView::new(AuthState::Failed {
+                error: AuthError::new(AuthErrorKind::IncorrectEmailCode),
+                return_to: Box::new(FormSnapshot::EmailCode {
+                    email: "user@example.com".into(),
+                    purpose: FlowPurpose::Login,
+                    resend: IdleResend::Ready,
+                    wrong: 1,
+                }),
+            });
+        }),
+        ("auth-code-cooldown", |s| {
+            s.root = Root::Auth;
+            s.auth = LoginView::new(AuthState::EmailCode {
+                email: "user@example.com".into(),
+                purpose: FlowPurpose::Login,
+                resend: ResendPhase::Cooldown { timer: 7 },
+                wrong: 0,
+            });
+            s.auth.set_code("000");
+        }),
+    ]
+}

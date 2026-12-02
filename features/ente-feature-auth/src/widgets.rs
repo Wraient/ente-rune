@@ -1,10 +1,6 @@
 //! Shared auth-screen primitives: header, button, links, messages, spinner
 //! (`web/packages/accounts/components/auth/` at ente rev `82415ed`).
 
-// PR A renders only the splash (`spinner`); the rest land with their screens.
-// reason: shared primitives for PR B (email/code) and PR C (password).
-#![allow(dead_code)]
-
 use ente_ui::icons;
 use ente_ui::tokens::auth::{AuthPalette, space as aspace, type_ as atype};
 use rune::{Color, Cycle, El, Span, Tx, col, el, icon, rich, row, text};
@@ -45,8 +41,13 @@ pub fn primary_button<S: 'static>(
     disabled: bool,
     on_press: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
+    // While busy the label hides and a centred 20 pt ring takes its place
+    // (`Button.tsx:44,50,122`: `CircularProgress size={20}`, label `opacity: 0`,
+    // spinner absolutely centred). The button keeps its full-width 52 pt size, so a
+    // hidden label would preserve nothing; the accessible name stays on the button
+    // itself. Rune has no rotating arc, so the ring pulses instead of spinning.
     let content: El = if loading {
-        spinner(Color::WHITE)
+        busy_ring()
     } else {
         text(label)
             .font(atype::BODY)
@@ -118,7 +119,24 @@ pub fn error_message(ap: &AuthPalette, key: &'static str, message: &str) -> El {
         .child(text(message).font(atype::MINI).color(ap.warning).wrap())
 }
 
-/// Three pulsing dots in `ink`.
+/// Busy ring for the primary button: a centred 20 pt ring (`Button.tsx:44,50`) in
+/// place of the hidden label, pulsing where MUI's `CircularProgress` spins.
+fn busy_ring() -> El {
+    static STOPS: [(f32, f32); 3] = [(0.0, 0.35), (0.5, 1.0), (1.0, 0.35)];
+    el().size(20.0, 20.0)
+        .radius(10.0)
+        .border(2.5, Color::WHITE)
+        .a11y_hidden()
+        .cycle(Cycle {
+            period: 1.2,
+            phase: 0.0,
+            stops: &STOPS,
+            still: 0.8,
+            fps: Cycle::DISPLAY_RATE,
+        })
+}
+
+/// Three pulsing dots in `ink`: the boot splash's spinner. Buttons use `busy_ring`.
 pub fn spinner(ink: Color) -> El {
     static STOPS: [(f32, f32); 3] = [(0.0, 0.25), (0.5, 1.0), (1.0, 0.25)];
     let mut dots = row().role("progressbar").label("Loading").gap(5.0).items_center();
