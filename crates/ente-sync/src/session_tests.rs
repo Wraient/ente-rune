@@ -301,7 +301,12 @@ fn concurrent_writes_of_one_destination_use_separate_staging_files() -> Result<(
         })
         .collect();
     for writer in writers {
-        writer?.join().expect("writer panicked")?;
+        // 4 KiB private writes finish immediately; the join is bounded by the
+        // filesystem, and a panic is reported as a test error, never unwrapped.
+        writer
+            .map_err(|e| anyhow::anyhow!("writer spawn failed: {e}"))?
+            .join()
+            .map_err(|_| anyhow::anyhow!("writer panicked"))??;
     }
     let bytes = fs::read(&path)?;
     assert_eq!(bytes.len(), 4096);

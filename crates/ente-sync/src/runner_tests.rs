@@ -8,6 +8,7 @@ use ente_core::{
     crypto::{Key, SecretKey},
     http::{Api, ApiConfig, Http},
 };
+use std::time::Duration;
 
 const ORIGIN: &str = "https://test.invalid";
 
@@ -26,7 +27,7 @@ fn client(user_id: i64) -> Result<Arc<Client>> {
 }
 
 /// A signed-in runner whose replica holds file 33 and whose vault holds a session.
-fn signed_in_runner(dir: &std::path::Path) -> Result<Runner> {
+pub(super) fn signed_in_runner(dir: &std::path::Path) -> Result<Runner> {
     let config = Config {
         endpoint: ORIGIN.into(),
         data_dir: dir.join("data"),
@@ -42,9 +43,9 @@ fn signed_in_runner(dir: &std::path::Path) -> Result<Runner> {
         waker: Arc::new(|| ()),
         drained: Arc::new(tokio::sync::Notify::new()),
     };
-    let mut runner = Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)))?;
+    let mut runner = Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)), 1)?;
     runner.store = Arc::new(Mutex::new(replica_with_file(33)?));
-    enter_owner_cache(&runner.config.cache_dir, &replica_owner(ORIGIN, 7))?;
+    crate::enter_owner_cache(&runner.config.cache_dir, &replica_owner(ORIGIN, 7))?;
     runner.scheduler = Scheduler::new(Some(client(7)?));
     runner.auth = AuthState::SignedIn {
         user_id: 7,
@@ -70,7 +71,9 @@ async fn sign_out_that_cannot_be_recorded_changes_nothing_and_can_be_retried() -
     if std::fs::write(data.join("probe"), b"").is_ok() {
         return Ok(()); // Permissions are not enforced (running as root).
     }
-    runner.apply(EngineEvent::SignOut).await;
+    tokio::time::timeout(Duration::from_secs(5), runner.apply(EngineEvent::SignOut))
+        .await
+        .expect("sign-out apply finished despite unwritable data dir");
     let events = drain(&runner);
     std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700))?;
     assert_eq!(runner.auth, AuthState::SignOutFailed);
@@ -90,7 +93,9 @@ async fn sign_out_that_cannot_be_recorded_changes_nothing_and_can_be_retried() -
         [EngineEffect::SignedOut { session: Some(_) }]
     ));
     // The retry (here without revocation, which needs the network) completes the logout.
-    runner.sign_out(None).await;
+    tokio::time::timeout(Duration::from_secs(5), runner.sign_out(None))
+        .await
+        .expect("retry sign-out finished after permissions restored");
     assert_eq!(runner.auth, AuthState::SignedOut);
     assert!(runner.vault.load()?.is_none());
     assert_eq!(lock(&runner.store).counts()?.files, 0);
@@ -110,7 +115,9 @@ async fn sign_out_stays_retryable_until_decrypted_cache_is_removed() -> Result<(
     if std::fs::write(owner.join("probe"), b"").is_ok() {
         return Ok(()); // Permissions are not enforced (running as root).
     }
-    runner.sign_out(None).await;
+    tokio::time::timeout(Duration::from_secs(5), runner.sign_out(None))
+        .await
+        .expect("first sign-out finished despite unwritable cache");
     std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o700))?;
     assert_eq!(runner.auth, AuthState::SignOutFailed);
     assert!(
@@ -118,7 +125,9 @@ async fn sign_out_stays_retryable_until_decrypted_cache_is_removed() -> Result<(
         "sign-out record removed before cleanup finished"
     );
     assert!(runner.vault.load()?.is_none());
-    runner.sign_out(None).await;
+    tokio::time::timeout(Duration::from_secs(5), runner.sign_out(None))
+        .await
+        .expect("retry sign-out finished after cache permissions restored");
     assert_eq!(runner.auth, AuthState::SignedOut);
     assert!(!owner.exists());
     Ok(())
@@ -191,21 +200,35 @@ async fn cancelled_thumbnail_write_counts_toward_byte_budget() -> Result<()> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn failed_thumbnail_reports_its_id_and_generation() -> Result<()> {
+    use std::time::Duration;
     let dir = tempfile::tempdir()?;
     let mut runner = signed_in_runner(dir.path())?;
     // File 33's stored envelope ("{}") cannot be opened, so the fetch fails offline.
     runner.generation.store(4, Ordering::Release);
-    runner
-        .apply(EngineEvent::Thumbnails {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        runner.apply(EngineEvent::Thumbnails {
             ids: vec![33],
             priority: 1,
             generation: 4,
             current: 4,
-        })
-        .await;
-    runner.apply(EngineEvent::Pump { current: 4, backlog: 0 }).await;
-    let done = runner.media.join_next_with_id().await.context("no job started")?;
-    runner.media_finished(done).await;
+        }),
+    )
+    .await
+    .expect("thumbnail request applied");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        runner.apply(EngineEvent::Pump { current: 4, backlog: 0 }),
+    )
+    .await
+    .expect("pump started the thumbnail job");
+    let done = tokio::time::timeout(Duration::from_secs(5), runner.media.join_next_with_id())
+        .await
+        .expect("thumbnail job finished")
+        .context("no job started")?;
+    tokio::time::timeout(Duration::from_secs(5), runner.media_finished(done))
+        .await
+        .expect("thumbnail completion published");
     let events = drain(&runner);
     assert!(
         events.iter().any(|e| matches!(
@@ -242,8 +265,10 @@ async fn resume_reports_storage_after_sign_in() -> Result<()> {
         waker: Arc::new(|| ()),
         drained: Arc::new(tokio::sync::Notify::new()),
     };
-    let mut runner = Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)))?;
-    runner.resume().await?;
+    let mut runner = Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)), 1)?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), runner.resume())
+        .await
+        .expect("resume finished")?;
     assert!(matches!(
         runner.auth,
         AuthState::SignedIn {

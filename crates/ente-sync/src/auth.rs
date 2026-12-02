@@ -1,4 +1,26 @@
 //! Pure UI-facing auth transitions; credentials never enter this model.
+use zeroize::Zeroizing;
+
+/// Validated HTTP(S) browser target. Session identifiers redact in Debug and zeroize
+/// on drop, including clones retained for browser handoff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PasskeyUrl(Zeroizing<String>);
+impl PasskeyUrl {
+    pub fn parse(value: String) -> Option<Self> {
+        let value = Zeroizing::new(value);
+        let parsed = url::Url::parse(&value).ok()?;
+        let allowed = matches!(parsed.scheme(), "http" | "https") && parsed.has_host();
+        let normalized = Zeroizing::new(String::from(parsed));
+        allowed.then_some(Self(normalized))
+    }
+}
+impl std::ops::Deref for PasskeyUrl {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthState {
     SignedOut,
@@ -7,7 +29,7 @@ pub enum AuthState {
     Password,
     SecondFactor {
         totp: bool,
-        passkey_url: Option<String>,
+        passkey_url: Option<PasskeyUrl>,
     },
     SignedIn {
         user_id: i64,
@@ -25,6 +47,9 @@ pub enum AuthEvent {
     SubmitPassword,
     SubmitEmailCode,
     SubmitTotp,
+    PollPasskey,
+    Resend,
+    Auxiliary,
     Challenge(AuthState),
     Authenticated { user_id: i64, resumed: bool },
     Logout,
@@ -33,6 +58,9 @@ pub enum AuthEvent {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthEffect {
+    PollPasskey,
+    Resend,
+    Auxiliary,
     Start,
     Password,
     EmailCode,
@@ -80,6 +108,35 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::SecondFactor { .. }
             | AuthState::SignedIn { .. }
             | AuthState::SignOutFailed => (state.clone(), None),
+        },
+        AuthEvent::PollPasskey => match state {
+            AuthState::SecondFactor {
+                passkey_url: Some(_), ..
+            } => (AuthState::Busy, Some(AuthEffect::PollPasskey)),
+            AuthState::SignedOut
+            | AuthState::Busy
+            | AuthState::EmailCode
+            | AuthState::Password
+            | AuthState::SecondFactor { passkey_url: None, .. }
+            | AuthState::SignedIn { .. }
+            | AuthState::SignOutFailed => (state.clone(), None),
+        },
+        AuthEvent::Resend => match state {
+            AuthState::EmailCode => (AuthState::Busy, Some(AuthEffect::Resend)),
+            AuthState::SignedOut
+            | AuthState::Busy
+            | AuthState::Password
+            | AuthState::SecondFactor { .. }
+            | AuthState::SignedIn { .. }
+            | AuthState::SignOutFailed => (state.clone(), None),
+        },
+        AuthEvent::Auxiliary => match state {
+            AuthState::SignedOut
+            | AuthState::EmailCode
+            | AuthState::Password
+            | AuthState::SecondFactor { .. }
+            | AuthState::SignedIn { .. } => (AuthState::Busy, Some(AuthEffect::Auxiliary)),
+            AuthState::Busy | AuthState::SignOutFailed => (state.clone(), None),
         },
         AuthEvent::Challenge(next) => match state {
             AuthState::Busy => (next, None),
@@ -166,7 +223,7 @@ mod tests {
         assert_eq!(step(&state, AuthEvent::SubmitPassword).1, None);
         let passkey = AuthState::SecondFactor {
             totp: false,
-            passkey_url: Some("https://accounts.ente.io".into()),
+            passkey_url: PasskeyUrl::parse("https://accounts.ente.io".into()),
         };
         assert_eq!(step(&passkey, AuthEvent::SubmitTotp).1, None);
     }

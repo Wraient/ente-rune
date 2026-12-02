@@ -20,6 +20,40 @@ pub(super) fn test_events() -> Events {
 }
 
 #[test]
+fn panicking_waker_does_not_abort_event_queue() {
+    // A host waker is foreign code: its panic must not abort the engine or demote
+    // a saved credential. The event is already queued before the waker runs.
+    let panicking = Events {
+        queue: Arc::new(Mutex::new(VecDeque::new())),
+        waker: Arc::new(|| panic!("fixture host waker")),
+        drained: Arc::new(Notify::new()),
+    };
+    panicking.push(Event::Timeline(vec![]));
+    assert_eq!(lock(&panicking.queue).len(), 1);
+    panicking.error(Operation::Cache, "fixture cache failure");
+    assert_eq!(lock(&panicking.queue).len(), 2);
+}
+
+#[test]
+fn waker_panic_payload_drop_panic_is_contained() {
+    // The caught waker payload is dropped after `catch_unwind`; if that Drop
+    // panics, `Events::push` must still not unwind (the event is already queued).
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("fixture payload drop panic");
+        }
+    }
+    let panicking = Events {
+        queue: Arc::new(Mutex::new(VecDeque::new())),
+        waker: Arc::new(|| std::panic::panic_any(PanicOnDrop)),
+        drained: Arc::new(Notify::new()),
+    };
+    panicking.push(Event::Timeline(vec![]));
+    assert_eq!(lock(&panicking.queue).len(), 1);
+}
+
+#[test]
 fn data_dir_inside_cache_dir_is_rejected() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let cache = dir.path().join("cache");

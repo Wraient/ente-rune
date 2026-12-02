@@ -327,6 +327,46 @@ else:
             self.assertFalse(guard._size_counted(name))
         self.assertTrue(guard._size_counted("crates/a/src/lib.rs"))
 
+    def test_vendor_patch_failure_preserves_existing_crates(self):
+        self.git("init", "-q")
+        self.git("config", "user.email", "fixture@example.invalid")
+        self.git("config", "user.name", "Fixture")
+        for name in ("core", "accounts", "collections", "photos", "assets", "exif", "location", "vecdb"):
+            crate = self.root / "rust/crates" / name
+            (crate / "src").mkdir(parents=True)
+            (crate / "Cargo.toml").write_text('[package]\nname = "fixture-' + name + '"\nversion = "0.1.0"\n')
+        login = self.root / "rust/crates/accounts/src/login.rs"
+        login.write_text("// incompatible upstream fixture\n")
+        (self.root / "rust/Cargo.toml").write_text("[workspace]\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "incompatible upstream")
+        project = self.root / "app"
+        (project / "scripts/patches").mkdir(parents=True)
+        script = project / "scripts/vendor-ente.sh"
+        script.write_bytes((ROOT / "scripts/vendor-ente.sh").read_bytes())
+        (project / "scripts/patches/ente-login-snapshot.patch").write_bytes((ROOT / "scripts/patches/ente-login-snapshot.patch").read_bytes())
+        sentinel = project / "vendor/ente/accounts/keep"
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_text("preserve current vendor tree")
+        result = subprocess.run(["bash", str(script), "HEAD"], cwd=project, capture_output=True, text=True,
+                                env={**self.git_env, "ENTE_UPSTREAM_DIR": str(self.root)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("patch", result.stderr)
+        self.assertEqual(sentinel.read_text(), "preserve current vendor tree")
+
+        # A compatible revision follows the same staged path and publishes the patch.
+        # Fixed unpatched context: independent of branch refs and safe after merge.
+        login.write_text("impl LoginFlow {\n    pub async fn start(client: &AccountsClient, email: String) -> Result<(Self, LoginStep)> {\n")
+        (self.root / "LICENSE").write_text("fixture license\n")
+        (self.root / "rust/clippy.toml").write_text("# fixture\n")
+        self.git("add", "rust", "LICENSE")
+        self.git("commit", "-qm", "compatible upstream")
+        result = subprocess.run(["bash", str(script), "HEAD"], cwd=project, capture_output=True, text=True,
+                                env={**self.git_env, "ENTE_UPSTREAM_DIR": str(self.root)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(sentinel.exists())
+        self.assertIn("pub fn snapshot", (sentinel.parent / "src/login.rs").read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

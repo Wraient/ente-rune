@@ -9,10 +9,15 @@ reports a full/closed 32-command queue. Password and code commands take
 
 ## UI contract
 
-Start at `AuthChanged`: signed out → `LoginStart` → password or email OTP →
-optional TOTP → signed in. The pure `auth::step` state machine rejects unexpected
-inputs. Passkey state includes its verification URL; `Passkey` emits
-`Unsupported { url }`. Browser/passkey polling is deferred.
+Start at `AuthChanged` (startup resume). Send auth operations with
+`Command::Auth { ticket: AuthTicket { generation: engine.worker_generation(), attempt },
+deadline, command: AuthCommand::LoginStart { email } }`. Attempts are nonzero and
+increase for every new request; deadlines are absolute Tokio instants and include
+queue time. Password/code, resend, manual passkey polling and deep-link rechecks use
+the same envelope. Results arrive as `AuthResult { ticket, outcome }`; successful
+login then emits `AuthChanged(SignedIn)` and `SessionStorage`. `RetireAuth { ticket }`
+fences a losing request before cancellation. See [the execution contract](../../docs/design/auth-execution.md)
+for arbitration, bounds and the remaining recovery/logout work.
 
 After signed in, send `Sync`; observe progress and `SyncDone(Counts)`, then use
 `LoadTimeline { limit, offset }` (maximum 1000 rows per event). Hidden/archived

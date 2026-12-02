@@ -2,6 +2,13 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+mod auth_admission;
+mod auth_backend;
+mod auth_execution;
+mod auth_worker;
+pub use auth_execution::{
+    AuthCommand, AuthOutcome, AuthRefusal, AuthTicket, Clock, MAX_AUTH_PAYLOAD_BYTES, TokioClock,
+};
 mod engine;
 mod media;
 mod replica;
@@ -21,7 +28,6 @@ use std::{
     thread,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
-use zeroize::Zeroizing;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -52,13 +58,14 @@ impl Config {
 
 // No Debug implementation: commands may carry credentials.
 pub enum Command {
-    LoginStart {
-        email: String,
+    Auth {
+        ticket: AuthTicket,
+        deadline: tokio::time::Instant,
+        command: AuthCommand,
     },
-    SubmitPassword(Zeroizing<String>),
-    SubmitEmailOtp(Zeroizing<String>),
-    SubmitTotp(Zeroizing<String>),
-    Passkey,
+    RetireAuth {
+        ticket: AuthTicket,
+    },
     Logout,
     Sync,
     LoadTimeline {
@@ -82,6 +89,10 @@ pub enum Command {
 /// writes its own path, so a repeated request for the same id never touches a delivered one.
 #[derive(Debug)]
 pub enum Event {
+    AuthResult {
+        ticket: AuthTicket,
+        outcome: AuthOutcome,
+    },
     AuthChanged(AuthState),
     /// Where a new login's session was saved.
     SessionStorage(CredentialStorage),
@@ -111,9 +122,6 @@ pub enum Event {
     FullFileReady {
         id: i64,
         path: PathBuf,
-    },
-    Unsupported {
-        url: Option<String>,
     },
     Error {
         operation: Operation,
@@ -205,7 +213,8 @@ struct Events {
     drained: Arc<Notify>,
 }
 impl Events {
-    /// Bounded at 64 events. Answers to media requests (`ThumbnailReady`, `ThumbnailFailed`,
+    /// Ordinary backlog is bounded at 64 events; protected auth/media answers can
+    /// take it above that (fewer than 128 including admitted commands). Answers to media requests (`ThumbnailReady`, `ThumbnailFailed`,
     /// the single `ThumbnailsOverloaded`, `FullFileReady`) are never evicted: each request
     /// must get one. They stay bounded on their own: no media job starts at `MAX_BACKLOG`
     /// (48) undrained events and at most `MAX_ACTIVE` (8) run, so fewer than 64 are queued.
@@ -250,7 +259,7 @@ impl Events {
             }
             if merged {
                 drop(queue);
-                (self.waker)();
+                wake(&self.waker);
                 return;
             }
         }
@@ -258,7 +267,8 @@ impl Events {
             let terminal = |e: &Event| {
                 matches!(
                     e,
-                    Event::ThumbnailReady { .. }
+                    Event::AuthResult { .. }
+                        | Event::ThumbnailReady { .. }
                         | Event::ThumbnailFailed { .. }
                         | Event::ThumbnailsOverloaded { .. }
                         | Event::FullFileReady { .. }
@@ -289,7 +299,7 @@ impl Events {
         }
         queue.push_back(event);
         drop(queue);
-        (self.waker)();
+        wake(&self.waker);
     }
     fn error(&self, operation: Operation, error: impl std::fmt::Display) {
         self.push(Event::Error {
@@ -299,13 +309,36 @@ impl Events {
     }
 }
 
+/// A panicking host waker must not abort the engine or demote a saved
+/// credential: the event is already queued, so the panic is logged and
+/// swallowed. Post-save replica/cache bookkeeping in `auth_worker::commit`
+/// relies on this: its `Error` report must not prevent the fence from
+/// recording `SignedIn`.
+fn wake(waker: &Arc<dyn Fn() + Send + Sync>) {
+    // reason: host UI wakers are foreign code; engine invariants must not depend on them.
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (waker)())) {
+        log::warn!("event waker panicked; event remains queued");
+        // The caught payload drops here; a panicking Drop would otherwise unwind
+        // out of `push` (e.g. during post-save error reporting) and prevent the
+        // commit from recording `SignedIn`. Dispose of it inside a second unwind
+        // boundary, and forget any nested payload so it is never dropped outside
+        // a boundary either.
+        if let Err(nested) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload))) {
+            std::mem::forget(nested);
+        }
+    }
+}
+
 pub struct Engine {
     commands: mpsc::Sender<Command>,
     events: Events,
     generation: Arc<AtomicU64>,
+    worker_generation: u64,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
+
+static NEXT_WORKER: AtomicU64 = AtomicU64::new(1);
 
 impl Engine {
     /// Returns immediately. Startup and resume results arrive through events.
@@ -339,8 +372,9 @@ impl Engine {
             drained: Arc::new(Notify::new()),
         };
         let generation = Arc::new(AtomicU64::new(0));
+        let worker_generation = NEXT_WORKER.fetch_add(1, Ordering::Relaxed);
         let worker_events = events.clone();
-        let worker_generation = generation.clone();
+        let media_generation = generation.clone();
         let thread = thread::Builder::new().name("ente-sync".into()).spawn(move || {
             let result = (|| -> Result<_> {
                 let runtime = tokio::runtime::Builder::new_current_thread()
@@ -353,6 +387,7 @@ impl Engine {
                     receiver,
                     stopped,
                     worker_events.clone(),
+                    media_generation,
                     worker_generation,
                 ))
             })();
@@ -366,12 +401,30 @@ impl Engine {
             commands,
             events,
             generation,
+            worker_generation,
             stop: Some(stop),
             thread: Some(thread),
         })
     }
+    pub fn worker_generation(&self) -> u64 {
+        self.worker_generation
+    }
+
     /// Nonblocking bounded channel. A full queue is reported to the caller.
     pub fn send(&self, command: Command) -> Result<()> {
+        if let Command::Auth { command, .. } = &command
+            && command.payload_bytes() > MAX_AUTH_PAYLOAD_BYTES
+        {
+            anyhow::bail!("auth payload exceeds the 8 KiB allocation budget");
+        }
+        // Bound protected auth answers: at most 16 already queued, 32 commands in
+        // transit, and two supervisors. Media retains its separate scheduler budget.
+        let queue = lock(&self.events.queue);
+        if matches!(command, Command::Auth { .. })
+            && queue.iter().filter(|e| matches!(e, Event::AuthResult { .. })).count() >= 16
+        {
+            anyhow::bail!("drain auth results before sending more requests");
+        }
         if let Command::CancelThumbnails { generation } = &command {
             // Explicit cancellations take effect immediately even if the command queue is full.
             self.generation.fetch_max(*generation, Ordering::AcqRel);
@@ -384,6 +437,7 @@ impl Engine {
             self.generation.fetch_max(*generation, Ordering::AcqRel);
         }
         permit.send(command);
+        drop(queue);
         Ok(())
     }
     pub fn drain_events(&self) -> Vec<Event> {
@@ -395,12 +449,20 @@ impl Engine {
         // between the read and the lock would otherwise be dropped as stale.
         let events = {
             let mut queue = lock_with(&self.events.queue, on_lock);
+            // Refusals are produced by this live worker in response to incorrectly
+            // tagged requests: retain their echoed ticket so callers receive a terminal
+            // rejection. Ordinary completions from retired generations remain stale.
+            queue.retain(
+                |e| !matches!(e, Event::AuthResult { ticket, .. } if ticket.generation != self.worker_generation && !matches!(e, Event::AuthResult {outcome: AuthOutcome::Refused(_),..})),
+            );
             drain_current(&mut queue, self.generation.load(Ordering::Acquire))
         };
         self.events.drained.notify_one();
         events
     }
-    /// Wait for shutdown outside the UI render path (useful for restart probes).
+    /// Ends this consumer/worker generation and waits outside the UI render path.
+    /// Shutdown is not logout: an entered save may finish without its old tagged
+    /// reply. This consumes the Engine; a replacement reconciles via startup resume.
     pub fn shutdown(mut self) -> Result<()> {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
