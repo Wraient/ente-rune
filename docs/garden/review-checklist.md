@@ -157,3 +157,7 @@ line in the same PR that fixes it: the list only grows from real escapes.
     painted pixels emit the rebuild that tells the view to drop its clone, or
     does the budget claim freed memory the view still holds? Document the
     view's drop obligation beside the machine's emission. *(#29)*
+47. **Retry counts survive every transition.** Does every counter live through
+    demotion, promotion, and slot removal/re-admission, so a failure loop
+    always terminates at the cap? Probe with a drive-to-silence test that
+    fails transiently at the worst cap. *(#29)*
