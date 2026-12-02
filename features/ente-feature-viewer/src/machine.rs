@@ -44,7 +44,7 @@ impl ViewerState {
     pub fn reserved_bytes(&self) -> usize {
         match self {
             Self::Closed { .. } => 0,
-            Self::Open(open) => open.reserved_bytes,
+            Self::Open(open) => open.reserved_bytes(),
         }
     }
 
@@ -82,11 +82,15 @@ pub enum ViewerEvent {
     KeyPressed(KeyInput),
     /// Double-tap zoom gesture at the tap point (PR-3 binds it to the platform
     /// double-tap; official `doubleTapAction` defaults to `zoom` while a single tap
-    /// toggles controls, so a single tap must never emit this).
+    /// toggles controls, so a single tap must never emit this). The focal point
+    /// is in logical points measured from the viewport centre (`(0, 0)` zooms
+    /// about the centre); PR-3 converts window coordinates before emitting.
     TapImage {
         focal_x: f32,
         focal_y: f32,
     },
+    /// Pinch/scroll zoom about a focal point in logical points measured from
+    /// the viewport centre (`(0, 0)` zooms about the centre).
     ZoomBy {
         factor: f32,
         focal_x: f32,
@@ -173,6 +177,8 @@ pub enum ViewerEffect {
         pixels: Pixels,
         image: ente_media::Rgba,
     },
+    /// Arm the single pending timer. `Wake` runs on the same clock as the
+    /// machine's deadlines, and the runner delivers it with `now >= deadline`.
     WakeAt {
         deadline: f64,
         timer: u64,

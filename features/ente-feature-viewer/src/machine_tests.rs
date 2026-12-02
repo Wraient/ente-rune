@@ -19,97 +19,10 @@ fn closed_ignores_everything_but_open() {
         ViewerEvent::Decoded {
             file_id: 1,
             attempt: 1,
-            result: Err(DecodeFailure::PoolFull),
+            result: Err(DecodeFailure::Rejected("busy".into())),
         },
     );
     assert!(fx.is_empty() && !state.is_open());
-}
-
-#[test]
-fn open_empty_while_open_closes_with_restore_effects() {
-    let (mut state, fx) = opened(2, 1);
-    let _ = drive_current_ready(&mut state, 0.0, 1, fetch_attempt(&fx, 1));
-    assert!(matches!(slot_state(&state, 1), SlotState::Ready { .. }));
-    // An emptied library closes the session like Close: position out, bytes freed.
-    let fx = step(
-        &mut state,
-        0.0,
-        ViewerEvent::Open {
-            source: Source::Engine,
-            items: Vec::new(),
-            index: 0,
-            viewport: viewport(),
-            fullscreen: false,
-        },
-    );
-    assert!(!state.is_open());
-    assert_eq!(state.reserved_bytes(), 0);
-    assert!(fx.iter().any(|e| matches!(e, ViewerEffect::Closed { index: 1, .. })));
-    assert!(fx.iter().any(|e| matches!(e, ViewerEffect::Rebuild)));
-}
-
-#[test]
-fn open_empty_items_stays_closed() {
-    let mut state = ViewerState::new();
-    let fx = step(
-        &mut state,
-        0.0,
-        ViewerEvent::Open {
-            source: Source::Engine,
-            items: Vec::new(),
-            index: 0,
-            viewport: viewport(),
-            fullscreen: false,
-        },
-    );
-    assert!(fx.is_empty() && !state.is_open());
-}
-
-#[test]
-fn open_clamps_index_and_admits_current_only() {
-    let (state, fx) = opened(3, 99);
-    let open = open_state(&state);
-    assert_eq!(open.index, 2);
-    assert_eq!(open.opener_index, 2);
-    // Serial admission: exactly one fetch, for the current file.
-    let mut fetches = Vec::new();
-    for e in &fx {
-        if let ViewerEffect::FetchFullFile { file_id, .. } = e {
-            fetches.push(*file_id);
-        }
-    }
-    assert_eq!(fetches, vec![2]);
-    assert!(fx.iter().any(|e| matches!(e, ViewerEffect::Rebuild)));
-}
-
-#[test]
-fn open_twice_replaces_session_and_supersedes_attempts() {
-    let (mut state, fx) = opened(2, 0);
-    let first = fetch_attempt(&fx, 0);
-    let fx = step(
-        &mut state,
-        1.0,
-        ViewerEvent::Open {
-            source: Source::Engine,
-            items: items(2),
-            index: 1,
-            viewport: viewport(),
-            fullscreen: false,
-        },
-    );
-    let second = fetch_attempt(&fx, 1);
-    assert!(second > first);
-    // The first session's late answer carries a dead attempt.
-    let fx = step(
-        &mut state,
-        1.0,
-        ViewerEvent::FetchReady {
-            file_id: 0,
-            attempt: first,
-            source: ready_source(0),
-        },
-    );
-    assert!(!fx.iter().any(|e| matches!(e, ViewerEffect::DecodeFull { .. })));
 }
 
 #[test]
@@ -475,7 +388,10 @@ fn permanent_failures_are_terminal_and_retry_is_ignored() {
 }
 
 #[test]
-fn decode_pool_backpressure_never_consumes_a_retry() {
+fn decoder_saturation_counts_toward_the_retry_cap() {
+    // Every decode failure consumes a retry, including saturation (`Rejected`):
+    // a retry-free failure would re-fetch and rebuild every backoff forever
+    // without ever failing. Five straight rejections fail `Retryable`.
     let (mut state, fx) = opened(1, 0);
     let attempt = fetch_attempt(&fx, 0);
     let fx = step(
@@ -488,39 +404,46 @@ fn decode_pool_backpressure_never_consumes_a_retry() {
         },
     );
     let mut decode = decode_attempt(&fx, 0);
-    // A Decoding-origin backoff re-enters through the single admission path, so the
-    // next attempt is a fresh fetch at the same retry count (never a second channel).
     let mut now = 0.0;
-    for _ in 0..3 {
+    for round in 0..5 {
         let fx = step(
             &mut state,
             now,
             ViewerEvent::Decoded {
                 file_id: 0,
                 attempt: decode,
-                result: Err(DecodeFailure::PoolFull),
+                result: Err(DecodeFailure::Rejected("busy".into())),
             },
         );
-        assert!(has_wake_at(&fx));
-        match slot_state(&state, 0) {
-            SlotState::Backoff { retries, .. } => assert_eq!(retries, 0),
-            other => panic!("expected backoff at retries 0, got {other:?}"),
+        if round < 4 {
+            assert!(has_wake_at(&fx));
+            match slot_state(&state, 0) {
+                SlotState::Backoff { retries, .. } => assert_eq!(retries, round + 1),
+                other => panic!("expected backoff at retries {}, got {other:?}", round + 1),
+            }
+            let (due, timer) = wake_armed(&fx);
+            now = due + 0.001;
+            let fx = step(&mut state, now, ViewerEvent::Wake { timer });
+            let fetch = fetch_attempt(&fx, 0);
+            let fx = step(
+                &mut state,
+                now,
+                ViewerEvent::FetchReady {
+                    file_id: 0,
+                    attempt: fetch,
+                    source: ready_source(0),
+                },
+            );
+            decode = decode_attempt(&fx, 0);
+        } else {
+            assert!(matches!(
+                slot_state(&state, 0),
+                SlotState::Failed {
+                    disposition: crate::slots::FailureDisposition::Retryable,
+                    ..
+                }
+            ));
         }
-        let (due, timer) = wake_armed(&fx);
-        now = due + 0.001;
-        let fx = step(&mut state, now, ViewerEvent::Wake { timer });
-        let fetch = fetch_attempt(&fx, 0);
-        assert!(matches!(slot_state(&state, 0), SlotState::Fetching { retries: 0, .. }));
-        let fx = step(
-            &mut state,
-            now,
-            ViewerEvent::FetchReady {
-                file_id: 0,
-                attempt: fetch,
-                source: ready_source(0),
-            },
-        );
-        decode = decode_attempt(&fx, 0);
     }
 }
 
@@ -710,59 +633,6 @@ fn non_image_items_never_enter_the_window() {
 }
 
 #[test]
-fn timeline_reload_keeps_position_clears_failed_and_closes_when_empty() {
-    let (mut state, fx) = opened(3, 1);
-    let attempt = fetch_attempt(&fx, 1);
-    let _ = step(
-        &mut state,
-        0.0,
-        ViewerEvent::FetchFailed {
-            file_id: 1,
-            attempt,
-            failure: FetchFailure::Permanent("gone".into()),
-        },
-    );
-    assert!(matches!(slot_state(&state, 1), SlotState::Failed { .. }));
-    // Reload with the same ids: nothing moves, failed current is cleared for retry.
-    let fx = step(
-        &mut state,
-        0.0,
-        ViewerEvent::TimelineUpdated {
-            items: items(3),
-            clear_failed: true,
-        },
-    );
-    assert_eq!(open_state(&state).index, 1);
-    assert!(
-        fx.iter()
-            .any(|e| matches!(e, ViewerEffect::FetchFullFile { file_id: 1, .. }))
-    );
-    // Reload without the current file: clamp to the nearest surviving slide, zoom reset.
-    let fx = step(
-        &mut state,
-        0.0,
-        ViewerEvent::TimelineUpdated {
-            items: vec![item(0), item(2)],
-            clear_failed: false,
-        },
-    );
-    assert_eq!(open_state(&state).index, 1);
-    assert!(matches!(open_state(&state).zoom, ZoomState::Fit));
-    let _ = fx;
-    // Reload to empty closes the viewer.
-    let fx = step(
-        &mut state,
-        0.0,
-        ViewerEvent::TimelineUpdated {
-            items: Vec::new(),
-            clear_failed: false,
-        },
-    );
-    assert!(!state.is_open());
-    assert!(fx.iter().any(|e| matches!(e, ViewerEffect::Closed { .. })));
-}
-
-#[test]
 fn signed_out_closes_like_close() {
     let (mut state, _) = opened(2, 1);
     let fx = step(&mut state, 0.0, ViewerEvent::SignedOut);
@@ -797,4 +667,91 @@ fn fixture_source_decodes_without_fetch() {
         },
     );
     assert!(fx.iter().any(|e| matches!(e, ViewerEffect::PaintFull { .. })));
+}
+
+#[test]
+fn stale_answers_change_nothing() {
+    use super::support::*;
+    let (mut state, fx) = opened(1, 0);
+    let old_fetch = fetch_attempt(&fx, 0);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchReady {
+            file_id: 0,
+            attempt: old_fetch,
+            source: ready_source(0),
+        },
+    );
+    let old_decode = decode_attempt(&fx, 0);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::Open {
+            source: Source::Engine,
+            items: items(1),
+            index: 0,
+            viewport: viewport(),
+            fullscreen: false,
+        },
+    );
+    let new_fetch = fetch_attempt(&fx, 0);
+    assert!(old_fetch < new_fetch);
+    let before = slot_state(&state, 0);
+    for event in [
+        ViewerEvent::FetchReady {
+            file_id: 0,
+            attempt: old_fetch,
+            source: ready_source(0),
+        },
+        ViewerEvent::FetchFailed {
+            file_id: 0,
+            attempt: old_fetch,
+            failure: FetchFailure::Transient("old".into()),
+        },
+        ViewerEvent::FetchProgress {
+            file_id: 0,
+            attempt: old_fetch,
+            progress: crate::DownloadProgress::Decrypting,
+        },
+    ] {
+        assert!(step(&mut state, 0.0, event).is_empty());
+        assert_eq!(slot_state(&state, 0), before);
+    }
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchReady {
+            file_id: 0,
+            attempt: new_fetch,
+            source: ready_source(0),
+        },
+    );
+    let new_decode = decode_attempt(&fx, 0);
+    assert!(old_decode < new_decode);
+    let before = slot_state(&state, 0);
+    assert!(
+        step(
+            &mut state,
+            0.0,
+            ViewerEvent::Decoded {
+                file_id: 0,
+                attempt: old_decode,
+                result: Ok(fixture_image(64, 64)),
+            }
+        )
+        .is_empty()
+    );
+    assert_eq!(slot_state(&state, 0), before);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::Decoded {
+            file_id: 0,
+            attempt: new_decode,
+            result: Ok(fixture_image(64, 64)),
+        },
+    );
+    assert!(fx.iter().any(|e| matches!(e, ViewerEffect::PaintFull { .. })));
+    assert!(matches!(slot_state(&state, 0), SlotState::Ready { bytes: 16_384, .. }));
 }

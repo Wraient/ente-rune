@@ -117,8 +117,10 @@ pub fn map_key(overlay: OverlayState, input: KeyInput) -> Option<KeyAction> {
         },
         OverlayState::None => match input.key {
             ViewerKey::Escape if plain => Some(KeyAction::CloseViewer),
-            // `?` with or without `Shift` (`FileViewer.tsx` shows `?`); never with ctrl/meta.
-            ViewerKey::Question if !m.alt && !m.ctrl && !m.meta => Some(KeyAction::OpenShortcuts),
+            // `?` opens help with `Shift` held (any other modifiers: the shift
+            // branch runs before the alt branch, `photoswipe-core.ts:1710-1711`,
+            // so Shift+Alt+`?` still helps) or with no modifiers at all (`:1774-1775`).
+            ViewerKey::Question if m.shift || plain => Some(KeyAction::OpenShortcuts),
             ViewerKey::ArrowLeft if plain || alt_only => Some(KeyAction::Prev),
             ViewerKey::ArrowRight if plain || alt_only => Some(KeyAction::Next),
             ViewerKey::ArrowUp if plain => Some(KeyAction::Pan(PanDir::Up)),

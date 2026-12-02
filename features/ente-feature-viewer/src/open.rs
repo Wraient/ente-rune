@@ -66,8 +66,6 @@ pub struct OpenViewer {
     pub(crate) zoom: ZoomState,
     pub(crate) viewport: Viewport,
     pub(crate) slots: Vec<SlotEntry>,
-    pub(crate) reserved_bytes: usize,
-    pub(crate) peak_bytes: usize,
     pub(crate) next_attempt: u64,
     pub(crate) wake: WakeTracker,
 }
@@ -80,6 +78,13 @@ impl OpenViewer {
     pub fn current_slot(&self) -> Option<&SlotEntry> {
         let id = self.current_item().id;
         self.slots.iter().find(|s| s.file_id == id)
+    }
+
+    /// Currently reserved decoded bytes, summed from the live slot states on
+    /// demand — never a running total, so the books cannot drift from the
+    /// states they account.
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self.slots.iter().map(|s| s.state.reserved_bytes()).sum()
     }
 
     /// Ordered prefetch window `[previous image, current, next image]` of still
@@ -151,7 +156,7 @@ impl OpenViewer {
         }
         match self.current_slot().map(|s| &s.state) {
             None | Some(SlotState::BudgetSkipped { .. } | SlotState::Backoff { .. }) => Some(ViewerProgress::Preparing),
-            Some(SlotState::Fetching { progress, .. }) => Some(reconcile::progress_view(*progress)),
+            Some(SlotState::Fetching { progress, .. }) => Some(crate::slots::progress_view(*progress)),
             Some(SlotState::Decoding { .. }) => Some(ViewerProgress::Decrypting),
             Some(SlotState::Failed { message, disposition }) => Some(ViewerProgress::Failed {
                 message: message.clone(),
@@ -213,7 +218,7 @@ impl OpenViewer {
                 let Some(item) = self.items.iter().find(|it| it.id == *id) else {
                     return false;
                 };
-                self.reserved_bytes + crate::slots::estimate_bytes(item) <= crate::slots::VIEWER_CACHE_BYTES
+                self.reserved_bytes() + crate::slots::estimate_bytes(item) <= crate::slots::VIEWER_CACHE_BYTES
             })
             .map(|(_, due)| due)
             .reduce(f64::min);
@@ -292,8 +297,6 @@ pub(crate) fn open_session(
         zoom: ZoomState::Fit,
         viewport,
         slots: Vec::new(),
-        reserved_bytes: 0,
-        peak_bytes: 0,
         next_attempt,
         wake: WakeTracker::Unarmed,
     });

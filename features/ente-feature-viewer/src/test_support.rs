@@ -238,6 +238,12 @@ pub(crate) fn slot_state(state: &ViewerState, id: i64) -> SlotState {
     slot.state.clone()
 }
 
+/// Peak-reservation tracker for tests: production keeps no running totals, so
+/// probes that assert a high-water mark fold it here after every step.
+pub(crate) fn track_peak(peak: &mut usize, state: &ViewerState) {
+    *peak = (*peak).max(state.reserved_bytes());
+}
+
 pub(crate) fn plain(key: ViewerKey) -> KeyInput {
     KeyInput {
         key,

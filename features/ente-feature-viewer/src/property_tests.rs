@@ -16,7 +16,9 @@ use super::*;
 use crate::FileKind;
 use crate::keymap::{KeyInput, Modifiers, ViewerKey};
 use crate::open::WakeTracker;
-use crate::slots::{DecodeFailure, FetchFailure, FullSource, MAX_ATTEMPTS, SlotState, VIEWER_CACHE_BYTES};
+use crate::slots::{
+    DecodeFailure, FailureDisposition, FetchFailure, FullSource, MAX_ATTEMPTS, SlotState, VIEWER_CACHE_BYTES,
+};
 
 /// Deterministic xorshift64: no wall clock, no threads, same seed replays exactly.
 struct Rng(u64);
@@ -486,8 +488,7 @@ fn run_seed(seed: u64) {
                     _ => {
                         let attempt = live_attempt(&out_decode, id).unwrap_or(1) + bump;
                         let result = match rng.below(6) {
-                            0 => Err(DecodeFailure::PoolFull),
-                            1 => Err(DecodeFailure::Rejected("busy".into())),
+                            0 | 1 => Err(DecodeFailure::Rejected("busy".into())),
                             2 => Err(DecodeFailure::Malformed("bad".into())),
                             3 => Err(DecodeFailure::TooLarge),
                             _ => Ok(payload(&mut rng, id)),
@@ -523,6 +524,31 @@ fn run_seed(seed: u64) {
             // new arming and hide a leaked timer from the idle assert.
             host_timer = None;
         }
+        // An accepted live rejection must enter `Backoff` with the next retry
+        // count, or fail retryable at the cap: capture the pre-step count so
+        // the oracle below requires the outcome instead of merely allowing it.
+        let rejected_probe = match &event {
+            ViewerEvent::Decoded {
+                file_id,
+                attempt,
+                result: Err(DecodeFailure::Rejected(_)),
+            } if out_decode.get(attempt) == Some(file_id) => {
+                if let ViewerState::Open(open) = &state {
+                    open.slots
+                        .iter()
+                        .find(|s| s.file_id == *file_id)
+                        .and_then(|s| match s.state {
+                            SlotState::Decoding {
+                                attempt: live, retries, ..
+                            } if live == *attempt => Some((*file_id, retries)),
+                            _ => None,
+                        })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
         let fx = step(&mut state, now, event);
         for effect in &fx {
             match effect {
@@ -562,6 +588,36 @@ fn run_seed(seed: u64) {
             );
         }
         check_invariants(&state, &items, &fx, &out_fetch, &out_decode, &host_timer);
+        // The rejection outcome the probe above captured: below the cap the
+        // slot backs off with exactly the next count; at the cap it fails
+        // retryable. A regression that permanently failed the slide on its
+        // first rejection satisfies neither arm.
+        if let Some((id, retries)) = rejected_probe
+            && let ViewerState::Open(open) = &state
+        {
+            let slot = open.slots.iter().find(|s| s.file_id == id);
+            if retries + 1 >= MAX_ATTEMPTS {
+                assert!(
+                    matches!(
+                        slot.map(|s| &s.state),
+                        Some(SlotState::Failed {
+                            disposition: FailureDisposition::Retryable,
+                            ..
+                        })
+                    ),
+                    "seed {seed} step {step_no}: rejected decode at the cap must fail retryable"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        slot.map(|s| &s.state),
+                        Some(SlotState::Backoff { retries: next, .. }) if *next == retries + 1
+                    ),
+                    "seed {seed} step {step_no}: rejected decode must back off with retries {}",
+                    retries + 1
+                );
+            }
+        }
         // Every ~25 steps, hammer one live attempt with a stale twin and demand
         // silence. The target is a live Fetching slot with the smallest file id,
         // read from the state itself — never a retired attempt from the trackers —
@@ -656,91 +712,4 @@ fn random_sequences_hold_every_invariant() {
     run_seed(0x1D3A_7B11);
     run_seed(0x00C0_FFEE);
     run_seed(0x5EED_2026);
-}
-
-#[test]
-fn stale_answers_change_nothing() {
-    use super::support::*;
-    let (mut state, fx) = opened(1, 0);
-    let old_fetch = fetch_attempt(&fx, 0);
-    let fx = step(
-        &mut state,
-        0.0,
-        ViewerEvent::FetchReady {
-            file_id: 0,
-            attempt: old_fetch,
-            source: ready_source(0),
-        },
-    );
-    let old_decode = decode_attempt(&fx, 0);
-    let fx = step(
-        &mut state,
-        0.0,
-        ViewerEvent::Open {
-            source: Source::Engine,
-            items: items(1),
-            index: 0,
-            viewport: viewport(),
-            fullscreen: false,
-        },
-    );
-    let new_fetch = fetch_attempt(&fx, 0);
-    assert!(old_fetch < new_fetch);
-    let before = slot_state(&state, 0);
-    for event in [
-        ViewerEvent::FetchReady {
-            file_id: 0,
-            attempt: old_fetch,
-            source: ready_source(0),
-        },
-        ViewerEvent::FetchFailed {
-            file_id: 0,
-            attempt: old_fetch,
-            failure: FetchFailure::Transient("old".into()),
-        },
-        ViewerEvent::FetchProgress {
-            file_id: 0,
-            attempt: old_fetch,
-            progress: crate::DownloadProgress::Decrypting,
-        },
-    ] {
-        assert!(step(&mut state, 0.0, event).is_empty());
-        assert_eq!(slot_state(&state, 0), before);
-    }
-    let fx = step(
-        &mut state,
-        0.0,
-        ViewerEvent::FetchReady {
-            file_id: 0,
-            attempt: new_fetch,
-            source: ready_source(0),
-        },
-    );
-    let new_decode = decode_attempt(&fx, 0);
-    assert!(old_decode < new_decode);
-    let before = slot_state(&state, 0);
-    assert!(
-        step(
-            &mut state,
-            0.0,
-            ViewerEvent::Decoded {
-                file_id: 0,
-                attempt: old_decode,
-                result: Ok(fixture_image(64, 64)),
-            }
-        )
-        .is_empty()
-    );
-    assert_eq!(slot_state(&state, 0), before);
-    let fx = step(
-        &mut state,
-        0.0,
-        ViewerEvent::Decoded {
-            file_id: 0,
-            attempt: new_decode,
-            result: Ok(fixture_image(64, 64)),
-        },
-    );
-    assert!(fx.iter().any(|e| matches!(e, ViewerEffect::PaintFull { .. })));
-    assert!(matches!(slot_state(&state, 0), SlotState::Ready { bytes: 16_384, .. }));
 }

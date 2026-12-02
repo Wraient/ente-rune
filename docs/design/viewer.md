@@ -46,7 +46,7 @@ the same table in prose for PR-2/PR-3 binders.
 | `Retry` | ignored | reset current `Retryable`/`CapLimited` failure to absent, re-admit |
 | `FetchProgress` (live attempt) | ignored | progress paint; stale attempt: nothing |
 | `FetchReady` / `FetchFailed` (live) | ignored | advance slot: emit decode, or backoff-or-fail; stale: nothing |
-| `Decoded` (live) | ignored | `Ready` + paint/admit; pool-busy backoff (no retry consumed); `TooLarge`→`CapLimited`, full-cap refusal and malformed terminal; stale: nothing |
+| `Decoded` (live) | ignored | `Ready` + paint/admit; `Rejected` counts toward the retry cap; `TooLarge`→`CapLimited` under a reduced cap, terminal at the full cap; malformed terminal; stale: nothing |
 | `Wake` | ignored | live id: consume, hide/admit, re-arm; stale id: nothing (checked before the session is touched) |
 | `TimelineUpdated` | ignored | reposition (opener follows file id), reset zoom on file/kind change, clear restored failures, trim thumbs, reclaim non-images, admit |
 | unmapped keys | ignored | ignored (overlay gate first) |
@@ -58,8 +58,9 @@ Gallery thumbs hold 48 MiB decoded; the viewer holds full pixels instead:
 window), dropped to 0 on close, per-image cap 128 MiB, unknown dims reserving the
 128 MiB worst case (`ente_store::File` carries dims only when sync filled them).
 Admission reserves before work; only one fetch or decode flies at a time. Before
-issuing a decode, the machine reserves its entire allocation cap, evicting
-non-current pixels first when the current image needs the full cap. The 144 MiB
+issuing a decode, the machine reserves the file's estimated bytes — the full
+128 MiB cap only when dimensions are unknown or the fetch was promoted after a
+`CapLimited` refusal — evicting only what the reservation needs. The 144 MiB
 budget therefore includes the live decode buffer and all retained reservations,
 not just the settled cache. When the current slide is present, a decoded image that does not
 fit beside it parks immediately with its measured bytes as `BudgetSkipped` (zero
@@ -69,12 +70,17 @@ farthest-first (its bytes are why the viewer is open), and an evicted decoded
 neighbour likewise parks with its measured bytes instead of leaving and
 refetching into a loop. Admission and decode caps keep the totals bounded:
 every neighbour's `DecodeFull.max_bytes` is the lesser of 128 MiB and the bytes
-left after every other retained reservation (the current slide itself always gets the full per-image
-cap), and PR-2 refuses images larger than `max_bytes` (`TooLarge`) instead of
-downsampling: pixels are full native resolution or absent. A neighbour refused
-under its reduced cap fails `CapLimited` and retries at the full cap the moment
-it is selected (preempting the serial neighbour); only a refusal issued at the
-full cap is terminal.
+left after every other retained reservation, and PR-2 refuses images larger
+than `max_bytes` (`TooLarge`) instead of downsampling: pixels are full native
+resolution or absent. A slide refused under a reduced cap fails `CapLimited`
+and retries at the full cap — at once when current, on selection as a neighbour
+(preempting the serial neighbour); only a refusal issued at the full cap is
+terminal. Handle lifetime: the machine drops its own pixel handle on every
+park or eviction of a decoded slot and emits `Rebuild` with it; the view (PR-3)
+must drop its `Pixels` clone for every slot that is not `Ready` on each
+rebuild, or decoded bytes stay alive past the machine's accounting. `PaintFull`
+is the only handle the view ever acquires; closing clears all slots with a
+`Rebuild`, and the view drops everything.
 
 ## Prefetch
 
@@ -100,11 +106,12 @@ until PR-3).
 ## Retry
 
 One path, per file, bounded: transient failures back off 50 ms * 2^n (cap 2 s) to
-`Failed{retryable}` after 5; permanent failures (gone, corrupt, refused at the
-full 128 MiB cap) are terminal; pool `Full` retries without consuming an attempt.
-A neighbour refused under its reduced cap fails `CapLimited` (Retry shown), and
-selecting it re-admits at the full cap at once. Manual `Retry` only re-enters a
-retryable or capped current file.
+`Failed{retryable}` after 5, and every decode failure counts — including
+saturation (`Rejected`), which has no retry-free input. Permanent failures
+(gone, corrupt, refused at the full 128 MiB cap) are terminal. A slide refused
+under a reduced cap fails `CapLimited` (Retry shown): a current slide retries
+at the full cap at once, a neighbour on selection. Manual `Retry` only re-enters
+a retryable or capped current file.
 
 ## Engine extension needed (specified, not implemented)
 
@@ -117,7 +124,9 @@ per-file failure carrying the attempt so the machine can count retries, and a
 timer round-trip — PR-2 holds exactly one pending timer: it schedules the
 `WakeAt { deadline, timer }` it is given, answers with that `timer` in `Wake`,
 replaces the pending timer on every new `WakeAt`, and drops it on
-`CancelWake { timer }` (id-checked; unknown ids are no-ops). The machine emits
+`CancelWake { timer }` (id-checked; unknown ids are no-ops). `Wake` runs on the
+same clock as the machine's deadlines, and PR-2 delivers it with `now >=
+deadline`. The machine emits
 `CancelWake` when a step leaves nothing armed — hiding the controls with the
 auto-hide pending, or admitting the last due — so no stale callback survives:
 an unchanged deadline emits nothing and the pending timer stands. A fired past
@@ -136,11 +145,11 @@ atomically selects exactly one terminal outcome (completion or expiry), retires
 the issued attempt before publishing it, and fences late workers before publishing
 or starting follow-up work. Expiry emits `FetchFailed` with `FetchFailure::Transient`
 or `Decoded` with `DecodeFailure::Rejected`, carrying the original file id and
-attempt. These events use the existing bounded retry path. PR-2 queues behind its single decode permit until the absolute deadline; it
-must not emit `PoolFull` for permit contention or reset that deadline on queue
-rejection. `PoolFull` is compatibility input only; repeated saturation in older
-shared-pool adapters is the existing #17 limitation, not the PR-2 execution path.
-Runner deadline timers
+attempt. These events use the existing bounded retry path. PR-2 queues behind its single decode permit until the absolute deadline and
+reports expiry as `Rejected`, which counts toward the retry cap like any other
+decode failure; there is no retry-free saturation input. Keeping fetched
+payloads across saturation instead of re-fetching is the existing #17
+limitation. Runner deadline timers
 are separate from the machine's single retry/control `WakeAt` timer.
 
 Cancelling or timing out a non-cancelable decode must not release its permit while
@@ -171,7 +180,10 @@ cache or drops it: a newer decode waits for the permit even when its own fetch
 already finished, so a select landing mid-decode waits for hand-off, then
 decodes at the full cap. PR-3: Rune view
 (open/zoomed/info/shortcuts/failed scenes), gestures/keys as events, headless
-`--scene viewer-*` snapshots. Single-tap visibility needs its own transition:
+`--scene viewer-*` snapshots. Gesture binding: `TapImage` and `ZoomBy` focal
+points are logical points measured from the viewport centre (`(0, 0)` zooms
+about the centre); PR-3 converts window coordinates before emitting them.
+Single-tap visibility needs its own transition:
 official single tap toggles controls without H's persistent lock, while
 `ToggleControls` locks hidden and `TapImage` zooms, so neither serves. Mouse:
 a click on a zoomable still zooms, else nothing (upstream `imageClickAction`

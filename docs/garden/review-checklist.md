@@ -143,3 +143,17 @@ line in the same PR that fixes it: the list only grows from real escapes.
     zoom, require the current image to be Ready and Zoomed. At decode issuance,
     independently compare each effect cap with its slot reservation and remaining
     total budget, before completion replaces it with measured bytes.
+
+44. **Reserve the estimate, cap the unknown.** Does a current-slide decode
+    reserve the worst case even when dimensions are known, evicting cached
+    neighbours for headroom it will not use? Issue the estimate, retry a stale
+    underestimate at the full cap through the capped-refusal path, and test a
+    swipe onto a still-fetching slide with a full window. *(#29)*
+45. **Every failure input counts or is deleted.** Does any failure variant
+    retry without consuming an attempt, re-fetching and rebuilding forever
+    without ever failing? Saturation is a counted failure, never a retry-free
+    input; a deleted variant stays deleted. *(#29)*
+46. **Eviction releases the view's handle.** Does every transition that drops
+    painted pixels emit the rebuild that tells the view to drop its clone, or
+    does the budget claim freed memory the view still holds? Document the
+    view's drop obligation beside the machine's emission. *(#29)*

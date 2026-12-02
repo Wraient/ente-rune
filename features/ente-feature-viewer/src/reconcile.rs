@@ -8,11 +8,10 @@
 use rune::Pixels;
 
 use crate::machine::ViewerEffect;
-use crate::open::{OpenViewer, ViewerProgress};
-use crate::slots::DownloadProgress;
+use crate::open::OpenViewer;
 use crate::slots::{
-    FailureDisposition, FullSource, MAX_SINGLE_IMAGE_BYTES, SlotEntry, SlotEvent, SlotState, SlotStep,
-    VIEWER_CACHE_BYTES, estimate_bytes, step_slot,
+    DownloadProgress, FailureDisposition, FullSource, MAX_SINGLE_IMAGE_BYTES, SlotEntry, SlotEvent, SlotState,
+    SlotStep, VIEWER_CACHE_BYTES, estimate_bytes, step_slot,
 };
 use crate::{FileKind, Source};
 
@@ -45,13 +44,15 @@ pub(crate) fn handle_slot_event(
                 fx.push(ViewerEffect::Rebuild);
             }
         }
-        SlotStep::StartDecode {
-            attempt,
-            source,
-            delta_reserved,
-        } => {
-            apply_delta(open, delta_reserved);
-            let max_bytes = decode_cap(open, file_id, fx);
+        SlotStep::StartDecode { attempt, source } => {
+            // The fetch's admission intent rides in `Decoding.full_cap` until
+            // the issuance below overwrites it with the issued fact.
+            let promoted = open
+                .slots
+                .iter()
+                .find(|s| s.file_id == file_id)
+                .is_some_and(|s| matches!(s.state, SlotState::Decoding { full_cap: true, .. }));
+            let max_bytes = decode_cap(open, file_id, promoted, fx);
             fx.push(ViewerEffect::DecodeFull {
                 file_id,
                 attempt,
@@ -68,26 +69,19 @@ pub(crate) fn handle_slot_event(
                 } = &mut slot.state
             {
                 *full_cap = max_bytes == MAX_SINGLE_IMAGE_BYTES;
-                open.reserved_bytes = open.reserved_bytes - *reserved_bytes + max_bytes;
                 *reserved_bytes = max_bytes;
-                open.peak_bytes = open.peak_bytes.max(open.reserved_bytes);
             }
             if file_id == open.current_item().id {
                 fx.push(ViewerEffect::Rebuild);
             }
         }
-        SlotStep::BudgetDelta {
-            delta_reserved,
-            rebuild,
-        } => {
-            apply_delta(open, delta_reserved);
+        SlotStep::BudgetDelta { rebuild } => {
             reconcile_and_admit(open, now, fx);
             if rebuild && file_id == open.current_item().id {
                 fx.push(ViewerEffect::Rebuild);
             }
         }
-        SlotStep::DecodedReady { delta_reserved, image } => {
-            apply_delta(open, delta_reserved);
+        SlotStep::DecodedReady { image } => {
             settle_ready(open, file_id, image, fx);
             reconcile_and_admit(open, now, fx);
             if file_id == open.current_item().id {
@@ -120,16 +114,15 @@ fn settle_ready(open: &mut OpenViewer, file_id: i64, image: ente_media::Rgba, fx
         let current_bytes = open.current_slot().map_or(0, |current| current.state.reserved_bytes());
         let actual = image.pixels.len();
         if current_bytes + actual > VIEWER_CACHE_BYTES
-            && let Some(slot) = open.slots.iter_mut().find(|s| s.file_id == file_id)
+            && let Some(pos) = open.slots.iter().position(|s| s.file_id == file_id)
         {
-            let held = slot.state.reserved_bytes();
-            open.reserved_bytes -= held;
-            slot.pixels = Pixels::new();
-            slot.state = SlotState::BudgetSkipped { known_bytes: actual };
+            // Never painted (still decoding), so the view holds no clone: no
+            // rebuild needed for the park itself.
+            park_slot(open, pos, actual);
             return;
         }
     }
-    while open.reserved_bytes > VIEWER_CACHE_BYTES {
+    while open.reserved_bytes() > VIEWER_CACHE_BYTES {
         let farthest = open
             .slots
             .iter()
@@ -151,31 +144,35 @@ fn settle_ready(open: &mut OpenViewer, file_id: i64, image: ente_media::Rgba, fx
         // serial re-admission terminates because each decode parks a Ready slot.
         if matches!(open.slots[idx].state, SlotState::Ready { .. }) {
             let bytes = open.slots[idx].state.reserved_bytes();
-            open.reserved_bytes -= bytes;
-            open.slots[idx].pixels = Pixels::new();
-            open.slots[idx].state = SlotState::BudgetSkipped { known_bytes: bytes };
+            park_slot(open, idx, bytes);
+            // The machine dropped its pixel handle; the view drops its clone on
+            // this rebuild, or the bytes stay alive past the machine's accounting.
+            fx.push(ViewerEffect::Rebuild);
         } else {
             let removed = open.slots.swap_remove(idx);
-            open.reserved_bytes -= removed.state.reserved_bytes();
             cancel_slot_if_in_flight(&removed.state, &mut open.next_attempt, fx);
         }
     }
-    if open.reserved_bytes > VIEWER_CACHE_BYTES && file_id != current_id {
-        if let Some(slot) = open.slots.iter_mut().find(|s| s.file_id == file_id) {
-            // The handle may already hold painted pixels (Ready) or nothing yet
-            // (Decoding): either way the parked slot must hold zero pixel bytes.
-            let bytes = slot.state.reserved_bytes();
-            open.reserved_bytes -= bytes;
-            slot.pixels = Pixels::new();
-            slot.state = SlotState::BudgetSkipped { known_bytes: bytes };
+    if open.reserved_bytes() > VIEWER_CACHE_BYTES && file_id != current_id {
+        if let Some(pos) = open.slots.iter().position(|s| s.file_id == file_id) {
+            // Never painted (this step decodes it), so the view holds no clone.
+            let bytes = open.slots[pos].state.reserved_bytes();
+            park_slot(open, pos, bytes);
         }
     } else if let Some(slot) = open.slots.iter().find(|s| s.file_id == file_id) {
-        open.peak_bytes = open.peak_bytes.max(open.reserved_bytes);
         fx.push(ViewerEffect::PaintFull {
             pixels: slot.pixels.clone(),
             image,
         });
     }
+}
+
+/// Parks a slot with its measured bytes, releasing the machine's pixel handle.
+/// Slots the view may have painted (any `Ready` park) need a `Rebuild` from the
+/// caller on top, so the view drops its clone too.
+fn park_slot(open: &mut OpenViewer, pos: usize, known_bytes: usize) {
+    open.slots[pos].pixels = Pixels::new();
+    open.slots[pos].state = SlotState::BudgetSkipped { known_bytes };
 }
 
 /// Manual retry from the error state: only the current file, only when retryable.
@@ -213,15 +210,6 @@ pub(crate) fn clear_restored_failed(open: &mut OpenViewer) {
     }
 }
 
-fn apply_delta(open: &mut OpenViewer, delta: isize) {
-    if delta >= 0 {
-        open.reserved_bytes = open.reserved_bytes.saturating_add(delta as usize);
-        open.peak_bytes = open.peak_bytes.max(open.reserved_bytes);
-    } else {
-        open.reserved_bytes = open.reserved_bytes.saturating_sub(delta.unsigned_abs());
-    }
-}
-
 /// Drops thumbnail handles outside the prefetch window. The items list spans the
 /// whole timeline slice and every item may carry its grid thumbnail, but only
 /// window slides ever need a fallback while full-size loads — so retained
@@ -247,42 +235,54 @@ pub(crate) fn reclaim_non_image_slots(open: &mut OpenViewer, fx: &mut Vec<Viewer
             i += 1;
         } else {
             let removed = open.slots.swap_remove(i);
-            open.reserved_bytes -= removed.state.reserved_bytes();
             cancel_slot_if_in_flight(&removed.state, &mut open.next_attempt, fx);
         }
     }
 }
 
-/// Evicts reserved bytes held by non-`keep` slots until `needed` fits.
+/// Evicts reserved bytes held by non-`keep` slots until `needed` fits, farthest
+/// from the current slide first (like `settle_ready`). A decoded evictee parks
+/// with its measured bytes plus a `Rebuild`, so the view drops its pixel clone;
+/// an in-flight evictee is removed and cancelled, releasing bytes it never drew.
 fn evict_to_fit(open: &mut OpenViewer, keep: Option<i64>, needed: usize, fx: &mut Vec<ViewerEffect>) {
-    while open.reserved_bytes + needed > VIEWER_CACHE_BYTES {
-        let Some(pos) = open
+    let win = open.window_ids();
+    let current_id = open.current_item().id;
+    let current_pos = win.iter().position(|&id| id == current_id).unwrap_or(usize::MAX);
+    while open.reserved_bytes() + needed > VIEWER_CACHE_BYTES {
+        let farthest = open
             .slots
             .iter()
-            .rposition(|s| Some(s.file_id) != keep && s.state.reserved_bytes() > 0)
-        else {
+            .enumerate()
+            .filter(|(_, s)| Some(s.file_id) != keep && s.state.reserved_bytes() > 0)
+            .map(|(i, s)| {
+                let pos = win.iter().position(|&id| id == s.file_id).unwrap_or(usize::MAX);
+                (pos.abs_diff(current_pos), i)
+            })
+            .max_by_key(|&(distance, _)| distance);
+        let Some((_, pos)) = farthest else {
             break;
         };
         if let SlotState::Ready { bytes, .. } = open.slots[pos].state {
-            open.reserved_bytes -= bytes;
-            open.slots[pos].pixels = Pixels::new();
-            open.slots[pos].state = SlotState::BudgetSkipped { known_bytes: bytes };
+            park_slot(open, pos, bytes);
+            fx.push(ViewerEffect::Rebuild);
         } else {
             let removed = open.slots.swap_remove(pos);
-            open.reserved_bytes -= removed.state.reserved_bytes();
             cancel_slot_if_in_flight(&removed.state, &mut open.next_attempt, fx);
         }
     }
 }
 
-/// Decode allocation cap for one file: the current slide always gets the full
-/// per-image budget (eviction makes room for it); a neighbour must fit in the bytes
-/// left after every other retained reservation, so a stale underestimate in its
+/// Decode allocation cap for one file. The current slide issues its estimated
+/// bytes when dimensions are known, so decoding it never evicts cached
+/// neighbours for headroom it will not use; a stale underestimate that refuses
+/// `TooLarge` retries at the full cap through the `CapLimited` path instead. The
+/// full per-image cap issues only when dimensions are unknown, or when the fetch
+/// was promoted after such a refusal. A neighbour must fit in the bytes left
+/// after every other retained reservation, so a stale underestimate in its
 /// metadata cannot allocate past the admitted budget. PR-2 refuses images larger
-/// than `max_bytes` (`TooLarge`) instead of downsampling: a neighbour refused
-/// under its reduced cap fails `CapLimited` and retries at the full cap when it
-/// becomes current; only a refusal issued at the full cap is terminal.
-pub(crate) fn decode_cap(open: &mut OpenViewer, file_id: i64, fx: &mut Vec<ViewerEffect>) -> usize {
+/// than `max_bytes` (`TooLarge`) instead of downsampling: only a refusal issued
+/// at the full cap is terminal.
+pub(crate) fn decode_cap(open: &mut OpenViewer, file_id: i64, promoted: bool, fx: &mut Vec<ViewerEffect>) -> usize {
     let current = open.current_item();
     let own_bytes = open
         .slots
@@ -290,15 +290,18 @@ pub(crate) fn decode_cap(open: &mut OpenViewer, file_id: i64, fx: &mut Vec<Viewe
         .find(|s| s.file_id == file_id)
         .map_or(0, |s| s.state.reserved_bytes());
     if current.id == file_id && current.kind == FileKind::Image {
-        evict_to_fit(
-            open,
-            Some(file_id),
-            MAX_SINGLE_IMAGE_BYTES.saturating_sub(own_bytes),
-            fx,
-        );
-        return MAX_SINGLE_IMAGE_BYTES;
+        // Unknown dimensions estimate the worst case already, so the estimate
+        // is the cap unless this fetch was promoted after a `CapLimited` refusal.
+        let estimate = open
+            .items
+            .iter()
+            .find(|it| it.id == file_id)
+            .map_or(MAX_SINGLE_IMAGE_BYTES, estimate_bytes);
+        let cap = if promoted { MAX_SINGLE_IMAGE_BYTES } else { estimate };
+        evict_to_fit(open, Some(file_id), cap.saturating_sub(own_bytes), fx);
+        return cap;
     }
-    MAX_SINGLE_IMAGE_BYTES.min(VIEWER_CACHE_BYTES.saturating_sub(open.reserved_bytes - own_bytes))
+    MAX_SINGLE_IMAGE_BYTES.min(VIEWER_CACHE_BYTES.saturating_sub(open.reserved_bytes() - own_bytes))
 }
 
 /// The window core: drop out-of-window slots, then admit at most one new request —
@@ -316,7 +319,6 @@ pub(crate) fn reconcile_and_admit(open: &mut OpenViewer, now: f64, fx: &mut Vec<
             i += 1;
         } else {
             let removed = open.slots.swap_remove(i);
-            open.reserved_bytes -= removed.state.reserved_bytes();
             cancel_slot_if_in_flight(&removed.state, &mut open.next_attempt, fx);
         }
     }
@@ -357,26 +359,29 @@ pub(crate) fn reconcile_and_admit(open: &mut OpenViewer, now: f64, fx: &mut Vec<
         if current_needs_work {
             let mut j = 0;
             while j < open.slots.len() {
-                if open.slots[j].file_id != cid && open.slots[j].state.is_in_flight() {
+                if open.slots[j].file_id == cid {
+                    j += 1;
+                    continue;
+                }
+                // Only in-flight neighbours preempt; every other state keeps its
+                // place, written out so a new state cannot silently join either.
+                let retries = match open.slots[j].state {
+                    SlotState::Fetching { retries, .. } | SlotState::Decoding { retries, .. } => Some(retries),
+                    SlotState::Backoff { .. }
+                    | SlotState::Ready { .. }
+                    | SlotState::BudgetSkipped { .. }
+                    | SlotState::Failed { .. } => None,
+                };
+                if let Some(retries) = retries {
                     let slot = &mut open.slots[j];
-                    let retries = match slot.state {
-                        SlotState::Fetching { retries, .. } | SlotState::Decoding { retries, .. } => retries,
-                        SlotState::Backoff { .. }
-                        | SlotState::Ready { .. }
-                        | SlotState::BudgetSkipped { .. }
-                        | SlotState::Failed { .. } => unreachable!(),
-                    };
-                    open.reserved_bytes -= slot.state.reserved_bytes();
                     cancel_slot_if_in_flight(&slot.state, &mut open.next_attempt, fx);
                     slot.state = SlotState::Backoff {
                         retries,
                         due: now,
                         last_error: "waiting for current image".into(),
                     };
-                    j += 1;
-                } else {
-                    j += 1;
                 }
+                j += 1;
             }
         }
     }
@@ -415,10 +420,12 @@ pub(crate) fn reconcile_and_admit(open: &mut OpenViewer, now: f64, fx: &mut Vec<
         let Some(item) = open.items.iter().find(|it| it.id == fid) else {
             continue;
         };
-        // A current slide refused under a reduced neighbour cap retries now at
-        // the full cap: a photo that fits the per-image budget must never show a
-        // terminal error on its own slide. As a non-current slide the failure
-        // stands (admission skips `Failed`), so no event re-fetches it in place.
+        // A current slide refused under a reduced cap retries now at the full
+        // cap: a photo that fits the per-image budget must never show a terminal
+        // error on its own slide. As a non-current slide the failure stands
+        // (admission skips `Failed`), so no event re-fetches it in place. The
+        // drop promotes the re-admission below into a full-cap fetch.
+        let mut promoted = false;
         if is_current
             && let Some(pos) = open.slots.iter().position(|s| {
                 s.file_id == fid
@@ -432,6 +439,7 @@ pub(crate) fn reconcile_and_admit(open: &mut OpenViewer, now: f64, fx: &mut Vec<
             })
         {
             open.slots.swap_remove(pos);
+            promoted = true;
         }
         // Decide by file identity, not by slot index: `evict_to_fit` below may
         // `swap_remove` earlier slots, so a saved index would point at the wrong
@@ -441,7 +449,7 @@ pub(crate) fn reconcile_and_admit(open: &mut OpenViewer, now: f64, fx: &mut Vec<
             Some(slot) => match &slot.state {
                 SlotState::Backoff { retries, due, .. } if now >= *due => (*retries, estimate_bytes(item)),
                 SlotState::BudgetSkipped { known_bytes }
-                    if open.reserved_bytes + *known_bytes <= VIEWER_CACHE_BYTES =>
+                    if open.reserved_bytes() + *known_bytes <= VIEWER_CACHE_BYTES =>
                 {
                     (0, *known_bytes)
                 }
@@ -455,17 +463,19 @@ pub(crate) fn reconcile_and_admit(open: &mut OpenViewer, now: f64, fx: &mut Vec<
         };
 
         if is_current {
-            evict_to_fit(open, Some(fid), known_bytes, fx);
-        } else if open.reserved_bytes + known_bytes > VIEWER_CACHE_BYTES {
+            let need = if promoted { MAX_SINGLE_IMAGE_BYTES } else { known_bytes };
+            evict_to_fit(open, Some(fid), need, fx);
+        } else if open.reserved_bytes() + known_bytes > VIEWER_CACHE_BYTES {
             continue;
         }
 
         let max_bytes = match open.source {
-            Source::Fixture => decode_cap(open, fid, fx),
+            Source::Fixture => decode_cap(open, fid, promoted, fx),
             Source::Engine => 0, // No decode yet; fetch reserves the metadata estimate.
         };
         let reservation = match open.source {
             Source::Fixture => max_bytes,
+            Source::Engine if promoted => MAX_SINGLE_IMAGE_BYTES,
             Source::Engine => known_bytes,
         };
         let attempt = open.alloc_attempt();
@@ -476,7 +486,8 @@ pub(crate) fn reconcile_and_admit(open: &mut OpenViewer, now: f64, fx: &mut Vec<
                     attempt,
                     retries,
                     reserved_bytes: reservation,
-                    progress: crate::slots::DownloadProgress::Preparing,
+                    progress: DownloadProgress::Preparing,
+                    full_cap: promoted,
                 }
             }
             Source::Fixture => {
@@ -494,8 +505,6 @@ pub(crate) fn reconcile_and_admit(open: &mut OpenViewer, now: f64, fx: &mut Vec<
                 }
             }
         };
-        open.reserved_bytes += reservation;
-        open.peak_bytes = open.peak_bytes.max(open.reserved_bytes);
         // Look the slot up again by file id: eviction above may have moved it
         // (`evict_to_fit` keeps `fid` itself, so it is always found).
         match open.slots.iter_mut().find(|s| s.file_id == fid) {
@@ -530,32 +539,6 @@ pub(crate) fn cancel_all_in_flight(open: &mut OpenViewer, fx: &mut Vec<ViewerEff
         fx.push(ViewerEffect::DecodeGeneration(open.alloc_attempt()));
     }
     open.slots.clear();
-    open.reserved_bytes = 0;
-}
-
-/// Progress mapping for `download-progress.ts:4-16`: `loaded >= total` (positive)
-/// means the bytes are complete and decryption runs; zero bytes with a known total
-/// still shows preparing, and an unknown total stays indeterminate until bytes arrive.
-pub(crate) fn progress_view(progress: DownloadProgress) -> ViewerProgress {
-    match progress {
-        DownloadProgress::Preparing => ViewerProgress::Preparing,
-        DownloadProgress::Decrypting => ViewerProgress::Decrypting,
-        DownloadProgress::Downloading { loaded, total } => match total {
-            Some(total) if total > 0 && loaded >= total => ViewerProgress::Decrypting,
-            Some(total) if total > 0 && loaded > 0 => ViewerProgress::Downloading {
-                loaded,
-                total: Some(total),
-                percentage: Some((loaded.saturating_mul(100) / total).min(99) as u8),
-            },
-            None if loaded > 0 => ViewerProgress::Downloading {
-                loaded,
-                total: None,
-                percentage: None,
-            },
-            // Zero bytes, or a zero/unknown total with no bytes yet: still preparing.
-            _ => ViewerProgress::Preparing,
-        },
-    }
 }
 
 fn cancel_slot_if_in_flight(state: &SlotState, next_attempt: &mut u64, fx: &mut Vec<ViewerEffect>) {

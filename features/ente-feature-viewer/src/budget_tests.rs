@@ -484,7 +484,13 @@ fn evicted_neighbour_parks_measured_instead_of_refetch_looping() {
     );
     // A's decode overflows the budget, so C (farthest Ready neighbour) parks with
     // its measured 30 MiB and releases its pixels; A paints and stays Ready.
+    // The park rebuilds even though the decoded slide is not current: the view
+    // must drop its clone of C's pixels.
     assert!(fx.iter().any(|e| matches!(e, ViewerEffect::PaintFull { .. })));
+    assert!(
+        fx.iter().any(|e| matches!(e, ViewerEffect::Rebuild)),
+        "parking a decoded neighbour must rebuild: {fx:?}"
+    );
     assert!(matches!(
         slot_state(&state, 2),
         SlotState::BudgetSkipped {
@@ -560,8 +566,18 @@ fn neighbour_decode_cap_tracks_remaining_budget() {
 }
 
 #[test]
-fn current_decode_reserves_full_cap_before_allocating() {
-    let (mut state, fx) = opened(3, 0);
+fn current_decode_with_known_dims_reserves_the_estimate() {
+    // Accurate 48 MiB metadata on every slide: decoding the current slide
+    // issues and reserves the 48 MiB estimate — never the 128 MiB worst case —
+    // so the cached neighbours survive the decode instead of being evicted for
+    // headroom the image will not use.
+    let all = vec![
+        big_item(0, 4000, 3000),
+        big_item(1, 4000, 3000),
+        big_item(2, 4000, 3000),
+    ];
+    let (mut state, fx) = open_of(all, 0);
+    assert_eq!(state.reserved_bytes(), 48_000_000);
     let fetch = fetch_attempt(&fx, 0);
     let fx = step(
         &mut state,
@@ -572,6 +588,8 @@ fn current_decode_reserves_full_cap_before_allocating() {
             source: ready_source(0),
         },
     );
+    assert_eq!(decode_cap_issued(&fx, 0), 48_000_000);
+    assert_eq!(state.reserved_bytes(), 48_000_000);
     let decode = decode_attempt(&fx, 0);
     let fx = step(
         &mut state,
@@ -579,11 +597,14 @@ fn current_decode_reserves_full_cap_before_allocating() {
         ViewerEvent::Decoded {
             file_id: 0,
             attempt: decode,
-            result: Ok(fixture_image(5000, 5000)),
+            result: Ok(fixture_image(4000, 3000)),
         },
     );
+    assert!(matches!(
+        slot_state(&state, 0),
+        SlotState::Ready { bytes: 48_000_000, .. }
+    ));
     let fetch = fetch_attempt(&fx, 1);
-    let _ = step(&mut state, 0.0, ViewerEvent::Next);
     let fx = step(
         &mut state,
         0.0,
@@ -593,18 +614,35 @@ fn current_decode_reserves_full_cap_before_allocating() {
             source: ready_source(1),
         },
     );
-    assert_eq!(decode_cap_issued(&fx, 1), 134_217_728);
-    assert_eq!(state.reserved_bytes(), 134_217_728);
+    let decode = decode_attempt(&fx, 1);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::Decoded {
+            file_id: 1,
+            attempt: decode,
+            result: Ok(fixture_image(4000, 3000)),
+        },
+    );
+    // Both slides hold their real bytes and the third starts fetching: nothing
+    // parked, nothing re-fetched.
     assert!(matches!(
         slot_state(&state, 0),
-        SlotState::BudgetSkipped {
-            known_bytes: 100_000_000
-        }
+        SlotState::Ready { bytes: 48_000_000, .. }
     ));
+    assert!(matches!(
+        slot_state(&state, 1),
+        SlotState::Ready { bytes: 48_000_000, .. }
+    ));
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, ViewerEffect::FetchFullFile { file_id: 2, .. }))
+    );
+    assert_eq!(state.reserved_bytes(), 144_000_000);
 }
 
 #[test]
-fn fixture_decode_also_reserves_full_cap_before_allocating() {
+fn fixture_decode_with_known_dims_reserves_the_estimate() {
     let mut state = ViewerState::new();
     let fx = step(
         &mut state,
@@ -617,7 +655,7 @@ fn fixture_decode_also_reserves_full_cap_before_allocating() {
             fullscreen: false,
         },
     );
-    assert_eq!(state.reserved_bytes(), 134_217_728);
+    assert_eq!(state.reserved_bytes(), 16_384);
     let decode = decode_attempt(&fx, 0);
     let _ = step(
         &mut state,
@@ -625,18 +663,14 @@ fn fixture_decode_also_reserves_full_cap_before_allocating() {
         ViewerEvent::Decoded {
             file_id: 0,
             attempt: decode,
-            result: Ok(fixture_image(5000, 5000)),
+            result: Ok(fixture_image(64, 64)),
         },
     );
+    // Moving on admits the next slide at its own estimate; the decoded current
+    // parks with its measured bytes only if it truly does not fit.
     let fx = step(&mut state, 0.0, ViewerEvent::Prev);
-    assert_eq!(decode_cap_issued(&fx, 2), 134_217_728);
-    assert_eq!(state.reserved_bytes(), 134_217_728);
-    assert!(matches!(
-        slot_state(&state, 0),
-        SlotState::BudgetSkipped {
-            known_bytes: 100_000_000
-        }
-    ));
+    assert_eq!(decode_cap_issued(&fx, 2), 16_384);
+    assert!(matches!(slot_state(&state, 0), SlotState::Ready { bytes: 16_384, .. }));
 }
 
 #[test]

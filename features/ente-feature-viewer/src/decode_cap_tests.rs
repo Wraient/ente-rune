@@ -6,7 +6,7 @@
 use super::support::*;
 use super::*;
 use crate::ViewerProgress;
-use crate::slots::{DecodeFailure, FailureDisposition, MAX_SINGLE_IMAGE_BYTES, SlotState};
+use crate::slots::{DecodeFailure, FailureDisposition, MAX_SINGLE_IMAGE_BYTES, SlotState, VIEWER_CACHE_BYTES};
 
 #[test]
 fn neighbour_refused_under_reduced_cap_retries_at_full_cap_when_selected() {
@@ -210,7 +210,18 @@ fn refusal_at_full_cap_is_terminal_and_never_refetches() {
     // A photo larger than the whole per-image budget fails as the current slide
     // under the full cap: terminal, Retry stays off, and later events never
     // re-request it — an image that cannot fit must not refetch on every input.
-    let (mut state, fx) = opened(1, 0);
+    // Unknown dimensions issue the full cap up front, so the refusal is final.
+    let anon = ViewerItem {
+        id: 0,
+        title: "0.jpg".into(),
+        creation_time: 0,
+        kind: crate::FileKind::Image,
+        width: None,
+        height: None,
+        size_bytes: None,
+        thumb: None,
+    };
+    let (mut state, fx) = open_of(vec![anon], 0);
     let a0 = fetch_attempt(&fx, 0);
     let fx = step(
         &mut state,
@@ -352,4 +363,218 @@ fn selecting_a_cap_limited_slide_preempts_the_serial_neighbour() {
         matches!(slot_state(&state, 1), SlotState::Ready { bytes, .. } if bytes == 36_000_000),
         "promoted decode holds the full 36 MiB"
     );
+}
+
+#[test]
+fn stale_current_estimate_refuses_once_then_retries_at_the_full_cap() {
+    // The current slide's metadata claims 64x64, so its decode issues the
+    // 16 KiB estimate — but the real image is 36 MiB. The estimate-cap refusal
+    // fails `CapLimited` and retries at the full 128 MiB cap in the same step,
+    // where the same image decodes: one wasted fetch, never a terminal error
+    // for a photo that fits, and never a refusal loop.
+    let (mut state, fx) = opened(1, 0);
+    let a0 = fetch_attempt(&fx, 0);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchReady {
+            file_id: 0,
+            attempt: a0,
+            source: ready_source(0),
+        },
+    );
+    assert_eq!(decode_cap_issued(&fx, 0), 16_384);
+    let decode = decode_attempt(&fx, 0);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::Decoded {
+            file_id: 0,
+            attempt: decode,
+            result: Err(DecodeFailure::TooLarge),
+        },
+    );
+    // The refusal promotes the current slide into a full-cap fetch at once.
+    let a1 = fetch_attempt(&fx, 0);
+    assert!(a1 != a0, "the retry starts a fresh attempt");
+    assert_eq!(state.reserved_bytes(), MAX_SINGLE_IMAGE_BYTES);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchReady {
+            file_id: 0,
+            attempt: a1,
+            source: ready_source(0),
+        },
+    );
+    assert_eq!(decode_cap_issued(&fx, 0), MAX_SINGLE_IMAGE_BYTES);
+    let decode = decode_attempt(&fx, 0);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::Decoded {
+            file_id: 0,
+            attempt: decode,
+            result: Ok(fixture_image(6000, 1500)),
+        },
+    );
+    assert!(
+        matches!(slot_state(&state, 0), SlotState::Ready { bytes, .. } if bytes == 36_000_000),
+        "promoted retry holds the full 36 MiB"
+    );
+    assert!(
+        fx.iter()
+            .all(|e| !matches!(e, ViewerEffect::FetchFullFile { .. } | ViewerEffect::DecodeFull { .. })),
+        "a settled current slide requests nothing more: {fx:?}"
+    );
+}
+
+#[test]
+fn swiping_onto_a_fetching_slide_keeps_the_cached_neighbour() {
+    // Five accurate 48 MiB slides against the 144 MiB budget. Open at 1, let
+    // 0/1/2 load, then Next and Next again before slide 3's fetch finishes:
+    // decoding slide 3 reserves its 48 MiB estimate beside slide 2's cached 48
+    // MiB, so slide 2 stays Ready instead of being evicted and re-fetched.
+    let all = vec![
+        big_item(0, 4000, 3000),
+        big_item(1, 4000, 3000),
+        big_item(2, 4000, 3000),
+        big_item(3, 4000, 3000),
+        big_item(4, 4000, 3000),
+    ];
+    let (mut state, fx) = open_of(all, 1);
+    let mut peak = 0;
+    track_peak(&mut peak, &state);
+    // Current first, then forward bias: 1, 2, 0. Each completion's effects
+    // admit the next slide.
+    let a1 = fetch_attempt(&fx, 1);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchReady {
+            file_id: 1,
+            attempt: a1,
+            source: ready_source(1),
+        },
+    );
+    track_peak(&mut peak, &state);
+    let d1 = decode_attempt(&fx, 1);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::Decoded {
+            file_id: 1,
+            attempt: d1,
+            result: Ok(fixture_image(4000, 3000)),
+        },
+    );
+    track_peak(&mut peak, &state);
+    let a2 = fetch_attempt(&fx, 2);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchReady {
+            file_id: 2,
+            attempt: a2,
+            source: ready_source(2),
+        },
+    );
+    track_peak(&mut peak, &state);
+    let d2 = decode_attempt(&fx, 2);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::Decoded {
+            file_id: 2,
+            attempt: d2,
+            result: Ok(fixture_image(4000, 3000)),
+        },
+    );
+    track_peak(&mut peak, &state);
+    let a0 = fetch_attempt(&fx, 0);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchReady {
+            file_id: 0,
+            attempt: a0,
+            source: ready_source(0),
+        },
+    );
+    track_peak(&mut peak, &state);
+    let d0 = decode_attempt(&fx, 0);
+    let _ = step(
+        &mut state,
+        0.0,
+        ViewerEvent::Decoded {
+            file_id: 0,
+            attempt: d0,
+            result: Ok(fixture_image(4000, 3000)),
+        },
+    );
+    track_peak(&mut peak, &state);
+    assert!(matches!(
+        slot_state(&state, 1),
+        SlotState::Ready { bytes: 48_000_000, .. }
+    ));
+    assert!(matches!(
+        slot_state(&state, 2),
+        SlotState::Ready { bytes: 48_000_000, .. }
+    ));
+    assert!(matches!(
+        slot_state(&state, 0),
+        SlotState::Ready { bytes: 48_000_000, .. }
+    ));
+    assert_eq!(state.reserved_bytes(), 144_000_000);
+    // First swipe: slide 0 drops out of the window, slide 3 starts fetching.
+    let fx = step(&mut state, 0.0, ViewerEvent::Next);
+    track_peak(&mut peak, &state);
+    assert_eq!(open_state(&state).index, 2);
+    let a3 = fetch_attempt(&fx, 3);
+    // Second swipe before slide 3's fetch finishes: slide 1 drops, slide 3 is
+    // now the current slide while still fetching.
+    let _ = step(&mut state, 0.0, ViewerEvent::Next);
+    track_peak(&mut peak, &state);
+    assert_eq!(open_state(&state).index, 3);
+    // Slide 3 decodes at its 48 MiB estimate beside slide 2's cached 48 MiB —
+    // slide 2 stays Ready instead of parking for a 128 MiB reservation.
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchReady {
+            file_id: 3,
+            attempt: a3,
+            source: ready_source(3),
+        },
+    );
+    track_peak(&mut peak, &state);
+    assert_eq!(decode_cap_issued(&fx, 3), 48_000_000);
+    assert!(matches!(
+        slot_state(&state, 2),
+        SlotState::Ready { bytes: 48_000_000, .. }
+    ));
+    assert_eq!(state.reserved_bytes(), 96_000_000);
+    let d3 = decode_attempt(&fx, 3);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::Decoded {
+            file_id: 3,
+            attempt: d3,
+            result: Ok(fixture_image(4000, 3000)),
+        },
+    );
+    track_peak(&mut peak, &state);
+    assert!(matches!(
+        slot_state(&state, 3),
+        SlotState::Ready { bytes: 48_000_000, .. }
+    ));
+    assert!(
+        fx.iter().all(|e| !matches!(
+            e,
+            ViewerEffect::FetchFullFile { file_id: 2, .. } | ViewerEffect::DecodeFull { file_id: 2, .. }
+        )),
+        "cached slide 2 must not re-fetch: {fx:?}"
+    );
+    assert!(peak <= VIEWER_CACHE_BYTES, "peak {peak} exceeded the budget");
 }

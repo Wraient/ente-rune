@@ -46,11 +46,22 @@ fn keyboard_map_matches_the_official_subset() {
     // (key, modifiers) -> expected action; the S4 subset of the `Shortcuts`
     // rows (FileViewer.tsx:1968-2047) via ente's key dispatch
     // (photoswipe-core.ts:1688-1810).
-    // `?` with Shift held still opens shortcuts (it is `?`, not `/`).
+    // `?` with Shift held still opens shortcuts (it is `?`, not `/`), and the
+    // shift branch runs before the alt branch upstream
+    // (`photoswipe-core.ts:1710-1711`), so Shift+Alt+`?` helps too — while
+    // Alt+`?` without Shift does nothing, like the official alt branch.
     let shifted_question = KeyInput {
         key: ViewerKey::Question,
         mods: Modifiers {
             shift: true,
+            ..Modifiers::default()
+        },
+    };
+    let shift_alt_question = KeyInput {
+        key: ViewerKey::Question,
+        mods: Modifiers {
+            shift: true,
+            alt: true,
             ..Modifiers::default()
         },
     };
@@ -72,6 +83,18 @@ fn keyboard_map_matches_the_official_subset() {
         (plain(ViewerKey::F), Some(KeyAction::ToggleFullscreen)),
         (plain(ViewerKey::Question), Some(KeyAction::OpenShortcuts)),
         (shifted_question, Some(KeyAction::OpenShortcuts)),
+        (shift_alt_question, Some(KeyAction::OpenShortcuts)),
+        (alt(ViewerKey::Question), None),
+        (
+            KeyInput {
+                key: ViewerKey::Question,
+                mods: Modifiers {
+                    ctrl: true,
+                    ..Modifiers::default()
+                },
+            },
+            None,
+        ),
         (plain(ViewerKey::Other), None),
         // Modified plain keys are not shortcuts (except Alt+arrows and bare `?`).
         (
@@ -555,29 +578,29 @@ fn fullscreen_toggles_and_auto_hides() {
 #[test]
 fn progress_mapping_covers_download_lifecycle() {
     assert_eq!(
-        reconcile::progress_view(DownloadProgress::Preparing),
+        crate::slots::progress_view(DownloadProgress::Preparing),
         ViewerProgress::Preparing
     );
     assert_eq!(
-        reconcile::progress_view(DownloadProgress::Downloading {
+        crate::slots::progress_view(DownloadProgress::Downloading {
             loaded: 0,
             total: Some(100)
         }),
         ViewerProgress::Preparing
     );
     assert_eq!(
-        reconcile::progress_view(DownloadProgress::Downloading {
+        crate::slots::progress_view(DownloadProgress::Downloading {
             loaded: 0,
             total: Some(0)
         }),
         ViewerProgress::Preparing
     );
     assert_eq!(
-        reconcile::progress_view(DownloadProgress::Downloading { loaded: 0, total: None }),
+        crate::slots::progress_view(DownloadProgress::Downloading { loaded: 0, total: None }),
         ViewerProgress::Preparing
     );
     assert_eq!(
-        reconcile::progress_view(DownloadProgress::Downloading {
+        crate::slots::progress_view(DownloadProgress::Downloading {
             loaded: 50,
             total: Some(100)
         }),
@@ -588,14 +611,14 @@ fn progress_mapping_covers_download_lifecycle() {
         }
     );
     assert_eq!(
-        reconcile::progress_view(DownloadProgress::Downloading {
+        crate::slots::progress_view(DownloadProgress::Downloading {
             loaded: 100,
             total: Some(100)
         }),
         ViewerProgress::Decrypting
     );
     assert_eq!(
-        reconcile::progress_view(DownloadProgress::Downloading { loaded: 7, total: None }),
+        crate::slots::progress_view(DownloadProgress::Downloading { loaded: 7, total: None }),
         ViewerProgress::Downloading {
             loaded: 7,
             total: None,
@@ -603,9 +626,67 @@ fn progress_mapping_covers_download_lifecycle() {
         }
     );
     assert_eq!(
-        reconcile::progress_view(DownloadProgress::Decrypting),
+        crate::slots::progress_view(DownloadProgress::Decrypting),
         ViewerProgress::Decrypting
     );
+}
+
+#[test]
+fn fetch_progress_rebuilds_only_when_the_visible_progress_changes() {
+    // Progress redraws compare the mapped view, not the raw bytes: zero-byte
+    // arrivals still show preparing, and a complete download already shows
+    // decrypting, so neither spends a frame.
+    let (mut state, fx) = opened(1, 0);
+    let a0 = fetch_attempt(&fx, 0);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchProgress {
+            file_id: 0,
+            attempt: a0,
+            progress: DownloadProgress::Downloading {
+                loaded: 0,
+                total: Some(100),
+            },
+        },
+    );
+    assert!(fx.is_empty(), "still preparing: no redraw");
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchProgress {
+            file_id: 0,
+            attempt: a0,
+            progress: DownloadProgress::Downloading {
+                loaded: 50,
+                total: Some(100),
+            },
+        },
+    );
+    assert!(fx.iter().any(|e| matches!(e, ViewerEffect::Rebuild)));
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchProgress {
+            file_id: 0,
+            attempt: a0,
+            progress: DownloadProgress::Decrypting,
+        },
+    );
+    assert!(fx.iter().any(|e| matches!(e, ViewerEffect::Rebuild)));
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchProgress {
+            file_id: 0,
+            attempt: a0,
+            progress: DownloadProgress::Downloading {
+                loaded: 100,
+                total: Some(100),
+            },
+        },
+    );
+    assert!(fx.is_empty(), "already decrypting: no redraw");
 }
 
 #[test]
