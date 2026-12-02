@@ -26,16 +26,6 @@ use tokio::{
     task::{self, JoinError, JoinSet},
 };
 
-/// The UI must enter SignedIn before it receives the storage report. Kept pure so
-/// the login Complete path's contract is verified without a live accounts service.
-fn login_completion_events(auth: AuthState, storage: Option<crate::CredentialStorage>) -> Vec<Event> {
-    let mut events = vec![Event::AuthChanged(auth)];
-    if let Some(storage) = storage {
-        events.push(Event::SessionStorage(storage));
-    }
-    events
-}
-
 type Effect = EngineEffect<Arc<Client>>;
 
 struct Completed {
@@ -228,7 +218,7 @@ impl Runner {
             };
             self.apply(EngineEvent::SignedIn(s)).await;
             self.events.push(Event::AuthChanged(self.auth.clone()));
-            // reason: the UI leaves `Booting` on `AuthChanged` and records the storage
+            // The UI leaves `Booting` on `AuthChanged` and records the storage
             // backend from this event; the reverse order would be dropped while the UI
             // still shows the boot screen.
             self.events.push(Event::SessionStorage(backend));
@@ -320,7 +310,6 @@ impl Runner {
         // `SessionStorage` is reported only for a completed login, and only after
         // the matching `AuthChanged(SignedIn)`: the UI leaves its login screen on
         // `AuthChanged` and records the backend from this event.
-        let mut storage = None;
         let next = match step {
             LoginStep::Password => AuthState::Password,
             LoginStep::EmailCode => AuthState::EmailCode,
@@ -352,11 +341,8 @@ impl Runner {
                             self.events.error(Operation::Cache, e);
                         }
                         self.apply(EngineEvent::SignedIn(Arc::new(s))).await;
-                        storage = Some(saved_storage);
-                        AuthState::SignedIn {
-                            user_id: id,
-                            resumed: false,
-                        }
+                        self.finish_login(id, saved_storage);
+                        return Ok(());
                     }
                     Err(e) => {
                         self.events.error(Operation::SaveSession, e);
@@ -371,10 +357,23 @@ impl Runner {
             }
             next => auth::step(&self.auth, AuthEvent::Challenge(next)).0,
         };
-        for event in login_completion_events(self.auth.clone(), storage) {
-            self.events.push(event);
-        }
+        self.events.push(Event::AuthChanged(self.auth.clone()));
         Ok(())
+    }
+
+    /// The login Complete arm delegates all auth/storage publication here. Tested
+    /// through a fixture runner so reversing the real emission order is observable.
+    fn finish_login(&mut self, user_id: i64, storage: crate::CredentialStorage) {
+        self.auth = auth::step(
+            &self.auth,
+            AuthEvent::Authenticated {
+                user_id,
+                resumed: false,
+            },
+        )
+        .0;
+        self.events.push(Event::AuthChanged(self.auth.clone()));
+        self.events.push(Event::SessionStorage(storage));
     }
 
     async fn apply(&mut self, event: EngineEvent<Arc<Client>>) {

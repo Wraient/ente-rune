@@ -68,7 +68,9 @@ Secret Service via `keyring`'s synchronous backend (requires D-Bus development
 libraries when compiling on Linux). Permission/corruption errors are reported, not
 silently treated as a new account.
 
-Every login reports `SessionStorage(Keyring | PlaintextFile | MemoryOnly)`. Without a
+Every login reports `SessionStorage(Keyring | PlaintextFile | MemoryOnly)` after
+`AuthChanged(SignedIn)`. Resume reports its loaded backend (`Keyring | PlaintextFile`)
+in the same order. Without a
 keyring the default is `MemoryOnly`: the session lasts until the engine stops, a sign-out
 record keeps any older saved session for that endpoint from resuming, and the UI can ask
 the user whether to restart the engine with `plaintext_session_fallback` on. This matches

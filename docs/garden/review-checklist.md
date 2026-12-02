@@ -90,4 +90,4 @@ line in the same PR that fixes it: the list only grows from real escapes.
     delete archived model sessions; discover system config/MDM as well as project
     config before claiming isolated context. *(#25)*
 
-- **Every event producer owns ordering tests.** When login and resume publish the same events, does each path verify order through the pure helper or real fixture path it actually executes? Revert each ordering fix and require its own test to fail. *(#26 login storage ordering)*
+30. **Every event producer owns ordering tests.** When login and resume publish the same events, does each path verify order through the pure helper or real fixture path it actually executes? Revert each ordering fix and require its own test to fail. *(#26)*

@@ -168,7 +168,7 @@ PR-1 fixes required in `crates/ente-sync` (identified against current `runner.rs
    Login emits `AuthChanged(SignedIn)` before `SessionStorage`. `Vault::load_with_backend`
    reports the durable backend so resume emits the same ordered pair. Storage reports
    replace older queued storage reports, avoiding loss under capacity pressure.
-   `login_completion_events` is the pure production helper tested without a network;
+   `finish_login` is the production emitter tested through a fixture runner without a network;
    `resume_reports_storage_after_sign_in` exercises resume with a fixture vault.
 3. **Recovery + Passkey + Resend commands**: `LoginFlow::state` (`login.rs:33`) is private
    and has no getter for `AuthResponse`, `two_factor_session_id`, or `kek`. Rather than

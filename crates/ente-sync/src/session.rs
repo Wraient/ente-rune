@@ -102,6 +102,11 @@ impl Vault {
         }
     }
 
+    #[cfg(test)]
+    pub fn load(&self) -> Result<Option<Client>> {
+        Ok(self.load_with_backend()?.map(|(client, _)| client))
+    }
+
     /// The saved session plus the durable backend that holds its winning record, so
     /// resume can report [`CredentialStorage`] without re-ranking either backend.
     pub fn load_with_backend(&self) -> Result<Option<(Client, CredentialStorage)>> {
