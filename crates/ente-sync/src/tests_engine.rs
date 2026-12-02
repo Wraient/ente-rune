@@ -91,6 +91,7 @@ fn cancel_thumbnails_advances_generation_even_when_command_queue_is_full() {
         commands,
         events,
         generation: Arc::new(AtomicU64::new(1)),
+        worker_generation: 1,
         stop: None,
         thread: None,
     };
@@ -121,6 +122,7 @@ fn drain_events_reads_generation_while_holding_event_queue_lock() {
         commands,
         events,
         generation: Arc::new(AtomicU64::new(1)),
+        worker_generation: 1,
         stop: None,
         thread: None,
     };
@@ -159,6 +161,7 @@ fn failed_request_thumbnails_send_preserves_current_generation() {
         commands,
         events,
         generation: Arc::new(AtomicU64::new(1)),
+        worker_generation: 1,
         stop: None,
         thread: None,
     };
@@ -187,5 +190,76 @@ fn failed_request_thumbnails_send_preserves_current_generation() {
             }]
         ),
         "failed RequestThumbnails(2) must not drop gen-1 answers: {drained:?}"
+    );
+}
+
+#[test]
+fn auth_answers_are_protected_bounded_and_filtered_by_worker_generation() {
+    let events = Events {
+        queue: Arc::new(Mutex::new(VecDeque::new())),
+        waker: Arc::new(|| ()),
+        drained: Arc::new(Notify::new()),
+    };
+    let (commands, mut receiver) = mpsc::channel(32);
+    let engine = Engine {
+        commands,
+        events: events.clone(),
+        generation: Arc::new(AtomicU64::new(0)),
+        worker_generation: 7,
+        stop: None,
+        thread: None,
+    };
+    for attempt in 1..=16 {
+        events.push(Event::AuthResult {
+            ticket: AuthTicket { generation: 7, attempt },
+            outcome: AuthOutcome::PasskeyPending,
+        });
+    }
+    for _ in 0..100 {
+        events.push(Event::Timeline(Vec::new()));
+    }
+    assert_eq!(
+        lock(&events.queue)
+            .iter()
+            .filter(|e| matches!(e, Event::AuthResult { .. }))
+            .count(),
+        16
+    );
+    assert!(
+        engine
+            .send(Command::Auth {
+                ticket: AuthTicket {
+                    generation: 7,
+                    attempt: 17
+                },
+                deadline: tokio::time::Instant::now(),
+                command: AuthCommand::Resend
+            })
+            .is_err()
+    );
+    assert!(receiver.try_recv().is_err());
+    events.push(Event::AuthResult {
+        ticket: AuthTicket {
+            generation: 6,
+            attempt: 99,
+        },
+        outcome: AuthOutcome::PasskeyPending,
+    });
+    let drained = engine.drain_events();
+    assert_eq!(
+        drained.iter().filter(|e| matches!(e, Event::AuthResult { .. })).count(),
+        16
+    );
+    assert!(
+        engine
+            .send(Command::Auth {
+                ticket: AuthTicket {
+                    generation: 7,
+                    attempt: 17
+                },
+                deadline: tokio::time::Instant::now(),
+                command: AuthCommand::Resend
+            })
+            .is_ok()
     );
 }

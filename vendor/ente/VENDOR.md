@@ -16,7 +16,9 @@ root workspace lints stay first-party only.
 vendor/ente/clippy.toml is upstream's rust/clippy.toml, for the same reason.
 This excludes the embedded PostgreSQL Museum harness and keeps workspace
 `cargo test`/`--all-targets` runs from compiling upstream-only test code.
-Production sources and dependencies are unchanged.
+Production patch: scripts/patches/ente-login-snapshot.patch adds an owned LoginFlow
+snapshot with a zeroizing KEK copy, so retired auth work cannot mutate the live challenge.
+Production dependencies are unchanged.
 Application tests exercise the reused APIs directly; run upstream tests in Ente.
 Workspace-inherited versions are defined in the root Cargo.toml.
 The upstream AGPL license and source license headers are preserved.

@@ -2,6 +2,10 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+mod auth_backend;
+mod auth_execution;
+mod auth_worker;
+pub use auth_execution::{AuthCommand, AuthOutcome, AuthTicket, Clock, TokioClock};
 mod engine;
 mod media;
 mod replica;
@@ -21,7 +25,6 @@ use std::{
     thread,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
-use zeroize::Zeroizing;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -52,13 +55,14 @@ impl Config {
 
 // No Debug implementation: commands may carry credentials.
 pub enum Command {
-    LoginStart {
-        email: String,
+    Auth {
+        ticket: AuthTicket,
+        deadline: tokio::time::Instant,
+        command: AuthCommand,
     },
-    SubmitPassword(Zeroizing<String>),
-    SubmitEmailOtp(Zeroizing<String>),
-    SubmitTotp(Zeroizing<String>),
-    Passkey,
+    RetireAuth {
+        ticket: AuthTicket,
+    },
     Logout,
     Sync,
     LoadTimeline {
@@ -82,6 +86,10 @@ pub enum Command {
 /// writes its own path, so a repeated request for the same id never touches a delivered one.
 #[derive(Debug)]
 pub enum Event {
+    AuthResult {
+        ticket: AuthTicket,
+        outcome: AuthOutcome,
+    },
     AuthChanged(AuthState),
     /// Where a new login's session was saved.
     SessionStorage(CredentialStorage),
@@ -111,9 +119,6 @@ pub enum Event {
     FullFileReady {
         id: i64,
         path: PathBuf,
-    },
-    Unsupported {
-        url: Option<String>,
     },
     Error {
         operation: Operation,
@@ -205,7 +210,8 @@ struct Events {
     drained: Arc<Notify>,
 }
 impl Events {
-    /// Bounded at 64 events. Answers to media requests (`ThumbnailReady`, `ThumbnailFailed`,
+    /// Ordinary backlog is bounded at 64 events; protected auth/media answers can
+    /// take it above that (fewer than 128 including admitted commands). Answers to media requests (`ThumbnailReady`, `ThumbnailFailed`,
     /// the single `ThumbnailsOverloaded`, `FullFileReady`) are never evicted: each request
     /// must get one. They stay bounded on their own: no media job starts at `MAX_BACKLOG`
     /// (48) undrained events and at most `MAX_ACTIVE` (8) run, so fewer than 64 are queued.
@@ -258,7 +264,8 @@ impl Events {
             let terminal = |e: &Event| {
                 matches!(
                     e,
-                    Event::ThumbnailReady { .. }
+                    Event::AuthResult { .. }
+                        | Event::ThumbnailReady { .. }
                         | Event::ThumbnailFailed { .. }
                         | Event::ThumbnailsOverloaded { .. }
                         | Event::FullFileReady { .. }
@@ -303,9 +310,12 @@ pub struct Engine {
     commands: mpsc::Sender<Command>,
     events: Events,
     generation: Arc<AtomicU64>,
+    worker_generation: u64,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
+
+static NEXT_WORKER: AtomicU64 = AtomicU64::new(1);
 
 impl Engine {
     /// Returns immediately. Startup and resume results arrive through events.
@@ -339,8 +349,9 @@ impl Engine {
             drained: Arc::new(Notify::new()),
         };
         let generation = Arc::new(AtomicU64::new(0));
+        let worker_generation = NEXT_WORKER.fetch_add(1, Ordering::Relaxed);
         let worker_events = events.clone();
-        let worker_generation = generation.clone();
+        let media_generation = generation.clone();
         let thread = thread::Builder::new().name("ente-sync".into()).spawn(move || {
             let result = (|| -> Result<_> {
                 let runtime = tokio::runtime::Builder::new_current_thread()
@@ -353,6 +364,7 @@ impl Engine {
                     receiver,
                     stopped,
                     worker_events.clone(),
+                    media_generation,
                     worker_generation,
                 ))
             })();
@@ -366,12 +378,25 @@ impl Engine {
             commands,
             events,
             generation,
+            worker_generation,
             stop: Some(stop),
             thread: Some(thread),
         })
     }
+    pub fn worker_generation(&self) -> u64 {
+        self.worker_generation
+    }
+
     /// Nonblocking bounded channel. A full queue is reported to the caller.
     pub fn send(&self, command: Command) -> Result<()> {
+        // Bound protected auth answers: at most 16 already queued, 32 commands in
+        // transit, and two supervisors. Media retains its separate scheduler budget.
+        let queue = lock(&self.events.queue);
+        if matches!(command, Command::Auth { .. })
+            && queue.iter().filter(|e| matches!(e, Event::AuthResult { .. })).count() >= 16
+        {
+            anyhow::bail!("drain auth results before sending more requests");
+        }
         if let Command::CancelThumbnails { generation } = &command {
             // Explicit cancellations take effect immediately even if the command queue is full.
             self.generation.fetch_max(*generation, Ordering::AcqRel);
@@ -384,6 +409,7 @@ impl Engine {
             self.generation.fetch_max(*generation, Ordering::AcqRel);
         }
         permit.send(command);
+        drop(queue);
         Ok(())
     }
     pub fn drain_events(&self) -> Vec<Event> {
@@ -395,6 +421,9 @@ impl Engine {
         // between the read and the lock would otherwise be dropped as stale.
         let events = {
             let mut queue = lock_with(&self.events.queue, on_lock);
+            queue.retain(
+                |e| !matches!(e, Event::AuthResult { ticket, .. } if ticket.generation != self.worker_generation),
+            );
             drain_current(&mut queue, self.generation.load(Ordering::Acquire))
         };
         self.events.drained.notify_one();

@@ -26,7 +26,7 @@ fn client(user_id: i64) -> Result<Arc<Client>> {
 }
 
 /// A signed-in runner whose replica holds file 33 and whose vault holds a session.
-fn signed_in_runner(dir: &std::path::Path) -> Result<Runner> {
+pub(super) fn signed_in_runner(dir: &std::path::Path) -> Result<Runner> {
     let config = Config {
         endpoint: ORIGIN.into(),
         data_dir: dir.join("data"),
@@ -42,9 +42,9 @@ fn signed_in_runner(dir: &std::path::Path) -> Result<Runner> {
         waker: Arc::new(|| ()),
         drained: Arc::new(tokio::sync::Notify::new()),
     };
-    let mut runner = Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)))?;
+    let mut runner = Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)), 1)?;
     runner.store = Arc::new(Mutex::new(replica_with_file(33)?));
-    enter_owner_cache(&runner.config.cache_dir, &replica_owner(ORIGIN, 7))?;
+    crate::enter_owner_cache(&runner.config.cache_dir, &replica_owner(ORIGIN, 7))?;
     runner.scheduler = Scheduler::new(Some(client(7)?));
     runner.auth = AuthState::SignedIn {
         user_id: 7,
@@ -242,7 +242,7 @@ async fn resume_reports_storage_after_sign_in() -> Result<()> {
         waker: Arc::new(|| ()),
         drained: Arc::new(tokio::sync::Notify::new()),
     };
-    let mut runner = Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)))?;
+    let mut runner = Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)), 1)?;
     runner.resume().await?;
     assert!(matches!(
         runner.auth,

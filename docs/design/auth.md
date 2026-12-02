@@ -899,14 +899,10 @@ disables browser reopen, recovery and change-email during that await. S3 keeps t
 navigation policy. A 45-second absolute deadline is deliberate hardening over the
 unbounded await, not a claim that the official screen supplies such a timer.
 
-The current engine has no poll command or tagged auth results
-(`crates/ente-sync/src/lib.rs:53-62,84-121`); `Command::Passkey` still emits
-`Unsupported` (`crates/ente-sync/src/runner.rs:238-243`). Vendored
-`LoginFlow::poll_passkey` propagates network errors (`vendor/ente/accounts/src/login.rs:129-142`),
-but `Http::new` supplies only 15-second connect and 30-second read timeouts
-(`vendor/ente/core/src/http.rs:112-119`). Reqwest 0.12.28 documents that read timeout
-resets after each successful read (`src/async_impl/client.rs:1446-1450`), so those
-settings do not prove an absolute completion bound or attempt correlation.
+The headless runner now exposes tagged auth envelopes, absolute deadlines, owned
+flow snapshots and vendored passkey polling. See [the execution implementation](auth-execution.md)
+for its commit linearization point, deterministic acceptance tests, and deferred
+logout/recovery/UI wiring. This is part of #28; the issue remains open for those slices.
 
 Execution work is tracked by [auth wiring: runner deadlines and commit fencing (#28)](https://github.com/Wraient/ente-rune/issues/28).
 
@@ -944,12 +940,8 @@ Execution work is tracked by [auth wiring: runner deadlines and commit fencing (
   background runtime. Dead-worker failure still requires restart; live command deadlines
   are not a reason to issue Retry to an exited worker.
 
-The named ignored stub `wiring_runner_resolves_poll_completion_vs_deadline_atomically`
-in `features/ente-feature-auth/tests/cases/transitions_second.rs` tracks #28. The wiring PR must replace it with
-controlled-clock/commit-barrier integration tests for both race orderings, exactly one
-terminal event and no session persistence by the loser; no timing sleeps.
-
-This PR verifies deadline/event/effect ordering with deterministic events, including
-no answer, untagged error, resume, stale expiry and stale success. Worker deadline
-scheduling, atomic outcome selection, HTTP cancellation and durable commit fencing belong to the unwired
-runner and require integration tests there before the feature is connected to views.
+The former ignored feature stub `wiring_runner_resolves_poll_completion_vs_deadline_atomically`
+is now a real test in `crates/ente-sync/src/auth_runner_tests.rs`. It drives both
+orderings through a controlled clock, commit barriers, durable fixture vault and
+runner emitter. No real service was used. Other tests cover retirement, replay,
+worker-generation rejection, and queued deadlines for every auth command variant.

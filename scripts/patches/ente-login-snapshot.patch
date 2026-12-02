@@ -1,0 +1,26 @@
+diff --git a/vendor/ente/accounts/src/login.rs b/vendor/ente/accounts/src/login.rs
+index 491da4e..2b98673 100644
+--- a/vendor/ente/accounts/src/login.rs
++++ b/vendor/ente/accounts/src/login.rs
+@@ -36,2 +36,21 @@ pub struct LoginFlow {
+ impl LoginFlow {
++    /// Owned transactional snapshot: a cancelled attempt cannot mutate the live flow.
++    /// The KEK copy stays in SecretVec (zeroized on drop); snapshots expose no Debug.
++    pub fn snapshot(&self) -> Self {
++        let state = match &self.state {
++            State::EmailCode => State::EmailCode,
++            State::Password(response) => State::Password(response.clone()),
++            State::SecondFactor { response, kek } => State::SecondFactor {
++                response: response.clone(),
++                kek: kek.as_ref().map(|key| SecretVec::new(key.to_vec())),
++            },
++            State::Complete => State::Complete,
++        };
++        Self {
++            email: self.email.clone(),
++            attributes: self.attributes.clone(),
++            state,
++        }
++    }
++
+     pub async fn start(client: &AccountsClient, email: String) -> Result<(Self, LoginStep)> {

@@ -1,7 +1,7 @@
 //! Run with the test account env sourced; prints measurements, never credentials.
 #![forbid(unsafe_code)]
 use anyhow::{Context, Result, bail};
-use ente_sync::{Command, Config, Engine, Event, auth::AuthState};
+use ente_sync::{AuthCommand, AuthOutcome, AuthTicket, Command, Config, Engine, Event, auth::AuthState};
 use std::{
     collections::{HashSet, VecDeque},
     sync::{Arc, mpsc},
@@ -73,33 +73,50 @@ fn main() -> Result<()> {
         config.endpoint = endpoint;
     }
     let mut probe = Probe::start(config.clone())?;
+    let generation = probe.engine.worker_generation();
+    let mut attempt = 0u64;
+    let mut next_auth = |command: AuthCommand| {
+        attempt += 1;
+        Command::Auth {
+            ticket: AuthTicket { generation, attempt },
+            deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+            command,
+        }
+    };
     let mut password_submitted = false;
     loop {
         match probe.next()? {
             Event::AuthChanged(AuthState::SignedOut) => {
                 let email = env.email.take().context("ENTE_TEST_EMAIL is required")?;
-                probe.engine.send(Command::LoginStart { email })?;
+                probe.engine.send(next_auth(AuthCommand::LoginStart { email }))?;
             }
-            Event::AuthChanged(AuthState::Password) => {
-                if password_submitted {
-                    bail!("password was already submitted once; refusing another attempt");
+            Event::AuthResult { outcome, .. } => match outcome {
+                AuthOutcome::Challenge(AuthState::Password) => {
+                    if password_submitted {
+                        bail!("password was already submitted once; refusing another attempt");
+                    }
+                    password_submitted = true;
+                    let password = env.password.take().context("ENTE_TEST_PASSWORD is required")?;
+                    probe.engine.send(next_auth(AuthCommand::Password(password)))?;
                 }
-                password_submitted = true;
-                let password = env.password.take().context("ENTE_TEST_PASSWORD is required")?;
-                probe.engine.send(Command::SubmitPassword(password))?;
-            }
-            Event::AuthChanged(AuthState::EmailCode) => bail!(
-                "EMAIL_OTP_REQUIRED: account requires an email verification code. Stopped without retries; no password attempt made."
-            ),
-            Event::AuthChanged(AuthState::SecondFactor { totp, passkey_url }) => {
-                if totp {
-                    bail!("TOTP_REQUIRED: account requires an authenticator code. Stopped without retries.");
+                AuthOutcome::Challenge(AuthState::EmailCode) => bail!(
+                    "EMAIL_OTP_REQUIRED: account requires an email verification code. Stopped without retries; no password attempt made."
+                ),
+                AuthOutcome::Challenge(AuthState::SecondFactor { totp, passkey_url }) => {
+                    if totp {
+                        bail!("TOTP_REQUIRED: account requires an authenticator code. Stopped without retries.");
+                    }
+                    if passkey_url.is_some() {
+                        bail!(
+                            "PASSKEY_REQUIRED: interactive browser verification is required. Stopped without retries."
+                        );
+                    }
+                    bail!("unsupported second factor");
                 }
-                if passkey_url.is_some() {
-                    bail!("PASSKEY_REQUIRED: interactive browser verification is required. Stopped without retries.");
-                }
-                bail!("unsupported second factor");
-            }
+                AuthOutcome::Retryable { message } => bail!("auth failed: {message}"),
+                AuthOutcome::SignedIn { .. } => {}
+                other => bail!("unexpected auth outcome: {other:?}"),
+            },
             Event::AuthChanged(AuthState::SignedIn { resumed, .. }) => {
                 println!(
                     "authenticated: resumed={resumed}, elapsed_ms={}",

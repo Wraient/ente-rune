@@ -711,10 +711,4 @@ fn poll_expiry_consumes_queued_deep_link_after_retiring_poll() {
     assert!(fx.is_empty());
 }
 
-#[test]
-#[ignore = "Runner wiring issue #28: controlled completion/deadline race and commit-fence integration"]
-fn wiring_runner_resolves_poll_completion_vs_deadline_atomically() {
-    // Wiring PR: exercise both orderings with a controlled clock and commit barrier.
-    // Exactly one success or expiry event; a deadline winner fences the losing completion.
-    panic!("Replace this stub with the runner race/commit-fence integration from issue #28");
-}
+// Controlled-clock/commit-barrier coverage now lives in ente-sync::runner::auth_tests.

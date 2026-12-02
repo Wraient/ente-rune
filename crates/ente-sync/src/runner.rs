@@ -1,17 +1,16 @@
 //! Executes the engine: feeds commands and task completions to the pure machines
 //! (`auth::step`, `engine::Scheduler::step`) and performs the effects they return.
+use crate::auth_execution::{Answer, AuthCommand, AuthOutcome, AuthTicket, Fence, FlowState, TokioClock};
+use crate::auth_worker::{self, AuthDone, AuthEnv, NoBarrier};
 use crate::engine::{EngineEffect, EngineEvent, Job, Media, Scheduler, Ticket};
 use crate::session::{Client, Vault};
 use crate::{
-    Command, Config, Event, Events, Operation, auth, claim_replica, clear_cache, clear_local, enter_owner_cache, lock,
-    media, owner_cache, publish_full, publish_thumbnail, replica, replica_owner, trim_cache,
+    Command, Config, Event, Events, Operation, auth, claim_replica, clear_cache, lock, media, owner_cache,
+    publish_full, publish_thumbnail, replica, replica_owner, trim_cache,
 };
 use anyhow::Result;
 use auth::{AuthEvent, AuthState};
-use ente_accounts::{
-    AccountsClient, AccountsClientConfig,
-    login::{LoginFlow, LoginStep},
-};
+use ente_accounts::{AccountsClient, AccountsClientConfig};
 use ente_store::Store;
 use std::{
     collections::{HashMap, VecDeque},
@@ -50,6 +49,7 @@ enum Wake {
     Media(std::result::Result<(task::Id, Completed), JoinError>),
     Sync(std::result::Result<(task::Id, ()), JoinError>),
     Command(Option<Command>),
+    Auth(std::result::Result<AuthDone, JoinError>),
 }
 
 pub(crate) struct Runner {
@@ -60,7 +60,12 @@ pub(crate) struct Runner {
     generation: Arc<AtomicU64>,
     client: Arc<AccountsClient>,
     auth: AuthState,
-    flow: Option<LoginFlow>,
+    flow: FlowState,
+    worker_generation: u64,
+    auth_tasks: JoinSet<AuthDone>,
+    clock: Arc<dyn crate::Clock>,
+    // Registry of the last issued identity; phase lives solely in Fence::ExecutionState.
+    auth_job: Option<(Arc<Fence>, task::AbortHandle)>,
     scheduler: Scheduler<Arc<Client>>,
     media: JoinSet<Completed>,
     tasks: HashMap<task::Id, Task>,
@@ -75,6 +80,7 @@ pub(crate) async fn run(
     mut stopped: oneshot::Receiver<()>,
     events: Events,
     generation: Arc<AtomicU64>,
+    worker_generation: u64,
 ) -> Result<()> {
     // `Engine::start` created both directories and checked they are separate.
     let vault = Arc::new(Vault::new(
@@ -89,7 +95,7 @@ pub(crate) async fn run(
         let _ = tokio::task::spawn_blocking(move || v.clear()).await?;
     }
     media::clear_full_staging(&config.cache_dir)?;
-    let mut runner = Runner::new(config, vault, events, generation)?;
+    let mut runner = Runner::new(config, vault, events, generation, worker_generation)?;
     runner.resume().await?;
     loop {
         let current = runner.generation.load(Ordering::Acquire);
@@ -99,12 +105,14 @@ pub(crate) async fn run(
             _ = &mut stopped => Wake::Stop,
             () = runner.events.drained.notified() => Wake::Drained,
             Some(done) = runner.media.join_next_with_id() => Wake::Media(done),
+            Some(done) = runner.auth_tasks.join_next() => Wake::Auth(done),
             Some(done) = runner.sync.join_next_with_id() => Wake::Sync(done),
             command = commands.recv() => Wake::Command(command),
         };
         match wake {
             Wake::Stop | Wake::Command(None) => break,
             Wake::Drained => {}
+            Wake::Auth(done) => runner.auth_finished(done).await,
             Wake::Media(done) => runner.media_finished(done).await,
             Wake::Sync(done) => {
                 let id = match &done {
@@ -139,7 +147,13 @@ pub(crate) fn finish_pending_credential_cleanup(config: &Config) -> Result<()> {
 }
 
 impl Runner {
-    fn new(config: Config, vault: Arc<Vault>, events: Events, generation: Arc<AtomicU64>) -> Result<Self> {
+    fn new(
+        config: Config,
+        vault: Arc<Vault>,
+        events: Events,
+        generation: Arc<AtomicU64>,
+        worker_generation: u64,
+    ) -> Result<Self> {
         // Photos are scoped to a single account. Logout clears this replica before switching.
         let store = Arc::new(Mutex::new(Store::open(config.data_dir.join("replica.sqlite3"))?));
         let client = Arc::new(AccountsClient::new(
@@ -153,7 +167,11 @@ impl Runner {
             generation,
             client,
             auth: AuthState::SignedOut,
-            flow: None,
+            flow: FlowState::Empty,
+            worker_generation,
+            auth_tasks: JoinSet::new(),
+            clock: Arc::new(TokioClock),
+            auth_job: None,
             scheduler: Scheduler::new(None),
             media: JoinSet::new(),
             tasks: HashMap::new(),
@@ -212,6 +230,8 @@ impl Runner {
             }
         }
         if let Some((s, backend)) = session {
+            self.retire_auth().await;
+            self.flow = FlowState::Empty;
             self.auth = AuthState::SignedIn {
                 user_id: s.user_id,
                 resumed: true,
@@ -231,16 +251,16 @@ impl Runner {
     async fn command(&mut self, command: Command) -> Result<()> {
         let current = self.generation.load(Ordering::Acquire);
         match command {
-            Command::LoginStart { .. }
-            | Command::SubmitPassword(_)
-            | Command::SubmitEmailOtp(_)
-            | Command::SubmitTotp(_) => self.login(command).await?,
-            Command::Passkey => self.events.push(Event::Unsupported {
-                url: match &self.auth {
-                    AuthState::SecondFactor { passkey_url, .. } => passkey_url.clone(),
-                    _ => None,
-                },
-            }),
+            Command::Auth {
+                ticket,
+                deadline,
+                command,
+            } => self.start_auth(ticket, deadline, command).await,
+            Command::RetireAuth { ticket } => {
+                if self.auth_job.as_ref().is_some_and(|(f, _)| f.ticket == ticket) {
+                    self.retire_auth().await;
+                }
+            }
             Command::Sync => self.apply(EngineEvent::SyncRequested).await,
             Command::LoadTimeline { limit, offset } => {
                 if self.scheduler.session().is_none() {
@@ -274,104 +294,113 @@ impl Runner {
         Ok(())
     }
 
-    async fn login(&mut self, command: Command) -> Result<()> {
-        let previous = self.auth.clone();
-        let event = match &command {
-            Command::LoginStart { .. } => AuthEvent::Start,
-            Command::SubmitPassword(_) => AuthEvent::SubmitPassword,
-            Command::SubmitEmailOtp(_) => AuthEvent::SubmitEmailCode,
-            _ => AuthEvent::SubmitTotp,
+    async fn retire_auth(&mut self) -> bool {
+        let Some((fence, abort)) = &self.auth_job else {
+            return true;
         };
-        let (next, effect) = auth::step(&self.auth, event);
-        if effect.is_none() {
-            self.events
-                .error(Operation::Auth, "input is not expected in the current auth step");
-            return Ok(());
+        let fence = fence.clone();
+        let retired = fence.retire().await;
+        if retired {
+            abort.abort();
         }
-        self.auth = next;
-        self.events.push(Event::AuthChanged(self.auth.clone()));
-        let c = self.client.clone();
-        let handle = tokio::runtime::Handle::current();
-        let old_flow = self.flow.take();
-        // Upstream SRP/Argon execute synchronously within async methods.
-        // Run the whole flow operation on the bounded blocking pool.
-        let (new_flow, result) =
-            tokio::task::spawn_blocking(move || handle.block_on(auth_command(c, old_flow, command))).await?;
-        self.flow = new_flow;
-        let step = match result {
-            Ok(step) => step,
-            Err(e) => {
-                self.auth = previous;
-                self.events.error(Operation::Auth, e);
-                self.events.push(Event::AuthChanged(self.auth.clone()));
-                return Ok(());
-            }
-        };
-        // `SessionStorage` is reported only for a completed login, and only after
-        // the matching `AuthChanged(SignedIn)`: the UI leaves its login screen on
-        // `AuthChanged` and records the backend from this event.
-        let next = match step {
-            LoginStep::Password => AuthState::Password,
-            LoginStep::EmailCode => AuthState::EmailCode,
-            LoginStep::SecondFactor { totp, passkey } => AuthState::SecondFactor {
-                totp,
-                passkey_url: if passkey {
-                    (self.flow.as_ref()).and_then(|f| f.passkey_url(&self.client, "ente://app").ok())
-                } else {
-                    None
+        retired
+    }
+
+    async fn start_auth(&mut self, ticket: AuthTicket, deadline: tokio::time::Instant, command: AuthCommand) {
+        if ticket.generation != self.worker_generation
+            || ticket.attempt == 0
+            || self
+                .auth_job
+                .as_ref()
+                .is_some_and(|(f, _)| ticket.attempt <= f.ticket.attempt)
+        {
+            return;
+        }
+        // A durable winner still owes its success; do not replace its publication slot.
+        if !self.retire_auth().await || self.auth_tasks.len() >= 2 {
+            self.events.push(Event::AuthResult {
+                ticket,
+                outcome: AuthOutcome::Retryable {
+                    message: "auth worker busy".into(),
                 },
-            },
-            LoginStep::Complete(account) => {
-                // Persist the new account only once any previous replica and
-                // decrypted cache are gone, so a restart never pairs them.
-                let v = self.vault.clone();
-                let saved = match self.gate.wipe(|| clear_local(&self.store, &self.config.cache_dir)) {
-                    Ok(()) => tokio::task::spawn_blocking(move || v.save(&account)).await?,
-                    Err(e) => Err(e.context("clear previous account data")),
-                };
-                match saved {
-                    Ok((s, saved_storage)) => {
-                        let id = s.user_id;
-                        // Unrecorded owners are wiped on the next start.
-                        let owner = replica_owner(&self.config.endpoint, id);
-                        if let Err(e) = lock(&self.store).set_owner(&owner) {
-                            self.events.error(Operation::RecordReplicaOwner, e);
-                        }
-                        if let Err(e) = enter_owner_cache(&self.config.cache_dir, &owner) {
-                            self.events.error(Operation::Cache, e);
-                        }
-                        self.apply(EngineEvent::SignedIn(Arc::new(s))).await;
-                        self.finish_login(id, saved_storage);
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        self.events.error(Operation::SaveSession, e);
-                        AuthState::SignedOut
-                    }
-                }
+            });
+            return;
+        }
+        let fence = Arc::new(Fence::new(
+            ticket,
+            deadline,
+            self.clock.clone(),
+            matches!(command, AuthCommand::PollPasskey),
+        ));
+        let env = Arc::new(AuthEnv {
+            client: self.client.clone(),
+            vault: self.vault.clone(),
+            store: self.store.clone(),
+            gate: self.gate.clone(),
+            config: self.config.clone(),
+            events: self.events.clone(),
+            barrier: Arc::new(NoBarrier),
+        });
+        let session = self.flow.snapshot();
+        let abort = self
+            .auth_tasks
+            .spawn(auth_worker::execute(env, fence.clone(), session, command));
+        self.auth_job = Some((fence, abort));
+    }
+
+    async fn auth_finished(&mut self, done: std::result::Result<AuthDone, JoinError>) {
+        let Ok(done) = done else {
+            return;
+        }; // Cancelled supervisors have fenced their blocking work.
+        if done.fence.ticket.generation != self.worker_generation
+            || !self.auth_job.as_ref().is_some_and(|(f, _)| Arc::ptr_eq(f, &done.fence))
+        {
+            return;
+        }
+        if done.fence.is_retired().await {
+            return;
+        }
+        let Some(answer) = done.answer else {
+            return;
+        };
+        done.fence.published().await;
+        let outcome = match answer {
+            Answer::Challenge(state, flow) => {
+                self.flow = FlowState::Ready(flow);
+                self.auth = state.clone();
+                AuthOutcome::Challenge(state)
+            }
+            Answer::Pending(flow) => {
+                self.flow = FlowState::Ready(flow);
+                AuthOutcome::PasskeyPending
+            }
+            Answer::Resent => AuthOutcome::ResendSent,
+            Answer::Outcome(outcome) => outcome,
+            Answer::SignedIn(client, storage) => {
+                let user_id = client.user_id;
+                self.flow = FlowState::Empty;
+                self.apply(EngineEvent::SignedIn(client)).await;
+                self.events.push(Event::AuthResult {
+                    ticket: done.fence.ticket,
+                    outcome: AuthOutcome::SignedIn { user_id, storage },
+                });
+                self.finish_login(user_id, storage);
+                return;
             }
         };
-        self.auth = match next {
-            AuthState::SignedIn { user_id, resumed } => {
-                auth::step(&self.auth, AuthEvent::Authenticated { user_id, resumed }).0
-            }
-            next => auth::step(&self.auth, AuthEvent::Challenge(next)).0,
-        };
-        self.events.push(Event::AuthChanged(self.auth.clone()));
-        Ok(())
+        self.events.push(Event::AuthResult {
+            ticket: done.fence.ticket,
+            outcome,
+        });
     }
 
     /// The login Complete arm delegates all auth/storage publication here. Tested
     /// through a fixture runner so reversing the real emission order is observable.
     fn finish_login(&mut self, user_id: i64, storage: crate::CredentialStorage) {
-        self.auth = auth::step(
-            &self.auth,
-            AuthEvent::Authenticated {
-                user_id,
-                resumed: false,
-            },
-        )
-        .0;
+        self.auth = AuthState::SignedIn {
+            user_id,
+            resumed: false,
+        };
         self.events.push(Event::AuthChanged(self.auth.clone()));
         self.events.push(Event::SessionStorage(storage));
     }
@@ -537,7 +566,8 @@ impl Runner {
     /// All work has stopped. A durable record is written first, so an interrupted or failed
     /// logout is finished at the next start instead of resuming the session.
     async fn sign_out(&mut self, session: Option<Arc<Client>>) {
-        self.flow = None;
+        self.retire_auth().await;
+        self.flow = FlowState::Empty;
         lock(&self.events.queue).clear();
         // Without the record, a cleanup that failed or a process that died mid-revocation
         // would resume this session at the next start. Change nothing; `Logout` retries.
@@ -613,6 +643,9 @@ impl Runner {
     }
 
     async fn teardown(&mut self) {
+        self.retire_auth().await;
+        self.auth_tasks.abort_all();
+        while self.auth_tasks.join_next().await.is_some() {}
         self.sync.abort_all();
         while self.sync.join_next().await.is_some() {}
         for task in self.tasks.values_mut() {
@@ -623,33 +656,10 @@ impl Runner {
     }
 }
 
-async fn auth_command(
-    client: Arc<AccountsClient>,
-    mut flow: Option<LoginFlow>,
-    command: Command,
-) -> (Option<LoginFlow>, Result<LoginStep>) {
-    let result = match command {
-        Command::LoginStart { email } => match LoginFlow::start(&client, email).await {
-            Ok((f, step)) => {
-                flow = Some(f);
-                Ok(step)
-            }
-            Err(e) => Err(e.into()),
-        },
-        command => match flow.as_mut() {
-            Some(f) => match command {
-                Command::SubmitPassword(password) => f.submit_password(&client, &password).await.map_err(Into::into),
-                Command::SubmitEmailOtp(code) | Command::SubmitTotp(code) => {
-                    f.submit_code(&client, &code).await.map_err(Into::into)
-                }
-                _ => unreachable!(),
-            },
-            None => Err(anyhow::anyhow!("login has not started")),
-        },
-    };
-    (flow, result)
-}
-
 #[cfg(test)]
 #[path = "runner_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "auth_runner_tests.rs"]
+mod auth_tests;
