@@ -102,6 +102,27 @@ fn expired_neighbour_backoff_does_not_loop_or_starve_hide() {
     assert!(fx.iter().any(|e| matches!(e, ViewerEffect::SetFullscreen(true))));
     assert!(fx.iter().all(|e| !matches!(e, ViewerEffect::WakeAt { .. })));
     assert_eq!(open_state(&state).next_wake(), Some(0.16));
+    // B's retry admits at its due; the consumed arming clears, so the
+    // fullscreen hide arms behind the admission — A's expired retry never
+    // re-arms in its place.
+    let fx = step(&mut state, 0.16, ViewerEvent::Wake { timer });
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, ViewerEffect::FetchFullFile { file_id: 1, .. })),
+        "B's due retry must admit: {fx:?}"
+    );
+    let (due, timer) = wake_armed(&fx);
+    assert!(
+        (due - 3.09).abs() < 1e-9,
+        "fullscreen hide arms behind B's retry, got {due}"
+    );
+    // The hide fires and conceals the controls.
+    let fx = step(&mut state, 3.09, ViewerEvent::Wake { timer });
+    assert!(
+        !open_state(&state).controls.is_visible(),
+        "hide must conceal the controls"
+    );
+    assert!(!has_wake_at(&fx), "nothing stays armed after the hide: {fx:?}");
 }
 #[test]
 fn resize_after_the_deadline_keeps_the_armed_timer() {
@@ -174,7 +195,7 @@ fn moving_to_a_backed_off_slide_preempts_the_in_flight_neighbour() {
         },
     );
     // B backed off; C admits next since the current slide is settled.
-    let _c0 = fetch_attempt(&fx, 2);
+    let c0 = fetch_attempt(&fx, 2);
     let fx = step(&mut state, 0.0, ViewerEvent::Next);
     assert_eq!(open_state(&state).index, 1);
     // C survives the move (the new current needs nothing yet) and keeps flying.
@@ -183,12 +204,19 @@ fn moving_to_a_backed_off_slide_preempts_the_in_flight_neighbour() {
     let (due_b, timer_b) = wake_armed(&fx);
     assert!(open_state(&state).next_wake().is_some());
     // At B's due, the Wake cancels C and retries B instead of waiting for C.
+    // The serial lane frees C before B re-requests: the cancel precedes the
+    // fetch in the triggering batch.
     let fx = step(&mut state, due_b + 0.001, ViewerEvent::Wake { timer: timer_b });
-    assert!(fx.iter().any(|e| matches!(e, ViewerEffect::CancelFullFile { .. })));
-    assert!(
-        fx.iter()
-            .any(|e| matches!(e, ViewerEffect::FetchFullFile { file_id: 1, .. }))
-    );
+    let cancel = fx
+        .iter()
+        .position(|e| matches!(e, ViewerEffect::CancelFullFile { attempt } if *attempt == c0));
+    let fetch = fx
+        .iter()
+        .position(|e| matches!(e, ViewerEffect::FetchFullFile { file_id: 1, .. }));
+    let (Some(cancel), Some(fetch)) = (cancel, fetch) else {
+        panic!("wake must cancel C and retry B: {fx:?}");
+    };
+    assert!(cancel < fetch, "C's cancel must precede B's fetch: {fx:?}");
 }
 
 #[test]

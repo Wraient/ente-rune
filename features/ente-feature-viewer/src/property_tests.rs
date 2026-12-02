@@ -413,6 +413,16 @@ fn run_seed(seed: u64) {
                 // Mostly the live timer, sometimes a stale one (must be silent).
                 // The live id comes from the host-timer model, so a cancelled
                 // timer can only ever be generated as a stale event.
+                // The runner delivers a live Wake only once the fake clock
+                // reaches its deadline (`docs/design/viewer.md`); fast-forward
+                // to it so the generator never schedules an early live wake.
+                // Early-wake tolerance stays covered by the dedicated
+                // `wake_tests` case instead of the randomized schedules.
+                if let Some((deadline, _)) = host_timer
+                    && now < deadline
+                {
+                    now = deadline;
+                }
                 let live = host_timer.map(|(_, t)| t);
                 let timer = match live {
                     Some(t) if rng.below(2) == 0 => t,
@@ -631,10 +641,12 @@ fn run_seed(seed: u64) {
                         slot.map(|s| &s.state),
                         Some(SlotState::Failed {
                             disposition: FailureDisposition::Retryable,
+                            retries: terminal,
                             ..
-                        })
+                        }) if *terminal == retries + 1
                     ),
-                    "seed {seed} step {step_no}: rejected decode at the cap must fail retryable"
+                    "seed {seed} step {step_no}: rejected decode at the cap must fail retryable with retries {}",
+                    retries + 1
                 );
             } else {
                 assert!(
@@ -663,7 +675,7 @@ fn run_seed(seed: u64) {
                     _ => None,
                 })
         {
-            let before = state.reserved_bytes();
+            let before = format!("{state:?}");
             let fx = step(
                 &mut state,
                 now,
@@ -677,16 +689,18 @@ fn run_seed(seed: u64) {
                     source: FullSource::Synthetic { seed: 9 },
                 },
             );
+            // A stale reply is a complete no-op: no effects at all (a bare
+            // `Rebuild` or a timer re-arm would pass a work-only probe) and
+            // no state change, including the live slot and the wake tracker.
             assert!(
-                fx.iter().all(|e| !matches!(
-                    e,
-                    ViewerEffect::FetchFullFile { .. }
-                        | ViewerEffect::DecodeFull { .. }
-                        | ViewerEffect::PaintFull { .. }
-                )),
-                "seed {seed} step {step_no}: stale FetchReady did work"
+                fx.is_empty(),
+                "seed {seed} step {step_no}: stale FetchReady was not silent: {fx:?}"
             );
-            assert_eq!(state.reserved_bytes(), before, "stale answer moved bytes");
+            assert_eq!(
+                format!("{state:?}"),
+                before,
+                "seed {seed} step {step_no}: stale FetchReady changed state"
+            );
             // Then drive the live fetch to a decoding slot and hammer the decode
             // guard with a stale twin: the slot must stay Decoding with no paint.
             // Retire the completed fetch first and scan the decode, so the
@@ -702,7 +716,7 @@ fn run_seed(seed: u64) {
                 },
             );
             scan_attempts(&fx, &mut out_fetch, &mut out_decode, &mut host_timer);
-            let before_decode = state.reserved_bytes();
+            let before_decode = format!("{state:?}");
             let live_decode = fx.iter().find_map(|e| match e {
                 ViewerEffect::DecodeFull {
                     file_id: fid, attempt, ..
@@ -726,10 +740,14 @@ fn run_seed(seed: u64) {
                     },
                 );
                 assert!(
-                    fx.iter().all(|e| !matches!(e, ViewerEffect::PaintFull { .. })),
-                    "seed {seed} step {step_no}: stale Decoded painted"
+                    fx.is_empty(),
+                    "seed {seed} step {step_no}: stale Decoded was not silent: {fx:?}"
                 );
-                assert_eq!(state.reserved_bytes(), before_decode, "stale decode moved bytes");
+                assert_eq!(
+                    format!("{state:?}"),
+                    before_decode,
+                    "seed {seed} step {step_no}: stale Decoded changed state"
+                );
             }
             check_invariants(&state, now, &items, &fx, &out_fetch, &out_decode, &host_timer);
         }
