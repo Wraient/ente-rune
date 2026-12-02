@@ -51,6 +51,7 @@ enum LaneEvent {
 enum LaneEffect {
     Start,
     Deliver,
+    Wake,
     Refuse(FullBusy),
 }
 
@@ -92,14 +93,18 @@ fn step(state: &mut LaneState, event: LaneEvent) -> Vec<LaneEffect> {
         (St::Handoff { ticket, .. } | St::Wedged { ticket, .. }, Ev::Release(t)) => {
             if ticket == t {
                 *state = St::Ready;
+                vec![Fx::Wake]
+            } else {
+                vec![]
             }
-            vec![]
         }
         (St::Closing { ticket, .. }, Ev::Release(t)) => {
             if ticket == t {
                 *state = St::Closed;
+                vec![Fx::Wake]
+            } else {
+                vec![]
             }
-            vec![]
         }
         (St::Ready | St::Closed, Ev::Close) => {
             *state = St::Closed;
@@ -139,8 +144,9 @@ impl Shared {
         step(&mut state, event)
     }
     fn release(&self, ticket: FullTicket) {
-        self.transition(LaneEvent::Release(ticket));
-        (self.wake)();
+        if self.transition(LaneEvent::Release(ticket)).contains(&LaneEffect::Wake) {
+            (self.wake)();
+        }
     }
 }
 
@@ -269,7 +275,7 @@ impl FullDecodeLane {
             .is_err()
         {
             self.shared.transition(LaneEvent::Close);
-            self.shared.transition(LaneEvent::Release(ticket));
+            self.shared.release(ticket);
             return Err(FullBusy::Closed);
         }
         Ok(())
