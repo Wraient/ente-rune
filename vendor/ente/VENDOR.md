@@ -6,6 +6,7 @@ Crates: ente-core, ente-accounts, ente-collections, ente-photos,
 ente-assets, ente-exif, ente-location, ente-vecdb.
 
 Reproduce: scripts/vendor-ente.sh 82415edd33928745d9b0ac1b2eccbe6755d7ee7d
+Extraction and patch validation run in staging; patch failure preserves the current tree.
 Set ENTE_UPSTREAM_DIR to use a local checkout; otherwise a filtered,
 shallow fetch is used if the revision is unavailable locally.
 

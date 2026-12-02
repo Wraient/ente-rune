@@ -263,3 +263,68 @@ fn auth_answers_are_protected_bounded_and_filtered_by_worker_generation() {
             .is_ok()
     );
 }
+
+#[test]
+fn oversized_auth_allocations_are_rejected_before_enqueue() {
+    let (commands, mut rx) = mpsc::channel(32);
+    let engine = Engine {
+        commands,
+        events: test_events(),
+        generation: Arc::new(AtomicU64::new(0)),
+        worker_generation: 1,
+        stop: None,
+        thread: None,
+    };
+    let large = || zeroize::Zeroizing::new("x".repeat(MAX_AUTH_PAYLOAD_BYTES + 1));
+    for command in [
+        AuthCommand::LoginStart {
+            email: "x".repeat(MAX_AUTH_PAYLOAD_BYTES + 1),
+        },
+        AuthCommand::Password(large()),
+        AuthCommand::Code(large()),
+        AuthCommand::PasskeyDeepLink(large()),
+        AuthCommand::Recovery(large()),
+    ] {
+        assert!(
+            engine
+                .send(Command::Auth {
+                    ticket: AuthTicket {
+                        generation: 1,
+                        attempt: 1
+                    },
+                    deadline: tokio::time::Instant::now(),
+                    command
+                })
+                .is_err()
+        );
+        assert!(rx.try_recv().is_err());
+    }
+    // Retained capacity, not just current length, counts against the byte budget.
+    assert!(
+        engine
+            .send(Command::Auth {
+                ticket: AuthTicket {
+                    generation: 1,
+                    attempt: 1
+                },
+                deadline: tokio::time::Instant::now(),
+                command: AuthCommand::Password(zeroize::Zeroizing::new(String::with_capacity(
+                    MAX_AUTH_PAYLOAD_BYTES + 1
+                )))
+            })
+            .is_err()
+    );
+    assert!(
+        engine
+            .send(Command::Auth {
+                ticket: AuthTicket {
+                    generation: 1,
+                    attempt: 1
+                },
+                deadline: tokio::time::Instant::now(),
+                command: AuthCommand::Password(zeroize::Zeroizing::new("x".repeat(MAX_AUTH_PAYLOAD_BYTES)))
+            })
+            .is_ok()
+    );
+    assert!(rx.try_recv().is_ok());
+}

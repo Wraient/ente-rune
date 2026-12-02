@@ -6,7 +6,9 @@ mod auth_admission;
 mod auth_backend;
 mod auth_execution;
 mod auth_worker;
-pub use auth_execution::{AuthCommand, AuthOutcome, AuthRefusal, AuthTicket, Clock, TokioClock};
+pub use auth_execution::{
+    AuthCommand, AuthOutcome, AuthRefusal, AuthTicket, Clock, MAX_AUTH_PAYLOAD_BYTES, TokioClock,
+};
 mod engine;
 mod media;
 mod replica;
@@ -390,6 +392,11 @@ impl Engine {
 
     /// Nonblocking bounded channel. A full queue is reported to the caller.
     pub fn send(&self, command: Command) -> Result<()> {
+        if let Command::Auth { command, .. } = &command
+            && command.payload_bytes() > MAX_AUTH_PAYLOAD_BYTES
+        {
+            anyhow::bail!("auth payload exceeds the 8 KiB allocation budget");
+        }
         // Bound protected auth answers: at most 16 already queued, 32 commands in
         // transit, and two supervisors. Media retains its separate scheduler budget.
         let queue = lock(&self.events.queue);
@@ -422,6 +429,9 @@ impl Engine {
         // between the read and the lock would otherwise be dropped as stale.
         let events = {
             let mut queue = lock_with(&self.events.queue, on_lock);
+            // Refusals are produced by this live worker in response to incorrectly
+            // tagged requests: retain their echoed ticket so callers receive a terminal
+            // rejection. Ordinary completions from retired generations remain stale.
             queue.retain(
                 |e| !matches!(e, Event::AuthResult { ticket, .. } if ticket.generation != self.worker_generation && !matches!(e, Event::AuthResult {outcome: AuthOutcome::Refused(_),..})),
             );

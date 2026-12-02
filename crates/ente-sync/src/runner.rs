@@ -308,7 +308,7 @@ impl Runner {
     }
 
     async fn retire_auth(&mut self) -> bool {
-        let Some(job) = &self.auth_job else {
+        let Some(job) = self.auth_job.take() else {
             return true;
         };
         let fence = job.fence.clone();
@@ -318,6 +318,8 @@ impl Runner {
             if self.auth == AuthState::Busy {
                 self.auth = job.previous.clone();
             }
+        } else {
+            self.auth_job = Some(job);
         }
         retired
     }
@@ -333,7 +335,6 @@ impl Runner {
             return;
         }
         if self.auth_tasks.len() >= 2 || self.auth_blocking.available_permits() == 0 {
-            auth_admission::step(&mut self.admission, AdmissionEvent::Refuse);
             self.refuse(ticket, crate::AuthRefusal::Busy);
             return;
         }
@@ -356,19 +357,12 @@ impl Runner {
         };
         let (next, effect) = auth::step(&self.auth, event);
         if effect.is_none() {
-            auth_admission::step(&mut self.admission, AdmissionEvent::Refuse);
             self.refuse(ticket, crate::AuthRefusal::UnexpectedInput);
             return;
         }
         // A durable winner still owes its success; do not replace its publication slot.
         if !self.retire_auth().await {
-            auth_admission::step(&mut self.admission, AdmissionEvent::Refuse);
-            self.events.push(Event::AuthResult {
-                ticket,
-                outcome: AuthOutcome::Retryable {
-                    message: "auth worker busy".into(),
-                },
-            });
+            self.refuse(ticket, crate::AuthRefusal::Busy);
             return;
         }
         let previous = self.auth.clone();
@@ -425,7 +419,9 @@ impl Runner {
             return;
         }
         let previous = job.previous.clone();
-        let Some(answer) = fence.take().await else {
+        let answer = fence.take().await;
+        self.auth_job = None;
+        let Some(answer) = answer else {
             return;
         };
         let ticket = fence.ticket;
@@ -639,6 +635,7 @@ impl Runner {
     /// All work has stopped. A durable record is written first, so an interrupted or failed
     /// logout is finished at the next start instead of resuming the session.
     async fn sign_out(&mut self, mut session: Option<Arc<Client>>) {
+        let displaced = self.auth_job.as_ref().map(|job| job.fence.ticket);
         if !self.retire_auth().await
             && let Some(job) = self.auth_job.take()
         {
@@ -646,7 +643,9 @@ impl Runner {
             if let Some(Answer::SignedIn(client, _)) = job.fence.take().await {
                 session = Some(client);
             }
-            self.refuse(job.fence.ticket, crate::AuthRefusal::Superseded);
+        }
+        if let Some(ticket) = displaced {
+            self.refuse(ticket, crate::AuthRefusal::Superseded);
         }
         self.flow = FlowState::Empty;
         lock(&self.events.queue).retain(|e| matches!(e, Event::AuthResult { .. }));

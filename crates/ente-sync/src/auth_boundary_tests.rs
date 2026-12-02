@@ -63,6 +63,13 @@ async fn logout_supersedes_committed_unpublished_login_and_preserves_answers() -
     let events = drain(&runner);
     assert!(events.iter().any(|e| matches!(
         e,
+        Event::Error {
+            operation: Operation::RevokeSession,
+            ..
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
         Event::AuthResult {
             ticket: AuthTicket { attempt: 99, .. },
             ..
@@ -110,9 +117,20 @@ async fn expiry_and_retirement_during_storage_do_not_block_dispatcher() -> Resul
     });
     gate.entered.notified().await;
     clock.advance();
-    assert!(fence.expire().await, "committing work owes its result");
-    runner.command(Command::RetireAuth { ticket: fence.ticket }).await?;
-    runner.command(Command::LoadTimeline { limit: 1, offset: 0 }).await?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), fence.expire()).await?,
+        "committing work owes its result"
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        runner.command(Command::RetireAuth { ticket: fence.ticket }),
+    )
+    .await??;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        runner.command(Command::LoadTimeline { limit: 1, offset: 0 }),
+    )
+    .await??;
     assert!(matches!(
         drain(&runner).as_slice(),
         [Event::Error {
@@ -429,5 +447,104 @@ async fn busy_refusal_consumes_identity_without_retiring_active_work() -> Result
             ..
         }]
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn logout_waits_for_in_progress_durable_commit_before_clearing_vault() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = fixture(dir.path())?;
+    runner.config.endpoint = "fixture://offline".into();
+    runner.vault = Arc::new(Vault::with_entry(
+        None,
+        &runner.config.data_dir,
+        &runner.config.endpoint,
+        true,
+    ));
+    let gate = Arc::new(Gate::default());
+    let _release = ReleaseOnDrop(gate.clone());
+    let barrier = Arc::new(Barrier {
+        during: Some(gate.clone()),
+        ..Barrier::default()
+    });
+    start(&mut runner, FakeClock::new(), barrier.clone(), async {
+        Ok(Output::Commit(Box::new(dummy_account(9))))
+    });
+    gate.entered.notified().await;
+    // Opus's race probe: give Logout time to reach cleanup if its wait is removed.
+    let (_, logout) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                gate.release.notify_one();
+            },
+            runner.command(Command::Logout)
+        )
+    })
+    .await?;
+    logout?;
+    barrier.finished.notified().await;
+    finish(&mut runner).await;
+    assert!(
+        runner.vault.load()?.is_none(),
+        "the losing login must not persist after logout cleanup"
+    );
+    assert!(runner.auth_job.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn delivered_and_retired_auth_jobs_release_previous_state() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = fixture(dir.path())?;
+    start(&mut runner, FakeClock::new(), Arc::new(Barrier::default()), async {
+        Ok(Output::Answer(Answer::Resent))
+    });
+    finish(&mut runner).await;
+    assert!(runner.auth_job.is_none());
+    let gate = Arc::new(Gate::default());
+    let _release = ReleaseOnDrop(gate.clone());
+    let op = gate.clone();
+    let fence = start(
+        &mut runner,
+        FakeClock::new(),
+        Arc::new(Barrier::default()),
+        async move {
+            op.pass().await;
+            Ok(Output::Answer(Answer::Resent))
+        },
+    );
+    gate.entered.notified().await;
+    runner.command(Command::RetireAuth { ticket: fence.ticket }).await?;
+    assert!(runner.auth_job.is_none());
+    finish(&mut runner).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn logout_answers_a_displaced_uncommitted_login_exactly_once() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = fixture(dir.path())?;
+    let gate = Arc::new(Gate::default());
+    let _release = ReleaseOnDrop(gate.clone());
+    let op = gate.clone();
+    let fence = start(
+        &mut runner,
+        FakeClock::new(),
+        Arc::new(Barrier::default()),
+        async move {
+            op.pass().await;
+            Ok(Output::Commit(Box::new(dummy_account(9))))
+        },
+    );
+    gate.entered.notified().await;
+    runner.command(Command::Logout).await?;
+    assert!(
+        matches!(drain(&runner).as_slice(),[Event::AuthResult {ticket,outcome:AuthOutcome::Refused(crate::AuthRefusal::Superseded)},Event::AuthChanged(AuthState::SignedOut)] if *ticket==fence.ticket)
+    );
+    finish(&mut runner).await;
+    assert!(drain(&runner).is_empty());
+    assert!(runner.auth_job.is_none());
+    assert!(runner.vault.load()?.is_none());
     Ok(())
 }

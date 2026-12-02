@@ -176,3 +176,9 @@ line in the same PR that fixes it: the list only grows from real escapes.
     URLs with zeroizing, redacted Debug ownership? Does expiry/deep-link acceptance
     prove the original live challenge survives, rather than installing a replacement
     state or accepting an error that an empty flow would also produce? *(#28 final local review)*
+
+43. **Retirement releases ownership.** Clear retained auth snapshots after delivery
+    or retirement; logout must settle displaced tagged work and wait for an entered
+    durable save before clearing credentials. Bound retained command allocation bytes,
+    stage vendor patches before replacement, and watchdog mock EOF/storage waits.
+    *(#32 review)*

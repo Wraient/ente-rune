@@ -3,6 +3,22 @@ use super::*;
 use ente_accounts::login::{LoginFlow, LoginStep};
 use std::io::{BufRead, Read, Write};
 
+fn read_header(reader: &mut impl BufRead) -> std::io::Result<Option<String>> {
+    let mut line = String::new();
+    if reader.read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(line))
+}
+#[test]
+fn mock_header_eof_is_terminal() {
+    assert!(read_header(&mut std::io::Cursor::new(b"")).unwrap().is_none());
+    assert_eq!(
+        read_header(&mut std::io::Cursor::new(b"\r\n")).unwrap().as_deref(),
+        Some("\r\n")
+    );
+}
+
 struct MockAccounts {
     address: std::net::SocketAddr,
     requests: Arc<Mutex<Vec<String>>>,
@@ -17,6 +33,7 @@ impl MockAccounts {
         let thread = std::thread::Builder::new().name("accounts-api-mock".into()).spawn(move || {
             for index in 0..3 {
                 let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                 let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
                 let mut request = String::new();
                 reader.read_line(&mut request).unwrap();
@@ -25,8 +42,8 @@ impl MockAccounts {
                 }
                 let mut length = 0;
                 loop {
-                    let mut header = String::new();
-                    reader.read_line(&mut header).unwrap();
+                    // EOF or read timeout ends an incomplete request, including teardown.
+                    let Some(header)=read_header(&mut reader).ok().flatten() else {return;};
                     if header == "\r\n" {
                         break;
                     }

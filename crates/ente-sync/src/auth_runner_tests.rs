@@ -128,7 +128,7 @@ fn start(
         .spawn(auth_worker::supervise(env(runner, barrier), fence.clone(), operation));
     let previous = runner.auth.clone();
     runner.auth = AuthState::Busy;
-    runner.admission = AdmissionState::Accepted(ticket);
+    runner.admission = AdmissionState::Seen(ticket);
     runner.auth_job = Some(AuthJob {
         fence: fence.clone(),
         abort,
@@ -201,7 +201,7 @@ async fn wiring_runner_resolves_poll_completion_vs_deadline_atomically() -> Resu
             runner.command(Command::RetireAuth { ticket: fence.ticket }).await?;
             gate.release.notify_one();
         }
-        finish(&mut runner).await;
+        tokio::time::timeout(Duration::from_secs(5), finish(&mut runner)).await?;
         let events = drain(&runner);
         let terminal: Vec<_> = events
             .iter()
@@ -345,7 +345,7 @@ async fn every_auth_command_has_an_absolute_tagged_queued_deadline() -> Result<(
         finish(&mut runner).await;
         let events = drain(&runner);
         assert!(
-            matches!(events.as_slice(), [Event::AuthResult {ticket:t,outcome}] if *t==ticket && if index==4 { *outcome==AuthOutcome::PasskeyPollExpired } else { matches!(outcome,AuthOutcome::Retryable {..}) })
+            matches!(events.as_slice(), [Event::AuthResult {ticket:t,outcome}] if *t==ticket && if index==4 { *outcome==AuthOutcome::PasskeyPollExpired } else { matches!(outcome,AuthOutcome::Retryable {message} if message=="auth request timed out") })
         );
     }
     assert!(runner.vault.load()?.is_none());
@@ -403,7 +403,7 @@ async fn pending_and_error_completions_each_suppress_later_expiry() -> Result<()
         finish(&mut runner).await;
         let events = drain(&runner);
         assert!(
-            matches!(events.as_slice(), [Event::AuthResult {outcome,..}] if if pending { *outcome==AuthOutcome::PasskeyPending } else {matches!(outcome,AuthOutcome::Retryable {..})})
+            matches!(events.as_slice(), [Event::AuthResult {outcome,..}] if if pending { *outcome==AuthOutcome::PasskeyPending } else {matches!(outcome,AuthOutcome::Retryable {message} if message=="auth request failed")})
         );
         clock.advance();
         assert!(!fence.expire().await);

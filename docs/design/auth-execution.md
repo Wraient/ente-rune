@@ -9,7 +9,7 @@ handling; it has not admitted work. Drain results before admitting more requests
 
 `auth_execution::step` is the total `ExecutionState × ExecutionEvent` transition
 matrix. Each request owns a separate fence, timer, snapshot and supervisor. Phase
-lives in the fence; the separate Accepted/Refused admission machine retains the last request identity
+lives in the fence; the separate Initial/Seen identity-admission machine retains the last request identity
 to reject replays, including after Busy refusal or retirement. A clock completion closes over that fence,
 so an old clock cannot answer a later request or worker generation.
 
@@ -50,7 +50,8 @@ save, detaches its publication slot, emits `Superseded`, and clears credentials.
 late supervisor cannot publish a signed-in session after logout. Existing tagged
 terminal answers are retained when logout clears obsolete queued state.
 
-Admission caps undrained protected auth results at 16 before queueing (plus the
+Admission caps each auth input allocation at 8 KiB (capacity, not just length),
+and undrained protected auth results at 16 before queueing (plus the
 32-command transit queue and two supervisor slots). Media keeps its own independent
 budget. Protected terminal answers are never evicted by timeline/progress events.
 
@@ -71,6 +72,8 @@ session-bearing values live in a zeroizing, Debug-redacted `PasskeyUrl` wrapper.
 
 Tests use an injected watch-based monotonic clock, explicit pre/post commit barriers,
 and an offline account fixture through the real supervisor, durable vault, fence and
-runner result emitter. No real service or timing sleeps are involved. The live-challenge test uses a small
+runner result emitter. No real service is involved. Deadline tests use the controlled clock; the
+logout-during-commit probe intentionally delays its barrier release by 100 ms,
+with watchdog timeouts around operations that must remain responsive. The live-challenge test uses a small
 in-process loopback mock of the accounts API, including the original poll session ID. The named race
 stub has moved from the feature to this runnable headless integration suite.

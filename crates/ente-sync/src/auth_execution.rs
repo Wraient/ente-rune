@@ -28,6 +28,24 @@ pub enum AuthCommand {
     Logout,
 }
 
+/// Retained allocation budget per queued auth input (32 slots => at most 256 KiB).
+pub const MAX_AUTH_PAYLOAD_BYTES: usize = 8 * 1024;
+impl AuthCommand {
+    pub(crate) fn payload_bytes(&self) -> usize {
+        match self {
+            Self::LoginStart { email } => email.capacity(),
+            Self::Password(value) | Self::Code(value) | Self::PasskeyDeepLink(value) | Self::Recovery(value) => {
+                value.capacity()
+            }
+            Self::Resend
+            | Self::PollPasskey
+            | Self::StartAccountRecovery
+            | Self::StartTwoFactorRecovery
+            | Self::Logout => 0,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum AuthRefusal {
     Stale,
