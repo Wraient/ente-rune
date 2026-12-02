@@ -394,6 +394,10 @@ pub enum AuthEvent {
     }, // 3s cooldown timer fired for arming attempt
     OpenPasskey,
     CheckPasskeyStatus, // manual "Check status" button
+    /// The shell's absolute poll deadline, correlated independently of engine answers.
+    PasskeyPollExpired {
+        attempt: Attempt,
+    },
     // OS browser handoff, not an engine answer: deliberately carries no attempt. The
     // engine verifies the passkey challenge binding server-side, so a stale link from
     // an earlier challenge fails closed as `EngineError` instead of signing in.
@@ -428,7 +432,14 @@ pub enum AuthEffect {
     SendResend {
         attempt: Attempt,
     },
+    /// Start one poll plus its absolute deadline; the shell posts PasskeyPollExpired.
     SendPollPasskey {
+        attempt: Attempt,
+        deadline_secs: u64,
+    },
+    /// Fence this attempt against session commits, cancel its deadline, and abort
+    /// remaining work. Idempotent for an already-completed or retired poll.
+    RetirePasskeyPoll {
         attempt: Attempt,
     },
     SendPasskeyDeepLink {

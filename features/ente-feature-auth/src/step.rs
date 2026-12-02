@@ -30,6 +30,27 @@ pub(super) const fn bumps_wrong(kind: AuthErrorKind) -> bool {
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub fn step(state: &mut AuthState, event: AuthEvent) -> Vec<AuthEffect> {
     let deep_link = matches!(event, AuthEvent::PasskeyDeepLinkArrived);
+    let poll_before = match state {
+        AuthState::PasskeyWaiting {
+            phase: crate::machine::PasskeyPhase::Checking { attempt, .. },
+            ..
+        } => Some(*attempt),
+        AuthState::Booting
+        | AuthState::Email(_)
+        | AuthState::EmailCode { .. }
+        | AuthState::Password { .. }
+        | AuthState::SecondFactor(_)
+        | AuthState::PasskeyWaiting { .. }
+        | AuthState::Recovery { .. }
+        | AuthState::RecoveryHelp { .. }
+        | AuthState::Busy { .. }
+        | AuthState::Failed { .. }
+        | AuthState::SignedIn(_)
+        | AuthState::SigningOutConfirm(_)
+        | AuthState::SigningOutInProgress
+        | AuthState::SignOutFailed
+        | AuthState::BootFailed { .. } => None,
+    };
     let (next, mut fx) = match (&*state, event) {
         (AuthState::Booting, event) => login::booting(event),
         (AuthState::Email(field), event) => login::email(field, event),
@@ -58,6 +79,12 @@ pub fn step(state: &mut AuthState, event: AuthEvent) -> Vec<AuthEffect> {
     if deep_link && fx.is_empty() {
         fx.push(AuthEffect::DropDeepLink);
     }
+    if let Some(attempt) = poll_before
+        && !matches!(&next, AuthState::PasskeyWaiting { phase: crate::machine::PasskeyPhase::Checking { attempt: active, .. }, .. } if *active == attempt)
+    {
+        // Retirement precedes secret clearing, browser opens and follow-up commands.
+        fx.insert(0, AuthEffect::RetirePasskeyPoll { attempt });
+    }
     *state = next;
     fx
 }
@@ -68,7 +95,7 @@ pub fn step(state: &mut AuthState, event: AuthEvent) -> Vec<AuthEffect> {
 /// before the thread ends), so no answer can ever arrive and `Retry` would submit
 /// commands to a closed channel while `Busy` waits forever (it owns no timeout timer).
 /// The only action restarts the engine; resume then replays into `Booting`. The cooldown
-/// disarm is unconditional: the abandoned flow may hold the shell's only timer, and a
+/// disarm is unconditional: the abandoned flow may hold the shell's resend timer, and a
 /// shell-side disarm with nothing armed is a no-op.
 pub(super) fn engine_dead(error: &AuthError) -> (AuthState, Vec<AuthEffect>) {
     (
@@ -191,7 +218,7 @@ pub(super) fn tick_snapshot(snapshot: &FormSnapshot, timer: Attempt) -> Option<F
 pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthState) -> (AuthState, Vec<AuthEffect>) {
     use crate::machine::EngineAuthState as Engine;
     let mut fx = Vec::new();
-    // reason: the email-code screen owns the shell's only timer; any answer that drops
+    // reason: the email-code screen owns the shell's resend timer; any answer that drops
     // an armed cooldown without its matching tick disarms it, whatever screen answers.
     // (`Ready`/`Failed` hold no timer, so they disarm nothing.)
     if matches!(

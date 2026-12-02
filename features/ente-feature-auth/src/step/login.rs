@@ -61,6 +61,7 @@ pub(super) fn booting(event: AuthEvent) -> (AuthState, Vec<AuthEffect>) {
         | AuthEvent::ResendTick { .. }
         | AuthEvent::OpenPasskey
         | AuthEvent::CheckPasskeyStatus
+        | AuthEvent::PasskeyPollExpired { .. }
         | AuthEvent::PasskeyDeepLinkArrived
         | AuthEvent::RecoverAccount
         | AuthEvent::RecoverTwoFactor(_)
@@ -131,6 +132,7 @@ pub(super) fn email(field: &EmailField, event: AuthEvent) -> (AuthState, Vec<Aut
         | AuthEvent::ResendTick { .. }
         | AuthEvent::OpenPasskey
         | AuthEvent::CheckPasskeyStatus
+        | AuthEvent::PasskeyPollExpired { .. }
         | AuthEvent::PasskeyDeepLinkArrived
         | AuthEvent::RecoverAccount
         | AuthEvent::RecoverTwoFactor(_)
@@ -300,6 +302,7 @@ pub(super) fn email_code(
         | AuthEvent::SubmitPassword { .. }
         | AuthEvent::OpenPasskey
         | AuthEvent::CheckPasskeyStatus
+        | AuthEvent::PasskeyPollExpired { .. }
         | AuthEvent::PasskeyDeepLinkArrived
         | AuthEvent::RecoverAccount
         | AuthEvent::RecoverTwoFactor(_)
@@ -383,6 +386,7 @@ pub(super) fn password(email: &str, event: &AuthEvent) -> (AuthState, Vec<AuthEf
         | AuthEvent::ResendTick { .. }
         | AuthEvent::OpenPasskey
         | AuthEvent::CheckPasskeyStatus
+        | AuthEvent::PasskeyPollExpired { .. }
         | AuthEvent::PasskeyDeepLinkArrived
         | AuthEvent::RecoverTwoFactor(_)
         | AuthEvent::SubmitRecovery { .. }

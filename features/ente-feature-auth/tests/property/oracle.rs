@@ -169,15 +169,15 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
             &AuthState::BootFailed { error: error.clone() },
             "fatal engine error must go terminal for {event:?}: {pre:?}"
         );
-        assert_eq!(
-            fx,
-            &[
-                AuthEffect::DisarmResendCooldown,
-                AuthEffect::ClearSecrets,
-                AuthEffect::Redraw
-            ],
-            "fatal engine error disarms, clears secrets and redraws for {event:?}: {pre:?}"
-        );
+        let mut expected = vec![
+            AuthEffect::DisarmResendCooldown,
+            AuthEffect::ClearSecrets,
+            AuthEffect::Redraw,
+        ];
+        if let Some(attempt) = checking_attempt(pre) {
+            expected.insert(0, AuthEffect::RetirePasskeyPoll { attempt });
+        }
+        assert_eq!(fx, expected, "fatal engine error retires work and clears state");
     }
     // A transition that starts waiting for an answer must send the matching command
     // in the same step, and at most one command overall: a stored attempt that matches
@@ -369,7 +369,7 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
             );
         }
     }
-    // (a) the resend cooldown is armed only via `EngineResendSent`; no passkey timer exists.
+    // (a) the resend cooldown is armed only via `EngineResendSent`; the passkey deadline is carried separately by SendPollPasskey.
     for e in fx {
         if let AuthEffect::ArmResendCooldown { timer, secs } = e {
             assert_eq!(*secs, 3);
@@ -583,7 +583,7 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
                 // staying `Checking` would emit nothing.
                 assert_eq!(
                     fx,
-                    &[AuthEffect::Redraw],
+                    &[AuthEffect::RetirePasskeyPoll { attempt: *attempt }, AuthEffect::Redraw],
                     "stalling redraws once for {event:?}: {pre:?}"
                 );
             }
@@ -638,6 +638,7 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
             );
         }
     }
+    check_poll_lifetime(pre, event, post, fx);
     // A matching `ResendTick` advances the armed cooldown, decided from the pre-state
     // and timer first: silently to `Ready` inside `Busy`/`Failed`, or to `Ready` with a
     // redraw on the `EmailCode` screen itself (`docs/design/auth.md` §3.1). A different

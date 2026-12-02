@@ -155,6 +155,8 @@ fn events() -> Vec<AuthEvent> {
         AuthEvent::EngineResendSent { attempt: 9 },
         AuthEvent::EnginePasskeyPending { attempt: 999 },
         AuthEvent::EnginePasskeyPending { attempt: 9 },
+        AuthEvent::PasskeyPollExpired { attempt: 9 },
+        AuthEvent::PasskeyPollExpired { attempt: 999 },
         AuthEvent::EngineTwoFactorRecoveryReady {
             attempt: 999,
             kind: TwoFactorKind::Totp,
@@ -387,7 +389,7 @@ fn total_matrix_runs_without_panicking() {
         }
     }
     assert_eq!(ran, all.len() * events.len());
-    assert_eq!(events.len(), 41, "event list must cover all 26 variants");
+    assert_eq!(events.len(), 43, "event list must cover all 27 variants");
     // reason: the count alone cannot prove coverage — a swapped fixture keeps the
     // number. Name the fixtures this matrix must contain so a deletion fails loudly.
     assert!(

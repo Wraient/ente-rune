@@ -122,3 +122,8 @@ line in the same PR that fixes it: the list only grows from real escapes.
 38. **Generator and ownership coverage includes idle states.** Sample every classified
     error kind and replay issued replies after the command slot is released. Check live
     command ownership in the post-state after every event, including resend Sending. *(#26)*
+
+39. **Bound waits and retire superseded work.** Does every non-cancelable wait own an
+    absolute, attempt-tagged deadline independent of engine replies? Do resume, timeout
+    and every exit retire the old attempt before follow-up effects, with commit fencing
+    and worker-generation isolation specified at the execution boundary? *(#26)*

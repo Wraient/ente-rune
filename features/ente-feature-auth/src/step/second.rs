@@ -103,6 +103,7 @@ pub(super) fn second_factor(opts: &SecondFactorOptions, event: &AuthEvent) -> (A
         | AuthEvent::ResendCode
         | AuthEvent::ResendTick { .. }
         | AuthEvent::CheckPasskeyStatus
+        | AuthEvent::PasskeyPollExpired { .. }
         | AuthEvent::PasskeyDeepLinkArrived
         | AuthEvent::RecoverAccount
         | AuthEvent::SubmitRecovery { .. }
@@ -163,7 +164,16 @@ pub(super) fn passkey_waiting(
                         deep_link_queued: false,
                     },
                 },
-                vec![AuthEffect::SendPollPasskey { attempt }, AuthEffect::Redraw],
+                // Official navigation stays disabled during a check:
+                // web/apps/photos/src/components/auth/PasskeyVerificationForm.tsx:52-57,120-125.
+                // The absolute deadline is deliberate hardening over that screen.
+                vec![
+                    AuthEffect::SendPollPasskey {
+                        attempt,
+                        deadline_secs: 45,
+                    },
+                    AuthEffect::Redraw,
+                ],
             )
         }
         AuthEvent::PasskeyDeepLinkArrived if matches!(phase, PasskeyPhase::Waiting | PasskeyPhase::Stalled) => {
@@ -197,6 +207,15 @@ pub(super) fn passkey_waiting(
             } else {
                 (here(), vec![])
             }
+        }
+        AuthEvent::PasskeyPollExpired { attempt } if matches!(phase, PasskeyPhase::Checking { attempt: active, .. } if active == attempt) => {
+            (
+                AuthState::PasskeyWaiting {
+                    prior: prior.clone(),
+                    phase: PasskeyPhase::Stalled,
+                },
+                vec![AuthEffect::DropDeepLink, AuthEffect::Redraw],
+            )
         }
         AuthEvent::EnginePasskeyPending { attempt }
             if matches!(
@@ -345,6 +364,7 @@ pub(super) fn passkey_waiting(
         AuthEvent::EngineAuthChanged { .. }
         | AuthEvent::EngineResendSent { .. }
         | AuthEvent::EnginePasskeyPending { .. }
+        | AuthEvent::PasskeyPollExpired { .. }
         | AuthEvent::EngineTwoFactorRecoveryReady { .. }
         | AuthEvent::EngineError { .. }
         | AuthEvent::ResendTick { .. } => (here(), vec![]),
@@ -467,6 +487,7 @@ pub(super) fn recovery(
         | AuthEvent::ResendTick { .. }
         | AuthEvent::OpenPasskey
         | AuthEvent::CheckPasskeyStatus
+        | AuthEvent::PasskeyPollExpired { .. }
         | AuthEvent::PasskeyDeepLinkArrived
         | AuthEvent::RecoverAccount
         | AuthEvent::RecoverTwoFactor(_)
@@ -522,6 +543,7 @@ pub(super) fn recovery_help(
         | AuthEvent::ResendTick { .. }
         | AuthEvent::OpenPasskey
         | AuthEvent::CheckPasskeyStatus
+        | AuthEvent::PasskeyPollExpired { .. }
         | AuthEvent::PasskeyDeepLinkArrived
         | AuthEvent::RecoverAccount
         | AuthEvent::RecoverTwoFactor(_)

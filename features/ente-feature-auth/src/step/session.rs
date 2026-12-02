@@ -46,6 +46,7 @@ pub(super) fn signed_in(session: SignedInSession, event: &AuthEvent) -> (AuthSta
         | AuthEvent::ResendTick { .. }
         | AuthEvent::OpenPasskey
         | AuthEvent::CheckPasskeyStatus
+        | AuthEvent::PasskeyPollExpired { .. }
         | AuthEvent::PasskeyDeepLinkArrived
         | AuthEvent::RecoverAccount
         | AuthEvent::RecoverTwoFactor(_)
@@ -103,6 +104,7 @@ pub(super) fn signing_out_confirm(session: SignedInSession, event: &AuthEvent) -
         | AuthEvent::ResendTick { .. }
         | AuthEvent::OpenPasskey
         | AuthEvent::CheckPasskeyStatus
+        | AuthEvent::PasskeyPollExpired { .. }
         | AuthEvent::PasskeyDeepLinkArrived
         | AuthEvent::RecoverAccount
         | AuthEvent::RecoverTwoFactor(_)
@@ -150,6 +152,7 @@ pub(super) fn signing_out_in_progress(event: &AuthEvent) -> (AuthState, Vec<Auth
         | AuthEvent::ResendTick { .. }
         | AuthEvent::OpenPasskey
         | AuthEvent::CheckPasskeyStatus
+        | AuthEvent::PasskeyPollExpired { .. }
         | AuthEvent::PasskeyDeepLinkArrived
         | AuthEvent::RecoverAccount
         | AuthEvent::RecoverTwoFactor(_)
@@ -189,6 +192,7 @@ pub(super) fn sign_out_failed(event: &AuthEvent) -> (AuthState, Vec<AuthEffect>)
         | AuthEvent::ResendTick { .. }
         | AuthEvent::OpenPasskey
         | AuthEvent::CheckPasskeyStatus
+        | AuthEvent::PasskeyPollExpired { .. }
         | AuthEvent::PasskeyDeepLinkArrived
         | AuthEvent::RecoverAccount
         | AuthEvent::RecoverTwoFactor(_)
@@ -223,6 +227,7 @@ pub(super) fn boot_failed(error: &crate::error::AuthError, event: &AuthEvent) ->
         | AuthEvent::ResendTick { .. }
         | AuthEvent::OpenPasskey
         | AuthEvent::CheckPasskeyStatus
+        | AuthEvent::PasskeyPollExpired { .. }
         | AuthEvent::PasskeyDeepLinkArrived
         | AuthEvent::RecoverAccount
         | AuthEvent::RecoverTwoFactor(_)

@@ -74,7 +74,7 @@ pub fn issued_in(fx: &[AuthEffect], out: &mut Vec<Attempt>) {
             | AuthEffect::SendPassword { attempt }
             | AuthEffect::SendCode { attempt }
             | AuthEffect::SendResend { attempt }
-            | AuthEffect::SendPollPasskey { attempt }
+            | AuthEffect::SendPollPasskey { attempt, .. }
             | AuthEffect::SendPasskeyDeepLink { attempt }
             | AuthEffect::SendStartAccountRecovery { attempt }
             | AuthEffect::SendStartTwoFactorRecovery { attempt, .. }
@@ -437,7 +437,7 @@ pub fn commands_of(fx: &[AuthEffect]) -> Vec<Cmd> {
                 name: "SendResend",
                 attempt: *attempt,
             }),
-            AuthEffect::SendPollPasskey { attempt } => Some(Cmd::Send {
+            AuthEffect::SendPollPasskey { attempt, .. } => Some(Cmd::Send {
                 name: "SendPollPasskey",
                 attempt: *attempt,
             }),
@@ -461,4 +461,59 @@ pub fn commands_of(fx: &[AuthEffect]) -> Vec<Cmd> {
             _ => None,
         })
         .collect()
+}
+
+/// Test-owned lifetime contract for the single passkey poll and its deadline.
+pub fn check_poll_lifetime(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx: &[AuthEffect]) {
+    for effect in fx {
+        if let AuthEffect::SendPollPasskey { deadline_secs, .. } = effect {
+            assert_eq!(*deadline_secs, 45, "polls require an absolute deadline");
+        }
+    }
+    let retired: Vec<_> = fx
+        .iter()
+        .filter_map(|e| match e {
+            AuthEffect::RetirePasskeyPoll { attempt } => Some(*attempt),
+            _ => None,
+        })
+        .collect();
+    if let Some(attempt) = checking_attempt(pre)
+        && checking_attempt(post) != Some(attempt)
+    {
+        assert_eq!(retired, [attempt], "every poll exit retires exactly its attempt");
+        assert_eq!(
+            fx.first(),
+            Some(&AuthEffect::RetirePasskeyPoll { attempt }),
+            "retire before follow-up effects"
+        );
+    } else {
+        assert!(retired.is_empty(), "retire only an active poll that is ending");
+    }
+    if let AuthEvent::PasskeyPollExpired { attempt } = event {
+        if let AuthState::PasskeyWaiting {
+            prior,
+            phase: PasskeyPhase::Checking { attempt: active, .. },
+        } = pre
+            && attempt == active
+        {
+            assert_eq!(
+                post,
+                &AuthState::PasskeyWaiting {
+                    prior: prior.clone(),
+                    phase: PasskeyPhase::Stalled
+                }
+            );
+            assert_eq!(
+                fx,
+                [
+                    AuthEffect::RetirePasskeyPoll { attempt: *attempt },
+                    AuthEffect::DropDeepLink,
+                    AuthEffect::Redraw
+                ]
+            );
+        } else {
+            assert_eq!(post, pre, "expired old poll cannot change a later flow");
+            assert!(fx.is_empty());
+        }
+    }
 }

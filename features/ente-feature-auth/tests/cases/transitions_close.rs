@@ -643,14 +643,19 @@ fn engine_fatal_from_any_state_is_terminal() {
                 },
             );
             assert_eq!(next, AuthState::BootFailed { error }, "{state:?} + {attempt:?}");
-            assert_eq!(
-                fx,
-                vec![
-                    AuthEffect::DisarmResendCooldown,
-                    AuthEffect::ClearSecrets,
-                    AuthEffect::Redraw
-                ]
-            );
+            let mut expected = vec![
+                AuthEffect::DisarmResendCooldown,
+                AuthEffect::ClearSecrets,
+                AuthEffect::Redraw,
+            ];
+            if let AuthState::PasskeyWaiting {
+                phase: PasskeyPhase::Checking { attempt, .. },
+                ..
+            } = state
+            {
+                expected.insert(0, AuthEffect::RetirePasskeyPoll { attempt });
+            }
+            assert_eq!(fx, expected);
         }
     }
 }

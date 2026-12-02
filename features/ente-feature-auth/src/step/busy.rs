@@ -101,6 +101,7 @@ pub(super) fn busy(attempt: Attempt, return_to: &FormSnapshot, event: AuthEvent)
         | AuthEvent::ResendCode
         | AuthEvent::OpenPasskey
         | AuthEvent::CheckPasskeyStatus
+        | AuthEvent::PasskeyPollExpired { .. }
         | AuthEvent::PasskeyDeepLinkArrived
         | AuthEvent::RecoverAccount
         | AuthEvent::RecoverTwoFactor(_)
@@ -167,6 +168,7 @@ pub(super) fn failed(error: &AuthError, return_to: &FormSnapshot, event: &AuthEv
         | AuthEvent::ResendCode
         | AuthEvent::OpenPasskey
         | AuthEvent::CheckPasskeyStatus
+        | AuthEvent::PasskeyPollExpired { .. }
         | AuthEvent::PasskeyDeepLinkArrived
         | AuthEvent::RecoverAccount
         | AuthEvent::RecoverTwoFactor(_)

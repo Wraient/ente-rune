@@ -165,10 +165,16 @@ fn check_status_starts_single_poll() {
             ..
         } => {
             assert!(attempt > 0);
-            assert!(fx.iter().any(|e| matches!(
-                e,
-                AuthEffect::SendPollPasskey { attempt: a } if *a == attempt
-            )));
+            assert_eq!(
+                fx,
+                [
+                    AuthEffect::SendPollPasskey {
+                        attempt,
+                        deadline_secs: 45
+                    },
+                    AuthEffect::Redraw
+                ]
+            );
         }
         other => panic!("expected Checking, got {other:?}"),
     }
@@ -599,4 +605,84 @@ fn direct_deep_link_sends_before_clearing() {
             AuthEffect::Redraw
         ]
     );
+}
+
+#[test]
+fn poll_deadline_recovers_from_silence_and_untagged_nonfatal_errors() {
+    for queued in [false, true] {
+        let (checking, attempt) = checking(queued);
+        let (unchanged, fx) = run(
+            checking.clone(),
+            AuthEvent::EngineError {
+                attempt: None,
+                error: AuthError::new(AuthErrorKind::NetworkUnavailable),
+            },
+        );
+        assert_eq!(unchanged, checking);
+        assert!(fx.is_empty(), "unrelated background error must not answer this poll");
+        let (stalled, fx) = run(unchanged, AuthEvent::PasskeyPollExpired { attempt });
+        assert_eq!(
+            stalled,
+            AuthState::PasskeyWaiting {
+                prior: both_opts(),
+                phase: PasskeyPhase::Stalled
+            }
+        );
+        assert_eq!(
+            fx,
+            [
+                AuthEffect::RetirePasskeyPoll { attempt },
+                AuthEffect::DropDeepLink,
+                AuthEffect::Redraw
+            ]
+        );
+        let (back, _) = run(stalled.clone(), AuthEvent::Back);
+        assert_eq!(back, AuthState::SecondFactor(both_opts()));
+        let (new_poll, _) = run(stalled, AuthEvent::CheckPasskeyStatus);
+        let (same, fx) = run(new_poll.clone(), AuthEvent::PasskeyPollExpired { attempt });
+        assert_eq!(same, new_poll);
+        assert!(fx.is_empty());
+        let (same, fx) = run(
+            same,
+            AuthEvent::EngineAuthChanged {
+                attempt: Some(attempt),
+                state: EngineAuthState::SignedIn {
+                    user_id: 99,
+                    resumed: false,
+                },
+            },
+        );
+        assert_eq!(same, new_poll, "retired answer cannot replace the active flow");
+        assert!(fx.is_empty());
+    }
+}
+
+#[test]
+fn resumed_sign_in_retires_poll_before_clearing_handoff() {
+    let (checking, attempt) = checking(true);
+    let (signed_in, fx) = run(
+        checking,
+        AuthEvent::EngineAuthChanged {
+            attempt: None,
+            state: EngineAuthState::SignedIn {
+                user_id: 7,
+                resumed: true,
+            },
+        },
+    );
+    assert!(matches!(signed_in, AuthState::SignedIn(_)));
+    assert_eq!(
+        fx,
+        [
+            AuthEffect::RetirePasskeyPoll { attempt },
+            AuthEffect::ClearSecrets,
+            AuthEffect::Redraw
+        ]
+    );
+    let (same, fx) = run(signed_in.clone(), AuthEvent::PasskeyPollExpired { attempt });
+    assert_eq!(same, signed_in);
+    assert!(fx.is_empty());
+    let (same, fx) = run(same, AuthEvent::EnginePasskeyPending { attempt });
+    assert_eq!(same, signed_in);
+    assert!(fx.is_empty());
 }

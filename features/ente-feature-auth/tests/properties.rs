@@ -678,6 +678,7 @@ fn matching_new_passkey_challenge_ends_old_poll_before_opening_browser() {
     assert_eq!(
         fx,
         [
+            AuthEffect::RetirePasskeyPoll { attempt },
             AuthEffect::ClearSecrets,
             AuthEffect::OpenBrowser {
                 url: "https://accounts.ente.io/passkeys/verify?s=fresh".into()
