@@ -5,9 +5,10 @@
 //! live values set from the viewport's `on_scroll_offset`, so scrolling never runs the view.
 //! The scrubber's year ticks and month pill are not drawn yet (docs/parity/ledger.md).
 //!
-//! No app-side modes: a drag is Rune's own gesture (`Phase::Down`/`Move`/`Up`), carrying the
-//! offset it started from in `Drag::data`; hover and overflow are read back from the live values
-//! that draw them.
+//! Rune owns the drag origin in `Drag::data`. The explicit thumb machine consumes overflow,
+//! pointer and drag events and returns opacity effects; live values only publish its output.
+
+use std::{cell::Cell, rc::Rc};
 
 use ente_ui::icons;
 use ente_ui::tokens::Palette;
@@ -40,13 +41,102 @@ pub struct Overlays {
     pub back_to_top: bool,
 }
 
+/// The drawn look is derived from an explicit overflow/interaction machine, never numeric
+/// hover flags. Rune owns the drag origin; we retain the pointer's position during a drag
+/// so releasing outside returns to resting instead of leaving the thumb active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThumbLook {
+    Hidden,
+    Resting,
+    Active,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointerState {
+    Outside,
+    Inside,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InteractionState {
+    Resting,
+    Pointed,
+    Dragging(PointerState),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThumbState {
+    Hidden(InteractionState),
+    Visible(InteractionState),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ThumbEvent {
+    Overflow(bool),
+    Pointer(PointerState),
+    Grab,
+    Release,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ThumbEffect {
+    Opacity(f32),
+}
+
+impl ThumbState {
+    fn look(self) -> ThumbLook {
+        match self {
+            Self::Hidden(InteractionState::Resting | InteractionState::Pointed | InteractionState::Dragging(_)) => {
+                ThumbLook::Hidden
+            }
+            Self::Visible(InteractionState::Resting) => ThumbLook::Resting,
+            Self::Visible(InteractionState::Pointed | InteractionState::Dragging(_)) => ThumbLook::Active,
+        }
+    }
+}
+
+fn interaction_step(state: InteractionState, event: ThumbEvent) -> InteractionState {
+    use InteractionState::{Dragging, Pointed, Resting};
+    use PointerState::{Inside, Outside};
+    match (state, event) {
+        (Resting | Pointed, ThumbEvent::Pointer(Outside)) => Resting,
+        (Resting | Pointed, ThumbEvent::Pointer(Inside)) => Pointed,
+        (Dragging(_), ThumbEvent::Pointer(pointer)) => Dragging(pointer),
+        (Resting, ThumbEvent::Grab) => Dragging(Outside),
+        (Pointed, ThumbEvent::Grab) => Dragging(Inside),
+        (Dragging(pointer), ThumbEvent::Grab) => Dragging(pointer),
+        (Dragging(Outside) | Resting, ThumbEvent::Release) => Resting,
+        (Dragging(Inside) | Pointed, ThumbEvent::Release) => Pointed,
+        (Resting | Pointed | Dragging(_), ThumbEvent::Overflow(_)) => state,
+    }
+}
+
+fn thumb_step(state: &mut ThumbState, event: ThumbEvent) -> Vec<ThumbEffect> {
+    *state = match (*state, event) {
+        (ThumbState::Hidden(i) | ThumbState::Visible(i), ThumbEvent::Overflow(false)) => ThumbState::Hidden(i),
+        (ThumbState::Hidden(i) | ThumbState::Visible(i), ThumbEvent::Overflow(true)) => ThumbState::Visible(i),
+        (ThumbState::Hidden(i), ThumbEvent::Pointer(_) | ThumbEvent::Grab | ThumbEvent::Release) => {
+            ThumbState::Hidden(interaction_step(i, event))
+        }
+        (ThumbState::Visible(i), ThumbEvent::Pointer(_) | ThumbEvent::Grab | ThumbEvent::Release) => {
+            ThumbState::Visible(interaction_step(i, event))
+        }
+    };
+    vec![ThumbEffect::Opacity(match state.look() {
+        ThumbLook::Hidden => 0.0,
+        ThumbLook::Resting => REST,
+        ThumbLook::Active => ACTIVE,
+    })]
+}
+
 /// What the overlays draw from, updated as the list scrolls.
 #[derive(Clone)]
 pub struct ScrollLive {
-    /// `[offset, max offset, viewport height, 0]` of the timeline viewport.
-    at: Live<[f32; 4]>,
-    /// The pointer over the scrubber strip: 1 inside, 0 outside.
-    hover: Live<f32>,
+    /// `[offset, max offset]` of the timeline viewport.
+    at: Live<[f32; 2]>,
+    /// The viewport's height, for mapping a thumb drag back to a scroll offset.
+    height: Live<f32>,
+    thumb: Rc<Cell<ThumbState>>,
     thumb_y: Live<[f32; 2]>,
     thumb_opacity: Live<f32>,
     back_to_top: Live<f32>,
@@ -55,8 +145,9 @@ pub struct ScrollLive {
 impl Default for ScrollLive {
     fn default() -> Self {
         Self {
-            at: Live::new([0.0; 4]),
-            hover: Live::new(0.0),
+            at: Live::new([0.0; 2]),
+            height: Live::new(0.0),
+            thumb: Rc::new(Cell::new(ThumbState::Hidden(InteractionState::Resting))),
             thumb_y: Live::new([0.0; 2]),
             thumb_opacity: Live::new(0.0),
             back_to_top: Live::new(0.0),
@@ -68,21 +159,25 @@ impl ScrollLive {
     /// The viewport's `on_scroll_offset`.
     pub fn follow(&self, at: ScrollPos) {
         let (offset, max, height) = (at.offset[1], at.max[1], at.viewport[1]);
-        self.at.set([offset, max, height, 0.0]);
+        self.at.set([offset, max]);
+        self.height.set(height);
         self.thumb_y
             .set([0.0, thumb_centre(offset, max, height) - THUMB.1 / 2.0 - GRIP.1]);
-        self.restyle();
+        self.transition(ThumbEvent::Overflow(max > 0.0));
         self.back_to_top.set(if offset > BACK_TO_TOP_AFTER { 1.0 } else { 0.0 });
     }
 
-    fn restyle(&self) {
-        let max = self.at.get()[1];
-        let opacity = match (max > 0.0, self.hover.get() > 0.0) {
-            (false, _) => 0.0,
-            (true, true) => ACTIVE,
-            (true, false) => REST,
-        };
-        self.thumb_opacity.set(opacity);
+    fn transition(&self, event: ThumbEvent) {
+        let mut state = self.thumb.get();
+        let effects = thumb_step(&mut state, event);
+        self.thumb.set(state);
+        for effect in effects {
+            match effect {
+                ThumbEffect::Opacity(value) => {
+                    self.thumb_opacity.set(value);
+                }
+            }
+        }
     }
 }
 
@@ -127,11 +222,17 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
         .cursor(rune::Cursor::ResizeNs)
         .on_drag_any(move |d, tx| {
             tx.live_only();
-            let [offset, max, height, _] = dragged.at.get();
+            let [offset, max] = dragged.at.get();
+            let height = dragged.height.get();
             match d.phase {
-                Phase::Down => d.data = offset,
+                Phase::Down => {
+                    d.data = offset;
+                    dragged.transition(ThumbEvent::Grab);
+                }
                 Phase::Move => tx.scroll_to_instant(VIEWPORT, 0.0, dragged_offset(d.data, d.dy, max, height)),
-                Phase::Up => {}
+                Phase::Up => {
+                    dragged.transition(ThumbEvent::Release);
+                }
             }
         })
         .child(thumb);
@@ -142,8 +243,11 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
         .wheel_scrolls(VIEWPORT)
         .on_hover_change_any(move |inside, tx| {
             tx.live_only();
-            hovered.hover.set(if inside { 1.0 } else { 0.0 });
-            hovered.restyle();
+            hovered.transition(ThumbEvent::Pointer(if inside {
+                PointerState::Inside
+            } else {
+                PointerState::Outside
+            }));
         })
         .child(grip)
 }
@@ -203,9 +307,30 @@ mod tests {
         assert_eq!((live.thumb_opacity.get(), live.back_to_top.get()), (REST, 0.0));
         live.follow(at(501.0, 9_000.0));
         assert_eq!(live.back_to_top.get(), 1.0);
-        live.hover.set(1.0);
-        live.restyle();
+        live.transition(ThumbEvent::Pointer(PointerState::Inside));
         assert_eq!(live.thumb_opacity.get(), ACTIVE);
+    }
+
+    #[test]
+    fn thumb_stays_active_while_dragging_without_hover() {
+        // Pressing the thumb without the pointer over the strip holds full opacity until
+        // release: the old hover-only encoding left it at rest for the whole drag.
+        let live = ScrollLive::default();
+        let at = |offset: f32, max: f32| {
+            let mut at = ScrollPos::default();
+            at.offset = [0.0, offset];
+            at.max = [0.0, max];
+            at.viewport = [1063.0, 587.0];
+            at
+        };
+        live.follow(at(0.0, 9_000.0));
+        assert_eq!(live.thumb_opacity.get(), REST);
+        live.transition(ThumbEvent::Grab);
+        live.transition(ThumbEvent::Pointer(PointerState::Outside));
+        live.follow(at(200.0, 9_000.0));
+        assert_eq!(live.thumb_opacity.get(), ACTIVE);
+        live.transition(ThumbEvent::Release);
+        assert_eq!(live.thumb_opacity.get(), REST);
     }
 
     /// Drive the runtime until the gallery is quiescent: settled with no animation and no
