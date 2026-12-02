@@ -60,3 +60,23 @@ Recorded with evidence in [docs/parity/ledger.md](../parity/ledger.md). Current 
 
 - `vendor/ente/**` is unmodified upstream code (vendor/ente/VENDOR.md); review it upstream.
 - Findings about code outside a PR's diff go to an issue, not into that PR (review-checklist #21).
+
+## Local mechanical scripts (Garden PR B)
+
+- **Keep local tooling bounded.** The step guard enforces an immediately adjacent
+  deny attribute; Clippy provides type-aware enum checks. It deliberately does
+  not lex Rust or prove tuple exhaustiveness. Checklist #25 remains the review
+  gate for total transition tables. Obfuscated/macro-generated steps need review,
+  not an expanding hand-written Rust parser.
+- **Pruning is oldest-built first, opt-in deletion.** Cargo 1.100 build hash
+  directory mtimes determine order. No access-time policy, newest-per-crate
+  retention, cargo-sweep fallback or second-phase heuristic is needed for a
+  disposable local cache. Locks protect existing profiles; stop builds before
+  deleting so new-profile creation cannot race it. Dry-run is the default.
+- **Review trusted source through an allowlist.** The cross-model script rejects
+  diff paths outside its source/docs allowlist and isolates OpenCode's ambient
+  instructions/config instead of recursively scanning arbitrary global config.
+  A small marker tripwire is defense in depth, not a general secret detector.
+  Credentials must never be committed or supplied in task text. Hypothetical
+  malicious local filesystem replacement/encoded credentials in trusted source
+  are outside this local developer script's scope.

@@ -4,6 +4,7 @@
 #   STRESS=N   re-run the tests of crates touched since BASE N extra times (default 5) to catch flakes
 #   BASE=ref   comparison base (default origin/main)
 #   NO_CR=1    skip the local CodeRabbit review
+#   PRUNE=0    skip the build-cache prune (default: dry-run the target dir cap of 8GB, see scripts/prune-target.sh)
 set -eu
 cd "$(dirname "$0")/.."
 base="${BASE:-origin/main}"
@@ -13,6 +14,8 @@ step() { printf '\n== %s\n' "$*"; }
 
 step guardrails
 scripts/guardrails.sh
+step "script fixtures"
+python3 -I scripts/tests/test_mechanical.py
 step fmt
 cargo fmt --all --check
 step clippy
@@ -44,5 +47,19 @@ if [ -z "${NO_CR:-}" ] && command -v coderabbit >/dev/null 2>&1 \
   coderabbit review --agent --base "$base" --gate major
 else
   step "coderabbit skipped (not installed or not signed in; run 'coderabbit auth login')"
+fi
+if [ "${PRUNE:-1}" = "0" ]; then
+  step "prune-target skipped (PRUNE=0)"
+else
+  step "prune-target"
+  # Exit 3 is transient lock contention (another cargo is building): warn and
+  # continue, since every check already passed. Any other failure is fatal.
+  if scripts/prune-target.sh; then
+    :
+  elif [ $? -eq 3 ]; then
+    echo "pre-pr: WARNING: prune-target skipped (cargo holds the build lock); run it manually" >&2
+  else
+    exit 1
+  fi
 fi
 step "pre-pr: mechanical checks passed — now answer docs/garden/review-checklist.md for this diff"
