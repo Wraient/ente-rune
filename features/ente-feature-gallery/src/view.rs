@@ -328,7 +328,7 @@ fn upload_button(p: &Palette, key: &'static str, glyph: &'static Icon, label: &s
 }
 
 /// The dimmed skeleton behind the welcome card: GalleryEmptyState.tsx renders
-/// GalleryLoadingSkeleton as its backdrop (its bottom fade mask has no Rune equivalent yet).
+/// GalleryLoadingSkeleton as its backdrop; the fade mask is deferred (docs/parity/ledger.md).
 fn backdrop(p: &Palette) -> El {
     el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .opacity(0.3)
