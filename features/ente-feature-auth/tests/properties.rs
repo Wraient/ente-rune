@@ -464,3 +464,261 @@ fn oracle_requires_queued_handoff_after_network_error() {
         &issued,
     );
 }
+
+#[test]
+fn error_generator_reaches_every_classified_kind() {
+    use ente_feature_auth::AuthErrorKind::*;
+    let mut rng = Rng::new(19);
+    let sampled: Vec<_> = (0..4096).map(|_| error_kind(&mut rng)).collect();
+    for kind in [
+        IncorrectPassword,
+        IncorrectEmailCode,
+        EmailCodeExpired,
+        EmailRateLimited,
+        IncorrectTotp,
+        TotpRateLimited,
+        SessionExpired,
+        TwoFactorRecoveryNotConfigured,
+        IncorrectRecoveryKey,
+        NotRegistered,
+        SignupIncomplete,
+        KeyDerivationFailed,
+        NetworkUnavailable,
+        Transient,
+        SaveFailed,
+        EngineFatal,
+    ] {
+        assert!(sampled.contains(&kind), "generator never reached {kind:?}");
+    }
+}
+
+#[test]
+fn delayed_poll_reply_is_generated_after_the_poll_has_ended() {
+    // Fixture: poll 10 has already answered pending and released its command slot.
+    // Use a fixed historical ID outside the fabricated 1..=5 range of the old generator.
+    let attempt = 10;
+    let issued = vec![attempt];
+    let mut state = AuthState::PasskeyWaiting {
+        prior: SecondFactorOptions {
+            email: "user@example.com".into(),
+            purpose: FlowPurpose::Login,
+            factors: SecondFactorMethods::PasskeyOnly {
+                url: "https://accounts.ente.io/passkeys/verify?s=done".into(),
+            },
+        },
+        phase: PasskeyPhase::Stalled,
+    };
+    let mut rng = Rng::new(23);
+    let sampled: Vec<_> = (0..200).map(|_| answer_for(&mut rng, &state, &issued)).collect();
+    assert!(sampled.contains(&Some(attempt)));
+    assert!(sampled.contains(&None));
+    assert!(sampled.iter().any(|id| id.is_some_and(|id| !issued.contains(&id))));
+    let pre = state.clone();
+    let event = AuthEvent::EnginePasskeyPending { attempt };
+    let fx = step(&mut state, event.clone());
+    check_invariants(&pre, &event, &state, &fx, &issued);
+    assert_eq!(state, pre);
+    assert!(fx.is_empty());
+}
+
+#[test]
+#[should_panic(expected = "logout completion must resolve progress")]
+fn oracle_rejects_ignored_logout_completion() {
+    check_invariants(
+        &AuthState::SigningOutInProgress,
+        &AuthEvent::EngineAuthChanged {
+            attempt: None,
+            state: EngineAuthState::SignedOut,
+        },
+        &AuthState::SigningOutInProgress,
+        &[],
+        &[],
+    );
+}
+
+#[test]
+#[should_panic(expected = "logout completion must resolve progress")]
+fn oracle_rejects_logout_completion_to_password() {
+    check_invariants(
+        &AuthState::SigningOutInProgress,
+        &AuthEvent::EngineAuthChanged {
+            attempt: None,
+            state: EngineAuthState::SignedOut,
+        },
+        &AuthState::Password {
+            email: "user@example.com".into(),
+        },
+        &[AuthEffect::Redraw],
+        &[],
+    );
+}
+
+#[test]
+#[should_panic(expected = "logout failure must enable retry")]
+fn oracle_rejects_ignored_logout_failure() {
+    check_invariants(
+        &AuthState::SigningOutInProgress,
+        &AuthEvent::EngineAuthChanged {
+            attempt: None,
+            state: EngineAuthState::SignOutFailed,
+        },
+        &AuthState::SigningOutInProgress,
+        &[],
+        &[],
+    );
+}
+
+#[test]
+#[should_panic(expected = "new live attempt needs exactly one send")]
+fn oracle_rejects_resend_wait_created_by_edit_email() {
+    let pre = AuthState::EmailCode {
+        email: "user@example.com".into(),
+        purpose: FlowPurpose::Login,
+        resend: ResendPhase::Ready,
+        wrong: 0,
+    };
+    let post = AuthState::EmailCode {
+        email: "user@example.com".into(),
+        purpose: FlowPurpose::Login,
+        resend: ResendPhase::Sending { attempt: 9 },
+        wrong: 0,
+    };
+    check_invariants(
+        &pre,
+        &AuthEvent::EditEmail("other@example.com".into()),
+        &post,
+        &[AuthEffect::Redraw],
+        &[9],
+    );
+}
+
+fn failure_after_cooldown_expires_during_verification() -> (AuthState, Vec<Attempt>) {
+    let (mut state, issued, timer) = drive_to_busy_email_cooldown();
+    let AuthState::Busy { attempt, .. } = state else {
+        panic!("not busy")
+    };
+    let pre = state.clone();
+    let Some(timer) = timer else {
+        panic!("resend did not arm a cooldown")
+    };
+    let event = AuthEvent::ResendTick { timer };
+    let fx = step(&mut state, event.clone());
+    check_invariants(&pre, &event, &state, &fx, &issued);
+    let pre = state.clone();
+    let event = AuthEvent::EngineError {
+        attempt: Some(attempt),
+        error: ente_feature_auth::AuthError::new(ente_feature_auth::AuthErrorKind::IncorrectEmailCode),
+    };
+    let fx = step(&mut state, event.clone());
+    check_invariants(&pre, &event, &state, &fx, &issued);
+    (state, issued)
+}
+
+#[test]
+fn retry_restores_code_form_after_cooldown_expiry_during_busy_then_failure() {
+    let (mut state, issued) = failure_after_cooldown_expires_during_verification();
+    let pre = state.clone();
+    let fx = step(&mut state, AuthEvent::Retry);
+    check_invariants(&pre, &AuthEvent::Retry, &state, &fx, &issued);
+    assert_eq!(
+        state,
+        AuthState::EmailCode {
+            email: "user@example.com".into(),
+            purpose: FlowPurpose::Login,
+            resend: ResendPhase::Ready,
+            wrong: 1
+        }
+    );
+}
+
+#[test]
+#[should_panic(expected = "restored form must equal saved snapshot")]
+fn oracle_rejects_lost_form_after_expired_cooldown_and_failure() {
+    let (pre, issued) = failure_after_cooldown_expires_during_verification();
+    check_invariants(
+        &pre,
+        &AuthEvent::Retry,
+        &AuthState::Email(ente_feature_auth::EmailField::empty()),
+        &[AuthEffect::Redraw],
+        &issued,
+    );
+}
+
+#[test]
+fn matching_new_passkey_challenge_ends_old_poll_before_opening_browser() {
+    let (mut state, issued, _) = drive_to_checking_queued();
+    let AuthState::PasskeyWaiting {
+        phase: PasskeyPhase::Checking { attempt, .. },
+        ..
+    } = state
+    else {
+        panic!("not checking")
+    };
+    let options = SecondFactorOptions {
+        email: "user@example.com".into(),
+        purpose: FlowPurpose::Login,
+        factors: SecondFactorMethods::PasskeyOnly {
+            url: "https://accounts.ente.io/passkeys/verify?s=fresh".into(),
+        },
+    };
+    let event = AuthEvent::EngineAuthChanged {
+        attempt: Some(attempt),
+        state: EngineAuthState::SecondFactor(options.clone()),
+    };
+    let pre = state.clone();
+    let fx = step(&mut state, event.clone());
+    check_invariants(&pre, &event, &state, &fx, &issued);
+    assert_eq!(
+        state,
+        AuthState::PasskeyWaiting {
+            prior: options,
+            phase: PasskeyPhase::Waiting
+        }
+    );
+    assert_eq!(
+        fx,
+        [
+            AuthEffect::ClearSecrets,
+            AuthEffect::OpenBrowser {
+                url: "https://accounts.ente.io/passkeys/verify?s=fresh".into()
+            },
+            AuthEffect::Redraw
+        ]
+    );
+}
+
+#[test]
+#[should_panic(expected = "fresh challenge must release the old poll")]
+fn oracle_rejects_new_browser_challenge_while_old_poll_remains_live() {
+    let (pre, issued, _) = drive_to_checking_queued();
+    let AuthState::PasskeyWaiting {
+        phase: PasskeyPhase::Checking { attempt, .. },
+        ..
+    } = &pre
+    else {
+        panic!("not checking")
+    };
+    let options = SecondFactorOptions {
+        email: "user@example.com".into(),
+        purpose: FlowPurpose::Login,
+        factors: SecondFactorMethods::PasskeyOnly {
+            url: "https://accounts.ente.io/passkeys/verify?s=fresh".into(),
+        },
+    };
+    check_invariants(
+        &pre,
+        &AuthEvent::EngineAuthChanged {
+            attempt: Some(*attempt),
+            state: EngineAuthState::SecondFactor(options),
+        },
+        &pre,
+        &[
+            AuthEffect::ClearSecrets,
+            AuthEffect::OpenBrowser {
+                url: "https://accounts.ente.io/passkeys/verify?s=fresh".into(),
+            },
+            AuthEffect::Redraw,
+        ],
+        &issued,
+    );
+}

@@ -30,6 +30,43 @@ pub fn retryable(kind: AuthErrorKind) -> bool {
     }
 }
 
+/// Restore the public snapshot fields according to the design table, independently
+/// of the production restore function and IdleResend conversion helper.
+pub fn restored_form(snapshot: &FormSnapshot) -> AuthState {
+    match snapshot {
+        FormSnapshot::Email(field) => AuthState::Email(field.clone()),
+        FormSnapshot::EmailCode {
+            email,
+            purpose,
+            resend,
+            wrong,
+        } => AuthState::EmailCode {
+            email: email.clone(),
+            purpose: *purpose,
+            wrong: *wrong,
+            resend: match resend {
+                IdleResend::Ready => ResendPhase::Ready,
+                IdleResend::Cooldown { timer } => ResendPhase::Cooldown { timer: *timer },
+                IdleResend::Failed(kind) => ResendPhase::Failed(*kind),
+            },
+        },
+        FormSnapshot::Password { email } => AuthState::Password { email: email.clone() },
+        FormSnapshot::SecondFactor(opts) => AuthState::SecondFactor(opts.clone()),
+        FormSnapshot::PasskeyWaiting { prior, phase } => AuthState::PasskeyWaiting {
+            prior: prior.clone(),
+            phase: match phase {
+                PasskeyPhase::Stalled => PasskeyPhase::Stalled,
+                PasskeyPhase::Waiting | PasskeyPhase::Checking { .. } => PasskeyPhase::Waiting,
+            },
+        },
+        FormSnapshot::Recovery { email, kind, origin } => AuthState::Recovery {
+            email: email.clone(),
+            kind: *kind,
+            origin: origin.clone(),
+        },
+    }
+}
+
 pub fn issued_in(fx: &[AuthEffect], out: &mut Vec<Attempt>) {
     for e in fx {
         let attempt = match e {

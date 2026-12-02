@@ -83,7 +83,7 @@ pub fn engine_state(rng: &mut Rng, email: &str) -> EngineAuthState {
 }
 
 pub fn error_kind(rng: &mut Rng) -> AuthErrorKind {
-    match rng.below(9) {
+    match rng.below(16) {
         0 => AuthErrorKind::IncorrectEmailCode,
         1 => AuthErrorKind::IncorrectTotp,
         2 => AuthErrorKind::IncorrectPassword,
@@ -92,7 +92,14 @@ pub fn error_kind(rng: &mut Rng) -> AuthErrorKind {
         5 => AuthErrorKind::SessionExpired,
         6 => AuthErrorKind::TotpRateLimited,
         7 => AuthErrorKind::SaveFailed,
-        _ => AuthErrorKind::EngineFatal,
+        8 => AuthErrorKind::EngineFatal,
+        9 => AuthErrorKind::EmailCodeExpired,
+        10 => AuthErrorKind::EmailRateLimited,
+        11 => AuthErrorKind::TwoFactorRecoveryNotConfigured,
+        12 => AuthErrorKind::IncorrectRecoveryKey,
+        13 => AuthErrorKind::NotRegistered,
+        14 => AuthErrorKind::SignupIncomplete,
+        _ => AuthErrorKind::KeyDerivationFailed,
     }
 }
 
@@ -113,7 +120,7 @@ pub fn answer_for(rng: &mut Rng, state: &AuthState, issued: &[Attempt]) -> Optio
     };
     match (live, rng.below(10)) {
         (Some(a), 0..=6) => Some(a),
-        (Some(a), 7) => Some(a + 1 + rng.below(3)),
+        (Some(_), 7) => Some(fabricated_attempt(rng, issued)),
         (Some(a), 8) => {
             let older: Vec<_> = issued.iter().copied().filter(|id| *id != a).collect();
             if older.is_empty() {
@@ -122,15 +129,19 @@ pub fn answer_for(rng: &mut Rng, state: &AuthState, issued: &[Attempt]) -> Optio
                 Some(*rng.pick(&older))
             }
         }
-        (Some(a), _) => Some(a.saturating_sub(1 + rng.below(2))),
-        (None, _) => {
-            if rng.below(2) == 0 {
-                None
-            } else {
-                Some(1 + rng.below(5))
-            }
-        }
+        (Some(_), _) => Some(fabricated_attempt(rng, issued)),
+        (None, 0..=3) => None,
+        (None, 4..=6) if !issued.is_empty() => Some(*rng.pick(issued)),
+        (None, _) => Some(fabricated_attempt(rng, issued)),
     }
+}
+
+fn fabricated_attempt(rng: &mut Rng, issued: &[Attempt]) -> Attempt {
+    let mut candidate = rng.draw().max(1);
+    while issued.contains(&candidate) {
+        candidate = candidate.wrapping_add(1).max(1);
+    }
+    candidate
 }
 
 pub fn random_event(rng: &mut Rng, state: &AuthState, shell_timer: Option<Attempt>, issued: &[Attempt]) -> AuthEvent {

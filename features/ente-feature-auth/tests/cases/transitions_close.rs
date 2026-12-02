@@ -565,10 +565,19 @@ fn signing_out_ignores_nonfatal_engine_errors() {
 
 #[test]
 fn sign_out_failed_retries_logout_and_ignores_restart() {
-    let (next, fx) = run(AuthState::SignOutFailed, AuthEvent::Retry);
+    let (failed, fx) = run(
+        AuthState::SigningOutInProgress,
+        AuthEvent::EngineAuthChanged {
+            attempt: None,
+            state: EngineAuthState::SignOutFailed,
+        },
+    );
+    assert_eq!(failed, AuthState::SignOutFailed);
+    assert_eq!(fx, [AuthEffect::Redraw]);
+    let (next, fx) = run(failed.clone(), AuthEvent::Retry);
     assert_eq!(next, AuthState::SigningOutInProgress);
     assert!(has(&fx, &AuthEffect::SendLogout));
-    let (same, no_fx) = run(AuthState::SignOutFailed, AuthEvent::Restart);
+    let (same, no_fx) = run(failed, AuthEvent::Restart);
     assert_eq!(same, AuthState::SignOutFailed);
     assert!(no_fx.is_empty());
 }

@@ -67,6 +67,37 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
             "logout progress requires engine completion"
         );
     }
+    if let (
+        AuthState::SigningOutInProgress,
+        AuthEvent::EngineAuthChanged {
+            attempt: None,
+            state: result,
+        },
+    ) = (pre, event)
+    {
+        match result {
+            EngineAuthState::SignedOut => {
+                assert_eq!(
+                    post,
+                    &AuthState::Email(ente_feature_auth::EmailField::empty()),
+                    "logout completion must resolve progress"
+                );
+                assert_eq!(
+                    fx,
+                    [
+                        AuthEffect::ClearSecrets,
+                        AuthEffect::Redraw,
+                        AuthEffect::Focus(ente_feature_auth::Field::Email)
+                    ]
+                );
+            }
+            EngineAuthState::SignOutFailed => {
+                assert_eq!(post, &AuthState::SignOutFailed, "logout failure must enable retry");
+                assert_eq!(fx, [AuthEffect::Redraw]);
+            }
+            _ => {}
+        }
+    }
     if matches!(pre, AuthState::BootFailed { .. }) {
         match event {
             AuthEvent::Restart => {
@@ -230,14 +261,7 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
             "wrong command kind for {event:?}: {pre:?} -> {post:?} -> {fx:?}"
         );
         let live_before = live_command_attempt(pre);
-        let live_after = match post {
-            AuthState::Busy { attempt, .. }
-            | AuthState::PasskeyWaiting {
-                phase: PasskeyPhase::Checking { attempt, .. },
-                ..
-            } => Some(*attempt),
-            _ => None,
-        };
+        let live_after = live_command_attempt(post);
         match (live_before, live_after) {
             (old, Some(a)) if old != Some(a) => {
                 assert_eq!(
@@ -356,24 +380,19 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
             assert!(issued.contains(timer), "armed unknown timer {timer} after {event:?}");
         }
     }
-    // (c) navigation depth is bounded: a `Retry`/`Back` restore lands on a form,
-    // never a terminal or in-flight state (`Busy.return_to`, `Failed.return_to`, and
-    // `RecoveryHelp.return_to` are `FormSnapshot` by construction, so chains stay short).
-    if matches!(event, AuthEvent::Retry | AuthEvent::Back)
-        && matches!(pre, AuthState::Failed { .. } | AuthState::RecoveryHelp { .. })
-        && !fx.is_empty()
-    {
-        assert!(
-            matches!(
-                post,
-                AuthState::Email(_)
-                    | AuthState::EmailCode { .. }
-                    | AuthState::Password { .. }
-                    | AuthState::SecondFactor(_)
-                    | AuthState::PasskeyWaiting { .. }
-                    | AuthState::Recovery { .. }
-            ),
-            "Retry/Back must restore a form, got {post:?}"
+    // Navigation restores all saved fields, including a cooldown that expired while busy.
+    let snapshot = match (pre, event) {
+        (AuthState::Failed { error, return_to }, AuthEvent::Retry | AuthEvent::Back) if retryable(error.kind()) => {
+            Some(return_to)
+        }
+        (AuthState::RecoveryHelp { return_to, .. }, AuthEvent::Back | AuthEvent::DismissHelp) => Some(return_to),
+        _ => None,
+    };
+    if let Some(snapshot) = snapshot {
+        assert_eq!(
+            post,
+            &restored_form(snapshot),
+            "restored form must equal saved snapshot"
         );
     }
     // (d) `SignedIn` is reachable only via a signed-in engine answer or by leaving the
@@ -592,6 +611,11 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
         );
         for e in fx {
             if answered && matches!(e, AuthEffect::OpenBrowser { .. }) {
+                assert_ne!(
+                    live_command_attempt(post),
+                    Some(poll),
+                    "fresh challenge must release the old poll"
+                );
                 continue;
             }
             assert!(

@@ -114,3 +114,11 @@ line in the same PR that fixes it: the list only grows from real escapes.
 36. **Property expectations own policy.** Does the oracle rederive retryability from
     error kinds instead of calling the production helper, and require terminal/Restart
     outcomes rather than merely accepting them when they happen? *(#26)*
+
+37. **Completion checks require the precise destination.** Test the engine failure before
+    Retry; require both logout results to end progress; compare every restored snapshot
+    field and idle phase; require a completed poll to release its attempt before opening
+    a fresh challenge. Accepting a transition when it happens is insufficient. *(#26)*
+38. **Generator and ownership coverage includes idle states.** Sample every classified
+    error kind and replay issued replies after the command slot is released. Check live
+    command ownership in the post-state after every event, including resend Sending. *(#26)*
