@@ -12,10 +12,6 @@ use rune::{Color, Current, El, HelpLook, Icon, Side, col, el, icon, row, spacer,
 
 use crate::{Section, State, Width};
 
-/// Below this window width the Upload pill folds to a 38 pt icon button (`useIsSmallWidth`,
-/// MUI `sm`).
-pub const SMALL_WIDTH: f32 = 600.0;
-
 /// MUI's tooltip as the web app shows it: `rgba(97,97,97,0.92)`, 11 pt white text, `4px 8px`,
 /// radius 8, 14 pt clear of its element, after MUI's 100 ms enter delay. Rail buttons place
 /// theirs to the right (`placement="right"`); the header's open under it (MUI's default).

@@ -340,28 +340,7 @@ fn local_zone() -> jiff::tz::TimeZone {
     jiff::tz::TimeZone::system()
 }
 
-/// The window widths the shell changes at: MUI `sm` (600) and `md` (900).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Width {
-    /// Under 600: Upload folds to an icon button.
-    Narrow,
-    /// 600 to 900: no list inset inside the card.
-    Medium,
-    /// 900 and up: the list sits 12 pt inside the card.
-    Wide,
-}
-
-impl Width {
-    fn of(width: f32) -> Width {
-        if width >= space::CARD_INSET_MIN_WINDOW {
-            Width::Wide
-        } else if width >= chrome::SMALL_WIDTH {
-            Width::Medium
-        } else {
-            Width::Narrow
-        }
-    }
-}
+pub use ente_ui::tokens::Width;
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
@@ -400,7 +379,7 @@ fn card(s: &State, p: &Palette, width: Width) -> El {
                 |s: &State| &s.gallery,
                 |s: &mut State| &mut s.gallery,
                 overlays,
-                width == Width::Narrow,
+                width,
             )
         }
         _ => col().key("placeholder").grow(1.0).min_h(0.0).w_full().center().child(

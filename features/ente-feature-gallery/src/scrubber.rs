@@ -376,7 +376,7 @@ mod tests {
                             scrubber: true,
                             back_to_top: true,
                         },
-                        false,
+                        ente_ui::tokens::Width::Wide,
                     )
                 },
             )

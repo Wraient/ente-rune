@@ -19,6 +19,29 @@ fn srgb(rgb: u32) -> Color {
     }
 }
 
+/// The window widths the shell changes at: MUI `sm` (600) and `md` (900).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Width {
+    /// Under 600: Upload folds to an icon button.
+    Narrow,
+    /// 600 to 900: no list inset inside the card.
+    Medium,
+    /// 900 and up: the list sits 12 pt inside the card.
+    Wide,
+}
+
+impl Width {
+    pub fn of(width: f32) -> Width {
+        if width >= space::CARD_INSET_MIN_WINDOW {
+            Width::Wide
+        } else if width >= 600.0 {
+            Width::Medium
+        } else {
+            Width::Narrow
+        }
+    }
+}
+
 /// Semantic colours for one appearance.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {

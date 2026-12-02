@@ -43,8 +43,8 @@ pub enum Screen {
     Empty,
     /// No session; sign-in arrives in S3.
     SignedOut,
-    /// The first page is still in flight (engine connecting, or timeline loading with nothing
-    /// cached yet): shows the loading skeleton, never the welcome card.
+    /// An empty-cache load or sync is in flight: shows the loading skeleton, never the
+    /// welcome card. This is broader than the official first-login-only loading flag.
     Starting,
     /// No cached items can be shown for this failure; `retryable` offers Retry for sync and
     /// post-sync timeline failures while keeping terminal errors message-only.
@@ -165,9 +165,10 @@ impl Gallery {
         match &self.model.feed {
             FeedState::SignedOut => Screen::SignedOut,
             FeedState::Connecting => Screen::Starting,
-            // Loading more pages over a cached timeline keeps the grid; loading the very
-            // first page with nothing to show yet is the skeleton (the official
-            // `isFirstLoad` branch in AlbumsSection.tsx:344-351).
+            // Intentional difference: every empty-cache load/sync uses the skeleton here.
+            // The official `isFirstLoad` is first-login only, then cleared after the pull:
+            // web/apps/photos/src/components/gallery/hooks/use-gallery-library.ts:171,221
+            // at ente 82415ed. Returning empty libraries/offline welcome differ (ledger).
             FeedState::Loading { .. } | FeedState::Syncing if self.model.items.is_empty() => Screen::Starting,
             FeedState::DecoderUnavailable(message) => Screen::Failed {
                 message: format!("decode: {message}"),
@@ -261,7 +262,7 @@ mod tests {
                             scrubber: false,
                             back_to_top: false,
                         },
-                        false,
+                        ente_ui::tokens::Width::Wide,
                     )
                 },
             )
@@ -381,7 +382,7 @@ mod tests {
                             scrubber: false,
                             back_to_top: false,
                         },
-                        false,
+                        ente_ui::tokens::Width::Wide,
                     )
                 },
             )
@@ -620,7 +621,7 @@ mod tests {
                             scrubber: false,
                             back_to_top: false,
                         },
-                        false,
+                        ente_ui::tokens::Width::Wide,
                     )
                 },
             )

@@ -10,8 +10,8 @@
 use std::borrow::Cow;
 
 use ente_ui::icons;
-use ente_ui::tokens::{Palette, radius, space, type_};
-use rune::{El, GrowthSpec, Icon, ScrollSpec, col, el, icon, row, text};
+use ente_ui::tokens::{Palette, Width, radius, space, type_};
+use rune::{Color, El, GrowthSpec, Icon, ScrollSpec, Shadow, col, el, icon, row, text};
 
 use crate::dates::memories;
 use crate::layout::{GAP, GROUP_SPACER, Row};
@@ -22,15 +22,15 @@ use crate::{Gallery, Screen};
 /// The scroll viewport's key; its width drives the grid.
 pub const VIEWPORT: &str = "gallery-viewport";
 
-/// The gallery for app state `S`, reached through `lens` (handlers get `&mut S`); `narrow`
-/// is the under-600 window, which uses the official `xs` sizes.
+/// The gallery for app state `S`, reached through `lens` (handlers get `&mut S`). The width
+/// class independently controls responsive spacing and type, regardless of enabled overlays.
 pub fn view<S: 'static>(
     g: &Gallery,
     p: &Palette,
     lens: fn(&S) -> &Gallery,
     lens_mut: fn(&mut S) -> &mut Gallery,
     overlays: Overlays,
-    narrow: bool,
+    width: Width,
 ) -> El {
     match g.screen() {
         Screen::Grid => grid(g, p, lens, lens_mut, overlays),
@@ -41,7 +41,7 @@ pub fn view<S: 'static>(
             .child(sync_warning(p, &why, lens_mut))
             .child(grid(g, p, lens, lens_mut, overlays)),
         // Signed-out placeholder until login UI lands (docs/parity/ledger.md).
-        Screen::Empty => welcome(p, narrow, overlays.scrubber),
+        Screen::Empty => welcome(p, width),
         Screen::SignedOut => message(p, "Sign in to see your photos"),
         Screen::Starting => loading_screen(p),
         // Web's FeedSection (web/apps/photos/src/components/gallery/sections/feed/FeedSection.tsx:156-171)
@@ -183,7 +183,8 @@ fn list<S: 'static>(g: &Gallery, p: &Palette, lens: fn(&S) -> &Gallery, lens_mut
 
 /// The loaded library is empty: the official welcome card over a dimmed skeleton.
 /// GalleryEmptyState.tsx at ente 82415ed, shown when the active collection is `all` with zero
-/// files and the first load is done (AlbumsSection.tsx:344-351). The artwork overlaps the
+/// files and `isFirstLoad` is false (AlbumsSection.tsx:344-351). Our broader loading/error
+/// policy intentionally differs (docs/parity/ledger.md). The artwork overlaps the
 /// card's top (`top: -96`, 300 wide from `sm` up; `-80`, 256 wide below 600); the card is at
 /// most 600 wide, 538 tall with radius 42 (`xs`: 478, 30), centred with `mt` 88 (`xs`: 72).
 /// The official `translateY(-28px)` optical shift is a Rune offset. The title centres "Welcome to" with the
@@ -192,7 +193,8 @@ fn list<S: 'static>(g: &Gallery, p: &Palette, lens: fn(&S) -> &Gallery, lens_mut
 /// secured" count is omitted: it needs the service's production-wide files count.
 /// The duck (AlbumEmptyState.tsx) is not this screen: FileList.tsx:373-385 only shows it for
 /// an empty album or file list, which this client has no UI for yet.
-fn welcome(p: &Palette, narrow: bool, wide: bool) -> El {
+fn welcome(p: &Palette, width: Width) -> El {
+    let narrow = width == Width::Narrow;
     let (card_h, card_r, card_pt, card_mt, art_w, art_top, title, subtitle, pad_x) = if narrow {
         (
             478.0,
@@ -242,7 +244,7 @@ fn welcome(p: &Palette, narrow: bool, wide: bool) -> El {
         .items_center()
         .gap(if narrow { 6.0 } else { 8.0 })
         .mt(if narrow { 6.0 } else { 8.0 })
-        .child(text("Welcome to ").font(title).color(p.text))
+        .child(text("Welcome to").font(title).color(p.text))
         .child(
             el().size(if narrow { 64.0 } else { 80.0 }, if narrow { 22.0 } else { 28.0 })
                 .center()
@@ -278,6 +280,14 @@ fn welcome(p: &Palette, narrow: bool, wide: bool) -> El {
         .mt(card_mt)
         .offset(0.0, -28.0)
         .fill(p.paper)
+        // web/apps/photos/src/components/gallery/sections/albums/GalleryEmptyState.tsx:77.
+        .box_shadow(Shadow {
+            y: 12.0,
+            blur: 24.0,
+            spread: -18.0,
+            color: Color::BLACK.alpha(0.08),
+            ..Shadow::default()
+        })
         .radius(card_r)
         .px(pad_x)
         .pt(card_pt)
@@ -292,7 +302,7 @@ fn welcome(p: &Palette, narrow: bool, wide: bool) -> El {
                 .mt(28.0),
         )
         .child(buttons);
-    // The outer `px` switches at `md` (900), like the scrubber strip: reuse its flag.
+    // The outer `px` switches at `md` (900), independently of scrubber visibility.
     col()
         .key("gallery-empty")
         .justify_center()
@@ -301,7 +311,7 @@ fn welcome(p: &Palette, narrow: bool, wide: bool) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .px(if wide { 24.0 } else { 16.0 })
+        .px(if width == Width::Wide { 24.0 } else { 16.0 })
         .items_center()
         .child(backdrop(p))
         .child(card)
@@ -319,12 +329,11 @@ fn upload_button(p: &Palette, key: &'static str, glyph: &'static Icon, label: &s
         .h(52.0)
         .radius(20.0)
         .fill(p.fill_faint)
-        .opacity(0.55)
         .items_center()
         .justify_center()
         .gap(14.0)
         .child(icon(glyph, 20.0).color(p.text_muted))
-        .child(text(label).font(type_::SMALL).color(p.text_muted))
+        .child(text(label).font(type_::SMALL_LINE).color(p.text_muted))
 }
 
 /// The dimmed skeleton behind the welcome card: GalleryEmptyState.tsx renders
@@ -336,7 +345,7 @@ fn backdrop(p: &Palette) -> El {
         .child(skeleton(p))
 }
 
-/// The first load is still running: the title and grid skeleton the official app shows while
+/// Our empty-cache load is still running: the title and grid skeleton the official app shows while
 /// `isFirstLoad` (GalleryLoadingSkeleton.tsx: 104×24 and 64×14 header blocks, a 112×14 date
 /// row, then square tiles at the timeline's width-dependent column count and 4 pt gap).
 /// Its blocks use `fill.faint` here; the light first-load fainter fill and pulse are deferred.
