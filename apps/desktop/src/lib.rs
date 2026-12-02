@@ -375,10 +375,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
     let p = Palette::for_dark(dark);
     cx.help_look(chrome::help_look(dark, &p));
-    let (width, px) = cx
-        .layout_with("root", |r| (Width::of(r[2]), r[2]))
-        .unwrap_or((Width::Wide, space::WINDOW.0));
     if s.root == Root::Auth {
+        // The auth tree's own root carries the width; the main shell's `root` key
+        // does not exist while it shows.
+        let px = cx.layout_with("auth-root", |r| r[2]).unwrap_or(space::WINDOW.0);
         let ap = AuthPalette::for_dark(dark);
         return ente_feature_auth::screen::view(
             &s.auth,
@@ -387,6 +387,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             px >= ente_ui::tokens::auth::space::TWO_COLUMN_MIN,
         );
     }
+    let width = cx.layout_with("root", |r| Width::of(r[2])).unwrap_or(Width::Wide);
     col()
         .key("root")
         .w_full()
@@ -566,6 +567,34 @@ mod tests {
         assert!(rt.find("gallery-sync-error").is_some());
         assert!(rt.find("gallery-sync-retry").is_some());
         assert!(rt.find(ente_feature_gallery::view::VIEWPORT).is_some());
+    }
+
+    #[test]
+    fn pasting_a_full_code_on_the_auth_screen_submits_it() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = app(&Options {
+            rune: vec!["--scene".into(), "auth-code".into(), "--snap".into(), "out.png".into()],
+            ..Options::default()
+        })
+        .headless_runtime(space::WINDOW, env);
+        let (_, apply_scene) = spec()
+            .scenes
+            .iter()
+            .find(|(name, _)| *name == "auth-code")
+            .unwrap_or_else(|| panic!("auth-code scene"));
+        apply_scene(&mut rt.state);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.paste("123456");
+        rt.frame(2.0 / 60.0);
+        rt.frame(3.0 / 60.0);
+        assert!(matches!(
+            rt.state.auth.auth(),
+            ente_feature_auth::AuthState::Busy { .. }
+        ));
     }
 
     #[test]

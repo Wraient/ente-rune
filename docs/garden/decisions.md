@@ -107,3 +107,12 @@ and resume to publish `AuthChanged(SignedIn)` before the backend report, with of
 fixture tests for each producer. The feature has no shell wiring in this PR; that
 wiring uses the merged producer fix. A finding that inspects this branch's unchanged
 engine in isolation should be assessed with that independent PR and the §2 plan.
+
+## Auth link contrast kept at the official green (3a)
+
+The light-theme auth link `#08c225` on white measures ~2.4:1, under WCAG 1.4.3.
+It matches the official `--auth-ui-link` token
+(`web/packages/accounts/components/auth/styles.ts:34`, `PhotosAuthShell.tsx:18`)
+exactly, so this client keeps it for parity: the brand-green link is an upstream
+design choice, not a behavior bug, and the parity rules only diverge for plain
+bugs. Revisit if upstream changes the token.

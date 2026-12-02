@@ -64,23 +64,54 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
         }
         false
     });
-    shell(ap, wide, body)
+    // The auth card is the app root while it shows, so its `on_paste` hears pastes
+    // for the custom OTP and password fields (the email `text_input` pastes natively).
+    shell(ap, wide, body).on_paste(move |s: &mut S, text: &str, tx: &mut Tx| {
+        let (events, focus) = lens_mut(s).paste(text);
+        if !events.is_empty() {
+            run(s, lens_mut, events, tx);
+        }
+        if let Some(next) = focus {
+            tx.focus(code_key(next), true);
+        }
+    })
 }
 
-/// Dispatch `events` through the view and execute the returned `Focus` effects. Engine
-/// effects have no engine yet; the wiring PR owns them.
+/// Dispatch `events` through the view and execute the returned effects in order:
+/// `ClearSecrets` empties the buffers only after any earlier secret-consuming send
+/// has read them (the wiring PR reads the buffers for each send it executes),
+/// `Focus` moves keyboard focus. Engine effects have no engine yet.
 fn run<S: 'static>(s: &mut S, lens_mut: fn(&mut S) -> &mut LoginView, events: Vec<AuthEvent>, tx: &mut Tx) {
     let pending = lens_mut(s).dispatch_all(events);
-    let view = lens_mut(s);
     for effect in pending {
-        if let AuthEffect::Focus(field) = effect {
-            match field {
+        match effect {
+            AuthEffect::ClearSecrets => lens_mut(s).clear_secrets(),
+            AuthEffect::Focus(field) => match field {
                 Field::Email => tx.focus(EMAIL_KEY, true),
-                Field::Code => tx.focus(code_key(view.code_focus_box()), true),
+                Field::Code => tx.focus(code_key(lens_mut(s).code_focus_box()), true),
                 Field::Password => tx.focus(PASSWORD_KEY, true),
                 // reason: no recovery field exists until PR 3b.
                 Field::RecoveryKey => {}
-            }
+            },
+            // reason: engine commands, cooldown timers, browser opens and deep-link
+            // drops belong to the wiring PR; `Redraw` needs nothing.
+            AuthEffect::SendLoginStart { .. }
+            | AuthEffect::SendPassword { .. }
+            | AuthEffect::SendCode { .. }
+            | AuthEffect::SendResend { .. }
+            | AuthEffect::SendPollPasskey { .. }
+            | AuthEffect::RetirePasskeyPoll { .. }
+            | AuthEffect::SendPasskeyDeepLink { .. }
+            | AuthEffect::SendStartAccountRecovery { .. }
+            | AuthEffect::SendStartTwoFactorRecovery { .. }
+            | AuthEffect::SendRecovery { .. }
+            | AuthEffect::SendLogout
+            | AuthEffect::OpenBrowser { .. }
+            | AuthEffect::ArmResendCooldown { .. }
+            | AuthEffect::DisarmResendCooldown
+            | AuthEffect::RestartEngine
+            | AuthEffect::Redraw
+            | AuthEffect::DropDeepLink => {}
         }
     }
 }

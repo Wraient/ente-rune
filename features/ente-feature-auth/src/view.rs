@@ -289,10 +289,10 @@ impl LoginView {
                     let at = index.min(self.code.expose().len());
                     let mut next = String::with_capacity(CODE_LEN);
                     next.push_str(self.code.expose());
-                    if next.len() < CODE_LEN {
-                        next.insert(at, digit);
-                    } else {
+                    if at < next.len() {
                         next.replace_range(at..at + 1, &digit.to_string());
+                    } else {
+                        next.insert(at, digit);
                     }
                     self.code.set(next);
                     focus = (index + 1).min(CODE_LEN - 1);
@@ -381,20 +381,62 @@ impl LoginView {
         Vec::new()
     }
 
-    /// Run one machine transition and apply the view-owned effects, returning the rest
-    /// for the shell: `Focus` for the Rune handlers now, engine commands for the wiring
-    /// PR. `Redraw` needs nothing: Rune redraws on the state change.
+    /// Empty the OTP and password buffers. The shell runs this for `ClearSecrets`
+    /// after any secret-consuming send has read them (`docs/garden/decisions.md`).
+    pub fn clear_secrets(&mut self) {
+        self.code.clear();
+        self.password.clear();
+        self.password_caret = 0;
+    }
+
+    /// Paste `text` into the focused secret field: the password at its caret while
+    /// the password field holds focus, else the OTP boxes from the first empty box
+    /// while a code screen shows (Rune routes paste to the tree root, which cannot
+    /// see which box holds focus, so mid-code focus pastes at the end). A paste that
+    /// completes the code auto-submits (`VerifyEmailForm.tsx:47-57`). Returns the
+    /// submit events plus the OTP box to focus, if any.
+    pub fn paste(&mut self, text: &str) -> (Vec<AuthEvent>, Option<usize>) {
+        if self.entry == PasswordEntry::Editing {
+            self.insert_password(text);
+            return (Vec::new(), None);
+        }
+        if !self.on_code_form() {
+            return (Vec::new(), None);
+        }
+        let was_complete = self.is_six_digits();
+        let room = CODE_LEN.saturating_sub(self.code.expose().len());
+        if room == 0 {
+            return (Vec::new(), Some(CODE_LEN - 1));
+        }
+        let mut next = String::with_capacity(CODE_LEN);
+        next.push_str(self.code.expose());
+        next.extend(text.chars().filter(char::is_ascii_digit).take(room));
+        self.code.set(next);
+        let focus = self.code_focus_box();
+        let events = if !was_complete && self.is_six_digits() {
+            self.submit_code_chain()
+        } else {
+            Vec::new()
+        };
+        (events, Some(focus))
+    }
+
+    /// Whether the OTP boxes show and take input.
+    fn on_code_form(&self) -> bool {
+        matches!(&self.auth, AuthState::EmailCode { .. })
+            || matches!(&self.auth, AuthState::Failed { error, return_to } if error.retryable() && matches!(return_to.as_ref(), FormSnapshot::EmailCode { .. }))
+    }
+
+    /// Run one machine transition and return the shell effects in order. Only `Redraw`
+    /// is consumed here (Rune redraws on the state change); notably `ClearSecrets`
+    /// stays in the returned list so a secret-consuming send earlier in the same list
+    /// reads the buffers before the shell clears them.
     pub fn dispatch(&mut self, event: AuthEvent) -> Vec<AuthEffect> {
         let restart = matches!(event, AuthEvent::Restart);
         let effects = crate::step::step(&mut self.auth, event);
         let mut pending = Vec::with_capacity(effects.len());
         for effect in effects {
             match effect {
-                AuthEffect::ClearSecrets => {
-                    self.code.clear();
-                    self.password.clear();
-                    self.password_caret = 0;
-                }
                 AuthEffect::Redraw => {}
                 other => pending.push(other),
             }
@@ -493,13 +535,15 @@ impl LoginView {
     }
 
     fn insert_password(&mut self, text: &str) {
-        if text.is_empty() || text.chars().any(char::is_control) {
+        // Pasted text may carry a trailing newline; single-line fields strip controls.
+        let clean: String = text.chars().filter(|c: &char| !char::is_control(*c)).collect();
+        if clean.is_empty() {
             return;
         }
-        let mut next = String::with_capacity(self.password.expose().len() + text.len());
+        let mut next = String::with_capacity(self.password.expose().len() + clean.len());
         next.push_str(self.password.expose());
-        next.insert_str(self.password_caret, text);
-        self.password_caret += text.len();
+        next.insert_str(self.password_caret, &clean);
+        self.password_caret += clean.len();
         self.password.set(next);
     }
 

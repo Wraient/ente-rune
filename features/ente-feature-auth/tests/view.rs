@@ -55,6 +55,15 @@ fn failed_code_view() -> LoginView {
     )
 }
 
+/// Dispatch like the shell: run the events, then execute `ClearSecrets` last.
+fn drain(view: &mut LoginView, events: Vec<AuthEvent>) -> Vec<AuthEffect> {
+    let pending = view.dispatch_all(events);
+    if pending.iter().any(|effect| matches!(effect, AuthEffect::ClearSecrets)) {
+        view.clear_secrets();
+    }
+    pending
+}
+
 #[test]
 fn login_click_submits_the_typed_email() {
     let view = email_view("user@example.com");
@@ -109,7 +118,8 @@ fn typing_the_sixth_digit_auto_submits_the_code() {
         }
     }
     assert!(view.is_six_digits());
-    let effects = view.dispatch_all(view.primary_events());
+    let events = view.primary_events();
+    let effects = drain(&mut view, events);
     assert!(matches!(view.auth(), AuthState::Busy { .. }), "{:?}", view.auth());
     assert!(
         effects
@@ -119,6 +129,43 @@ fn typing_the_sixth_digit_auto_submits_the_code() {
     );
     // The submit's `ClearSecrets` empties the view buffer.
     assert!(view.code().is_empty());
+}
+
+#[test]
+fn sends_read_secrets_before_clear_secrets() {
+    let mut view = code_view(ResendPhase::Ready);
+    view.set_code("123456");
+    let pending = view.dispatch(AuthEvent::SubmitCode { is_six_digits: true });
+    let send = pending
+        .iter()
+        .position(|effect| matches!(effect, AuthEffect::SendCode { .. }))
+        .unwrap_or_else(|| panic!("no SendCode in {pending:?}"));
+    let clear = pending
+        .iter()
+        .position(|effect| matches!(effect, AuthEffect::ClearSecrets))
+        .unwrap_or_else(|| panic!("no ClearSecrets in {pending:?}"));
+    assert!(send < clear, "{pending:?}");
+    // The buffer stays full until the shell runs the clear.
+    assert_eq!(view.code().expose(), "123456");
+    view.clear_secrets();
+    assert!(view.code().is_empty());
+
+    let mut view = password_view();
+    view.set_password("hunter2-hunter2");
+    let pending = view.dispatch(AuthEvent::SubmitPassword { non_empty: true });
+    let send = pending
+        .iter()
+        .position(|effect| matches!(effect, AuthEffect::SendPassword { .. }))
+        .unwrap_or_else(|| panic!("no SendPassword in {pending:?}"));
+    let clear = pending
+        .iter()
+        .position(|effect| matches!(effect, AuthEffect::ClearSecrets))
+        .unwrap_or_else(|| panic!("no ClearSecrets in {pending:?}"));
+    assert!(send < clear, "{pending:?}");
+    assert_eq!(view.password().expose(), "hunter2-hunter2");
+    view.clear_secrets();
+    assert!(view.password().is_empty());
+    assert_eq!(view.password_caret(), 0);
 }
 
 #[test]
@@ -187,6 +234,61 @@ fn typing_in_a_full_code_replaces_without_resubmitting() {
     assert!(events.is_empty(), "{events:?}");
     assert_eq!(focus, 2);
     assert_eq!(view.code().expose(), "193456");
+}
+
+#[test]
+fn typing_in_a_partial_code_replaces_the_focused_digit() {
+    let mut view = code_view(ResendPhase::Ready);
+    view.set_code("123");
+    let (events, focus) = view.code_key(1, &digit('9'));
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(focus, 2);
+    assert_eq!(view.code().expose(), "193");
+    // Typing past the end appends.
+    let (events, _) = view.code_key(5, &digit('4'));
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(view.code().expose(), "1934");
+}
+
+#[test]
+fn paste_completing_the_code_auto_submits() {
+    let mut view = code_view(ResendPhase::Ready);
+    view.set_code("12");
+    let (events, focus) = view.paste("ab3456");
+    assert_eq!(events, vec![AuthEvent::SubmitCode { is_six_digits: true }]);
+    assert_eq!(focus, Some(5));
+    assert_eq!(view.code().expose(), "123456");
+}
+
+#[test]
+fn paste_fills_from_the_first_empty_box() {
+    let mut view = code_view(ResendPhase::Ready);
+    view.set_code("12");
+    let (events, focus) = view.paste("34");
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(focus, Some(4));
+    assert_eq!(view.code().expose(), "1234");
+}
+
+#[test]
+fn password_paste_inserts_at_the_caret_and_strips_controls() {
+    let mut view = password_view();
+    view.set_password("ab");
+    view.password_focus_event(ente_feature_auth::PasswordEntryEvent::Focused);
+    let _ = view.password_key(&key(Key::Left));
+    let (events, focus) = view.paste("X\nY");
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(focus, None);
+    assert_eq!(view.password().expose(), "aXYb");
+    assert_eq!(view.password_caret(), 3);
+}
+
+#[test]
+fn paste_outside_secret_fields_does_nothing() {
+    let mut view = email_view("user@example.com");
+    assert_eq!(view.paste("123456"), (Vec::new(), None));
+    assert!(view.code().is_empty());
+    assert!(view.password().is_empty());
 }
 
 #[test]
@@ -274,7 +376,8 @@ fn password_enter_submits_only_when_non_empty() {
         view.primary_events(),
         vec![AuthEvent::SubmitPassword { non_empty: true }]
     );
-    let effects = view.dispatch_all(view.primary_events());
+    let events = view.primary_events();
+    let effects = drain(&mut view, events);
     assert!(matches!(view.auth(), AuthState::Busy { .. }), "{:?}", view.auth());
     assert!(
         effects
