@@ -69,9 +69,14 @@ engine owns a fresh generation; result draining filters old results while retain
 the current worker's explicit refusal of an incorrectly tagged request.
 
 Legacy logout wins over a committing or committed login: it waits for an entered
-save, detaches its publication slot, emits `Superseded`, and clears credentials. A
-late supervisor cannot publish a signed-in session after logout. Existing tagged
-terminal answers are retained when logout clears obsolete queued state.
+save, detaches its publication slot, emits `Superseded`, and clears credentials
+only when `mark_signed_out` succeeds. A late supervisor cannot publish a signed-in
+session after logout. If recording the sign-out fails, logout still emits
+`Superseded` for the displaced attempt but removes nothing: it reports the
+`Logout` error, enters `SignOutFailed`, and the caller must retry `Logout`.
+Because no tombstone was recorded, the next start resumes the still-saved
+session as `SignedIn` instead of finishing cleanup. Existing tagged terminal
+answers are retained when logout clears obsolete queued state.
 
 Admission caps each auth input allocation at 8 KiB (capacity, not just length),
 and undrained protected auth results at 16 before queueing (plus the
@@ -107,7 +112,10 @@ Shutdown ends the consumer/worker generation; it does not log out. `Engine::shut
 consumes the Engine, and `Drop` abandons that consumer. A UI that restarts the engine must
 retire its old auth attempt and enter Booting; it must not treat a missing old answer as
 proof that no session was saved. Per-attempt terminal delivery is a live-generation
-contract, not an exit acknowledgment.
+contract, not an exit acknowledgment, and it excludes retired attempts: a
+successful `RetireAuth` discards that attempt's answer without publishing one,
+even while the generation remains live, so callers must not wait for a terminal
+answer from a retired attempt.
 
 Before commit entry, teardown fences/aborts auth work and no session can be saved.
 After entry, the save may finish while its tagged reply is discarded. This is deliberate:

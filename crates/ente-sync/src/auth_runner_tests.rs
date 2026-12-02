@@ -196,7 +196,7 @@ async fn wiring_runner_resolves_poll_completion_vs_deadline_atomically() -> Resu
         let _release = ReleaseOnDrop(gate.clone());
         let barrier = Arc::new(if commit_wins {
             Barrier {
-                after: Some(gate.clone()),
+                during: Some(gate.clone()),
                 ..Barrier::default()
             }
         } else {
@@ -211,15 +211,15 @@ async fn wiring_runner_resolves_poll_completion_vs_deadline_atomically() -> Resu
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
             .await
             .expect("worker reached its commit barrier");
-        assert_eq!(
-            runner.vault.load()?.map(|s| s.user_id),
-            if commit_wins { Some(9) } else { None }
-        );
+        // Neither arm has saved yet: `during` holds inside `AuthEnv::commit`
+        // (state `Committing`), `before` holds ahead of it (state `Running`).
+        assert_eq!(runner.vault.load()?.map(|s| s.user_id), None);
         clock.advance();
         if commit_wins {
             // The supervisor must observe the deadline while the save is held at
-            // the gate: otherwise the worker could finish first and the biased
-            // select would never run the expiry branch this test claims to cover.
+            // the `during` gate in `Committing`: otherwise the worker could
+            // finish first and the biased select would never run the expiry
+            // branch this test claims to cover.
             tokio::time::timeout(Duration::from_secs(5), barrier.expiry.notified())
                 .await
                 .expect("supervisor observed the deadline while the commit was gated");

@@ -619,6 +619,13 @@ async fn shutdown_reconciles_entered_save_on_new_generation_startup() -> Result<
         );
         gate.release.notify_one();
         tokio::time::timeout(Duration::from_secs(5), barrier.finished.notified()).await?;
+        // The worker may publish into the old queue after release; a tagged reply
+        // there must not reach the retiring consumer either. Check again after the
+        // worker settles, before dropping the runner.
+        assert!(
+            drain(&runner).is_empty(),
+            "the retiring consumer must not receive a late answer after release"
+        );
         let config = runner.config.clone();
         let vault = runner.vault.clone();
         drop(runner);
