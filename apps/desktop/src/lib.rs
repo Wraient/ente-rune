@@ -161,20 +161,22 @@ pub fn spec() -> AppSpec<State> {
     }
 }
 
-/// What can move the midnight timer: a frame poll or a power wake/unlock. Both carry Rune's
-/// monotonic `clock` so the transition stays pure.
+/// What can move the midnight timer: a frame poll. Power wakes and screen unlocks re-check
+/// the day at once through the same event: waking changes nothing about the transition, so a
+/// second variant would share its arm and mean nothing (the wake handler below passes `Poll`).
+/// Carries Rune's monotonic `clock` so the transition stays pure.
 #[derive(Clone, Copy, Debug)]
 enum MidnightEvent {
-    /// A frame ran.
+    /// A frame ran, or the machine woke / the screen unlocked.
     Poll { clock: f64 },
-    /// The machine woke or the screen unlocked; re-check the day at once.
-    Power { clock: f64 },
 }
 
 /// What `midnight_step` asks its caller to run.
 #[derive(Debug, PartialEq)]
 enum MidnightEffect {
-    /// Arm Rune's wake queue once; its firing drives the next `Poll`/`Power` check.
+    /// Refresh the gallery calendar using the sampled wall clock. Fixed scenes omit this.
+    RefreshDate,
+    /// Arm Rune's wake queue once; its firing drives the next `Poll` check.
     WakeAfter(Duration),
 }
 
@@ -184,18 +186,15 @@ enum MidnightEffect {
 const CLOCK_JUMP_TOLERANCE_SECS: f64 = 1.0;
 
 /// Pure midnight transition: next timer state plus the wake effects the caller must run. The
-/// gallery calendar's current day and time to its next midnight arrive as inputs (read after the
-/// caller feeds the gallery its `RefreshDate`), so deadline changes are testable without a
-/// rendered gallery and both callers share one explicit effect contract.
+/// fresh calendar day and time to its next midnight arrive as inputs, so deadline changes are
+/// testable without a rendered gallery and both callers share one explicit effect contract.
 fn midnight_step(
     state: &MidnightState,
     event: MidnightEvent,
     today: jiff::civil::Date,
     until_midnight: Option<Duration>,
 ) -> (MidnightState, Vec<MidnightEffect>) {
-    let clock = match event {
-        MidnightEvent::Poll { clock } | MidnightEvent::Power { clock } => clock,
-    };
+    let MidnightEvent::Poll { clock } = event;
     let needs_arm = match *state {
         MidnightState::Fixed => return (*state, Vec::new()),
         MidnightState::Unarmed => true,
@@ -220,26 +219,26 @@ fn midnight_step(
                     for_day: today,
                     due_clock: clock + delay.as_secs_f64(),
                 },
-                vec![MidnightEffect::WakeAfter(delay)],
+                vec![MidnightEffect::RefreshDate, MidnightEffect::WakeAfter(delay)],
             )
         }
-        _ => (*state, Vec::new()),
+        _ => (*state, vec![MidnightEffect::RefreshDate]),
     }
 }
 
 /// Re-evaluates the calendar day against `s.now` and arms a one-shot wake timer at the next
 /// local midnight so "Today"/"Yesterday" headers refresh without polling while idle.
+/// `midnight_step` alone decides whether the calendar should refresh, including fixed scenes.
 fn refresh_calendar(s: &mut State, event: MidnightEvent, tx: &mut Tx) -> bool {
-    if s.midnight == MidnightState::Fixed {
-        return false;
-    }
     let now = (s.now)();
-    let changed = s.gallery.handle(GalleryEvent::RefreshDate(now), Some(tx));
-    let calendar = &s.gallery.model.calendar;
+    let mut calendar = s.gallery.model.calendar.clone();
+    calendar.refresh(now);
     let (next, fx) = midnight_step(&s.midnight, event, calendar.today(), calendar.until_next_midnight(now));
     s.midnight = next;
+    let mut changed = false;
     for effect in fx {
         match effect {
+            MidnightEffect::RefreshDate => changed |= s.gallery.handle(GalleryEvent::RefreshDate(now), Some(tx)),
             MidnightEffect::WakeAfter(delay) => tx.wake_after(delay),
         }
     }
@@ -282,7 +281,7 @@ pub fn app(options: &Options) -> App<State> {
 fn configure_app(app: App<State>, settle: Duration) -> App<State> {
     app.on_power(|s, event, tx| {
         if matches!(event, PowerEvent::DidWake { .. } | PowerEvent::ScreenUnlocked) {
-            refresh_calendar(s, MidnightEvent::Power { clock: tx.clock() }, tx);
+            refresh_calendar(s, MidnightEvent::Poll { clock: tx.clock() }, tx);
         }
     })
     .on_rest(|s, _| {
@@ -500,8 +499,10 @@ mod tests {
             ..Options::default()
         })
         .headless_runtime(space::WINDOW, env);
+        let fixture_day = rt.state.gallery.model.calendar.today();
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.gallery.model.calendar.today(), fixture_day);
         assert_eq!(
             rt.state.gallery.model.source(),
             ente_feature_gallery::machine::Source::Fixture
@@ -655,26 +656,20 @@ mod tests {
                     for_day: today,
                     due_clock: 105.0
                 },
-                vec![MidnightEffect::WakeAfter(Duration::from_secs(5))],
+                vec![
+                    MidnightEffect::RefreshDate,
+                    MidnightEffect::WakeAfter(Duration::from_secs(5))
+                ],
             )
         );
-        // Armed for the current day stays quiet before its deadline, for either caller.
+        // Armed for the current day stays quiet before its deadline.
         let armed = MidnightState::Armed {
             for_day: today,
             due_clock: 105.0,
         };
         assert_eq!(
             midnight_step(&armed, poll(104.0), today, Some(Duration::from_secs(1))),
-            (armed, Vec::new())
-        );
-        assert_eq!(
-            midnight_step(
-                &armed,
-                MidnightEvent::Power { clock: 104.0 },
-                today,
-                Some(Duration::from_secs(1)),
-            ),
-            (armed, Vec::new())
+            (armed, vec![MidnightEffect::RefreshDate])
         );
         // A new day re-arms; a zero delay falls back to one second, never a busy wake.
         let (next, fx) = midnight_step(&armed, poll(200.0), date(2026, 12, 2), Some(Duration::ZERO));
@@ -685,7 +680,10 @@ mod tests {
                     for_day: date(2026, 12, 2),
                     due_clock: 201.0,
                 },
-                vec![MidnightEffect::WakeAfter(Duration::from_secs(1))],
+                vec![
+                    MidnightEffect::RefreshDate,
+                    MidnightEffect::WakeAfter(Duration::from_secs(1))
+                ],
             )
         );
         // Fixed fixture calendars never arm.
@@ -713,7 +711,7 @@ mod tests {
                 today,
                 Some(Duration::from_secs_f64(86_299.7)),
             ),
-            (armed, Vec::new())
+            (armed, vec![MidnightEffect::RefreshDate])
         );
         // The wall jumps forward an hour on the same day (NTP/suspend): the fresh deadline
         // is an hour earlier than stored, so re-arm from the current wall clock instead of
@@ -730,14 +728,17 @@ mod tests {
                     for_day: today,
                     due_clock: 82_900.0,
                 },
-                vec![MidnightEffect::WakeAfter(Duration::from_secs(82_700))],
+                vec![
+                    MidnightEffect::RefreshDate,
+                    MidnightEffect::WakeAfter(Duration::from_secs(82_700))
+                ],
             )
         );
-        // A backward jump re-arms later by the same rule (a power resume sees it too).
+        // A backward jump re-arms later by the same rule (a wake/resume re-checks at once).
         assert_eq!(
             midnight_step(
                 &armed,
-                MidnightEvent::Power { clock: 200.0 },
+                MidnightEvent::Poll { clock: 200.0 },
                 today,
                 Some(Duration::from_secs(90_000)),
             ),
@@ -746,7 +747,10 @@ mod tests {
                     for_day: today,
                     due_clock: 90_200.0,
                 },
-                vec![MidnightEffect::WakeAfter(Duration::from_secs(90_000))],
+                vec![
+                    MidnightEffect::RefreshDate,
+                    MidnightEffect::WakeAfter(Duration::from_secs(90_000))
+                ],
             )
         );
         // No readable midnight (DST gap): keep the stored state and arm nothing.
@@ -757,11 +761,11 @@ mod tests {
                 today,
                 None,
             ),
-            (MidnightState::Unarmed, Vec::new())
+            (MidnightState::Unarmed, vec![MidnightEffect::RefreshDate])
         );
         assert_eq!(
-            midnight_step(&armed, MidnightEvent::Power { clock: 200.0 }, today, None,),
-            (armed, Vec::new())
+            midnight_step(&armed, MidnightEvent::Poll { clock: 200.0 }, today, None,),
+            (armed, vec![MidnightEffect::RefreshDate])
         );
     }
 }
