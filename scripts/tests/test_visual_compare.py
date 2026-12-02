@@ -92,6 +92,17 @@ def solid(width, height, colour):
     return [[colour] * width for _ in range(height)]
 
 
+def insert_chunk(raw, ctype, payload):
+    """Return raw PNG bytes with a new chunk inserted before the first IDAT."""
+    pos = 8
+    while True:
+        (length,) = struct.unpack(">I", raw[pos:pos + 4])
+        if raw[pos + 4:pos + 8] == b"IDAT":
+            chunk = struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", zlib.crc32(ctype + payload) & 0xFFFFFFFF)
+            return raw[:pos] + chunk + raw[pos:]
+        pos += 8 + length + 4
+
+
 class VisualCompareTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -112,11 +123,28 @@ class VisualCompareTests(unittest.TestCase):
     def test_identical_renders_pass_and_write_no_diff(self):
         write_png(self.base / "a.png", 8, solid(8, 8, (10, 20, 30, 255)))
         write_png(self.actual / "a.png", 8, solid(8, 8, (10, 20, 30, 255)))
-        write_png(self.actual / "stray.png", 8, solid(8, 8, (0, 0, 0, 255)))
         result = self.run_compare("--downscale", "1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("all 1 scene(s) match", result.stdout)
         self.assertEqual(list(self.diffs.iterdir()), [])
+
+    def test_render_without_baseline_fails(self):
+        write_png(self.base / "a.png", 8, solid(8, 8, (10, 20, 30, 255)))
+        write_png(self.actual / "a.png", 8, solid(8, 8, (10, 20, 30, 255)))
+        write_png(self.actual / "stray.png", 8, solid(8, 8, (0, 0, 0, 255)))
+        result = self.run_compare("--downscale", "1")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("stray.png: FAIL (render has no baseline)", result.stdout)
+        self.assertIn("1 of 2 scene(s) regressed", result.stderr)
+
+    def test_trns_chunk_is_rejected(self):
+        write_png(self.base / "a.png", 4, solid(4, 4, (1, 2, 3, 255)))
+        raw = (self.base / "a.png").read_bytes()
+        (self.base / "a.png").write_bytes(insert_chunk(raw, b"tRNS", b"\x00\x01\x02\x03\x04\x05"))
+        write_png(self.actual / "a.png", 4, solid(4, 4, (1, 2, 3, 255)))
+        result = self.run_compare("--downscale", "1")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("a.png: FAIL (unreadable baseline: tRNS", result.stdout)
 
     def test_noise_within_tolerance_and_ratio_passes(self):
         base = solid(100, 100, (10, 20, 30, 255))

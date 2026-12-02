@@ -107,8 +107,10 @@ baselines and non-divisible renders → fail closed); the `guardrails` job and
 `scripts/pre-pr.sh` run them.
 
 Baselines come from CI's lavapipe renderer, never from a local GPU: `gh workflow run
-visual-baselines.yml --ref <branch>`, download the `visual-baselines` artifact, copy it
-over `tests/visual/baselines/`, and commit it in the same PR as the intentional UI
+visual-baselines.yml --ref <branch>`, download the `visual-baselines` artifact, sync it
+exactly over `tests/visual/baselines/` (delete the directory's PNGs first, then copy:
+a renamed or removed scene must leave no stale baseline behind, since a baseline with
+no render fails the gate), and commit it in the same PR as the intentional UI
 change. The workflow's prepare step (`visual_compare.py --prepare`, same downscale)
 keeps each baseline under 300 KB; if a new scene outgrows that, raise the downscale
 instead of committing a bigger file. Lavapipe renders are bit-identical run to run,

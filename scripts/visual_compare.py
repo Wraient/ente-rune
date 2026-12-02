@@ -16,8 +16,9 @@ scale step can't drift between the two paths.
 
 Exit 0 only when every baseline compared and passed (or every render prepared); any
 missing, undecodable, non-divisible or regressed file exits 1. An empty baseline set
-also fails: zero comparisons must never read as a pass. Extra files in --actual are
-ignored (a renamed scene still fails through its missing baseline).
+also fails: zero comparisons must never read as a pass. An --actual render with no
+baseline also fails: a new scene added to render_snapshots.sh without its baseline
+must not slip through uncompared (a renamed scene fails twice, once per side).
 """
 import argparse
 import struct
@@ -77,6 +78,10 @@ def decode_png(data):
             channels = {0: 1, 2: 3, 6: 4}.get(colour)
             if channels is None:
                 raise ValueError(f"unsupported colour type {colour}")
+        elif ctype == b"tRNS":
+            # Transparency for grey/RGB inputs: ignoring it would decode a
+            # transparent pixel as opaque and could pass a changed render.
+            raise ValueError("tRNS transparency chunk is not supported")
         elif ctype == b"IDAT":
             raw += payload
         elif ctype == b"IEND":
@@ -243,9 +248,14 @@ def main(argv):
     baselines = sorted(Path(args.baselines).glob("*.png"))
     if not baselines:
         return f"no baseline PNGs in {args.baselines}; refusing an empty pass"
+    baseline_names = {p.name for p in baselines}
+    stray = sorted(p.name for p in Path(args.actual).glob("*.png") if p.name not in baseline_names)
     diffs = Path(args.diffs)
     diffs.mkdir(parents=True, exist_ok=True)
     failures = 0
+    for name in stray:
+        print(f"{name}: FAIL (render has no baseline)")
+        failures += 1
     for base_path in baselines:
         name = base_path.name
         actual_path = Path(args.actual) / name
@@ -289,7 +299,7 @@ def main(argv):
         print(f"{tag} FAIL ({differing}/{total} = {ratio:.4%} exceeds {args.max_ratio:.4%}; diff at {diff_path})")
         failures += 1
     if failures:
-        return f"{failures} of {len(baselines)} scene(s) regressed"
+        return f"{failures} of {len(baselines) + len(stray)} scene(s) regressed"
     print(f"all {len(baselines)} scene(s) match their baselines")
     return None
 
