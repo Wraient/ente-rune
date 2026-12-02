@@ -3,11 +3,11 @@
 #
 # Run from a branch whose UI change is intentional, then commit the result:
 #   gh workflow run visual-baselines.yml --ref <branch>
-#   rm -rf /tmp/vb && gh run download <run-id> --name visual-baselines --dir /tmp/vb \
-#     && ls /tmp/vb/*.png >/dev/null \
-#     && rm -f tests/visual/baselines/*.png && cp /tmp/vb/*.png tests/visual/baselines/
-# (Clearing /tmp/vb first keeps a stale PNG from an earlier download from sneaking
-# back in. Exact sync: deleting first drops baselines of renamed or removed scenes, which
+#   vb=$(mktemp -d) && gh run download <run-id> --name visual-baselines --dir "$vb" \
+#     && ls "$vb"/*.png >/dev/null \
+#     && rm -f tests/visual/baselines/*.png && cp "$vb"/*.png tests/visual/baselines/
+# (A fresh mktemp dir per refresh keeps a stale or concurrent download from sneaking
+# in. Exact sync: deleting first drops baselines of renamed or removed scenes, which
 # would otherwise fail the gate as baselines with no render. The `&&` chain stops before
 # deleting anything if the download fails or brings no PNGs.)
 # Commit the updated baselines in the same PR as the UI change (AGENTS.md "Tests").
