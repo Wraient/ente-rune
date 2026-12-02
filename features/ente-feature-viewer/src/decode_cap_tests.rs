@@ -2,6 +2,8 @@
 //! `CapLimited` (retryable, never terminal), retry at the full per-image cap on
 //! selection, and leave `Ready` neighbours alone. Split from `budget_tests`
 //! (file-size cap): budget admission and parking live there, cap promotion here.
+//! The issued-cap accounting test below lives here too: what a decode may
+//! allocate is a cap question, not a budget-evict question.
 
 use super::support::*;
 use super::*;
@@ -669,7 +671,11 @@ fn saturated_decode_terminates_after_the_retry_cap() {
 fn saturated_decode_with_a_stale_estimate_terminates() {
     // Real image 36 MiB, metadata says 64x64: refused under the estimate cap,
     // saturated at the full cap. Every cycle must consume an attempt — a
-    // promotion that resets the retry count loops here forever instead.
+    // promotion that resets the retry count loops here forever instead. The
+    // estimate refusal is attempt 1 (`CapLimited`, promoted); the four
+    // transient rejections at the full cap consume attempts 2-5, so exactly
+    // five fetches end in `Failed{Retryable, retries: 5}`: saturation is a
+    // counted failure, never a retry-free input.
     let (fetches, state, _) = drive_to_silence(
         vec![item(0)],
         &|_, cap| {
@@ -681,15 +687,17 @@ fn saturated_decode_with_a_stale_estimate_terminates() {
         },
         1000,
     );
+    assert_eq!(fetches, 5, "one fetch per attempt, got {fetches}");
     assert!(
         matches!(
             state,
             SlotState::Failed {
-                disposition: FailureDisposition::Permanent | FailureDisposition::Retryable,
+                disposition: FailureDisposition::Retryable,
+                retries: 5,
                 ..
             }
         ),
-        "stale estimate plus saturation must terminate after {fetches} fetches: {state:?}"
+        "stale estimate plus saturation must exhaust the retry cap: {state:?}"
     );
 }
 
@@ -712,4 +720,56 @@ fn oversize_estimate_never_exceeds_the_budget() {
     );
     assert_eq!(fetches, 1);
     assert!(peak <= VIEWER_CACHE_BYTES, "peak {peak} exceeded the budget");
+}
+
+#[test]
+fn fixture_decode_with_known_dims_reserves_the_estimate() {
+    // Moved from `budget_tests` (file-size cap): the issued decode cap is a
+    // cap question, not a budget-evict question.
+    let mut state = ViewerState::new();
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::Open {
+            source: Source::Fixture,
+            items: items(3),
+            index: 0,
+            viewport: viewport(),
+            fullscreen: false,
+        },
+    );
+    assert_eq!(state.reserved_bytes(), 16_384);
+    let decode = decode_attempt(&fx, 0);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::Decoded {
+            file_id: 0,
+            attempt: decode,
+            result: Ok(fixture_image(64, 64)),
+        },
+    );
+    let mid = decode_attempt(&fx, 1);
+    // Moving on while the neighbour still decodes keeps it live: the selected
+    // slide waits for the serial lane instead of retiring the running decode.
+    let fx = step(&mut state, 0.0, ViewerEvent::Prev);
+    assert!(
+        fx.iter()
+            .all(|e| !matches!(e, ViewerEffect::DecodeFull { .. } | ViewerEffect::DecodeGeneration(_))),
+        "the running neighbour decode stays live and defers the new slide: {fx:?}"
+    );
+    assert!(matches!(slot_state(&state, 1), SlotState::Decoding { .. }));
+    // Once the decode lands, the selected slide decodes at its own estimate;
+    // the decoded current stays `Ready` with its measured bytes.
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::Decoded {
+            file_id: 1,
+            attempt: mid,
+            result: Ok(fixture_image(64, 64)),
+        },
+    );
+    assert_eq!(decode_cap_issued(&fx, 2), 16_384);
+    assert!(matches!(slot_state(&state, 0), SlotState::Ready { bytes: 16_384, .. }));
 }

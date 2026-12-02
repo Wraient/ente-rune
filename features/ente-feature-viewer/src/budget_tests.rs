@@ -646,38 +646,6 @@ fn current_decode_with_known_dims_reserves_the_estimate() {
 }
 
 #[test]
-fn fixture_decode_with_known_dims_reserves_the_estimate() {
-    let mut state = ViewerState::new();
-    let fx = step(
-        &mut state,
-        0.0,
-        ViewerEvent::Open {
-            source: Source::Fixture,
-            items: items(3),
-            index: 0,
-            viewport: viewport(),
-            fullscreen: false,
-        },
-    );
-    assert_eq!(state.reserved_bytes(), 16_384);
-    let decode = decode_attempt(&fx, 0);
-    let _ = step(
-        &mut state,
-        0.0,
-        ViewerEvent::Decoded {
-            file_id: 0,
-            attempt: decode,
-            result: Ok(fixture_image(64, 64)),
-        },
-    );
-    // Moving on admits the next slide at its own estimate; the decoded current
-    // parks with its measured bytes only if it truly does not fit.
-    let fx = step(&mut state, 0.0, ViewerEvent::Prev);
-    assert_eq!(decode_cap_issued(&fx, 2), 16_384);
-    assert!(matches!(slot_state(&state, 0), SlotState::Ready { bytes: 16_384, .. }));
-}
-
-#[test]
 fn preemption_keeps_the_neighbours_failure_count() {
     let (mut state, fx) = opened(3, 0);
     let fetch = fetch_attempt(&fx, 0);

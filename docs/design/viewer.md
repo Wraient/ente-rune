@@ -92,7 +92,10 @@ current-first: the engine serves one full-size download at a time, so one reques
 flies at a time, the visible slide always goes first, and a neighbour is fetched
 only when nothing is in flight and the current slide is not backing off. No
 second-ahead slide: it doubles fetch churn on fast swipes for a slide rarely
-landed on, and costs another 48 MiB of budget.
+landed on, and costs another 48 MiB of budget. A running neighbour decode is
+never retired for the newly selected slide: the serial lane defers the new
+fetch until the decode answers, so finished pixels still paint. An in-flight
+neighbour fetch still yields to the selected slide at once.
 
 ## Keys (S4 subset)
 
@@ -112,6 +115,11 @@ saturation (`Rejected`), which has no retry-free input. Permanent failures
 under a reduced cap fails `CapLimited` (Retry shown): a current slide retries
 at the full cap at once, a neighbour on selection. Manual `Retry` only re-enters
 a retryable or capped current file.
+
+`clear_failed` contract (app wiring): send `clear_failed: true` only on a
+real resync (as the gallery does with `Purpose::Synced`), never on routine
+timeline updates — every `true` drops all restored `Failed` slots back to
+attempt 0, restarting the full 5 attempts for permanently dead files.
 
 ## Engine extension needed (specified, not implemented)
 

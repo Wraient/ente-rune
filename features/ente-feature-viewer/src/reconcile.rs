@@ -329,6 +329,14 @@ pub(crate) fn decode_cap(
     (cap, issued)
 }
 
+/// A `CapLimited` refusal still has a full-cap retry coming while attempts
+/// remain. Shared by the preemption check and the promotion below: an
+/// exhausted refusal (`retries >= MAX_ATTEMPTS`) stands terminally for manual
+/// `Retry`, so it must neither preempt an in-flight neighbour nor re-admit.
+fn wants_promotion(retries: u8) -> bool {
+    retries < MAX_ATTEMPTS
+}
+
 /// The window core: drop out-of-window slots, then admit at most one new request —
 /// the current slide first, neighbours only while nothing is in flight and the current
 /// slide is not waiting on backoff. Current always fits (neighbours are evicted for
@@ -368,11 +376,13 @@ pub(crate) fn reconcile_and_admit(open: &mut OpenViewer, now: f64, fx: &mut Vec<
             None => true,
             Some(SlotState::Backoff { due, .. }) => now >= *due,
             // A capped refusal retries at the full cap the moment the slide is
-            // selected, like a due backoff: the visible slide goes first.
+            // selected, like a due backoff: the visible slide goes first —
+            // but only while attempts remain (see `wants_promotion`).
             Some(SlotState::Failed {
                 disposition: FailureDisposition::CapLimited,
+                retries,
                 ..
-            }) => true,
+            }) => wants_promotion(*retries),
             Some(
                 SlotState::Fetching { .. }
                 | SlotState::Decoding { .. }
@@ -388,13 +398,15 @@ pub(crate) fn reconcile_and_admit(open: &mut OpenViewer, now: f64, fx: &mut Vec<
                     j += 1;
                     continue;
                 }
-                // Only in-flight neighbours preempt; every other state keeps its
-                // place, written out so a new state cannot silently join either.
+                // Only in-flight fetches preempt: a running neighbour decode
+                // keeps its attempt and paints on completion, and the serial
+                // admission guard below defers the new fetch until it
+                // answers. Every other state keeps its place, written out so
+                // a new state cannot silently join either.
                 let carried = match open.slots[j].state {
-                    SlotState::Fetching { retries, cap, .. } | SlotState::Decoding { retries, cap, .. } => {
-                        Some((retries, cap))
-                    }
-                    SlotState::Backoff { .. }
+                    SlotState::Fetching { retries, cap, .. } => Some((retries, cap)),
+                    SlotState::Decoding { .. }
+                    | SlotState::Backoff { .. }
                     | SlotState::Ready { .. }
                     | SlotState::BudgetSkipped { .. }
                     | SlotState::Failed { .. } => None,
@@ -467,7 +479,7 @@ pub(crate) fn reconcile_and_admit(open: &mut OpenViewer, now: f64, fx: &mut Vec<
                     )
             })
             && let SlotState::Failed { retries, .. } = open.slots[pos].state
-            && retries < MAX_ATTEMPTS
+            && wants_promotion(retries)
         {
             open.slots.swap_remove(pos);
             promoted_retries = Some(retries);

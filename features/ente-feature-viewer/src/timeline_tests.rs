@@ -4,7 +4,164 @@
 
 use super::support::*;
 use super::*;
-use crate::slots::{FetchFailure, SlotState};
+use crate::slots::{DecodeFailure, FailureDisposition, FetchFailure, MAX_ATTEMPTS, SlotState};
+
+#[test]
+fn exhausted_cap_limited_current_never_preempts_the_fetching_neighbour() {
+    // Probe p8: the current slide refused `CapLimited` with no attempts left
+    // must not churn the in-flight neighbour. Before the shared
+    // `wants_promotion` predicate, every routine `TimelineUpdated` cancelled
+    // and re-requested the neighbour's fetch while admitting nothing for the
+    // exhausted current slide.
+    let (mut state, fx) = opened(2, 0);
+    let mut attempt = fetch_attempt(&fx, 0);
+    let mut now = 0.0;
+    // Four saturated decodes back the current slide off to `retries == 4`;
+    // the fifth decode refuses under the 16 KiB estimate cap: `CapLimited`
+    // with all 5 attempts consumed, so no full-cap retry is coming.
+    let mut last_fx = Vec::new();
+    for round in 0..MAX_ATTEMPTS {
+        let fx = step(
+            &mut state,
+            now,
+            ViewerEvent::FetchReady {
+                file_id: 0,
+                attempt,
+                source: ready_source(0),
+            },
+        );
+        let decode = decode_attempt(&fx, 0);
+        let result = if round + 1 < MAX_ATTEMPTS {
+            Err(DecodeFailure::Rejected("busy".into()))
+        } else {
+            Err(DecodeFailure::TooLarge)
+        };
+        let fx = step(
+            &mut state,
+            now,
+            ViewerEvent::Decoded {
+                file_id: 0,
+                attempt: decode,
+                result,
+            },
+        );
+        if round + 1 < MAX_ATTEMPTS {
+            let (due, timer) = wake_armed(&fx);
+            now = due;
+            let fx = step(&mut state, now, ViewerEvent::Wake { timer });
+            attempt = fetch_attempt(&fx, 0);
+        } else {
+            last_fx = fx;
+        }
+    }
+    assert!(
+        matches!(
+            slot_state(&state, 0),
+            SlotState::Failed {
+                disposition: FailureDisposition::CapLimited,
+                retries,
+                ..
+            } if retries == MAX_ATTEMPTS
+        ),
+        "current slide must be exhausted CapLimited: {:?}",
+        slot_state(&state, 0)
+    );
+    // The exhausted slide admits nothing, so the neighbour starts fetching.
+    let neighbour_attempt = fetch_attempt(&last_fx, 1);
+    // Three routine timeline updates: no cancel, no re-request, same attempt.
+    for _ in 0..3 {
+        let fx = step(
+            &mut state,
+            now,
+            ViewerEvent::TimelineUpdated {
+                items: items(2),
+                clear_failed: false,
+            },
+        );
+        assert!(
+            fx.iter().all(|e| !matches!(e, ViewerEffect::CancelFullFile { .. })),
+            "exhausted current slide must not cancel the neighbour: {fx:?}"
+        );
+        assert!(
+            fx.iter().all(|e| !matches!(e, ViewerEffect::FetchFullFile { .. })),
+            "exhausted current slide must not re-request anything: {fx:?}"
+        );
+    }
+    let SlotState::Fetching { attempt: kept, .. } = slot_state(&state, 1) else {
+        panic!("neighbour must still be fetching");
+    };
+    assert_eq!(
+        kept, neighbour_attempt,
+        "neighbour attempt must be unchanged across routine updates"
+    );
+}
+
+#[test]
+fn selecting_an_unloaded_slide_keeps_the_in_window_decoding_neighbour() {
+    // 0 Ready with 1 decoding: two swipes land on unloaded 2 while 1 is still
+    // decoding in-window. The running decode keeps its attempt (no
+    // `DecodeGeneration`) and the serial admission guard defers 2's fetch
+    // until it answers. Fetch preemption is unchanged: a `Fetching`
+    // neighbour still yields to the selected slide (see
+    // `selecting_a_cap_limited_slide_preempts_the_serial_neighbour`).
+    let (mut state, fx) = opened(5, 0);
+    let a0 = fetch_attempt(&fx, 0);
+    let fx = drive_current_ready(&mut state, 0.0, 0, a0);
+    let b0 = fetch_attempt(&fx, 1);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchReady {
+            file_id: 1,
+            attempt: b0,
+            source: ready_source(1),
+        },
+    );
+    let decode_b = decode_attempt(&fx, 1);
+    // First swipe lands on the decoding slide itself: no preemption either.
+    let fx = step(&mut state, 0.0, ViewerEvent::Next);
+    assert_eq!(open_state(&state).index, 1);
+    assert!(
+        fx.iter().all(|e| !matches!(
+            e,
+            ViewerEffect::DecodeGeneration(_)
+                | ViewerEffect::FetchFullFile { .. }
+                | ViewerEffect::CancelFullFile { .. }
+        )),
+        "landing on the decoding slide retires nothing: {fx:?}"
+    );
+    // Second swipe lands on unloaded 2 while 1 still decodes in-window.
+    let fx = step(&mut state, 0.0, ViewerEvent::Next);
+    assert_eq!(open_state(&state).index, 2);
+    assert!(
+        fx.iter().all(|e| !matches!(
+            e,
+            ViewerEffect::DecodeGeneration(_)
+                | ViewerEffect::FetchFullFile { .. }
+                | ViewerEffect::CancelFullFile { .. }
+        )),
+        "an in-window decode must stay live and defer the new fetch: {fx:?}"
+    );
+    assert!(
+        matches!(slot_state(&state, 1), SlotState::Decoding { attempt, .. } if attempt == decode_b),
+        "neighbour decode keeps its attempt"
+    );
+    // The deferred fetch starts once the decode answers.
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::Decoded {
+            file_id: 1,
+            attempt: decode_b,
+            result: Ok(fixture_image(64, 64)),
+        },
+    );
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, ViewerEffect::FetchFullFile { file_id: 2, .. })),
+        "the selected slide fetches after the decode lands: {fx:?}"
+    );
+}
 
 #[test]
 fn reorder_remaps_opener_index_by_file_id() {
