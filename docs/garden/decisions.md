@@ -115,4 +115,3 @@ It matches the official `--auth-ui-link` token
 exactly, so this client keeps it for parity: the brand-green link is an upstream
 design choice, not a behavior bug, and the parity rules only diverge for plain
 bugs. Revisit if upstream changes the token.
->>>>>>> b1f7836 (feat(auth): login shell, tokens and boot splash)

@@ -23,7 +23,7 @@ use ente_feature_gallery::dates::Calendar;
 use ente_feature_gallery::machine::GalleryEvent;
 use ente_feature_gallery::scrubber::Overlays;
 use ente_ui::tokens::{Palette, auth::AuthPalette, radius, space, type_};
-use rune::{App, AppSpec, Cx, El, PowerEvent, Tx, col, row, text};
+use rune::{App, AppSpec, Cx, El, KeyEvent, PowerEvent, Tx, col, row, text};
 
 use options::Options;
 use report::Report;
@@ -170,8 +170,21 @@ pub fn spec() -> AppSpec<State> {
             s.report.observe(&s.gallery);
             changed
         }),
+        on_key: Some(auth_esc),
         ..AppSpec::new("Ente Photos", space::WINDOW, State::default, view)
     }
+}
+
+/// `Esc` while the auth tree shows and nothing inside it has focus. The card's
+/// `on_key_preview` (`features/ente-feature-auth/src/screen.rs`) only runs for
+/// a focused subtree, so unfocused screens would swallow it; Rune routes keys
+/// no focused handler consumed here, and every key while nothing has focus
+/// (`crates/rune` `route_key`), so this never double-fires with the preview.
+fn auth_esc(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.root == Root::Auth {
+        return ente_feature_auth::screen::esc_unfocused(&mut s.auth, ev, tx);
+    }
+    false
 }
 
 /// Execute the gallery calendar-clock effects through Rune. The feature owns the date and
@@ -510,6 +523,46 @@ mod tests {
         assert!(rt.find("gallery-sync-error").is_some());
         assert!(rt.find("gallery-sync-retry").is_some());
         assert!(rt.find(ente_feature_gallery::view::VIEWPORT).is_some());
+    }
+
+    #[test]
+    fn escape_without_focus_on_email_code_returns_to_email() {
+        // `Esc` on an unfocused auth screen must still trigger `Back`: the
+        // card's `on_key_preview` only runs while a descendant has focus, and
+        // the `EmailCode` placeholder has no focusable control.
+        use ente_feature_auth::{AuthState, FlowPurpose, ResendPhase};
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = app(&Options {
+            rune: vec![
+                "--scene".into(),
+                "auth-booting".into(),
+                "--snap".into(),
+                "out.png".into(),
+            ],
+            ..Options::default()
+        })
+        .headless_runtime(space::WINDOW, env);
+        rt.state.root = Root::Auth;
+        rt.state.auth = LoginView::new(AuthState::EmailCode {
+            email: "user@example.com".into(),
+            purpose: FlowPurpose::Login,
+            resend: ResendPhase::Ready,
+            wrong: 0,
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        match rt.state.auth.auth() {
+            AuthState::Email(field) => assert_eq!(field.text, "user@example.com"),
+            other => panic!("Escape on EmailCode must return to Email, got {other:?}"),
+        }
     }
 
     #[test]

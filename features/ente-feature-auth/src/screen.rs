@@ -8,7 +8,7 @@
 
 use ente_ui::icons;
 use ente_ui::tokens::auth::{AuthPalette, space as aspace, type_ as atype};
-use rune::{Color, El, Key, Tx, col, el, icon, row, text};
+use rune::{Color, El, Key, KeyEvent, Tx, col, el, icon, row, text};
 
 use crate::machine::{AuthEffect, AuthEvent, AuthState, Field};
 use crate::view::{CODE_LEN, LoginView};
@@ -49,6 +49,24 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
     shell(ap, wide, body)
 }
 
+/// `Esc` when nothing inside the auth tree has focus: the card's
+/// `on_key_preview` only runs for a focused subtree (Rune preview handlers need
+/// a focused element), so screens with no `Focus` effect (`PasskeyWaiting`, a
+/// non-retryable `Failed`, `BootFailed`, placeholders) or a background click
+/// would otherwise swallow it. The app shell calls this from `AppSpec::on_key`
+/// while `Root::Auth` is active; Rune only routes there keys no focused handler
+/// consumed, and every key while nothing has focus, so this never double-fires
+/// with the preview above.
+#[must_use]
+pub fn esc_unfocused(view: &mut LoginView, key: &KeyEvent, tx: &mut Tx) -> bool {
+    if key.key == Key::Escape && !tx.key_repeat() {
+        let back = view.back_event();
+        run_effects(view.dispatch_all(vec![back]), tx);
+        return true;
+    }
+    false
+}
+
 /// `Esc` (not a repeat) dispatches `Back` through the view.
 fn esc_to_back<S: 'static>(
     lens_mut: fn(&mut S) -> &mut LoginView,
@@ -67,6 +85,13 @@ fn esc_to_back<S: 'static>(
 /// `Focus` moves keyboard focus; engine effects have no engine yet.
 fn run<S: 'static>(s: &mut S, lens_mut: fn(&mut S) -> &mut LoginView, events: Vec<AuthEvent>, tx: &mut Tx) {
     let pending = lens_mut(s).dispatch_all(events);
+    run_effects(pending, tx);
+}
+
+/// Run shell effects returned by [`LoginView::dispatch`]: `Focus` moves keyboard
+/// focus; engine effects have no engine yet. Shared by the card preview and the
+/// app-level `Esc` fallback so both execute the same effects.
+fn run_effects(pending: Vec<AuthEffect>, tx: &mut Tx) {
     for effect in pending {
         match effect {
             // reason: no secret buffers until PR B/C; unreachable from the
@@ -162,7 +187,16 @@ fn brand_panel(ap: &AuthPalette) -> El {
         .h_full()
         .padding(aspace::BRAND_PAD)
         .fill(ap.primary)
-        .child(icon(&icons::WORDMARK, 83.0).color(white))
+        // The wordmark is 844×264, so it draws in an 83×26 box, not the
+        // w×w square `icon` lays out (`AuthPageShell.tsx:400-401`, 32 px gap
+        // below at `:413`): a square box would inflate the panel's spacing.
+        // Same wrap as the gallery welcome logo
+        // (`features/ente-feature-gallery/src/view.rs:249-256`).
+        .child(
+            el().size(83.0, 26.0)
+                .center()
+                .child(icon(&icons::WORDMARK, 83.0).color(white)),
+        )
         .child(
             col()
                 .pt(32.0)
@@ -227,6 +261,9 @@ fn form_column(ap: &AuthPalette, body: El, wide: bool) -> El {
 }
 
 /// Boot splash: centered wordmark and spinner, no form (`docs/design/auth.md` §4).
+/// The 844×264 wordmark draws 120 wide in a 120×37.5 box (same wrap as the
+/// brand panel above): a bare `icon` would lay out a 120×120 square and push
+/// the spinner down.
 fn splash(ap: &AuthPalette) -> El {
     col()
         .key("auth-splash")
@@ -234,7 +271,11 @@ fn splash(ap: &AuthPalette) -> El {
         .gap(24.0)
         .items_center()
         .justify_center()
-        .child(icon(&icons::WORDMARK, 120.0).color(ap.text))
+        .child(
+            el().size(120.0, 120.0 * 264.0 / 844.0)
+                .center()
+                .child(icon(&icons::WORDMARK, 120.0).color(ap.text)),
+        )
         .child(spinner(ap.primary))
 }
 

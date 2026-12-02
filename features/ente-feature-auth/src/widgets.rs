@@ -34,6 +34,9 @@ pub fn subtitle_with_email(ap: &AuthPalette, before: &str, email: &str) -> El {
 }
 
 /// Primary button (`Button.tsx:63-129`): 52 tall, radius 20, spinner centred while busy.
+/// While loading the button is inert like a disabled one (`Button.tsx:35,91,114-115`
+/// `disabled={disabled||loading}`): not focusable, no hover fill, no default-button
+/// submit and no press handler, keeping the primary fill with the spinner.
 pub fn primary_button<S: 'static>(
     ap: &AuthPalette,
     key: &'static str,
@@ -49,11 +52,12 @@ pub fn primary_button<S: 'static>(
             .font(atype::BODY)
             .color(if disabled { ap.text_disabled } else { Color::WHITE })
     };
+    let inactive = disabled || loading;
     let button = el()
         .key(key)
         .role("button")
         .label(label)
-        .focusable(!disabled)
+        .focusable(!inactive)
         .w_full()
         .h(aspace::BUTTON_H)
         .radius(aspace::BUTTON_RADIUS)
@@ -61,24 +65,23 @@ pub fn primary_button<S: 'static>(
         .fill(if disabled { ap.field_disabled } else { ap.primary })
         .focus_ring(1.0, 2.0, ap.primary)
         .child(content);
-    let button = if disabled {
+    let button = if inactive {
         button
     } else {
         button.hover_fill(ap.primary_hover).default_button()
     };
-    if disabled || loading {
-        button
-    } else {
-        button.on_press_tx(on_press)
-    }
+    if inactive { button } else { button.on_press_tx(on_press) }
 }
 
-/// Text link (`TextLink.tsx:30-55`); `None` renders it disabled.
+/// Text link (`TextLink.tsx:30-55`); `None` renders it disabled. The weight
+/// defaults to 600 (`TextLink.tsx:34,42` `regular ? 500 : 600`): pass
+/// `regular` for the 500-weight Signup/Login links.
 pub fn text_link<S: 'static>(
     ap: &AuthPalette,
     key: &'static str,
     label: &str,
     enabled: bool,
+    regular: bool,
     on_press: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
     let link = el()
@@ -89,7 +92,7 @@ pub fn text_link<S: 'static>(
         .focus_ring(1.0, 2.0, ap.primary)
         .child(
             text(label)
-                .font(atype::BODY)
+                .font(if regular { atype::BODY } else { atype::LINK })
                 .color(if enabled { ap.link } else { ap.text_disabled }),
         );
     if enabled { link.on_press_tx(on_press) } else { link }

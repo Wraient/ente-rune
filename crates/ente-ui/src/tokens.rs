@@ -245,20 +245,9 @@ pub mod type_ {
 /// `PhotosAuthShell.tsx`, `web/packages/accounts/components/auth/styles.ts:26-81`).
 pub mod auth {
     use rune::Color;
-    use rune::color::srgb_decode;
 
+    use super::srgb;
     use crate::fonts::OUTFIT;
-
-    /// An opaque sRGB colour written `0xRRGGBB`, as the web theme writes it.
-    fn srgb(rgb: u32) -> Color {
-        let channel = |shift: u32| srgb_decode(f32::from(((rgb >> shift) & 0xff) as u8) / 255.0);
-        Color {
-            r: channel(16),
-            g: channel(8),
-            b: channel(0),
-            a: 1.0,
-        }
-    }
 
     /// Semantic colours for the auth card in one appearance (`styles.ts:26-81`,
     /// `PhotosAuthShell.tsx:13-26`).
@@ -412,6 +401,9 @@ pub mod auth {
         pub const BRAND_BULLET: TextStyle = auth(17.0, 500.0, 24.0);
         /// Buttons, links and body copy: 14/20, 500 (`styles.ts:98-102`).
         pub const BODY: TextStyle = base::SMALL_LINE;
+        /// Text links: 14/20, 600 (`TextLink.tsx:34,42` `regular ? 500 : 600`).
+        /// Signup/Login links pass `regular` for the 500-weight `BODY` instead.
+        pub const LINK: TextStyle = auth(14.0, 600.0, 20.0);
     }
 
     #[cfg(test)]
