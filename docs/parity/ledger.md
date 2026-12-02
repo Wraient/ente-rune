@@ -39,3 +39,14 @@ This ledger records implemented behavior; an empty shell is not library parity.
 | Session storage event ordering | Implemented | Login and resume emit `AuthChanged(SignedIn)` before `SessionStorage` so a consumer entering its signed-in state can retain the backend. Offline runner and vault fixtures verify both paths; no real service used |
 | Passkey poll lifetime | Differs (headless contract) | At official rev `82415edd33928745d9b0ac1b2eccbe6755d7ee7d`, `web/packages/accounts/components/LoginComponents.tsx:119-134` awaits the check; `web/apps/photos/src/components/auth/PasskeyVerificationForm.tsx:52-57,120-125` disables navigation meanwhile. S3 preserves that policy but specifies a worker-owned 45-second deadline with atomic completion selection and retirement effects. Runner deadlines, cancellation and commit fencing are tracked in [#28](https://github.com/Wraient/ente-rune/issues/28); no real-service claim here |
 | Auth execution bounds | Differs (implemented headless slice) | Official rev `82415edd33928745d9b0ac1b2eccbe6755d7ee7d`, `web/packages/accounts/components/LoginComponents.tsx:119-134` awaits manual status; Rune adds absolute worker deadlines, atomic outcome arbitration and retirement fences. Vendored `LoginFlow::poll_passkey` now executes the check. Offline controlled-clock/commit-barrier tests verify durability races; recovery backend, tagged logout and app wiring remain pending under #28. See `docs/design/auth-execution.md` for the synchronous storage critical-section limit |
+
+## S4 full-image decode lane
+
+Native-size JPEG/PNG/WebP pixels and EXIF orientation are decoded off-thread;
+reference viewer remains `web/packages/gallery/components/viewer/data-source-core.ts`
+at `82415edd33928745d9b0ac1b2eccbe6755d7ee7d` (full-size content loading), alongside
+`download-progress.ts:4-16` for the later runner's phases. This slice supplies no
+screen or engine adapter. Intentional resource policy: one bounded full-image
+lane; a timed-out non-cancelable worker stays Wedged until it exits, with its
+bytes reserved. The Electron viewer has no matching bounded native decode lane.
+See `docs/design/viewer.md` and #31/#40 for limits and the process-restart caveat.
