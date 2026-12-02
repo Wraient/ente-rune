@@ -132,7 +132,15 @@ fn hung_worker_retains_reservation_and_refuses_1000_replacements_until_exit() {
 
 #[test]
 fn permit_covers_handoff_and_old_retirement_never_releases_a_new_image() {
-    let lane = FullDecodeLane::with_decoder(Arc::new(|| {}), |_, _| Ok(pixels())).unwrap();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counter = wakes.clone();
+    let lane = FullDecodeLane::with_decoder(
+        Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }),
+        |_, _| Ok(pixels()),
+    )
+    .unwrap();
     let (done, result) = answer();
     lane.submit(ticket(1), source(), 16, done, Box::new(|| true)).unwrap();
     let image = result.recv_timeout(WATCHDOG).unwrap().unwrap();
@@ -153,6 +161,17 @@ fn permit_covers_handoff_and_old_retirement_never_releases_a_new_image() {
     lane.submit(ticket(2), source(), 16, done, Box::new(|| true)).unwrap();
     let image = result.recv_timeout(WATCHDOG).unwrap().unwrap();
     lane.retire(ticket(1));
+    assert_eq!(
+        lane.state(),
+        LaneState::Handoff {
+            ticket: ticket(2),
+            bytes: 16
+        }
+    );
+    // Simulate a stale worker at the actual release call site used by worker
+    // completion and FullImage::drop: it must neither free nor wake attempt 2.
+    lane.shared.release(ticket(1));
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
     assert_eq!(
         lane.state(),
         LaneState::Handoff {
