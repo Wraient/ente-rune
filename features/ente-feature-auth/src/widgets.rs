@@ -58,11 +58,20 @@ pub fn primary_button<S: 'static>(
         .role("button")
         .label(label)
         .focusable(!inactive)
+        .disabled(inactive)
+        .busy(loading)
         .w_full()
         .h(aspace::BUTTON_H)
         .radius(aspace::BUTTON_RADIUS)
         .center()
-        .fill(if disabled { ap.field_disabled } else { ap.primary })
+        // Official `Button.tsx:114-121`: while loading the `:disabled` branch keeps
+        // the primary fill (only the cursor changes); a non-loading disabled
+        // button takes the muted fill.
+        .fill(if loading || !disabled {
+            ap.primary
+        } else {
+            ap.field_disabled
+        })
         .focus_ring(1.0, 2.0, ap.primary)
         .child(content);
     let button = if inactive {

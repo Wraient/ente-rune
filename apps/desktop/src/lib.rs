@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod auth_esc_tests;
 mod bench;
 mod chrome;
 pub mod options;
@@ -16,7 +18,7 @@ mod report;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ente_feature_auth::LoginView;
+use ente_feature_auth::{AuthState, EmailField, LoginView};
 use ente_feature_gallery::Gallery;
 use ente_feature_gallery::calendar_clock::{self, MidnightEffect, MidnightEvent, MidnightState};
 use ente_feature_gallery::dates::Calendar;
@@ -159,6 +161,14 @@ pub fn spec() -> AppSpec<State> {
                 s.root = Root::Auth;
                 s.auth = LoginView::default();
             }),
+            ("auth-shell", |s| {
+                // Non-booting card: two-column with the brand panel at 1024+,
+                // padded single column below (same `view` wide switch). The
+                // placeholder stands in until the email/code screens land in
+                // PR B.
+                s.root = Root::Auth;
+                s.auth = LoginView::new(AuthState::Email(EmailField::empty()));
+            }),
         ],
         setup: Some(|s, waker| {
             s.gallery.start(&waker);
@@ -179,7 +189,8 @@ pub fn spec() -> AppSpec<State> {
 /// `on_key_preview` (`features/ente-feature-auth/src/screen.rs`) only runs for
 /// a focused subtree, so unfocused screens would swallow it; Rune routes keys
 /// no focused handler consumed here, and every key while nothing has focus
-/// (`crates/rune` `route_key`), so this never double-fires with the preview.
+/// (rune rev `45e2375`, `crates/rune/src/runtime/input/keys.rs` `route_key`),
+/// so this never double-fires with the preview.
 fn auth_esc(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.root == Root::Auth {
         return ente_feature_auth::screen::esc_unfocused(&mut s.auth, ev, tx);
