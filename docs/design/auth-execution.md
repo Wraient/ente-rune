@@ -77,7 +77,8 @@ session after logout. If recording the sign-out fails, logout still emits
 What the next start does depends on how far `mark_signed_out` got: if the
 tombstone was never written, it resumes the still-saved session as `SignedIn`;
 if the tombstone was written but a later step (the parent-directory sync) failed,
-it sees the tombstone and finishes cleanup instead of resuming. `Superseded` is
+it normally sees the tombstone and finishes cleanup instead of resuming, but after
+a crash or power loss the unsynced tombstone may be gone, in which case it resumes. `Superseded` is
 the same terminal answer whether logout stopped a login before it saved or took
 over one that had already saved a resumable credential; in the second case, a
 crash or tombstone-less failure before the sign-out is recorded can leave a
