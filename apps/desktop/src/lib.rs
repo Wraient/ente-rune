@@ -447,16 +447,33 @@ mod tests {
         assert_eq!(rt.state.section, Section::Albums);
     }
 
+    /// Drive the runtime until the gallery is quiescent: settled with no animation and no
+    /// armed tile timer for `STABLE` consecutive frames. No wall-clock sleeps (the old
+    /// fixed-iteration budget flaked under load when decode workers starved): background
+    /// decode threads get their time from the frames themselves, so a loaded machine
+    /// settles later but still settles.
+    fn settle_gallery(rt: &mut rune::Runtime<State>) {
+        const STABLE: u32 = 30;
+        const BUDGET: u32 = 30_000;
+        let mut stable = 0;
+        for _ in 0..BUDGET {
+            rt.frame(1.0 / 60.0);
+            if rt.state.gallery.settled() && !rt.animating && rt.state.gallery.model.tiles.next_wake().is_none() {
+                stable += 1;
+                if stable >= STABLE {
+                    return;
+                }
+            } else {
+                stable = 0;
+            }
+        }
+        panic!("gallery did not settle within {BUDGET} frames");
+    }
+
     #[test]
     fn the_fixture_gallery_lays_out_at_the_measured_tile_size_and_loads_its_thumbnails() {
         let mut rt = runtime();
-        for _ in 0..600 {
-            rt.frame(1.0 / 60.0);
-            if rt.state.gallery.settled() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        settle_gallery(&mut rt);
         let stats = rt.state.gallery.stats();
         assert!(rt.state.gallery.settled(), "{stats:?}");
         assert_eq!(stats.items, 300);
