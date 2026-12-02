@@ -275,6 +275,7 @@ fn ignored_cells() -> Vec<(&'static str, &'static str)> {
         ("SigningOutConfirm", "Restart"),
         ("SigningOutConfirm", "Retry"),
         ("SigningOutConfirm", "RequestSignOut"),
+        ("SigningOutInProgress", "ConfirmSignOut"),
         ("SigningOutInProgress", "Back"),
         ("SigningOutInProgress", "Restart"),
         ("SigningOutInProgress", "Retry"),
@@ -430,7 +431,11 @@ fn ignored_cells_are_no_ops() {
         let mut s = state.clone();
         let fx: Vec<AuthEffect> = step(&mut s, event.clone());
         assert_eq!(s, *state, "{state_want} + {event_want} changed state");
-        assert!(fx.is_empty(), "{state_want} + {event_want} emitted {fx:?}");
+        if matches!(event, AuthEvent::PasskeyDeepLinkArrived) {
+            assert_eq!(fx, [AuthEffect::ClearSecrets]);
+        } else {
+            assert!(fx.is_empty(), "{state_want} + {event_want} emitted {fx:?}");
+        }
         checked += 1;
     }
     assert!(checked > 70, "ignored-cell list shrank to {checked}");
@@ -446,4 +451,19 @@ fn boot_failed_restart_is_the_only_action() {
     assert_eq!(s, AuthState::Booting);
     assert!(fx.contains(&AuthEffect::RestartEngine));
     assert!(fx.contains(&AuthEffect::Redraw));
+}
+
+#[test]
+fn ignored_deep_links_clear_the_shell_buffer_without_redrawing() {
+    for before in states() {
+        if matches!(before, AuthState::PasskeyWaiting { .. }) {
+            continue;
+        }
+        let mut after = before.clone();
+        assert_eq!(
+            step(&mut after, AuthEvent::PasskeyDeepLinkArrived),
+            [AuthEffect::ClearSecrets]
+        );
+        assert_eq!(after, before);
+    }
 }

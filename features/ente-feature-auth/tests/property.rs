@@ -7,11 +7,9 @@
 //! machine's helpers, uses literals for expectations, performs zero I/O/sleeps, and
 //! generates every event variant (incl. stale attempts and both 6-digit branches).
 
-mod property_gen;
-mod property_oracle;
-
-use property_gen::*;
-use property_oracle::*;
+#[path = "property/mod.rs"]
+mod support;
+use support::*;
 
 use ente_feature_auth::{
     Attempt, AuthEffect, AuthEvent, AuthState, EngineAuthState, FlowPurpose, FormSnapshot, IdleResend, PasskeyPhase,
@@ -153,7 +151,7 @@ fn stored_attempt_must_match_the_sent_command() {
     };
     let event = AuthEvent::SubmitCode { is_six_digits: true };
     let post = AuthState::Busy {
-        attempt: 8,
+        attempt: 7,
         return_to: Box::new(FormSnapshot::EmailCode {
             email: "user@example.com".into(),
             purpose: FlowPurpose::Login,
@@ -162,7 +160,7 @@ fn stored_attempt_must_match_the_sent_command() {
         }),
     };
     let fx = vec![
-        AuthEffect::SendCode { attempt: 7 },
+        AuthEffect::SendCode { attempt: 8 },
         AuthEffect::ClearSecrets,
         AuthEffect::Redraw,
     ];
@@ -271,4 +269,80 @@ fn recovered_session_never_flashes_login() {
         AuthState::SignedIn(SignedInSession { resumed: true, .. })
     ));
     assert!(!fx.contains(&AuthEffect::Focus(ente_feature_auth::Field::Email)));
+}
+
+#[test]
+#[should_panic(expected = "secret command must precede ClearSecrets")]
+fn oracle_rejects_password_cleared_before_send() {
+    let pre = AuthState::Password {
+        email: "user@example.com".into(),
+    };
+    let post = AuthState::Busy {
+        attempt: 7,
+        return_to: Box::new(FormSnapshot::Password {
+            email: "user@example.com".into(),
+        }),
+    };
+    check_invariants(
+        &pre,
+        &AuthEvent::SubmitPassword { non_empty: true },
+        &post,
+        &[
+            AuthEffect::ClearSecrets,
+            AuthEffect::SendPassword { attempt: 7 },
+            AuthEffect::Redraw,
+        ],
+        &[7],
+    );
+}
+
+#[test]
+#[should_panic(expected = "logout progress requires engine completion")]
+fn oracle_rejects_logout_exit_on_form_input() {
+    check_invariants(
+        &AuthState::SigningOutInProgress,
+        &AuthEvent::EditEmail("user@example.com".into()),
+        &AuthState::Email(ente_feature_auth::EmailField::empty()),
+        &[AuthEffect::Redraw],
+        &[],
+    );
+}
+
+#[test]
+#[should_panic(expected = "OpenBrowser for unknown url")]
+fn oracle_rejects_old_browser_url_for_new_challenge() {
+    let (pre, issued, _) = drive_to_checking_queued();
+    let AuthState::PasskeyWaiting {
+        phase: PasskeyPhase::Checking { attempt, .. },
+        ..
+    } = &pre
+    else {
+        panic!("not checking")
+    };
+    let options = SecondFactorOptions {
+        email: "user@example.com".into(),
+        purpose: FlowPurpose::Login,
+        factors: SecondFactorMethods::PasskeyOnly {
+            url: "https://accounts.ente.io/passkeys/verify?s=new".into(),
+        },
+    };
+    check_invariants(
+        &pre,
+        &AuthEvent::EngineAuthChanged {
+            attempt: Some(*attempt),
+            state: EngineAuthState::SecondFactor(options.clone()),
+        },
+        &AuthState::PasskeyWaiting {
+            prior: options,
+            phase: PasskeyPhase::Waiting,
+        },
+        &[
+            AuthEffect::ClearSecrets,
+            AuthEffect::OpenBrowser {
+                url: "https://accounts.ente.io/passkeys/verify?s=b".into(),
+            },
+            AuthEffect::Redraw,
+        ],
+        &issued,
+    );
 }

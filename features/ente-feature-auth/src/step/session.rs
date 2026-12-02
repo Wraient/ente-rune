@@ -6,7 +6,6 @@
 
 use crate::error::AuthErrorKind;
 use crate::machine::{AuthEffect, AuthEvent, AuthState, EmailField, EngineAuthState, Field, SignedInSession};
-use crate::step::resumed_signed_in;
 
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub(super) fn signed_in(session: SignedInSession, event: &AuthEvent) -> (AuthState, Vec<AuthEffect>) {
@@ -210,10 +209,6 @@ pub(super) fn sign_out_failed(event: &AuthEvent) -> (AuthState, Vec<AuthEffect>)
 pub(super) fn boot_failed(error: &crate::error::AuthError, event: &AuthEvent) -> (AuthState, Vec<AuthEffect>) {
     match event {
         AuthEvent::Restart => (AuthState::Booting, vec![AuthEffect::RestartEngine, AuthEffect::Redraw]),
-        AuthEvent::EngineAuthChanged {
-            attempt: None,
-            state: EngineAuthState::SignedIn { user_id, resumed: true },
-        } => resumed_signed_in(*user_id, false),
         AuthEvent::EngineAuthChanged { .. }
         | AuthEvent::EngineResendSent { .. }
         | AuthEvent::EnginePasskeyPending { .. }

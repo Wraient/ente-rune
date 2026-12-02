@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-mod common;
+use crate::common;
 
 use common::{both_opts, has, has_send, passkey_only_opts, run, totp_opts};
 use ente_feature_auth::{
@@ -24,7 +24,14 @@ fn totp_submit_sends_code() {
                 e,
                 AuthEffect::SendCode { attempt: a } if *a == attempt
             )));
-            assert!(has(&fx, &AuthEffect::ClearSecrets));
+            assert_eq!(
+                fx,
+                [
+                    AuthEffect::SendCode { attempt },
+                    AuthEffect::ClearSecrets,
+                    AuthEffect::Redraw
+                ]
+            );
         }
         other => panic!("expected Busy, got {other:?}"),
     }
@@ -56,11 +63,16 @@ fn open_passkey_enters_waiting_with_browser() {
             phase: PasskeyPhase::Waiting,
         }
     );
-    assert!(fx.iter().any(|e| matches!(
-        e,
-        AuthEffect::OpenBrowser { url }
-        if url == "https://accounts.ente.io/passkeys/verify?s=x"
-    )));
+    assert_eq!(
+        fx,
+        [
+            AuthEffect::OpenBrowser {
+                url: "https://accounts.ente.io/passkeys/verify?s=x".into()
+            },
+            AuthEffect::ClearSecrets,
+            AuthEffect::Redraw
+        ]
+    );
 }
 
 #[test]
@@ -382,7 +394,17 @@ fn submit_recovery_sends() {
                 AuthEffect::SendRecovery { attempt: a, kind: RecoveryKind::Account }
                 if *a == attempt
             )));
-            assert!(has(&fx, &AuthEffect::ClearSecrets));
+            assert_eq!(
+                fx,
+                [
+                    AuthEffect::SendRecovery {
+                        attempt,
+                        kind: RecoveryKind::Account
+                    },
+                    AuthEffect::ClearSecrets,
+                    AuthEffect::Redraw
+                ]
+            );
         }
         other => panic!("expected Busy, got {other:?}"),
     }
@@ -445,7 +467,10 @@ fn recovery_back_restores_each_origin() {
             None,
         ),
         (
-            RecoveryOrigin::PasskeyWaiting(both_opts()),
+            RecoveryOrigin::PasskeyWaiting {
+                prior: both_opts(),
+                phase: ente_feature_auth::PasskeyIdlePhase::Waiting,
+            },
             AuthState::PasskeyWaiting {
                 prior: both_opts(),
                 phase: PasskeyPhase::Waiting,
@@ -525,4 +550,54 @@ fn resumed_sign_in_wins_over_recovery() {
     );
     assert!(matches!(next, AuthState::SignedIn(_)));
     assert!(has(&fx, &AuthEffect::ClearSecrets));
+}
+
+#[test]
+fn stalled_passkey_recovery_restores_stalled_on_back_and_retry() {
+    let (checking, poll) = checking(false);
+    let (stalled, _) = run(checking, AuthEvent::EnginePasskeyPending { attempt: poll });
+    assert!(matches!(
+        stalled,
+        AuthState::PasskeyWaiting {
+            phase: PasskeyPhase::Stalled,
+            ..
+        }
+    ));
+    let (busy, _) = run(stalled.clone(), AuthEvent::RecoverTwoFactor(TwoFactorKind::Passkey));
+    let attempt = match busy {
+        AuthState::Busy { attempt, .. } => attempt,
+        _ => panic!("not busy"),
+    };
+    let (recovery, _) = run(
+        busy.clone(),
+        AuthEvent::EngineTwoFactorRecoveryReady {
+            attempt,
+            kind: TwoFactorKind::Passkey,
+        },
+    );
+    assert_eq!(run(recovery, AuthEvent::Back).0, stalled);
+    let (failed, _) = run(
+        busy,
+        AuthEvent::EngineError {
+            attempt: Some(attempt),
+            error: AuthError::new(AuthErrorKind::NetworkUnavailable),
+        },
+    );
+    assert_eq!(run(failed, AuthEvent::Retry).0, stalled);
+}
+
+#[test]
+fn direct_deep_link_sends_before_clearing() {
+    let (next, fx) = run(waiting(), AuthEvent::PasskeyDeepLinkArrived);
+    let AuthState::Busy { attempt, .. } = next else {
+        panic!("not busy")
+    };
+    assert_eq!(
+        fx,
+        [
+            AuthEffect::SendPasskeyDeepLink { attempt },
+            AuthEffect::ClearSecrets,
+            AuthEffect::Redraw
+        ]
+    );
 }

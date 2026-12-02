@@ -36,14 +36,6 @@ impl Secret {
     }
 }
 
-impl Clone for Secret {
-    fn clone(&self) -> Self {
-        // reason: shell buffers are occasionally moved across redraws; the duplicate is
-        // still zeroized on drop, and `Debug` never prints either copy.
-        Self::new(self.expose().into())
-    }
-}
-
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[REDACTED]")

@@ -1,14 +1,10 @@
 //! Shared fixtures for the auth transition tests (unit behaviour, no I/O).
 
 #![forbid(unsafe_code)]
-// Each test binary uses only its subset of these fixtures, and cargo also compiles
-// this file as its own (empty) target.
-// reason: shared test fixtures with per-binary subsets
-#![allow(dead_code)]
 
 use ente_feature_auth::{
-    AuthEffect, AuthEvent, AuthState, EmailField, EngineAuthState, FlowPurpose, FormSnapshot, SecondFactorMethods,
-    SecondFactorOptions, SignedInSession,
+    AuthEffect, AuthEvent, AuthState, EmailField, FlowPurpose, FormSnapshot, SecondFactorMethods, SecondFactorOptions,
+    SignedInSession,
 };
 
 pub fn run(mut state: AuthState, event: AuthEvent) -> (AuthState, Vec<AuthEffect>) {
@@ -83,12 +79,5 @@ pub fn signed_in_session_with_storage() -> SignedInSession {
         user_id: 7,
         resumed: true,
         storage: Some(ente_sync::CredentialStorage::Keyring),
-    }
-}
-
-pub fn resumed_engine() -> EngineAuthState {
-    EngineAuthState::SignedIn {
-        user_id: 7,
-        resumed: true,
     }
 }

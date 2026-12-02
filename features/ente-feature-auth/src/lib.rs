@@ -20,8 +20,8 @@ pub mod step;
 pub use error::{AuthError, AuthErrorKind};
 pub use machine::{
     Attempt, AuthEffect, AuthEvent, AuthState, EmailField, EmailValidity, EngineAuthState, Field, FlowPurpose,
-    FormSnapshot, IdleResend, PasskeyPhase, RecoveryKind, RecoveryOrigin, ResendPhase, SecondFactorMethods,
-    SecondFactorOptions, SignedInSession, TwoFactorKind, email_validity, next_attempt,
+    FormSnapshot, IdleResend, PasskeyIdlePhase, PasskeyPhase, RecoveryKind, RecoveryOrigin, ResendPhase,
+    SecondFactorMethods, SecondFactorOptions, SignedInSession, TwoFactorKind, email_validity, next_attempt,
 };
 pub use secret::Secret;
 pub use step::step;

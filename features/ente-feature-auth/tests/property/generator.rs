@@ -2,10 +2,6 @@
 
 //! Deterministic generators for the auth property walks (review-checklist 18-20).
 //!
-//! Each walk binary uses only its subset of these helpers, and cargo also compiles
-//! this file as its own (empty) target.
-// reason: shared property-test generators with per-binary subsets
-#[allow(dead_code)]
 use ente_feature_auth::{
     Attempt, AuthError, AuthErrorKind, AuthEvent, AuthState, EngineAuthState, FlowPurpose, PasskeyPhase, ResendPhase,
     SecondFactorMethods, SecondFactorOptions, TwoFactorKind,
@@ -69,7 +65,14 @@ pub fn engine_state(rng: &mut Rng, email: &str) -> EngineAuthState {
             },
         },
         2 => EngineAuthState::Password { email: email.into() },
-        3 => EngineAuthState::SecondFactor(email_opts(rng, FlowPurpose::Login)),
+        3 => {
+            let purpose = if rng.below(2) == 0 {
+                FlowPurpose::Login
+            } else {
+                FlowPurpose::AccountRecovery
+            };
+            EngineAuthState::SecondFactor(email_opts(rng, purpose))
+        }
         4 => EngineAuthState::AccountRecoveryReady { email: email.into() },
         5 => EngineAuthState::SignedIn {
             user_id: 7,
@@ -125,10 +128,40 @@ pub fn answer_for(rng: &mut Rng, state: &AuthState) -> Option<Attempt> {
 pub fn random_event(rng: &mut Rng, state: &AuthState, shell_timer: Option<Attempt>) -> AuthEvent {
     let email: String = (*rng.pick(&EMAILS)).into();
     match rng.below(26) {
-        0 => AuthEvent::EngineAuthChanged {
-            attempt: answer_for(rng, state),
-            state: engine_state(rng, &email),
-        },
+        0 => {
+            if rng.below(4) == 0 {
+                AuthEvent::EngineAuthChanged {
+                    attempt: None,
+                    state: EngineAuthState::SignedIn {
+                        user_id: 7,
+                        resumed: true,
+                    },
+                }
+            } else {
+                let mut answer = engine_state(rng, &email);
+                if let EngineAuthState::SecondFactor(opts) = &mut answer {
+                    let snapshot = match state {
+                        AuthState::Busy { return_to, .. } => Some(&**return_to),
+                        _ => None,
+                    };
+                    if let Some(
+                        ente_feature_auth::FormSnapshot::EmailCode { purpose, .. }
+                        | ente_feature_auth::FormSnapshot::SecondFactor(SecondFactorOptions { purpose, .. })
+                        | ente_feature_auth::FormSnapshot::PasskeyWaiting {
+                            prior: SecondFactorOptions { purpose, .. },
+                            ..
+                        },
+                    ) = snapshot
+                    {
+                        opts.purpose = *purpose;
+                    }
+                }
+                AuthEvent::EngineAuthChanged {
+                    attempt: answer_for(rng, state),
+                    state: answer,
+                }
+            }
+        }
         1 => AuthEvent::EngineResendSent {
             attempt: answer_for(rng, state).unwrap_or(999),
         },

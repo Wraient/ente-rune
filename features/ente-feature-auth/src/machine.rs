@@ -1,8 +1,7 @@
 //! S3 auth machine types (`docs/design/auth.md` §3).
 //!
 //! Every async completion carries the [`Attempt`] it answers; a stale completion
-//! (`attempt` not equal to the expected one) changes nothing. The UI shell owns the
-//! counter behind [`next_attempt`]; attempts start at 1 and 0 is never issued.
+//! (`attempt` not equal to the expected one) changes nothing. A crate-global static counter mints attempts in `step`; attempts start at 1 and 0 is never issued.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,12 +14,12 @@ pub type Attempt = u64;
 
 static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
 
-/// Allocates a fresh [`Attempt`]. Strictly monotonic and never reused — even across
+/// Allocates a fresh [`Attempt`]. Increasing until u64 wrap (then nonzero IDs may repeat), including across
 /// `Retry`, `ResendCode`, `CheckPasskeyStatus`, and dequeued deep-link completions
 /// (`docs/design/auth.md` §3.2).
 pub fn next_attempt() -> Attempt {
     // reason: 0 is never issued; skipping it on the (impossible in practice) wrap keeps
-    // monotonicity without a branch the caller must remember.
+    // the nonzero invariant; wrapping cannot preserve monotonicity.
     loop {
         let attempt = NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed);
         if attempt != 0 {
@@ -232,12 +231,23 @@ pub enum PasskeyPhase {
     Stalled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasskeyIdlePhase {
+    Waiting,
+    Stalled,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecoveryOrigin {
     Email(EmailField),
-    Password { email: String },
+    Password {
+        email: String,
+    },
     SecondFactor(SecondFactorOptions),
-    PasskeyWaiting(SecondFactorOptions),
+    PasskeyWaiting {
+        prior: SecondFactorOptions,
+        phase: PasskeyIdlePhase,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

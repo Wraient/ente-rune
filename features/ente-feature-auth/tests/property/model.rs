@@ -3,10 +3,6 @@
 //! Shared model helpers for the auth property oracle: attempt bookkeeping,
 //! timer tracking, and the command a transition may send.
 //!
-//! Each test binary uses only its subset of these helpers, and cargo also compiles
-//! this file as its own (empty) target.
-// reason: shared property-test model with per-binary subsets
-#[allow(dead_code)]
 use ente_feature_auth::{
     Attempt, AuthEffect, AuthErrorKind, AuthEvent, AuthState, EngineAuthState, FormSnapshot, IdleResend, PasskeyPhase,
     RecoveryOrigin, ResendPhase, SecondFactorMethods, SecondFactorOptions, TwoFactorKind,
@@ -112,7 +108,7 @@ pub fn passkey_urls_in_snapshot(snapshot: &FormSnapshot, out: &mut Vec<String>) 
         FormSnapshot::SecondFactor(o) => push(o),
         FormSnapshot::PasskeyWaiting { prior, .. } => push(prior),
         FormSnapshot::Recovery {
-            origin: RecoveryOrigin::SecondFactor(o) | RecoveryOrigin::PasskeyWaiting(o),
+            origin: RecoveryOrigin::SecondFactor(o) | RecoveryOrigin::PasskeyWaiting { prior: o, .. },
             ..
         } => push(o),
         FormSnapshot::Recovery { .. } => {}
@@ -130,12 +126,12 @@ pub fn passkey_urls_in_state(state: &AuthState) -> Vec<String> {
             passkey_urls_in_snapshot(return_to, &mut out);
         }
         AuthState::Recovery {
-            origin: RecoveryOrigin::SecondFactor(o) | RecoveryOrigin::PasskeyWaiting(o),
+            origin: RecoveryOrigin::SecondFactor(o) | RecoveryOrigin::PasskeyWaiting { prior: o, .. },
             ..
         } => push(o),
         AuthState::RecoveryHelp { return_to, .. } => {
             if let FormSnapshot::Recovery {
-                origin: RecoveryOrigin::SecondFactor(o) | RecoveryOrigin::PasskeyWaiting(o),
+                origin: RecoveryOrigin::SecondFactor(o) | RecoveryOrigin::PasskeyWaiting { prior: o, .. },
                 ..
             } = return_to.as_ref()
             {

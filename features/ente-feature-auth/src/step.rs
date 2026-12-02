@@ -5,13 +5,9 @@
 //! no effects, not even `Redraw`, so idle stays at zero frames). Stale completions fall
 //! through their guarded arms into those no-op arms.
 
-#[path = "step/busy.rs"]
 mod busy;
-#[path = "step/login.rs"]
 mod login;
-#[path = "step/second.rs"]
 mod second;
-#[path = "step/session.rs"]
 mod session;
 
 use crate::error::{AuthError, AuthErrorKind};
@@ -32,7 +28,8 @@ pub(super) const fn bumps_wrong(kind: AuthErrorKind) -> bool {
 /// Transition the machine and return the shell effects. See `docs/design/auth.md` §3.1.
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub fn step(state: &mut AuthState, event: AuthEvent) -> Vec<AuthEffect> {
-    let (next, fx) = match (&*state, event) {
+    let deep_link = matches!(event, AuthEvent::PasskeyDeepLinkArrived);
+    let (next, mut fx) = match (&*state, event) {
         (AuthState::Booting, event) => login::booting(event),
         (AuthState::Email(field), event) => login::email(field, event),
         (
@@ -57,6 +54,9 @@ pub fn step(state: &mut AuthState, event: AuthEvent) -> Vec<AuthEffect> {
         (AuthState::SignOutFailed, event) => session::sign_out_failed(&event),
         (AuthState::BootFailed { error }, event) => session::boot_failed(error, &event),
     };
+    if deep_link && fx.is_empty() {
+        fx.push(AuthEffect::ClearSecrets);
+    }
     *state = next;
     fx
 }
@@ -137,10 +137,15 @@ pub(super) fn restore(snapshot: &FormSnapshot) -> (AuthState, Option<Field>) {
             AuthState::SecondFactor(opts.clone()),
             opts.factors.accepts_code().then_some(Field::Code),
         ),
-        FormSnapshot::PasskeyWaiting { prior, .. } => (
+        FormSnapshot::PasskeyWaiting { prior, phase } => (
             AuthState::PasskeyWaiting {
                 prior: prior.clone(),
-                phase: crate::machine::PasskeyPhase::Waiting,
+                phase: match phase {
+                    crate::machine::PasskeyPhase::Stalled => crate::machine::PasskeyPhase::Stalled,
+                    crate::machine::PasskeyPhase::Waiting | crate::machine::PasskeyPhase::Checking { .. } => {
+                        crate::machine::PasskeyPhase::Waiting
+                    }
+                },
             },
             None,
         ),
@@ -232,6 +237,7 @@ pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthSt
                 AuthState::SecondFactor(opts.clone())
             }
         }
+        // Official recover.tsx:37-59 also admits direct recovery via OTT verification.
         Engine::AccountRecoveryReady { email } => {
             fx.push(AuthEffect::Focus(Field::RecoveryKey));
             AuthState::Recovery {
@@ -273,7 +279,7 @@ fn snapshot_is_login(from: &FormSnapshot) -> bool {
             crate::machine::RecoveryKind::TwoFactor(_) => match origin {
                 crate::machine::RecoveryOrigin::Email(_) => true,
                 crate::machine::RecoveryOrigin::SecondFactor(opts)
-                | crate::machine::RecoveryOrigin::PasskeyWaiting(opts) => {
+                | crate::machine::RecoveryOrigin::PasskeyWaiting { prior: opts, .. } => {
                     matches!(opts.purpose, FlowPurpose::Login)
                 }
                 // reason: two-factor recovery never starts at the password screen.
@@ -312,7 +318,15 @@ pub(super) fn two_factor_origin(from: &FormSnapshot) -> crate::machine::Recovery
         FormSnapshot::EmailCode { email, .. } => Origin::Email(crate::machine::EmailField::unchecked(email.clone())),
         FormSnapshot::Password { email } => Origin::Password { email: email.clone() },
         FormSnapshot::SecondFactor(opts) => Origin::SecondFactor(opts.clone()),
-        FormSnapshot::PasskeyWaiting { prior, .. } => Origin::PasskeyWaiting(prior.clone()),
+        FormSnapshot::PasskeyWaiting { prior, phase } => Origin::PasskeyWaiting {
+            prior: prior.clone(),
+            phase: match phase {
+                crate::machine::PasskeyPhase::Stalled => crate::machine::PasskeyIdlePhase::Stalled,
+                crate::machine::PasskeyPhase::Waiting | crate::machine::PasskeyPhase::Checking { .. } => {
+                    crate::machine::PasskeyIdlePhase::Waiting
+                }
+            },
+        },
         FormSnapshot::Recovery { origin, .. } => origin.clone(),
     }
 }

@@ -124,7 +124,7 @@ defaults to `https://api.ente.io` at `crates/ente-sync/src/lib.rs:44` while upst
 `vendor/ente/core/src/urls.rs:1`; `AccountsClientConfig::with_origin` passes it in, and
 every vault record is per-endpoint scoped at `session.rs:87-103,251-255,346-351`).
 
-## 2. Headless side (already exists + deltas; item 2 landed in this PR, the rest move to the wiring PR)
+## 2. Headless side (already exists + deltas; item 2 is split into the independent sync ordering PR, the rest move to the wiring PR)
 
 Engine API: `crates/ente-sync/src/lib.rs:53-132` (`Command`, `Event`,
 `CredentialStorage`); runner: `crates/ente-sync/src/runner.rs`; vault:
@@ -151,7 +151,7 @@ Already implemented invariants:
   `Debug` (`vendor/ente/accounts/src/types.rs:70-97`,
   `vendor/ente/accounts/src/models.rs:76-99,134-142,309-316,346-354,394-402`).
 
-Engine changes required (identified against current `runner.rs`/`lib.rs`; item 2 landed in this PR, the rest move to the wiring PR — see §7 status):
+Engine changes required (identified against current `runner.rs`/`lib.rs`; item 2 is split into the independent sync ordering PR, the rest move to the wiring PR — see §7 status):
 1. **Attempt correlation on every auth command and result** (review-checklist 8, wiring PR):
    current `Command` auth variants and `Event::AuthChanged` / `Event::Error` carry no
    `attempt` ID (`lib.rs:54-62,84-122`). The wiring PR adds `attempt: u64` to every auth `Command`
@@ -164,17 +164,12 @@ Engine changes required (identified against current `runner.rs`/`lib.rs`; item 2
    `Failed`/`Busy` state. On save failure (`runner.rs:341-344`), it emits
    `Event::Error { attempt: Some(a), operation: "save session", code: SaveSessionFailed, .. }`
    alone (keeping internal `self.auth = SignedOut` without a duplicate `AuthChanged(SignedOut)`).
-2. **`Event::SessionStorage` ordering & resume** (landed in this PR):
-   `runner.rs` pushed `Event::SessionStorage(storage)` **before** `Event::AuthChanged(SignedIn)`,
-   and `resume()` pushed no `SessionStorage` at all — so the boot-screen UI dropped the
-   storage report and every resumed session stayed `storage: None`. Now `runner.rs` pushes
-   `Event::SessionStorage(storage)` **after** `Event::AuthChanged(SignedIn { .. })` on login,
-   and `Vault::load_with_backend` returns the durable backend (`Keyring | PlaintextFile`)
-   so `resume()` also emits `Event::SessionStorage(storage)` right after
-   `AuthChanged(SignedIn { resumed: true })` (`runner_tests::resume_reports_storage_after_sign_in`,
-   `session_tests::load_with_backend_reports_the_winning_backend`).
-   Because ordering is enforced in `runner.rs`, pre-`SignedIn` UI states require no pending
-   `SessionStorage` buffer and explicitly ignore any out-of-order `SessionStorage` (§3.1.1).
+2. **`Event::SessionStorage` ordering & resume** (independent sync ordering PR):
+   The independent sync PR emits `SessionStorage` after `AuthChanged(SignedIn)` on
+   login and reports the loaded backend on resume. Its pure login event helper and
+   resume integration tests pin both producer paths. The wiring PR requires that fix;
+   this feature-only machine does not change the engine.
+   Pre-`SignedIn` UI states explicitly ignore out-of-order storage reports (§3.1.1).
 3. **Recovery + Passkey + Resend commands** (wiring PR): `LoginFlow::state` (`login.rs:33`) is private
    and has no getter for `AuthResponse`, `two_factor_session_id`, or `kek`. Rather than
    patching vendored `vendor/ente/accounts/src/login.rs` (`VENDOR.md:19`), the wiring PR maintains
@@ -282,11 +277,14 @@ pub enum PasskeyPhase {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PasskeyIdlePhase { Waiting, Stalled }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecoveryOrigin {
     Email(EmailField),
     Password { email: String },
     SecondFactor(SecondFactorOptions),
-    PasskeyWaiting(SecondFactorOptions),
+    PasskeyWaiting { prior: SecondFactorOptions, phase: PasskeyIdlePhase },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -503,7 +501,7 @@ instead of signing the wrong session in.
 | `SigningOutInProgress` | `EngineAuthChanged { attempt: None, state: SignOutFailed }` | `SignOutFailed` | `Redraw` |
 | `SignOutFailed` | `ConfirmSignOut` or `Retry` | `SigningOutInProgress` | `SendLogout`, `Redraw` |
 | `BootFailed { error }` | `Restart` | `Booting` | `RestartEngine`, `Redraw` |
-| `BootFailed { error }` | `EngineAuthChanged { attempt: None, state: SignedIn { user_id, resumed: true } }` | `SignedIn(SignedInSession { user_id, resumed: true, storage: None })` (resumed wins) | `ClearSecrets`, `Redraw` |
+| `BootFailed { error }` | `EngineAuthChanged { attempt: None, state: SignedIn { user_id, resumed: true } }` | unchanged (dead worker cannot resume) | none |
 | any pre-`SignedIn` state (`Booting`, `Email`, `EmailCode`, `Password`, `SecondFactor`, `PasskeyWaiting`, `Recovery`, `RecoveryHelp`, `Busy`, `Failed`) | `EngineAuthChanged { attempt: None, state: SignedIn { user_id, resumed: true } }` | `SignedIn(SignedInSession { user_id, resumed: true, storage: None })` (resumed wins) | `ClearSecrets`, `DisarmResendCooldown` (if leaving `EmailCode` or a `Busy`/`Failed` holding `EmailCode`), `Redraw` |
 
 Constructor invariants (checked by property test, §6.c): `Busy.return_to`,
@@ -536,11 +534,11 @@ never appear in a row's ignored list.
 | `SigningOutConfirm` | `ConfirmSignOut`, `CancelSignOut`, `Back`, `SessionStorage` (when `storage.is_none()`), `EngineAuthChanged` (`attempt: None`, `SignedOut`) | Duplicate `SessionStorage`, `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `PasskeyDeepLinkArrived`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Retry`, `Restart`, `RequestSignOut` |
 | `SigningOutInProgress` | `EngineAuthChanged` (`attempt: None`, `SignedOut` or `SignOutFailed`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError` (e.g. non-fatal `"revoke session"`, `runner.rs:545`), `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `PasskeyDeepLinkArrived`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `Restart`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut` |
 | `SignOutFailed` | `ConfirmSignOut`, `Retry` | `EngineAuthChanged`, `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `PasskeyDeepLinkArrived`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Restart`, `RequestSignOut`, `CancelSignOut` |
-| `BootFailed` | `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `PasskeyDeepLinkArrived`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut` |
+| `BootFailed` | `Restart` | `EngineAuthChanged` (all), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `PasskeyDeepLinkArrived`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut` |
 
 ### 3.2 Attempt discipline
 
-- The UI owns a strictly monotonic `next_attempt: u64` starting at `1`. **Every** `Send*`
+- A crate-global atomic `next_attempt: u64` mints IDs in `step`, starting at `1` (increasing until u64 wrap; zero skipped, IDs may then repeat). **Every** `Send*`
   command that triggers server/engine work (`SendLoginStart`, `SendPassword`, `SendCode`,
   `SendResend`, `SendPollPasskey`, `SendPasskeyDeepLink`, `SendStartAccountRecovery`,
   `SendStartTwoFactorRecovery`, `SendRecovery`) allocates a fresh `Attempt > 0` —
@@ -603,7 +601,7 @@ copy, `is_retryable()`):
 | `SignupIncomplete` (`:59`) | `"Account setup incomplete. Create account to finish setup."` (`LoginContents.tsx:90`) + signup link | yes (edit email / open web signup) | `Failed` → `Email(typed)` |
 | `InsufficientMemory` (`:38`) | `"Failed to derive key (insufficient memory)"` (`verify-master-password.ts:50`) | yes | `Failed` → `return_to` |
 | `Http` transport (`:8`) | `"Couldn't connect. Check your connection and try again."` | yes | `Failed` → `return_to` |
-| `MissingKeyAttributes`, `InvalidKeyAttributes`, `Protocol`, `Decode`, `Serialization`, `Crypto`, `Srp`, `MissingField`, `InvalidInput`, `SessionIdsUnsupported`, unexpected API status | `"Something went wrong. Please try again."` (detail logged without secrets) | yes | `Failed` → `return_to` (user may `Retry` or `Restart`) |
+| `MissingKeyAttributes`, `InvalidKeyAttributes`, `Protocol`, `Decode`, `Serialization`, `Crypto`, `Srp`, `MissingField`, `InvalidInput`, `SessionIdsUnsupported`, unexpected API status | `"Something went wrong, please try again"` (detail logged without secrets) | yes | `Failed` → `return_to` (user may `Retry` or `Restart`) |
 | Save session failure (`runner.rs:341-344`) | `"Could not save the session. Nothing was kept; please try again."` | no (restart-only) | `Failed` → `Email(empty)` |
 | Fatal engine failure (the worker exited — vault/replica open at boot via `Vault::new` `?` at `runner.rs:80-84`, `Store::open` `?` at `runner.rs:143-144`, `resume()` `?` at `runner.rs:93`, or any later `runner.command(command).await?` at `runner.rs:124` — reported as `Event::Error { operation: Engine }` before the thread ends at `lib.rs:337-356`) | `"The background engine isn't running. Restart the app to try again."` | no (terminal: restart-only) | `BootFailed` from any state (only `Restart` → `Booting` + `RestartEngine`) |
 
@@ -778,14 +776,12 @@ and `Disarm` whenever an answer drops an armed cooldown even onto another email-
 `Password` answers fail closed into `Failed(Transient)` except where the flow purpose
 is login (account recovery always rejects; §3.1), and
 `Focus(...)` targets are pinned down (§3.1 intro). Of the headless `crates/ente-sync` changes
-listed in step 1 below, the `SessionStorage` ordering landed here (`runner.rs` emits
-`SessionStorage` after `AuthChanged(SignedIn)` on login, `Vault::load_with_backend` feeds
-resume's report); the attempt echo on `Command`/`Event` and the auth-session runner over
+listed in step 1 below, the `SessionStorage` ordering is split into an independent sync PR; the attempt echo on `Command`/`Event` and the auth-session runner over
 `ente_accounts` pub APIs move to the wiring PR (PR-3), whose shell maps engine events onto this
 machine's attempt-carrying `AuthEvent`s; the machine already consumes them. No `Event`/`Command`
 shapes changed, so `ente-feature-gallery` keeps compiling.
 
-1. **Engine auth & correlation (`crates/ente-sync`, wiring PR — was step PR-1, see §7 status; `SessionStorage` ordering already landed here)**:
+1. **Engine auth & correlation (`crates/ente-sync`, wiring PR — was step PR-1, see §7 status; `SessionStorage` ordering split into an independent PR)**:
    - Add `attempt: u64` to auth `Command`s and `attempt: Option<u64>` + typed
      `AuthErrorCode` to `Event::AuthChanged` / `Event::Error` (no trailing `Busy` or
      `AuthChanged(previous)` on error; single terminal event on save fail).
@@ -861,3 +857,20 @@ shapes changed, so `ente-feature-gallery` keeps compiling.
   the final tree. Headless `crates/ente-sync` citations (`lib.rs`, `runner.rs`, `session.rs`,
   `auth.rs`) and `vendor/ente/accounts/src/*` (`login.rs`, `error.rs`, `lifecycle.rs`,
   `client.rs`, `models.rs`, `types.rs`, `security.rs`) were read directly in this session.
+
+### Review clarifications (2026-12-02)
+
+- Official reference rev `82415edd33928745d9b0ac1b2eccbe6755d7ee7d`:
+  `web/packages/accounts/pages/credentials.tsx:321-323,373` exposes password recovery,
+  but `web/packages/accounts/pages/recover.tsx:37-59` also accepts direct recovery,
+  sends OTT when needed and redirects through verification. Therefore a correlated
+  `AccountRecoveryReady` remains accepted from non-password snapshots; the engine
+  owns the verified recovery context, and the UI does not infer it from the form.
+- `AuthError::Transient` uses `generic_error_retry` verbatim from
+  `web/packages/base/locales/en-US/translation.json:33` at that rev.
+- `Secret` is move-only. The wiring PR owns zeroization of un-zeroized copies in
+  text-field buffers before `Secret::new`, as well as clearing those buffers.
+- Ignored `PasskeyDeepLinkArrived` keeps the state and emits only `ClearSecrets`,
+  with no redraw. Accepted queued links retain their buffer until consumed.
+- Recovery snapshots preserve idle `Stalled` versus `Waiting`; an in-flight poll
+  is never restored. `RecoveryOrigin::PasskeyWaiting` carries `PasskeyIdlePhase`.

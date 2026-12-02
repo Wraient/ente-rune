@@ -90,4 +90,19 @@ line in the same PR that fixes it: the list only grows from real escapes.
     delete archived model sessions; discover system config/MDM as well as project
     config before claiming isolated context. *(#25)*
 
-30. **Every event producer owns ordering tests.** When login and resume publish the same events, does each path verify order through the pure helper or real fixture path it actually executes? Revert each ordering fix and require its own test to fail. *(#26)*
+## Auth review escapes (#26)
+
+- Does every secret-consuming command precede the first `ClearSecrets`, verified by
+  both exact effect sequences and the independent oracle? Do ignored OS handoffs
+  clear their shell buffers without redraw, and browser navigation clear unused input?
+- Are documented terminal states terminal even for late untagged lifecycle answers?
+  Does logout progress exit only on the engine's completion/failure or fatal exit?
+- Does recovery restore the actual prior idle phase after pending work, on both Back
+  and retry, without reviving an in-flight operation?
+- Do generators cover recovery-purpose second factors and untagged resume during
+  outstanding work? Do oracle tests use a previously issued older attempt, distinct
+  old/new challenge URLs, and restart with an actually armed cooldown?
+- Are shared test modules outside implicit Cargo targets, compiled only once, with
+  no unused helper suppressions? Are secret buffers move-only and copy provenance explicit?
+- Is event ordering verified on each producer path (login and resume), using the
+  same pure ordering function the production path executes, without live credentials?

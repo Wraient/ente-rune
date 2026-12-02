@@ -2,15 +2,12 @@
 
 //! One test per §3.1 row for `Booting` / `Email` / `EmailCode` / `Password`.
 
+use crate::common::{has, has_send, run};
+
 use ente_feature_auth::{
     AuthEffect, AuthEvent, AuthState, EmailField, EngineAuthState, Field, FlowPurpose, FormSnapshot, IdleResend,
-    ResendPhase, SignedInSession, step,
+    ResendPhase, SignedInSession,
 };
-
-fn run(mut state: AuthState, event: AuthEvent) -> (AuthState, Vec<AuthEffect>) {
-    let fx = step(&mut state, event);
-    (state, fx)
-}
 
 fn email() -> AuthState {
     AuthState::Email(EmailField::unchecked("user@example.com".into()))
@@ -30,28 +27,6 @@ fn signed_in() -> EngineAuthState {
         user_id: 7,
         resumed: true,
     }
-}
-
-fn has(fx: &[AuthEffect], want: &AuthEffect) -> bool {
-    fx.contains(want)
-}
-
-fn has_send(fx: &[AuthEffect]) -> bool {
-    fx.iter().any(|e| {
-        matches!(
-            e,
-            AuthEffect::SendLoginStart { .. }
-                | AuthEffect::SendPassword { .. }
-                | AuthEffect::SendCode { .. }
-                | AuthEffect::SendResend { .. }
-                | AuthEffect::SendPollPasskey { .. }
-                | AuthEffect::SendPasskeyDeepLink { .. }
-                | AuthEffect::SendStartAccountRecovery { .. }
-                | AuthEffect::SendStartTwoFactorRecovery { .. }
-                | AuthEffect::SendRecovery { .. }
-                | AuthEffect::SendLogout
-        )
-    })
 }
 
 #[test]
@@ -170,7 +145,17 @@ fn submit_valid_email_starts_login() {
                 AuthEffect::SendLoginStart { attempt: a, email }
                 if *a == attempt && email == "user@example.com"
             )));
-            assert!(has(&fx, &AuthEffect::ClearSecrets));
+            assert_eq!(
+                fx,
+                [
+                    AuthEffect::SendLoginStart {
+                        attempt,
+                        email: "user@example.com".into()
+                    },
+                    AuthEffect::ClearSecrets,
+                    AuthEffect::Redraw
+                ]
+            );
         }
         other => panic!("expected Busy, got {other:?}"),
     }
@@ -279,7 +264,14 @@ fn submit_six_digit_code_preserves_cooldown() {
                 e,
                 AuthEffect::SendCode { attempt: a } if *a == attempt
             )));
-            assert!(has(&fx, &AuthEffect::ClearSecrets));
+            assert_eq!(
+                fx,
+                [
+                    AuthEffect::SendCode { attempt },
+                    AuthEffect::ClearSecrets,
+                    AuthEffect::Redraw
+                ]
+            );
         }
         other => panic!("expected Busy, got {other:?}"),
     }
@@ -446,7 +438,7 @@ fn email_code_back_preserves_email_and_disarms() {
 
 #[test]
 fn email_code_restart_clears_and_disarms() {
-    let (next, fx) = run(code(ResendPhase::Ready), AuthEvent::Restart);
+    let (next, fx) = run(code(ResendPhase::Cooldown { timer: 9 }), AuthEvent::Restart);
     assert_eq!(next, AuthState::Email(EmailField::empty()));
     assert!(has(&fx, &AuthEffect::DisarmResendCooldown));
 }
@@ -538,7 +530,14 @@ fn submit_password_sends() {
                 e,
                 AuthEffect::SendPassword { attempt: a } if *a == attempt
             )));
-            assert!(has(&fx, &AuthEffect::ClearSecrets));
+            assert_eq!(
+                fx,
+                [
+                    AuthEffect::SendPassword { attempt },
+                    AuthEffect::ClearSecrets,
+                    AuthEffect::Redraw
+                ]
+            );
         }
         other => panic!("expected Busy, got {other:?}"),
     }

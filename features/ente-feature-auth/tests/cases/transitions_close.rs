@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-mod common;
+use crate::common;
 
 use common::{both_opts, email_snapshot, has, run, signed_in_session, totp_opts};
 use ente_feature_auth::{
@@ -668,12 +668,12 @@ fn boot_failed_only_restarts() {
 }
 
 #[test]
-fn boot_failed_resumed_sign_in_still_wins() {
+fn boot_failed_ignores_late_resumed_sign_in() {
     let failed = AuthState::BootFailed {
         error: AuthError::new(AuthErrorKind::EngineFatal),
     };
-    let (next, _) = run(
-        failed,
+    let (next, fx) = run(
+        failed.clone(),
         AuthEvent::EngineAuthChanged {
             attempt: None,
             state: EngineAuthState::SignedIn {
@@ -682,5 +682,6 @@ fn boot_failed_resumed_sign_in_still_wins() {
             },
         },
     );
-    assert!(matches!(next, AuthState::SignedIn(_)));
+    assert_eq!(next, failed);
+    assert!(fx.is_empty());
 }

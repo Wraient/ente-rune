@@ -44,7 +44,11 @@ pub(super) fn second_factor(opts: &SecondFactorOptions, event: &AuthEvent) -> (A
                     prior: opts.clone(),
                     phase: PasskeyPhase::Waiting,
                 },
-                vec![AuthEffect::OpenBrowser { url }, AuthEffect::Redraw],
+                vec![
+                    AuthEffect::OpenBrowser { url },
+                    AuthEffect::ClearSecrets,
+                    AuthEffect::Redraw,
+                ],
             ),
             None => (here(), vec![]),
         },
@@ -124,7 +128,10 @@ pub(super) fn passkey_waiting(
     let snapshot = || {
         Box::new(FormSnapshot::PasskeyWaiting {
             prior: prior.clone(),
-            phase: PasskeyPhase::Waiting,
+            phase: match phase {
+                PasskeyPhase::Stalled => PasskeyPhase::Stalled,
+                PasskeyPhase::Waiting | PasskeyPhase::Checking { .. } => PasskeyPhase::Waiting,
+            },
         })
     };
     match event {
@@ -417,10 +424,13 @@ pub(super) fn recovery(
                     AuthState::SecondFactor(opts.clone()),
                     opts.factors.accepts_code().then_some(Field::Code),
                 ),
-                RecoveryOrigin::PasskeyWaiting(opts) => (
+                RecoveryOrigin::PasskeyWaiting { prior: opts, phase } => (
                     AuthState::PasskeyWaiting {
                         prior: opts.clone(),
-                        phase: PasskeyPhase::Waiting,
+                        phase: match phase {
+                            crate::machine::PasskeyIdlePhase::Waiting => PasskeyPhase::Waiting,
+                            crate::machine::PasskeyIdlePhase::Stalled => PasskeyPhase::Stalled,
+                        },
                     },
                     None,
                 ),

@@ -2,21 +2,43 @@
 
 //! Independent invariant oracle for the auth property walks.
 //!
-//! Each walk binary uses only its subset of these helpers, and cargo also compiles
-//! this file as its own (empty) target.
-// reason: shared property-test oracle with per-binary subsets
-#![allow(dead_code)]
-
-#[path = "property_model.rs"]
-mod model;
 use self::model::*;
 pub use self::model::{armed, issued_in};
+use super::model;
 
 use ente_feature_auth::{
     Attempt, AuthEffect, AuthErrorKind, AuthEvent, AuthState, EngineAuthState, FormSnapshot, PasskeyPhase, ResendPhase,
 };
 
 pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx: &[AuthEffect], issued: &[Attempt]) {
+    for (at, effect) in fx.iter().enumerate() {
+        if matches!(
+            effect,
+            AuthEffect::SendPassword { .. }
+                | AuthEffect::SendCode { .. }
+                | AuthEffect::SendRecovery { .. }
+                | AuthEffect::SendPasskeyDeepLink { .. }
+        ) {
+            assert!(
+                fx.iter()
+                    .position(|e| matches!(e, AuthEffect::ClearSecrets))
+                    .is_some_and(|clear| at < clear),
+                "secret command must precede ClearSecrets: {fx:?}"
+            );
+        }
+    }
+    if matches!(pre, AuthState::SigningOutInProgress) && !matches!(post, AuthState::SigningOutInProgress) {
+        assert!(
+            matches!(
+                event,
+                AuthEvent::EngineAuthChanged {
+                    attempt: None,
+                    state: EngineAuthState::SignedOut | EngineAuthState::SignOutFailed
+                }
+            ) || matches!(event, AuthEvent::EngineError { error, .. } if error.kind() == AuthErrorKind::EngineFatal),
+            "logout progress requires engine completion"
+        );
+    }
     // (b) every `Send*` attempt is nonzero and the walk's minted attempts strictly increase.
     if issued.len() >= 2 {
         let n = issued.len();
@@ -350,8 +372,12 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
         AuthEffect::OpenBrowser { url } => Some(url),
         _ => None,
     }) {
-        let mut known = passkey_urls_in_state(pre);
-        known.extend(passkey_urls_in_event(event));
+        let known = if matches!(event, AuthEvent::EngineAuthChanged { attempt: Some(a), .. } if live_command_attempt(pre) == Some(*a))
+        {
+            passkey_urls_in_event(event)
+        } else {
+            passkey_urls_in_state(pre)
+        };
         assert!(
             known.contains(url),
             "OpenBrowser for unknown url {url} from {pre:?} + {event:?}"

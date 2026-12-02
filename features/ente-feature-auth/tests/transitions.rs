@@ -1,0 +1,8 @@
+#![forbid(unsafe_code)]
+mod common;
+#[path = "cases/transitions_close.rs"]
+mod transitions_close;
+#[path = "cases/transitions_login.rs"]
+mod transitions_login;
+#[path = "cases/transitions_second.rs"]
+mod transitions_second;

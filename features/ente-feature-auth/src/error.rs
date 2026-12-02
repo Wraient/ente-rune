@@ -75,7 +75,8 @@ impl AuthErrorKind {
             Self::SignupIncomplete => "Account setup incomplete. Create account to finish setup.",
             Self::KeyDerivationFailed => "Failed to derive key (insufficient memory)",
             Self::NetworkUnavailable => "Couldn't connect. Check your connection and try again.",
-            Self::Transient => "Something went wrong. Please try again.",
+            // Official web/packages/base/locales/en-US/translation.json:33 (generic_error_retry).
+            Self::Transient => "Something went wrong, please try again",
             Self::SaveFailed => "Could not save the session. Nothing was kept; please try again.",
             Self::EngineFatal => "The background engine isn't running. Restart the app to try again.",
         }
