@@ -585,12 +585,19 @@ mod tests {
         )
         .headless_runtime(space::WINDOW, env);
 
-        for _ in 0..120 {
-            rt.frame(1.0 / 60.0);
-            if rt.state.gallery.settled() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
+        // The fake wall advances in lockstep with virtual frames: midnight_step
+        // compares wall elapsed against logical elapsed, so a frozen wall would
+        // read as a backward correction on every frame and re-arm spuriously.
+        // The empty fixture settles on the first frame (no thumbnails to wait
+        // for), so a fixed small frame count is deterministic here.
+        let mut elapsed = 0.0;
+        let mut tick = |rt: &mut rune::Runtime<State>, dt: f64| {
+            elapsed += dt;
+            *clock.lock().unwrap() = start + Duration::from_secs_f64(elapsed);
+            rt.frame(dt);
+        };
+        for _ in 0..5 {
+            tick(&mut rt, 1.0 / 60.0);
         }
         let texts =
             |rt: &rune::Runtime<State>| -> Vec<String> { rt.elements().into_iter().filter_map(|e| e.text).collect() };
@@ -604,12 +611,14 @@ mod tests {
         assert!(due > 4.5 && due < 5.5, "unexpected midnight wake deadline: {due}");
 
         // Advance time before midnight: labels stay unchanged and deadline stays armed.
-        *clock.lock().unwrap() = "2026-12-01T23:59:57Z".parse().unwrap();
-        rt.frame(2.0);
+        tick(&mut rt, 2.0);
         assert_eq!(rt.state.gallery.model.calendar.today(), date(2026, 12, 1));
         assert_eq!(rt.wake_deadline(), Some(due));
 
         // Cross midnight: the armed wake fires, refreshes the day, rebuilds headers, and re-arms ~24h.
+        // The absolute set jumps the wall +3.9 s while the frame advances the
+        // logical clock +4.0 s; the 0.1 s difference stays inside the jump
+        // tolerance, so only the day change re-arms the timer (~24h).
         *clock.lock().unwrap() = "2026-12-02T00:00:01Z".parse().unwrap();
         rt.frame(4.0);
         assert_eq!(rt.state.gallery.model.calendar.today(), date(2026, 12, 2));
