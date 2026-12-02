@@ -6,10 +6,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod calendar_clock;
 pub mod dates;
 pub mod fixture;
 pub mod layout;
 pub mod machine;
+pub mod scrubber;
 pub mod services;
 pub mod tiles;
 pub mod view;
@@ -21,6 +23,7 @@ use dates::Calendar;
 #[cfg(test)]
 use machine::TileState;
 use machine::{FailedPhase, FeedState, GalleryEvent, JumpState, Model, Source, step};
+use scrubber::ScrollLive;
 use services::Services;
 
 /// One timeline entry: a file id and the local day it was taken.
@@ -37,9 +40,12 @@ pub enum Screen {
     Grid,
     /// Sync failed while cached items remain available; show an unobtrusive warning over the grid.
     Degraded(String),
+    /// The library is loaded and has nothing in it.
+    Empty,
     /// No session; sign-in arrives in S3.
     SignedOut,
-    /// Waiting for the engine before anything can be shown.
+    /// An empty-cache load or sync is in flight: shows the loading skeleton, never the
+    /// welcome card. This is broader than the official first-login-only loading flag.
     Starting,
     /// No cached items can be shown for this failure; `retryable` offers Retry for sync and
     /// post-sync timeline failures while keeping terminal errors message-only.
@@ -61,6 +67,8 @@ pub struct Stats {
 
 pub struct Gallery {
     pub model: Model,
+    /// What the scrubber and back-to-top draw from as the list scrolls.
+    pub scroll: ScrollLive,
     services: Services,
 }
 
@@ -71,6 +79,7 @@ impl Gallery {
         let items = fixture::library(n, &calendar);
         Self {
             model: Model::new(Source::Fixture, calendar, items),
+            scroll: ScrollLive::default(),
             services: Services::new(),
         }
     }
@@ -79,6 +88,7 @@ impl Gallery {
     pub fn library(calendar: Calendar) -> Self {
         Self {
             model: Model::new(Source::Engine, calendar, Vec::new()),
+            scroll: ScrollLive::default(),
             services: Services::new(),
         }
     }
@@ -156,6 +166,11 @@ impl Gallery {
         match &self.model.feed {
             FeedState::SignedOut => Screen::SignedOut,
             FeedState::Connecting => Screen::Starting,
+            // Intentional difference: every empty-cache load/sync uses the skeleton here.
+            // The official `isFirstLoad` is first-login only, then cleared after the pull:
+            // web/apps/photos/src/components/gallery/hooks/use-gallery-library.ts:171,221
+            // at ente 82415ed. Returning empty libraries/offline welcome differ (ledger).
+            FeedState::Loading { .. } | FeedState::Syncing if self.model.items.is_empty() => Screen::Starting,
             FeedState::DecoderUnavailable(message) => Screen::Failed {
                 message: format!("decode: {message}"),
                 retryable: false,
@@ -168,7 +183,8 @@ impl Gallery {
                 message: format!("{}: {message}", phase.label()),
                 retryable: matches!(phase, FailedPhase::Sync | FailedPhase::SyncedTimeline),
             },
-            _ => Screen::Grid,
+            FeedState::Live if self.model.items.is_empty() => Screen::Empty,
+            FeedState::Live | FeedState::Loading { .. } | FeedState::Syncing => Screen::Grid,
         }
     }
 
@@ -243,6 +259,11 @@ mod tests {
                         &p,
                         |h: &SyncHarness| &h.gallery,
                         |h: &mut SyncHarness| &mut h.gallery,
+                        scrubber::Overlays {
+                            scrubber: false,
+                            back_to_top: false,
+                        },
+                        ente_ui::tokens::Width::Wide,
                     )
                 },
             )
@@ -353,7 +374,17 @@ mod tests {
                 || Gallery::fixture(20),
                 |g, cx| {
                     let p = Palette::for_dark(cx.system_dark());
-                    view::view(g, &p, |g| g, |g| g)
+                    view::view(
+                        g,
+                        &p,
+                        |g| g,
+                        |g| g,
+                        scrubber::Overlays {
+                            scrubber: false,
+                            back_to_top: false,
+                        },
+                        ente_ui::tokens::Width::Wide,
+                    )
                 },
             )
         };
@@ -587,6 +618,11 @@ mod tests {
                         &p,
                         |h: &SyncHarness| &h.gallery,
                         |h: &mut SyncHarness| &mut h.gallery,
+                        scrubber::Overlays {
+                            scrubber: false,
+                            back_to_top: false,
+                        },
+                        ente_ui::tokens::Width::Wide,
                     )
                 },
             )
@@ -677,3 +713,6 @@ mod tests {
         assert!(rt.find("gallery-sync-retry").is_none());
     }
 }
+
+#[cfg(test)]
+mod empty_tests;

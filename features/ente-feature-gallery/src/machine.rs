@@ -150,6 +150,8 @@ pub enum GalleryEvent {
     DecoderUnavailable(String),
     /// The background decode worker pool is ready.
     DecoderReady,
+    /// Re-evaluate the calendar day for `now` (e.g. after crossing local midnight).
+    RefreshDate(jiff::Timestamp),
     /// The window has been at rest (Rune's `on_rest`): drop ring to visible cost.
     Rest,
     /// Start of a frame with a `Tx`: runs a pending jump once rows exist.
@@ -236,9 +238,12 @@ impl Model {
             FeedState::Live | FeedState::SignedOut | FeedState::Failed { .. } | FeedState::DecoderUnavailable(_)
         );
         let measured = matches!(self.layout, LayoutState::Measured(_));
-        // Signed-out, decoder-unavailable and failed-empty screens show a message, not the grid.
+        // Empty welcome, signed-out and terminal error screens do not mount a timeline viewport.
         let message_only = matches!(self.feed, FeedState::DecoderUnavailable(_))
-            || (matches!(self.feed, FeedState::SignedOut | FeedState::Failed { .. }) && self.items.is_empty());
+            || (matches!(
+                self.feed,
+                FeedState::Live | FeedState::SignedOut | FeedState::Failed { .. }
+            ) && self.items.is_empty());
         message_only
             || (feed_done && measured && (self.visible.is_some() || self.items.is_empty()) && self.loading() == 0)
     }
@@ -309,6 +314,14 @@ pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
                 };
                 fx.push(GalleryEffect::Rebuild);
                 refresh_viewport(m, &mut fx);
+            }
+        }
+        GalleryEvent::RefreshDate(now) => {
+            if m.calendar.refresh(now) {
+                if let LayoutState::Measured(l) = &mut m.layout {
+                    l.version += 1;
+                }
+                fx.push(GalleryEffect::Rebuild);
             }
         }
         GalleryEvent::Rest => step_tiles(m, TileEvent::Rest, &mut fx),

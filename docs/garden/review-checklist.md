@@ -78,3 +78,10 @@ line in the same PR that fixes it: the list only grows from real escapes.
     clean tree; a fix after the last pass means another pass. *(#4 pushed an 830-line file past guardrails)*
 26. **Scripts don't trust the checkout.** Interpreters run isolated (`python3 -I`) so a module planted
     in the working tree can't be imported; untrusted paths are arguments, never code. *(#20 ref-src.sh)*
+
+27. **Follow the upstream caller, not just a similar component.** Empty Home, empty album and
+    first-load skeleton can use different screens. Trace the actual render condition and verify
+    loading versus loaded-empty, including the xs breakpoint. *(#5 empty Home)*
+
+28. **Feature policy stays in the feature.** Calendar-label midnight transitions and their unit
+    tests belong to gallery; the shell only forwards clocks/power and executes effects. *(#5)*

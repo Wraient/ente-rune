@@ -9,25 +9,35 @@
 #![forbid(unsafe_code)]
 
 mod bench;
+mod chrome;
 pub mod options;
 mod report;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use ente_feature_gallery::Gallery;
+use ente_feature_gallery::calendar_clock::{self, MidnightEffect, MidnightEvent, MidnightState};
 use ente_feature_gallery::dates::Calendar;
+use ente_feature_gallery::machine::GalleryEvent;
+use ente_feature_gallery::scrubber::Overlays;
 use ente_ui::tokens::{Palette, radius, space, type_};
-use rune::{App, AppSpec, Current, Cx, El, TextStyle, col, el, row, text};
+use rune::{App, AppSpec, Cx, El, PowerEvent, Tx, col, row, text};
 
 use options::Options;
 use report::Report;
 
-/// A top-level destination on the navigation rail.
+/// A top-level destination on the navigation rail. Only Photos (Home), Albums and Settings have
+/// screens yet; the rest open the placeholder.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Section {
     #[default]
     Photos,
+    Search,
     Albums,
+    Feed,
+    Links,
+    Map,
     Settings,
 }
 
@@ -35,39 +45,68 @@ impl Section {
     fn key(self) -> &'static str {
         match self {
             Section::Photos => "rail-photos",
+            Section::Search => "rail-search",
             Section::Albums => "rail-albums",
+            Section::Feed => "rail-feed",
+            Section::Links => "rail-links",
+            Section::Map => "rail-map",
             Section::Settings => "rail-settings",
         }
     }
 
+    /// The button's accessible name and tooltip (registry.ts `rail.label`, en-US strings).
     fn title(self) -> &'static str {
         match self {
-            Section::Photos => "Photos",
+            Section::Photos => "Home",
+            Section::Search => "Search",
             Section::Albums => "Albums",
+            Section::Feed => "Feed",
+            Section::Links => "Links",
+            Section::Map => "Map",
             Section::Settings => "Settings",
         }
     }
+
+    fn tooltip(self) -> &'static str {
+        match self {
+            // SearchBar.tsx: `Search (${shortcut})`.
+            Section::Search if cfg!(target_os = "macos") => "Search (\u{2318}K)",
+            Section::Search => "Search (Ctrl+K)",
+            _ => self.title(),
+        }
+    }
 }
+
+type Now = Arc<dyn Fn() -> jiff::Timestamp + Send + Sync>;
 
 pub struct State {
     pub section: Section,
     pub gallery: Gallery,
     report: Report,
+    midnight: MidnightState,
+    now: Now,
 }
 
 impl State {
-    fn new(gallery: Gallery, report: Report) -> Self {
+    fn new(gallery: Gallery, report: Report, midnight: MidnightState, now: Now) -> Self {
         Self {
             section: Section::Photos,
             gallery,
             report,
+            midnight,
+            now,
         }
     }
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self::new(Gallery::fixture(0), Report::Off)
+        Self::new(
+            Gallery::fixture(0),
+            Report::Off,
+            MidnightState::Fixed,
+            Arc::new(|| jiff::Timestamp::UNIX_EPOCH),
+        )
     }
 }
 
@@ -91,6 +130,17 @@ pub fn spec() -> AppSpec<State> {
                 s.gallery.set_sync_degraded("network timeout");
             }),
             ("albums", |s| s.section = Section::Albums),
+            ("search", |s| s.section = Section::Search),
+            ("gallery-empty", |s| {
+                s.section = Section::Photos;
+                s.gallery = Gallery::fixture(0);
+                s.midnight = MidnightState::Fixed;
+            }),
+            ("gallery-loading", |s| {
+                s.section = Section::Photos;
+                s.gallery = Gallery::library(ente_feature_gallery::fixture::calendar());
+                s.midnight = MidnightState::Fixed;
+            }),
             ("settings", |s| s.section = Section::Settings),
         ],
         setup: Some(|s, waker| {
@@ -98,12 +148,29 @@ pub fn spec() -> AppSpec<State> {
             s.report.set_waker(&waker);
         }),
         poll: Some(|s, now, tx| {
-            let changed = s.gallery.poll(now, tx);
+            let mut changed = s.gallery.poll(now, tx);
+            changed |= refresh_calendar(s, MidnightEvent::Poll { clock: now }, tx);
             s.report.observe(&s.gallery);
             changed
         }),
         ..AppSpec::new("Ente Photos", space::WINDOW, State::default, view)
     }
+}
+
+/// Execute the gallery calendar-clock effects through Rune. The feature owns the date and
+/// deadline policy; the shell samples clocks and forwards refresh/wake effects.
+fn refresh_calendar(s: &mut State, event: MidnightEvent, tx: &mut Tx) -> bool {
+    let now = (s.now)();
+    let (next, fx) = calendar_clock::step(&s.midnight, event, &s.gallery.model.calendar, now);
+    s.midnight = next;
+    let mut changed = false;
+    for effect in fx {
+        match effect {
+            MidnightEffect::RefreshDate => changed |= s.gallery.handle(GalleryEvent::RefreshDate(now), Some(tx)),
+            MidnightEffect::WakeAfter(delay) => tx.wake_after(delay),
+        }
+    }
+    changed
 }
 
 /// The app for `options`, before Rune flags are applied.
@@ -125,21 +192,33 @@ pub fn app(options: &Options) -> App<State> {
         StartupSource::Fixture(_) => 30,
         StartupSource::Engine(_) => 120,
     });
-    App::new(spec())
-        .init(move || {
-            let gallery = match source {
-                StartupSource::Fixture(n) => Gallery::fixture(n),
-                StartupSource::Engine(calendar) => Gallery::library(calendar),
+    ente_ui::fonts::register();
+    let now: Now = Arc::new(wall_now);
+    configure_app(
+        App::new(spec()).init(move || {
+            let (gallery, midnight) = match source {
+                StartupSource::Fixture(n) => (Gallery::fixture(n), MidnightState::Fixed),
+                StartupSource::Engine(calendar) => (Gallery::library(calendar), MidnightState::Unarmed),
             };
-            State::new(gallery, report)
-        })
-        .on_rest(|s, _| {
-            s.gallery.rest();
-            false
-        })
-        .settle_ready(settle, |s| {
-            (s.section != Section::Photos || s.gallery.settled()) && !s.report.is_sampling()
-        })
+            State::new(gallery, report, midnight, now)
+        }),
+        settle,
+    )
+}
+
+fn configure_app(app: App<State>, settle: Duration) -> App<State> {
+    app.on_power(|s, event, tx| {
+        if matches!(event, PowerEvent::DidWake { .. } | PowerEvent::ScreenUnlocked) {
+            refresh_calendar(s, MidnightEvent::Poll { clock: tx.clock() }, tx);
+        }
+    })
+    .on_rest(|s, _| {
+        s.gallery.rest();
+        false
+    })
+    .settle_ready(settle, |s| {
+        (s.section != Section::Photos || s.gallery.settled()) && !s.report.is_sampling()
+    })
 }
 
 pub fn run() {
@@ -156,12 +235,15 @@ pub fn run() {
     app(&options).args(options.rune.clone()).run();
 }
 
+fn wall_now() -> jiff::Timestamp {
+    #[expect(clippy::disallowed_methods)] // reason: app clock boundary for startup and midnight day refresh
+    let now = std::time::SystemTime::now();
+    jiff::Timestamp::try_from(now).unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+}
+
 /// The user's time zone and today's date, read once at startup (the clock boundary).
 fn local_calendar() -> Calendar {
-    #[expect(clippy::disallowed_methods)] // reason: the app's startup boundary reads wall time once
-    let now = std::time::SystemTime::now();
-    let now = jiff::Timestamp::try_from(now).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
-    Calendar::new(local_zone(), now)
+    Calendar::new(local_zone(), wall_now())
 }
 
 /// The system time zone. On Unix one small file, `/etc/localtime`, is enough; jiff's general
@@ -181,17 +263,19 @@ fn local_zone() -> jiff::tz::TimeZone {
     jiff::tz::TimeZone::system()
 }
 
+pub use ente_ui::tokens::Width;
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let p = Palette::for_dark(cx.system_dark());
-    let inset = cx
-        .layout_with("root", |r| r[2] >= space::CARD_INSET_MIN_WINDOW)
-        .unwrap_or(true);
+    let dark = cx.system_dark();
+    let p = Palette::for_dark(dark);
+    cx.help_look(chrome::help_look(dark, &p));
+    let width = cx.layout_with("root", |r| Width::of(r[2])).unwrap_or(Width::Wide);
     col()
         .key("root")
         .w_full()
         .h_full()
         .fill(p.shell)
-        .child(top_bar(&p))
+        .child(chrome::top_bar(&p, width))
         .child(
             row()
                 .grow(1.0)
@@ -199,76 +283,30 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .w_full()
                 .pr(space::CARD_MARGIN)
                 .pb(space::CARD_MARGIN)
-                .child(rail(s, &p))
-                .child(card(s, &p, inset)),
+                .child(chrome::rail(s, &p))
+                .child(card(s, &p, width)),
         )
 }
 
-/// The web wordmark is an SVG; bold Inter stands in for it until the asset is ported.
-const WORDMARK: TextStyle = TextStyle::new(30.0, 800.0).lh(30.0).tracking(-1.2);
-
-fn top_bar(p: &Palette) -> El {
-    row()
-        .key("top-bar")
-        .w_full()
-        .h(space::TOP_BAR)
-        .px(space::TOP_BAR_PADDING)
-        .items_center()
-        .justify_center()
-        .child(text("ente").font(WORDMARK).color(p.text))
-}
-
-fn rail(s: &State, p: &Palette) -> El {
-    let top = col()
-        .items_center()
-        .gap(space::RAIL_GAP)
-        .child(rail_button(Section::Photos, s, p))
-        .child(rail_button(Section::Albums, s, p));
-    col()
-        .key("rail")
-        .role("navigation")
-        .label("Sections")
-        .w(space::RAIL_WIDTH)
-        .h_full()
-        .items_center()
-        .justify_between()
-        .pt(space::RAIL_TOP)
-        .pb(14.0)
-        .child(top)
-        .child(rail_button(Section::Settings, s, p))
-}
-
-fn rail_button(section: Section, s: &State, p: &Palette) -> El {
-    let active = s.section == section;
-    let glyph = &section.title()[..1];
-    let mut button = el()
-        .key(section.key())
-        .role("button")
-        .label(section.title())
-        .focusable(true)
-        .size(space::RAIL_BUTTON, space::RAIL_BUTTON)
-        .radius(radius::BUTTON)
-        .center()
-        .fill(if active { p.accent } else { p.rail_button })
-        .on_press(move |s: &mut State| s.section = section)
-        .child(
-            text(glyph)
-                .font(type_::SMALL)
-                .color(if active { p.on_accent } else { p.text_muted }),
-        );
-    if active {
-        button = button.current(Current::Page);
-    }
-    button
-}
-
-fn card(s: &State, p: &Palette, inset: bool) -> El {
+fn card(s: &State, p: &Palette, width: Width) -> El {
+    let inset = width == Width::Wide;
     let content = match s.section {
         Section::Photos => {
-            ente_feature_gallery::view::view(&s.gallery, p, |s: &State| &s.gallery, |s: &mut State| &mut s.gallery)
+            let overlays = Overlays {
+                scrubber: width == Width::Wide,
+                back_to_top: width != Width::Narrow,
+            };
+            ente_feature_gallery::view::view(
+                &s.gallery,
+                p,
+                |s: &State| &s.gallery,
+                |s: &mut State| &mut s.gallery,
+                overlays,
+                width,
+            )
         }
-        Section::Albums | Section::Settings => col().key("placeholder").grow(1.0).min_h(0.0).w_full().center().child(
-            text(format!("{} arrive in a later slice", s.section.title()))
+        _ => col().key("placeholder").grow(1.0).min_h(0.0).w_full().center().child(
+            text(format!("{}: coming in a later slice", s.section.title()))
                 .font(type_::BODY)
                 .color(p.text_faint),
         ),
@@ -281,7 +319,8 @@ fn card(s: &State, p: &Palette, inset: bool) -> El {
         .radius(radius::CARD)
         .clip_rounded(radius::CARD)
         .fill(p.card)
-        .padding(if inset { space::CARD_INSET } else { 0.0 })
+        .pt(if inset { space::CARD_TOP } else { space::CARD_TOP_NARROW })
+        .px(if inset { space::CARD_INSET } else { 0.0 })
         .child(content)
 }
 
@@ -315,16 +354,31 @@ mod tests {
         assert_eq!(rt.state.section, Section::Albums);
     }
 
+    /// Fixture integration helper: observe quiescence for `STABLE` frames, with a finite
+    /// failure budget. Real decode workers still depend on OS scheduling; virtual frames
+    /// do not guarantee their completion. A synchronous test executor is tracked in #22.
+    fn settle_gallery(rt: &mut rune::Runtime<State>) {
+        const STABLE: u32 = 30;
+        const BUDGET: u32 = 30_000;
+        let mut stable = 0;
+        for _ in 0..BUDGET {
+            rt.frame(1.0 / 60.0);
+            if rt.state.gallery.settled() && !rt.animating && rt.state.gallery.model.tiles.next_wake().is_none() {
+                stable += 1;
+                if stable >= STABLE {
+                    return;
+                }
+            } else {
+                stable = 0;
+            }
+        }
+        panic!("gallery did not settle within {BUDGET} frames");
+    }
+
     #[test]
     fn the_fixture_gallery_lays_out_at_the_measured_tile_size_and_loads_its_thumbnails() {
         let mut rt = runtime();
-        for _ in 0..600 {
-            rt.frame(1.0 / 60.0);
-            if rt.state.gallery.settled() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        settle_gallery(&mut rt);
         let stats = rt.state.gallery.stats();
         assert!(rt.state.gallery.settled(), "{stats:?}");
         assert_eq!(stats.items, 300);
@@ -351,8 +405,10 @@ mod tests {
             ..Options::default()
         })
         .headless_runtime(space::WINDOW, env);
+        let fixture_day = rt.state.gallery.model.calendar.today();
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.gallery.model.calendar.today(), fixture_day);
         assert_eq!(
             rt.state.gallery.model.source(),
             ente_feature_gallery::machine::Source::Fixture
@@ -393,5 +449,96 @@ mod tests {
         assert!(rt.find("gallery-sync-error").is_some());
         assert!(rt.find("gallery-sync-retry").is_some());
         assert!(rt.find(ente_feature_gallery::view::VIEWPORT).is_some());
+    }
+
+    #[test]
+    fn today_and_yesterday_labels_refresh_after_local_midnight_without_polling() {
+        use ente_feature_gallery::Item;
+        use jiff::civil::date;
+        use jiff::tz::TimeZone;
+        use std::sync::Mutex;
+
+        let start: jiff::Timestamp = "2026-12-01T23:59:55Z".parse().unwrap();
+        let clock = Arc::new(Mutex::new(start));
+        let now: Now = {
+            let clock = clock.clone();
+            Arc::new(move || *clock.lock().unwrap())
+        };
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = configure_app(
+            App::new(spec()).init(move || {
+                let mut gallery = Gallery::fixture(0);
+                gallery.model.calendar = Calendar::new(TimeZone::UTC, start);
+                gallery.model.items = vec![
+                    Item {
+                        id: 3,
+                        day: date(2026, 12, 2),
+                    },
+                    Item {
+                        id: 2,
+                        day: date(2026, 12, 1),
+                    },
+                    Item {
+                        id: 1,
+                        day: date(2026, 11, 30),
+                    },
+                ];
+                State::new(gallery, Report::Off, MidnightState::Unarmed, now)
+            }),
+            Duration::from_secs(30),
+        )
+        .headless_runtime(space::WINDOW, env);
+
+        // The fake wall advances in lockstep with virtual frames: midnight_step
+        // compares wall elapsed against logical elapsed, so a frozen wall would
+        // read as a backward correction on every frame and re-arm spuriously.
+        // The empty fixture settles on the first frame (no thumbnails to wait
+        // for), so a fixed small frame count is deterministic here.
+        let mut elapsed = 0.0;
+        let mut tick = |rt: &mut rune::Runtime<State>, dt: f64| {
+            elapsed += dt;
+            *clock.lock().unwrap() = start + Duration::from_secs_f64(elapsed);
+            rt.frame(dt);
+        };
+        for _ in 0..5 {
+            tick(&mut rt, 1.0 / 60.0);
+        }
+        let texts =
+            |rt: &rune::Runtime<State>| -> Vec<String> { rt.elements().into_iter().filter_map(|e| e.text).collect() };
+        let before = texts(&rt);
+        assert!(before.iter().any(|t| t == "Today"), "{before:?}");
+        assert!(before.iter().any(|t| t == "Yesterday"), "{before:?}");
+        assert!(before.iter().any(|t| t == "Wed, Dec 2"), "{before:?}");
+
+        // The wake timer is armed for ~5 seconds (at local midnight); idle draws no frames.
+        let due = rt.wake_deadline().expect("midnight wake armed");
+        assert!(due > 4.5 && due < 5.5, "unexpected midnight wake deadline: {due}");
+
+        // Advance time before midnight: labels stay unchanged and deadline stays armed.
+        tick(&mut rt, 2.0);
+        assert_eq!(rt.state.gallery.model.calendar.today(), date(2026, 12, 1));
+        assert_eq!(rt.wake_deadline(), Some(due));
+
+        // Cross midnight: the armed wake fires, refreshes the day, rebuilds headers, and re-arms ~24h.
+        // The absolute set jumps the wall +3.9 s while the frame advances the
+        // logical clock +4.0 s; the 0.1 s difference stays inside the jump
+        // tolerance, so only the day change re-arms the timer (~24h).
+        *clock.lock().unwrap() = "2026-12-02T00:00:01Z".parse().unwrap();
+        rt.frame(4.0);
+        assert_eq!(rt.state.gallery.model.calendar.today(), date(2026, 12, 2));
+        let after = texts(&rt);
+        assert!(after.iter().any(|t| t == "Today"), "{after:?}");
+        assert!(after.iter().any(|t| t == "Yesterday"), "{after:?}");
+        assert!(after.iter().any(|t| t == "Mon, Nov 30"), "{after:?}");
+        assert!(!after.iter().any(|t| t == "Wed, Dec 2"), "{after:?}");
+
+        let next_due = rt.wake_deadline().expect("next midnight wake armed");
+        assert!(
+            next_due > 86_000.0 && next_due < 86_500.0,
+            "expected ~24h wake deadline, got {next_due}"
+        );
     }
 }

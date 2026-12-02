@@ -63,6 +63,7 @@ jobs:
           snap gallery-600x710 --scene gallery --size 600x710
           snap gallery-mid --scene gallery-mid
           snap albums --scene albums
+          snap gallery-empty --scene gallery-empty
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: snapshots

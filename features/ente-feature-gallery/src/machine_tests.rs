@@ -734,3 +734,30 @@ fn reloading_timeline_at_rest_does_not_restart_ring_prefetch() {
     assert_eq!(synced_reqs, vec![21]);
     assert_eq!(m.tiles.window.len(), vis_len);
 }
+
+#[test]
+fn refresh_date_bumps_layout_version_and_rebuilds_only_when_day_changes() {
+    let (mut m, _) = shown(10);
+    let LayoutState::Measured(l) = &m.layout else {
+        panic!("expected measured layout");
+    };
+    let initial_version = l.version;
+    // Same UTC day as fixture::calendar() (2026-12-01).
+    let same_day = step(
+        &mut m,
+        GalleryEvent::RefreshDate("2026-12-01T23:59:59Z".parse().unwrap()),
+    );
+    assert!(same_day.is_empty());
+
+    // Midnight passes to 2026-12-02: version increments and view rebuilds.
+    let next_day = step(
+        &mut m,
+        GalleryEvent::RefreshDate("2026-12-02T00:00:00Z".parse().unwrap()),
+    );
+    assert!(next_day.iter().any(|e| matches!(e, GalleryEffect::Rebuild)));
+    let LayoutState::Measured(l) = &m.layout else {
+        panic!("expected measured layout");
+    };
+    assert_eq!(l.version, initial_version + 1);
+    assert_eq!(m.calendar.today(), jiff::civil::date(2026, 12, 2));
+}

@@ -23,12 +23,26 @@ rebut a finding with evidence, so the next push doesn't get the same finding aga
 | #13 | Scrubber parity: year ticks, month pill, keyboard seeking |
 | #14 | Scrubber drag desyncs if the window resizes mid-drag |
 | #16 | Prune tiles as soon as a sync commit makes them ineligible (stale tiles after a partial sync failure) |
+| #22 | A synchronous decode executor for tests instead of settle-spins; the tracked #5 instances are desktop `settle_gallery` and scrubber `settle`. New settle-spins remain findings |
+| #23 | A stale midnight wake after a clock jump |
+| #24 | The narrow-window mobile layout |
 | #17 | Keep fetched payloads when the decode pool is full (re-fetch under decoder saturation) |
 | #18 | Cancel thumbnails by id set, not by global generation (visible downloads restart on Rest) |
 
 A finding about an unchanged instance of one of these gets a reply linking the issue; don't fix it in
 an unrelated PR. A change that makes one worse (e.g. raises the visible-set bytes behind #10) or adds
 new code relying on it **is** a finding.
+
+## PR #5 test-executor deferral
+
+The finishing task explicitly tracks a synchronous decode executor in #22. The desktop and
+scrubber fixture integration helpers retain their existing 30,000-frame/30-stable-frame budgets
+(as present at `992236d`); this follow-up neither raises them nor adds a new worker-wait loop.
+CodeRabbit's two minor findings on these helpers are valid limitations, deliberately deferred to
+[#22](https://github.com/Wraient/ente-rune/issues/22) under that scope. Their comments now state
+that OS scheduling can exhaust the budget without a deadlock. Passing five stress repeats is
+empirical validation only, not evidence of deterministic completion. This is a scoped exception
+for #5, not permission for new tests to rely on real-worker settle spins (checklist #19).
 
 ## Intentional differences from the official app
 

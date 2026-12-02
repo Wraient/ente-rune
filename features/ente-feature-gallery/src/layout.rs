@@ -17,9 +17,11 @@ pub const TILE_MAX: f32 = 180.0;
 pub const MIN_COLUMNS: usize = 4;
 /// `dateListItemHeight`.
 pub const DATE_ROW: f32 = 48.0;
-/// The "All / N memories" list header: measured 96 px from the card's inner top to the first
-/// date row at 1170×710 and 600×710 (docs/reference/web-ui README, 02 and 08).
-pub const TITLE_ROW: f32 = 96.0;
+/// The "All / N memories" list header: the first date row starts 96 px under the card's inner
+/// top at 1170×710 and 600×710 (docs/reference/web-ui README, 02 and 08), 72 of them this row
+/// and 24 the list's own top inset inside the card (GallerySectionLayout.tsx `pt`, measured 36
+/// from the card's edge at md+).
+pub const TITLE_ROW: f32 = 72.0;
 /// `FileListRow`'s `gridTemplateColumns` joins date groups with a 44 px column; with the 4 px
 /// column gap either side, groups sit 52 px apart.
 pub const GROUP_SPACER: f32 = 44.0;
@@ -282,7 +284,7 @@ mod tests {
     #[test]
     fn row_heights() {
         let g = Grid::for_width(1063.0);
-        assert_eq!(Row::Title.height(&g), 96.0);
+        assert_eq!(Row::Title.height(&g), 72.0);
         assert_eq!(Row::Dates(vec![]).height(&g), 48.0);
         assert!(close(Row::Tiles(vec![]).height(&g), 203.8));
         assert!(close(g.span_width(2), 403.6));
