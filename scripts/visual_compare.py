@@ -20,7 +20,6 @@ also fails: zero comparisons must never read as a pass. Extra files in --actual 
 ignored (a renamed scene still fails through its missing baseline).
 """
 import argparse
-import os
 import struct
 import sys
 import zlib
@@ -129,14 +128,14 @@ def decode_png(data):
 
 def encode_png(width, height, rgba):
     """Encode RGBA bytes as an 8-bit PNG (filter type 0 on every row)."""
-    IHDR = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
     stride = width * 4
     scanlines = b"".join(b"\x00" + rgba[y * stride:(y + 1) * stride] for y in range(height))
 
     def chunk(ctype, payload):
         return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", zlib.crc32(ctype + payload) & 0xFFFFFFFF)
 
-    return SIGNATURE + chunk(b"IHDR", IHDR) + chunk(b"IDAT", zlib.compress(scanlines, 9)) + chunk(b"IEND", b"")
+    return SIGNATURE + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(scanlines, 9)) + chunk(b"IEND", b"")
 
 
 def downscale_box(width, height, rgba, n):
