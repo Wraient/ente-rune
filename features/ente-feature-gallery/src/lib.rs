@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod calendar_clock;
 pub mod dates;
 pub mod fixture;
 pub mod layout;
