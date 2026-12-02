@@ -1,0 +1,433 @@
+use super::*;
+
+#[tokio::test]
+async fn signed_in_login_is_refused_without_launching_or_wiping_replica() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = tests::signed_in_runner(dir.path())?;
+    runner
+        .command(Command::Auth {
+            ticket: AuthTicket {
+                generation: 1,
+                attempt: 1,
+            },
+            deadline: tokio::time::Instant::now() + Duration::from_secs(45),
+            command: AuthCommand::LoginStart {
+                email: "other@example.com".into(),
+            },
+        })
+        .await?;
+    assert!(runner.auth_tasks.is_empty());
+    assert_eq!(runner.vault.load()?.unwrap().user_id, 7);
+    assert_eq!(lock(&runner.store).counts()?.files, 1);
+    assert!(matches!(
+        drain(&runner).as_slice(),
+        [Event::AuthResult {
+            outcome: AuthOutcome::Refused(crate::AuthRefusal::UnexpectedInput),
+            ..
+        }]
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn logout_supersedes_committed_unpublished_login_and_preserves_answers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = fixture(dir.path())?;
+    // Unsupported URI scheme proves revocation is attempted without network access.
+    runner.config.endpoint = "fixture://offline".into();
+    runner.vault = Arc::new(Vault::with_entry(
+        None,
+        &runner.config.data_dir,
+        &runner.config.endpoint,
+        true,
+    ));
+    let gate = Arc::new(Gate::default());
+    let _release = ReleaseOnDrop(gate.clone());
+    let barrier = Arc::new(Barrier {
+        after: Some(gate.clone()),
+        ..Barrier::default()
+    });
+    start(&mut runner, FakeClock::new(), barrier.clone(), async {
+        Ok(Output::Commit(Box::new(dummy_account(9))))
+    });
+    gate.entered.notified().await;
+    runner.events.push(Event::AuthResult {
+        ticket: AuthTicket {
+            generation: 1,
+            attempt: 99,
+        },
+        outcome: AuthOutcome::Unsupported,
+    });
+    runner.command(Command::Logout).await?;
+    assert!(runner.vault.load()?.is_none());
+    let events = drain(&runner);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::AuthResult {
+            ticket: AuthTicket { attempt: 99, .. },
+            ..
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::AuthResult {
+            ticket: AuthTicket { attempt: 1, .. },
+            outcome: AuthOutcome::Refused(crate::AuthRefusal::Superseded)
+        }
+    )));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::AuthChanged(AuthState::SignedOut)))
+            .count(),
+        1
+    );
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        Event::SessionStorage(_) | Event::AuthChanged(AuthState::SignedIn { .. })
+    )));
+    gate.release.notify_one();
+    barrier.finished.notified().await;
+    finish(&mut runner).await;
+    assert!(drain(&runner).is_empty());
+    assert!(runner.vault.load()?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn expiry_and_retirement_during_storage_do_not_block_dispatcher() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = fixture(dir.path())?;
+    let clock = FakeClock::new();
+    let gate = Arc::new(Gate::default());
+    let _release = ReleaseOnDrop(gate.clone());
+    let barrier = Arc::new(Barrier {
+        during: Some(gate.clone()),
+        ..Barrier::default()
+    });
+    let fence = start(&mut runner, clock.clone(), barrier, async {
+        Ok(Output::Commit(Box::new(dummy_account(9))))
+    });
+    gate.entered.notified().await;
+    clock.advance();
+    assert!(fence.expire().await, "committing work owes its result");
+    runner.command(Command::RetireAuth { ticket: fence.ticket }).await?;
+    runner.command(Command::LoadTimeline { limit: 1, offset: 0 }).await?;
+    assert!(matches!(
+        drain(&runner).as_slice(),
+        [Event::Error {
+            operation: Operation::Timeline,
+            ..
+        }]
+    ));
+    gate.release.notify_one();
+    finish(&mut runner).await;
+    assert!(matches!(
+        drain(&runner).as_slice(),
+        [
+            Event::AuthResult {
+                outcome: AuthOutcome::SignedIn { user_id: 9, .. },
+                ..
+            },
+            Event::AuthChanged(AuthState::SignedIn { user_id: 9, .. }),
+            Event::SessionStorage(_)
+        ]
+    ));
+    Ok(())
+}
+
+#[test]
+fn one_auth_worker_leaves_a_blocking_thread_for_cleanup() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(2)
+        .build()?
+        .block_on(async {
+            let dir = tempfile::tempdir()?;
+            let mut runner = fixture(dir.path())?;
+            let gate = Arc::new(Gate::default());
+            let _release = ReleaseOnDrop(gate.clone());
+            let barrier = Arc::new(Barrier {
+                before: Some(gate.clone()),
+                ..Barrier::default()
+            });
+            start(&mut runner, FakeClock::new(), barrier.clone(), async {
+                Ok(Output::Commit(Box::new(dummy_account(9))))
+            });
+            gate.entered.notified().await;
+            let second = Arc::new(Fence::new(
+                AuthTicket {
+                    generation: 1,
+                    attempt: 2,
+                },
+                tokio::time::Instant::now() + Duration::from_secs(45),
+                Arc::new(TokioClock),
+                false,
+            ));
+            let second_done = auth_worker::supervise(env(&runner, Arc::new(Barrier::default())), second, async {
+                Ok(Output::Answer(Answer::Resent))
+            })
+            .await;
+            assert!(matches!(
+                second_done.fence.take().await,
+                Some(Answer::Outcome(AuthOutcome::Refused(crate::AuthRefusal::Busy)))
+            ));
+            assert_eq!(tokio::task::spawn_blocking(|| 42).await?, 42);
+            runner.retire_auth().await;
+            gate.release.notify_one();
+            barrier.finished.notified().await;
+            finish(&mut runner).await;
+            Ok(())
+        })
+}
+
+#[tokio::test]
+async fn supervisor_panic_answers_current_request_and_postcommit_panic_keeps_success() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = fixture(dir.path())?;
+    let fence = Arc::new(Fence::new(
+        AuthTicket {
+            generation: 1,
+            attempt: 1,
+        },
+        tokio::time::Instant::now() + Duration::from_secs(45),
+        Arc::new(TokioClock),
+        false,
+    ));
+    let abort = runner.auth_tasks.spawn(async { panic!("fixture supervisor panic") });
+    runner.auth = AuthState::Busy;
+    runner.auth_job = Some(AuthJob {
+        fence,
+        abort,
+        previous: AuthState::SignedOut,
+    });
+    finish(&mut runner).await;
+    assert!(matches!(
+        drain(&runner).as_slice(),
+        [Event::AuthResult {
+            outcome: AuthOutcome::Retryable { .. },
+            ..
+        }]
+    ));
+    struct PanicAfter;
+    impl CommitBarrier for PanicAfter {
+        fn after(&self) -> HookFuture {
+            Box::pin(async { panic!("fixture postcommit panic") })
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let mut runner = fixture(dir.path())?;
+    let mut environment = env(&runner, Arc::new(Barrier::default()));
+    Arc::get_mut(&mut environment).unwrap().barrier = Arc::new(PanicAfter);
+    let fence = Arc::new(Fence::new(
+        AuthTicket {
+            generation: 1,
+            attempt: 1,
+        },
+        tokio::time::Instant::now() + Duration::from_secs(45),
+        Arc::new(TokioClock),
+        false,
+    ));
+    let abort = runner
+        .auth_tasks
+        .spawn(auth_worker::supervise(environment, fence.clone(), async {
+            Ok(Output::Commit(Box::new(dummy_account(9))))
+        }));
+    runner.auth = AuthState::Busy;
+    runner.auth_job = Some(AuthJob {
+        fence,
+        abort,
+        previous: AuthState::SignedOut,
+    });
+    finish(&mut runner).await;
+    assert_eq!(runner.vault.load()?.unwrap().user_id, 9);
+    assert!(matches!(
+        drain(&runner).as_slice(),
+        [
+            Event::AuthResult {
+                outcome: AuthOutcome::SignedIn { user_id: 9, .. },
+                ..
+            },
+            Event::AuthChanged(AuthState::SignedIn { .. }),
+            Event::SessionStorage(_)
+        ]
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn zero_and_replayed_tickets_each_receive_a_typed_refusal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = fixture(dir.path())?;
+    for attempt in [1, 0, 1] {
+        runner
+            .command(Command::Auth {
+                ticket: AuthTicket { generation: 1, attempt },
+                deadline: tokio::time::Instant::now() + Duration::from_secs(45),
+                command: AuthCommand::StartAccountRecovery,
+            })
+            .await?;
+        if attempt == 1 && !runner.auth_tasks.is_empty() {
+            finish(&mut runner).await;
+        }
+    }
+    let events = drain(&runner);
+    assert_eq!(events.len(), 3);
+    assert!(matches!(
+        events.as_slice(),
+        [
+            Event::AuthResult {
+                outcome: AuthOutcome::Unsupported,
+                ..
+            },
+            Event::AuthResult {
+                outcome: AuthOutcome::Refused(crate::AuthRefusal::Stale),
+                ..
+            },
+            Event::AuthResult {
+                outcome: AuthOutcome::Refused(crate::AuthRefusal::Stale),
+                ..
+            }
+        ]
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn deadline_cancel_effect_releases_network_future_without_aborting_supervisor() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = fixture(dir.path())?;
+    let gate = Arc::new(Gate::default());
+    let _release = ReleaseOnDrop(gate.clone());
+    let op = gate.clone();
+    let barrier = Arc::new(Barrier::default());
+    let fence = start(&mut runner, FakeClock::new(), barrier.clone(), async move {
+        op.pass().await;
+        Ok(Output::Answer(Answer::Resent))
+    });
+    gate.entered.notified().await;
+    // No clock advancement or supervisor abort: only the returned Cancel effect
+    // can drop this operation. Timeout is a deadlock watchdog, never synchronization.
+    assert!(!fence.expire().await);
+    tokio::time::timeout(Duration::from_secs(5), barrier.finished.notified()).await?;
+    finish(&mut runner).await;
+    assert!(matches!(
+        drain(&runner).as_slice(),
+        [Event::AuthResult {
+            outcome: AuthOutcome::PasskeyPollExpired,
+            ..
+        }]
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn wrong_generation_retire_cannot_cancel_live_current_generation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = fixture(dir.path())?;
+    let gate = Arc::new(Gate::default());
+    let _release = ReleaseOnDrop(gate.clone());
+    let op = gate.clone();
+    let fence = start(
+        &mut runner,
+        FakeClock::new(),
+        Arc::new(Barrier::default()),
+        async move {
+            op.pass().await;
+            Ok(Output::Answer(Answer::Resent))
+        },
+    );
+    gate.entered.notified().await;
+    runner
+        .command(Command::RetireAuth {
+            ticket: AuthTicket {
+                generation: 2,
+                attempt: 1,
+            },
+        })
+        .await?;
+    gate.release.notify_one();
+    finish(&mut runner).await;
+    assert!(
+        matches!(drain(&runner).as_slice(),[Event::AuthResult{ticket,outcome:AuthOutcome::ResendSent}] if *ticket==fence.ticket)
+    );
+    Ok(())
+}
+
+#[test]
+fn blocking_queue_expiry_never_starts_resend_side_effect() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build()?.block_on(async {
+        let dir=tempfile::tempdir()?;let runner=fixture(dir.path())?;let clock=FakeClock::new();
+        let gate=Arc::new(Gate::default());let _release=ReleaseOnDrop(gate.clone());let blocker=gate.clone();let handle=tokio::runtime::Handle::current();
+        let occupied=tokio::task::spawn_blocking(move||handle.block_on(blocker.pass()));
+        gate.entered.notified().await;
+        let observed=Arc::new(std::sync::atomic::AtomicBool::new(false));let called=observed.clone();
+        let barrier=Arc::new(Barrier::default());
+        let fence=Arc::new(Fence::new(AuthTicket{generation:1,attempt:1},clock.now()+Duration::from_secs(45),clock.clone(),false));
+        let mut job=Box::pin(auth_worker::supervise(env(&runner,barrier.clone()),fence,async move {called.store(true,Ordering::SeqCst);Ok(Output::Answer(Answer::Resent))}));
+        assert!(futures_util::poll!(job.as_mut()).is_pending()); // queues on the occupied pool
+        clock.advance();gate.release.notify_one();
+        // Do not poll the supervisor's timer: the blocking closure must recheck time itself.
+        barrier.finished.notified().await;
+        let done=job.await;occupied.await?;
+        assert!(!observed.load(Ordering::SeqCst));
+        assert!(matches!(done.fence.take().await,Some(Answer::Outcome(AuthOutcome::Retryable{message})) if message=="auth request timed out"));
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn busy_refusal_consumes_identity_without_retiring_active_work() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = fixture(dir.path())?;
+    let gate = Arc::new(Gate::default());
+    let _release = ReleaseOnDrop(gate.clone());
+    let fence = start(
+        &mut runner,
+        FakeClock::new(),
+        Arc::new(Barrier {
+            before: Some(gate.clone()),
+            ..Barrier::default()
+        }),
+        async { Ok(Output::Commit(Box::new(dummy_account(9)))) },
+    );
+    gate.entered.notified().await;
+    let request = |attempt| Command::Auth {
+        ticket: AuthTicket { generation: 1, attempt },
+        deadline: tokio::time::Instant::now() + Duration::from_secs(45),
+        command: AuthCommand::StartAccountRecovery,
+    };
+    runner.command(request(2)).await?;
+    assert!(matches!(
+        drain(&runner).as_slice(),
+        [Event::AuthResult {
+            outcome: AuthOutcome::Refused(crate::AuthRefusal::Busy),
+            ..
+        }]
+    ));
+    assert!(!fence.is_retired().await);
+    gate.release.notify_one();
+    finish(&mut runner).await;
+    drain(&runner);
+    runner.command(request(2)).await?;
+    if !runner.auth_tasks.is_empty() {
+        finish(&mut runner).await;
+    }
+    assert!(matches!(
+        drain(&runner).as_slice(),
+        [Event::AuthResult {
+            outcome: AuthOutcome::Refused(crate::AuthRefusal::Stale),
+            ..
+        }]
+    ));
+    runner.command(request(3)).await?;
+    finish(&mut runner).await;
+    assert!(matches!(
+        drain(&runner).as_slice(),
+        [Event::AuthResult {
+            outcome: AuthOutcome::Unsupported,
+            ..
+        }]
+    ));
+    Ok(())
+}

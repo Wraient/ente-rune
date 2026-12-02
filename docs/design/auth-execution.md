@@ -9,8 +9,8 @@ handling; it has not admitted work. Drain results before admitting more requests
 
 `auth_execution::step` is the total `ExecutionState × ExecutionEvent` transition
 matrix. Each request owns a separate fence, timer, snapshot and supervisor. Phase
-lives in the fence; the runner's registry retains the last issued identity to reject
-replays, including after retirement. A clock completion closes over that fence,
+lives in the fence; the separate Accepted/Refused admission machine retains the last request identity
+to reject replays, including after Busy refusal or retirement. A clock completion closes over that fence,
 so an old clock cannot answer a later request or worker generation.
 
 The dispatcher spawns auth work without awaiting its network/crypto operation.
@@ -22,21 +22,33 @@ adopted only by winning completions, so an expired poll cannot consume the survi
 challenge before a queued deep-link check. Deep-link input never authorizes a session:
 the worker rechecks the active server challenge through `poll_passkey`.
 
-The commit critical section holds one async mutex across the blocking durable save
-and the `Committed` transition. The expiry and retirement paths await that mutex
-without blocking the runtime. A save admitted before the deadline linearizes with
-the deadline event under this lock; once durable it owns success, even if publication
-is delayed. A deadline/retirement winner prevents the save closure from running.
-There is no independent UI timer and no periodic work when idle. This does not make
-synchronous keyring/filesystem operations interruptible: an already-entered commit
-critical section must finish before its arbitration can be observed.
+The fence moves `Running -> Committing` under its mutex, then releases the lock
+before storage I/O. `Committing -> Committed(answer)` stores the durable result in
+the fence itself. Expiry/retirement during `Committing` return "owed" immediately;
+that save's result is the sole answer. The dispatcher remains available throughout.
+A deadline/retirement winner before `Committing` denies entry to the save closure.
+There is no hard request deadline once committing: the remaining bound is the
+storage/keyring/D-Bus backend's own timeout, not a second UI timer.
 
-`Finished` suppresses duplicate outcomes; retirement can discard an uncommitted
-answer still waiting for publication. `Committed` preserves its success until
-`Published` acknowledges delivery. The runner will reject a new request as retryable
-while a durable winner still owes publication. Startup resume occurs before command
-dispatch; shutdown fences work before releasing the profile lock. A replacement
-engine owns a fresh generation, and result draining filters any other generation.
+`Finished(answer)` suppresses duplicates; retirement can discard an uncommitted
+answer still waiting for publication. `Committed(answer)` preserves success even
+if its supervisor panics. Delivery transitions to `Published`. A worker panic before
+commit produces a tagged retryable answer. Requests with zero, replayed or foreign
+tickets receive typed `Stale` refusals; invalid protocol inputs receive
+`UnexpectedInput` through the existing `auth::step` admission machine. Challenges
+and authenticated completions also pass through that machine's `Busy` state.
+
+One semaphore permit is held by blocking auth work, including work detached by an
+abort. A second request is refused as `Busy` before any current work is retired;
+this leaves the runtime's other blocking thread available to media and credential
+cleanup. Shutdown fences work before releasing the profile lock. A replacement
+engine owns a fresh generation; result draining filters old results while retaining
+the current worker's explicit refusal of an incorrectly tagged request.
+
+Legacy logout wins over a committing or committed login: it waits for an entered
+save, detaches its publication slot, emits `Superseded`, and clears credentials. A
+late supervisor cannot publish a signed-in session after logout. Existing tagged
+terminal answers are retained when logout clears obsolete queued state.
 
 Admission caps undrained protected auth results at 16 before queueing (plus the
 32-command transit queue and two supervisor slots). Media keeps its own independent

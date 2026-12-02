@@ -36,45 +36,45 @@ line in the same PR that fixes it: the list only grows from real escapes.
     names, atomic rename, ownership of delivered files explicit. *(#1 full-file path, thumbnail writes)*
 12. **Lock lifetimes.** `let _ = lock()` drops immediately; bind guards by name. Locks held across
     `.await` or blocking I/O? *(#9)*
-25. **The transition table is total.** For every state × event pair the design or `step` says what
+13. **The transition table is total.** For every state × event pair the design or `step` says what
     happens (transition, effect, or explicitly ignored); a Back/Cancel restores the exact prior
     state, so the waiting state carries what it needs to restore. Secrets in events use a redacting,
     zeroizing type, never `String` in a `Debug` enum. *(#19 auth spec)*
 
 ## Bounds and performance
 
-13. **Every queue/cache/list has a hard bound in entries *and* bytes**, enforced at admission
+14. **Every queue/cache/list has a hard bound in entries *and* bytes**, enforced at admission
     (reserve before work), not after the work is done. What happens at the bound — drop silently?
     (never) evict what? (never the latest/terminal answer) *(#1 event queue, #4 pool)*
-14. **No blocking I/O on the async runtime thread or the UI thread** (`fs::*`, SQLite `VACUUM`,
+15. **No blocking I/O on the async runtime thread or the UI thread** (`fs::*`, SQLite `VACUUM`,
     directory walks) — use `spawn_blocking`/the worker pool. *(#1 TrimCache, cache I/O)*
-15. **Idle is zero work.** After all answers arrive, is any timer still armed, any loop still
+16. **Idle is zero work.** After all answers arrive, is any timer still armed, any loop still
     re-requesting (evict → re-request ping-pong), any frame still requested? *(#4 prefetch loop)*
-16. **Sizes match across layers.** Does the consumer's budget exceed the producer's limit (e.g.
+17. **Sizes match across layers.** Does the consumer's budget exceed the producer's limit (e.g.
     gallery 48 MiB vs decode pool 24 MiB) so backpressure becomes "failure"? *(#4)*
 
 ## Tests
 
-17. **Fails without the fix.** Revert the fix locally; the new test must fail. Name it after the bug.
-18. **No tautological oracle.** The test must not compute its expectation with the implementation's
+18. **Fails without the fix.** Revert the fix locally; the new test must fail. Name it after the bug.
+19. **No tautological oracle.** The test must not compute its expectation with the implementation's
     own helper; use literals or an independent model. *(#4 followup tests)*
-19. **Deterministic.** No wall-clock sleeps, no "wait until settled" on real threads, no `HashMap`
+20. **Deterministic.** No wall-clock sleeps, no "wait until settled" on real threads, no `HashMap`
     iteration order feeding a seeded RNG. Fake clock, synchronous executor, bounded step-until-quiescent.
     `scripts/pre-pr.sh` stress-runs changed crates' tests to catch flakes. *(#5 scrubber test)*
-20. **Reaches the edge paths.** Property/scenario inputs large enough to hit caps
+21. **Reaches the edge paths.** Property/scenario inputs large enough to hit caps
     (`MAX_PENDING`, budgets, queue limits) and the `break`/`continue` branches. Property generators
     produce every event variant, especially the ones this PR adds or changes; the oracle models each
     independently. *(#4, #4 reload/prune)*
 
 ## Scope and hygiene
 
-21. **Scope matches the PR.** Don't fix another PR's crate inside this one; when a stacked PR's bot
+22. **Scope matches the PR.** Don't fix another PR's crate inside this one; when a stacked PR's bot
     reviews flag base-PR code, route it to the base PR (or a tracking issue).
-22. **Docs and code agree** (design docs, README "Verification", ledger). *(#4 thumbnails.md)*
-23. **Scripts fail loudly.** Under `set -e`, a failing command inside `$(…)`/pipes is easy to lose,
+23. **Docs and code agree** (design docs, README "Verification", ledger). *(#4 thumbnails.md)*
+24. **Scripts fail loudly.** Under `set -e`, a failing command inside `$(…)`/pipes is easy to lose,
     and `test && cmd` as a loop's last statement returns failure on a normal skip, and `f || x` turns `set -e` off inside `f`. Check every external
     command's status and test the failure path (bad ref, missing dir, signed-out tool). *(#12 pre-pr.sh, #15 pre-push)*
-24. **The loop ran on the commit you push.** `scripts/pre-pr.sh` exited 0 on exactly this HEAD, with a
+25. **The loop ran on the commit you push.** `scripts/pre-pr.sh` exited 0 on exactly this HEAD, with a
     clean tree; a fix after the last pass means another pass. *(#4 pushed an 830-line file past guardrails)*
 26. **Scripts don't trust the checkout.** Interpreters run isolated (`python3 -I`) so a module planted
     in the working tree can't be imported; untrusted paths are arguments, never code. *(#20 ref-src.sh)*
@@ -161,3 +161,13 @@ line in the same PR that fixes it: the list only grows from real escapes.
     demotion, promotion, and slot removal/re-admission, so a failure loop
     always terminates at the cap? Probe with a drive-to-silence test that
     fails transiently at the worst cap. *(#29)*
+48. **Auth admission and blocking ownership.** Do all auth commands enter through the
+    protocol machine, refuse stale/invalid inputs terminally, and preserve a durable
+    winner through supervisor failure? Does logout detach an owed login before deleting
+    its session, and can retirement/deadlines run during storage I/O without consuming
+    both blocking workers? *(#28 runner review)*
+
+49. **Deadline and refusal oracles.** Recheck time when a queued blocking operation
+    actually starts; consume identities even for Busy refusals. Do tests distinguish
+    executed backend results from timeout results, and attempt wrong-generation
+    retirement against a genuinely active job? *(#28 local review)*

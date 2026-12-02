@@ -1,7 +1,8 @@
 //! Executes the engine: feeds commands and task completions to the pure machines
 //! (`auth::step`, `engine::Scheduler::step`) and performs the effects they return.
+use crate::auth_admission::{self, AdmissionEffect, AdmissionEvent, AdmissionState};
 use crate::auth_execution::{Answer, AuthCommand, AuthOutcome, AuthTicket, Fence, FlowState, TokioClock};
-use crate::auth_worker::{self, AuthDone, AuthEnv, NoBarrier};
+use crate::auth_worker::{self, AuthDone, AuthEnv, CommitBarrier, NoBarrier};
 use crate::engine::{EngineEffect, EngineEvent, Job, Media, Scheduler, Ticket};
 use crate::session::{Client, Vault};
 use crate::{
@@ -43,6 +44,12 @@ struct Task {
     cancel: Option<oneshot::Sender<()>>,
 }
 
+struct AuthJob {
+    fence: Arc<Fence>,
+    abort: task::AbortHandle,
+    previous: AuthState,
+}
+
 enum Wake {
     Stop,
     Drained,
@@ -64,8 +71,11 @@ pub(crate) struct Runner {
     worker_generation: u64,
     auth_tasks: JoinSet<AuthDone>,
     clock: Arc<dyn crate::Clock>,
-    // Registry of the last issued identity; phase lives solely in Fence::ExecutionState.
-    auth_job: Option<(Arc<Fence>, task::AbortHandle)>,
+    // Execution handle registry. Phase lives in the fence; identity history in admission.
+    auth_job: Option<AuthJob>,
+    auth_blocking: Arc<tokio::sync::Semaphore>,
+    barrier: Arc<dyn CommitBarrier>,
+    admission: AdmissionState,
     scheduler: Scheduler<Arc<Client>>,
     media: JoinSet<Completed>,
     tasks: HashMap<task::Id, Task>,
@@ -172,6 +182,9 @@ impl Runner {
             auth_tasks: JoinSet::new(),
             clock: Arc::new(TokioClock),
             auth_job: None,
+            barrier: Arc::new(NoBarrier),
+            admission: AdmissionState::Initial,
+            auth_blocking: Arc::new(tokio::sync::Semaphore::new(1)),
             scheduler: Scheduler::new(None),
             media: JoinSet::new(),
             tasks: HashMap::new(),
@@ -257,7 +270,7 @@ impl Runner {
                 command,
             } => self.start_auth(ticket, deadline, command).await,
             Command::RetireAuth { ticket } => {
-                if self.auth_job.as_ref().is_some_and(|(f, _)| f.ticket == ticket) {
+                if self.auth_job.as_ref().is_some_and(|job| job.fence.ticket == ticket) {
                     self.retire_auth().await;
                 }
             }
@@ -295,13 +308,16 @@ impl Runner {
     }
 
     async fn retire_auth(&mut self) -> bool {
-        let Some((fence, abort)) = &self.auth_job else {
+        let Some(job) = &self.auth_job else {
             return true;
         };
-        let fence = fence.clone();
+        let fence = job.fence.clone();
         let retired = fence.retire().await;
         if retired {
-            abort.abort();
+            job.abort.abort();
+            if self.auth == AuthState::Busy {
+                self.auth = job.previous.clone();
+            }
         }
         retired
     }
@@ -309,15 +325,44 @@ impl Runner {
     async fn start_auth(&mut self, ticket: AuthTicket, deadline: tokio::time::Instant, command: AuthCommand) {
         if ticket.generation != self.worker_generation
             || ticket.attempt == 0
-            || self
-                .auth_job
-                .as_ref()
-                .is_some_and(|(f, _)| ticket.attempt <= f.ticket.attempt)
+            || auth_admission::step(&mut self.admission, AdmissionEvent::Request(ticket))
+                .iter()
+                .any(|e| matches!(e, AdmissionEffect::Stale))
         {
+            self.refuse(ticket, crate::AuthRefusal::Stale);
+            return;
+        }
+        if self.auth_tasks.len() >= 2 || self.auth_blocking.available_permits() == 0 {
+            auth_admission::step(&mut self.admission, AdmissionEvent::Refuse);
+            self.refuse(ticket, crate::AuthRefusal::Busy);
+            return;
+        }
+        let event = match &command {
+            AuthCommand::LoginStart { .. } => AuthEvent::Start,
+            AuthCommand::Password(_) => AuthEvent::SubmitPassword,
+            AuthCommand::Code(_) => {
+                if self.auth == AuthState::EmailCode {
+                    AuthEvent::SubmitEmailCode
+                } else {
+                    AuthEvent::SubmitTotp
+                }
+            }
+            AuthCommand::Resend => AuthEvent::Resend,
+            AuthCommand::PollPasskey | AuthCommand::PasskeyDeepLink(_) => AuthEvent::PollPasskey,
+            AuthCommand::StartAccountRecovery
+            | AuthCommand::StartTwoFactorRecovery
+            | AuthCommand::Recovery(_)
+            | AuthCommand::Logout => AuthEvent::Auxiliary,
+        };
+        let (next, effect) = auth::step(&self.auth, event);
+        if effect.is_none() {
+            auth_admission::step(&mut self.admission, AdmissionEvent::Refuse);
+            self.refuse(ticket, crate::AuthRefusal::UnexpectedInput);
             return;
         }
         // A durable winner still owes its success; do not replace its publication slot.
-        if !self.retire_auth().await || self.auth_tasks.len() >= 2 {
+        if !self.retire_auth().await {
+            auth_admission::step(&mut self.admission, AdmissionEvent::Refuse);
             self.events.push(Event::AuthResult {
                 ticket,
                 outcome: AuthOutcome::Retryable {
@@ -326,6 +371,8 @@ impl Runner {
             });
             return;
         }
+        let previous = self.auth.clone();
+        self.auth = next;
         let fence = Arc::new(Fence::new(
             ticket,
             deadline,
@@ -339,68 +386,94 @@ impl Runner {
             gate: self.gate.clone(),
             config: self.config.clone(),
             events: self.events.clone(),
-            barrier: Arc::new(NoBarrier),
+            barrier: self.barrier.clone(),
+            blocking: self.auth_blocking.clone(),
         });
         let session = self.flow.snapshot();
         let abort = self
             .auth_tasks
             .spawn(auth_worker::execute(env, fence.clone(), session, command));
-        self.auth_job = Some((fence, abort));
+        self.auth_job = Some(AuthJob { fence, abort, previous });
+    }
+
+    fn refuse(&self, ticket: AuthTicket, reason: crate::AuthRefusal) {
+        self.events.push(Event::AuthResult {
+            ticket,
+            outcome: AuthOutcome::Refused(reason),
+        });
     }
 
     async fn auth_finished(&mut self, done: std::result::Result<AuthDone, JoinError>) {
-        let Ok(done) = done else {
-            return;
-        }; // Cancelled supervisors have fenced their blocking work.
-        if done.fence.ticket.generation != self.worker_generation
-            || !self.auth_job.as_ref().is_some_and(|(f, _)| Arc::ptr_eq(f, &done.fence))
-        {
-            return;
-        }
-        if done.fence.is_retired().await {
-            return;
-        }
-        let Some(answer) = done.answer else {
+        let fence = match done {
+            Ok(done) => done.fence,
+            Err(error) => {
+                let Some(job) = &self.auth_job else {
+                    return;
+                };
+                if job.abort.id() != error.id() {
+                    return;
+                }
+                let fence = job.fence.clone();
+                fence.fail().await;
+                fence
+            }
+        };
+        let Some(job) = &self.auth_job else {
             return;
         };
-        done.fence.published().await;
+        if fence.ticket.generation != self.worker_generation || !Arc::ptr_eq(&job.fence, &fence) {
+            return;
+        }
+        let previous = job.previous.clone();
+        let Some(answer) = fence.take().await else {
+            return;
+        };
+        let ticket = fence.ticket;
         let outcome = match answer {
             Answer::Challenge(state, flow) => {
                 self.flow = FlowState::Ready(flow);
-                self.auth = state.clone();
+                self.auth = auth::step(&self.auth, AuthEvent::Challenge(state.clone())).0;
                 AuthOutcome::Challenge(state)
             }
             Answer::Pending(flow) => {
                 self.flow = FlowState::Ready(flow);
+                self.auth = auth::step(&self.auth, AuthEvent::Challenge(previous.clone())).0;
                 AuthOutcome::PasskeyPending
             }
-            Answer::Resent => AuthOutcome::ResendSent,
-            Answer::Outcome(outcome) => outcome,
+            Answer::Resent => {
+                self.auth = auth::step(&self.auth, AuthEvent::Challenge(previous.clone())).0;
+                AuthOutcome::ResendSent
+            }
+            Answer::Outcome(outcome) => {
+                self.auth = auth::step(&self.auth, AuthEvent::Challenge(previous)).0;
+                outcome
+            }
             Answer::SignedIn(client, storage) => {
                 let user_id = client.user_id;
                 self.flow = FlowState::Empty;
                 self.apply(EngineEvent::SignedIn(client)).await;
                 self.events.push(Event::AuthResult {
-                    ticket: done.fence.ticket,
+                    ticket,
                     outcome: AuthOutcome::SignedIn { user_id, storage },
                 });
                 self.finish_login(user_id, storage);
                 return;
             }
         };
-        self.events.push(Event::AuthResult {
-            ticket: done.fence.ticket,
-            outcome,
-        });
+        self.events.push(Event::AuthResult { ticket, outcome });
     }
 
     /// The login Complete arm delegates all auth/storage publication here. Tested
     /// through a fixture runner so reversing the real emission order is observable.
     fn finish_login(&mut self, user_id: i64, storage: crate::CredentialStorage) {
-        self.auth = AuthState::SignedIn {
-            user_id,
-            resumed: false,
-        };
+        self.auth = auth::step(
+            &self.auth,
+            AuthEvent::Authenticated {
+                user_id,
+                resumed: false,
+            },
+        )
+        .0;
         self.events.push(Event::AuthChanged(self.auth.clone()));
         self.events.push(Event::SessionStorage(storage));
     }
@@ -565,10 +638,18 @@ impl Runner {
 
     /// All work has stopped. A durable record is written first, so an interrupted or failed
     /// logout is finished at the next start instead of resuming the session.
-    async fn sign_out(&mut self, session: Option<Arc<Client>>) {
-        self.retire_auth().await;
+    async fn sign_out(&mut self, mut session: Option<Arc<Client>>) {
+        if !self.retire_auth().await
+            && let Some(job) = self.auth_job.take()
+        {
+            job.fence.wait_commit().await;
+            if let Some(Answer::SignedIn(client, _)) = job.fence.take().await {
+                session = Some(client);
+            }
+            self.refuse(job.fence.ticket, crate::AuthRefusal::Superseded);
+        }
         self.flow = FlowState::Empty;
-        lock(&self.events.queue).clear();
+        lock(&self.events.queue).retain(|e| matches!(e, Event::AuthResult { .. }));
         // Without the record, a cleanup that failed or a process that died mid-revocation
         // would resume this session at the next start. Change nothing; `Logout` retries.
         if let Err(e) = self.vault.mark_signed_out() {

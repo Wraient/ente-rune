@@ -66,14 +66,31 @@ pub(crate) async fn execute(client: &AccountsClient, session: FlowState, command
         Some(LoginStep::Complete(account)) => return Ok(Output::Commit(account)),
         Some(LoginStep::Password) => AuthState::Password,
         Some(LoginStep::EmailCode) => AuthState::EmailCode,
-        Some(LoginStep::SecondFactor { totp, passkey }) => AuthState::SecondFactor {
-            totp,
-            passkey_url: if passkey {
-                Some(flow.passkey_url(client, "ente://app/passkeys/finish")?)
-            } else {
-                None
-            },
-        },
+        Some(LoginStep::SecondFactor { totp, passkey }) => {
+            second_factor(totp, passkey, || flow.passkey_url(client, "ente://app/passkeys/finish"))
+        }
     };
     Ok(Output::Answer(Answer::Challenge(state, flow)))
+}
+
+fn second_factor(totp: bool, passkey: bool, url: impl FnOnce() -> ente_accounts::Result<String>) -> AuthState {
+    // web/packages/accounts/services/passkey.ts:25 and desktop/src/main/renderer.ts:8
+    // (82415edd): a browser handoff failure must not discard the valid challenge.
+    AuthState::SecondFactor {
+        totp,
+        passkey_url: if passkey { url().ok() } else { None },
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unavailable_browser_url_preserves_successful_second_factor_challenge() {
+        assert_eq!(
+            super::second_factor(true, true, || Err(ente_accounts::Error::MissingField("accountsUrl"))),
+            crate::auth::AuthState::SecondFactor {
+                totp: true,
+                passkey_url: None
+            }
+        );
+    }
 }

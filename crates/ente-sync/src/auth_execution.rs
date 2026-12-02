@@ -29,7 +29,16 @@ pub enum AuthCommand {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub enum AuthRefusal {
+    Stale,
+    UnexpectedInput,
+    Busy,
+    Superseded,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum AuthOutcome {
+    Refused(AuthRefusal),
     Challenge(AuthState),
     SignedIn { user_id: i64, storage: CredentialStorage },
     ResendSent,
@@ -75,38 +84,46 @@ pub(crate) enum Answer {
 }
 pub(crate) enum ExecutionState {
     Running,
-    Committed,
-    Finished,
+    Committing,
+    Committed(Answer),
+    Finished(Answer),
+    Published,
     Retired,
 }
 pub(crate) enum ExecutionEvent {
+    BeginCommit,
     Complete(Answer),
     Commit(Answer),
+    Fail,
     Deadline,
     Retire,
-    Published,
+    Deliver,
 }
 pub(crate) enum ExecutionEffect {
     Publish(Answer),
     Cancel,
+    Owed,
+    BeginCommit,
+    Settled,
 }
 
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 fn step(state: &mut ExecutionState, event: ExecutionEvent, poll: bool) -> Vec<ExecutionEffect> {
-    use ExecutionEffect::{Cancel, Publish};
-    use ExecutionEvent::{Commit, Complete, Deadline, Published, Retire};
-    use ExecutionState::{Committed, Finished, Retired, Running};
-    match (&*state, event) {
-        (Running, Complete(answer)) => {
-            *state = Finished;
-            vec![Publish(answer)]
-        }
-        (Running, Commit(answer)) => {
-            *state = Committed;
-            vec![Publish(answer)]
-        }
+    use ExecutionEffect::{Cancel, Owed, Publish, Settled};
+    use ExecutionEvent::{BeginCommit, Commit, Complete, Deadline, Deliver, Fail, Retire};
+    use ExecutionState::{Committed, Committing, Finished, Published, Retired, Running};
+    let current = std::mem::replace(state, Published);
+    let (next, effects) = match (current, event) {
+        (Running, BeginCommit) => (Committing, vec![ExecutionEffect::BeginCommit]),
+        (Running, Complete(answer)) => (Finished(answer), vec![]),
+        (Committing, Commit(answer)) => (Committed(answer), vec![Settled]),
+        (Running | Committing, Fail) => (
+            Finished(Answer::Outcome(AuthOutcome::Retryable {
+                message: "auth worker failed".into(),
+            })),
+            vec![Settled],
+        ),
         (Running, Deadline) => {
-            *state = Finished;
             let outcome = if poll {
                 AuthOutcome::PasskeyPollExpired
             } else {
@@ -114,36 +131,30 @@ fn step(state: &mut ExecutionState, event: ExecutionEvent, poll: bool) -> Vec<Ex
                     message: "auth request timed out".into(),
                 }
             };
-            vec![Cancel, Publish(Answer::Outcome(outcome))]
+            (Finished(Answer::Outcome(outcome)), vec![Cancel])
         }
-        (Running, Retire) => {
-            *state = Retired;
-            vec![Cancel]
-        }
-        (Finished, Retire) => {
-            *state = Retired;
-            vec![Cancel]
-        }
-        (Committed, Published) => {
-            *state = Finished;
-            vec![]
-        }
-        (Running | Finished | Retired, Published)
-        | (Committed | Finished | Retired, Complete(_) | Commit(_) | Deadline)
-        | (Committed | Retired, Retire) => vec![],
-    }
-}
-fn publish(effects: Vec<ExecutionEffect>) -> Option<Answer> {
-    effects.into_iter().find_map(|e| match e {
-        ExecutionEffect::Publish(a) => Some(a),
-        ExecutionEffect::Cancel => None,
-    })
+        (Running | Finished(_), Retire) => (Retired, vec![Cancel]),
+        (current @ (Committing | Committed(_)), Retire | Deadline) => (current, vec![Owed]),
+        (Committed(answer) | Finished(answer), Deliver) => (Published, vec![Publish(answer)]),
+        (current @ Running, Commit(_) | Deliver)
+        | (current @ Committing, BeginCommit | Complete(_) | Deliver)
+        | (current @ Committed(_), BeginCommit | Complete(_) | Commit(_) | Fail)
+        | (current @ Finished(_), BeginCommit | Complete(_) | Commit(_) | Fail | Deadline)
+        | (
+            current @ (Published | Retired),
+            BeginCommit | Complete(_) | Commit(_) | Fail | Deadline | Retire | Deliver,
+        ) => (current, vec![]),
+    };
+    *state = next;
+    effects
 }
 
 pub(crate) struct Fence {
     pub ticket: AuthTicket,
     pub deadline: Instant,
     pub clock: Arc<dyn Clock>,
+    pub cancelled: tokio::sync::Notify,
+    settled: tokio::sync::Notify,
     poll: bool,
     state: Mutex<ExecutionState>,
 }
@@ -155,62 +166,95 @@ impl Fence {
             clock,
             poll,
             state: Mutex::new(ExecutionState::Running),
+            cancelled: tokio::sync::Notify::new(),
+            settled: tokio::sync::Notify::new(),
         }
     }
-    /// Called on the blocking pool: durable I/O shares this lock with retirement/expiry.
-    pub fn commit(&self, action: impl FnOnce() -> anyhow::Result<Answer>) -> Option<Answer> {
-        let mut state = self.state.blocking_lock();
-        if !matches!(*state, ExecutionState::Running) {
-            return None;
+    fn perform(&self, effects: Vec<ExecutionEffect>) -> Vec<ExecutionEffect> {
+        for effect in &effects {
+            match effect {
+                ExecutionEffect::Cancel => self.cancelled.notify_one(),
+                ExecutionEffect::Settled => self.settled.notify_one(),
+                ExecutionEffect::Publish(_) | ExecutionEffect::Owed | ExecutionEffect::BeginCommit => (),
+            }
         }
-        if self.clock.now() >= self.deadline {
-            return publish(step(&mut state, ExecutionEvent::Deadline, self.poll));
+        effects
+    }
+    /// Only Running -> Committing holds the lock; storage I/O runs outside it.
+    pub fn commit(&self, action: impl FnOnce() -> anyhow::Result<Answer>) {
+        let mut state = self.state.blocking_lock();
+        let event = if self.clock.now() >= self.deadline {
+            ExecutionEvent::Deadline
+        } else {
+            ExecutionEvent::BeginCommit
+        };
+        let admitted = self
+            .perform(step(&mut state, event, self.poll))
+            .iter()
+            .any(|e| matches!(e, ExecutionEffect::BeginCommit));
+        drop(state);
+        if !admitted {
+            return;
         }
         let event = match action() {
             Ok(answer) => ExecutionEvent::Commit(answer),
-            Err(_) => ExecutionEvent::Complete(Answer::Outcome(AuthOutcome::Retryable {
-                message: "could not save session".into(),
-            })),
+            Err(_) => ExecutionEvent::Fail,
         };
-        publish(step(&mut state, event, self.poll))
+        self.perform(step(&mut self.state.blocking_lock(), event, self.poll));
     }
-    pub fn complete(&self, answer: Answer) -> Option<Answer> {
+    pub fn complete(&self, answer: Answer) {
         let mut state = self.state.blocking_lock();
         let event = if self.clock.now() >= self.deadline {
             ExecutionEvent::Deadline
         } else {
             ExecutionEvent::Complete(answer)
         };
-        publish(step(&mut state, event, self.poll))
+        self.perform(step(&mut state, event, self.poll));
     }
-    pub async fn fail(&self) -> Option<Answer> {
-        let mut state = self.state.lock().await;
-        publish(step(
-            &mut state,
-            ExecutionEvent::Complete(Answer::Outcome(AuthOutcome::Retryable {
-                message: "auth worker failed".into(),
-            })),
+    pub async fn complete_async(&self, answer: Answer) {
+        self.perform(step(
+            &mut *self.state.lock().await,
+            ExecutionEvent::Complete(answer),
             self.poll,
-        ))
+        ));
     }
-    pub async fn expire(&self) -> Option<Answer> {
-        publish(step(&mut *self.state.lock().await, ExecutionEvent::Deadline, self.poll))
+    pub async fn fail(&self) {
+        self.perform(step(&mut *self.state.lock().await, ExecutionEvent::Fail, self.poll));
     }
+    pub async fn expire(&self) -> bool {
+        self.perform(step(&mut *self.state.lock().await, ExecutionEvent::Deadline, self.poll))
+            .iter()
+            .any(|e| matches!(e, ExecutionEffect::Owed))
+    }
+    #[cfg(test)]
     pub async fn is_retired(&self) -> bool {
         matches!(*self.state.lock().await, ExecutionState::Retired)
     }
-    pub async fn published(&self) {
-        step(&mut *self.state.lock().await, ExecutionEvent::Published, self.poll);
+    pub async fn take(&self) -> Option<Answer> {
+        self.perform(step(&mut *self.state.lock().await, ExecutionEvent::Deliver, self.poll))
+            .into_iter()
+            .find_map(|e| match e {
+                ExecutionEffect::Publish(answer) => Some(answer),
+                ExecutionEffect::Cancel
+                | ExecutionEffect::Owed
+                | ExecutionEffect::BeginCommit
+                | ExecutionEffect::Settled => None,
+            })
     }
-    /// Returns false after a durable commit: its success still has to be published.
+    /// False means a commit owes its result; retirement itself never awaits storage.
     pub async fn retire(&self) -> bool {
-        let mut state = self.state.lock().await;
-        match *state {
-            ExecutionState::Committed => false,
-            ExecutionState::Running | ExecutionState::Finished | ExecutionState::Retired => {
-                step(&mut state, ExecutionEvent::Retire, self.poll);
-                true
+        !self
+            .perform(step(&mut *self.state.lock().await, ExecutionEvent::Retire, self.poll))
+            .iter()
+            .any(|e| matches!(e, ExecutionEffect::Owed))
+    }
+    pub async fn wait_commit(&self) {
+        loop {
+            let settled = self.settled.notified();
+            if !matches!(*self.state.lock().await, ExecutionState::Committing) {
+                break;
             }
+            settled.await;
         }
     }
 }

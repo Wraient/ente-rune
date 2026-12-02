@@ -54,11 +54,26 @@ impl Drop for ReleaseOnDrop {
 
 #[derive(Default)]
 struct Barrier {
+    started: Arc<Notify>,
     before: Option<Arc<Gate>>,
+    during: Option<Arc<Gate>>,
     after: Option<Arc<Gate>>,
     finished: Arc<Notify>,
 }
 impl CommitBarrier for Barrier {
+    fn started(&self) -> HookFuture {
+        self.started.notify_one();
+        Box::pin(std::future::ready(()))
+    }
+    fn during(&self) -> HookFuture {
+        let gate = self.during.clone();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.pass().await;
+            }
+        })
+    }
+
     fn before(&self) -> HookFuture {
         let gate = self.before.clone();
         Box::pin(async move {
@@ -96,6 +111,7 @@ fn env(runner: &Runner, barrier: Arc<Barrier>) -> Arc<AuthEnv> {
         config: runner.config.clone(),
         events: runner.events.clone(),
         barrier,
+        blocking: runner.auth_blocking.clone(),
     })
 }
 fn drain(runner: &Runner) -> Vec<Event> {
@@ -115,7 +131,14 @@ fn start(
     let abort = runner
         .auth_tasks
         .spawn(auth_worker::supervise(env(runner, barrier), fence.clone(), operation));
-    runner.auth_job = Some((fence.clone(), abort));
+    let previous = runner.auth.clone();
+    runner.auth = AuthState::Busy;
+    runner.admission = AdmissionState::Accepted(ticket);
+    runner.auth_job = Some(AuthJob {
+        fence: fence.clone(),
+        abort,
+        previous,
+    });
     fence
 }
 async fn finish(runner: &mut Runner) {
@@ -219,7 +242,7 @@ async fn wiring_runner_resolves_poll_completion_vs_deadline_atomically() -> Resu
             runner.vault.load()?.map(|s| s.user_id),
             if commit_wins { Some(9) } else { None }
         );
-        assert!(fence.expire().await.is_none());
+        assert!(!fence.expire().await);
         assert!(drain(&runner).is_empty());
     }
     Ok(())
@@ -245,7 +268,7 @@ async fn retirement_fences_detached_work_before_abort_and_dispatches_followup() 
     assert!(fence.is_retired().await);
     finish(&mut runner).await;
     assert!(drain(&runner).is_empty());
-    // New command is accepted while the losing blocking worker is still at its barrier.
+    // A detached crypto worker holds the single permit: refuse follow-up without retiring anything.
     let next = AuthTicket {
         generation: 1,
         attempt: 2,
@@ -257,9 +280,8 @@ async fn retirement_fences_detached_work_before_abort_and_dispatches_followup() 
             command: AuthCommand::StartAccountRecovery,
         })
         .await?;
-    finish(&mut runner).await;
     assert!(
-        matches!(drain(&runner).as_slice(), [Event::AuthResult {ticket, outcome:AuthOutcome::Unsupported}] if *ticket==next)
+        matches!(drain(&runner).as_slice(), [Event::AuthResult {ticket, outcome:AuthOutcome::Refused(crate::AuthRefusal::Busy)}] if *ticket==next)
     );
     gate.release.notify_one();
     barrier.finished.notified().await;
@@ -273,7 +295,13 @@ async fn retirement_fences_detached_work_before_abort_and_dispatches_followup() 
         })
         .await?;
     assert!(runner.auth_tasks.is_empty());
-    assert!(drain(&runner).is_empty());
+    assert!(matches!(
+        drain(&runner).as_slice(),
+        [Event::AuthResult {
+            outcome: AuthOutcome::Refused(crate::AuthRefusal::Stale),
+            ..
+        }]
+    ));
     Ok(())
 }
 
@@ -299,6 +327,15 @@ async fn every_auth_command_has_an_absolute_tagged_queued_deadline() -> Result<(
     runner.clock = clock.clone();
     let deadline = clock.now();
     for (index, command) in commands.into_iter().enumerate() {
+        runner.auth = match index {
+            1 => AuthState::Password,
+            2 | 3 => AuthState::EmailCode,
+            4 | 5 => AuthState::SecondFactor {
+                totp: false,
+                passkey_url: Some("https://test.invalid".into()),
+            },
+            _ => AuthState::SignedOut,
+        };
         let ticket = AuthTicket {
             generation: 1,
             attempt: index as u64 + 1,
@@ -344,7 +381,13 @@ async fn wrong_worker_generation_cannot_start_or_retire_current_work() -> Result
     }
     assert!(runner.auth_tasks.is_empty());
     assert!(runner.auth_job.is_none());
-    assert!(drain(&runner).is_empty());
+    assert!(matches!(
+        drain(&runner).as_slice(),
+        [Event::AuthResult {
+            outcome: AuthOutcome::Refused(crate::AuthRefusal::Stale),
+            ..
+        }]
+    ));
     Ok(())
 }
 
@@ -368,7 +411,7 @@ async fn pending_and_error_completions_each_suppress_later_expiry() -> Result<()
             matches!(events.as_slice(), [Event::AuthResult {outcome,..}] if if pending { *outcome==AuthOutcome::PasskeyPending } else {matches!(outcome,AuthOutcome::Retryable {..})})
         );
         clock.advance();
-        assert!(fence.expire().await.is_none());
+        assert!(!fence.expire().await);
         assert!(drain(&runner).is_empty());
     }
     Ok(())
@@ -382,7 +425,8 @@ async fn queued_deep_link_gets_a_fresh_deadline_after_expired_poll() -> Result<(
     let block = Arc::new(Gate::default());
     let _release = ReleaseOnDrop(block.clone());
     let op = block.clone();
-    let fence = start(&mut runner, clock.clone(), Arc::new(Barrier::default()), async move {
+    let barrier = Arc::new(Barrier::default());
+    let fence = start(&mut runner, clock.clone(), barrier.clone(), async move {
         op.pass().await;
         Ok(Output::Answer(Answer::Outcome(AuthOutcome::PasskeyPending)))
     });
@@ -392,6 +436,14 @@ async fn queued_deep_link_gets_a_fresh_deadline_after_expired_poll() -> Result<(
     assert!(
         matches!(drain(&runner).as_slice(), [Event::AuthResult {ticket,outcome:AuthOutcome::PasskeyPollExpired}] if *ticket==fence.ticket)
     );
+    barrier.finished.notified().await;
+    runner.auth = AuthState::SecondFactor {
+        totp: false,
+        passkey_url: Some("https://test.invalid".into()),
+    };
+    runner.clock = clock.clone();
+    let observed = Arc::new(Barrier::default());
+    runner.barrier = observed.clone();
     let ticket = AuthTicket {
         generation: 1,
         attempt: 2,
@@ -401,15 +453,16 @@ async fn queued_deep_link_gets_a_fresh_deadline_after_expired_poll() -> Result<(
     runner
         .command(Command::Auth {
             ticket,
-            deadline: tokio::time::Instant::now() + Duration::from_secs(45),
+            deadline: clock.now() + Duration::from_secs(45),
             command: AuthCommand::PasskeyDeepLink(Zeroizing::new("ente://app/passkeys/finish".into())),
         })
         .await?;
+    tokio::time::timeout(Duration::from_secs(5), observed.started.notified()).await?;
     finish(&mut runner).await;
     assert!(
-        matches!(drain(&runner).as_slice(), [Event::AuthResult {ticket:t,outcome:AuthOutcome::Retryable{..}}] if *t==ticket)
+        matches!(drain(&runner).as_slice(),[Event::AuthResult {ticket:t,outcome:AuthOutcome::Retryable{message}}] if *t==ticket && message=="auth request failed")
     );
-    assert!(fence.expire().await.is_none());
+    assert!(!fence.expire().await);
     assert!(runner.vault.load()?.is_none());
     Ok(())
 }
@@ -447,3 +500,6 @@ async fn resume_retires_inflight_work_before_untagged_signin() -> Result<()> {
     runner.teardown().await;
     Ok(())
 }
+
+#[path = "auth_boundary_tests.rs"]
+mod boundary;

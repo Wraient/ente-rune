@@ -25,6 +25,9 @@ pub enum AuthEvent {
     SubmitPassword,
     SubmitEmailCode,
     SubmitTotp,
+    PollPasskey,
+    Resend,
+    Auxiliary,
     Challenge(AuthState),
     Authenticated { user_id: i64, resumed: bool },
     Logout,
@@ -33,6 +36,9 @@ pub enum AuthEvent {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthEffect {
+    PollPasskey,
+    Resend,
+    Auxiliary,
     Start,
     Password,
     EmailCode,
@@ -80,6 +86,35 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::SecondFactor { .. }
             | AuthState::SignedIn { .. }
             | AuthState::SignOutFailed => (state.clone(), None),
+        },
+        AuthEvent::PollPasskey => match state {
+            AuthState::SecondFactor {
+                passkey_url: Some(_), ..
+            } => (AuthState::Busy, Some(AuthEffect::PollPasskey)),
+            AuthState::SignedOut
+            | AuthState::Busy
+            | AuthState::EmailCode
+            | AuthState::Password
+            | AuthState::SecondFactor { passkey_url: None, .. }
+            | AuthState::SignedIn { .. }
+            | AuthState::SignOutFailed => (state.clone(), None),
+        },
+        AuthEvent::Resend => match state {
+            AuthState::EmailCode => (AuthState::Busy, Some(AuthEffect::Resend)),
+            AuthState::SignedOut
+            | AuthState::Busy
+            | AuthState::Password
+            | AuthState::SecondFactor { .. }
+            | AuthState::SignedIn { .. }
+            | AuthState::SignOutFailed => (state.clone(), None),
+        },
+        AuthEvent::Auxiliary => match state {
+            AuthState::SignedOut
+            | AuthState::EmailCode
+            | AuthState::Password
+            | AuthState::SecondFactor { .. }
+            | AuthState::SignedIn { .. } => (AuthState::Busy, Some(AuthEffect::Auxiliary)),
+            AuthState::Busy | AuthState::SignOutFailed => (state.clone(), None),
         },
         AuthEvent::Challenge(next) => match state {
             AuthState::Busy => (next, None),

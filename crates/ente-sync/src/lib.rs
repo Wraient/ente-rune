@@ -2,10 +2,11 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+mod auth_admission;
 mod auth_backend;
 mod auth_execution;
 mod auth_worker;
-pub use auth_execution::{AuthCommand, AuthOutcome, AuthTicket, Clock, TokioClock};
+pub use auth_execution::{AuthCommand, AuthOutcome, AuthRefusal, AuthTicket, Clock, TokioClock};
 mod engine;
 mod media;
 mod replica;
@@ -422,7 +423,7 @@ impl Engine {
         let events = {
             let mut queue = lock_with(&self.events.queue, on_lock);
             queue.retain(
-                |e| !matches!(e, Event::AuthResult { ticket, .. } if ticket.generation != self.worker_generation),
+                |e| !matches!(e, Event::AuthResult { ticket, .. } if ticket.generation != self.worker_generation && !matches!(e, Event::AuthResult {outcome: AuthOutcome::Refused(_),..})),
             );
             drain_current(&mut queue, self.generation.load(Ordering::Acquire))
         };
