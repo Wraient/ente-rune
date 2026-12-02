@@ -1,0 +1,370 @@
+//! The open viewer session: position, overlays, zoom, viewport, and prefetch window.
+//!
+//! Split from `machine` (file-size cap): the session type and its read helpers live
+//! here; the `step` transition stays in `machine`.
+
+use crate::machine::{ViewerEffect, ViewerState};
+use crate::reconcile;
+use crate::slots::FailureDisposition;
+use crate::viewport::{fit_scale, pan_area};
+use crate::{
+    ControlsState, ExifSummary, FULLSCREEN_AUTO_HIDE_SECS, FileKind, MAX_SLOTS, SlotEntry, SlotState, Source,
+    ViewerItem, Viewport, ZoomState,
+};
+
+/// Modal overlay gate. `Shortcuts` blocks viewer keys; `Info` still lets `Alt`+arrows
+/// navigate (`shouldIgnoreKeyboardEvent` in `FileViewer.tsx:1243-1300`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayState {
+    None,
+    /// Floating Info/EXIF drawer (`FileInfo.tsx:648`: `maxWidth 425px`).
+    Info,
+    /// Keyboard shortcuts modal (the `Shortcuts` rows, `FileViewer.tsx:1968-2047`).
+    Shortcuts,
+}
+
+/// The single armed timer: none, or one deadline plus the attempt that scheduled it.
+/// `Wake` carries its attempt; a wake for any other attempt is stale and ignored.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WakeTracker {
+    Unarmed,
+    Armed { deadline: f64, timer: u64 },
+}
+
+/// What the view paints over the current slide while it loads
+/// (`download-progress.ts:4-16`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ViewerProgress {
+    Preparing,
+    Downloading {
+        loaded: u64,
+        total: Option<u64>,
+        percentage: Option<u8>,
+    },
+    Decrypting,
+    Failed {
+        message: String,
+        retryable: bool,
+    },
+}
+
+/// The open session: position, overlays, zoom, viewport, and the prefetch window.
+#[derive(Debug)]
+/// All mutation runs inside `step` (plus `reconcile`, its in-crate helper): the
+/// fields stay `pub(crate)` so no outside caller can clear `items` or move
+/// `index` out from under the `index < items.len()` invariant the state documents.
+pub struct OpenViewer {
+    pub(crate) source: Source,
+    pub(crate) items: Vec<ViewerItem>,
+    pub(crate) index: usize,
+    pub(crate) opener_index: usize,
+    /// File the session opened on: reorders remap `opener_index` through this id so
+    /// `Closed` restores the opener's tile, not its stale position.
+    pub(crate) opener_id: i64,
+    pub(crate) controls: ControlsState,
+    pub(crate) overlay: OverlayState,
+    pub(crate) zoom: ZoomState,
+    pub(crate) viewport: Viewport,
+    pub(crate) slots: Vec<SlotEntry>,
+    pub(crate) reserved_bytes: usize,
+    pub(crate) peak_bytes: usize,
+    pub(crate) next_attempt: u64,
+    pub(crate) wake: WakeTracker,
+}
+
+impl OpenViewer {
+    pub fn current_item(&self) -> &ViewerItem {
+        &self.items[self.index]
+    }
+
+    pub fn current_slot(&self) -> Option<&SlotEntry> {
+        let id = self.current_item().id;
+        self.slots.iter().find(|s| s.file_id == id)
+    }
+
+    /// Ordered prefetch window `[previous image, current, next image]` of still
+    /// images. Neighbours wrap around the list ends (matching the wrapped
+    /// navigation, and PhotoSwipe's `getLoopedIndex` preloading), looking past
+    /// videos and live photos. Official default is directional `preload: [1, 2]`
+    /// counted in slides; S4 keeps one image each way (see `docs/design/viewer.md`
+    /// for why not `[1, 2]`). Non-images never enter the window (PLAN D8).
+    pub fn window_ids(&self) -> Vec<i64> {
+        let mut ids = Vec::with_capacity(MAX_SLOTS);
+        if let Some(prev) = self.neighbour(-1) {
+            ids.push(prev);
+        }
+        if let Some(current) = self.items.get(self.index)
+            && current.kind == FileKind::Image
+            && !ids.contains(&current.id)
+        {
+            ids.push(current.id);
+        }
+        if let Some(next) = self.neighbour(1)
+            && !ids.contains(&next)
+        {
+            ids.push(next);
+        }
+        ids
+    }
+
+    /// Nearest still image `step` slides away (`-1` behind, `+1` ahead), wrapping
+    /// around the list ends and skipping the current slide and non-images.
+    fn neighbour(&self, step: isize) -> Option<i64> {
+        if self.items.len() < 2 {
+            return None;
+        }
+        let len = self.items.len() as isize;
+        let mut idx = self.index as isize;
+        for _ in 0..len {
+            idx = (idx + step).rem_euclid(len);
+            if idx as usize == self.index {
+                return None;
+            }
+            let item = &self.items[idx as usize];
+            if item.kind == FileKind::Image {
+                return Some(item.id);
+            }
+        }
+        None
+    }
+
+    pub fn current_image_dims(&self) -> Option<(u32, u32)> {
+        if self.current_item().kind != FileKind::Image {
+            return None;
+        }
+        match self.current_slot().map(|s| &s.state) {
+            Some(SlotState::Ready { width, height, .. }) => Some((*width, *height)),
+            _ => None,
+        }
+    }
+
+    pub fn current_exif(&self) -> Option<&ExifSummary> {
+        match self.current_slot().map(|s| &s.state) {
+            Some(SlotState::Ready { exif, .. }) => exif.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn current_progress(&self) -> Option<ViewerProgress> {
+        if self.current_item().kind != FileKind::Image {
+            return None;
+        }
+        match self.current_slot().map(|s| &s.state) {
+            None | Some(SlotState::BudgetSkipped { .. } | SlotState::Backoff { .. }) => Some(ViewerProgress::Preparing),
+            Some(SlotState::Fetching { progress, .. }) => Some(reconcile::progress_view(*progress)),
+            Some(SlotState::Decoding { .. }) => Some(ViewerProgress::Decrypting),
+            Some(SlotState::Failed { message, disposition }) => Some(ViewerProgress::Failed {
+                message: message.clone(),
+                retryable: matches!(
+                    *disposition,
+                    FailureDisposition::Retryable | FailureDisposition::CapLimited
+                ),
+            }),
+            Some(SlotState::Ready { .. }) => None,
+        }
+    }
+
+    pub fn is_zoomable(&self) -> bool {
+        // Same geometry gate as `step_zoom`: an image is zoomable only if it can
+        // actually scale inside the padded pan area, so a short window whose
+        // padding eats all usable height reports unavailable instead of arming a
+        // zoom the execution path would reject.
+        let Some((img_w, img_h)) = self.current_image_dims() else {
+            return false;
+        };
+        let (pan_w, pan_h) = pan_area(self.viewport, self.controls.is_fullscreen());
+        fit_scale(img_w, img_h, pan_w, pan_h) > 0.0
+    }
+
+    pub fn is_settled(&self) -> bool {
+        !self.slots.iter().any(|s| s.state.is_in_flight()) && self.next_wake().is_none()
+    }
+
+    pub fn next_wake(&self) -> Option<f64> {
+        // Only actionable dues arm the timer, mirroring `reconcile_and_admit`'s
+        // gates. The current slide's retry always counts: at its due the Wake
+        // preempts any in-flight neighbour and admits it, so dropping that due
+        // would strand the retry behind unrelated work. Neighbours count only
+        // with nothing in flight, a non-backing-off current, and room left in
+        // the budget; otherwise an unactionable due would arm a wake that fires
+        // at once, starving the fullscreen hide or looping on re-arm.
+        let current_id = self.current_item().id;
+        let current_backs_off = self
+            .current_slot()
+            .is_some_and(|s| matches!(s.state, SlotState::Backoff { .. }));
+        let flying = self.slots.iter().any(|s| s.state.is_in_flight());
+        let actionable: Option<f64> = self
+            .slots
+            .iter()
+            .filter_map(|s| match s.state {
+                SlotState::Backoff { due, .. } => Some((s.file_id, due)),
+                _ => None,
+            })
+            .filter(|(id, _)| {
+                // The current slide's retry always counts: eviction makes room for it.
+                if *id == current_id {
+                    return true;
+                }
+                if flying || current_backs_off {
+                    return false;
+                }
+                // A neighbour that does not fit stays parked until budget frees
+                // (which re-emits); arming its due would fire at once for nothing.
+                let Some(item) = self.items.iter().find(|it| it.id == *id) else {
+                    return false;
+                };
+                self.reserved_bytes + crate::slots::estimate_bytes(item) <= crate::slots::VIEWER_CACHE_BYTES
+            })
+            .map(|(_, due)| due)
+            .reduce(f64::min);
+        match (actionable, self.controls.hide_deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    pub(crate) fn alloc_attempt(&mut self) -> u64 {
+        let attempt = self.next_attempt;
+        self.next_attempt += 1;
+        attempt
+    }
+}
+
+/// Starts (or replaces) the open session. An empty item list closes the open
+/// session through the single close path instead, so cleanup emits each effect
+/// once; on a closed viewer it is a no-op that keeps the attempt counter.
+pub(crate) fn open_session(
+    state: &mut ViewerState,
+    now: f64,
+    source: Source,
+    items: Vec<ViewerItem>,
+    index: usize,
+    viewport: Viewport,
+    fullscreen: bool,
+) -> Vec<ViewerEffect> {
+    let mut fx = Vec::new();
+    if items.is_empty() {
+        // Check before replacement cleanup: `close_session` owns the fullscreen exit
+        // and the cancels, so this path emits each once; on a closed viewer it is a
+        // no-op that keeps the attempt counter.
+        if matches!(state, ViewerState::Open(_)) {
+            close_session(state, &mut fx);
+        }
+        return fx;
+    }
+    let next_attempt = match state {
+        ViewerState::Closed { next_attempt } => *next_attempt,
+        ViewerState::Open(open) => {
+            // The replacement session, not the old one, decides: exiting only when
+            // the new session is windowed. A fullscreen-to-fullscreen replace keeps
+            // the window (already fullscreen behind us or staying there) instead of
+            // flashing it out while the new session expects fullscreen.
+            if open.controls.is_fullscreen() && !fullscreen {
+                fx.push(ViewerEffect::SetFullscreen(false));
+            }
+            reconcile::cancel_all_in_flight(open, &mut fx);
+            // The old session's armed deadline dies with it; the new session
+            // arms its own below.
+            if let WakeTracker::Armed { timer, .. } = open.wake {
+                fx.push(ViewerEffect::CancelWake { timer });
+            }
+            open.next_attempt
+        }
+    };
+    let idx = index.min(items.len() - 1);
+    let opener_id = items[idx].id;
+    let mut open = Box::new(OpenViewer {
+        source,
+        items,
+        index: idx,
+        opener_index: idx,
+        opener_id,
+        controls: if fullscreen {
+            // Already fullscreen: hide on the usual timer, but emit no toggle.
+            ControlsState::FullscreenVisible {
+                hide_at: now + FULLSCREEN_AUTO_HIDE_SECS,
+            }
+        } else {
+            ControlsState::WindowedVisible
+        },
+        overlay: OverlayState::None,
+        zoom: ZoomState::Fit,
+        viewport,
+        slots: Vec::new(),
+        reserved_bytes: 0,
+        peak_bytes: 0,
+        next_attempt,
+        wake: WakeTracker::Unarmed,
+    });
+    reconcile::trim_thumbs_to_window(&mut open);
+    reconcile::reconcile_and_admit(&mut open, now, &mut fx);
+    emit_timer(&mut open, now, &mut fx);
+    fx.push(ViewerEffect::Rebuild);
+    *state = ViewerState::Open(open);
+    fx
+}
+
+/// Closes the open session, returning the gallery position for the restore.
+/// Already closed: keep the counter, so a later session never reuses an attempt
+/// number an earlier session already spent (late answers would match it).
+pub(crate) fn close_session(state: &mut ViewerState, fx: &mut Vec<ViewerEffect>) {
+    if matches!(state, ViewerState::Closed { .. }) {
+        return;
+    }
+    let ViewerState::Open(mut open) = std::mem::replace(state, ViewerState::Closed { next_attempt: 1 }) else {
+        return;
+    };
+    reconcile::cancel_all_in_flight(&mut open, fx);
+    // The session is gone, so its armed deadline dies with it: PR-2 drops the
+    // pending timer instead of firing one last stale wake into a closed viewer.
+    if let WakeTracker::Armed { timer, .. } = open.wake {
+        fx.push(ViewerEffect::CancelWake { timer });
+    }
+    if open.controls.is_fullscreen() {
+        fx.push(ViewerEffect::SetFullscreen(false));
+    }
+    let item = open.current_item();
+    fx.push(ViewerEffect::Closed {
+        index: open.index,
+        file_id: item.id,
+        opener_index: open.opener_index,
+    });
+    fx.push(ViewerEffect::Rebuild);
+    *state = ViewerState::Closed {
+        next_attempt: open.next_attempt,
+    };
+}
+/// One armed deadline at most: the earliest actionable backoff due or the fullscreen
+/// auto-hide (`OpenViewer::next_wake`). An unchanged armed deadline keeps its id
+/// across other events, so a `Wake` that arrives after a resize or a control change
+/// still matches. Any changed deadline arms a fresh id — including a past one, which
+/// fires at once. Looping is impossible: `next_wake` only ever names actionable dues,
+/// so a fired past wake either admits its due (progress) or finds an empty next wake
+/// (silence); the `Some(due) == armed` arm keeps a repeated fire from minting ids.
+/// Leaving an armed state with nothing left emits `CancelWake`: PR-2 holds exactly
+/// one pending timer, replaces it on every new `WakeAt`, and drops it on `CancelWake`.
+pub(crate) fn emit_timer(open: &mut OpenViewer, _now: f64, fx: &mut Vec<ViewerEffect>) {
+    let armed = match open.wake {
+        WakeTracker::Armed { deadline, .. } => Some(deadline),
+        WakeTracker::Unarmed => None,
+    };
+    match open.next_wake() {
+        None => {
+            // Leaving an armed state with nothing left: PR-2 drops its pending
+            // timer. Landing here through a consumed wake cancels an already-fired
+            // id, a specified no-op; any other path orphans a live callback that
+            // must die for idle to stay zero work.
+            if let WakeTracker::Armed { timer, .. } = open.wake {
+                fx.push(ViewerEffect::CancelWake { timer });
+            }
+            open.wake = WakeTracker::Unarmed;
+        }
+        Some(due) if Some(due) == armed => {}
+        Some(due) => {
+            let timer = open.alloc_attempt();
+            open.wake = WakeTracker::Armed { deadline: due, timer };
+            fx.push(ViewerEffect::WakeAt { deadline: due, timer });
+        }
+    }
+}

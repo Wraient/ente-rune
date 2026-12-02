@@ -95,3 +95,15 @@ and resume to publish `AuthChanged(SignedIn)` before the backend report, with of
 fixture tests for each producer. The feature has no shell wiring in this PR; that
 wiring uses the merged producer fix. A finding that inspects this branch's unchanged
 engine in isolation should be assessed with that independent PR and the §2 plan.
+
+## Viewer shared-pool saturation compatibility
+
+`DecodeFailure::PoolFull` preserves the existing no-failure-budget-consumption
+policy (`docs/design/viewer.md`, Retry; checklist #9). Adding an elapsed-time policy
+to this compatibility input is deferred with #17 (shared-pool saturation re-fetches).
+The viewer's PR-2 runner uses dedicated decode tasks and one owned permit, not the
+thumbnail pool: it must wait for that permit under the original absolute attempt
+deadline and report `Rejected` on expiry, never `PoolFull` for contention. This
+contract bounds the production wait without adding a second saturation clock to
+the pure machine. Repeated `PoolFull` inputs from a non-conforming adapter remain
+a known limitation, with no claim of bounded completion for that adapter.

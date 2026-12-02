@@ -1,0 +1,481 @@
+//! Per-file full-size fetch/decode/retry state machine and cache budget constants.
+//!
+//! Each entry in the open viewer's slot list covers one file in the prefetch window
+//! `[current - 1, current, current + 1]`. Absence from the list has one meaning:
+//! not yet requested in this window.
+//!
+//! Cancellation is silent: navigation retires the attempt, so a late answer matches
+//! no live attempt and changes nothing. In-window preemption preserves the retry
+//! count in an immediately due Backoff; leaving the window removes the slot. Only answers that carry the slot's live `attempt` are
+//! honoured; anything else is stale. A cancelled fetch is never reported back (the
+//! engine has no per-file failure event for superseded full downloads), so cancel
+//! consumes no retry and marks nothing failed.
+
+use std::path::PathBuf;
+
+use ente_media::Rgba;
+use rune::Pixels;
+
+use crate::{ExifSummary, ViewerItem};
+
+/// Decoded full-size cache budget (`3 x 48 MiB`): three 12 MP slides at RGBA8, the whole
+/// symmetric prefetch window. Dropped to `0` on close. PLAN D6 budgets gallery
+/// thumbnails at 48 MiB active; the viewer holds full pixels instead, so its budget is
+/// stated separately here and in `docs/design/viewer.md`.
+pub const VIEWER_CACHE_BYTES: usize = 144 * 1024 * 1024;
+
+/// Maximum decoded pixel buffer per full-size image (`~32 MP` RGBA8). Images larger
+/// than the issued `DecodeFull.max_bytes` are refused with [`DecodeFailure::TooLarge`],
+/// never downscaled: a neighbour refused under its reduced cap fails `CapLimited`
+/// and retries at this full cap when selected; only a refusal issued at this cap
+/// is terminal.
+pub const MAX_SINGLE_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum cached/active full-size slots (`[previous image, current, next image]`;
+/// PhotoSwipe's default is the directional, slide-counted `preload: [1, 2]`).
+pub const MAX_SLOTS: usize = 3;
+
+/// Maximum fetch/decode failures per file before [`SlotState::Failed`]. Pool
+/// backpressure (`Full`) never counts: it retries with `retries` unchanged.
+pub const MAX_ATTEMPTS: u8 = 5;
+
+const BACKOFF_BASE_SECS: f64 = 0.050;
+const BACKOFF_CAP_SECS: f64 = 2.0;
+
+/// Full-file download progress (`download-progress.ts:4-16`: preparing, downloading
+/// with an optional total, decrypting once `loaded >= total`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadProgress {
+    Preparing,
+    Downloading { loaded: u64, total: Option<u64> },
+    Decrypting,
+}
+
+/// Why a file stopped retrying. [`FailureDisposition::Retryable`] and
+/// [`FailureDisposition::CapLimited`] answer [`crate::ViewerEvent::Retry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureDisposition {
+    /// Transient network/decrypt/decode failure, retries exhausted; manual retry allowed.
+    Retryable,
+    /// Refused under a reduced neighbour decode cap, not the full per-image one:
+    /// selecting the slide re-admits it at the full cap, and manual retry answers.
+    CapLimited,
+    /// Deleted/unavailable file or undecodable bytes; manual retry is ignored.
+    Permanent,
+}
+
+/// How one fetch attempt ended. There is no cancelled variant: our own navigation
+/// removes the slot first, so a cancelled fetch has nobody left to answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FetchFailure {
+    /// Transient network, server, or queue-full failure; retries up to [`MAX_ATTEMPTS`].
+    Transient(String),
+    /// File no longer visible, deleted, or missing its key envelope.
+    Permanent(String),
+}
+
+/// How one decode attempt ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecodeFailure {
+    /// Compatibility with shared-pool adapters (`SubmitError::Full`); retries without
+    /// incrementing `retries`. PR-2 waits on its dedicated permit with a deadline
+    /// and must not emit this for contention (see `docs/design/viewer.md`).
+    PoolFull,
+    /// Decoder pool unavailable or submission rejected; counts toward [`MAX_ATTEMPTS`].
+    Rejected(String),
+    /// Corrupt/unsupported image bytes.
+    Malformed(String),
+    /// Exceeds the issued `DecodeFull.max_bytes` (the full per-image cap for the
+    /// current slide, the remaining budget for a neighbour).
+    TooLarge,
+}
+
+/// Where the bytes to decode come from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FullSource {
+    Path(PathBuf),
+    Synthetic { seed: u64 },
+}
+
+/// A successfully decoded full-size image with its EXIF summary.
+#[derive(Debug)]
+pub struct DecodedImage {
+    pub rgba: Rgba,
+    pub exif: Option<ExifSummary>,
+}
+
+/// One file's load state. `reserved_bytes` is held from admission until the slot leaves
+/// `Fetching`/`Decoding`/`Ready`, so the window budget is enforced at admission.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SlotState {
+    Fetching {
+        attempt: u64,
+        retries: u8,
+        reserved_bytes: usize,
+        progress: DownloadProgress,
+    },
+    Decoding {
+        attempt: u64,
+        retries: u8,
+        reserved_bytes: usize,
+        /// Whether the issued `DecodeFull.max_bytes` was the full per-image cap.
+        /// A refusal under a reduced neighbour cap retries when the slide becomes
+        /// current; a refusal at the full cap is terminal. Set at admission (the
+        /// fixture path) or patched by `reconcile::handle_slot_event`, which owns
+        /// the cap — never guessed here.
+        full_cap: bool,
+    },
+    Backoff {
+        retries: u8,
+        due: f64,
+        last_error: String,
+    },
+    Ready {
+        width: u32,
+        height: u32,
+        bytes: usize,
+        exif: Option<ExifSummary>,
+    },
+    /// Neighbour previously decoded to `known_bytes`, which exceeds the remaining budget
+    /// right now; holds `0` pixel bytes and suppresses re-fetch ping-pong until budget
+    /// frees or it becomes current.
+    BudgetSkipped {
+        known_bytes: usize,
+    },
+    Failed {
+        message: String,
+        disposition: FailureDisposition,
+    },
+}
+
+impl SlotState {
+    pub fn reserved_bytes(&self) -> usize {
+        match self {
+            Self::Fetching { reserved_bytes, .. } | Self::Decoding { reserved_bytes, .. } => *reserved_bytes,
+            Self::Ready { bytes, .. } => *bytes,
+            Self::Backoff { .. } | Self::BudgetSkipped { .. } | Self::Failed { .. } => 0,
+        }
+    }
+
+    pub fn is_in_flight(&self) -> bool {
+        matches!(self, Self::Fetching { .. } | Self::Decoding { .. })
+    }
+}
+
+/// One window entry: the file, its pixel handle, and its load state.
+#[derive(Debug)]
+pub struct SlotEntry {
+    pub file_id: i64,
+    pub pixels: Pixels,
+    pub state: SlotState,
+}
+
+pub(crate) enum SlotEvent {
+    FetchProgress {
+        attempt: u64,
+        progress: DownloadProgress,
+    },
+    FetchReady {
+        attempt: u64,
+        source: FullSource,
+    },
+    FetchFailed {
+        attempt: u64,
+        failure: FetchFailure,
+    },
+    Decoded {
+        attempt: u64,
+        result: Result<DecodedImage, DecodeFailure>,
+    },
+    Retry,
+}
+
+pub(crate) enum SlotStep {
+    NoChange,
+    Rebuild,
+    StartDecode {
+        attempt: u64,
+        source: FullSource,
+        delta_reserved: isize,
+    },
+    BudgetDelta {
+        delta_reserved: isize,
+        rebuild: bool,
+    },
+    DecodedReady {
+        delta_reserved: isize,
+        image: Rgba,
+    },
+    ResetToAbsent,
+}
+
+/// Byte reservation for admission: exact `w x h x 4` when dims are known, the worst
+/// case ([`MAX_SINGLE_IMAGE_BYTES`]) when they are not (`ente_store::File` carries
+/// dims only when sync filled them), so the books bound reality while the bytes fly.
+/// Serial admission means one such decode flies at a time, and `DecodeFull.max_bytes`
+/// refuses larger images from the headers before they allocate.
+pub(crate) fn estimate_bytes(item: &ViewerItem) -> usize {
+    if let (Some(w), Some(h)) = (item.width, item.height)
+        && w > 0
+        && h > 0
+    {
+        return (w as usize)
+            .saturating_mul(h as usize)
+            .saturating_mul(4)
+            .clamp(1, MAX_SINGLE_IMAGE_BYTES);
+    }
+    // Unknown dims: reserve the worst case (`ente_store::File` carries dims only
+    // when sync filled them). Serial admission means one such decode flies at a time,
+    // and `DecodeFull.max_bytes` refuses larger images before they allocate.
+    MAX_SINGLE_IMAGE_BYTES
+}
+
+pub(crate) fn backoff_delay(retries: u8) -> f64 {
+    (BACKOFF_BASE_SECS * f64::from(1u32 << retries.min(10))).min(BACKOFF_CAP_SECS)
+}
+
+fn backoff_or_fail(retries: u8, now: f64, message: String) -> SlotState {
+    // The failure in hand counts: the 5th attempt (retries == 4) fails terminally.
+    if retries + 1 >= MAX_ATTEMPTS {
+        return SlotState::Failed {
+            message,
+            disposition: FailureDisposition::Retryable,
+        };
+    }
+    SlotState::Backoff {
+        retries: retries + 1,
+        due: now + backoff_delay(retries),
+        last_error: message,
+    }
+}
+
+/// One file's transition. Every arm names the exact state x event pair; stale attempts
+/// (older or from a removed window) fall into `NoChange` and release nothing.
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(crate) fn step_slot(entry: &mut SlotEntry, now: f64, next_attempt: &mut u64, event: SlotEvent) -> SlotStep {
+    match (&mut entry.state, event) {
+        (
+            SlotState::Fetching {
+                attempt,
+                progress: current,
+                ..
+            },
+            SlotEvent::FetchProgress {
+                attempt: ev_attempt,
+                progress,
+            },
+        ) => {
+            if *attempt == ev_attempt && *current != progress {
+                *current = progress;
+                SlotStep::Rebuild
+            } else {
+                SlotStep::NoChange
+            }
+        }
+        (
+            SlotState::Fetching {
+                attempt,
+                retries,
+                reserved_bytes,
+                ..
+            },
+            SlotEvent::FetchReady {
+                attempt: ev_attempt,
+                source,
+            },
+        ) => {
+            if *attempt != ev_attempt {
+                return SlotStep::NoChange;
+            }
+            let decode_attempt = *next_attempt;
+            *next_attempt += 1;
+            entry.state = SlotState::Decoding {
+                attempt: decode_attempt,
+                retries: *retries,
+                reserved_bytes: *reserved_bytes,
+                // Patched by `reconcile::handle_slot_event` once it issues the
+                // decode with the cap it owns; `false` refuses safely (retryable
+                // when current) if that patch ever went missing.
+                full_cap: false,
+            };
+            SlotStep::StartDecode {
+                attempt: decode_attempt,
+                source,
+                delta_reserved: 0,
+            }
+        }
+        (
+            SlotState::Fetching {
+                attempt,
+                retries,
+                reserved_bytes,
+                ..
+            },
+            SlotEvent::FetchFailed {
+                attempt: ev_attempt,
+                failure,
+            },
+        ) => {
+            if *attempt != ev_attempt {
+                return SlotStep::NoChange;
+            }
+            let prev = *reserved_bytes;
+            let retry_count = *retries;
+            entry.state = match failure {
+                FetchFailure::Transient(msg) => backoff_or_fail(retry_count, now, msg),
+                FetchFailure::Permanent(msg) => SlotState::Failed {
+                    message: msg,
+                    disposition: FailureDisposition::Permanent,
+                },
+            };
+            // A new Backoff or terminal failure repaints the current slide: the
+            // progress view would otherwise keep the last download percentage.
+            SlotStep::BudgetDelta {
+                delta_reserved: -(prev as isize),
+                rebuild: true,
+            }
+        }
+        (
+            SlotState::Decoding {
+                attempt,
+                retries,
+                reserved_bytes,
+                full_cap,
+            },
+            SlotEvent::Decoded {
+                attempt: ev_attempt,
+                result,
+            },
+        ) => {
+            if *attempt != ev_attempt {
+                return SlotStep::NoChange;
+            }
+            let prev = *reserved_bytes;
+            let retry_count = *retries;
+            match result {
+                Ok(decoded) => {
+                    let expected_len = (decoded.rgba.width as usize)
+                        .saturating_mul(decoded.rgba.height as usize)
+                        .saturating_mul(4);
+                    if decoded.rgba.width == 0
+                        || decoded.rgba.height == 0
+                        || decoded.rgba.pixels.len() != expected_len
+                        || expected_len > MAX_SINGLE_IMAGE_BYTES
+                    {
+                        entry.state = SlotState::Failed {
+                            message: "image exceeds full-size decode limits".into(),
+                            disposition: FailureDisposition::Permanent,
+                        };
+                        return SlotStep::BudgetDelta {
+                            delta_reserved: -(prev as isize),
+                            rebuild: true,
+                        };
+                    }
+                    entry.state = SlotState::Ready {
+                        width: decoded.rgba.width,
+                        height: decoded.rgba.height,
+                        bytes: expected_len,
+                        exif: decoded.exif,
+                    };
+                    SlotStep::DecodedReady {
+                        delta_reserved: expected_len as isize - prev as isize,
+                        image: decoded.rgba,
+                    }
+                }
+                Err(DecodeFailure::PoolFull) => {
+                    // Transient pool backpressure: same `retries`, so a busy pool never
+                    // pushes a visible file toward `Failed`.
+                    entry.state = SlotState::Backoff {
+                        retries: retry_count,
+                        due: now + backoff_delay(retry_count),
+                        last_error: "decode pool busy".into(),
+                    };
+                    SlotStep::BudgetDelta {
+                        delta_reserved: -(prev as isize),
+                        rebuild: true,
+                    }
+                }
+                Err(DecodeFailure::Rejected(msg)) => {
+                    entry.state = backoff_or_fail(retry_count, now, msg);
+                    SlotStep::BudgetDelta {
+                        delta_reserved: -(prev as isize),
+                        rebuild: true,
+                    }
+                }
+                Err(DecodeFailure::Malformed(msg)) => {
+                    // Decrypted server bytes that are not a supported image: re-fetching
+                    // returns the same bytes, so the Retry button stays off. Recovery is
+                    // leaving the prefetch window (the slot drops when it leaves), or a
+                    // synced reload clearing a current failure — staying on the slide
+                    // keeps the terminal error, by design.
+                    entry.state = SlotState::Failed {
+                        message: msg,
+                        disposition: FailureDisposition::Permanent,
+                    };
+                    SlotStep::BudgetDelta {
+                        delta_reserved: -(prev as isize),
+                        rebuild: true,
+                    }
+                }
+                Err(DecodeFailure::TooLarge) => {
+                    // Issued at the full cap: the image truly does not fit, terminal.
+                    // Issued under a reduced neighbour cap: retryable — selecting
+                    // the slide re-admits it at the full cap (`reconcile` drops a
+                    // current `CapLimited` slot back into admission).
+                    entry.state = if *full_cap {
+                        SlotState::Failed {
+                            message: "image exceeds full-size decode limits".into(),
+                            disposition: FailureDisposition::Permanent,
+                        }
+                    } else {
+                        SlotState::Failed {
+                            message: "image exceeds decode limits".into(),
+                            disposition: FailureDisposition::CapLimited,
+                        }
+                    };
+                    SlotStep::BudgetDelta {
+                        delta_reserved: -(prev as isize),
+                        rebuild: true,
+                    }
+                }
+            }
+        }
+        (
+            SlotState::Failed {
+                disposition: FailureDisposition::Retryable | FailureDisposition::CapLimited,
+                ..
+            },
+            SlotEvent::Retry,
+        ) => SlotStep::ResetToAbsent,
+        (SlotState::Fetching { .. }, SlotEvent::Decoded { .. } | SlotEvent::Retry)
+        | (
+            SlotState::Decoding { .. },
+            SlotEvent::FetchProgress { .. }
+            | SlotEvent::FetchReady { .. }
+            | SlotEvent::FetchFailed { .. }
+            | SlotEvent::Retry,
+        )
+        | (
+            SlotState::Backoff { .. } | SlotState::Ready { .. } | SlotState::BudgetSkipped { .. },
+            SlotEvent::FetchProgress { .. }
+            | SlotEvent::FetchReady { .. }
+            | SlotEvent::FetchFailed { .. }
+            | SlotEvent::Decoded { .. }
+            | SlotEvent::Retry,
+        )
+        | (
+            SlotState::Failed {
+                disposition: FailureDisposition::Permanent,
+                ..
+            },
+            SlotEvent::Retry,
+        )
+        | (
+            SlotState::Failed { .. },
+            SlotEvent::FetchProgress { .. }
+            | SlotEvent::FetchReady { .. }
+            | SlotEvent::FetchFailed { .. }
+            | SlotEvent::Decoded { .. },
+        ) => SlotStep::NoChange,
+    }
+}

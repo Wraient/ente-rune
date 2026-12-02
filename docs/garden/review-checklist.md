@@ -128,3 +128,18 @@ line in the same PR that fixes it: the list only grows from real escapes.
     retryable error, so Busy/Sending receive terminal answers? Does the worker atomically
     resolve poll completion versus deadline and publish exactly one outcome, with
     retirement and attempt/generation fencing before follow-up work? *(#26, #28)*
+
+40. **Reserve the issued decode cap.** Before either engine or fixture decode effects
+    are emitted, does the budget include the entire permitted allocation plus every
+    retained reservation? Test navigation onto a fetching neighbour before completion.
+41. **Eviction preserves useful history.** Do in-window Ready evictions retain measured
+    bytes and clear their pixel handles, and preempted requests retain prior failures?
+    Cancellation retires ownership without erasing the bounded retry history.
+42. **Assertions cover the triggering effect batch.** Check refusal effects themselves
+    and fullscreen-exit ordering before restore; replay actually issued older fetch
+    and decode attempts against live replacements and require live answers to advance.
+
+43. **Transition preconditions are reached.** Before asserting that removal resets
+    zoom, require the current image to be Ready and Zoomed. At decode issuance,
+    independently compare each effect cap with its slot reservation and remaining
+    total budget, before completion replaces it with measured bytes.

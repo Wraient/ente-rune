@@ -1413,6 +1413,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ente-feature-viewer"
+version = "0.1.0"
+dependencies = [
+ "ente-media",
+ "rune",
+]
+
+[[package]]
 name = "ente-location"
 version = "0.0.0"
 dependencies = [
