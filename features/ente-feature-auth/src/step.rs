@@ -1,0 +1,332 @@
+//! Pure transition `step` (`docs/design/auth.md` §3.1, total matrix §3.1.1).
+//!
+//! `step` dispatches per state; each state module writes out every `AuthEvent` variant:
+//! active transitions first, then or-pattern arms listing the ignored variants (no change,
+//! no effects, not even `Redraw`, so idle stays at zero frames). Stale completions fall
+//! through their guarded arms into those no-op arms.
+
+#[path = "step/busy.rs"]
+mod busy;
+#[path = "step/login.rs"]
+mod login;
+#[path = "step/second.rs"]
+mod second;
+#[path = "step/session.rs"]
+mod session;
+
+use crate::error::{AuthError, AuthErrorKind};
+use crate::machine::{
+    Attempt, AuthEffect, AuthEvent, AuthState, Field, FlowPurpose, FormSnapshot, IdleResend, RecoveryKind,
+    SecondFactorOptions, SignedInSession,
+};
+
+/// 3s resend cooldown (`web/packages/accounts/pages/verify.tsx:144-149`).
+pub(super) const RESEND_COOLDOWN_SECS: u64 = 3;
+
+/// Wrong-code attempts that bump the `EmailCode.wrong` counter shown beside the field
+/// (`docs/design/auth.md` §3.4, `wrong + 1` on `IncorrectEmailCode` only).
+pub(super) const fn bumps_wrong(kind: AuthErrorKind) -> bool {
+    matches!(kind, AuthErrorKind::IncorrectEmailCode)
+}
+
+/// Transition the machine and return the shell effects. See `docs/design/auth.md` §3.1.
+#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
+pub fn step(state: &mut AuthState, event: AuthEvent) -> Vec<AuthEffect> {
+    let (next, fx) = match (&*state, event) {
+        (AuthState::Booting, event) => login::booting(event),
+        (AuthState::Email(field), event) => login::email(field, event),
+        (
+            AuthState::EmailCode {
+                email,
+                purpose,
+                resend,
+                wrong,
+            },
+            event,
+        ) => login::email_code(email, *purpose, *resend, *wrong, event),
+        (AuthState::Password { email }, event) => login::password(email, &event),
+        (AuthState::SecondFactor(opts), event) => second::second_factor(opts, &event),
+        (AuthState::PasskeyWaiting { prior, phase }, event) => second::passkey_waiting(prior, *phase, event),
+        (AuthState::Recovery { email, kind, origin }, event) => second::recovery(email, *kind, origin, &event),
+        (AuthState::RecoveryHelp { kind, return_to }, event) => second::recovery_help(*kind, return_to, &event),
+        (AuthState::Busy { attempt, return_to }, event) => busy::busy(*attempt, return_to, event),
+        (AuthState::Failed { error, return_to }, event) => busy::failed(error, return_to, &event),
+        (AuthState::SignedIn(session), event) => session::signed_in(*session, &event),
+        (AuthState::SigningOutConfirm(session), event) => session::signing_out_confirm(*session, &event),
+        (AuthState::SigningOutInProgress, event) => session::signing_out_in_progress(&event),
+        (AuthState::SignOutFailed, event) => session::sign_out_failed(&event),
+        (AuthState::BootFailed { error }, event) => session::boot_failed(error, &event),
+    };
+    *state = next;
+    fx
+}
+
+/// Terminal transition for a dead engine worker, from any state: the worker that
+/// owned every in-flight attempt has exited (the `?` paths out of
+/// `crates/ente-sync/src/runner.rs::run`, reported as `Event::Error { operation: Engine }`
+/// before the thread ends), so no answer can ever arrive and `Retry` would submit
+/// commands to a closed channel while `Busy` waits forever (it owns no timeout timer).
+/// The only action restarts the engine; resume then replays into `Booting`. The cooldown
+/// disarm is unconditional: the abandoned flow may hold the shell's only timer, and a
+/// shell-side disarm with nothing armed is a no-op.
+pub(super) fn engine_dead(error: &AuthError) -> (AuthState, Vec<AuthEffect>) {
+    (
+        AuthState::BootFailed { error: error.clone() },
+        vec![
+            AuthEffect::DisarmResendCooldown,
+            AuthEffect::ClearSecrets,
+            AuthEffect::Redraw,
+        ],
+    )
+}
+
+/// Fresh `Email` screen effects: buffers cleared, cooldown disarmed when the abandoned
+/// screen held one, focus back on the email field.
+pub(super) fn fresh_email_effects(return_to: &FormSnapshot) -> Vec<AuthEffect> {
+    let mut fx = vec![
+        AuthEffect::ClearSecrets,
+        AuthEffect::Redraw,
+        AuthEffect::Focus(Field::Email),
+    ];
+    if matches!(return_to, FormSnapshot::EmailCode { .. }) {
+        fx.insert(1, AuthEffect::DisarmResendCooldown);
+    }
+    fx
+}
+
+/// `SignedIn` every pre-`SignedIn` state jumps to when a resumed session arrives late
+/// (resume wins over any login screen, `docs/design/auth.md` §3.1).
+pub(super) fn resumed_signed_in(user_id: i64, disarm: bool) -> (AuthState, Vec<AuthEffect>) {
+    let mut fx = vec![AuthEffect::ClearSecrets];
+    if disarm {
+        fx.push(AuthEffect::DisarmResendCooldown);
+    }
+    fx.push(AuthEffect::Redraw);
+    (
+        AuthState::SignedIn(SignedInSession {
+            user_id,
+            resumed: true,
+            storage: None,
+        }),
+        fx,
+    )
+}
+
+/// Restore a stored form after `Retry` / `Back` / `DismissHelp`, plus the focus target
+/// for its primary field when the restored screen has one (`PasskeyWaiting` and a
+/// code-less `SecondFactor` take none).
+pub(super) fn restore(snapshot: &FormSnapshot) -> (AuthState, Option<Field>) {
+    match snapshot {
+        FormSnapshot::Email(field) => (AuthState::Email(field.clone()), Some(Field::Email)),
+        FormSnapshot::EmailCode {
+            email,
+            purpose,
+            resend,
+            wrong,
+        } => (
+            AuthState::EmailCode {
+                email: email.clone(),
+                purpose: *purpose,
+                resend: resend.to_phase(),
+                wrong: *wrong,
+            },
+            Some(Field::Code),
+        ),
+        FormSnapshot::Password { email } => (AuthState::Password { email: email.clone() }, Some(Field::Password)),
+        FormSnapshot::SecondFactor(opts) => (
+            AuthState::SecondFactor(opts.clone()),
+            opts.factors.accepts_code().then_some(Field::Code),
+        ),
+        FormSnapshot::PasskeyWaiting { prior, .. } => (
+            AuthState::PasskeyWaiting {
+                prior: prior.clone(),
+                phase: crate::machine::PasskeyPhase::Waiting,
+            },
+            None,
+        ),
+        FormSnapshot::Recovery { email, kind, origin } => (
+            AuthState::Recovery {
+                email: email.clone(),
+                kind: *kind,
+                origin: origin.clone(),
+            },
+            Some(Field::RecoveryKey),
+        ),
+    }
+}
+
+/// Apply one `ResendTick` to a stored form: a matching cooldown becomes `Ready`, anything
+/// else is untouched (`None` = stale tick, no change and no effects).
+pub(super) fn tick_snapshot(snapshot: &FormSnapshot, timer: Attempt) -> Option<FormSnapshot> {
+    let FormSnapshot::EmailCode {
+        email,
+        purpose,
+        resend: IdleResend::Cooldown { timer: armed },
+        wrong,
+    } = snapshot
+    else {
+        return None;
+    };
+    if *armed != timer {
+        return None;
+    }
+    Some(FormSnapshot::EmailCode {
+        email: email.clone(),
+        purpose: *purpose,
+        resend: IdleResend::Ready,
+        wrong: *wrong,
+    })
+}
+
+/// Destination for an attempt-matched `EngineAuthChanged`, shared by `Busy` and
+/// `PasskeyWaiting(Checking)` (`docs/design/auth.md` §3.1). `Password` is only a valid
+/// destination for the login purpose: while recovering an account the engine never
+/// challenges for a password, so that answer fails closed into `Failed(Transient)`.
+pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthState) -> (AuthState, Vec<AuthEffect>) {
+    use crate::machine::EngineAuthState as Engine;
+    let mut fx = Vec::new();
+    // reason: the email-code screen owns the shell's only timer; any answer that drops
+    // an armed cooldown without its matching tick disarms it, whatever screen answers.
+    // (`Ready`/`Failed` hold no timer, so they disarm nothing.)
+    if matches!(
+        from,
+        FormSnapshot::EmailCode {
+            resend: IdleResend::Cooldown { .. },
+            ..
+        }
+    ) {
+        fx.push(AuthEffect::DisarmResendCooldown);
+    }
+    let next = match engine {
+        Engine::SignedOut => AuthState::Failed {
+            error: crate::error::AuthError::new(AuthErrorKind::SaveFailed),
+            return_to: Box::new(FormSnapshot::Email(crate::machine::EmailField::empty())),
+        },
+        Engine::EmailCode { email, purpose } => {
+            fx.push(AuthEffect::Focus(Field::Code));
+            AuthState::EmailCode {
+                email: email.clone(),
+                purpose: *purpose,
+                resend: crate::machine::ResendPhase::Ready,
+                wrong: 0,
+            }
+        }
+        Engine::Password { email } if snapshot_is_login(from) => {
+            fx.push(AuthEffect::Focus(Field::Password));
+            AuthState::Password { email: email.clone() }
+        }
+        Engine::Password { .. } => {
+            return failed_transient(from);
+        }
+        Engine::SecondFactor(opts) => {
+            if let Some(url) = opts.factors.passkey_url()
+                && matches!(opts.factors, crate::machine::SecondFactorMethods::PasskeyOnly { .. })
+            {
+                fx.push(AuthEffect::OpenBrowser { url: url.into() });
+                AuthState::PasskeyWaiting {
+                    prior: opts.clone(),
+                    phase: crate::machine::PasskeyPhase::Waiting,
+                }
+            } else {
+                fx.push(AuthEffect::Focus(Field::Code));
+                AuthState::SecondFactor(opts.clone())
+            }
+        }
+        Engine::AccountRecoveryReady { email } => {
+            fx.push(AuthEffect::Focus(Field::RecoveryKey));
+            AuthState::Recovery {
+                email: email.clone(),
+                kind: RecoveryKind::Account,
+                origin: recovery_origin(from),
+            }
+        }
+        Engine::SignedIn { user_id, resumed } => {
+            fx.push(AuthEffect::ClearSecrets);
+            AuthState::SignedIn(SignedInSession {
+                user_id: *user_id,
+                resumed: *resumed,
+                storage: None,
+            })
+        }
+        Engine::SignOutFailed => {
+            return failed_transient(from);
+        }
+    };
+    fx.push(AuthEffect::Redraw);
+    (next, fx)
+}
+
+/// Whether an engine `Password` challenge is legitimate from `from`
+/// (`docs/design/auth.md` §3.1: only where the flow purpose is login). `Email` and
+/// `Password` snapshots predate any purpose, so they count as login; an
+/// `EmailCode`/`SecondFactor`/`PasskeyWaiting` snapshot carries its own purpose.
+/// Recovery snapshots decide by kind and origin: account recovery restores the session
+/// without a password step, so a password challenge there is always a protocol
+/// violation; two-factor recovery may legitimately continue at the password step only
+/// when no key-encryption key is held yet — the email-code path (`origin: Email`, §2.1)
+/// or a login-purpose second factor.
+fn snapshot_is_login(from: &FormSnapshot) -> bool {
+    match from {
+        FormSnapshot::Email(_) | FormSnapshot::Password { .. } => true,
+        FormSnapshot::Recovery { kind, origin, .. } => match kind {
+            crate::machine::RecoveryKind::Account => false,
+            crate::machine::RecoveryKind::TwoFactor(_) => match origin {
+                crate::machine::RecoveryOrigin::Email(_) => true,
+                crate::machine::RecoveryOrigin::SecondFactor(opts)
+                | crate::machine::RecoveryOrigin::PasskeyWaiting(opts) => {
+                    matches!(opts.purpose, FlowPurpose::Login)
+                }
+                // reason: two-factor recovery never starts at the password screen.
+                crate::machine::RecoveryOrigin::Password { .. } => false,
+            },
+        },
+        FormSnapshot::EmailCode { purpose, .. } => matches!(purpose, FlowPurpose::Login),
+        FormSnapshot::SecondFactor(opts) | FormSnapshot::PasskeyWaiting { prior: opts, .. } => {
+            matches!(opts.purpose, FlowPurpose::Login)
+        }
+    }
+}
+
+/// `Recovery(Account)` origin: `Password` when the account recovery started there, else
+/// the typed email (`docs/design/auth.md` §3.1).
+fn recovery_origin(from: &FormSnapshot) -> crate::machine::RecoveryOrigin {
+    use crate::machine::RecoveryOrigin as Origin;
+    // reason: every new `FormSnapshot` variant needs an explicit decision here; a
+    // wildcard would silently misroute its recovery origin.
+    match from {
+        FormSnapshot::Password { email } => Origin::Password { email: email.clone() },
+        FormSnapshot::Email(field) => Origin::Email(field.clone()),
+        FormSnapshot::EmailCode { email, .. } => Origin::Email(crate::machine::EmailField::unchecked(email.clone())),
+        FormSnapshot::SecondFactor(opts) | FormSnapshot::PasskeyWaiting { prior: opts, .. } => {
+            Origin::Email(crate::machine::EmailField::unchecked(opts.email.clone()))
+        }
+        FormSnapshot::Recovery { email, .. } => Origin::Email(crate::machine::EmailField::unchecked(email.clone())),
+    }
+}
+
+/// Origin for `EngineTwoFactorRecoveryReady`: full fidelity to where the 2FA step started.
+pub(super) fn two_factor_origin(from: &FormSnapshot) -> crate::machine::RecoveryOrigin {
+    use crate::machine::RecoveryOrigin as Origin;
+    match from {
+        FormSnapshot::Email(field) => Origin::Email(field.clone()),
+        FormSnapshot::EmailCode { email, .. } => Origin::Email(crate::machine::EmailField::unchecked(email.clone())),
+        FormSnapshot::Password { email } => Origin::Password { email: email.clone() },
+        FormSnapshot::SecondFactor(opts) => Origin::SecondFactor(opts.clone()),
+        FormSnapshot::PasskeyWaiting { prior, .. } => Origin::PasskeyWaiting(prior.clone()),
+        FormSnapshot::Recovery { origin, .. } => origin.clone(),
+    }
+}
+
+fn failed_transient(from: &FormSnapshot) -> (AuthState, Vec<AuthEffect>) {
+    (
+        AuthState::Failed {
+            error: crate::error::AuthError::new(AuthErrorKind::Transient),
+            return_to: Box::new(from.clone()),
+        },
+        vec![AuthEffect::ClearSecrets, AuthEffect::Redraw],
+    )
+}
+
+pub(super) fn passkey_browser_url(prior: &SecondFactorOptions) -> Option<String> {
+    prior.factors.passkey_url().map(str::to_string)
+}

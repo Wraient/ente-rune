@@ -1,0 +1,31 @@
+//! S3 login / sign-out UI state machine (`docs/design/auth.md` §3).
+//!
+//! Shape: one [`AuthState`] enum, one [`AuthEvent`] enum, one [`AuthEffect`] enum, and a
+//! pure [`step()`] that returns effects for the app shell to run. `step` never performs I/O,
+//! timers, redraws, or focus moves.
+//!
+//! Secrets never enter these types: passwords, codes, recovery keys, and deep-link
+//! payloads live in shell-owned [`Secret`] buffers; submit events carry only shape
+//! booleans, and every `Send*` effect that consumes a secret is immediately followed by
+//! `ClearSecrets` so the shell feeds the engine `Command` from its buffer and zeroizes it
+//! before waiting on the network.
+
+#![forbid(unsafe_code)]
+
+pub mod error;
+pub mod machine;
+pub mod secret;
+pub mod step;
+
+pub use error::{AuthError, AuthErrorKind};
+pub use machine::{
+    Attempt, AuthEffect, AuthEvent, AuthState, EmailField, EmailValidity, EngineAuthState, Field, FlowPurpose,
+    FormSnapshot, IdleResend, PasskeyPhase, RecoveryKind, RecoveryOrigin, ResendPhase, SecondFactorMethods,
+    SecondFactorOptions, SignedInSession, TwoFactorKind, email_validity, next_attempt,
+};
+pub use secret::Secret;
+pub use step::step;
+
+// Keep `docs/design/auth.md` §3.1 in sync with this file: `BootFailed`,
+// `AuthEffect::RestartEngine`, and `AuthErrorKind::EngineFatal` are PR-1 additions over the
+// merged design, recorded there with their reasons.
