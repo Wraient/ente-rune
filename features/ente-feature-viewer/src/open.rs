@@ -158,7 +158,9 @@ impl OpenViewer {
             None | Some(SlotState::BudgetSkipped { .. } | SlotState::Backoff { .. }) => Some(ViewerProgress::Preparing),
             Some(SlotState::Fetching { progress, .. }) => Some(crate::slots::progress_view(*progress)),
             Some(SlotState::Decoding { .. }) => Some(ViewerProgress::Decrypting),
-            Some(SlotState::Failed { message, disposition }) => Some(ViewerProgress::Failed {
+            Some(SlotState::Failed {
+                message, disposition, ..
+            }) => Some(ViewerProgress::Failed {
                 message: message.clone(),
                 retryable: matches!(
                     *disposition,

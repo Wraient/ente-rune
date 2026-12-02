@@ -61,11 +61,17 @@ fn neighbour_refused_under_reduced_cap_retries_at_full_cap_when_selected() {
             result: Err(DecodeFailure::TooLarge),
         },
     );
-    let SlotState::Failed { message, disposition } = slot_state(&state, 1) else {
+    let SlotState::Failed {
+        message,
+        disposition,
+        retries,
+    } = slot_state(&state, 1)
+    else {
         panic!("expected a terminal-looking neighbour failure");
     };
     assert_eq!(message, "image exceeds decode limits");
     assert_eq!(disposition, FailureDisposition::CapLimited);
+    assert_eq!(retries, 1, "the refusal consumed one attempt");
     // Selecting the slide drops the capped failure back into admission at the
     // full per-image cap, where the same bytes decode.
     let fx = step(&mut state, 0.0, ViewerEvent::Next);
@@ -247,11 +253,17 @@ fn refusal_at_full_cap_is_terminal_and_never_refetches() {
         fx.iter()
             .all(|e| !matches!(e, ViewerEffect::FetchFullFile { .. } | ViewerEffect::DecodeFull { .. }))
     );
-    let SlotState::Failed { message, disposition } = slot_state(&state, 0) else {
+    let SlotState::Failed {
+        message,
+        disposition,
+        retries,
+    } = slot_state(&state, 0)
+    else {
         panic!("expected a terminal current failure");
     };
     assert_eq!(message, "image exceeds full-size decode limits");
     assert_eq!(disposition, FailureDisposition::Permanent);
+    assert_eq!(retries, 1, "the refusal consumed one attempt");
     assert!(matches!(
         open_state(&state).current_progress(),
         Some(ViewerProgress::Failed { retryable: false, .. })
@@ -576,5 +588,128 @@ fn swiping_onto_a_fetching_slide_keeps_the_cached_neighbour() {
         )),
         "cached slide 2 must not re-fetch: {fx:?}"
     );
+    assert!(peak <= VIEWER_CACHE_BYTES, "peak {peak} exceeded the budget");
+}
+
+/// Drives file 0 to silence with a decode policy, answering every fetch and
+/// decode it requests and firing every armed wake: returns completed fetches,
+/// the final slot state, and the peak reservation. Anything still requesting
+/// work after `limit` events is looping, not progressing.
+fn drive_to_silence(
+    items: Vec<ViewerItem>,
+    policy: &dyn Fn(usize, usize) -> Result<DecodedImage, DecodeFailure>,
+    limit: usize,
+) -> (usize, SlotState, usize) {
+    let (mut state, mut fx) = open_of(items, 0);
+    let mut now = 0.0;
+    let mut fetches = 0;
+    let mut decodes = 0;
+    let mut peak = 0;
+    for _ in 0..limit {
+        track_peak(&mut peak, &state);
+        let mut next = None;
+        let mut wake = None;
+        for e in &fx {
+            match e {
+                ViewerEffect::FetchFullFile { file_id: 0, attempt } => {
+                    next = Some(ViewerEvent::FetchReady {
+                        file_id: 0,
+                        attempt: *attempt,
+                        source: ready_source(0),
+                    });
+                }
+                ViewerEffect::DecodeFull {
+                    file_id: 0,
+                    attempt,
+                    max_bytes,
+                    ..
+                } => {
+                    decodes += 1;
+                    next = Some(ViewerEvent::Decoded {
+                        file_id: 0,
+                        attempt: *attempt,
+                        result: policy(decodes, *max_bytes),
+                    });
+                }
+                ViewerEffect::WakeAt { deadline, timer } => wake = Some((*deadline, *timer)),
+                _ => {}
+            }
+        }
+        if matches!(next, Some(ViewerEvent::FetchReady { .. })) {
+            fetches += 1;
+        }
+        let ev = match (next, wake) {
+            (Some(ev), _) => ev,
+            (None, Some((d, t))) => {
+                now = d;
+                ViewerEvent::Wake { timer: t }
+            }
+            (None, None) => break,
+        };
+        fx = step(&mut state, now, ev);
+    }
+    (fetches, slot_state(&state, 0), peak)
+}
+
+#[test]
+fn saturated_decode_terminates_after_the_retry_cap() {
+    let (fetches, state, _) = drive_to_silence(
+        vec![big_item(0, 4000, 3000)],
+        &|_, _| Err(DecodeFailure::Rejected("busy".into())),
+        1000,
+    );
+    assert!(
+        matches!(state, SlotState::Failed { .. }),
+        "saturation must terminate: {state:?}"
+    );
+    assert!(fetches <= 5, "at most one fetch per attempt, got {fetches}");
+}
+
+#[test]
+fn saturated_decode_with_a_stale_estimate_terminates() {
+    // Real image 36 MiB, metadata says 64x64: refused under the estimate cap,
+    // saturated at the full cap. Every cycle must consume an attempt — a
+    // promotion that resets the retry count loops here forever instead.
+    let (fetches, state, _) = drive_to_silence(
+        vec![item(0)],
+        &|_, cap| {
+            if cap < 36_000_000 {
+                Err(DecodeFailure::TooLarge)
+            } else {
+                Err(DecodeFailure::Rejected("busy".into()))
+            }
+        },
+        1000,
+    );
+    assert!(
+        matches!(
+            state,
+            SlotState::Failed {
+                disposition: FailureDisposition::Permanent | FailureDisposition::Retryable,
+                ..
+            }
+        ),
+        "stale estimate plus saturation must terminate after {fetches} fetches: {state:?}"
+    );
+}
+
+#[test]
+fn oversize_estimate_never_exceeds_the_budget() {
+    // 10000x10000 estimates 400 MiB, clamped to the 128 MiB per-image cap; the
+    // reservation still fits the window budget while the refusal lands.
+    let (fetches, state, peak) = drive_to_silence(
+        vec![
+            big_item(0, 10000, 10000),
+            big_item(1, 4000, 3000),
+            big_item(2, 4000, 3000),
+        ],
+        &|_, _| Err(DecodeFailure::TooLarge),
+        100,
+    );
+    assert!(
+        matches!(state, SlotState::Failed { .. }),
+        "oversize must refuse terminally: {state:?}"
+    );
+    assert_eq!(fetches, 1);
     assert!(peak <= VIEWER_CACHE_BYTES, "peak {peak} exceeded the budget");
 }

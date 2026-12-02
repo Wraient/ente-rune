@@ -52,6 +52,10 @@ fn budget_never_exceeded_and_current_preempts_neighbours() {
         fx.iter()
             .any(|e| matches!(e, ViewerEffect::FetchFullFile { file_id: 1, .. }))
     );
+    // The eviction itself rebuilds — on top of the navigation rebuild — so the
+    // view drops its clone of the evicted pixels.
+    let rebuilds = fx.iter().filter(|e| matches!(e, ViewerEffect::Rebuild)).count();
+    assert!(rebuilds >= 2, "eviction must contribute a rebuild, got {rebuilds}");
     assert!(matches!(
         slot_state(&state, 0),
         SlotState::BudgetSkipped {
@@ -701,4 +705,94 @@ fn preemption_keeps_the_neighbours_failure_count() {
             .any(|e| matches!(e, ViewerEffect::FetchFullFile { file_id: 0, .. }))
     );
     assert!(matches!(slot_state(&state, 0), SlotState::Fetching { retries: 1, .. }));
+}
+
+#[test]
+fn eviction_tie_evicts_the_previous_neighbour_first() {
+    // B holds 120 MiB and C holds 30 MiB, both one slide from the current
+    // slide A: equidistant eviction candidates. Re-admitting A overflows the
+    // budget by one neighbour, and the tie must evict the previous neighbour
+    // (C) — admission is forward-biased, so the next slide (B) is the one a
+    // swipe lands on and stays cached.
+    let items = || vec![big_item(0, 512, 512), big_item(1, 512, 512), big_item(2, 512, 512)];
+    let (mut state, fx) = open_of(items(), 0);
+    let a0 = fetch_attempt(&fx, 0);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchFailed {
+            file_id: 0,
+            attempt: a0,
+            failure: FetchFailure::Permanent("gone".into()),
+        },
+    );
+    let b0 = fetch_attempt(&fx, 1);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchReady {
+            file_id: 1,
+            attempt: b0,
+            source: ready_source(1),
+        },
+    );
+    let decode = decode_attempt(&fx, 1);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::Decoded {
+            file_id: 1,
+            attempt: decode,
+            result: Ok(fixture_image(6000, 5000)),
+        },
+    );
+    let c0 = fetch_attempt(&fx, 2);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchReady {
+            file_id: 2,
+            attempt: c0,
+            source: ready_source(2),
+        },
+    );
+    let decode = decode_attempt(&fx, 2);
+    let _ = step(
+        &mut state,
+        0.0,
+        ViewerEvent::Decoded {
+            file_id: 2,
+            attempt: decode,
+            result: Ok(fixture_image(3000, 2500)),
+        },
+    );
+    assert_eq!(state.reserved_bytes(), 150_000_000);
+    // Clearing A's failure re-admits it over budget: exactly one neighbour
+    // parks, and it must be the previous one.
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::TimelineUpdated {
+            items: items(),
+            clear_failed: true,
+        },
+    );
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, ViewerEffect::FetchFullFile { file_id: 0, .. }))
+    );
+    assert!(
+        matches!(
+            slot_state(&state, 2),
+            SlotState::BudgetSkipped {
+                known_bytes: 30_000_000
+            }
+        ),
+        "the previous neighbour parks first"
+    );
+    assert!(matches!(
+        slot_state(&state, 1),
+        SlotState::Ready { bytes: 120_000_000, .. }
+    ));
+    assert!(state.reserved_bytes() <= VIEWER_CACHE_BYTES);
 }

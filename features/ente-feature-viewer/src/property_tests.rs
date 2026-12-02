@@ -231,16 +231,25 @@ fn check_invariants(
     // I4: hard budget — Ready-time growth evicts non-current slots first, so the
     // total never exceeds the budget (a single image is always under it alone).
     assert!(state.reserved_bytes() <= VIEWER_CACHE_BYTES, "budget exceeded");
-    // I5: retries never reach the cap: the 5th attempt (retries == 4) fails
-    // terminally instead of scheduling a 6th.
+    // I5: live retries never reach the cap: the 5th attempt (retries == 4)
+    // fails terminally instead of scheduling a 6th. A failure records the
+    // attempts it consumed, including the failing one: at most the cap, never
+    // zero.
     for slot in &open.slots {
-        let retries = match &slot.state {
+        match &slot.state {
             SlotState::Fetching { retries, .. }
             | SlotState::Decoding { retries, .. }
-            | SlotState::Backoff { retries, .. } => *retries,
-            SlotState::Ready { .. } | SlotState::BudgetSkipped { .. } | SlotState::Failed { .. } => 0,
-        };
-        assert!(retries < MAX_ATTEMPTS, "retry count {retries} reached the cap");
+            | SlotState::Backoff { retries, .. } => {
+                assert!(*retries < MAX_ATTEMPTS, "retry count {retries} reached the cap");
+            }
+            SlotState::Failed { retries, .. } => {
+                assert!(
+                    (1..=MAX_ATTEMPTS).contains(retries),
+                    "failed count {retries} outside 1..=cap"
+                );
+            }
+            SlotState::Ready { .. } | SlotState::BudgetSkipped { .. } => {}
+        }
     }
     // I6: serial admission — at most one fetch or decode in flight.
     let flying = open.slots.iter().filter(|s| s.state.is_in_flight()).count();

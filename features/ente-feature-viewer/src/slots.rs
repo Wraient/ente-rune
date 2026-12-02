@@ -104,6 +104,35 @@ pub struct DecodedImage {
     pub exif: Option<ExifSummary>,
 }
 
+/// How a fetch/decode attempt got its decode cap. Carried from admission
+/// through fetch, decode, and backoff, so a retry re-issues the same cap class
+/// instead of dropping a promoted full-cap attempt back to the estimate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapSource {
+    /// Issued the file's estimated bytes (or the reduced neighbour remainder):
+    /// a `TooLarge` refusal retries at the full cap via `CapLimited`.
+    Estimate,
+    /// Issued the full per-image cap as the retry of a `CapLimited` refusal,
+    /// keeping the refused attempt's consumed retries: a `TooLarge` refusal is
+    /// terminal.
+    Promoted,
+    /// Issued the full per-image cap because the estimate already is the cap
+    /// (unknown or huge dimensions): a `TooLarge` refusal is terminal.
+    Full,
+}
+
+impl CapSource {
+    /// Fresh-admission intent for an estimated size: the full cap only when
+    /// the estimate already reaches it.
+    pub(crate) fn for_estimate(estimate: usize) -> Self {
+        if estimate >= MAX_SINGLE_IMAGE_BYTES {
+            Self::Full
+        } else {
+            Self::Estimate
+        }
+    }
+}
+
 /// One file's load state. `reserved_bytes` is held from admission until the slot leaves
 /// `Fetching`/`Decoding`/`Ready`, so the window budget is enforced at admission.
 #[derive(Clone, Debug, PartialEq)]
@@ -113,29 +142,29 @@ pub enum SlotState {
         retries: u8,
         reserved_bytes: usize,
         progress: DownloadProgress,
-        /// Admitted to retry a `CapLimited` refusal at the full per-image cap:
-        /// the decode issues [`MAX_SINGLE_IMAGE_BYTES`], not the estimate.
-        /// Carried into `Decoding` at `FetchReady` so the promotion survives
-        /// the fetch/decode handoff; preemption drops it with the slot.
-        full_cap: bool,
+        /// Admitted cap class: the decode issues the full per-image cap for
+        /// `Promoted`/`Full` and the estimate for `Estimate`.
+        cap: CapSource,
     },
     Decoding {
         attempt: u64,
         retries: u8,
         reserved_bytes: usize,
-        /// Whether the issued `DecodeFull.max_bytes` was the full per-image cap.
-        /// A refusal under a reduced cap retries at the full cap; a refusal at
-        /// the full cap is terminal. Set at admission (the fixture path) or
-        /// patched by `reconcile::handle_slot_event`, which owns the cap — never
-        /// guessed here. Before that patch it carries the fetch's admission
-        /// intent (`Fetching.full_cap`), so a `CapLimited` retry issues the full
-        /// cap; after the patch it records the issued fact.
-        full_cap: bool,
+        /// Cap class of the issued `DecodeFull.max_bytes`: `Estimate` refuses
+        /// `TooLarge` as retryable `CapLimited`, `Promoted`/`Full` as terminal.
+        /// Set at admission (the fixture path) or patched by
+        /// `reconcile::handle_slot_event`, which owns the cap — never guessed
+        /// here. Before that patch it carries the fetch's admission intent; the
+        /// patch overwrites it with the issued class.
+        cap: CapSource,
     },
     Backoff {
         retries: u8,
         due: f64,
         last_error: String,
+        /// Cap class of the failed attempt, so re-admission re-issues a
+        /// promoted full-cap attempt instead of dropping it to the estimate.
+        cap: CapSource,
     },
     Ready {
         width: u32,
@@ -146,12 +175,14 @@ pub enum SlotState {
     /// Neighbour previously decoded to `known_bytes`, which exceeds the remaining budget
     /// right now; holds `0` pixel bytes and suppresses re-fetch ping-pong until budget
     /// frees or it becomes current.
-    BudgetSkipped {
-        known_bytes: usize,
-    },
+    BudgetSkipped { known_bytes: usize },
     Failed {
         message: String,
         disposition: FailureDisposition,
+        /// Attempts consumed, including the failing one: a refused estimate
+        /// (`CapLimited`) resumes its promotion from here instead of restarting
+        /// at zero, which would loop a stale estimate plus saturation forever.
+        retries: u8,
     },
 }
 
@@ -266,18 +297,20 @@ pub(crate) fn progress_view(progress: DownloadProgress) -> ViewerProgress {
     }
 }
 
-fn backoff_or_fail(retries: u8, now: f64, message: String) -> SlotState {
+fn backoff_or_fail(retries: u8, now: f64, message: String, cap: CapSource) -> SlotState {
     // The failure in hand counts: the 5th attempt (retries == 4) fails terminally.
     if retries + 1 >= MAX_ATTEMPTS {
         return SlotState::Failed {
             message,
             disposition: FailureDisposition::Retryable,
+            retries: retries + 1,
         };
     }
     SlotState::Backoff {
         retries: retries + 1,
         due: now + backoff_delay(retries),
         last_error: message,
+        cap,
     }
 }
 
@@ -315,7 +348,7 @@ pub(crate) fn step_slot(entry: &mut SlotEntry, now: f64, next_attempt: &mut u64,
                 attempt,
                 retries,
                 reserved_bytes,
-                full_cap,
+                cap,
                 ..
             },
             SlotEvent::FetchReady {
@@ -333,10 +366,10 @@ pub(crate) fn step_slot(entry: &mut SlotEntry, now: f64, next_attempt: &mut u64,
                 retries: *retries,
                 reserved_bytes: *reserved_bytes,
                 // The fetch's admission intent rides along; `handle_slot_event`
-                // overwrites it with the issued fact once it owns the cap.
-                // `false` refuses safely (retryable when current) if that patch
-                // ever went missing.
-                full_cap: *full_cap,
+                // overwrites it with the issued class once it owns the cap.
+                // `Estimate` refuses safely (retryable when current) if that
+                // patch ever went missing.
+                cap: *cap,
             };
             SlotStep::StartDecode {
                 attempt: decode_attempt,
@@ -344,7 +377,9 @@ pub(crate) fn step_slot(entry: &mut SlotEntry, now: f64, next_attempt: &mut u64,
             }
         }
         (
-            SlotState::Fetching { attempt, retries, .. },
+            SlotState::Fetching {
+                attempt, retries, cap, ..
+            },
             SlotEvent::FetchFailed {
                 attempt: ev_attempt,
                 failure,
@@ -355,10 +390,11 @@ pub(crate) fn step_slot(entry: &mut SlotEntry, now: f64, next_attempt: &mut u64,
             }
             let retry_count = *retries;
             entry.state = match failure {
-                FetchFailure::Transient(msg) => backoff_or_fail(retry_count, now, msg),
+                FetchFailure::Transient(msg) => backoff_or_fail(retry_count, now, msg, *cap),
                 FetchFailure::Permanent(msg) => SlotState::Failed {
                     message: msg,
                     disposition: FailureDisposition::Permanent,
+                    retries: retry_count + 1,
                 },
             };
             // A new Backoff or terminal failure repaints the current slide: the
@@ -367,10 +403,7 @@ pub(crate) fn step_slot(entry: &mut SlotEntry, now: f64, next_attempt: &mut u64,
         }
         (
             SlotState::Decoding {
-                attempt,
-                retries,
-                full_cap,
-                ..
+                attempt, retries, cap, ..
             },
             SlotEvent::Decoded {
                 attempt: ev_attempt,
@@ -394,6 +427,7 @@ pub(crate) fn step_slot(entry: &mut SlotEntry, now: f64, next_attempt: &mut u64,
                         entry.state = SlotState::Failed {
                             message: "image exceeds full-size decode limits".into(),
                             disposition: FailureDisposition::Permanent,
+                            retries: retry_count + 1,
                         };
                         return SlotStep::BudgetDelta { rebuild: true };
                     }
@@ -406,7 +440,7 @@ pub(crate) fn step_slot(entry: &mut SlotEntry, now: f64, next_attempt: &mut u64,
                     SlotStep::DecodedReady { image: decoded.rgba }
                 }
                 Err(DecodeFailure::Rejected(msg)) => {
-                    entry.state = backoff_or_fail(retry_count, now, msg);
+                    entry.state = backoff_or_fail(retry_count, now, msg, *cap);
                     SlotStep::BudgetDelta { rebuild: true }
                 }
                 Err(DecodeFailure::Malformed(msg)) => {
@@ -418,6 +452,7 @@ pub(crate) fn step_slot(entry: &mut SlotEntry, now: f64, next_attempt: &mut u64,
                     entry.state = SlotState::Failed {
                         message: msg,
                         disposition: FailureDisposition::Permanent,
+                        retries: retry_count + 1,
                     };
                     SlotStep::BudgetDelta { rebuild: true }
                 }
@@ -425,17 +460,20 @@ pub(crate) fn step_slot(entry: &mut SlotEntry, now: f64, next_attempt: &mut u64,
                     // Issued at the full cap: the image truly does not fit, terminal.
                     // Issued under a reduced cap: retryable — `reconcile` drops a
                     // current `CapLimited` slot back into admission at the full cap
-                    // at once; as a neighbour it waits for selection.
-                    entry.state = if *full_cap {
-                        SlotState::Failed {
+                    // at once, keeping its consumed retries; as a neighbour it
+                    // waits for selection.
+                    let issued = *cap;
+                    entry.state = match issued {
+                        CapSource::Promoted | CapSource::Full => SlotState::Failed {
                             message: "image exceeds full-size decode limits".into(),
                             disposition: FailureDisposition::Permanent,
-                        }
-                    } else {
-                        SlotState::Failed {
+                            retries: retry_count + 1,
+                        },
+                        CapSource::Estimate => SlotState::Failed {
                             message: "image exceeds decode limits".into(),
                             disposition: FailureDisposition::CapLimited,
-                        }
+                            retries: retry_count + 1,
+                        },
                     };
                     SlotStep::BudgetDelta { rebuild: true }
                 }
