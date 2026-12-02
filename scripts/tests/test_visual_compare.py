@@ -1,10 +1,10 @@
 """Fixture tests for scripts/visual_compare.py (no network, no clock, stdlib only).
 
 The helpers below are an independent minimal PNG codec, not the implementation's:
-the writer emits only filter-0 RGBA, and the reader accepts only filter-0 RGBA and
-asserts that contract, so the diff images the implementation writes are verified by
-other code. The filtered-input fixture pins Sub/Average/Paeth decoding against
-hand-computed scanlines (cross-checked with Pillow, not committed).
+the writers emit only filter-0 RGBA or greyscale, and the reader accepts only
+filter-0 RGBA and asserts that contract, so the diff images the implementation
+writes are verified by other code. The filtered-input fixture pins Sub/Average/Paeth
+decoding against hand-computed scanlines (cross-checked with Pillow, not committed).
 """
 import struct
 import subprocess
@@ -17,6 +17,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 COMPARE = ROOT / "scripts" / "visual_compare.py"
 SIGNATURE = b"\x89PNG\r\n\x1a\n"
+CI_FLAGS = ["--tolerance", "2", "--max-ratio", "0.0002"]  # must match ci.yml
+OLD_FLAGS = ["--tolerance", "8", "--max-ratio", "0.001"]  # the loose gate these tests retire
 
 
 def write_png(path, width, pixels):
@@ -62,7 +64,7 @@ def read_png_unfiltered(path):
 
 
 def filtered_rgb_fixture():
-    """A 3x2 RGB PNG using Sub, Average and Paeth rows, with expected pixels.
+    """A 3x3 RGB PNG using Sub, Average and Paeth rows, with expected pixels.
 
     Filtered scanlines (filter byte first) and reconstructions were computed by
     hand from the PNG spec and cross-checked against Pillow's decoder.
@@ -101,6 +103,34 @@ def insert_chunk(raw, ctype, payload):
             chunk = struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", zlib.crc32(ctype + payload) & 0xFFFFFFFF)
             return raw[:pos] + chunk + raw[pos:]
         pos += 8 + length + 4
+
+
+def write_grey_png(path, width, grey_rows):
+    """Write filter-0 8-bit greyscale (colour type 0) pixels (rows of ints)."""
+    height = len(grey_rows)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
+    body = b"".join(b"\x00" + bytes(row) for row in grey_rows)
+
+    def chunk(ctype, payload):
+        return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", zlib.crc32(ctype + payload) & 0xFFFFFFFF)
+
+    path.write_bytes(
+        SIGNATURE + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(body, 9)) + chunk(b"IEND", b"")
+    )
+
+
+def strip_iend(raw):
+    """Return raw PNG bytes with the trailing IEND chunk removed."""
+    assert raw[-12:-8] == b"\x00\x00\x00\x00" and raw[-8:-4] == b"IEND"
+    return raw[:-12]
+
+
+def with_dimensions(raw, width, height):
+    """Return raw PNG bytes with IHDR width/height replaced (CRC fixed)."""
+    assert raw[8:12] == b"\x00\x00\x00\r" and raw[12:16] == b"IHDR"
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    chunk = struct.pack(">I", 13) + b"IHDR" + ihdr + struct.pack(">I", zlib.crc32(b"IHDR" + ihdr) & 0xFFFFFFFF)
+    return raw[:8] + chunk + raw[8 + 25:]
 
 
 class VisualCompareTests(unittest.TestCase):
@@ -157,6 +187,89 @@ class VisualCompareTests(unittest.TestCase):
         write_png(self.actual / "a.png", 100, noisy)
         result = self.run_compare("--tolerance", "8", "--max-ratio", "0.001", "--downscale", "1")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(self.diffs.iterdir()), [])
+
+    def test_identical_passes_at_ci_thresholds(self):
+        write_png(self.base / "a.png", 8, solid(8, 8, (10, 20, 30, 255)))
+        write_png(self.actual / "a.png", 8, solid(8, 8, (10, 20, 30, 255)))
+        result = self.run_compare(*CI_FLAGS, "--downscale", "1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("all 1 scene(s) match", result.stdout)
+
+    def test_global_colour_shift_fails_at_ci_thresholds(self):
+        # A +8 token shift on every pixel: tolerance 8 counts 0 differing px.
+        write_png(self.base / "a.png", 50, solid(50, 50, (10, 20, 30, 255)))
+        write_png(self.actual / "a.png", 50, solid(50, 50, (18, 28, 38, 255)))
+        self.assertEqual(self.run_compare(*OLD_FLAGS, "--downscale", "1").returncode, 0)
+        for flags in (CI_FLAGS, []):  # explicit CI flags and the shipped defaults
+            with self.subTest(flags=flags or "defaults"):
+                result = self.run_compare(*flags, "--downscale", "1")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("2500/2500", result.stdout)
+
+    def test_full_width_hairline_fails_at_ci_thresholds(self):
+        # End to end through the CI downscale: a full-width 1-px row at +40 in
+        # the 200x100 render averages to +4 in one 20x10 row, invisible at
+        # tolerance 8 but 10% of pixels at tolerance 2.
+        dark = (10, 20, 30, 255)
+        write_png(self.base / "scene.png", 20, solid(20, 10, dark))
+        render = solid(200, 100, dark)
+        render[0] = [(50, 20, 30, 255)] * 200
+        write_png(self.actual / "scene.png", 200, render)
+        self.assertEqual(
+            self.run_compare(*OLD_FLAGS, "--downscale", "10").returncode, 0)
+        for flags in (CI_FLAGS, []):  # explicit CI flags and the shipped defaults
+            with self.subTest(flags=flags or "defaults"):
+                result = self.run_compare(*flags, "--downscale", "10")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("20/200", result.stdout)
+
+    def test_small_block_erase_fails_at_ci_thresholds(self):
+        # An 80x80 full-size erasure is 8x8 downscaled pixels: 64/82944 =
+        # 0.077% of gallery-1920x1080, under the old 0.1% ratio but over 0.02%.
+        dark, light = (20, 20, 24, 255), (240, 240, 235, 255)
+        write_png(self.base / "scene.png", 384, solid(384, 216, dark))
+        actual = solid(384, 216, dark)
+        for y in range(8):
+            for x in range(8):
+                actual[y][x] = light
+        write_png(self.actual / "scene.png", 384, actual)
+        self.assertEqual(
+            self.run_compare(*OLD_FLAGS, "--downscale", "1").returncode, 0)
+        for flags in (CI_FLAGS, []):  # explicit CI flags and the shipped defaults
+            with self.subTest(flags=flags or "defaults"):
+                result = self.run_compare(*flags, "--downscale", "1")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("64/82944", result.stdout)
+
+    def test_greyscale_baseline_decodes_to_grey_rgba(self):
+        write_grey_png(self.base / "g.png", 4, [[0, 85, 170, 255], [16, 32, 64, 128]])
+        write_png(self.actual / "g.png", 4, [
+            [(0, 0, 0, 255), (85, 85, 85, 255), (170, 170, 170, 255), (255, 255, 255, 255)],
+            [(16, 16, 16, 255), (32, 32, 32, 255), (64, 64, 64, 255), (128, 128, 128, 255)],
+        ])
+        result = self.run_compare(*CI_FLAGS, "--downscale", "1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_missing_iend_fails_closed(self):
+        write_png(self.base / "a.png", 4, solid(4, 4, (1, 2, 3, 255)))
+        raw = (self.base / "a.png").read_bytes()
+        (self.base / "a.png").write_bytes(strip_iend(raw))
+        write_png(self.actual / "a.png", 4, solid(4, 4, (1, 2, 3, 255)))
+        result = self.run_compare("--downscale", "1")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("FAIL (unreadable baseline: missing IEND", result.stdout)
+
+    def test_zero_dimension_ihdr_fails_closed(self):
+        write_png(self.base / "a.png", 4, solid(4, 4, (1, 2, 3, 255)))
+        raw = (self.base / "a.png").read_bytes()
+        write_png(self.actual / "a.png", 4, solid(4, 4, (1, 2, 3, 255)))
+        for width, height in ((0, 4), (4, 0)):
+            with self.subTest(width=width, height=height):
+                (self.base / "a.png").write_bytes(with_dimensions(raw, width, height))
+                result = self.run_compare("--downscale", "1")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("FAIL (unreadable baseline: bad IHDR dimensions", result.stdout)
         self.assertEqual(list(self.diffs.iterdir()), [])
 
     def test_moved_block_fails_and_paints_the_diff_red(self):

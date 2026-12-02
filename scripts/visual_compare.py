@@ -7,8 +7,14 @@ CI scene size is a multiple of 10) and compared against the stored baselines: a 
 differs when any channel differs by more than --tolerance, and a file fails when its
 differing-pixel ratio exceeds --max-ratio or the scaled dimensions differ. Each
 failure writes a diff PNG (differing pixels in red over the actual render) into
---diffs. Downscaling keeps each committed baseline under 300 KB; a moved thumbnail
-still shifts thousands of scaled pixels, far above the ratio.
+--diffs. Downscaling keeps each committed baseline under 300 KB.
+Tolerances are tight because lavapipe is bit-identical run to run (0 differing
+pixels at tolerance 0): --tolerance 2 absorbs only the measured ±2 local-GPU
+variance, and --max-ratio 0.0002 (0.02%) still catches an 80x80 full-size erasure
+(8x8 downscaled pixels, 0.077% of gallery-1920x1080), a full-width 1-px hairline
+at +40 (averages to +4 per downscaled pixel, 0.46% of that scene), and a +8
+global colour-token shift (100% of pixels); all three pass under the old
+tolerance 8 / ratio 0.001 gate.
 
 Prepare mode (--prepare): downscale every `*.png` in --src into --dst. This is how
 baselines are (re)generated, locally and in the visual-baselines workflow, so the
@@ -68,11 +74,14 @@ def decode_png(data):
     width = height = None
     channels = None
     raw = bytearray()
+    seen_iend = False
     for ctype, payload in _chunks(data):
         if ctype == b"IHDR":
             if len(payload) != 13:
                 raise ValueError("bad IHDR length")
             width, height, depth, colour, comp, filt, interlace = struct.unpack(">IIBBBBB", payload)
+            if width == 0 or height == 0:
+                raise ValueError(f"bad IHDR dimensions {width}x{height}")
             if depth != 8 or comp != 0 or filt != 0 or interlace != 0:
                 raise ValueError(f"unsupported PNG (depth={depth} comp={comp} filt={filt} interlace={interlace})")
             channels = {0: 1, 2: 3, 6: 4}.get(colour)
@@ -85,9 +94,14 @@ def decode_png(data):
         elif ctype == b"IDAT":
             raw += payload
         elif ctype == b"IEND":
+            seen_iend = True
             break
     if width is None:
         raise ValueError("missing IHDR")
+    if not seen_iend:
+        # A PNG cut off after IDAT still decompresses: without this, a truncated
+        # snapshot would compare (and usually pass) instead of failing closed.
+        raise ValueError("missing IEND (truncated PNG)")
     try:
         stream = zlib.decompress(bytes(raw))
     except zlib.error as e:
@@ -228,10 +242,10 @@ def main(argv):
     parser.add_argument("--baselines", help="directory of golden *.png files")
     parser.add_argument("--actual", help="directory of freshly rendered *.png files")
     parser.add_argument("--diffs", help="directory for failure diff images")
-    parser.add_argument("--tolerance", type=int, default=8,
-                        help="max per-channel difference still counted as equal (default 8)")
-    parser.add_argument("--max-ratio", type=float, default=0.001,
-                        help="max differing-pixel ratio still counted as a pass (default 0.001)")
+    parser.add_argument("--tolerance", type=int, default=2,
+                        help="max per-channel difference still counted as equal (default 2)")
+    parser.add_argument("--max-ratio", type=float, default=0.0002,
+                        help="max differing-pixel ratio still counted as a pass (default 0.0002)")
     parser.add_argument("--downscale", type=int, default=10,
                         help="integer box-downscale applied to renders before comparing (default 10)")
     args = parser.parse_args(argv)

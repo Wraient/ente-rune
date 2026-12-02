@@ -54,13 +54,17 @@ jobs:
       - name: Headless snapshots of the gallery
         run: scripts/render_snapshots.sh target/release-quick/ente-desktop snapshots
       # The visual-regression gate: each render is box-downscaled by 10 and must match
-      # its golden baseline in tests/visual/baselines/ (per-channel tolerance 8, at
-      # most 0.1% differing pixels). Intentional UI changes regenerate baselines in
-      # the same PR via the visual-baselines workflow (docs/garden/mechanical-checks.md).
+      # its golden baseline in tests/visual/baselines/ (per-channel tolerance 2, at
+      # most 0.02% differing pixels). Lavapipe is bit-identical run to run, so the
+      # tolerance absorbs only the measured ±2 local-GPU variance while a +8 global
+      # shift, a +40 full-width hairline (averages to +4) and an 80x80 erasure
+      # (0.077% of gallery-1920x1080) all fail. Intentional UI changes regenerate
+      # baselines in the same PR via the visual-baselines workflow
+      # (docs/garden/mechanical-checks.md).
       - name: Compare snapshots against golden baselines
         run: >-
           python3 -I scripts/visual_compare.py --baselines tests/visual/baselines
-          --actual snapshots --diffs diffs --tolerance 8 --max-ratio 0.001 --downscale 10
+          --actual snapshots --diffs diffs --tolerance 2 --max-ratio 0.0002 --downscale 10
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: snapshots
