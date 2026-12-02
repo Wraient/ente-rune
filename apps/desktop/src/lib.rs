@@ -330,14 +330,22 @@ mod tests {
     use rune::Env;
 
     fn runtime() -> rune::Runtime<State> {
+        ente_ui::fonts::register();
         let env = Env {
             system_dark: true,
             scale: 1.0,
         };
-        let mut rt = app(&Options {
-            fixture: Some(300),
-            ..Options::default()
-        })
+        let mut rt = configure_app(
+            App::new(spec()).init(|| {
+                State::new(
+                    Gallery::fixture(300).with_manual_decoder(),
+                    Report::Off,
+                    MidnightState::Fixed,
+                    Arc::new(|| jiff::Timestamp::UNIX_EPOCH),
+                )
+            }),
+            Duration::from_secs(30),
+        )
         .headless_runtime(space::WINDOW, env);
         rt.frame(0.0);
         rt
@@ -354,22 +362,17 @@ mod tests {
         assert_eq!(rt.state.section, Section::Albums);
     }
 
-    /// Fixture integration helper: observe quiescence for `STABLE` frames, with a finite
-    /// failure budget. Real decode workers still depend on OS scheduling; virtual frames
-    /// do not guarantee their completion. A synchronous test executor is tracked in #22.
+    /// Deterministic fixture settle: runs virtual frames and drains the manual decode executor
+    /// synchronously after each frame until layout, decodes, animations and backoff wakes are idle.
     fn settle_gallery(rt: &mut rune::Runtime<State>) {
-        const STABLE: u32 = 30;
-        const BUDGET: u32 = 30_000;
-        let mut stable = 0;
+        const BUDGET: u32 = 500;
         for _ in 0..BUDGET {
             rt.frame(1.0 / 60.0);
+            if rt.state.gallery.drive_decodes() > 0 {
+                continue;
+            }
             if rt.state.gallery.settled() && !rt.animating && rt.state.gallery.model.tiles.next_wake().is_none() {
-                stable += 1;
-                if stable >= STABLE {
-                    return;
-                }
-            } else {
-                stable = 0;
+                return;
             }
         }
         panic!("gallery did not settle within {BUDGET} frames");
@@ -470,7 +473,7 @@ mod tests {
         };
         let mut rt = configure_app(
             App::new(spec()).init(move || {
-                let mut gallery = Gallery::fixture(0);
+                let mut gallery = Gallery::fixture(0).with_manual_decoder();
                 gallery.model.calendar = Calendar::new(TimeZone::UTC, start);
                 gallery.model.items = vec![
                     Item {

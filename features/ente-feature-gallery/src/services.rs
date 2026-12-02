@@ -1,9 +1,7 @@
 //! Runs the effects `machine::step` returns: engine commands, decode jobs, pixel hand-off and
 //! scroll requests. Results come back as events through `Gallery::poll`.
 
-use std::sync::Arc;
-
-use ente_media::DecodePool;
+use ente_media::{DecodeExecutor, DecodePool, Wake};
 use ente_sync::{Command, Config, Engine, Operation};
 use rune::{Tx, Waker};
 
@@ -12,7 +10,9 @@ use crate::machine::{GalleryEffect, GalleryEvent, PAGE, Source};
 /// Decode threads: thumbnails are small, and the UI and sync threads need cores too.
 const DECODE_WORKERS: usize = 2;
 /// Queued decode jobs; well above the most a single engine batch can hold (`tiles::MAX_PENDING`).
-const DECODE_QUEUE: usize = 512;
+pub const DECODE_QUEUE: usize = 512;
+
+type MakeExecutor = Box<dyn FnOnce(Wake) -> std::io::Result<Box<dyn DecodeExecutor>> + Send>;
 
 /// The engine connection, if this gallery shows the real library.
 pub enum EngineState {
@@ -25,7 +25,8 @@ pub enum EngineState {
 
 pub struct Services {
     pub engine: EngineState,
-    pool: Option<DecodePool>,
+    executor: Option<Box<dyn DecodeExecutor>>,
+    make_executor: Option<MakeExecutor>,
     waker: Option<Waker>,
     /// Tiles painted since start: tools report time to first thumbnails from it.
     pub painted: u64,
@@ -35,35 +36,57 @@ impl Services {
     pub fn new() -> Self {
         Self {
             engine: EngineState::Off,
-            pool: None,
+            executor: None,
+            make_executor: None,
             waker: None,
             painted: 0,
         }
     }
 
+    /// Overrides the decode executor constructed on [`Self::start`]. Production leaves this unset
+    /// and starts [`DecodePool`]; tests inject [`ente_media::ManualDecodePool`].
+    pub fn set_executor_factory<E, F>(&mut self, make: F)
+    where
+        E: DecodeExecutor + 'static,
+        F: FnOnce(Wake) -> std::io::Result<E> + Send + 'static,
+    {
+        self.make_executor = Some(Box::new(move |wake| Ok(Box::new(make(wake)?))));
+    }
+
     /// Starts the decode pool and, for the real library, the engine. Called from the app's
     /// setup with the window's waker; background results wake it. Returns events to feed back.
     pub fn start(&mut self, source: Source, waker: &Waker) -> Vec<GalleryEvent> {
-        self.start_with(source, waker, |wake| {
-            DecodePool::new(DECODE_WORKERS, DECODE_QUEUE, wake)
-        })
+        match self.make_executor.take() {
+            Some(make) => self.start_with_boxed(source, waker, make),
+            None => self.start_with(source, waker, |wake| {
+                DecodePool::new(DECODE_WORKERS, DECODE_QUEUE, wake)
+            }),
+        }
     }
 
-    pub(crate) fn start_with(
+    pub(crate) fn start_with<E, F>(&mut self, source: Source, waker: &Waker, make_pool: F) -> Vec<GalleryEvent>
+    where
+        E: DecodeExecutor + 'static,
+        F: FnOnce(Wake) -> std::io::Result<E>,
+    {
+        self.start_with_boxed(source, waker, |wake| Ok(Box::new(make_pool(wake)?)))
+    }
+
+    fn start_with_boxed(
         &mut self,
         source: Source,
         waker: &Waker,
-        make_pool: impl FnOnce(Arc<dyn Fn() + Send + Sync>) -> std::io::Result<DecodePool>,
+        make_pool: impl FnOnce(Wake) -> std::io::Result<Box<dyn DecodeExecutor>>,
     ) -> Vec<GalleryEvent> {
         let mut events = Vec::new();
-        let wake: Arc<dyn Fn() + Send + Sync> = waker.clone();
+        let wake: Wake = waker.clone();
         self.waker = Some(wake.clone());
-        let mut pool_ready = self.pool.is_some();
-        match &self.pool {
+        let mut pool_ready = self.executor.is_some();
+        match &self.executor {
             Some(pool) => pool.set_wake(wake.clone()),
             None => match make_pool(wake.clone()) {
                 Ok(pool) => {
-                    self.pool = Some(pool);
+                    self.executor = Some(pool);
                     pool_ready = true;
                     events.push(GalleryEvent::DecoderReady);
                 }
@@ -93,7 +116,7 @@ impl Services {
         if let EngineState::Running(engine) = &self.engine {
             out.extend(engine.drain_events().into_iter().map(GalleryEvent::Engine));
         }
-        if let Some(pool) = &self.pool {
+        if let Some(pool) = &self.executor {
             out.extend(pool.drain().into_iter().map(GalleryEvent::Decoded));
         }
         out
@@ -101,7 +124,13 @@ impl Services {
 
     /// Decode jobs queued or running.
     pub fn decoding(&self) -> usize {
-        self.pool.as_ref().map_or(0, DecodePool::busy)
+        self.executor.as_deref().map_or(0, DecodeExecutor::busy)
+    }
+
+    /// Runs queued decode work synchronously when backed by a manual executor; returns how many
+    /// jobs ran (always `0` for background pools).
+    pub fn drive_decodes(&self) -> usize {
+        self.executor.as_deref().map_or(0, DecodeExecutor::drive)
     }
 
     /// Runs `effects`. Returns whether the view must run again, and events for work that could
@@ -138,7 +167,7 @@ impl Services {
                 }
                 GalleryEffect::Decode(job) => {
                     let (id, generation) = (job.id, job.generation);
-                    match self.pool.as_ref() {
+                    match self.executor.as_ref() {
                         Some(pool) => match pool.submit(job) {
                             Ok(()) => {}
                             Err(ente_media::SubmitError::TooLarge) => {
@@ -163,7 +192,7 @@ impl Services {
                     }
                 }
                 GalleryEffect::DecodeGeneration(generation) => {
-                    if let Some(pool) = &self.pool {
+                    if let Some(pool) = &self.executor {
                         pool.set_generation(generation);
                     }
                 }
@@ -212,6 +241,8 @@ fn failure(operation: Operation, error: impl std::fmt::Display) -> GalleryEvent 
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::{Gallery, Screen};
 
@@ -220,7 +251,7 @@ mod tests {
         let mut gallery = Gallery::library(crate::fixture::calendar());
         let waker: Waker = Arc::new(|| {});
         let events = gallery.services.start_with(gallery.model.source(), &waker, |_| {
-            Err(std::io::Error::other("thread limit reached"))
+            Err::<DecodePool, _>(std::io::Error::other("thread limit reached"))
         });
         for event in events {
             gallery.handle(event, None);

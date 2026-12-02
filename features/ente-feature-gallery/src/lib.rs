@@ -93,6 +93,28 @@ impl Gallery {
         }
     }
 
+    /// Injects a custom decode executor factory before [`Self::start`] runs.
+    pub fn with_decode_executor<E, F>(mut self, make: F) -> Self
+    where
+        E: ente_media::DecodeExecutor + 'static,
+        F: FnOnce(ente_media::Wake) -> std::io::Result<E> + Send + 'static,
+    {
+        self.services.set_executor_factory(make);
+        self
+    }
+
+    /// Uses a zero-thread [`ente_media::ManualDecodePool`] so tests can drive decode completion
+    /// deterministically via [`Self::drive_decodes`].
+    pub fn with_manual_decoder(self) -> Self {
+        self.with_decode_executor(|wake| Ok(ente_media::ManualDecodePool::new(services::DECODE_QUEUE, wake)))
+    }
+
+    /// Runs queued decode jobs synchronously when backed by a manual executor; returns how many
+    /// jobs ran (always `0` for background pools).
+    pub fn drive_decodes(&self) -> usize {
+        self.services.drive_decodes()
+    }
+
     /// Starts background work with the window's waker (`AppSpec::setup`).
     pub fn start(&mut self, waker: &Waker) {
         let events = self.services.start(self.model.source(), waker);
@@ -424,8 +446,7 @@ mod tests {
 
     #[test]
     fn burst_of_300_ready_answers_never_moves_a_visible_tile_toward_failed() {
-        use std::sync::{Arc, mpsc};
-        use std::time::Duration;
+        use std::sync::Arc;
 
         // Same day so all 300 items sit in 60 tile rows (62 rows total) and are visible at once.
         let batch_files: Vec<ente_store::File> = (1..=300)
@@ -441,7 +462,7 @@ mod tests {
             .collect();
         let jpeg = ente_media::synthetic::jpeg(1);
 
-        // Route Decode/DecodeGeneration/Paint through real Services + DecodePool while stubbing
+        // Route Decode/DecodeGeneration/Paint through real Services + ManualDecodePool while stubbing
         // only the network Engine's RequestThumbnails queue.
         fn dispatch(
             model: &mut Model,
@@ -469,14 +490,11 @@ mod tests {
         }
 
         for (scale, expect_full) in [(0.75f32, false), (1.0f32, true)] {
-            let (wake_tx, wake_rx) = mpsc::channel();
-            let waker: Waker = Arc::new(move || {
-                let _ = wake_tx.send(());
-            });
+            let waker: Waker = Arc::new(|| {});
             let mut model = Model::new(Source::Engine, fixture::calendar(), Vec::new());
             let mut services = Services::new();
             for ev in services.start_with(Source::Fixture, &waker, |wake| {
-                ente_media::DecodePool::new(2, 512, wake)
+                Ok(ente_media::ManualDecodePool::new(512, wake))
             }) {
                 dispatch(&mut model, &mut services, &mut Vec::new(), ev);
             }
@@ -557,12 +575,8 @@ mod tests {
                         TileState::Ready { .. } => {}
                     }
                 }
-                while services.decoding() > 0 {
-                    wake_rx.recv_timeout(Duration::from_secs(20)).expect("decode result");
-                    for ev in services.drain() {
-                        dispatch(&mut model, &mut services, &mut pending_fetches, ev);
-                    }
-                }
+                services.drive_decodes();
+                assert_eq!(services.decoding(), 0);
                 for ev in services.drain() {
                     dispatch(&mut model, &mut services, &mut pending_fetches, ev);
                 }
@@ -711,6 +725,53 @@ mod tests {
         rt.frame(5.0 / 60.0);
         assert_eq!(rt.state.gallery.screen(), Screen::Grid);
         assert!(rt.find("gallery-sync-retry").is_none());
+    }
+
+    #[test]
+    fn manual_decoder_drives_gallery_to_settled_without_background_threads() {
+        let spec = AppSpec {
+            setup: Some(|g: &mut Gallery, waker| g.start(&waker)),
+            poll: Some(|g: &mut Gallery, now, tx| g.poll(now, tx)),
+            ..AppSpec::new(
+                "Gallery Manual Decode Test",
+                space::WINDOW,
+                || Gallery::fixture(12).with_manual_decoder(),
+                |g, cx| {
+                    let p = Palette::for_dark(cx.system_dark());
+                    view::view(
+                        g,
+                        &p,
+                        |g| g,
+                        |g| g,
+                        scrubber::Overlays {
+                            scrubber: false,
+                            back_to_top: false,
+                        },
+                        ente_ui::tokens::Width::Wide,
+                    )
+                },
+            )
+        };
+        let mut rt = App::new(spec).headless_runtime(
+            space::WINDOW,
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.settled());
+        assert_eq!(rt.state.services.decoding(), 12);
+
+        assert_eq!(rt.state.drive_decodes(), 12);
+        assert_eq!(rt.state.services.decoding(), 0);
+        assert!(!rt.state.settled(), "results still wait for poll()");
+
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.settled());
+        assert_eq!(rt.state.stats().tiles_ready, 12);
+        assert_eq!(rt.state.stats().painted, 12);
     }
 }
 

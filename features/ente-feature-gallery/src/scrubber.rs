@@ -335,22 +335,17 @@ mod tests {
         assert_eq!(live.thumb_opacity.get(), REST);
     }
 
-    /// Fixture integration helper: observe quiescence for `STABLE` frames, with a finite
-    /// failure budget. Real decode workers still depend on OS scheduling; exhaustion can
-    /// mean starvation rather than deadlock. A synchronous test executor is tracked in #22.
+    /// Deterministic fixture settle: runs virtual frames and drains the manual decode executor
+    /// synchronously after each frame until layout, decodes, animations and backoff wakes are idle.
     fn settle(rt: &mut rune::Runtime<crate::Gallery>) {
-        const STABLE: u32 = 30;
-        const BUDGET: u32 = 30_000;
-        let mut stable = 0;
+        const BUDGET: u32 = 500;
         for _ in 0..BUDGET {
             rt.frame(1.0 / 60.0);
+            if rt.state.drive_decodes() > 0 {
+                continue;
+            }
             if rt.state.settled() && !rt.animating && rt.state.model.tiles.next_wake().is_none() {
-                stable += 1;
-                if stable >= STABLE {
-                    return;
-                }
-            } else {
-                stable = 0;
+                return;
             }
         }
         panic!("gallery did not settle within {BUDGET} frames");
@@ -366,7 +361,7 @@ mod tests {
             ..AppSpec::new(
                 "scrubber-test",
                 (1063.0, 623.0),
-                || crate::Gallery::fixture(600),
+                || crate::Gallery::fixture(600).with_manual_decoder(),
                 |g: &crate::Gallery, cx: &mut Cx<crate::Gallery>| {
                     let p = Palette::for_dark(cx.system_dark());
                     crate::view::view(

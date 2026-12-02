@@ -4,8 +4,12 @@
 #![forbid(unsafe_code)]
 
 mod decode;
+mod manual;
 mod pool;
 pub mod synthetic;
 
 pub use decode::{DecodeError, Rgba, decode_cover};
-pub use pool::{ACTIVE_BYTES, DecodePool, Decoded, Job, JobSource, MAX_RESULT_BYTES, SubmitError};
+pub use manual::ManualDecodePool;
+pub use pool::{
+    ACTIVE_BYTES, DecodeExecutor, DecodePool, Decoded, Job, JobSource, MAX_RESULT_BYTES, SubmitError, Wake,
+};
