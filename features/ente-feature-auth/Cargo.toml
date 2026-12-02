@@ -1,6 +1,6 @@
 [package]
 name = "ente-feature-auth"
-description = "S3 login / sign-out UI state machine: pure AuthState step, no views yet."
+description = "S3 login / sign-out UI: pure AuthState step plus the first-factor login screens."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 ente-sync.workspace = true
+ente-ui.workspace = true
+rune.workspace = true
 zeroize.workspace = true
 
 [lints]

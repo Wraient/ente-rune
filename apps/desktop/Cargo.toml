@@ -20,6 +20,7 @@ path = "src/main.rs"
 tooling = ["rune/tooling"]
 
 [dependencies]
+ente-feature-auth = { path = "../../features/ente-feature-auth" }
 ente-feature-gallery = { path = "../../features/ente-feature-gallery" }
 ente-ui.workspace = true
 jiff.workspace = true

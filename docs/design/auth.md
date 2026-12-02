@@ -658,7 +658,7 @@ Brand panel uses a stand-in glyph for `ente-login-ducky.riv` until an asset land
 |---|---|---|---|
 | `Booting` | Splash: centered logo/ducky + spinner, no form | New (anti-flash, §2) | `auth-booting` |
 | `Email` | `"Welcome back"`, email field, `"Login"`, `"Don't have an account? Signup"` (opens browser to web app) | `LoginForm.tsx:27-77` | `auth-email` |
-| `EmailCode` | `"Check your inbox"`, 6-digit boxes, auto-submit on `/^\d{6}$/` (auto-submit and `"Verify"` disabled while `resend` is `Sending`), `"Resend code"` / `"Sending..."` / `"Sent!"` (3s) + inline resend error if `Failed`, `"Change email"` → `Email` | `VerifyEmailForm.tsx:68-113` | `auth-verify` |
+| `EmailCode` | `"Check your inbox"`, 6-digit boxes, auto-submit on `/^\d{6}$/` (auto-submit and `"Verify"` disabled while `resend` is `Sending`), `"Resend code"` / `"Sending..."` / `"Sent!"` (3s) + inline resend error if `Failed`, `"Change email"` → `Email` | `VerifyEmailForm.tsx:68-113` | `auth-code` (+ `-busy`, `-error`, `-cooldown`) |
 | `Password` | `"Enter your password"`, `"Signing in as <email>"`, masked password + show/hide toggle, `"Sign in"`, `"Forgot password"`, `"Change email"` | `CredentialsForm.tsx:24-88`, shot `01-login-password.webp` | `auth-password` |
 | `SecondFactor` (TOTP / Both) | `"Two-factor"`, `"Enter the 6-digit code from your authenticator app."`, 6-digit boxes, `"Verify"` (disabled until 6 digits), optional `"Login with passkey"` when `Both`, `"Lost two-factor device"` → `RecoverTwoFactor(Totp)`, `"Change email"` | `TwoFactorForm.tsx:64-106`, `SecondFactorChoiceDialog.tsx:26-50` | `auth-2fa` |
 | `SecondFactor` (`PasskeyOnly`) | `"Verify your passkey"`, `"Continue with passkey"` button, `"Recover account"`, `"Change email"` (shown if user navigates `Back` from `PasskeyWaiting`) | `PasskeyVerificationForm.tsx` / `SecondFactorChoiceDialog` | `auth-passkey` |
@@ -676,7 +676,7 @@ Keyboard: `Enter` submits (including `RecoveryForm` textarea without Shift,
 never submits); `Tab` order field → primary → links. Focus moves come only from
 `Focus(Field)` effects.
 
-Missing reference shots (to capture before PR-3): `auth-email`, `auth-verify`,
+Missing reference shots (to capture before PR-3): `auth-email`, `auth-code`,
 `auth-2fa`, `auth-passkey`, `auth-passkey-waiting`, `auth-passkey-stalled`,
 `auth-recover`, `auth-recover-2fa`, `signout-confirm`. Existing:
 `01-login-password.webp` (+ `-light`) for `auth-password`.

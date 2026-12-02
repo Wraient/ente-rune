@@ -241,6 +241,193 @@ pub mod type_ {
     pub const DATE_HEADER: TextStyle = inter(16.0, 500.0, 24.0);
 }
 
+/// Login-screen tokens, transcribed from the official auth UI (`AuthPageShell.tsx`,
+/// `PhotosAuthShell.tsx`, `web/packages/accounts/components/auth/styles.ts:26-81`).
+pub mod auth {
+    use rune::Color;
+    use rune::color::srgb_decode;
+
+    use crate::fonts::OUTFIT;
+
+    /// An opaque sRGB colour written `0xRRGGBB`, as the web theme writes it.
+    fn srgb(rgb: u32) -> Color {
+        let channel = |shift: u32| srgb_decode(f32::from(((rgb >> shift) & 0xff) as u8) / 255.0);
+        Color {
+            r: channel(16),
+            g: channel(8),
+            b: channel(0),
+            a: 1.0,
+        }
+    }
+
+    /// Semantic colours for the auth card in one appearance (`styles.ts:26-81`,
+    /// `PhotosAuthShell.tsx:13-26`).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct AuthPalette {
+        /// Page behind the card (`AuthPageShell.tsx:214-215`).
+        pub root: Color,
+        /// The card itself (`AuthPageShell.tsx:248-250`).
+        pub card: Color,
+        /// Form column background (`--auth-ui-content-background`).
+        pub content: Color,
+        /// Text field fill (`--auth-ui-field`).
+        pub field: Color,
+        /// Disabled field fill (`--auth-ui-fill-hover`, `TextField.tsx:215-217`).
+        pub field_disabled: Color,
+        /// Field stroke (`--auth-ui-stroke`).
+        pub stroke: Color,
+        pub text: Color,
+        pub text_muted: Color,
+        pub text_faint: Color,
+        pub text_disabled: Color,
+        /// Auth green and its hover/active ramps (`PhotosAuthShell.tsx:14-16`).
+        pub primary: Color,
+        pub primary_hover: Color,
+        pub primary_active: Color,
+        /// Text links (`--auth-ui-link`).
+        pub link: Color,
+        /// Inline errors (`--auth-ui-warning`, `Message.tsx:91-92`).
+        pub warning: Color,
+        /// Caution cards (`--auth-ui-caution`).
+        pub caution: Color,
+    }
+
+    impl AuthPalette {
+        pub fn dark() -> AuthPalette {
+            AuthPalette {
+                root: srgb(0x0a0a0a),
+                card: srgb(0x252525),
+                content: srgb(0x252525),
+                field: srgb(0x1a1a1a),
+                field_disabled: srgb(0x1a1a1a),
+                stroke: srgb(0x3e3e3e),
+                text: srgb(0xffffff),
+                text_muted: srgb(0x999999),
+                // `--auth-ui-text-faint` is not overridden for dark (styles.ts:58-80).
+                text_faint: srgb(0x969696),
+                text_disabled: srgb(0x4d4d4d),
+                primary: srgb(0x08c225),
+                primary_hover: srgb(0x069d1e),
+                primary_active: srgb(0x057c18),
+                link: srgb(0x08c225),
+                warning: srgb(0xf63a3a),
+                caution: srgb(0xf08a1e),
+            }
+        }
+
+        pub fn light() -> AuthPalette {
+            AuthPalette {
+                root: srgb(0xf4f4f4),
+                card: srgb(0xffffff),
+                content: srgb(0xffffff),
+                field: srgb(0xffffff),
+                field_disabled: srgb(0xdedede),
+                stroke: srgb(0xe0e0e0),
+                text: srgb(0x000000),
+                text_muted: srgb(0x666666),
+                text_faint: srgb(0x969696),
+                text_disabled: srgb(0xd6d6d6),
+                primary: srgb(0x08c225),
+                primary_hover: srgb(0x069d1e),
+                primary_active: srgb(0x057c18),
+                link: srgb(0x08c225),
+                warning: srgb(0xf63a3a),
+                caution: srgb(0xf08a1e),
+            }
+        }
+
+        pub fn for_dark(dark: bool) -> AuthPalette {
+            if dark {
+                AuthPalette::dark()
+            } else {
+                AuthPalette::light()
+            }
+        }
+    }
+
+    /// Auth layout numbers in points (`AuthPageShell.tsx`, `Form.tsx`, `TextField.tsx`).
+    pub mod space {
+        /// Page padding around the card below 1024 (`AuthPageShell.tsx:216`).
+        pub const PAGE_PAD: f32 = 40.0;
+        /// Card at 1024+ (`AuthPageShell.tsx:253-257`); height clamps to the window.
+        pub const CARD_W: f32 = 1032.0;
+        pub const CARD_H: f32 = 780.0;
+        pub const CARD_RADIUS: f32 = 24.0;
+        /// Brand panel (`AuthPageShell.tsx:268-271,365`).
+        pub const BRAND_W: f32 = 440.0;
+        pub const BRAND_PAD: f32 = 44.0;
+        /// Form column (`AuthPageShell.tsx:316-318`) and its content (`:352`).
+        pub const FORM_W: f32 = 592.0;
+        pub const FORM_PAD_X: f32 = 96.0;
+        pub const COLUMN_W: f32 = 400.0;
+        /// Gaps: column, form, fields, footer (`AuthPageShell.tsx:344`, `Form.tsx:18`,
+        /// `FormFields.tsx:15`, `FormFooter.tsx:15`).
+        pub const COLUMN_GAP: f32 = 24.0;
+        pub const FORM_GAP: f32 = 24.0;
+        pub const FIELDS_GAP: f32 = 16.0;
+        pub const FOOTER_GAP: f32 = 16.0;
+        /// Field and button boxes (`TextField.tsx:207-209`, `Button.tsx:69-70`).
+        pub const FIELD_H: f32 = 52.0;
+        pub const FIELD_RADIUS: f32 = 16.0;
+        pub const FIELD_PAD_X: f32 = 16.0;
+        pub const BUTTON_H: f32 = 52.0;
+        pub const BUTTON_RADIUS: f32 = 20.0;
+        /// OTP boxes (`OTPField.tsx:228-244`).
+        pub const OTP_GAP: f32 = 8.0;
+        pub const OTP_RADIUS: f32 = 16.0;
+        /// Below 1024 the brand panel hides and the column centres (S3 targets 1024+
+        /// two-column first; `docs/design/auth.md` §1.1).
+        pub const TWO_COLUMN_MIN: f32 = 1024.0;
+    }
+
+    /// Auth type (`ScreenHeader.tsx:28-48`, `styles.ts:98-108`, `OTPField.tsx:246-250`).
+    pub mod type_ {
+        use rune::TextStyle;
+
+        use super::OUTFIT;
+        use crate::tokens::type_ as base;
+
+        /// Auth copy inherits the theme's `-0.011em` tracking; only the brand headline
+        /// overrides it (`AuthPageShell.tsx:433`).
+        const fn auth(size: f32, weight: f32, line_height: f32) -> TextStyle {
+            TextStyle::new(size, weight).lh(line_height).tracking(size * -0.011)
+        }
+
+        /// Screen title: Outfit 30/38, 600 (`ScreenHeader.tsx:31-34`).
+        pub const TITLE: TextStyle = auth(30.0, 600.0, 38.0).family(OUTFIT);
+        /// Screen subtitle: 16/24, 500 (`ScreenHeader.tsx:42-44`).
+        pub const SUBTITLE: TextStyle = auth(16.0, 500.0, 24.0);
+        /// Field labels and helper text: 12/16, 500 (`styles.ts:104-108`).
+        pub const MINI: TextStyle = auth(12.0, 500.0, 16.0);
+        /// OTP digits: Outfit 600, 30 px at desktop widths (`OTPField.tsx:246-250`).
+        pub const OTP_DIGIT: TextStyle = auth(30.0, 600.0, 30.0).family(OUTFIT);
+        /// Brand headline: Outfit 42/50, 600, `-0.02em` (`AuthPageShell.tsx:424-437`).
+        pub const BRAND_HEADLINE: TextStyle = TextStyle::new(42.0, 600.0)
+            .lh(50.0)
+            .tracking(42.0 * -0.02)
+            .family(OUTFIT);
+        /// Brand subtitle: 20/28, 500 (`AuthPageShell.tsx:444-446`).
+        pub const BRAND_SUBTITLE: TextStyle = auth(20.0, 500.0, 28.0);
+        /// Brand bullets: 17/24, 500 (`AuthPageShell.tsx:465-466`).
+        pub const BRAND_BULLET: TextStyle = auth(17.0, 500.0, 24.0);
+        /// Buttons, links and body copy: 14/20, 500 (`styles.ts:98-102`).
+        pub const BODY: TextStyle = base::SMALL_LINE;
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn auth_colours_match_the_web_theme() {
+            assert_eq!(AuthPalette::dark().primary.hex(), "#08c225ff");
+            assert_eq!(AuthPalette::dark().field.hex(), "#1a1a1aff");
+            assert_eq!(AuthPalette::light().field.hex(), "#ffffffff");
+            assert_eq!(AuthPalette::light().warning.hex(), "#f63a3aff");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

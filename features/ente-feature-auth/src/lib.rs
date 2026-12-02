@@ -14,8 +14,11 @@
 
 pub mod error;
 pub mod machine;
+pub mod screen;
 pub mod secret;
 pub mod step;
+pub mod view;
+mod widgets;
 
 pub use error::{AuthError, AuthErrorKind};
 pub use machine::{
@@ -26,6 +29,10 @@ pub use machine::{
 };
 pub use secret::Secret;
 pub use step::step;
+pub use view::{
+    CODE_LEN, LoginView, PasswordEntry, PasswordEntryEffect, PasswordEntryEvent, PasswordShown, PasswordShownEffect,
+    PasswordShownEvent, step_entry, step_shown,
+};
 
 // Keep `docs/design/auth.md` §3.1 in sync with this file: `BootFailed`,
 // `AuthEffect::RestartEngine`, and `AuthErrorKind::EngineFatal` are PR-1 additions over the

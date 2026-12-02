@@ -16,12 +16,15 @@ mod report;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ente_feature_auth::{
+    AuthError, AuthErrorKind, AuthState, EmailField, FlowPurpose, FormSnapshot, IdleResend, LoginView, ResendPhase,
+};
 use ente_feature_gallery::Gallery;
 use ente_feature_gallery::calendar_clock::{self, MidnightEffect, MidnightEvent, MidnightState};
 use ente_feature_gallery::dates::Calendar;
 use ente_feature_gallery::machine::GalleryEvent;
 use ente_feature_gallery::scrubber::Overlays;
-use ente_ui::tokens::{Palette, radius, space, type_};
+use ente_ui::tokens::{Palette, auth::AuthPalette, radius, space, type_};
 use rune::{App, AppSpec, Cx, El, PowerEvent, Tx, col, row, text};
 
 use options::Options;
@@ -79,9 +82,19 @@ impl Section {
 
 type Now = Arc<dyn Fn() -> jiff::Timestamp + Send + Sync>;
 
+/// Which top-level UI fills the window: the gallery shell or the auth card.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Root {
+    #[default]
+    Main,
+    Auth,
+}
+
 pub struct State {
     pub section: Section,
+    pub root: Root,
     pub gallery: Gallery,
+    pub auth: LoginView,
     report: Report,
     midnight: MidnightState,
     now: Now,
@@ -91,7 +104,9 @@ impl State {
     fn new(gallery: Gallery, report: Report, midnight: MidnightState, now: Now) -> Self {
         Self {
             section: Section::Photos,
+            root: Root::Main,
             gallery,
+            auth: LoginView::default(),
             report,
             midnight,
             now,
@@ -142,6 +157,97 @@ pub fn spec() -> AppSpec<State> {
                 s.midnight = MidnightState::Fixed;
             }),
             ("settings", |s| s.section = Section::Settings),
+            ("auth-booting", |s| {
+                s.root = Root::Auth;
+                s.auth = LoginView::default();
+            }),
+            ("auth-email", |s| {
+                s.root = Root::Auth;
+                s.auth = LoginView::email("");
+            }),
+            ("auth-email-busy", |s| {
+                s.root = Root::Auth;
+                s.auth = LoginView::new(AuthState::Busy {
+                    attempt: 1,
+                    return_to: Box::new(FormSnapshot::Email(EmailField::unchecked("user@example.com".into()))),
+                });
+                s.auth.email_edit_mut().replace_text("user@example.com");
+            }),
+            ("auth-email-error", |s| {
+                s.root = Root::Auth;
+                s.auth = LoginView::new(AuthState::Failed {
+                    error: AuthError::new(AuthErrorKind::NotRegistered),
+                    return_to: Box::new(FormSnapshot::Email(EmailField::unchecked("user@example.com".into()))),
+                });
+                s.auth.email_edit_mut().replace_text("user@example.com");
+            }),
+            ("auth-code", |s| {
+                s.root = Root::Auth;
+                s.auth = LoginView::new(AuthState::EmailCode {
+                    email: "user@example.com".into(),
+                    purpose: FlowPurpose::Login,
+                    resend: ResendPhase::Ready,
+                    wrong: 0,
+                });
+            }),
+            ("auth-code-busy", |s| {
+                s.root = Root::Auth;
+                s.auth = LoginView::new(AuthState::Busy {
+                    attempt: 1,
+                    return_to: Box::new(FormSnapshot::EmailCode {
+                        email: "user@example.com".into(),
+                        purpose: FlowPurpose::Login,
+                        resend: IdleResend::Ready,
+                        wrong: 0,
+                    }),
+                });
+            }),
+            ("auth-code-error", |s| {
+                s.root = Root::Auth;
+                s.auth = LoginView::new(AuthState::Failed {
+                    error: AuthError::new(AuthErrorKind::IncorrectEmailCode),
+                    return_to: Box::new(FormSnapshot::EmailCode {
+                        email: "user@example.com".into(),
+                        purpose: FlowPurpose::Login,
+                        resend: IdleResend::Ready,
+                        wrong: 1,
+                    }),
+                });
+            }),
+            ("auth-code-cooldown", |s| {
+                s.root = Root::Auth;
+                s.auth = LoginView::new(AuthState::EmailCode {
+                    email: "user@example.com".into(),
+                    purpose: FlowPurpose::Login,
+                    resend: ResendPhase::Cooldown { timer: 7 },
+                    wrong: 0,
+                });
+                s.auth.set_code("000");
+            }),
+            ("auth-password", |s| {
+                s.root = Root::Auth;
+                s.auth = LoginView::new(AuthState::Password {
+                    email: "user@example.com".into(),
+                });
+            }),
+            ("auth-password-busy", |s| {
+                s.root = Root::Auth;
+                s.auth = LoginView::new(AuthState::Busy {
+                    attempt: 1,
+                    return_to: Box::new(FormSnapshot::Password {
+                        email: "user@example.com".into(),
+                    }),
+                });
+            }),
+            ("auth-password-error", |s| {
+                s.root = Root::Auth;
+                s.auth = LoginView::new(AuthState::Failed {
+                    error: AuthError::new(AuthErrorKind::IncorrectPassword),
+                    return_to: Box::new(FormSnapshot::Password {
+                        email: "user@example.com".into(),
+                    }),
+                });
+            }),
         ],
         setup: Some(|s, waker| {
             s.gallery.start(&waker);
@@ -269,7 +375,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
     let p = Palette::for_dark(dark);
     cx.help_look(chrome::help_look(dark, &p));
-    let width = cx.layout_with("root", |r| Width::of(r[2])).unwrap_or(Width::Wide);
+    let (width, px) = cx
+        .layout_with("root", |r| (Width::of(r[2]), r[2]))
+        .unwrap_or((Width::Wide, space::WINDOW.0));
+    if s.root == Root::Auth {
+        let ap = AuthPalette::for_dark(dark);
+        return ente_feature_auth::screen::view(
+            &s.auth,
+            &ap,
+            |s: &mut State| &mut s.auth,
+            px >= ente_ui::tokens::auth::space::TWO_COLUMN_MIN,
+        );
+    }
     col()
         .key("root")
         .w_full()
