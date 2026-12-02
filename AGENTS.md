@@ -148,8 +148,9 @@ clone with `git config core.hooksPath .githooks`, and never bypass it with `--no
   Greptile / Codex-bot, when present) finding is fixed or rebutted with evidence, and its thread is
   resolved. Never force-push `main`.
 - `main` is branch-protected, admins included: changes land by PR with the `guardrails`, `linux`,
-  `build (macos-latest)`, `build (windows-latest)`, `CodeRabbit` and `Greptile Review` checks green
-  on an up-to-date branch (so auto-merge waits for the bots' reviews), every
+  `build (macos-latest)`, `build (windows-latest)` and `CodeRabbit` checks green on an
+  up-to-date branch (so auto-merge waits for CodeRabbit's review; Greptile reviews when it has
+  credits but is not a required check), every
   conversation resolved, linear history, no force pushes or deletion. Bot findings still need a
   human-checked fix or evidence-backed rebuttal; protection can't judge that.
 
