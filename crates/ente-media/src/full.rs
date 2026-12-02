@@ -311,7 +311,7 @@ pub fn decode_full(source: &FullSource, max_bytes: usize) -> Result<Rgba, Decode
     reader.limits(limits);
     let mut decoder = reader.into_decoder().map_err(image_error)?;
     let (width, height) = decoder.dimensions();
-    if u64::from(width) * u64::from(height) * 4 > cap as u64 {
+    if u64::from(width) * u64::from(height) > cap as u64 / 4 {
         return Err(DecodeError::TooLarge);
     }
     let orientation = decoder.orientation().map_err(image_error)?;
