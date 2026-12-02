@@ -1376,6 +1376,7 @@ dependencies = [
 name = "ente-desktop"
 version = "0.1.0"
 dependencies = [
+ "ente-feature-auth",
  "ente-feature-gallery",
  "ente-ui",
  "jiff",
@@ -1397,6 +1398,8 @@ name = "ente-feature-auth"
 version = "0.1.0"
 dependencies = [
  "ente-sync",
+ "ente-ui",
+ "rune",
  "zeroize",
 ]
 

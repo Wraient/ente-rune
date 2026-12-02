@@ -106,3 +106,13 @@ visual-regression branch and every Linux CI run fails on an empty baseline set. 
 directory — a fresh checkout of the branch has the inputs. The reviewer's own
 `excludedBinaryFiles` listed those PNGs while claiming they are absent, so the finding
 inspected the base ref, not the PR head. Do not re-raise it without checking the head.
+
+## Auth link contrast kept at the official green (3a)
+
+The light-theme auth link `#08c225` on white measures ~2.4:1, under WCAG 1.4.3.
+It matches the official `--auth-ui-link` token
+(`web/packages/accounts/components/auth/styles.ts:34`, `PhotosAuthShell.tsx:18`)
+exactly, so this client keeps it for parity: the brand-green link is an upstream
+design choice, not a behavior bug, and the parity rules only diverge for plain
+bugs. Revisit if upstream changes the token.
+>>>>>>> b1f7836 (feat(auth): login shell, tokens and boot splash)
