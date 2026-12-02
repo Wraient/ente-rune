@@ -9,13 +9,29 @@ use std::thread::JoinHandle;
 
 use crate::decode::{DecodeError, Rgba, decode_cover};
 
-type Wake = Arc<dyn Fn() + Send + Sync>;
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// Decode execution seam: production uses [`DecodePool`] (bounded background worker threads);
+/// tests can inject [`crate::ManualDecodePool`] (or another executor) to drive decode completion
+/// deterministically without OS thread scheduling.
+pub trait DecodeExecutor: Send + Sync {
+    fn set_wake(&self, wake: Wake);
+    fn set_generation(&self, generation: u64);
+    fn submit(&self, job: Job) -> Result<(), SubmitError>;
+    fn drain(&self) -> Vec<Decoded>;
+    fn busy(&self) -> usize;
+    /// Executes queued decode work synchronously on the caller's thread when backed by a manual
+    /// executor; background pools return `0` without blocking.
+    fn drive(&self) -> usize {
+        0
+    }
+}
 
 /// Active decoded thumbnail budget shared with the gallery working-set machine (PLAN D6).
 pub const ACTIVE_BYTES: usize = 48 * 1024 * 1024;
 /// Matches `ente-sync`'s 4 MiB encrypted thumbnail cap so cache hits are bounded too.
 const MAX_ENCODED_BYTES: usize = 4 * 1024 * 1024;
-const MAX_QUEUED_ENCODED_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const MAX_QUEUED_ENCODED_BYTES: usize = 32 * 1024 * 1024;
 /// Undrained decoded result limit: exceeds [`ACTIVE_BYTES`] with headroom so a full active burst
 /// plus cancelled in-flight jobs does not trigger `SubmitError::Full`.
 pub const MAX_RESULT_BYTES: usize = ACTIVE_BYTES + 16 * 1024 * 1024;
@@ -80,7 +96,7 @@ pub enum SubmitError {
     TooLarge,
 }
 
-struct Inner {
+pub(super) struct Inner {
     queue: VecDeque<Job>,
     queued_bytes: usize,
     queued_result_bytes: usize,
@@ -90,10 +106,10 @@ struct Inner {
     running: usize,
     running_bytes: usize,
     running_result_bytes: usize,
-    closed: bool,
+    pub(super) closed: bool,
 }
 
-struct Shared {
+pub(super) struct Shared {
     inner: Mutex<Inner>,
     work: Condvar,
     wake: Mutex<Wake>,
@@ -103,13 +119,140 @@ struct Shared {
 }
 
 impl Shared {
-    fn lock(&self) -> MutexGuard<'_, Inner> {
+    pub(super) fn new(capacity: usize, max_queued_bytes: usize, max_result_bytes: usize, wake: Wake) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(Inner {
+                queue: VecDeque::new(),
+                queued_bytes: 0,
+                queued_result_bytes: 0,
+                results: Vec::new(),
+                result_bytes: 0,
+                generation: 0,
+                running: 0,
+                running_bytes: 0,
+                running_result_bytes: 0,
+                closed: false,
+            }),
+            work: Condvar::new(),
+            wake: Mutex::new(wake),
+            capacity: capacity.max(1),
+            max_queued_bytes,
+            max_result_bytes,
+        })
+    }
+
+    pub(super) fn lock(&self) -> MutexGuard<'_, Inner> {
         // Every critical section is a few field edits; a panicked holder leaves them consistent.
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
     fn wake(&self) {
         let wake = self.wake.lock().unwrap_or_else(PoisonError::into_inner).clone();
         wake();
+    }
+
+    pub(super) fn set_wake(&self, wake: Wake) {
+        *self.wake.lock().unwrap_or_else(PoisonError::into_inner) = wake;
+    }
+
+    pub(super) fn set_generation(&self, generation: u64) {
+        let mut inner = self.lock();
+        if generation <= inner.generation {
+            return;
+        }
+        inner.generation = generation;
+        inner.queue.retain(|j| j.generation >= generation);
+        inner.queued_bytes = inner.queue.iter().map(|j| encoded_bytes(&j.source)).sum();
+        inner.queued_result_bytes = inner.queue.iter().map(|j| result_estimate(j.target_px)).sum();
+        inner.results.retain(|r| r.generation >= generation);
+        inner.result_bytes = inner.results.iter().map(result_bytes).sum();
+    }
+
+    pub(super) fn submit(&self, job: Job) -> Result<(), SubmitError> {
+        let mut inner = self.lock();
+        if job.generation < inner.generation {
+            return Err(SubmitError::Stale);
+        }
+        let job_bytes = encoded_bytes(&job.source);
+        let est_result = result_estimate(job.target_px);
+        if job_bytes > MAX_ENCODED_BYTES || est_result > self.max_result_bytes {
+            return Err(SubmitError::TooLarge);
+        }
+        if inner.queue.len() >= self.capacity
+            || inner.queued_bytes + inner.running_bytes + job_bytes > self.max_queued_bytes
+            || inner.queued_result_bytes + inner.running_result_bytes + inner.result_bytes + est_result
+                > self.max_result_bytes
+        {
+            return Err(SubmitError::Full);
+        }
+        inner.queued_bytes += job_bytes;
+        inner.queued_result_bytes += est_result;
+        inner.queue.push_back(job);
+        drop(inner);
+        self.work.notify_one();
+        Ok(())
+    }
+
+    pub(super) fn drain(&self) -> Vec<Decoded> {
+        let mut inner = self.lock();
+        let generation = inner.generation;
+        inner.result_bytes = 0;
+        let mut out = std::mem::take(&mut inner.results);
+        out.retain(|r| r.generation >= generation);
+        out
+    }
+
+    pub(super) fn busy(&self) -> usize {
+        let inner = self.lock();
+        inner.queue.len() + inner.running
+    }
+
+    pub(super) fn take_next_job(inner: &mut Inner) -> Option<(Job, usize, usize)> {
+        while let Some(job) = inner.queue.pop_front() {
+            let bytes = encoded_bytes(&job.source);
+            let est = result_estimate(job.target_px);
+            inner.queued_bytes -= bytes;
+            inner.queued_result_bytes -= est;
+            if job.generation >= inner.generation {
+                inner.running += 1;
+                inner.running_bytes += bytes;
+                inner.running_result_bytes += est;
+                return Some((job, bytes, est));
+            }
+        }
+        None
+    }
+
+    pub(super) fn execute(&self, job: &Job, job_bytes: usize, est_result: usize) {
+        let result = catch_unwind(AssertUnwindSafe(|| run(job)))
+            .unwrap_or_else(|_| Err(DecodeError::Malformed("decoder panicked".into())));
+        let delivered = {
+            let mut inner = self.lock();
+            inner.running -= 1;
+            inner.running_bytes -= job_bytes;
+            inner.running_result_bytes -= est_result;
+            let current = job.generation >= inner.generation && !inner.closed;
+            if current {
+                let decoded = Decoded {
+                    id: job.id,
+                    generation: job.generation,
+                    result,
+                };
+                let bytes = result_bytes(&decoded);
+                if inner.result_bytes + bytes <= self.max_result_bytes {
+                    inner.result_bytes += bytes;
+                    inner.results.push(decoded);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if delivered {
+            self.wake();
+        }
     }
 }
 
@@ -144,25 +287,7 @@ impl DecodePool {
         S: FnMut(usize, Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>>,
     {
         let count = workers.max(1);
-        let shared = Arc::new(Shared {
-            inner: Mutex::new(Inner {
-                queue: VecDeque::new(),
-                queued_bytes: 0,
-                queued_result_bytes: 0,
-                results: Vec::new(),
-                result_bytes: 0,
-                generation: 0,
-                running: 0,
-                running_bytes: 0,
-                running_result_bytes: 0,
-                closed: false,
-            }),
-            work: Condvar::new(),
-            wake: Mutex::new(wake),
-            capacity: capacity.max(1),
-            max_queued_bytes,
-            max_result_bytes,
-        });
+        let shared = Shared::new(capacity, max_queued_bytes, max_result_bytes, wake);
         // Build `DecodePool` incrementally so a partial spawn failure triggers `Drop`, which
         // closes the channel, wakes started workers and joins them before returning `Err`.
         let mut pool = Self {
@@ -179,64 +304,50 @@ impl DecodePool {
 
     /// Replaces the wake callback (a UI hands over its waker once its window exists).
     pub fn set_wake(&self, wake: Wake) {
-        *self.shared.wake.lock().unwrap_or_else(PoisonError::into_inner) = wake;
+        self.shared.set_wake(wake);
     }
 
     /// Makes `generation` current: queued jobs and undelivered results from older generations
     /// are dropped, and a job already decoding for one is discarded when it finishes.
     /// Generations only move forward; an older value is ignored.
     pub fn set_generation(&self, generation: u64) {
-        let mut inner = self.shared.lock();
-        if generation <= inner.generation {
-            return;
-        }
-        inner.generation = generation;
-        inner.queue.retain(|j| j.generation >= generation);
-        inner.queued_bytes = inner.queue.iter().map(|j| encoded_bytes(&j.source)).sum();
-        inner.queued_result_bytes = inner.queue.iter().map(|j| result_estimate(j.target_px)).sum();
-        inner.results.retain(|r| r.generation >= generation);
-        inner.result_bytes = inner.results.iter().map(result_bytes).sum();
+        self.shared.set_generation(generation);
     }
 
     pub fn submit(&self, job: Job) -> Result<(), SubmitError> {
-        let mut inner = self.shared.lock();
-        if job.generation < inner.generation {
-            return Err(SubmitError::Stale);
-        }
-        let job_bytes = encoded_bytes(&job.source);
-        let est_result = result_estimate(job.target_px);
-        if job_bytes > MAX_ENCODED_BYTES || est_result > self.shared.max_result_bytes {
-            return Err(SubmitError::TooLarge);
-        }
-        if inner.queue.len() >= self.shared.capacity
-            || inner.queued_bytes + inner.running_bytes + job_bytes > self.shared.max_queued_bytes
-            || inner.queued_result_bytes + inner.running_result_bytes + inner.result_bytes + est_result
-                > self.shared.max_result_bytes
-        {
-            return Err(SubmitError::Full);
-        }
-        inner.queued_bytes += job_bytes;
-        inner.queued_result_bytes += est_result;
-        inner.queue.push_back(job);
-        drop(inner);
-        self.shared.work.notify_one();
-        Ok(())
+        self.shared.submit(job)
     }
 
     /// Results for the current generation, in completion order.
     pub fn drain(&self) -> Vec<Decoded> {
-        let mut inner = self.shared.lock();
-        let generation = inner.generation;
-        inner.result_bytes = 0;
-        let mut out = std::mem::take(&mut inner.results);
-        out.retain(|r| r.generation >= generation);
-        out
+        self.shared.drain()
     }
 
     /// Jobs queued or decoding, for tools that wait until thumbnails settle.
     pub fn busy(&self) -> usize {
-        let inner = self.shared.lock();
-        inner.queue.len() + inner.running
+        self.shared.busy()
+    }
+}
+
+impl DecodeExecutor for DecodePool {
+    fn set_wake(&self, wake: Wake) {
+        self.set_wake(wake);
+    }
+
+    fn set_generation(&self, generation: u64) {
+        self.set_generation(generation);
+    }
+
+    fn submit(&self, job: Job) -> Result<(), SubmitError> {
+        self.submit(job)
+    }
+
+    fn drain(&self) -> Vec<Decoded> {
+        self.drain()
+    }
+
+    fn busy(&self) -> usize {
+        self.busy()
     }
 }
 
@@ -258,54 +369,13 @@ fn worker(shared: &Shared) {
                 if inner.closed {
                     return;
                 }
-                match inner.queue.pop_front() {
-                    Some(job) => {
-                        let bytes = encoded_bytes(&job.source);
-                        let est = result_estimate(job.target_px);
-                        inner.queued_bytes -= bytes;
-                        inner.queued_result_bytes -= est;
-                        if job.generation >= inner.generation {
-                            inner.running += 1;
-                            inner.running_bytes += bytes;
-                            inner.running_result_bytes += est;
-                            break (job, bytes, est);
-                        }
-                    }
-                    None => {
-                        inner = shared.work.wait(inner).unwrap_or_else(PoisonError::into_inner);
-                    }
+                if let Some(item) = Shared::take_next_job(&mut inner) {
+                    break item;
                 }
+                inner = shared.work.wait(inner).unwrap_or_else(PoisonError::into_inner);
             }
         };
-        let result = catch_unwind(AssertUnwindSafe(|| run(&job)))
-            .unwrap_or_else(|_| Err(DecodeError::Malformed("decoder panicked".into())));
-        let delivered = {
-            let mut inner = shared.lock();
-            inner.running -= 1;
-            inner.running_bytes -= job_bytes;
-            inner.running_result_bytes -= est_result;
-            let current = job.generation >= inner.generation && !inner.closed;
-            if current {
-                let decoded = Decoded {
-                    id: job.id,
-                    generation: job.generation,
-                    result,
-                };
-                let bytes = result_bytes(&decoded);
-                if inner.result_bytes + bytes <= shared.max_result_bytes {
-                    inner.result_bytes += bytes;
-                    inner.results.push(decoded);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        };
-        if delivered {
-            shared.wake();
-        }
+        shared.execute(&job, job_bytes, est_result);
     }
 }
 

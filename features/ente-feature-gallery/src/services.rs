@@ -1,9 +1,7 @@
 //! Runs the effects `machine::step` returns: engine commands, decode jobs, pixel hand-off and
 //! scroll requests. Results come back as events through `Gallery::poll`.
 
-use std::sync::Arc;
-
-use ente_media::DecodePool;
+use ente_media::{DecodeExecutor, DecodePool, Wake};
 use ente_sync::{Command, Config, Engine, Operation};
 use rune::{Tx, Waker};
 
@@ -12,7 +10,23 @@ use crate::machine::{GalleryEffect, GalleryEvent, PAGE, Source};
 /// Decode threads: thumbnails are small, and the UI and sync threads need cores too.
 const DECODE_WORKERS: usize = 2;
 /// Queued decode jobs; well above the most a single engine batch can hold (`tiles::MAX_PENDING`).
-const DECODE_QUEUE: usize = 512;
+pub const DECODE_QUEUE: usize = 512;
+
+/// Builds the decode executor on [`Services::start`]. `Fn` (not `FnOnce`) so a failed
+/// start keeps the caller's policy and a retry reuses the same factory.
+type MakeExecutor = Box<dyn Fn(Wake) -> std::io::Result<Box<dyn DecodeExecutor>> + Send>;
+
+/// Which decode executor `start` builds. The factory is only replaced by `Started` on
+/// success; a failed build leaves `Default`/`Custom` in place so a retry reuses the same
+/// factory instead of silently falling back to the default worker pool.
+pub enum ExecutorSlot {
+    /// Production default: a [`DecodePool`] with [`DECODE_WORKERS`] threads.
+    Default,
+    /// A caller-installed factory, kept until it builds successfully.
+    Custom(MakeExecutor),
+    /// A running executor; `start` reuses it instead of building another.
+    Started(Box<dyn DecodeExecutor>),
+}
 
 /// The engine connection, if this gallery shows the real library.
 pub enum EngineState {
@@ -25,7 +39,7 @@ pub enum EngineState {
 
 pub struct Services {
     pub engine: EngineState,
-    pool: Option<DecodePool>,
+    executor: ExecutorSlot,
     waker: Option<Waker>,
     /// Tiles painted since start: tools report time to first thumbnails from it.
     pub painted: u64,
@@ -35,40 +49,57 @@ impl Services {
     pub fn new() -> Self {
         Self {
             engine: EngineState::Off,
-            pool: None,
+            executor: ExecutorSlot::Default,
             waker: None,
             painted: 0,
         }
     }
 
-    /// Starts the decode pool and, for the real library, the engine. Called from the app's
-    /// setup with the window's waker; background results wake it. Returns events to feed back.
-    pub fn start(&mut self, source: Source, waker: &Waker) -> Vec<GalleryEvent> {
-        self.start_with(source, waker, |wake| {
-            DecodePool::new(DECODE_WORKERS, DECODE_QUEUE, wake)
-        })
+    /// Overrides the decode executor constructed on [`Self::start`]. Production leaves this unset
+    /// and starts [`DecodePool`]; tests inject [`ente_media::ManualDecodePool`]. Panics after a
+    /// successful `start`: the running executor's policy can no longer change.
+    pub fn set_executor_factory<E, F>(&mut self, make: F)
+    where
+        E: DecodeExecutor + 'static,
+        F: Fn(Wake) -> std::io::Result<E> + Send + 'static,
+    {
+        if matches!(self.executor, ExecutorSlot::Started(_)) {
+            panic!("decode executor factory cannot be installed after start");
+        }
+        self.executor = ExecutorSlot::Custom(Box::new(move |wake| Ok(Box::new(make(wake)?))));
     }
 
-    pub(crate) fn start_with(
-        &mut self,
-        source: Source,
-        waker: &Waker,
-        make_pool: impl FnOnce(Arc<dyn Fn() + Send + Sync>) -> std::io::Result<DecodePool>,
-    ) -> Vec<GalleryEvent> {
+    /// Starts the decode pool and, for the real library, the engine. Called from the app's
+    /// setup with the window's waker; background results wake it. Returns events to feed back.
+    /// A failed executor build keeps the slot (`Default`/`Custom`) so a retry reuses the same
+    /// factory; only a success moves to `Started`.
+    pub fn start(&mut self, source: Source, waker: &Waker) -> Vec<GalleryEvent> {
         let mut events = Vec::new();
-        let wake: Arc<dyn Fn() + Send + Sync> = waker.clone();
+        let wake: Wake = waker.clone();
         self.waker = Some(wake.clone());
-        let mut pool_ready = self.pool.is_some();
-        match &self.pool {
-            Some(pool) => pool.set_wake(wake.clone()),
-            None => match make_pool(wake.clone()) {
-                Ok(pool) => {
-                    self.pool = Some(pool);
-                    pool_ready = true;
-                    events.push(GalleryEvent::DecoderReady);
+        // Build without consuming the caller's policy: the borrow ends with the attempt, and
+        // only `Ok` replaces the slot below.
+        let attempt: Option<std::io::Result<Box<dyn DecodeExecutor>>> = match &self.executor {
+            ExecutorSlot::Started(_) => None,
+            ExecutorSlot::Default => Some(
+                DecodePool::new(DECODE_WORKERS, DECODE_QUEUE, wake.clone())
+                    .map(|pool| Box::new(pool) as Box<dyn DecodeExecutor>),
+            ),
+            ExecutorSlot::Custom(make) => Some(make(wake.clone())),
+        };
+        let mut pool_ready = attempt.is_none();
+        match attempt {
+            None => {
+                if let ExecutorSlot::Started(pool) = &self.executor {
+                    pool.set_wake(wake.clone());
                 }
-                Err(e) => events.push(GalleryEvent::DecoderUnavailable(e.to_string())),
-            },
+            }
+            Some(Ok(pool)) => {
+                self.executor = ExecutorSlot::Started(pool);
+                pool_ready = true;
+                events.push(GalleryEvent::DecoderReady);
+            }
+            Some(Err(e)) => events.push(GalleryEvent::DecoderUnavailable(e.to_string())),
         }
         if pool_ready && source == Source::Engine && matches!(self.engine, EngineState::Off) {
             match Config::standard().and_then(|config| Engine::start(config, wake)) {
@@ -93,7 +124,7 @@ impl Services {
         if let EngineState::Running(engine) = &self.engine {
             out.extend(engine.drain_events().into_iter().map(GalleryEvent::Engine));
         }
-        if let Some(pool) = &self.pool {
+        if let ExecutorSlot::Started(pool) = &self.executor {
             out.extend(pool.drain().into_iter().map(GalleryEvent::Decoded));
         }
         out
@@ -101,7 +132,19 @@ impl Services {
 
     /// Decode jobs queued or running.
     pub fn decoding(&self) -> usize {
-        self.pool.as_ref().map_or(0, DecodePool::busy)
+        match &self.executor {
+            ExecutorSlot::Started(pool) => pool.busy(),
+            ExecutorSlot::Default | ExecutorSlot::Custom(_) => 0,
+        }
+    }
+
+    /// Runs queued decode work synchronously when backed by a manual executor; returns how many
+    /// jobs ran (always `0` for background pools).
+    pub fn drive_decodes(&self) -> usize {
+        match &self.executor {
+            ExecutorSlot::Started(pool) => pool.drive(),
+            ExecutorSlot::Default | ExecutorSlot::Custom(_) => 0,
+        }
     }
 
     /// Runs `effects`. Returns whether the view must run again, and events for work that could
@@ -138,8 +181,8 @@ impl Services {
                 }
                 GalleryEffect::Decode(job) => {
                     let (id, generation) = (job.id, job.generation);
-                    match self.pool.as_ref() {
-                        Some(pool) => match pool.submit(job) {
+                    match &self.executor {
+                        ExecutorSlot::Started(pool) => match pool.submit(job) {
                             Ok(()) => {}
                             Err(ente_media::SubmitError::TooLarge) => {
                                 events.push(GalleryEvent::Decoded(ente_media::Decoded {
@@ -156,14 +199,16 @@ impl Services {
                             }
                             Err(ente_media::SubmitError::Stale) => {}
                         },
-                        None => events.push(GalleryEvent::DecodeRejected {
-                            ids: vec![id],
-                            generation,
-                        }),
+                        ExecutorSlot::Default | ExecutorSlot::Custom(_) => {
+                            events.push(GalleryEvent::DecodeRejected {
+                                ids: vec![id],
+                                generation,
+                            });
+                        }
                     }
                 }
                 GalleryEffect::DecodeGeneration(generation) => {
-                    if let Some(pool) = &self.pool {
+                    if let ExecutorSlot::Started(pool) = &self.executor {
                         pool.set_generation(generation);
                     }
                 }
@@ -212,16 +257,22 @@ fn failure(operation: Operation, error: impl std::fmt::Display) -> GalleryEvent 
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ente_media::ManualDecodePool;
+
     use super::*;
     use crate::{Gallery, Screen};
 
     #[test]
     fn decode_pool_startup_failure_stops_engine_and_surfaces_failed_screen() {
         let mut gallery = Gallery::library(crate::fixture::calendar());
+        gallery
+            .services
+            .set_executor_factory(|_| Err::<DecodePool, _>(std::io::Error::other("thread limit reached")));
         let waker: Waker = Arc::new(|| {});
-        let events = gallery.services.start_with(gallery.model.source(), &waker, |_| {
-            Err(std::io::Error::other("thread limit reached"))
-        });
+        let events = gallery.services.start(gallery.model.source(), &waker);
         for event in events {
             gallery.handle(event, None);
         }
@@ -245,5 +296,48 @@ mod tests {
         gallery.handle(GalleryEvent::VisibleRows(0..3), None);
         assert!(gallery.model.tiles.is_empty());
         assert!(gallery.settled());
+    }
+
+    #[test]
+    fn failing_custom_factory_is_kept_for_retry_instead_of_falling_back_to_default() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut services = Services::new();
+        {
+            let calls = Arc::clone(&calls);
+            services.set_executor_factory(move |wake| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err::<ManualDecodePool, _>(std::io::Error::other("thread limit reached"))
+                } else {
+                    Ok(ManualDecodePool::new(DECODE_QUEUE, wake))
+                }
+            });
+        }
+        let waker: Waker = Arc::new(|| {});
+        // Fixture source keeps the engine out of the picture; only the executor slot matters.
+        let events = services.start(Source::Fixture, &waker);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(events.iter().any(|e| matches!(e, GalleryEvent::DecoderUnavailable(_))));
+        assert!(matches!(services.executor, ExecutorSlot::Custom(_)));
+
+        let events = services.start(Source::Fixture, &waker);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "retry must reuse the custom factory, never the default pool"
+        );
+        assert!(events.iter().any(|e| matches!(e, GalleryEvent::DecoderReady)));
+        assert!(matches!(services.executor, ExecutorSlot::Started(_)));
+    }
+
+    #[test]
+    #[should_panic(expected = "decode executor factory cannot be installed after start")]
+    fn installing_a_factory_after_start_panics() {
+        let mut services = Services::new();
+        services.set_executor_factory(|wake| Ok(ManualDecodePool::new(DECODE_QUEUE, wake)));
+        let waker: Waker = Arc::new(|| {});
+        for event in services.start(Source::Fixture, &waker) {
+            let _ = event;
+        }
+        services.set_executor_factory(|wake| Ok(ManualDecodePool::new(DECODE_QUEUE, wake)));
     }
 }
