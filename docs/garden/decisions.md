@@ -80,3 +80,30 @@ Recorded with evidence in [docs/parity/ledger.md](../parity/ledger.md). Current 
   Credentials must never be committed or supplied in task text. Hypothetical
   malicious local filesystem replacement/encoded credentials in trusted source
   are outside this local developer script's scope.
+
+## Account recovery entry (#26)
+
+A matching `AccountRecoveryReady` is not restricted to the password snapshot.
+At official rev `82415edd33928745d9b0ac1b2eccbe6755d7ee7d`,
+`web/packages/accounts/pages/recover.tsx:37-59` accepts direct recovery, sending OTT
+and routing through `/verify` when no token is held. Password recovery is one
+entry (`web/packages/accounts/pages/credentials.tsx:322-324,373`), not the only one.
+The engine owns the verified recovery context; the feature correlates its answer
+and preserves the originating form. A blanket password-only guard would reject
+that official path.
+
+## Ignored passkey OS handoffs (#26)
+
+An ignored deep link returns only `DropDeepLink`, not `ClearSecrets`: any web page
+can invoke the registered scheme, so rejecting a link must preserve the user's typed
+password, code and recovery key. Accepted secret-consuming sends still precede
+`ClearSecrets`; the shell routes `DropDeepLink` only to its handoff payload buffer.
+
+## Session-storage producer split (#26)
+
+The feature's pre-sign-in states intentionally do not buffer `SessionStorage`.
+Merged [PR #27](https://github.com/Wraient/ente-rune/pull/27) changes login's `finish_login` emitter
+and resume to publish `AuthChanged(SignedIn)` before the backend report, with offline
+fixture tests for each producer. The feature has no shell wiring in this PR; that
+wiring uses the merged producer fix. A finding that inspects this branch's unchanged
+engine in isolation should be assessed with that independent PR and the §2 plan.

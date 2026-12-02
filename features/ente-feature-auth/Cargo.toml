@@ -1,0 +1,15 @@
+[package]
+name = "ente-feature-auth"
+description = "S3 login / sign-out UI state machine: pure AuthState step, no views yet."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ente-sync.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

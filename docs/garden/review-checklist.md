@@ -91,3 +91,40 @@ line in the same PR that fixes it: the list only grows from real escapes.
     config before claiming isolated context. *(#25)*
 
 30. **Every event producer owns ordering tests.** When login and resume publish the same events, does each path verify order through the pure helper or real fixture path it actually executes? Revert each ordering fix and require its own test to fail. *(#26)*
+
+## Auth review escapes (#26)
+
+31. **Secret ownership across effects.** Does every secret-consuming command precede
+    the first `ClearSecrets`, verified by exact sequences and the independent oracle?
+    Do ignored OS handoffs drop only their payload without wiping typed credentials,
+    and browser navigation clear unused input? *(#26)*
+32. **Terminal and logout exits.** Are terminal states terminal even for late untagged
+    lifecycle answers? Does logout progress exit only on engine completion/failure or
+    fatal exit? *(#26)*
+33. **Recovery restores idle phase.** Does recovery preserve the actual prior idle
+    phase after pending work, on Back and retry, without reviving an in-flight operation? *(#26)*
+34. **Property edge fixtures.** Do generators cover recovery-purpose second factors
+    and untagged resume during outstanding work, with forward assertions requiring
+    its successful completion? Do generated delayed replies replay an actually issued
+    older attempt, and do oracle tests use an older issued
+    attempt, distinct challenge URLs, and Restart with an armed cooldown? *(#26)*
+35. **Shared tests and secret copies.** Are helper modules outside implicit Cargo
+    targets, compiled once, with no unused helper suppressions? Are secret buffers
+    move-only and copy provenance explicit? *(#26)*
+36. **Property expectations own policy.** Does the oracle rederive retryability from
+    error kinds instead of calling the production helper, and require terminal/Restart
+    outcomes rather than merely accepting them when they happen? *(#26)*
+
+37. **Completion checks require the precise destination.** Test the engine failure before
+    Retry; require both logout results to end progress; compare every restored snapshot
+    field and idle phase; require a completed poll to release its attempt before opening
+    a fresh challenge. Accepting a transition when it happens is insufficient. *(#26)*
+38. **Generator and ownership coverage includes idle states.** Sample every classified
+    error kind and replay issued replies after the command slot is released. Check live
+    command ownership in the post-state after every event, including resend Sending. *(#26)*
+
+39. **Runner deadlines and commit arbitration.** Does the wiring runner give EVERY
+    engine command an absolute, attempt-tagged deadline and turn expiry into a tagged
+    retryable error, so Busy/Sending receive terminal answers? Does the worker atomically
+    resolve poll completion versus deadline and publish exactly one outcome, with
+    retirement and attempt/generation fencing before follow-up work? *(#26, #28)*

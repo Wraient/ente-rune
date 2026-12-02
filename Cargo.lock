@@ -1393,6 +1393,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ente-feature-auth"
+version = "0.1.0"
+dependencies = [
+ "ente-sync",
+ "zeroize",
+]
+
+[[package]]
 name = "ente-feature-gallery"
 version = "0.1.0"
 dependencies = [
