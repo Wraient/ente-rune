@@ -56,6 +56,7 @@ impl Drop for ReleaseOnDrop {
 struct Barrier {
     logout_waiting: Notify,
     logout_cleanup: Notify,
+    expiry: Notify,
     before: Option<Arc<Gate>>,
     during: Option<Arc<Gate>>,
     after: Option<Arc<Gate>>,
@@ -67,6 +68,9 @@ impl CommitBarrier for Barrier {
     }
     fn logout_cleanup(&self) {
         self.logout_cleanup.notify_one();
+    }
+    fn expiry_observed(&self) {
+        self.expiry.notify_one();
     }
     fn during(&self) -> HookFuture {
         let gate = self.during.clone();
@@ -198,13 +202,21 @@ async fn wiring_runner_resolves_poll_completion_vs_deadline_atomically() -> Resu
         let fence = start(&mut runner, clock.clone(), barrier.clone(), async {
             Ok(Output::Commit(Box::new(dummy_account(9))))
         });
-        gate.entered.notified().await;
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .expect("worker reached its commit barrier");
         assert_eq!(
             runner.vault.load()?.map(|s| s.user_id),
             if commit_wins { Some(9) } else { None }
         );
         clock.advance();
         if commit_wins {
+            // The supervisor must observe the deadline while the save is held at
+            // the gate: otherwise the worker could finish first and the biased
+            // select would never run the expiry branch this test claims to cover.
+            tokio::time::timeout(Duration::from_secs(5), barrier.expiry.notified())
+                .await
+                .expect("supervisor observed the deadline while the commit was gated");
             // Durable success wins even when retirement arrives before publication.
             runner.command(Command::RetireAuth { ticket: fence.ticket }).await?;
             gate.release.notify_one();
@@ -240,7 +252,9 @@ async fn wiring_runner_resolves_poll_completion_vs_deadline_atomically() -> Resu
             assert_eq!(*terminal[0].1, AuthOutcome::PasskeyPollExpired);
             gate.release.notify_one();
         }
-        barrier.finished.notified().await;
+        tokio::time::timeout(Duration::from_secs(5), barrier.finished.notified())
+            .await
+            .expect("worker finished after the deadline decision");
         assert_eq!(
             runner.vault.load()?.map(|s| s.user_id),
             if commit_wins { Some(9) } else { None }
@@ -265,7 +279,9 @@ async fn retirement_fences_detached_work_before_abort_and_dispatches_followup() 
     let fence = start(&mut runner, clock, barrier.clone(), async {
         Ok(Output::Commit(Box::new(dummy_account(9))))
     });
-    gate.entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("worker reached the pre-commit gate before retirement");
     runner.command(Command::RetireAuth { ticket: fence.ticket }).await?;
     runner.command(Command::RetireAuth { ticket: fence.ticket }).await?;
     assert!(fence.is_retired().await);
@@ -287,7 +303,9 @@ async fn retirement_fences_detached_work_before_abort_and_dispatches_followup() 
         matches!(drain(&runner).as_slice(), [Event::AuthResult {ticket, outcome:AuthOutcome::Refused(crate::AuthRefusal::Busy)}] if *ticket==next)
     );
     gate.release.notify_one();
-    barrier.finished.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), barrier.finished.notified())
+        .await
+        .expect("detached worker finished after retirement");
     assert!(runner.vault.load()?.is_none());
     // Replay cannot revive the retired attempt.
     runner
@@ -408,13 +426,19 @@ async fn pending_and_error_completions_each_suppress_later_expiry() -> Result<()
                 Err(anyhow::anyhow!("offline fixture"))
             }
         });
-        finish(&mut runner).await;
+        // Join the worker without publishing: expiry must meet the stored answer,
+        // not an empty fence, or a regression could swap it for a timeout.
+        let joined = tokio::time::timeout(Duration::from_secs(5), runner.auth_tasks.join_next())
+            .await
+            .expect("worker delivered the pending/error completion");
+        let done = joined.expect("auth supervisor task still installed");
+        clock.advance();
+        assert!(!fence.expire().await);
+        runner.auth_finished(done).await;
         let events = drain(&runner);
         assert!(
             matches!(events.as_slice(), [Event::AuthResult {outcome,..}] if if pending { *outcome==AuthOutcome::PasskeyPending } else {matches!(outcome,AuthOutcome::Retryable {message} if message=="auth request failed")})
         );
-        clock.advance();
-        assert!(!fence.expire().await);
         assert!(drain(&runner).is_empty());
     }
     Ok(())
@@ -433,7 +457,9 @@ async fn resume_retires_inflight_work_before_untagged_signin() -> Result<()> {
     start(&mut runner, FakeClock::new(), barrier.clone(), async {
         Ok(Output::Commit(Box::new(dummy_account(9))))
     });
-    gate.entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("worker reached the pre-commit gate before resume");
     runner.resume().await?;
     assert!(matches!(
         drain(&runner).as_slice(),
@@ -446,7 +472,9 @@ async fn resume_retires_inflight_work_before_untagged_signin() -> Result<()> {
         ]
     ));
     gate.release.notify_one();
-    barrier.finished.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), barrier.finished.notified())
+        .await
+        .expect("retired worker finished after resume");
     finish(&mut runner).await;
     assert!(drain(&runner).is_empty());
     assert_eq!(runner.vault.load()?.unwrap().user_id, 7);

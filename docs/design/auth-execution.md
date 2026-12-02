@@ -24,11 +24,16 @@ the worker rechecks the active server challenge through `poll_passkey`.
 
 The fence moves `Running -> Committing` under its mutex, then releases the lock
 before storage I/O. `Committing -> Committed(answer)` stores the durable result in
-the fence itself. Expiry/retirement during `Committing` return "owed" immediately;
+the fence itself. A committed signed-in answer is not a durability promise: when
+the keyring is unavailable and plaintext fallback is disabled, `Vault::save`
+returns `MemoryOnly` and only memory holds the session, so a restart still signs
+out. Expiry/retirement during `Committing` return "owed" immediately;
 that save's result is the sole answer. The dispatcher remains available throughout.
 A deadline/retirement winner before `Committing` denies entry to the save closure.
-There is no hard request deadline once committing: the remaining bound is the
-storage/keyring/D-Bus backend's own timeout, not a second UI timer.
+There is no hard request deadline once committing: the save runs to completion and
+the fence keeps owing its result. A stalled backend can delay it without bound --
+filesystem `write_all`/`sync_all` have no timeout on this path -- and no second UI
+timer is armed.
 
 `Finished(answer)` suppresses duplicates; retirement can discard an uncommitted
 answer still waiting for publication. `Committed(answer)` preserves success even

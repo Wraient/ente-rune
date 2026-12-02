@@ -113,10 +113,14 @@ async fn queued_deep_link_uses_original_live_challenge_after_poll_expiry() -> Re
         op.pass().await;
         Ok(Output::Answer(Answer::Resent))
     });
-    gate.entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("worker reached the operation gate before poll expiry");
     clock.advance();
     finish(&mut runner).await;
-    barrier.finished.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), barrier.finished.notified())
+        .await
+        .expect("worker finished after poll expiry");
     assert!(
         matches!(drain(&runner).as_slice(),[Event::AuthResult{ticket,outcome:AuthOutcome::PasskeyPollExpired}] if *ticket==fence.ticket)
     );

@@ -51,7 +51,9 @@ async fn logout_supersedes_committed_unpublished_login_and_preserves_answers() -
     start(&mut runner, FakeClock::new(), barrier.clone(), async {
         Ok(Output::Commit(Box::new(dummy_account(9))))
     });
-    gate.entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("worker reached the after-commit gate before logout");
     runner.events.push(Event::AuthResult {
         ticket: AuthTicket {
             generation: 1,
@@ -95,7 +97,9 @@ async fn logout_supersedes_committed_unpublished_login_and_preserves_answers() -
         Event::SessionStorage(_) | Event::AuthChanged(AuthState::SignedIn { .. })
     )));
     gate.release.notify_one();
-    barrier.finished.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), barrier.finished.notified())
+        .await
+        .expect("worker finished after the logout-during-commit probe");
     finish(&mut runner).await;
     assert!(drain(&runner).is_empty());
     assert!(runner.vault.load()?.is_none());
@@ -116,7 +120,9 @@ async fn expiry_and_retirement_during_storage_do_not_block_dispatcher() -> Resul
     let fence = start(&mut runner, clock.clone(), barrier, async {
         Ok(Output::Commit(Box::new(dummy_account(9))))
     });
-    gate.entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("worker reached the during-commit gate before expiry");
     clock.advance();
     assert!(
         tokio::time::timeout(Duration::from_secs(5), fence.expire()).await?,
@@ -173,7 +179,9 @@ fn one_auth_worker_leaves_a_blocking_thread_for_cleanup() -> Result<()> {
             start(&mut runner, FakeClock::new(), barrier.clone(), async {
                 Ok(Output::Commit(Box::new(dummy_account(9))))
             });
-            gate.entered.notified().await;
+            tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+                .await
+                .expect("worker reached the pre-commit gate before the Busy probe");
             let second = Arc::new(Fence::new(
                 AuthTicket {
                     generation: 1,
@@ -191,10 +199,17 @@ fn one_auth_worker_leaves_a_blocking_thread_for_cleanup() -> Result<()> {
                 second_done.fence.take().await,
                 Some(Answer::Outcome(AuthOutcome::Refused(crate::AuthRefusal::Busy)))
             ));
-            assert_eq!(tokio::task::spawn_blocking(|| 42).await?, 42);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking(|| 42))
+                    .await
+                    .expect("cleanup probe acquired a blocking thread")?,
+                42
+            );
             runner.retire_auth().await;
             gate.release.notify_one();
-            barrier.finished.notified().await;
+            tokio::time::timeout(Duration::from_secs(5), barrier.finished.notified())
+                .await
+                .expect("worker finished after retirement of the first request");
             finish(&mut runner).await;
             Ok(())
         })
@@ -324,7 +339,9 @@ async fn deadline_cancel_effect_releases_network_future_without_aborting_supervi
         op.pass().await;
         Ok(Output::Answer(Answer::Resent))
     });
-    gate.entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("worker reached the operation gate before the Cancel check");
     // No clock advancement or supervisor abort: only the returned Cancel effect
     // can drop this operation. Timeout is a deadlock watchdog, never synchronization.
     assert!(!fence.expire().await);
@@ -356,7 +373,9 @@ async fn wrong_generation_retire_cannot_cancel_live_current_generation() -> Resu
             Ok(Output::Answer(Answer::Resent))
         },
     );
-    gate.entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("worker reached the operation gate before the foreign-ticket retire");
     runner
         .command(Command::RetireAuth {
             ticket: AuthTicket {
@@ -379,7 +398,9 @@ fn blocking_queue_expiry_never_starts_resend_side_effect() -> Result<()> {
         let dir=tempfile::tempdir()?;let runner=fixture(dir.path())?;let clock=FakeClock::new();
         let gate=Arc::new(Gate::default());let _release=ReleaseOnDrop(gate.clone());let blocker=gate.clone();let handle=tokio::runtime::Handle::current();
         let occupied=tokio::task::spawn_blocking(move||handle.block_on(blocker.pass()));
-        gate.entered.notified().await;
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .expect("blocker occupied the pool before the queued expiry");
         let observed=Arc::new(std::sync::atomic::AtomicBool::new(false));let called=observed.clone();
         let barrier=Arc::new(Barrier::default());
         let fence=Arc::new(Fence::new(AuthTicket{generation:1,attempt:1},clock.now()+Duration::from_secs(45),clock.clone(),false));
@@ -387,8 +408,13 @@ fn blocking_queue_expiry_never_starts_resend_side_effect() -> Result<()> {
         assert!(futures_util::poll!(job.as_mut()).is_pending()); // queues on the occupied pool
         clock.advance();gate.release.notify_one();
         // Do not poll the supervisor's timer: the blocking closure must recheck time itself.
-        barrier.finished.notified().await;
-        let done=job.await;occupied.await?;
+        tokio::time::timeout(Duration::from_secs(5), barrier.finished.notified())
+            .await
+            .expect("queued worker finished after the deadline without starting");
+        let done=job.await;
+        tokio::time::timeout(Duration::from_secs(5), occupied)
+            .await
+            .expect("blocker thread released after the gate opened")?;
         assert!(!observed.load(Ordering::SeqCst));
         assert!(matches!(done.fence.take().await,Some(Answer::Outcome(AuthOutcome::Retryable{message})) if message=="auth request timed out"));
         Ok(())
@@ -410,7 +436,9 @@ async fn busy_refusal_consumes_identity_without_retiring_active_work() -> Result
         }),
         async { Ok(Output::Commit(Box::new(dummy_account(9)))) },
     );
-    gate.entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("worker reached the pre-commit gate before the Busy refusal");
     let request = |attempt| Command::Auth {
         ticket: AuthTicket { generation: 1, attempt },
         deadline: tokio::time::Instant::now() + Duration::from_secs(45),
@@ -471,7 +499,9 @@ async fn logout_waits_for_in_progress_durable_commit_before_clearing_vault() -> 
     start(&mut runner, FakeClock::new(), barrier.clone(), async {
         Ok(Output::Commit(Box::new(dummy_account(9))))
     });
-    gate.entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("worker reached the during-commit gate before logout");
     // One explicit poll reaches wait_commit while the durable save stays gated.
     // Without that wait, this same poll crosses the cleanup checkpoint and fails.
     runner.barrier = barrier.clone();
@@ -484,7 +514,9 @@ async fn logout_waits_for_in_progress_durable_commit_before_clearing_vault() -> 
     );
     gate.release.notify_one();
     tokio::time::timeout(Duration::from_secs(5), logout).await??;
-    barrier.finished.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), barrier.finished.notified())
+        .await
+        .expect("worker finished after logout waited out the commit");
     finish(&mut runner).await;
     assert!(
         runner.vault.load()?.is_none(),
@@ -515,7 +547,9 @@ async fn delivered_and_retired_auth_jobs_release_previous_state() -> Result<()> 
             Ok(Output::Answer(Answer::Resent))
         },
     );
-    gate.entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("worker reached the operation gate before delivery");
     runner.command(Command::RetireAuth { ticket: fence.ticket }).await?;
     assert!(runner.auth_job.is_none());
     finish(&mut runner).await;
@@ -538,7 +572,9 @@ async fn logout_answers_a_displaced_uncommitted_login_exactly_once() -> Result<(
             Ok(Output::Commit(Box::new(dummy_account(9))))
         },
     );
-    gate.entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("worker reached the operation gate before logout displaced it");
     runner.command(Command::Logout).await?;
     assert!(
         matches!(drain(&runner).as_slice(),[Event::AuthResult {ticket,outcome:AuthOutcome::Refused(crate::AuthRefusal::Superseded)},Event::AuthChanged(AuthState::SignedOut)] if *ticket==fence.ticket)
@@ -571,7 +607,9 @@ async fn shutdown_reconciles_entered_save_on_new_generation_startup() -> Result<
         start(&mut runner, FakeClock::new(), barrier.clone(), async {
             Ok(Output::Commit(Box::new(dummy_account(9))))
         });
-        gate.entered.notified().await;
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .expect("worker reached the commit-entry gate before teardown");
         tokio::time::timeout(Duration::from_secs(5), runner.teardown()).await?;
         assert!(
             drain(&runner).is_empty(),

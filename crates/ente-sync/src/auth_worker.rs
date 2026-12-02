@@ -19,6 +19,10 @@ type HookFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub(crate) trait CommitBarrier: Send + Sync {
     fn logout_waiting(&self) {}
     fn logout_cleanup(&self) {}
+    /// Runs after the supervisor's sleep branch calls `fence.expire()`, before it
+    /// joins the worker. Tests use it to prove the deadline ran while a commit
+    /// gate was held; production barriers leave it a no-op.
+    fn expiry_observed(&self) {}
     fn during(&self) -> HookFuture {
         Box::pin(std::future::ready(()))
     }
@@ -96,6 +100,7 @@ pub(crate) async fn supervise(
     };
     let handle = tokio::runtime::Handle::current();
     let work_fence = fence.clone();
+    let expiry_barrier = env.barrier.clone();
     // Dropping/aborting the async supervisor cannot abort spawn_blocking. It can only
     // discard a snapshot; the fence still denies all losing durable writes.
     let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
@@ -130,7 +135,9 @@ pub(crate) async fn supervise(
         biased;
         result = &mut work => if result.is_err() { fence.fail().await; },
         () = sleep => {
-            if fence.expire().await && work.await.is_err() { fence.fail().await; }
+            let owed = fence.expire().await;
+            expiry_barrier.expiry_observed();
+            if owed && work.await.is_err() { fence.fail().await; }
         }
     }
     drop(cancel);
