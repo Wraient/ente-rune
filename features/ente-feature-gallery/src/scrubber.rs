@@ -5,10 +5,12 @@
 //! live values set from the viewport's `on_scroll_offset`, so scrolling never runs the view.
 //! The scrubber's year ticks and month pill are not drawn yet (docs/parity/ledger.md).
 //!
-//! Rune owns the drag gesture in `Drag::data`, which carries the previous `dy` across its
-//! phases. Each Move applies only its own step to the live offset, so a resize mid-drag
-//! changes max/height and the steps absorb it instead of anchoring at the press offset
-//! and clamping at the new end. The explicit thumb machine consumes overflow,
+//! Rune owns the drag gesture in `Drag::data`, which carries the press-anchored thumb
+//! position across its phases. At Down the thumb centre's place along the track is stored
+//! (`offset / max * track`); every Move re-maps `anchor + total travel` through the live
+//! max/height, so coalesced moves in one frame share one anchor instead of racing on a stale
+//! live offset, overshoot stays clamped until the pointer re-enters the track, and a resize
+//! mid-drag is absorbed by the fresh geometry. The explicit thumb machine consumes overflow,
 //! pointer and drag events and returns opacity effects; live values only publish its output.
 
 use std::{cell::Cell, rc::Rc};
@@ -192,8 +194,9 @@ fn thumb_centre(offset: f32, max: f32, height: f32) -> f32 {
     INSET + fraction * (height - 2.0 * INSET).max(1.0)
 }
 
-/// The scroll offset a thumb step of `dy` from the live offset `from` asks for, with the
-/// live maximum and height: each Move passes its own step, never the whole gesture.
+/// The scroll offset for a thumb whose centre sits `dy` points along the track from the
+/// press anchor `from`, with the live maximum and height: every Move re-maps the whole
+/// anchored travel, never one step from a stale live offset.
 fn dragged_offset(from: f32, dy: f32, max: f32, height: f32) -> f32 {
     let track = (height - 2.0 * INSET).max(1.0);
     (from + dy / track * max).clamp(0.0, max.max(0.0))
@@ -231,17 +234,21 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
             let [offset, max] = dragged.at.get();
             let height = dragged.height.get();
             match d.phase {
-                // `d.data` carries the previous `dy`, so each Move scrolls from the live
-                // offset by its own step with the live maximum and height: a resize
-                // mid-drag is absorbed step by step instead of re-anchoring the whole
-                // gesture at the press offset and clamping at the new end.
+                // Press-anchored drag, matching the official scrubber: the web stores a
+                // grab offset at Down and seeks `offsetAtPointer(clientY - grabOffset)`
+                // every move (DateScrubber.tsx:69-75, :126-134, :147). The grab offset
+                // cancels out, leaving `press fraction * track + total travel`, which is
+                // what `d.data + d.dy` carries here (`dy` is total travel since the
+                // press, in window points). The rail is pinned to the list column
+                // (`view.rs grid`), so its top stays fixed and window-point travel maps
+                // directly; max/height are re-read live each Move for mid-drag resizes.
                 Phase::Down => {
-                    d.data = d.dy;
+                    // The thumb centre's place along the track at the press, in points.
+                    d.data = offset / max.max(1.0) * (height - 2.0 * INSET).max(1.0);
                     dragged.transition(ThumbEvent::Grab);
                 }
                 Phase::Move => {
-                    let request = dragged_offset(offset, d.dy - d.data, max, height);
-                    d.data = d.dy;
+                    let request = dragged_offset(0.0, d.data + d.dy, max, height);
                     tx.scroll_to_instant(VIEWPORT, 0.0, request);
                 }
                 Phase::Up => {
@@ -536,6 +543,131 @@ mod tests {
         assert!(
             (after_first - expect_first).abs() < 2.0,
             "first step skipped the incremental offset: {after_first} vs {expect_first}"
+        );
+    }
+
+    fn probe_harness() -> rune::Runtime<crate::Gallery> {
+        use rune::{App, AppSpec, Cx, Env};
+        let spec = AppSpec {
+            setup: Some(|g: &mut crate::Gallery, waker| g.start(&waker)),
+            poll: Some(|g: &mut crate::Gallery, now, tx| g.poll(now, tx)),
+            ..AppSpec::new(
+                "scrubber-probe",
+                (1063.0, 623.0),
+                || crate::Gallery::fixture(600).with_manual_decoder(),
+                |g: &crate::Gallery, cx: &mut Cx<crate::Gallery>| {
+                    let p = Palette::for_dark(cx.system_dark());
+                    crate::view::view(
+                        g,
+                        &p,
+                        |g| g,
+                        |g| g,
+                        Overlays {
+                            scrubber: true,
+                            back_to_top: false,
+                        },
+                        ente_ui::tokens::Width::Wide,
+                    )
+                },
+            )
+        };
+        let mut rt = App::new(spec).headless_runtime((1063.0, 623.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        rt
+    }
+
+    /// Two pointer moves arriving before one frame (what a 125 Hz mouse does at 60 fps):
+    /// both Moves read the same stale live offset, so only the summed travel must count.
+    #[test]
+    fn scrubber_coalesced_moves_apply_the_whole_travel() {
+        let mut rt = probe_harness();
+        rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 1e9));
+        rt.frame(1.0 / 60.0);
+        settle(&mut rt);
+        let [deep, max] = rt.state.scroll.at.get();
+        let height = rt.state.scroll.height.get();
+        let (sx, sy) = rt.find("scrubber-thumb").expect("scrubber-thumb mounted");
+        rt.pointer_move(sx, sy);
+        rt.pointer_down(sx, sy);
+        rt.frame(1.0 / 60.0);
+
+        rt.pointer_move(sx, sy - 30.0);
+        rt.pointer_move(sx, sy - 60.0);
+        rt.frame(1.0 / 60.0);
+
+        let after = rt.state.scroll.at.get()[0];
+        let track = (height - 2.0 * INSET).max(1.0);
+        let expect = (deep - 60.0 / track * max).clamp(0.0, max);
+        assert!(
+            (after - expect).abs() < 2.0,
+            "pointer moved 60 up but offset is {after}, expected {expect} (deep={deep}, max={max})"
+        );
+    }
+
+    /// Over-dragging far past the top clamps the request; coming back 20 pt while the
+    /// pointer is still far above the track must keep the offset at 0, as the official
+    /// scrubber maps the pointer's absolute position (`offsetAtPointer`).
+    #[test]
+    fn scrubber_overshoot_stays_clamped_until_the_pointer_reenters() {
+        let mut rt = probe_harness();
+        rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 1e9));
+        rt.frame(1.0 / 60.0);
+        settle(&mut rt);
+        let [deep, _max] = rt.state.scroll.at.get();
+        let (sx, sy) = rt.find("scrubber-thumb").expect("scrubber-thumb mounted");
+        rt.pointer_move(sx, sy);
+        rt.pointer_down(sx, sy);
+        rt.frame(1.0 / 60.0);
+
+        rt.pointer_move(sx, sy - 2000.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.scroll.at.get()[0] < 1.0, "dragged past the top");
+
+        rt.pointer_move(sx, sy - 1980.0);
+        rt.frame(1.0 / 60.0);
+        let after = rt.state.scroll.at.get()[0];
+        assert!(
+            after < 1.0,
+            "pointer is still above the track (deep={deep}); absolute mapping keeps 0, got {after}"
+        );
+    }
+
+    /// A resize that shortens the list grows the maximum; the next step must use the live
+    /// maximum and height, not the press-time ones.
+    #[test]
+    fn scrubber_resize_growing_the_max_requests_the_new_end() {
+        let mut rt = probe_harness();
+        rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 1e9));
+        rt.frame(1.0 / 60.0);
+        settle(&mut rt);
+        let [deep, max_old] = rt.state.scroll.at.get();
+        let (sx, sy) = rt.find("scrubber-thumb").expect("scrubber-thumb mounted");
+        rt.pointer_move(sx, sy);
+        rt.pointer_down(sx, sy);
+        rt.frame(1.0 / 60.0);
+
+        rt.set_viewport((1063.0, 423.0), 1.0);
+        rt.frame(1.0 / 60.0);
+        settle(&mut rt);
+        let [after_resize, max_new] = rt.state.scroll.at.get();
+        let height_new = rt.state.scroll.height.get();
+        assert!(
+            max_new > max_old + 1.0,
+            "resize must grow the max: {max_new} vs {max_old}"
+        );
+        assert!(
+            (after_resize - deep).abs() < 1.0,
+            "press offset must survive: {after_resize} vs {deep}"
+        );
+
+        rt.pointer_move(sx, sy - 40.0);
+        rt.frame(1.0 / 60.0);
+        let after = rt.state.scroll.at.get()[0];
+        // The pointer was at the old track's bottom; the shorter track puts it below the new
+        // bottom, so the absolute mapping asks for the new end.
+        assert!(
+            (after - max_new).abs() < 2.0,
+            "after={after} max_new={max_new} height_new={height_new} max_old={max_old}"
         );
     }
 }
