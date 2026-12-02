@@ -80,3 +80,14 @@ Recorded with evidence in [docs/parity/ledger.md](../parity/ledger.md). Current 
   Credentials must never be committed or supplied in task text. Hypothetical
   malicious local filesystem replacement/encoded credentials in trusted source
   are outside this local developer script's scope.
+
+## Account recovery entry (#26)
+
+A matching `AccountRecoveryReady` is not restricted to the password snapshot.
+At official rev `82415edd33928745d9b0ac1b2eccbe6755d7ee7d`,
+`web/packages/accounts/pages/recover.tsx:37-59` accepts direct recovery, sending OTT
+and routing through `/verify` when no token is held. Password recovery is one
+entry (`web/packages/accounts/pages/credentials.tsx:321-323,373`), not the only one.
+The engine owns the verified recovery context; the feature correlates its answer
+and preserves the originating form. A blanket password-only guard would reject
+that official path.

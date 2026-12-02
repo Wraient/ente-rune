@@ -276,7 +276,7 @@ pub enum PasskeyPhase {
     Stalled,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasskeyIdlePhase { Waiting, Stalled }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -535,6 +535,9 @@ never appear in a row's ignored list.
 | `SigningOutInProgress` | `EngineAuthChanged` (`attempt: None`, `SignedOut` or `SignOutFailed`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError` (e.g. non-fatal `"revoke session"`, `runner.rs:545`), `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `PasskeyDeepLinkArrived`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `Restart`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut` |
 | `SignOutFailed` | `ConfirmSignOut`, `Retry` | `EngineAuthChanged`, `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `PasskeyDeepLinkArrived`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Restart`, `RequestSignOut`, `CancelSignOut` |
 | `BootFailed` | `Restart` | `EngineAuthChanged` (all), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `PasskeyDeepLinkArrived`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut` |
+
+Ignored `PasskeyDeepLinkArrived` cells preserve state and emit only `ClearSecrets`,
+without `Redraw`; every other ignored cell emits nothing.
 
 ### 3.2 Attempt discipline
 

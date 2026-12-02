@@ -3,7 +3,8 @@
 //! `step` dispatches per state; each state module writes out every `AuthEvent` variant:
 //! active transitions first, then or-pattern arms listing the ignored variants (no change,
 //! no effects, not even `Redraw`, so idle stays at zero frames). Stale completions fall
-//! through their guarded arms into those no-op arms.
+//! through their guarded arms into those no-op arms. Ignored OS deep links additionally
+//! clear the shell secret buffer, without a redraw.
 
 mod busy;
 mod login;

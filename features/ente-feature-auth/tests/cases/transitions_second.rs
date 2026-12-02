@@ -564,9 +564,8 @@ fn stalled_passkey_recovery_restores_stalled_on_back_and_retry() {
         }
     ));
     let (busy, _) = run(stalled.clone(), AuthEvent::RecoverTwoFactor(TwoFactorKind::Passkey));
-    let attempt = match busy {
-        AuthState::Busy { attempt, .. } => attempt,
-        _ => panic!("not busy"),
+    let AuthState::Busy { attempt, .. } = busy else {
+        panic!("not busy")
     };
     let (recovery, _) = run(
         busy.clone(),
