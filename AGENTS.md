@@ -108,8 +108,11 @@ full pass changes nothing (at most 3 passes, then report what remains):
    diff against [docs/garden/review-checklist.md](docs/garden/review-checklist.md) and
    [docs/garden/decisions.md](docs/garden/decisions.md), given the diff, the checklist and the task,
    with no access to the author's reasoning, and returns file:line findings. Spawn it yourself if your
-   harness can; otherwise the orchestrator runs it before you push. Same-model self-review missed every
-   gap in #19.
+   harness can; otherwise the orchestrator runs it before you push. When your harness can do neither,
+   an optional tool is `scripts/xreview.sh` (hosted free-model route via OpenCode, run on the
+   commit you are about to push -- no push needed). This sends private source to an external
+   provider: it is opt-in, never a silent default. Read the data-handling terms in
+   `docs/garden/mechanical-checks.md` and set `XREVIEW_AUTHOR_MODEL` before choosing it. Same-model self-review missed every gap in #19.
 3. Fix every finding, with a test that fails without the fix, then go back to step 1.
 4. In the PR body, list what the loop caught and fixed, plus anything deliberately left (with
    evidence) under **Pre-PR loop**.

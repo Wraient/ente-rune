@@ -112,7 +112,7 @@ fn assert_common_invariants(tiles: &Tiles, oracle: &TestOracle) {
     }
 }
 
-fn check_step(tiles: &mut Tiles, now: f64, event: TileEvent, oracle: &mut TestOracle) -> Vec<TileEffect> {
+fn drive_and_check(tiles: &mut Tiles, now: f64, event: TileEvent, oracle: &mut TestOracle) -> Vec<TileEffect> {
     let pre_gen = tiles.generation();
     let pre_px = oracle.target_px;
     let pre_in_flight: HashMap<i64, TileState> = tiles
@@ -378,7 +378,7 @@ fn run_property_suite(vary_target_px: bool) {
                             random_window(&mut rng, large_seed, vary_target_px, None, None, base_px);
                         last_vp = Some((visible.clone(), ring.clone(), target_px));
                         let pre_gen = tiles.generation();
-                        check_step(
+                        drive_and_check(
                             &mut tiles,
                             now,
                             TileEvent::Viewport {
@@ -405,7 +405,7 @@ fn run_property_suite(vary_target_px: bool) {
                             };
                             let before_states: HashMap<i64, TileState> =
                                 tiles.iter().map(|(&id, t)| (id, t.state)).collect();
-                            let stale_fx = check_step(&mut tiles, now, stale_ev, &mut oracle);
+                            let stale_fx = drive_and_check(&mut tiles, now, stale_ev, &mut oracle);
                             assert!(
                                 stale_fx.is_empty(),
                                 "older-gen answer after cancel must emit nothing: {stale_fx:?}"
@@ -421,7 +421,7 @@ fn run_property_suite(vary_target_px: bool) {
                         if let Some((v, r, px)) = &last_vp {
                             let was_active = !oracle.after_rest;
                             let backoff_became_due = tiles.next_wake().is_some_and(|d| d <= now);
-                            let fx = check_step(
+                            let fx = drive_and_check(
                                 &mut tiles,
                                 now,
                                 TileEvent::Viewport {
@@ -443,13 +443,13 @@ fn run_property_suite(vary_target_px: bool) {
                         }
                     }
                     4 => {
-                        check_step(&mut tiles, now, TileEvent::Rest, &mut oracle);
+                        drive_and_check(&mut tiles, now, TileEvent::Rest, &mut oracle);
                     }
                     5 => {
                         if let Some(due) = tiles.next_wake() {
                             now = now.max(due);
                         }
-                        check_step(&mut tiles, now, TileEvent::Wake, &mut oracle);
+                        drive_and_check(&mut tiles, now, TileEvent::Wake, &mut oracle);
                     }
                     6..=8 => {
                         let req_id = tiles.window.iter().copied().find(|id| {
@@ -470,7 +470,7 @@ fn run_property_suite(vary_target_px: bool) {
                             } else {
                                 Ok(rgba(target_px))
                             };
-                            check_step(
+                            drive_and_check(
                                 &mut tiles,
                                 now,
                                 TileEvent::Decoded { id, generation, result },
@@ -487,7 +487,7 @@ fn run_property_suite(vary_target_px: bool) {
                                     jpeg: vec![1],
                                 }
                             };
-                            check_step(&mut tiles, now, ev, &mut oracle);
+                            drive_and_check(&mut tiles, now, ev, &mut oracle);
                         }
                     }
                     9 => {
@@ -533,7 +533,7 @@ fn run_property_suite(vary_target_px: bool) {
                                 }
                             }
                         };
-                        check_step(&mut tiles, now, ev, &mut oracle);
+                        drive_and_check(&mut tiles, now, ev, &mut oracle);
                     }
                     10 => {
                         // 6. Stale generation answer (older after cancel or future) changes nothing.
@@ -573,7 +573,7 @@ fn run_property_suite(vary_target_px: bool) {
                         let before_wake = tiles.next_wake();
                         let before_states: HashMap<i64, TileState> =
                             tiles.iter().map(|(&id, t)| (id, t.state)).collect();
-                        let stale_fx = check_step(&mut tiles, now, stale_ev, &mut oracle);
+                        let stale_fx = drive_and_check(&mut tiles, now, stale_ev, &mut oracle);
                         assert!(stale_fx.is_empty(), "stale generation must emit nothing: {stale_fx:?}");
                         assert_eq!(tiles.len(), before_len);
                         assert_eq!(tiles.reserved(), before_reserved);
@@ -596,7 +596,7 @@ fn run_property_suite(vary_target_px: bool) {
                             .collect();
                         if !req_ids.is_empty() {
                             let generation = tiles.generation();
-                            check_step(
+                            drive_and_check(
                                 &mut tiles,
                                 now,
                                 TileEvent::RequestFailed {
@@ -615,7 +615,7 @@ fn run_property_suite(vary_target_px: bool) {
                             random_window(&mut rng, large_seed, vary_target_px, keep_px, near, base_px);
                         let clear_failed = rng.range(2) == 0;
                         last_vp = (!oracle.after_rest).then(|| (visible.clone(), ring.clone(), target_px));
-                        check_step(
+                        drive_and_check(
                             &mut tiles,
                             now,
                             TileEvent::TimelineViewport {
@@ -632,7 +632,7 @@ fn run_property_suite(vary_target_px: bool) {
                             tiles.window.iter().copied().filter(|_| rng.range(4) != 0).collect();
                         present.insert(601 + (rng.range(10) as i64));
                         last_vp = None;
-                        check_step(
+                        drive_and_check(
                             &mut tiles,
                             now,
                             TileEvent::Retain {
@@ -645,7 +645,7 @@ fn run_property_suite(vary_target_px: bool) {
                     _ => {
                         if rng.range(3) == 0 {
                             last_vp = None;
-                            check_step(&mut tiles, now, TileEvent::Clear, &mut oracle);
+                            drive_and_check(&mut tiles, now, TileEvent::Clear, &mut oracle);
                         }
                     }
                 }
@@ -667,7 +667,7 @@ fn run_property_suite(vary_target_px: bool) {
                     .collect();
                 if !reqs.is_empty() {
                     for id in reqs {
-                        check_step(
+                        drive_and_check(
                             &mut tiles,
                             now,
                             TileEvent::ThumbReady {
@@ -692,7 +692,7 @@ fn run_property_suite(vary_target_px: bool) {
                     .collect();
                 if !decs.is_empty() {
                     for id in decs {
-                        check_step(
+                        drive_and_check(
                             &mut tiles,
                             now,
                             TileEvent::Decoded {
@@ -707,7 +707,7 @@ fn run_property_suite(vary_target_px: bool) {
                 }
                 if let Some(due) = tiles.next_wake() {
                     now = now.max(due) + 0.001;
-                    check_step(&mut tiles, now, TileEvent::Wake, &mut oracle);
+                    drive_and_check(&mut tiles, now, TileEvent::Wake, &mut oracle);
                     continue;
                 }
                 break;
@@ -743,7 +743,7 @@ fn property_tests_over_random_event_sequences_hold_all_8_invariants() {
 fn target_px_change_counts_first_new_resolution_submissions_in_oracle() {
     let mut tiles = Tiles::new(Source::Engine);
     let mut oracle = TestOracle::new();
-    check_step(
+    drive_and_check(
         &mut tiles,
         0.0,
         TileEvent::Viewport {
@@ -754,7 +754,7 @@ fn target_px_change_counts_first_new_resolution_submissions_in_oracle() {
         &mut oracle,
     );
     assert_eq!(oracle.stays.get(&1).copied(), Some(1));
-    check_step(
+    drive_and_check(
         &mut tiles,
         0.1,
         TileEvent::Viewport {

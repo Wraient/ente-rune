@@ -249,6 +249,8 @@ impl Model {
     }
 }
 
+// New State/Event variants must be answered here explicitly, never by a wildcard.
+#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
     let mut fx = Vec::new();
     match event {
@@ -299,7 +301,19 @@ pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
                 fx.push(GalleryEffect::LoadTimeline { offset: 0 });
                 fx.push(GalleryEffect::Rebuild);
             }
-            _ => {}
+            // Retry only answers Sync/SyncedTimeline failures; every other feed state
+            // ignores it. Failed phases are listed so a new FailedPhase forces an
+            // answer here instead of silently falling through.
+            FeedState::Connecting
+            | FeedState::SignedOut
+            | FeedState::Loading { .. }
+            | FeedState::Syncing
+            | FeedState::Live
+            | FeedState::Failed {
+                phase: FailedPhase::Connect | FailedPhase::CachedTimeline | FailedPhase::Logout,
+                ..
+            }
+            | FeedState::DecoderUnavailable(_) => {}
         },
         GalleryEvent::DecoderUnavailable(message) => {
             m.feed = FeedState::DecoderUnavailable(message);

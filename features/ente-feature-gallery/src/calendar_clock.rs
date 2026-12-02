@@ -44,6 +44,7 @@ const CLOCK_JUMP_TOLERANCE_SECS: f64 = 1.0;
 /// Pure midnight transition: next timer state plus the wake effects the caller must run. The
 /// fresh calendar day and time to its next midnight arrive as inputs, so deadline changes are
 /// testable without a rendered gallery and both callers share one explicit effect contract.
+#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 fn midnight_step(
     state: &MidnightState,
     event: MidnightEvent,
@@ -78,12 +79,14 @@ fn midnight_step(
                 vec![MidnightEffect::RefreshDate, MidnightEffect::WakeAfter(delay)],
             )
         }
-        _ => (*state, vec![MidnightEffect::RefreshDate]),
+        (true | false, None) | (false, Some(_)) => (*state, vec![MidnightEffect::RefreshDate]),
     }
 }
 
 /// Sample a fresh calendar without changing the gallery before the transition permits it.
 /// Fixed scenes return no effects. The caller executes returned refresh and timer effects.
+// New State/Event variants must be answered here explicitly, never by a wildcard.
+#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub fn step(
     state: &MidnightState,
     event: MidnightEvent,

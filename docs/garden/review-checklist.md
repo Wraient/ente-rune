@@ -85,3 +85,7 @@ line in the same PR that fixes it: the list only grows from real escapes.
 
 28. **Feature policy stays in the feature.** Calendar-label midnight transitions and their unit
     tests belong to gallery; the shell only forwards clocks/power and executes effects. *(#5)*
+
+29. **Hosted review data handling is explicit.** Temporary-file cleanup does not
+    delete archived model sessions; discover system config/MDM as well as project
+    config before claiming isolated context. *(#25)*

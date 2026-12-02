@@ -3,7 +3,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 status=0
-python3 scripts/guardrails.py || status=1
+python3 -I scripts/guardrails.py || status=1
 # Rune's own pin checker; refresh the reference manifest on every Rune bump (AGENTS.md).
-python3 scripts/check_rune_pins.py --rune-manifest scripts/reference/rune-Cargo.toml || status=1
+python3 -I scripts/check_rune_pins.py --rune-manifest scripts/reference/rune-Cargo.toml || status=1
 exit "$status"

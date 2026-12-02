@@ -13,6 +13,8 @@ step() { printf '\n== %s\n' "$*"; }
 
 step guardrails
 scripts/guardrails.sh
+step "script fixtures"
+python3 -I scripts/tests/test_mechanical.py
 step fmt
 cargo fmt --all --check
 step clippy

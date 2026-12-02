@@ -1,0 +1,106 @@
+# Mechanical loop checks
+
+`scripts/pre-pr.sh` runs guardrails, script fixtures, Rust checks/tests, stress
+repeats and local CodeRabbit when signed in. Cache pruning is a separate opt-in command.
+`XREVIEW_AUTHOR_MODEL=provider/model scripts/xreview.sh 'task description'` is the separate cross-model step. Commit
+first; both the size warning and review use the committed diff against the merge
+base with `origin/main` (`BASE` overrides it).
+
+## Size and exhaustive steps
+
+Guardrails warns above 1,000 added/deleted lines, excluding docs, vendor, tests,
+fixtures, benches and Cargo.lock. Binary files have no line count. Missing bases
+are reported as skipped. `PR_SIZE_BUDGET` overrides the warning threshold.
+
+Every first-party `fn step` or `fn *_step` (including const/unsafe qualifiers) uses this single rustfmt-compatible line immediately
+before its declaration:
+
+```rust
+#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
+```
+
+The guard checks this source convention; Clippy checks enum types. It is not a
+Rust parser and does not prove a transition table total. In particular Clippy's
+wildcard lints do not cover tuple scrutinees such as engine.rs and scrubber.rs; review checklist #25 still applies.
+
+## Build-cache cap
+
+`scripts/prune-target.sh` resolves Cargo metadata's `build_directory` (falling
+back to `target_directory`); `TARGET_DIR` overrides it. A relative override is
+resolved from the caller directory; an empty override is refused. The target
+must contain a valid Cargo `CACHEDIR.TAG`. Cargo 1.100 stores build
+artifacts under `<profile>/build/<crate>/<hash>/`, including cross-target profiles.
+The script orders recognized hex hash directories by directory modification time
+and removes oldest first until the size is at most `PRUNE_MAXSIZE` (default 8GB,
+decimal units). Usage counts allocated blocks once per device/inode, including
+hardlinked outputs; deleting one link does not release the surviving link's charge. Directory mtime is build recency, not a claim of access-time LRU.
+Files outside these directories are retained; if they alone exceed the cap the
+script warns. Rebuilds regenerate deleted artifacts.
+
+Dry-run is the default (`DRY_RUN=1`); `DRY_RUN=0` explicitly enables deletion.
+Dry runs create no lock files and profiles without existing Cargo locks are
+skipped. These scripts support Linux/macOS only (`fcntl` locks).
+Stop builds before deleting: existing profile locks are held for the run (exit 3
+on contention), but a concurrent Cargo process could create a new profile.
+Directory symlinks are never followed. No cargo-sweep installation is needed.
+Do not use deletion mode on the shared target during validation.
+
+## Cross-model reviewer
+
+The standalone helpers require Python 3.9+ and OpenCode 2.4+. The full pre-PR
+loop and fixture tests require Python 3.11+ (guardrails uses `tomllib`).
+The default reviewer is `opencode/deepseek-v4.1-flash-free`; `XREVIEW_MODEL`
+explicitly selects another reviewer. `XREVIEW_AUTHOR_MODEL` is required and
+matching author/reviewer identities are refused (provider and `-free` aliases
+are normalized). There is no automatic fallback or limit bypass.
+`XREVIEW_TIMEOUT` defaults to 900 seconds. CI, missing/bad refs, tool
+failures/timeouts, and missing completion markers fail the command. `-h`/`--help`
+show usage without Git/model calls; other leading options are rejected. Failure
+diagnostics expose only usage-limit, auth, network or other categories.
+Findings are printed; the script does not decide whether they are valid or gate
+on their number. Review every finding before pushing.
+
+This command is opt-in: it sends **private tracked source** to a hosted model.
+OpenCode free-model terms may permit retaining prompts/completions or using them
+to improve models during the free period; check the selected model's current
+[data terms](https://opencode.ai/docs/console/models/) before choosing this route.
+The command is never part of pre-pr.sh or CI by default.
+
+Committed text source, manifests/lockfiles, workflows, hooks and script JSON are
+eligible. `.cargo/local.toml`, env/credential-looking paths and unsupported types
+are omitted; only their names are listed in the prompt for manual review. No
+untracked files are attached. The task, AGENTS.md, checklist, decisions and the
+eligible diff form the attachment. Never put credentials in source or task text.
+A short credential-marker tripwire cannot prove arbitrary source contains no secrets.
+
+OpenCode runs from a temporary directory with tools denied, stdin closed, an
+empty HOME/config and a private server.
+`OPENCODE_DISABLE_PROJECT_CONFIG=1` disables ancestor discovery, while
+`OPENCODE_CONFIG` selects only the temporary deny-all configuration. No ambient config, project instructions,
+plugins or MCP settings are copied. Before the model call, OpenCode's actual
+configuration-source report is checked; any source outside the temporary root
+(including system config/MDM) refuses the review. Its normal data/cache locations remain
+available for provider authentication; credential files are never attached.
+Temporary directories inside the checkout are refused.
+Only temporary configuration/prompt/output files are removed automatically.
+OpenCode retains archived session history, including the prompt and response,
+in its normal data directory: `--archived` hides the session, it does not delete
+its database records. No persistent configuration is changed. OpenCode's installed CLI help and upstream
+[permissions](https://opencode.ai/docs/permissions/),
+[config](https://opencode.ai/docs/config/) and
+[instructions](https://opencode.ai/docs/instructions/) were checked 2026-12-02.
+
+## Fixture verification
+
+`python3 -I scripts/tests/test_mechanical.py` uses temporary Git repositories,
+fake build trees and a fake OpenCode executable. It checks default dry-run,
+oldest-first deletion, symlink containment, lock contention, invalid inputs,
+review allowlisting/isolation, failed refs and incomplete model answers.
+It does not contact the real review provider or build Cargo artifacts.
+
+The installed OpenCode 2.4.3 `debug config --standalone` was also probed with a
+harmless ancestor instruction config: it appeared with discovery enabled and
+disappeared with discovery disabled; the explicit config still parsed to one
+`action: *, resource: *, effect: deny` rule. This checked real config resolution
+without contacting the model service. Fixture Git calls ignore ambient Git
+environment/system/global config and disable commit signing and hooks.

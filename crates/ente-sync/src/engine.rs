@@ -157,6 +157,8 @@ impl<S: Clone> Scheduler<S> {
         }
     }
 
+    // New State/Event variants must be answered here explicitly, never by a wildcard.
+    #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
     pub fn step(&mut self, event: EngineEvent<S>) -> Vec<EngineEffect<S>> {
         use EngineEffect as Fx;
         use EngineEvent as Ev;
@@ -192,7 +194,17 @@ impl<S: Clone> Scheduler<S> {
                 Ev::SyncRequested => vec![Fx::LoginRequired(Operation::Sync)],
                 Ev::Thumbnails { .. } => vec![Fx::LoginRequired(Operation::Thumbnail)],
                 Ev::FullFile { .. } => vec![Fx::LoginRequired(Operation::Download)],
-                _ => Vec::new(),
+                // SignedIn/SignOut/SignOutAborted never reach here (answered above for every
+                // state); the rest are ignored while signed out. Listed so a new EngineEvent
+                // variant forces an answer here instead of silently falling through.
+                Ev::SignedIn(_)
+                | Ev::SignOut
+                | Ev::SignOutAborted(_)
+                | Ev::SyncFinished { .. }
+                | Ev::CancelThumbnails { .. }
+                | Ev::Pump { .. }
+                | Ev::MediaFinished { .. }
+                | Ev::Published { .. } => Vec::new(),
             },
             (EngineState::SignedIn(work), Ev::SyncRequested) => {
                 if work.sync != SyncPhase::Idle {
