@@ -133,10 +133,15 @@ print('XREVIEW-DONE: 0 findings')
     def test_review_bad_ref_and_incomplete_answer_fail(self):
         self.review_repo()
         self.assertNotEqual(self.review(BASE="missing").returncode, 0)
-        self.fake.write_text("#!/bin/sh\necho incomplete\n")
+        self.fake.write_text("#!/usr/bin/env python3\nimport json, pathlib, sys\n"
+                             "if sys.argv[1:3] == ['debug', 'config']:\n"
+                             "    print(json.dumps([{'path': str(pathlib.Path.cwd() / 'opencode.json')}]))\n"
+                             "else:\n    pathlib.Path(" + repr(str(self.root / "run-reached")) + ").touch()\n    print('incomplete')\n")
         result = self.review()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
+        self.assertTrue((self.root / "run-reached").exists())
+        self.assertIn("missing completion marker", result.stderr)
 
     def test_review_refuses_temporary_directory_inside_checkout(self):
         self.review_repo()
@@ -232,6 +237,24 @@ print('XREVIEW-DONE: 0 findings')
         self.git("commit", "-qm", "build fixtures")
         self.fake.write_text(self.fake.read_text().replace("assert 'UNTRACKED_SENTINEL' not in prompt",
                             "assert 'UNTRACKED_SENTINEL' not in prompt\nassert 'PRIVATE_CONFIG_SENTINEL' not in prompt\nassert 'eligible build text' in prompt"))
+        result = self.review()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_review_exports_magic_filenames_as_literal_paths(self):
+        self.review_repo()
+        for name, text in ((".cargo/local.toml", "PRIVATE_CONFIG_SENTINEL"),
+                           (":(exclude)review.md", "LITERAL_REVIEW_SENTINEL")):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        self.git("add", ".")
+        self.git("commit", "-qm", "magic path fixture")
+        # Make the base include the ordinary source change, leaving only these
+        # two new paths in the outgoing diff; otherwise a positive pathspec can
+        # mask the all-exclusions regression.
+        self.git("branch", "-f", "base", "HEAD~1")
+        self.fake.write_text(self.fake.read_text().replace("assert 'tracked change' in prompt and 'fixture task' in prompt",
+                            "assert 'LITERAL_REVIEW_SENTINEL' in prompt\nassert 'PRIVATE_CONFIG_SENTINEL' not in prompt"))
         result = self.review()
         self.assertEqual(result.returncode, 0, result.stderr)
 

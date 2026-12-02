@@ -67,7 +67,7 @@ def run():
               "Task: " + sys.argv[1], "Omitted files (review manually): " + json.dumps(omitted)]
     for doc in ("AGENTS.md", "docs/garden/review-checklist.md", "docs/garden/decisions.md"):
         prompt += ["--- " + doc, git("show", "HEAD:" + doc).decode()]
-    prompt += ["--- committed diff", git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", revision, "HEAD", "--", *paths).decode() if paths else "No eligible text files."]
+    prompt += ["--- committed diff", git("--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", revision, "HEAD", "--", *paths).decode() if paths else "No eligible text files."]
     content = "\n".join(prompt)
     # A tripwire, not a general secret detector. Only review trusted source:
     # no scanner can prove arbitrary source text contains no credentials.
