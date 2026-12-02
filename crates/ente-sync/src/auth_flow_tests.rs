@@ -71,22 +71,35 @@ impl MockAccounts {
             thread: Some(thread),
         })
     }
+    fn finish(&mut self) -> Result<()> {
+        if let Some(thread) = self.thread.take() {
+            thread
+                .join()
+                .map_err(|_| anyhow::anyhow!("mock accounts thread panicked"))?;
+        }
+        Ok(())
+    }
 }
 impl Drop for MockAccounts {
     fn drop(&mut self) {
         // Wake accept on an early assertion failure, so the fixture cannot leak a thread.
-        if let Ok(mut stop) = std::net::TcpStream::connect(self.address) {
+        // The 2s read timeout plus this STOP bounds the join; never panic here so a
+        // test failure is not replaced or escalated to an abort during unwinding.
+        if self.thread.is_some()
+            && let Ok(mut stop) = std::net::TcpStream::connect(self.address)
+        {
             let _ = stop.write_all(b"STOP / HTTP/1.1\r\n\r\n");
         }
         if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
+            // reason: Drop must not panic; the normal path reports via `finish`.
+            let _ = thread.join();
         }
     }
 }
 
 #[tokio::test]
 async fn queued_deep_link_uses_original_live_challenge_after_poll_expiry() -> Result<()> {
-    let api = MockAccounts::start()?;
+    let mut api = MockAccounts::start()?;
     let dir = tempfile::tempdir()?;
     let mut runner = fixture(dir.path())?;
     runner.client = Arc::new(AccountsClient::new(
@@ -117,7 +130,9 @@ async fn queued_deep_link_uses_original_live_challenge_after_poll_expiry() -> Re
         .await
         .expect("worker reached the operation gate before poll expiry");
     clock.advance();
-    finish(&mut runner).await;
+    tokio::time::timeout(Duration::from_secs(5), finish(&mut runner))
+        .await
+        .expect("worker finished after poll expiry");
     tokio::time::timeout(Duration::from_secs(5), barrier.finished.notified())
         .await
         .expect("worker finished after poll expiry");
@@ -136,12 +151,16 @@ async fn queued_deep_link_uses_original_live_challenge_after_poll_expiry() -> Re
             command: AuthCommand::PasskeyDeepLink(Zeroizing::new("ente://app/passkeys/finish".into())),
         })
         .await?;
-    finish(&mut runner).await;
+    tokio::time::timeout(Duration::from_secs(5), finish(&mut runner))
+        .await
+        .expect("deep-link worker finished after poll expiry");
     assert!(
         matches!(drain(&runner).as_slice(),[Event::AuthResult{ticket,outcome:AuthOutcome::Challenge(AuthState::Password)}] if *ticket==next)
     );
     let requests = lock(&api.requests);
     assert_eq!(requests.len(), 3);
     assert!(requests[2].starts_with("GET /users/two-factor/passkeys/get-token?sessionID=fixture-passkey "));
+    drop(requests);
+    api.finish()?;
     Ok(())
 }

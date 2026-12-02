@@ -29,7 +29,10 @@ impl Clock for FakeClock {
         let mut rx = self.0.subscribe();
         Box::pin(async move {
             while *rx.borrow_and_update() < deadline {
-                rx.changed().await.unwrap();
+                // Sender lives for the test; a closed channel means teardown, not a hang.
+                if rx.changed().await.is_err() {
+                    return;
+                }
             }
         })
     }
@@ -149,7 +152,10 @@ fn start(
     fence
 }
 async fn finish(runner: &mut Runner) {
-    let done = runner.auth_tasks.join_next().await.unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(5), runner.auth_tasks.join_next())
+        .await
+        .expect("auth worker finished")
+        .expect("auth task still installed");
     runner.auth_finished(done).await;
 }
 fn dummy_account(user_id: i64) -> AuthenticatedAccount {
@@ -285,7 +291,12 @@ async fn retirement_fences_detached_work_before_abort_and_dispatches_followup() 
     runner.command(Command::RetireAuth { ticket: fence.ticket }).await?;
     runner.command(Command::RetireAuth { ticket: fence.ticket }).await?;
     assert!(fence.is_retired().await);
-    finish(&mut runner).await;
+    // The worker sits at the pre-commit gate with the fake clock stopped: without a
+    // watchdog this join would wait indefinitely if retirement ever stopped aborting
+    // the supervisor, and `ReleaseOnDrop` could not run while the test is waiting.
+    tokio::time::timeout(Duration::from_secs(5), finish(&mut runner))
+        .await
+        .expect("retirement-fenced worker finished while the pre-commit gate was held");
     assert!(drain(&runner).is_empty());
     // A detached crypto worker holds the single permit: refuse follow-up without retiring anything.
     let next = AuthTicket {
@@ -445,6 +456,62 @@ async fn pending_and_error_completions_each_suppress_later_expiry() -> Result<()
 }
 
 #[tokio::test]
+async fn post_save_error_with_panicking_waker_still_commits_signed_in() -> Result<()> {
+    // Evidence for the post-save finding: `AuthEnv::commit` reports replica-owner
+    // and cache failures via `events.error` after `vault.save` succeeds, then returns
+    // `SignedIn`. If the host waker panics, the old `push` propagated it, aborting
+    // the commit closure: the fence stayed `Committing`, `supervise` turned the
+    // resulting `JoinError` into `Fail` → `Retryable`, and the runner restored the
+    // prior auth step while a resumable credential sat in the vault. A later logout
+    // then had no client handle for server revocation. The `wake` wrapper swallows
+    // the panic (the Error is already queued), so the same post-save reports settle
+    // as `Committed(SignedIn)`.
+    use std::collections::VecDeque;
+    let dir = tempfile::tempdir()?;
+    let runner = fixture(dir.path())?;
+    let panicking = Events {
+        queue: Arc::new(Mutex::new(VecDeque::new())),
+        waker: Arc::new(|| panic!("fixture host waker")),
+        drained: Arc::new(Notify::new()),
+    };
+    let (client, storage) = runner.vault.save(&dummy_account(9))?;
+    let clock = FakeClock::new();
+    let fence = Arc::new(Fence::new(
+        AuthTicket {
+            generation: 1,
+            attempt: 1,
+        },
+        clock.now() + Duration::from_secs(45),
+        clock,
+        false,
+    ));
+    // `Fence::commit` uses a blocking mutex: run it on the blocking pool, as the
+    // real worker does, not on this test's async runtime thread.
+    let worker_fence = fence.clone();
+    let worker_events = panicking.clone();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            worker_fence.commit(|| {
+                worker_events.error(Operation::RecordReplicaOwner, "fixture owner failure");
+                worker_events.error(Operation::Cache, "fixture cache failure");
+                Ok(Answer::SignedIn(Arc::new(client), storage))
+            });
+        }),
+    )
+    .await
+    .expect("commit worker finished")
+    .expect("commit thread still installed");
+    assert!(
+        matches!(fence.take().await, Some(Answer::SignedIn(_, _))),
+        "post-save Error reports with a panicking waker must not demote the saved credential"
+    );
+    assert_eq!(lock(&panicking.queue).len(), 2);
+    assert_eq!(runner.vault.load()?.unwrap().user_id, 9);
+    Ok(())
+}
+
+#[tokio::test]
 async fn resume_retires_inflight_work_before_untagged_signin() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut runner = tests::signed_in_runner(dir.path())?;
@@ -460,7 +527,9 @@ async fn resume_retires_inflight_work_before_untagged_signin() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
         .await
         .expect("worker reached the pre-commit gate before resume");
-    runner.resume().await?;
+    tokio::time::timeout(Duration::from_secs(5), runner.resume())
+        .await
+        .expect("resume retired inflight work")?;
     assert!(matches!(
         drain(&runner).as_slice(),
         [
@@ -478,7 +547,9 @@ async fn resume_retires_inflight_work_before_untagged_signin() -> Result<()> {
     finish(&mut runner).await;
     assert!(drain(&runner).is_empty());
     assert_eq!(runner.vault.load()?.unwrap().user_id, 7);
-    runner.teardown().await;
+    tokio::time::timeout(Duration::from_secs(5), runner.teardown())
+        .await
+        .expect("runner tore down after resume");
     Ok(())
 }
 

@@ -259,7 +259,7 @@ impl Events {
             }
             if merged {
                 drop(queue);
-                (self.waker)();
+                wake(&self.waker);
                 return;
             }
         }
@@ -299,13 +299,25 @@ impl Events {
         }
         queue.push_back(event);
         drop(queue);
-        (self.waker)();
+        wake(&self.waker);
     }
     fn error(&self, operation: Operation, error: impl std::fmt::Display) {
         self.push(Event::Error {
             operation,
             message: error.to_string(),
         });
+    }
+}
+
+/// A panicking host waker must not abort the engine or demote a saved
+/// credential: the event is already queued, so the panic is logged and
+/// swallowed. Post-save replica/cache bookkeeping in `auth_worker::commit`
+/// relies on this: its `Error` report must not prevent the fence from
+/// recording `SignedIn`.
+fn wake(waker: &Arc<dyn Fn() + Send + Sync>) {
+    // reason: host UI wakers are foreign code; engine invariants must not depend on them.
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (waker)())).is_err() {
+        log::warn!("event waker panicked; event remains queued");
     }
 }
 

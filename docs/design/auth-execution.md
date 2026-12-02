@@ -8,10 +8,28 @@ returned by `Engine::worker_generation()`. Queue time counts toward the deadline
 handling; it has not admitted work. Drain results before admitting more requests.
 
 `auth_execution::step` is the total `ExecutionState × ExecutionEvent` transition
-matrix. Each request owns a separate fence, timer, snapshot and supervisor. Phase
+matrix (6 states × 7 events = 42 pairs, exhaustive with no wildcard arms over
+these enums, matching `crates/ente-sync/src/auth_execution.rs`). Each request owns a separate fence, timer, snapshot and supervisor. Phase
 lives in the fence; the separate Initial/Seen identity-admission machine retains the last request identity
 to reject replays, including after Busy refusal or retirement. A clock completion closes over that fence,
 so an old clock cannot answer a later request or worker generation.
+
+| State | `BeginCommit` | `Complete(answer)` | `Commit(answer)` | `Fail` | `Deadline` | `Retire` | `Deliver` |
+|---|---|---|---|---|---|---|---|
+| `Running` | `Committing` + `BeginCommit` | `Finished(answer)` | `Running` (ignored) | `Finished(Retryable "auth worker failed")` + `Settled` | `Finished(PasskeyPollExpired)` if poll else `Finished(Retryable "auth request timed out")` + `Cancel` | `Retired` + `Cancel` | `Running` (ignored) |
+| `Committing` | `Committing` (ignored) | `Committing` (ignored) | `Committed(answer)` + `Settled` | `Finished(Retryable "auth worker failed")` + `Settled` | `Committing` + `Owed` | `Committing` + `Owed` | `Committing` (ignored) |
+| `Committed(answer)` | `Committed` (ignored) | `Committed` (ignored) | `Committed` (ignored) | `Committed` (ignored) | `Committed` + `Owed` | `Committed` + `Owed` | `Published` + `Publish(answer)` |
+| `Finished(answer)` | `Finished` (ignored) | `Finished` (ignored) | `Finished` (ignored) | `Finished` (ignored) | `Finished` (ignored) | `Retired` + `Cancel` | `Published` + `Publish(answer)` |
+| `Published` | `Published` (ignored) | `Published` (ignored) | `Published` (ignored) | `Published` (ignored) | `Published` (ignored) | `Published` (ignored) | `Published` (ignored) |
+| `Retired` | `Retired` (ignored) | `Retired` (ignored) | `Retired` (ignored) | `Retired` (ignored) | `Retired` (ignored) | `Retired` (ignored) | `Retired` (ignored) |
+
+Effects: `BeginCommit` admits the save closure (only `Running → Committing`);
+`Settled` wakes `wait_commit` (logout/shutdown waits for an entered save);
+`Cancel` notifies the supervisor's `cancelled` to drop the network future;
+`Owed` means expiry/retirement during `Committing`/`Committed` returns immediately
+and that save's result is the sole answer; `Publish(answer)` hands the answer to
+`take()` for the runner to emit. Ignored pairs return the current state with no
+effects.
 
 The dispatcher spawns auth work without awaiting its network/crypto operation.
 The existing two-worker blocking pool runs vendored `LoginFlow` operations, including

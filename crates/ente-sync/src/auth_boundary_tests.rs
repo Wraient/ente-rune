@@ -411,7 +411,9 @@ fn blocking_queue_expiry_never_starts_resend_side_effect() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(5), barrier.finished.notified())
             .await
             .expect("queued worker finished after the deadline without starting");
-        let done=job.await;
+        let done = tokio::time::timeout(Duration::from_secs(5), job)
+            .await
+            .expect("queued supervisor task joined after the deadline");
         tokio::time::timeout(Duration::from_secs(5), occupied)
             .await
             .expect("blocker thread released after the gate opened")?;
@@ -626,7 +628,9 @@ async fn shutdown_reconciles_entered_save_on_new_generation_startup() -> Result<
             drained: Arc::new(Notify::new()),
         };
         let mut replacement = Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)), 2)?;
-        replacement.resume().await?;
+        tokio::time::timeout(Duration::from_secs(5), replacement.resume())
+            .await
+            .expect("replacement generation resumed")?;
         let events = drain(&replacement);
         if entered_commit {
             assert!(matches!(
@@ -642,7 +646,9 @@ async fn shutdown_reconciles_entered_save_on_new_generation_startup() -> Result<
         } else {
             assert!(matches!(events.as_slice(), [Event::AuthChanged(AuthState::SignedOut)]));
         }
-        replacement.teardown().await;
+        tokio::time::timeout(Duration::from_secs(5), replacement.teardown())
+            .await
+            .expect("replacement generation tore down");
     }
     Ok(())
 }
