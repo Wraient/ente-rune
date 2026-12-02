@@ -56,7 +56,10 @@ def run():
     if not binary:
         raise RuntimeError("opencode not installed")
     with tempfile.TemporaryDirectory(prefix="xreview-") as directory:
-        root = Path(directory)
+        root = Path(directory).resolve()
+        checkout = Path(git("rev-parse", "--show-toplevel").decode().strip()).resolve()
+        if root.is_relative_to(checkout):
+            raise RuntimeError("temporary review directory is inside the checkout; set TMPDIR outside it")
         (root / "prompt.md").write_text(content)
         (root / "opencode.json").write_text(json.dumps({"permission": {"*": "deny"}}))
         # A private server plus empty HOME/config prevent global/project rules,
@@ -66,7 +69,9 @@ def run():
                "XDG_CONFIG_HOME": directory,
                "XDG_DATA_HOME": os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")),
                "XDG_CACHE_HOME": os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache")),
-               "OPENCODE_DISABLE_CLAUDE_CODE": "1"}
+               "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+               "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+               "OPENCODE_CONFIG": str(root / "opencode.json")}
         result = subprocess.run([binary, "run", "--standalone", "-m", "opencode/deepseek-v4.1-flash-free", "--archived",
                                  "-f", str(root / "prompt.md"), "Review the attached PR context. No tools. End with XREVIEW-DONE: <n> findings."],
                                 cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,

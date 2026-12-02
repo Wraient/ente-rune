@@ -15,10 +15,12 @@ class MechanicalTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        self.git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
 
     def prune(self, **env):
         return subprocess.run([str(ROOT / "scripts/prune-target.sh")], capture_output=True, text=True,
-                              env={**os.environ, "TARGET_DIR": str(self.root / "target"), "PRUNE_MAXSIZE": "1", **env})
+                              env={**{k: v for k, v in os.environ.items() if k != "DRY_RUN"}, "TARGET_DIR": str(self.root / "target"), "PRUNE_MAXSIZE": "1", **env})
 
     def hashes(self):
         build = self.root / "target/debug/build/crate"
@@ -67,7 +69,8 @@ class MechanicalTests(unittest.TestCase):
         self.assertTrue((self.root / "target/debug/build/crate/aaa").exists())
 
     def git(self, *args):
-        return subprocess.check_output(["git", *args], cwd=self.root, stderr=subprocess.DEVNULL)
+        return subprocess.check_output(["git", "-c", "commit.gpgSign=false", "-c", "core.hooksPath=" + os.devnull, *args],
+                                       cwd=self.root, env=self.git_env, stderr=subprocess.DEVNULL)
 
     def review_repo(self):
         self.git("init", "-q")
@@ -93,7 +96,8 @@ import json, os, pathlib, sys
 assert sys.stdin.read() == ''
 assert json.loads(pathlib.Path('opencode.json').read_text())['permission'] == {'*': 'deny'}
 assert os.environ['HOME'] == str(pathlib.Path.cwd())
-assert 'OPENCODE_CONFIG' not in os.environ
+assert os.environ['OPENCODE_CONFIG'] == str(pathlib.Path.cwd() / 'opencode.json')
+assert os.environ['OPENCODE_DISABLE_PROJECT_CONFIG'] == '1'
 prompt = pathlib.Path(sys.argv[sys.argv.index('-f') + 1]).read_text()
 assert 'tracked change' in prompt and 'fixture task' in prompt
 assert 'UNTRACKED_SENTINEL' not in prompt
@@ -105,7 +109,7 @@ print('XREVIEW-DONE: 0 findings')
 
     def review(self, **env):
         return subprocess.run(["sh", str(self.root / "scripts/xreview.sh"), "fixture task"],
-                              env={**os.environ, "BASE": "base", "PATH": str(self.root / "bin") + os.pathsep + os.environ["PATH"],
+                              env={**{k: v for k, v in self.git_env.items() if k not in ("CI", "GITHUB_ACTIONS")}, "BASE": "base", "PATH": str(self.root / "bin") + os.pathsep + os.environ["PATH"],
                                    "OPENCODE_CONFIG": "must not reach child", **env}, capture_output=True, text=True)
 
     def test_review_allowlist_and_isolation(self):
@@ -126,6 +130,12 @@ print('XREVIEW-DONE: 0 findings')
         result = self.review()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
+
+    def test_review_refuses_temporary_directory_inside_checkout(self):
+        self.review_repo()
+        result = self.review(TMPDIR=str(self.root))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("temporary review directory is inside the checkout", result.stderr)
 
     def test_step_attribute_and_pr_size_paths(self):
         spec = importlib.util.spec_from_file_location("guardrails", ROOT / "scripts/guardrails.py")

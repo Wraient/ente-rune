@@ -57,9 +57,12 @@ credentials in source or task text. A short credential-marker tripwire is not a
 proof that arbitrary source contains no secrets.
 
 OpenCode runs from a temporary directory with tools denied, stdin closed, an
-empty HOME/config and a private server. No ambient config, project instructions,
+empty HOME/config and a private server.
+`OPENCODE_DISABLE_PROJECT_CONFIG=1` disables ancestor discovery, while
+`OPENCODE_CONFIG` selects only the temporary deny-all configuration. No ambient config, project instructions,
 plugins or MCP settings are copied. Its normal data/cache locations remain
 available for provider authentication; credential files are never attached.
+Temporary directories inside the checkout are refused.
 Temporary configuration/prompt/output are removed automatically; no persistent
 configuration is changed. OpenCode's installed CLI help and upstream
 [permissions](https://opencode.ai/docs/permissions/),
@@ -73,3 +76,10 @@ fake build trees and a fake OpenCode executable. It checks default dry-run,
 oldest-first deletion, symlink containment, lock contention, invalid inputs,
 review allowlisting/isolation, failed refs and incomplete model answers.
 It does not contact the real review provider or build Cargo artifacts.
+
+The installed OpenCode 2.4.3 `debug config --standalone` was also probed with a
+harmless ancestor instruction config: it appeared with discovery enabled and
+disappeared with discovery disabled; the explicit config still parsed to one
+`action: *, resource: *, effect: deny` rule. This checked real config resolution
+without contacting the model service. Fixture Git calls ignore ambient Git
+environment/system/global config and disable commit signing and hooks.
