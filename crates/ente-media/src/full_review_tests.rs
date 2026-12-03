@@ -45,15 +45,21 @@ fn wedged_close_preserves_the_reservation_and_refuses_work_until_exit() {
     let (entered, during) = mpsc::channel();
     let (release, blocked) = mpsc::channel();
     let release = Release(release);
-    let lane = FullDecodeLane::with_decoder(Arc::new(|| {}), move |_, _| {
-        entered.send(()).unwrap();
-        blocked.recv_timeout(WATCHDOG).unwrap();
-        Ok(Rgba {
-            width: 1,
-            height: 1,
-            pixels: vec![0; 4],
-        })
-    })
+    let (wake, released) = mpsc::channel();
+    let lane = FullDecodeLane::with_decoder(
+        Arc::new(move || {
+            let _ = wake.send(());
+        }),
+        move |_, _| {
+            entered.send(()).unwrap();
+            blocked.recv_timeout(WATCHDOG).unwrap();
+            Ok(Rgba {
+                width: 1,
+                height: 1,
+                pixels: vec![0; 4],
+            })
+        },
+    )
     .unwrap();
     let (done, result) = answer();
     lane.submit(ticket(1), FullSource::Synthetic { seed: 1 }, 4, done, Box::new(|| true))
@@ -90,6 +96,7 @@ fn wedged_close_preserves_the_reservation_and_refuses_work_until_exit() {
         result.recv_timeout(WATCHDOG),
         Err(mpsc::RecvTimeoutError::Disconnected)
     ));
+    released.recv_timeout(WATCHDOG).unwrap();
     assert_eq!(lane.state(), LaneState::Closed);
 }
 

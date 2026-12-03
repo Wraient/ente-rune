@@ -3,7 +3,7 @@ use crate::{DecodeError, Rgba};
 /// Native resolution, with dimension validation BEFORE allocating decoded pixels.
 /// Official web/packages/gallery/components/viewer/data-source-core.ts:278-284
 /// at 82415ed loads original image content, retaining its native dimensions.
-/// Codec scratch memory is separately limited by image's `max_alloc` (best effort).
+/// PNG scratch uses image's best-effort `max_alloc`; JPEG scratch does not.
 pub fn decode_full(source: &FullSource, max_bytes: usize) -> Result<Rgba, FullError> {
     let cap = max_bytes.min(MAX_FULL_BYTES);
     let path = match source {
@@ -257,33 +257,41 @@ fn decode_webp(mut input: impl std::io::BufRead + std::io::Seek, cap: usize) -> 
     input.seek(std::io::SeekFrom::Start(0)).map_err(io_error)?;
     let mut encoded = Vec::new();
     input.read_to_end(&mut encoded).map_err(io_error)?;
-    let mut input = std::io::Cursor::new(encoded);
-    let storage = webp_storage(&mut input)?;
-    let mut decoder = image_webp::WebPDecoder::new(input).map_err(webp_error)?;
+    // Give admission and the codec exactly the declared RIFF extent, never a
+    // trailing chunk the extended parser could otherwise index past that end.
+    let end = encoded
+        .get(4..8)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u32::from_le_bytes)
+        .map(|size| size as u64 + 8)
+        .filter(|end| *end >= 12 && *end <= encoded.len() as u64)
+        .ok_or_else(|| DecodeError::Malformed("invalid WebP RIFF extent".into()))?;
+    encoded.truncate(end as usize);
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(&encoded)).map_err(webp_error)?;
     decoder.set_memory_limit(cap);
-    if decoder.is_animated() {
+    if decoder.is_animated() || decoder.num_frames() != 0 {
         return Err(DecodeError::Malformed("animated WebP is unsupported".into()).into());
     }
     let (width, height) = decoder.dimensions();
-    if matches!(storage.frame, WebpFrame::Lossy { width: w, height: h } if (w,h) != (width,height)) {
-        return Err(DecodeError::Malformed("inconsistent WebP frame dimensions".into()).into());
+    if width == 0 || height == 0 {
+        return Err(DecodeError::Malformed("invalid WebP canvas dimensions".into()).into());
+    }
+    // The public API does not expose ALPH compression or internal chunk ranges.
+    // Reserve the worst alpha path even for lossless alpha, rather than deriving
+    // allocation dispatch from a second parser. Only VP8 header dimensions need
+    // an additional check: the codec checks them after allocating padded YUV.
+    if decoder.is_lossy() {
+        validate_vp8_dimensions(&encoded, (width, height))?;
     }
     let count = u64::from(width) * u64::from(height);
     let rgba_bytes = count * 4;
-    let codec_pixels = match storage.frame {
-        WebpFrame::Lossy { .. } => {
-            // VP8 allocates whole 16x16 luma and 8x8 chroma macroblocks.
-            u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16)) * 384
-                + count * u64::from(if decoder.has_alpha() { storage.alpha } else { 0 })
-        }
-        WebpFrame::Lossless => {
-            if decoder.has_alpha() {
-                0
-            } else {
-                rgba_bytes
-            }
-        }
-        WebpFrame::Missing => return Err(DecodeError::Malformed("missing WebP frame".into()).into()),
+    let yuv = u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16)) * 384;
+    let codec_pixels = if decoder.has_alpha() {
+        5 * count + yuv
+    } else if decoder.is_lossy() {
+        yuv
+    } else {
+        rgba_bytes
     };
     let peak = rgba_bytes + codec_pixels;
     if peak > cap as u64 {
@@ -304,69 +312,39 @@ fn decode_webp(mut input: impl std::io::BufRead + std::io::Seek, cap: usize) -> 
     finish_pixels(pixels, width, height, channels, 1, orientation)
 }
 
-/// ALPH compression=0 holds one plane; compression=1 simultaneously holds a
-/// decoded RGBA plane and extracted green plane. Inspect before pixel admission.
-#[derive(Clone, Copy)]
-enum WebpFrame {
-    Missing,
-    Lossless,
-    Lossy { width: u32, height: u32 },
-}
-struct WebpStorage {
-    alpha: u8,
-    frame: WebpFrame,
-}
-fn webp_storage(input: &mut (impl std::io::Read + std::io::Seek)) -> Result<WebpStorage, FullError> {
-    use std::io::SeekFrom;
-    input.seek(SeekFrom::Start(0)).map_err(io_error)?;
-    let mut riff = [0; 12];
-    input.read_exact(&mut riff).map_err(io_error)?;
-    let end = u64::from(u32::from_le_bytes([riff[4], riff[5], riff[6], riff[7]])) + 8;
-    let mut alpha = None;
-    let mut frame_kind = WebpFrame::Missing;
-    while input.stream_position().map_err(io_error)? < end {
-        let mut header = [0; 8];
-        input.read_exact(&mut header).map_err(io_error)?;
-        let size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-        let next = input.stream_position().map_err(io_error)? + u64::from(size) + u64::from(size & 1);
-        if &header[..4] == b"ALPH" && alpha.is_none() {
-            let mut flags = [0];
-            input.read_exact(&mut flags).map_err(io_error)?;
-            alpha = Some(match flags[0] & 3 {
-                0 => 1,
-                1 => 5,
-                _ => return Err(DecodeError::Malformed("invalid WebP alpha compression".into()).into()),
-            });
-        }
-        if &header[..4] == b"VP8L" {
-            frame_kind = match frame_kind {
-                WebpFrame::Missing | WebpFrame::Lossless => WebpFrame::Lossless,
-                WebpFrame::Lossy { .. } => {
-                    return Err(DecodeError::Malformed("ambiguous WebP frame coding".into()).into());
-                }
-            };
-        }
+/// Only validates VP8 dimensions; never selects coding or estimates storage.
+/// ANMF is already rejected using the codec's parsed frame count. Both parsers
+/// see the same immutable RIFF slice; every top-level chunk must fit that slice.
+fn validate_vp8_dimensions(encoded: &[u8], canvas: (u32, u32)) -> Result<(), FullError> {
+    let mut position = 12;
+    while position < encoded.len() {
+        let header = encoded
+            .get(position..position + 8)
+            .ok_or_else(|| DecodeError::Malformed("invalid WebP chunk extent".into()))?;
+        let size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        let start = position + 8;
+        let end = start
+            .checked_add(size)
+            .and_then(|end| end.checked_add(size & 1))
+            .filter(|end| *end <= encoded.len())
+            .ok_or_else(|| DecodeError::Malformed("invalid WebP chunk extent".into()))?;
         if &header[..4] == b"VP8 " {
-            frame_kind = match frame_kind {
-                WebpFrame::Missing => {
-                    let mut frame = [0; 10];
-                    input.read_exact(&mut frame).map_err(io_error)?;
-                    WebpFrame::Lossy {
-                        width: u32::from(u16::from_le_bytes([frame[6], frame[7]]) & 0x3fff),
-                        height: u32::from(u16::from_le_bytes([frame[8], frame[9]]) & 0x3fff),
-                    }
-                }
-                frame @ WebpFrame::Lossy { .. } => frame,
-                WebpFrame::Lossless => return Err(DecodeError::Malformed("ambiguous WebP frame coding".into()).into()),
-            };
+            let frame = encoded
+                .get(start..start + 10)
+                .filter(|_| size >= 10)
+                .ok_or_else(|| DecodeError::Malformed("invalid WebP frame header".into()))?;
+            let dimensions = (
+                u32::from(u16::from_le_bytes([frame[6], frame[7]]) & 0x3fff),
+                u32::from(u16::from_le_bytes([frame[8], frame[9]]) & 0x3fff),
+            );
+            if dimensions != canvas {
+                return Err(DecodeError::Malformed("inconsistent WebP frame dimensions".into()).into());
+            }
+            return Ok(());
         }
-        input.seek(SeekFrom::Start(next)).map_err(io_error)?;
+        position = end;
     }
-    input.seek(SeekFrom::Start(0)).map_err(io_error)?;
-    Ok(WebpStorage {
-        alpha: alpha.unwrap_or(0),
-        frame: frame_kind,
-    })
+    Err(DecodeError::Malformed("missing WebP frame".into()).into())
 }
 
 fn webp_error(error: image_webp::DecodingError) -> FullError {

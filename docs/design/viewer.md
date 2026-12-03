@@ -241,35 +241,47 @@ EXIF orientation. RGB/greyscale conversion expands in place; orientation uses a
 visited bitset (at most 4 MiB). A 16-bit native buffer larger than RGBA also
 reserves its exact-capacity handoff. Output capacity matches length.
 
-WebP's `image-webp =0.2.4` API cannot decode opaque lossless data directly into
-RGB: it creates an internal RGBA plane. The lane reserves that plane before
-calling the codec, and also reserves VP8's padded YUV and ALPH planes. Let
-`N = width * height`, and `Y = ceil(width/16) * ceil(height/16) * 384` (one padded
-luma and two chroma planes). These are simultaneous pixel-storage peaks:
+WebP's pinned `image-webp =0.2.4` decoder is the authority for admission.
+After constructing it on the immutable, bounded RIFF slice, the lane rejects
+`is_animated() || num_frames() != 0`: ANMF chunks are refused even if the VP8X
+animation flag is clear. The codec itself rejects ambiguous VP8 + VP8L coding.
+A narrow header check validates VP8 dimensions against the codec's canvas before
+YUV allocation; it never selects coding or estimates storage. No parallel chunk
+scanner determines memory reservations. The declared RIFF slice also prevents
+trailing chunks from changing the codec's parsed state.
 
-| Static WebP encoding | Reserved pixel bytes |
+The public API does not expose alpha compression or selected chunk ranges.
+Admission therefore conservatively reserves from `dimensions`, `has_alpha` and
+`is_lossy`, including the worst alpha path for every alpha image. Let
+`N = width * height`, and `Y = ceil(width/16) * ceil(height/16) * 384`:
+
+| Static WebP API state | Reserved pixel bytes |
 |---|---|
-| Opaque lossless | `8*N` (output RGBA + codec RGBA) |
-| Lossless alpha | `4*N` (codec writes into output) |
+| Any alpha | `9*N + Y` (output RGBA, possible ALPH RGBA + green, padded YUV) |
 | Lossy opaque | `4*N + Y` |
-| Lossy, raw alpha | `5*N + Y` |
-| Lossy, compressed alpha | `9*N + Y` (ALPH's RGBA + green planes coexist) |
+| Lossless opaque | `8*N` (output RGBA + codec RGBA) |
 
-A peak above the issued cap is `TooLarge`; lower-cap admission can use the
-existing full-cap promotion. VP8 frame dimensions are checked against the
-container before pixel decode, so a malformed canvas cannot under-reserve its
-YUV frame. Animated WebP is rejected before canvas/frame allocation. WebP metadata admission and decode use one bounded immutable encoded snapshot,
-so a changing file cannot switch coding or frame dimensions after admission.
-The exact codec version is pinned: an update requires auditing its pixel allocations.
+This intentionally over-reserves lossless/raw alpha and can refuse an image
+whose actual peak would fit. A peak above the issued cap is `TooLarge`; the
+existing full-cap promotion remains available. The pinned codec misreports a
+simple lossless 16,384-axis image as zero-sized; that case currently returns a
+typed malformed-image error (ledger records the upstream bug). No codec fork is
+maintained here. Updating the pin requires another allocation/parser audit.
 
 Encoded input is capped at **128 MiB independently of the issued pixel cap**;
 that encoded storage sits **outside the viewer's RGBA budget**, even for a tiny
-image. Preflight rejects oversized files before codec reads. The reader also
-bounds actual reads/seeks and reports overflow if a file grows; it never hands a
-silently truncated image to the codec. These limits are not a process-RSS bound:
-encoded buffers, parser/transform metadata, thread stacks, the orientation bitset
-and GPU textures are separate. JPEG/PNG codec scratch has a best-effort
-`image::Limits.max_alloc`; WebP metadata has `set_memory_limit`.
+image. Preflight rejects oversized files before codec reads. The reader bounds
+actual reads/seeks and reports overflow when a read crosses the limit; bytes the
+codec does not read are outside that live bound. PNG stops after final image
+data and may never read trailing/appended bytes. No silently truncated image is
+handed to the codec. These limits are not a process-RSS bound: encoded buffers,
+parser/transform metadata, thread stacks, the orientation bitset and GPU textures
+are separate. In particular VP8 partition decoding copies encoded data into
+partition buffers and temporarily holds both the remaining input Vec and padded
+four-byte chunks (`image-webp` 0.2.4 `vp8.rs:1031-1052`). PNG's backend receives
+`image::Limits.max_alloc` as a best-effort scratch limit. JPEG does not use
+`max_alloc` for scratch; its lane output cap remains enforced. WebP metadata has
+`set_memory_limit`, which does not bound every codec allocation.
 
 Admission, decoder, answer and wake panics are caught outside the state lock.
 Unused callbacks and retired results are disposed inside separate panic boundaries
@@ -295,7 +307,7 @@ Every admitted operation ends as follows (offline tests use gates, no sleeps):
 Lane tests gate inside worker admission, completion and running decode, prove
 drop-before-release and every close boundary, exercise 1,000 refused replacements,
 and decode JPEG files with all eight EXIF orientations. Real WebP fixtures check
-literal peak thresholds and the reservation at pixel admission; over-cap attempts
+conservative admission thresholds and the reservation at pixel admission; over-cap attempts
 must reach no pixel allocation. The public preflight test observes zero codec reads,
 and the growing-input gate checks the codec stage after format detection. They do not claim engine deadline,
 network, UI or real-service validation.

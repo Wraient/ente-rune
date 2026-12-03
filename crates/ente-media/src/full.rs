@@ -321,19 +321,22 @@ impl FullDecodeLane {
             bytes: bytes.min(MAX_FULL_BYTES),
         });
         if let Some(LaneEffect::Refuse(why)) = effects.first() {
+            let _ = isolate(|| drop(answer));
+            let _ = isolate(|| drop(allowed));
             return Err(*why);
         }
-        if self
-            .sender
-            .try_send(Work {
-                ticket,
-                source,
-                bytes: bytes.min(MAX_FULL_BYTES),
-                answer,
-                allowed,
-            })
-            .is_err()
-        {
+        if let Err(refused) = self.sender.try_send(Work {
+            ticket,
+            source,
+            bytes: bytes.min(MAX_FULL_BYTES),
+            answer,
+            allowed,
+        }) {
+            let job = match refused {
+                mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job) => job,
+            };
+            let _ = isolate(|| drop(job.answer));
+            let _ = isolate(|| drop(job.allowed));
             self.shared.transition(LaneEvent::Close);
             self.shared.release(ticket);
             return Err(FullBusy::Closed);
@@ -364,3 +367,7 @@ mod codec_tests;
 #[cfg(test)]
 #[path = "full_review_tests.rs"]
 mod review_tests;
+
+#[cfg(test)]
+#[path = "full_webp_tests.rs"]
+mod webp_tests;

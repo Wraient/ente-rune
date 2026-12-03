@@ -51,10 +51,14 @@ lane; a timed-out non-cancelable worker stays Wedged until it exits, with its
 bytes reserved. The Electron viewer has no matching bounded native decode lane.
 See `docs/design/viewer.md` and #31/#40 for limits and the process-restart caveat.
 
-S4 WebP resource accounting follows pinned `image-webp =0.2.4`: opaque lossless
-reserves output+codec RGBA, lossy reserves padded YUV, and ALPH reserves raw or
-compressed-alpha pixel planes. Static images are accepted only if that peak fits
-the issued cap; animated WebP is rejected before canvas/frame allocation. This
-can refuse a WebP whose final RGBA alone fits, an intentional bounded-memory
-difference from the Electron viewer. Encoded input's independent 128 MiB cap is
-outside the viewer RGBA budget; this is not a process-RSS guarantee.
+S4 WebP resource accounting follows pinned `image-webp =0.2.4`'s own parsed
+state. Static admission rejects both flagged animation and any parsed ANMF frame,
+including hidden animation chunks with a clear VP8X flag. Opaque lossless reserves
+8N, opaque lossy 4N+Y, and every alpha image conservatively reserves 9N+Y; this
+intentionally refuses some raw/lossless-alpha images whose true peak could fit.
+VP8 dimensions are checked before its YUV allocation. Encoded snapshots and codec
+encoded partition copies sit outside that pixel budget (viewer design explains).
+The upstream simple-VP8L max-axis header bug reports 16,384 as zero; these valid
+images currently receive a typed malformed error. An upstream issue draft is in
+PR #42; no codec fork is carried. Existing Ente reference and revision above
+remain the native-resolution/EXIF parity evidence.

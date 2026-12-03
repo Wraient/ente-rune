@@ -219,3 +219,9 @@ line in the same PR that fixes it: the list only grows from real escapes.
     receiver before releasing capacity, await the post-release wake before
     asserting terminal lane state. Pin shutdown ordering with the real worker,
     not the answer channel alone. *(#42 Linux CI race)*
+
+59. **One parser owns admission.** Derive codec reservations from its parsed
+    state, not a parallel scanner. Reject hidden frame chunks, share the exact
+    RIFF boundary, and use conservative API-visible bounds when codec details
+    are private. Pin decoys, mismatched canvas/frame sizes and upstream rejection
+    reasons independently; do not let another error satisfy a guard test. *(#42)*
