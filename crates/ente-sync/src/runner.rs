@@ -456,13 +456,22 @@ impl Runner {
                 // panic or error there leaves the replica ownerless while the credential is
                 // already durable. Claim it again here, before sync starts: the call is
                 // idempotent (a matching owner only re-enters its cache), and the replica was
-                // cleared before the vault save, so no other owner's data can survive it.
+                // cleared before the vault save, so no other owner's data can survive it. It
+                // can clear the replica and walk the cache, so it runs on the blocking pool.
                 // On failure still publish `SignedIn`: the credential is saved, the cache
                 // writes miss exactly as they would without the claim, and the next start
                 // wipes the ownerless replica (as it already does) and resyncs. Refusing
                 // would strand a durable credential behind a restart instead.
                 let owner = replica_owner(&self.config.endpoint, user_id);
-                if let Err(e) = claim_replica(&self.store, &self.config.cache_dir, &owner) {
+                let claim = {
+                    let store = self.store.clone();
+                    let cache = self.config.cache_dir.clone();
+                    match tokio::task::spawn_blocking(move || claim_replica(&store, &cache, &owner)).await {
+                        Ok(claimed) => claimed,
+                        Err(e) => Err(anyhow::anyhow!("replica claim task failed: {e}")),
+                    }
+                };
+                if let Err(e) = claim {
                     self.events.error(Operation::RecordReplicaOwner, e);
                 }
                 self.apply(EngineEvent::SignedIn(client)).await;
