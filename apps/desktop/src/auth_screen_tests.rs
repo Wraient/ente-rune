@@ -157,6 +157,23 @@ fn empty_submit_then_typing_clears_required() {
 }
 
 #[test]
+fn back_from_code_scene_keeps_the_typed_email_visible() {
+    // The code scenes seed the email editor with the address typed before
+    // submit, so an interactive `Back` (Esc) shows the address instead of a
+    // blank field.
+    let mut rt = headless_scene_rt("auth-code");
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(2.0 / 60.0);
+    rt.frame(3.0 / 60.0);
+    match rt.state.auth.auth() {
+        ente_feature_auth::AuthState::Email(field) => assert_eq!(field.text, "user@example.com"),
+        other => panic!("Esc on the code screen must return to Email, got {other:?}"),
+    }
+    assert_eq!(rt.state.auth.email_edit().text, "user@example.com");
+    assert!(texts(&rt).iter().any(|t| t == "user@example.com"), "{:?}", texts(&rt));
+}
+
+#[test]
 fn incomplete_submit_then_digit_clears_required() {
     // Submitting the empty code shows `Required`; typing one digit through
     // the production key path clears it without submitting.
