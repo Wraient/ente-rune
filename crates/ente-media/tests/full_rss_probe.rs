@@ -130,6 +130,12 @@ fn reservation_covers_measured_rss_peak_at_cap_boundary() {
             None => panic!("{name}: encoded size missing"),
         };
         println!("{name}: reserved={cap}, encoded={encoded}, RSS high-water increase={delta}");
+        // The measurement must observe the real peak: a broken HWM parser
+        // reads zeros and would pass the upper bound vacuously.
+        assert!(
+            delta > cap / 2,
+            "{name}: RSS increase {delta} is far below reservation {cap}; the measurement is broken"
+        );
         assert!(
             delta <= cap + encoded + SLACK,
             "{name}: RSS increase {delta} exceeds reservation {cap} + encoded {encoded} + slack {SLACK}"
