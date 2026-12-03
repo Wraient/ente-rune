@@ -74,9 +74,8 @@ engine owns a fresh generation; result draining filters old results while retain
 the current worker's explicit refusal of an incorrectly tagged request.
 
 Legacy logout wins over a committing or committed login: it waits for an entered
-save, takes the committed client for revocation, and detaches its publication slot;
-emits `Superseded`, and clears credentials
-only when `mark_signed_out` succeeds. A late supervisor cannot publish a signed-in
+save, takes the committed client for revocation, detaches its publication slot,
+emits `Superseded`, and clears credentials only when `mark_signed_out` succeeds. A late supervisor cannot publish a signed-in
 session after logout. If recording the sign-out fails, logout still emits
 `Superseded` for the displaced attempt but removes nothing: it reports the
 `Logout` error, enters `SignOutFailed`, and the caller must retry `Logout`.

@@ -12,6 +12,17 @@ it. Resolved by deleting the worker's post-save bookkeeping and the fence comple
 wipes the replica, and `Runner::auth_finished` (the publish point, before `StartSync`) is the only
 writer of the replica owner and owner cache. No change pending.
 
+## The login owner pass waits at the publish point (#47)
+
+A local CodeRabbit review flagged that `auth_finished` awaits the owner pass, so queued commands
+(including logout) are not dispatched while it runs. Accepted by design: publishing `SignedIn`
+before the owner write is the bug this PR fixes. After `save`'s `clear_local`, the pass is one
+`INSERT OR REPLACE` for the owner row plus `enter_owner_cache` over a cache that holds only the lock
+file (one `read_dir`, one `create_dir_all`, chmod); it never runs `clear_local`/`compact` (it
+deliberately does not use `claim_replica`). The same disk just did the wipe and the vault save, and
+the previous design made logout wait for this same bookkeeping through the fence signal. Deferring
+publication behind a new wake is a separate change.
+
 ## `LoginView::new` keeps empty buffers by contract (#44)
 
 A local CodeRabbit review suggested initializing the email editor from the supplied auth state in

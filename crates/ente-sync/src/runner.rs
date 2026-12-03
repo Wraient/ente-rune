@@ -459,7 +459,7 @@ impl Runner {
                 // `save` wiped the replica, nothing else runs before this pass, and sync
                 // starts only after `apply` below. A worker panic after the save therefore
                 // cannot publish a session whose cache writes all fail. Runs on the
-                // blocking pool (it can clear and walk the cache), and is not
+                // blocking pool (it writes SQLite and the cache), and is not
                 // `claim_replica`: the just-wiped owner is `None`, which that helper would
                 // treat as foreign and clear/compact (VACUUM) again on every login. On
                 // failure report and still publish: the credential is saved; the next
