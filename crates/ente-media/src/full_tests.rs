@@ -299,11 +299,17 @@ fn shutdown_during_decode_keeps_worker_owned_until_exit_and_drops_answer() {
     let (entered, during) = mpsc::channel();
     let (release, blocked) = mpsc::channel();
     let release = Release(release);
-    let lane = FullDecodeLane::with_decoder(Arc::new(|| {}), move |_, _| {
-        entered.send(()).unwrap();
-        blocked.recv_timeout(WATCHDOG).unwrap();
-        Ok(pixels())
-    })
+    let (wake, released) = mpsc::channel();
+    let lane = FullDecodeLane::with_decoder(
+        Arc::new(move || {
+            let _ = wake.send(());
+        }),
+        move |_, _| {
+            entered.send(()).unwrap();
+            blocked.recv_timeout(WATCHDOG).unwrap();
+            Ok(pixels())
+        },
+    )
     .unwrap();
     let shared = lane.shared.clone();
     let (done, result) = answer();
@@ -322,6 +328,10 @@ fn shutdown_during_decode_keeps_worker_owned_until_exit_and_drops_answer() {
         result.recv_timeout(WATCHDOG),
         Err(mpsc::RecvTimeoutError::Disconnected)
     ));
+    // Discarding the answer disconnects its receiver BEFORE releasing the permit.
+    // The production wake runs after the Release transition, so it is the barrier
+    // for asserting Closed; channel disconnect alone cannot establish that.
+    released.recv_timeout(WATCHDOG).unwrap();
     assert_eq!(*shared.state.lock().unwrap(), LaneState::Closed);
 }
 

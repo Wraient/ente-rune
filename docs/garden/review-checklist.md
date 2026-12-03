@@ -214,3 +214,8 @@ line in the same PR that fixes it: the list only grows from real escapes.
     disconnect, not merely time out. Signal a race checkpoint only after the
     participant observes the intended contention/phase, not before its call.
     *(#42 local follow-up review)*
+
+58. **Disconnect is not worker release.** If callback disposal disconnects a
+    receiver before releasing capacity, await the post-release wake before
+    asserting terminal lane state. Pin shutdown ordering with the real worker,
+    not the answer channel alone. *(#42 Linux CI race)*
