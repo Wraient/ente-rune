@@ -299,7 +299,6 @@ impl Drop for FullDecodeLane {
 /// at 82415ed loads original image content, retaining its native dimensions.
 /// Codec scratch memory is separately limited by image's `max_alloc` (best effort).
 pub fn decode_full(source: &FullSource, max_bytes: usize) -> Result<Rgba, FullError> {
-    use image::ImageDecoder;
     let cap = max_bytes.min(MAX_FULL_BYTES);
     let path = match source {
         FullSource::Path(path) => path,
@@ -320,9 +319,60 @@ pub fn decode_full(source: &FullSource, max_bytes: usize) -> Result<Rgba, FullEr
     if input.metadata().map_err(malformed)?.len() > MAX_FULL_BYTES as u64 {
         return Err(DecodeError::TooLarge.into());
     }
+    decode_input(input, cap, MAX_FULL_BYTES as u64)
+}
+
+/// Enforces the cap on actual reads/seeks too: a file can grow after metadata.
+struct CappedInput<R> {
+    inner: R,
+    limit: u64,
+}
+impl<R: std::io::Read + std::io::Seek> std::io::Read for CappedInput<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let position = self.inner.stream_position()?;
+        if position > self.limit {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        let remaining = self.limit.saturating_sub(position);
+        if remaining == 0 {
+            let mut probe = [0];
+            if self.inner.read(&mut probe)? == 0 {
+                return Ok(0);
+            }
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        let length = buffer.len().min(remaining as usize);
+        self.inner.read(&mut buffer[..length])
+    }
+}
+impl<R: std::io::Seek> std::io::Seek for CappedInput<R> {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        let position = self.inner.seek(position)?;
+        if position > self.limit {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(position)
+    }
+}
+fn io_error(error: std::io::Error) -> FullError {
+    if error.kind() == std::io::ErrorKind::FileTooLarge {
+        DecodeError::TooLarge.into()
+    } else {
+        FullError::Io(error)
+    }
+}
+fn decode_input(input: impl std::io::Read + std::io::Seek, cap: usize, encoded_limit: u64) -> Result<Rgba, FullError> {
+    use image::ImageDecoder;
+    let input = CappedInput {
+        inner: input,
+        limit: encoded_limit,
+    };
     let mut reader = image::ImageReader::new(std::io::BufReader::new(input))
         .with_guessed_format()
-        .map_err(malformed)?;
+        .map_err(io_error)?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(cap as u64);
     reader.limits(limits);
@@ -433,7 +483,7 @@ fn orient(mut rgba: Rgba, orientation: image::metadata::Orientation) -> Rgba {
 
 fn image_error(error: image::ImageError) -> FullError {
     match error {
-        image::ImageError::IoError(error) if error.kind() != std::io::ErrorKind::UnexpectedEof => FullError::Io(error),
+        image::ImageError::IoError(error) if error.kind() != std::io::ErrorKind::UnexpectedEof => io_error(error),
         image::ImageError::Limits(_) => DecodeError::TooLarge.into(),
         other => DecodeError::Malformed(other.to_string()).into(),
     }

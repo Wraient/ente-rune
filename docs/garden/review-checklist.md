@@ -191,3 +191,8 @@ line in the same PR that fixes it: the list only grows from real escapes.
     explicit notifications, not a delayed release. An ended consumer generation may
     discard replies only with documented startup reconciliation and tests on both
     sides of durable commit entry. *(#32)*
+
+54. **Preflight sizes are not live bounds.** Does an input-size check only inspect
+    metadata while a codec can read a growing file afterward? Bound actual reads
+    and seeks, detect overflow without silently truncating, and gate a test during
+    the real codec read. *(S4 full-image lane local review)*

@@ -181,6 +181,23 @@ fn permit_covers_handoff_and_old_retirement_never_releases_a_new_image() {
     );
     drop(image);
     assert_eq!(lane.state(), LaneState::Ready);
+    let next = FullTicket {
+        generation: 2,
+        ..ticket(1)
+    };
+    let (done, result) = answer();
+    lane.submit(next, source(), 16, done, Box::new(|| true)).unwrap();
+    let image = result.recv_timeout(WATCHDOG).unwrap().unwrap();
+    lane.retire(ticket(1));
+    lane.shared.release(ticket(1));
+    assert_eq!(
+        lane.state(),
+        LaneState::Handoff {
+            ticket: next,
+            bytes: 16
+        }
+    );
+    drop(image);
 }
 
 #[test]
@@ -227,12 +244,15 @@ fn retire_during_worker_admission_discards_queued_job_without_allocating() {
 fn expired_admission_never_calls_decoder_and_clamps_the_issued_reservation() {
     let calls = Arc::new(AtomicUsize::new(0));
     let c = calls.clone();
+    let issued = Arc::new(AtomicUsize::new(0));
+    let cap = issued.clone();
     let (wake, released) = mpsc::channel();
     let lane = FullDecodeLane::with_decoder(
         Arc::new(move || {
             let _ = wake.send(());
         }),
-        move |_, _| {
+        move |_, bytes| {
+            cap.store(bytes, Ordering::SeqCst);
             c.fetch_add(1, Ordering::SeqCst);
             Ok(pixels())
         },
@@ -256,6 +276,7 @@ fn expired_admission_never_calls_decoder_and_clamps_the_issued_reservation() {
             bytes: 134_217_728
         }
     );
+    assert_eq!(issued.load(Ordering::SeqCst), 134_217_728);
     drop(image);
 }
 
@@ -311,12 +332,12 @@ fn shutdown_during_decode_keeps_worker_owned_until_exit_and_drops_answer() {
         }
     );
     release.0.send(()).unwrap();
-    assert!(
-        result.recv_timeout(WATCHDOG).is_err(),
-        "closed consumers receive no late pixels"
-    );
+    assert!(matches!(
+        result.recv_timeout(WATCHDOG),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert_eq!(*shared.state.lock().unwrap(), LaneState::Closed);
 }
-
 #[test]
 fn full_codec_outputs_native_rgba_without_crop_or_upscale_for_supported_formats() {
     let dir = tempfile::tempdir().unwrap();
@@ -418,6 +439,85 @@ fn oversized_encoded_file_is_refused_before_jpeg_reads_it_into_memory() {
     file.set_len(134_217_729).unwrap(); // sparse; the test never reads/allocates it
     assert!(matches!(
         decode_full(&FullSource::Path(path), 128),
+        Err(FullError::Decode(DecodeError::TooLarge))
+    ));
+}
+
+#[test]
+fn codec_reads_exif_orientation_from_the_file_and_rotates_native_pixels() {
+    use image::ImageEncoder;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rotated.png");
+    let original = image::RgbImage::from_fn(2, 3, |x, y| image::Rgb([(y * 2 + x + 1) as u8, 0, 0]));
+    // Little-endian TIFF IFD: one SHORT orientation entry, value 6 (90° CW).
+    let exif = vec![
+        b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let mut encoded = vec![];
+    let mut encoder = image::codecs::png::PngEncoder::new(&mut encoded);
+    encoder.set_exif_metadata(exif).unwrap();
+    encoder
+        .write_image(original.as_raw(), 2, 3, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    std::fs::write(&path, encoded).unwrap();
+    let rgba = decode_full(&FullSource::Path(path), 24).unwrap();
+    assert_eq!((rgba.width, rgba.height), (3, 2));
+    assert_eq!(
+        rgba.pixels.chunks_exact(4).map(|p| p[0]).collect::<Vec<_>>(),
+        [5, 3, 1, 6, 4, 2]
+    );
+}
+
+#[test]
+fn input_growing_during_codec_read_is_rejected_without_truncation() {
+    use std::io::{Read, Seek};
+    struct Growing {
+        bytes: std::io::Cursor<Vec<u8>>,
+        entered: mpsc::Sender<()>,
+        release: Option<mpsc::Receiver<()>>,
+    }
+    impl Read for Growing {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(release) = self.release.take() {
+                self.entered.send(()).unwrap();
+                release.recv_timeout(WATCHDOG).unwrap();
+                self.bytes.get_mut().extend_from_slice(&[0; 100]);
+            }
+            self.bytes.read(buffer)
+        }
+    }
+    impl Seek for Growing {
+        fn seek(&mut self, p: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.bytes.seek(p)
+        }
+    }
+    let mut encoded = std::io::Cursor::new(vec![]);
+    image::DynamicImage::new_rgb8(1, 1)
+        .write_to(&mut encoded, image::ImageFormat::Jpeg)
+        .unwrap();
+    let limit = encoded.get_ref().len() as u64;
+    encoded.set_position(0);
+    let (entered, during) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let release = Release(release);
+    let worker = std::thread::Builder::new()
+        .name("growing-codec-input".into())
+        .spawn(move || {
+            decode_input(
+                Growing {
+                    bytes: encoded,
+                    entered,
+                    release: Some(blocked),
+                },
+                128,
+                limit,
+            )
+        })
+        .unwrap();
+    during.recv_timeout(WATCHDOG).unwrap();
+    release.0.send(()).unwrap();
+    assert!(matches!(
+        worker.join().unwrap(),
         Err(FullError::Decode(DecodeError::TooLarge))
     ));
 }
