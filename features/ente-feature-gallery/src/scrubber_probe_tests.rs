@@ -107,16 +107,30 @@ fn dragging_the_thumb_scrolls_in_proportion_and_stops_at_the_ends() {
 
 #[test]
 fn press_anchor_matches_the_drawn_thumb_for_fractional_and_overscrolled_offsets() {
+    // CodeRabbit r4775770401: a fractional maximum (offset=max=0.5, height=560) draws
+    // the centre at 536 but the raw `offset / max.max(1) * track` anchor stored only
+    // 256 track points, so the first Move jumped. The anchor must equal the drawn
+    // centre's travel along the track.
     assert_eq!(thumb_centre(0.5, 0.5, 560.0), 536.0);
     assert_eq!(press_anchor(0.5, 0.5, 560.0), thumb_centre(0.5, 0.5, 560.0) - INSET);
+    // The official `position()` clamps the scroll offset (DateScrubber.tsx:39-41) but
+    // the anchor used it raw, so a rubber-banded negative offset at press stored a
+    // negative anchor: the first points of travel only climbed back to zero and the
+    // thumb sat still. The anchor clamps exactly like the draw.
     assert_eq!(thumb_centre(-30.0, 9_000.0, 587.0), INSET);
     assert_eq!(press_anchor(-30.0, 9_000.0, 587.0), 0.0);
+    // Ordinary offsets are untouched: the anchor is the travel along the track.
     assert_eq!(press_anchor(12_500.0, 25_000.0, 587.0), 269.5);
     assert_eq!(press_anchor(0.0, 25_000.0, 587.0), 0.0);
     assert_eq!(press_anchor(25_000.0, 25_000.0, 587.0), 539.0);
+    // A 1-pt move from an overscrolled press moves the thumb at once through the real
+    // Move mapping, instead of dying inside the clamp.
     let (max, height) = (9_000.0, 587.0);
     let request = dragged_offset(0.0, press_anchor(-30.0, max, height) + 1.0, max, height);
-    assert!(request > 0.0, "1-pt move still moves: {request}");
+    assert!(
+        request > 0.0,
+        "1-pt move from an overscrolled press still clamps to 0: {request}"
+    );
 }
 
 #[test]

@@ -47,7 +47,7 @@ for theme in dark light; do
   # Time-based 250 ms opacity tweens need real dt before the snap; the frames before
   # `--at` advance the clock (tooling/headless/frame.rs), so 0.4 s lands the fade.
   snap "gallery-scrubber-hover-$theme" --scene gallery-scrubber-hover --theme "$theme" --at 0.4
+  snap "gallery-scrubber-focus-$theme" --scene gallery-scrubber-focus --theme "$theme" --at 0.4
 done
-snap gallery-scrubber-focus --scene gallery-scrubber-focus --at 0.4
 snap albums --scene albums
 snap gallery-empty --scene gallery-empty

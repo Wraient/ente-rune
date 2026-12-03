@@ -6,9 +6,10 @@
 //! Months and tick placement come from `timeline.rs` (timeline.ts at the same rev).
 //!
 //! Rune owns the drag gesture in `Drag::data`, which carries the press-anchored thumb
-//! position across its phases. At Down the thumb centre's place along the track is stored
-//! (the same clamped mapping `thumb_centre` draws with, via `press_anchor`); every Move
-//! re-maps `anchor + total travel` through the live max/height, so coalesced moves in one
+//! position across its phases. At Down the thumb's drawn place along the track is stored
+//! (read back from the `thumb_y` live, so the anchor always equals the displayed thumb
+//! centre's place on the track, clamped like the draw); every Move re-maps
+//! `anchor + total travel` through the live max/height, so coalesced moves in one
 //! frame share one anchor instead of racing on a stale live offset, overshoot stays
 //! clamped until the pointer re-enters the track, and a resize mid-drag is absorbed by
 //! the fresh geometry. The explicit thumb and focus machines consume overflow, pointer,
@@ -36,7 +37,7 @@ use rune::{Key, Live, ScrollPos};
 
 use crate::layout::Row;
 use crate::machine::LayoutState;
-use crate::timeline::{Marker, MonthMark, adjacent_month_offset, build_months, month_for_row, timeline_markers};
+use crate::timeline::{Marker, MonthMark, build_months, month_for_row, timeline_markers};
 use crate::view::VIEWPORT;
 
 /// The scrubber strip along the list's right edge.
@@ -222,10 +223,38 @@ fn opacities(look: ThumbLook) -> (f32, f32) {
 }
 
 /// A scene's armed hover/focus preview, applied once the months are laid out.
-#[derive(Clone, Copy, Debug)]
-struct ArmedPreview {
-    focused: bool,
-    hover_frac: Option<f32>,
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Arm {
+    None,
+    /// A hover preview at this fraction of the track.
+    Hover(f32),
+    /// A keyboard-focus preview (plus a real focus request for the slider).
+    Focus,
+}
+
+/// A pending real keyboard-focus request for the slider (focus scene), consumed by the
+/// gallery poll. Explicit so a set flag can only ever mean "focus now".
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FocusRequest {
+    Idle,
+    Requested,
+}
+
+/// What the pointer previews on the strip: nothing, a rail point by track fraction, or a
+/// year button's own month (which can differ from the row's first month on packed date
+/// rows). One enum instead of a `bool`/`Option` combination, so an illegal combination
+/// (e.g. a year without its fraction) cannot be represented.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hover {
+    None,
+    /// Pointer on the rail: this fraction along the track, 0 at the top and 1 at the bottom.
+    Rail(f32),
+    /// Pointer on (or keyboard focus moved to) a year button: that button's own month.
+    Year {
+        year: i32,
+        month: u8,
+        frac: f32,
+    },
 }
 
 /// What the overlays draw from, updated as the list scrolls.
@@ -237,8 +266,8 @@ pub struct ScrollLive {
     pub(crate) height: Live<f32>,
     thumb: Rc<Cell<ThumbState>>,
     focus: Rc<Cell<FocusState>>,
-    /// The hovered point's place along the track, 0 at the top and 1 at the bottom.
-    hover: Rc<Cell<Option<f32>>>,
+    /// What the pointer previews on the strip (see [`Hover`]).
+    hover: Rc<Cell<Hover>>,
     months: Rc<RefCell<Vec<MonthMark>>>,
     markers: Rc<RefCell<Vec<Marker>>>,
     /// `virtual_rows` keys for every laid-out row, for row-key seeks.
@@ -260,14 +289,11 @@ pub struct ScrollLive {
     /// so moves that stay inside one month publish positions through lives only.
     built_label: Rc<RefCell<String>>,
     pub(crate) back_to_top: Live<f32>,
-    armed: Rc<Cell<Option<ArmedPreview>>>,
-    focus_pending: Rc<Cell<bool>>,
+    armed: Rc<Cell<Arm>>,
+    focus_request: Rc<Cell<FocusRequest>>,
     last_version: Rc<Cell<u64>>,
     last_height_bits: Rc<Cell<u32>>,
     scan_count: Rc<Cell<usize>>,
-    /// A year button's month previewed by hover/focus: the button's own month, even when
-    /// several months share its row (packed date rows). Cleared with the hover.
-    hover_month: Rc<Cell<Option<(i32, u8)>>>,
 }
 
 impl Default for ScrollLive {
@@ -277,7 +303,7 @@ impl Default for ScrollLive {
             height: Live::new(0.0),
             thumb: Rc::new(Cell::new(ThumbState::Hidden(InteractionState::Resting))),
             focus: Rc::new(Cell::new(FocusState::Blurred)),
-            hover: Rc::new(Cell::new(None)),
+            hover: Rc::new(Cell::new(Hover::None)),
             months: Rc::new(RefCell::new(Vec::new())),
             markers: Rc::new(RefCell::new(Vec::new())),
             row_keys: Rc::new(RefCell::new(Vec::new())),
@@ -298,12 +324,11 @@ impl Default for ScrollLive {
             pill_y: Live::new([0.0; 2]),
             built_label: Rc::new(RefCell::new(String::new())),
             back_to_top: Live::new(0.0),
-            armed: Rc::new(Cell::new(None)),
-            focus_pending: Rc::new(Cell::new(false)),
+            armed: Rc::new(Cell::new(Arm::None)),
+            focus_request: Rc::new(Cell::new(FocusRequest::Idle)),
             last_version: Rc::new(Cell::new(u64::MAX)),
             last_height_bits: Rc::new(Cell::new(0)),
             scan_count: Rc::new(Cell::new(0)),
-            hover_month: Rc::new(Cell::new(None)),
         }
     }
 }
@@ -349,8 +374,7 @@ impl ScrollLive {
     pub(crate) fn set_hover_frac(&self, frac: f32) {
         // The pointer returned to the rail: drop any year-button preview so the row
         // mapping takes over (a packed row's first month, not the button's month).
-        self.hover_month.set(None);
-        self.hover.set(Some(frac.clamp(0.0, 1.0)));
+        self.hover.set(Hover::Rail(frac.clamp(0.0, 1.0)));
     }
 
     /// Hovering or focusing a year button previews that button's own month, even when
@@ -358,15 +382,15 @@ impl ScrollLive {
     /// resolve to the row's first month (e.g. January 2026 for a shared row also
     /// introducing December 2025).
     pub(crate) fn set_hover_marker(&self, year: i32, month: u8, frac: f32) {
-        // Set the fraction first: set_hover_frac drops any previous year preview, then
-        // record this button's own month on top of it.
-        self.set_hover_frac(frac);
-        self.hover_month.set(Some((year, month)));
+        self.hover.set(Hover::Year {
+            year,
+            month,
+            frac: frac.clamp(0.0, 1.0),
+        });
     }
 
     pub(crate) fn clear_hover(&self) {
-        self.hover.set(None);
-        self.hover_month.set(None);
+        self.hover.set(Hover::None);
     }
 
     /// The viewport's presented rows, for the row-based pill.
@@ -376,7 +400,7 @@ impl ScrollLive {
 
     /// A pending real keyboard focus request (focus scene), consumed by the gallery poll.
     pub(crate) fn take_focus_request(&self) -> bool {
-        self.focus_pending.replace(false)
+        matches!(self.focus_request.replace(FocusRequest::Idle), FocusRequest::Requested)
     }
 
     pub(crate) fn is_dragging(&self) -> bool {
@@ -401,10 +425,11 @@ impl ScrollLive {
         let max = max.max(0.0);
         if self.is_dragging() {
             Some(offset.clamp(0.0, max))
-        } else if let Some(frac) = self.hover.get() {
-            Some((frac * max).clamp(0.0, max))
         } else {
-            Some(offset.clamp(0.0, max))
+            match self.hover.get() {
+                Hover::Rail(frac) | Hover::Year { frac, .. } => Some((frac * max).clamp(0.0, max)),
+                Hover::None => Some(offset.clamp(0.0, max)),
+            }
         }
     }
 
@@ -428,13 +453,13 @@ impl ScrollLive {
             let start = self.visible.borrow().as_ref().map(|r| r.start)?;
             return month_for_row(&months, start).cloned();
         }
-        if let Some((year, month)) = self.hover_month.get()
+        if let Hover::Year { year, month, .. } = self.hover.get()
             && let Some(found) = months.iter().find(|m| m.year == year && m.month == month)
         {
             return Some(found.clone());
         }
         let total = self.total_rows.get().max(1) as f32;
-        if let Some(frac) = self.hover.get() {
+        if let Hover::Rail(frac) = self.hover.get() {
             // `round` inverts `row / total` exactly; `floor` can slip one row down when
             // the `f32` product lands a hair under the integer (e.g. 28.999998).
             let row = (frac * total).round() as usize;
@@ -483,8 +508,31 @@ impl ScrollLive {
         let [offset, max] = self.at.get();
         let height = self.height.get();
         let track = (height - 2.0 * INSET).max(1.0);
-        self.thumb_y
-            .set([0.0, thumb_centre(offset, max, height) - THUMB.1 / 2.0 - GRIP.1]);
+        // The thumb lives in the same row-fraction space as the ticks: the presented
+        // first row over the total rows. Offset fractions drift from tick fractions by
+        // 10-15 px because Rune estimates every unmeasured row with one height; row
+        // fractions put the thumb exactly on its tick after a seek. While dragging the
+        // thumb tracks the live scroll instead (offset space), so the pointer never
+        // slips off it; the Down anchor is read back from the drawn position, so the
+        // hand-off between the two spaces moves nothing. Falls back to the offset
+        // mapping only before the first visible range arrives.
+        let thumb_frac = if self.is_dragging() {
+            None
+        } else {
+            match self.visible.borrow().as_ref() {
+                Some(range) if self.total_rows.get() > 0 => Some(range.start as f32 / self.total_rows.get() as f32),
+                _ => None,
+            }
+        };
+        match thumb_frac {
+            Some(frac) => {
+                self.thumb_y.set([0.0, INSET + frac * track - THUMB.1 / 2.0 - GRIP.1]);
+            }
+            None => {
+                self.thumb_y
+                    .set([0.0, thumb_centre(offset, max, height) - THUMB.1 / 2.0 - GRIP.1]);
+            }
+        }
         let clamped = offset.clamp(0.0, max.max(0.0));
         self.seek_frac.set(if max > 0.0 { clamped / max * 100.0 } else { 0.0 });
         let markers = self.markers.borrow();
@@ -538,7 +586,7 @@ impl ScrollLive {
             timeline_markers(&months, total_rows, track, max_exact)
         };
         let mut keys = Vec::with_capacity(total_rows);
-        for (i, row) in layout.rows.iter().enumerate() {
+        for row in &layout.rows {
             let key = match row {
                 Row::Title => "title".to_owned(),
                 Row::Dates(cells) => {
@@ -550,7 +598,6 @@ impl ScrollLive {
                     format!("t{id}")
                 }
             };
-            let _ = i;
             keys.push(key);
         }
         self.scan_count.set(self.scan_count.get().wrapping_add(1));
@@ -572,26 +619,34 @@ impl ScrollLive {
             // Timeline or height changed: the hovered point no longer maps to the same month.
             self.clear_hover();
         }
-        let armed = self.armed.take();
-        if let Some(armed) = armed {
-            if armed.focused {
+        match self.armed.replace(Arm::None) {
+            Arm::None => {}
+            Arm::Focus => {
                 // Focus scenes request real keyboard focus; the focus event makes the
                 // scrubber active. The thumb stays resting until it arrives.
-                self.focus_pending.set(true);
-            } else if let Some(frac) = armed.hover_frac {
+                self.focus_request.set(FocusRequest::Requested);
+            }
+            Arm::Hover(frac) => {
                 // Scenes enter hover through the transition so the active thumb and tick
                 // opacity targets publish like a real pointer entry (the view tweens them).
                 self.transition(ThumbEvent::Pointer(PointerState::Inside));
-                self.hover.set(Some(frac.clamp(0.0, 1.0)));
+                self.hover.set(Hover::Rail(frac.clamp(0.0, 1.0)));
             }
         }
         self.refresh();
     }
 
     /// Keyboard seeking on the focused thumb (DateScrubber.tsx:273-295): arrows move one
-    /// month (`adjacentMonthOffset`), Home and End jump to the ends. Unknown keys are left
-    /// for focus navigation. Seeks go by row key (`Tx::scroll_key_to`), so they land on the
-    /// year's row in the viewport's own space; the Down-at-last-month fallback seeks the end.
+    /// month, Home and End jump to the ends. Unknown keys are left for focus navigation.
+    /// Months step by INDEX in row space: the current month is the viewport's presented
+    /// first row (`month_for_row`), Down seeks the next month's row key and Up the
+    /// previous one via `Tx::scroll_key_to` (the same row-key mechanism as year ticks).
+    /// Months sharing one packed date row are a single stop: like upstream
+    /// `adjacentMonthOffset`/`indexAtOffset`, which group equal offsets, stepping skips to
+    /// the next month on a different row, so every seek visibly moves. Exact content
+    /// offsets are never mixed with Rune's estimated live offset/maximum, which drift by
+    /// tens of thousands of points; Home and End keep their instant offset jumps to the
+    /// ends.
     pub(crate) fn seek_key(&self, key: &Key, tx: &mut rune::Tx) -> bool {
         enum Seek {
             Offset(f32),
@@ -602,32 +657,40 @@ impl ScrollLive {
             if months.is_empty() {
                 return false;
             }
-            let [offset, max] = self.at.get();
-            let max = max.max(0.0);
-            let offsets: Vec<f32> = months.iter().map(|m| m.offset).collect();
+            let current = {
+                let start = self.visible.borrow().as_ref().map(|r| r.start).unwrap_or(0);
+                month_for_row(&months, start)
+                    .and_then(|m| months.iter().position(|x| x == m))
+                    .unwrap_or(0)
+            };
+            let current_row = months.get(current).map(|m| m.row);
+            // Adjacent months on other rows, skipping packed same-row months (a seek to
+            // the current row would not move).
+            let next_on_other_row = months
+                .iter()
+                .enumerate()
+                .skip(current + 1)
+                .find(|(_, m)| Some(m.row) != current_row)
+                .map(|(_, m)| m);
+            let prev_on_other_row = months
+                .iter()
+                .enumerate()
+                .take(current)
+                .rev()
+                .find(|(_, m)| Some(m.row) != current_row)
+                .map(|(_, m)| m);
             match key {
                 Key::Home => Some(Seek::Offset(0.0)),
-                Key::End => Some(Seek::Offset(max)),
-                Key::Down | Key::Right => {
-                    match adjacent_month_offset(&offsets, offset.clamp(0.0, max), true, max.floor()) {
-                        Some(found) if found >= max => Some(Seek::Offset(max)),
-                        Some(found) => months
-                            .iter()
-                            .find(|m| m.offset == found)
-                            .and_then(|m| self.month_key(m.row))
-                            .map(Seek::Row),
-                        None => Some(Seek::Offset(max)),
-                    }
-                }
+                Key::End => Some(Seek::Offset(self.at.get()[1].max(0.0))),
+                Key::Down | Key::Right => next_on_other_row
+                    .and_then(|m| self.month_key(m.row))
+                    .map(Seek::Row)
+                    .or_else(|| Some(Seek::Offset(self.at.get()[1].max(0.0)))),
                 Key::Up | Key::Left => {
-                    match adjacent_month_offset(&offsets, offset.clamp(0.0, max), false, max.floor()) {
-                        Some(0.0) => Some(Seek::Offset(0.0)),
-                        Some(found) => months
-                            .iter()
-                            .find(|m| m.offset == found)
-                            .and_then(|m| self.month_key(m.row))
-                            .map(Seek::Row),
-                        None => None,
+                    if current == 0 {
+                        Some(Seek::Offset(0.0))
+                    } else {
+                        prev_on_other_row.and_then(|m| self.month_key(m.row)).map(Seek::Row)
                     }
                 }
                 _ => None,
@@ -649,20 +712,14 @@ impl ScrollLive {
 
     /// Scenes: arm a hover preview at `frac` of the track, applied once months lay out.
     pub fn arm_hover_preview(&self, frac: f32) {
-        self.armed.set(Some(ArmedPreview {
-            focused: false,
-            hover_frac: Some(frac),
-        }));
+        self.armed.set(Arm::Hover(frac));
     }
 
     /// Scenes: arm a real keyboard-focus preview, applied once months lay out. No hover
     /// preview is set, so the pill follows the focused scroll and the focus ring shows.
     pub fn arm_focus_preview(&self) {
-        self.armed.set(Some(ArmedPreview {
-            focused: true,
-            hover_frac: None,
-        }));
-        self.focus_pending.set(true);
+        self.armed.set(Arm::Focus);
+        self.focus_request.set(FocusRequest::Requested);
     }
 
     #[cfg(test)]
@@ -672,7 +729,10 @@ impl ScrollLive {
 
     #[cfg(test)]
     pub(crate) fn hover_for_test(&self) -> Option<f32> {
-        self.hover.get()
+        match self.hover.get() {
+            Hover::None => None,
+            Hover::Rail(frac) | Hover::Year { frac, .. } => Some(frac),
+        }
     }
 
     #[cfg(test)]
@@ -699,7 +759,9 @@ impl ScrollLive {
     }
 }
 
-/// Where the thumb's centre sits for `offset` of `max` in a list `height` tall.
+/// Where the thumb's centre sits for `offset` of `max` in a list `height` tall: the
+/// offset-space mapping the thumb draws with while dragging (it tracks the live scroll
+/// then, so the pointer never slips off it).
 pub(crate) fn thumb_centre(offset: f32, max: f32, height: f32) -> f32 {
     let fraction = if max > 0.0 { (offset / max).clamp(0.0, 1.0) } else { 0.0 };
     INSET + fraction * (height - 2.0 * INSET).max(1.0)
@@ -707,10 +769,12 @@ pub(crate) fn thumb_centre(offset: f32, max: f32, height: f32) -> f32 {
 
 /// The thumb centre's place along the track at the press, in points: the Down anchor the
 /// Move arm re-maps as `anchor + total travel`. This is the same clamped mapping
-/// `thumb_centre` draws with, minus the rail-top inset, so the anchor always equals the
-/// displayed thumb centre's place on the track: a fractional maximum or a rubber-banded
-/// (negative) offset at press draws the thumb clamped, and the anchor matches it instead
-/// of storing raw `offset / max.max(1) * track` below zero or mid-track.
+/// `thumb_centre` draws with while dragging, minus the rail-top inset. The Down handler
+/// transitions to `Dragging` (which redraws the thumb in offset space) before reading
+/// it, so the anchor always equals the displayed thumb centre's place on the track: a
+/// fractional maximum or a rubber-banded (negative) offset at press draws the thumb
+/// clamped, and the anchor matches it instead of storing raw `offset / max.max(1) * track`
+/// below zero or mid-track.
 pub(crate) fn press_anchor(offset: f32, max: f32, height: f32) -> f32 {
     thumb_centre(offset, max, height) - INSET
 }

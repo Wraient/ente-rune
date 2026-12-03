@@ -78,11 +78,14 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
                 // (`view.rs grid`), so its top stays fixed and window-point travel maps
                 // directly; max/height are re-read live each Move for mid-drag resizes.
                 Phase::Down => {
-                    // The thumb centre's place along the track at the press, in points
-                    // (`press_anchor`: the same clamped mapping the thumb draws with).
-                    d.data = press_anchor(offset, max, height);
+                    // Transition first: the thumb redraws in offset space at the live
+                    // scroll, then the anchor reads back that drawn place
+                    // (`press_anchor`: the same clamped mapping the thumb draws with
+                    // while dragging). Reading after the transition keeps press and
+                    // thumb together with no first-move jump.
                     dragged.transition(ThumbEvent::Grab);
                     dragged.refresh();
+                    d.data = press_anchor(offset, max, height);
                 }
                 Phase::Move => {
                     let request = dragged_offset(0.0, d.data + d.dy, max, height);
