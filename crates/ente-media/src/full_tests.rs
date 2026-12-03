@@ -85,7 +85,10 @@ fn hung_worker_retains_reservation_and_refuses_1000_replacements_until_exit() {
     release.0.send(()).unwrap();
     released.recv_timeout(WATCHDOG).unwrap();
     assert_eq!(lane.state(), LaneState::Ready);
-    assert!(result.recv_timeout(WATCHDOG).is_err(), "late pixels were discarded");
+    assert!(
+        matches!(result.recv_timeout(WATCHDOG), Err(mpsc::RecvTimeoutError::Disconnected)),
+        "late pixels were discarded"
+    );
     let (done, result) = answer();
     lane.submit(ticket(1002), source(), 64, done, Box::new(|| true))
         .unwrap();
@@ -211,7 +214,10 @@ fn retire_during_worker_admission_discards_queued_job_without_allocating() {
     released.recv_timeout(WATCHDOG).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(lane.state(), LaneState::Ready);
-    assert!(result.recv_timeout(WATCHDOG).is_err());
+    assert!(matches!(
+        result.recv_timeout(WATCHDOG),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
 }
 
 #[test]
@@ -238,7 +244,10 @@ fn expired_admission_never_calls_decoder_and_clamps_the_issued_reservation() {
     released.recv_timeout(WATCHDOG).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(lane.state(), LaneState::Ready);
-    assert!(result.recv_timeout(WATCHDOG).is_err());
+    assert!(matches!(
+        result.recv_timeout(WATCHDOG),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
     let (done, result) = answer();
     lane.submit(ticket(2), source(), usize::MAX, done, Box::new(|| true))
         .unwrap();
@@ -277,7 +286,10 @@ fn codec_error_and_panic_answer_once_and_worker_accepts_next_job() {
                 drop(out.unwrap());
             }
         }
-        assert!(result.recv_timeout(WATCHDOG).is_err(), "exactly one answer");
+        assert!(
+            matches!(result.recv_timeout(WATCHDOG), Err(mpsc::RecvTimeoutError::Disconnected)),
+            "exactly one answer"
+        );
         assert_eq!(lane.state(), LaneState::Ready);
     }
 }
@@ -332,6 +344,10 @@ fn completion_owns_the_permit_while_retirement_contends_under_its_lock() {
     let retire = std::thread::Builder::new()
         .name("retire-during-completion".into())
         .spawn(move || {
+            assert!(
+                matches!(other.shared.state.try_lock(), Err(std::sync::TryLockError::WouldBlock)),
+                "retirement thread observed the held completion lock"
+            );
             entered.send(()).unwrap();
             other.retire(ticket(1));
         })

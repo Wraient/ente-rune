@@ -204,6 +204,13 @@ line in the same PR that fixes it: the list only grows from real escapes.
     detection. *(#42 external review)*
 
 56. **Caller closures are failure boundaries.** Admission, delivery and wake
-    panics must not kill a decode lane or strand its permit. If delivery retained
+    panics (including unused captures' destructors) must not kill a decode lane or
+    strand its permit. Dispose each unused foreign owner in its own boundary before
+    advertising capacity. If delivery retained
     an image before panicking, keep that lease reserved until actual drop; test
     the post-callback checkpoint as well as ordinary unwind cleanup. *(#42)*
+
+57. **Watchdogs are not terminal answers.** Retired/closed receivers must
+    disconnect, not merely time out. Signal a race checkpoint only after the
+    participant observes the intended contention/phase, not before its call.
+    *(#42 local follow-up review)*

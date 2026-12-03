@@ -272,6 +272,8 @@ and GPU textures are separate. JPEG/PNG codec scratch has a best-effort
 `image::Limits.max_alloc`; WebP metadata has `set_memory_limit`.
 
 Admission, decoder, answer and wake panics are caught outside the state lock.
+Unused callbacks and retired results are disposed inside separate panic boundaries
+**before** releasing capacity, including captures whose destructors panic.
 Admission/decoder panics produce one `FullError::Worker` while live, or are silent
 if already retired. Answer panic is a delivery failure (the owning runner must
 handle receiver disconnect); unwinding drops its image before releasing the

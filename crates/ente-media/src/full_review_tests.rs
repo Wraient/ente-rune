@@ -211,3 +211,191 @@ fn caller_panics_answer_once_or_disconnect_and_do_not_kill_the_lane() {
     drop(image);
     assert_eq!(lane.state(), LaneState::Ready);
 }
+
+#[derive(Debug)]
+struct PanicDrop(Arc<AtomicUsize>);
+impl std::fmt::Display for PanicDrop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("fixture drop panic")
+    }
+}
+impl std::error::Error for PanicDrop {}
+impl Drop for PanicDrop {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        panic!("fixture discarded capture panic");
+    }
+}
+fn captured_answer(drops: Arc<AtomicUsize>) -> (Answer, mpsc::Receiver<Result<FullImage, FullError>>) {
+    let bomb = PanicDrop(drops);
+    let (done, result) = answer();
+    (
+        Box::new(move |out| {
+            let _hold = bomb;
+            done(out);
+        }),
+        result,
+    )
+}
+
+#[test]
+fn unused_callback_capture_panics_are_disposed_before_capacity_is_reused() {
+    // Queue behind a callback, then retire before the worker's initial check.
+    let (wake, released) = mpsc::channel();
+    let lane = FullDecodeLane::new(Arc::new(move || {
+        let _ = wake.send(());
+    }))
+    .unwrap();
+    let (entered, during) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let release = Release(release);
+    let (done, first) = answer();
+    lane.submit(
+        ticket(1),
+        FullSource::Synthetic { seed: 1 },
+        4,
+        Box::new(move |out| {
+            done(out);
+            entered.send(()).unwrap();
+            blocked.recv_timeout(WATCHDOG).unwrap();
+        }),
+        Box::new(|| true),
+    )
+    .unwrap();
+    during.recv_timeout(WATCHDOG).unwrap();
+    drop(first.recv_timeout(WATCHDOG).unwrap().unwrap());
+    released.recv_timeout(WATCHDOG).unwrap();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let allowed = PanicDrop(drops.clone());
+    let (done, result) = captured_answer(drops.clone());
+    lane.submit(
+        ticket(2),
+        FullSource::Synthetic { seed: 1 },
+        4,
+        done,
+        Box::new(move || {
+            drop(allowed);
+            true
+        }),
+    )
+    .unwrap();
+    lane.retire(ticket(2));
+    release.0.send(()).unwrap();
+    released.recv_timeout(WATCHDOG).unwrap();
+    assert!(matches!(
+        result.recv_timeout(WATCHDOG),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+    assert_eq!(lane.state(), LaneState::Ready);
+    let (done, result) = captured_answer(drops.clone());
+    lane.submit(
+        ticket(3),
+        FullSource::Synthetic { seed: 1 },
+        4,
+        done,
+        Box::new(|| false),
+    )
+    .unwrap();
+    released.recv_timeout(WATCHDOG).unwrap();
+    assert!(matches!(
+        result.recv_timeout(WATCHDOG),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert_eq!(drops.load(Ordering::SeqCst), 3);
+    let (done, result) = answer();
+    lane.submit(ticket(4), FullSource::Synthetic { seed: 1 }, 4, done, Box::new(|| true))
+        .unwrap();
+    drop(result.recv_timeout(WATCHDOG).unwrap().unwrap());
+    assert_eq!(lane.state(), LaneState::Ready);
+}
+
+#[test]
+fn admission_retirement_discards_a_panicking_callback_without_losing_the_worker() {
+    let (wake, released) = mpsc::channel();
+    let lane = FullDecodeLane::new(Arc::new(move || {
+        let _ = wake.send(());
+    }))
+    .unwrap();
+    let (entered, during) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let release = Release(release);
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (done, result) = captured_answer(drops.clone());
+    lane.submit(
+        ticket(1),
+        FullSource::Synthetic { seed: 1 },
+        4,
+        done,
+        Box::new(move || {
+            entered.send(()).unwrap();
+            blocked.recv_timeout(WATCHDOG).unwrap();
+            true
+        }),
+    )
+    .unwrap();
+    during.recv_timeout(WATCHDOG).unwrap();
+    lane.retire(ticket(1));
+    release.0.send(()).unwrap();
+    released.recv_timeout(WATCHDOG).unwrap();
+    assert!(matches!(
+        result.recv_timeout(WATCHDOG),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(lane.state(), LaneState::Ready);
+    let (done, result) = answer();
+    lane.submit(ticket(2), FullSource::Synthetic { seed: 1 }, 4, done, Box::new(|| true))
+        .unwrap();
+    drop(result.recv_timeout(WATCHDOG).unwrap().unwrap());
+    assert_eq!(lane.state(), LaneState::Ready);
+}
+
+#[test]
+fn retired_result_and_callback_drop_panics_are_isolated_independently() {
+    let (wake, released) = mpsc::channel();
+    let (entered, during) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let release = Release(release);
+    let drops = Arc::new(AtomicUsize::new(0));
+    let errors = drops.clone();
+    let lane = FullDecodeLane::with_decoder(
+        Arc::new(move || {
+            let _ = wake.send(());
+        }),
+        move |_, _| {
+            entered.send(()).unwrap();
+            blocked.recv_timeout(WATCHDOG).unwrap();
+            Err(FullError::Io(std::io::Error::other(PanicDrop(errors.clone()))))
+        },
+    )
+    .unwrap();
+    let (done, result) = captured_answer(drops.clone());
+    lane.submit(ticket(1), FullSource::Synthetic { seed: 1 }, 4, done, Box::new(|| true))
+        .unwrap();
+    during.recv_timeout(WATCHDOG).unwrap();
+    lane.retire(ticket(1));
+    release.0.send(()).unwrap();
+    released.recv_timeout(WATCHDOG).unwrap();
+    assert!(matches!(
+        result.recv_timeout(WATCHDOG),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+    assert_eq!(lane.state(), LaneState::Ready);
+    let (done, result) = answer();
+    lane.submit(
+        ticket(2),
+        FullSource::Synthetic { seed: 1 },
+        4,
+        done,
+        Box::new(|| false),
+    )
+    .unwrap();
+    released.recv_timeout(WATCHDOG).unwrap();
+    assert!(matches!(
+        result.recv_timeout(WATCHDOG),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert_eq!(lane.state(), LaneState::Ready);
+}

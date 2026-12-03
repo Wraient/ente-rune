@@ -223,6 +223,12 @@ fn isolate<T>(f: impl FnOnce() -> T) -> Result<T, ()> {
 }
 
 type Answer = Box<dyn FnOnce(Result<FullImage, FullError>) + Send>;
+fn discard_answer(answer: Answer, shared: &Shared, ticket: FullTicket) {
+    // A closure's captures can panic even when the closure is never invoked.
+    // Dispose before advertising capacity, and isolate each foreign owner alone.
+    let _ = isolate(|| drop(answer));
+    shared.release(ticket);
+}
 struct Work {
     ticket: FullTicket,
     source: FullSource,
@@ -260,13 +266,14 @@ impl FullDecodeLane {
         std::thread::Builder::new().name("ente-full-decode".into()).spawn(move || {
             for job in receiver {
                 if !matches!(*worker.state.lock().unwrap_or_else(PoisonError::into_inner), LaneState::Running { ticket, .. } if ticket == job.ticket) {
-                    worker.release(job.ticket);
+                    let _ = isolate(|| drop(job.allowed));
+                    discard_answer(job.answer, &worker, job.ticket);
                     continue;
                 }
                 let result = match isolate(job.allowed) {
-                    Ok(false) => { worker.transition(LaneEvent::Retire(job.ticket)); worker.release(job.ticket); continue; }
+                    Ok(false) => { worker.transition(LaneEvent::Retire(job.ticket)); discard_answer(job.answer, &worker, job.ticket); continue; }
                     Ok(true) => {
-                        if !worker.transition(LaneEvent::Begin(job.ticket)).contains(&LaneEffect::Start) { worker.release(job.ticket); continue; }
+                        if !worker.transition(LaneEvent::Begin(job.ticket)).contains(&LaneEffect::Start) { discard_answer(job.answer, &worker, job.ticket); continue; }
                         isolate(|| decoder(&job.source, job.bytes)).unwrap_or(Err(FullError::Worker))
                     }
                     Err(()) => Err(FullError::Worker),
@@ -285,8 +292,8 @@ impl FullDecodeLane {
                         if let Some(signal) = signal { signal.send(()).unwrap(); }
                     }
                 } else {
-                    drop(result);
-                    worker.release(job.ticket);
+                    let _ = isolate(|| drop(result));
+                    discard_answer(job.answer, &worker, job.ticket);
                 }
             }
         })?;
