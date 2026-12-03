@@ -5,7 +5,10 @@ use anyhow::Result;
 use ente_collections::client;
 use ente_core::crypto::Key;
 use ente_store::{Collection, File, FileChange, Store, TrashChange};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 /// Items whose keys or metadata could not be decrypted or interpreted.
 ///
@@ -116,16 +119,27 @@ pub fn file_changes(
 }
 
 /// Skips committed before a later stage fails are reported too: the next sync starts after them.
-pub async fn sync(session: Arc<Client>, store: Arc<Mutex<Store>>, events: &Events) -> Result<()> {
+pub async fn sync(
+    session: Arc<Client>,
+    store: Arc<Mutex<Store>>,
+    events: &Events,
+    generation: Arc<AtomicU64>,
+) -> Result<()> {
     let mut skipped = Skipped::default();
-    let result = sync_stages(session, &store, events, &mut skipped).await;
+    let result = sync_stages(session, &store, events, &mut skipped, &generation).await;
     skipped.report(events);
     result?;
     events.push(Event::SyncDone(lock(&store).counts()?));
     Ok(())
 }
 
-async fn sync_stages(session: Arc<Client>, store: &Mutex<Store>, events: &Events, skipped: &mut Skipped) -> Result<()> {
+async fn sync_stages(
+    session: Arc<Client>,
+    store: &Mutex<Store>,
+    events: &Events,
+    skipped: &mut Skipped,
+    generation: &AtomicU64,
+) -> Result<()> {
     let mut cursor = lock(store).cursor("collections")?;
     loop {
         let page = client::diff(&session, cursor).await?;
@@ -136,7 +150,9 @@ async fn sync_stages(session: Arc<Client>, store: &Mutex<Store>, events: &Events
             collection_changes(page.collections, &session, &mut skipped_here).map(|c| (c, skipped_here))
         })
         .await??;
-        lock(store).apply_collections(&changes, &skipped_here, next)?;
+        let epoch = generation.load(Ordering::Acquire);
+        let removed = lock(store).apply_collections(&changes, &skipped_here, next)?;
+        report_removed(events, epoch, removed);
         skipped.collections.extend(skipped_here);
         events.push(Event::SyncProgress(lock(store).counts()?));
         if next <= cursor {
@@ -160,7 +176,9 @@ async fn sync_stages(session: Arc<Client>, store: &Mutex<Store>, events: &Events
                 file_changes(page.files, &key, user_id, &mut skipped_here).map(|c| (c, skipped_here))
             })
             .await??;
-            lock(store).apply_files(collection.id, &changes, &skipped_here, next)?;
+            let epoch = generation.load(Ordering::Acquire);
+            let removed = lock(store).apply_files(collection.id, &changes, &skipped_here, next)?;
+            report_removed(events, epoch, removed);
             skipped.files.extend(skipped_here);
             events.push(Event::SyncProgress(lock(store).counts()?));
             cursor = next;
@@ -184,11 +202,63 @@ async fn sync_stages(session: Arc<Client>, store: &Mutex<Store>, events: &Events
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        lock(store).apply_trash(&changes, page.cursor)?;
+        let epoch = generation.load(Ordering::Acquire);
+        let removed = lock(store).apply_trash(&changes, page.cursor)?;
+        report_removed(events, epoch, removed);
         cursor = page.cursor;
         if !page.has_more {
             break;
         }
     }
     Ok(())
+}
+
+/// Nonblocking, bounded coalescing; no UI consumer is required for sync to finish.
+fn report_removed(events: &Events, generation: u64, mut ids: Vec<i64>) {
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return;
+    }
+    let files = if ids.len() > 65_536 {
+        crate::RemovedFiles::Overflowed
+    } else {
+        crate::RemovedFiles::Ids(ids)
+    };
+    events.push(Event::FilesRemoved { generation, files });
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+
+    #[test]
+    fn undrained_stages_are_bounded_and_do_not_wait_for_a_consumer() {
+        let events = crate::tests::test_events();
+        for id in 0..10_000 {
+            report_removed(&events, 7, vec![id]);
+        }
+        assert!(
+            matches!(lock(&events.queue).front(), Some(Event::FilesRemoved { files: crate::RemovedFiles::Ids(ids), .. }) if ids.len() == 10_000)
+        );
+        for id in 10_000..70_000 {
+            report_removed(&events, 7, vec![id]);
+        }
+        let queue = lock(&events.queue);
+        assert_eq!(queue.len(), 1);
+        assert!(matches!(
+            queue.front(),
+            Some(Event::FilesRemoved {
+                generation: 7,
+                files: crate::RemovedFiles::Overflowed
+            })
+        ));
+        drop(queue);
+        // A replacement generation owns its own payload; retired reports cannot overwrite it.
+        report_removed(&events, 8, vec![4]);
+        report_removed(&events, 7, vec![5]);
+        assert!(
+            matches!(lock(&events.queue).front(), Some(Event::FilesRemoved { generation: 8, files: crate::RemovedFiles::Ids(ids) }) if ids == &[4])
+        );
+    }
 }

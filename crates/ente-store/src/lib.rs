@@ -5,6 +5,20 @@ use rusqlite::{Connection, OptionalExtension, Result, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+// Evaluate only affected identities inside the page transaction.
+fn visible_ids(db: &Connection, ids: impl IntoIterator<Item = i64>) -> Result<std::collections::HashSet<i64>> {
+    let mut query = db.prepare(&format!(
+        "SELECT EXISTS(SELECT 1 FROM files f WHERE f.id=? AND {VISIBLE_FILE})"
+    ))?;
+    let mut visible = std::collections::HashSet::new();
+    for id in ids {
+        if query.query_row([id], |r| r.get::<_, bool>(0))? {
+            visible.insert(id);
+        }
+    }
+    Ok(visible)
+}
+
 const MIGRATION_1: &str = include_str!("migration_001.sql");
 const MIGRATION_2: &str = include_str!("migration_002.sql");
 const MIGRATION_3: &str = include_str!("migration_003.sql");
@@ -14,6 +28,7 @@ const MIGRATION_4: &str = include_str!("migration_004.sql");
 /// Fail closed on skipped updates: a file with an undecryptable update, or an album with one,
 /// may have been hidden, archived or deleted by it, so it does not count as visible.
 const VISIBLE_FILE: &str = "f.visibility='visible'
+    AND NOT EXISTS (SELECT 1 FROM trash t WHERE t.file_id=f.id)
     AND NOT EXISTS (SELECT 1 FROM skipped_files s WHERE s.file_id=f.id)
     AND EXISTS (SELECT 1 FROM memberships m JOIN collections c ON c.id=m.collection_id
      WHERE m.file_id=f.id AND c.visibility='visible'
@@ -104,8 +119,24 @@ impl Store {
         changes: &[(i64, Option<Collection>)],
         skipped: &[i64],
         cursor: i64,
-    ) -> Result<()> {
+    ) -> Result<Vec<i64>> {
         let tx = self.0.transaction()?;
+        let mut affected = Vec::new();
+        // A readable visible collection (including a name-only update) cannot remove
+        // eligibility. Only disappearing/hidden/skipped memberships need indexed probes.
+        for id in changes
+            .iter()
+            .filter(|(_, c)| c.as_ref().is_none_or(|c| c.visibility != "visible"))
+            .map(|(id, _)| id)
+            .chain(skipped)
+        {
+            affected.extend(
+                tx.prepare("SELECT file_id FROM memberships WHERE collection_id=?")?
+                    .query_map([id], |r| r.get::<_, i64>(0))?
+                    .collect::<Result<Vec<_>>>()?,
+            );
+        }
+        let before = visible_ids(&tx, affected)?;
         for id in skipped {
             tx.execute("INSERT OR IGNORE INTO skipped_collections VALUES(?)", [id])?;
         }
@@ -141,7 +172,10 @@ impl Store {
             }
         }
         tx.execute("INSERT OR REPLACE INTO cursors VALUES('collections',?)", [cursor])?;
-        tx.commit()
+        let after = visible_ids(&tx, before.iter().copied())?;
+        let removed = before.difference(&after).copied().collect();
+        tx.commit()?;
+        Ok(removed)
     }
 
     /// `skipped` are file ids in this page whose update could not be decrypted; each file stays
@@ -152,8 +186,9 @@ impl Store {
         changes: &[FileChange],
         skipped: &[i64],
         cursor: i64,
-    ) -> Result<()> {
+    ) -> Result<Vec<i64>> {
         let tx = self.0.transaction()?;
+        let before = visible_ids(&tx, changes.iter().map(|c| c.id).chain(skipped.iter().copied()))?;
         for id in skipped {
             tx.execute(
                 "INSERT OR IGNORE INTO skipped_files VALUES(?,?)",
@@ -189,11 +224,15 @@ impl Store {
             "INSERT OR REPLACE INTO cursors VALUES(?,?)",
             params![format!("files:{collection_id}"), cursor],
         )?;
-        tx.commit()
+        let after = visible_ids(&tx, before.iter().copied())?;
+        let removed = before.difference(&after).copied().collect();
+        tx.commit()?;
+        Ok(removed)
     }
 
-    pub fn apply_trash(&mut self, changes: &[TrashChange], cursor: i64) -> Result<()> {
+    pub fn apply_trash(&mut self, changes: &[TrashChange], cursor: i64) -> Result<Vec<i64>> {
         let tx = self.0.transaction()?;
+        let before = visible_ids(&tx, changes.iter().map(|c| c.id))?;
         for c in changes {
             if c.removed {
                 tx.execute(
@@ -208,7 +247,10 @@ impl Store {
             }
         }
         tx.execute("INSERT OR REPLACE INTO cursors VALUES('trash',?)", [cursor])?;
-        tx.commit()
+        let after = visible_ids(&tx, before.iter().copied())?;
+        let removed = before.difference(&after).copied().collect();
+        tx.commit()?;
+        Ok(removed)
     }
 
     pub fn collections(&self) -> Result<Vec<Collection>> {
@@ -531,7 +573,9 @@ mod tests {
             removed: false,
             remote_json: "{}".into(),
         };
-        db.apply_trash(&[t], 3)?;
+        assert_eq!(db.apply_trash(&[t], 3)?, [1]);
+        assert!(!db.is_visible(1)?);
+        assert!(db.timeline(10, 0)?.is_empty());
         assert_eq!(db.counts()?.trash, 1);
         t = TrashChange {
             id: 1,
@@ -539,7 +583,8 @@ mod tests {
             removed: true,
             remote_json: "{}".into(),
         };
-        db.apply_trash(&[t], 4)?;
+        assert!(db.apply_trash(&[t], 4)?.is_empty());
+        assert!(db.is_visible(1)?);
         assert_eq!(db.counts()?.trash, 0);
         assert_eq!(db.cursor("trash")?, 4);
         Ok(())
@@ -577,6 +622,50 @@ mod tests {
         db.apply_collections(&[album(1)], &[], 1)?;
         db.apply_files(1, &[change(6)], &[], 2)?;
         assert!(db.is_visible(6)?);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod issue16_benchmark {
+    use super::*;
+    #[test]
+    #[ignore = "manual paired eligibility-diff benchmark"]
+    fn collection_delta_cost_in_large_replica() -> Result<()> {
+        let mut db = Store::memory()?;
+        db.0.execute("INSERT INTO collections VALUES(1,'album','album','visible','{}')", [])?;
+        db.0.execute_batch("WITH RECURSIVE ids(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM ids WHERE x<100000) INSERT INTO files(id,title,creation_time,kind,width,height,visibility) SELECT x,'x',x,'image',1,1,'visible' FROM ids; INSERT INTO memberships SELECT id,1,'{}' FROM files;")?;
+        let rename = [(
+            1,
+            Some(Collection {
+                id: 1,
+                name: "renamed".into(),
+                kind: "album".into(),
+                visibility: "visible".into(),
+                remote_json: "{}".into(),
+            }),
+        )];
+        let start = std::time::Instant::now();
+        for cursor in 1..=100 {
+            db.apply_collections(&rename, &[], cursor)?;
+        }
+        eprintln!("100 collection renames / 100000 memberships: {:?}", start.elapsed());
+        let change = FileChange {
+            id: 1,
+            file: Some(File {
+                id: 1,
+                title: "one".into(),
+                creation_time: 1,
+                kind: "image".into(),
+                width: None,
+                height: None,
+                visibility: "hidden".into(),
+            }),
+            remote_json: "{}".into(),
+        };
+        let start = std::time::Instant::now();
+        db.apply_files(1, &[change], &[], 101)?;
+        eprintln!("1 file change / 100000 files: {:?}", start.elapsed());
         Ok(())
     }
 }

@@ -64,3 +64,19 @@ The upstream simple-VP8L max-axis header bug reports 16,384 as zero; these valid
 images currently receive a typed malformed error. An upstream issue draft is in
 PR #42; no codec fork is carried. Existing Ente reference and revision above
 remain the native-resolution/EXIF parity evidence.
+
+## Committed gallery removals (#16)
+
+At official rev `82415edd33928745d9b0ac1b2eccbe6755d7ee7d`,
+`web/packages/new/photos/services/collection.ts:280-281` removes deleted files while
+applying each diff page. Native replica commits now report newly ineligible ids
+before starting another page, including collection deletion/visibility, skipped
+updates and trash. The gallery removes those items and cancels their thumbnail
+attempts even if a later stage fails. Generation mismatch is silent.
+
+Undrained notifications merge at 65,536 unique ids (512 KiB, about 1% of D6's
+48 MiB active decoded-pixel budget). Beyond that, `RemovedFiles::Overflowed`
+retains current tiles and relies on the next successful timeline reload to prune,
+matching the previous behavior for this exceptional case. Publication never waits
+for a UI consumer. A partial sync failure or failed timeline reload after overflow
+can retain stale tiles until Retry succeeds; ordinary batches prune immediately.

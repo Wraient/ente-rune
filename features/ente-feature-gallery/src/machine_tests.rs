@@ -39,7 +39,7 @@ fn shown(n: usize) -> (Model, Vec<GalleryEffect>) {
     (m, fx)
 }
 
-fn file(id: i64, micros: i64) -> File {
+pub(super) fn file(id: i64, micros: i64) -> File {
     File {
         id,
         title: format!("{id}.jpg"),
@@ -51,11 +51,11 @@ fn file(id: i64, micros: i64) -> File {
     }
 }
 
-fn engine_model() -> Model {
+pub(super) fn engine_model() -> Model {
     Model::new(Source::Engine, fixture::calendar(), Vec::new())
 }
 
-fn signed_in() -> GalleryEvent {
+pub(super) fn signed_in() -> GalleryEvent {
     GalleryEvent::Engine(EngineEvent::AuthChanged(AuthState::SignedIn {
         user_id: 1,
         resumed: true,

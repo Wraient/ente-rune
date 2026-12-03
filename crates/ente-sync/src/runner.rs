@@ -530,8 +530,9 @@ impl Runner {
                     }
                     let store = self.store.clone();
                     let events = self.events.clone();
+                    let generation = self.generation.clone();
                     let handle = self.sync.spawn(async move {
-                        if let Err(e) = replica::sync(session, store, &events).await {
+                        if let Err(e) = replica::sync(session, store, &events, generation).await {
                             events.error(Operation::Sync, e);
                         }
                     });

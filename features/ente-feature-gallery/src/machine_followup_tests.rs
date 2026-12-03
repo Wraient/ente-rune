@@ -396,3 +396,133 @@ pub(crate) fn drive_and_check(
     assert_common_invariants(tiles, oracle);
     fx
 }
+
+#[test]
+fn committed_removal_survives_following_stage_failure() {
+    let mut m = super::tests::engine_model();
+    step(&mut m, super::tests::signed_in());
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::Timeline(vec![super::tests::file(7, 1)])),
+    );
+    step(
+        &mut m,
+        GalleryEvent::Resized {
+            width: 1063.0,
+            scale: 1.0,
+        },
+    );
+    step(&mut m, GalleryEvent::VisibleRows(0..5));
+    let generation = m.tiles.generation();
+    let stale = step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::FilesRemoved {
+            generation: generation + 1,
+            files: ente_sync::RemovedFiles::Ids(vec![7]),
+        }),
+    );
+    assert!(stale.is_empty());
+    assert_eq!(m.items.len(), 1);
+    let fx = step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::FilesRemoved {
+            generation,
+            files: ente_sync::RemovedFiles::Ids(vec![7]),
+        }),
+    );
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::Error {
+            operation: ente_sync::Operation::Sync,
+            message: "following stage failed".into(),
+        }),
+    );
+    assert!(m.items.is_empty(), "committed removal must survive degraded sync");
+    assert!(m.tiles.get(&7).is_none());
+    assert!(
+        fx.iter().any(
+            |f| matches!(f, GalleryEffect::CancelThumbnails { requests, .. } if requests.iter().any(|r| r.id == 7))
+        )
+    );
+    for _ in 0..1000 {
+        assert!(
+            step(
+                &mut m,
+                GalleryEvent::Engine(EngineEvent::FilesRemoved {
+                    generation,
+                    files: ente_sync::RemovedFiles::Ids(vec![7])
+                })
+            )
+            .is_empty()
+        );
+    }
+}
+
+#[test]
+fn pending_removal_after_sign_out_is_silent() {
+    let mut m = super::tests::engine_model();
+    step(&mut m, super::tests::signed_in());
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::Timeline(vec![super::tests::file(7, 1)])),
+    );
+    let generation = m.tiles.generation();
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::AuthChanged(AuthState::SignedOut)),
+    );
+    assert!(
+        step(
+            &mut m,
+            GalleryEvent::Engine(EngineEvent::FilesRemoved {
+                generation,
+                files: ente_sync::RemovedFiles::Overflowed,
+            })
+        )
+        .is_empty()
+    );
+    assert_eq!(m.feed, FeedState::SignedOut);
+    assert!(m.items.is_empty());
+}
+
+#[test]
+fn removal_overflow_keeps_gallery_until_successful_reload() {
+    let mut m = super::tests::engine_model();
+    step(&mut m, super::tests::signed_in());
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::Timeline(vec![
+            super::tests::file(7, 1),
+            super::tests::file(8, 2),
+        ])),
+    );
+    let generation = m.tiles.generation();
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::FilesRemoved {
+            generation,
+            files: ente_sync::RemovedFiles::Overflowed,
+        }),
+    );
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::Error {
+            operation: ente_sync::Operation::Sync,
+            message: "next stage failed".into(),
+        }),
+    );
+    assert_eq!(m.items.len(), 2);
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::SyncDone(ente_store::Counts {
+            collections: 1,
+            files: 1,
+            trash: 0,
+        })),
+    );
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::Timeline(vec![super::tests::file(8, 2)])),
+    );
+    assert_eq!(m.items.iter().map(|i| i.id).collect::<Vec<_>>(), [8]);
+}

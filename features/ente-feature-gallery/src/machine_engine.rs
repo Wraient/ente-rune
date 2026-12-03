@@ -48,6 +48,41 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
                 relayout(m, fx);
             }
         }
+        // Official collection.ts:280-281 removes deleted ids during each diff page.
+        // Source rev 82415edd33928745d9b0ac1b2eccbe6755d7ee7d; overflow fails closed.
+        EngineEvent::FilesRemoved { generation, files } => {
+            if generation != m.tiles.generation() {
+                return;
+            }
+            match &m.feed {
+                FeedState::Connecting | FeedState::SignedOut | FeedState::DecoderUnavailable(_) => return,
+                FeedState::Loading { .. } | FeedState::Syncing | FeedState::Live | FeedState::Failed { .. } => {}
+            }
+            let old_len = m.items.len();
+            match files {
+                ente_sync::RemovedFiles::Ids(ids) => {
+                    let removed: HashSet<_> = ids.into_iter().collect();
+                    m.items.retain(|item| !removed.contains(&item.id));
+                    if let FeedState::Loading { pages, .. } = &mut m.feed {
+                        pages.retain(|file| !removed.contains(&file.id));
+                    }
+                }
+                ente_sync::RemovedFiles::Overflowed => return,
+            }
+            if m.items.len() != old_len {
+                let present = m.items.iter().map(|item| item.id).collect();
+                step_tiles(
+                    m,
+                    TileEvent::Retain {
+                        present,
+                        clear_failed: false,
+                    },
+                    fx,
+                );
+                relayout(m, fx);
+                reconcile_timeline_viewport(m, false, fx);
+            }
+        }
         EngineEvent::Timeline(files) => timeline(m, files, fx),
         // Sync skips undecryptable items via `Error { operation: Operation::Sync }` before `SyncDone`;
         // still reload the timeline so every readable synced item becomes visible.

@@ -232,3 +232,26 @@ cancels are keyed by it, and a stale token's answer is a no-op. Settled alongsid
   answer is unusable under token identity (accepting it reintroduces the stale-paint major),
   while aborting frees the slot for other tiles. The watermark fix above removes the
   spurious-defer churn; genuine omission retries must re-request (no answer will ever come).
+
+## Incremental eligibility diffs retain the existing commit thread (#16)
+
+The first local review requested moving `apply_collections` into `spawn_blocking`
+because name-only updates scanned every membership. Fixed the scan instead:
+readable visible collection updates do not inspect memberships; only deleted,
+hidden or skipped collections enumerate the memberships whose eligibility can
+change. File and trash pages probe only their changed ids through indexed lookups.
+The before/after predicates run in the same transaction and return ids only after
+commit. No query scans unrelated collections or the whole file library.
+
+The existing inline SQLite commit model is retained. Moving it to a detached
+blocking task requires a separate cancellation/logout ownership design; aborting
+its async waiter alone could allow a commit after sign-out cleanup. That widening
+is outside this issue (orchestrator scope decision).
+
+Paired in-memory SQLite fixture on 2026-12-03, 100,000 files/memberships in one
+collection, debug test profile: main's 100 name-only updates took 1.782 ms and
+this change took 8.497 ms (about 0.067 ms added per update); a single file hide
+took 75.766 µs versus 198.250 µs. These are one paired headless run, not an I/O or
+UI latency benchmark. Large collection removals still visit their affected
+memberships, as deletion already does; worst-case disk/large-deletion latency is
+unmeasured and remains part of the existing synchronous commit model.

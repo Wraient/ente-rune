@@ -216,3 +216,14 @@ Troubleshooting: `EMAIL_OTP_REQUIRED`/`TOTP_REQUIRED` need an interactive UI; ne
 retry or guess codes. A library with fewer than 20 visible photos stops before the
 media stage. `cargo` waiting on the shared build lock is expected; do not start more
 compilers.
+
+Committed replica pages publish `FilesRemoved { generation, files }` before the
+next stage starts, including when later work fails. `RemovedFiles::Ids` holds at
+most 65,536 ids (512 KiB, ~1% of D6 active pixels); undrained pages coalesce into one protected event, degrading to
+`Overflowed` when the cap is exceeded. Overflow retains the current gallery until
+a successful timeline reload, preserving previous behavior in this exceptional case. Publication is synchronous and never waits for a consumer.
+The generation is captured before entering the commit; retired gallery generations
+ignore the event. No new async job, timer, deadline or terminal answer is introduced:
+existing sync success/error/panic supervision and retire/logout/shutdown cancellation
+continue to own the sync attempt. A committed page's notification is published in
+the same task poll, before any subsequent await, so cancellation cannot split them.
