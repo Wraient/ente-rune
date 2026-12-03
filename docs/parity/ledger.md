@@ -50,3 +50,11 @@ screen or engine adapter. Intentional resource policy: one bounded full-image
 lane; a timed-out non-cancelable worker stays Wedged until it exits, with its
 bytes reserved. The Electron viewer has no matching bounded native decode lane.
 See `docs/design/viewer.md` and #31/#40 for limits and the process-restart caveat.
+
+S4 WebP resource accounting follows pinned `image-webp =0.2.4`: opaque lossless
+reserves output+codec RGBA, lossy reserves padded YUV, and ALPH reserves raw or
+compressed-alpha pixel planes. Static images are accepted only if that peak fits
+the issued cap; animated WebP is rejected before canvas/frame allocation. This
+can refuse a WebP whose final RGBA alone fits, an intentional bounded-memory
+difference from the Electron viewer. Encoded input's independent 128 MiB cap is
+outside the viewer RGBA budget; this is not a process-RSS guarantee.

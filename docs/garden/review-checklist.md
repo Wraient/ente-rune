@@ -196,3 +196,14 @@ line in the same PR that fixes it: the list only grows from real escapes.
     metadata while a codec can read a growing file afterward? Bound actual reads
     and seeks, detect overflow without silently truncating, and gate a test during
     the real codec read. *(S4 full-image lane local review)*
+
+55. **Codec pixels are pixels.** Audit the exact codec version for simultaneous
+    full-image buffers, padded YUV, alpha extraction and animation canvases before
+    reserving output. Pin format-specific peaks with real files; preflight tests
+    must observe zero codec reads, and growth gates must fire after format
+    detection. *(#42 external review)*
+
+56. **Caller closures are failure boundaries.** Admission, delivery and wake
+    panics must not kill a decode lane or strand its permit. If delivery retained
+    an image before panicking, keep that lease reserved until actual drop; test
+    the post-callback checkpoint as well as ordinary unwind cleanup. *(#42)*

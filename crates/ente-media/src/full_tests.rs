@@ -1,37 +1,11 @@
 use super::*;
-#[test]
-fn in_place_exif_orientation_matches_image_for_all_eight_transforms() {
-    for width in [1, 2, 7] {
-        for height in [1, 3, 4] {
-            let original = image::RgbaImage::from_fn(width, height, |x, y| image::Rgba([x as u8, y as u8, 17, 255]));
-            for exif in 1..=8 {
-                let orientation = image::metadata::Orientation::from_exif(exif).unwrap();
-                let mut reference = image::DynamicImage::ImageRgba8(original.clone());
-                reference.apply_orientation(orientation);
-                let expected = reference.into_rgba8();
-                let actual = orient(
-                    Rgba {
-                        width,
-                        height,
-                        pixels: original.clone().into_raw(),
-                    },
-                    orientation,
-                );
-                assert_eq!(
-                    (actual.width, actual.height, actual.pixels),
-                    (expected.width(), expected.height(), expected.into_raw())
-                );
-            }
-        }
-    }
-}
 
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
-const WATCHDOG: Duration = Duration::from_secs(10);
-fn ticket(attempt: u64) -> FullTicket {
+pub(super) const WATCHDOG: Duration = Duration::from_secs(10);
+pub(super) fn ticket(attempt: u64) -> FullTicket {
     FullTicket {
         generation: 1,
         attempt,
@@ -48,7 +22,7 @@ fn pixels() -> Rgba {
         pixels: vec![1, 2, 3, 255],
     }
 }
-fn answer() -> (Answer, mpsc::Receiver<Result<FullImage, FullError>>) {
+pub(super) fn answer() -> (Answer, mpsc::Receiver<Result<FullImage, FullError>>) {
     let (tx, rx) = mpsc::channel();
     (
         Box::new(move |answer| {
@@ -58,7 +32,7 @@ fn answer() -> (Answer, mpsc::Receiver<Result<FullImage, FullError>>) {
     )
 }
 /// Release on assertion failure too; no stranded test workers.
-struct Release(mpsc::Sender<()>);
+pub(super) struct Release(pub(super) mpsc::Sender<()>);
 impl Drop for Release {
     fn drop(&mut self) {
         let _ = self.0.send(());
@@ -338,59 +312,6 @@ fn shutdown_during_decode_keeps_worker_owned_until_exit_and_drops_answer() {
     ));
     assert_eq!(*shared.state.lock().unwrap(), LaneState::Closed);
 }
-#[test]
-fn full_codec_outputs_native_rgba_without_crop_or_upscale_for_supported_formats() {
-    let dir = tempfile::tempdir().unwrap();
-    for format in [
-        image::ImageFormat::Jpeg,
-        image::ImageFormat::Png,
-        image::ImageFormat::WebP,
-    ] {
-        let path = dir.path().join("image");
-        let image = image::RgbImage::from_pixel(10, 8, image::Rgb([10, 200, 30]));
-        image.save_with_format(&path, format).unwrap();
-        assert!(matches!(
-            decode_full(&FullSource::Path(path.clone()), 319),
-            Err(FullError::Decode(DecodeError::TooLarge))
-        ));
-        let rgba = decode_full(&FullSource::Path(path), 320).unwrap();
-        assert_eq!(
-            (rgba.width, rgba.height, rgba.bytes(), rgba.pixels.capacity()),
-            (10, 8, 320, 320)
-        );
-        assert!(rgba.pixels[1] > 180);
-        assert_eq!(rgba.pixels[3], 255);
-    }
-    assert!(
-        matches!(decode_full(&FullSource::Path(dir.path().join("missing.png")), 320), Err(FullError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound)
-    );
-    let path = dir.path().join("bad.png");
-    std::fs::write(&path, b"not an image").unwrap();
-    assert!(matches!(
-        decode_full(&FullSource::Path(path), 320),
-        Err(FullError::Decode(DecodeError::Malformed(_)))
-    ));
-}
-
-#[test]
-fn sixteen_bit_png_converts_in_one_reserved_allocation_and_releases_excess_capacity() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("deep.png");
-    image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_pixel(3, 2, image::Rgba([0, 65535, 32768, 65535]))
-        .save(&path)
-        .unwrap();
-    // Native 16-bit output + exact-capacity handoff together need 72 bytes.
-    assert!(matches!(
-        decode_full(&FullSource::Path(path.clone()), 71),
-        Err(FullError::Decode(DecodeError::TooLarge))
-    ));
-    let rgba = decode_full(&FullSource::Path(path), 72).unwrap();
-    assert_eq!(
-        (rgba.width, rgba.height, rgba.bytes(), rgba.pixels.capacity()),
-        (3, 2, 24, 24)
-    );
-    assert_eq!(&rgba.pixels[..4], &[0, 255, 128, 255]);
-}
 
 #[test]
 fn completion_owns_the_permit_while_retirement_contends_under_its_lock() {
@@ -428,96 +349,4 @@ fn completion_owns_the_permit_while_retirement_contends_under_its_lock() {
     );
     drop(image);
     assert_eq!(lane.state(), LaneState::Ready);
-}
-
-#[test]
-fn oversized_encoded_file_is_refused_before_jpeg_reads_it_into_memory() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("huge.jpg");
-    image::RgbImage::new(1, 1).save(&path).unwrap();
-    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-    file.set_len(134_217_729).unwrap(); // sparse; the test never reads/allocates it
-    assert!(matches!(
-        decode_full(&FullSource::Path(path), 128),
-        Err(FullError::Decode(DecodeError::TooLarge))
-    ));
-}
-
-#[test]
-fn codec_reads_exif_orientation_from_the_file_and_rotates_native_pixels() {
-    use image::ImageEncoder;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("rotated.png");
-    let original = image::RgbImage::from_fn(2, 3, |x, y| image::Rgb([(y * 2 + x + 1) as u8, 0, 0]));
-    // Little-endian TIFF IFD: one SHORT orientation entry, value 6 (90° CW).
-    let exif = vec![
-        b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    let mut encoded = vec![];
-    let mut encoder = image::codecs::png::PngEncoder::new(&mut encoded);
-    encoder.set_exif_metadata(exif).unwrap();
-    encoder
-        .write_image(original.as_raw(), 2, 3, image::ExtendedColorType::Rgb8)
-        .unwrap();
-    std::fs::write(&path, encoded).unwrap();
-    let rgba = decode_full(&FullSource::Path(path), 24).unwrap();
-    assert_eq!((rgba.width, rgba.height), (3, 2));
-    assert_eq!(
-        rgba.pixels.as_chunks::<4>().0.iter().map(|p| p[0]).collect::<Vec<_>>(),
-        [5, 3, 1, 6, 4, 2]
-    );
-}
-
-#[test]
-fn input_growing_during_codec_read_is_rejected_without_truncation() {
-    use std::io::{Read, Seek};
-    struct Growing {
-        bytes: std::io::Cursor<Vec<u8>>,
-        entered: mpsc::Sender<()>,
-        release: Option<mpsc::Receiver<()>>,
-    }
-    impl Read for Growing {
-        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-            if let Some(release) = self.release.take() {
-                self.entered.send(()).unwrap();
-                release.recv_timeout(WATCHDOG).unwrap();
-                self.bytes.get_mut().extend_from_slice(&[0; 100]);
-            }
-            self.bytes.read(buffer)
-        }
-    }
-    impl Seek for Growing {
-        fn seek(&mut self, p: std::io::SeekFrom) -> std::io::Result<u64> {
-            self.bytes.seek(p)
-        }
-    }
-    let mut encoded = std::io::Cursor::new(vec![]);
-    image::DynamicImage::new_rgb8(1, 1)
-        .write_to(&mut encoded, image::ImageFormat::Jpeg)
-        .unwrap();
-    let limit = encoded.get_ref().len() as u64;
-    encoded.set_position(0);
-    let (entered, during) = mpsc::channel();
-    let (release, blocked) = mpsc::channel();
-    let release = Release(release);
-    let worker = std::thread::Builder::new()
-        .name("growing-codec-input".into())
-        .spawn(move || {
-            decode_input(
-                Growing {
-                    bytes: encoded,
-                    entered,
-                    release: Some(blocked),
-                },
-                128,
-                limit,
-            )
-        })
-        .unwrap();
-    during.recv_timeout(WATCHDOG).unwrap();
-    release.0.send(()).unwrap();
-    assert!(matches!(
-        worker.join().unwrap(),
-        Err(FullError::Decode(DecodeError::TooLarge))
-    ));
 }
