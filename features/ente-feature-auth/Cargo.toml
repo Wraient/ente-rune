@@ -1,6 +1,6 @@
 [package]
 name = "ente-feature-auth"
-description = "S3 login / sign-out UI: pure AuthState step plus the login shell, brand panel and boot splash."
+description = "S3 login / sign-out UI: pure AuthState step plus the login shell and the email and verification-code screens."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

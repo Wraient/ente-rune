@@ -10,6 +10,9 @@
 
 #[cfg(test)]
 mod auth_esc_tests;
+mod auth_scenes;
+#[cfg(test)]
+mod auth_screen_tests;
 mod bench;
 mod chrome;
 pub mod options;
@@ -100,6 +103,9 @@ pub struct State {
     now: Now,
 }
 
+/// A named headless snapshot scene: modifies the initial state for `--snap`.
+pub type Scene = (&'static str, fn(&mut State));
+
 impl State {
     fn new(gallery: Gallery, report: Report, midnight: MidnightState, now: Now) -> Self {
         Self {
@@ -126,50 +132,50 @@ impl Default for State {
 }
 
 pub fn spec() -> AppSpec<State> {
+    // `--snap <png> --scene <name>`; `--theme light|dark` picks the appearance, `--size WxH`
+    // the window; `--fixture N` swaps the account for N synthetic items (when omitted,
+    // `--scene` and headless runs use a synthetic fixture instead of the account engine).
+    let mut scenes: Vec<Scene> = vec![
+        ("shell", |s| s.section = Section::Photos),
+        ("gallery", |s| s.section = Section::Photos),
+        ("gallery-mid", |s| {
+            s.section = Section::Photos;
+            s.gallery.jump_to(0.42);
+        }),
+        ("gallery-degraded", |s| {
+            s.section = Section::Photos;
+            if s.gallery.model.items.is_empty() {
+                s.gallery = Gallery::fixture(30);
+            }
+            s.gallery.set_sync_degraded("network timeout");
+        }),
+        ("albums", |s| s.section = Section::Albums),
+        ("search", |s| s.section = Section::Search),
+        ("gallery-empty", |s| {
+            s.section = Section::Photos;
+            s.gallery = Gallery::fixture(0);
+            s.midnight = MidnightState::Fixed;
+        }),
+        ("gallery-loading", |s| {
+            s.section = Section::Photos;
+            s.gallery = Gallery::library(ente_feature_gallery::fixture::calendar());
+            s.midnight = MidnightState::Fixed;
+        }),
+        ("settings", |s| s.section = Section::Settings),
+        ("auth-booting", |s| {
+            s.root = Root::Auth;
+            s.auth = LoginView::default();
+        }),
+        ("auth-shell", |s| {
+            // Non-booting card: two-column with the brand panel at 1024+,
+            // padded single column below (same `view` wide switch).
+            s.root = Root::Auth;
+            s.auth = LoginView::new(AuthState::Email(EmailField::empty()));
+        }),
+    ];
+    scenes.extend(auth_scenes::scenes());
     AppSpec {
-        // `--snap <png> --scene <name>`; `--theme light|dark` picks the appearance, `--size WxH`
-        // the window; `--fixture N` swaps the account for N synthetic items (when omitted,
-        // `--scene` and headless runs use a synthetic fixture instead of the account engine).
-        scenes: &[
-            ("shell", |s| s.section = Section::Photos),
-            ("gallery", |s| s.section = Section::Photos),
-            ("gallery-mid", |s| {
-                s.section = Section::Photos;
-                s.gallery.jump_to(0.42);
-            }),
-            ("gallery-degraded", |s| {
-                s.section = Section::Photos;
-                if s.gallery.model.items.is_empty() {
-                    s.gallery = Gallery::fixture(30);
-                }
-                s.gallery.set_sync_degraded("network timeout");
-            }),
-            ("albums", |s| s.section = Section::Albums),
-            ("search", |s| s.section = Section::Search),
-            ("gallery-empty", |s| {
-                s.section = Section::Photos;
-                s.gallery = Gallery::fixture(0);
-                s.midnight = MidnightState::Fixed;
-            }),
-            ("gallery-loading", |s| {
-                s.section = Section::Photos;
-                s.gallery = Gallery::library(ente_feature_gallery::fixture::calendar());
-                s.midnight = MidnightState::Fixed;
-            }),
-            ("settings", |s| s.section = Section::Settings),
-            ("auth-booting", |s| {
-                s.root = Root::Auth;
-                s.auth = LoginView::default();
-            }),
-            ("auth-shell", |s| {
-                // Non-booting card: two-column with the brand panel at 1024+,
-                // padded single column below (same `view` wide switch). The
-                // placeholder stands in until the email/code screens land in
-                // PR B.
-                s.root = Root::Auth;
-                s.auth = LoginView::new(AuthState::Email(EmailField::empty()));
-            }),
-        ],
+        scenes: Box::leak(scenes.into_boxed_slice()),
         setup: Some(|s, waker| {
             s.gallery.start(&waker);
             s.report.set_waker(&waker);

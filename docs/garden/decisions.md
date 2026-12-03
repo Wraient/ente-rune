@@ -5,6 +5,16 @@ evidence on a PR; don't re-raise it as a finding. To challenge one, show new evi
 finding that repeats an entry here is answered with a link to it. Authors add an entry whenever they
 rebut a finding with evidence, so the next push doesn't get the same finding again.
 
+## `LoginView::new` keeps empty buffers by contract (#44)
+
+A local CodeRabbit review suggested initializing the email editor from the supplied auth state in
+`LoginView::new`. Rebutted with evidence: `new` documents "empty buffers"; production constructs the
+view once over `Booting`/`Email(empty)` (`apps/desktop/src/lib.rs`) and the editor feeds the machine
+through `EditEmail`, so machine-held email text always originates from the editor and the editor is
+never stale-empty on a populated form. Every code-scene fixture seeds the editor (`auth_scenes.rs`,
+pinned by `back_from_code_scene_keeps_the_typed_email_visible`); the `code_view` helper the finding
+cited is test-only. No change made.
+
 ## Product rules
 
 - **Visible thumbnails are always sharp.** The decoded-pixel target (48 MiB active, PLAN D6) bounds

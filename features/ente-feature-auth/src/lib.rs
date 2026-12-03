@@ -29,7 +29,7 @@ pub use machine::{
 };
 pub use secret::Secret;
 pub use step::step;
-pub use view::{CODE_LEN, LoginView};
+pub use view::{CODE_LEN, CodeValidity, CodeValidityEvent, LoginView, step_validity};
 
 // Keep `docs/design/auth.md` §3.1 in sync with this file: `BootFailed`,
 // `AuthEffect::RestartEngine`, and `AuthErrorKind::EngineFatal` are PR-1 additions over the

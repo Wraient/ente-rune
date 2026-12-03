@@ -27,9 +27,16 @@ impl Secret {
         &self.0
     }
 
+    /// Replace the contents; the previous allocation is zeroized when dropped.
+    /// Callers build the replacement with exact capacity so no reallocation leaves a
+    /// copy of the secret behind.
+    pub fn set(&mut self, secret: String) {
+        *self = Self::new(secret);
+    }
+
     /// Zeroize and empty the buffer. Dropping does the same.
     pub fn clear(&mut self) {
-        *self = Self::new(String::new());
+        self.set(String::new());
     }
 
     #[must_use]
