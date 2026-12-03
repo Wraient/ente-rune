@@ -498,6 +498,7 @@ fn timeline_prune_cancels_removed_decode_by_id_without_generation_churn() {
             generation: 0,
             requests: vec![TileToken { id: 6, token: tok6 }],
             overflowed: false,
+            watermark: 0,
         }),
     );
     m.now = m.tiles.next_wake().expect("tile 6 backoff");
@@ -534,10 +535,16 @@ fn timeline_prune_cancels_removed_decode_by_id_without_generation_churn() {
     assert_eq!(m.tiles.generation(), 0);
     assert!(m.tiles.get(&7).is_none(), "deleted tile must be removed");
     assert_eq!(m.tiles.reserved(), 2 * m.tiles.cost);
-    assert!(
-        fx.iter()
-            .any(|e| matches!(e, GalleryEffect::CancelDecodes { requests } if requests.iter().any(|r| r.id == 7 && r.token == tok7))),
-        "removing an in-flight decode on timeline prune must cancel it by id: {fx:?}"
+    let mut cancelled = Vec::new();
+    for e in &fx {
+        if let GalleryEffect::CancelDecodes { requests } = e {
+            cancelled.extend(requests.iter().copied());
+        }
+    }
+    assert_eq!(
+        cancelled,
+        [TileToken { id: 7, token: tok7 }],
+        "pruning a Decoding tile must cancel exactly its decode: {fx:?}"
     );
     assert!(
         !fx.iter().any(|e| matches!(
@@ -581,6 +588,7 @@ fn wake_at_effect_preserves_backoff_deadline() {
             generation: 0,
             requests: vec![TileToken { id: 1, token: tok1 }],
             overflowed: false,
+            watermark: 0,
         }),
     );
     let due = fx

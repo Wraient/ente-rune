@@ -63,6 +63,7 @@ fn window_shift_keeps_retained_attempt_and_cancels_only_dropped_by_id() {
                     token: token_of(&tiles, 300),
                 }],
                 overflowed: false,
+                watermark: 0,
             },
         );
         now = tiles.next_wake().expect("tile 300 backoff");
@@ -122,7 +123,24 @@ fn window_shift_keeps_retained_attempt_and_cancels_only_dropped_by_id() {
     );
     // The window holds 269 tiles against MAX_PENDING 256: 249 retained Requested
     // (52..=300) plus 7 new ones; the rest stay Absent until completions free
-    // capacity.
+    // capacity. The admitted batch must be exactly the first 7 new ids: dropping
+    // the admission would still pass the cancel assertions above.
+    let mut admitted: Vec<i64> = fx
+        .iter()
+        .flat_map(|e| match e {
+            TileEffect::RequestThumbnails { requests, .. } => requests.iter().map(|r| r.id).collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    admitted.sort_unstable();
+    assert_eq!(
+        admitted,
+        (1001..=1007).collect::<Vec<_>>(),
+        "only the first 7 new tiles fit under MAX_PENDING: {fx:?}"
+    );
+    for id in 1008..=1020 {
+        assert!(tiles.get(&id).is_none(), "tile {id} must stay Absent past the cap");
+    }
     assert!(tiles.get(&51).is_none());
 }
 
@@ -148,6 +166,7 @@ fn scenario_n_scrolls_keep_visible_in_flight_without_generation_churn() {
                     generation: cur_gen,
                     requests: vec![TileToken { id: 10, token }],
                     overflowed: false,
+                    watermark: 0,
                 }
             } else {
                 TileEvent::DecodeRejected {
@@ -410,6 +429,7 @@ fn repeated_rest_and_same_viewport_stay_quiet_and_keep_attempts() {
                 generation: 0,
                 requests: vec![TileToken { id: 1, token }],
                 overflowed: false,
+                watermark: 0,
             },
         );
         if let Some(due) = tiles.next_wake() {

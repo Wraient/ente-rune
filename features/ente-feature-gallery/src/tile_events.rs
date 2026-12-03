@@ -47,6 +47,11 @@ pub enum TileEvent {
         generation: u64,
         requests: Vec<TileToken>,
         overflowed: bool,
+        /// Highest attempt token this notice covers. A truncated notice defers an unlisted
+        /// current-generation `Requested` attempt only when its token is within range
+        /// (`token <= watermark`); a re-admission minted after the notice carries a larger
+        /// token and is left alone, so a stale notice can never defer its replacement.
+        watermark: u64,
     },
     RequestFailed {
         generation: u64,

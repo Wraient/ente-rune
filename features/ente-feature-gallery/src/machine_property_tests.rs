@@ -87,6 +87,7 @@ fn run_property_suite(vary_target_px: bool) {
                                         token: stale_token,
                                     }],
                                     overflowed: rng.range(2) == 0,
+                                    watermark: 0,
                                 }
                             };
                             let before_states: HashMap<i64, TileState> =
@@ -201,11 +202,22 @@ fn run_property_suite(vary_target_px: bool) {
                             })
                             .collect();
                         let overflowed = rng.range(2) == 0;
+                        // The notice is built after every current admission, so it covers them
+                        // all: any unlisted Requested attempt predates it and still defers.
+                        let watermark = tiles
+                            .iter()
+                            .filter_map(|(_, t)| match t.state {
+                                TileState::Requested { token, .. } => Some(token),
+                                _ => None,
+                            })
+                            .max()
+                            .unwrap_or(0);
                         let ev = if source == Source::Engine && !req_tokens.is_empty() {
                             TileEvent::Overloaded {
                                 generation: tiles.generation(),
                                 requests: req_tokens,
                                 overflowed,
+                                watermark,
                             }
                         } else {
                             let dec_tokens: Vec<TileToken> = tiles
@@ -239,8 +251,6 @@ fn run_property_suite(vary_target_px: bool) {
                     }
                     10 => {
                         // 6. Stale generation answer (older after cancel or future) changes nothing.
-                        // The token is deliberately wrong: generation alone must reject it.
-                        let stale_token = u64::MAX;
                         let stale_gen = if tiles.generation() > 0 && rng.range(4) != 0 {
                             rng.range(tiles.generation() as usize) as u64
                         } else {
@@ -250,6 +260,12 @@ fn run_property_suite(vary_target_px: bool) {
                             tiles.window[rng.range(tiles.window.len())]
                         } else {
                             (rng.range(600) as i64) + 1
+                        };
+                        // Keep a live token when the target is in-flight, so the probe fails
+                        // on the generation alone — a token-only check must not pass it.
+                        let stale_token = match tiles.get(&target_id).map(|t| t.state) {
+                            Some(TileState::Requested { token, .. } | TileState::Decoding { token, .. }) => token,
+                            _ => u64::MAX,
                         };
                         let stale_ev = match rng.range(4) {
                             0 => TileEvent::Decoded {
@@ -271,6 +287,7 @@ fn run_property_suite(vary_target_px: bool) {
                                     token: stale_token,
                                 }],
                                 overflowed: rng.range(2) == 0,
+                                watermark: 0,
                             },
                             _ => TileEvent::ThumbFailed {
                                 id: target_id,

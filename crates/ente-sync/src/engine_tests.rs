@@ -276,6 +276,48 @@ fn stale_token_cancel_aborts_only_the_matching_attempt() {
 }
 
 #[test]
+fn same_token_rerequest_after_cancel_is_not_deduped_against_the_aborted_ticket() {
+    // A re-request naming the same attempt as a just-cancelled job must not dedupe against
+    // the winding-down ticket: the aborted completion is dropped without delivering, so
+    // deduping would leave the attempt queued nowhere and answered never — stuck until
+    // the next window change. Cancelled tickets stay counted toward MAX_ACTIVE, but they
+    // no longer claim the attempt's identity.
+    let mut engine = signed_in();
+    engine.step(thumbs(&[(1, 11)], 0));
+    let running = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
+    assert_eq!(running.len(), 1);
+    assert_eq!(engine.step(cancel(&[(1, 11)], 0)), vec![Fx::Abort(running[0].0)]);
+    // Before the aborted job's completion arrives, the same attempt is requested again.
+    // The only effect is the harmless second abort of the already-cancelled ticket; the
+    // attempt itself is queued like a fresh request.
+    assert_eq!(engine.step(thumbs(&[(1, 11)], 0)), vec![Fx::Abort(running[0].0)]);
+    let next = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
+    assert_eq!(next.len(), 1);
+    assert!(
+        engine
+            .step(Ev::MediaFinished {
+                ticket: running[0].0,
+                current: 0
+            })
+            .is_empty(),
+        "the aborted orphan's answer must never deliver"
+    );
+    assert_eq!(
+        engine.step(Ev::MediaFinished {
+            ticket: next[0].0,
+            current: 0
+        }),
+        vec![Fx::Deliver(Job {
+            id: 1,
+            generation: 0,
+            token: 11,
+            priority: 1,
+            media: Media::Thumbnail
+        })]
+    );
+}
+
+#[test]
 fn cancelled_tickets_stay_counted_until_their_answer_arrives() {
     // Aborted jobs must not overlap fresh jobs beyond MAX_ACTIVE: cancelled tickets stay
     // counted in `active` until their completion arrives, so Pump holds replacements back.
@@ -426,7 +468,8 @@ fn thumbnails_beyond_the_pending_bound_are_reported_not_dropped() {
         effects,
         vec![Fx::Overloaded {
             generation: 1,
-            requests: (256..300).map(|id| req(id, id as u64)).collect()
+            requests: (256..300).map(|id| req(id, id as u64)).collect(),
+            watermark: 299,
         }]
     );
     // Repeats of queued ids are not rejected; the queue is still full for new ones.
@@ -434,7 +477,8 @@ fn thumbnails_beyond_the_pending_bound_are_reported_not_dropped() {
         engine.step(thumbs(&[(5, 5), (400, 400)], 1)),
         vec![Fx::Overloaded {
             generation: 1,
-            requests: vec![req(400, 400)]
+            requests: vec![req(400, 400)],
+            watermark: 400,
         }]
     );
     let started = started(&engine.step(Ev::Pump { current: 1, backlog: 0 }));

@@ -123,6 +123,25 @@ fn the_queue_is_bounded() {
 }
 
 #[test]
+fn running_reservations_count_toward_the_result_budget() {
+    // A job taken into running keeps its result reservation: a third submit while one
+    // runs and one queues must be Full. If taking a job dropped its reservation, the
+    // third submit would fit and silently overshoot the budget on completion.
+    let shared = Shared::new(32, MAX_QUEUED_ENCODED_BYTES, 8192, Arc::new(|| {}));
+    shared.submit(job(1, 0)).unwrap();
+    shared.submit(job(2, 0)).unwrap();
+    {
+        let mut inner = shared.lock();
+        Shared::take_next_job(&mut inner).expect("job 1 taken into running");
+    }
+    assert_eq!(
+        shared.submit(job(3, 0)),
+        Err(SubmitError::Full),
+        "the running job's reservation still fills the result budget"
+    );
+}
+
+#[test]
 fn cancel_by_ids_drops_only_listed_queued_work_without_a_generation_bump() {
     // One worker behind a gate so queued jobs stay queued while we cancel.
     let (tx, wakes) = mpsc::channel();
@@ -150,15 +169,21 @@ fn cancel_by_ids_drops_only_listed_queued_work_without_a_generation_bump() {
     })
     .unwrap();
     let _open = OpenOnDrop(&gate);
+    // Tile 1 is queued twice with two attempt tokens: cancelling one must keep the other.
     for id in 0..4 {
         pool.submit(job(id, 0)).unwrap();
     }
+    pool.submit(job_tokened(1, 0, 1)).unwrap();
     pool.cancel(&[(1, 0), (3, 0)]);
     *gate.0.lock().unwrap() = true;
     gate.1.notify_all();
-    let mut done = collect(&pool, &wakes, 2);
-    done.sort_by_key(|d| d.id);
-    assert_eq!(done.iter().map(|d| d.id).collect::<Vec<_>>(), vec![0, 2]);
+    let mut done = collect(&pool, &wakes, 3);
+    done.sort_by_key(|d| (d.id, d.token));
+    assert_eq!(
+        done.iter().map(|d| (d.id, d.token)).collect::<Vec<_>>(),
+        vec![(0, 0), (1, 1), (2, 0)],
+        "cancel must drop only the listed (id, token) pair"
+    );
     assert_eq!(pool.busy(), 0);
 }
 

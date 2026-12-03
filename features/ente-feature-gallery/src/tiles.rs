@@ -263,11 +263,12 @@ impl Tiles {
                 generation,
                 requests,
                 overflowed,
+                watermark,
             } => {
                 if generation != self.generation {
                     return fx;
                 }
-                self.overloaded(generation, &requests, overflowed, now);
+                self.overloaded(generation, &requests, overflowed, watermark, now);
             }
             TileEvent::RequestFailed { generation, requests } => {
                 if generation != self.generation {
@@ -591,13 +592,13 @@ impl Tiles {
         }
     }
 
-    fn overloaded(&mut self, generation: u64, requests: &[TileToken], overflowed: bool, now: f64) {
+    fn overloaded(&mut self, generation: u64, requests: &[TileToken], overflowed: bool, watermark: u64, now: f64) {
         if overflowed {
             // The notice list was truncated at 256: charge the explicitly named rejections,
-            // and defer every other current-generation attempt without consuming retry
-            // budget. An attempt the notice does not name may hold a healthy in-flight fetch
-            // (or a truncated rejection); either way it must retry without marching toward
-            // Failed for someone else's overload — the same rule as pool `Full` backpressure.
+            // and defer every other covered attempt without consuming retry budget. Coverage
+            // is by token: an attempt newer than the notice (`token > watermark`, minted by
+            // a re-admission after the notice) may hold a healthy in-flight fetch and must
+            // not be deferred for someone else's overload — the same rule as pool `Full`.
             self.reject(generation, requests, true, true, now);
             for (id, tile) in &mut self.entries {
                 if let TileState::Requested {
@@ -606,7 +607,7 @@ impl Tiles {
                     attempt,
                     bytes,
                 } = tile.state
-                    && g == generation
+                    && (g == generation && t <= watermark)
                     && !requests.iter().any(|r| r.id == *id && r.token == t)
                 {
                     self.reserved -= bytes;
@@ -666,10 +667,9 @@ impl Tiles {
             .count();
         let mut fetch_ids = Vec::new();
         let mut created = false;
-        // Retained in-flight tiles keep their state, generation, token and attempt: only
-        // Absent tiles and due Backoff tiles are admitted, each minting a fresh token.
-        // Tiles that do not fit stay Absent and are admitted as completions free capacity
-        // (issue #18).
+        // Retained in-flight tiles keep state, generation, token and attempt; only Absent
+        // and due Backoff tiles are admitted with a fresh token, and tiles that do not fit
+        // stay Absent until completions free capacity (issue #18).
         for &id in &self.window {
             let attempt = match self.entries.get(&id).map(|t| t.state) {
                 None => 0,

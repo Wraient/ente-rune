@@ -27,14 +27,21 @@ sync resumes from the last committed page. Trash envelopes and their cursor are
 persisted separately; a trash browsing UI and decrypted trash metadata are deferred.
 
 At most 256 thumbnails are pending at once; requests that do not fit are returned in one
-`ThumbnailsOverloaded { generation, requests, overflowed }` event (never dropped silently;
+`ThumbnailsOverloaded { generation, requests, overflowed, watermark }` event (never dropped silently;
 undrained notices merge into unique requests capped at 256, and `overflowed` then means
-"re-request everything still wanted"), so request them again as earlier ones arrive. Attempts that a
-truncated notice does not name only defer without consuming retry budget (they may hold healthy
-in-flight fetches). Every admitted
-request of the current generation ends in `ThumbnailReady` or `ThumbnailFailed { id, generation,
+"re-request everything still wanted"), so request them again as earlier ones arrive. `watermark`
+is the highest attempt token the notice covers: attempts that a truncated notice does not name
+only defer without consuming retry budget when their token falls within range (they may hold
+healthy in-flight fetches), while a re-admission minted after the notice carries a larger token
+and is left alone. Every admitted
+request of the current generation that is still the current attempt when its job completes
+ends in `ThumbnailReady` or `ThumbnailFailed { id, generation,
 token, message }` (fetch/decrypt error, or the file is no longer visible), so the UI can mark that
-tile and retry it. Higher `priority` runs first. The gallery keeps one `generation` for stale-answer
+tile and retry it. A superseded attempt, or one whose cancel the scheduler accepted, ends
+silently instead: its completion is dropped without an event. If the cancel itself hit a
+full command queue and was dropped, the orphaned job still answers — which is why consumers
+must match both generation and token before applying an answer, so only the attempt the tile
+still holds can ever take effect. Higher `priority` runs first. The gallery keeps one `generation` for stale-answer
 rejection and passes it in `RequestThumbnails`/`CancelThumbnails`; it bumps the generation only on
 `Clear`. Each request also carries a per-attempt token minted when its tile is (re)admitted, and
 every answer echoes it — so a drop → re-admit at the same generation can never mistake the old

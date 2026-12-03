@@ -519,11 +519,16 @@ impl Runner {
                 }
                 // Only `media_finished` has a payload to deliver; it handles this itself.
                 EngineEffect::Deliver(_) => {}
-                EngineEffect::Overloaded { generation, requests } => {
+                EngineEffect::Overloaded {
+                    generation,
+                    requests,
+                    watermark,
+                } => {
                     self.events.push(Event::ThumbnailsOverloaded {
                         generation,
                         requests,
                         overflowed: false,
+                        watermark,
                     });
                 }
                 EngineEffect::TrimCache => {

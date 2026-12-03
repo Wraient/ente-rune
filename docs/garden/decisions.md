@@ -158,3 +158,42 @@ cancels are keyed by it, and a stale token's answer is a no-op. Settled alongsid
 - `candidates` may overshoot the ring cap within one distance step. Pre-existing behavior:
   `admit` enforces the real byte/pending budgets per tile, so extra ring ids stay `Absent`
   until capacity frees; the window list itself is not a reservation.
+- Truncated overload notices carry a covered-token watermark (#41 review). `watermark` is the
+  highest attempt token truncated batches cover; the gallery defers an unlisted `Requested`
+  attempt only when `token ≤ watermark`. A re-admission minted after the notice has a larger
+  token and is left alone, so a stale truncated notice can never defer its own replacement.
+  Complete batches extend the range only for tokens the merge cap itself drops (rejected but
+  unlisted); a fitting complete batch extends nothing. Pinned by
+  `stale_truncated_overload_does_not_defer_the_replacement_attempt` (fails before the
+  `t <= watermark` guard, passes after) and the merge test pinning `watermark` through
+  truncation (`undrained_overload_notices_stay_bounded_and_say_when_they_overflowed`).
+- A same-token re-request is not deduped against a winding-down cancelled ticket (#41
+  review). The aborted completion is dropped without delivering, so deduping would leave the
+  attempt queued nowhere and answered never. Cancelled tickets still count toward
+  `MAX_ACTIVE`; they just no longer claim the attempt's identity. Pinned by
+  `same_token_rerequest_after_cancel_is_not_deduped_against_the_aborted_ticket`.
+- `Clear` with no in-flight work stays silent even though ente-sync may briefly own an
+  orphaned job (#41 trivial, rebutted). A dropped same-generation cancel leaves the orphan
+  running, but its late answer carries the old token and matches no current attempt, and its
+  cache write is content-valid (it warms the cache for the re-request). Sign-out teardown
+  drains media separately. Always fencing an empty `Clear` would break the deliberate
+  silence property for one wasted download in a rare queue-full race; not worth it.
+- Pre-PR review of the watermark round (local CodeRabbit, 11 minors): 8 fixed, 3 rebutted.
+  Fixed: merged-notice coverage grows only with truncated batches and cap-dropped tokens
+  (a fitting complete batch extends nothing); README retired-token wording (a dropped
+  cancel's orphan still answers, so consumers must match generation and token); running
+  reservations count in a `Shared`-level admission test; queued cancel pins same-id
+  two-token delivery; property choice-10 keeps a live token under a stale generation;
+  wrong-generation decode pinned while `Decoding`; retry test asserts each attempt below
+  the cap; pending-cap test asserts the exact admitted batch. Rebutted with evidence:
+  duplicate live pool submissions are unreachable (invariant 4 forbids a second `Decode`
+  for one key — pinned by the duplicate-`Decode` oracle assert — and `admit` skips
+  `Decoding` tiles while a duplicate `ThumbReady` is ignored); property drains may read
+  the live token because `admit` mints it into state and request from one binding with
+  no interleaving; stale-generation probes need no admission guard because those arms
+  return before `admit`.
+- A superseding re-request aborts the running same-id job before checking pending capacity
+  (#41 trivial, rebutted). Keeping the old job would hold an `active` slot for work whose
+  answer is unusable under token identity (accepting it reintroduces the stale-paint major),
+  while aborting frees the slot for other tiles. The watermark fix above removes the
+  spurious-defer churn; genuine omission retries must re-request (no answer will ever come).

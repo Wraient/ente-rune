@@ -48,13 +48,28 @@ Transitions (`step(model, now, event) -> Vec<Effect>`; `now` is passed in):
 - `ThumbReady{id,gen,token}`: Requested(token) → Decoding(token), emit `Decode` (same token).
   `Decoded Ok` → Ready, emit `Paint`. `Decoded Err` or `ThumbFailed` (same token) → Failed
   (deterministic, no retry); a stale token's failure changes nothing, never `Backoff`/`Failed`.
+  Total answer table — every other state × event pair is ignored, including a duplicate
+  `ThumbReady` arriving while already `Decoding`:
+  - `ThumbReady{id,gen,token}`: only `Requested{gen,token}` → `Decoding{gen,token}` + `Decode`.
+    Any other state, or any generation/token mismatch, is ignored.
+  - `ThumbFailed{id,gen,token}`: only `Requested{gen,token}` → `Failed`. Anything else is
+    ignored — a stale token's failure never touches the replacement attempt.
+  - `Decoded{id,gen,token,Ok}`: only `Decoding{gen,token}` → `Ready` + `Paint`. Otherwise ignored.
+  - `Decoded{id,gen,token,Err}`: only `Decoding{gen,token}` → `Failed`. Otherwise ignored.
+  - Truncated `Overloaded{overflowed:true, watermark}`: listed attempts are charged as below;
+    an unlisted current-generation `Requested` attempt defers (`Backoff{attempt}`, no charge)
+    only when its token is within the notice's covered range (`token ≤ watermark`); a newer
+    attempt (`token > watermark`, minted by a re-admission after the notice) is ignored, so a
+    stale truncated notice can never defer its own replacement.
 - `ThumbnailsOverloaded{requests}`, engine send failure, `DecodeRejected` (e.g. decoder unavailable): →
   `Backoff{attempt+1, due = now + 50 ms·2^attempt (cap 2 s)}`; after 5 attempts → Failed.
   Batches name `(id, token)` pairs, so only the matching attempt backs off.
   `overflowed = true` ⇒ the notice list was truncated: the named attempts are charged as above,
-  every other current-generation `Requested` attempt only defers (`Backoff{attempt}`, no count) —
-  it may hold a healthy in-flight fetch — so an overload storm never marches healthy tiles to
-  `Failed`, the same rule as pool `Full` backpressure.
+  every other covered current-generation `Requested` attempt (`token ≤ watermark`) only defers
+  (`Backoff{attempt}`, no count) — it may hold a healthy in-flight fetch — so an overload storm
+  never marches healthy tiles to `Failed`, the same rule as pool `Full` backpressure. A newer
+  attempt (`token > watermark`) is ignored. Only truncated batches grow the covered range:
+  merging a complete batch (which lists every token it rejects) never extends it.
 - Pool `Full` (`SubmitError::Full`): → `Backoff{attempt, due = now + 50 ms·2^attempt (cap 2 s)}`
   without incrementing `attempt`, so transient decode-pool backpressure never moves a visible tile
   toward `Failed`. Pool `Stale` is ignored because a newer generation already superseded that job.
@@ -70,7 +85,9 @@ Transitions (`step(model, now, event) -> Vec<Effect>`; `now` is passed in):
   that drops no in-flight tile emits no cancel at all.
   Only `Clear` bumps the generation (`gen+1`) with `CancelThumbnails{requests, gen+1}` +
   `DecodeGeneration(gen+1)`; every entry is dropped on that path so nothing is retained or
-  re-requested under the new generation.
+  re-requested under the new generation. The bump happens only on `Clear`, and `Clear` bumps
+  only when in-flight tiles existed (necessary, not sufficient): an empty or settled gallery
+  stays silent.
 - A `target_px` change (same window, new resolution): fetched bytes are resolution-independent
   (`media::thumbnail` takes no size; only `decode_cover` sees `target_px`), so in-flight fetches
   are kept at the same token — zero fetch cancels — while wrong-resolution decodes and pixels are
@@ -130,8 +147,9 @@ limit.
    keep `attempt` unchanged. A
    re-admission mints a fresh token and supersedes the orphaned attempt at the engine, so the
    orphan's late answer is ignored.
-6. An answer with a stale `gen` (both older-than-current after a cancel and future) or a stale
-   attempt token changes nothing.
+6. An answer with a stale `gen` (both older-than-current after a cancel and future) changes nothing.
+   An answer with a stale attempt token leaves its tile unchanged, but the step still runs
+   end-of-step admission, which can request a due `Backoff` tile.
 7. A repeated identical active `Viewport` (with no `Backoff` tile whose `due` time has arrived) emits
    no Request or Decode.
 8. Quiescence: once all answers have arrived and no events come, every visible tile is Ready or

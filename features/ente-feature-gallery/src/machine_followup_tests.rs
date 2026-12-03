@@ -300,22 +300,40 @@ pub(crate) fn drive_and_check(
     let win_set: HashSet<i64> = tiles.window.iter().copied().collect();
     if res_changed {
         // A resize keeps retained Requested fetches on their attempt token; only dropped
-        // decodes/pixels come back with fresh tokens.
+        // decodes/pixels come back with fresh tokens. Every pre-resize Requested tile still
+        // in the window must remain Requested with its generation, token and attempt: a
+        // silently dropped entry (or a phase change) would lose the fetch with no cancel.
         for (&id, &old_state) in &pre_in_flight {
-            let TileState::Requested { token, attempt, .. } = old_state else {
+            let TileState::Requested {
+                generation,
+                token,
+                attempt,
+                ..
+            } = old_state
+            else {
                 continue;
             };
-            if let Some(TileState::Requested {
-                token: kept,
-                attempt: kept_attempt,
-                ..
-            }) = tiles.get(&id).map(|t| t.state)
-            {
-                assert_eq!(kept, token, "resize must keep retained fetch {id} on its token");
-                assert_eq!(
-                    kept_attempt, attempt,
-                    "resize must keep retained fetch {id} at its attempt"
-                );
+            if !win_set.contains(&id) {
+                continue;
+            }
+            match tiles.get(&id).map(|t| t.state) {
+                Some(TileState::Requested {
+                    generation: kept,
+                    token: kept_token,
+                    attempt: kept_attempt,
+                    ..
+                }) => {
+                    assert_eq!(
+                        kept, generation,
+                        "resize must keep retained fetch {id} on its generation"
+                    );
+                    assert_eq!(kept_token, token, "resize must keep retained fetch {id} on its token");
+                    assert_eq!(
+                        kept_attempt, attempt,
+                        "resize must keep retained fetch {id} at its attempt"
+                    );
+                }
+                other => panic!("resize silently dropped retained fetch {id}: {other:?}"),
             }
         }
     }

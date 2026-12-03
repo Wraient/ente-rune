@@ -98,6 +98,7 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
             generation,
             requests,
             overflowed,
+            watermark,
         } => {
             step_tiles(
                 m,
@@ -105,6 +106,7 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
                     generation,
                     requests,
                     overflowed,
+                    watermark,
                 },
                 fx,
             );

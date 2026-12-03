@@ -31,6 +31,7 @@ fn stale_thumbnail_queued_before_newer_generation_is_not_drained() {
             generation: 1,
             requests: vec![ThumbRequest { id: 4, token: 40 }],
             overflowed: false,
+            watermark: 40,
         },
     ]);
     let drained = drain_current(&mut queue, 2);
@@ -42,19 +43,24 @@ fn stale_thumbnail_queued_before_newer_generation_is_not_drained() {
 #[test]
 fn undrained_overload_notices_stay_bounded_and_say_when_they_overflowed() {
     let events = test_events();
-    let overloaded = |generation, ids: Vec<i64>| Event::ThumbnailsOverloaded {
-        generation,
-        requests: ids
-            .into_iter()
-            .map(|id| ThumbRequest { id, token: id as u64 })
-            .collect(),
-        overflowed: false,
+    let overloaded = |generation, ids: Vec<i64>| {
+        // Each batch covers its own tokens; the merge keeps the highest seen.
+        let watermark = ids.iter().map(|&id| id as u64).max().unwrap_or(0);
+        Event::ThumbnailsOverloaded {
+            generation,
+            requests: ids
+                .into_iter()
+                .map(|id| ThumbRequest { id, token: id as u64 })
+                .collect(),
+            overflowed: false,
+            watermark,
+        }
     };
     events.push(overloaded(1, vec![1, 2]));
     // A newer generation replaces the stale notice; repeats of one request are listed once.
     events.push(overloaded(2, vec![3, 3, 4]));
     events.push(overloaded(2, vec![4, 5]));
-    let notice = |events: &Events| -> Vec<(u64, usize, bool)> {
+    let notice = |events: &Events| -> Vec<(u64, usize, bool, u64)> {
         lock(&events.queue)
             .iter()
             .filter_map(|e| match e {
@@ -62,17 +68,23 @@ fn undrained_overload_notices_stay_bounded_and_say_when_they_overflowed() {
                     generation,
                     requests,
                     overflowed,
-                } => Some((*generation, requests.len(), *overflowed)),
+                    watermark,
+                } => Some((*generation, requests.len(), *overflowed, *watermark)),
                 _ => None,
             })
             .collect()
     };
-    assert_eq!(notice(&events), [(2, 3, false)]);
+    assert_eq!(notice(&events), [(2, 3, false, 4)]);
     // The UI does not drain while thousands more are rejected: the list stays capped.
     for chunk in 0..20 {
         events.push(overloaded(2, (chunk * 300..chunk * 300 + 300).collect()));
     }
-    assert_eq!(notice(&events), [(2, engine::MAX_PENDING, true)]);
+    assert_eq!(notice(&events), [(2, engine::MAX_PENDING, true, 19 * 300 + 299)]);
+    // A later complete batch that fits the cap lists every token it rejects, so merging
+    // it extends nothing — but tokens the merge cap itself drops were rejected and are
+    // now unlisted, so they join the covered range like a truncated batch's omissions.
+    events.push(overloaded(2, vec![7000]));
+    assert_eq!(notice(&events), [(2, engine::MAX_PENDING, true, 7000)]);
 }
 
 #[test]

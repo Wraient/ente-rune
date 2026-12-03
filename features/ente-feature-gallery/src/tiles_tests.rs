@@ -183,6 +183,7 @@ fn scenario_overload_backoff_recovers_or_fails_after_max_attempts() {
                 })
                 .collect(),
             overflowed: false,
+            watermark: 0,
         },
     );
     let due = fx
@@ -254,7 +255,7 @@ fn scenario_overload_backoff_recovers_or_fails_after_max_attempts() {
     );
     let mut t = tiles.next_wake().expect("tile 2 due");
     tiles.step(t, TileEvent::Wake);
-    for _ in 2..=MAX_ATTEMPTS {
+    for round in 2..=MAX_ATTEMPTS {
         tiles.step(
             t,
             TileEvent::Overloaded {
@@ -265,11 +266,19 @@ fn scenario_overload_backoff_recovers_or_fails_after_max_attempts() {
                     token: token_of_opt(&tiles, 2).unwrap_or(u64::MAX),
                 }],
                 overflowed: false,
+                watermark: 0,
             },
         );
-        if let Some(next_due) = tiles.next_wake() {
-            t = next_due;
+        if round < MAX_ATTEMPTS {
+            assert!(
+                matches!(tiles.get(&2).map(|e| e.state), Some(TileState::Backoff { attempt, .. }) if attempt == round + 1),
+                "tile 2 must back off toward the cap, not fail early"
+            );
+            t = tiles.next_wake().expect("tile 2 must retry below the cap");
             tiles.step(t, TileEvent::Wake);
+            assert!(
+                matches!(tiles.get(&2).map(|e| e.state), Some(TileState::Requested { attempt, .. }) if attempt == round + 1)
+            );
         }
     }
     assert_eq!(tiles.get(&2).map(|e| e.state), Some(TileState::Failed));

@@ -557,6 +557,7 @@ fn full_event_queue_never_evicts_an_answer_to_an_admitted_request() {
             generation: 1,
             requests: vec![ThumbRequest { id, token: id as u64 }],
             overflowed: false,
+            watermark: id as u64,
         });
     }
     for id in 40..63 {

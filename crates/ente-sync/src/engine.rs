@@ -141,9 +141,13 @@ pub(crate) enum EngineEffect<S> {
     /// Publish the result of this finished job (errors included).
     Deliver(Job),
     /// These requested thumbnails were not queued: the pending queue is full.
+    /// `watermark` is the highest attempt token in the batch this notice covers, so the
+    /// gallery can tell a pre-notice attempt (defer when the list truncates) from a
+    /// post-notice re-admission (leave alone): tokens only grow.
     Overloaded {
         generation: u64,
         requests: Vec<ThumbRequest>,
+        watermark: u64,
     },
     TrimCache,
     /// All work has stopped; clean up local state, revoking `session` if there was one.
@@ -248,6 +252,9 @@ impl<S: Clone> Scheduler<S> {
                 }
                 let mut effects = work.supersede(generation);
                 // Pending work stays bounded; what does not fit is reported, never dropped.
+                // The notice covers every token in this batch: tokens only grow, so any
+                // admission minted after this batch has a larger token than `watermark`.
+                let watermark = requests.iter().map(|r| r.token).max().unwrap_or(0);
                 let mut rejected = Vec::new();
                 for req in requests {
                     let queued_same = work.pending.iter().any(|p| {
@@ -256,11 +263,15 @@ impl<S: Clone> Scheduler<S> {
                             && p.generation == generation
                             && p.token == req.token
                     });
-                    let running_same = work.active.values().any(|p| {
+                    // A cancelled ticket can never deliver (its completion is dropped), so a
+                    // re-request of the same attempt must not dedupe against it: deduping
+                    // would leave the attempt queued nowhere and answered never.
+                    let running_same = work.active.iter().any(|(ticket, p)| {
                         p.id == req.id
                             && p.media == Media::Thumbnail
                             && p.generation == generation
                             && p.token == req.token
+                            && !work.cancelled.contains(ticket)
                     });
                     if queued_same || running_same {
                         continue;
@@ -289,6 +300,7 @@ impl<S: Clone> Scheduler<S> {
                     effects.push(Fx::Overloaded {
                         generation,
                         requests: rejected,
+                        watermark,
                     });
                 }
                 effects

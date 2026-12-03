@@ -129,11 +129,15 @@ pub enum Event {
     /// These requested thumbnails were not queued because 256 thumbnails are already pending;
     /// nothing is dropped silently. Request them again once earlier ones arrive. Undrained
     /// notices merge into one with unique requests, at most 256; `overflowed` means more were
-    /// rejected than listed, so re-request every thumbnail still wanted.
+    /// rejected than listed, so re-request every thumbnail still wanted. `watermark` is the
+    /// highest attempt token truncated batches cover: a truncated notice defers an unlisted
+    /// attempt only when its token is within range, never a newer re-admission. Complete
+    /// batches list every token they reject, so merging one never extends the covered range.
     ThumbnailsOverloaded {
         generation: u64,
         requests: Vec<ThumbRequest>,
         overflowed: bool,
+        watermark: u64,
     },
     FullFileReady {
         id: i64,
@@ -252,28 +256,44 @@ impl Events {
             generation,
             requests,
             overflowed,
+            watermark,
         } = &mut event
         {
             queue.retain(|e| !matches!(e, Event::ThumbnailsOverloaded { generation: g, .. } if g < generation));
             let queued = queue.iter_mut().find_map(|e| match e {
                 Event::ThumbnailsOverloaded {
-                    requests, overflowed, ..
-                } => Some((requests, overflowed)),
+                    requests,
+                    overflowed,
+                    watermark,
+                    ..
+                } => Some((requests, overflowed, watermark)),
                 _ => None,
             });
             let merged = queued.is_some();
-            let (target, flag) = match queued {
-                Some((queued, flag)) => {
+            let (target, flag, cover) = match queued {
+                Some((queued, flag, cover)) => {
                     queued.append(requests);
-                    (queued, flag)
+                    // A truncated batch may omit rejections, so its watermark extends the
+                    // covered range. A complete batch lists every token it rejects, so it
+                    // extends nothing — unless the merge cap below drops some of them.
+                    if *overflowed {
+                        *cover = (*cover).max(*watermark);
+                    }
+                    (queued, flag, cover)
                 }
-                None => (requests, overflowed),
+                None => (requests, overflowed, watermark),
             };
             let mut seen = std::collections::HashSet::new();
             target.retain(|r| seen.insert((r.id, r.token)));
             if target.len() > engine::MAX_PENDING {
+                let dropped = target[engine::MAX_PENDING..].iter().map(|r| r.token).max();
                 target.truncate(engine::MAX_PENDING);
                 *flag = true;
+                // Tokens dropped by the cap were rejected but are now unlisted: they need
+                // coverage just like a truncated batch's omissions.
+                if let Some(max_dropped) = dropped {
+                    *cover = (*cover).max(max_dropped);
+                }
             }
             if merged {
                 drop(queue);
