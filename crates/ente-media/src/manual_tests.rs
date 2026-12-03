@@ -6,6 +6,7 @@ fn job(id: i64, generation: u64) -> Job {
     Job {
         id,
         generation,
+        token: 0,
         target_px: 32,
         source: JobSource::Synthetic { seed: id as u64 },
     }
@@ -86,6 +87,7 @@ fn manual_executor_reports_malformed_input_without_stopping_queue() {
     pool.submit(Job {
         id: 1,
         generation: 0,
+        token: 0,
         target_px: 16,
         source: JobSource::Encoded(b"not-an-image".to_vec()),
     })

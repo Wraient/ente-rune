@@ -1,6 +1,9 @@
 //! A fixed set of named decode threads behind a bounded queue, with generation-based
 //! cancellation: work queued for an older generation is dropped unstarted, and results for an
-//! older generation are never delivered.
+//! older generation are never delivered. Within a generation every decode job carries a
+//! per-attempt token minted when its tile is (re)admitted, so a drop-while-running cancel can
+//! never discard or deliver a newer admission's decode: queued, undelivered and running work
+//! is keyed by `(id, generation, token)`.
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -17,6 +20,11 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 pub trait DecodeExecutor: Send + Sync {
     fn set_wake(&self, wake: Wake);
     fn set_generation(&self, generation: u64);
+    /// Drops queued jobs and undelivered work for `(id, token)` pairs (tiles that left the
+    /// window). Jobs already decoding are discarded at completion, so a late decode can
+    /// never paint a re-admitted tile. A newer admission of the same tile mints a new
+    /// token, so its decode is never caught by an older admission's cancel.
+    fn cancel(&self, targets: &[(i64, u64)]);
     fn submit(&self, job: Job) -> Result<(), SubmitError>;
     fn drain(&self) -> Vec<Decoded>;
     fn busy(&self) -> usize;
@@ -74,6 +82,9 @@ impl std::fmt::Debug for JobSource {
 pub struct Job {
     pub id: i64,
     pub generation: u64,
+    /// Per-attempt token minted when the tile is (re)admitted; distinguishes two decodes
+    /// of the same tile within one generation.
+    pub token: u64,
     /// Longest side of the decoded square, in device pixels.
     pub target_px: u32,
     pub source: JobSource,
@@ -83,6 +94,7 @@ pub struct Job {
 pub struct Decoded {
     pub id: i64,
     pub generation: u64,
+    pub token: u64,
     pub result: Result<Rgba, DecodeError>,
 }
 
@@ -106,6 +118,13 @@ pub(super) struct Inner {
     running: usize,
     running_bytes: usize,
     running_result_bytes: usize,
+    /// Jobs currently decoding, by `(id, generation, token)`.
+    running_ids: std::collections::HashSet<(i64, u64, u64)>,
+    /// Dropped-while-running jobs, by `(id, generation, token)`: their results are discarded
+    /// at completion so a late decode can never paint a re-admitted tile (issue #18 review).
+    /// A re-admitted tile mints a new token, so its key never matches and its decode always
+    /// delivers. Entries are removed when their job finishes; a generation bump clears the rest.
+    cancelled: std::collections::HashSet<(i64, u64, u64)>,
     pub(super) closed: bool,
 }
 
@@ -131,6 +150,8 @@ impl Shared {
                 running: 0,
                 running_bytes: 0,
                 running_result_bytes: 0,
+                running_ids: std::collections::HashSet::new(),
+                cancelled: std::collections::HashSet::new(),
                 closed: false,
             }),
             work: Condvar::new(),
@@ -166,6 +187,37 @@ impl Shared {
         inner.queued_result_bytes = inner.queue.iter().map(|j| result_estimate(j.target_px)).sum();
         inner.results.retain(|r| r.generation >= generation);
         inner.result_bytes = inner.results.iter().map(result_bytes).sum();
+        // A bump never resurrects a cancelled attempt: marks for still-running jobs are kept
+        // until their completion discards them; dropped queued jobs never run, so their marks
+        // go with them and the set stays bounded by in-flight work.
+        let running = inner.running_ids.clone();
+        inner.cancelled.retain(|key| running.contains(key));
+    }
+
+    /// Drops queued jobs and undelivered results for `(id, token)` pairs without touching the
+    /// generation: retained tiles' decodes keep running (issue #18). Jobs already
+    /// decoding are recorded by their full `(id, generation, token)` key and their results
+    /// discarded at completion, so a late decode can never paint a re-admitted tile while a
+    /// newer admission's decode (a different token) always delivers.
+    pub(super) fn cancel(&self, targets: &[(i64, u64)]) {
+        if targets.is_empty() {
+            return;
+        }
+        let mut inner = self.lock();
+        inner.queue.retain(|j| !targets.contains(&(j.id, j.token)));
+        inner.queued_bytes = inner.queue.iter().map(|j| encoded_bytes(&j.source)).sum();
+        inner.queued_result_bytes = inner.queue.iter().map(|j| result_estimate(j.target_px)).sum();
+        inner.results.retain(|r| !targets.contains(&(r.id, r.token)));
+        inner.result_bytes = inner.results.iter().map(result_bytes).sum();
+        for key in inner
+            .running_ids
+            .iter()
+            .filter(|(id, _, token)| targets.contains(&(*id, *token)))
+            .copied()
+            .collect::<Vec<_>>()
+        {
+            inner.cancelled.insert(key);
+        }
     }
 
     pub(super) fn submit(&self, job: Job) -> Result<(), SubmitError> {
@@ -217,6 +269,7 @@ impl Shared {
                 inner.running += 1;
                 inner.running_bytes += bytes;
                 inner.running_result_bytes += est;
+                inner.running_ids.insert((job.id, job.generation, job.token));
                 return Some((job, bytes, est));
             }
         }
@@ -231,11 +284,18 @@ impl Shared {
             inner.running -= 1;
             inner.running_bytes -= job_bytes;
             inner.running_result_bytes -= est_result;
-            let current = job.generation >= inner.generation && !inner.closed;
+            let key = (job.id, job.generation, job.token);
+            inner.running_ids.remove(&key);
+            // A drop-while-running cancel discards the result even when the tile was
+            // re-admitted under the same generation meanwhile: the re-admission minted a
+            // new token, so only the cancelled key matches here.
+            let dropped = inner.cancelled.remove(&key);
+            let current = !dropped && job.generation >= inner.generation && !inner.closed;
             if current {
                 let decoded = Decoded {
                     id: job.id,
                     generation: job.generation,
+                    token: job.token,
                     result,
                 };
                 let bytes = result_bytes(&decoded);
@@ -314,6 +374,14 @@ impl DecodePool {
         self.shared.set_generation(generation);
     }
 
+    /// Drops queued jobs and undelivered results for `(id, token)` pairs (tiles that left
+    /// the window) without touching the generation, so retained tiles' decodes keep running.
+    /// Jobs already decoding are discarded at completion, so a late decode can
+    /// never paint a re-admitted tile.
+    pub fn cancel(&self, targets: &[(i64, u64)]) {
+        self.shared.cancel(targets);
+    }
+
     pub fn submit(&self, job: Job) -> Result<(), SubmitError> {
         self.shared.submit(job)
     }
@@ -336,6 +404,10 @@ impl DecodeExecutor for DecodePool {
 
     fn set_generation(&self, generation: u64) {
         self.set_generation(generation);
+    }
+
+    fn cancel(&self, targets: &[(i64, u64)]) {
+        self.cancel(targets);
     }
 
     fn submit(&self, job: Job) -> Result<(), SubmitError> {
@@ -387,344 +459,5 @@ fn run(job: &Job) -> Result<Rgba, DecodeError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    fn job(id: i64, generation: u64) -> Job {
-        Job {
-            id,
-            generation,
-            target_px: 32,
-            source: JobSource::Synthetic { seed: id as u64 },
-        }
-    }
-
-    /// Waits for `n` wakes, then drains.
-    fn collect(pool: &DecodePool, wakes: &mpsc::Receiver<()>, n: usize) -> Vec<Decoded> {
-        for _ in 0..n {
-            wakes.recv_timeout(Duration::from_secs(20)).expect("decode finished");
-        }
-        pool.drain()
-    }
-
-    fn pool(workers: usize, capacity: usize) -> (DecodePool, mpsc::Receiver<()>) {
-        let (tx, rx) = mpsc::channel();
-        let tx = Mutex::new(tx);
-        let wake: Wake = Arc::new(move || {
-            let _ = tx.lock().unwrap().send(());
-        });
-        (DecodePool::new(workers, capacity, wake).unwrap(), rx)
-    }
-
-    #[test]
-    fn decodes_submitted_jobs_and_wakes_once_per_result() {
-        let (pool, wakes) = pool(2, 16);
-        for id in 0..4 {
-            pool.submit(job(id, 0)).unwrap();
-        }
-        let mut done = collect(&pool, &wakes, 4);
-        done.sort_by_key(|d| d.id);
-        assert_eq!(done.iter().map(|d| d.id).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
-        for d in &done {
-            let rgba = d.result.as_ref().unwrap();
-            assert_eq!((rgba.width, rgba.height), (32, 32));
-        }
-        assert_eq!(pool.busy(), 0);
-    }
-
-    #[test]
-    fn a_newer_generation_drops_queued_and_undelivered_work() {
-        // One worker blocked behind a gate would need test hooks; instead fill the queue faster
-        // than one worker drains it and check nothing stale is delivered after the switch.
-        let (pool, wakes) = pool(1, 512);
-        for id in 0..200 {
-            pool.submit(job(id, 1)).unwrap();
-        }
-        pool.set_generation(2);
-        pool.submit(job(1000, 2)).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        let mut seen = Vec::new();
-        while !seen.iter().any(|d: &Decoded| d.id == 1000) {
-            assert!(std::time::Instant::now() < deadline, "current job never delivered");
-            let _ = wakes.recv_timeout(Duration::from_millis(200));
-            seen.extend(pool.drain());
-        }
-        assert!(seen.iter().all(|d| d.generation == 2), "stale results leaked: {seen:?}");
-        // At most the one job that was mid-decode at the switch ran for generation 1, and its
-        // result was discarded: far fewer than 200 decodes happened.
-        assert_eq!(pool.busy(), 0);
-    }
-
-    #[test]
-    fn stale_submissions_are_refused_and_generations_never_go_back() {
-        let (pool, _wakes) = pool(1, 4);
-        pool.set_generation(5);
-        pool.set_generation(3);
-        assert_eq!(pool.submit(job(1, 4)), Err(SubmitError::Stale));
-        assert_eq!(pool.submit(job(1, 5)), Ok(()));
-    }
-
-    #[test]
-    fn the_queue_is_bounded() {
-        let (tx, wakes) = mpsc::channel();
-        let tx = Mutex::new(tx);
-        let wake: Wake = Arc::new(move || {
-            let _ = tx.lock().unwrap().send(());
-        });
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let worker_gate = gate.clone();
-        let pool = DecodePool::new_with(
-            1,
-            3,
-            MAX_QUEUED_ENCODED_BYTES,
-            MAX_RESULT_BYTES,
-            wake,
-            move |i, task| {
-                let gate = worker_gate.clone();
-                std::thread::Builder::new()
-                    .name(format!("test-queue-cap-{i}"))
-                    .spawn(move || {
-                        let (lock, cv) = &*gate;
-                        let mut open = lock.lock().unwrap();
-                        while !*open {
-                            open = cv.wait(open).unwrap();
-                        }
-                        drop(open);
-                        task();
-                    })
-            },
-        )
-        .unwrap();
-        let _open = OpenOnDrop(&gate);
-
-        let accepted = (0..10).filter(|&id| pool.submit(job(id, 0)).is_ok()).count();
-        *gate.0.lock().unwrap() = true;
-        gate.1.notify_all();
-        assert_eq!(accepted, 3, "accepted {accepted}");
-        let _ = collect(&pool, &wakes, 3);
-    }
-
-    #[test]
-    fn corrupt_input_is_an_error_result_not_a_dead_worker() {
-        let (pool, wakes) = pool(1, 4);
-        pool.submit(Job {
-            id: 1,
-            generation: 0,
-            target_px: 16,
-            source: JobSource::Encoded(b"garbage".to_vec()),
-        })
-        .unwrap();
-        pool.submit(job(2, 0)).unwrap();
-        let mut done = collect(&pool, &wakes, 2);
-        done.sort_by_key(|d| d.id);
-        assert!(done[0].result.is_err());
-        assert!(done[1].result.is_ok(), "the worker survived the bad job");
-    }
-
-    #[test]
-    fn dropping_the_pool_joins_its_workers() {
-        let wakes = Arc::new(AtomicUsize::new(0));
-        let counter = wakes.clone();
-        let pool = DecodePool::new(
-            3,
-            8,
-            Arc::new(move || {
-                counter.fetch_add(1, Ordering::Relaxed);
-            }),
-        )
-        .unwrap();
-        pool.submit(job(1, 0)).unwrap();
-        drop(pool); // must return, not hang
-    }
-
-    #[test]
-    fn partial_spawn_failure_closes_and_joins_started_workers() {
-        use std::sync::atomic::AtomicBool;
-        let exited = Arc::new(AtomicBool::new(false));
-        let exited_worker = exited.clone();
-        let res = DecodePool::new_with(
-            2,
-            8,
-            MAX_QUEUED_ENCODED_BYTES,
-            MAX_RESULT_BYTES,
-            Arc::new(|| {}),
-            move |i, task| {
-                if i == 1 {
-                    return Err(std::io::Error::other("injected spawn failure"));
-                }
-                let exited_worker = exited_worker.clone();
-                std::thread::Builder::new()
-                    .name(format!("test-decode-{i}"))
-                    .spawn(move || {
-                        task();
-                        exited_worker.store(true, Ordering::Release);
-                    })
-            },
-        );
-        assert!(res.is_err());
-        assert!(
-            exited.load(Ordering::Acquire),
-            "already-spawned worker must be closed and joined before returning Err"
-        );
-    }
-
-    struct OpenOnDrop<'a>(&'a (Mutex<bool>, Condvar));
-    impl Drop for OpenOnDrop<'_> {
-        fn drop(&mut self) {
-            *self.0.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
-            self.0.1.notify_all();
-        }
-    }
-
-    #[test]
-    fn enforces_per_job_queued_and_undrained_result_byte_budgets() {
-        let (tx, wakes) = mpsc::channel();
-        let tx = Mutex::new(tx);
-        let wake: Wake = Arc::new(move || {
-            let _ = tx.lock().unwrap().send(());
-        });
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let worker_gate = gate.clone();
-        let pool = DecodePool::new_with(1, 32, 100, 4096, wake, move |i, task| {
-            let gate = worker_gate.clone();
-            std::thread::Builder::new()
-                .name(format!("test-budget-{i}"))
-                .spawn(move || {
-                    let (lock, cv) = &*gate;
-                    let mut open = lock.lock().unwrap();
-                    while !*open {
-                        open = cv.wait(open).unwrap();
-                    }
-                    drop(open);
-                    task();
-                })
-        })
-        .unwrap();
-        let _open = OpenOnDrop(&gate);
-
-        let r_too_large = pool.submit(Job {
-            id: 1,
-            generation: 0,
-            target_px: 32,
-            source: JobSource::Encoded(vec![0; MAX_ENCODED_BYTES + 1]),
-        });
-        let r_first = pool.submit(Job {
-            id: 2,
-            generation: 0,
-            target_px: 1,
-            source: JobSource::Encoded(vec![0; 60]),
-        });
-        let r_second = pool.submit(Job {
-            id: 3,
-            generation: 0,
-            target_px: 1,
-            source: JobSource::Encoded(vec![0; 60]),
-        });
-
-        // Open gate before asserting so a failing assertion never hangs worker join on drop.
-        *gate.0.lock().unwrap() = true;
-        gate.1.notify_all();
-        assert_eq!(r_too_large, Err(SubmitError::TooLarge));
-        assert_eq!(r_first, Ok(()));
-        assert_eq!(r_second, Err(SubmitError::Full), "queued encoded bytes exceed cap");
-
-        assert_eq!(collect(&pool, &wakes, 1).len(), 1);
-        assert_eq!(pool.submit(job(4, 0)), Ok(()));
-        wakes.recv_timeout(Duration::from_secs(20)).unwrap();
-        assert_eq!(
-            pool.submit(job(5, 0)),
-            Err(SubmitError::Full),
-            "undrained decoded pixel bytes block further submission until drained"
-        );
-        assert_eq!(pool.drain().len(), 1);
-        assert_eq!(pool.submit(job(5, 0)), Ok(()));
-    }
-
-    #[test]
-    fn in_flight_jobs_cannot_overshoot_undrained_result_budget() {
-        let (tx, wakes) = mpsc::channel();
-        let tx = Mutex::new(tx);
-        let wake: Wake = Arc::new(move || {
-            let _ = tx.lock().unwrap().send(());
-        });
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let worker_gate = gate.clone();
-        // Two 32x32 decodes fit in 8192 bytes; submitting a third while those two are still
-        // queued/running must be rejected so workers cannot finish >8192 bytes without draining.
-        let pool = DecodePool::new_with(1, 32, MAX_QUEUED_ENCODED_BYTES, 8192, wake, move |i, task| {
-            let gate = worker_gate.clone();
-            std::thread::Builder::new()
-                .name(format!("test-result-cap-{i}"))
-                .spawn(move || {
-                    let (lock, cv) = &*gate;
-                    let mut open = lock.lock().unwrap();
-                    while !*open {
-                        open = cv.wait(open).unwrap();
-                    }
-                    drop(open);
-                    task();
-                })
-        })
-        .unwrap();
-        let _open = OpenOnDrop(&gate);
-
-        let r1 = pool.submit(job(1, 0));
-        let r2 = pool.submit(job(2, 0));
-        let r3 = pool.submit(job(3, 0));
-        let r4 = pool.submit(Job {
-            id: 4,
-            generation: 0,
-            target_px: 64,
-            source: JobSource::Synthetic { seed: 4 },
-        });
-
-        *gate.0.lock().unwrap() = true;
-        gate.1.notify_all();
-        assert_eq!(r1, Ok(()));
-        assert_eq!(r2, Ok(()));
-        assert_eq!(
-            r3,
-            Err(SubmitError::Full),
-            "reserved decoded output of in-flight jobs fills result budget"
-        );
-        assert_eq!(
-            r4,
-            Err(SubmitError::TooLarge),
-            "single job whose target_px exceeds max_result_bytes returns TooLarge"
-        );
-
-        let done = collect(&pool, &wakes, 2);
-        let total: usize = done
-            .iter()
-            .filter_map(|d| d.result.as_ref().ok())
-            .map(Rgba::bytes)
-            .sum();
-        assert!(total <= 8192, "completed results totaled {total} bytes > 8192");
-    }
-
-    #[test]
-    fn result_budget_covers_active_bytes_with_headroom() {
-        const { assert!(MAX_RESULT_BYTES > ACTIVE_BYTES) };
-        let (pool, wakes) = pool(2, 512);
-        // 300 x 192px RGBA = ~42.2 MiB: exceeds the old 24 MiB pool limit, fits under ACTIVE_BYTES + headroom.
-        for id in 0..300 {
-            pool.submit(Job {
-                id,
-                generation: 0,
-                target_px: 192,
-                source: JobSource::Synthetic { seed: id as u64 },
-            })
-            .expect("300 x 192px burst should fit without Full backpressure");
-        }
-        let mut received = 0;
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while received < 300 {
-            assert!(std::time::Instant::now() < deadline, "timed out after {received}/300");
-            let _ = wakes.recv_timeout(Duration::from_millis(200));
-            received += pool.drain().len();
-        }
-    }
-}
+#[path = "pool_tests.rs"]
+mod tests;

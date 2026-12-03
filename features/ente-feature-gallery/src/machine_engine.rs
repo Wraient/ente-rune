@@ -72,23 +72,41 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
                 fx.push(GalleryEffect::Rebuild);
             }
         }
-        EngineEvent::ThumbnailReady { id, generation, jpeg } => {
-            step_tiles(m, TileEvent::ThumbReady { id, generation, jpeg }, fx);
+        EngineEvent::ThumbnailReady {
+            id,
+            generation,
+            token,
+            jpeg,
+        } => {
+            step_tiles(
+                m,
+                TileEvent::ThumbReady {
+                    id,
+                    generation,
+                    token,
+                    jpeg,
+                },
+                fx,
+            );
         }
-        EngineEvent::ThumbnailFailed { id, generation, .. } => {
-            step_tiles(m, TileEvent::ThumbFailed { id, generation }, fx);
+        EngineEvent::ThumbnailFailed {
+            id, generation, token, ..
+        } => {
+            step_tiles(m, TileEvent::ThumbFailed { id, generation, token }, fx);
         }
         EngineEvent::ThumbnailsOverloaded {
             generation,
-            ids,
+            requests,
             overflowed,
+            watermark,
         } => {
             step_tiles(
                 m,
                 TileEvent::Overloaded {
                     generation,
-                    ids,
+                    requests,
                     overflowed,
+                    watermark,
                 },
                 fx,
             );

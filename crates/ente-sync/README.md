@@ -26,17 +26,35 @@ The replica owns migrations and commits each page with its cursor; interrupted
 sync resumes from the last committed page. Trash envelopes and their cursor are
 persisted separately; a trash browsing UI and decrypted trash metadata are deferred.
 
-At most 256 thumbnails are pending at once; ids that do not fit are returned in one
-`ThumbnailsOverloaded { generation, ids, overflowed }` event (never dropped silently;
-undrained notices merge into unique ids capped at 256, and `overflowed` then means
-"re-request everything still wanted"), so request them again as earlier ones arrive. Every admitted request of the current generation ends in
-`ThumbnailReady` or `ThumbnailFailed { id, generation, message }` (fetch/decrypt error, or the
-file is no longer visible), so the UI can mark that tile and retry it.
-Higher `priority` runs first. Increment
-`generation` monotonically when the visible range changes, and use that generation
-in `RequestThumbnails`/`CancelThumbnails`. Cancellation immediately suppresses stale
-results (`drain_events` drops queued thumbnails from older generations), cancels stale network futures, and discards queued stale IDs. Eight media
-jobs run concurrently; CPU work is capped at two workers. Thumbnails are returned
+At most 256 thumbnails are pending at once; requests that do not fit are returned in one
+`ThumbnailsOverloaded { generation, requests, overflowed, watermark }` event (never dropped silently;
+undrained notices merge into unique requests capped at 256, and `overflowed` then means
+"re-request everything still wanted"), so request them again as earlier ones arrive. `watermark`
+is the highest attempt token the notice covers: attempts that a truncated notice does not name
+only defer without consuming retry budget when their token falls within range (they may hold
+healthy in-flight fetches), while a re-admission minted after the notice carries a larger token
+and is left alone. Every admitted
+request of the current generation that is still the current attempt when its job completes
+ends in `ThumbnailReady` or `ThumbnailFailed { id, generation,
+token, message }` (fetch/decrypt error, or the file is no longer visible), so the UI can mark that
+tile and retry it. A superseded attempt, or one whose cancel the scheduler accepted, ends
+silently instead: its completion is dropped without an event. If the cancel itself hit a
+full command queue and was dropped, the orphaned job still answers — which is why consumers
+must match both generation and token before applying an answer, so only the attempt the tile
+still holds can ever take effect. Higher `priority` runs first. The gallery keeps one `generation` for stale-answer
+rejection and passes it in `RequestThumbnails`/`CancelThumbnails`; it bumps the generation only on
+`Clear`. Each request also carries a per-attempt token minted when its tile is (re)admitted, and
+every answer echoes it — so a drop → re-admit at the same generation can never mistake the old
+request's answer for the new one. A re-request that names a new token for an already-running tile
+supersedes the orphan: the old job aborts and its late answer is dropped. `CancelThumbnails {
+requests, generation }` aborts only the listed attempts (plus any stale-generation ones), so a
+`Rest` or scroll reversal never restarts visible fetches. If the cancel command itself hits a full
+queue and is dropped, the orphaned jobs still run, but their late answers carry the old token and
+match no current attempt — and a re-admitted tile's new token supersedes the orphan at the
+scheduler anyway — so only the dropped batch's bandwidth is wasted. Stale generations are
+suppressed at `drain_events`, and aborts cancel stale network futures and discard queued stale
+requests. Aborted jobs stay counted in the scheduler until their completion arrives, so at most
+eight media tasks ever run. Eight media jobs run concurrently; CPU work is capped at two workers. Thumbnails are returned
 as decrypted JPEG bytes, never decoded pixels. The UI owns decoding and image memory.
 The 64-event queue applies media backpressure at 48 events; draining it resumes
 queued work. Progress is coalesced and old control/error events may be replaced
@@ -162,7 +180,7 @@ cargo run -p ente-sync --example ente-sync-probe                   # real accoun
 ```
 
 Tests use no network and no real keyring (mock credential). They cover the auth and
-scheduler state machines (sync re-entrancy, generation supersede/cancel, one full
+scheduler state machines (sync re-entrancy, token-keyed thumbnail supersede/cancel, one full
 file at a time, sign-out ordering), the data-directory lock, unfinished logout,
 skipped undecryptable items (and their fail-closed visibility), sign-out that cannot be
 recorded, owner-scoped caches, memory-only sessions, per-endpoint fallback files, thumbnail

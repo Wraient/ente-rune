@@ -65,10 +65,17 @@ fn signed_in() -> GalleryEvent {
 fn fetch_requests(fx: &[GalleryEffect]) -> Vec<i64> {
     fx.iter()
         .flat_map(|e| match e {
-            GalleryEffect::RequestThumbnails { ids, .. } => ids.clone(),
+            GalleryEffect::RequestThumbnails { requests, .. } => requests.iter().map(|r| r.id).collect(),
             _ => Vec::new(),
         })
         .collect()
+}
+
+fn token_of(m: &Model, id: i64) -> u64 {
+    match m.tiles.get(&id).map(|t| t.state) {
+        Some(TileState::Requested { token, .. } | TileState::Decoding { token, .. }) => token,
+        other => panic!("tile {id} has no in-flight token: {other:?}"),
+    }
 }
 
 #[test]
@@ -332,11 +339,13 @@ fn thumbnail_failed_marks_tile_failed_and_retries_after_sync() {
         Some(TileState::Requested { generation: 0, .. })
     ));
 
+    let tok7 = token_of(&m, 7);
     step(
         &mut m,
         GalleryEvent::Engine(EngineEvent::ThumbnailFailed {
             id: 7,
             generation: 9,
+            token: tok7,
             message: "old".into(),
         }),
     );
@@ -350,6 +359,7 @@ fn thumbnail_failed_marks_tile_failed_and_retries_after_sync() {
         GalleryEvent::Engine(EngineEvent::ThumbnailFailed {
             id: 7,
             generation: 0,
+            token: tok7,
             message: "network".into(),
         }),
     );
@@ -456,7 +466,7 @@ fn decoder_unavailable_is_terminal_and_stops_thumbnail_requests() {
 }
 
 #[test]
-fn timeline_prune_cancels_removed_in_flight_tile_and_advances_generation() {
+fn timeline_prune_cancels_removed_decode_by_id_without_generation_churn() {
     let mut m = engine_model();
     step(&mut m, signed_in());
     step(
@@ -472,11 +482,13 @@ fn timeline_prune_cancels_removed_in_flight_tile_and_advances_generation() {
     );
     step(&mut m, GalleryEvent::VisibleRows(0..3));
     // Move tile 7 into Decoding (in decode pool) and give tile 6 an overload retry so its attempt is 1.
+    let (tok7, tok6) = (token_of(&m, 7), token_of(&m, 6));
     step(
         &mut m,
         GalleryEvent::Engine(EngineEvent::ThumbnailReady {
             id: 7,
             generation: 0,
+            token: tok7,
             jpeg: vec![1],
         }),
     );
@@ -484,8 +496,9 @@ fn timeline_prune_cancels_removed_in_flight_tile_and_advances_generation() {
         &mut m,
         GalleryEvent::Engine(EngineEvent::ThumbnailsOverloaded {
             generation: 0,
-            ids: vec![6],
+            requests: vec![TileToken { id: 6, token: tok6 }],
             overflowed: false,
+            watermark: 0,
         }),
     );
     m.now = m.tiles.next_wake().expect("tile 6 backoff");
@@ -504,6 +517,7 @@ fn timeline_prune_cancels_removed_in_flight_tile_and_advances_generation() {
     ));
 
     // Sync deletes tile 7 while 7 is Decoding and 5, 6 remain Requested.
+    let tok7 = token_of(&m, 7);
     step(
         &mut m,
         GalleryEvent::Engine(EngineEvent::SyncDone(ente_store::Counts {
@@ -516,29 +530,40 @@ fn timeline_prune_cancels_removed_in_flight_tile_and_advances_generation() {
         &mut m,
         GalleryEvent::Engine(EngineEvent::Timeline(vec![file(6, 2), file(5, 1)])),
     );
-    assert_eq!(m.tiles.generation(), 1);
+    // Issue #18: only the removed decode is cancelled, by id; retained tiles keep
+    // their fetch at the same generation, so nothing is re-requested.
+    assert_eq!(m.tiles.generation(), 0);
     assert!(m.tiles.get(&7).is_none(), "deleted tile must be removed");
     assert_eq!(m.tiles.reserved(), 2 * m.tiles.cost);
-    assert!(
-        fx.iter()
-            .any(|e| matches!(e, GalleryEffect::CancelThumbnails { generation: 1 })),
-        "removing an in-flight tile on timeline prune must cancel upstream thumbnails: {fx:?}"
+    let mut cancelled = Vec::new();
+    for e in &fx {
+        if let GalleryEffect::CancelDecodes { requests } = e {
+            cancelled.extend(requests.iter().copied());
+        }
+    }
+    assert_eq!(
+        cancelled,
+        [TileToken { id: 7, token: tok7 }],
+        "pruning a Decoding tile must cancel exactly its decode: {fx:?}"
     );
     assert!(
-        fx.iter().any(|e| matches!(e, GalleryEffect::DecodeGeneration(1))),
-        "removing an in-flight tile on timeline prune must advance decode pool generation: {fx:?}"
+        !fx.iter().any(|e| matches!(
+            e,
+            GalleryEffect::CancelThumbnails { .. } | GalleryEffect::DecodeGeneration(_)
+        )),
+        "pruning a Decoding tile must not cancel upstream fetches or bump the generation: {fx:?}"
     );
     assert!(matches!(
         m.tiles.get(&6).map(|t| t.state),
         Some(TileState::Requested {
-            generation: 1,
+            generation: 0,
             attempt: 1,
             ..
         })
     ));
     assert!(
-        fx.iter()
-            .any(|e| matches!(e, GalleryEffect::RequestThumbnails { generation: 1, ids } if ids.contains(&6)))
+        !fx.iter().any(|e| matches!(e, GalleryEffect::RequestThumbnails { .. })),
+        "retained tiles must not be re-requested: {fx:?}"
     );
 }
 
@@ -556,12 +581,14 @@ fn wake_at_effect_preserves_backoff_deadline() {
     );
     step(&mut m, GalleryEvent::VisibleRows(0..3));
     m.now = 1.25;
+    let tok1 = token_of(&m, 1);
     let fx = step(
         &mut m,
         GalleryEvent::Engine(EngineEvent::ThumbnailsOverloaded {
             generation: 0,
-            ids: vec![1],
+            requests: vec![TileToken { id: 1, token: tok1 }],
             overflowed: false,
+            watermark: 0,
         }),
     );
     let due = fx
@@ -591,11 +618,13 @@ fn synced_reload_does_not_request_failed_tile_that_moved_out_of_window_or_churn_
     );
     step(&mut m, GalleryEvent::VisibleRows(0..21));
     assert_eq!(m.tiles.window.len(), 10);
+    let (tok3, tok4) = (token_of(&m, 3), token_of(&m, 4));
     step(
         &mut m,
         GalleryEvent::Engine(EngineEvent::ThumbnailFailed {
             id: 3,
             generation: 0,
+            token: tok3,
             message: "missing".into(),
         }),
     );
@@ -604,6 +633,7 @@ fn synced_reload_does_not_request_failed_tile_that_moved_out_of_window_or_churn_
         GalleryEvent::Engine(EngineEvent::ThumbnailFailed {
             id: 4,
             generation: 0,
+            token: tok4,
             message: "transient".into(),
         }),
     );
@@ -626,11 +656,11 @@ fn synced_reload_does_not_request_failed_tile_that_moved_out_of_window_or_churn_
     let requested: Vec<i64> = fx
         .iter()
         .filter_map(|e| match e {
-            GalleryEffect::RequestThumbnails { ids, .. } => Some(ids.as_slice()),
+            GalleryEffect::RequestThumbnails { requests, .. } => Some(requests.as_slice()),
             _ => None,
         })
         .flatten()
-        .copied()
+        .map(|r| r.id)
         .collect();
     assert_eq!(
         requested,
@@ -689,11 +719,13 @@ fn reloading_timeline_at_rest_does_not_restart_ring_prefetch() {
     let generation = m.tiles.generation();
     let px = m.tiles.target_px;
     for id in m.tiles.window.clone() {
+        let token = token_of(&m, id);
         step(
             &mut m,
             GalleryEvent::Engine(EngineEvent::ThumbnailReady {
                 id,
                 generation,
+                token,
                 jpeg: vec![1],
             }),
         );
@@ -702,12 +734,17 @@ fn reloading_timeline_at_rest_does_not_restart_ring_prefetch() {
             GalleryEvent::Decoded(Decoded {
                 id,
                 generation,
+                token,
                 result: Ok(ente_media::Rgba {
                     width: px,
                     height: px,
                     pixels: vec![0; (px as usize) * (px as usize) * 4],
                 }),
             }),
+        );
+        assert!(
+            matches!(m.tiles.get(&id).map(|t| t.state), Some(TileState::Ready { .. })),
+            "tile {id} must finish decoding before the reload"
         );
     }
 
@@ -725,11 +762,11 @@ fn reloading_timeline_at_rest_does_not_restart_ring_prefetch() {
     let synced_reqs: Vec<i64> = fx
         .iter()
         .filter_map(|e| match e {
-            GalleryEffect::RequestThumbnails { ids, .. } => Some(ids.as_slice()),
+            GalleryEffect::RequestThumbnails { requests, .. } => Some(requests.as_slice()),
             _ => None,
         })
         .flatten()
-        .copied()
+        .map(|r| r.id)
         .collect();
     assert_eq!(synced_reqs, vec![21]);
     assert_eq!(m.tiles.window.len(), vis_len);

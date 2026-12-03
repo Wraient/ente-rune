@@ -209,7 +209,7 @@ fn replica_of_another_endpoint_or_account_is_wiped_before_use() -> Result<()> {
 fn thumbnail_of_file_hidden_during_fetch_is_not_published() -> Result<()> {
     let store = Mutex::new(replica_with_file(33)?);
     let events = test_events();
-    publish_thumbnail(&events, &store, 33, 1, vec![1, 2]);
+    publish_thumbnail(&events, &store, 33, 1, 330, vec![1, 2]);
     // Sync deletes the file while a second fetch of its thumbnail is in flight.
     lock(&store).apply_files(
         1,
@@ -221,7 +221,7 @@ fn thumbnail_of_file_hidden_during_fetch_is_not_published() -> Result<()> {
         &[],
         3,
     )?;
-    publish_thumbnail(&events, &store, 33, 1, vec![1, 2]);
+    publish_thumbnail(&events, &store, 33, 1, 330, vec![1, 2]);
     let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
     assert!(
         matches!(
@@ -488,6 +488,7 @@ fn full_event_queue_never_evicts_the_latest_auth_state() {
         events.push(Event::ThumbnailReady {
             id,
             generation: 1,
+            token: id as u64,
             jpeg: vec![],
         });
     }
@@ -540,6 +541,7 @@ fn full_event_queue_never_evicts_an_answer_to_an_admitted_request() {
     let ready = |id| Event::ThumbnailReady {
         id,
         generation: 1,
+        token: id as u64,
         jpeg: vec![],
     };
     events.push(Event::Error {
@@ -553,8 +555,9 @@ fn full_event_queue_never_evicts_an_answer_to_an_admitted_request() {
     for id in 100..140 {
         events.push(Event::ThumbnailsOverloaded {
             generation: 1,
-            ids: vec![id],
+            requests: vec![ThumbRequest { id, token: id as u64 }],
             overflowed: false,
+            watermark: id as u64,
         });
     }
     for id in 40..63 {
@@ -563,6 +566,7 @@ fn full_event_queue_never_evicts_an_answer_to_an_admitted_request() {
     events.push(Event::ThumbnailFailed {
         id: 63,
         generation: 1,
+        token: 63,
         message: "x".into(),
     });
     let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
@@ -574,7 +578,7 @@ fn full_event_queue_never_evicts_an_answer_to_an_admitted_request() {
     let overloaded: Vec<_> = queued
         .iter()
         .filter_map(|e| match e {
-            Event::ThumbnailsOverloaded { ids, .. } => Some(ids.len()),
+            Event::ThumbnailsOverloaded { requests, .. } => Some(requests.len()),
             _ => None,
         })
         .collect();

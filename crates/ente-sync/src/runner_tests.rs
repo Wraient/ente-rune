@@ -138,7 +138,10 @@ async fn cancelled_thumbnail_write_counts_toward_byte_budget() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut runner = signed_in_runner(dir.path())?;
     runner.scheduler.step(EngineEvent::Thumbnails {
-        ids: vec![1, 2],
+        requests: vec![
+            crate::ThumbRequest { id: 1, token: 10 },
+            crate::ThumbRequest { id: 2, token: 20 },
+        ],
         priority: 1,
         generation: 1,
         current: 1,
@@ -208,7 +211,7 @@ async fn failed_thumbnail_reports_its_id_and_generation() -> Result<()> {
     tokio::time::timeout(
         Duration::from_secs(5),
         runner.apply(EngineEvent::Thumbnails {
-            ids: vec![33],
+            requests: vec![crate::ThumbRequest { id: 33, token: 330 }],
             priority: 1,
             generation: 4,
             current: 4,

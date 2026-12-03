@@ -1,7 +1,7 @@
 //! Run with the test account env sourced; prints measurements, never credentials.
 #![forbid(unsafe_code)]
 use anyhow::{Context, Result, bail};
-use ente_sync::{AuthCommand, AuthOutcome, AuthTicket, Command, Config, Engine, Event, auth::AuthState};
+use ente_sync::{AuthCommand, AuthOutcome, AuthTicket, Command, Config, Engine, Event, ThumbRequest, auth::AuthState};
 use std::{
     collections::{HashSet, VecDeque},
     sync::{Arc, mpsc},
@@ -177,7 +177,7 @@ fn main() -> Result<()> {
     }
     let thumbs_start = Instant::now();
     probe.engine.send(Command::RequestThumbnails {
-        ids: ids.clone(),
+        requests: ids.iter().map(|&id| ThumbRequest { id, token: 0 }).collect(),
         priority: 1,
         generation: 1,
     })?;
@@ -247,7 +247,7 @@ fn main() -> Result<()> {
         .context("thumbnail missing from disk cache after restart")?;
     let restart_start = Instant::now();
     probe.engine.send(Command::RequestThumbnails {
-        ids: got.iter().copied().collect(),
+        requests: got.iter().map(|&id| ThumbRequest { id, token: 0 }).collect(),
         priority: 1,
         generation: 2,
     })?;

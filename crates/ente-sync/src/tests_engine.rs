@@ -7,6 +7,7 @@ fn stale_thumbnail_queued_before_newer_generation_is_not_drained() {
         Event::ThumbnailReady {
             id: 1,
             generation: 1,
+            token: 10,
             jpeg: vec![1],
         },
         Event::SyncDone(Counts {
@@ -17,17 +18,20 @@ fn stale_thumbnail_queued_before_newer_generation_is_not_drained() {
         Event::ThumbnailReady {
             id: 2,
             generation: 2,
+            token: 20,
             jpeg: vec![2],
         },
         Event::ThumbnailFailed {
             id: 3,
             generation: 1,
+            token: 30,
             message: "stale".into(),
         },
         Event::ThumbnailsOverloaded {
             generation: 1,
-            ids: vec![4],
+            requests: vec![ThumbRequest { id: 4, token: 40 }],
             overflowed: false,
+            watermark: 40,
         },
     ]);
     let drained = drain_current(&mut queue, 2);
@@ -39,34 +43,49 @@ fn stale_thumbnail_queued_before_newer_generation_is_not_drained() {
 #[test]
 fn undrained_overload_notices_stay_bounded_and_say_when_they_overflowed() {
     let events = test_events();
-    let overloaded = |generation, ids: Vec<i64>| Event::ThumbnailsOverloaded {
-        generation,
-        ids,
-        overflowed: false,
+    let overloaded = |generation, ids: Vec<i64>| {
+        // Each batch covers its own tokens; the merge extends the range only for
+        // truncated batches and tokens the merge cap itself drops.
+        let watermark = ids.iter().map(|&id| id as u64).max().unwrap_or(0);
+        Event::ThumbnailsOverloaded {
+            generation,
+            requests: ids
+                .into_iter()
+                .map(|id| ThumbRequest { id, token: id as u64 })
+                .collect(),
+            overflowed: false,
+            watermark,
+        }
     };
     events.push(overloaded(1, vec![1, 2]));
-    // A newer generation replaces the stale notice; repeats of one id are listed once.
+    // A newer generation replaces the stale notice; repeats of one request are listed once.
     events.push(overloaded(2, vec![3, 3, 4]));
     events.push(overloaded(2, vec![4, 5]));
-    let notice = |events: &Events| -> Vec<(u64, usize, bool)> {
+    let notice = |events: &Events| -> Vec<(u64, usize, bool, u64)> {
         lock(&events.queue)
             .iter()
             .filter_map(|e| match e {
                 Event::ThumbnailsOverloaded {
                     generation,
-                    ids,
+                    requests,
                     overflowed,
-                } => Some((*generation, ids.len(), *overflowed)),
+                    watermark,
+                } => Some((*generation, requests.len(), *overflowed, *watermark)),
                 _ => None,
             })
             .collect()
     };
-    assert_eq!(notice(&events), [(2, 3, false)]);
+    assert_eq!(notice(&events), [(2, 3, false, 4)]);
     // The UI does not drain while thousands more are rejected: the list stays capped.
     for chunk in 0..20 {
         events.push(overloaded(2, (chunk * 300..chunk * 300 + 300).collect()));
     }
-    assert_eq!(notice(&events), [(2, engine::MAX_PENDING, true)]);
+    assert_eq!(notice(&events), [(2, engine::MAX_PENDING, true, 19 * 300 + 299)]);
+    // A later complete batch that fits the cap lists every token it rejects, so merging
+    // it extends nothing — but tokens the merge cap itself drops were rejected and are
+    // now unlisted, so they join the covered range like a truncated batch's omissions.
+    events.push(overloaded(2, vec![7000]));
+    assert_eq!(notice(&events), [(2, engine::MAX_PENDING, true, 7000)]);
 }
 
 #[test]
@@ -79,12 +98,15 @@ fn operation_display_preserves_subsystem_names() {
 }
 
 #[test]
-fn cancel_thumbnails_advances_generation_even_when_command_queue_is_full() {
+fn newer_generation_cancel_still_fences_stale_answers_when_queue_is_full() {
+    // Only the Clear path bumps the gallery generation; its cancel carries the newer
+    // generation and fences via the atomic even when the command itself is dropped.
     let (commands, _rx) = mpsc::channel(1);
     let events = test_events();
     events.push(Event::ThumbnailReady {
         id: 7,
         generation: 1,
+        token: 70,
         jpeg: vec![1],
     });
     let engine = Engine {
@@ -99,13 +121,66 @@ fn cancel_thumbnails_advances_generation_even_when_command_queue_is_full() {
         .send(Command::Sync)
         .expect("first command fills capacity-1 queue");
     assert!(
-        engine.send(Command::CancelThumbnails { generation: 2 }).is_err(),
+        engine
+            .send(Command::CancelThumbnails {
+                requests: vec![crate::ThumbRequest { id: 7, token: 70 }],
+                generation: 2
+            })
+            .is_err(),
         "queue is full"
     );
     assert_eq!(engine.generation.load(Ordering::Acquire), 2);
     assert!(
         engine.drain_events().is_empty(),
-        "stale gen-1 answer must be dropped even when CancelThumbnails hit a full queue"
+        "stale gen-1 answer must be dropped even when the newer-generation CancelThumbnails hit a full queue"
+    );
+}
+
+#[test]
+fn failed_same_generation_cancel_preserves_current_generation() {
+    // Window-change cancels carry the current generation, so a dropped one must not move
+    // the fence: the orphaned answer still drains (generation matches) and the gallery
+    // ignores it by per-attempt token.
+    let (commands, _rx) = mpsc::channel(1);
+    let events = test_events();
+    events.push(Event::ThumbnailReady {
+        id: 7,
+        generation: 1,
+        token: 70,
+        jpeg: vec![1],
+    });
+    let engine = Engine {
+        commands,
+        events,
+        generation: Arc::new(AtomicU64::new(1)),
+        worker_generation: 1,
+        stop: None,
+        thread: None,
+    };
+    engine
+        .send(Command::Sync)
+        .expect("first command fills capacity-1 queue");
+    assert!(
+        engine
+            .send(Command::CancelThumbnails {
+                requests: vec![crate::ThumbRequest { id: 7, token: 70 }],
+                generation: 1
+            })
+            .is_err(),
+        "queue is full"
+    );
+    assert_eq!(engine.generation.load(Ordering::Acquire), 1);
+    let drained = engine.drain_events();
+    assert!(
+        matches!(
+            drained.as_slice(),
+            [Event::ThumbnailReady {
+                id: 7,
+                generation: 1,
+                ..
+            }]
+        ),
+        "same-generation orphan must still drain for token-keyed ignoring downstream: {drained:?}"
     );
 }
 
@@ -116,6 +191,7 @@ fn drain_events_reads_generation_while_holding_event_queue_lock() {
     events.push(Event::ThumbnailReady {
         id: 1,
         generation: 1,
+        token: 10,
         jpeg: vec![1],
     });
     let engine = Engine {
@@ -132,6 +208,7 @@ fn drain_events_reads_generation_while_holding_event_queue_lock() {
         engine.events.push(Event::ThumbnailReady {
             id: 2,
             generation: 2,
+            token: 20,
             jpeg: vec![2],
         });
     });
@@ -155,6 +232,7 @@ fn failed_request_thumbnails_send_preserves_current_generation() {
     events.push(Event::ThumbnailReady {
         id: 7,
         generation: 1,
+        token: 70,
         jpeg: vec![1],
     });
     let engine = Engine {
@@ -171,7 +249,7 @@ fn failed_request_thumbnails_send_preserves_current_generation() {
     assert!(
         engine
             .send(Command::RequestThumbnails {
-                ids: vec![8],
+                requests: vec![crate::ThumbRequest { id: 8, token: 80 }],
                 priority: 1,
                 generation: 2,
             })

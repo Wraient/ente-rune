@@ -13,6 +13,7 @@ pub mod layout;
 pub mod machine;
 pub mod scrubber;
 pub mod services;
+pub mod tile_events;
 pub mod tiles;
 pub mod view;
 
@@ -468,7 +469,7 @@ mod tests {
         fn dispatch(
             model: &mut Model,
             services: &mut Services,
-            pending_fetches: &mut Vec<(i64, u64)>,
+            pending_fetches: &mut Vec<(i64, u64, u64)>,
             event: GalleryEvent,
         ) {
             let mut queue = vec![event];
@@ -476,8 +477,8 @@ mod tests {
                 let mut local = Vec::new();
                 for fx in step(model, ev) {
                     match fx {
-                        machine::GalleryEffect::RequestThumbnails { ids, generation } => {
-                            pending_fetches.extend(ids.into_iter().map(|id| (id, generation)));
+                        machine::GalleryEffect::RequestThumbnails { requests, generation } => {
+                            pending_fetches.extend(requests.into_iter().map(|r| (r.id, generation, r.token)));
                         }
                         machine::GalleryEffect::CancelThumbnails { .. }
                         | machine::GalleryEffect::LoadTimeline { .. }
@@ -532,7 +533,7 @@ mod tests {
             while sent < 300 {
                 let batch = std::mem::take(&mut pending_fetches);
                 assert!(!batch.is_empty(), "stalled after {sent}/300 ready answers");
-                for (id, generation) in batch {
+                for (id, generation, token) in batch {
                     dispatch(
                         &mut model,
                         &mut services,
@@ -540,6 +541,7 @@ mod tests {
                         GalleryEvent::Engine(EngineEvent::ThumbnailReady {
                             id,
                             generation,
+                            token,
                             jpeg: jpeg.clone(),
                         }),
                     );
@@ -587,7 +589,7 @@ mod tests {
                     model.now = model.now.max(due);
                     dispatch(&mut model, &mut services, &mut pending_fetches, GalleryEvent::Wake);
                     let batch = std::mem::take(&mut pending_fetches);
-                    for (id, generation) in batch {
+                    for (id, generation, token) in batch {
                         dispatch(
                             &mut model,
                             &mut services,
@@ -595,6 +597,7 @@ mod tests {
                             GalleryEvent::Engine(EngineEvent::ThumbnailReady {
                                 id,
                                 generation,
+                                token,
                                 jpeg: jpeg.clone(),
                             }),
                         );
