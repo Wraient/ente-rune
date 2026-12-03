@@ -74,6 +74,21 @@ fn pasting_a_full_code_on_the_auth_screen_submits_it() {
 }
 
 #[test]
+fn failed_change_email_reaches_email_entry_in_one_click() {
+    // The production link path: one click on Change email from the failed code
+    // screen lands on email entry (not back on the code form).
+    let mut rt = headless_scene_rt("auth-code-error");
+    let (x, y) = rt.find("auth-change-email").expect("change-email link");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    match rt.state.auth.auth() {
+        ente_feature_auth::AuthState::Email(field) => assert_eq!(field.text, "user@example.com"),
+        other => panic!("change-email must return to Email, got {other:?}"),
+    }
+}
+
+#[test]
 fn cooldown_resend_press_does_nothing() {
     // The Sent!/cooldown link is disabled (`resend !== "enable"`): pressing it
     // emits nothing and the cooldown survives.

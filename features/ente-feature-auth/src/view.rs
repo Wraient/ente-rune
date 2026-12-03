@@ -235,11 +235,25 @@ impl LoginView {
         }
     }
 
-    /// `Back` for change-email links and `Esc` (`docs/design/auth.md` §4); the machine
-    /// ignores it where it does not apply.
+    /// `Back` for `Esc` (`docs/design/auth.md` §4); the machine ignores it where
+    /// it does not apply. `Esc` keeps the single `Back`: it dismisses the error
+    /// and stays on the failed form.
     #[must_use]
     pub fn back_event(&self) -> AuthEvent {
         AuthEvent::Back
+    }
+
+    /// The change-email link's events: `Back`, chained after `Retry` on `Failed`
+    /// so one click reaches email entry even when `Back` alone would only
+    /// restore the failed form (official change-email logs out to the login
+    /// page, `verify.tsx:189`).
+    #[must_use]
+    pub fn change_email_events(&self) -> Vec<AuthEvent> {
+        if matches!(self.auth, AuthState::Failed { .. }) {
+            vec![AuthEvent::Retry, AuthEvent::Back]
+        } else {
+            vec![self.back_event()]
+        }
     }
 
     /// One key on OTP box `index`: digits replace and advance, Backspace clears and

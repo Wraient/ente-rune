@@ -394,12 +394,13 @@ fn resend_press<S: 'static>(lens_mut: fn(&mut S) -> &mut LoginView) -> impl Fn(&
     }
 }
 
-/// One fixed event through the view, for the change-email link.
-fn link_press<S: 'static>(
-    lens_mut: fn(&mut S) -> &mut LoginView,
-    event: AuthEvent,
-) -> impl Fn(&mut S, &mut Tx) + 'static {
-    move |s: &mut S, tx: &mut Tx| run(s, lens_mut, vec![event.clone()], tx)
+/// The change-email link's press: `Retry` first on `Failed`, so one click
+/// reaches email entry instead of only restoring the failed form.
+fn change_email_press<S: 'static>(lens_mut: fn(&mut S) -> &mut LoginView) -> impl Fn(&mut S, &mut Tx) + 'static {
+    move |s: &mut S, tx: &mut Tx| {
+        let events = lens_mut(s).change_email_events();
+        run(s, lens_mut, events, tx);
+    }
 }
 
 /// Local email validity copy (`LoginContents.tsx:73-81`).
@@ -625,7 +626,7 @@ fn code_screen<S: 'static>(
                             "Change email",
                             !busy,
                             false,
-                            link_press(lens_mut, AuthEvent::Back),
+                            change_email_press(lens_mut),
                         )),
                 ),
         )

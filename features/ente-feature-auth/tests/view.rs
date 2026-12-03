@@ -393,6 +393,35 @@ fn failed_code_chains_retry_before_the_resubmit() {
 }
 
 #[test]
+fn change_email_reaches_email_entry_in_one_click() {
+    // A retryable `Back` alone would only restore the failed code form; the
+    // link chains `Retry` first so one click lands on email entry with the
+    // address preserved (official change-email logs out to the login page).
+    let mut view = failed_code_view();
+    view.set_code("123456");
+    assert_eq!(view.change_email_events(), vec![AuthEvent::Retry, AuthEvent::Back]);
+    let events = view.change_email_events();
+    let effects = view.dispatch_all(events);
+    match view.auth() {
+        AuthState::Email(field) => assert_eq!(field.text, "user@example.com"),
+        other => panic!("change-email on failed code must return to Email, got {other:?}"),
+    }
+    assert!(effects.contains(&AuthEffect::Focus(ente_feature_auth::Field::Email)));
+}
+
+#[test]
+fn change_email_is_a_single_back_outside_failure() {
+    assert_eq!(
+        code_view(ResendPhase::Ready).change_email_events(),
+        vec![AuthEvent::Back]
+    );
+    assert_eq!(
+        failed_email_view().change_email_events(),
+        vec![AuthEvent::Retry, AuthEvent::Back]
+    );
+}
+
+#[test]
 fn restart_only_failure_offers_start_over() {
     let mut view = failed_over(
         FormSnapshot::Email(EmailField::empty()),

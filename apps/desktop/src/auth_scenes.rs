@@ -9,7 +9,7 @@ use ente_feature_auth::{
 use super::{Root, Scene};
 
 /// The auth scenes, appended to the gallery ones in [`super::spec`].
-pub fn scenes() -> [Scene; 7] {
+pub fn scenes() -> [Scene; 9] {
     [
         ("auth-email", |s| {
             s.root = Root::Auth;
@@ -73,6 +73,27 @@ pub fn scenes() -> [Scene; 7] {
                 wrong: 0,
             });
             s.auth.set_code("000");
+        }),
+        ("auth-code-sending", |s| {
+            // Submit path disabled while a resend is in flight; boxes stay live.
+            s.root = Root::Auth;
+            s.auth = LoginView::new(AuthState::EmailCode {
+                email: "user@example.com".into(),
+                purpose: FlowPurpose::Login,
+                resend: ResendPhase::Sending { attempt: 3 },
+                wrong: 0,
+            });
+            s.auth.set_code("12");
+        }),
+        ("auth-code-resend-error", |s| {
+            // The resend failure renders under the field, beside the form error.
+            s.root = Root::Auth;
+            s.auth = LoginView::new(AuthState::EmailCode {
+                email: "user@example.com".into(),
+                purpose: FlowPurpose::Login,
+                resend: ResendPhase::Failed(AuthErrorKind::NetworkUnavailable),
+                wrong: 0,
+            });
         }),
     ]
 }

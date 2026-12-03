@@ -27,6 +27,8 @@ for theme in dark light; do
   snap "auth-code-busy-$theme" --scene auth-code-busy --theme "$theme"
   snap "auth-code-cooldown-$theme" --scene auth-code-cooldown --theme "$theme"
   snap "auth-code-error-$theme" --scene auth-code-error --theme "$theme"
+  snap "auth-code-sending-$theme" --scene auth-code-sending --theme "$theme"
+  snap "auth-code-resend-error-$theme" --scene auth-code-resend-error --theme "$theme"
 done
 snap gallery-1920x1080 --scene gallery --size 1920x1080
 snap gallery-600x710 --scene gallery --size 600x710
