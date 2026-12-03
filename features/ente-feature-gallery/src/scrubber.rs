@@ -226,35 +226,25 @@ fn opacities(look: ThumbLook) -> (f32, f32) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Arm {
     None,
-    /// A hover preview at this fraction of the track.
     Hover(f32),
-    /// A keyboard-focus preview (plus a real focus request for the slider).
+    /// Keyboard-focus preview, plus a real focus request for the slider.
     Focus,
 }
 
-/// A pending real keyboard-focus request for the slider (focus scene), consumed by the
-/// gallery poll. Explicit so a set flag can only ever mean "focus now".
+/// A pending keyboard-focus request for the slider (focus scene), consumed by the poll.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum FocusRequest {
     Idle,
     Requested,
 }
 
-/// What the pointer previews on the strip: nothing, a rail point by track fraction, or a
-/// year button's own month (which can differ from the row's first month on packed date
-/// rows). One enum instead of a `bool`/`Option` combination, so an illegal combination
-/// (e.g. a year without its fraction) cannot be represented.
+/// What the pointer previews on the strip: nothing, a rail fraction, or a year button's
+/// own month (which can differ from the row's first month on packed date rows).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Hover {
     None,
-    /// Pointer on the rail: this fraction along the track, 0 at the top and 1 at the bottom.
     Rail(f32),
-    /// Pointer on (or keyboard focus moved to) a year button: that button's own month.
-    Year {
-        year: i32,
-        month: u8,
-        frac: f32,
-    },
+    Year { year: i32, month: u8, frac: f32 },
 }
 
 /// What the overlays draw from, updated as the list scrolls.
@@ -546,11 +536,13 @@ impl ScrollLive {
             self.pill_y.set([0.0, INSET + frac * track - PILL_HALF]);
         }
         // The pill sits on its own month's tick, in the same row-fraction space as the
-        // ticks and the thumb: a focused pill at the End lands on the visible row's
-        // tick instead of sliding to the track end with the live offset, so it stays
-        // beside the thumb. While dragging the pill tracks the live scroll instead
-        // (offset space, like the thumb), so both glide together.
+        // ticks and the thumb, when there is no hover sample: a focused pill at the End
+        // lands on the visible row's tick instead of sliding to the track end with the
+        // live offset, so it stays beside the thumb. While hovering, the pill tracks
+        // the pointer (offset space, like the thumb while dragging), so both glide
+        // together; only the month text comes from the hovered row.
         if !self.is_dragging()
+            && matches!(self.hover.get(), Hover::None)
             && let Some(month) = self.pill_month()
             && self.total_rows.get() > 0
         {

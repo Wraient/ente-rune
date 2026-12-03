@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::scrubber::{BACK_TO_TOP_AFTER, INSET, Overlays};
+use crate::scrubber::{BACK_TO_TOP_AFTER, INSET, Overlays, PILL_HALF, PointerState, ScrollLive, ThumbEvent};
 use ente_ui::tokens::{Palette, Width};
 use rune::{App, AppSpec, Cx, Env, Key, KeyEvent, Mods};
 
@@ -736,3 +736,56 @@ fn scrubber_press_during_overscroll_moves_on_the_first_point() {
 
 // Thumb/focus machine and geometry unit tests live in `scrubber_probe_tests.rs` (moved to
 // keep this file under the 800-line cap).
+
+#[test]
+fn hovered_pill_tracks_the_pointer_not_the_month_start() {
+    use crate::layout::Grid;
+    use crate::machine::{Layout, LayoutState};
+    use jiff::civil::date;
+    // One month only: hovering near the bottom first positions the pill at the
+    // pointer fraction. It must stay there, not jump to the row that introduces the
+    // month (DateScrubber.tsx positions the pill at `position(previewOffset)`).
+    let items = vec![
+        crate::Item {
+            id: 3,
+            day: date(2026, 5, 20),
+        },
+        crate::Item {
+            id: 2,
+            day: date(2026, 5, 20),
+        },
+        crate::Item {
+            id: 1,
+            day: date(2026, 5, 20),
+        },
+    ];
+    let grid = Grid::for_width(1063.0);
+    let days: Vec<jiff::civil::Date> = items.iter().map(|i| i.day).collect();
+    let rows = crate::layout::rows(&days, &grid);
+    let layout = LayoutState::Measured(Layout {
+        width: 1063.0,
+        scale: 1.0,
+        grid,
+        rows,
+        version: 1,
+        target_px: 200,
+    });
+    let live = ScrollLive::default();
+    live.sync_months(&items, &layout, 587.0);
+    assert_eq!(live.months_for_test().len(), 1, "single-month library");
+    let view_h = 587.0f32;
+    let mut at = rune::ScrollPos::default();
+    at.offset = [0.0, 0.0];
+    at.max = [0.0, 9_000.0];
+    at.viewport = [1063.0, view_h];
+    live.follow(at);
+    live.transition(ThumbEvent::Pointer(PointerState::Inside));
+    live.set_hover_frac(0.9);
+    live.refresh();
+    let track = (view_h - 2.0 * INSET).max(1.0);
+    let pill_y = live.pill_y.get()[1];
+    assert!(
+        (pill_y - (INSET + 0.9 * track - PILL_HALF)).abs() < 1.0,
+        "pill stays at the pointer fraction: {pill_y}"
+    );
+}
