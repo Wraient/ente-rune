@@ -39,6 +39,10 @@ pub fn scenes() -> [Scene; 12] {
                 resend: ResendPhase::Ready,
                 wrong: 0,
             });
+            // The editor still holds the typed address on the way in (it only
+            // ever resets to an empty email), so an interactive `Back` shows
+            // the address instead of a blank field.
+            s.auth.email_edit_mut().replace_text("user@example.com");
         }),
         ("auth-code-busy", |s| {
             s.root = Root::Auth;
@@ -51,6 +55,7 @@ pub fn scenes() -> [Scene; 12] {
                     wrong: 0,
                 }),
             });
+            s.auth.email_edit_mut().replace_text("user@example.com");
         }),
         ("auth-code-error", |s| {
             s.root = Root::Auth;
@@ -63,6 +68,7 @@ pub fn scenes() -> [Scene; 12] {
                     wrong: 1,
                 }),
             });
+            s.auth.email_edit_mut().replace_text("user@example.com");
         }),
         ("auth-code-cooldown", |s| {
             s.root = Root::Auth;
@@ -72,6 +78,7 @@ pub fn scenes() -> [Scene; 12] {
                 resend: ResendPhase::Cooldown { timer: 7 },
                 wrong: 0,
             });
+            s.auth.email_edit_mut().replace_text("user@example.com");
             s.auth.set_code("000");
         }),
         ("auth-code-sending", |s| {
@@ -83,6 +90,7 @@ pub fn scenes() -> [Scene; 12] {
                 resend: ResendPhase::Sending { attempt: 3 },
                 wrong: 0,
             });
+            s.auth.email_edit_mut().replace_text("user@example.com");
             s.auth.set_code("12");
         }),
         ("auth-code-resend-error", |s| {
@@ -94,6 +102,7 @@ pub fn scenes() -> [Scene; 12] {
                 resend: ResendPhase::Failed(AuthErrorKind::NetworkUnavailable),
                 wrong: 0,
             });
+            s.auth.email_edit_mut().replace_text("user@example.com");
         }),
         ("auth-email-empty", |s| {
             // Submitted empty: the local `Required` under the field.
@@ -120,6 +129,7 @@ pub fn scenes() -> [Scene; 12] {
                 resend: ResendPhase::Ready,
                 wrong: 0,
             });
+            view.email_edit_mut().replace_text("user@example.com");
             view.set_code("123");
             let events = view.primary_events();
             let _ = view.dispatch_all(events);

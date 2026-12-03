@@ -374,7 +374,9 @@ impl LoginView {
     /// the end (`OTPField.tsx:150-169` writes from the focused box, truncated
     /// to the remaining length). Non-digits are filtered (deliberate
     /// difference: official rejects the whole paste when any character is not
-    /// a digit; filtering still accepts grouped `123 456` input). A paste
+    /// a digit; filtering still accepts grouped `123 456` input) — but a paste
+    /// with no digits at all is rejected like the official one, so pasting
+    /// `hello` over `123` keeps `123` instead of wiping the buffer. A paste
     /// that completes the code auto-submits (`VerifyEmailForm.tsx:47-57`),
     /// unless a resend is in flight (see [`Self::submit_code_chain`]).
     /// Returns the submit events plus the OTP box to focus, if any.
@@ -382,10 +384,12 @@ impl LoginView {
         if !self.on_code_form() {
             return (Vec::new(), None);
         }
+        let filtered: String = text.chars().filter(char::is_ascii_digit).take(CODE_LEN).collect();
+        if filtered.is_empty() {
+            return (Vec::new(), None);
+        }
         let was_complete = self.is_six_digits();
-        let mut next = String::with_capacity(CODE_LEN);
-        next.extend(text.chars().filter(char::is_ascii_digit).take(CODE_LEN));
-        self.code.set(next);
+        self.code.set(filtered);
         self.note_edited();
         let focus = self.code_focus_box();
         let events = if !was_complete && self.is_six_digits() {
@@ -408,14 +412,20 @@ impl LoginView {
     /// reads the buffers before the shell clears them.
     pub fn dispatch(&mut self, event: AuthEvent) -> Vec<AuthEffect> {
         // reason: the editor follows the machine only across a reset to an
-        // empty email from another state (`Back`/`Restart` out of `Failed`):
-        // while staying on `Email` the view is the fresher copy (the user may
-        // have typed since the last submit), so the `TextEdit` wins there and
-        // the next submit's `EditEmail` syncs the machine. Without the reset,
-        // a `Back` from a restart-only failure would leave the abandoned
-        // address visible while the machine holds an empty email, and the
-        // next Login would resubmit the discarded address.
-        let reset = matches!(event, AuthEvent::Restart) || !matches!(&self.auth, AuthState::Email(_));
+        // empty email: `Restart` from anywhere, or `Back` out of another state
+        // (a `Back` from a restart-only failure). While staying on `Email` the
+        // view is the fresher copy (the user may have typed since the last
+        // submit), so the `TextEdit` wins there and the next submit's
+        // `EditEmail` syncs the machine — and plain Esc (`Back`) on `Email`
+        // keeps unsubmitted typing. `Retry` must never reset, even onto an
+        // empty snapshot: `primary_events` chains `Retry` before the form's
+        // own submit, and wiping there would blank the busy screen while the
+        // typed address is sent. Without the `Back` reset, a `Back` from a
+        // restart-only failure would leave the abandoned address visible while
+        // the machine holds an empty email, and the next Login would resubmit
+        // the discarded address.
+        let reset = matches!(event, AuthEvent::Restart)
+            || (matches!(event, AuthEvent::Back) && !matches!(&self.auth, AuthState::Email(_)));
         let effects = crate::step::step(&mut self.auth, event);
         let mut pending = Vec::with_capacity(effects.len());
         for effect in effects {

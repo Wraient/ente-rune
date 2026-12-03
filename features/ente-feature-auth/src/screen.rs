@@ -516,11 +516,14 @@ fn email_field<S: 'static>(
         .fill(if busy { ap.field_disabled } else { ap.field })
         // reason: deliberate difference — official dims a disabled value to
         // `text_disabled` (`TextField.tsx:244-248`), which is `#d6d6d6` on the
-        // `#dedede` fill in this theme (~1.06:1, illegible). The busy screen
-        // confirms the address just submitted, so it keeps a muted but legible
-        // value on the muted fill (official never dims this far anywhere its
-        // disabled content must stay readable — its OTP boxes keep
-        // full-strength text, `OTPField.tsx:235-264`).
+        // `#dedede` fill in this theme (~1.08:1, illegible — plainly a
+        // contrast bug, not copied). The busy screen confirms the address just
+        // submitted, so it keeps the muted value on the muted fill
+        // (`text_muted` on `field_disabled` is ~4.27:1, below WCAG AA 4.5:1
+        // for 14pt normal text — not AA, but readable where official dims past
+        // legibility; official never dims this far anywhere its disabled
+        // content must stay readable — its OTP boxes keep full-strength text,
+        // `OTPField.tsx:235-264`).
         .color(if busy { ap.text_muted } else { ap.text })
         .border(1.0, stroke)
         .focus_within_ring(1.0, -1.0, ring)
