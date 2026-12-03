@@ -507,9 +507,10 @@ fn scrubber_drag_keeps_tracking_across_a_mid_drag_resize() {
     );
     assert!((clamped - max_new).abs() < 1.0, "clamped={clamped} max={max_new}");
 
-    // Walk the pointer back up: each step must move the offset with it, from
-    // the live offset with that step alone. The press-anchored encoding stays
-    // clamped at the new end for both steps.
+    // Walk the pointer back up: the widened maximum is live, so each step maps from
+    // the press anchor through the new maximum and lands below it. The press sat at the
+    // old track end, so here press-anchored and incremental tracking agree; the
+    // coalesced-moves probe is the one that distinguishes them.
     rt.pointer_move(sx, sy - 40.0);
     rt.frame(1.0 / 60.0);
     let after_first = rt.state.scroll.scroll_at()[0];
@@ -528,7 +529,7 @@ fn scrubber_drag_keeps_tracking_across_a_mid_drag_resize() {
     let expect_first = (clamped - 40.0 / track * max_new).clamp(0.0, max_new);
     assert!(
         (after_first - expect_first).abs() < 2.0,
-        "first step skipped the incremental offset: {after_first} vs {expect_first}"
+        "first step missed below the new end: {after_first} vs {expect_first}"
     );
 }
 

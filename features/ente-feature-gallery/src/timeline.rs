@@ -200,16 +200,23 @@ pub fn timeline_markers(months: &[MonthMark], total_rows: usize, track: f32) -> 
     out
 }
 
-/// The month holding layout row `row`: the last month whose introducing row sits at or
-/// before it. Rows between date headers (tile rows) belong to the preceding date row's month.
+/// The month holding layout row `row`: the last month whose introducing row sits strictly
+/// before it, or the first month introducing exactly this row. Rows between date headers
+/// (tile rows) belong to the preceding date row's month; when several months share one
+/// packed date row, the first wins, matching `index_at_offset` which selects the first
+/// equal-position month (timeline.ts:65-69).
 pub fn month_for_row(months: &[MonthMark], row: usize) -> Option<&MonthMark> {
     if months.is_empty() {
         return None;
     }
     let mut at: Option<&MonthMark> = None;
     for m in months {
-        if m.row <= row {
+        if m.row < row {
             at = Some(m);
+        } else if m.row == row {
+            // First month introducing this row wins; later months sharing the row do not
+            // displace it.
+            return Some(m);
         } else {
             break;
         }
@@ -349,6 +356,39 @@ mod tests {
         assert_eq!(month_for_row(&months, 5).unwrap().year, 2025);
         assert_eq!(month_for_row(&months, 99).unwrap().year, 2025);
         assert!(month_for_row(&[], 3).is_none());
+    }
+
+    #[test]
+    fn month_for_row_keeps_the_first_month_when_a_packed_row_shares_years() {
+        // One packed date row introduces January 2026 and December 2025 together (same
+        // `row`, timeline.ts:22-31 shares the row's starting offset). `index_at_offset`
+        // selects the first equal-position month, so the retained 2026 tick and the pill
+        // agree on January, not December.
+        let jan = MonthMark {
+            offset: 100.0,
+            row: 7,
+            year: 2026,
+            month: 1,
+            label: month_label(2026, 1),
+            year_start: true,
+        };
+        let dec = MonthMark {
+            offset: 100.0,
+            row: 7,
+            year: 2025,
+            month: 12,
+            label: month_label(2025, 12),
+            year_start: true,
+        };
+        let months = vec![jan, dec];
+        assert_eq!(month_for_row(&months, 7).unwrap().label, "January 2026");
+        let markers = timeline_markers(&months, 100, 500.0);
+        assert_eq!(
+            markers.len(),
+            1,
+            "same-row year ticks collapse to the first: {markers:?}"
+        );
+        assert_eq!(markers[0].label, "January 2026");
     }
 
     #[test]

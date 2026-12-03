@@ -267,25 +267,20 @@ fn year_ticks_land_on_their_year_and_the_pill_names_the_top_row() {
         assert_eq!(visible.start, marker_row, "clicking {year} lands its row on top");
         let pill = pill_text(&rt).expect("pill shows after a year seek");
         let day = visible_day(&rt);
-        let month_name = pill.split_whitespace().next().unwrap_or("");
-        let months = [
-            "January",
-            "February",
-            "March",
-            "April",
-            "May",
-            "June",
-            "July",
-            "August",
-            "September",
-            "October",
-            "November",
-            "December",
-        ];
-        assert!(months.contains(&month_name), "pill names a month: {pill} for {day:?}",);
-        assert!(
-            pill.contains(&year.to_string()),
-            "pill {pill} names the sought year {year} (top row {day:?} may pack several months)"
+        // The pill names the marker row's exact month, not just its year: a different
+        // month in the same year must fail. Packed rows share one row, so derive the
+        // expectation from the row the seek landed on.
+        let expected = rt
+            .state
+            .scroll
+            .months_for_test()
+            .into_iter()
+            .find(|m| m.row == marker_row && m.year == year)
+            .map(|m| m.label)
+            .expect("marker month");
+        assert_eq!(
+            pill, expected,
+            "pill names the sought month for {year} (top row {day:?} may pack several months)"
         );
     }
 }
@@ -324,6 +319,26 @@ fn thumb_press_wins_over_the_year_button_beneath_it() {
     rt.pointer_move(x, y);
     rt.frame(1.0 / 60.0);
     let (sx, sy) = rt.find("scrubber-thumb").expect("thumb mounted");
+    // The deep scroll parks the thumb over the oldest year button: assert the press
+    // point lies inside both bounds, so the probe fails if the paint/hit order flips.
+    let thumb_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("scrubber-thumb"))
+        .map(|e| e.rect)
+        .expect("thumb rect");
+    let year_rects: Vec<[f32; 4]> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("scrubber-year-")))
+        .map(|e| e.rect)
+        .collect();
+    let inside = |r: [f32; 4]| sx >= r[0] && sx <= r[0] + r[2] && sy >= r[1] && sy <= r[1] + r[3];
+    assert!(inside(thumb_rect), "press point sits on the thumb");
+    assert!(
+        year_rects.iter().any(|r| inside(*r)),
+        "the thumb overlaps a year button at ({sx},{sy}): thumb {thumb_rect:?}"
+    );
     rt.pointer_move(sx, sy);
     rt.pointer_down(sx, sy);
     rt.frame(1.0 / 60.0);
@@ -395,6 +410,8 @@ fn year_gap_48_vs_24_with_realistic_spacing() {
 /// Inactive presses seek nothing; key seeks clear the hover.
 #[test]
 fn inactive_year_press_seeks_nothing_and_key_seek_clears_hover() {
+    use rune::{Key, KeyEvent, Mods};
+    // No overflow: the thumb hides, so even a hovered strip previews nothing.
     let live = ScrollLive::default();
     assert!(!live.active(), "empty live is inactive");
     assert!(live.preview().is_none(), "inactive previews nothing");
@@ -403,9 +420,68 @@ fn inactive_year_press_seeks_nothing_and_key_seek_clears_hover() {
         live.preview().is_none(),
         "hover without overflow still previews nothing"
     );
-    // Key seeks clear the hover so the pill follows the scroll.
-    let gallery = crate::Gallery::fixture(60);
-    let _ = gallery;
-    live.clear_hover();
-    assert!(live.hover_for_test().is_none());
+    // Key seeks clear the hover through the runtime, so the pill follows the scroll.
+    let mut rt = probe_harness();
+    let (x, y) = rt.find("scrubber").expect("scrubber mounted");
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("scrubber-pill").is_some(), "hover shows the pill");
+    assert!(
+        rt.state.scroll.hover_for_test().is_some(),
+        "hover armed through the runtime"
+    );
+    rt.update(|_, tx| tx.focus("scrubber-thumb", true));
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.scroll.hover_for_test().is_none(),
+        "a key seek clears the runtime hover"
+    );
+    assert!(rt.state.scroll.scroll_at()[0] > 0.0, "the key seek scrolled");
+    // An inactive year press (no overflow) seeks nothing through the runtime.
+    let mut rt = {
+        let spec = AppSpec {
+            setup: Some(|g: &mut crate::Gallery, waker| g.start(&waker)),
+            poll: Some(|g: &mut crate::Gallery, now, tx| g.poll(now, tx)),
+            ..AppSpec::new(
+                "scrubber-inactive",
+                (1063.0, 623.0),
+                || crate::Gallery::fixture(5).with_manual_decoder(),
+                |g: &crate::Gallery, cx: &mut Cx<crate::Gallery>| {
+                    let p = Palette::for_dark(cx.system_dark());
+                    crate::view::view(
+                        g,
+                        &p,
+                        |g| g,
+                        |g| g,
+                        Overlays {
+                            scrubber: true,
+                            back_to_top: false,
+                        },
+                        Width::Wide,
+                    )
+                },
+            )
+        };
+        let mut rt = App::new(spec).headless_runtime((1063.0, 623.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        rt
+    };
+    let before = rt.state.scroll.scroll_at()[0];
+    assert_eq!(before, 0.0, "tiny fixture does not overflow");
+    let (x, y) = rt.find("scrubber").expect("scrubber mounted");
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    // No year ticks without overflow-driven months; pressing the strip seeks nothing.
+    assert!(
+        rt.elements()
+            .into_iter()
+            .all(|e| e.key.as_deref().is_none_or(|k| !k.starts_with("scrubber-year-"))),
+        "inactive strip mounts no year buttons"
+    );
+    assert_eq!(rt.state.scroll.scroll_at()[0], before);
 }

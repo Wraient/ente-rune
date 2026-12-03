@@ -383,7 +383,9 @@ impl ScrollLive {
 
     /// The pill's month from one space: hover maps to its row, dragging and keyboard focus
     /// read the viewport's presented first row. Row keys land exactly, so the pill names the
-    /// month on screen even as estimates shift.
+    /// month on screen even as estimates shift. During a drag the hover fraction is stale
+    /// (it previews the press point while the pill tracks the live scroll), so drags read the
+    /// presented row like focus does.
     fn pill_month(&self) -> Option<MonthMark> {
         if !self.active() {
             return None;
@@ -391,6 +393,10 @@ impl ScrollLive {
         let months = self.months.borrow();
         if months.is_empty() {
             return None;
+        }
+        if self.is_dragging() {
+            let start = self.visible.borrow().as_ref().map(|r| r.start)?;
+            return month_for_row(&months, start).cloned();
         }
         let total = self.total_rows.get().max(1) as f32;
         if let Some(frac) = self.hover.get() {
@@ -485,10 +491,16 @@ impl ScrollLive {
             return;
         }
         let changed = version != self.last_version.get() || height_bits != self.last_height_bits.get();
-        let (months, _) = build_months(items, layout);
+        let (months, total) = build_months(items, layout);
         let total_rows = layout.rows.len();
         let track = (viewport_h - 2.0 * INSET).max(1.0);
-        let markers = timeline_markers(&months, total_rows, track);
+        // No overflow: no ticks, like `timelineMarkers` returning [] when its maximum
+        // is not positive (timeline.ts:96-124).
+        let markers = if (total - viewport_h).max(0.0) <= 0.0 {
+            Vec::new()
+        } else {
+            timeline_markers(&months, total_rows, track)
+        };
         let mut keys = Vec::with_capacity(total_rows);
         for (i, row) in layout.rows.iter().enumerate() {
             let key = match row {
@@ -530,7 +542,9 @@ impl ScrollLive {
                 // scrubber active. The thumb stays resting until it arrives.
                 self.focus_pending.set(true);
             } else if let Some(frac) = armed.hover_frac {
-                self.thumb.set(ThumbState::Visible(InteractionState::Pointed));
+                // Scenes enter hover through the transition so the active thumb and tick
+                // opacity targets publish like a real pointer entry (the view tweens them).
+                self.transition(ThumbEvent::Pointer(PointerState::Inside));
                 self.hover.set(Some(frac.clamp(0.0, 1.0)));
             }
         }
