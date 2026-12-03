@@ -532,3 +532,40 @@ fn cache_trims_every_eight_mib_and_when_the_batch_ends() {
     });
     assert_eq!(engine.step(Ev::Published { bytes: 0 }), vec![Fx::TrimCache]);
 }
+
+#[test]
+fn empty_cancel_at_a_newer_generation_aborts_stale_orphans() {
+    // A dropped same-generation cancel can leave queued/running work the gallery no longer
+    // names. The next Clear carries no live entries, so its fence is an empty cancel at the
+    // new generation — which must still abort the stale orphans and drop their answers.
+    let mut engine = signed_in();
+    let reqs: Vec<(i64, u64)> = (0..10).map(|id| (id, id as u64)).collect();
+    engine.step(thumbs(&reqs, 0));
+    let running = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
+    assert_eq!(running.len(), MAX_ACTIVE, "8 running, 2 queued");
+    let effects = engine.step(cancel_at(&[], 1, 1));
+    let mut aborted: Vec<Ticket> = effects
+        .iter()
+        .filter_map(|e| match e {
+            Fx::Abort(t) => Some(*t),
+            _ => None,
+        })
+        .collect();
+    aborted.sort_unstable();
+    let mut expected: Vec<Ticket> = running.iter().map(|(t, _, _)| *t).collect();
+    expected.sort_unstable();
+    assert_eq!(aborted, expected, "every running orphan must abort: {effects:?}");
+    // The two queued orphans are dropped too: nothing may start at the new generation.
+    assert!(started(&engine.step(Ev::Pump { current: 1, backlog: 0 })).is_empty());
+    for (ticket, _, _) in &running {
+        assert!(
+            engine
+                .step(Ev::MediaFinished {
+                    ticket: *ticket,
+                    current: 1
+                })
+                .is_empty(),
+            "an orphaned answer must never deliver after the fence"
+        );
+    }
+}

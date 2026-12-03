@@ -167,17 +167,24 @@ cancels are keyed by it, and a stale token's answer is a no-op. Settled alongsid
   `stale_truncated_overload_does_not_defer_the_replacement_attempt` (fails before the
   `t <= watermark` guard, passes after) and the merge test pinning `watermark` through
   truncation (`undrained_overload_notices_stay_bounded_and_say_when_they_overflowed`).
-- A same-token re-request is not deduped against a winding-down cancelled ticket (#41
+- A same-token re-request is not deduped against a winding-down cancelled job (#41
   review). The aborted completion is dropped without delivering, so deduping would leave the
-  attempt queued nowhere and answered never. Cancelled tickets still count toward
-  `MAX_ACTIVE`; they just no longer claim the attempt's identity. Pinned by
+  attempt queued nowhere and answered never. Aborted jobs are marked `Cancelling` in the
+  active map (`JobPhase::{Running, Cancelling}`) and still count toward `MAX_ACTIVE`, but
+  they no longer claim the attempt's identity. Pinned by
   `same_token_rerequest_after_cancel_is_not_deduped_against_the_aborted_ticket`.
-- `Clear` with no in-flight work stays silent even though ente-sync may briefly own an
-  orphaned job (#41 trivial, rebutted). A dropped same-generation cancel leaves the orphan
-  running, but its late answer carries the old token and matches no current attempt, and its
-  cache write is content-valid (it warms the cache for the re-request). Sign-out teardown
-  drains media separately. Always fencing an empty `Clear` would break the deliberate
-  silence property for one wasted download in a rare queue-full race; not worth it.
+- `Clear` always bumps the generation and fences it at the engine and the pool, even
+  with no live entries (#41 review round 6163736763 — fixes the earlier "stays silent"
+  rebuttal below). A dropped same-generation cancel can leave queued/running work with no
+  `Requested` entry; the next (possibly empty, possibly decode-only) `Clear` carries an
+  empty cancel at the new generation, which aborts the stale-generation orphans at the
+  scheduler and drops their late answers at drain. The old silence argument (an orphan is
+  bandwidth-only) is withdrawn: orphaned work could still start through the normal download
+  path and compete for media capacity. Pinned by
+  `empty_and_decode_only_clear_still_fence_the_engine_generation` (tiles: an empty and a
+  decode-only `Clear` bump and emit the fence) and
+  `empty_cancel_at_a_newer_generation_aborts_stale_orphans` (engine: an empty cancel at a
+  new generation aborts queued + running orphans).
 - Pre-PR review of the watermark round (local CodeRabbit, 11 minors): 8 fixed, 3 rebutted.
   Fixed: merged-notice coverage grows only with truncated batches and cap-dropped tokens
   (a fitting complete batch extends nothing); README retired-token wording (a dropped

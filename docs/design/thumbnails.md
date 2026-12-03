@@ -84,11 +84,13 @@ Transitions (`step(model, now, event) -> Vec<Effect>`; `now` is passed in):
   command queue) is only wasted bandwidth: the re-admission's new token supersedes the orphan
   at the engine and the orphan's late answer matches no current attempt. A `Viewport`/`Rest`
   that drops no in-flight tile emits no cancel at all.
-  Only `Clear` bumps the generation (`gen+1`) with `CancelThumbnails{requests, gen+1}` +
-  `DecodeGeneration(gen+1)`; every entry is dropped on that path so nothing is retained or
-  re-requested under the new generation. The bump happens only on `Clear`, and `Clear` bumps
-  only when in-flight tiles existed (necessary, not sufficient): an empty or settled gallery
-  stays silent.
+  Every `Clear` bumps the generation (`gen+1`) and always fences it with
+  `CancelThumbnails{requests, gen+1}` (possibly empty) + `DecodeGeneration(gen+1)`, even with
+  no live entries: a dropped same-generation cancel can leave queued/running engine work the
+  gallery no longer names, and only the newer generation aborts it at the scheduler (its late
+  answers are dropped at drain) and retires its pool jobs. Every entry is dropped on that path
+  so nothing is retained or re-requested under the new generation. Window changes other than
+  `Clear` never bump the generation.
 - A `target_px` change (same window, new resolution): fetched bytes are resolution-independent
   (`media::thumbnail` takes no size; only `decode_cover` sees `target_px`), so in-flight fetches
   are kept at the same token — zero fetch cancels — while wrong-resolution decodes and pixels are

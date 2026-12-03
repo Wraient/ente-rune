@@ -8,8 +8,24 @@ use std::collections::HashMap;
 
 use crate::{Operation, ThumbRequest};
 
-/// Media jobs in flight. Aborted jobs stay counted here until their completion arrives,
-/// so at most `MAX_ACTIVE` tasks ever run: a cancel never overlaps fresh jobs beyond the cap.
+/// One started media job. `Running` may still deliver its answer; `Cancelling` was
+/// aborted and its completion is dropped without delivering. Both variants stay counted
+/// in `active` until their completion arrives, so at most `MAX_ACTIVE` tasks ever run:
+/// a cancel never overlaps fresh jobs beyond the cap, and a cancellation marker can
+/// never exist without its active job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobPhase {
+    Running(Job),
+    Cancelling(Job),
+}
+
+impl JobPhase {
+    fn job(self) -> Job {
+        match self {
+            JobPhase::Running(job) | JobPhase::Cancelling(job) => job,
+        }
+    }
+}
 pub(crate) const MAX_ACTIVE: usize = 8;
 pub(crate) const MAX_PENDING: usize = 256;
 /// Undrained UI events at which no new media job starts (the queue holds 64).
@@ -49,12 +65,7 @@ pub(crate) struct Work<S> {
     session: S,
     sync: SyncPhase,
     pending: Vec<Job>,
-    active: HashMap<Ticket, Job>,
-    /// Aborted tickets still counted in `active` until their completion arrives, so `Pump`
-    /// never starts replacements beyond `MAX_ACTIVE` while they wind down. Entries are removed
-    /// when their completion arrives; the map is dropped whole with the session, so it stays
-    /// bounded by in-flight work.
-    cancelled: std::collections::HashSet<Ticket>,
+    active: HashMap<Ticket, JobPhase>,
     cache_bytes_since_trim: usize,
 }
 
@@ -266,12 +277,13 @@ impl<S: Clone> Scheduler<S> {
                     // A cancelled ticket can never deliver (its completion is dropped), so a
                     // re-request of the same attempt must not dedupe against it: deduping
                     // would leave the attempt queued nowhere and answered never.
-                    let running_same = work.active.iter().any(|(ticket, p)| {
+                    let running_same = work.active.values().any(|phase| {
+                        let p = phase.job();
                         p.id == req.id
                             && p.media == Media::Thumbnail
                             && p.generation == generation
                             && p.token == req.token
-                            && !work.cancelled.contains(ticket)
+                            && matches!(phase, JobPhase::Running(_))
                     });
                     if queued_same || running_same {
                         continue;
@@ -321,7 +333,10 @@ impl<S: Clone> Scheduler<S> {
             (EngineState::SignedIn(work), Ev::FullFile { id }) => {
                 // Only the latest pending full-file request is kept.
                 work.pending.retain(|p| p.media != Media::Full);
-                if !work.active.values().any(|p| p.media == Media::Full && p.id == id) {
+                if !work.active.values().any(|phase| {
+                    let job = phase.job();
+                    job.media == Media::Full && job.id == id
+                }) {
                     counters.full_requests += 1;
                     work.pending.push(Job {
                         id,
@@ -344,7 +359,7 @@ impl<S: Clone> Scheduler<S> {
                     };
                     counters.tickets += 1;
                     let ticket = counters.tickets;
-                    work.active.insert(ticket, job);
+                    work.active.insert(ticket, JobPhase::Running(job));
                     effects.push(Fx::StartMedia {
                         ticket,
                         job,
@@ -354,19 +369,22 @@ impl<S: Clone> Scheduler<S> {
                 effects
             }
             (EngineState::SignedIn(work), Ev::MediaFinished { ticket, current }) => {
-                let Some(job) = work.active.remove(&ticket) else {
+                let Some(phase) = work.active.remove(&ticket) else {
                     return Vec::new();
                 };
-                // Aborted by an id cancel: the runner already stopped the task, and no newer
-                // admission may ever see this answer. Still counted in `active` until now so
-                // replacements never overlap aborted jobs beyond `MAX_ACTIVE`.
-                if work.cancelled.remove(&ticket) {
-                    return Vec::new();
-                }
-                if job.media == Media::Full || job.generation == current {
-                    vec![Fx::Deliver(job)]
-                } else {
-                    Vec::new()
+                // A `Cancelling` job was aborted by an id cancel or a supersede: the runner
+                // already stopped the task, and no newer admission may ever see this answer.
+                // It stayed counted in `active` until now so replacements never overlap
+                // aborted jobs beyond `MAX_ACTIVE`.
+                match phase {
+                    JobPhase::Cancelling(_) => Vec::new(),
+                    JobPhase::Running(job) => {
+                        if job.media == Media::Full || job.generation == current {
+                            vec![Fx::Deliver(job)]
+                        } else {
+                            Vec::new()
+                        }
+                    }
                 }
             }
             (EngineState::SignedIn(work), Ev::Published { bytes }) => {
@@ -390,25 +408,27 @@ impl<S: Clone> Work<S> {
             sync: SyncPhase::Idle,
             pending: Vec::new(),
             active: HashMap::new(),
-            cancelled: std::collections::HashSet::new(),
             cache_bytes_since_trim: 0,
         }
     }
 
-    /// Marks the matching running jobs as cancelled and returns one `Abort` per job. Aborted
-    /// tickets stay counted in `active` until their completion arrives (which `MediaFinished`
+    /// Marks the matching running jobs `Cancelling` and returns one `Abort` per job. Aborted
+    /// jobs stay counted in `active` until their completion arrives (which `MediaFinished`
     /// then drops without delivering), so `Pump` never starts replacements beyond `MAX_ACTIVE`
-    /// while they wind down.
+    /// while they wind down. Re-aborting an already-`Cancelling` job still emits its `Abort`
+    /// (the runner tolerates the duplicate); only its completion clears the entry.
     fn abort_matching(&mut self, mut matches: impl FnMut(&Job) -> bool) -> Vec<EngineEffect<S>> {
         let mut stale: Vec<Ticket> = self
             .active
             .iter()
-            .filter(|(_, p)| matches(p))
+            .filter(|(_, phase)| matches(&phase.job()))
             .map(|(t, _)| *t)
             .collect();
         stale.sort_unstable();
         for ticket in &stale {
-            self.cancelled.insert(*ticket);
+            if let Some(JobPhase::Running(job)) = self.active.get(ticket).copied() {
+                self.active.insert(*ticket, JobPhase::Cancelling(job));
+            }
         }
         stale.into_iter().map(EngineEffect::Abort).collect()
     }
@@ -428,9 +448,9 @@ impl<S: Clone> Work<S> {
     /// queue, its new request supersedes the orphan at admission and the orphan's late answer
     /// (keyed by the old token) can never be mistaken for the new request's; only the
     /// orphaned batch's bandwidth is wasted.
-    /// Aborted tickets leave `active` only when their completion arrives, so a late
+    /// Jobs marked `Cancelling` leave `active` only when their completion arrives, so a late
     /// completion for one is a no-op (its bytes still fold into the trim budget via the
-    /// gate); only retained jobs can still deliver.
+    /// gate); only `Running` jobs can still deliver.
     fn cancel_ids(&mut self, requests: &[ThumbRequest], generation: u64) -> Vec<EngineEffect<S>> {
         self.pending.retain(|p| {
             p.media == Media::Full
@@ -459,8 +479,8 @@ impl<S: Clone> Work<S> {
 }
 
 /// Next runnable job. Full downloads are serialized: one runs, the latest one waits.
-fn next_pending(pending: &mut Vec<Job>, active: &HashMap<Ticket, Job>) -> Option<Job> {
-    let full_active = active.values().any(|p| p.media == Media::Full);
+fn next_pending(pending: &mut Vec<Job>, active: &HashMap<Ticket, JobPhase>) -> Option<Job> {
+    let full_active = active.values().any(|phase| phase.job().media == Media::Full);
     let i = pending.iter().position(|p| !(p.media == Media::Full && full_active))?;
     Some(pending.remove(i))
 }

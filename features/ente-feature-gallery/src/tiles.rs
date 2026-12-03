@@ -64,10 +64,6 @@ impl TileState {
             TileState::Backoff { .. } | TileState::Failed => 0,
         }
     }
-
-    fn in_flight(self) -> bool {
-        matches!(self, TileState::Requested { .. } | TileState::Decoding { .. })
-    }
 }
 
 pub struct Tile {
@@ -483,27 +479,23 @@ impl Tiles {
         self.reset_for_bump(fx);
     }
 
-    /// Everything cleared: every entry is dropped, the generation bumps, and dropped fetches
-    /// cancel by attempt token plus the pool generation. No-ops when nothing was in flight,
-    /// so an empty or settled gallery stays silent.
+    /// Everything cleared: every entry is dropped, the generation always bumps, and the
+    /// new generation is always fenced at the engine and the pool — even with no live
+    /// entries. A dropped same-generation cancel can leave queued/running engine work the
+    /// gallery no longer names, and only a newer generation aborts it at the scheduler
+    /// (its late answers are dropped at drain) and retires its pool jobs.
     fn reset_for_bump(&mut self, fx: &mut Vec<TileEffect>) {
         let mut dropped = Vec::new();
-        let mut had_in_flight = false;
         for (id, tile) in self.entries.drain() {
-            if !tile.state.in_flight() {
-                continue;
-            }
-            had_in_flight = true;
             if let TileState::Requested { token, .. } = tile.state {
                 dropped.push(TileToken { id, token });
             }
         }
         self.reserved = 0;
-        if !had_in_flight {
-            return;
-        }
         self.generation += 1;
-        if !dropped.is_empty() && self.source == Source::Engine {
+        if self.source == Source::Engine {
+            // Possibly empty: an empty cancel at the new generation still aborts
+            // stale-generation orphans at the scheduler and fences their answers.
             fx.push(TileEffect::CancelThumbnails {
                 requests: dropped,
                 generation: self.generation,

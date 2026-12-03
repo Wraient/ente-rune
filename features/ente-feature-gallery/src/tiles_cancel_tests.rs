@@ -440,3 +440,66 @@ fn repeated_rest_and_same_viewport_stay_quiet_and_keep_attempts() {
     assert!(tiles.next_wake().is_none());
     assert!(tiles.step(9999.0, TileEvent::Wake).is_empty());
 }
+
+#[test]
+fn empty_and_decode_only_clear_still_fence_the_engine_generation() {
+    // A dropped same-generation cancel can leave queued/running engine work the gallery no
+    // longer names. The next Clear may carry no live entries at all, so every Clear — even
+    // an empty or decode-only one — must still bump the generation and fence it at the
+    // engine and the pool.
+    let mut tiles = Tiles::new(Source::Engine);
+    let fx = tiles.step(0.0, TileEvent::Clear);
+    assert_eq!(tiles.generation(), 1, "even an empty Clear must bump the generation");
+    assert!(
+        fx.iter().any(|e| matches!(
+            e,
+            TileEffect::CancelThumbnails { requests, generation }
+                if requests.is_empty() && *generation == 1
+        )),
+        "empty Clear must still fence the engine with an empty cancel: {fx:?}"
+    );
+    assert!(
+        fx.iter().any(|e| matches!(e, TileEffect::DecodeGeneration(1))),
+        "empty Clear must still move the pool generation: {fx:?}"
+    );
+
+    // Decode-only Clear: no Requested entry is dropped, but the engine may still own queued
+    // work from a dropped cancel, so the (empty) engine fence still goes out.
+    let mut tiles = Tiles::new(Source::Engine);
+    tiles.step(
+        0.0,
+        TileEvent::Viewport {
+            visible: vec![1],
+            ring: Vec::new(),
+            target_px: 64,
+        },
+    );
+    let token = token_of(&tiles, 1);
+    tiles.step(
+        1.0,
+        TileEvent::ThumbReady {
+            id: 1,
+            generation: 0,
+            token,
+            jpeg: vec![1],
+        },
+    );
+    assert!(
+        matches!(tiles.get(&1).map(|t| t.state), Some(TileState::Decoding { .. })),
+        "setup: tile 1 must be Decoding, not Requested"
+    );
+    let fx = tiles.step(2.0, TileEvent::Clear);
+    assert_eq!(tiles.generation(), 1);
+    assert!(
+        fx.iter().any(|e| matches!(
+            e,
+            TileEffect::CancelThumbnails { requests, generation }
+                if requests.is_empty() && *generation == 1
+        )),
+        "decode-only Clear must still fence the engine: {fx:?}"
+    );
+    assert!(
+        fx.iter().any(|e| matches!(e, TileEffect::DecodeGeneration(1))),
+        "decode-only Clear must still move the pool generation: {fx:?}"
+    );
+}
