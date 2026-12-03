@@ -14,6 +14,8 @@
 
 pub mod error;
 pub mod machine;
+pub mod password;
+pub mod password_screen;
 pub mod screen;
 pub mod secret;
 pub mod step;
@@ -26,6 +28,10 @@ pub use machine::{
     FormSnapshot, IdleResend, PASSKEY_POLL_DEADLINE_SECS, PasskeyIdlePhase, PasskeyPhase, RecoveryKind, RecoveryOrigin,
     ResendPhase, SecondFactorMethods, SecondFactorOptions, SignedInSession, TwoFactorKind, email_validity,
     next_attempt,
+};
+pub use password::{
+    PasswordEntry, PasswordEntryEffect, PasswordEntryEvent, PasswordShown, PasswordShownEffect, PasswordShownEvent,
+    PasswordValidity, PasswordValidityEvent, step_entry, step_password_validity, step_shown,
 };
 pub use secret::Secret;
 pub use step::step;

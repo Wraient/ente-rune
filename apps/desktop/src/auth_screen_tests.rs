@@ -187,3 +187,71 @@ fn incomplete_submit_then_digit_clears_required() {
         texts(&rt)
     );
 }
+
+#[test]
+fn failed_password_screen_keeps_footer_links_and_sign_in_label() {
+    // Footer links survive the error (`CredentialsForm.tsx:36-43`); the button
+    // keeps `Sign in` with the error under the field.
+    let rt = headless_scene_rt("auth-password-error");
+    assert!(rt.find("auth-password-screen").is_some());
+    assert!(rt.find("auth-error").is_some());
+    assert!(rt.find("auth-recover").is_some(), "forgot link must survive the error");
+    assert!(
+        rt.find("auth-change-email").is_some(),
+        "change-email must survive the error"
+    );
+    assert!(texts(&rt).iter().any(|t| t == "Sign in"), "{:?}", texts(&rt));
+}
+
+#[test]
+fn empty_password_submit_shows_required() {
+    // Pressing Sign in empty arms the inline hint through the production press
+    // path (`VerifyMasterPasswordForm.tsx:56-58`).
+    let mut rt = headless_scene_rt("auth-password");
+    press(&mut rt, "auth-primary");
+    assert!(texts(&rt).iter().any(|t| t == "Required"), "{:?}", texts(&rt));
+}
+
+#[test]
+fn typing_a_password_clears_required() {
+    let mut rt = headless_scene_rt("auth-password");
+    press(&mut rt, "auth-primary");
+    assert!(texts(&rt).iter().any(|t| t == "Required"), "{:?}", texts(&rt));
+    type_text(&mut rt, "auth-password", "hunter2");
+    assert!(!texts(&rt).iter().any(|t| t == "Required"), "{:?}", texts(&rt));
+}
+
+#[test]
+fn pasting_into_the_password_field_inserts_it() {
+    // Cmd/Ctrl+V reaches the focused password field through the card root's
+    // `on_paste`; the buffer holds the pasted text for the next send.
+    let mut rt = headless_scene_rt("auth-password");
+    let (x, y) = rt.find("auth-password").expect("password field");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    rt.paste("hunter2-hunter2");
+    rt.frame(2.0 / 60.0);
+    rt.frame(3.0 / 60.0);
+    assert_eq!(rt.state.auth.password().expose(), "hunter2-hunter2");
+}
+
+#[test]
+fn password_toggle_flips_through_the_production_press() {
+    let mut rt = headless_scene_rt("auth-password");
+    assert_eq!(rt.state.auth.shown(), ente_feature_auth::PasswordShown::Hidden);
+    press(&mut rt, "auth-password-toggle");
+    assert_eq!(rt.state.auth.shown(), ente_feature_auth::PasswordShown::Shown);
+    press(&mut rt, "auth-password-toggle");
+    assert_eq!(rt.state.auth.shown(), ente_feature_auth::PasswordShown::Hidden);
+}
+
+#[test]
+fn failed_password_change_email_reaches_email_entry() {
+    let mut rt = headless_scene_rt("auth-password-error");
+    press(&mut rt, "auth-change-email");
+    match rt.state.auth.auth() {
+        ente_feature_auth::AuthState::Email(field) => assert_eq!(field.text, "user@example.com"),
+        other => panic!("change-email must return to Email, got {other:?}"),
+    }
+}

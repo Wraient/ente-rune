@@ -1,21 +1,28 @@
-//! Email and verification-code screens: view state over the auth machine (`docs/design/auth.md` §4).
+//! Email, verification-code and password screens: view state over the auth machine
+//! (`docs/design/auth.md` §4).
 //!
 //! `LoginView` owns the [`AuthState`] plus the typed buffers the machine must never see:
-//! the OTP digits live in a [`Secret`], while the email lives in a Rune `TextEdit` (the
-//! machine already holds email as a plain `String`). Input mapping is pure — key and
-//! click handlers return [`AuthEvent`]s — and [`LoginView::dispatch`] runs
-//! [`step`](crate::step) and applies the view-owned effects (`ClearSecrets`, email
-//! resync), returning the rest for the wiring shell to execute (`Focus` now, engine
-//! commands in the wiring PR). The password buffer and its screens arrive in PR C.
+//! the OTP digits and the password live in [`Secret`]s (zeroizing, redacting, never
+//! `Debug`/`Clone`), while the email lives in a Rune `TextEdit` (the machine already
+//! holds email as a plain `String`). Input mapping is pure — key and click handlers
+//! return [`AuthEvent`]s — and [`LoginView::dispatch`] runs [`step`](crate::step) and
+//! applies the view-owned effects (`ClearSecrets`, email resync), returning the rest
+//! for the wiring shell to execute (`Focus` now, engine commands in the wiring PR).
 //!
-//! View-owned modes are explicit: [`CodeValidity`] is an enum with a total `step`
-//! transition, never a `bool` flag. `LoginView` itself implements neither `Debug` nor
-//! `Clone`, so the secrets it holds can never leak through either.
+//! View-owned modes are explicit: [`CodeValidity`], [`PasswordValidity`],
+//! [`PasswordShown`] and [`PasswordEntry`] are enums with total `step` transitions,
+//! never `bool` flags. `LoginView` itself implements neither `Debug` nor `Clone`, so
+//! the secrets it holds can never leak through either.
 
 use rune::{Key, KeyEvent, TextEdit};
+use zeroize::Zeroizing;
 
 use crate::machine::{
     AuthEffect, AuthEvent, AuthState, EmailField, EmailValidity, FormSnapshot, IdleResend, ResendPhase,
+};
+use crate::password::{
+    PasswordEntry, PasswordEntryEvent, PasswordShown, PasswordShownEvent, PasswordValidity, PasswordValidityEvent,
+    next_boundary, prev_boundary, step_entry, step_password_validity, step_shown,
 };
 use crate::secret::Secret;
 
@@ -67,12 +74,18 @@ pub fn step_validity(hint: &mut CodeValidity, event: CodeValidityEvent) {
     }
 }
 
-/// The login screens' view state: machine state plus typed buffers and the code hint.
+/// The login screens' view state: machine state plus typed buffers and view-owned modes.
 pub struct LoginView {
     auth: AuthState,
     email: TextEdit,
     code: Secret,
     hint: CodeValidity,
+    password: Secret,
+    /// Byte index into the password; always a char boundary.
+    password_caret: usize,
+    shown: PasswordShown,
+    entry: PasswordEntry,
+    password_hint: PasswordValidity,
 }
 
 impl LoginView {
@@ -84,6 +97,11 @@ impl LoginView {
             email: TextEdit::new(""),
             code: Secret::new(String::new()),
             hint: CodeValidity::Unchecked,
+            password: Secret::new(String::new()),
+            password_caret: 0,
+            shown: PasswordShown::Hidden,
+            entry: PasswordEntry::Idle,
+            password_hint: PasswordValidity::Unchecked,
         }
     }
 
@@ -167,8 +185,8 @@ impl LoginView {
     /// The primary button's events for the current screen. `Failed` chains `Retry`
     /// before the form's own submit, so fix-and-resubmit takes one click; restart-only
     /// failures offer `Restart`. The button keeps the official label (`LoginContents.tsx:69-95`
-    /// submits from the same form, whose button always reads `Login`); only the events
-    /// chain silently.
+    /// submits from the same form, whose button always reads `Login`; password keeps
+    /// `Sign in`, `credentials.tsx:368`); only the events chain silently.
     #[must_use]
     pub fn primary_events(&mut self) -> Vec<AuthEvent> {
         let events = match &self.auth {
@@ -181,8 +199,7 @@ impl LoginView {
                 ..
             } => Vec::new(),
             AuthState::EmailCode { .. } => vec![self.submit_code()],
-            // reason: the password screen lands in PR C; its placeholder has no submit.
-            AuthState::Password { .. } => Vec::new(),
+            AuthState::Password { .. } => vec![self.submit_password()],
             AuthState::Failed { error, return_to } if error.retryable() => {
                 let mut events = vec![AuthEvent::Retry];
                 match return_to.as_ref() {
@@ -191,11 +208,10 @@ impl LoginView {
                         events.push(AuthEvent::SubmitEmail);
                     }
                     FormSnapshot::EmailCode { .. } => events.push(self.submit_code()),
-                    // reason: the password screen lands in PR C; second-factor, passkey
-                    // and recovery screens in PR 3b. Their `Failed` primary retries
-                    // without resubmitting.
-                    FormSnapshot::Password { .. }
-                    | FormSnapshot::SecondFactor(_)
+                    FormSnapshot::Password { .. } => events.push(self.submit_password()),
+                    // reason: second-factor, passkey and recovery screens land in
+                    // PR 3b. Their `Failed` primary retries without resubmitting.
+                    FormSnapshot::SecondFactor(_)
                     | FormSnapshot::PasskeyWaiting { .. }
                     | FormSnapshot::Recovery { .. } => {}
                 }
@@ -216,6 +232,12 @@ impl LoginView {
         };
         if events.iter().any(|event| matches!(event, AuthEvent::SubmitCode { .. })) {
             self.note_submit();
+        }
+        if events
+            .iter()
+            .any(|event| matches!(event, AuthEvent::SubmitPassword { .. }))
+        {
+            self.note_password_submit();
         }
         events
     }
@@ -274,13 +296,45 @@ impl LoginView {
     /// The change-email link's events: `Back`, chained after `Retry` on `Failed`
     /// so one click reaches email entry even when `Back` alone would only
     /// restore the failed form (official change-email logs out to the login
-    /// page, `verify.tsx:189`).
+    /// page, `verify.tsx:189`). Same for the password screen: `Back` from
+    /// `Password` returns to email entry (`docs/design/auth.md` §3.1).
     #[must_use]
     pub fn change_email_events(&self) -> Vec<AuthEvent> {
         if matches!(self.auth, AuthState::Failed { .. }) {
             vec![AuthEvent::Retry, AuthEvent::Back]
         } else {
             vec![self.back_event()]
+        }
+    }
+
+    /// The forgot-password link's events (`CredentialsForm.tsx:36-43` renders it
+    /// unconditionally). A live password form recovers directly; a retryable
+    /// failure over one chains `Retry` first like the primary button, so the link
+    /// stays live after an error. Empty means disabled — the screen renders the
+    /// link regardless, never hiding it.
+    #[must_use]
+    pub fn recover_events(&self) -> Vec<AuthEvent> {
+        match &self.auth {
+            AuthState::Password { .. } => vec![AuthEvent::RecoverAccount],
+            AuthState::Failed { error, return_to }
+                if error.retryable() && matches!(return_to.as_ref(), FormSnapshot::Password { .. }) =>
+            {
+                vec![AuthEvent::Retry, AuthEvent::RecoverAccount]
+            }
+            AuthState::Email(_)
+            | AuthState::EmailCode { .. }
+            | AuthState::SecondFactor(_)
+            | AuthState::PasskeyWaiting { .. }
+            | AuthState::Recovery { .. }
+            | AuthState::RecoveryHelp { .. }
+            | AuthState::Booting
+            | AuthState::Busy { .. }
+            | AuthState::Failed { .. }
+            | AuthState::SignedIn(_)
+            | AuthState::SigningOutConfirm(_)
+            | AuthState::SigningOutInProgress
+            | AuthState::SignOutFailed
+            | AuthState::BootFailed { .. } => Vec::new(),
         }
     }
 
@@ -359,28 +413,33 @@ impl LoginView {
         (events, focus)
     }
 
-    /// Empty the OTP buffer. The shell runs this for `ClearSecrets` after any
-    /// secret-consuming send has read it (`docs/garden/decisions.md`). Emptying the
-    /// buffer disarms the incomplete hint with it.
+    /// Empty all secret buffers. The shell runs this for `ClearSecrets` after any
+    /// secret-consuming send has read them (`docs/garden/decisions.md`). Emptying the
+    /// buffers disarms both hints, and resets password visibility to hidden: a
+    /// revealed password must never stay revealed for the next login.
     pub fn clear_secrets(&mut self) {
         self.code.clear();
         self.hint = CodeValidity::Unchecked;
+        self.password.clear();
+        self.password_caret = 0;
+        self.shown = PasswordShown::Hidden;
+        self.password_hint = PasswordValidity::Unchecked;
     }
 
-    /// Paste `text` into the OTP boxes while a code screen shows. The paste
-    /// replaces the buffer from box 0: Rune routes command-paste to the tree
-    /// root, which cannot see which box holds focus (`Tx` exposes no focus
-    /// query), so box 0 is the only focus-blind start that cannot append past
-    /// the end (`OTPField.tsx:150-169` writes from the focused box, truncated
-    /// to the remaining length). Non-digits are filtered (deliberate
-    /// difference: official rejects the whole paste when any character is not
-    /// a digit; filtering still accepts grouped `123 456` input) — but a paste
-    /// with no digits at all is rejected like the official one, so pasting
-    /// `hello` over `123` keeps `123` instead of wiping the buffer. A paste
-    /// that completes the code auto-submits (`VerifyEmailForm.tsx:47-57`),
-    /// unless a resend is in flight (see [`Self::submit_code_chain`]).
-    /// Returns the submit events plus the OTP box to focus, if any.
+    /// Paste `text`: into the password at its caret while the password field holds
+    /// focus, else into the OTP boxes from box 0 while a code screen shows (Rune
+    /// routes command-paste to the tree root, which cannot see which box holds
+    /// focus, so box 0 is the only focus-blind start that cannot append past the
+    /// end). Returns the submit events plus the OTP box to focus, if any; a
+    /// password paste never moves code focus.
     pub fn paste(&mut self, text: &str) -> (Vec<AuthEvent>, Option<usize>) {
+        // reason: `entry == Editing` means the password field holds Rune focus
+        // (mirrored through `on_focus_change`); Cmd/Ctrl+V arrives at the card
+        // root, so the view routes it to the focused secret field here.
+        if self.entry == PasswordEntry::Editing {
+            self.insert_password(text);
+            return (Vec::new(), None);
+        }
         if !self.on_code_form() {
             return (Vec::new(), None);
         }
@@ -404,6 +463,85 @@ impl LoginView {
     fn on_code_form(&self) -> bool {
         matches!(&self.auth, AuthState::EmailCode { .. })
             || matches!(&self.auth, AuthState::Failed { error, return_to } if error.retryable() && matches!(return_to.as_ref(), FormSnapshot::EmailCode { .. }))
+    }
+
+    #[must_use]
+    pub fn password(&self) -> &Secret {
+        &self.password
+    }
+
+    #[must_use]
+    pub fn password_caret(&self) -> usize {
+        self.password_caret
+    }
+
+    #[must_use]
+    pub fn shown(&self) -> PasswordShown {
+        self.shown
+    }
+
+    #[must_use]
+    pub fn entry(&self) -> PasswordEntry {
+        self.entry
+    }
+
+    #[must_use]
+    pub fn password_hint(&self) -> PasswordValidity {
+        self.password_hint
+    }
+
+    /// Preset the password buffer (scene fixture). Fixtures never arm the hint.
+    pub fn set_password(&mut self, password: &str) {
+        self.password.set(password.into());
+        self.password_caret = self.password.expose().len();
+        self.password_hint = PasswordValidity::Unchecked;
+    }
+
+    /// Flip password visibility through its machine.
+    pub fn toggle_password(&mut self) {
+        let _ = step_shown(&mut self.shown, PasswordShownEvent::Toggle);
+    }
+
+    /// Mirror the password field's Rune focus through its machine.
+    pub fn password_focus_event(&mut self, event: PasswordEntryEvent) {
+        let _ = step_entry(&mut self.entry, event);
+    }
+
+    /// One key on the password field: printable text inserts at the caret, editing
+    /// keys move or delete by char, `Enter` submits. `Enter` always emits (even when
+    /// empty) so the empty submit arms `Required`; the machine gates the network
+    /// send on `non_empty` (`docs/design/auth.md` §3.1).
+    pub fn password_key(&mut self, key: &KeyEvent) -> Vec<AuthEvent> {
+        match &key.key {
+            Key::Text(text) => self.insert_password(text),
+            Key::Backspace => self.delete_password_before(),
+            Key::Delete => self.delete_password_at(),
+            Key::Left => self.move_password_caret(-1),
+            Key::Right => self.move_password_caret(1),
+            Key::Home => self.password_caret = 0,
+            Key::End => self.password_caret = self.password.expose().len(),
+            Key::Enter => return self.submit_password_chain(),
+            Key::Command(_)
+            | Key::Up
+            | Key::Down
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Insert
+            | Key::PrintScreen
+            | Key::ScrollLock
+            | Key::Pause
+            | Key::Tab
+            | Key::Escape
+            | Key::Function(_)
+            | Key::ContextMenu
+            | Key::Modifier { .. }
+            | Key::Media(_)
+            | Key::BrowserBack
+            | Key::BrowserForward => {}
+            // reason: `rune::Key` is `#[non_exhaustive]`; future keys must not type.
+            _ => {}
+        }
+        Vec::new()
     }
 
     /// Run one machine transition and return the shell effects in order. Only `Redraw`
@@ -513,6 +651,117 @@ impl LoginView {
     fn note_edited(&mut self) {
         let complete = self.is_six_digits();
         step_validity(&mut self.hint, CodeValidityEvent::Edited { complete });
+    }
+
+    fn submit_password(&self) -> AuthEvent {
+        AuthEvent::SubmitPassword {
+            non_empty: !self.password.is_empty(),
+        }
+    }
+
+    /// A password submit from `Enter` or the primary button: plain on `Password`,
+    /// chained after `Retry` on `Failed`, and nothing anywhere else. Empty submits
+    /// still emit (to arm `Required`); the machine gates the network send.
+    fn submit_password_chain(&mut self) -> Vec<AuthEvent> {
+        let events = match &self.auth {
+            AuthState::Password { .. } => vec![self.submit_password()],
+            AuthState::Failed { error, return_to }
+                if error.retryable() && matches!(return_to.as_ref(), FormSnapshot::Password { .. }) =>
+            {
+                vec![AuthEvent::Retry, self.submit_password()]
+            }
+            // reason: `Password` is handled above; repeating it here would be
+            // unreachable.
+            AuthState::Email(_)
+            | AuthState::EmailCode { .. }
+            | AuthState::SecondFactor(_)
+            | AuthState::PasskeyWaiting { .. }
+            | AuthState::Recovery { .. }
+            | AuthState::RecoveryHelp { .. }
+            | AuthState::Booting
+            | AuthState::Busy { .. }
+            | AuthState::Failed { .. }
+            | AuthState::SignedIn(_)
+            | AuthState::SigningOutConfirm(_)
+            | AuthState::SigningOutInProgress
+            | AuthState::SignOutFailed
+            | AuthState::BootFailed { .. } => Vec::new(),
+        };
+        if events
+            .iter()
+            .any(|event| matches!(event, AuthEvent::SubmitPassword { .. }))
+        {
+            self.note_password_submit();
+        }
+        events
+    }
+
+    /// Record a password submit attempt against the empty hint.
+    fn note_password_submit(&mut self) {
+        let non_empty = !self.password.is_empty();
+        step_password_validity(&mut self.password_hint, PasswordValidityEvent::Submitted { non_empty });
+    }
+
+    /// Record a password buffer mutation against the empty hint.
+    fn note_password_edited(&mut self) {
+        let non_empty = !self.password.is_empty();
+        step_password_validity(&mut self.password_hint, PasswordValidityEvent::Edited { non_empty });
+    }
+
+    fn insert_password(&mut self, text: &str) {
+        // Pasted text may carry a trailing newline; single-line fields strip controls.
+        // The filtered copy is `Zeroizing` so the temporary leaves no plain secret
+        // behind; both buffers are built with exact capacity up front (`text.len()`
+        // always fits the filtered result; `next` fits the splice) and moved into
+        // the `Secret` (which wraps it in `Zeroizing`), so no reallocation copies it.
+        let mut filtered = Zeroizing::new(String::with_capacity(text.len()));
+        filtered.extend(text.chars().filter(|c: &char| !c.is_control()));
+        if filtered.is_empty() {
+            return;
+        }
+        let mut next = String::with_capacity(self.password.expose().len() + filtered.len());
+        next.push_str(self.password.expose());
+        next.insert_str(self.password_caret, &filtered);
+        self.password_caret += filtered.len();
+        self.password.set(next);
+        self.note_password_edited();
+    }
+
+    fn delete_password_before(&mut self) {
+        let at = self.password_caret;
+        if at == 0 {
+            return;
+        }
+        let prev = prev_boundary(self.password.expose(), at);
+        let mut next = String::with_capacity(self.password.expose().len());
+        next.push_str(self.password.expose());
+        next.replace_range(prev..at, "");
+        self.password_caret = prev;
+        self.password.set(next);
+        self.note_password_edited();
+    }
+
+    fn delete_password_at(&mut self) {
+        let at = self.password_caret;
+        let len = self.password.expose().len();
+        if at >= len {
+            return;
+        }
+        let end = next_boundary(self.password.expose(), at);
+        let mut next = String::with_capacity(len);
+        next.push_str(self.password.expose());
+        next.replace_range(at..end, "");
+        self.password.set(next);
+        self.note_password_edited();
+    }
+
+    fn move_password_caret(&mut self, by: i32) {
+        let text = self.password.expose();
+        self.password_caret = if by < 0 {
+            prev_boundary(text, self.password_caret)
+        } else {
+            next_boundary(text, self.password_caret)
+        };
     }
 }
 
