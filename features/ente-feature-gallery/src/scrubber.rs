@@ -389,9 +389,10 @@ impl ScrollLive {
     }
 
     /// The previewed offset for pill positioning: while dragging the live scroll, while
-    /// hovering the hovered point, while keyboard-focused the live scroll (`previewOffset`,
-    /// DateScrubber.tsx:109-111). Inactive states preview nothing, so the pill hides with
-    /// the ticks.
+    /// hovering the hovered point, otherwise the live scroll the presented row tracks
+    /// (`previewOffset`, DateScrubber.tsx:109-111 falls back to `scrollOffset` when there
+    /// is no hover sample). Inactive states preview nothing, so the pill hides with the
+    /// ticks.
     pub(crate) fn preview(&self) -> Option<f32> {
         if !self.active() {
             return None;
@@ -402,19 +403,19 @@ impl ScrollLive {
             Some(offset.clamp(0.0, max))
         } else if let Some(frac) = self.hover.get() {
             Some((frac * max).clamp(0.0, max))
-        } else if matches!(self.focus.get(), FocusState::Focused) {
-            Some(offset.clamp(0.0, max))
         } else {
-            None
+            Some(offset.clamp(0.0, max))
         }
     }
 
     /// The pill's month: the drag reads the presented first row (the hover fraction is
     /// stale mid-drag), a year button previews its own month even on packed rows, a rail
-    /// hover maps to its row, and keyboard focus reads the presented row. The pill shows
-    /// only while dragging, hovering or focused (DateScrubber.tsx:312-328 renders it when
-    /// `hoverOffset !== undefined || dragging || focused`): a bare Pointed strip with no
-    /// hover, e.g. right after a drag ends inside, shows ticks and thumb but no pill.
+    /// hover maps to its row, and otherwise the pill falls back to the presented row that
+    /// tracks the live scroll — including a bare Pointed strip with no hover, e.g. right
+    /// after a drag ends inside (DateScrubber.tsx:109-111 falls back to `scrollOffset`
+    /// when `hoverOffset` is cleared, so the pill stays beside the thumb instead of
+    /// freezing at a stale position). Row keys land exactly, so the pill names the month
+    /// on screen even as estimates shift.
     fn pill_month(&self) -> Option<MonthMark> {
         if !self.active() {
             return None;
@@ -438,9 +439,6 @@ impl ScrollLive {
             // the `f32` product lands a hair under the integer (e.g. 28.999998).
             let row = (frac * total).round() as usize;
             return month_for_row(&months, row.min(self.total_rows.get().saturating_sub(1))).cloned();
-        }
-        if !matches!(self.focus.get(), FocusState::Focused) {
-            return None;
         }
         let start = self.visible.borrow().as_ref().map(|r| r.start)?;
         month_for_row(&months, start).cloned()
@@ -680,11 +678,6 @@ impl ScrollLive {
     #[cfg(test)]
     pub(crate) fn months_for_test(&self) -> Vec<MonthMark> {
         self.months.borrow().clone()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn markers_for_test(&self) -> Vec<Marker> {
-        self.markers.borrow().clone()
     }
 
     #[cfg(test)]

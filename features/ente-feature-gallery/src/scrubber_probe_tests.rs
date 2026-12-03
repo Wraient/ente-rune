@@ -57,22 +57,6 @@ fn probe_harness() -> rune::Runtime<crate::Gallery> {
     rt
 }
 
-fn visible_day(rt: &rune::Runtime<crate::Gallery>) -> jiff::civil::Date {
-    use crate::layout::Row;
-    use crate::machine::LayoutState;
-    let visible = rt.state.model.visible.clone().expect("visible rows reported");
-    let LayoutState::Measured(layout) = &rt.state.model.layout else {
-        panic!("layout measured");
-    };
-    let row = &layout.rows[visible.start];
-    let item_idx = match row {
-        Row::Title => 0,
-        Row::Dates(cells) => cells.first().map(|c| c.first).unwrap_or(0),
-        Row::Tiles(groups) => groups.first().map(|g| g.start).unwrap_or(0),
-    };
-    rt.state.model.items[item_idx].day
-}
-
 fn pill_text(rt: &rune::Runtime<crate::Gallery>) -> Option<String> {
     let months = [
         "January",
@@ -249,39 +233,46 @@ fn year_ticks_land_on_their_year_and_the_pill_names_the_top_row() {
         .collect();
     assert!(years.len() >= 3, "multi-year fixture has ticks: {years:?}");
     for year in years {
+        // Expected destination derived from the fixture library and layout, not the
+        // scrubber's own month list: the newest item of that year, walked back to its
+        // date group's first item, and the Dates row introducing that group. If the
+        // scrubber pointed the button and pill at the wrong month of the same year,
+        // both assertions fail.
+        let item_idx = rt
+            .state
+            .model
+            .items
+            .iter()
+            .position(|i| i.day.year() as i32 == year)
+            .expect("fixture has the year");
+        let day = rt.state.model.items[item_idx].day;
+        let mut first = item_idx;
+        while first > 0 && rt.state.model.items[first - 1].day == day {
+            first -= 1;
+        }
+        let expected_label = crate::timeline::month_label(year, day.month() as u8);
+        let expected_row = {
+            use crate::layout::Row;
+            use crate::machine::LayoutState;
+            let LayoutState::Measured(layout) = &rt.state.model.layout else {
+                panic!("layout measured");
+            };
+            layout
+                .rows
+                .iter()
+                .position(|r| matches!(r, Row::Dates(cells) if cells.iter().any(|c| c.first == first)))
+                .expect("dates row introducing the year's newest month")
+        };
         let key = format!("scrubber-year-{year}");
         let (bx, by) = rt.find(&key).expect("year tick mounted");
-        let marker_row = rt
-            .state
-            .scroll
-            .markers_for_test()
-            .into_iter()
-            .find(|m| m.year == year)
-            .map(|m| m.row)
-            .expect("marker for year");
         rt.pointer_down(bx, by);
         rt.pointer_up(bx, by);
         rt.frame(1.0 / 60.0);
         settle(&mut rt);
         let visible = rt.state.model.visible.clone().unwrap();
-        assert_eq!(visible.start, marker_row, "clicking {year} lands its row on top");
+        assert_eq!(visible.start, expected_row, "clicking {year} lands its row on top");
         let pill = pill_text(&rt).expect("pill shows after a year seek");
-        let day = visible_day(&rt);
-        // The pill names the marker row's exact month, not just its year: a different
-        // month in the same year must fail. Packed rows share one row, so derive the
-        // expectation from the row the seek landed on.
-        let expected = rt
-            .state
-            .scroll
-            .months_for_test()
-            .into_iter()
-            .find(|m| m.row == marker_row && m.year == year)
-            .map(|m| m.label)
-            .expect("marker month");
-        assert_eq!(
-            pill, expected,
-            "pill names the sought month for {year} (top row {day:?} may pack several months)"
-        );
+        assert_eq!(pill, expected_label, "pill names the fixture's newest month of {year}");
     }
 }
 
@@ -305,6 +296,29 @@ fn pill_clears_on_leave_but_survives_drag_and_focus() {
     rt.frame(1.0 / 60.0);
     settle(&mut rt);
     assert!(rt.find("scrubber-pill").is_some(), "focus shows the pill");
+    rt.update(|_, tx| tx.blur());
+    rt.frame(1.0 / 60.0);
+    // A drag that ends inside the strip keeps the pill beside the thumb at the live
+    // scroll offset (DateScrubber.tsx:109-111 falls back to scrollOffset), instead of
+    // freezing it at a stale position or hiding it while the strip stays active.
+    let (sx, sy) = rt.find("scrubber-thumb").expect("thumb mounted");
+    rt.pointer_move(sx, sy);
+    rt.pointer_down(sx, sy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(sx, sy + 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.scroll.is_dragging(), "dragging tracks the pointer");
+    rt.pointer_up(sx, sy + 60.0);
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    assert!(
+        !rt.state.scroll.is_dragging(),
+        "release ends the drag where the pointer stays inside"
+    );
+    assert!(
+        rt.find("scrubber-pill").is_some(),
+        "pill stays beside the thumb after a drag ends inside"
+    );
 }
 
 /// Year-button preview clears when the pointer returns to the rail: hovering the
