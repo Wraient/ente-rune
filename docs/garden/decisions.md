@@ -5,6 +5,19 @@ evidence on a PR; don't re-raise it as a finding. To challenge one, show new evi
 finding that repeats an entry here is answered with a link to it. Authors add an entry whenever they
 rebut a finding with evidence, so the next push doesn't get the same finding again.
 
+## `post_save_done` stays a completion flag, not a machine phase (#47)
+
+A local CodeRabbit review suggested representing fence post-save bookkeeping completion as an
+explicit state enum with a transition function instead of the `post_save_done` flag beside
+`Committed`/`Published`. Rebutted with evidence: the flag has one meaning (bookkeeping can no
+longer write) and mirrors the existing `settled` Notify; folding it into the `ExecutionState`
+matrix would multiply the 42-pair totality for no new transition (no event changes state on
+bookkeeping completion). The "only a `SignedIn` take may wait" invariant is enforced at the single
+call site (`Runner::sign_out`), documented on `Fence::wait_post_save`, and pinned by tests: every
+other answer path never waits, and the gated-logout, panic-logout and
+`logout_supersedes_committed_unpublished_login` tests cover the wait, unwind-signal and no-wait
+orderings. No change made.
+
 ## `LoginView::new` keeps empty buffers by contract (#44)
 
 A local CodeRabbit review suggested initializing the email editor from the supplied auth state in

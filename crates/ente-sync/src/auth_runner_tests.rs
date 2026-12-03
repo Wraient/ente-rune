@@ -557,8 +557,9 @@ async fn interactive_login_records_the_replica_owner() -> Result<()> {
         Ok(Output::Commit(Box::new(dummy_account(9))))
     });
     finish(&mut runner).await;
-    let owner = replica_owner(&runner.config.endpoint, 9);
-    assert_eq!(lock(&runner.store).owner()?.as_deref(), Some(owner.as_str()));
+    // Literal expectation (not the `replica_owner` helper the worker uses):
+    // the fixture endpoint is the `ORIGIN` constant in `runner_tests.rs`.
+    assert_eq!(lock(&runner.store).owner()?.as_deref(), Some("https://test.invalid#9"));
     assert!(runner.cache_of(9)?.is_dir());
     Ok(())
 }
