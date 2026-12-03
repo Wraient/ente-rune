@@ -327,15 +327,27 @@ fn login_reports_storage_after_sign_in_without_network() -> Result<()> {
 /// Both HTTP endpoints are a loopback mock; this never contacts an Ente account.
 #[tokio::test(flavor = "current_thread")]
 async fn viewer_engine_command_fetches_with_progress_then_decodes_the_leased_file() -> Result<()> {
-    viewer_engine_fetch(false).await
+    viewer_engine_fetch(ViewerTransfer::Complete).await
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn viewer_engine_refuses_oversized_download_before_streaming() -> Result<()> {
-    viewer_engine_fetch(true).await
+    viewer_engine_fetch(ViewerTransfer::DeclaredOversized).await
 }
 
-async fn viewer_engine_fetch(oversized: bool) -> Result<()> {
+#[tokio::test]
+async fn viewer_engine_caps_stream_with_lying_length() -> Result<()> {
+    viewer_engine_fetch(ViewerTransfer::StreamedOversized).await
+}
+#[derive(Clone, Copy)]
+enum ViewerTransfer {
+    Complete,
+    DeclaredOversized,
+    StreamedOversized,
+}
+async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
+    let oversized = !matches!(case, ViewerTransfer::Complete);
+    let streamed = matches!(case, ViewerTransfer::StreamedOversized);
     use crate::{
         ViewerAnswer, ViewerTicket,
         viewer::{DecodeSource, ViewerCommand},
@@ -406,12 +418,12 @@ async fn viewer_engine_fetch(oversized: bool) -> Result<()> {
         .spawn(move || -> Result<()> {
             // Watchdogs bound EOF/read failures; the gate, rather than elapsed time,
             // synchronizes the actual downloading step against the dispatcher.
-            for body in [
+            for (index, body) in [
                 serde_json::json!({"url":format!("{origin}/blob")})
                     .to_string()
                     .into_bytes(),
                 encrypted.encrypted_data,
-            ] {
+            ].into_iter().enumerate() {
                 let (mut stream, _) = listener.accept()?;
                 stream.set_read_timeout(Some(Duration::from_secs(10)))?;
                 let mut request = vec![];
@@ -419,6 +431,16 @@ async fn viewer_engine_fetch(oversized: bool) -> Result<()> {
                 while !request.ends_with(b"\r\n\r\n") {
                     stream.read_exact(&mut byte)?;
                     request.push(byte[0]);
+                }
+                let expected = if index == 0 { b"GET /files/download/v3/33 HTTP/1.1\r\n".as_slice() } else { b"GET /blob HTTP/1.1\r\n".as_slice() };
+                assert!(request.starts_with(expected), "unexpected mock method/path");
+                if streamed && index == 1 {
+                    // Chunked framing overrides the deliberately false length. The
+                    // application must bound delivered bytes, not trust that header.
+                    write!(stream, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{:x}\r\n", body.len())?;
+                    stream.write_all(&body)?; stream.write_all(b"\r\n0\r\n\r\n")?;
+                    entered.notify_one(); blocked.recv_timeout(Duration::from_secs(10))?;
+                    continue;
                 }
                 write!(
                     stream,
@@ -447,7 +469,10 @@ async fn viewer_engine_fetch(oversized: bool) -> Result<()> {
     let wake = Arc::new(tokio::sync::Notify::new());
     let w = wake.clone();
     runner.events.waker = Arc::new(move || w.notify_one());
-    runner.viewer = crate::viewer::ViewerRunner::new(runner.events.clone(), Arc::new(TokioClock))?;
+    runner.viewer = crate::viewer::ViewerRunner::new(runner.events.clone(), Arc::new(TokioClock));
+    if streamed {
+        runner.viewer.fetch_limit = 1;
+    }
     let ticket = ViewerTicket {
         generation: 1,
         attempt: 1,
@@ -542,5 +567,89 @@ async fn viewer_engine_fetch(oversized: bool) -> Result<()> {
     runner.command(Command::Viewer(ViewerCommand::Close)).await?;
     runner.teardown().await;
     server.join().expect("loopback worker panicked")?;
+    Ok(())
+}
+
+#[test]
+fn viewer_init_failure_preserves_pending_sign_out_resume() {
+    let output = crate::tests::isolated_case("runner::tests::viewer_initialization_failure_child");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+#[tokio::test]
+#[ignore = "isolated child invoked by viewer_init_failure_preserves_pending_sign_out_resume"]
+async fn viewer_initialization_failure_child() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config {
+        endpoint: ORIGIN.into(),
+        data_dir: dir.path().join("data"),
+        cache_dir: dir.path().join("cache"),
+        thumbnail_cache_bytes: 1 << 20,
+        plaintext_session_fallback: true,
+    };
+    crate::session::private_dir(&config.data_dir)?;
+    crate::session::private_dir(&config.cache_dir)?;
+    let cached = config.cache_dir.join("old.jpg");
+    std::fs::write(&cached, b"fixture")?;
+    let vault = Arc::new(test_vault_with_session(&config.data_dir, ORIGIN, 7)?);
+    vault.mark_signed_out()?;
+    let events = Events {
+        queue: Arc::new(Mutex::new(VecDeque::new())),
+        waker: Arc::new(|| {}),
+        drained: Arc::new(tokio::sync::Notify::new()),
+    };
+    let mut runner = Runner::new_with_viewer(
+        config,
+        vault.clone(),
+        events,
+        Arc::new(AtomicU64::new(0)),
+        1,
+        |events, clock| {
+            crate::viewer::ViewerRunner::with_lane(events, clock, |_| {
+                Err(std::io::Error::other("fixture worker initialization failure"))
+            })
+        },
+    )?;
+    runner.store = Arc::new(Mutex::new(replica_with_file(33)?));
+    runner.resume().await?;
+    assert_eq!(runner.auth, AuthState::SignedOut);
+    assert_eq!(lock(&runner.store).counts()?.files, 0);
+    assert!(!cached.exists());
+    assert!(vault.load()?.is_none());
+    runner.scheduler = Scheduler::new(Some(client(7)?));
+    runner.auth = AuthState::SignedIn {
+        user_id: 7,
+        resumed: false,
+    };
+    runner.command(Command::LoadTimeline { limit: 1, offset: 0 }).await?;
+    assert!(
+        drain(&runner)
+            .iter()
+            .any(|e| matches!(e, Event::Timeline(files) if files.is_empty()))
+    );
+    runner
+        .command(Command::Viewer(crate::viewer::ViewerCommand::Decode {
+            ticket: crate::ViewerTicket {
+                generation: 1,
+                attempt: 1,
+                file_id: 33,
+            },
+            deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+            max_bytes: 4,
+            source: crate::viewer::DecodeSource::Synthetic { seed: 1 },
+        }))
+        .await?;
+    assert!(drain(&runner).into_iter().any(|e| match e {
+        Event::Viewer(reply) => matches!(
+            reply.take(),
+            Some(crate::ViewerAnswer::Failed(crate::ViewerFailure::Unavailable))
+        ),
+        _ => false,
+    }));
+    runner.teardown().await;
     Ok(())
 }

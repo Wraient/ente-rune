@@ -77,3 +77,7 @@ remain the native-resolution/EXIF parity evidence.
 - Ownership, restart cleanup and Windows logout caveats:
   [viewer-runner.md](../design/viewer-runner.md). Offline loopback integration,
   not real-service or Windows validation.
+
+The ignored RSS cross-check is diagnostic: its encoded allowance covers Vec
+capacity, and allocator slack can hide a green/chroma plane. Exact codec admission
+pins remain authoritative; see the RSS decision in `docs/garden/decisions.md`.

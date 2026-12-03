@@ -168,9 +168,10 @@ its buffer is still live: the worker retains ownership until it exits and drops
 the buffer. A queued replacement has its own deadline and can fail without ever
 allocating. A timed-out result awaiting UI hand-off is dropped under the same
 terminal-outcome arbitration, releasing only its own permit. A late answer never
-releases a newer attempt's permit. PR-2 must test hung fetches, queued and running
-decode expiry, completion/expiry races, and close/reopen before late completion;
-this pure-machine PR does not claim those runner guarantees are implemented.
+releases a newer attempt's permit. The engine runner tests hung fetches, queued and running
+decode expiry, completion/expiry races, and close/reopen before late completion.
+See [the runner contract](viewer-runner.md) for verified scope and caveats;
+feature/UI wiring remains separate.
 
 ### Wiring and views
 

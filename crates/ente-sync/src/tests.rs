@@ -585,3 +585,25 @@ fn full_event_queue_never_evicts_an_answer_to_an_admitted_request() {
     assert_eq!(overloaded, [40]);
     assert!(queued.len() <= 65);
 }
+
+pub(crate) fn isolated_case(name: &str) -> std::process::Output {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--ignored", "--nocapture"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            let _ = child.wait_with_output();
+            panic!("isolated case {name} exceeded its watchdog");
+        }
+        std::thread::yield_now();
+    }
+}

@@ -232,3 +232,11 @@ cancels are keyed by it, and a stale token's answer is a no-op. Settled alongsid
   answer is unusable under token identity (accepting it reintroduces the stale-paint major),
   while aborting frees the slot for other tiles. The watermark fix above removes the
   spurious-defer churn; genuine omission retries must re-request (no answer will ever come).
+
+## RSS probe is diagnostic, not an allocation proof (#46)
+
+The ignored Linux WebP RSS probe allows twice the encoded file length for encoded
+Vec capacity (growth can retain roughly 1.5–2 times length), plus 1 MiB allocator
+slack. This cannot discriminate every missing plane: at 1024 squared, green is N
+(1 MiB) and each chroma plane N/4 (256 KiB), both within that slack. Exact pinned
+codec-plane admission tests remain authoritative; no process-RSS bound is claimed.

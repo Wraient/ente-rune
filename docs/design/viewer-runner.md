@@ -118,3 +118,36 @@ The engine-command integration test uses a gated loopback HTTP server, real
 stream decryption, SQLite envelope lookup, plaintext lease and native PNG decode.
 Other probes gate a blocking-pool queue and an open decoder file during runtime
 shutdown. They do not contact Ente, exercise UI, or prove Windows OS behavior.
+
+## Review hardening
+
+The viewer machine's attempt counter **never resets while its Engine lives**, even
+on Close, sign-out or replacement of the feature model. Persist the counter across
+those UI lifetimes, or start a new Engine (new worker generation) before resetting
+it. Fetch and decode admission retain their seen identities and DecodeGeneration
+floor; Close only retires work. An exact duplicate of a still-live ticket is silent,
+so it cannot publish a refusal under the original operation's ticket. A delivered
+or retired replay is refused. Invalid worker generations do not advance admission.
+
+One runner-owned fetch permit is acquired before `spawn_blocking` and moves into
+the blocking closure. It bounds queued **plus running** viewer fetch closures to
+one, including retired work. Replacement supervisors wait asynchronously under
+their own absolute deadlines; cancelling a waiter drops its acquisition, and a
+panic releases the worker's permit by RAII. Existing filesystem-stall caveats
+still apply: a stuck closure holds its permit, but cannot grow the blocking queue.
+An early clock completion keeps waiting for the same wake deadline and timer id.
+
+A cleanup/decoder initialization failure makes this runner's viewer explicitly
+Unavailable: fetch/decode requests receive one tagged unavailable answer. Session
+resume, pending sign-out cleanup, timeline and gallery work still initialize.
+A new Engine may retry initialization; no replacement lane is created beside an
+existing process-wide lane. Isolated child tests pin that shared ownership through
+two real ViewerRunner constructors and a wedged decoder with an open file lease.
+
+The permit's cancellation/ownership behavior is pinned to Tokio 1.54.1:
+`tokio/src/sync/semaphore.rs:844-850` documents cancellation of acquisition,
+and `:1407-1411` releases an owned permit on Drop. No semaphore lock crosses I/O.
+Rollback to a version without `.viewer` staging support does not run this new
+orphan sweep; a leftover plaintext file may survive until a whole-cache wipe.
+The current version's close/startup cleanup should finish before downgrading;
+best-effort deletion and filesystem errors prevent a secure-erasure promise.

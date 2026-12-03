@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::{
-    sync::{Notify, oneshot, watch},
+    sync::{Notify, Semaphore, TryAcquireError, oneshot, watch},
     task::JoinHandle,
     time::Instant,
 };
@@ -53,6 +53,8 @@ struct Backend {
     store: Arc<Mutex<ente_store::Store>>,
     cache: PathBuf,
     owner: String,
+    gate: Arc<Semaphore>,
+    limit: u64,
 }
 impl FetchBackend for Backend {
     fn fetch(&self, fence: Arc<Fence>, progress: watch::Sender<FetchProgress>) -> FetchFuture {
@@ -62,10 +64,24 @@ impl FetchBackend for Backend {
             self.cache.clone(),
             self.owner.clone(),
         );
+        let gate = self.gate.clone();
+        let limit = self.limit;
         Box::pin(async move {
+            let permit = match gate.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(TryAcquireError::NoPermits) => {
+                    #[cfg(test)]
+                    fence.fetch_waiting.notify_one();
+                    gate.acquire_owned().await.map_err(|_| ViewerFailure::Transient)?
+                }
+                Err(TryAcquireError::Closed) => return Err(ViewerFailure::Transient),
+            };
             let (cancel, cancelled) = oneshot::channel::<()>();
             let handle = tokio::runtime::Handle::current();
+            #[cfg(test)]
+            let fence_for_queue = fence.fetch_queued.clone();
             let task = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 if !fence.begin() {
                     return Err(ViewerFailure::Deadline);
                 }
@@ -76,10 +92,12 @@ impl FetchBackend for Backend {
                     tokio::select! {
                         biased;
                         _ = cancelled => Err(ViewerFailure::Transient),
-                        result = crate::viewer_fetch::fetch(session, store, cache, fence.ticket, progress) => result,
+                        result = crate::viewer_fetch::fetch(session, store, cache, fence.ticket, progress, limit) => result,
                     }
                 })
             });
+            #[cfg(test)]
+            fence_for_queue.notify_one();
             // Retiring/aborting this future drops cancel, cooperatively dropping
             // the network future on the blocking worker, including its file lease.
             let result = task.await.unwrap_or(Err(ViewerFailure::Transient));
@@ -181,11 +199,20 @@ fn admission_step(state: &mut AdmissionState, event: AdmissionEvent) -> bool {
         .any(|e| matches!(e, crate::auth_admission::AdmissionEffect::Proceed))
 }
 
+enum DecoderState {
+    Available {
+        lane: Arc<FullDecodeLane>,
+        available: Arc<Notify>,
+    },
+    Unavailable,
+}
 pub(crate) struct ViewerRunner {
     events: Events,
     clock: Arc<dyn Clock>,
-    lane: Arc<FullDecodeLane>,
-    available: Arc<Notify>,
+    decoder: DecoderState,
+    fetch_blocking: Arc<Semaphore>,
+    #[cfg(test)]
+    pub(crate) fetch_limit: u64,
     fetch: Option<Job>,
     decode: Option<Job>,
     timer: Arc<Mutex<TimerState>>,
@@ -193,24 +220,24 @@ pub(crate) struct ViewerRunner {
     admission: AdmissionState,
 }
 impl ViewerRunner {
-    pub fn new(events: Events, clock: Arc<dyn Clock>) -> std::io::Result<Self> {
-        crate::viewer_execution::start_cleanup()?;
-        // Process-wide ownership: an engine restart must not replace a hung lane
-        // while its old allocation remains live. The idle thread waits on recv.
-        static LANE: std::sync::OnceLock<(Arc<FullDecodeLane>, Arc<Notify>)> = std::sync::OnceLock::new();
-        let (lane, available) = if let Some(shared) = LANE.get() {
-            shared.clone()
-        } else {
-            let available = Arc::new(Notify::new());
-            let wake = available.clone();
-            let lane = Arc::new(FullDecodeLane::new(Arc::new(move || wake.notify_waiters()))?);
-            LANE.get_or_init(|| (lane, available)).clone()
-        };
-        Ok(Self {
+    pub fn new(events: Events, clock: Arc<dyn Clock>) -> Self {
+        Self::with_lane(events, clock, FullDecodeLane::new)
+    }
+    pub(crate) fn with_lane(
+        events: Events,
+        clock: Arc<dyn Clock>,
+        create: impl FnOnce(ente_media::Wake) -> std::io::Result<FullDecodeLane>,
+    ) -> Self {
+        let decoder = Self::shared_lane(create).map_or(DecoderState::Unavailable, |(lane, available)| {
+            DecoderState::Available { lane, available }
+        });
+        Self {
             events,
             clock,
-            lane,
-            available,
+            decoder,
+            fetch_blocking: Arc::new(Semaphore::new(1)),
+            #[cfg(test)]
+            fetch_limit: crate::viewer_fetch::MAX_FETCH_BYTES,
             fetch: None,
             decode: None,
             timer: Arc::new(Mutex::new(TimerState::Idle)),
@@ -220,7 +247,38 @@ impl ViewerRunner {
                 fetch: crate::auth_admission::AdmissionState::Initial,
                 decode: crate::auth_admission::AdmissionState::Initial,
             },
-        })
+        }
+    }
+    fn shared_lane(
+        create: impl FnOnce(ente_media::Wake) -> std::io::Result<FullDecodeLane>,
+    ) -> std::io::Result<(Arc<FullDecodeLane>, Arc<Notify>)> {
+        crate::viewer_execution::start_cleanup()?;
+        // Process-wide ownership: an engine restart must not replace a hung lane
+        // while its old allocation remains live. The idle thread waits on recv.
+        static LANE: std::sync::OnceLock<(Arc<FullDecodeLane>, Arc<Notify>)> = std::sync::OnceLock::new();
+        let (lane, available) = if let Some(shared) = LANE.get() {
+            shared.clone()
+        } else {
+            let available = Arc::new(Notify::new());
+            let wake = available.clone();
+            let lane = Arc::new(create(Arc::new(move || wake.notify_waiters()))?);
+            LANE.get_or_init(|| (lane, available)).clone()
+        };
+        Ok((lane, available))
+    }
+    #[cfg(test)]
+    fn lane(&self) -> &Arc<FullDecodeLane> {
+        let DecoderState::Available { lane, .. } = &self.decoder else {
+            panic!("viewer unavailable")
+        };
+        lane
+    }
+    #[cfg(test)]
+    fn available(&self) -> &Arc<Notify> {
+        let DecoderState::Available { available, .. } = &self.decoder else {
+            panic!("viewer unavailable")
+        };
+        available
     }
     fn fence(&self, ticket: ViewerTicket, deadline: Instant) -> Arc<Fence> {
         let queue = Arc::downgrade(&self.events.queue);
@@ -248,6 +306,10 @@ impl ViewerRunner {
         endpoint: &str,
         generation: u64,
     ) {
+        #[cfg(not(test))]
+        let limit = crate::viewer_fetch::MAX_FETCH_BYTES;
+        #[cfg(test)]
+        let limit = self.fetch_limit;
         let backend = session.map(|session| {
             let owner = crate::replica_owner(endpoint, session.user_id);
             Arc::new(Backend {
@@ -255,6 +317,8 @@ impl ViewerRunner {
                 store,
                 cache,
                 owner,
+                gate: self.fetch_blocking.clone(),
+                limit,
             }) as Arc<dyn FetchBackend>
         });
         self.execute(command, backend, generation);
@@ -266,7 +330,19 @@ impl ViewerRunner {
                 if ticket.generation != generation
                     || !admission_step(&mut self.admission, AdmissionEvent::Fetch(ticket))
                 {
+                    if ticket.generation == generation
+                        && self
+                            .fetch
+                            .as_ref()
+                            .is_some_and(|j| j.fence.ticket == ticket && j.fence.live())
+                    {
+                        return;
+                    }
                     fence.complete(ViewerAnswer::Failed(ViewerFailure::Permanent));
+                    return;
+                }
+                if matches!(self.decoder, DecoderState::Unavailable) {
+                    fence.complete(ViewerAnswer::Failed(ViewerFailure::Unavailable));
                     return;
                 }
                 if let Some(job) = self.fetch.take() {
@@ -292,16 +368,28 @@ impl ViewerRunner {
                 if ticket.generation != generation
                     || !admission_step(&mut self.admission, AdmissionEvent::Decode(ticket))
                 {
+                    if ticket.generation == generation
+                        && self
+                            .decode
+                            .as_ref()
+                            .is_some_and(|j| j.fence.ticket == ticket && j.fence.live())
+                    {
+                        return;
+                    }
                     fence.complete(ViewerAnswer::Failed(ViewerFailure::Permanent));
                     return;
                 }
                 self.retire_decode();
+                let DecoderState::Available { lane, available } = &self.decoder else {
+                    fence.complete(ViewerAnswer::Failed(ViewerFailure::Unavailable));
+                    return;
+                };
                 let task = tokio::spawn(decode(
                     fence.clone(),
                     source,
                     max_bytes,
-                    self.lane.clone(),
-                    self.available.clone(),
+                    lane.clone(),
+                    available.clone(),
                     self.clock.clone(),
                 ));
                 self.decode = Some(Job { fence, task });
@@ -320,11 +408,16 @@ impl ViewerRunner {
                 self.timer_event(TimerEvent::Arm { timer, deadline });
                 let (state, clock, events) = (self.timer.clone(), self.clock.clone(), self.events.clone());
                 self.timer_task = Some(tokio::spawn(async move {
-                    clock.sleep_until(deadline).await;
-                    let now = clock.now();
-                    let effects = timer_step(&mut lock(&state), TimerEvent::Fire { timer, now });
-                    if effects.iter().any(|e| matches!(e, TimerEffect::Fire)) {
-                        events.push(Event::ViewerWake { timer, now });
+                    loop {
+                        clock.sleep_until(deadline).await;
+                        let now = clock.now();
+                        let effects = timer_step(&mut lock(&state), TimerEvent::Fire { timer, now });
+                        if effects.iter().any(|e| matches!(e, TimerEffect::Fire)) {
+                            events.push(Event::ViewerWake { timer, now });
+                            break;
+                        }
+                        // A clock may resolve early; the same armed timer still owns its due.
+                        tokio::task::yield_now().await;
                     }
                 }));
             }
@@ -343,7 +436,9 @@ impl ViewerRunner {
     }
     fn retire_decode(&mut self) {
         if let Some(job) = self.decode.take() {
-            self.lane.retire(job.fence.ticket);
+            if let DecoderState::Available { lane, .. } = &self.decoder {
+                lane.retire(job.fence.ticket);
+            }
             job.retire();
         }
     }

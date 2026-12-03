@@ -168,6 +168,23 @@ impl Runner {
         generation: Arc<AtomicU64>,
         worker_generation: u64,
     ) -> Result<Self> {
+        Self::new_with_viewer(
+            config,
+            vault,
+            events,
+            generation,
+            worker_generation,
+            crate::viewer::ViewerRunner::new,
+        )
+    }
+    fn new_with_viewer(
+        config: Config,
+        vault: Arc<Vault>,
+        events: Events,
+        generation: Arc<AtomicU64>,
+        worker_generation: u64,
+        viewer: impl FnOnce(Events, Arc<dyn crate::Clock>) -> crate::viewer::ViewerRunner,
+    ) -> Result<Self> {
         // Photos are scoped to a single account. Logout clears this replica before switching.
         let store = Arc::new(Mutex::new(Store::open(config.data_dir.join("replica.sqlite3"))?));
         let client = Arc::new(AccountsClient::new(
@@ -178,7 +195,7 @@ impl Runner {
             config,
             store,
             vault,
-            viewer: crate::viewer::ViewerRunner::new(events.clone(), clock.clone())?,
+            viewer: viewer(events.clone(), clock.clone()),
             events,
             generation,
             client,

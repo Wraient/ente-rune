@@ -85,17 +85,25 @@ impl Harness {
             drained: Arc::new(Notify::new()),
         };
         let clock = FakeClock::new();
-        let mut runner = ViewerRunner::new(events, clock.clone()).unwrap();
+        let mut runner = ViewerRunner::new(events, clock.clone());
         let available = Arc::new(Notify::new());
         let a = available.clone();
-        runner.lane = Arc::new(FullDecodeLane::new(Arc::new(move || a.notify_waiters())).unwrap());
-        runner.available = available;
+        runner.decoder = DecoderState::Available {
+            lane: Arc::new(FullDecodeLane::new(Arc::new(move || a.notify_waiters())).unwrap()),
+            available,
+        };
         Self {
             runner,
             clock,
             wake,
             dir: tempfile::tempdir().unwrap(),
         }
+    }
+    fn install_lane(&mut self, lane: Arc<FullDecodeLane>) {
+        self.runner.decoder = DecoderState::Available {
+            lane,
+            available: self.runner.available().clone(),
+        };
     }
     fn ticket(&self, attempt: u64) -> ViewerTicket {
         ViewerTicket {
@@ -236,9 +244,17 @@ async fn fetch_success_error_panic_and_cancel_have_one_or_silent_answer() {
         .expect("fetch never entered");
     h.command(ViewerCommand::CancelFetch { attempt: 999 });
     assert!(!h.runner.fetch.as_ref().unwrap().task.is_finished());
+    let original = h.runner.fetch.as_ref().unwrap().task.abort_handle();
     h.command(ViewerCommand::CancelFetch { attempt: 1 });
     fake.release.notify_one();
     h.clock.advance();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !original.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cancelled fetch did not exit");
     assert!(
         !lock(&h.runner.events.queue)
             .iter()
@@ -251,24 +267,24 @@ async fn undrained_decode_expires_and_releases_only_its_own_handoff() {
     let mut h = Harness::new();
     h.decode(1);
     let reply = h.reply().await;
-    assert!(matches!(h.runner.lane.state(), LaneState::Handoff { bytes: 16, .. }));
+    assert!(matches!(h.runner.lane().state(), LaneState::Handoff { bytes: 16, .. }));
     h.clock.advance();
     assert!(matches!(
         reply.take(),
         Some(ViewerAnswer::Failed(ViewerFailure::Deadline))
     ));
-    assert_eq!(h.runner.lane.state(), LaneState::Ready);
+    assert_eq!(h.runner.lane().state(), LaneState::Ready);
     h.decode(2);
     let answer = h.reply().await.take().unwrap();
-    assert!(matches!(h.runner.lane.state(), LaneState::Handoff { ticket, .. } if ticket.attempt == 2));
+    assert!(matches!(h.runner.lane().state(), LaneState::Handoff { ticket, .. } if ticket.attempt == 2));
     // The old timer cannot release attempt 2's permit.
-    h.runner.lane.retire(h.ticket(1));
-    assert!(matches!(h.runner.lane.state(), LaneState::Handoff { ticket, .. } if ticket.attempt == 2));
+    h.runner.lane().retire(h.ticket(1));
+    assert!(matches!(h.runner.lane().state(), LaneState::Handoff { ticket, .. } if ticket.attempt == 2));
     let ViewerAnswer::Decoded(image) = answer else {
         panic!("expected pixels")
     };
     assert_eq!(image.into_rgba().bytes(), 4);
-    assert_eq!(h.runner.lane.state(), LaneState::Ready);
+    assert_eq!(h.runner.lane().state(), LaneState::Ready);
 }
 
 #[tokio::test]
@@ -289,10 +305,10 @@ async fn queued_decode_expires_without_allocating_behind_a_handoff() {
         h.reply().await.take(),
         Some(ViewerAnswer::Failed(ViewerFailure::Deadline))
     ));
-    assert!(matches!(h.runner.lane.state(), LaneState::Handoff { ticket, bytes: 16 } if ticket.attempt == 1));
+    assert!(matches!(h.runner.lane().state(), LaneState::Handoff { ticket, bytes: 16 } if ticket.attempt == 1));
     drop(image);
     h.settled().await;
-    assert_eq!(h.runner.lane.state(), LaneState::Ready);
+    assert_eq!(h.runner.lane().state(), LaneState::Ready);
 }
 
 #[tokio::test]
@@ -300,8 +316,8 @@ async fn running_decode_timeout_stays_wedged_until_worker_drops_then_recovers() 
     let mut h = Harness::new();
     let (release, blocked) = mpsc::sync_channel(0);
     let (entered, mut during) = tokio::sync::mpsc::unbounded_channel();
-    let a = h.runner.available.clone();
-    h.runner.lane = Arc::new(
+    let a = h.runner.available().clone();
+    h.install_lane(Arc::new(
         FullDecodeLane::with_decoder(Arc::new(move || a.notify_waiters()), move |_, _| {
             entered.send(()).unwrap();
             blocked.recv().unwrap();
@@ -312,7 +328,7 @@ async fn running_decode_timeout_stays_wedged_until_worker_drops_then_recovers() 
             })
         })
         .unwrap(),
-    );
+    ));
     h.decode(1);
     tokio::time::timeout(Duration::from_secs(10), during.recv())
         .await
@@ -323,13 +339,13 @@ async fn running_decode_timeout_stays_wedged_until_worker_drops_then_recovers() 
         h.reply().await.take(),
         Some(ViewerAnswer::Failed(ViewerFailure::Deadline))
     ));
-    assert!(matches!(h.runner.lane.state(), LaneState::Wedged { ticket, bytes: 16 } if ticket.attempt == 1));
+    assert!(matches!(h.runner.lane().state(), LaneState::Wedged { ticket, bytes: 16 } if ticket.attempt == 1));
     h.decode(2);
     assert!(matches!(
         h.reply().await.take(),
         Some(ViewerAnswer::Failed(ViewerFailure::Decoder(FullBusy::Wedged)))
     ));
-    let notification = h.runner.available.clone();
+    let notification = h.runner.available().clone();
     let available = notification.notified();
     tokio::pin!(available);
     available.as_mut().enable();
@@ -337,7 +353,7 @@ async fn running_decode_timeout_stays_wedged_until_worker_drops_then_recovers() 
     tokio::time::timeout(Duration::from_secs(10), available)
         .await
         .expect("decoder never released capacity");
-    assert_eq!(h.runner.lane.state(), LaneState::Ready);
+    assert_eq!(h.runner.lane().state(), LaneState::Ready);
     assert!(during.try_recv().is_err(), "no replacement was started while wedged");
     h.decode(3);
     tokio::time::timeout(Duration::from_secs(10), during.recv())
@@ -430,13 +446,13 @@ async fn codec_caps_native_resolution_and_handles_corrupt_data_and_worker_panics
         ente_media::full::decode_full(&FullSource::Path(h.dir.path().join("missing.png")), 320),
         Err(ente_media::full::FullError::Io(_))
     ));
-    let a = h.runner.available.clone();
-    h.runner.lane = Arc::new(
+    let a = h.runner.available().clone();
+    h.install_lane(Arc::new(
         FullDecodeLane::with_decoder(Arc::new(move || a.notify_waiters()), |_, _| {
             panic!("fake decoder panic")
         })
         .unwrap(),
-    );
+    ));
     h.decode(1);
     assert!(matches!(
         h.reply().await.take(),
@@ -444,7 +460,7 @@ async fn codec_caps_native_resolution_and_handles_corrupt_data_and_worker_panics
             ente_media::full::FullError::Worker
         )))
     ));
-    assert_eq!(h.runner.lane.state(), LaneState::Ready);
+    assert_eq!(h.runner.lane().state(), LaneState::Ready);
 }
 
 /// Saturate the real runtime blocking pool; the production Backend closure must
@@ -489,6 +505,8 @@ fn blocking_fetch_admission_rechecks_absolute_clock() {
             store,
             cache: h.dir.path().into(),
             owner: "offline-fixture".into(),
+            gate: h.runner.fetch_blocking.clone(),
+            limit: crate::viewer_fetch::MAX_FETCH_BYTES,
         };
         let fence = h.runner.fence(h.ticket(1), h.deadline());
         let (progress, _) = watch::channel(FetchProgress::Preparing);
@@ -540,7 +558,7 @@ fn detached_decode_lease_survives_runtime_restart_and_startup_sweep() {
         .unwrap();
     let mut h = runtime.block_on(async {
         let mut h = Harness::new();
-        h.runner.lane = lane.clone();
+        h.install_lane(lane.clone());
         h.command(ViewerCommand::Decode {
             ticket: h.ticket(1),
             deadline: h.deadline(),
@@ -653,3 +671,6 @@ async fn close_after_deadline_before_expiry_poll_enqueues_no_terminal_reply() {
             .any(|e| matches!(e, Event::Viewer(_)))
     );
 }
+
+#[path = "viewer_review_tests.rs"]
+mod review;

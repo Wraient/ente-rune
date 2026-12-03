@@ -18,6 +18,7 @@ pub enum FetchProgress {
 pub enum ViewerFailure {
     Transient,
     Permanent,
+    Unavailable,
     Decode(FullError),
     Decoder(FullBusy),
     Deadline,
@@ -101,6 +102,7 @@ enum ExecutionEvent {
     Deliver,
     Begin,
     Progress,
+    Inspect,
 }
 enum ExecutionEffect {
     Notify,
@@ -108,6 +110,7 @@ enum ExecutionEffect {
     Publish(ViewerAnswer),
     Start,
     Progress,
+    Live,
 }
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 fn step(state: &mut ExecutionState, event: ExecutionEvent) -> Vec<ExecutionEffect> {
@@ -115,6 +118,8 @@ fn step(state: &mut ExecutionState, event: ExecutionEvent) -> Vec<ExecutionEffec
     use ExecutionEvent as Ev;
     use ExecutionState as St;
     match (&*state, event) {
+        (St::Working | St::Waiting(_), Ev::Inspect) => vec![Fx::Live],
+        (St::Retired | St::Delivered, Ev::Inspect) => vec![],
         (St::Working, Ev::Begin) => vec![Fx::Start],
         (St::Working, Ev::Progress) => vec![Fx::Progress],
         (St::Waiting(_) | St::Retired | St::Delivered, Ev::Progress) => vec![],
@@ -155,6 +160,10 @@ pub(crate) struct Fence {
     pub cancelled: Notify,
     #[cfg(test)]
     pub busy: Notify,
+    #[cfg(test)]
+    pub fetch_waiting: Notify,
+    #[cfg(test)]
+    pub fetch_queued: Arc<Notify>,
     notify: Arc<dyn Fn(ViewerReply) + Send + Sync>,
 }
 impl Fence {
@@ -172,6 +181,10 @@ impl Fence {
             cancelled: Notify::new(),
             #[cfg(test)]
             busy: Notify::new(),
+            #[cfg(test)]
+            fetch_waiting: Notify::new(),
+            #[cfg(test)]
+            fetch_queued: Arc::new(Notify::new()),
             notify,
         })
     }
@@ -191,7 +204,7 @@ impl Fence {
         let mut answer = None;
         for effect in effects {
             match effect {
-                ExecutionEffect::Start | ExecutionEffect::Progress => {}
+                ExecutionEffect::Start | ExecutionEffect::Progress | ExecutionEffect::Live => {}
                 ExecutionEffect::Notify => (self.notify)(ViewerReply(self.clone())),
                 ExecutionEffect::Cancel => self.cancelled.notify_one(),
                 ExecutionEffect::Publish(result) => {
@@ -201,6 +214,11 @@ impl Fence {
             }
         }
         answer
+    }
+    pub fn live(&self) -> bool {
+        step(&mut lock(&self.state), ExecutionEvent::Inspect)
+            .iter()
+            .any(|e| matches!(e, ExecutionEffect::Live))
     }
     pub fn progress(self: &Arc<Self>) -> bool {
         let mut state = lock(&self.state);

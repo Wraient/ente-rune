@@ -27,6 +27,7 @@ pub(crate) async fn fetch(
     cache: PathBuf,
     ticket: crate::ViewerTicket,
     progress: watch::Sender<FetchProgress>,
+    limit: u64,
 ) -> Result<FetchedFile, ViewerFailure> {
     fn error(_: impl std::fmt::Display) -> ViewerFailure {
         ViewerFailure::Transient
@@ -34,7 +35,7 @@ pub(crate) async fn fetch(
     if !lock(&store).is_visible(ticket.file_id).map_err(error)? {
         return Err(ViewerFailure::Permanent);
     }
-    let (remote, key) = media::envelope(&store, &session, ticket.file_id).map_err(|_| ViewerFailure::Permanent)?;
+    let (remote, key) = media::envelope(&store, &session, ticket.file_id).map_err(error)?;
     let header = Header::try_from_slice(&b64::decode(&remote.file.decryption_header).map_err(error)?).map_err(error)?;
     // Distinct from legacy .full paths: its remove_full_except sweep cannot delete
     // a viewer payload while the dedicated decoder still reads it.
@@ -86,7 +87,7 @@ pub(crate) async fn fetch(
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse().ok());
-    if total.is_some_and(|bytes| bytes > MAX_FETCH_BYTES) {
+    if total.is_some_and(|bytes| bytes > limit) {
         return Err(ViewerFailure::Permanent);
     }
     let mut body = std::pin::pin!(response.bytes_stream());
@@ -98,7 +99,7 @@ pub(crate) async fn fetch(
     while let Some(chunk) = body.next().await {
         let chunk = chunk.map_err(error)?;
         loaded = loaded.saturating_add(chunk.len() as u64);
-        if loaded > MAX_FETCH_BYTES {
+        if loaded > limit {
             return Err(ViewerFailure::Permanent);
         }
         decryptor.write(&chunk).map_err(error)?;
