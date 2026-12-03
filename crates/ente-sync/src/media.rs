@@ -234,16 +234,26 @@ pub fn remove_full_except(cache: &Path, keep: &Path) -> Result<()> {
 /// Full-size plaintext is transient; thumbnails alone survive engine restarts. Sweeps the
 /// cache root and each owner's subdirectory.
 pub fn clear_full_staging(cache: &Path) -> Result<()> {
+    clear_full_staging_with(cache, &|_| {})
+}
+
+pub(crate) fn clear_full_staging_with(cache: &Path, before_remove: &impl Fn(&Path)) -> Result<()> {
     for entry in std::fs::read_dir(cache)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
-            clear_full_staging(&entry.path())?;
-        } else if entry
-            .path()
-            .extension()
-            .is_some_and(|ext| ext == "full" || ext == "part" || ext == "tmp")
-        {
-            std::fs::remove_file(entry.path())?;
+            clear_full_staging_with(&entry.path(), before_remove)?;
+        } else if entry.path().extension().is_some_and(|ext| {
+            ext == "full"
+                || ext == "part"
+                || ext == "tmp"
+                || (ext == "viewer" && !crate::viewer_execution::leased(&entry.path()))
+        }) {
+            before_remove(&entry.path());
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
         }
     }
     Ok(())

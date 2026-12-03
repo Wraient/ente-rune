@@ -14,6 +14,10 @@ mod media;
 mod replica;
 mod runner;
 mod session;
+pub mod viewer;
+mod viewer_execution;
+mod viewer_fetch;
+pub use viewer_execution::{FetchProgress, FetchedFile, ViewerAnswer, ViewerFailure, ViewerReply, ViewerTicket};
 
 use anyhow::{Context, Result};
 use auth::AuthState;
@@ -66,6 +70,7 @@ pub enum Command {
     RetireAuth {
         ticket: AuthTicket,
     },
+    Viewer(viewer::ViewerCommand),
     Logout,
     Sync,
     LoadTimeline {
@@ -103,6 +108,15 @@ pub struct ThumbRequest {
 /// writes its own path, so a repeated request for the same id never touches a delivered one.
 #[derive(Debug)]
 pub enum Event {
+    Viewer(ViewerReply),
+    ViewerProgress {
+        ticket: ViewerTicket,
+        progress: FetchProgress,
+    },
+    ViewerWake {
+        timer: u64,
+        now: tokio::time::Instant,
+    },
     AuthResult {
         ticket: AuthTicket,
         outcome: AuthOutcome,
@@ -241,6 +255,12 @@ impl Events {
     /// (48) undrained events and at most `MAX_ACTIVE` (8) run, so fewer than 64 are queued.
     fn push(&self, mut event: Event) {
         let mut queue = lock(&self.queue);
+        if let Event::ViewerProgress { ticket, .. } = &event {
+            queue.retain(|e| !matches!(e, Event::ViewerProgress { ticket: t, .. } if t == ticket));
+        }
+        if matches!(event, Event::ViewerWake { .. }) {
+            queue.retain(|e| !matches!(e, Event::ViewerWake { .. }));
+        }
         // Progress is replaceable; never accumulate one event per replica page.
         if matches!(&event, Event::SyncProgress(_)) {
             queue.retain(|e| !matches!(e, Event::SyncProgress(_)));
@@ -307,6 +327,8 @@ impl Events {
                 matches!(
                     e,
                     Event::AuthResult { .. }
+                        | Event::Viewer(_)
+                        | Event::ViewerWake { .. }
                         | Event::ThumbnailReady { .. }
                         | Event::ThumbnailFailed { .. }
                         | Event::ThumbnailsOverloaded { .. }
@@ -459,6 +481,13 @@ impl Engine {
             && queue.iter().filter(|e| matches!(e, Event::AuthResult { .. })).count() >= 16
         {
             anyhow::bail!("drain auth results before sending more requests");
+        }
+        if matches!(
+            command,
+            Command::Viewer(viewer::ViewerCommand::Fetch { .. } | viewer::ViewerCommand::Decode { .. })
+        ) && queue.iter().filter(|e| matches!(e, Event::Viewer(_))).count() >= 4
+        {
+            anyhow::bail!("drain viewer replies before issuing more work");
         }
         if let Command::CancelThumbnails { generation, .. } = &command {
             // A newer generation still fences immediately even if the command queue is full:

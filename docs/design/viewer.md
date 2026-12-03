@@ -121,7 +121,10 @@ real resync (as the gallery does with `Purpose::Synced`), never on routine
 timeline updates — every `true` drops all restored `Failed` slots back to
 attempt 0, restarting the full 5 attempts for permanently dead files.
 
-## Engine extension needed (specified, not implemented)
+## Engine extension contract
+
+Implemented by the [S4 PR-2b engine runner](viewer-runner.md). The feature
+adapter and Rune view remain follow-up slices; the legacy API below is retained.
 
 Today `Command::RequestFullFile { id }` carries no attempt/generation, emits no
 progress, has no cancel, and answers `FullFileReady { id, path }` with no attempt;

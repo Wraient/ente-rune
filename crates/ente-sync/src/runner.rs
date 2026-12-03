@@ -85,6 +85,7 @@ pub(crate) struct Runner {
     /// A publish-before-owner reorder has no external symptom yet, so tests probe here.
     #[cfg(test)]
     owner_probe: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
+    viewer: crate::viewer::ViewerRunner,
 }
 
 pub(crate) async fn run(
@@ -172,10 +173,12 @@ impl Runner {
         let client = Arc::new(AccountsClient::new(
             AccountsClientConfig::new("io.ente.rune").with_origin(&config.endpoint),
         )?);
+        let clock: Arc<dyn crate::Clock> = Arc::new(TokioClock);
         Ok(Self {
             config,
             store,
             vault,
+            viewer: crate::viewer::ViewerRunner::new(events.clone(), clock.clone())?,
             events,
             generation,
             client,
@@ -183,7 +186,7 @@ impl Runner {
             flow: FlowState::Empty,
             worker_generation,
             auth_tasks: JoinSet::new(),
-            clock: Arc::new(TokioClock),
+            clock,
             auth_job: None,
             barrier: Arc::new(NoBarrier),
             admission: AdmissionState::Initial,
@@ -269,6 +272,17 @@ impl Runner {
     async fn command(&mut self, command: Command) -> Result<()> {
         let current = self.generation.load(Ordering::Acquire);
         match command {
+            Command::Viewer(command) => {
+                let session = self.scheduler.session().cloned();
+                self.viewer.command(
+                    command,
+                    session,
+                    self.store.clone(),
+                    self.config.cache_dir.clone(),
+                    &self.config.endpoint,
+                    self.worker_generation,
+                );
+            }
             Command::Auth {
                 ticket,
                 deadline,
@@ -684,6 +698,7 @@ impl Runner {
     /// All work has stopped. A durable record is written first, so an interrupted or failed
     /// logout is finished at the next start instead of resuming the session.
     async fn sign_out(&mut self, mut session: Option<Arc<Client>>) {
+        self.viewer.close();
         let displaced = self.auth_job.as_ref().map(|job| job.fence.ticket);
         if !self.retire_auth().await
             && let Some(job) = self.auth_job.take()
@@ -774,6 +789,7 @@ impl Runner {
     }
 
     async fn teardown(&mut self) {
+        self.viewer.close();
         // Stop ends the consumer's generation, unlike logout. Drop its replies;
         // Engine's runtime drop awaits entered saves before releasing profile locks.
         // A replacement consumer reconciles their durable state through resume.

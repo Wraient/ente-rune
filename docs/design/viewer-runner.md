@@ -1,0 +1,120 @@
+# Viewer engine runner (S4 PR-2b)
+
+`Command::Viewer` runs on the engine runtime. The feature adapter and Rune view
+are subsequent slices: this PR does not yet make the viewer visible. Tickets use
+`Engine::worker_generation()` and monotonically increasing, nonzero attempts.
+Drain replies before new work; rejected `Engine::send` has admitted nothing.
+`ViewerReply::take` consumes the sole terminal handoff. Fence notifiers hold weak
+queue/waker references so undrained replies cannot retain an ended engine. Progress is coalesced per
+ticket; wake events are coalesced. The existing 32-command transit queue plus
+four undrained-reply admission threshold bounds live-generation terminal traffic.
+
+The dependency graph is engine -> viewer supervisor -> execution fence / fetch
+backend -> media full lane. The media lane landed first (#42); this independent
+slice supplies the runner; the feature adapter and view can land after it.
+
+## Ownership and exits
+
+`viewer_execution::step` arbitrates completion, deadline, retirement, delivery,
+worker admission and progress. Worker admission and delivery recheck the absolute
+engine clock under the fence lock. A deadline includes blocking-pool queueing,
+lane saturation and undrained handoff, and progress never extends it. Every
+external completion/progress/clock/cancel enters its owning machine. File, network,
+crypto and decode work runs outside the fence/lane locks; the store's own mutex
+serializes SQLite operations. A wake timer has its own total Arm/Cancel/Fire/Close
+machine, using the same clock and checking timer identity before delivery.
+
+| Operation exit | Terminal ownership |
+|---|---|
+| Fetch success / backend error / worker panic | One tagged fetched lease / typed failure / transient failure |
+| Decode success / codec or I/O error / worker panic | One tagged full-image lease / distinct `FullError` / worker failure |
+| Deadline (including queued work and handoff) | One deadline answer; replace an undelivered answer, fence later work |
+| Explicit cancel, supersede, close, logout | Retired fence, silent; queued notifications consume to `None` |
+| Shutdown / dropped engine | Old consumer ends; retire supervisors, discard old replies; no exit acknowledgment |
+
+The `Option<Job>` fields own task handles, not phases: each job's fence owns its
+execution state. Timer task handles likewise carry no independent phase.
+Cancellation does not count as a failure. A noncancelable decoder retains its
+permit and file lease through worker exit; a retired running lane is Wedged and
+refuses replacements immediately. A busy handoff waits under the original
+deadline. The process-wide lane survives engine restarts, so no second allocation
+appears beside a hung worker. A permanent codec hang disables full decoding in
+all engines in this process; thumbnails and dispatch stay independent. Process
+restart is the recovery. Pixel and codec limits remain those documented in
+[viewer.md](viewer.md); no new RSS guarantee is claimed.
+
+## Plaintext lifetime and restart
+
+Fetch creates a private, exclusive, generation/attempt/file-specific `.viewer`
+file. Encrypted transfer and plaintext disk storage are capped at 129 MiB per
+file (128 MiB codec input plus framing headroom); oversized declared or streamed
+responses fail permanently. A lease is installed only after successful creation, and its declaration
+precedes the writer so unwind/cancel closes the writer before dropping the lease.
+The callback retains the lease through decode exit, including retirement. Refused
+media submissions return unused callback captures to this supervisor; these
+captures contain only a sender, a fence Arc and a lease whose destructor enqueues
+cleanup. They execute no filesystem I/O or foreign callback on the submitting
+runtime thread. Existing `submit` callers keep their panic-isolated disposal API.
+
+Last-drop cleanup uses a process-owned thread, independent of Tokio runtime
+lifetimes. The queue holds at most 64 paths. A process-local registry keeps live
+or queued-for-deletion paths out of the startup staging sweep. Fetch and sweep
+file identities are canonicalized so alternate path spellings cannot bypass
+lease protection; an unknown sweep identity is preserved. If cleanup wins
+between inspection and removal, NotFound is treated as already removed; other
+removal errors still fail startup. It includes a
+retired decoder still running after the old engine runtime has gone away. On
+Windows the decoder's real input handle closes before its callback capture drops,
+so deletion is not attempted while that handle is open. This is reasoned from
+`full_decode.rs`'s lexical input ownership and exercised with a gated decoder
+holding a real file handle across runtime destruction; it is not a Windows run.
+
+Deletion is best effort: failed deletes or a saturated cleanup queue leave an
+orphan for the next engine startup sweep. No cleanup retry timer churns while
+idle. Process termination can similarly leave files for startup; this is not a
+secure-erasure guarantee. External filesystem stalls can delay cleanup without
+bound, while at most 64 queued paths remain in memory. Fetch filesystem/crypto
+steps are synchronous and cannot be interrupted mid-call: runtime shutdown waits
+for blocking workers, so a permanently stalled filesystem can stall shutdown and
+profile-lock release. Repeated cancellations during a stuck synchronous step can
+occupy both engine blocking workers, delaying auth crypto, thumbnail work and
+other blocking jobs for that engine; command dispatch and timer arbitration
+remain live. Deadlines fence publication, not OS I/O completion.
+
+Logout's existing whole-cache wipe is separate from the startup staging sweep.
+On Unix it may unlink an open retired decode input; the open handle remains
+valid. On Windows it can fail while that input is open. The profile then reports
+cleanup failure with its sign-out tombstone retained; retry after worker exit
+(or process restart) completes cleanup. A permanent decode hang can therefore
+block logout cleanup and subsequent login for that cache profile on Windows.
+This does not block other cache profiles' auth, but their full decoding shares
+the same wedged lane. The lease registry protects same-process engine restarts;
+a second process started against this cache while the old process retains an
+open decoder input can likewise fail its Windows startup sweep until that old
+worker/process exits. No claim of immediate plaintext deletion on close/logout
+or hard shutdown latency is made.
+
+## Evidence
+
+Official reference: Ente rev `82415edd33928745d9b0ac1b2eccbe6755d7ee7d`,
+`web/packages/gallery/components/viewer/download-progress.ts:4-52` (preparing,
+byte progress, decrypting), `data-source-core.ts:278-284` (original content).
+The native fetch streams decryption during download; Decrypting is its final
+verification/sync phase. This intentional scheduling difference retains the
+same observable progress phases without buffering the entire original.
+
+Pinned implementation dependencies: vendored `ente-core` at the revision in
+`vendor/ente/VENDOR.md`, `crypto/stream.rs:225-269` uses one fixed-size buffer,
+returns/owns its writer and rejects missing final/trailing data; `ente-media`
+#42's `full_decode.rs:9-25` owns its input until decode returns. `Cargo.lock`
+pins Tokio 1.54.1 and reqwest 0.12.28. Their inspected sources are
+`tokio/src/task/blocking.rs:106-119` (started blocking work survives abort and
+runtime drop waits) and `reqwest/src/async_impl/response.rs:356-357` (body data
+stream ownership). OS I/O remains uninterruptible;
+these sources do not promise hard cancellation of a synchronous write/decode.
+
+Offline tests drive production supervisors, fences, media lane and result queue.
+The engine-command integration test uses a gated loopback HTTP server, real
+stream decryption, SQLite envelope lookup, plaintext lease and native PNG decode.
+Other probes gate a blocking-pool queue and an open decoder file during runtime
+shutdown. They do not contact Ente, exercise UI, or prove Windows OS behavior.
