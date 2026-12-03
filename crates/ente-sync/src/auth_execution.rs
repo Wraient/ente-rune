@@ -199,7 +199,10 @@ impl Fence {
         effects
     }
     /// Only Running -> Committing holds the lock; storage I/O runs outside it.
-    pub fn commit(&self, action: impl FnOnce() -> anyhow::Result<Answer>) {
+    ///
+    /// Returns once `Commit(answer)` is recorded; the caller then publishes the
+    /// answer and performs any bookkeeping the answer needs.
+    pub fn commit(&self, save: impl FnOnce() -> anyhow::Result<Answer>) {
         let mut state = self.state.blocking_lock();
         let event = if self.clock.now() >= self.deadline {
             ExecutionEvent::Deadline
@@ -214,11 +217,15 @@ impl Fence {
         if !admitted {
             return;
         }
-        let event = match action() {
-            Ok(answer) => ExecutionEvent::Commit(answer),
-            Err(_) => ExecutionEvent::Fail,
+        let Ok(answer) = save() else {
+            self.perform(step(&mut self.state.blocking_lock(), ExecutionEvent::Fail, self.poll));
+            return;
         };
-        self.perform(step(&mut self.state.blocking_lock(), event, self.poll));
+        self.perform(step(
+            &mut self.state.blocking_lock(),
+            ExecutionEvent::Commit(answer),
+            self.poll,
+        ));
     }
     pub fn complete(&self, answer: Answer) {
         let mut state = self.state.blocking_lock();

@@ -6,8 +6,8 @@ use crate::auth_worker::{self, AuthDone, AuthEnv, CommitBarrier, NoBarrier};
 use crate::engine::{EngineEffect, EngineEvent, Job, Media, Scheduler, Ticket};
 use crate::session::{Client, Vault};
 use crate::{
-    Command, Config, Event, Events, Operation, auth, claim_replica, clear_cache, lock, media, owner_cache,
-    publish_full, publish_thumbnail, replica, replica_owner, trim_cache,
+    Command, Config, Event, Events, Operation, auth, claim_replica, clear_cache, enter_owner_cache, lock, media,
+    owner_cache, publish_full, publish_thumbnail, replica, replica_owner, trim_cache,
 };
 use anyhow::Result;
 use auth::{AuthEvent, AuthState};
@@ -82,6 +82,9 @@ pub(crate) struct Runner {
     sync: JoinSet<()>,
     sync_attempts: HashMap<task::Id, u64>,
     gate: media::CacheGate,
+    /// A publish-before-owner reorder has no external symptom yet, so tests probe here.
+    #[cfg(test)]
+    owner_probe: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
 }
 
 pub(crate) async fn run(
@@ -191,6 +194,8 @@ impl Runner {
             sync: JoinSet::new(),
             sync_attempts: HashMap::new(),
             gate: media::CacheGate::default(),
+            #[cfg(test)]
+            owner_probe: None,
         })
     }
 
@@ -384,7 +389,6 @@ impl Runner {
             store: self.store.clone(),
             gate: self.gate.clone(),
             config: self.config.clone(),
-            events: self.events.clone(),
             barrier: self.barrier.clone(),
             blocking: self.auth_blocking.clone(),
         });
@@ -452,6 +456,32 @@ impl Runner {
             Answer::SignedIn(client, storage) => {
                 let user_id = client.user_id;
                 self.flow = FlowState::Empty;
+                // The only writer of the replica owner and owner cache after a save: `save`
+                // wiped the replica, nothing else runs before this pass, and sync starts only
+                // after `apply` below. Runs on the blocking pool, not `claim_replica` (the
+                // just-wiped owner `None` is foreign to it, so it would clear and compact again
+                // every login). A worker panic after the save must not publish a session whose
+                // cache writes all fail; report and publish; the next start claims the replica.
+                let owner = replica_owner(&self.config.endpoint, user_id);
+                let store = self.store.clone();
+                let cache = self.config.cache_dir.clone();
+                match tokio::task::spawn_blocking(move || {
+                    let owner_result = lock(&store).set_owner(&owner).map_err(anyhow::Error::from);
+                    let cache_result = enter_owner_cache(&cache, &owner).map(|_| ());
+                    (owner_result, cache_result)
+                })
+                .await
+                {
+                    Ok((owner_result, cache_result)) => {
+                        for e in [owner_result, cache_result].into_iter().filter_map(Result::err) {
+                            self.events.error(Operation::RecordReplicaOwner, e);
+                        }
+                    }
+                    Err(e) => self.events.error(
+                        Operation::RecordReplicaOwner,
+                        anyhow::anyhow!("replica owner task failed: {e}"),
+                    ),
+                }
                 self.apply(EngineEvent::SignedIn(client)).await;
                 self.events.push(Event::AuthResult {
                     ticket,
@@ -480,6 +510,10 @@ impl Runner {
     }
 
     async fn apply(&mut self, event: EngineEvent<Arc<Client>>) {
+        #[cfg(test)]
+        if let (EngineEvent::SignedIn(_), Some(probe)) = (&event, &self.owner_probe) {
+            probe("publish");
+        }
         let effects = self.scheduler.step(event);
         self.perform(effects).await;
     }
@@ -490,6 +524,10 @@ impl Runner {
             match effect {
                 EngineEffect::LoginRequired(operation) => self.events.error(operation, "login required"),
                 EngineEffect::StartSync { attempt, session } => {
+                    #[cfg(test)]
+                    if let Some(probe) = &self.owner_probe {
+                        probe("start-sync");
+                    }
                     let store = self.store.clone();
                     let events = self.events.clone();
                     let handle = self.sync.spawn(async move {

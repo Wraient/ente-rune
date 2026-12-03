@@ -42,7 +42,12 @@ the worker rechecks the active server challenge through `poll_passkey`.
 
 The fence moves `Running -> Committing` under its mutex, then releases the lock
 before storage I/O. `Committing -> Committed(answer)` stores the durable result in
-the fence itself. A committed signed-in answer is not a durability promise: when
+the fence itself. The save closure only wipes and saves; a panic after it returns
+cannot turn a saved credential into a retryable failure, and logout can still take
+its client for revocation. The runner records the replica owner and enters the
+owner cache when it takes the committed `SignedIn` answer, before publishing and
+starting sync; that is the only owner writer, so no late bookkeeping can land
+after a logout's cleanup. A committed signed-in answer is not a durability promise: when
 the keyring is unavailable and plaintext fallback is disabled, `Vault::save`
 returns `MemoryOnly` and only memory holds the session, so a restart still signs
 out. Expiry/retirement during `Committing` return "owed" immediately;
@@ -69,8 +74,8 @@ engine owns a fresh generation; result draining filters old results while retain
 the current worker's explicit refusal of an incorrectly tagged request.
 
 Legacy logout wins over a committing or committed login: it waits for an entered
-save, detaches its publication slot, emits `Superseded`, and clears credentials
-only when `mark_signed_out` succeeds. A late supervisor cannot publish a signed-in
+save, takes the committed client for revocation, detaches its publication slot,
+emits `Superseded`, and clears credentials only when `mark_signed_out` succeeds. A late supervisor cannot publish a signed-in
 session after logout. If recording the sign-out fails, logout still emits
 `Superseded` for the displaced attempt but removes nothing: it reports the
 `Logout` error, enters `SignOutFailed`, and the caller must retry `Logout`.

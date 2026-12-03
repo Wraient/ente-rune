@@ -5,6 +5,34 @@ evidence on a PR; don't re-raise it as a finding. To challenge one, show new evi
 finding that repeats an entry here is answered with a link to it. Authors add an entry whenever they
 rebut a finding with evidence, so the next push doesn't get the same finding again.
 
+## The publish point is the only replica-owner writer (#47)
+
+CodeRabbit review 6166169048 flagged that every login ran a second owner/cache pass and waited for
+it. Resolved by deleting the worker's post-save bookkeeping and the fence completion latch: `save`
+wipes the replica, and `Runner::auth_finished` (the publish point, before `StartSync`) is the only
+writer of the replica owner and owner cache. No further change.
+
+## The login owner pass waits at the publish point (#47)
+
+A local CodeRabbit review flagged that `auth_finished` awaits the owner pass, so queued commands
+(including logout) are not dispatched while it runs. Accepted by design: publishing `SignedIn`
+before the owner write is the bug this PR fixes. After `save`'s `clear_local`, the pass is one
+`INSERT OR REPLACE` for the owner row plus `enter_owner_cache` over a cache that holds only the lock
+file (one `read_dir`, one `create_dir_all`, chmod); it never runs `clear_local`/`compact` (it
+deliberately does not use `claim_replica`). The same disk just did the wipe and the vault save, and
+the previous design made logout wait for this same bookkeeping through the fence signal. Deferring
+publication behind a new wake is a separate change.
+
+## A failed login owner pass reports and still publishes (#47)
+
+CodeRabbit review 6167707231 flagged that if the owner task unwinds, `SignedIn` still publishes and
+the next start wipes the ownerless replica and resyncs. Accepted: the vault save has already
+committed, so refusing `SignedIn` would show the user as signed out while the next start resumes
+the same session anyway. `save`'s `clear_local` means the replica holds only this account's data,
+so the cost is a local resync, with no loss and no cross-account exposure. `lock` recovers poisoned
+mutexes and both steps return `Result`, so the `JoinError` arm only defends against the
+unreachable case. Returned errors report `RecordReplicaOwner`, as the base did.
+
 ## `LoginView::new` keeps empty buffers by contract (#44)
 
 A local CodeRabbit review suggested initializing the email editor from the supplied auth state in

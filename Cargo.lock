@@ -1484,6 +1484,7 @@ dependencies = [
  "image",
  "keyring",
  "log",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
