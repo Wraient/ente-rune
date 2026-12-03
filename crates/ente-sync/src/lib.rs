@@ -131,8 +131,9 @@ pub enum Event {
     /// notices merge into one with unique requests, at most 256; `overflowed` means more were
     /// rejected than listed, so re-request every thumbnail still wanted. `watermark` is the
     /// highest attempt token truncated batches cover: a truncated notice defers an unlisted
-    /// attempt only when its token is within range, never a newer re-admission. Complete
-    /// batches list every token they reject, so merging one never extends the covered range.
+    /// attempt only when its token is within range, never a newer re-admission. A complete
+    /// batch grows the range only for tokens the merge cap itself drops (rejected but
+    /// unlisted); one that fits the cap never extends it.
     ThumbnailsOverloaded {
         generation: u64,
         requests: Vec<ThumbRequest>,

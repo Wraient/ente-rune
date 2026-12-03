@@ -68,8 +68,9 @@ Transitions (`step(model, now, event) -> Vec<Effect>`; `now` is passed in):
   every other covered current-generation `Requested` attempt (`token ≤ watermark`) only defers
   (`Backoff{attempt}`, no count) — it may hold a healthy in-flight fetch — so an overload storm
   never marches healthy tiles to `Failed`, the same rule as pool `Full` backpressure. A newer
-  attempt (`token > watermark`) is ignored. Only truncated batches grow the covered range:
-  merging a complete batch (which lists every token it rejects) never extends it.
+  attempt (`token > watermark`) is ignored. Only truncated batches grow the covered range,
+  and a complete batch grows it only for tokens the merge cap itself drops (rejected but
+  unlisted); a complete batch that fits the cap never extends it.
 - Pool `Full` (`SubmitError::Full`): → `Backoff{attempt, due = now + 50 ms·2^attempt (cap 2 s)}`
   without incrementing `attempt`, so transient decode-pool backpressure never moves a visible tile
   toward `Failed`. Pool `Stale` is ignored because a newer generation already superseded that job.
