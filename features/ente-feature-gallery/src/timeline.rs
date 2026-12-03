@@ -212,7 +212,12 @@ pub fn month_for_row(months: &[MonthMark], row: usize) -> Option<&MonthMark> {
     let mut at: Option<&MonthMark> = None;
     for m in months {
         if m.row < row {
-            at = Some(m);
+            // Keep the first month of each row group: later months sharing the same
+            // introducing row do not displace it, so following tile rows hold the
+            // group's first month like `index_at_offset` does for equal offsets.
+            if at.is_none_or(|a: &MonthMark| a.row < m.row) {
+                at = Some(m);
+            }
         } else if m.row == row {
             // First month introducing this row wins; later months sharing the row do not
             // displace it.
@@ -382,6 +387,9 @@ mod tests {
         };
         let months = vec![jan, dec];
         assert_eq!(month_for_row(&months, 7).unwrap().label, "January 2026");
+        // The tile row right after the packed date row still holds the group's first
+        // month, like `index_at_offset` holding the first equal offset.
+        assert_eq!(month_for_row(&months, 8).unwrap().label, "January 2026");
         let markers = timeline_markers(&months, 100, 500.0);
         assert_eq!(
             markers.len(),
