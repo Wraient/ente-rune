@@ -462,9 +462,10 @@ async fn pending_and_error_completions_each_suppress_later_expiry() -> Result<()
 }
 
 #[tokio::test]
-async fn logout_revokes_a_committed_login_while_post_save_is_gated() -> Result<()> {
-    // The fence records `SignedIn` before post-save bookkeeping. Logout must not
-    // wait for that bookkeeping: it takes the committed client and revokes it.
+async fn logout_waits_for_post_save_then_clears_owner_and_cache() -> Result<()> {
+    // The fence records `SignedIn` before post-save bookkeeping, but logout must
+    // still wait for that worker before cleanup: otherwise its owner/cache writes
+    // land after `finish_sign_out` and leave the logged-out account on disk.
     let dir = tempfile::tempdir()?;
     let mut runner = fixture(dir.path())?;
     runner.config.endpoint = "fixture://offline".into();
@@ -483,6 +484,8 @@ async fn logout_revokes_a_committed_login_while_post_save_is_gated() -> Result<(
         })),
         ..Barrier::default()
     });
+    // `sign_out` observes the runner's barrier; the worker observes the env's copy.
+    runner.barrier = barrier.clone();
     start(&mut runner, FakeClock::new(), barrier.clone(), async {
         Ok(Output::Commit(Box::new(dummy_account(9))))
     });
@@ -490,10 +493,37 @@ async fn logout_revokes_a_committed_login_while_post_save_is_gated() -> Result<(
         .await
         .expect("worker reached the post-save gate");
     assert_eq!(runner.vault.load()?.unwrap().user_id, 9);
-    tokio::time::timeout(Duration::from_secs(5), runner.command(Command::Logout))
+
+    // Drive logout to its wait point: it takes the committed client, then parks on
+    // the fence's post-save signal until the worker finishes bookkeeping.
+    // Cleanup must not start first.
+    let mut logout = Box::pin(runner.command(Command::Logout));
+    assert!(
+        futures_util::poll!(logout.as_mut()).is_pending(),
+        "logout did not wait for post-save bookkeeping"
+    );
+    assert!(
+        futures_util::poll!(Box::pin(barrier.logout_cleanup.notified())).is_pending(),
+        "logout cleaned up before post-save bookkeeping finished"
+    );
+    gate.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), logout)
         .await
-        .expect("logout did not wait for post-save bookkeeping")?;
+        .expect("logout finished after post-save bookkeeping")?;
+    tokio::time::timeout(Duration::from_secs(5), barrier.finished.notified())
+        .await
+        .expect("worker finished after the post-save gate");
+    finish(&mut runner).await;
+
     assert!(runner.vault.load()?.is_none());
+    assert_eq!(lock(&runner.store).owner()?, None);
+    let cache_entries: Vec<_> = std::fs::read_dir(&runner.config.cache_dir)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert!(
+        cache_entries.iter().all(|name| name == crate::LOCK_FILE),
+        "cache after logout: {cache_entries:?}"
+    );
     let events = drain(&runner);
     assert!(
         events.iter().any(|e| matches!(
@@ -515,13 +545,75 @@ async fn logout_revokes_a_committed_login_while_post_save_is_gated() -> Result<(
         )),
         "{events:?}"
     );
-    gate.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), barrier.finished.notified())
-        .await
-        .expect("worker finished after the post-save gate");
-    finish(&mut runner).await;
     assert!(drain(&runner).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn interactive_login_records_the_replica_owner() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = fixture(dir.path())?;
+    start(&mut runner, FakeClock::new(), Arc::new(Barrier::default()), async {
+        Ok(Output::Commit(Box::new(dummy_account(9))))
+    });
+    finish(&mut runner).await;
+    let owner = replica_owner(&runner.config.endpoint, 9);
+    assert_eq!(lock(&runner.store).owner()?.as_deref(), Some(owner.as_str()));
+    assert!(runner.cache_of(9)?.is_dir());
+    Ok(())
+}
+
+#[tokio::test]
+async fn logout_after_panicking_post_save_still_cleans_up() -> Result<()> {
+    // The save is already durable when the post-save hook panics. The fence
+    // marks bookkeeping done while unwinding, so a logout that takes the
+    // committed client still reaches cleanup instead of parking forever.
+    let dir = tempfile::tempdir()?;
+    let mut runner = fixture(dir.path())?;
+    runner.config.endpoint = "fixture://offline".into();
+    runner.vault = Arc::new(Vault::with_entry(
+        None,
+        &runner.config.data_dir,
+        &runner.config.endpoint,
+        true,
+    ));
+    let gate = Arc::new(Gate::default());
+    let hook_gate = gate.clone();
+    let barrier = Arc::new(Barrier {
+        post_save_hook: Some(Arc::new(move || {
+            // The hook runs strictly after the `Commit` step on the worker
+            // thread, so reaching it proves the fence already committed even
+            // though the worker is about to panic (the panic cannot demote it).
+            hook_gate.entered.notify_one();
+            panic!("fixture post-save panic");
+        })),
+        ..Barrier::default()
+    });
+    runner.barrier = barrier.clone();
+    start(&mut runner, FakeClock::new(), barrier, async {
+        Ok(Output::Commit(Box::new(dummy_account(9))))
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("worker reached post-save before panicking");
+    tokio::time::timeout(Duration::from_secs(5), runner.command(Command::Logout))
+        .await
+        .expect("logout finished after the panicking post-save worker")?;
+    tokio::time::timeout(Duration::from_secs(5), finish(&mut runner)).await?;
     assert!(runner.vault.load()?.is_none());
+    assert_eq!(lock(&runner.store).owner()?, None);
+    let events = drain(&runner);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::AuthResult {
+                outcome: AuthOutcome::Refused(crate::AuthRefusal::Superseded),
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+    assert!(drain(&runner).is_empty());
     Ok(())
 }
 

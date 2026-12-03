@@ -654,6 +654,13 @@ impl Runner {
             job.fence.wait_commit().await;
             if let Some(Answer::SignedIn(client, _)) = job.fence.take().await {
                 session = Some(client);
+                // Wait for post-save owner/cache bookkeeping before cleanup:
+                // otherwise `after_save` re-inserts the logged-out owner row and
+                // cache dir after `finish_sign_out` cleared them. The client for
+                // revocation is already taken, so only cleanup waits here. A
+                // panicking worker marks the fence while unwinding, so logout
+                // never parks on a dead worker.
+                job.fence.wait_post_save().await;
             }
         }
         if let Some(ticket) = displaced {

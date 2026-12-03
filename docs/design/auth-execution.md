@@ -46,7 +46,10 @@ the fence itself. The save closure only wipes and saves: the fence records
 `Committed(SignedIn)` as soon as `Vault::save` returns, then the worker runs
 owner/cache bookkeeping. A panic in that bookkeeping therefore cannot turn a saved
 credential into a retryable failure, and logout can still take its client for
-revocation. A committed signed-in answer is not a durability promise: when
+revocation. The fence also marks post-save bookkeeping done when `after_save`
+returns or panics (a drop guard, so the panic path still signals); logout waits
+on that flag after taking a committed client, so late owner/cache writes cannot
+land after its cleanup. A committed signed-in answer is not a durability promise: when
 the keyring is unavailable and plaintext fallback is disabled, `Vault::save`
 returns `MemoryOnly` and only memory holds the session, so a restart still signs
 out. Expiry/retirement during `Committing` return "owed" immediately;
@@ -73,7 +76,9 @@ engine owns a fresh generation; result draining filters old results while retain
 the current worker's explicit refusal of an incorrectly tagged request.
 
 Legacy logout wins over a committing or committed login: it waits for an entered
-save (not for post-save owner/cache bookkeeping), detaches its publication slot,
+save through post-save owner/cache bookkeeping (after taking the committed
+client it waits on the fence's post-save signal, which fires when `after_save`
+returns or panics), detaches its publication slot,
 emits `Superseded`, and clears credentials
 only when `mark_signed_out` succeeds. A late supervisor cannot publish a signed-in
 session after logout. If recording the sign-out fails, logout still emits

@@ -1,7 +1,14 @@
 //! Attempt-scoped auth arbitration. See `docs/design/auth-execution.md`.
 use crate::{CredentialStorage, auth::AuthState, session::Client};
 use ente_accounts::login::LoginFlow;
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tokio::{sync::Mutex, time::Instant};
 use zeroize::Zeroizing;
 
@@ -173,8 +180,23 @@ pub(crate) struct Fence {
     pub clock: Arc<dyn Clock>,
     pub cancelled: tokio::sync::Notify,
     settled: tokio::sync::Notify,
+    /// Set once post-save owner/cache bookkeeping finished, including the panic
+    /// path (the guard below marks it while unwinding). Logout waits on this
+    /// after taking a committed client; it is never set without a commit, so
+    /// only a `SignedIn` take may wait on it.
+    post_save_done: AtomicBool,
+    post_save_wake: tokio::sync::Notify,
     poll: bool,
     state: Mutex<ExecutionState>,
+}
+/// Marks post-save bookkeeping done when it returns or panics, so a waiting
+/// logout is never parked on a dead worker.
+struct MarkPostSaveDone<'a>(&'a Fence);
+impl Drop for MarkPostSaveDone<'_> {
+    fn drop(&mut self) {
+        self.0.post_save_done.store(true, Ordering::Release);
+        self.0.post_save_wake.notify_one();
+    }
 }
 impl Fence {
     pub fn new(ticket: AuthTicket, deadline: Instant, clock: Arc<dyn Clock>, poll: bool) -> Self {
@@ -186,6 +208,8 @@ impl Fence {
             state: Mutex::new(ExecutionState::Running),
             cancelled: tokio::sync::Notify::new(),
             settled: tokio::sync::Notify::new(),
+            post_save_done: AtomicBool::new(false),
+            post_save_wake: tokio::sync::Notify::new(),
         }
     }
     fn perform(&self, effects: Vec<ExecutionEffect>) -> Vec<ExecutionEffect> {
@@ -227,6 +251,7 @@ impl Fence {
             ExecutionEvent::Commit(answer),
             self.poll,
         ));
+        let _mark_done = MarkPostSaveDone(self);
         after_save();
     }
     pub fn complete(&self, answer: Answer) {
@@ -282,6 +307,18 @@ impl Fence {
                 break;
             }
             settled.await;
+        }
+    }
+    /// Waits for post-save owner/cache bookkeeping to finish (or panic) after a
+    /// committed save. Only a `SignedIn` take may wait here: any other answer
+    /// never runs bookkeeping, so the flag would never be set.
+    pub async fn wait_post_save(&self) {
+        loop {
+            let wake = self.post_save_wake.notified();
+            if self.post_save_done.load(Ordering::Acquire) {
+                break;
+            }
+            wake.await;
         }
     }
 }
