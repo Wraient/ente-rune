@@ -463,7 +463,7 @@ fn codec_reads_exif_orientation_from_the_file_and_rotates_native_pixels() {
     let rgba = decode_full(&FullSource::Path(path), 24).unwrap();
     assert_eq!((rgba.width, rgba.height), (3, 2));
     assert_eq!(
-        rgba.pixels.chunks_exact(4).map(|p| p[0]).collect::<Vec<_>>(),
+        rgba.pixels.as_chunks::<4>().0.iter().map(|p| p[0]).collect::<Vec<_>>(),
         [5, 3, 1, 6, 4, 2]
     );
 }

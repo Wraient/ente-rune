@@ -233,7 +233,7 @@ impl FullDecodeLane {
                 }
                 // reason: foreign decoder panic is a terminal answer, not a dead lane.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decoder(&job.source, job.bytes)))
-                    .unwrap_or_else(|_| Err(FullError::Worker));
+                    .unwrap_or(Err(FullError::Worker));
                 let deliver = worker.transition(LaneEvent::Complete(job.ticket)).contains(&LaneEffect::Deliver);
                 if deliver {
                     let result = result.map(|rgba| FullImage { rgba: Some(rgba), ticket: job.ticket, shared: worker.clone() });
