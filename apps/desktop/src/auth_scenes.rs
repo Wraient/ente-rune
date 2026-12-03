@@ -8,7 +8,7 @@ use ente_feature_auth::{
 use super::{Root, Scene};
 
 /// The auth scenes, appended to the gallery ones in [`super::spec`].
-pub fn scenes() -> [Scene; 17] {
+pub fn scenes() -> [Scene; 18] {
     [
         ("auth-email", |s| {
             s.root = Root::Auth;
@@ -149,6 +149,16 @@ pub fn scenes() -> [Scene; 17] {
             view.email_edit_mut().replace_text("user@example.com");
             view.set_password("hunter2-hunter2");
             view.toggle_password();
+            s.auth = view;
+        }),
+        ("auth-password-filled", |s| {
+            // Hidden field with text, so the masked bullets show.
+            s.root = Root::Auth;
+            let mut view = LoginView::new(AuthState::Password {
+                email: "user@example.com".into(),
+            });
+            view.email_edit_mut().replace_text("user@example.com");
+            view.set_password("hunter2-hunter2");
             s.auth = view;
         }),
         ("auth-password-busy", |s| {

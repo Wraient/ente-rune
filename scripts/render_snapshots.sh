@@ -35,6 +35,7 @@ for theme in dark light; do
   snap "auth-password-$theme" --scene auth-password --theme "$theme"
   snap "auth-password-narrow-$theme" --scene auth-password --size 800x700 --theme "$theme"
   snap "auth-password-shown-$theme" --scene auth-password-shown --theme "$theme"
+  snap "auth-password-filled-$theme" --scene auth-password-filled --theme "$theme"
   snap "auth-password-busy-$theme" --scene auth-password-busy --theme "$theme"
   snap "auth-password-error-$theme" --scene auth-password-error --theme "$theme"
   snap "auth-password-empty-$theme" --scene auth-password-empty --theme "$theme"

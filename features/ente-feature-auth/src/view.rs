@@ -82,6 +82,10 @@ pub fn step_validity(hint: &mut CodeValidity, event: CodeValidityEvent) {
 /// copy on the next edit instead of showing it under fixed-up input. A
 /// fix-and-resubmit still chains `Retry` through
 /// [`LoginView::primary_events`], so hiding is display-only.
+///
+/// Read only under [`AuthState::Failed`]: the screens fall back to their local
+/// hint otherwise, so a stale `Dismissed` from an earlier failure can never
+/// hide a future message — entering `Failed` re-arms `Fresh`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServerError {
     Fresh,

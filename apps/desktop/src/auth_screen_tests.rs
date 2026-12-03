@@ -388,6 +388,38 @@ fn enter_on_the_focused_toggle_flips_it_without_submitting() {
     );
 }
 
+/// Clicking the eye toggle must not steal the field's focus: type, click the
+/// toggle with the pointer, type again — the value appends, the caret follows,
+/// and focus never leaves the field (official `onMouseDown` preventDefault
+/// keeps focus in the input, `TextField.tsx:93-97`).
+#[test]
+fn clicking_the_toggle_keeps_field_focus_for_typing() {
+    let mut rt = headless_scene_rt("auth-password");
+    type_text(&mut rt, "auth-password", "abc");
+    press(&mut rt, "auth-password-toggle");
+    // Type without touching the pointer: with focus preserved this appends;
+    // with focus stolen the keys reach nothing.
+    for c in "def".chars() {
+        rt.key(KeyEvent::from(Key::Text(c.to_string())));
+    }
+    rt.frame(3.0 / 60.0);
+    rt.frame(4.0 / 60.0);
+    assert_eq!(rt.state.auth.password_edit().text, "abcdef");
+    assert_eq!(rt.state.auth.shown(), ente_feature_auth::PasswordShown::Shown);
+    let edit = rt.state.auth.password_edit();
+    assert_eq!(
+        (edit.anchor, edit.focus),
+        (6, 6),
+        "caret must sit after the appended text"
+    );
+    let focused = rt.elements().into_iter().filter(|e| !e.exiting).find(|e| e.focused);
+    assert_eq!(
+        focused.as_ref().and_then(|e| e.key.as_deref()),
+        Some("auth-password"),
+        "focus must stay in the password field"
+    );
+}
+
 /// `Tab` reaches the eye toggle and `Space` flips it through the production
 /// key path.
 #[test]
@@ -492,28 +524,60 @@ fn typing_clears_the_email_server_error() {
     );
 }
 
-/// A 120-character password keeps the field on one line with the eye toggle
-/// inside the box: a single-line secure field scrolls sideways under its caret
-/// instead of wrapping or pushing the fixed 20 pt toggle out (`TextField.tsx`
-/// `FieldBox` keeps the toggle fixed while the input scrolls).
+/// A 120-character paste scrolls under the caret with the toggle inside the
+/// box: the single-line input keeps one line and scrolls sideways under its
+/// caret instead of wrapping or pushing the fixed 20 pt toggle out
+/// (`TextField.tsx` `FieldBox` keeps the toggle fixed while the input scrolls).
 #[test]
-fn long_password_keeps_the_toggle_inside_a_single_line_field() {
+fn long_password_scrolls_under_the_caret_with_the_toggle_inside() {
     let mut rt = headless_scene_rt("auth-password");
-    rt.state.auth.set_password(&"x".repeat(120));
+    let (x, y) = rt.find("auth-password").expect("password field");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
     rt.frame(2.0 / 60.0);
+    rt.paste("x".repeat(120));
     rt.frame(3.0 / 60.0);
+    rt.frame(4.0 / 60.0);
+    assert_eq!(rt.state.auth.password_edit().text.len(), 120);
     let ([bx, by, bw, bh], _) = rt.presented("auth-password-box").expect("field box presented");
     let ([tx, ty, tw, th], _) = rt.presented("auth-password-toggle").expect("toggle presented");
     assert!(
         tx >= bx && tx + tw <= bx + bw && ty >= by && ty + th <= by + bh,
         "toggle must stay inside the field box: box [{bx}, {by}, {bw}, {bh}], toggle [{tx}, {ty}, {tw}, {th}]"
     );
-    let ([_, _, _, ih], _) = rt.presented("auth-password").expect("input presented");
     assert!(
-        ih < bh,
-        "the input must stay a single line inside the {bh} pt box, not wrap: input h={ih}"
+        (bx + bw) - (tx + tw) <= 60.0,
+        "toggle must sit near the box's right edge, not pushed out: box right {}, toggle right {}",
+        bx + bw,
+        tx + tw
     );
-    assert_eq!(rt.state.auth.password_edit().text.len(), 120);
+    // The focused field publishes its caret line: it must draw inside the
+    // input's visible rect, left of the toggle, after pasting at the end.
+    let ([ix, iy, iw, ih], _) = rt.presented("auth-password").expect("input presented");
+    let caret = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("auth-password"))
+        .and_then(|e| e.caret)
+        .expect("focused field must publish its caret");
+    assert!(
+        caret[0] >= ix && caret[0] + caret[2] <= ix + iw && caret[1] >= iy && caret[1] + caret[3] <= iy + ih,
+        "caret must draw inside the input: input [{ix}, {iy}, {iw}, {ih}], caret {caret:?}"
+    );
+    assert!(
+        caret[0] + caret[2] <= tx,
+        "caret must stay left of the toggle: caret {caret:?}, toggle x {tx}"
+    );
+    // Without `single_line`, Enter would insert a newline instead of
+    // submitting through the primary chain.
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(5.0 / 60.0);
+    rt.frame(6.0 / 60.0);
+    assert!(
+        matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::Busy { .. }),
+        "Enter in the single-line field must submit: {:?}",
+        rt.state.auth.auth()
+    );
 }
 
 /// The eye toggle is inert while busy: no focus, no press, no visibility
@@ -530,5 +594,17 @@ fn toggle_stays_inert_while_busy() {
         rt.state.auth.shown(),
         ente_feature_auth::PasswordShown::Hidden,
         "pressing the busy toggle must not flip visibility"
+    );
+}
+
+/// The eye toggle names the password input it shows and hides (official
+/// `aria-controls={inputID}`, `TextField.tsx:151`).
+#[test]
+fn toggle_names_its_input_through_accessibility() {
+    let rt = headless_scene_rt("auth-password");
+    let tree = format!("{:?}", rt.accessibility_json());
+    assert!(
+        tree.contains("\"controls\": Array [String(\"auth-password\")]"),
+        "toggle must control the password input: {tree:?}"
     );
 }

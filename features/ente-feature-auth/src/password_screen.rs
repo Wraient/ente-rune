@@ -150,11 +150,17 @@ fn password_field<S: 'static>(
         .key("auth-password-toggle")
         .role("button")
         .label("Show or hide password")
-        // Official `aria-pressed` (`TextField.tsx:150`).
+        // Official `aria-pressed` (`TextField.tsx:150`) and `aria-controls`
+        // (`TextField.tsx:151`) naming the input this toggle shows and hides.
         .checked(shown)
+        .controls(PASSWORD_KEY)
         .focusable(!busy)
         .disabled(busy)
         .keyboard_focus_only()
+        // A click runs `on_press` without taking focus (official `onMouseDown`
+        // preventDefault keeps focus in the input, `TextField.tsx:93-97`), and
+        // leaves the field focused instead of blurring it.
+        .preserve_focus_on_press(true)
         // `Enter` flips the focused toggle instead of submitting through the
         // `Sign in` default button (WAI-ARIA button pattern; the official
         // `type="button"` never submits).
