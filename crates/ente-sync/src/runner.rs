@@ -6,8 +6,8 @@ use crate::auth_worker::{self, AuthDone, AuthEnv, CommitBarrier, NoBarrier};
 use crate::engine::{EngineEffect, EngineEvent, Job, Media, Scheduler, Ticket};
 use crate::session::{Client, Vault};
 use crate::{
-    Command, Config, Event, Events, Operation, auth, claim_replica, clear_cache, lock, media, owner_cache,
-    publish_full, publish_thumbnail, replica, replica_owner, trim_cache,
+    Command, Config, Event, Events, Operation, auth, claim_replica, clear_cache, enter_owner_cache, lock, media,
+    owner_cache, publish_full, publish_thumbnail, replica, replica_owner, trim_cache,
 };
 use anyhow::Result;
 use auth::{AuthEvent, AuthState};
@@ -82,6 +82,8 @@ pub(crate) struct Runner {
     sync: JoinSet<()>,
     sync_attempts: HashMap<task::Id, u64>,
     gate: media::CacheGate,
+    #[cfg(test)]
+    owner_probe: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
 }
 
 pub(crate) async fn run(
@@ -191,6 +193,8 @@ impl Runner {
             sync: JoinSet::new(),
             sync_attempts: HashMap::new(),
             gate: media::CacheGate::default(),
+            #[cfg(test)]
+            owner_probe: None,
         })
     }
 
@@ -384,7 +388,6 @@ impl Runner {
             store: self.store.clone(),
             gate: self.gate.clone(),
             config: self.config.clone(),
-            events: self.events.clone(),
             barrier: self.barrier.clone(),
             blocking: self.auth_blocking.clone(),
         });
@@ -452,26 +455,30 @@ impl Runner {
             Answer::SignedIn(client, storage) => {
                 let user_id = client.user_id;
                 self.flow = FlowState::Empty;
-                // `after_save` normally records the owner and enters the owner cache, but a
-                // panic or error there leaves the replica ownerless while the credential is
-                // already durable. Claim it again here, before sync starts: the call is
-                // idempotent (a matching owner only re-enters its cache), and the replica was
-                // cleared before the vault save, so no other owner's data can survive it. It
-                // can clear the replica and walk the cache, so it runs on the blocking pool.
-                // On failure still publish `SignedIn`: the credential is saved, the cache
-                // writes miss exactly as they would without the claim, and the next start
-                // wipes the ownerless replica (as it already does) and resyncs. Refusing
-                // would strand a durable credential behind a restart instead.
+                // The only writer of the replica owner and owner cache after a save:
+                // `save` wiped the replica, nothing else runs before this pass, and sync
+                // starts only after `apply` below. A worker panic after the save therefore
+                // cannot publish a session whose cache writes all fail. Runs on the
+                // blocking pool (it can clear and walk the cache), and is not
+                // `claim_replica`: the just-wiped owner is `None`, which that helper would
+                // treat as foreign and clear/compact (VACUUM) again on every login. On
+                // failure report and still publish: the credential is saved; the next
+                // start wipes the ownerless replica and resyncs.
                 let owner = replica_owner(&self.config.endpoint, user_id);
-                let claim = {
+                let recorded = {
                     let store = self.store.clone();
                     let cache = self.config.cache_dir.clone();
-                    match tokio::task::spawn_blocking(move || claim_replica(&store, &cache, &owner)).await {
-                        Ok(claimed) => claimed,
-                        Err(e) => Err(anyhow::anyhow!("replica claim task failed: {e}")),
+                    match tokio::task::spawn_blocking(move || {
+                        lock(&store).set_owner(&owner)?;
+                        enter_owner_cache(&cache, &owner)
+                    })
+                    .await
+                    {
+                        Ok(recorded) => recorded,
+                        Err(e) => Err(anyhow::anyhow!("replica owner task failed: {e}")),
                     }
                 };
-                if let Err(e) = claim {
+                if let Err(e) = recorded {
                     self.events.error(Operation::RecordReplicaOwner, e);
                 }
                 self.apply(EngineEvent::SignedIn(client)).await;
@@ -502,6 +509,12 @@ impl Runner {
     }
 
     async fn apply(&mut self, event: EngineEvent<Arc<Client>>) {
+        #[cfg(test)]
+        if matches!(&event, EngineEvent::SignedIn(_))
+            && let Some(probe) = &self.owner_probe
+        {
+            probe("publish");
+        }
         let effects = self.scheduler.step(event);
         self.perform(effects).await;
     }
@@ -512,6 +525,10 @@ impl Runner {
             match effect {
                 EngineEffect::LoginRequired(operation) => self.events.error(operation, "login required"),
                 EngineEffect::StartSync { attempt, session } => {
+                    #[cfg(test)]
+                    if let Some(probe) = &self.owner_probe {
+                        probe("start-sync");
+                    }
                     let store = self.store.clone();
                     let events = self.events.clone();
                     let handle = self.sync.spawn(async move {
@@ -676,13 +693,6 @@ impl Runner {
             job.fence.wait_commit().await;
             if let Some(Answer::SignedIn(client, _)) = job.fence.take().await {
                 session = Some(client);
-                // Wait for post-save owner/cache bookkeeping before cleanup:
-                // otherwise `after_save` re-inserts the logged-out owner row and
-                // cache dir after `finish_sign_out` cleared them. The client for
-                // revocation is already taken, so only cleanup waits here. A
-                // panicking worker marks the fence while unwinding, so logout
-                // never parks on a dead worker.
-                job.fence.wait_post_save().await;
             }
         }
         if let Some(ticket) = displaced {

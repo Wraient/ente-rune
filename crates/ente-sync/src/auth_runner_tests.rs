@@ -63,7 +63,7 @@ struct Barrier {
     before: Option<Arc<Gate>>,
     during: Option<Arc<Gate>>,
     after: Option<Arc<Gate>>,
-    post_save_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    after_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     finished: Arc<Notify>,
 }
 impl CommitBarrier for Barrier {
@@ -95,7 +95,11 @@ impl CommitBarrier for Barrier {
     }
     fn after(&self) -> HookFuture {
         let gate = self.after.clone();
+        let hook = self.after_hook.clone();
         Box::pin(async move {
+            if let Some(hook) = hook {
+                hook();
+            }
             if let Some(gate) = gate {
                 gate.pass().await;
             }
@@ -104,11 +108,6 @@ impl CommitBarrier for Barrier {
     fn finished(&self) -> HookFuture {
         self.finished.notify_one();
         Box::pin(std::future::ready(()))
-    }
-    fn post_save(&self) {
-        if let Some(hook) = &self.post_save_hook {
-            hook();
-        }
     }
 }
 fn fixture(dir: &std::path::Path) -> Result<Runner> {
@@ -125,7 +124,6 @@ fn env(runner: &Runner, barrier: Arc<Barrier>) -> Arc<AuthEnv> {
         store: runner.store.clone(),
         gate: runner.gate.clone(),
         config: runner.config.clone(),
-        events: runner.events.clone(),
         barrier,
         blocking: runner.auth_blocking.clone(),
     })
@@ -462,10 +460,10 @@ async fn pending_and_error_completions_each_suppress_later_expiry() -> Result<()
 }
 
 #[tokio::test]
-async fn logout_waits_for_post_save_then_clears_owner_and_cache() -> Result<()> {
-    // The fence records `SignedIn` before post-save bookkeeping, but logout must
-    // still wait for that worker before cleanup: otherwise its owner/cache writes
-    // land after `finish_sign_out` and leave the logged-out account on disk.
+async fn logout_of_committed_unpublished_login_leaves_no_owner_or_cache() -> Result<()> {
+    // The fence records `SignedIn` before the worker finishes its `after` hook,
+    // but the owner/cache pass runs on the engine loop only after publication.
+    // A logout that takes the committed client must still leave nothing behind.
     let dir = tempfile::tempdir()?;
     let mut runner = fixture(dir.path())?;
     runner.config.endpoint = "fixture://offline".into();
@@ -477,11 +475,8 @@ async fn logout_waits_for_post_save_then_clears_owner_and_cache() -> Result<()> 
     ));
     let gate = Arc::new(Gate::default());
     let _release = ReleaseOnDrop(gate.clone());
-    let hook_gate = gate.clone();
     let barrier = Arc::new(Barrier {
-        post_save_hook: Some(Arc::new(move || {
-            tokio::runtime::Handle::current().block_on(hook_gate.pass());
-        })),
+        after: Some(gate.clone()),
         ..Barrier::default()
     });
     // `sign_out` observes the runner's barrier; the worker observes the env's copy.
@@ -491,28 +486,18 @@ async fn logout_waits_for_post_save_then_clears_owner_and_cache() -> Result<()> 
     });
     tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
         .await
-        .expect("worker reached the post-save gate");
+        .expect("worker reached the after-commit gate");
     assert_eq!(runner.vault.load()?.unwrap().user_id, 9);
 
-    // Drive logout to its wait point: it takes the committed client, then parks on
-    // the fence's post-save signal until the worker finishes bookkeeping.
-    // Cleanup must not start first.
-    let mut logout = Box::pin(runner.command(Command::Logout));
-    assert!(
-        futures_util::poll!(logout.as_mut()).is_pending(),
-        "logout did not wait for post-save bookkeeping"
-    );
-    assert!(
-        futures_util::poll!(Box::pin(barrier.logout_cleanup.notified())).is_pending(),
-        "logout cleaned up before post-save bookkeeping finished"
-    );
-    gate.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), logout)
+    // Logout takes the committed client and cleans up while the worker is still
+    // gated; nothing waits for the worker's `after` hook, which cannot write.
+    tokio::time::timeout(Duration::from_secs(5), runner.command(Command::Logout))
         .await
-        .expect("logout finished after post-save bookkeeping")?;
+        .expect("logout finished while the worker was after-gated")?;
+    gate.release.notify_one();
     tokio::time::timeout(Duration::from_secs(5), barrier.finished.notified())
         .await
-        .expect("worker finished after the post-save gate");
+        .expect("worker finished after the after-commit gate");
     finish(&mut runner).await;
 
     assert!(runner.vault.load()?.is_none());
@@ -550,88 +535,48 @@ async fn logout_waits_for_post_save_then_clears_owner_and_cache() -> Result<()> 
 }
 
 #[tokio::test]
-async fn interactive_login_records_the_replica_owner() -> Result<()> {
+async fn owner_and_cache_exist_before_start_sync() -> Result<()> {
+    // The owner pass must finish before the session is published and before sync
+    // starts: a reorder that publishes `SignedIn` first would leave every
+    // sync-time cache write ownerless. The probe runs at the real publish point
+    // and at the real StartSync emission.
     let dir = tempfile::tempdir()?;
     let mut runner = fixture(dir.path())?;
+    let cache = runner.cache_of(9)?;
+    let store = runner.store.clone();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let record = observed.clone();
+    runner.owner_probe = Some(Arc::new(move |at| {
+        lock(&record).push((at, lock(&store).owner().ok().flatten(), cache.is_dir()));
+    }));
     start(&mut runner, FakeClock::new(), Arc::new(Barrier::default()), async {
         Ok(Output::Commit(Box::new(dummy_account(9))))
     });
     finish(&mut runner).await;
-    // Literal expectation (not the `replica_owner` helper the worker uses):
-    // the fixture endpoint is the `ORIGIN` constant in `runner_tests.rs`.
-    assert_eq!(lock(&runner.store).owner()?.as_deref(), Some("https://test.invalid#9"));
-    assert!(runner.cache_of(9)?.is_dir());
-    Ok(())
-}
-
-#[tokio::test]
-async fn logout_after_panicking_post_save_still_cleans_up() -> Result<()> {
-    // The save is already durable when the post-save hook panics. The fence
-    // marks bookkeeping done while unwinding, so a logout that takes the
-    // committed client still reaches cleanup instead of parking forever.
-    let dir = tempfile::tempdir()?;
-    let mut runner = fixture(dir.path())?;
-    runner.config.endpoint = "fixture://offline".into();
-    runner.vault = Arc::new(Vault::with_entry(
-        None,
-        &runner.config.data_dir,
-        &runner.config.endpoint,
-        true,
-    ));
-    let gate = Arc::new(Gate::default());
-    let hook_gate = gate.clone();
-    let barrier = Arc::new(Barrier {
-        post_save_hook: Some(Arc::new(move || {
-            // The hook runs strictly after the `Commit` step on the worker
-            // thread, so reaching it proves the fence already committed even
-            // though the worker is about to panic (the panic cannot demote it).
-            hook_gate.entered.notify_one();
-            panic!("fixture post-save panic");
-        })),
-        ..Barrier::default()
-    });
-    runner.barrier = barrier.clone();
-    start(&mut runner, FakeClock::new(), barrier, async {
-        Ok(Output::Commit(Box::new(dummy_account(9))))
-    });
-    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
-        .await
-        .expect("worker reached post-save before panicking");
-    tokio::time::timeout(Duration::from_secs(5), runner.command(Command::Logout))
-        .await
-        .expect("logout finished after the panicking post-save worker")?;
-    tokio::time::timeout(Duration::from_secs(5), finish(&mut runner)).await?;
-    assert!(runner.vault.load()?.is_none());
-    assert_eq!(lock(&runner.store).owner()?, None);
-    let events = drain(&runner);
-    assert!(
-        events.iter().any(|e| matches!(
-            e,
-            Event::AuthResult {
-                outcome: AuthOutcome::Refused(crate::AuthRefusal::Superseded),
-                ..
-            }
-        )),
-        "{events:?}"
+    runner.command(Command::Sync).await?;
+    assert_eq!(
+        lock(&observed).as_slice(),
+        [
+            ("publish", Some("https://test.invalid#9".to_string()), true),
+            ("start-sync", Some("https://test.invalid#9".to_string()), true),
+        ]
     );
-    assert!(drain(&runner).is_empty());
     Ok(())
 }
 
 #[tokio::test]
 async fn post_save_panic_still_records_the_replica_owner() -> Result<()> {
-    // Sibling of `logout_after_panicking_post_save_still_cleans_up` without the
-    // logout: the hook panics after `Committed` but before `after_save` writes
-    // the owner, so `auth_finished` must claim the replica before publishing
+    // The after hook panics once the fence is `Committed`, before publication
+    // writes the owner, so `auth_finished` must record it before publishing
     // `SignedIn`, or every cache write fails until the next start.
     let dir = tempfile::tempdir()?;
     let mut runner = fixture(dir.path())?;
     let gate = Arc::new(Gate::default());
     let hook_gate = gate.clone();
     let barrier = Arc::new(Barrier {
-        post_save_hook: Some(Arc::new(move || {
+        after_hook: Some(Arc::new(move || {
             hook_gate.entered.notify_one();
-            panic!("fixture post-save panic");
+            panic!("fixture after-hook panic");
         })),
         ..Barrier::default()
     });
@@ -640,7 +585,7 @@ async fn post_save_panic_still_records_the_replica_owner() -> Result<()> {
     });
     tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
         .await
-        .expect("worker reached post-save before panicking");
+        .expect("worker reached the after hook before panicking");
     tokio::time::timeout(Duration::from_secs(5), finish(&mut runner)).await?;
     // Literal: the fixture endpoint is `ORIGIN` in `runner_tests.rs`.
     assert_eq!(lock(&runner.store).owner()?.as_deref(), Some("https://test.invalid#9"));
@@ -650,17 +595,16 @@ async fn post_save_panic_still_records_the_replica_owner() -> Result<()> {
 
 #[tokio::test]
 async fn post_save_cache_error_with_panicking_waker_still_commits_signed_in() -> Result<()> {
-    // Drives the real `AuthEnv::save` and post-save bookkeeping through the
-    // supervisor: the cache directory becomes a file after the vault save, so
-    // `enter_owner_cache` fails and reports an `Error`. The host waker panics on
-    // that report; the credential is already saved, so the fence must still deliver
-    // `SignedIn`.
+    // Drives the real `AuthEnv::save` through the supervisor: the cache directory
+    // becomes a file after the vault save, so the runner's owner-cache pass fails
+    // and reports an `Error`. The host waker panics on that report; the credential
+    // is already saved, so the fence must still deliver `SignedIn`.
     use std::collections::VecDeque;
     let dir = tempfile::tempdir()?;
     let mut runner = fixture(dir.path())?;
     let cache = runner.config.cache_dir.clone();
     let barrier = Arc::new(Barrier {
-        post_save_hook: Some(Arc::new(move || {
+        after_hook: Some(Arc::new(move || {
             std::fs::remove_dir_all(&cache).expect("fixture cache dir");
             std::fs::write(&cache, b"not a directory").expect("fixture cache file");
         })),
@@ -680,7 +624,7 @@ async fn post_save_cache_error_with_panicking_waker_still_commits_signed_in() ->
         events.iter().any(|e| matches!(
             e,
             Event::Error {
-                operation: Operation::Cache,
+                operation: Operation::RecordReplicaOwner,
                 ..
             }
         )),
@@ -702,13 +646,13 @@ async fn post_save_cache_error_with_panicking_waker_still_commits_signed_in() ->
 
 #[tokio::test]
 async fn post_save_panic_after_real_commit_still_signs_in() -> Result<()> {
-    // The save is already durable when the post-save hook panics. The fence must
+    // The save is already durable when the after hook panics. The fence must
     // keep the committed `SignedIn` answer; a `JoinError` from the blocking worker
     // must not turn it into `Retryable` while the vault holds a working credential.
     let dir = tempfile::tempdir()?;
     let mut runner = fixture(dir.path())?;
     let barrier = Arc::new(Barrier {
-        post_save_hook: Some(Arc::new(|| panic!("fixture post-save panic"))),
+        after_hook: Some(Arc::new(|| panic!("fixture after-hook panic"))),
         ..Barrier::default()
     });
     start(&mut runner, FakeClock::new(), barrier, async {
@@ -716,7 +660,7 @@ async fn post_save_panic_after_real_commit_still_signs_in() -> Result<()> {
     });
     let done = tokio::time::timeout(Duration::from_secs(5), runner.auth_tasks.join_next())
         .await
-        .expect("post-save panic worker finished")
+        .expect("after-hook panic worker finished")
         .expect("auth supervisor task still installed");
     runner.auth_finished(done).await;
     let events = drain(&runner);

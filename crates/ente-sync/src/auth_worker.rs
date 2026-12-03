@@ -1,9 +1,9 @@
 //! Work runs on the existing blocking pool; only arbitration runs on the async runtime.
 use crate::{
-    Config, Events, Operation,
+    Config,
     auth_backend::{self, Output},
     auth_execution::{Answer, AuthCommand, AuthOutcome, Fence, FlowState},
-    clear_local, enter_owner_cache, lock, media, replica_owner,
+    clear_local, media,
     session::Vault,
 };
 use ente_accounts::AccountsClient;
@@ -35,9 +35,6 @@ pub(crate) trait CommitBarrier: Send + Sync {
     fn after(&self) -> HookFuture {
         Box::pin(std::future::ready(()))
     }
-    /// Runs after the vault save returns and before post-save bookkeeping. Tests
-    /// inject post-save errors or panics here; production leaves it a no-op.
-    fn post_save(&self) {}
 }
 pub(crate) struct NoBarrier;
 impl CommitBarrier for NoBarrier {}
@@ -48,30 +45,17 @@ pub(crate) struct AuthEnv {
     pub store: Arc<Mutex<Store>>,
     pub gate: media::CacheGate,
     pub config: Config,
-    pub events: Events,
     pub barrier: Arc<dyn CommitBarrier>,
     pub blocking: Arc<tokio::sync::Semaphore>,
 }
 impl AuthEnv {
-    /// Wipes the previous owner and saves. Returns as soon as the vault save
-    /// returns; the fence records `SignedIn` before [`Self::after_save`] runs.
+    /// Wipes the previous owner and saves. Returns once the credential is
+    /// durable; the runner records the owner before publishing and starting sync.
     fn save(&self, account: &ente_accounts::AuthenticatedAccount) -> anyhow::Result<Answer> {
         tokio::runtime::Handle::current().block_on(self.barrier.during());
         self.gate.wipe(|| clear_local(&self.store, &self.config.cache_dir))?;
         let (client, storage) = self.vault.save(account)?;
         Ok(Answer::SignedIn(Arc::new(client), storage))
-    }
-
-    /// Post-save bookkeeping. The fence has already recorded `SignedIn`, so an
-    /// error or panic here cannot demote a credential the vault already holds.
-    fn after_save(&self, owner: &str) {
-        self.barrier.post_save();
-        if let Err(e) = lock(&self.store).set_owner(owner) {
-            self.events.error(Operation::RecordReplicaOwner, e);
-        }
-        if let Err(e) = enter_owner_cache(&self.config.cache_dir, owner) {
-            self.events.error(Operation::Cache, e);
-        }
     }
 }
 
@@ -130,8 +114,7 @@ pub(crate) async fn supervise(
             Some(Ok(Output::Answer(answer))) => work_fence.complete(answer),
             Some(Ok(Output::Commit(account))) => {
                 handle.block_on(env.barrier.before());
-                let owner = replica_owner(&env.config.endpoint, account.user_id);
-                work_fence.commit(|| env.save(&account), || env.after_save(&owner));
+                work_fence.commit(|| env.save(&account));
                 handle.block_on(env.barrier.after());
             }
             Some(Err(_)) => work_fence.complete(Answer::Outcome(AuthOutcome::Retryable {

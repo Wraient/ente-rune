@@ -42,14 +42,12 @@ the worker rechecks the active server challenge through `poll_passkey`.
 
 The fence moves `Running -> Committing` under its mutex, then releases the lock
 before storage I/O. `Committing -> Committed(answer)` stores the durable result in
-the fence itself. The save closure only wipes and saves: the fence records
-`Committed(SignedIn)` as soon as `Vault::save` returns, then the worker runs
-owner/cache bookkeeping. A panic in that bookkeeping therefore cannot turn a saved
-credential into a retryable failure, and logout can still take its client for
-revocation. The fence also marks post-save bookkeeping done when `after_save`
-returns or panics (a drop guard, so the panic path still signals); logout waits
-on that flag after taking a committed client, so late owner/cache writes cannot
-land after its cleanup. A committed signed-in answer is not a durability promise: when
+the fence itself. The save closure only wipes and saves; a panic after it returns
+cannot turn a saved credential into a retryable failure, and logout can still take
+its client for revocation. The runner records the replica owner and enters the
+owner cache when it takes the committed `SignedIn` answer, before publishing and
+starting sync; that is the only owner writer, so no late bookkeeping can land
+after a logout's cleanup. A committed signed-in answer is not a durability promise: when
 the keyring is unavailable and plaintext fallback is disabled, `Vault::save`
 returns `MemoryOnly` and only memory holds the session, so a restart still signs
 out. Expiry/retirement during `Committing` return "owed" immediately;
@@ -76,9 +74,7 @@ engine owns a fresh generation; result draining filters old results while retain
 the current worker's explicit refusal of an incorrectly tagged request.
 
 Legacy logout wins over a committing or committed login: it waits for an entered
-save through post-save owner/cache bookkeeping (after taking the committed
-client it waits on the fence's post-save signal, which fires when `after_save`
-returns or panics), detaches its publication slot,
+save, takes the committed client for revocation, and detaches its publication slot;
 emits `Superseded`, and clears credentials
 only when `mark_signed_out` succeeds. A late supervisor cannot publish a signed-in
 session after logout. If recording the sign-out fails, logout still emits
