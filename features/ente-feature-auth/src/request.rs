@@ -10,8 +10,10 @@ use ente_sync::AuthCommand;
 
 use crate::machine::Attempt;
 
-/// Absolute bound the shell puts on every auth request. The worker enforces it, so a Busy or
-/// resend `Sending` always receives one tagged terminal answer (`docs/design/auth.md` §3.2).
+/// Absolute bound the shell puts on every auth request. The worker enforces it until a
+/// session save enters `Committing`; an entered save then owns the sole terminal answer and
+/// runs to completion (`docs/design/auth-execution.md`). A Busy or resend `Sending` still
+/// receives exactly one tagged answer (`docs/design/auth.md` §3.2).
 pub const AUTH_REQUEST_DEADLINE_SECS: u64 = 45;
 
 /// One shell action produced by the auth machine's effects.

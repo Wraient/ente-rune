@@ -321,3 +321,24 @@ fn the_error_taxonomy_keeps_the_unsupported_kind_non_retryable() {
     assert!(!AuthErrorKind::Unsupported.is_retryable());
     assert!(AuthErrorKind::Unsupported.copy().contains("isn't available"));
 }
+
+#[test]
+fn a_closed_engine_does_not_admit_a_retirement() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = ente_sync::Engine::start(config(dir.path()), Arc::new(|| {})).unwrap();
+    let handle = engine.handle();
+    engine.shutdown().unwrap();
+    assert!(
+        !auth_link::retire(&handle, 9),
+        "a closed queue cannot fence the attempt"
+    );
+}
+
+#[test]
+fn retry_retires_keeps_unadmitted_attempts_until_the_engine_takes_them() {
+    let mut pending = vec![4, 9];
+    auth_link::retry_retires(&mut pending, |attempt| attempt == 4);
+    assert_eq!(pending, vec![9], "the unadmitted attempt must stay queued");
+    auth_link::retry_retires(&mut pending, |_| true);
+    assert!(pending.is_empty());
+}

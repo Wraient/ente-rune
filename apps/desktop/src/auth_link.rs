@@ -199,15 +199,6 @@ pub fn send(engine: &EngineHandle, request: AuthRequest) -> Vec<AuthEvent> {
                 }
             }
         }
-        AuthRequest::Retire { attempt } => {
-            let _ = engine.send(Command::RetireAuth {
-                ticket: AuthTicket {
-                    generation: engine.worker_generation(),
-                    attempt,
-                },
-            });
-            Vec::new()
-        }
         AuthRequest::Logout => match engine.send(Command::Logout) {
             Ok(()) => Vec::new(),
             Err(e) => {
@@ -219,11 +210,31 @@ pub fn send(engine: &EngineHandle, request: AuthRequest) -> Vec<AuthEvent> {
             }
         },
         // reason: the app shell runs these; the engine adapter never sees them.
-        AuthRequest::OpenBrowser { .. }
+        AuthRequest::Retire { .. }
+        | AuthRequest::OpenBrowser { .. }
         | AuthRequest::ArmResendCooldown { .. }
         | AuthRequest::DisarmResendCooldown
         | AuthRequest::RestartEngine => Vec::new(),
     }
+}
+
+/// Send a retirement fence. False means the command queue did not admit it, so the caller
+/// must retain the attempt and retry: an orphaned passkey poll could otherwise commit a
+/// session behind the login UI (`docs/design/auth.md` §3.2).
+pub fn retire(engine: &EngineHandle, attempt: Attempt) -> bool {
+    engine
+        .send(Command::RetireAuth {
+            ticket: AuthTicket {
+                generation: engine.worker_generation(),
+                attempt,
+            },
+        })
+        .is_ok()
+}
+
+/// Retry retained retirements, keeping those the engine still has not admitted.
+pub fn retry_retires(pending: &mut Vec<Attempt>, mut retire: impl FnMut(Attempt) -> bool) {
+    pending.retain(|attempt| !retire(*attempt));
 }
 
 /// The shell-owned one-shot resend cooldown (`docs/design/auth.md` §3.3). It is the only

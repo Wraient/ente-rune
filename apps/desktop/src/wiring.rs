@@ -36,6 +36,7 @@ pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= drain_auth_requests(s, now, tx);
+    flush_retires(s);
     changed |= s.gallery.poll(now, tx);
     changed |= refresh_calendar(
         s,
@@ -45,16 +46,19 @@ pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.report.observe(&s.gallery);
     // The boot machine asks for at most two follow-up polls (first frame, then launch); the
     // engine's own waker drives every later frame.
-    if matches!(
-        &s.boot,
-        BootState::Starting | BootState::FirstFrame | BootState::Launching
-    ) {
+    if needs_follow_up_poll(&s.boot) {
         tx.request_poll();
     }
     if let Some(due) = auth_link::timer_due(&s.resend) {
         tx.wake_after(std::time::Duration::from_secs_f64((due - now).max(0.0)));
     }
     changed
+}
+
+/// Only the two boot pacing states ask for another poll; once `Launching`, the boot
+/// worker's waker is the sole wake, so a slow profile start cannot spin the UI loop.
+pub(crate) fn needs_follow_up_poll(boot: &BootState) -> bool {
+    matches!(boot, BootState::Starting | BootState::FirstFrame)
 }
 
 /// Step the engine-lifetime machine and run its effects.
@@ -69,6 +73,8 @@ fn run_boot(s: &mut State, event: BootEvent, tx: &mut Tx) -> bool {
                     log::warn!("engine launch requested before setup");
                     continue;
                 };
+                // A replacement generation owns no work from the old one.
+                s.retires.clear();
                 s.engine_boot.start(s.engine_config.clone(), waker, previous);
             }
             boot::BootEffect::LinkGallery(handle) => {
@@ -117,6 +123,7 @@ fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> boo
     // answers. One pump keeps ordering identical for both machines.
     changed |= s.gallery.handle(GalleryEvent::Engine(event), Some(tx));
     changed |= drain_auth_requests(s, now, tx);
+    flush_retires(s);
     changed
 }
 
@@ -143,6 +150,14 @@ fn drain_auth_requests(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 ente_feature_auth::AuthRequest::DisarmResendCooldown => {
                     let _ = auth_link::timer_step(&mut s.resend, TimerEvent::Disarm, now);
                 }
+                ente_feature_auth::AuthRequest::Retire { attempt } => {
+                    match s.engine() {
+                        Some(engine) if auth_link::retire(engine, attempt) => {}
+                        Some(_) => retain_retire(s, attempt),
+                        // No engine: the attempt cannot exist in fixture mode; drop it.
+                        None => {}
+                    }
+                }
                 ente_feature_auth::AuthRequest::RestartEngine => {
                     changed |= run_boot(s, BootEvent::Restart, tx);
                 }
@@ -157,6 +172,21 @@ fn drain_auth_requests(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
             }
         }
+    }
+}
+
+/// Keep an unadmitted retirement, once per attempt; the passkey machine owns at most one.
+fn retain_retire(s: &mut State, attempt: ente_feature_auth::Attempt) {
+    if !s.retires.contains(&attempt) {
+        s.retires.push(attempt);
+    }
+}
+
+/// Retry retained retirements until the engine admits them. A restart drops the old
+/// generation's fences: the new engine owns no work for those attempts.
+fn flush_retires(s: &mut State) {
+    if let Some(engine) = s.engine().cloned() {
+        auth_link::retry_retires(&mut s.retires, |attempt| auth_link::retire(&engine, attempt));
     }
 }
 

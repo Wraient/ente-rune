@@ -178,6 +178,7 @@ impl EngineBoot {
     pub fn start(&mut self, config: EngineConfig, waker: Waker, previous: Option<Engine>) {
         let (sender, receiver) = std::sync::mpsc::channel();
         let thread_waker = waker.clone();
+        let failure_waker = thread_waker.clone();
         let spawned = std::thread::Builder::new().name("ente-boot".into()).spawn(move || {
             let result = match previous {
                 Some(engine) => engine.shutdown().map_err(|e| format!("stop the old engine: {e:#}")),
@@ -194,6 +195,8 @@ impl EngineBoot {
             Err(e) => {
                 let (sender, receiver) = std::sync::mpsc::channel();
                 let _ = sender.send(Err(format!("spawn the engine worker: {e}")));
+                // No engine can produce a start event, so wake the shell directly.
+                failure_waker();
                 Self::Waiting(receiver)
             }
         };

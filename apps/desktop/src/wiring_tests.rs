@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::startup::app_with_engine;
+use crate::wiring::needs_follow_up_poll;
 use rune::{Env, Runtime};
 
 const EMAIL: &str = "fixture@example.com";
@@ -156,6 +157,15 @@ fn sign_in(rt: &mut Runtime<State>) {
 }
 
 #[test]
+fn only_the_boot_pacing_states_request_another_poll() {
+    assert!(needs_follow_up_poll(&boot::BootState::Starting));
+    assert!(needs_follow_up_poll(&boot::BootState::FirstFrame));
+    assert!(!needs_follow_up_poll(&boot::BootState::Launching));
+    assert!(!needs_follow_up_poll(&boot::BootState::Unavailable));
+    assert!(!needs_follow_up_poll(&boot::BootState::Fixture));
+}
+
+#[test]
 fn boot_email_code_password_signs_in_and_shows_the_gallery() {
     once_mock_keyring();
     let dir = tempfile::tempdir().unwrap();
@@ -236,12 +246,13 @@ fn after_sign_in_and_quiet_sync_the_app_requests_zero_frames() {
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
     assert!(!rt.frame(1.0 / 60.0), "idle frame still ran app work");
-    // The only remaining wake is the calendar's next local midnight, never a per-frame or
-    // auth timer; a sign-in must not leave a resend cooldown armed.
-    match rt.wake_deadline() {
-        None => {}
-        Some(due) => assert!(due > 3600.0, "unexpected near wake at {due}"),
-    }
+    // No auth/resend timer survives sign-in. The only remaining wake is the calendar's
+    // next local midnight, which `refresh_calendar` owns; that wake is not a frame request.
+    assert!(
+        matches!(rt.state.resend, ResendTimer::Idle),
+        "a resend cooldown survived sign-in"
+    );
+    assert!(rt.state.retires.is_empty(), "a passkey retirement stayed queued");
     rt.state.shutdown_engine();
     drop(rt);
     api.finish().unwrap();

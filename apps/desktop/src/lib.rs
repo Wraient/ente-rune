@@ -127,6 +127,8 @@ pub struct State {
     engine_boot: EngineBoot,
     engine_config: EngineConfig,
     resend: ResendTimer,
+    /// Passkey retirements the command queue has not admitted yet; retried every poll.
+    retires: Vec<ente_feature_auth::Attempt>,
     /// Set by `AppSpec::setup`; the boot worker receives it to wake the window.
     waker: Option<Waker>,
 }
@@ -153,6 +155,7 @@ impl State {
             engine_boot: EngineBoot::default(),
             engine_config,
             resend: ResendTimer::Idle,
+            retires: Vec::new(),
             waker: None,
         }
     }
