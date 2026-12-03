@@ -254,7 +254,7 @@ Every admitted operation ends as follows (offline tests use gates, no sleeps):
 | Exit | Result ownership |
 |---|---|
 | Success | One `FullImage`; permit stays with it through handoff |
-| Codec error or panic | One typed error; permit released before callback |
+| Codec/I/O error or panic | One typed error (I/O remains distinct from corrupt bytes); permit released before callback |
 | Deadline before start | Admission denies allocation; caller owns the timeout answer |
 | Retire/timeout during decode | No late callback; buffer and reservation held until worker exit |
 | Close/shutdown before completion | No callback; Closing retains reservation until worker/lease exits |

@@ -264,7 +264,7 @@ fn codec_error_and_panic_answer_once_and_worker_accepts_next_job() {
     let calls = AtomicUsize::new(0);
     let lane = FullDecodeLane::with_decoder(Arc::new(|| {}), move |_, _| {
         match calls.fetch_add(1, Ordering::SeqCst) {
-            0 => Err(DecodeError::TooLarge),
+            0 => Err(DecodeError::TooLarge.into()),
             1 => panic!("fixture decode panic"),
             _ => Ok(pixels()),
         }
@@ -330,7 +330,7 @@ fn full_codec_outputs_native_rgba_without_crop_or_upscale_for_supported_formats(
         image.save_with_format(&path, format).unwrap();
         assert!(matches!(
             decode_full(&FullSource::Path(path.clone()), 319),
-            Err(DecodeError::TooLarge)
+            Err(FullError::Decode(DecodeError::TooLarge))
         ));
         let rgba = decode_full(&FullSource::Path(path), 320).unwrap();
         assert_eq!(
@@ -340,11 +340,14 @@ fn full_codec_outputs_native_rgba_without_crop_or_upscale_for_supported_formats(
         assert!(rgba.pixels[1] > 180);
         assert_eq!(rgba.pixels[3], 255);
     }
+    assert!(
+        matches!(decode_full(&FullSource::Path(dir.path().join("missing.png")), 320), Err(FullError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound)
+    );
     let path = dir.path().join("bad.png");
     std::fs::write(&path, b"not an image").unwrap();
     assert!(matches!(
         decode_full(&FullSource::Path(path), 320),
-        Err(DecodeError::Malformed(_))
+        Err(FullError::Decode(DecodeError::Malformed(_)))
     ));
 }
 
@@ -358,7 +361,7 @@ fn sixteen_bit_png_converts_in_one_reserved_allocation_and_releases_excess_capac
     // Native 16-bit output + exact-capacity handoff together need 72 bytes.
     assert!(matches!(
         decode_full(&FullSource::Path(path.clone()), 71),
-        Err(DecodeError::TooLarge)
+        Err(FullError::Decode(DecodeError::TooLarge))
     ));
     let rgba = decode_full(&FullSource::Path(path), 72).unwrap();
     assert_eq!(
@@ -415,6 +418,6 @@ fn oversized_encoded_file_is_refused_before_jpeg_reads_it_into_memory() {
     file.set_len(134_217_729).unwrap(); // sparse; the test never reads/allocates it
     assert!(matches!(
         decode_full(&FullSource::Path(path), 128),
-        Err(DecodeError::TooLarge)
+        Err(FullError::Decode(DecodeError::TooLarge))
     ));
 }

@@ -27,7 +27,14 @@ pub enum FullBusy {
 #[derive(Debug)]
 pub enum FullError {
     Decode(DecodeError),
+    Io(std::io::Error),
     Worker,
+}
+
+impl From<DecodeError> for FullError {
+    fn from(error: DecodeError) -> Self {
+        Self::Decode(error)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,7 +206,7 @@ impl FullDecodeLane {
     /// Injected decoders must honor the issued byte cap. Production uses `decode_full`.
     pub fn with_decoder(
         wake: Wake,
-        decoder: impl Fn(&FullSource, usize) -> Result<Rgba, DecodeError> + Send + 'static,
+        decoder: impl Fn(&FullSource, usize) -> Result<Rgba, FullError> + Send + 'static,
     ) -> std::io::Result<Self> {
         let shared = Arc::new(Shared {
             state: Mutex::new(LaneState::Ready),
@@ -226,7 +233,7 @@ impl FullDecodeLane {
                 }
                 // reason: foreign decoder panic is a terminal answer, not a dead lane.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decoder(&job.source, job.bytes)))
-                    .map_err(|_| FullError::Worker).and_then(|r| r.map_err(FullError::Decode));
+                    .unwrap_or_else(|_| Err(FullError::Worker));
                 let deliver = worker.transition(LaneEvent::Complete(job.ticket)).contains(&LaneEffect::Deliver);
                 if deliver {
                     let result = result.map(|rgba| FullImage { rgba: Some(rgba), ticket: job.ticket, shared: worker.clone() });
@@ -291,14 +298,14 @@ impl Drop for FullDecodeLane {
 /// Official web/packages/gallery/components/viewer/data-source-core.ts:278-284
 /// at 82415ed loads original image content, retaining its native dimensions.
 /// Codec scratch memory is separately limited by image's `max_alloc` (best effort).
-pub fn decode_full(source: &FullSource, max_bytes: usize) -> Result<Rgba, DecodeError> {
+pub fn decode_full(source: &FullSource, max_bytes: usize) -> Result<Rgba, FullError> {
     use image::ImageDecoder;
     let cap = max_bytes.min(MAX_FULL_BYTES);
     let path = match source {
         FullSource::Path(path) => path,
         FullSource::Synthetic { seed } => {
             if cap < 4 {
-                return Err(DecodeError::TooLarge);
+                return Err(DecodeError::TooLarge.into());
             }
             return Ok(Rgba {
                 width: 1,
@@ -307,11 +314,11 @@ pub fn decode_full(source: &FullSource, max_bytes: usize) -> Result<Rgba, Decode
             });
         }
     };
-    let malformed = |e: std::io::Error| DecodeError::Malformed(e.to_string());
+    let malformed = FullError::Io;
     let input = std::fs::File::open(path).map_err(malformed)?;
     // JPEG's constructor reads its entire input before accepting image limits.
     if input.metadata().map_err(malformed)?.len() > MAX_FULL_BYTES as u64 {
-        return Err(DecodeError::TooLarge);
+        return Err(DecodeError::TooLarge.into());
     }
     let mut reader = image::ImageReader::new(std::io::BufReader::new(input))
         .with_guessed_format()
@@ -322,19 +329,19 @@ pub fn decode_full(source: &FullSource, max_bytes: usize) -> Result<Rgba, Decode
     let mut decoder = reader.into_decoder().map_err(image_error)?;
     let (width, height) = decoder.dimensions();
     if u64::from(width) * u64::from(height) > cap as u64 / 4 {
-        return Err(DecodeError::TooLarge);
+        return Err(DecodeError::TooLarge.into());
     }
     let orientation = decoder.orientation().map_err(image_error)?;
     let native = decoder.total_bytes() as usize;
     let rgba_bytes = width as usize * height as usize * 4;
     if native > cap || (native > rgba_bytes && native + rgba_bytes > cap) {
-        return Err(DecodeError::TooLarge);
+        return Err(DecodeError::TooLarge.into());
     }
     let color = decoder.color_type();
     let channels = color.channel_count() as usize;
     let sample = usize::from(color.bits_per_pixel()) / channels / 8;
     if !(1..=2).contains(&sample) {
-        return Err(DecodeError::Malformed("unsupported sample format".into()));
+        return Err(DecodeError::Malformed("unsupported sample format".into()).into());
     }
     // One allocation serves both decoder output and RGBA conversion. In
     // particular RGB -> RGBA and EXIF rotation never duplicate a full image.
@@ -424,11 +431,11 @@ fn orient(mut rgba: Rgba, orientation: image::metadata::Orientation) -> Rgba {
     rgba
 }
 
-fn image_error(error: image::ImageError) -> DecodeError {
-    match error {
+fn image_error(error: image::ImageError) -> FullError {
+    FullError::Decode(match error {
         image::ImageError::Limits(_) => DecodeError::TooLarge,
         other => DecodeError::Malformed(other.to_string()),
-    }
+    })
 }
 
 #[cfg(test)]
