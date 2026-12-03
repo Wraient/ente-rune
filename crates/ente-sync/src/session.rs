@@ -345,16 +345,11 @@ impl Vault {
             epoch: Some(epoch),
         };
         let text = Zeroizing::new(serde_json::to_string(&saved)?);
+        // Build before committing: invalid keys or client setup must not report a
+        // failed login after its credentials have become resumable.
+        let client = saved.to_session()?;
         let storage = self.store(&text)?;
-        if storage == CredentialStorage::MemoryOnly {
-            // Nothing was saved: an older credential for this endpoint, perhaps in a keyring
-            // that is unreachable right now, must not resume at the next start either.
-            self.mark_signed_out()?;
-        } else {
-            // Removed only after the new session is durable: a crash in between signs out.
-            self.unmark_signed_out()?;
-        }
-        Ok((saved.to_session()?, storage))
+        Ok((client, storage))
     }
 
     /// One record per endpoint, like the keyring entry: cleaning up another endpoint's
@@ -387,6 +382,21 @@ impl Vault {
     }
 
     fn store(&self, text: &str) -> Result<CredentialStorage> {
+        // Native two-backend durability rule; official safe-storage failure handling:
+        // web/packages/base/session-storage.ts:70-77 (rev recorded in parity ledger).
+        // Fence before touching either backend. Even if cleanup, rollback AND a
+        // later sign-out write fail, this durable record already blocks resume.
+        self.mark_signed_out()?;
+        let storage = self.store_record(text)?;
+        if storage != CredentialStorage::MemoryOnly {
+            // Commit point: no fallible work follows removal. A failed removal
+            // leaves the fence in place; memory-only saves keep it intentionally.
+            self.unmark_signed_out()?;
+        }
+        Ok(storage)
+    }
+
+    fn store_record(&self, text: &str) -> Result<CredentialStorage> {
         if let Some(entry) = &self.entry {
             // The previous fallback survives until its replacement is durable.
             match entry.set_password(text) {

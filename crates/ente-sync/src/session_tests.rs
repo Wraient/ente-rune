@@ -80,10 +80,10 @@ fn stale_keyring_entry_does_not_shadow_newer_fallback_session() -> Result<()> {
     mock().set_error(keyring::Error::PlatformFailure("outage".into()));
     assert_eq!(CredentialStorage::PlaintextFile, vault.store(&saved(2, 20)?)?);
     assert_eq!(vault.load()?.unwrap().user_id, 2);
-    // A rejected keyring write keeps the last successful fallback.
+    // A rejected keyring write fences the last successful fallback.
     mock().set_error(keyring::Error::Invalid("entry".into(), "rejected".into()));
     assert!(vault.store(&saved(9, 25)?).is_err());
-    assert_eq!(vault.load()?.unwrap().user_id, 2);
+    assert!(vault.load()?.is_none());
     // Keyring available again: the newer keyring save wins and the fallback is removed.
     assert_eq!(CredentialStorage::Keyring, vault.store(&saved(3, 30)?)?);
     assert!(!vault.fallback.exists());
@@ -488,27 +488,9 @@ fn keyring_save_is_rolled_back_when_the_old_fallback_cannot_be_removed() -> Resu
     Ok(())
 }
 
-/// A keyring credential whose deletes always fail, while reads and writes work: the
-/// double failure (fallback removal plus rollback) in issue #6.
-#[derive(Debug, Default)]
-struct DeleteFailingCredential {
-    inner: keyring::mock::MockCredential,
-}
-
-impl keyring::credential::CredentialApi for DeleteFailingCredential {
-    fn set_secret(&self, secret: &[u8]) -> keyring::Result<()> {
-        self.inner.set_secret(secret)
-    }
-    fn get_secret(&self) -> keyring::Result<Vec<u8>> {
-        self.inner.get_secret()
-    }
-    fn delete_credential(&self) -> keyring::Result<()> {
-        Err(keyring::Error::PlatformFailure("rollback outage".into()))
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
+#[path = "session_test_support.rs"]
+mod support;
+use support::{AfterSet, DeleteFailingCredential, test_account};
 
 #[test]
 fn failed_save_with_failed_rollback_never_resumes() -> Result<()> {
@@ -530,6 +512,107 @@ fn failed_save_with_failed_rollback_never_resumes() -> Result<()> {
         "double failure left no sign-out record; the failed save could resume"
     );
     assert!(vault.load()?.is_none(), "a save the UI saw fail resumed");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_save_with_failed_rollback_and_sign_out_write_never_resumes() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let vault = Vault::with_entry(
+        Some(keyring::Entry::new_with_credential(Box::new(DeleteFailingCredential {
+            after_set: AfterSet::DenyWrites(dir.path().to_owned()),
+            ..Default::default()
+        }))),
+        dir.path(),
+        "https://test.invalid",
+        true,
+    );
+    // Inject DURING the real keyring write: fallback removal and the later sign-out
+    // write fail under a read-only parent; the mock also rejects rollback deletes.
+    fs::create_dir(&vault.fallback)?;
+    let result = vault.save(&test_account(1));
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    let error = result.err().context("triple-fault save unexpectedly succeeded")?;
+    let error = error.to_string();
+    assert!(error.contains("failed save could not be recorded as signed out"));
+    assert!(
+        vault.entry.as_ref().unwrap().get_password().is_ok(),
+        "rollback must leave the new record"
+    );
+    // Remove the broken fallback so only the surviving keyring record is considered.
+    fs::remove_dir(&vault.fallback)?;
+    let restarted = Vault::with_entry(vault.entry, dir.path(), "https://test.invalid", true);
+    assert!(restarted.load()?.is_none(), "a save the UI saw fail resumed");
+    Ok(())
+}
+
+#[test]
+fn failed_fence_clear_after_keyring_write_never_resumes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut vault = mock_vault(dir.path());
+    vault.entry = Some(keyring::Entry::new_with_credential(Box::new(DeleteFailingCredential {
+        after_set: AfterSet::ReplaceFence(vault.tombstone()),
+        ..Default::default()
+    })));
+    // During the write, replace the fence file with a directory: remove_file
+    // must fail at the commit point, with the keyring record already present.
+    assert!(vault.save(&test_account(1)).is_err());
+    assert!(vault.entry.as_ref().unwrap().get_password().is_ok());
+    assert!(
+        vault.tombstone().is_dir(),
+        "the injected fence-clear fault did not fire"
+    );
+    let restarted = Vault::with_entry(vault.entry, dir.path(), "https://test.invalid", true);
+    assert!(restarted.load()?.is_none(), "failed fence clear resumed");
+    Ok(())
+}
+
+#[test]
+fn panic_after_keyring_write_never_resumes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = Vault::with_entry(
+        Some(keyring::Entry::new_with_credential(Box::new(DeleteFailingCredential {
+            after_set: AfterSet::Panic,
+            ..Default::default()
+        }))),
+        dir.path(),
+        "https://test.invalid",
+        true,
+    );
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vault.save(&test_account(1))));
+    assert!(result.is_err(), "injected panic did not fire");
+    assert!(vault.entry.as_ref().unwrap().get_password().is_ok());
+    let restarted = Vault::with_entry(vault.entry, dir.path(), "https://test.invalid", true);
+    assert!(restarted.load()?.is_none(), "panicking save resumed");
+    Ok(())
+}
+
+#[test]
+fn failed_initial_fence_write_never_writes_credentials() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = mock_vault(dir.path());
+    fs::create_dir(vault.tombstone())?;
+    assert!(vault.save(&test_account(1)).is_err());
+    assert!(matches!(
+        vault.entry.as_ref().unwrap().get_password(),
+        Err(keyring::Error::NoEntry)
+    ));
+    Ok(())
+}
+
+#[test]
+fn invalid_client_is_rejected_before_credential_write() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = mock_vault(dir.path());
+    let mut account = test_account(1);
+    account.secrets.master_key.clear();
+    assert!(vault.save(&account).is_err());
+    assert!(matches!(
+        vault.entry.as_ref().unwrap().get_password(),
+        Err(keyring::Error::NoEntry)
+    ));
     Ok(())
 }
 
@@ -562,33 +645,6 @@ fn corrupt_issued_counter_fails_closed() -> Result<()> {
     private_write(&vault.counter_path(), b"not-a-number")?;
     assert!(vault.load().is_err());
     Ok(())
-}
-
-fn test_account(user_id: i64) -> ente_accounts::AuthenticatedAccount {
-    ente_accounts::AuthenticatedAccount {
-        user_id,
-        key_attributes: ente_accounts::KeyAttributes {
-            kek_salt: String::new(),
-            encrypted_key: String::new(),
-            key_decryption_nonce: String::new(),
-            public_key: String::new(),
-            encrypted_secret_key: String::new(),
-            secret_key_decryption_nonce: String::new(),
-            mem_limit: 0,
-            ops_limit: 0,
-            master_key_encrypted_with_recovery_key: None,
-            master_key_decryption_nonce: None,
-            recovery_key_encrypted_with_master_key: None,
-            recovery_key_decryption_nonce: None,
-        },
-        secrets: ente_accounts::AccountSecrets {
-            token: b"test-token".to_vec(),
-            master_key: vec![1; 32],
-            secret_key: vec![2; 32],
-            public_key: vec![],
-        },
-        recovery_key: "ab".repeat(32),
-    }
 }
 
 #[test]

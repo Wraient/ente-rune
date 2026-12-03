@@ -5,6 +5,53 @@ evidence on a PR; don't re-raise it as a finding. To challenge one, show new evi
 finding that repeats an entry here is answered with a link to it. Authors add an entry whenever they
 rebut a finding with evidence, so the next push doesn't get the same finding again.
 
+## A save is fenced before writing credentials (#38)
+
+`Vault::store` durably creates the existing per-endpoint sign-out record before
+writing either backend. It removes the fence only after a persistent save's
+cleanup succeeds, as the last fallible operation. Memory-only saves retain it.
+`save` constructs the client before calling `store`, so a client-construction
+error cannot follow this commit point. No format, keyring service, generation,
+or epoch migration is needed. Failure also fences any previous session for this
+endpoint; the next successful login clears it. Other endpoints are unaffected.
+
+The synchronous storage path adds no async operation, lock, timer or retry.
+External auth inputs and completions still pass through `auth_execution::step`;
+`Fence::commit` releases its state lock before invoking storage. The cases are:
+
+| Exit / interruption | Restart outcome |
+|---|---|
+| Generation reservation, serialization, recovery-key or client construction fails | No new backend record; an earlier successful session may survive if reservation never advanced |
+| Initial fence write fails (including staging/rename/directory-sync failure) | No new backend write; production reservation has already superseded old records, or the fence blocks them |
+| Keyring write fails fatally | Fence stays; no resume |
+| Keyring unavailable; opted-in fallback succeeds | Fence clears last; new fallback resumes |
+| Keyring unavailable; fallback write/cleanup fails | Fence stays; no resume |
+| Keyring unavailable; memory-only succeeds | Fence stays; no resume, current login stays in memory |
+| Keyring succeeds; fallback cleanup succeeds | Fence clears last; new keyring record resumes |
+| Fallback cleanup fails; rollback succeeds | Fence stays; no resume |
+| Fallback cleanup and rollback fail; second fence write succeeds | Original fence stays; no resume |
+| Cleanup, rollback and second fence write all fail | Original fence stays; no resume (triple-fault regression) |
+| Final fence removal fails | Fence remains (including a directory at its path); error and no resume |
+| Panic or process death before any new credential write | No new session to resume; old successful session or signed out, depending on durable progress |
+| Panic or process death after credential write, before fence removal | Durable fence blocks every surviving record |
+| Process death/panic during or after successful fence removal, before success delivery | Commit may have happened; restart may resume although the UI never confirmed login |
+
+The final row is the unavoidable commit/acknowledgment window, not a returned
+storage error. A user can see an interrupted login and then be signed in on the
+next start. A power loss may instead retain the fence and require signing in
+again: fence removal keeps its existing unlink semantics. The scope is this
+endpoint's local credentials, never a server-side logout or other profile.
+Hardware/storage that violates acknowledged fsync durability is outside the
+contract; no new platform durability guarantees are claimed.
+
+The existing execution machine owns exactly-once answers: success/error settle
+`Commit`/`Fail`; a worker panic settles `Fail`. Deadline or retirement before
+commit prevents storage; during commit it owes the single winning answer.
+Logout waits for the entered save and then fences/clears it. Shutdown retires the
+consumer and joins the worker; it can discard the old reply, with restart
+reconciliation as documented below (#32). Process death has no live consumer to
+answer. None of these exits adds a second answer or bypasses the machine.
+
 ## The publish point is the only replica-owner writer (#47)
 
 CodeRabbit review 6166169048 flagged that every login ran a second owner/cache pass and waited for
