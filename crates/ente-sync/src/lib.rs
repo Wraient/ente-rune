@@ -364,11 +364,88 @@ fn wake(waker: &Arc<dyn Fn() + Send + Sync>) {
     }
 }
 
-pub struct Engine {
+/// Cloneable command/event side of a running engine. The shell keeps the [`Engine`] that
+/// owns the worker and hands features this handle, so auth and media commands still reach
+/// one runtime and one event queue. Dropping a handle never stops the engine.
+#[derive(Clone)]
+struct EngineCore {
     commands: mpsc::Sender<Command>,
     events: Events,
     generation: Arc<AtomicU64>,
     worker_generation: u64,
+}
+
+#[derive(Clone)]
+pub struct EngineHandle {
+    core: Arc<EngineCore>,
+}
+
+impl EngineHandle {
+    pub fn worker_generation(&self) -> u64 {
+        self.core.worker_generation
+    }
+
+    /// Nonblocking bounded channel. A full queue is reported to the caller.
+    pub fn send(&self, command: Command) -> Result<()> {
+        let core = &self.core;
+        if let Command::Auth { command, .. } = &command
+            && command.payload_bytes() > MAX_AUTH_PAYLOAD_BYTES
+        {
+            anyhow::bail!("auth payload exceeds the 8 KiB allocation budget");
+        }
+        // Bound protected auth answers: at most 16 already queued, 32 commands in
+        // transit, and two supervisors. Media retains its separate scheduler budget.
+        let queue = lock(&core.events.queue);
+        if matches!(command, Command::Auth { .. })
+            && queue.iter().filter(|e| matches!(e, Event::AuthResult { .. })).count() >= 16
+        {
+            anyhow::bail!("drain auth results before sending more requests");
+        }
+        if let Command::CancelThumbnails { generation, .. } = &command {
+            // A newer generation still fences immediately even if the command queue is full:
+            // stale answers are dropped at `drain_events`. A same-generation cancel that hits
+            // a full queue is dropped, but that is only wasted bandwidth: answers carry the
+            // per-attempt token, so the gallery ignores the orphaned old attempt, and a
+            // re-request mints a new token that supersedes the orphan at the scheduler.
+            core.generation.fetch_max(*generation, Ordering::AcqRel);
+        }
+        let permit = core
+            .commands
+            .try_reserve()
+            .map_err(|_| anyhow::anyhow!("engine command queue full or closed"))?;
+        if let Command::RequestThumbnails { generation, .. } = &command {
+            core.generation.fetch_max(*generation, Ordering::AcqRel);
+        }
+        permit.send(command);
+        drop(queue);
+        Ok(())
+    }
+
+    pub fn drain_events(&self) -> Vec<Event> {
+        self.drain_events_with(|| {})
+    }
+
+    fn drain_events_with(&self, on_lock: impl FnOnce()) -> Vec<Event> {
+        let core = &self.core;
+        // The generation is read under the queue lock: a newer generation's answer pushed
+        // between the read and the lock would otherwise be dropped as stale.
+        let events = {
+            let mut queue = lock_with(&core.events.queue, on_lock);
+            // Refusals are produced by this live worker in response to incorrectly
+            // tagged requests: retain their echoed ticket so callers receive a terminal
+            // rejection. Ordinary completions from retired generations remain stale.
+            queue.retain(
+                |e| !matches!(e, Event::AuthResult { ticket, .. } if ticket.generation != core.worker_generation && !matches!(e, Event::AuthResult {outcome: AuthOutcome::Refused(_),..})),
+            );
+            drain_current(&mut queue, core.generation.load(Ordering::Acquire))
+        };
+        core.events.drained.notify_one();
+        events
+    }
+}
+
+pub struct Engine {
+    handle: EngineHandle,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -433,71 +510,66 @@ impl Engine {
             }
         })?;
         Ok(Self {
-            commands,
-            events,
-            generation,
-            worker_generation,
+            handle: EngineHandle {
+                core: Arc::new(EngineCore {
+                    commands,
+                    events,
+                    generation,
+                    worker_generation,
+                }),
+            },
             stop: Some(stop),
             thread: Some(thread),
         })
     }
     pub fn worker_generation(&self) -> u64 {
-        self.worker_generation
+        self.handle.worker_generation()
+    }
+
+    /// Cloneable command/event handle, so the shell can keep the owner and features can
+    /// still send and drain through one runtime.
+    pub fn handle(&self) -> EngineHandle {
+        self.handle.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn core(&self) -> &EngineCore {
+        &self.handle.core
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_events_with(&self, on_lock: impl FnOnce()) -> Vec<Event> {
+        self.handle.drain_events_with(on_lock)
+    }
+
+    /// A workerless engine for unit tests that exercise queue fencing only.
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        commands: mpsc::Sender<Command>,
+        events: Events,
+        generation: Arc<AtomicU64>,
+        worker_generation: u64,
+    ) -> Self {
+        Self {
+            handle: EngineHandle {
+                core: Arc::new(EngineCore {
+                    commands,
+                    events,
+                    generation,
+                    worker_generation,
+                }),
+            },
+            stop: None,
+            thread: None,
+        }
     }
 
     /// Nonblocking bounded channel. A full queue is reported to the caller.
     pub fn send(&self, command: Command) -> Result<()> {
-        if let Command::Auth { command, .. } = &command
-            && command.payload_bytes() > MAX_AUTH_PAYLOAD_BYTES
-        {
-            anyhow::bail!("auth payload exceeds the 8 KiB allocation budget");
-        }
-        // Bound protected auth answers: at most 16 already queued, 32 commands in
-        // transit, and two supervisors. Media retains its separate scheduler budget.
-        let queue = lock(&self.events.queue);
-        if matches!(command, Command::Auth { .. })
-            && queue.iter().filter(|e| matches!(e, Event::AuthResult { .. })).count() >= 16
-        {
-            anyhow::bail!("drain auth results before sending more requests");
-        }
-        if let Command::CancelThumbnails { generation, .. } = &command {
-            // A newer generation still fences immediately even if the command queue is full:
-            // stale answers are dropped at `drain_events`. A same-generation cancel that hits
-            // a full queue is dropped, but that is only wasted bandwidth: answers carry the
-            // per-attempt token, so the gallery ignores the orphaned old attempt, and a
-            // re-request mints a new token that supersedes the orphan at the scheduler.
-            self.generation.fetch_max(*generation, Ordering::AcqRel);
-        }
-        let permit = self
-            .commands
-            .try_reserve()
-            .map_err(|_| anyhow::anyhow!("engine command queue full or closed"))?;
-        if let Command::RequestThumbnails { generation, .. } = &command {
-            self.generation.fetch_max(*generation, Ordering::AcqRel);
-        }
-        permit.send(command);
-        drop(queue);
-        Ok(())
+        self.handle.send(command)
     }
     pub fn drain_events(&self) -> Vec<Event> {
-        self.drain_events_with(|| {})
-    }
-
-    fn drain_events_with(&self, on_lock: impl FnOnce()) -> Vec<Event> {
-        // The generation is read under the queue lock: a newer generation's answer pushed
-        // between the read and the lock would otherwise be dropped as stale.
-        let events = {
-            let mut queue = lock_with(&self.events.queue, on_lock);
-            // Refusals are produced by this live worker in response to incorrectly
-            // tagged requests: retain their echoed ticket so callers receive a terminal
-            // rejection. Ordinary completions from retired generations remain stale.
-            queue.retain(
-                |e| !matches!(e, Event::AuthResult { ticket, .. } if ticket.generation != self.worker_generation && !matches!(e, Event::AuthResult {outcome: AuthOutcome::Refused(_),..})),
-            );
-            drain_current(&mut queue, self.generation.load(Ordering::Acquire))
-        };
-        self.events.drained.notify_one();
-        events
+        self.handle.drain_events()
     }
     /// Ends this consumer/worker generation and waits outside the UI render path.
     /// Shutdown is not logout: an entered save may finish without its old tagged

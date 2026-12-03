@@ -2,10 +2,10 @@
 //! scroll requests. Results come back as events through `Gallery::poll`.
 
 use ente_media::{DecodeExecutor, DecodePool, Wake};
-use ente_sync::{Command, Config, Engine, Operation};
+use ente_sync::{Command, EngineHandle, Operation};
 use rune::{Tx, Waker};
 
-use crate::machine::{GalleryEffect, GalleryEvent, PAGE, Source};
+use crate::machine::{GalleryEffect, GalleryEvent, PAGE};
 
 /// Decode threads: thumbnails are small, and the UI and sync threads need cores too.
 const DECODE_WORKERS: usize = 2;
@@ -28,13 +28,13 @@ pub enum ExecutorSlot {
     Started(Box<dyn DecodeExecutor>),
 }
 
-/// The engine connection, if this gallery shows the real library.
+/// The engine connection, if this gallery shows the real library. The app shell owns the
+/// engine lifetime (`apps/desktop` boot machine) and hands the gallery a handle once it
+/// starts, so fixture and headless galleries never open a profile.
 pub enum EngineState {
-    /// Fixture libraries, and every gallery before `start`.
+    /// Fixture libraries, and every gallery before the shell links an engine.
     Off,
-    Running(Engine),
-    /// `Engine::start` itself failed (no application directories); shown as a failed feed.
-    Unavailable,
+    Linked(EngineHandle),
 }
 
 pub struct Services {
@@ -69,11 +69,12 @@ impl Services {
         self.executor = ExecutorSlot::Custom(Box::new(move |wake| Ok(Box::new(make(wake)?))));
     }
 
-    /// Starts the decode pool and, for the real library, the engine. Called from the app's
-    /// setup with the window's waker; background results wake it. Returns events to feed back.
-    /// A failed executor build keeps the slot (`Default`/`Custom`) so a retry reuses the same
-    /// factory; only a success moves to `Started`.
-    pub fn start(&mut self, source: Source, waker: &Waker) -> Vec<GalleryEvent> {
+    /// Starts the decode pool. The app shell owns the engine and calls
+    /// [`Self::link_engine`] when its boot machine has one, so fixture and headless galleries
+    /// never open a profile. Called from the app's setup with the window's waker; background
+    /// results wake it. A failed executor build keeps the slot (`Default`/`Custom`) so a retry
+    /// reuses the same factory; only a success moves to `Started`.
+    pub fn start(&mut self, waker: &Waker) -> Vec<GalleryEvent> {
         let mut events = Vec::new();
         let wake: Wake = waker.clone();
         self.waker = Some(wake.clone());
@@ -87,43 +88,38 @@ impl Services {
             ),
             ExecutorSlot::Custom(make) => Some(make(wake.clone())),
         };
-        let mut pool_ready = attempt.is_none();
         match attempt {
             None => {
                 if let ExecutorSlot::Started(pool) = &self.executor {
-                    pool.set_wake(wake.clone());
+                    pool.set_wake(wake);
                 }
             }
             Some(Ok(pool)) => {
                 self.executor = ExecutorSlot::Started(pool);
-                pool_ready = true;
                 events.push(GalleryEvent::DecoderReady);
             }
             Some(Err(e)) => events.push(GalleryEvent::DecoderUnavailable(e.to_string())),
         }
-        if pool_ready && source == Source::Engine && matches!(self.engine, EngineState::Off) {
-            match Config::standard().and_then(|config| Engine::start(config, wake)) {
-                Ok(engine) => self.engine = EngineState::Running(engine),
-                Err(e) => {
-                    self.engine = EngineState::Unavailable;
-                    let message = if e.downcast_ref::<ente_sync::AlreadyRunning>().is_some() {
-                        "another Ente Photos instance is already running".to_string()
-                    } else {
-                        e.to_string()
-                    };
-                    events.push(failure(Operation::Engine, message));
-                }
-            }
-        }
         events
     }
 
-    /// Background results since the last call: engine events, then finished decodes.
+    /// Adopts the shell's engine. Commands then go to that runtime; the shell feeds its
+    /// events back through `Gallery::handle(GalleryEvent::Engine(..))`.
+    pub fn link_engine(&mut self, engine: EngineHandle) {
+        self.engine = EngineState::Linked(engine);
+    }
+
+    pub fn engine(&self) -> Option<&EngineHandle> {
+        match &self.engine {
+            EngineState::Linked(engine) => Some(engine),
+            EngineState::Off => None,
+        }
+    }
+
+    /// Finished decodes since the last call. The shell drains the engine itself and feeds
+    /// each event to [`crate::Gallery::handle`], so auth and media answers share one pump.
     pub fn drain(&mut self) -> Vec<GalleryEvent> {
         let mut out = Vec::new();
-        if let EngineState::Running(engine) = &self.engine {
-            out.extend(engine.drain_events().into_iter().map(GalleryEvent::Engine));
-        }
         if let ExecutorSlot::Started(pool) = &self.executor {
             out.extend(pool.drain().into_iter().map(GalleryEvent::Decoded));
         }
@@ -246,8 +242,8 @@ impl Services {
 
     fn send(&self, command: Command) -> Result<(), String> {
         match &self.engine {
-            EngineState::Running(engine) => engine.send(command).map_err(|e| e.to_string()),
-            EngineState::Off | EngineState::Unavailable => Err("the engine is not running".into()),
+            EngineState::Linked(engine) => engine.send(command).map_err(|e| e.to_string()),
+            EngineState::Off => Err("the engine is not running".into()),
         }
     }
 }
@@ -282,7 +278,7 @@ mod tests {
             .services
             .set_executor_factory(|_| Err::<DecodePool, _>(std::io::Error::other("thread limit reached")));
         let waker: Waker = Arc::new(|| {});
-        let events = gallery.services.start(gallery.model.source(), &waker);
+        let events = gallery.services.start(&waker);
         for event in events {
             gallery.handle(event, None);
         }
@@ -324,12 +320,12 @@ mod tests {
         }
         let waker: Waker = Arc::new(|| {});
         // Fixture source keeps the engine out of the picture; only the executor slot matters.
-        let events = services.start(Source::Fixture, &waker);
+        let events = services.start(&waker);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(events.iter().any(|e| matches!(e, GalleryEvent::DecoderUnavailable(_))));
         assert!(matches!(services.executor, ExecutorSlot::Custom(_)));
 
-        let events = services.start(Source::Fixture, &waker);
+        let events = services.start(&waker);
         assert_eq!(
             calls.load(Ordering::SeqCst),
             2,
@@ -345,7 +341,7 @@ mod tests {
         let mut services = Services::new();
         services.set_executor_factory(|wake| Ok(ManualDecodePool::new(DECODE_QUEUE, wake)));
         let waker: Waker = Arc::new(|| {});
-        for event in services.start(Source::Fixture, &waker) {
+        for event in services.start(&waker) {
             let _ = event;
         }
         services.set_executor_factory(|wake| Ok(ManualDecodePool::new(DECODE_QUEUE, wake)));

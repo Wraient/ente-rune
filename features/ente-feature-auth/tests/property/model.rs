@@ -25,6 +25,7 @@ pub fn retryable(kind: AuthErrorKind) -> bool {
         | AuthErrorKind::Transient => true,
         AuthErrorKind::TotpRateLimited
         | AuthErrorKind::SessionExpired
+        | AuthErrorKind::Unsupported
         | AuthErrorKind::SaveFailed
         | AuthErrorKind::EngineFatal => false,
     }

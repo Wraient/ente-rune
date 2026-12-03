@@ -5,6 +5,43 @@ evidence on a PR; don't re-raise it as a finding. To challenge one, show new evi
 finding that repeats an entry here is answered with a link to it. Authors add an entry whenever they
 rebut a finding with evidence, so the next push doesn't get the same finding again.
 
+## Login wiring slice 1 (S3 PR-3, part of #28)
+
+- **Boot owns only the engine lifetime.** `BootState` is `Starting/FirstFrame/Launching/
+  Resuming/Ready/Failed/Unavailable/Fixture`; `SignedOut`/`SignedIn` stay in the auth
+  machine, and the root tree is derived from `AuthState::SignedIn`. A second signed-in
+  flag in the shell would be the duplicate-state bug the design forbids
+  (`docs/design/auth.md` §2.2).
+- **One engine, split handle.** `Engine` keeps the worker; `EngineHandle` is the
+  cloneable command/event side. The shell owns the engine so boot can precede the
+  gallery; the gallery no longer creates a profile in `setup`, so scene/headless runs
+  and `--fixture` never touch one. `apps/desktop` keeps its private test target.
+- **A refused or unsupported request is a terminal answer.** A full command queue, a
+  stale/busy admission, recovery/2FA-recovery and tagged passkey commands settle the
+  attempt as `EngineError` (`Transient`/`SessionExpired`/`Unsupported`), never by
+  leaving `Busy` or resend `Sending` pending. `Unsupported` is intentionally
+  non-retryable: the screen offers `Back`/`Start over`, not a retry that can never
+  succeed in this slice (`docs/design/auth.md` §3.4).
+- **Fixture-mode submits also settle.** Scene/headless apps have no engine, so a submit
+  in that mode receives one terminal `Transient` refusal. The affected screen tests now
+  assert `Failed` instead of the old forever-`Busy`; the alternative (leave the effect
+  queued with no producer) is exactly #44's stuck-Busy bug.
+- **Secrets move at queue time.** The view owns the buffers; `run_effects` moves a
+  password out of the secure `TextEdit` or a code out of `Secret` into the zeroizing
+  `AuthCommand`, then `ClearSecrets` wipes the empty buffer. The app shell only sends a
+  command already carrying its secret; no secret enters `AuthEvent`, `AuthState`,
+  `AuthEffect` or Debug output.
+- **Idle keeps the calendar's next midnight wake.** The wiring tests assert no per-frame
+  work and no auth/resend timer after sign-in; a single ~24 h calendar wake is the
+  existing day-label contract, not idle churn (`docs/design/auth.md` §2.2).
+- **The wiring mock's sync 404 is not a parity claim.** End-to-end tests serve only the
+  accounts routes; the first sync fails visibly. Sync itself is covered by its own
+  fixtures, and the orchestrator's real-account smoke run is the live check.
+- **Tagged logout and tombstone-side reporting remain #28.** This slice sends the legacy
+  untagged `Command::Logout` from `SendLogout`; `SigningOutInProgress` is still settled
+  by `AuthChanged(SignedOut|SignOutFailed)`, as before. Do not re-raise the #28 comment
+  as a slice-1 finding.
+
 ## The publish point is the only replica-owner writer (#47)
 
 CodeRabbit review 6166169048 flagged that every login ran a second owner/cache pass and waited for

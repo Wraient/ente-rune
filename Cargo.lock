@@ -1376,11 +1376,19 @@ dependencies = [
 name = "ente-desktop"
 version = "0.1.0"
 dependencies = [
+ "ente-accounts",
+ "ente-core",
  "ente-feature-auth",
  "ente-feature-gallery",
+ "ente-sync",
  "ente-ui",
  "jiff",
+ "keyring",
+ "log",
  "rune",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

@@ -109,14 +109,7 @@ fn newer_generation_cancel_still_fences_stale_answers_when_queue_is_full() {
         token: 70,
         jpeg: vec![1],
     });
-    let engine = Engine {
-        commands,
-        events,
-        generation: Arc::new(AtomicU64::new(1)),
-        worker_generation: 1,
-        stop: None,
-        thread: None,
-    };
+    let engine = Engine::fixture(commands, events, Arc::new(AtomicU64::new(1)), 1);
     engine
         .send(Command::Sync)
         .expect("first command fills capacity-1 queue");
@@ -129,7 +122,7 @@ fn newer_generation_cancel_still_fences_stale_answers_when_queue_is_full() {
             .is_err(),
         "queue is full"
     );
-    assert_eq!(engine.generation.load(Ordering::Acquire), 2);
+    assert_eq!(engine.core().generation.load(Ordering::Acquire), 2);
     assert!(
         engine.drain_events().is_empty(),
         "stale gen-1 answer must be dropped even when the newer-generation CancelThumbnails hit a full queue"
@@ -149,14 +142,7 @@ fn failed_same_generation_cancel_preserves_current_generation() {
         token: 70,
         jpeg: vec![1],
     });
-    let engine = Engine {
-        commands,
-        events,
-        generation: Arc::new(AtomicU64::new(1)),
-        worker_generation: 1,
-        stop: None,
-        thread: None,
-    };
+    let engine = Engine::fixture(commands, events, Arc::new(AtomicU64::new(1)), 1);
     engine
         .send(Command::Sync)
         .expect("first command fills capacity-1 queue");
@@ -169,7 +155,7 @@ fn failed_same_generation_cancel_preserves_current_generation() {
             .is_err(),
         "queue is full"
     );
-    assert_eq!(engine.generation.load(Ordering::Acquire), 1);
+    assert_eq!(engine.core().generation.load(Ordering::Acquire), 1);
     let drained = engine.drain_events();
     assert!(
         matches!(
@@ -194,18 +180,11 @@ fn drain_events_reads_generation_while_holding_event_queue_lock() {
         token: 10,
         jpeg: vec![1],
     });
-    let engine = Engine {
-        commands,
-        events,
-        generation: Arc::new(AtomicU64::new(1)),
-        worker_generation: 1,
-        stop: None,
-        thread: None,
-    };
+    let engine = Engine::fixture(commands, events, Arc::new(AtomicU64::new(1)), 1);
     let drained = engine.drain_events_with(|| {
         // Concurrent publish of generation 2 right as drain_events acquires the queue lock.
-        engine.generation.fetch_max(2, Ordering::AcqRel);
-        engine.events.push(Event::ThumbnailReady {
+        engine.core().generation.fetch_max(2, Ordering::AcqRel);
+        engine.core().events.push(Event::ThumbnailReady {
             id: 2,
             generation: 2,
             token: 20,
@@ -235,14 +214,7 @@ fn failed_request_thumbnails_send_preserves_current_generation() {
         token: 70,
         jpeg: vec![1],
     });
-    let engine = Engine {
-        commands,
-        events,
-        generation: Arc::new(AtomicU64::new(1)),
-        worker_generation: 1,
-        stop: None,
-        thread: None,
-    };
+    let engine = Engine::fixture(commands, events, Arc::new(AtomicU64::new(1)), 1);
     engine
         .send(Command::Sync)
         .expect("first command fills capacity-1 queue");
@@ -256,7 +228,7 @@ fn failed_request_thumbnails_send_preserves_current_generation() {
             .is_err(),
         "queue is full"
     );
-    assert_eq!(engine.generation.load(Ordering::Acquire), 1);
+    assert_eq!(engine.core().generation.load(Ordering::Acquire), 1);
     let drained = engine.drain_events();
     assert!(
         matches!(
@@ -279,14 +251,7 @@ fn auth_answers_are_protected_bounded_and_filtered_by_worker_generation() {
         drained: Arc::new(Notify::new()),
     };
     let (commands, mut receiver) = mpsc::channel(32);
-    let engine = Engine {
-        commands,
-        events: events.clone(),
-        generation: Arc::new(AtomicU64::new(0)),
-        worker_generation: 7,
-        stop: None,
-        thread: None,
-    };
+    let engine = Engine::fixture(commands, events.clone(), Arc::new(AtomicU64::new(0)), 7);
     for attempt in 1..=16 {
         events.push(Event::AuthResult {
             ticket: AuthTicket { generation: 7, attempt },
@@ -345,14 +310,7 @@ fn auth_answers_are_protected_bounded_and_filtered_by_worker_generation() {
 #[test]
 fn oversized_auth_allocations_are_rejected_before_enqueue() {
     let (commands, mut rx) = mpsc::channel(32);
-    let engine = Engine {
-        commands,
-        events: test_events(),
-        generation: Arc::new(AtomicU64::new(0)),
-        worker_generation: 1,
-        stop: None,
-        thread: None,
-    };
+    let engine = Engine::fixture(commands, test_events(), Arc::new(AtomicU64::new(0)), 1);
     let large = || zeroize::Zeroizing::new("x".repeat(MAX_AUTH_PAYLOAD_BYTES + 1));
     for command in [
         AuthCommand::LoginStart {

@@ -287,6 +287,29 @@ impl FormSnapshot {
             Self::SecondFactor(opts) | Self::PasskeyWaiting { prior: opts, .. } => &opts.email,
         }
     }
+
+    /// The flow this snapshot belongs to, for engine answers that must rebuild their
+    /// `SecondFactorOptions` (`Email`/`Password` predate a purpose, so they are login).
+    #[must_use]
+    pub fn purpose(&self) -> FlowPurpose {
+        match self {
+            Self::Email(_) | Self::Password { .. } => FlowPurpose::Login,
+            Self::EmailCode { purpose, .. } => *purpose,
+            Self::SecondFactor(opts) | Self::PasskeyWaiting { prior: opts, .. } => opts.purpose,
+            Self::Recovery { kind, origin, .. } => match kind {
+                RecoveryKind::Account => FlowPurpose::AccountRecovery,
+                // reason: two-factor recovery restores a login session; a password challenge
+                // continues only from the login-purpose origins, and the machine's own
+                // `snapshot_is_login` fails the rest closed.
+                RecoveryKind::TwoFactor(_) => match origin {
+                    RecoveryOrigin::Email(_) | RecoveryOrigin::Password { .. } => FlowPurpose::Login,
+                    RecoveryOrigin::SecondFactor(opts) | RecoveryOrigin::PasskeyWaiting { prior: opts, .. } => {
+                        opts.purpose
+                    }
+                },
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

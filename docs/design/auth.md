@@ -1,6 +1,7 @@
 # S3 auth flow design: login / sign-out UI
 
-Status: design (not implemented). Owner: `features/ente-feature-auth` (new).
+Status: machine, first-factor screens and login wiring implemented; second-factor,
+passkey, recovery and sign-out screens pending. Owner: `features/ente-feature-auth`.
 Reference rev: ente `82415ed` (`82415edd33928745d9b0ac1b2eccbe6755d7ee7d`,
 matching `vendor/ente/VENDOR.md`), verified directly against the official
 `web/`, `desktop/`, and `rust/` sources.
@@ -205,6 +206,53 @@ Deliberate UI additions over `LoginFlow`: `Booting` (anti-flash resume), `Email`
 with validation, `EmailCode` 3s resend phase, `RecoveryHelp` ("No recovery key?"
 dialog), `SigningOutConfirm` / `SigningOutInProgress` / `SignOutFailed`, and monotonic
 `Attempt` correlation (review-checklist 8).
+
+### 2.2 App wiring (slice 1: login end to end)
+
+Landed in `apps/desktop` with small `ente-sync` and feature additions; recovery, 2FA
+recovery, passkey UI and tagged logout remain later slices.
+
+- **Boot (`apps/desktop/src/boot.rs`).** `BootState::{Starting, FirstFrame, Launching,
+  Resuming(Engine), Ready(Engine), Failed(Engine), Unavailable, Fixture}` and a total
+  `step(&mut BootState, BootEvent) -> Vec<BootEffect>`. The first frame draws the auth
+  splash; the *next* poll spawns a named worker that calls `Engine::start`, so neither
+  the profile lock nor the runtime starts in `init`, `setup` or a view/input callback. A
+  failed start is terminal in the auth machine (`BootFailed`), and `RestartEngine` joins
+  the dead handle on the same worker before a replacement takes the profile lock.
+  `SignedOut`/`SignedIn` are not duplicated: the auth machine owns them, and
+  `State::root()` derives the gallery-vs-auth tree from `AuthState::SignedIn`.
+- **One engine, split handle (`crates/ente-sync`).** `Engine` owns the worker; the
+  cloneable `EngineHandle` exposes `send`, `drain_events` and `worker_generation`. The
+  shell owns the `Engine` and links its handle into the gallery once, so auth and media
+  share one runtime and one event queue. The gallery no longer opens a profile itself;
+  scene/headless galleries stay `EngineState::Off`.
+- **Effects (`features/ente-feature-auth/src/effects.rs`, `request.rs`).** Input
+  callbacks never touch the engine. `run_effects` moves each consumed secret out of its
+  zeroizing buffer (password from the secure `TextEdit`, OTP from `Secret`) into the
+  zeroizing `AuthCommand`, then queues an `AuthRequest`; the following `ClearSecrets`
+  wipes the now-empty buffer. The app drains the queue each poll and sends
+  `Command::Auth` with `AuthTicket { generation: engine.worker_generation(), attempt }`
+  and an absolute 45-second deadline (the passkey poll uses its own 45-second constant),
+  `RetireAuth`, or the legacy untagged `Command::Logout`. A refused enqueue is answered
+  as the attempt's terminal retryable error.
+- **Answers (`apps/desktop/src/auth_link.rs`).** `AuthResult { ticket, outcome }` maps to
+  the feature's attempt-carrying events; a `Challenge` rebuilds its email/purpose from the
+  waiting form. `Retryable` (including deadline expiry) is a retryable `Transient`;
+  `Unsupported` is the terminal, non-retryable `AuthErrorKind::Unsupported`; `Refused`
+  settles the attempt (`Superseded` is restart-only `SessionExpired`). Untagged
+  `AuthChanged`/`SessionStorage` map to the existing lifecycle events; `Event::Error
+  { operation: Engine }` is `EngineFatal` (plus `BootEvent::WorkerLost`), and a resume
+  error fails closed into `Failed(Transient)`. One pump feeds the same event to the
+  gallery, which ignores auth answers.
+- **Timer and idle.** The 3-second resend cooldown is one one-shot wake correlated by
+  its arming attempt; it disarms on every exit. After sign-in and a quiet sync the app
+  requests no frames; the only remaining wake is the calendar's next local midnight.
+- **Out of scope here (visible, never stuck).** `SendStartAccountRecovery`,
+  `SendStartTwoFactorRecovery`, `SendRecovery` and the tagged passkey deep link are
+  queued like every other command; the execution slice answers `Unsupported`, which
+  lands in `Failed(Unsupported)` from `Busy` or from resend `Sending`. Passkey/recovery
+  screens remain placeholders with a Back action. Logout uses the existing untagged
+  `Command::Logout`; tagged logout and tombstone-side reporting remain under #28.
 
 ## 3. UI state machine (normative)
 
@@ -617,7 +665,8 @@ copy, `is_retryable()`):
 | `Http` transport (`:8`) | `"Couldn't connect. Check your connection and try again."` | yes | `Failed` → `return_to` |
 | `MissingKeyAttributes`, `InvalidKeyAttributes`, `Protocol`, `Decode`, `Serialization`, `Crypto`, `Srp`, `MissingField`, `InvalidInput`, `SessionIdsUnsupported`, unexpected API status | `"Something went wrong, please try again"` (detail logged without secrets) | yes | `Failed` → `return_to` (user may `Retry` or `Restart`) |
 | Save session failure (`runner.rs:341-344`) | `"Could not save the session. Nothing was kept; please try again."` | no (restart-only) | `Failed` → `Email(empty)` |
-| Fatal engine failure (the worker exited — vault/replica open at boot via `Vault::new` `?` at `runner.rs:80-84`, `Store::open` `?` at `runner.rs:143-144`, `resume()` `?` at `runner.rs:93`, or any later `runner.command(command).await?` at `runner.rs:124` — reported as `Event::Error { operation: Engine }` before the thread ends at `lib.rs:337-356`) | `"The background engine isn't running. Restart the app to try again."` | no (terminal: restart-only) | `BootFailed` from any state (only `Restart` → `Booting` + `RestartEngine`) |
+| `AuthOutcome::Unsupported` (recovery, 2FA recovery and tagged passkey commands in this slice; #28) | `"This sign-in option isn't available yet. Try signing in another way."` | no (terminal) | `Failed` over the form (`Back` starts over) |
+| Fatal engine failure (the worker exited — vault/replica open at boot via `Vault::new` `?` at `runner.rs:80-84`, `Store::open` `?` at `runner.rs:143-144`, `resume()` `?` at `runner.rs:93`, or any later `runner.command(command).await?` at `runner.rs:124` — reported as `Event::Error { operation: Engine }` before the thread ends at `lib.rs:337-356`) | `"The background engine isn't running. Try again to restart it."` | no (terminal: restart-only) | `BootFailed` from any state (only `Restart` → `Booting` + `RestartEngine`) |
 
 Rate-limit (`TotpRateLimited`) and expiry (`SrpSessionExpired`,
 `SecondFactorSessionExpired`, `SessionInvalid`) errors end the flow server-side, so
@@ -819,6 +868,13 @@ shapes changed, so `ente-feature-gallery` keeps compiling.
 3. **PR-3: Views + scenes + wiring (`features/ente-feature-auth`, `crates/ente-ui`, `apps/desktop`)**:
    - §4 screens, light+dark tokens, `Zeroizing` form buffers + `ClearSecrets` plumbing,
      3s resend timer + `OpenBrowser` runner, sign-out confirm + progress + failed dialogs.
+   - **Slice 1 status (this PR):** email → code → password → gallery is wired through the
+     real app runtime and engine (§2.2); boot/resume, tagged effects and answers, the
+     resend timer, terminal `Unsupported` and `BootFailed` screens are covered by
+     loopback-mock end-to-end tests and `auth-boot-failed`/`auth-unsupported` scenes.
+     Second-factor/passkey/recovery screens and sign-out dialogs remain placeholders; the
+     tagged logout/tombstone work stays under #28. The slice was cut from the planned
+     PR-3 as described in the PR body's landing order.
    - Verify: every §4 `--scene` snapped light+dark, eyeballed against `01-login-password*.webp`;
      `scripts/guardrails.sh`; real-account resume check (`<= 1` password login).
 4. **PR-4 (only if PR-3 overflows): Passkey deep-link return**:

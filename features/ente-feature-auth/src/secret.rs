@@ -34,6 +34,13 @@ impl Secret {
         *self = Self::new(secret);
     }
 
+    /// Move the buffer into an engine command, leaving it empty. The old allocation keeps
+    /// zeroizing on drop with its new owner, so no copy stays behind in the view.
+    #[must_use]
+    pub fn take(&mut self) -> Zeroizing<String> {
+        std::mem::replace(&mut self.0, Zeroizing::new(String::new()))
+    }
+
     /// Zeroize and empty the buffer. Dropping does the same.
     pub fn clear(&mut self) {
         self.set(String::new());

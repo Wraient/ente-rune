@@ -11,7 +11,7 @@ use ente_ui::tokens::auth::{AuthPalette, space as aspace, type_ as atype};
 use rune::{Align, Color, El, Key, KeyEvent, Tx, col, el, icon, row, text, text_input};
 
 use crate::error::AuthError;
-use crate::machine::{AuthEffect, AuthEvent, AuthState, EmailValidity, Field, FormSnapshot, ResendPhase};
+use crate::machine::{AuthEvent, AuthState, EmailValidity, FormSnapshot, ResendPhase};
 use crate::password_screen::password_screen;
 use crate::view::{CODE_LEN, CodeValidity, LoginView, ServerError};
 use crate::widgets::{error_message, header, primary_button, spinner, subtitle_with_email, text_link};
@@ -56,8 +56,9 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
         AuthState::Password { email } => password_screen(v, ap, lens_mut, email, FormMode::Live),
         AuthState::Busy { return_to, .. } => busy_screen(v, ap, lens_mut, return_to),
         AuthState::Failed { error, return_to } => failed_screen(v, ap, lens_mut, error, return_to),
-        // reason: second-factor, passkey, recovery, help, sign-out and fatal states
-        // render here only as placeholders until their PRs land.
+        AuthState::BootFailed { error } => boot_failed_screen(ap, lens_mut, error),
+        // reason: second-factor, passkey, recovery, help and sign-out screens land in a
+        // later PR; their placeholders keep a way back so none is a dead end.
         AuthState::Booting
         | AuthState::SecondFactor(_)
         | AuthState::PasskeyWaiting { .. }
@@ -66,8 +67,7 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
         | AuthState::SignedIn(_)
         | AuthState::SigningOutConfirm(_)
         | AuthState::SigningOutInProgress
-        | AuthState::SignOutFailed
-        | AuthState::BootFailed { .. } => placeholder(ap, v.auth()),
+        | AuthState::SignOutFailed => placeholder(ap, v.auth(), lens_mut),
     };
     // `Esc` triggers `Back` from anywhere on the card, even inside the email field
     // (`docs/design/auth.md` §4). The preview runs before text editing; repeats are
@@ -101,7 +101,7 @@ pub fn esc_unfocused(view: &mut LoginView, key: &KeyEvent, tx: &mut Tx) -> bool 
     if key.key == Key::Escape && !tx.key_repeat() {
         let back = view.back_event();
         let pending = view.dispatch_all(vec![back]);
-        run_effects(view, pending, tx);
+        crate::effects::run_effects(view, pending, tx);
         return true;
     }
     false
@@ -123,48 +123,11 @@ fn esc_to_back<S: 'static>(
 
 /// Dispatch `events` through the view and execute the returned effects in order:
 /// `ClearSecrets` empties the buffers only after any earlier secret-consuming send
-/// has read them (the wiring PR reads the buffers for each send it executes),
-/// `Focus` moves keyboard focus. Engine effects have no engine yet.
+/// has read them, `Focus` moves keyboard focus, and engine-bound effects are queued
+/// for the app shell.
 pub(crate) fn run<S: 'static>(s: &mut S, lens_mut: fn(&mut S) -> &mut LoginView, events: Vec<AuthEvent>, tx: &mut Tx) {
     let pending = lens_mut(s).dispatch_all(events);
-    run_effects(lens_mut(s), pending, tx);
-}
-
-/// Run shell effects returned by [`LoginView::dispatch`]: `Focus` moves keyboard
-/// focus; engine effects have no engine yet. Shared by the card preview and the
-/// app-level `Esc` fallback so both execute the same effects.
-fn run_effects(view: &mut LoginView, pending: Vec<AuthEffect>, tx: &mut Tx) {
-    for effect in pending {
-        match effect {
-            AuthEffect::ClearSecrets => view.clear_secrets(),
-            AuthEffect::Focus(field) => match field {
-                Field::Email => tx.focus(EMAIL_KEY, true),
-                Field::Code => tx.focus(code_key(view.code_focus_box()), true),
-                Field::Password => tx.focus(PASSWORD_KEY, true),
-                // reason: no recovery field exists until PR 3b.
-                Field::RecoveryKey => {}
-            },
-            // reason: engine commands, cooldown timers, browser opens and deep-link
-            // drops belong to the wiring PR; `Redraw` needs nothing.
-            AuthEffect::SendLoginStart { .. }
-            | AuthEffect::SendPassword { .. }
-            | AuthEffect::SendCode { .. }
-            | AuthEffect::SendResend { .. }
-            | AuthEffect::SendPollPasskey { .. }
-            | AuthEffect::RetirePasskeyPoll { .. }
-            | AuthEffect::SendPasskeyDeepLink { .. }
-            | AuthEffect::SendStartAccountRecovery { .. }
-            | AuthEffect::SendStartTwoFactorRecovery { .. }
-            | AuthEffect::SendRecovery { .. }
-            | AuthEffect::SendLogout
-            | AuthEffect::OpenBrowser { .. }
-            | AuthEffect::ArmResendCooldown { .. }
-            | AuthEffect::DisarmResendCooldown
-            | AuthEffect::RestartEngine
-            | AuthEffect::Redraw
-            | AuthEffect::DropDeepLink => {}
-        }
-    }
+    crate::effects::run_effects(lens_mut(s), pending, tx);
 }
 
 fn busy_screen<S: 'static>(
@@ -182,7 +145,7 @@ fn busy_screen<S: 'static>(
         // reason: second-factor, passkey and recovery screens land in PR 3b.
         // Their `Busy` has no form yet.
         FormSnapshot::SecondFactor(_) | FormSnapshot::PasskeyWaiting { .. } | FormSnapshot::Recovery { .. } => {
-            placeholder(ap, v.auth())
+            placeholder(ap, v.auth(), lens_mut)
         }
     }
 }
@@ -203,9 +166,31 @@ fn failed_screen<S: 'static>(
         FormSnapshot::Password { email } => password_screen(v, ap, lens_mut, email, mode),
         // reason: as above; a `Failed` over a future screen shows the placeholder.
         FormSnapshot::SecondFactor(_) | FormSnapshot::PasskeyWaiting { .. } | FormSnapshot::Recovery { .. } => {
-            placeholder(ap, v.auth())
+            placeholder(ap, v.auth(), lens_mut)
         }
     }
+}
+
+/// Fatal engine failure: the worker that owned every attempt exited, so no Retry can run.
+/// The only action re-launches the engine through `RestartEngine` (`docs/design/auth.md`
+/// §3.4); the shell then replays resume into `Booting`.
+fn boot_failed_screen<S: 'static>(ap: &AuthPalette, lens_mut: fn(&mut S) -> &mut LoginView, error: &AuthError) -> El {
+    col()
+        .key("auth-boot-failed")
+        .gap(aspace::FORM_GAP)
+        .child(header(
+            ap,
+            "Something went wrong",
+            text(error.message()).font(atype::SUBTITLE).color(ap.text_muted),
+        ))
+        .child(primary_button(
+            ap,
+            "auth-restart",
+            "Try again",
+            false,
+            false,
+            move |s: &mut S, tx: &mut Tx| run(s, lens_mut, vec![AuthEvent::Restart], tx),
+        ))
 }
 
 /// The page around the card (`AuthPageShell.tsx:204-262`): 40 px page padding below
@@ -358,15 +343,29 @@ fn splash(ap: &AuthPalette) -> El {
         .child(spinner(ap.primary))
 }
 
-/// Placeholder for states whose screens land in later PRs.
-fn placeholder(ap: &AuthPalette, auth: &AuthState) -> El {
-    let name = match auth {
-        AuthState::SecondFactor(_) => "two-factor",
-        AuthState::PasskeyWaiting { .. } => "passkey",
-        AuthState::Recovery { .. } | AuthState::RecoveryHelp { .. } => "recovery",
-        _ => "auth",
+/// Placeholder for states whose screens land in later PRs. Every one keeps a Back action,
+/// so a flow this slice cannot finish is never a dead end (`Back` from these states returns
+/// to email entry, `docs/design/auth.md` §3.1).
+fn placeholder<S: 'static>(ap: &AuthPalette, auth: &AuthState, lens_mut: fn(&mut S) -> &mut LoginView) -> El {
+    let (name, can_go_back) = match auth {
+        AuthState::SecondFactor(_) => ("two-factor", true),
+        AuthState::PasskeyWaiting { .. } => ("passkey", true),
+        AuthState::Recovery { .. } | AuthState::RecoveryHelp { .. } => ("recovery", true),
+        // reason: these render through their own screen functions; `placeholder` is only
+        // called for the states above, and the rest have no Back action of their own.
+        AuthState::Booting
+        | AuthState::Email(_)
+        | AuthState::EmailCode { .. }
+        | AuthState::Password { .. }
+        | AuthState::Busy { .. }
+        | AuthState::Failed { .. }
+        | AuthState::SignedIn(_)
+        | AuthState::SigningOutConfirm(_)
+        | AuthState::SigningOutInProgress
+        | AuthState::SignOutFailed
+        | AuthState::BootFailed { .. } => ("auth", false),
     };
-    col()
+    let mut body = col()
         .key("auth-placeholder")
         .w_full()
         .gap(8.0)
@@ -375,7 +374,18 @@ fn placeholder(ap: &AuthPalette, auth: &AuthState) -> El {
             text(format!("{name} screens land in a later PR"))
                 .font(atype::SUBTITLE)
                 .color(ap.text_muted),
-        )
+        );
+    if can_go_back {
+        body = body.child(text_link(
+            ap,
+            "auth-placeholder-back",
+            "Go back",
+            true,
+            false,
+            move |s: &mut S, tx: &mut Tx| run(s, lens_mut, vec![AuthEvent::Back], tx),
+        ));
+    }
+    body
 }
 
 /// The primary button's press: the screen's submit events through the view.
