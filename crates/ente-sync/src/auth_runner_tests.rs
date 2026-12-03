@@ -565,7 +565,7 @@ async fn owner_and_cache_exist_before_start_sync() -> Result<()> {
 }
 
 #[tokio::test]
-async fn post_save_panic_still_records_the_replica_owner() -> Result<()> {
+async fn after_hook_panic_still_records_the_replica_owner() -> Result<()> {
     // The after hook panics once the fence is `Committed`, before publication
     // writes the owner, so `auth_finished` must record it before publishing
     // `SignedIn`, or every cache write fails until the next start.
@@ -594,7 +594,7 @@ async fn post_save_panic_still_records_the_replica_owner() -> Result<()> {
 }
 
 #[tokio::test]
-async fn post_save_cache_error_with_panicking_waker_still_commits_signed_in() -> Result<()> {
+async fn owner_pass_error_with_panicking_waker_still_publishes_signed_in() -> Result<()> {
     // Drives the real `AuthEnv::save` through the supervisor: the cache directory
     // becomes a file after the vault save, so the runner's owner-cache pass fails
     // and reports an `Error`. The host waker panics on that report; the credential
@@ -645,7 +645,7 @@ async fn post_save_cache_error_with_panicking_waker_still_commits_signed_in() ->
 }
 
 #[tokio::test]
-async fn post_save_panic_after_real_commit_still_signs_in() -> Result<()> {
+async fn after_hook_panic_keeps_committed_signed_in() -> Result<()> {
     // The save is already durable when the after hook panics. The fence must
     // keep the committed `SignedIn` answer; a `JoinError` from the blocking worker
     // must not turn it into `Retryable` while the vault holds a working credential.
@@ -682,9 +682,8 @@ async fn post_save_panic_after_real_commit_still_signs_in() -> Result<()> {
     );
     assert_eq!(runner.vault.load()?.unwrap().user_id, 9);
     assert!(runner.auth_job.is_none());
-    // The panicking worker never wrote the owner or the cache dir; publication
-    // must still leave the session usable.
-    assert!(runner.cache_of(9)?.is_dir());
+    // The owner/cache repair after the same panic is pinned separately by
+    // `after_hook_panic_still_records_the_replica_owner`.
     Ok(())
 }
 
@@ -729,6 +728,9 @@ async fn resume_retires_inflight_work_before_untagged_signin() -> Result<()> {
         .expect("runner tore down after resume");
     Ok(())
 }
+
+#[path = "auth_owner_tests.rs"]
+mod owner_tests;
 
 #[path = "auth_boundary_tests.rs"]
 mod boundary;

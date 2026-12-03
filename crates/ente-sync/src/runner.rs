@@ -82,6 +82,7 @@ pub(crate) struct Runner {
     sync: JoinSet<()>,
     sync_attempts: HashMap<task::Id, u64>,
     gate: media::CacheGate,
+    /// A publish-before-owner reorder has no external symptom yet, so tests probe here.
     #[cfg(test)]
     owner_probe: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
 }
@@ -455,31 +456,31 @@ impl Runner {
             Answer::SignedIn(client, storage) => {
                 let user_id = client.user_id;
                 self.flow = FlowState::Empty;
-                // The only writer of the replica owner and owner cache after a save:
-                // `save` wiped the replica, nothing else runs before this pass, and sync
-                // starts only after `apply` below. A worker panic after the save therefore
-                // cannot publish a session whose cache writes all fail. Runs on the
-                // blocking pool (it writes SQLite and the cache), and is not
-                // `claim_replica`: the just-wiped owner is `None`, which that helper would
-                // treat as foreign and clear/compact (VACUUM) again on every login. On
-                // failure report and still publish: the credential is saved; the next
-                // start wipes the ownerless replica and resyncs.
+                // The only writer of the replica owner and owner cache after a save: `save`
+                // wiped the replica, nothing else runs before this pass, and sync starts only
+                // after `apply` below. Runs on the blocking pool, not `claim_replica` (the
+                // just-wiped owner `None` is foreign to it, so it would clear and compact again
+                // every login). A worker panic after the save must not publish a session whose
+                // cache writes all fail; report and publish; the next start claims the replica.
                 let owner = replica_owner(&self.config.endpoint, user_id);
-                let recorded = {
-                    let store = self.store.clone();
-                    let cache = self.config.cache_dir.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        lock(&store).set_owner(&owner)?;
-                        enter_owner_cache(&cache, &owner)
-                    })
-                    .await
-                    {
-                        Ok(recorded) => recorded,
-                        Err(e) => Err(anyhow::anyhow!("replica owner task failed: {e}")),
+                let store = self.store.clone();
+                let cache = self.config.cache_dir.clone();
+                match tokio::task::spawn_blocking(move || {
+                    let owner_result = lock(&store).set_owner(&owner).map_err(anyhow::Error::from);
+                    let cache_result = enter_owner_cache(&cache, &owner).map(|_| ());
+                    (owner_result, cache_result)
+                })
+                .await
+                {
+                    Ok((owner_result, cache_result)) => {
+                        for e in [owner_result, cache_result].into_iter().filter_map(Result::err) {
+                            self.events.error(Operation::RecordReplicaOwner, e);
+                        }
                     }
-                };
-                if let Err(e) = recorded {
-                    self.events.error(Operation::RecordReplicaOwner, e);
+                    Err(e) => self.events.error(
+                        Operation::RecordReplicaOwner,
+                        anyhow::anyhow!("replica owner task failed: {e}"),
+                    ),
                 }
                 self.apply(EngineEvent::SignedIn(client)).await;
                 self.events.push(Event::AuthResult {
@@ -510,9 +511,7 @@ impl Runner {
 
     async fn apply(&mut self, event: EngineEvent<Arc<Client>>) {
         #[cfg(test)]
-        if matches!(&event, EngineEvent::SignedIn(_))
-            && let Some(probe) = &self.owner_probe
-        {
+        if let (EngineEvent::SignedIn(_), Some(probe)) = (&event, &self.owner_probe) {
             probe("publish");
         }
         let effects = self.scheduler.step(event);

@@ -10,7 +10,7 @@ rebut a finding with evidence, so the next push doesn't get the same finding aga
 CodeRabbit review 6166169048 flagged that every login ran a second owner/cache pass and waited for
 it. Resolved by deleting the worker's post-save bookkeeping and the fence completion latch: `save`
 wipes the replica, and `Runner::auth_finished` (the publish point, before `StartSync`) is the only
-writer of the replica owner and owner cache. No change pending.
+writer of the replica owner and owner cache. No further change.
 
 ## The login owner pass waits at the publish point (#47)
 
