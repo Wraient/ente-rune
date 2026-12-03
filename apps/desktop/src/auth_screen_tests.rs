@@ -223,8 +223,8 @@ fn typing_a_password_clears_required() {
 
 #[test]
 fn pasting_into_the_password_field_inserts_it() {
-    // Cmd/Ctrl+V reaches the focused password field through the card root's
-    // `on_paste`; the buffer holds the pasted text for the next send.
+    // Cmd/Ctrl+V reaches the focused secure field natively; the card root's
+    // `on_paste` only serves the OTP boxes, so the paste lands exactly once.
     let mut rt = headless_scene_rt("auth-password");
     let (x, y) = rt.find("auth-password").expect("password field");
     rt.pointer_down(x, y);
@@ -233,7 +233,74 @@ fn pasting_into_the_password_field_inserts_it() {
     rt.paste("hunter2-hunter2");
     rt.frame(2.0 / 60.0);
     rt.frame(3.0 / 60.0);
-    assert_eq!(rt.state.auth.password().expose(), "hunter2-hunter2");
+    assert_eq!(rt.state.auth.password_edit().text, "hunter2-hunter2");
+}
+
+/// Pasting through the secure field keeps word characters verbatim — including
+/// non-ASCII from a password manager — while single-line sanitization strips
+/// control characters, and the paste lands in the focused field, not the boxes.
+#[test]
+fn pasting_a_password_keeps_word_chars_and_strips_controls() {
+    let mut rt = headless_scene_rt("auth-password");
+    let (x, y) = rt.find("auth-password").expect("password field");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    rt.paste("pâss\twörd\n");
+    rt.frame(2.0 / 60.0);
+    rt.frame(3.0 / 60.0);
+    assert_eq!(rt.state.auth.password_edit().text, "pâsswörd");
+}
+
+/// `Enter` in the password field submits through the same chain as `Sign in`:
+/// empty arms `Required` without sending, non-empty sends.
+#[test]
+fn enter_in_the_password_field_submits() {
+    let mut rt = headless_scene_rt("auth-password");
+    let (x, y) = rt.find("auth-password").expect("password field");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(3.0 / 60.0);
+    rt.frame(4.0 / 60.0);
+    assert!(texts(&rt).iter().any(|t| t == "Required"), "{:?}", texts(&rt));
+    assert!(
+        matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::Password { .. }),
+        "empty Enter must not send: {:?}",
+        rt.state.auth.auth()
+    );
+
+    let mut rt = headless_scene_rt("auth-password");
+    rt.state.auth.set_password("hunter2");
+    let (x, y) = rt.find("auth-password").expect("password field");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(3.0 / 60.0);
+    rt.frame(4.0 / 60.0);
+    assert!(
+        matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::Busy { .. }),
+        "non-empty Enter must send: {:?}",
+        rt.state.auth.auth()
+    );
+}
+
+/// Clearing the password after an edit keeps the hint clear until the next
+/// submit: the buffer empties without re-arming `Required`.
+#[test]
+fn deleting_the_password_keeps_the_hint_clear() {
+    let mut rt = headless_scene_rt("auth-password");
+    press(&mut rt, "auth-primary");
+    assert!(texts(&rt).iter().any(|t| t == "Required"), "{:?}", texts(&rt));
+    type_text(&mut rt, "auth-password", "a");
+    assert!(!texts(&rt).iter().any(|t| t == "Required"), "{:?}", texts(&rt));
+    rt.key(KeyEvent::from(Key::Backspace));
+    rt.frame(3.0 / 60.0);
+    rt.frame(4.0 / 60.0);
+    assert!(rt.state.auth.password_edit().text.is_empty());
+    assert!(!texts(&rt).iter().any(|t| t == "Required"), "{:?}", texts(&rt));
 }
 
 #[test]
@@ -254,4 +321,214 @@ fn failed_password_change_email_reaches_email_entry() {
         ente_feature_auth::AuthState::Email(field) => assert_eq!(field.text, "user@example.com"),
         other => panic!("change-email must return to Email, got {other:?}"),
     }
+}
+
+/// The password never reaches the accessibility tree, hidden or shown: the
+/// secure field publishes no text, so `rt.elements()` cannot leak it onto the
+/// session bus (`Secure` in `rune/src/el/input.rs:343` omits a11y text).
+#[test]
+fn revealed_password_never_reaches_the_accessibility_tree() {
+    for scene in ["auth-password", "auth-password-shown"] {
+        let mut rt = headless_scene_rt(scene);
+        if scene == "auth-password" {
+            // The shared fixture starts empty; populate the hidden buffer here
+            // so this iteration can detect a disclosure (the fixture itself
+            // stays empty for the hint/paste/Enter tests).
+            rt.state.auth.set_password("hunter2-hunter2");
+            rt.frame(2.0 / 60.0);
+            rt.frame(3.0 / 60.0);
+        }
+        let visible = texts(&rt);
+        assert!(
+            !visible.iter().any(|t| t.contains("hunter2")),
+            "{scene} leaks the password to the a11y tree: {visible:?}"
+        );
+    }
+}
+
+/// The field is authored secure and takes secure keyboard focus: `El::secure`
+/// sets the a11y secure flag and Rune enables OS secure-keyboard mode while it
+/// holds focus (`rt.has_secure_focus`).
+#[test]
+fn password_field_is_secure_and_takes_secure_focus() {
+    let mut rt = headless_scene_rt("auth-password");
+    let info = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("auth-password"))
+        .expect("password field element");
+    assert!(rt.element_is_secure(&info.path), "field must be authored secure");
+    assert!(!rt.has_secure_focus(), "nothing focused yet");
+    let (x, y) = rt.find("auth-password").expect("password field");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    assert!(rt.has_secure_focus(), "focused password field must hold secure focus");
+}
+
+/// `Enter` on the focused eye toggle flips visibility instead of submitting:
+/// the toggle opts into `press_on_return`, pre-empting the `Sign in` default
+/// button (WAI-ARIA button pattern, matching the web toggle's `type="button"`).
+#[test]
+fn enter_on_the_focused_toggle_flips_it_without_submitting() {
+    let mut rt = headless_scene_rt("auth-password");
+    focus_toggle_via_tab(&mut rt);
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(3.0 / 60.0);
+    rt.frame(4.0 / 60.0);
+    assert_eq!(
+        rt.state.auth.shown(),
+        ente_feature_auth::PasswordShown::Shown,
+        "Enter must flip the focused toggle"
+    );
+    assert!(
+        matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::Password { .. }),
+        "Enter on the toggle must not submit: {:?}",
+        rt.state.auth.auth()
+    );
+}
+
+/// `Tab` reaches the eye toggle and `Space` flips it through the production
+/// key path.
+#[test]
+fn tab_reaches_the_toggle_and_space_flips_it() {
+    let mut rt = headless_scene_rt("auth-password");
+    focus_toggle_via_tab(&mut rt);
+    rt.key(KeyEvent::from(Key::Text(" ".into())));
+    rt.frame(3.0 / 60.0);
+    rt.frame(4.0 / 60.0);
+    assert_eq!(
+        rt.state.auth.shown(),
+        ente_feature_auth::PasswordShown::Shown,
+        "Space must flip the Tab-focused toggle"
+    );
+}
+
+/// Click the password field, then `Tab` to the eye toggle, asserting the
+/// toggle holds focus (ARIA `aria-pressed` target, `TextField.tsx:150`).
+fn focus_toggle_via_tab(rt: &mut rune::Runtime<State>) {
+    let (x, y) = rt.find("auth-password").expect("password field");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    rt.key(KeyEvent::from(Key::Tab));
+    rt.frame(3.0 / 60.0);
+    rt.frame(4.0 / 60.0);
+    let toggle = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("auth-password-toggle"))
+        .expect("toggle element");
+    assert!(toggle.focused, "Tab must reach the eye toggle");
+}
+
+/// A server error clears on the first keystroke like formik's `setFieldValue`
+/// (`VerifyMasterPasswordForm.tsx:50-76`); the machine stays `Failed` so a
+/// fix-and-resubmit still chains `Retry`.
+#[test]
+fn typing_clears_the_password_server_error() {
+    let mut rt = headless_scene_rt("auth-password-error");
+    assert!(
+        texts(&rt).iter().any(|t| t.contains("Incorrect password")),
+        "{:?}",
+        texts(&rt)
+    );
+    type_text(&mut rt, "auth-password", "x");
+    assert!(
+        !texts(&rt).iter().any(|t| t.contains("Incorrect password")),
+        "typing must clear the server error: {:?}",
+        texts(&rt)
+    );
+    assert!(
+        matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::Failed { .. }),
+        "clearing is view-only; the machine stays Failed: {:?}",
+        rt.state.auth.auth()
+    );
+}
+
+/// Same dismissal on the code screen (`VerifyEmailForm.tsx:26-57` clears
+/// `errors.code` on the next `setFieldValue`).
+#[test]
+fn typing_clears_the_code_server_error() {
+    let mut rt = headless_scene_rt("auth-code-error");
+    assert!(
+        texts(&rt).iter().any(|t| t.contains("Invalid verification code")),
+        "{:?}",
+        texts(&rt)
+    );
+    type_text(&mut rt, "auth-code-0", "1");
+    assert!(
+        !texts(&rt).iter().any(|t| t.contains("Invalid verification code")),
+        "typing must clear the server error: {:?}",
+        texts(&rt)
+    );
+    assert!(
+        matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::Failed { .. }),
+        "clearing is view-only; the machine stays Failed: {:?}",
+        rt.state.auth.auth()
+    );
+}
+
+/// Same dismissal on the email screen (`LoginForm.tsx` formik clears the
+/// field error on the next change).
+#[test]
+fn typing_clears_the_email_server_error() {
+    let mut rt = headless_scene_rt("auth-email-error");
+    assert!(
+        texts(&rt).iter().any(|t| t.contains("Email not registered")),
+        "{:?}",
+        texts(&rt)
+    );
+    type_text(&mut rt, "auth-email", "x");
+    assert!(
+        !texts(&rt).iter().any(|t| t.contains("Email not registered")),
+        "typing must clear the server error: {:?}",
+        texts(&rt)
+    );
+    assert!(
+        matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::Failed { .. }),
+        "clearing is view-only; the machine stays Failed: {:?}",
+        rt.state.auth.auth()
+    );
+}
+
+/// A 120-character password keeps the field on one line with the eye toggle
+/// inside the box: a single-line secure field scrolls sideways under its caret
+/// instead of wrapping or pushing the fixed 20 pt toggle out (`TextField.tsx`
+/// `FieldBox` keeps the toggle fixed while the input scrolls).
+#[test]
+fn long_password_keeps_the_toggle_inside_a_single_line_field() {
+    let mut rt = headless_scene_rt("auth-password");
+    rt.state.auth.set_password(&"x".repeat(120));
+    rt.frame(2.0 / 60.0);
+    rt.frame(3.0 / 60.0);
+    let ([bx, by, bw, bh], _) = rt.presented("auth-password-box").expect("field box presented");
+    let ([tx, ty, tw, th], _) = rt.presented("auth-password-toggle").expect("toggle presented");
+    assert!(
+        tx >= bx && tx + tw <= bx + bw && ty >= by && ty + th <= by + bh,
+        "toggle must stay inside the field box: box [{bx}, {by}, {bw}, {bh}], toggle [{tx}, {ty}, {tw}, {th}]"
+    );
+    let ([_, _, _, ih], _) = rt.presented("auth-password").expect("input presented");
+    assert!(
+        ih < bh,
+        "the input must stay a single line inside the {bh} pt box, not wrap: input h={ih}"
+    );
+    assert_eq!(rt.state.auth.password_edit().text.len(), 120);
+}
+
+/// The eye toggle is inert while busy: no focus, no press, no visibility
+/// flip (official `disabled`, `TextField.tsx:269-272`).
+#[test]
+fn toggle_stays_inert_while_busy() {
+    let mut rt = headless_scene_rt("auth-password-busy");
+    let (x, y) = rt.find("auth-password-toggle").expect("busy toggle");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    rt.frame(3.0 / 60.0);
+    assert_eq!(
+        rt.state.auth.shown(),
+        ente_feature_auth::PasswordShown::Hidden,
+        "pressing the busy toggle must not flip visibility"
+    );
 }

@@ -2,27 +2,28 @@
 //! (`docs/design/auth.md` §4).
 //!
 //! `LoginView` owns the [`AuthState`] plus the typed buffers the machine must never see:
-//! the OTP digits and the password live in [`Secret`]s (zeroizing, redacting, never
-//! `Debug`/`Clone`), while the email lives in a Rune `TextEdit` (the machine already
-//! holds email as a plain `String`). Input mapping is pure — key and click handlers
-//! return [`AuthEvent`]s — and [`LoginView::dispatch`] runs [`step`](crate::step) and
+//! the OTP digits live in a [`Secret`] (zeroizing, redacting, never `Debug`/`Clone`)
+//! and the password lives in a secure Rune [`TextEdit`], while the email lives in a
+//! plain `TextEdit` (the machine already holds email as a plain `String`). The secure
+//! field masks before layout, keeps its text out of the accessibility tree, skips the
+//! layout/raster caches, wipes its buffers and enables OS secure-keyboard mode
+//! (`El::secure`, `rune/src/el/input.rs:343`); its reveal toggle follows the
+//! view-owned [`PasswordShown`]. Input mapping is pure — OTP key handlers return
+//! [`AuthEvent`]s — and [`LoginView::dispatch`] runs [`step`](crate::step) and
 //! applies the view-owned effects (`ClearSecrets`, email resync), returning the rest
 //! for the wiring shell to execute (`Focus` now, engine commands in the wiring PR).
 //!
 //! View-owned modes are explicit: [`CodeValidity`], [`PasswordValidity`],
-//! [`PasswordShown`] and [`PasswordEntry`] are enums with total `step` transitions,
-//! never `bool` flags. `LoginView` itself implements neither `Debug` nor `Clone`, so
-//! the secrets it holds can never leak through either.
+//! [`PasswordShown`] and [`ServerError`] are enums with total `step` transitions,
+//! never `bool` flags. `LoginView` itself implements neither `Debug` nor `Clone`.
 
 use rune::{Key, KeyEvent, TextEdit};
-use zeroize::Zeroizing;
 
 use crate::machine::{
     AuthEffect, AuthEvent, AuthState, EmailField, EmailValidity, FormSnapshot, IdleResend, ResendPhase,
 };
 use crate::password::{
-    PasswordEntry, PasswordEntryEvent, PasswordShown, PasswordShownEvent, PasswordValidity, PasswordValidityEvent,
-    next_boundary, prev_boundary, step_entry, step_password_validity, step_shown,
+    PasswordShown, PasswordShownEvent, PasswordValidity, PasswordValidityEvent, step_password_validity, step_shown,
 };
 use crate::secret::Secret;
 
@@ -74,18 +75,49 @@ pub fn step_validity(hint: &mut CodeValidity, event: CodeValidityEvent) {
     }
 }
 
+/// Whether a machine `Failed` message still shows. The machine stays `Failed`
+/// until `Retry`/`Back`, but official formik clears the field error on the
+/// first keystroke (`VerifyMasterPasswordForm.tsx:50-76`,
+/// `VerifyEmailForm.tsx:26-57`, `LoginForm.tsx`): the view hides the stale
+/// copy on the next edit instead of showing it under fixed-up input. A
+/// fix-and-resubmit still chains `Retry` through
+/// [`LoginView::primary_events`], so hiding is display-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerError {
+    Fresh,
+    Dismissed,
+}
+
+/// [`ServerError`] transitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerErrorEvent {
+    /// The machine entered `Failed`.
+    Arrived,
+    /// The failed form's buffer was edited.
+    Edited,
+}
+
+/// Total transition for [`ServerError`]: arriving (re)shows a failure;
+/// any edit dismisses it until the next failure.
+pub fn step_server_error(visibility: &mut ServerError, event: ServerErrorEvent) {
+    match (*visibility, event) {
+        (ServerError::Fresh, ServerErrorEvent::Arrived) => {}
+        (ServerError::Fresh, ServerErrorEvent::Edited) => *visibility = ServerError::Dismissed,
+        (ServerError::Dismissed, ServerErrorEvent::Arrived) => *visibility = ServerError::Fresh,
+        (ServerError::Dismissed, ServerErrorEvent::Edited) => {}
+    }
+}
+
 /// The login screens' view state: machine state plus typed buffers and view-owned modes.
 pub struct LoginView {
     auth: AuthState,
     email: TextEdit,
     code: Secret,
     hint: CodeValidity,
-    password: Secret,
-    /// Byte index into the password; always a char boundary.
-    password_caret: usize,
+    password: TextEdit,
     shown: PasswordShown,
-    entry: PasswordEntry,
     password_hint: PasswordValidity,
+    server_error: ServerError,
 }
 
 impl LoginView {
@@ -97,11 +129,12 @@ impl LoginView {
             email: TextEdit::new(""),
             code: Secret::new(String::new()),
             hint: CodeValidity::Unchecked,
-            password: Secret::new(String::new()),
-            password_caret: 0,
+            password: TextEdit::new("").secure(),
             shown: PasswordShown::Hidden,
-            entry: PasswordEntry::Idle,
             password_hint: PasswordValidity::Unchecked,
+            // reason: a view built directly over `Failed` (scene fixture, test)
+            // must show its message; `dispatch` re-arms on every later arrival.
+            server_error: ServerError::Fresh,
         }
     }
 
@@ -125,6 +158,14 @@ impl LoginView {
 
     pub fn email_edit_mut(&mut self) -> &mut TextEdit {
         &mut self.email
+    }
+
+    /// Record a runtime edit to the email field: the server error dismisses
+    /// like formik's next-`setFieldValue` clear. Wired to the field's
+    /// `on_input_change`; local validity needs no hook (it diffs the `TextEdit`
+    /// against the machine text in [`email_validity`](Self::email_validity)).
+    pub fn email_changed(&mut self) {
+        step_server_error(&mut self.server_error, ServerErrorEvent::Edited);
     }
 
     /// Effective email validity for the screens. The `TextEdit` is the fresher
@@ -417,29 +458,23 @@ impl LoginView {
     /// secret-consuming send has read them (`docs/garden/decisions.md`). Emptying the
     /// buffers disarms both hints, and resets password visibility to hidden: a
     /// revealed password must never stay revealed for the next login.
+    /// `TextEdit::clear` wipes the buffer and preserves focus and secure mode.
     pub fn clear_secrets(&mut self) {
         self.code.clear();
         self.hint = CodeValidity::Unchecked;
         self.password.clear();
-        self.password_caret = 0;
         self.shown = PasswordShown::Hidden;
+        self.password.set_revealed(false);
         self.password_hint = PasswordValidity::Unchecked;
     }
 
-    /// Paste `text`: into the password at its caret while the password field holds
-    /// focus, else into the OTP boxes from box 0 while a code screen shows (Rune
+    /// Paste `text` into the OTP boxes from box 0 while a code screen shows (Rune
     /// routes command-paste to the tree root, which cannot see which box holds
     /// focus, so box 0 is the only focus-blind start that cannot append past the
-    /// end). Returns the submit events plus the OTP box to focus, if any; a
-    /// password paste never moves code focus.
+    /// end). Returns the submit events plus the OTP box to focus. The password
+    /// and email fields paste natively into the focused Rune field, so the root
+    /// never routes to them: a paste confined to the focused field stays there.
     pub fn paste(&mut self, text: &str) -> (Vec<AuthEvent>, Option<usize>) {
-        // reason: `entry == Editing` means the password field holds Rune focus
-        // (mirrored through `on_focus_change`); Cmd/Ctrl+V arrives at the card
-        // root, so the view routes it to the focused secret field here.
-        if self.entry == PasswordEntry::Editing {
-            self.insert_password(text);
-            return (Vec::new(), None);
-        }
         if !self.on_code_form() {
             return (Vec::new(), None);
         }
@@ -466,13 +501,12 @@ impl LoginView {
     }
 
     #[must_use]
-    pub fn password(&self) -> &Secret {
+    pub fn password_edit(&self) -> &TextEdit {
         &self.password
     }
 
-    #[must_use]
-    pub fn password_caret(&self) -> usize {
-        self.password_caret
+    pub fn password_edit_mut(&mut self) -> &mut TextEdit {
+        &mut self.password
     }
 
     #[must_use]
@@ -481,67 +515,37 @@ impl LoginView {
     }
 
     #[must_use]
-    pub fn entry(&self) -> PasswordEntry {
-        self.entry
-    }
-
-    #[must_use]
     pub fn password_hint(&self) -> PasswordValidity {
         self.password_hint
     }
 
-    /// Preset the password buffer (scene fixture). Fixtures never arm the hint.
+    #[must_use]
+    pub fn server_error(&self) -> ServerError {
+        self.server_error
+    }
+
+    /// Preset the password buffer (scene fixture). `replace_text` moves the caret
+    /// to the end, wipes the previous allocation and keeps secure mode; fixtures
+    /// never arm the hint, and app-side replacement fires no input hook.
     pub fn set_password(&mut self, password: &str) {
-        self.password.set(password.into());
-        self.password_caret = self.password.expose().len();
+        self.password.replace_text(password);
         self.password_hint = PasswordValidity::Unchecked;
     }
 
-    /// Flip password visibility through its machine.
+    /// Flip password visibility through its machine, keeping the secure model's
+    /// reveal toggle in sync with the view-owned enum the screens read.
     pub fn toggle_password(&mut self) {
         let _ = step_shown(&mut self.shown, PasswordShownEvent::Toggle);
+        self.password.set_revealed(self.shown == PasswordShown::Shown);
     }
 
-    /// Mirror the password field's Rune focus through its machine.
-    pub fn password_focus_event(&mut self, event: PasswordEntryEvent) {
-        let _ = step_entry(&mut self.entry, event);
-    }
-
-    /// One key on the password field: printable text inserts at the caret, editing
-    /// keys move or delete by char, `Enter` submits. `Enter` always emits (even when
-    /// empty) so the empty submit arms `Required`; the machine gates the network
-    /// send on `non_empty` (`docs/design/auth.md` §3.1).
-    pub fn password_key(&mut self, key: &KeyEvent) -> Vec<AuthEvent> {
-        match &key.key {
-            Key::Text(text) => self.insert_password(text),
-            Key::Backspace => self.delete_password_before(),
-            Key::Delete => self.delete_password_at(),
-            Key::Left => self.move_password_caret(-1),
-            Key::Right => self.move_password_caret(1),
-            Key::Home => self.password_caret = 0,
-            Key::End => self.password_caret = self.password.expose().len(),
-            Key::Enter => return self.submit_password_chain(),
-            Key::Command(_)
-            | Key::Up
-            | Key::Down
-            | Key::PageUp
-            | Key::PageDown
-            | Key::Insert
-            | Key::PrintScreen
-            | Key::ScrollLock
-            | Key::Pause
-            | Key::Tab
-            | Key::Escape
-            | Key::Function(_)
-            | Key::ContextMenu
-            | Key::Modifier { .. }
-            | Key::Media(_)
-            | Key::BrowserBack
-            | Key::BrowserForward => {}
-            // reason: `rune::Key` is `#[non_exhaustive]`; future keys must not type.
-            _ => {}
-        }
-        Vec::new()
+    /// Record a runtime edit to the password field: the empty hint revalidates
+    /// from scratch and the server error dismisses like formik's
+    /// next-`setFieldValue` clear. Wired to the field's `on_input_change`;
+    /// Rune owns the caret, selection and buffer, so there is no key hook here.
+    pub fn password_changed(&mut self) {
+        self.note_password_edited();
+        step_server_error(&mut self.server_error, ServerErrorEvent::Edited);
     }
 
     /// Run one machine transition and return the shell effects in order. Only `Redraw`
@@ -564,6 +568,7 @@ impl LoginView {
         // the discarded address.
         let reset = matches!(event, AuthEvent::Restart)
             || (matches!(event, AuthEvent::Back) && !matches!(&self.auth, AuthState::Email(_)));
+        let was_failed = matches!(&self.auth, AuthState::Failed { .. });
         let effects = crate::step::step(&mut self.auth, event);
         let mut pending = Vec::with_capacity(effects.len());
         for effect in effects {
@@ -574,6 +579,12 @@ impl LoginView {
         }
         if reset && matches!(&self.auth, AuthState::Email(field) if field.text.is_empty()) {
             self.email.replace_text(String::new());
+        }
+        // reason: arriving at `Failed` (re)shows its message; ticks and
+        // resumptive events that keep `Failed` must not resurrect a dismissal,
+        // so only a fresh entry arms it.
+        if !was_failed && matches!(&self.auth, AuthState::Failed { .. }) {
+            step_server_error(&mut self.server_error, ServerErrorEvent::Arrived);
         }
         pending
     }
@@ -647,121 +658,30 @@ impl LoginView {
         step_validity(&mut self.hint, CodeValidityEvent::Submitted { complete });
     }
 
-    /// Record a buffer mutation against the incomplete hint.
+    /// Record a buffer mutation against the incomplete hint, dismissing a
+    /// server error like formik's next-`setFieldValue` clear.
     fn note_edited(&mut self) {
         let complete = self.is_six_digits();
         step_validity(&mut self.hint, CodeValidityEvent::Edited { complete });
+        step_server_error(&mut self.server_error, ServerErrorEvent::Edited);
     }
 
     fn submit_password(&self) -> AuthEvent {
         AuthEvent::SubmitPassword {
-            non_empty: !self.password.is_empty(),
+            non_empty: !self.password.text.is_empty(),
         }
-    }
-
-    /// A password submit from `Enter` or the primary button: plain on `Password`,
-    /// chained after `Retry` on `Failed`, and nothing anywhere else. Empty submits
-    /// still emit (to arm `Required`); the machine gates the network send.
-    fn submit_password_chain(&mut self) -> Vec<AuthEvent> {
-        let events = match &self.auth {
-            AuthState::Password { .. } => vec![self.submit_password()],
-            AuthState::Failed { error, return_to }
-                if error.retryable() && matches!(return_to.as_ref(), FormSnapshot::Password { .. }) =>
-            {
-                vec![AuthEvent::Retry, self.submit_password()]
-            }
-            // reason: `Password` is handled above; repeating it here would be
-            // unreachable.
-            AuthState::Email(_)
-            | AuthState::EmailCode { .. }
-            | AuthState::SecondFactor(_)
-            | AuthState::PasskeyWaiting { .. }
-            | AuthState::Recovery { .. }
-            | AuthState::RecoveryHelp { .. }
-            | AuthState::Booting
-            | AuthState::Busy { .. }
-            | AuthState::Failed { .. }
-            | AuthState::SignedIn(_)
-            | AuthState::SigningOutConfirm(_)
-            | AuthState::SigningOutInProgress
-            | AuthState::SignOutFailed
-            | AuthState::BootFailed { .. } => Vec::new(),
-        };
-        if events
-            .iter()
-            .any(|event| matches!(event, AuthEvent::SubmitPassword { .. }))
-        {
-            self.note_password_submit();
-        }
-        events
     }
 
     /// Record a password submit attempt against the empty hint.
     fn note_password_submit(&mut self) {
-        let non_empty = !self.password.is_empty();
+        let non_empty = !self.password.text.is_empty();
         step_password_validity(&mut self.password_hint, PasswordValidityEvent::Submitted { non_empty });
     }
 
     /// Record a password buffer mutation against the empty hint.
     fn note_password_edited(&mut self) {
-        let non_empty = !self.password.is_empty();
+        let non_empty = !self.password.text.is_empty();
         step_password_validity(&mut self.password_hint, PasswordValidityEvent::Edited { non_empty });
-    }
-
-    fn insert_password(&mut self, text: &str) {
-        // Pasted text may carry a trailing newline; single-line fields strip controls.
-        // The filtered copy is `Zeroizing` so the temporary leaves no plain secret
-        // behind; both buffers are built with exact capacity up front (`text.len()`
-        // always fits the filtered result; `next` fits the splice) and moved into
-        // the `Secret` (which wraps it in `Zeroizing`), so no reallocation copies it.
-        let mut filtered = Zeroizing::new(String::with_capacity(text.len()));
-        filtered.extend(text.chars().filter(|c: &char| !c.is_control()));
-        if filtered.is_empty() {
-            return;
-        }
-        let mut next = String::with_capacity(self.password.expose().len() + filtered.len());
-        next.push_str(self.password.expose());
-        next.insert_str(self.password_caret, &filtered);
-        self.password_caret += filtered.len();
-        self.password.set(next);
-        self.note_password_edited();
-    }
-
-    fn delete_password_before(&mut self) {
-        let at = self.password_caret;
-        if at == 0 {
-            return;
-        }
-        let prev = prev_boundary(self.password.expose(), at);
-        let mut next = String::with_capacity(self.password.expose().len());
-        next.push_str(self.password.expose());
-        next.replace_range(prev..at, "");
-        self.password_caret = prev;
-        self.password.set(next);
-        self.note_password_edited();
-    }
-
-    fn delete_password_at(&mut self) {
-        let at = self.password_caret;
-        let len = self.password.expose().len();
-        if at >= len {
-            return;
-        }
-        let end = next_boundary(self.password.expose(), at);
-        let mut next = String::with_capacity(len);
-        next.push_str(self.password.expose());
-        next.replace_range(at..end, "");
-        self.password.set(next);
-        self.note_password_edited();
-    }
-
-    fn move_password_caret(&mut self, by: i32) {
-        let text = self.password.expose();
-        self.password_caret = if by < 0 {
-            prev_boundary(text, self.password_caret)
-        } else {
-            next_boundary(text, self.password_caret)
-        };
     }
 }
 

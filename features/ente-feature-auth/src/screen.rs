@@ -13,7 +13,7 @@ use rune::{Align, Color, El, Key, KeyEvent, Tx, col, el, icon, row, text, text_i
 use crate::error::AuthError;
 use crate::machine::{AuthEffect, AuthEvent, AuthState, EmailValidity, Field, FormSnapshot, ResendPhase};
 use crate::password_screen::password_screen;
-use crate::view::{CODE_LEN, CodeValidity, LoginView};
+use crate::view::{CODE_LEN, CodeValidity, LoginView, ServerError};
 use crate::widgets::{error_message, header, primary_button, spinner, subtitle_with_email, text_link};
 
 /// Focus keys, so `Focus(Field)` effects land on the right control.
@@ -74,7 +74,9 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
     // left alone so a held key cannot cascade through screens.
     let body = body.on_key_preview(esc_to_back(lens_mut));
     // The auth card is the app root while it shows, so its `on_paste` hears pastes
-    // for the custom OTP and password fields (the email `text_input` pastes natively).
+    // for the custom OTP boxes (the email and password `text_input`s paste
+    // natively into the focused field). A paste confined to a focused Rune field
+    // never reaches the boxes, and a root paste never touches the fields.
     shell(ap, wide, body).on_paste(move |s: &mut S, text: &str, tx: &mut Tx| {
         let (events, focus) = lens_mut(s).paste(text);
         if !events.is_empty() {
@@ -446,10 +448,11 @@ fn email_screen<S: 'static>(
     // reason: the button keeps the official `Login` label on error
     // (`LoginForm.tsx:58-60`); `Failed` chains `Retry` silently inside
     // [`LoginView::primary_events`], so the form stays editable and one click
-    // retries with the fixed address.
+    // retries with the fixed address. A dismissal hides the stale server copy
+    // on the first keystroke (formik clears on the next `setFieldValue`).
     let error = match mode.failed() {
-        Some(message) => Some(message),
-        None => validity_copy(validity),
+        Some(message) if v.server_error() == ServerError::Fresh => Some(message),
+        _ => validity_copy(validity),
     };
     let mut fields = col()
         .gap(aspace::FIELDS_GAP)
@@ -538,13 +541,15 @@ fn email_field<S: 'static>(
         .focus_within_ring(1.0, -1.0, ring)
         .focusable(!busy);
     if !busy {
-        input =
-            input
-                .on_edit(move |s: &mut S| lens_mut(s).email_edit_mut())
-                .on_submit(move |s: &mut S, tx: &mut Tx| {
-                    let events = lens_mut(s).primary_events();
-                    run(s, lens_mut, events, tx);
-                });
+        input = input
+            .on_edit(move |s: &mut S| lens_mut(s).email_edit_mut())
+            .on_input_change(move |s: &mut S, _tx: &mut Tx| {
+                lens_mut(s).email_changed();
+            })
+            .on_submit(move |s: &mut S, tx: &mut Tx| {
+                let events = lens_mut(s).primary_events();
+                run(s, lens_mut, events, tx);
+            });
     }
     col()
         .gap(9.0)
@@ -585,13 +590,15 @@ fn code_screen<S: 'static>(
     let busy = mode.busy();
     // reason: the button keeps the official `Verify` label on error
     // (`VerifyEmailForm.tsx:94-100`); `Failed` chains `Retry` silently inside
-    // [`LoginView::primary_events`].
+    // [`LoginView::primary_events`]. A dismissal hides the stale server copy
+    // on the first keystroke (formik clears on the next `setFieldValue`,
+    // `VerifyEmailForm.tsx:26-57`).
     let error = match mode.failed() {
-        Some(message) => Some(message),
+        Some(message) if v.server_error() == ServerError::Fresh => Some(message),
         // reason: an incomplete submit stays on `EmailCode` (`docs/design/auth.md`
         // §3.1); the hint is the inline `Required` (`VerifyEmailForm.tsx:32-36`).
-        None if v.code_hint() == CodeValidity::Incomplete => Some("Required"),
-        None => None,
+        _ if v.code_hint() == CodeValidity::Incomplete => Some("Required"),
+        _ => None,
     };
     // reason: the machine disables `Verify` while a resend is in flight
     // (`SubmitCode` ignored during `Sending`, `docs/design/auth.md` §1.1), so the

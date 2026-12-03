@@ -1,5 +1,8 @@
-//! Password view-owned modes: visibility, focus mirror and empty hint
-//! (`docs/design/auth.md` §4). Explicit enums with total steps, never `bool` flags.
+//! Password view-owned modes: visibility and the empty hint (`docs/design/auth.md`
+//! §4). Explicit enums with total steps, never `bool` flags. The buffer itself,
+//! the caret, selection and focus live in Rune's secure `TextEdit` now: typing,
+//! paste, Ctrl/Cmd+A, word delete and IME come from the framework, so there is
+//! no focus-mirror or caret machine here anymore.
 
 #![forbid(unsafe_code)]
 
@@ -22,32 +25,6 @@ pub fn step_shown(shown: &mut PasswordShown, event: PasswordShownEvent) -> Vec<P
     match (*shown, event) {
         (PasswordShown::Hidden, PasswordShownEvent::Toggle) => *shown = PasswordShown::Shown,
         (PasswordShown::Shown, PasswordShownEvent::Toggle) => *shown = PasswordShown::Hidden,
-    }
-    Vec::new()
-}
-
-/// Focus mirror so the caret draws only while focused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PasswordEntry {
-    Idle,
-    Editing,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PasswordEntryEvent {
-    Focused,
-    Blurred,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PasswordEntryEffect {}
-
-pub fn step_entry(entry: &mut PasswordEntry, event: PasswordEntryEvent) -> Vec<PasswordEntryEffect> {
-    match (*entry, event) {
-        (PasswordEntry::Idle, PasswordEntryEvent::Focused) => *entry = PasswordEntry::Editing,
-        (PasswordEntry::Idle, PasswordEntryEvent::Blurred) => {}
-        (PasswordEntry::Editing, PasswordEntryEvent::Focused) => {}
-        (PasswordEntry::Editing, PasswordEntryEvent::Blurred) => *entry = PasswordEntry::Idle,
     }
     Vec::new()
 }
@@ -83,18 +60,4 @@ pub fn step_password_validity(hint: &mut PasswordValidity, event: PasswordValidi
             *hint = PasswordValidity::Unchecked;
         }
     }
-}
-
-/// Char boundary before byte `at`.
-pub(crate) fn prev_boundary(text: &str, at: usize) -> usize {
-    text.floor_char_boundary(at.saturating_sub(1).min(text.len()))
-}
-
-/// Char boundary after byte `at`.
-pub(crate) fn next_boundary(text: &str, at: usize) -> usize {
-    let mut index = at.saturating_add(1).min(text.len());
-    while !text.is_char_boundary(index) && index < text.len() {
-        index += 1;
-    }
-    index
 }

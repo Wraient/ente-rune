@@ -4,11 +4,12 @@
 //! pure [`step()`] that returns effects for the app shell to run. `step` never performs I/O,
 //! timers, redraws, or focus moves.
 //!
-//! Secrets never enter these types: passwords, codes, recovery keys, and deep-link
-//! payloads live in shell-owned [`Secret`] buffers; submit events carry only shape
-//! booleans, and every `Send*` effect that consumes a secret is immediately followed by
-//! `ClearSecrets` so the shell feeds the engine `Command` from its buffer and zeroizes it
-//! before waiting on the network.
+//! Secrets never enter these types: OTP codes and recovery keys live in
+//! shell-owned [`Secret`] buffers and the password lives in a secure Rune
+//! [`TextEdit`](rune::TextEdit); submit events carry only shape booleans, and
+//! every `Send*` effect that consumes a secret is immediately followed by
+//! `ClearSecrets` so the shell feeds the engine `Command` from its buffer and
+//! wipes it before waiting on the network.
 
 #![forbid(unsafe_code)]
 
@@ -30,12 +31,15 @@ pub use machine::{
     next_attempt,
 };
 pub use password::{
-    PasswordEntry, PasswordEntryEffect, PasswordEntryEvent, PasswordShown, PasswordShownEffect, PasswordShownEvent,
-    PasswordValidity, PasswordValidityEvent, step_entry, step_password_validity, step_shown,
+    PasswordShown, PasswordShownEffect, PasswordShownEvent, PasswordValidity, PasswordValidityEvent,
+    step_password_validity, step_shown,
 };
 pub use secret::Secret;
 pub use step::step;
-pub use view::{CODE_LEN, CodeValidity, CodeValidityEvent, LoginView, step_validity};
+pub use view::{
+    CODE_LEN, CodeValidity, CodeValidityEvent, LoginView, ServerError, ServerErrorEvent, step_server_error,
+    step_validity,
+};
 
 // Keep `docs/design/auth.md` §3.1 in sync with this file: `BootFailed`,
 // `AuthEffect::RestartEngine`, and `AuthErrorKind::EngineFatal` are PR-1 additions over the
