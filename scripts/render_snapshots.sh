@@ -32,6 +32,13 @@ for theme in dark light; do
   snap "auth-email-empty-$theme" --scene auth-email-empty --theme "$theme"
   snap "auth-email-invalid-$theme" --scene auth-email-invalid --theme "$theme"
   snap "auth-code-incomplete-$theme" --scene auth-code-incomplete --theme "$theme"
+  snap "auth-password-$theme" --scene auth-password --theme "$theme"
+  snap "auth-password-narrow-$theme" --scene auth-password --size 800x700 --theme "$theme"
+  snap "auth-password-shown-$theme" --scene auth-password-shown --theme "$theme"
+  snap "auth-password-filled-$theme" --scene auth-password-filled --theme "$theme"
+  snap "auth-password-busy-$theme" --scene auth-password-busy --theme "$theme"
+  snap "auth-password-error-$theme" --scene auth-password-error --theme "$theme"
+  snap "auth-password-empty-$theme" --scene auth-password-empty --theme "$theme"
 done
 snap gallery-1920x1080 --scene gallery --size 1920x1080
 snap gallery-600x710 --scene gallery --size 600x710

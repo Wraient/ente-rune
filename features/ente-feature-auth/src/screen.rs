@@ -1,10 +1,10 @@
-//! The auth card: brand panel plus the email and verification-code forms (`docs/design/auth.md` §4).
+//! The auth card: brand panel plus the first-factor forms (`docs/design/auth.md` §4).
 //!
 //! Layout and copy follow the official auth UI; every builder cites its source at
 //! ente rev `82415ed`. Booting renders the splash alone on the page background — no
 //! card, so a resumed session never flashes the login card on its way to the gallery
-//! (anti-flash, `docs/design/auth.md` §2). The password screen lands in PR C;
-//! second-factor, passkey and recovery render placeholders until PR 3b.
+//! (anti-flash, `docs/design/auth.md` §2). Second-factor, passkey and recovery render
+//! placeholders until PR 3b.
 
 use ente_ui::icons;
 use ente_ui::tokens::auth::{AuthPalette, space as aspace, type_ as atype};
@@ -12,7 +12,8 @@ use rune::{Align, Color, El, Key, KeyEvent, Tx, col, el, icon, row, text, text_i
 
 use crate::error::AuthError;
 use crate::machine::{AuthEffect, AuthEvent, AuthState, EmailValidity, Field, FormSnapshot, ResendPhase};
-use crate::view::{CODE_LEN, CodeValidity, LoginView};
+use crate::password_screen::password_screen;
+use crate::view::{CODE_LEN, CodeValidity, LoginView, ServerError};
 use crate::widgets::{error_message, header, primary_button, spinner, subtitle_with_email, text_link};
 
 /// Focus keys, so `Focus(Field)` effects land on the right control.
@@ -27,7 +28,7 @@ pub fn code_key(index: usize) -> String {
 
 /// How a first-factor form presents: live, busy, or failed.
 #[derive(Clone, Copy)]
-enum FormMode<'a> {
+pub(crate) enum FormMode<'a> {
     Live,
     Busy,
     Failed { message: &'a str },
@@ -52,13 +53,12 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
     let body: El = match v.auth() {
         AuthState::Email(_) => email_screen(v, ap, lens_mut, v.email_validity(), FormMode::Live),
         AuthState::EmailCode { email, resend, .. } => code_screen(v, ap, lens_mut, email, *resend, FormMode::Live),
+        AuthState::Password { email } => password_screen(v, ap, lens_mut, email, FormMode::Live),
         AuthState::Busy { return_to, .. } => busy_screen(v, ap, lens_mut, return_to),
         AuthState::Failed { error, return_to } => failed_screen(v, ap, lens_mut, error, return_to),
-        // reason: the password screen lands in PR C; second-factor, passkey,
-        // recovery, help, sign-out and fatal states render here only as
-        // placeholders until their PRs land.
+        // reason: second-factor, passkey, recovery, help, sign-out and fatal states
+        // render here only as placeholders until their PRs land.
         AuthState::Booting
-        | AuthState::Password { .. }
         | AuthState::SecondFactor(_)
         | AuthState::PasskeyWaiting { .. }
         | AuthState::Recovery { .. }
@@ -74,7 +74,9 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
     // left alone so a held key cannot cascade through screens.
     let body = body.on_key_preview(esc_to_back(lens_mut));
     // The auth card is the app root while it shows, so its `on_paste` hears pastes
-    // for the custom OTP boxes (the email `text_input` pastes natively).
+    // for the custom OTP boxes (the email and password `text_input`s paste
+    // natively into the focused field). A paste confined to a focused Rune field
+    // never reaches the boxes, and a root paste never touches the fields.
     shell(ap, wide, body).on_paste(move |s: &mut S, text: &str, tx: &mut Tx| {
         let (events, focus) = lens_mut(s).paste(text);
         if !events.is_empty() {
@@ -120,10 +122,10 @@ fn esc_to_back<S: 'static>(
 }
 
 /// Dispatch `events` through the view and execute the returned effects in order:
-/// `ClearSecrets` empties the code buffer only after any earlier secret-consuming
-/// send has read it (the wiring PR reads the buffers for each send it executes),
+/// `ClearSecrets` empties the buffers only after any earlier secret-consuming send
+/// has read them (the wiring PR reads the buffers for each send it executes),
 /// `Focus` moves keyboard focus. Engine effects have no engine yet.
-fn run<S: 'static>(s: &mut S, lens_mut: fn(&mut S) -> &mut LoginView, events: Vec<AuthEvent>, tx: &mut Tx) {
+pub(crate) fn run<S: 'static>(s: &mut S, lens_mut: fn(&mut S) -> &mut LoginView, events: Vec<AuthEvent>, tx: &mut Tx) {
     let pending = lens_mut(s).dispatch_all(events);
     run_effects(lens_mut(s), pending, tx);
 }
@@ -138,8 +140,6 @@ fn run_effects(view: &mut LoginView, pending: Vec<AuthEffect>, tx: &mut Tx) {
             AuthEffect::Focus(field) => match field {
                 Field::Email => tx.focus(EMAIL_KEY, true),
                 Field::Code => tx.focus(code_key(view.code_focus_box()), true),
-                // reason: the password field lands in PR C; `Focus(Password)` is
-                // unreachable from the email/code UI (only an engine answer emits it).
                 Field::Password => tx.focus(PASSWORD_KEY, true),
                 // reason: no recovery field exists until PR 3b.
                 Field::RecoveryKey => {}
@@ -178,12 +178,12 @@ fn busy_screen<S: 'static>(
         FormSnapshot::EmailCode { email, resend, .. } => {
             code_screen(v, ap, lens_mut, email, resend.to_phase(), FormMode::Busy)
         }
-        // reason: the password screen lands in PR C; second-factor, passkey and
-        // recovery screens in PR 3b. Their `Busy` has no form yet.
-        FormSnapshot::Password { .. }
-        | FormSnapshot::SecondFactor(_)
-        | FormSnapshot::PasskeyWaiting { .. }
-        | FormSnapshot::Recovery { .. } => placeholder(ap, v.auth()),
+        FormSnapshot::Password { email } => password_screen(v, ap, lens_mut, email, FormMode::Busy),
+        // reason: second-factor, passkey and recovery screens land in PR 3b.
+        // Their `Busy` has no form yet.
+        FormSnapshot::SecondFactor(_) | FormSnapshot::PasskeyWaiting { .. } | FormSnapshot::Recovery { .. } => {
+            placeholder(ap, v.auth())
+        }
     }
 }
 
@@ -200,11 +200,11 @@ fn failed_screen<S: 'static>(
     match return_to {
         FormSnapshot::Email(_) => email_screen(v, ap, lens_mut, v.email_validity(), mode),
         FormSnapshot::EmailCode { email, resend, .. } => code_screen(v, ap, lens_mut, email, resend.to_phase(), mode),
+        FormSnapshot::Password { email } => password_screen(v, ap, lens_mut, email, mode),
         // reason: as above; a `Failed` over a future screen shows the placeholder.
-        FormSnapshot::Password { .. }
-        | FormSnapshot::SecondFactor(_)
-        | FormSnapshot::PasskeyWaiting { .. }
-        | FormSnapshot::Recovery { .. } => placeholder(ap, v.auth()),
+        FormSnapshot::SecondFactor(_) | FormSnapshot::PasskeyWaiting { .. } | FormSnapshot::Recovery { .. } => {
+            placeholder(ap, v.auth())
+        }
     }
 }
 
@@ -379,7 +379,7 @@ fn placeholder(ap: &AuthPalette, auth: &AuthState) -> El {
 }
 
 /// The primary button's press: the screen's submit events through the view.
-fn primary_press<S: 'static>(lens_mut: fn(&mut S) -> &mut LoginView) -> impl Fn(&mut S, &mut Tx) + 'static {
+pub(crate) fn primary_press<S: 'static>(lens_mut: fn(&mut S) -> &mut LoginView) -> impl Fn(&mut S, &mut Tx) + 'static {
     move |s: &mut S, tx: &mut Tx| {
         let events = lens_mut(s).primary_events();
         run(s, lens_mut, events, tx);
@@ -396,9 +396,20 @@ fn resend_press<S: 'static>(lens_mut: fn(&mut S) -> &mut LoginView) -> impl Fn(&
 
 /// The change-email link's press: `Retry` first on `Failed`, so one click
 /// reaches email entry instead of only restoring the failed form.
-fn change_email_press<S: 'static>(lens_mut: fn(&mut S) -> &mut LoginView) -> impl Fn(&mut S, &mut Tx) + 'static {
+pub(crate) fn change_email_press<S: 'static>(
+    lens_mut: fn(&mut S) -> &mut LoginView,
+) -> impl Fn(&mut S, &mut Tx) + 'static {
     move |s: &mut S, tx: &mut Tx| {
         let events = lens_mut(s).change_email_events();
+        run(s, lens_mut, events, tx);
+    }
+}
+
+/// The forgot-password link's press: `RecoverAccount`, chained after `Retry` on
+/// `Failed` so one click recovers with the typed password cleared.
+pub(crate) fn forgot_press<S: 'static>(lens_mut: fn(&mut S) -> &mut LoginView) -> impl Fn(&mut S, &mut Tx) + 'static {
+    move |s: &mut S, tx: &mut Tx| {
+        let events = lens_mut(s).recover_events();
         run(s, lens_mut, events, tx);
     }
 }
@@ -413,11 +424,11 @@ fn validity_copy(validity: EmailValidity) -> Option<&'static str> {
 }
 
 impl FormMode<'_> {
-    fn busy(&self) -> bool {
+    pub(crate) fn busy(&self) -> bool {
         matches!(self, FormMode::Busy)
     }
 
-    fn failed(&self) -> Option<&str> {
+    pub(crate) fn failed(&self) -> Option<&str> {
         match self {
             FormMode::Failed { message } => Some(message),
             FormMode::Live | FormMode::Busy => None,
@@ -437,10 +448,11 @@ fn email_screen<S: 'static>(
     // reason: the button keeps the official `Login` label on error
     // (`LoginForm.tsx:58-60`); `Failed` chains `Retry` silently inside
     // [`LoginView::primary_events`], so the form stays editable and one click
-    // retries with the fixed address.
+    // retries with the fixed address. A dismissal hides the stale server copy
+    // on the first keystroke (formik clears on the next `setFieldValue`).
     let error = match mode.failed() {
-        Some(message) => Some(message),
-        None => validity_copy(validity),
+        Some(message) if v.server_error() == ServerError::Fresh => Some(message),
+        _ => validity_copy(validity),
     };
     let mut fields = col()
         .gap(aspace::FIELDS_GAP)
@@ -529,13 +541,15 @@ fn email_field<S: 'static>(
         .focus_within_ring(1.0, -1.0, ring)
         .focusable(!busy);
     if !busy {
-        input =
-            input
-                .on_edit(move |s: &mut S| lens_mut(s).email_edit_mut())
-                .on_submit(move |s: &mut S, tx: &mut Tx| {
-                    let events = lens_mut(s).primary_events();
-                    run(s, lens_mut, events, tx);
-                });
+        input = input
+            .on_edit(move |s: &mut S| lens_mut(s).email_edit_mut())
+            .on_input_change(move |s: &mut S, _tx: &mut Tx| {
+                lens_mut(s).email_changed();
+            })
+            .on_submit(move |s: &mut S, tx: &mut Tx| {
+                let events = lens_mut(s).primary_events();
+                run(s, lens_mut, events, tx);
+            });
     }
     col()
         .gap(9.0)
@@ -557,7 +571,7 @@ fn signup_link(ap: &AuthPalette) -> El {
 
 /// Fixed-endpoint host line (`LoginForm.tsx:74` `<Host>{host ?? ""}</Host>`): 12/16
 /// faint with a 16 pt minimum, empty while the server UI stays deferred (ledger).
-fn host_line(ap: &AuthPalette) -> El {
+pub(crate) fn host_line(ap: &AuthPalette) -> El {
     el().key("auth-host")
         .min_h(16.0)
         .center()
@@ -576,13 +590,15 @@ fn code_screen<S: 'static>(
     let busy = mode.busy();
     // reason: the button keeps the official `Verify` label on error
     // (`VerifyEmailForm.tsx:94-100`); `Failed` chains `Retry` silently inside
-    // [`LoginView::primary_events`].
+    // [`LoginView::primary_events`]. A dismissal hides the stale server copy
+    // on the first keystroke (formik clears on the next `setFieldValue`,
+    // `VerifyEmailForm.tsx:26-57`).
     let error = match mode.failed() {
-        Some(message) => Some(message),
+        Some(message) if v.server_error() == ServerError::Fresh => Some(message),
         // reason: an incomplete submit stays on `EmailCode` (`docs/design/auth.md`
         // §3.1); the hint is the inline `Required` (`VerifyEmailForm.tsx:32-36`).
-        None if v.code_hint() == CodeValidity::Incomplete => Some("Required"),
-        None => None,
+        _ if v.code_hint() == CodeValidity::Incomplete => Some("Required"),
+        _ => None,
     };
     // reason: the machine disables `Verify` while a resend is in flight
     // (`SubmitCode` ignored during `Sending`, `docs/design/auth.md` §1.1), so the

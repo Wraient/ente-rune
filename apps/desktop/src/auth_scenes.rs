@@ -1,6 +1,5 @@
-//! Auth card scenes for headless snapshots: the email and verification-code
-//! screens in their live, busy and failed presentations (the password screen's
-//! scenes land in PR C).
+//! Auth card scenes for headless snapshots: email, verification-code and password
+//! screens in their live, busy, failed and empty presentations.
 
 use ente_feature_auth::{
     AuthError, AuthErrorKind, AuthState, EmailField, FlowPurpose, FormSnapshot, IdleResend, LoginView, ResendPhase,
@@ -9,7 +8,7 @@ use ente_feature_auth::{
 use super::{Root, Scene};
 
 /// The auth scenes, appended to the gallery ones in [`super::spec`].
-pub fn scenes() -> [Scene; 12] {
+pub fn scenes() -> [Scene; 18] {
     [
         ("auth-email", |s| {
             s.root = Root::Auth;
@@ -131,6 +130,64 @@ pub fn scenes() -> [Scene; 12] {
             });
             view.email_edit_mut().replace_text("user@example.com");
             view.set_code("123");
+            let events = view.primary_events();
+            let _ = view.dispatch_all(events);
+            s.auth = view;
+        }),
+        ("auth-password", |s| {
+            s.root = Root::Auth;
+            s.auth = LoginView::new(AuthState::Password {
+                email: "user@example.com".into(),
+            });
+            s.auth.email_edit_mut().replace_text("user@example.com");
+        }),
+        ("auth-password-shown", |s| {
+            s.root = Root::Auth;
+            let mut view = LoginView::new(AuthState::Password {
+                email: "user@example.com".into(),
+            });
+            view.email_edit_mut().replace_text("user@example.com");
+            view.set_password("hunter2-hunter2");
+            view.toggle_password();
+            s.auth = view;
+        }),
+        ("auth-password-filled", |s| {
+            // Hidden field with text, so the masked bullets show.
+            s.root = Root::Auth;
+            let mut view = LoginView::new(AuthState::Password {
+                email: "user@example.com".into(),
+            });
+            view.email_edit_mut().replace_text("user@example.com");
+            view.set_password("hunter2-hunter2");
+            s.auth = view;
+        }),
+        ("auth-password-busy", |s| {
+            s.root = Root::Auth;
+            s.auth = LoginView::new(AuthState::Busy {
+                attempt: 1,
+                return_to: Box::new(FormSnapshot::Password {
+                    email: "user@example.com".into(),
+                }),
+            });
+            s.auth.email_edit_mut().replace_text("user@example.com");
+        }),
+        ("auth-password-error", |s| {
+            s.root = Root::Auth;
+            s.auth = LoginView::new(AuthState::Failed {
+                error: AuthError::new(AuthErrorKind::IncorrectPassword),
+                return_to: Box::new(FormSnapshot::Password {
+                    email: "user@example.com".into(),
+                }),
+            });
+            s.auth.email_edit_mut().replace_text("user@example.com");
+        }),
+        ("auth-password-empty", |s| {
+            // Submitted empty: the view-owned `Required` under the field.
+            s.root = Root::Auth;
+            let mut view = LoginView::new(AuthState::Password {
+                email: "user@example.com".into(),
+            });
+            view.email_edit_mut().replace_text("user@example.com");
             let events = view.primary_events();
             let _ = view.dispatch_all(events);
             s.auth = view;
