@@ -432,10 +432,11 @@ fn orient(mut rgba: Rgba, orientation: image::metadata::Orientation) -> Rgba {
 }
 
 fn image_error(error: image::ImageError) -> FullError {
-    FullError::Decode(match error {
-        image::ImageError::Limits(_) => DecodeError::TooLarge,
-        other => DecodeError::Malformed(other.to_string()),
-    })
+    match error {
+        image::ImageError::IoError(error) if error.kind() != std::io::ErrorKind::UnexpectedEof => FullError::Io(error),
+        image::ImageError::Limits(_) => DecodeError::TooLarge.into(),
+        other => DecodeError::Malformed(other.to_string()).into(),
+    }
 }
 
 #[cfg(test)]
