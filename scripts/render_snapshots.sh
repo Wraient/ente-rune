@@ -43,5 +43,9 @@ done
 snap gallery-1920x1080 --scene gallery --size 1920x1080
 snap gallery-600x710 --scene gallery --size 600x710
 snap gallery-mid --scene gallery-mid
+for theme in dark light; do
+  snap "gallery-scrubber-hover-$theme" --scene gallery-scrubber-hover --theme "$theme"
+done
+snap gallery-scrubber-focus --scene gallery-scrubber-focus
 snap albums --scene albums
 snap gallery-empty --scene gallery-empty

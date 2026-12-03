@@ -12,9 +12,11 @@ pub mod fixture;
 pub mod layout;
 pub mod machine;
 pub mod scrubber;
+pub mod scrubber_view;
 pub mod services;
 pub mod tile_events;
 pub mod tiles;
+pub mod timeline;
 pub mod view;
 
 use jiff::civil::Date;
@@ -143,10 +145,11 @@ impl Gallery {
     }
 
     /// `AppSpec::poll`: applies background results. False when nothing visible changed (decoded
-    /// pixels reach their tiles without a view run).
+    /// pixels reach their tiles without a view run). The scrubber's opacity fade ticks here,
+    /// one eased step per poll, keeping frames going until it lands.
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         self.model.now = now;
-        let mut rebuild = false;
+        let mut rebuild = self.scroll.tick_fade();
         for event in self.services.drain() {
             rebuild |= self.handle(event, Some(tx));
         }
@@ -183,7 +186,7 @@ impl Gallery {
     }
 
     pub fn settled(&self) -> bool {
-        self.model.settled() && self.services.decoding() == 0
+        self.model.settled() && self.services.decoding() == 0 && self.scroll.fade_settled()
     }
 
     pub fn screen(&self) -> Screen {
@@ -771,7 +774,14 @@ mod tests {
         assert_eq!(rt.state.services.decoding(), 0);
         assert!(!rt.state.settled(), "results still wait for poll()");
 
-        rt.frame(1.0 / 60.0);
+        // The scrubber's opacity fade arms on the layout's first scroll report and lands
+        // over the next polls, so settling takes a few frames past the decode drain.
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+            if rt.state.settled() {
+                break;
+            }
+        }
         assert!(rt.state.settled());
         assert_eq!(rt.state.stats().tiles_ready, 12);
         assert_eq!(rt.state.stats().painted, 12);
@@ -780,3 +790,5 @@ mod tests {
 
 #[cfg(test)]
 mod empty_tests;
+#[cfg(test)]
+mod scrubber_tests;

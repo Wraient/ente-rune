@@ -142,6 +142,16 @@ pub fn spec() -> AppSpec<State> {
             s.section = Section::Photos;
             s.gallery.jump_to(0.42);
         }),
+        ("gallery-scrubber-hover", |s| {
+            s.section = Section::Photos;
+            s.gallery.jump_to(0.5);
+            s.gallery.scroll.arm_hover_preview(0.5);
+        }),
+        ("gallery-scrubber-focus", |s| {
+            s.section = Section::Photos;
+            s.gallery.jump_to(0.5);
+            s.gallery.scroll.arm_focus_preview(0.5);
+        }),
         ("gallery-degraded", |s| {
             s.section = Section::Photos;
             if s.gallery.model.items.is_empty() {

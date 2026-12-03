@@ -16,7 +16,8 @@ use rune::{Color, El, GrowthSpec, Icon, ScrollSpec, Shadow, col, el, icon, row, 
 use crate::dates::memories;
 use crate::layout::{GAP, GROUP_SPACER, Row};
 use crate::machine::{GalleryEvent, LayoutState};
-use crate::scrubber::{self, Overlays};
+use crate::scrubber::Overlays;
+use crate::scrubber_view;
 use crate::{Gallery, Screen};
 
 /// The scroll viewport's key; its width drives the grid.
@@ -143,7 +144,7 @@ fn grid<S: 'static>(
         .min_h(0.0)
         .w_full()
         .child(viewport)
-        .children(scrubber::overlays(&g.scroll, p, overlays))
+        .children(scrubber_view::overlays(g, p, overlays))
 }
 
 fn list<S: 'static>(g: &Gallery, p: &Palette, lens: fn(&S) -> &Gallery, lens_mut: fn(&mut S) -> &mut Gallery) -> El {

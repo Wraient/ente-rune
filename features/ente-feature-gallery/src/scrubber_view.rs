@@ -1,0 +1,254 @@
+//! The scrubber's view: the rail with its thumb slider, year ticks, month pill and the
+//! back-to-top button, drawn from `ScrollLive`. State machines and geometry live in
+//! `scrubber.rs`; month math in `timeline.rs`.
+//!
+//! Source: web/apps/photos/src/components/date-scrubber/DateScrubber.tsx at ente 82415ed.
+
+#![forbid(unsafe_code)]
+
+use ente_ui::icons;
+use ente_ui::tokens::{Palette, type_};
+use rune::{Color, El, KeyEvent, Live, Orientation, Phase, PointerEvent, Shadow, Transition, el, icon, text};
+
+use crate::Gallery;
+use crate::scrubber::{
+    BACK_TO_TOP, BACK_TO_TOP_MARGIN, DOT, DOT_RIGHT, FocusEvent, GRIP, INSET, Overlays, PILL_BORDER, PILL_PAD,
+    PILL_RADIUS, PILL_RIGHT, PointerState, ScrollLive, THUMB, THUMB_RIGHT, TRACK_WIDTH, ThumbEvent, YEAR_BUTTON,
+    YEAR_DASH, YEAR_LABEL_RIGHT, dragged_offset, press_anchor,
+};
+use crate::timeline::Marker;
+use crate::view::VIEWPORT;
+
+/// The overlays for the list they're drawn over (stacked after the viewport in a column).
+pub fn overlays(g: &Gallery, p: &Palette, which: Overlays) -> Vec<El> {
+    let viewport_h = rune::memo::layout_size(VIEWPORT).map_or_else(|| g.scroll.viewport_h(), |size| size[1]);
+    g.scroll.sync_months(&g.model.items, &g.model.layout, viewport_h);
+    let mut out = Vec::new();
+    if which.scrubber {
+        out.push(scrubber(&g.scroll, p));
+    }
+    if which.back_to_top {
+        out.push(back_to_top(&g.scroll, p));
+    }
+    out
+}
+
+fn scrubber(live: &ScrollLive, p: &Palette) -> El {
+    let (hovered, moved, dragged, focused, keyed) =
+        (live.clone(), live.clone(), live.clone(), live.clone(), live.clone());
+    let thumb = el()
+        .size(THUMB.0, THUMB.1)
+        .absolute(GRIP.0, GRIP.1)
+        .radius(THUMB.0 / 2.0)
+        .fill(p.text_muted);
+    // The thumb is a named vertical slider (DateScrubber.tsx:260-272): arrows move one
+    // month, Home/End jump to the ends. Its number tracks the live scroll; the month name
+    // the web also announces (`aria-valuetext`) has no live binding, so it stays unexposed
+    // (docs/parity/ledger.md).
+    let grip = el()
+        .key("scrubber-thumb")
+        .role("slider")
+        .label_static("Browse photos by date")
+        .orientation(Orientation::Vertical)
+        .range_value(live.seek_percent(), 0.0, 100.0)
+        .live_range_value(&live.seek_frac)
+        .focusable(true)
+        .size(THUMB.0 + 2.0 * GRIP.0, THUMB.1 + 2.0 * GRIP.1)
+        .absolute(TRACK_WIDTH - THUMB_RIGHT - THUMB.0 - GRIP.0, 0.0)
+        .live_offset(&live.thumb_y)
+        .live_opacity(&live.thumb_opacity)
+        .cursor(rune::Cursor::ResizeNs)
+        .on_key_any(move |ev: &KeyEvent, tx: &mut rune::Tx| keyed.seek_key(&ev.key, tx))
+        .on_drag_any(move |d, tx| {
+            let [offset, max] = dragged.at.get();
+            let height = dragged.height.get();
+            match d.phase {
+                // Press-anchored drag, matching the official scrubber: the web stores a
+                // grab offset at Down and seeks `offsetAtPointer(clientY - grabOffset)`
+                // every move (DateScrubber.tsx:69-75, :126-134, :147). The grab offset
+                // cancels out, leaving `press fraction * track + total travel`, which is
+                // what `d.data + d.dy` carries here (`dy` is total travel since the
+                // press, in window points). The rail is pinned to the list column
+                // (`view.rs grid`), so its top stays fixed and window-point travel maps
+                // directly; max/height are re-read live each Move for mid-drag resizes.
+                Phase::Down => {
+                    // The thumb centre's place along the track at the press, in points
+                    // (`press_anchor`: the same clamped mapping the thumb draws with).
+                    d.data = press_anchor(offset, max, height);
+                    dragged.transition(ThumbEvent::Grab);
+                    dragged.refresh();
+                }
+                Phase::Move => {
+                    let request = dragged_offset(0.0, d.data + d.dy, max, height);
+                    tx.scroll_to_instant(VIEWPORT, 0.0, request);
+                    dragged.refresh();
+                    // The pill tracks the scroll through lives; only a new month
+                    // rebuilds its text.
+                    if dragged.pill_text_current() {
+                        tx.live_only();
+                    }
+                }
+                Phase::Up => {
+                    dragged.transition(ThumbEvent::Release);
+                    dragged.clear_hover();
+                    dragged.refresh();
+                }
+            }
+        })
+        .child(thumb);
+    let mut rail = el()
+        .key("scrubber")
+        .pin(None, Some(0.0), Some(0.0), Some(0.0))
+        .w(TRACK_WIDTH)
+        .wheel_scrolls(VIEWPORT)
+        .on_hover_change_any(move |inside, tx| {
+            hovered.transition(ThumbEvent::Pointer(if inside {
+                PointerState::Inside
+            } else {
+                PointerState::Outside
+            }));
+            hovered.refresh();
+            let _ = tx;
+        })
+        .on_pointer_move_any(move |at: PointerEvent, tx: &mut rune::Tx| {
+            // Every move re-maps the pointer's place on the rail
+            // (DateScrubber.tsx:140-142). Positions publish through lives; the view
+            // only runs when the pill's month changes.
+            if moved.is_dragging() {
+                tx.live_only();
+                return;
+            }
+            let track = (moved.height.get() - 2.0 * INSET).max(1.0);
+            moved.set_hover_frac((at.y - INSET) / track);
+            moved.refresh();
+            if moved.pill_text_current() {
+                tx.live_only();
+            }
+        })
+        .on_focus_within_change_any(move |within, tx| {
+            focused.focus_transition(if within { FocusEvent::Focus } else { FocusEvent::Blur });
+            focused.refresh();
+            let _ = tx;
+        })
+        .child(grip);
+    let mut dots = 0;
+    let ticks: Vec<El> = live
+        .ticks()
+        .into_iter()
+        .map(|(marker, top)| {
+            if marker.year_start {
+                year_tick(live, p, &marker, &top)
+            } else {
+                let key = format!("scrubber-dot-{dots}");
+                dots += 1;
+                el().key(key)
+                    .a11y_hidden()
+                    .absolute(TRACK_WIDTH - DOT_RIGHT - DOT, 0.0)
+                    .size(DOT, DOT)
+                    .live_offset(&top)
+                    .radius(DOT / 2.0)
+                    .fill(p.text_muted)
+            }
+        })
+        .collect();
+    if !ticks.is_empty() {
+        rail = rail.child(
+            el().key("scrubber-ticks")
+                .absolute(0.0, 0.0)
+                .live_opacity(&live.tick_opacity)
+                .children(ticks),
+        );
+    }
+    if let Some(label) = live.pill_label() {
+        live.mark_pill_built(&label);
+        rail = rail.child(month_pill(live, p, &label));
+    } else {
+        live.mark_pill_built("");
+    }
+    rail
+}
+
+/// A year tick: a 24 × 24 button seeking the year's first month, with its 8 × 2 dash and
+/// year label (DateScrubber.tsx:209-257). The buttons stay mounted at rest like the
+/// official's (their CSS only fades `opacity`, and `pointer-events: none` guards presses),
+/// so a press while inactive seeks nothing.
+fn year_tick(live: &ScrollLive, p: &Palette, marker: &Marker, top: &Live<[f32; 2]>) -> El {
+    let (pressed, focused) = (live.clone(), live.clone());
+    let offset = live.marker_offset(marker);
+    let frac = marker.frac;
+    el().key(format!("scrubber-year-{}", marker.year))
+        .role("button")
+        .label(format!("Jump to {}", marker.label))
+        .focusable(true)
+        .absolute(TRACK_WIDTH - YEAR_BUTTON, 0.0)
+        .size(YEAR_BUTTON, YEAR_BUTTON)
+        .live_offset(top)
+        .on_press_tx_any(move |tx| {
+            if pressed.active() {
+                tx.scroll_to_instant(VIEWPORT, 0.0, offset);
+            }
+        })
+        .on_focus_change_any(move |inside, tx| {
+            if inside {
+                focused.set_hover_frac(frac);
+            } else {
+                focused.clear_hover();
+            }
+            focused.refresh();
+            let _ = tx;
+        })
+        .child(
+            el().size(YEAR_DASH.0, YEAR_DASH.1)
+                .absolute(YEAR_BUTTON - 8.0 - YEAR_DASH.0, (YEAR_BUTTON - YEAR_DASH.1) / 2.0)
+                .fill(p.text_muted),
+        )
+        .child(
+            el().pin(None, Some(0.0), Some(YEAR_LABEL_RIGHT), None)
+                .px(PILL_PAD.0)
+                .py(PILL_PAD.1)
+                .radius(PILL_RADIUS)
+                .border(PILL_BORDER, p.divider)
+                .fill(p.elevated)
+                .child(text(marker.year.to_string()).font(type_::MINI).color(p.text_muted)),
+        )
+}
+
+/// The floating month pill (DateScrubber.tsx:312-328): the previewed month on
+/// `background.elevatedPaper`, mounted instantly while ticks fade around it.
+fn month_pill(live: &ScrollLive, p: &Palette, label: &str) -> El {
+    el().key("scrubber-pill")
+        .role("tooltip")
+        .pin(None, Some(0.0), Some(PILL_RIGHT), None)
+        .live_offset(&live.pill_y)
+        .px(PILL_PAD.0)
+        .py(PILL_PAD.1)
+        .radius(PILL_RADIUS)
+        .border(PILL_BORDER, p.divider)
+        .fill(p.elevated)
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: 2.0,
+            blur: 3.0,
+            spread: 0.0,
+            color: Color::BLACK.alpha(0.1),
+            ..Shadow::default()
+        })
+        .transition(Transition::none())
+        .child(text(label).font(type_::SMALL).color(p.text))
+}
+
+fn back_to_top(live: &ScrollLive, p: &Palette) -> El {
+    el().key("back-to-top")
+        .role("button")
+        .label("scroll to top")
+        .focusable(true)
+        .size(BACK_TO_TOP, BACK_TO_TOP)
+        .pin(None, None, Some(BACK_TO_TOP_MARGIN), Some(BACK_TO_TOP_MARGIN))
+        .radius(BACK_TO_TOP / 2.0)
+        .center()
+        .fill(p.fill_faint)
+        .hover_fill(p.fill_faint_hover)
+        .live_opacity(&live.back_to_top)
+        .on_press_tx_any(move |tx| tx.scroll_to(VIEWPORT, 0.0, 0.0))
+        .child(icon(&icons::ARROW_UP, 24.0).color(p.text))
+}
