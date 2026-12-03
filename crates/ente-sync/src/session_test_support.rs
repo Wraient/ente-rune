@@ -71,3 +71,33 @@ pub(super) fn test_account(user_id: i64) -> ente_accounts::AuthenticatedAccount 
         recovery_key: "ab".repeat(32),
     }
 }
+
+#[cfg(unix)]
+pub(super) fn write_denial_effective(path: &Path) -> Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o500))?;
+    let probe = path.join("write-denial-probe");
+    let result = fs::write(&probe, b"");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    match result {
+        Ok(()) => {
+            fs::remove_file(probe)?;
+            eprintln!("skipping permission-fault probe: filesystem write denial is ineffective");
+            Ok(false)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(super) fn delete_failing_vault(dir: &Path, after_set: AfterSet) -> Vault {
+    Vault::with_entry(
+        Some(keyring::Entry::new_with_credential(Box::new(DeleteFailingCredential {
+            after_set,
+            ..Default::default()
+        }))),
+        dir,
+        "https://test.invalid",
+        true,
+    )
+}

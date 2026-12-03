@@ -520,15 +520,10 @@ fn failed_save_with_failed_rollback_never_resumes() -> Result<()> {
 fn failed_save_with_failed_rollback_and_sign_out_write_never_resumes() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir()?;
-    let vault = Vault::with_entry(
-        Some(keyring::Entry::new_with_credential(Box::new(DeleteFailingCredential {
-            after_set: AfterSet::DenyWrites(dir.path().to_owned()),
-            ..Default::default()
-        }))),
-        dir.path(),
-        "https://test.invalid",
-        true,
-    );
+    if !support::write_denial_effective(dir.path())? {
+        return Ok(());
+    }
+    let vault = support::delete_failing_vault(dir.path(), AfterSet::DenyWrites(dir.path().to_owned()));
     // Inject DURING the real keyring write: fallback removal and the later sign-out
     // write fail under a read-only parent; the mock also rejects rollback deletes.
     fs::create_dir(&vault.fallback)?;
