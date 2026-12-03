@@ -23,6 +23,16 @@ deliberately does not use `claim_replica`). The same disk just did the wipe and 
 the previous design made logout wait for this same bookkeeping through the fence signal. Deferring
 publication behind a new wake is a separate change.
 
+## A failed login owner pass reports and still publishes (#47)
+
+CodeRabbit review 6167707231 flagged that if the owner task unwinds, `SignedIn` still publishes and
+the next start wipes the ownerless replica and resyncs. Accepted: the vault save has already
+committed, so refusing `SignedIn` would show the user as signed out while the next start resumes
+the same session anyway. `save`'s `clear_local` means the replica holds only this account's data,
+so the cost is a local resync, with no loss and no cross-account exposure. `lock` recovers poisoned
+mutexes and both steps return `Result`, so the `JoinError` arm only defends against the
+unreachable case. Returned errors report `RecordReplicaOwner`, as the base did.
+
 ## `LoginView::new` keeps empty buffers by contract (#44)
 
 A local CodeRabbit review suggested initializing the email editor from the supplied auth state in
