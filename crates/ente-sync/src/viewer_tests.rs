@@ -601,11 +601,17 @@ fn startup_sweep_accepts_cleanup_winning_during_removal() {
     std::fs::write(&path, b"fixture").unwrap();
     // Production's sweep calls this same kernel with a no-op checkpoint.
     // Delete exactly AFTER identity/lease inspection, BEFORE its remove call.
+    // The counter pins that the sweep reached the hook: without the hook the
+    // file would still vanish (the sweep removes it) and the test would pass
+    // without ever exercising the NotFound race it claims to cover.
+    let hooks = AtomicUsize::new(0);
     crate::media::clear_full_staging_with(dir.path(), &|selected| {
         assert_eq!(selected, path);
+        hooks.fetch_add(1, Ordering::SeqCst);
         std::fs::remove_file(selected).unwrap();
     })
     .unwrap();
+    assert_eq!(hooks.load(Ordering::SeqCst), 1, "sweep never reached its hook");
     assert!(!path.exists());
 }
 
@@ -643,14 +649,34 @@ async fn successful_fetch_flushes_final_progress_before_handoff() {
     let fake = h.fake(0);
     fake.release.notify_one(); // Both result and progress become ready in one poll.
     h.fetch(1, fake);
-    let reply = h.reply().await;
-    assert!(lock(&h.runner.events.queue).iter().any(|e| matches!(
-        e,
-        Event::ViewerProgress {
-            progress: FetchProgress::Decrypting,
-            ..
+    // Wait until both the final progress and the terminal reply are queued,
+    // then require Decrypting for this ticket at an earlier queue index than
+    // the reply: same triggering batch, verified in order, before consuming.
+    let ticket = h.ticket(1);
+    let (decrypting, answered) = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let notified = h.wake.notified();
+            let found = {
+                let queue = lock(&h.runner.events.queue);
+                let decrypting = queue.iter().position(|e| {
+                    matches!(e, Event::ViewerProgress { ticket: t, progress: FetchProgress::Decrypting } if *t == ticket)
+                });
+                let answered = queue.iter().position(|e| matches!(e, Event::Viewer(_)));
+                decrypting.zip(answered)
+            };
+            if let Some(positions) = found {
+                break positions;
+            }
+            notified.await;
         }
-    )));
+    })
+    .await
+    .expect("fetch never published its final progress and reply");
+    assert!(
+        decrypting < answered,
+        "terminal reply preceded its final Decrypting progress"
+    );
+    let reply = h.reply().await;
     assert!(matches!(reply.take(), Some(ViewerAnswer::Fetched(_))));
 }
 
@@ -670,6 +696,78 @@ async fn close_after_deadline_before_expiry_poll_enqueues_no_terminal_reply() {
             .iter()
             .any(|e| matches!(e, Event::Viewer(_)))
     );
+}
+
+#[tokio::test]
+async fn unavailable_decoder_keeps_one_terminal_answer_per_live_ticket() {
+    let mut h = Harness::new();
+    h.runner.decoder = DecoderState::Unavailable;
+    let fake = h.fake(0);
+    for _ in 0..1000 {
+        h.fetch(1, fake.clone());
+    }
+    for _ in 0..1000 {
+        h.decode(1);
+    }
+    // One tagged refusal per live ticket; every replay stayed silent.
+    let queued = {
+        let queue = lock(&h.runner.events.queue);
+        queue.iter().filter(|e| matches!(e, Event::Viewer(_))).count()
+    };
+    assert_eq!(queued, 2, "live-ticket replay queued a second answer");
+    assert!(matches!(
+        h.reply().await.take(),
+        Some(ViewerAnswer::Failed(ViewerFailure::Unavailable))
+    ));
+    assert!(matches!(
+        h.reply().await.take(),
+        Some(ViewerAnswer::Failed(ViewerFailure::Unavailable))
+    ));
+    // Delivered identities refuse replays; no backend ever ran.
+    h.fetch(1, fake.clone());
+    assert!(matches!(
+        h.reply().await.take(),
+        Some(ViewerAnswer::Failed(ViewerFailure::Permanent))
+    ));
+    h.decode(1);
+    assert!(matches!(
+        h.reply().await.take(),
+        Some(ViewerAnswer::Failed(ViewerFailure::Permanent))
+    ));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    h.settled().await;
+    assert!(
+        !lock(&h.runner.events.queue)
+            .iter()
+            .any(|e| matches!(e, Event::Viewer(_))),
+        "unavailable answers were not driven to silence"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn admitted_fetch_reports_preparing_before_byte_progress() {
+    let mut h = Harness::new();
+    let fake = h.fake(0);
+    h.fetch(1, fake.clone());
+    // No yield since admission on this runtime: the supervisor cannot have run
+    // yet, so the synchronously pushed Preparing is the only queued progress.
+    let first = {
+        let queue = lock(&h.runner.events.queue);
+        queue
+            .iter()
+            .filter_map(|e| match e {
+                Event::ViewerProgress { ticket, progress } if *ticket == h.ticket(1) => Some(*progress),
+                _ => None,
+            })
+            .next()
+    };
+    assert!(
+        matches!(first, Some(crate::FetchProgress::Preparing)),
+        "admission did not publish Preparing first"
+    );
+    fake.release.notify_one();
+    assert!(matches!(h.reply().await.take(), Some(ViewerAnswer::Fetched(_))));
+    h.settled().await;
 }
 
 #[path = "viewer_review_tests.rs"]

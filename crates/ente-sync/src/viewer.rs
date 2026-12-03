@@ -342,12 +342,29 @@ impl ViewerRunner {
                     return;
                 }
                 if matches!(self.decoder, DecoderState::Unavailable) {
+                    // The first reply's fence stays in its job slot until delivery
+                    // or retirement, so an exact replay of this live ticket stays
+                    // silent instead of queueing a second terminal answer.
+                    if let Some(job) = self.fetch.take() {
+                        job.retire();
+                    }
                     fence.complete(ViewerAnswer::Failed(ViewerFailure::Unavailable));
+                    self.fetch = Some(Job {
+                        fence,
+                        task: tokio::spawn(async {}),
+                    });
                     return;
                 }
                 if let Some(job) = self.fetch.take() {
                     job.retire();
                 }
+                // The documented preparing phase: the signed-URL request can
+                // stall before any byte progress, so admission publishes it.
+                // Later phases coalesce-replace this per ticket in the queue.
+                self.events.push(Event::ViewerProgress {
+                    ticket,
+                    progress: FetchProgress::Preparing,
+                });
                 let task = tokio::spawn(fetch(fence.clone(), backend, self.clock.clone(), self.events.clone()));
                 self.fetch = Some(Job { fence, task });
             }
@@ -381,7 +398,13 @@ impl ViewerRunner {
                 }
                 self.retire_decode();
                 let DecoderState::Available { lane, available } = &self.decoder else {
+                    // Same liveness slot as above: the undelivered refusal owns
+                    // this ticket until take or retirement.
                     fence.complete(ViewerAnswer::Failed(ViewerFailure::Unavailable));
+                    self.decode = Some(Job {
+                        fence,
+                        task: tokio::spawn(async {}),
+                    });
                     return;
                 };
                 let task = tokio::spawn(decode(
@@ -435,11 +458,15 @@ impl ViewerRunner {
         }
     }
     fn retire_decode(&mut self) {
+        // Fence first: a queued reply's consumer may call take() at any time.
+        // Retiring the fence closes that window before the lane releases the
+        // ticket, while a handoff completed before this point still delivers.
         if let Some(job) = self.decode.take() {
+            job.fence.retire();
             if let DecoderState::Available { lane, .. } = &self.decoder {
                 lane.retire(job.fence.ticket);
             }
-            job.retire();
+            job.task.abort();
         }
     }
     pub fn close(&mut self) {
@@ -456,6 +483,21 @@ impl Drop for ViewerRunner {
     }
 }
 
+/// Re-armed absolute-deadline wait. A clock may resolve `sleep_until` before
+/// `clock.now()` reaches the deadline; waiting again (instead of expiring the
+/// operation or dropping its watchdog) keeps fetch, decode and handoff armed
+/// until the deadline truly passes. Yields between waits so the executor can
+/// run the operation the wait guards.
+async fn sleep_to(clock: &Arc<dyn Clock>, deadline: Instant) {
+    loop {
+        clock.sleep_until(deadline).await;
+        if clock.now() >= deadline {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 async fn fetch(fence: Arc<Fence>, backend: Option<Arc<dyn FetchBackend>>, clock: Arc<dyn Clock>, events: Events) {
     if !fence.begin() {
         return;
@@ -467,7 +509,7 @@ async fn fetch(fence: Arc<Fence>, backend: Option<Arc<dyn FetchBackend>>, clock:
     let (progress, mut changed) = watch::channel(FetchProgress::Preparing);
     let result = std::panic::AssertUnwindSafe(async { backend.fetch(fence.clone(), progress).await }).catch_unwind();
     let result = std::pin::pin!(result);
-    let deadline = clock.sleep_until(fence.deadline);
+    let deadline = sleep_to(&clock, fence.deadline);
     let mut deadline = std::pin::pin!(deadline);
     let mut result = result;
     loop {
@@ -480,6 +522,9 @@ async fn fetch(fence: Arc<Fence>, backend: Option<Arc<dyn FetchBackend>>, clock:
                     let progress = *changed.borrow_and_update();
                     events.push(Event::ViewerProgress { ticket: fence.ticket, progress });
                 }
+                // The replica recheck for a file hidden mid-download already ran
+                // on the bounded blocking worker inside the fetch above, so this
+                // dispatcher only arbitrates the terminal outcome, never I/O.
                 fence.complete(match result { Ok(Ok(file)) => ViewerAnswer::Fetched(file), Ok(Err(error)) => ViewerAnswer::Failed(error), Err(_) => ViewerAnswer::Failed(ViewerFailure::Transient) });
                 // Keep the deadline live while a successful answer awaits handoff.
                 tokio::select! { _ = fence.cancelled.notified() => {}, () = &mut deadline => fence.expire() }
@@ -500,7 +545,7 @@ async fn decode(
     available: Arc<Notify>,
     clock: Arc<dyn Clock>,
 ) {
-    let deadline = clock.sleep_until(fence.deadline);
+    let deadline = sleep_to(&clock, fence.deadline);
     let mut deadline = std::pin::pin!(deadline);
     let (source, lease) = match source {
         DecodeSource::Fetched(file) => (FullSource::Path(file.path().into()), Some(file)),

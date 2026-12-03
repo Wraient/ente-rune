@@ -258,8 +258,12 @@ impl Events {
         if let Event::ViewerProgress { ticket, .. } = &event {
             queue.retain(|e| !matches!(e, Event::ViewerProgress { ticket: t, .. } if t == ticket));
         }
-        if matches!(event, Event::ViewerWake { .. }) {
-            queue.retain(|e| !matches!(e, Event::ViewerWake { .. }));
+        // Wakes coalesce by timer identity: a published wake must never remove
+        // the wake of a timer that is still armed. A superseded task can push
+        // after a newer WakeAt queued its own wake; same-timer wakes still
+        // replace each other, so at most one wake per timer id is queued.
+        if let Event::ViewerWake { timer, .. } = &event {
+            queue.retain(|e| !matches!(e, Event::ViewerWake { timer: t, .. } if t == timer));
         }
         // Progress is replaceable; never accumulate one event per replica page.
         if matches!(&event, Event::SyncProgress(_)) {

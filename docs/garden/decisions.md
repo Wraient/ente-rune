@@ -240,3 +240,37 @@ Vec capacity (growth can retain roughly 1.5–2 times length), plus 1 MiB alloca
 slack. This cannot discriminate every missing plane: at 1024 squared, green is N
 (1 MiB) and each chroma plane N/4 (256 KiB), both within that slack. Exact pinned
 codec-plane admission tests remain authoritative; no process-RSS bound is claimed.
+
+## Viewer round-4 review rebuttals (#46)
+
+Downgrade leaving an orphan `.viewer`: no code fix is possible in the older
+binary — its startup sweep recognizes `.full`, `.part` and `.tmp`, never
+`.viewer`, and it cannot be taught a layout that did not exist when it shipped.
+The current head documents the rollback procedure in
+`docs/design/viewer-runner.md` (finish close/startup cleanup before
+downgrading; a pending sign-out's whole-cache wipe is the other recovery path).
+Mutation evidence is structural: the old sweep's extension set is fixed at
+`media.rs:clear_full_staging_with`, and no in-tree binary predates the layout.
+
+Unremovable `.viewer` aborting startup: the same fail-closed class as the
+existing `.full`/`.part`/`.tmp` sweep — `runner.rs` propagates that sweep's
+error with `?` before resume on `main`, and the credential-clear attempt still
+runs first. Degrading viewer work while serving everything else needs the sweep
+moved after resume and split per file class, which changes logout and
+multi-profile guarantees; that is new scope, not a review-round fix.
+
+Size budget 1086 vs 1000: one cohesive capability (engine fetch/decode/wake
+plus its probes); `guardrails.sh` passes with a warning, and splitting by
+capability would strand the runner without its regression pins.
+
+One-worker fetch-limit doc (local minor): already at
+`viewer-runner.md:132-137` ("One runner-owned fetch permit ... cannot grow
+the blocking queue"), so it left the NOT-done list without a new edit.
+
+Cross-process `.viewer` names: rebutted as fixed-scope, not as impossible.
+`engine.lock` drops when the engine thread ends while the process-wide lane
+can still hold a lease, so a new process's sweep or fetch creation can collide
+on the deterministic `{generation}-{attempt}-{file_id}.viewer` name behind
+the process-local lease registry. Follow-up:
+[#49](https://github.com/Wraient/ente-rune/issues/49); single-process
+operation is the supported scope until it lands.

@@ -210,8 +210,15 @@ fn retired_fetches_bound_queued_blocking_captures() {
         for blocker in blockers {
             blocker.await.unwrap();
         }
-        // Queue a trailing barrier: the previously queued closure has now exited.
-        tokio::task::spawn_blocking(|| {}).await.unwrap();
+        // Wait for the retired fetch closure to release the permit it carried:
+        // a trailing no-op is not a barrier when two workers share the pool.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while h.runner.fetch_blocking.available_permits() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("retired fetch did not release its permit");
         assert_eq!(h.runner.fetch_blocking.available_permits(), 1);
     });
 }
@@ -264,6 +271,49 @@ async fn early_clock_completion_keeps_the_wake_armed() {
     assert!(matches!(*lock(&h.runner.timer), TimerState::Idle));
 }
 
+#[tokio::test]
+async fn early_clock_expiry_keeps_fetch_armed() {
+    let mut h = Harness::new();
+    let early = Arc::new(EarlyClock {
+        clock: h.clock.clone(),
+        calls: AtomicUsize::new(0),
+        waiting: Notify::new(),
+    });
+    h.runner.clock = early;
+    let fake = h.fake(0);
+    h.fetch(1, fake.clone());
+    // The supervisor entered the backend even though its first clock wake
+    // resolved early; a one-shot wait would already have queued Deadline.
+    tokio::time::timeout(Duration::from_secs(10), fake.entered.notified())
+        .await
+        .expect("fetch never entered");
+    assert!(
+        !lock(&h.runner.events.queue)
+            .iter()
+            .any(|e| matches!(e, Event::Viewer(_))),
+        "early clock wake expired the fetch before its release"
+    );
+    fake.release.notify_one();
+    assert!(matches!(h.reply().await.take(), Some(ViewerAnswer::Fetched(_))));
+    h.settled().await;
+}
+
+#[tokio::test]
+async fn early_clock_expiry_keeps_decode_armed() {
+    let mut h = Harness::new();
+    let early = Arc::new(EarlyClock {
+        clock: h.clock.clone(),
+        calls: AtomicUsize::new(0),
+        waiting: Notify::new(),
+    });
+    h.runner.clock = early;
+    // A one-shot wait resolves on the first early wake and retires the lane
+    // with a Deadline failure instead of decoding.
+    h.decode(3);
+    assert!(matches!(h.reply().await.take(), Some(ViewerAnswer::Decoded(_))));
+    h.settled().await;
+}
+
 // Run global ownership probes alone: unrelated unit fixtures initialize the same static.
 #[test]
 fn process_decode_lane_survives_engine_replacement() {
@@ -278,26 +328,30 @@ fn process_decode_lane_survives_engine_replacement() {
 #[test]
 #[ignore = "isolated child invoked by process_decode_lane_survives_engine_replacement"]
 fn process_decode_lane_child() {
-    let rt = tokio::runtime::Builder::new_current_thread()
+    // Setup is runtime-independent: channels, tempdirs, events and the fake
+    // clock outlive any single runtime below.
+    let wake = Arc::new(Notify::new());
+    let w = wake.clone();
+    let events = Events {
+        queue: Arc::new(Mutex::new(VecDeque::new())),
+        waker: Arc::new(move || w.notify_one()),
+        drained: Arc::new(Notify::new()),
+    };
+    let clock = FakeClock::new();
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path().join("live.viewer");
+    std::fs::write(&path, b"fixture").unwrap();
+    let (release, blocked) = mpsc::channel();
+    let (entered, mut during) = tokio::sync::mpsc::unbounded_channel();
+    // Runtime 1 owns the first engine: decode, then close while the decoder
+    // thread still holds the lease open.
+    let rt1 = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    rt.block_on(async {
-        let wake = Arc::new(Notify::new());
-        let w = wake.clone();
-        let events = Events {
-            queue: Arc::new(Mutex::new(VecDeque::new())),
-            waker: Arc::new(move || w.notify_one()),
-            drained: Arc::new(Notify::new()),
-        };
-        let clock = FakeClock::new();
-        let source = tempfile::tempdir().unwrap();
-        let path = source.path().join("live.viewer");
-        std::fs::write(&path, b"fixture").unwrap();
-        let (release, blocked) = mpsc::channel();
-        let (entered, mut during) = tokio::sync::mpsc::unbounded_channel();
-        let first = ViewerRunner::with_lane(events.clone(), clock.clone(), move |wake| {
-            FullDecodeLane::with_decoder(wake, move |input, _| {
+    let old_lane = rt1.block_on(async {
+        let first = ViewerRunner::with_lane(events.clone(), clock.clone(), move |lane_wake| {
+            FullDecodeLane::with_decoder(lane_wake, move |input, _| {
                 let FullSource::Path(path) = input else {
                     panic!("expected path")
                 };
@@ -331,6 +385,16 @@ fn process_decode_lane_child() {
             .unwrap();
         h.command(ViewerCommand::Close);
         drop(h);
+        old_lane
+    });
+    // The first runtime is gone while the decoder is still blocked: this is
+    // the real teardown the single-runtime version never reproduced.
+    drop(rt1);
+    let rt2 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt2.block_on(async {
         let second = ViewerRunner::new(events, clock.clone());
         assert!(
             Arc::ptr_eq(&old_lane, second.lane()),

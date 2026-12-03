@@ -339,15 +339,25 @@ async fn viewer_engine_refuses_oversized_download_before_streaming() -> Result<(
 async fn viewer_engine_caps_stream_with_lying_length() -> Result<()> {
     viewer_engine_fetch(ViewerTransfer::StreamedOversized).await
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn viewer_engine_refuses_fetch_hidden_while_streaming() -> Result<()> {
+    viewer_engine_fetch(ViewerTransfer::HiddenMidStream).await
+}
 #[derive(Clone, Copy)]
 enum ViewerTransfer {
     Complete,
     DeclaredOversized,
     StreamedOversized,
+    HiddenMidStream,
 }
 async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
-    let oversized = !matches!(case, ViewerTransfer::Complete);
+    let oversized = matches!(
+        case,
+        ViewerTransfer::DeclaredOversized | ViewerTransfer::StreamedOversized
+    );
     let streamed = matches!(case, ViewerTransfer::StreamedOversized);
+    let hide = matches!(case, ViewerTransfer::HiddenMidStream);
     use crate::{
         ViewerAnswer, ViewerTicket,
         viewer::{DecodeSource, ViewerCommand},
@@ -435,11 +445,18 @@ async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
                 let expected = if index == 0 { b"GET /files/download/v3/33 HTTP/1.1\r\n".as_slice() } else { b"GET /blob HTTP/1.1\r\n".as_slice() };
                 assert!(request.starts_with(expected), "unexpected mock method/path");
                 if streamed && index == 1 {
-                    // Chunked framing overrides the deliberately false length. The
-                    // application must bound delivered bytes, not trust that header.
-                    write!(stream, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{:x}\r\n", body.len())?;
-                    stream.write_all(&body)?; stream.write_all(b"\r\n0\r\n\r\n")?;
+                    // Chunked framing overrides the deliberately false length. Two
+                    // chunks that each fit the one-byte fetch limit still exceed
+                    // it together, so only a cumulative byte count rejects this
+                    // stream. The test observes the first chunk's progress before
+                    // releasing the second.
+                    write!(stream, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\nConnection: close\r\n\r\n1\r\n")?;
+                    stream.write_all(&body[..1])?;
+                    stream.write_all(b"\r\n")?;
                     entered.notify_one(); blocked.recv_timeout(Duration::from_secs(10))?;
+                    write!(stream, "1\r\n")?;
+                    stream.write_all(&body[1..2])?;
+                    stream.write_all(b"\r\n0\r\n\r\n")?;
                     continue;
                 }
                 write!(
@@ -485,6 +502,26 @@ async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
         }))
         .await?;
     tokio::time::timeout(Duration::from_secs(10), during.notified()).await?;
+    if streamed {
+        // The first one-byte chunk is within the fetch limit: the fetch must
+        // still be in flight with observed byte progress and no terminal answer.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let notified = wake.notified();
+                if lock(&runner.events.queue).iter().any(|e| {
+                    matches!(e, Event::ViewerProgress { progress: crate::FetchProgress::Downloading { loaded, .. }, .. } if *loaded == 1)
+                }) {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await?;
+        assert!(
+            !lock(&runner.events.queue).iter().any(|e| matches!(e, Event::Viewer(_))),
+            "a single in-limit chunk already produced a terminal answer"
+        );
+    }
     if !oversized {
         // Wait for observed byte progress while the server holds the second half.
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -513,8 +550,41 @@ async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
                 .iter()
                 .any(|e| matches!(e, Event::ViewerProgress { ticket: t, .. } if *t == ticket))
         );
+        if hide {
+            // Sync hides the file while the server still holds the second half:
+            // streaming already passed its start check, so only the
+            // publish-time recheck can refuse this fetch.
+            lock(&runner.store).apply_files(
+                1,
+                &[ente_store::FileChange {
+                    id: 33,
+                    file: None,
+                    remote_json: "{}".into(),
+                }],
+                &[],
+                3,
+            )?;
+            assert!(!lock(&runner.store).is_visible(33)?, "hiding the fixture did not take");
+        }
+    }
+    let declared = matches!(case, ViewerTransfer::DeclaredOversized);
+    if declared {
+        // The declared length already exceeds the bound while the server still
+        // withholds the body: rejection must not wait for EOF.
+        let answer = reply(&runner, &wake).await.take().context("retired")?;
+        assert!(
+            matches!(answer, ViewerAnswer::Failed(crate::ViewerFailure::Permanent)),
+            "declared oversize was not refused up front: {answer:?}"
+        );
     }
     release.send(())?;
+    if declared {
+        // The refusal was already pinned above while the body was withheld;
+        // only unblock the mock server before leaving.
+        runner.teardown().await;
+        server.join().expect("loopback worker panicked")?;
+        return Ok(());
+    }
     async fn reply(runner: &Runner, wake: &tokio::sync::Notify) -> crate::ViewerReply {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -537,7 +607,7 @@ async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
         .unwrap()
     }
     let answer = reply(&runner, &wake).await.take().context("retired")?;
-    if oversized {
+    if oversized || hide {
         assert!(matches!(answer, ViewerAnswer::Failed(crate::ViewerFailure::Permanent)));
         runner.teardown().await;
         server.join().expect("loopback worker panicked")?;
@@ -597,6 +667,20 @@ async fn viewer_initialization_failure_child() -> Result<()> {
     std::fs::write(&cached, b"fixture")?;
     let vault = Arc::new(test_vault_with_session(&config.data_dir, ORIGIN, 7)?);
     vault.mark_signed_out()?;
+    // `load()` returns None from the sign-out marker alone, so pin the durable
+    // side effect directly: exactly one plaintext fallback exists now.
+    let data_dir = config.data_dir.clone();
+    let fallbacks = move || {
+        std::fs::read_dir(&data_dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                (path.file_name()?.to_str()?.starts_with("session-") && path.extension()?.to_str()? == "json")
+                    .then_some(path)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(fallbacks().len(), 1, "fixture did not write its fallback session");
     let events = Events {
         queue: Arc::new(Mutex::new(VecDeque::new())),
         waker: Arc::new(|| {}),
@@ -620,6 +704,10 @@ async fn viewer_initialization_failure_child() -> Result<()> {
     assert_eq!(lock(&runner.store).counts()?.files, 0);
     assert!(!cached.exists());
     assert!(vault.load()?.is_none());
+    assert!(
+        fallbacks().is_empty(),
+        "sign-out cleanup reported success without removing its fallback file"
+    );
     runner.scheduler = Scheduler::new(Some(client(7)?));
     runner.auth = AuthState::SignedIn {
         user_id: 7,

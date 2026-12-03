@@ -20,6 +20,24 @@ pub(super) fn test_events() -> Events {
 }
 
 #[test]
+fn published_wake_keeps_the_armed_timer_wake() {
+    // A superseded timer task can publish after a newer WakeAt queued its own
+    // wake. Per-timer coalescing must retain the live timer's wake; only a
+    // same-timer republish replaces.
+    let events = test_events();
+    let now = tokio::time::Instant::now();
+    events.push(Event::ViewerWake { timer: 10, now });
+    events.push(Event::ViewerWake { timer: 9, now });
+    {
+        let queue = lock(&events.queue);
+        assert_eq!(queue.len(), 2, "newer wake lost: {queue:?}");
+        assert!(queue.iter().any(|e| matches!(e, Event::ViewerWake { timer: 10, .. })));
+    }
+    events.push(Event::ViewerWake { timer: 9, now });
+    assert_eq!(lock(&events.queue).len(), 2, "same-timer wake did not replace");
+}
+
+#[test]
 fn panicking_waker_does_not_abort_event_queue() {
     // A host waker is foreign code: its panic must not abort the engine or demote
     // a saved credential. The event is already queued before the waker runs.
@@ -586,24 +604,43 @@ fn full_event_queue_never_evicts_an_answer_to_an_admitted_request() {
     assert!(queued.len() <= 65);
 }
 
+/// Runs one ignored test as an isolated child process and returns its output.
+///
+/// The child writes into temp files instead of pipes: a child that only emits
+/// diagnostics can never block on a full pipe while the watchdog below waits.
+/// The child must exit successfully AND print libtest's `1 passed` summary, so
+/// a renamed selector that matches zero tests (which exits 0) cannot pass.
 pub(crate) fn isolated_case(name: &str) -> std::process::Output {
     use std::process::{Command, Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    let out_path = dir.path().join("stdout.log");
+    let err_path = dir.path().join("stderr.log");
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--ignored", "--nocapture"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::from(std::fs::File::create(&out_path).unwrap()))
+        .stderr(Stdio::from(std::fs::File::create(&err_path).unwrap()))
         .spawn()
         .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        if child.try_wait().unwrap().is_some() {
-            return child.wait_with_output().unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
         }
         if std::time::Instant::now() >= deadline {
             child.kill().unwrap();
-            let _ = child.wait_with_output();
+            let _ = child.wait();
             panic!("isolated case {name} exceeded its watchdog");
         }
         std::thread::yield_now();
-    }
+    };
+    let stdout = std::fs::read(&out_path).unwrap();
+    let stderr = std::fs::read(&err_path).unwrap();
+    let summary = String::from_utf8_lossy(&stdout);
+    assert!(
+        status.success() && summary.contains("1 passed"),
+        "isolated case {name} did not run its child to completion: {summary}{}{}",
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr),
+    );
+    std::process::Output { status, stdout, stderr }
 }

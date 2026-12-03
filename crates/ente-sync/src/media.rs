@@ -240,7 +240,15 @@ pub fn clear_full_staging(cache: &Path) -> Result<()> {
 pub(crate) fn clear_full_staging_with(cache: &Path, before_remove: &impl Fn(&Path)) -> Result<()> {
     for entry in std::fs::read_dir(cache)? {
         let entry = entry?;
-        if entry.file_type()?.is_dir() {
+        // The cleanup worker can unlink an entry after read_dir yields it; a
+        // missing entry reports NotFound from type lookup just like from
+        // removal below. Skip it, keep propagating other errors.
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if file_type.is_dir() {
             clear_full_staging_with(&entry.path(), before_remove)?;
         } else if entry.path().extension().is_some_and(|ext| {
             ext == "full"

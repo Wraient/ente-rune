@@ -6,7 +6,9 @@ are subsequent slices: this PR does not yet make the viewer visible. Tickets use
 Drain replies before new work; rejected `Engine::send` has admitted nothing.
 `ViewerReply::take` consumes the sole terminal handoff. Fence notifiers hold weak
 queue/waker references so undrained replies cannot retain an ended engine. Progress is coalesced per
-ticket; wake events are coalesced. The existing 32-command transit queue plus
+ticket; wake events are coalesced per timer id, so a superseded timer's wake can
+coexist with the armed timer's wake and the adapter must match each wake's
+`timer` id against its armed timer. The existing 32-command transit queue plus
 four undrained-reply admission threshold bounds live-generation terminal traffic.
 
 The dependency graph is engine -> viewer supervisor -> execution fence / fetch
@@ -76,10 +78,12 @@ secure-erasure guarantee. External filesystem stalls can delay cleanup without
 bound, while at most 64 queued paths remain in memory. Fetch filesystem/crypto
 steps are synchronous and cannot be interrupted mid-call: runtime shutdown waits
 for blocking workers, so a permanently stalled filesystem can stall shutdown and
-profile-lock release. Repeated cancellations during a stuck synchronous step can
-occupy both engine blocking workers, delaying auth crypto, thumbnail work and
-other blocking jobs for that engine; command dispatch and timer arbitration
-remain live. Deadlines fence publication, not OS I/O completion.
+profile-lock release. A stalled fetch holds the runner's only fetch permit, so
+repeated cancellations cannot occupy the second engine blocking worker with viewer
+work: replacements wait asynchronously instead of queueing another blocking
+closure. One stalled fetch still leaves one fewer worker available to auth
+crypto, thumbnail work and other blocking jobs for that engine; command dispatch
+and timer arbitration remain live. Deadlines fence publication, not OS I/O completion.
 
 Logout's existing whole-cache wipe is separate from the startup staging sweep.
 On Unix it may unlink an open retired decode input; the open handle remains
@@ -138,7 +142,10 @@ still apply: a stuck closure holds its permit, but cannot grow the blocking queu
 An early clock completion keeps waiting for the same wake deadline and timer id.
 
 A cleanup/decoder initialization failure makes this runner's viewer explicitly
-Unavailable: fetch/decode requests receive one tagged unavailable answer. Session
+Unavailable: fetch/decode requests receive one tagged unavailable answer. The first
+refusal's fence stays in its fetch/decode job slot until delivery or retirement,
+so an exact replay of the still-live ticket is silent instead of queueing a
+second terminal answer; a delivered replay is refused. Session
 resume, pending sign-out cleanup, timeline and gallery work still initialize.
 A new Engine may retry initialization; no replacement lane is created beside an
 existing process-wide lane. Isolated child tests pin that shared ownership through
@@ -151,3 +158,14 @@ Rollback to a version without `.viewer` staging support does not run this new
 orphan sweep; a leftover plaintext file may survive until a whole-cache wipe.
 The current version's close/startup cleanup should finish before downgrading;
 best-effort deletion and filesystem errors prevent a secure-erasure promise.
+
+Two live processes sharing one profile are a separate open problem from the
+downgrade above (tracked in
+[#49](https://github.com/Wraient/ente-rune/issues/49)): fetch paths are
+`{generation}-{attempt}-{file_id}.viewer`, so a second process fetching the
+same ticket targets the same name while the lease registry that protects it
+is process-local. `engine.lock` is released when the engine thread ends
+(`lib.rs`: the `owner` files drop after `runner::run` returns), but the
+process-wide decode lane can still hold a lease after that — so a new
+process's sweep or fetch creation can collide with the old process's
+plaintext. Single-process operation is the supported scope until #49 lands.
