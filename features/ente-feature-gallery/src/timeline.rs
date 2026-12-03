@@ -4,7 +4,13 @@
 //! (`createTimeline`, `indexAtOffset`, `adjacentMonthOffset`, `timelineMarkers`) and
 //! web/apps/photos/src/components/date-scrubber/DateScrubber.tsx (`monthAt`, `seek`).
 //! Offsets are content points from the list's top; the strip maps them through the live
-//! maximum and height exactly as `position()` (DateScrubber.tsx:39-41) does.
+//! maximum and height exactly as `position()` (DateScrubber.tsx:39-41) does. Ticks use
+//! row-index fractions (`row / total_rows`) in the track's space so every scrubber
+//! computation shares one space with the thumb: Rune 45e2375 has no exact per-row-height
+//! API (`virtual_rows` estimates every unmeasured row with one height), so offset-based
+//! ticks drift from the viewport's scroll maximum. Seeks go by row key
+//! (`Tx::scroll_key_to`) and the pill reads the viewport's presented first row, which
+//! provably lands on the right year even as estimates shift.
 
 #![forbid(unsafe_code)]
 
@@ -16,11 +22,15 @@ use crate::machine::Layout;
 
 /// One month on the timeline, newest first: its content offset and labels. The offsets are
 /// ascending, like `monthOffsets` (timeline.ts:43-46): the newest month sits nearest the top.
+/// `row` is the date row that introduces the month, for row-key seeks and row-fraction ticks
+/// (single space with the thumb; Rune has no exact per-row-height API).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MonthMark {
     /// Content offset of the row that introduces the month (`totalHeight` at that row,
     /// timeline.ts:22-31).
     pub offset: f32,
+    /// Index into `Layout::rows` of the date row that introduces the month.
+    pub row: usize,
     pub year: i32,
     /// 1-12.
     pub month: u8,
@@ -33,9 +43,12 @@ pub struct MonthMark {
 /// A drawn tick: a year button (`yearStart`) or a month dot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Marker {
-    /// `position / trackHeight`: the tick's place along the track, so a resize only
-    /// re-multiplies instead of recomputing months.
+    /// `row / total_rows`: the tick's place along the track, so a resize only
+    /// re-multiplies instead of recomputing months. Row fractions share the thumb's
+    /// track space without needing Rune's exact per-row heights.
     pub frac: f32,
+    /// Index into `Layout::rows` of the month's introducing row, for row-key seeks.
+    pub row: usize,
     pub year: i32,
     pub year_start: bool,
     /// The month's `"June 2024"` label (the year button's accessible name).
@@ -64,13 +77,14 @@ pub fn month_label(year: i32, month: u8) -> String {
 
 /// Months from the laid-out rows, newest first. A month's offset is the top of the date row
 /// that first shows it, matching `createTimeline` (timeline.ts:18-35), where every date in
-/// one row shares the row's starting offset.
+/// one row shares the row's starting offset. `row` is that date row's index, for row-key
+/// seeks and row-fraction ticks in the thumb's single space.
 pub fn build_months(items: &[Item], layout: &Layout) -> (Vec<MonthMark>, f32) {
     let mut months = Vec::new();
     let mut seen_months = HashSet::new();
     let mut seen_years = HashSet::new();
     let mut top = 0.0;
-    for row in &layout.rows {
+    for (row_idx, row) in layout.rows.iter().enumerate() {
         if let Row::Dates(cells) = row {
             for cell in cells {
                 if let Some(item) = items.get(cell.first) {
@@ -79,6 +93,7 @@ pub fn build_months(items: &[Item], layout: &Layout) -> (Vec<MonthMark>, f32) {
                     if seen_months.insert((year, month)) {
                         months.push(MonthMark {
                             offset: top,
+                            row: row_idx,
                             year,
                             month,
                             label: month_label(year, month),
@@ -104,7 +119,8 @@ pub fn index_at_offset(offsets: &[f32], offset: f32) -> usize {
 }
 
 /// The month to seek with the keyboard (timeline.ts:71-94): `older` is ArrowDown/Right,
-/// `newer` ArrowUp/Left (DateScrubber.tsx:279-289). `bottom` is the floored maximum.
+/// `newer` ArrowUp/Left (DateScrubber.tsx:279-289). `bottom` is the floored maximum scroll
+/// offset: at or past it, newer goes to the last month at or under it (timeline.ts:77-83).
 /// `None` means the key does nothing, as `seek(undefined)` returns early upstream.
 pub fn adjacent_month_offset(offsets: &[f32], offset: f32, older: bool, bottom: f32) -> Option<f32> {
     if !older && offset > 0.0 && offset >= bottom {
@@ -142,10 +158,13 @@ pub fn month_at(months: &[MonthMark], offset: f32, bottom: f32) -> Option<&Month
 
 /// Which months draw ticks (timeline.ts:96-124): year starts first, then the rest, each kept
 /// only when no kept tick sits within its gap (48 year-year, 24 year-month, 12 month-month).
-pub fn timeline_markers(months: &[MonthMark], max_offset: f32, track: f32) -> Vec<Marker> {
-    if max_offset <= 0.0 || track <= 0.0 {
+/// `total_rows` is the laid-out row count: ticks sit at `row / total_rows` along the track,
+/// the thumb's single space (Rune has no exact per-row-height API, so offset fractions drift).
+pub fn timeline_markers(months: &[MonthMark], total_rows: usize, track: f32) -> Vec<Marker> {
+    if total_rows == 0 || track <= 0.0 {
         return Vec::new();
     }
+    let total = total_rows as f32;
     let mut placed: Vec<(f32, bool)> = Vec::new();
     let mut out = Vec::new();
     for mark in months
@@ -153,7 +172,7 @@ pub fn timeline_markers(months: &[MonthMark], max_offset: f32, track: f32) -> Ve
         .filter(|m| m.year_start)
         .chain(months.iter().filter(|m| !m.year_start))
     {
-        let position = mark.offset.min(max_offset) / max_offset * track;
+        let position = (mark.row as f32 / total * track).min(track);
         let gap = |other_year_start: bool| {
             if mark.year_start && other_year_start {
                 48.0
@@ -171,13 +190,31 @@ pub fn timeline_markers(months: &[MonthMark], max_offset: f32, track: f32) -> Ve
         }
         placed.push((position, mark.year_start));
         out.push(Marker {
-            frac: position / track,
+            frac: if track > 0.0 { position / track } else { 0.0 },
+            row: mark.row,
             year: mark.year,
             year_start: mark.year_start,
             label: mark.label.clone(),
         });
     }
     out
+}
+
+/// The month holding layout row `row`: the last month whose introducing row sits at or
+/// before it. Rows between date headers (tile rows) belong to the preceding date row's month.
+pub fn month_for_row(months: &[MonthMark], row: usize) -> Option<&MonthMark> {
+    if months.is_empty() {
+        return None;
+    }
+    let mut at: Option<&MonthMark> = None;
+    for m in months {
+        if m.row <= row {
+            at = Some(m);
+        } else {
+            break;
+        }
+    }
+    Some(at.unwrap_or(&months[0]))
 }
 
 #[cfg(test)]
@@ -188,6 +225,18 @@ mod tests {
     fn mark(offset: f32, year: i32, year_start: bool) -> MonthMark {
         MonthMark {
             offset,
+            row: 0,
+            year,
+            month: 6,
+            label: month_label(year, 6),
+            year_start,
+        }
+    }
+
+    fn row_mark(row: usize, year: i32, year_start: bool) -> MonthMark {
+        MonthMark {
+            offset: row as f32 * 250.0,
+            row,
             year,
             month: 6,
             label: month_label(year, 6),
@@ -254,36 +303,52 @@ mod tests {
     #[test]
     fn markers_keep_year_starts_first_and_suppress_close_ticks() {
         // Year starts sort before month ticks however close, and close ticks collapse
-        // (timeline.ts:103-106, :109-120).
+        // (timeline.ts:103-106, :109-120). Rows 0-2 sit within 24 px on a 500 pt track
+        // over 100 rows (5 px per row), so the two month dots collapse; row 90 sits
+        // 440 px down, past the 48 px year-year gap.
         let months = vec![
-            mark(0.0, 2026, true),
-            mark(20.0, 2026, false),
-            mark(40.0, 2026, false),
-            mark(1000.0, 2025, true),
+            row_mark(0, 2026, true),
+            row_mark(1, 2026, false),
+            row_mark(2, 2026, false),
+            row_mark(90, 2025, true),
         ];
-        let markers = timeline_markers(&months, 1000.0, 500.0);
+        let markers = timeline_markers(&months, 100, 500.0);
         assert_eq!(markers.len(), 2);
         assert!(markers.iter().all(|m| m.year_start));
-        assert_eq!((markers[0].frac, markers[1].frac), (0.0, 1.0));
+        assert_eq!((markers[0].frac, markers[1].frac), (0.0, 0.9));
+        assert_eq!((markers[0].row, markers[1].row), (0, 90));
     }
 
     #[test]
     fn markers_keep_spread_month_ticks() {
+        // Four months spread 30 rows apart (150 px on a 500 pt track over 100 rows)
+        // clear the 24 px year-month and 12 px month-month gaps.
         let months = vec![
-            mark(0.0, 2026, true),
-            mark(300.0, 2026, false),
-            mark(700.0, 2026, false),
-            mark(1000.0, 2025, true),
+            row_mark(0, 2026, true),
+            row_mark(30, 2026, false),
+            row_mark(60, 2026, false),
+            row_mark(90, 2025, true),
         ];
-        let markers = timeline_markers(&months, 1000.0, 1000.0);
+        let markers = timeline_markers(&months, 100, 500.0);
         assert_eq!(markers.len(), 4, "{markers:?}");
     }
 
     #[test]
     fn markers_vanish_without_something_to_scroll() {
-        let months = vec![mark(0.0, 2026, true)];
-        assert!(timeline_markers(&months, 0.0, 500.0).is_empty());
-        assert!(timeline_markers(&months, 1000.0, 0.0).is_empty());
+        let months = vec![row_mark(0, 2026, true)];
+        assert!(timeline_markers(&months, 0, 500.0).is_empty());
+        assert!(timeline_markers(&months, 100, 0.0).is_empty());
+    }
+
+    #[test]
+    fn month_for_row_holds_tile_rows_in_their_date_month() {
+        let months = vec![row_mark(1, 2026, true), row_mark(5, 2025, true)];
+        assert_eq!(month_for_row(&months, 0).unwrap().year, 2026);
+        assert_eq!(month_for_row(&months, 1).unwrap().year, 2026);
+        assert_eq!(month_for_row(&months, 4).unwrap().year, 2026);
+        assert_eq!(month_for_row(&months, 5).unwrap().year, 2025);
+        assert_eq!(month_for_row(&months, 99).unwrap().year, 2025);
+        assert!(month_for_row(&[], 3).is_none());
     }
 
     #[test]
@@ -337,5 +402,6 @@ mod tests {
         assert_eq!(months[1].label, "November 2026");
         assert!(!months[1].year_start, "same year as December");
         assert!(months[1].offset > months[0].offset);
+        assert!(months[1].row > months[0].row, "rows ascend newest-first");
     }
 }

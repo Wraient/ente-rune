@@ -8,7 +8,9 @@
 
 use ente_ui::icons;
 use ente_ui::tokens::{Palette, type_};
-use rune::{Color, El, KeyEvent, Live, Orientation, Phase, PointerEvent, Shadow, Transition, el, icon, text};
+use rune::{
+    Color, Curve, Easing, El, KeyEvent, Live, Orientation, Phase, PointerEvent, Shadow, Transition, el, icon, text,
+};
 
 use crate::Gallery;
 use crate::scrubber::{
@@ -20,11 +22,13 @@ use crate::timeline::Marker;
 use crate::view::VIEWPORT;
 
 /// The overlays for the list they're drawn over (stacked after the viewport in a column).
+/// Skips the month scan while the scrubber hides, and reuses the cached months while the
+/// layout version and viewport height are unchanged (`sync_months` owns the cache).
 pub fn overlays(g: &Gallery, p: &Palette, which: Overlays) -> Vec<El> {
-    let viewport_h = rune::memo::layout_size(VIEWPORT).map_or_else(|| g.scroll.viewport_h(), |size| size[1]);
-    g.scroll.sync_months(&g.model.items, &g.model.layout, viewport_h);
     let mut out = Vec::new();
     if which.scrubber {
+        let viewport_h = rune::memo::layout_size(VIEWPORT).map_or_else(|| g.scroll.viewport_h(), |size| size[1]);
+        g.scroll.sync_months(&g.model.items, &g.model.layout, viewport_h);
         out.push(scrubber(&g.scroll, p));
     }
     if which.back_to_top {
@@ -44,7 +48,8 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
     // The thumb is a named vertical slider (DateScrubber.tsx:260-272): arrows move one
     // month, Home/End jump to the ends. Its number tracks the live scroll; the month name
     // the web also announces (`aria-valuetext`) has no live binding, so it stays unexposed
-    // (docs/parity/ledger.md).
+    // (docs/parity/ledger.md). Pointer presses never take focus (`preventDefault` upstream,
+    // `keyboard_focus_only` here), so focus means `:focus-visible`.
     let grip = el()
         .key("scrubber-thumb")
         .role("slider")
@@ -53,10 +58,11 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
         .range_value(live.seek_percent(), 0.0, 100.0)
         .live_range_value(&live.seek_frac)
         .focusable(true)
+        .keyboard_focus_only()
         .size(THUMB.0 + 2.0 * GRIP.0, THUMB.1 + 2.0 * GRIP.1)
         .absolute(TRACK_WIDTH - THUMB_RIGHT - THUMB.0 - GRIP.0, 0.0)
         .live_offset(&live.thumb_y)
-        .live_opacity(&live.thumb_opacity)
+        .live_opacity(live.thumb_opacity.smooth_with(Curve::tween(0.25, Easing::EASE_IN_OUT)))
         .cursor(rune::Cursor::ResizeNs)
         .on_key_any(move |ev: &KeyEvent, tx: &mut rune::Tx| keyed.seek_key(&ev.key, tx))
         .on_drag_any(move |d, tx| {
@@ -107,6 +113,11 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
             } else {
                 PointerState::Outside
             }));
+            if !inside {
+                // Leaving clears the hover preview; dragging keeps its live-scroll preview
+                // and keyboard focus keeps its own (DateScrubber.tsx `onPointerLeave`).
+                hovered.clear_hover();
+            }
             hovered.refresh();
             let _ = tx;
         })
@@ -129,8 +140,7 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
             focused.focus_transition(if within { FocusEvent::Focus } else { FocusEvent::Blur });
             focused.refresh();
             let _ = tx;
-        })
-        .child(grip);
+        });
     let mut dots = 0;
     let ticks: Vec<El> = live
         .ticks()
@@ -155,7 +165,7 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
         rail = rail.child(
             el().key("scrubber-ticks")
                 .absolute(0.0, 0.0)
-                .live_opacity(&live.tick_opacity)
+                .live_opacity(live.tick_opacity.smooth_with(Curve::tween(0.25, Easing::EASE_IN_OUT)))
                 .children(ticks),
         );
     }
@@ -165,27 +175,45 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
     } else {
         live.mark_pill_built("");
     }
-    rail
+    // The handle paints last so thumb presses win over the 24 px year buttons beneath it.
+    rail.child(grip)
 }
 
 /// A year tick: a 24 × 24 button seeking the year's first month, with its 8 × 2 dash and
 /// year label (DateScrubber.tsx:209-257). The buttons stay mounted at rest like the
 /// official's (their CSS only fades `opacity`, and `pointer-events: none` guards presses),
-/// so a press while inactive seeks nothing.
+/// so a press while inactive seeks nothing. Pointer presses never focus
+/// (`keyboard_focus_only`); hovering snaps the pill to the year's month
+/// (DateScrubber.tsx `onPointerMove`/`onFocus` set `hoverOffset` to `marker.offset`).
 fn year_tick(live: &ScrollLive, p: &Palette, marker: &Marker, top: &Live<[f32; 2]>) -> El {
-    let (pressed, focused) = (live.clone(), live.clone());
-    let offset = live.marker_offset(marker);
+    let (pressed, hovered, focused) = (live.clone(), live.clone(), live.clone());
+    let key = pressed.marker_key(marker);
     let frac = marker.frac;
     el().key(format!("scrubber-year-{}", marker.year))
         .role("button")
         .label(format!("Jump to {}", marker.label))
         .focusable(true)
+        .keyboard_focus_only()
         .absolute(TRACK_WIDTH - YEAR_BUTTON, 0.0)
         .size(YEAR_BUTTON, YEAR_BUTTON)
         .live_offset(top)
+        .on_pointer_move_any(move |_, tx| {
+            // Hovering snaps the pill to this year's month (DateScrubber.tsx
+            // `onPointerMove` stops propagation and sets `hoverOffset`).
+            hovered.set_hover_frac(frac);
+            hovered.refresh();
+            if hovered.pill_text_current() {
+                tx.live_only();
+            }
+        })
         .on_press_tx_any(move |tx| {
             if pressed.active() {
-                tx.scroll_to_instant(VIEWPORT, 0.0, offset);
+                // Snap the pill like a hover would, then seek by row key.
+                pressed.set_hover_frac(frac);
+                pressed.refresh();
+                if let Some(key) = key.clone() {
+                    tx.scroll_key_to(key, 0.0);
+                }
             }
         })
         .on_focus_change_any(move |inside, tx| {
@@ -203,12 +231,20 @@ fn year_tick(live: &ScrollLive, p: &Palette, marker: &Marker, top: &Live<[f32; 2
                 .fill(p.text_muted),
         )
         .child(
-            el().pin(None, Some(0.0), Some(YEAR_LABEL_RIGHT), None)
+            el().pin(None, Some(-0.5), Some(YEAR_LABEL_RIGHT), None)
                 .px(PILL_PAD.0)
                 .py(PILL_PAD.1)
                 .radius(PILL_RADIUS)
                 .border(PILL_BORDER, p.divider)
                 .fill(p.elevated)
+                .box_shadow(Shadow {
+                    x: 0.0,
+                    y: 2.0,
+                    blur: 3.0,
+                    spread: 0.0,
+                    color: Color::BLACK.alpha(0.1),
+                    ..Shadow::default()
+                })
                 .child(text(marker.year.to_string()).font(type_::MINI).color(p.text_muted)),
         )
 }

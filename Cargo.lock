@@ -1413,6 +1413,7 @@ dependencies = [
  "ente-ui",
  "jiff",
  "rune",
+ "serde_json",
 ]
 
 [[package]]

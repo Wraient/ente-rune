@@ -150,7 +150,7 @@ pub fn spec() -> AppSpec<State> {
         ("gallery-scrubber-focus", |s| {
             s.section = Section::Photos;
             s.gallery.jump_to(0.5);
-            s.gallery.scroll.arm_focus_preview(0.5);
+            s.gallery.scroll.arm_focus_preview();
         }),
         ("gallery-degraded", |s| {
             s.section = Section::Photos;

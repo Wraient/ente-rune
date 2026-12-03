@@ -102,7 +102,7 @@ fn hovering_the_strip_shows_year_ticks_and_month_pill() {
 #[test]
 fn thumb_reports_a_vertical_slider_with_a_live_percent() {
     // The strip exposes the thumb as a named vertical slider (DateScrubber.tsx:261-270):
-    // role, name, orientation and a 0-100 number tracking the scroll.
+    // role, name, vertical orientation and a 0-100 number tracking the scroll.
     let mut rt = probe_harness();
     let grip = rt
         .elements()
@@ -112,6 +112,40 @@ fn thumb_reports_a_vertical_slider_with_a_live_percent() {
     assert_eq!(grip.role, "slider");
     assert_eq!(grip.label.as_deref(), Some("Browse photos by date"));
     assert!(grip.focusable, "slider is Tab-reachable");
+    let slider_json = |rt: &rune::Runtime<crate::Gallery>| {
+        let json = rt.accessibility_json();
+        let mut out: Vec<serde_json::Value> = Vec::new();
+        let mut stack = vec![json];
+        while let Some(v) = stack.pop() {
+            if v.get("role").and_then(|r| r.as_str()) == Some("slider")
+                && v.get("name").and_then(|n| n.as_str()) == Some("Browse photos by date")
+            {
+                out.push(v.clone());
+            }
+            if let Some(children) = v.get("children").and_then(|c| c.as_array()) {
+                stack.extend(children.iter().cloned());
+            }
+        }
+        out
+    };
+    let sliders = slider_json(&rt);
+    assert_eq!(sliders.len(), 1, "one named slider in the a11y tree: {sliders:?}");
+    assert_eq!(
+        sliders[0].get("orientation").and_then(|o| o.as_str()),
+        Some("vertical"),
+        "slider is vertical: {}",
+        sliders[0]
+    );
+    let range = |v: &serde_json::Value| {
+        v.get("range")
+            .and_then(|r| r.as_array())
+            .map(|a| a.iter().filter_map(serde_json::Value::as_f64).collect::<Vec<_>>())
+    };
+    let top_range = range(&sliders[0]).expect("slider has a numeric range");
+    assert!(
+        (top_range[0] - 0.0).abs() < 1.0 && top_range[1] == 0.0 && top_range[2] == 100.0,
+        "top of the list reads 0 of 0-100: {top_range:?}"
+    );
     rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 1e9));
     rt.frame(1.0 / 60.0);
     settle(&mut rt);
@@ -124,22 +158,37 @@ fn thumb_reports_a_vertical_slider_with_a_live_percent() {
         grip.label.as_deref() == Some("Browse photos by date"),
         "name survives scrolling: {grip:?}"
     );
+    assert!(
+        (rt.state.scroll.seek_percent() - 100.0).abs() < 1.0,
+        "live value tracks the scroll to the end: {}",
+        rt.state.scroll.seek_percent()
+    );
+    let sliders = slider_json(&rt);
+    let end_range = range(&sliders[0]).expect("slider keeps its range at the end");
+    assert!(
+        (end_range[0] - 100.0).abs() < 1.0,
+        "bottom of the list reads 100: {end_range:?}"
+    );
 }
 
 #[test]
 fn arrow_keys_walk_months_home_and_end_jump() {
     // Keyboard seeking (DateScrubber.tsx:273-295): arrows move one month, Home/End jump.
+    // Pointer presses never focus (`keyboard_focus_only`); the slider is focused by keyboard.
     let mut rt = probe_harness();
-    let (x, y) = rt.find("scrubber-thumb").expect("scrubber-thumb mounted");
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
+    rt.update(|_, tx| tx.focus("scrubber-thumb", true));
     rt.frame(1.0 / 60.0);
     assert!(
         rt.elements()
             .into_iter()
             .any(|e| e.key.as_deref() == Some("scrubber-thumb") && e.focused),
-        "pressing the thumb focuses the slider"
+        "keyboard focus reaches the slider"
     );
+    // A hover followed by a key seek clears the hover so the pill follows the scroll.
+    let (x, y) = rt.find("scrubber").expect("scrubber mounted");
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("scrubber-pill").is_some(), "hover shows the pill first");
     let press = |rt: &mut rune::Runtime<crate::Gallery>, key: Key| {
         rt.key(KeyEvent {
             key,
@@ -162,6 +211,13 @@ fn arrow_keys_walk_months_home_and_end_jump() {
     assert!(
         (deep - max).abs() < 1.0,
         "End jumps to the oldest scroll: {deep} vs {max}"
+    );
+    // Down at the oldest month falls back to the end (no-op at the end).
+    press(&mut rt, Key::Down);
+    let [still, max] = rt.state.scroll.scroll_at();
+    assert!(
+        (still - max).abs() < 1.0,
+        "Down at the last month stays at the end: {still} vs {max}"
     );
     press(&mut rt, Key::Home);
     assert_eq!(rt.state.scroll.scroll_at()[0], 0.0, "Home jumps to the newest photos");
@@ -191,9 +247,9 @@ fn year_buttons_seek_their_month() {
 
 #[test]
 fn hover_fade_runs_then_stops_with_no_idle_frames() {
-    // The thumb's 250 ms opacity fade (DateScrubber.tsx:166-168) is an explicit
-    // frame-counted animation: each poll advances one eased step until both channels land,
-    // keeping frames going, then the gallery settles with no wake armed.
+    // The thumb's 250 ms opacity fade (DateScrubber.tsx:166-168) is a time-based Rune tween:
+    // hovering retargets the live opacities, the view smooths them over 0.25 s, then idle
+    // holds zero frames with no wake armed. A 144 Hz-equivalent run lands in ~250 ms too.
     let mut rt = probe_harness();
     let opacity = |rt: &rune::Runtime<crate::Gallery>| {
         rt.elements()
@@ -202,33 +258,40 @@ fn hover_fade_runs_then_stops_with_no_idle_frames() {
             .map(|e| e.opacity)
             .unwrap_or(-1.0)
     };
-    assert!((opacity(&rt) - 0.3).abs() < 0.01, "resting thumb: {}", opacity(&rt));
-    assert!(rt.state.scroll.fade_settled());
+    assert!((opacity(&rt) - 0.3).abs() < 0.02, "resting thumb: {}", opacity(&rt));
     let (x, y) = rt.find("scrubber").expect("scrubber mounted");
     rt.pointer_move(x, y);
     rt.frame(1.0 / 60.0);
-    assert!(!rt.state.scroll.fade_settled(), "hover arms the fade");
-    for _ in 0..6 {
-        rt.frame(1.0 / 60.0);
-    }
-    let mid = opacity(&rt);
-    assert!(mid > 0.3 && mid < 1.0, "7 polls into the 15-frame fade: {mid}");
+    let early = opacity(&rt);
+    assert!(
+        early > 0.3 && early < 1.0,
+        "tween starts from rest toward active: {early}"
+    );
     for _ in 0..30 {
         rt.frame(1.0 / 60.0);
-        if rt.state.scroll.fade_settled() {
-            break;
-        }
     }
-    assert!(rt.state.scroll.fade_settled(), "fade lands");
-    assert!((opacity(&rt) - 1.0).abs() < 0.01, "hovered thumb: {}", opacity(&rt));
+    assert!((opacity(&rt) - 1.0).abs() < 0.02, "hovered thumb: {}", opacity(&rt));
     let landed = opacity(&rt);
     for _ in 0..20 {
         rt.frame(1.0 / 60.0);
     }
-    assert_eq!(opacity(&rt), landed, "landed fade publishes nothing more");
+    assert_eq!(opacity(&rt), landed, "landed tween publishes nothing more");
     assert!(
         rt.wake_deadline().is_none(),
         "no timer keeps the scrubber awake at rest"
+    );
+    assert!(!rt.animating, "no animation runs after the fade");
+    // 144 Hz-equivalent: 36 frames of ~6.9 ms land the same 250 ms tween.
+    let mut rt = probe_harness();
+    let (x, y) = rt.find("scrubber").expect("scrubber mounted");
+    rt.pointer_move(x, y);
+    for _ in 0..36 {
+        rt.frame(1.0 / 144.0);
+    }
+    assert!(
+        (opacity(&rt) - 1.0).abs() < 0.03,
+        "144 Hz lands in ~250 ms: {}",
+        opacity(&rt)
     );
 }
 
@@ -619,167 +682,5 @@ fn scrubber_press_during_overscroll_moves_on_the_first_point() {
     rt.pointer_up(sx, sy + 1.0);
 }
 
-/// Thumb/focus machine and geometry unit tests (moved from `scrubber.rs` to keep it
-/// under the 800-line cap).
-use crate::scrubber::{
-    ACTIVE, FocusEvent, PointerState, REST, ScrollLive, ThumbEvent, dragged_offset, press_anchor, thumb_centre,
-};
-use rune::ScrollPos;
-
-/// Drive the scrubber's opacity fades to completion, like settled polls do. Bounded: a
-/// stuck fade panics instead of hanging the suite.
-#[test]
-fn the_thumb_runs_between_the_insets_as_the_web_places_it() {
-    // 1170×710: the list is 587 tall; at the top the thumb's centre is 24 down (its top 6
-    // down, measured y 118 under a list at 112), at the end 24 up.
-    assert_eq!(thumb_centre(0.0, 25_000.0, 587.0), 24.0);
-    assert_eq!(thumb_centre(25_000.0, 25_000.0, 587.0), 563.0);
-    assert_eq!(thumb_centre(12_500.0, 25_000.0, 587.0), 293.5);
-    assert_eq!(thumb_centre(10.0, 0.0, 587.0), 24.0, "nothing to scroll");
-}
-
-#[test]
-fn dragging_the_thumb_scrolls_in_proportion_and_stops_at_the_ends() {
-    let (max, height) = (25_000.0, 587.0);
-    let track = height - 2.0 * INSET;
-    assert_eq!(dragged_offset(0.0, track / 2.0, max, height), 12_500.0);
-    assert_eq!(dragged_offset(100.0, -track, max, height), 0.0);
-    assert_eq!(dragged_offset(24_000.0, track, max, height), max);
-}
-
-#[test]
-fn press_anchor_matches_the_drawn_thumb_for_fractional_and_overscrolled_offsets() {
-    // CodeRabbit r4775770401: a fractional maximum (offset=max=0.5, height=560) draws
-    // the centre at 536 but the raw `offset / max.max(1) * track` anchor stored only
-    // 256 track points, so the first Move jumped. The anchor must equal the drawn
-    // centre's travel along the track.
-    assert_eq!(thumb_centre(0.5, 0.5, 560.0), 536.0);
-    assert_eq!(press_anchor(0.5, 0.5, 560.0), thumb_centre(0.5, 0.5, 560.0) - INSET);
-    // The official `position()` clamps the scroll offset (DateScrubber.tsx:39-41) but
-    // the anchor used it raw, so a rubber-banded negative offset at press stored a
-    // negative anchor: the first points of travel only climbed back to zero and the
-    // thumb sat still. The anchor clamps exactly like the draw.
-    assert_eq!(thumb_centre(-30.0, 9_000.0, 587.0), INSET);
-    assert_eq!(press_anchor(-30.0, 9_000.0, 587.0), 0.0);
-    // Ordinary offsets are untouched: the anchor is the travel along the track.
-    assert_eq!(press_anchor(12_500.0, 25_000.0, 587.0), 269.5);
-    assert_eq!(press_anchor(0.0, 25_000.0, 587.0), 0.0);
-    assert_eq!(press_anchor(25_000.0, 25_000.0, 587.0), 539.0);
-    // A 1-pt move from an overscrolled press moves the thumb at once through the real
-    // Move mapping, instead of dying inside the clamp.
-    let (max, height) = (9_000.0, 587.0);
-    let request = dragged_offset(0.0, press_anchor(-30.0, max, height) + 1.0, max, height);
-    assert!(
-        request > 0.0,
-        "1-pt move from an overscrolled press still clamps to 0: {request}"
-    );
-}
-
-#[test]
-fn back_to_top_shows_past_500_and_the_thumb_only_when_there_is_somewhere_to_scroll() {
-    let live = ScrollLive::default();
-    let at = |offset: f32, max: f32| {
-        let mut at = ScrollPos::default();
-        at.offset = [0.0, offset];
-        at.max = [0.0, max];
-        at.viewport = [1063.0, 587.0];
-        at
-    };
-    live.follow(at(0.0, 0.0));
-    settle_fade(&live);
-    assert_eq!((live.thumb_opacity.get(), live.back_to_top.get()), (0.0, 0.0));
-    live.follow(at(500.0, 9_000.0));
-    settle_fade(&live);
-    assert_eq!((live.thumb_opacity.get(), live.back_to_top.get()), (REST, 0.0));
-    live.follow(at(501.0, 9_000.0));
-    assert_eq!(live.back_to_top.get(), 1.0);
-    live.transition(ThumbEvent::Pointer(PointerState::Inside));
-    // The fade arms but does not jump: the first poll publishes the first eased step.
-    assert_eq!(live.thumb_opacity.get(), REST);
-    settle_fade(&live);
-    assert_eq!(live.thumb_opacity.get(), ACTIVE);
-}
-
-fn settle_fade(live: &ScrollLive) {
-    for _ in 0..64 {
-        if !live.tick_fade() {
-            break;
-        }
-    }
-    assert!(live.fade_settled(), "fade did not land");
-}
-
-#[test]
-fn thumb_stays_active_while_dragging_without_hover() {
-    // Pressing the thumb without the pointer over the strip holds full opacity until
-    // release: the old hover-only encoding left it at rest for the whole drag.
-    let live = ScrollLive::default();
-    let at = |offset: f32, max: f32| {
-        let mut at = ScrollPos::default();
-        at.offset = [0.0, offset];
-        at.max = [0.0, max];
-        at.viewport = [1063.0, 587.0];
-        at
-    };
-    live.follow(at(0.0, 9_000.0));
-    settle_fade(&live);
-    assert_eq!(live.thumb_opacity.get(), REST);
-    live.transition(ThumbEvent::Grab);
-    live.transition(ThumbEvent::Pointer(PointerState::Outside));
-    live.follow(at(200.0, 9_000.0));
-    settle_fade(&live);
-    assert_eq!(live.thumb_opacity.get(), ACTIVE);
-    live.transition(ThumbEvent::Release);
-    settle_fade(&live);
-    assert_eq!(live.thumb_opacity.get(), REST);
-}
-
-#[test]
-fn keyboard_focus_activates_the_thumb_without_the_pointer() {
-    // `:has(:focus-visible)` (DateScrubber.tsx:182-186): focusing the slider shows
-    // ticks, handle and pill exactly like hovering.
-    let live = ScrollLive::default();
-    let at = |offset: f32, max: f32| {
-        let mut at = ScrollPos::default();
-        at.offset = [0.0, offset];
-        at.max = [0.0, max];
-        at.viewport = [1063.0, 587.0];
-        at
-    };
-    live.follow(at(0.0, 9_000.0));
-    settle_fade(&live);
-    assert_eq!(live.thumb_opacity.get(), REST);
-    assert!(live.preview().is_none());
-    live.focus_transition(FocusEvent::Focus);
-    settle_fade(&live);
-    assert_eq!(live.thumb_opacity.get(), ACTIVE);
-    assert_eq!(live.preview(), Some(0.0));
-    live.focus_transition(FocusEvent::Blur);
-    settle_fade(&live);
-    assert_eq!(live.thumb_opacity.get(), REST);
-    assert!(live.preview().is_none());
-}
-
-#[test]
-fn focus_during_a_drag_keeps_the_thumb_active_after_release() {
-    // Focus and drag compose: releasing the pointer while keyboard-focused stays
-    // active through the focus machine, instead of dropping to rest.
-    let live = ScrollLive::default();
-    let at = |offset: f32, max: f32| {
-        let mut at = ScrollPos::default();
-        at.offset = [0.0, offset];
-        at.max = [0.0, max];
-        at.viewport = [1063.0, 587.0];
-        at
-    };
-    live.follow(at(0.0, 9_000.0));
-    live.transition(ThumbEvent::Grab);
-    live.focus_transition(FocusEvent::Focus);
-    live.transition(ThumbEvent::Release);
-    live.transition(ThumbEvent::Pointer(PointerState::Outside));
-    settle_fade(&live);
-    assert_eq!(live.thumb_opacity.get(), ACTIVE);
-    live.focus_transition(FocusEvent::Blur);
-    settle_fade(&live);
-    assert_eq!(live.thumb_opacity.get(), REST);
-}
+// Thumb/focus machine and geometry unit tests live in `scrubber_probe_tests.rs` (moved to
+// keep this file under the 800-line cap).

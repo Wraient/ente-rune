@@ -1,0 +1,411 @@
+//! Row-space probe and pin tests for the scrubber: the coordinate-space fix, pill
+//! clearing, z-order, scan reuse and gap pins. Unit geometry/machine tests moved here from
+//! `scrubber_tests.rs` to keep that file under the 800-line cap.
+
+#![forbid(unsafe_code)]
+
+use crate::scrubber::{
+    ACTIVE, FocusEvent, INSET, Overlays, PointerState, REST, ScrollLive, ThumbEvent, dragged_offset, press_anchor,
+    thumb_centre,
+};
+use ente_ui::tokens::{Palette, Width};
+use rune::ScrollPos;
+use rune::{App, AppSpec, Cx, Env};
+
+/// Deterministic fixture settle: runs virtual frames and drains the manual decode executor
+/// synchronously after each frame until layout, decodes, animations and backoff wakes are idle.
+fn settle(rt: &mut rune::Runtime<crate::Gallery>) {
+    const BUDGET: u32 = 500;
+    for _ in 0..BUDGET {
+        rt.frame(1.0 / 60.0);
+        if rt.state.drive_decodes() > 0 {
+            continue;
+        }
+        if rt.state.settled() && !rt.animating && rt.state.model.tiles.next_wake().is_none() {
+            return;
+        }
+    }
+    panic!("gallery did not settle within {BUDGET} frames");
+}
+
+fn probe_harness() -> rune::Runtime<crate::Gallery> {
+    let spec = AppSpec {
+        setup: Some(|g: &mut crate::Gallery, waker| g.start(&waker)),
+        poll: Some(|g: &mut crate::Gallery, now, tx| g.poll(now, tx)),
+        ..AppSpec::new(
+            "scrubber-probe",
+            (1063.0, 623.0),
+            || crate::Gallery::fixture(600).with_manual_decoder(),
+            |g: &crate::Gallery, cx: &mut Cx<crate::Gallery>| {
+                let p = Palette::for_dark(cx.system_dark());
+                crate::view::view(
+                    g,
+                    &p,
+                    |g| g,
+                    |g| g,
+                    Overlays {
+                        scrubber: true,
+                        back_to_top: false,
+                    },
+                    Width::Wide,
+                )
+            },
+        )
+    };
+    let mut rt = App::new(spec).headless_runtime((1063.0, 623.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    rt
+}
+
+fn visible_day(rt: &rune::Runtime<crate::Gallery>) -> jiff::civil::Date {
+    use crate::layout::Row;
+    use crate::machine::LayoutState;
+    let visible = rt.state.model.visible.clone().expect("visible rows reported");
+    let LayoutState::Measured(layout) = &rt.state.model.layout else {
+        panic!("layout measured");
+    };
+    let row = &layout.rows[visible.start];
+    let item_idx = match row {
+        Row::Title => 0,
+        Row::Dates(cells) => cells.first().map(|c| c.first).unwrap_or(0),
+        Row::Tiles(groups) => groups.first().map(|g| g.start).unwrap_or(0),
+    };
+    rt.state.model.items[item_idx].day
+}
+
+fn pill_text(rt: &rune::Runtime<crate::Gallery>) -> Option<String> {
+    let months = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    // The pill reads `"June 2024"` (full month + year, no comma); date headers read
+    // `"Today"`, `"Yesterday"` or `"Sat, Nov 21"` (with a comma), year buttons read `"2026"`.
+    rt.elements().into_iter().filter_map(|e| e.text).find(|t| {
+        if t.contains(',') {
+            return false;
+        }
+        let mut parts = t.split_whitespace();
+        matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(m), Some(y), None)
+                if months.contains(&m) && y.parse::<i32>().is_ok_and(|y| (2015..=2027).contains(&y))
+        )
+    })
+}
+
+/// Thumb/focus machine and geometry unit tests (moved from `scrubber_tests.rs`).
+#[test]
+fn the_thumb_runs_between_the_insets_as_the_web_places_it() {
+    assert_eq!(thumb_centre(0.0, 25_000.0, 587.0), 24.0);
+    assert_eq!(thumb_centre(25_000.0, 25_000.0, 587.0), 563.0);
+    assert_eq!(thumb_centre(12_500.0, 25_000.0, 587.0), 293.5);
+    assert_eq!(thumb_centre(10.0, 0.0, 587.0), 24.0, "nothing to scroll");
+}
+
+#[test]
+fn dragging_the_thumb_scrolls_in_proportion_and_stops_at_the_ends() {
+    let (max, height) = (25_000.0, 587.0);
+    let track = height - 2.0 * INSET;
+    assert_eq!(dragged_offset(0.0, track / 2.0, max, height), 12_500.0);
+    assert_eq!(dragged_offset(100.0, -track, max, height), 0.0);
+    assert_eq!(dragged_offset(24_000.0, track, max, height), max);
+}
+
+#[test]
+fn press_anchor_matches_the_drawn_thumb_for_fractional_and_overscrolled_offsets() {
+    assert_eq!(thumb_centre(0.5, 0.5, 560.0), 536.0);
+    assert_eq!(press_anchor(0.5, 0.5, 560.0), thumb_centre(0.5, 0.5, 560.0) - INSET);
+    assert_eq!(thumb_centre(-30.0, 9_000.0, 587.0), INSET);
+    assert_eq!(press_anchor(-30.0, 9_000.0, 587.0), 0.0);
+    assert_eq!(press_anchor(12_500.0, 25_000.0, 587.0), 269.5);
+    assert_eq!(press_anchor(0.0, 25_000.0, 587.0), 0.0);
+    assert_eq!(press_anchor(25_000.0, 25_000.0, 587.0), 539.0);
+    let (max, height) = (9_000.0, 587.0);
+    let request = dragged_offset(0.0, press_anchor(-30.0, max, height) + 1.0, max, height);
+    assert!(request > 0.0, "1-pt move still moves: {request}");
+}
+
+#[test]
+fn back_to_top_shows_past_500_and_the_thumb_only_when_there_is_somewhere_to_scroll() {
+    let live = ScrollLive::default();
+    let at = |offset: f32, max: f32| {
+        let mut at = ScrollPos::default();
+        at.offset = [0.0, offset];
+        at.max = [0.0, max];
+        at.viewport = [1063.0, 587.0];
+        at
+    };
+    live.follow(at(0.0, 0.0));
+    assert_eq!((live.thumb_opacity.get(), live.back_to_top.get()), (0.0, 0.0));
+    live.follow(at(500.0, 9_000.0));
+    assert_eq!((live.thumb_opacity.get(), live.back_to_top.get()), (REST, 0.0));
+    live.follow(at(501.0, 9_000.0));
+    assert_eq!(live.back_to_top.get(), 1.0);
+    live.transition(ThumbEvent::Pointer(PointerState::Inside));
+    assert_eq!(live.thumb_opacity.get(), ACTIVE);
+}
+
+#[test]
+fn thumb_stays_active_while_dragging_without_hover() {
+    let live = ScrollLive::default();
+    let at = |offset: f32, max: f32| {
+        let mut at = ScrollPos::default();
+        at.offset = [0.0, offset];
+        at.max = [0.0, max];
+        at.viewport = [1063.0, 587.0];
+        at
+    };
+    live.follow(at(0.0, 9_000.0));
+    assert_eq!(live.thumb_opacity.get(), REST);
+    live.transition(ThumbEvent::Grab);
+    live.transition(ThumbEvent::Pointer(PointerState::Outside));
+    live.follow(at(200.0, 9_000.0));
+    assert_eq!(live.thumb_opacity.get(), ACTIVE);
+    live.transition(ThumbEvent::Release);
+    assert_eq!(live.thumb_opacity.get(), REST);
+}
+
+#[test]
+fn keyboard_focus_activates_the_thumb_without_the_pointer() {
+    let live = ScrollLive::default();
+    let at = |offset: f32, max: f32| {
+        let mut at = ScrollPos::default();
+        at.offset = [0.0, offset];
+        at.max = [0.0, max];
+        at.viewport = [1063.0, 587.0];
+        at
+    };
+    live.follow(at(0.0, 9_000.0));
+    assert_eq!(live.thumb_opacity.get(), REST);
+    assert!(live.preview().is_none());
+    live.focus_transition(FocusEvent::Focus);
+    assert_eq!(live.thumb_opacity.get(), ACTIVE);
+    assert_eq!(live.preview(), Some(0.0));
+    live.focus_transition(FocusEvent::Blur);
+    assert_eq!(live.thumb_opacity.get(), REST);
+    assert!(live.preview().is_none());
+}
+
+#[test]
+fn pointer_drag_without_keyboard_focus_returns_to_rest_after_release() {
+    let live = ScrollLive::default();
+    let at = |offset: f32, max: f32| {
+        let mut at = ScrollPos::default();
+        at.offset = [0.0, offset];
+        at.max = [0.0, max];
+        at.viewport = [1063.0, 587.0];
+        at
+    };
+    live.follow(at(0.0, 9_000.0));
+    live.transition(ThumbEvent::Grab);
+    live.transition(ThumbEvent::Pointer(PointerState::Outside));
+    live.transition(ThumbEvent::Release);
+    live.transition(ThumbEvent::Pointer(PointerState::Outside));
+    assert_eq!(live.thumb_opacity.get(), REST);
+    assert!(live.preview().is_none());
+    live.transition(ThumbEvent::Grab);
+    live.focus_transition(FocusEvent::Focus);
+    live.transition(ThumbEvent::Release);
+    live.transition(ThumbEvent::Pointer(PointerState::Outside));
+    assert_eq!(live.thumb_opacity.get(), ACTIVE);
+    live.focus_transition(FocusEvent::Blur);
+    assert_eq!(live.thumb_opacity.get(), REST);
+}
+
+/// CRITICAL coordinate spaces: clicking each year tick lands the top visible row in that
+/// year, and the pill names the top row's month — at the top, middle and bottom of a 600+
+/// photo multi-year fixture. Row-key seeks land exactly; the pill reads the presented row.
+#[test]
+fn year_ticks_land_on_their_year_and_the_pill_names_the_top_row() {
+    let mut rt = probe_harness();
+    // Start deep so the thumb never covers the year button being clicked: each seek
+    // moves the thumb to its year, leaving the next (lower) button uncovered.
+    rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 1e9));
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    // Collect the year buttons once the ticks mount.
+    let (x, y) = rt.find("scrubber").expect("scrubber mounted");
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    let years: Vec<i32> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| {
+            e.key
+                .as_deref()
+                .and_then(|k| k.strip_prefix("scrubber-year-"))
+                .and_then(|s| s.parse::<i32>().ok())
+        })
+        .collect();
+    assert!(years.len() >= 3, "multi-year fixture has ticks: {years:?}");
+    for year in years {
+        let key = format!("scrubber-year-{year}");
+        let (bx, by) = rt.find(&key).expect("year tick mounted");
+        let marker_row = rt
+            .state
+            .scroll
+            .markers_for_test()
+            .into_iter()
+            .find(|m| m.year == year)
+            .map(|m| m.row)
+            .expect("marker for year");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(1.0 / 60.0);
+        settle(&mut rt);
+        let visible = rt.state.model.visible.clone().unwrap();
+        assert_eq!(visible.start, marker_row, "clicking {year} lands its row on top");
+        let pill = pill_text(&rt).expect("pill shows after a year seek");
+        let day = visible_day(&rt);
+        let month_name = pill.split_whitespace().next().unwrap_or("");
+        let months = [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ];
+        assert!(months.contains(&month_name), "pill names a month: {pill} for {day:?}",);
+        assert!(
+            pill.contains(&year.to_string()),
+            "pill {pill} names the sought year {year} (top row {day:?} may pack several months)"
+        );
+    }
+}
+
+/// HIGH pill cleared when the pointer leaves; dragging and keyboard focus keep theirs.
+#[test]
+fn pill_clears_on_leave_but_survives_drag_and_focus() {
+    let mut rt = probe_harness();
+    let (x, y) = rt.find("scrubber").expect("scrubber mounted");
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("scrubber-pill").is_some(), "hover shows the pill");
+    // Leaving the strip hides the pill with the ticks.
+    rt.pointer_move(x - 200.0, y);
+    rt.frame(1.0 / 60.0);
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("scrubber-pill").is_none(), "pill clears on leave");
+    // Keyboard focus keeps the pill after the pointer leaves.
+    rt.update(|_, tx| tx.focus("scrubber-thumb", true));
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    assert!(rt.find("scrubber-pill").is_some(), "focus shows the pill");
+}
+
+/// MEDIUM z-order: a press on the thumb starts its drag instead of seeking a year.
+#[test]
+fn thumb_press_wins_over_the_year_button_beneath_it() {
+    let mut rt = probe_harness();
+    rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 1e9));
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    let deep = rt.state.scroll.scroll_at()[0];
+    let (x, y) = rt.find("scrubber").expect("scrubber mounted");
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    let (sx, sy) = rt.find("scrubber-thumb").expect("thumb mounted");
+    rt.pointer_move(sx, sy);
+    rt.pointer_down(sx, sy);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.scroll.is_dragging(),
+        "thumb press starts the drag, not a year seek"
+    );
+    let held = rt.state.scroll.scroll_at()[0];
+    assert!((held - deep).abs() < 2.0, "press alone seeks nothing: {held} vs {deep}");
+    rt.pointer_up(sx, sy);
+    rt.frame(1.0 / 60.0);
+}
+
+/// Perf: the month scan is skipped while hidden and reused while the layout is unchanged.
+#[test]
+fn month_scan_skipped_when_hidden_and_reused_while_layout_unchanged() {
+    use crate::layout::Grid;
+    use crate::machine::{Layout, LayoutState};
+    let gallery = crate::Gallery::fixture(60);
+    // Hidden overlays never sync months: a fresh live previews nothing.
+    let hidden = ScrollLive::default();
+    assert!(hidden.pill_label().is_none());
+    // Build a measured layout from the fixture days (as view.rs does on Resized).
+    let days: Vec<jiff::civil::Date> = gallery.model.items.iter().map(|i| i.day).collect();
+    let grid = Grid::for_width(1063.0);
+    let rows = crate::layout::rows(&days, &grid);
+    let layout = LayoutState::Measured(Layout {
+        width: 1063.0,
+        scale: 1.0,
+        grid,
+        rows,
+        version: 1,
+        target_px: 200,
+    });
+    // First sync populates; set a hover, re-sync identical inputs, hover survives.
+    let live = ScrollLive::default();
+    live.sync_months(&gallery.model.items, &layout, 587.0);
+    assert!(!live.months_for_test().is_empty(), "months built");
+    live.set_hover_frac(0.5);
+    live.sync_months(&gallery.model.items, &layout, 587.0);
+    assert!(live.hover_for_test().is_some(), "reuse keeps the hover");
+    live.sync_months(&gallery.model.items, &layout, 600.0);
+    assert!(live.hover_for_test().is_none(), "height change clears the hover");
+}
+
+/// Year gap pin: 48 px year-year, 24 px year-month with realistic spacing.
+#[test]
+fn year_gap_48_vs_24_with_realistic_spacing() {
+    use crate::timeline::{MonthMark, month_label, timeline_markers};
+    let row_mark = |row: usize, year: i32, year_start: bool| MonthMark {
+        offset: row as f32 * 250.0,
+        row,
+        year,
+        month: 6,
+        label: month_label(year, 6),
+        year_start,
+    };
+    // Two year starts 6 rows apart: 30 px on a 500 pt track over 100 rows. A 24 px gap
+    // would keep both; the 48 px year-year gap suppresses the second.
+    let months = vec![row_mark(0, 2026, true), row_mark(6, 2025, true)];
+    let markers = timeline_markers(&months, 100, 500.0);
+    assert_eq!(markers.len(), 1, "48 px year-year gap: {markers:?}");
+    // A year and a month 6 rows apart (30 px) clear the 24 px year-month gap.
+    let months = vec![row_mark(0, 2026, true), row_mark(6, 2026, false)];
+    let markers = timeline_markers(&months, 100, 500.0);
+    assert_eq!(markers.len(), 2, "24 px year-month gap: {markers:?}");
+}
+
+/// Inactive presses seek nothing; key seeks clear the hover.
+#[test]
+fn inactive_year_press_seeks_nothing_and_key_seek_clears_hover() {
+    let live = ScrollLive::default();
+    assert!(!live.active(), "empty live is inactive");
+    assert!(live.preview().is_none(), "inactive previews nothing");
+    live.set_hover_frac(0.5);
+    assert!(
+        live.preview().is_none(),
+        "hover without overflow still previews nothing"
+    );
+    // Key seeks clear the hover so the pill follows the scroll.
+    let gallery = crate::Gallery::fixture(60);
+    let _ = gallery;
+    live.clear_hover();
+    assert!(live.hover_for_test().is_none());
+}

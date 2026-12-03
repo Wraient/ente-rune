@@ -44,8 +44,10 @@ snap gallery-1920x1080 --scene gallery --size 1920x1080
 snap gallery-600x710 --scene gallery --size 600x710
 snap gallery-mid --scene gallery-mid
 for theme in dark light; do
-  snap "gallery-scrubber-hover-$theme" --scene gallery-scrubber-hover --theme "$theme"
+  # Time-based 250 ms opacity tweens need real dt before the snap; the frames before
+  # `--at` advance the clock (tooling/headless/frame.rs), so 0.4 s lands the fade.
+  snap "gallery-scrubber-hover-$theme" --scene gallery-scrubber-hover --theme "$theme" --at 0.4
 done
-snap gallery-scrubber-focus --scene gallery-scrubber-focus
+snap gallery-scrubber-focus --scene gallery-scrubber-focus --at 0.4
 snap albums --scene albums
 snap gallery-empty --scene gallery-empty
