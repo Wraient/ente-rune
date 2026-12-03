@@ -9,7 +9,7 @@ use ente_feature_auth::{
 use super::{Root, Scene};
 
 /// The auth scenes, appended to the gallery ones in [`super::spec`].
-pub fn scenes() -> [Scene; 9] {
+pub fn scenes() -> [Scene; 12] {
     [
         ("auth-email", |s| {
             s.root = Root::Auth;
@@ -94,6 +94,36 @@ pub fn scenes() -> [Scene; 9] {
                 resend: ResendPhase::Failed(AuthErrorKind::NetworkUnavailable),
                 wrong: 0,
             });
+        }),
+        ("auth-email-empty", |s| {
+            // Submitted empty: the local `Required` under the field.
+            s.root = Root::Auth;
+            let mut view = LoginView::email("");
+            let events = view.primary_events();
+            let _ = view.dispatch_all(events);
+            s.auth = view;
+        }),
+        ("auth-email-invalid", |s| {
+            // Submitted malformed: `Enter a valid email` under the field.
+            s.root = Root::Auth;
+            let mut view = LoginView::email("not-an-email");
+            let events = view.primary_events();
+            let _ = view.dispatch_all(events);
+            s.auth = view;
+        }),
+        ("auth-code-incomplete", |s| {
+            // Submitted incomplete: the view-owned `Required` hint under the boxes.
+            s.root = Root::Auth;
+            let mut view = LoginView::new(AuthState::EmailCode {
+                email: "user@example.com".into(),
+                purpose: FlowPurpose::Login,
+                resend: ResendPhase::Ready,
+                wrong: 0,
+            });
+            view.set_code("123");
+            let events = view.primary_events();
+            let _ = view.dispatch_all(events);
+            s.auth = view;
         }),
     ]
 }
