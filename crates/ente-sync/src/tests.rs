@@ -593,38 +593,40 @@ async fn committed_collection_removal_is_reported_before_following_page_fails() 
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let origin = format!("http://{}", listener.local_addr()?);
     listener.set_nonblocking(true)?;
-    let server = std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async move {
-                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                for id in [1, 0] {
-                    let (socket, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
-                        .await
-                        .unwrap()
-                        .unwrap();
-                    let mut socket = socket.into_std().unwrap();
-                    socket.set_nonblocking(false).unwrap();
-                    socket
-                        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                        .unwrap();
-                    let mut request = [0; 4096];
-                    assert!(socket.read(&mut request).unwrap() > 0);
-                    let body = json!({"collections": [{"id": id, "owner": {"id": 7},
+    let server = std::thread::Builder::new()
+        .name("sync-page-fixture".into())
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    for id in [1, 0] {
+                        let (socket, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        let mut socket = socket.into_std().unwrap();
+                        socket.set_nonblocking(false).unwrap();
+                        socket
+                            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                            .unwrap();
+                        let mut request = [0; 4096];
+                        assert!(socket.read(&mut request).unwrap() > 0);
+                        let body = json!({"collections": [{"id": id, "owner": {"id": 7},
                 "encryptedKey": "", "type": "album", "updationTime": 2, "isDeleted": true}]})
-                    .to_string();
-                    write!(
-                        socket,
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    )
-                    .unwrap();
-                }
-            });
-    });
+                        .to_string();
+                        write!(
+                            socket,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .unwrap();
+                    }
+                });
+        })?;
     let client = session::Client {
         session: Session::new(
             ApiConfig::new(origin.clone()),

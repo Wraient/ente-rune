@@ -253,45 +253,44 @@ impl Events {
     /// (48) undrained events and at most `MAX_ACTIVE` (8) run, so fewer than 64 are queued.
     fn push(&self, mut event: Event) {
         let mut queue = lock(&self.queue);
-        if let Event::FilesRemoved { generation, files } = &mut event {
-            if let Some(Event::FilesRemoved {
+        if let Event::FilesRemoved { generation, files } = &mut event
+            && let Some(Event::FilesRemoved {
                 generation: old_generation,
                 files: old,
             }) = queue.iter_mut().find(|e| matches!(e, Event::FilesRemoved { .. }))
-            {
-                if *old_generation <= *generation {
-                    if *old_generation == *generation {
-                        match (&mut *old, &mut *files) {
-                            (RemovedFiles::Ids(target), RemovedFiles::Ids(incoming)) => {
-                                let mut overflow = false;
-                                for id in incoming.drain(..) {
-                                    if let Err(index) = target.binary_search(&id) {
-                                        if target.len() == 65_536 {
-                                            overflow = true;
-                                            break;
-                                        }
-                                        target.insert(index, id);
+        {
+            if *old_generation <= *generation {
+                if *old_generation == *generation {
+                    match (&mut *old, &mut *files) {
+                        (RemovedFiles::Ids(target), RemovedFiles::Ids(incoming)) => {
+                            let mut overflow = false;
+                            for id in incoming.drain(..) {
+                                if let Err(index) = target.binary_search(&id) {
+                                    if target.len() == 65_536 {
+                                        overflow = true;
+                                        break;
                                     }
-                                }
-                                if overflow {
-                                    *old = RemovedFiles::Overflowed;
+                                    target.insert(index, id);
                                 }
                             }
-                            (RemovedFiles::Ids(_), RemovedFiles::Overflowed) => *old = RemovedFiles::Overflowed,
-                            (RemovedFiles::Overflowed, RemovedFiles::Ids(_) | RemovedFiles::Overflowed) => {}
+                            if overflow {
+                                *old = RemovedFiles::Overflowed;
+                            }
                         }
-                    } else {
-                        *old_generation = *generation;
-                        *old = std::mem::replace(files, RemovedFiles::Overflowed);
-                        if let RemovedFiles::Ids(ids) = old {
-                            ids.reserve_exact(65_536 - ids.len());
-                        }
+                        (RemovedFiles::Ids(_), RemovedFiles::Overflowed) => *old = RemovedFiles::Overflowed,
+                        (RemovedFiles::Overflowed, RemovedFiles::Ids(_) | RemovedFiles::Overflowed) => {}
+                    }
+                } else {
+                    *old_generation = *generation;
+                    *old = std::mem::replace(files, RemovedFiles::Overflowed);
+                    if let RemovedFiles::Ids(ids) = old {
+                        ids.reserve_exact(65_536 - ids.len());
                     }
                 }
-                drop(queue);
-                wake(&self.waker);
-                return;
             }
+            drop(queue);
+            wake(&self.waker);
+            return;
         }
         // Progress is replaceable; never accumulate one event per replica page.
         if matches!(&event, Event::SyncProgress(_)) {
