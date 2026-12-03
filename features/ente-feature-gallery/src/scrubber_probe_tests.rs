@@ -307,6 +307,67 @@ fn pill_clears_on_leave_but_survives_drag_and_focus() {
     assert!(rt.find("scrubber-pill").is_some(), "focus shows the pill");
 }
 
+/// Year-button preview clears when the pointer returns to the rail: hovering the
+/// December button on a packed January/December row previews December, but moving
+/// along the rail at the same track point must fall back to the row's first month.
+#[test]
+fn year_preview_clears_when_the_pointer_returns_to_the_rail() {
+    use crate::layout::Grid;
+    use crate::machine::{Layout, LayoutState};
+    use jiff::civil::date;
+    // Two single-photo months that pack into one date row (1+1 fits five columns).
+    let items = vec![
+        crate::Item {
+            id: 2,
+            day: date(2026, 1, 15),
+        },
+        crate::Item {
+            id: 1,
+            day: date(2025, 12, 20),
+        },
+    ];
+    let grid = Grid::for_width(1063.0);
+    let days: Vec<jiff::civil::Date> = items.iter().map(|i| i.day).collect();
+    let rows = crate::layout::rows(&days, &grid);
+    let layout = LayoutState::Measured(Layout {
+        width: 1063.0,
+        scale: 1.0,
+        grid,
+        rows,
+        version: 1,
+        target_px: 200,
+    });
+    let live = ScrollLive::default();
+    live.sync_months(&items, &layout, 200.0);
+    assert_eq!(live.months_for_test().len(), 2, "packed row holds two months");
+    let at = |offset: f32, max: f32| {
+        let mut at = rune::ScrollPos::default();
+        at.offset = [0.0, offset];
+        at.max = [0.0, max];
+        at.viewport = [1063.0, 587.0];
+        at
+    };
+    live.follow(at(0.0, 9_000.0));
+    live.transition(ThumbEvent::Pointer(PointerState::Inside));
+    // Hovering the December year button previews December, even on January's row.
+    live.set_hover_marker(2025, 12, 0.0);
+    live.refresh();
+    assert_eq!(
+        live.pill_label().as_deref(),
+        Some("December 2025"),
+        "year hover previews its own month"
+    );
+    // Moving along the rail at the same point clears the year preview: the pill falls
+    // back to the row's first month (January), like the retained tick does.
+    live.set_hover_frac(0.0);
+    live.refresh();
+    assert_eq!(
+        live.pill_label().as_deref(),
+        Some("January 2026"),
+        "rail hover previews the row's first month"
+    );
+}
+
 /// MEDIUM z-order: a press on the thumb starts its drag instead of seeking a year.
 #[test]
 fn thumb_press_wins_over_the_year_button_beneath_it() {

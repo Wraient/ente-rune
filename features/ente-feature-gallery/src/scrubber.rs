@@ -340,6 +340,9 @@ impl ScrollLive {
     }
 
     pub(crate) fn set_hover_frac(&self, frac: f32) {
+        // The pointer returned to the rail: drop any year-button preview so the row
+        // mapping takes over (a packed row's first month, not the button's month).
+        self.hover_month.set(None);
         self.hover.set(Some(frac.clamp(0.0, 1.0)));
     }
 
@@ -348,8 +351,10 @@ impl ScrollLive {
     /// resolve to the row's first month (e.g. January 2026 for a shared row also
     /// introducing December 2025).
     pub(crate) fn set_hover_marker(&self, year: i32, month: u8, frac: f32) {
-        self.hover_month.set(Some((year, month)));
+        // Set the fraction first: set_hover_frac drops any previous year preview, then
+        // record this button's own month on top of it.
         self.set_hover_frac(frac);
+        self.hover_month.set(Some((year, month)));
     }
 
     pub(crate) fn clear_hover(&self) {
