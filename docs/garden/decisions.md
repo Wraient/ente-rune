@@ -139,3 +139,22 @@ The offline restart fixture `shutdown_reconciles_entered_save_on_new_generation_
 verifies stop before commit entry stays signed out and stop after entry resumes the
 saved session, with no stale tagged reply. Profile exclusion is also tested through
 the public Engine API. See `docs/design/auth-execution.md` for the lifetime contract.
+
+## Thumbnail per-attempt tokens (#41)
+
+Identity is `(id, generation, token)`: every admission mints a fresh token, answers and
+cancels are keyed by it, and a stale token's answer is a no-op. Settled alongside the fix:
+
+- A stale answer never suppresses admission. `Tiles::step` admits due work after every
+  event unconditionally; a no-op answer changes nothing about what `admit` does, so there
+  is nothing to skip. (No separate match reporting.)
+- A resize restarts replaced attempts at 0. A target-size change is an explicit reset
+  (thumbnails.md invariant 5), and a `Decoding` tile already finished its fetch, so the new
+  fetch is a new attempt — the same accounting as before this change.
+- Resize needs no tiles-level `Rebuild`. Every resize reaches the tiles through the machine,
+  which emits `GalleryEffect::Rebuild` on each path that changes the layout (`resized`,
+  timeline `relayout`); a dropped `Ready` tile with no re-admission simply has no entry to
+  paint. The tiles-level `Rebuild` still fires whenever `admit` inserts an entry.
+- `candidates` may overshoot the ring cap within one distance step. Pre-existing behavior:
+  `admit` enforces the real byte/pending budgets per tile, so extra ring ids stay `Absent`
+  until capacity frees; the window list itself is not a reservation.

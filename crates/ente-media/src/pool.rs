@@ -1,6 +1,9 @@
 //! A fixed set of named decode threads behind a bounded queue, with generation-based
 //! cancellation: work queued for an older generation is dropped unstarted, and results for an
-//! older generation are never delivered.
+//! older generation are never delivered. Within a generation every decode job carries a
+//! per-attempt token minted when its tile is (re)admitted, so a drop-while-running cancel can
+//! never discard or deliver a newer admission's decode: queued, undelivered and running work
+//! is keyed by `(id, generation, token)`.
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -17,10 +20,11 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 pub trait DecodeExecutor: Send + Sync {
     fn set_wake(&self, wake: Wake);
     fn set_generation(&self, generation: u64);
-    /// Drops queued and undelivered work for `ids` (tiles that left the window).
-    /// Jobs already decoding are discarded at completion, so a late decode can
-    /// never paint a re-admitted tile.
-    fn cancel(&self, ids: &[i64]);
+    /// Drops queued jobs and undelivered work for `(id, token)` pairs (tiles that left the
+    /// window). Jobs already decoding are discarded at completion, so a late decode can
+    /// never paint a re-admitted tile. A newer admission of the same tile mints a new
+    /// token, so its decode is never caught by an older admission's cancel.
+    fn cancel(&self, targets: &[(i64, u64)]);
     fn submit(&self, job: Job) -> Result<(), SubmitError>;
     fn drain(&self) -> Vec<Decoded>;
     fn busy(&self) -> usize;
@@ -78,6 +82,9 @@ impl std::fmt::Debug for JobSource {
 pub struct Job {
     pub id: i64,
     pub generation: u64,
+    /// Per-attempt token minted when the tile is (re)admitted; distinguishes two decodes
+    /// of the same tile within one generation.
+    pub token: u64,
     /// Longest side of the decoded square, in device pixels.
     pub target_px: u32,
     pub source: JobSource,
@@ -87,6 +94,7 @@ pub struct Job {
 pub struct Decoded {
     pub id: i64,
     pub generation: u64,
+    pub token: u64,
     pub result: Result<Rgba, DecodeError>,
 }
 
@@ -110,12 +118,13 @@ pub(super) struct Inner {
     running: usize,
     running_bytes: usize,
     running_result_bytes: usize,
-    /// Jobs currently decoding, by `(id, generation)`.
-    running_ids: std::collections::HashSet<(i64, u64)>,
-    /// Dropped-while-running jobs: their results are discarded at completion so a late
-    /// decode can never paint a re-admitted tile (issue #18 review). Entries are removed
-    /// when their job finishes; a generation bump clears the rest.
-    cancelled: std::collections::HashSet<(i64, u64)>,
+    /// Jobs currently decoding, by `(id, generation, token)`.
+    running_ids: std::collections::HashSet<(i64, u64, u64)>,
+    /// Dropped-while-running jobs, by `(id, generation, token)`: their results are discarded
+    /// at completion so a late decode can never paint a re-admitted tile (issue #18 review).
+    /// A re-admitted tile mints a new token, so its key never matches and its decode always
+    /// delivers. Entries are removed when their job finishes; a generation bump clears the rest.
+    cancelled: std::collections::HashSet<(i64, u64, u64)>,
     pub(super) closed: bool,
 }
 
@@ -178,27 +187,32 @@ impl Shared {
         inner.queued_result_bytes = inner.queue.iter().map(|j| result_estimate(j.target_px)).sum();
         inner.results.retain(|r| r.generation >= generation);
         inner.result_bytes = inner.results.iter().map(result_bytes).sum();
-        inner.cancelled.clear();
+        // A bump never resurrects a cancelled attempt: marks for still-running jobs are kept
+        // until their completion discards them; dropped queued jobs never run, so their marks
+        // go with them and the set stays bounded by in-flight work.
+        let running = inner.running_ids.clone();
+        inner.cancelled.retain(|key| running.contains(key));
     }
 
-    /// Drops queued jobs and undelivered results for `ids` without touching the
+    /// Drops queued jobs and undelivered results for `(id, token)` pairs without touching the
     /// generation: retained tiles' decodes keep running (issue #18). Jobs already
-    /// decoding are recorded and their results discarded at completion, so a late
-    /// decode can never paint a re-admitted tile.
-    pub(super) fn cancel(&self, ids: &[i64]) {
-        if ids.is_empty() {
+    /// decoding are recorded by their full `(id, generation, token)` key and their results
+    /// discarded at completion, so a late decode can never paint a re-admitted tile while a
+    /// newer admission's decode (a different token) always delivers.
+    pub(super) fn cancel(&self, targets: &[(i64, u64)]) {
+        if targets.is_empty() {
             return;
         }
         let mut inner = self.lock();
-        inner.queue.retain(|j| !ids.contains(&j.id));
+        inner.queue.retain(|j| !targets.contains(&(j.id, j.token)));
         inner.queued_bytes = inner.queue.iter().map(|j| encoded_bytes(&j.source)).sum();
         inner.queued_result_bytes = inner.queue.iter().map(|j| result_estimate(j.target_px)).sum();
-        inner.results.retain(|r| !ids.contains(&r.id));
+        inner.results.retain(|r| !targets.contains(&(r.id, r.token)));
         inner.result_bytes = inner.results.iter().map(result_bytes).sum();
         for key in inner
             .running_ids
             .iter()
-            .filter(|(id, _)| ids.contains(id))
+            .filter(|(id, _, token)| targets.contains(&(*id, *token)))
             .copied()
             .collect::<Vec<_>>()
         {
@@ -255,7 +269,7 @@ impl Shared {
                 inner.running += 1;
                 inner.running_bytes += bytes;
                 inner.running_result_bytes += est;
-                inner.running_ids.insert((job.id, job.generation));
+                inner.running_ids.insert((job.id, job.generation, job.token));
                 return Some((job, bytes, est));
             }
         }
@@ -270,16 +284,18 @@ impl Shared {
             inner.running -= 1;
             inner.running_bytes -= job_bytes;
             inner.running_result_bytes -= est_result;
-            let key = (job.id, job.generation);
+            let key = (job.id, job.generation, job.token);
             inner.running_ids.remove(&key);
             // A drop-while-running cancel discards the result even when the tile was
-            // re-admitted under the same generation meanwhile.
+            // re-admitted under the same generation meanwhile: the re-admission minted a
+            // new token, so only the cancelled key matches here.
             let dropped = inner.cancelled.remove(&key);
             let current = !dropped && job.generation >= inner.generation && !inner.closed;
             if current {
                 let decoded = Decoded {
                     id: job.id,
                     generation: job.generation,
+                    token: job.token,
                     result,
                 };
                 let bytes = result_bytes(&decoded);
@@ -358,12 +374,12 @@ impl DecodePool {
         self.shared.set_generation(generation);
     }
 
-    /// Drops queued jobs and undelivered results for `ids` (tiles that left the window)
-    /// without touching the generation, so retained tiles' decodes keep running.
+    /// Drops queued jobs and undelivered results for `(id, token)` pairs (tiles that left
+    /// the window) without touching the generation, so retained tiles' decodes keep running.
     /// Jobs already decoding are discarded at completion, so a late decode can
     /// never paint a re-admitted tile.
-    pub fn cancel(&self, ids: &[i64]) {
-        self.shared.cancel(ids);
+    pub fn cancel(&self, targets: &[(i64, u64)]) {
+        self.shared.cancel(targets);
     }
 
     pub fn submit(&self, job: Job) -> Result<(), SubmitError> {
@@ -390,8 +406,8 @@ impl DecodeExecutor for DecodePool {
         self.set_generation(generation);
     }
 
-    fn cancel(&self, ids: &[i64]) {
-        self.cancel(ids);
+    fn cancel(&self, targets: &[(i64, u64)]) {
+        self.cancel(targets);
     }
 
     fn submit(&self, job: Job) -> Result<(), SubmitError> {

@@ -73,20 +73,30 @@ pub enum Command {
         offset: usize,
     },
     RequestThumbnails {
-        ids: Vec<i64>,
+        requests: Vec<ThumbRequest>,
         priority: u8,
         generation: u64,
     },
     CancelThumbnails {
-        /// In-flight thumbnails to drop: ids that left the window. Retained tiles keep
-        /// their fetch, so a `Rest` or scroll reversal never restarts visible downloads
-        /// (issue #18). Stale generations are still rejected by `generation`.
-        ids: Vec<i64>,
+        /// In-flight thumbnails to drop: one entry per dropped tile, keyed by the
+        /// per-attempt token its admission minted. Retained tiles keep their fetch, so a
+        /// `Rest` or scroll reversal never restarts visible downloads (issue #18). Stale
+        /// generations are still rejected by `generation`.
+        requests: Vec<ThumbRequest>,
         generation: u64,
     },
     RequestFullFile {
         id: i64,
     },
+}
+
+/// One thumbnail request: the tile plus the per-attempt token its gallery admission minted.
+/// Answers echo the token, so a drop → re-admit at the same generation can never mistake
+/// the old request's answer for the new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThumbRequest {
+    pub id: i64,
+    pub token: u64,
 }
 
 /// A `FullFileReady` path stays valid until the next `FullFileReady` is published; each request
@@ -106,21 +116,23 @@ pub enum Event {
     ThumbnailReady {
         id: i64,
         generation: u64,
+        token: u64,
         jpeg: Vec<u8>,
     },
     /// This requested thumbnail could not be fetched or decrypted; requesting it again retries.
     ThumbnailFailed {
         id: i64,
         generation: u64,
+        token: u64,
         message: String,
     },
-    /// These requested ids were not queued because 256 thumbnails are already pending;
+    /// These requested thumbnails were not queued because 256 thumbnails are already pending;
     /// nothing is dropped silently. Request them again once earlier ones arrive. Undrained
-    /// notices merge into one with unique ids, at most 256; `overflowed` means more were
+    /// notices merge into one with unique requests, at most 256; `overflowed` means more were
     /// rejected than listed, so re-request every thumbnail still wanted.
     ThumbnailsOverloaded {
         generation: u64,
-        ids: Vec<i64>,
+        requests: Vec<ThumbRequest>,
         overflowed: bool,
     },
     FullFileReady {
@@ -235,28 +247,30 @@ impl Events {
         }
         // At most one overload notice is queued: one generation's notices merge, and an older
         // generation's notice is stale (generations only grow; `drain_events` drops it anyway).
-        // Its ids are unique and at most `MAX_PENDING`; past that it only says `overflowed`.
+        // Its requests are unique by (id, token) and at most `MAX_PENDING`; past that it only says `overflowed`.
         if let Event::ThumbnailsOverloaded {
             generation,
-            ids,
+            requests,
             overflowed,
         } = &mut event
         {
             queue.retain(|e| !matches!(e, Event::ThumbnailsOverloaded { generation: g, .. } if g < generation));
             let queued = queue.iter_mut().find_map(|e| match e {
-                Event::ThumbnailsOverloaded { ids, overflowed, .. } => Some((ids, overflowed)),
+                Event::ThumbnailsOverloaded {
+                    requests, overflowed, ..
+                } => Some((requests, overflowed)),
                 _ => None,
             });
             let merged = queued.is_some();
             let (target, flag) = match queued {
                 Some((queued, flag)) => {
-                    queued.append(ids);
+                    queued.append(requests);
                     (queued, flag)
                 }
-                None => (ids, overflowed),
+                None => (requests, overflowed),
             };
             let mut seen = std::collections::HashSet::new();
-            target.retain(|id| seen.insert(*id));
+            target.retain(|r| seen.insert((r.id, r.token)));
             if target.len() > engine::MAX_PENDING {
                 target.truncate(engine::MAX_PENDING);
                 *flag = true;
@@ -430,7 +444,11 @@ impl Engine {
             anyhow::bail!("drain auth results before sending more requests");
         }
         if let Command::CancelThumbnails { generation, .. } = &command {
-            // Explicit cancellations take effect immediately even if the command queue is full.
+            // A newer generation still fences immediately even if the command queue is full:
+            // stale answers are dropped at `drain_events`. A same-generation cancel that hits
+            // a full queue is dropped, but that is only wasted bandwidth: answers carry the
+            // per-attempt token, so the gallery ignores the orphaned old attempt, and a
+            // re-request mints a new token that supersedes the orphan at the scheduler.
             self.generation.fetch_max(*generation, Ordering::AcqRel);
         }
         let permit = self
@@ -611,15 +629,21 @@ fn claim_replica(store: &Mutex<Store>, cache: &Path, owner: &str) -> Result<bool
 
 /// Sync can delete, hide or archive a file while its thumbnail is fetched or decrypted, so
 /// visibility is checked again on the engine thread right before the event is queued.
-fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation: u64, jpeg: Vec<u8>) {
+fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation: u64, token: u64, jpeg: Vec<u8>) {
     match lock(store).is_visible(id) {
         Ok(true) => {
-            events.push(Event::ThumbnailReady { id, generation, jpeg });
+            events.push(Event::ThumbnailReady {
+                id,
+                generation,
+                token,
+                jpeg,
+            });
         }
         Ok(false) => {
             events.push(Event::ThumbnailFailed {
                 id,
                 generation,
+                token,
                 message: "file is no longer visible".into(),
             });
         }
@@ -627,6 +651,7 @@ fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation:
             events.push(Event::ThumbnailFailed {
                 id,
                 generation,
+                token,
                 message: format!("{e:#}"),
             });
         }

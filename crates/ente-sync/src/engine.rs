@@ -6,9 +6,10 @@
 
 use std::collections::HashMap;
 
-use crate::Operation;
+use crate::{Operation, ThumbRequest};
 
-/// Media jobs in flight, including aborted ones not yet joined.
+/// Media jobs in flight. Aborted jobs stay counted here until their completion arrives,
+/// so at most `MAX_ACTIVE` tasks ever run: a cancel never overlaps fresh jobs beyond the cap.
 pub(crate) const MAX_ACTIVE: usize = 8;
 pub(crate) const MAX_PENDING: usize = 256;
 /// Undrained UI events at which no new media job starts (the queue holds 64).
@@ -30,6 +31,9 @@ pub(crate) struct Job {
     pub id: i64,
     /// Thumbnail generation; for a full file, the request number that names its output path.
     pub generation: u64,
+    /// Per-attempt token minted when the tile is (re)admitted; 0 for full files, which never
+    /// share an id across attempts.
+    pub token: u64,
     pub priority: u8,
     pub media: Media,
 }
@@ -46,6 +50,11 @@ pub(crate) struct Work<S> {
     sync: SyncPhase,
     pending: Vec<Job>,
     active: HashMap<Ticket, Job>,
+    /// Aborted tickets still counted in `active` until their completion arrives, so `Pump`
+    /// never starts replacements beyond `MAX_ACTIVE` while they wind down. Entries are removed
+    /// when their completion arrives; the map is dropped whole with the session, so it stays
+    /// bounded by in-flight work.
+    cancelled: std::collections::HashSet<Ticket>,
     cache_bytes_since_trim: usize,
 }
 
@@ -82,14 +91,14 @@ pub(crate) enum EngineEvent<S> {
         attempt: u64,
     },
     Thumbnails {
-        ids: Vec<i64>,
+        requests: Vec<ThumbRequest>,
         priority: u8,
         generation: u64,
         /// The engine-wide generation when the command was handled.
         current: u64,
     },
     CancelThumbnails {
-        ids: Vec<i64>,
+        requests: Vec<ThumbRequest>,
         generation: u64,
         current: u64,
     },
@@ -134,7 +143,7 @@ pub(crate) enum EngineEffect<S> {
     /// These requested thumbnails were not queued: the pending queue is full.
     Overloaded {
         generation: u64,
-        ids: Vec<i64>,
+        requests: Vec<ThumbRequest>,
     },
     TrimCache,
     /// All work has stopped; clean up local state, revoking `session` if there was one.
@@ -228,7 +237,7 @@ impl<S: Clone> Scheduler<S> {
             (
                 EngineState::SignedIn(work),
                 Ev::Thumbnails {
-                    ids,
+                    requests,
                     priority,
                     generation,
                     current,
@@ -240,22 +249,38 @@ impl<S: Clone> Scheduler<S> {
                 let mut effects = work.supersede(generation);
                 // Pending work stays bounded; what does not fit is reported, never dropped.
                 let mut rejected = Vec::new();
-                for id in ids {
-                    let queued = work.pending.iter().any(|p| p.id == id && p.media == Media::Thumbnail);
-                    let running = work
-                        .active
-                        .values()
-                        .any(|p| p.id == id && p.media == Media::Thumbnail && p.generation == generation);
-                    if queued || running {
+                for req in requests {
+                    let queued_same = work.pending.iter().any(|p| {
+                        p.id == req.id
+                            && p.media == Media::Thumbnail
+                            && p.generation == generation
+                            && p.token == req.token
+                    });
+                    let running_same = work.active.values().any(|p| {
+                        p.id == req.id
+                            && p.media == Media::Thumbnail
+                            && p.generation == generation
+                            && p.token == req.token
+                    });
+                    if queued_same || running_same {
                         continue;
                     }
+                    // A newer admission of the same tile supersedes the older one: drop the
+                    // queued stale-token job and abort the running one, so its late answer
+                    // (keyed by the old token) can never be mistaken for this request's.
+                    work.pending
+                        .retain(|p| !(p.media == Media::Thumbnail && p.id == req.id && p.generation == generation));
+                    effects.extend(work.abort_matching(|p| {
+                        p.media == Media::Thumbnail && p.id == req.id && p.generation == generation
+                    }));
                     if work.pending.len() >= MAX_PENDING {
-                        rejected.push(id);
+                        rejected.push(req);
                         continue;
                     }
                     work.pending.push(Job {
-                        id,
+                        id: req.id,
                         generation,
+                        token: req.token,
                         priority,
                         media: Media::Thumbnail,
                     });
@@ -263,7 +288,7 @@ impl<S: Clone> Scheduler<S> {
                 if !rejected.is_empty() {
                     effects.push(Fx::Overloaded {
                         generation,
-                        ids: rejected,
+                        requests: rejected,
                     });
                 }
                 effects
@@ -271,7 +296,7 @@ impl<S: Clone> Scheduler<S> {
             (
                 EngineState::SignedIn(work),
                 Ev::CancelThumbnails {
-                    ids,
+                    requests,
                     generation,
                     current,
                 },
@@ -279,7 +304,7 @@ impl<S: Clone> Scheduler<S> {
                 if generation != current {
                     return Vec::new();
                 }
-                work.cancel_ids(&ids, generation)
+                work.cancel_ids(&requests, generation)
             }
             (EngineState::SignedIn(work), Ev::FullFile { id }) => {
                 // Only the latest pending full-file request is kept.
@@ -289,6 +314,7 @@ impl<S: Clone> Scheduler<S> {
                     work.pending.push(Job {
                         id,
                         generation: counters.full_requests,
+                        token: 0,
                         priority: 255,
                         media: Media::Full,
                     });
@@ -319,6 +345,12 @@ impl<S: Clone> Scheduler<S> {
                 let Some(job) = work.active.remove(&ticket) else {
                     return Vec::new();
                 };
+                // Aborted by an id cancel: the runner already stopped the task, and no newer
+                // admission may ever see this answer. Still counted in `active` until now so
+                // replacements never overlap aborted jobs beyond `MAX_ACTIVE`.
+                if work.cancelled.remove(&ticket) {
+                    return Vec::new();
+                }
                 if job.media == Media::Full || job.generation == current {
                     vec![Fx::Deliver(job)]
                 } else {
@@ -346,41 +378,56 @@ impl<S: Clone> Work<S> {
             sync: SyncPhase::Idle,
             pending: Vec::new(),
             active: HashMap::new(),
+            cancelled: std::collections::HashSet::new(),
             cache_bytes_since_trim: 0,
         }
+    }
+
+    /// Marks the matching running jobs as cancelled and returns one `Abort` per job. Aborted
+    /// tickets stay counted in `active` until their completion arrives (which `MediaFinished`
+    /// then drops without delivering), so `Pump` never starts replacements beyond `MAX_ACTIVE`
+    /// while they wind down.
+    fn abort_matching(&mut self, mut matches: impl FnMut(&Job) -> bool) -> Vec<EngineEffect<S>> {
+        let mut stale: Vec<Ticket> = self
+            .active
+            .iter()
+            .filter(|(_, p)| matches(p))
+            .map(|(t, _)| *t)
+            .collect();
+        stale.sort_unstable();
+        for ticket in &stale {
+            self.cancelled.insert(*ticket);
+        }
+        stale.into_iter().map(EngineEffect::Abort).collect()
     }
 
     /// A newer generation discards queued stale thumbnails and aborts running ones.
     fn supersede(&mut self, generation: u64) -> Vec<EngineEffect<S>> {
         self.pending
             .retain(|p| p.media == Media::Full || p.generation == generation);
-        let mut stale: Vec<Ticket> = (self.active.iter())
-            .filter(|(_, p)| p.media == Media::Thumbnail && p.generation != generation)
-            .map(|(t, _)| *t)
-            .collect();
-        stale.sort_unstable();
-        stale.into_iter().map(EngineEffect::Abort).collect()
+        self.abort_matching(|p| p.media == Media::Thumbnail && p.generation != generation)
     }
 
-    /// Aborts only dropped thumbnails: queued/running jobs for `ids`, plus any
-    /// stale-generation thumbnails left by a target-size change (which bumps the
-    /// generation and drops every entry). Retained tiles keep their in-flight fetch,
-    /// so a `Rest` or scroll reversal never restarts visible downloads (issue #18).
-    /// Aborted tickets leave `active` at once, so a late completion for one is a
-    /// no-op (its bytes still fold into the trim budget via the gate); only retained
-    /// jobs can still deliver.
-    fn cancel_ids(&mut self, ids: &[i64], generation: u64) -> Vec<EngineEffect<S>> {
-        self.pending
-            .retain(|p| p.media == Media::Full || (p.generation == generation && !ids.contains(&p.id)));
-        let mut stale: Vec<Ticket> = (self.active.iter())
-            .filter(|(_, p)| p.media == Media::Thumbnail && (p.generation != generation || ids.contains(&p.id)))
-            .map(|(t, _)| *t)
-            .collect();
-        stale.sort_unstable();
-        for ticket in &stale {
-            self.active.remove(ticket);
-        }
-        stale.into_iter().map(EngineEffect::Abort).collect()
+    /// Aborts only dropped thumbnails: queued/running jobs matching a cancelled
+    /// `(id, token)` pair, plus any stale-generation thumbnails left by a target-size change
+    /// (which drops every entry). Retained tiles keep their in-flight fetch, so a `Rest` or
+    /// scroll reversal never restarts visible downloads (issue #18). A re-admission of a
+    /// dropped tile mints a new token, so even if its cancel was dropped with a full command
+    /// queue, its new request supersedes the orphan at admission and the orphan's late answer
+    /// (keyed by the old token) can never be mistaken for the new request's; only the
+    /// orphaned batch's bandwidth is wasted.
+    /// Aborted tickets leave `active` only when their completion arrives, so a late
+    /// completion for one is a no-op (its bytes still fold into the trim budget via the
+    /// gate); only retained jobs can still deliver.
+    fn cancel_ids(&mut self, requests: &[ThumbRequest], generation: u64) -> Vec<EngineEffect<S>> {
+        self.pending.retain(|p| {
+            p.media == Media::Full
+                || (p.generation == generation && !requests.iter().any(|r| r.id == p.id && r.token == p.token))
+        });
+        self.abort_matching(|p| {
+            p.media == Media::Thumbnail
+                && (p.generation != generation || requests.iter().any(|r| r.id == p.id && r.token == p.token))
+        })
     }
 
     fn stop(&mut self) -> Vec<EngineEffect<S>> {
@@ -407,381 +454,5 @@ fn next_pending(pending: &mut Vec<Job>, active: &HashMap<Ticket, Job>) -> Option
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use EngineEffect as Fx;
-    use EngineEvent as Ev;
-
-    fn signed_in() -> Scheduler<&'static str> {
-        Scheduler::new(Some("session"))
-    }
-
-    fn thumbs(ids: &[i64], generation: u64) -> Ev<&'static str> {
-        Ev::Thumbnails {
-            ids: ids.to_vec(),
-            priority: 1,
-            generation,
-            current: generation,
-        }
-    }
-
-    fn started(effects: &[Fx<&'static str>]) -> Vec<(Ticket, i64, Media)> {
-        effects
-            .iter()
-            .filter_map(|e| match e {
-                Fx::StartMedia { ticket, job, .. } => Some((*ticket, job.id, job.media)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn signed_out_requests_report_login_required_and_start_nothing() {
-        let mut engine = Scheduler::<&str>::new(None);
-        assert_eq!(engine.step(Ev::SyncRequested), vec![Fx::LoginRequired(Operation::Sync)]);
-        assert_eq!(
-            engine.step(thumbs(&[1], 0)),
-            vec![Fx::LoginRequired(Operation::Thumbnail)]
-        );
-        assert_eq!(
-            engine.step(Ev::FullFile { id: 1 }),
-            vec![Fx::LoginRequired(Operation::Download)]
-        );
-        assert!(engine.step(Ev::Pump { current: 0, backlog: 0 }).is_empty());
-    }
-
-    #[test]
-    fn sync_is_not_reentrant_and_stale_finish_is_ignored() {
-        let mut engine = signed_in();
-        assert_eq!(
-            engine.step(Ev::SyncRequested),
-            vec![Fx::StartSync {
-                attempt: 1,
-                session: "session"
-            }]
-        );
-        assert!(engine.step(Ev::SyncRequested).is_empty(), "second sync while running");
-        // A finish answering another attempt leaves the running sync in place.
-        engine.step(Ev::SyncFinished { attempt: 7 });
-        assert!(engine.step(Ev::SyncRequested).is_empty());
-        engine.step(Ev::SyncFinished { attempt: 1 });
-        assert!(matches!(
-            engine.step(Ev::SyncRequested)[..],
-            [Fx::StartSync { attempt: 2, .. }]
-        ));
-    }
-
-    #[test]
-    fn newer_generation_supersedes_queued_and_aborts_running_thumbnails() {
-        let mut engine = signed_in();
-        engine.step(thumbs(&[1, 2], 1));
-        let first = started(&engine.step(Ev::Pump { current: 1, backlog: 0 }));
-        assert_eq!(first.len(), 2);
-        engine.step(thumbs(&[3], 1));
-        // The UI moved on: generation 2 aborts both running jobs and drops queued id 3.
-        let effects = engine.step(thumbs(&[4], 2));
-        assert_eq!(effects, vec![Fx::Abort(first[0].0), Fx::Abort(first[1].0)]);
-        let next = started(&engine.step(Ev::Pump { current: 2, backlog: 0 }));
-        assert_eq!(next.iter().map(|s| s.1).collect::<Vec<_>>(), vec![4]);
-        // The aborted job's answer is never delivered.
-        assert!(
-            engine
-                .step(Ev::MediaFinished {
-                    ticket: first[0].0,
-                    current: 2
-                })
-                .is_empty()
-        );
-        assert_eq!(
-            engine.step(Ev::MediaFinished {
-                ticket: next[0].0,
-                current: 2
-            }),
-            vec![Fx::Deliver(Job {
-                id: 4,
-                generation: 2,
-                priority: 1,
-                media: Media::Thumbnail
-            })]
-        );
-    }
-
-    #[test]
-    fn cancellation_by_generation_only_honours_the_current_generation() {
-        let mut engine = signed_in();
-        engine.step(thumbs(&[1], 1));
-        let running = started(&engine.step(Ev::Pump { current: 1, backlog: 0 }));
-        // A request or cancel naming an old generation changes nothing.
-        assert!(
-            engine
-                .step(Ev::CancelThumbnails {
-                    ids: vec![1],
-                    generation: 0,
-                    current: 1
-                })
-                .is_empty()
-        );
-        let stale = Ev::Thumbnails {
-            ids: vec![9],
-            priority: 1,
-            generation: 0,
-            current: 1,
-        };
-        assert!(engine.step(stale).is_empty());
-        engine.step(thumbs(&[2], 1));
-        // The UI already bumped to 2 (the atomic moved first): the queued id is dropped too.
-        assert_eq!(
-            engine.step(Ev::CancelThumbnails {
-                ids: vec![1, 2],
-                generation: 2,
-                current: 2
-            }),
-            vec![Fx::Abort(running[0].0)]
-        );
-        assert!(started(&engine.step(Ev::Pump { current: 2, backlog: 0 })).is_empty());
-        // A result finishing after the generation moved is discarded.
-        assert!(
-            engine
-                .step(Ev::MediaFinished {
-                    ticket: running[0].0,
-                    current: 2
-                })
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn cancel_by_ids_aborts_only_dropped_thumbnails_without_a_generation_bump() {
-        // Issue #18: a Rest that drops the prefetch ring must not restart visible tiles.
-        let mut engine = signed_in();
-        // All four start running (4 < MAX_ACTIVE): visible 1, 2 and ring 3, 4.
-        engine.step(thumbs(&[1, 2, 3, 4], 0));
-        let running = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
-        assert_eq!(running.len(), 4.min(MAX_ACTIVE));
-        // Drop only ring tiles 3 and 4 at the same generation.
-        let effects = engine.step(Ev::CancelThumbnails {
-            ids: vec![3, 4],
-            generation: 0,
-            current: 0,
-        });
-        let aborted: Vec<Ticket> = effects
-            .iter()
-            .filter_map(|e| match e {
-                Fx::Abort(t) => Some(*t),
-                _ => None,
-            })
-            .collect();
-        let running_ids: std::collections::HashMap<Ticket, i64> =
-            running.into_iter().map(|(t, id, _)| (t, id)).collect();
-        for t in &aborted {
-            assert!(
-                matches!(running_ids.get(t), Some(3 | 4)),
-                "cancel must abort only dropped ids, got ticket {t:?}"
-            );
-        }
-        assert_eq!(aborted.len(), 2, "both dropped thumbnails must abort: {effects:?}");
-        // Visible tiles were not aborted: no further abort, and their answers still deliver.
-        assert!(
-            engine
-                .step(Ev::CancelThumbnails {
-                    ids: vec![],
-                    generation: 0,
-                    current: 0
-                })
-                .is_empty()
-        );
-        for (ticket, id) in &running_ids {
-            if *id == 1 || *id == 2 {
-                assert_eq!(
-                    engine.step(Ev::MediaFinished {
-                        ticket: *ticket,
-                        current: 0
-                    }),
-                    vec![Fx::Deliver(Job {
-                        id: *id,
-                        generation: 0,
-                        priority: 1,
-                        media: Media::Thumbnail
-                    })]
-                );
-            }
-        }
-        // A late answer for an aborted drop is never delivered.
-        for (ticket, id) in &running_ids {
-            if *id == 3 || *id == 4 {
-                assert!(
-                    engine
-                        .step(Ev::MediaFinished {
-                            ticket: *ticket,
-                            current: 0
-                        })
-                        .is_empty()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn one_full_file_at_a_time_and_only_the_latest_waits() {
-        let mut engine = signed_in();
-        engine.step(Ev::FullFile { id: 1 });
-        let first = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
-        assert_eq!(first, vec![(first[0].0, 1, Media::Full)]);
-        // A repeat of the running id is not queued again.
-        engine.step(Ev::FullFile { id: 1 });
-        engine.step(Ev::FullFile { id: 2 });
-        engine.step(Ev::FullFile { id: 3 });
-        engine.step(thumbs(&[7], 0));
-        // The thumbnail may start beside the running download; full 3 waits.
-        let effects = engine.step(Ev::Pump { current: 0, backlog: 0 });
-        assert_eq!(started(&effects).iter().map(|s| s.1).collect::<Vec<_>>(), vec![7]);
-        assert!(matches!(
-            engine.step(Ev::MediaFinished {
-                ticket: first[0].0,
-                current: 5
-            })[..],
-            [Fx::Deliver(Job {
-                id: 1,
-                media: Media::Full,
-                ..
-            })]
-        ));
-        let next = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
-        assert_eq!(
-            next.iter().map(|s| (s.1, s.2)).collect::<Vec<_>>(),
-            vec![(3, Media::Full)]
-        );
-    }
-
-    #[test]
-    fn concurrency_and_backlog_bound_started_jobs() {
-        let mut engine = signed_in();
-        engine.step(thumbs(&(0..20).collect::<Vec<_>>(), 0));
-        assert!(
-            started(&engine.step(Ev::Pump {
-                current: 0,
-                backlog: MAX_BACKLOG
-            }))
-            .is_empty()
-        );
-        assert_eq!(
-            started(&engine.step(Ev::Pump { current: 0, backlog: 0 })).len(),
-            MAX_ACTIVE
-        );
-        assert!(started(&engine.step(Ev::Pump { current: 0, backlog: 0 })).is_empty());
-    }
-
-    #[test]
-    fn sign_out_stops_everything_before_cleanup_and_late_answers_change_nothing() {
-        let mut engine = signed_in();
-        engine.step(Ev::SyncRequested);
-        engine.step(Ev::FullFile { id: 1 });
-        engine.step(thumbs(&[2], 0));
-        let running = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
-        let effects = engine.step(Ev::SignOut);
-        assert_eq!(effects[0], Fx::StopSync);
-        assert_eq!(effects[1..3], [Fx::Abort(running[0].0), Fx::Abort(running[1].0)]);
-        assert_eq!(
-            effects[3..],
-            [
-                Fx::DrainMedia,
-                Fx::SignedOut {
-                    session: Some("session")
-                }
-            ]
-        );
-        assert!(engine.session().is_none());
-        assert!(
-            engine
-                .step(Ev::MediaFinished {
-                    ticket: running[0].0,
-                    current: 0
-                })
-                .is_empty()
-        );
-        assert!(engine.step(Ev::SyncFinished { attempt: 1 }).is_empty());
-        // Retrying logout while signed out still runs cleanup.
-        assert_eq!(engine.step(Ev::SignOut), vec![Fx::SignedOut { session: None }]);
-        // The next session's attempts never collide with the previous session's.
-        engine.step(Ev::SignedIn("next"));
-        assert!(matches!(
-            engine.step(Ev::SyncRequested)[..],
-            [Fx::StartSync {
-                attempt: 2,
-                session: "next"
-            }]
-        ));
-    }
-
-    #[test]
-    fn thumbnails_beyond_the_pending_bound_are_reported_not_dropped() {
-        let mut engine = signed_in();
-        let ids: Vec<i64> = (0..300).collect();
-        let effects = engine.step(thumbs(&ids, 1));
-        assert_eq!(
-            effects,
-            vec![Fx::Overloaded {
-                generation: 1,
-                ids: (256..300).collect()
-            }]
-        );
-        // Repeats of queued ids are not rejected; the queue is still full for new ones.
-        assert_eq!(
-            engine.step(thumbs(&[5, 400], 1)),
-            vec![Fx::Overloaded {
-                generation: 1,
-                ids: vec![400]
-            }]
-        );
-        let started = started(&engine.step(Ev::Pump { current: 1, backlog: 0 }));
-        assert_eq!(started.len(), MAX_ACTIVE);
-        assert!(
-            engine.step(thumbs(&[400], 1)).is_empty(),
-            "room again once jobs started"
-        );
-    }
-
-    #[test]
-    fn aborted_sign_out_keeps_the_session_for_the_retry_and_blocks_work() {
-        let mut engine = signed_in();
-        engine.step(Ev::SignOut);
-        engine.step(Ev::SignOutAborted("session"));
-        assert!(engine.session().is_none());
-        assert_eq!(engine.step(Ev::SyncRequested), vec![Fx::LoginRequired(Operation::Sync)]);
-        assert_eq!(
-            engine.step(thumbs(&[1], 0)),
-            vec![Fx::LoginRequired(Operation::Thumbnail)]
-        );
-        // The retry revokes the kept session; a further retry has nothing left to revoke.
-        assert_eq!(
-            engine.step(Ev::SignOut),
-            vec![Fx::SignedOut {
-                session: Some("session")
-            }]
-        );
-        assert_eq!(engine.step(Ev::SignOut), vec![Fx::SignedOut { session: None }]);
-    }
-
-    #[test]
-    fn cache_trims_every_eight_mib_and_when_the_batch_ends() {
-        let mut engine = signed_in();
-        engine.step(thumbs(&[1, 2], 0));
-        let running = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
-        engine.step(Ev::MediaFinished {
-            ticket: running[0].0,
-            current: 0,
-        });
-        assert!(engine.step(Ev::Published { bytes: 1 }).is_empty());
-        assert_eq!(
-            engine.step(Ev::Published {
-                bytes: TRIM_EVERY_BYTES
-            }),
-            vec![Fx::TrimCache]
-        );
-        engine.step(Ev::MediaFinished {
-            ticket: running[1].0,
-            current: 0,
-        });
-        assert_eq!(engine.step(Ev::Published { bytes: 0 }), vec![Fx::TrimCache]);
-    }
-}
+#[path = "engine_tests.rs"]
+mod tests;

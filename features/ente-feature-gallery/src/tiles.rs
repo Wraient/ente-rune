@@ -4,13 +4,11 @@
 //! only a window change (`Viewport`, `TimelineViewport`, `Rest`, `Retain` fallback, or `Clear`) frees space.
 
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 
 use ente_media::{DecodeError, Job, JobSource, Rgba};
 use rune::Pixels;
 
-use crate::Item;
-use crate::layout::Row;
+pub use crate::tile_events::{TileEffect, TileEvent, TileToken};
 
 pub use ente_media::ACTIVE_BYTES;
 pub const ENTRY_BUDGET: usize = 4096;
@@ -33,18 +31,27 @@ pub enum Activity {
     Resting,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScrollDir {
-    Down,
-    Up,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TileState {
-    Requested { generation: u64, attempt: u8, bytes: usize },
-    Decoding { generation: u64, attempt: u8, bytes: usize },
-    Backoff { attempt: u8, due: f64 },
-    Ready { bytes: usize },
+    Requested {
+        generation: u64,
+        token: u64,
+        attempt: u8,
+        bytes: usize,
+    },
+    Decoding {
+        generation: u64,
+        token: u64,
+        attempt: u8,
+        bytes: usize,
+    },
+    Backoff {
+        attempt: u8,
+        due: f64,
+    },
+    Ready {
+        bytes: usize,
+    },
     Failed,
 }
 
@@ -68,86 +75,6 @@ pub struct Tile {
     pub state: TileState,
 }
 
-#[derive(Debug)]
-pub enum TileEvent {
-    Viewport {
-        visible: Vec<i64>,
-        ring: Vec<i64>,
-        target_px: u32,
-    },
-    Rest,
-    Wake,
-    ThumbReady {
-        id: i64,
-        generation: u64,
-        jpeg: Vec<u8>,
-    },
-    ThumbFailed {
-        id: i64,
-        generation: u64,
-    },
-    Decoded {
-        id: i64,
-        generation: u64,
-        result: Result<Rgba, DecodeError>,
-    },
-    Overloaded {
-        generation: u64,
-        ids: Vec<i64>,
-        overflowed: bool,
-    },
-    RequestFailed {
-        generation: u64,
-        ids: Vec<i64>,
-    },
-    DecodeRejected {
-        generation: u64,
-        ids: Vec<i64>,
-    },
-    /// Pool backpressure (`SubmitError::Full`): back off without counting as a tile failure.
-    DecodeFull {
-        generation: u64,
-        ids: Vec<i64>,
-    },
-    Retain {
-        present: HashSet<i64>,
-        clear_failed: bool,
-    },
-    TimelineViewport {
-        visible: Vec<i64>,
-        ring: Vec<i64>,
-        target_px: u32,
-        clear_failed: bool,
-    },
-    Clear,
-}
-
-#[derive(Debug)]
-pub enum TileEffect {
-    RequestThumbnails {
-        ids: Vec<i64>,
-        generation: u64,
-    },
-    /// Drop in-flight engine fetches for `ids` only; retained tiles keep theirs
-    /// (issue #18). `generation` only rejects stale commands, never aborts by itself.
-    CancelThumbnails {
-        ids: Vec<i64>,
-        generation: u64,
-    },
-    /// Drop queued/undelivered pool decodes for `ids` without a generation bump.
-    CancelDecodes {
-        ids: Vec<i64>,
-    },
-    Decode(Job),
-    DecodeGeneration(u64),
-    Paint {
-        pixels: Pixels,
-        image: Rgba,
-    },
-    WakeAt(f64),
-    Rebuild,
-}
-
 #[derive(Clone, Copy)]
 enum ViewportUpdate {
     Scroll,
@@ -168,43 +95,9 @@ pub struct Tiles {
     reserved: usize,
     pub peak_bytes: usize,
     wake_armed: Option<f64>,
-}
-
-/// Ordered `(visible, ring)` item id lists from layout rows: visible top-to-bottom, then
-/// outside rows by row distance with `dir` first at each step, stopping once the active byte
-/// and entry budgets for `target_px` are filled.
-pub fn candidates(
-    rows: &[Row],
-    items: &[Item],
-    visible: &Range<usize>,
-    dir: ScrollDir,
-    target_px: u32,
-) -> (Vec<i64>, Vec<i64>) {
-    let vis = visible.start.min(rows.len())..visible.end.min(rows.len());
-    let vis_ids: Vec<i64> = vis.clone().flat_map(|r| rows[r].items()).map(|i| items[i].id).collect();
-    let cost = pixel_cost(target_px);
-    let visible_count = vis_ids.len().min(ENTRY_BUDGET);
-    let visible_bytes = visible_count.saturating_mul(cost);
-    let ring_cap = (ACTIVE_BYTES.saturating_sub(visible_bytes) / cost).min(ENTRY_BUDGET.saturating_sub(visible_count));
-    let mut ring = Vec::with_capacity(ring_cap);
-    for d in 1..=rows.len() {
-        if ring.len() >= ring_cap {
-            break;
-        }
-        let above = vis.start.checked_sub(d);
-        let below = vis.end.checked_add(d - 1).filter(|&r| r < rows.len());
-        if above.is_none() && below.is_none() {
-            break;
-        }
-        let pair = match dir {
-            ScrollDir::Down => [below, above],
-            ScrollDir::Up => [above, below],
-        };
-        for row in pair.into_iter().flatten() {
-            ring.extend(rows[row].items().map(|i| items[i].id));
-        }
-    }
-    (vis_ids, ring)
+    /// Next per-attempt token minted by `admit`; never reused while these tiles live, so a
+    /// drop → re-admit can never share an identity with the dropped attempt.
+    next_token: u64,
 }
 
 impl Tiles {
@@ -223,6 +116,7 @@ impl Tiles {
             reserved: 0,
             peak_bytes: 0,
             wake_armed: None,
+            next_token: 0,
         }
     }
 
@@ -305,7 +199,6 @@ impl Tiles {
     pub(crate) fn disarm_wake(&mut self) {
         self.wake_armed = None;
     }
-
     fn budget(&self) -> usize {
         match self.activity {
             Activity::Active => ACTIVE_BYTES.max(self.visible_bytes),
@@ -337,54 +230,62 @@ impl Tiles {
             ),
             TileEvent::Rest => self.rest(&mut fx),
             TileEvent::Retain { present, clear_failed } => self.retain(&present, clear_failed, &mut fx),
-            TileEvent::Wake => {
-                self.wake_armed = None;
-            }
-            TileEvent::ThumbReady { id, generation, jpeg } => {
+            TileEvent::Wake => self.wake_armed = None,
+            TileEvent::ThumbReady {
+                id,
+                generation,
+                token,
+                jpeg,
+            } => {
                 if generation != self.generation {
                     return fx;
                 }
-                self.thumb_ready(id, generation, jpeg, &mut fx);
+                self.thumb_ready(id, generation, token, jpeg, &mut fx);
             }
-            TileEvent::ThumbFailed { id, generation } => {
+            TileEvent::ThumbFailed { id, generation, token } => {
                 if generation != self.generation {
                     return fx;
                 }
-                self.thumb_failed(id, generation);
+                self.thumb_failed(id, generation, token);
             }
-            TileEvent::Decoded { id, generation, result } => {
+            TileEvent::Decoded {
+                id,
+                generation,
+                token,
+                result,
+            } => {
                 if generation != self.generation {
                     return fx;
                 }
-                self.decoded(id, generation, result, &mut fx);
+                self.decoded(id, generation, token, result, &mut fx);
             }
             TileEvent::Overloaded {
                 generation,
-                ids,
+                requests,
                 overflowed,
             } => {
                 if generation != self.generation {
                     return fx;
                 }
-                self.overloaded(generation, &ids, overflowed, now);
+                self.overloaded(generation, &requests, overflowed, now);
             }
-            TileEvent::RequestFailed { generation, ids } => {
+            TileEvent::RequestFailed { generation, requests } => {
                 if generation != self.generation {
                     return fx;
                 }
-                self.reject(generation, &ids, true, true, now);
+                self.reject(generation, &requests, true, true, now);
             }
-            TileEvent::DecodeRejected { generation, ids } => {
+            TileEvent::DecodeRejected { generation, requests } => {
                 if generation != self.generation {
                     return fx;
                 }
-                self.reject(generation, &ids, false, true, now);
+                self.reject(generation, &requests, false, true, now);
             }
-            TileEvent::DecodeFull { generation, ids } => {
+            TileEvent::DecodeFull { generation, requests } => {
                 if generation != self.generation {
                     return fx;
                 }
-                self.reject(generation, &ids, false, false, now);
+                self.reject(generation, &requests, false, false, now);
             }
             TileEvent::Clear => {
                 self.clear_all(&mut fx);
@@ -442,8 +343,10 @@ impl Tiles {
 
         let size_changed = self.target_px > 0 && target_px != self.target_px;
         if size_changed {
-            // Wrong-resolution bytes: drop everything and bump; nothing is retained.
-            self.reset_for_bump(fx);
+            // Fetched bytes are resolution-independent (`media::thumbnail` takes no size;
+            // only `decode_cover` sees `target_px`), so in-flight fetches are kept and only
+            // wrong-resolution decodes and pixels are redone — never a generation bump.
+            self.resize_for_target_px(&seen, &visible_set, clear_failed, cost, fx);
         } else {
             let drop = ids_to_drop(&self.entries, &seen, &visible_set, clear_failed);
             self.remove_dropped(fx, &drop);
@@ -475,9 +378,10 @@ impl Tiles {
         self.remove_dropped(fx, &drop);
     }
 
-    /// Removes `drop` entries: frees bytes and cancels in-flight drops by id. The generation
-    /// is untouched so retained tiles keep fetch and attempt (issue #18); window cancellations
-    /// are never counted as failures, and late answers for removed entries are ignored.
+    /// Removes `drop` entries: frees bytes and cancels in-flight drops by per-attempt token.
+    /// The generation is untouched so retained tiles keep fetch and attempt (issue #18);
+    /// window cancellations are never counted as failures, and a stale token's late answer
+    /// for a re-admitted tile is ignored by [`Tiles::thumb_ready`] and friends.
     fn remove_dropped(&mut self, fx: &mut Vec<TileEffect>, drop: &[i64]) {
         let generation = self.generation;
         let source = self.source;
@@ -488,8 +392,8 @@ impl Tiles {
             if let Some(tile) = self.entries.remove(id) {
                 freed += tile.state.reserved_bytes();
                 match tile.state {
-                    TileState::Requested { .. } => engine.push(*id),
-                    TileState::Decoding { .. } => decodes.push(*id),
+                    TileState::Requested { token, .. } => engine.push(TileToken { id: *id, token }),
+                    TileState::Decoding { token, .. } => decodes.push(TileToken { id: *id, token }),
                     TileState::Ready { .. } | TileState::Backoff { .. } | TileState::Failed => {}
                 }
             }
@@ -497,12 +401,75 @@ impl Tiles {
         self.reserved -= freed;
         if !engine.is_empty() && source == Source::Engine {
             fx.push(TileEffect::CancelThumbnails {
-                ids: engine,
+                requests: engine,
                 generation,
             });
         }
         if !decodes.is_empty() {
-            fx.push(TileEffect::CancelDecodes { ids: decodes });
+            fx.push(TileEffect::CancelDecodes { requests: decodes });
+        }
+    }
+
+    /// Resolution changed: keep in-flight fetches (their bytes are resolution-independent),
+    /// drop wrong-resolution decodes and pixels for re-admission, keep `Backoff`, and drop
+    /// entries outside the new window with their cancels. A synced reload that also changes
+    /// size (`clear_failed`) retries still-visible `Failed` tiles like the same-size path;
+    /// ring `Failed` entries stay `Failed`. No generation bump: every answer stays keyed by
+    /// its attempt token. Dropped `Decoding`/`Ready` tiles come back through `admit` in the
+    /// same step with fresh tokens; kept `Requested` tiles are never re-requested, so a resize
+    /// cancels no fetch.
+    fn resize_for_target_px(
+        &mut self,
+        keep: &HashSet<i64>,
+        visible: &HashSet<i64>,
+        clear_failed: bool,
+        cost: usize,
+        fx: &mut Vec<TileEffect>,
+    ) {
+        let generation = self.generation;
+        let source = self.source;
+        let mut engine = Vec::new();
+        let mut decodes = Vec::new();
+        self.entries.retain(|id, tile| {
+            if !keep.contains(id) {
+                match tile.state {
+                    TileState::Requested { token, .. } => engine.push(TileToken { id: *id, token }),
+                    TileState::Decoding { token, .. } => decodes.push(TileToken { id: *id, token }),
+                    _ => {}
+                }
+                return false;
+            }
+            match tile.state {
+                TileState::Requested { token, attempt, .. } => {
+                    tile.state = TileState::Requested {
+                        generation,
+                        token,
+                        attempt,
+                        bytes: cost,
+                    };
+                    true
+                }
+                TileState::Decoding { token, .. } => {
+                    decodes.push(TileToken { id: *id, token });
+                    false
+                }
+                TileState::Ready { .. } => false,
+                TileState::Failed if clear_failed && visible.contains(id) => false,
+                TileState::Backoff { .. } | TileState::Failed => true,
+            }
+        });
+        self.reserved = self.entries.values().map(|t| t.state.reserved_bytes()).sum();
+        // Re-costing retained fetches can raise the total without admitting anything, so the
+        // high-water mark moves here too (never down: a smaller target keeps the old peak).
+        self.peak_bytes = self.peak_bytes.max(self.reserved);
+        if !engine.is_empty() && source == Source::Engine {
+            fx.push(TileEffect::CancelThumbnails {
+                requests: engine,
+                generation,
+            });
+        }
+        if !decodes.is_empty() {
+            fx.push(TileEffect::CancelDecodes { requests: decodes });
         }
     }
 
@@ -515,9 +482,9 @@ impl Tiles {
         self.reset_for_bump(fx);
     }
 
-    /// Resolution changed (or everything cleared): every byte is stale. Drops all entries,
-    /// bumps the generation and cancels dropped fetches by id plus the pool generation.
-    /// No-ops when nothing was in flight, so an empty or settled gallery stays silent.
+    /// Everything cleared: every entry is dropped, the generation bumps, and dropped fetches
+    /// cancel by attempt token plus the pool generation. No-ops when nothing was in flight,
+    /// so an empty or settled gallery stays silent.
     fn reset_for_bump(&mut self, fx: &mut Vec<TileEffect>) {
         let mut dropped = Vec::new();
         let mut had_in_flight = false;
@@ -526,8 +493,8 @@ impl Tiles {
                 continue;
             }
             had_in_flight = true;
-            if matches!(tile.state, TileState::Requested { .. }) {
-                dropped.push(id);
+            if let TileState::Requested { token, .. } = tile.state {
+                dropped.push(TileToken { id, token });
             }
         }
         self.reserved = 0;
@@ -537,54 +504,76 @@ impl Tiles {
         self.generation += 1;
         if !dropped.is_empty() && self.source == Source::Engine {
             fx.push(TileEffect::CancelThumbnails {
-                ids: dropped,
+                requests: dropped,
                 generation: self.generation,
             });
         }
         fx.push(TileEffect::DecodeGeneration(self.generation));
     }
 
-    fn thumb_ready(&mut self, id: i64, generation: u64, jpeg: Vec<u8>, fx: &mut Vec<TileEffect>) {
+    /// A fetch answer is accepted only for the attempt that is still `Requested`: same
+    /// generation *and* same token. A stale token's answer (drop → re-admit, or an
+    /// overload-moved tile) changes nothing instead of failing the new attempt.
+    fn thumb_ready(&mut self, id: i64, generation: u64, token: u64, jpeg: Vec<u8>, fx: &mut Vec<TileEffect>) {
         let Some(tile) = self.entries.get_mut(&id) else { return };
         if let TileState::Requested {
             generation: g,
+            token: t,
             attempt,
             bytes,
         } = tile.state
             && g == generation
+            && t == token
         {
             tile.state = TileState::Decoding {
                 generation,
+                token,
                 attempt,
                 bytes,
             };
             fx.push(TileEffect::Decode(Job {
                 id,
                 generation,
+                token,
                 target_px: self.target_px.max(1),
                 source: JobSource::Encoded(jpeg),
             }));
         }
     }
 
-    fn thumb_failed(&mut self, id: i64, generation: u64) {
+    fn thumb_failed(&mut self, id: i64, generation: u64, token: u64) {
         let Some(tile) = self.entries.get_mut(&id) else { return };
         if let TileState::Requested {
-            generation: g, bytes, ..
+            generation: g,
+            token: t,
+            bytes,
+            ..
         } = tile.state
             && g == generation
+            && t == token
         {
             self.reserved -= bytes;
             tile.state = TileState::Failed;
         }
     }
 
-    fn decoded(&mut self, id: i64, generation: u64, result: Result<Rgba, DecodeError>, fx: &mut Vec<TileEffect>) {
+    fn decoded(
+        &mut self,
+        id: i64,
+        generation: u64,
+        token: u64,
+        result: Result<Rgba, DecodeError>,
+        fx: &mut Vec<TileEffect>,
+    ) {
         let Some(tile) = self.entries.get_mut(&id) else { return };
         if let TileState::Decoding {
-            generation: g, bytes, ..
+            generation: g,
+            token: t,
+            bytes,
+            ..
         } = tile.state
             && g == generation
+            && t == token
         {
             match result {
                 Ok(image) => {
@@ -602,26 +591,34 @@ impl Tiles {
         }
     }
 
-    fn overloaded(&mut self, generation: u64, ids: &[i64], overflowed: bool, now: f64) {
+    fn overloaded(&mut self, generation: u64, requests: &[TileToken], overflowed: bool, now: f64) {
         if overflowed {
-            for tile in self.entries.values_mut() {
+            // The notice list was truncated at 256: charge the explicitly named rejections,
+            // and defer every other current-generation attempt without consuming retry
+            // budget. An attempt the notice does not name may hold a healthy in-flight fetch
+            // (or a truncated rejection); either way it must retry without marching toward
+            // Failed for someone else's overload — the same rule as pool `Full` backpressure.
+            self.reject(generation, requests, true, true, now);
+            for (id, tile) in &mut self.entries {
                 if let TileState::Requested {
                     generation: g,
+                    token: t,
                     attempt,
                     bytes,
                 } = tile.state
                     && g == generation
+                    && !requests.iter().any(|r| r.id == *id && r.token == t)
                 {
                     self.reserved -= bytes;
-                    tile.state = backoff_or_fail(attempt, now);
+                    tile.state = backoff_defer(attempt, now);
                 }
             }
         } else {
-            self.reject(generation, ids, true, true, now);
+            self.reject(generation, requests, true, true, now);
         }
     }
 
-    fn reject(&mut self, generation: u64, ids: &[i64], requested: bool, count_attempt: bool, now: f64) {
+    fn reject(&mut self, generation: u64, requests: &[TileToken], requested: bool, count_attempt: bool, now: f64) {
         let next_state = |attempt| {
             if count_attempt {
                 backoff_or_fail(attempt, now)
@@ -629,22 +626,26 @@ impl Tiles {
                 backoff_defer(attempt, now)
             }
         };
-        for id in ids {
-            let Some(tile) = self.entries.get_mut(id) else { continue };
+        for req in requests {
+            let Some(tile) = self.entries.get_mut(&req.id) else {
+                continue;
+            };
             match tile.state {
                 TileState::Requested {
                     generation: g,
+                    token: t,
                     attempt,
                     bytes,
-                } if requested && g == generation => {
+                } if requested && g == generation && t == req.token => {
                     self.reserved -= bytes;
                     tile.state = next_state(attempt);
                 }
                 TileState::Decoding {
                     generation: g,
+                    token: t,
                     attempt,
                     bytes,
-                } if !requested && g == generation => {
+                } if !requested && g == generation && t == req.token => {
                     self.reserved -= bytes;
                     tile.state = next_state(attempt);
                 }
@@ -665,9 +666,10 @@ impl Tiles {
             .count();
         let mut fetch_ids = Vec::new();
         let mut created = false;
-        // Retained in-flight tiles keep their state, generation and attempt: only Absent
-        // tiles and due Backoff tiles are admitted. Tiles that do not fit stay Absent
-        // and are admitted as completions free capacity (issue #18).
+        // Retained in-flight tiles keep their state, generation, token and attempt: only
+        // Absent tiles and due Backoff tiles are admitted, each minting a fresh token.
+        // Tiles that do not fit stay Absent and are admitted as completions free capacity
+        // (issue #18).
         for &id in &self.window {
             let attempt = match self.entries.get(&id).map(|t| t.state) {
                 None => 0,
@@ -680,12 +682,15 @@ impl Tiles {
             if self.source == Source::Engine && pending_engine >= MAX_PENDING {
                 break;
             }
+            let token = self.next_token;
+            self.next_token += 1;
             let state = match self.source {
                 Source::Engine => {
                     pending_engine += 1;
-                    fetch_ids.push(id);
+                    fetch_ids.push(TileToken { id, token });
                     TileState::Requested {
                         generation: self.generation,
+                        token,
                         attempt,
                         bytes: self.cost,
                     }
@@ -694,11 +699,13 @@ impl Tiles {
                     fx.push(TileEffect::Decode(Job {
                         id,
                         generation: self.generation,
+                        token,
                         target_px: self.target_px,
                         source: JobSource::Synthetic { seed: id as u64 },
                     }));
                     TileState::Decoding {
                         generation: self.generation,
+                        token,
                         attempt,
                         bytes: self.cost,
                     }
@@ -721,7 +728,7 @@ impl Tiles {
         }
         if !fetch_ids.is_empty() {
             fx.push(TileEffect::RequestThumbnails {
-                ids: fetch_ids,
+                requests: fetch_ids,
                 generation: self.generation,
             });
         }
@@ -787,3 +794,7 @@ mod tests;
 #[cfg(test)]
 #[path = "tiles_cancel_tests.rs"]
 mod cancel_tests;
+
+#[cfg(test)]
+#[path = "tiles_token_tests.rs"]
+mod token_tests;

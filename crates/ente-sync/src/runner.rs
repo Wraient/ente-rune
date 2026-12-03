@@ -286,21 +286,21 @@ impl Runner {
                 }
             }
             Command::RequestThumbnails {
-                ids,
+                requests,
                 priority,
                 generation,
             } => {
                 let event = EngineEvent::Thumbnails {
-                    ids,
+                    requests,
                     priority,
                     generation,
                     current,
                 };
                 self.apply(event).await;
             }
-            Command::CancelThumbnails { ids, generation } => {
+            Command::CancelThumbnails { requests, generation } => {
                 self.apply(EngineEvent::CancelThumbnails {
-                    ids,
+                    requests,
                     generation,
                     current,
                 })
@@ -519,10 +519,10 @@ impl Runner {
                 }
                 // Only `media_finished` has a payload to deliver; it handles this itself.
                 EngineEffect::Deliver(_) => {}
-                EngineEffect::Overloaded { generation, ids } => {
+                EngineEffect::Overloaded { generation, requests } => {
                     self.events.push(Event::ThumbnailsOverloaded {
                         generation,
-                        ids,
+                        requests,
                         overflowed: false,
                     });
                 }
@@ -611,11 +611,12 @@ impl Runner {
             let failed = |message: String| Event::ThumbnailFailed {
                 id: job.id,
                 generation: job.generation,
+                token: job.token,
                 message,
             };
             match (job.media, result) {
                 (_, Some(Ok(Some(Payload::Thumbnail(jpeg))))) => {
-                    publish_thumbnail(&self.events, &self.store, job.id, job.generation, jpeg);
+                    publish_thumbnail(&self.events, &self.store, job.id, job.generation, job.token, jpeg);
                 }
                 (_, Some(Ok(Some(Payload::Full(path))))) => {
                     publish_full(&self.events, &self.store, job.id, path);

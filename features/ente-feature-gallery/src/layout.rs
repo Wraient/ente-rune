@@ -163,6 +163,57 @@ fn split_by_day<D: PartialEq>(days: &[D]) -> Vec<Range<usize>> {
     out
 }
 
+/// Scroll direction: the ring fills rows on this side first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollDir {
+    Down,
+    Up,
+}
+
+/// Ordered `(visible, ring)` item id lists from layout rows: visible top-to-bottom, then
+/// outside rows by row distance with `dir` first at each step, stopping once the active byte
+/// and entry budgets for `target_px` are filled.
+pub fn candidates(
+    rows: &[Row],
+    items: &[crate::Item],
+    visible: &Range<usize>,
+    dir: ScrollDir,
+    target_px: u32,
+) -> (Vec<i64>, Vec<i64>) {
+    use crate::tiles::ENTRY_BUDGET;
+    use ente_media::ACTIVE_BYTES;
+    let vis = visible.start.min(rows.len())..visible.end.min(rows.len());
+    let vis_ids: Vec<i64> = vis.clone().flat_map(|r| rows[r].items()).map(|i| items[i].id).collect();
+    let cost = pixel_cost(target_px);
+    let visible_count = vis_ids.len().min(ENTRY_BUDGET);
+    let visible_bytes = visible_count.saturating_mul(cost);
+    let ring_cap = (ACTIVE_BYTES.saturating_sub(visible_bytes) / cost).min(ENTRY_BUDGET.saturating_sub(visible_count));
+    let mut ring = Vec::with_capacity(ring_cap);
+    for d in 1..=rows.len() {
+        if ring.len() >= ring_cap {
+            break;
+        }
+        let above = vis.start.checked_sub(d);
+        let below = vis.end.checked_add(d - 1).filter(|&r| r < rows.len());
+        if above.is_none() && below.is_none() {
+            break;
+        }
+        let pair = match dir {
+            ScrollDir::Down => [below, above],
+            ScrollDir::Up => [above, below],
+        };
+        for row in pair.into_iter().flatten() {
+            ring.extend(rows[row].items().map(|i| items[i].id));
+        }
+    }
+    (vis_ids, ring)
+}
+
+fn pixel_cost(target_px: u32) -> usize {
+    let side = target_px.max(1) as usize;
+    side.saturating_mul(side).saturating_mul(4).max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

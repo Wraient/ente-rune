@@ -4,9 +4,14 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 fn job(id: i64, generation: u64) -> Job {
+    job_tokened(id, generation, 0)
+}
+
+fn job_tokened(id: i64, generation: u64, token: u64) -> Job {
     Job {
         id,
         generation,
+        token,
         target_px: 32,
         source: JobSource::Synthetic { seed: id as u64 },
     }
@@ -144,10 +149,11 @@ fn cancel_by_ids_drops_only_listed_queued_work_without_a_generation_bump() {
         }
     })
     .unwrap();
+    let _open = OpenOnDrop(&gate);
     for id in 0..4 {
         pool.submit(job(id, 0)).unwrap();
     }
-    pool.cancel(&[1, 3]);
+    pool.cancel(&[(1, 0), (3, 0)]);
     *gate.0.lock().unwrap() = true;
     gate.1.notify_all();
     let mut done = collect(&pool, &wakes, 2);
@@ -170,8 +176,8 @@ fn cancel_by_ids_discards_a_running_decode_and_never_leaks_the_entry() {
         let mut inner = shared.lock();
         Shared::take_next_job(&mut inner).expect("job 0 taken as running")
     };
-    assert_eq!((running.id, running.generation), (0, 0));
-    shared.cancel(&[0]);
+    assert_eq!((running.id, running.generation, running.token), (0, 0, 0));
+    shared.cancel(&[(0, 0)]);
     // Complete the cancelled job: discarded, no wake, no result.
     shared.execute(&running, running_bytes, running_est);
     assert!(shared.drain().is_empty());
@@ -196,11 +202,67 @@ fn cancel_by_ids_discards_a_running_decode_and_never_leaks_the_entry() {
 }
 
 #[test]
+fn generation_bump_keeps_cancellation_marks_for_running_jobs() {
+    // A future-generation job accepted before the bump, cancelled while running, must still
+    // be discarded after the bump: the bump only clears marks for jobs that can no longer
+    // run (dropped queued work), never for still-running ones.
+    let shared = Shared::new(16, MAX_QUEUED_ENCODED_BYTES, MAX_RESULT_BYTES, Arc::new(|| {}));
+    shared.submit(job_tokened(0, 1, 7)).unwrap();
+    let (running, running_bytes, running_est) = {
+        let mut inner = shared.lock();
+        Shared::take_next_job(&mut inner).expect("future-generation job taken as running")
+    };
+    shared.cancel(&[(0, 7)]);
+    shared.set_generation(1);
+    shared.execute(&running, running_bytes, running_est);
+    assert!(
+        shared.drain().is_empty(),
+        "a cancelled job must not deliver even when a generation bump intervenes"
+    );
+    assert_eq!(shared.lock().cancelled.len(), 0);
+}
+
+#[test]
+fn overlapping_same_key_decodes_never_swap_or_lose_results() {
+    // A tile dropped mid-decode and re-admitted under the same generation decodes twice
+    // concurrently with distinct tokens. Whichever finishes first, the cancelled old
+    // attempt is discarded and the newer attempt delivers: neither consumes the other's
+    // cancellation, and neither is lost.
+    let shared = Shared::new(16, MAX_QUEUED_ENCODED_BYTES, MAX_RESULT_BYTES, Arc::new(|| {}));
+    shared.submit(job_tokened(0, 0, 7)).unwrap();
+    let (old, old_bytes, old_est) = {
+        let mut inner = shared.lock();
+        Shared::take_next_job(&mut inner).expect("old attempt taken as running")
+    };
+    // Drop while running: records (0, 0, 7) as cancelled.
+    shared.cancel(&[(0, 7)]);
+    // Re-admission mints a new token and decodes alongside the old attempt.
+    shared.submit(job_tokened(0, 0, 8)).unwrap();
+    let (new, new_bytes, new_est) = {
+        let mut inner = shared.lock();
+        Shared::take_next_job(&mut inner).expect("new attempt taken as running")
+    };
+    // Newer attempt finishes first: delivers even though the older cancel is pending.
+    shared.execute(&new, new_bytes, new_est);
+    let done = shared.drain();
+    assert_eq!(
+        done.iter().map(|d| (d.id, d.token)).collect::<Vec<_>>(),
+        vec![(0, 8)],
+        "the newer decode must not be discarded by the older cancel"
+    );
+    // Older attempt finishes last: discarded, never delivered.
+    shared.execute(&old, old_bytes, old_est);
+    assert!(shared.drain().is_empty(), "the cancelled decode must never deliver");
+    assert_eq!(shared.lock().cancelled.len(), 0);
+}
+
+#[test]
 fn corrupt_input_is_an_error_result_not_a_dead_worker() {
     let (pool, wakes) = pool(1, 4);
     pool.submit(Job {
         id: 1,
         generation: 0,
+        token: 0,
         target_px: 16,
         source: JobSource::Encoded(b"garbage".to_vec()),
     })
@@ -296,18 +358,21 @@ fn enforces_per_job_queued_and_undrained_result_byte_budgets() {
     let r_too_large = pool.submit(Job {
         id: 1,
         generation: 0,
+        token: 0,
         target_px: 32,
         source: JobSource::Encoded(vec![0; MAX_ENCODED_BYTES + 1]),
     });
     let r_first = pool.submit(Job {
         id: 2,
         generation: 0,
+        token: 0,
         target_px: 1,
         source: JobSource::Encoded(vec![0; 60]),
     });
     let r_second = pool.submit(Job {
         id: 3,
         generation: 0,
+        token: 0,
         target_px: 1,
         source: JobSource::Encoded(vec![0; 60]),
     });
@@ -365,6 +430,7 @@ fn in_flight_jobs_cannot_overshoot_undrained_result_budget() {
     let r4 = pool.submit(Job {
         id: 4,
         generation: 0,
+        token: 0,
         target_px: 64,
         source: JobSource::Synthetic { seed: 4 },
     });
@@ -402,6 +468,7 @@ fn result_budget_covers_active_bytes_with_headroom() {
         pool.submit(Job {
             id,
             generation: 0,
+            token: 0,
             target_px: 192,
             source: JobSource::Synthetic { seed: id as u64 },
         })

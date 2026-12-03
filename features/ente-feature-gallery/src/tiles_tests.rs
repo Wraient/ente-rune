@@ -10,6 +10,17 @@ fn rgba(target_px: u32) -> Rgba {
     }
 }
 
+fn token_of_opt(tiles: &Tiles, id: i64) -> Option<u64> {
+    match tiles.get(&id).map(|t| t.state) {
+        Some(TileState::Requested { token, .. } | TileState::Decoding { token, .. }) => Some(token),
+        _ => None,
+    }
+}
+
+fn token_of(tiles: &Tiles, id: i64) -> u64 {
+    token_of_opt(tiles, id).unwrap_or_else(|| panic!("tile {id} has no in-flight token"))
+}
+
 #[test]
 fn scenario_5k_visible_admits_past_256_in_bounded_batches_and_settles() {
     // 380 sharp 192px visible tiles = 56_033_280 bytes (> 48 MiB ACTIVE ring cap).
@@ -27,23 +38,26 @@ fn scenario_5k_visible_admits_past_256_in_bounded_batches_and_settles() {
     let mut queue: Vec<_> = fx
         .into_iter()
         .flat_map(|e| match e {
-            TileEffect::RequestThumbnails { ids, generation } => ids.into_iter().map(|id| (id, generation)).collect(),
+            TileEffect::RequestThumbnails { requests, generation } => {
+                requests.into_iter().map(|r| (r.id, generation, r.token)).collect()
+            }
             _ => Vec::new(),
         })
         .collect();
     assert_eq!(queue.len(), MAX_PENDING);
-    while let Some((id, generation)) = queue.pop() {
+    while let Some((id, generation, token)) = queue.pop() {
         for e in tiles.step(
             0.0,
             TileEvent::ThumbReady {
                 id,
                 generation,
+                token,
                 jpeg: vec![1],
             },
         ) {
             match e {
-                TileEffect::RequestThumbnails { ids, generation } => {
-                    queue.extend(ids.into_iter().map(|id| (id, generation)));
+                TileEffect::RequestThumbnails { requests, generation } => {
+                    queue.extend(requests.into_iter().map(|r| (r.id, generation, r.token)));
                     assert!(
                         queue.len() <= MAX_PENDING,
                         "queue exceeded MAX_PENDING: {}",
@@ -56,11 +70,12 @@ fn scenario_5k_visible_admits_past_256_in_bounded_batches_and_settles() {
                         TileEvent::Decoded {
                             id: j.id,
                             generation: j.generation,
+                            token: j.token,
                             result: Ok(rgba(192)),
                         },
                     ) {
-                        if let TileEffect::RequestThumbnails { ids, generation } = de {
-                            queue.extend(ids.into_iter().map(|id| (id, generation)));
+                        if let TileEffect::RequestThumbnails { requests, generation } = de {
+                            queue.extend(requests.into_iter().map(|r| (r.id, generation, r.token)));
                             assert!(
                                 queue.len() <= MAX_PENDING,
                                 "queue exceeded MAX_PENDING: {}",
@@ -117,6 +132,7 @@ fn scenario_overscan_ping_pong_never_loops() {
             TileEvent::Decoded {
                 id: job.id,
                 generation: job.generation,
+                token: job.token,
                 result: Ok(rgba(512)),
             },
         ) {
@@ -159,7 +175,13 @@ fn scenario_overload_backoff_recovers_or_fails_after_max_attempts() {
         0.0,
         TileEvent::Overloaded {
             generation: 0,
-            ids: vec![1, 2],
+            requests: [1, 2]
+                .iter()
+                .map(|&id| TileToken {
+                    id,
+                    token: token_of(&tiles, id),
+                })
+                .collect(),
             overflowed: false,
         },
     );
@@ -181,7 +203,7 @@ fn scenario_overload_backoff_recovers_or_fails_after_max_attempts() {
     assert!(
         retry
             .iter()
-            .any(|e| matches!(e, TileEffect::RequestThumbnails { ids, .. } if ids == &vec![1, 2]))
+            .any(|e| matches!(e, TileEffect::RequestThumbnails { requests, .. } if requests.iter().map(|r| r.id).collect::<Vec<_>>() == vec![1, 2]))
     );
 
     // Fetch success keeps attempt == 1 across ThumbReady -> DecodeRejected (CR r4753451712).
@@ -190,6 +212,7 @@ fn scenario_overload_backoff_recovers_or_fails_after_max_attempts() {
         TileEvent::ThumbReady {
             id: 2,
             generation: 0,
+            token: token_of(&tiles, 2),
             jpeg: vec![1],
         },
     );
@@ -201,7 +224,10 @@ fn scenario_overload_backoff_recovers_or_fails_after_max_attempts() {
         due,
         TileEvent::DecodeRejected {
             generation: 0,
-            ids: vec![2],
+            requests: vec![TileToken {
+                id: 2,
+                token: token_of(&tiles, 2),
+            }],
         },
     );
     assert!(
@@ -213,6 +239,7 @@ fn scenario_overload_backoff_recovers_or_fails_after_max_attempts() {
         TileEvent::ThumbReady {
             id: 1,
             generation: 0,
+            token: token_of(&tiles, 1),
             jpeg: vec![1],
         },
     );
@@ -221,6 +248,7 @@ fn scenario_overload_backoff_recovers_or_fails_after_max_attempts() {
         TileEvent::Decoded {
             id: 1,
             generation: 0,
+            token: token_of(&tiles, 1),
             result: Ok(rgba(64)),
         },
     );
@@ -231,7 +259,11 @@ fn scenario_overload_backoff_recovers_or_fails_after_max_attempts() {
             t,
             TileEvent::Overloaded {
                 generation: 0,
-                ids: vec![2],
+                // Once Failed the token no longer matters: the answer is ignored anyway.
+                requests: vec![TileToken {
+                    id: 2,
+                    token: token_of_opt(&tiles, 2).unwrap_or(u64::MAX),
+                }],
                 overflowed: false,
             },
         );
@@ -259,11 +291,13 @@ fn scenario_rest_drops_ring_and_keeps_visible_within_idle_budget() {
     );
     assert_eq!((tiles.window.len(), tiles.reserved()), (50, 50 * 256 * 256 * 4));
     for id in 1..=12 {
+        let token = token_of(&tiles, id);
         tiles.step(
             0.0,
             TileEvent::ThumbReady {
                 id,
                 generation: 0,
+                token,
                 jpeg: vec![1],
             },
         );
@@ -272,30 +306,32 @@ fn scenario_rest_drops_ring_and_keeps_visible_within_idle_budget() {
             TileEvent::Decoded {
                 id,
                 generation: 0,
+                token,
                 result: Ok(rgba(256)),
             },
         );
     }
     // Tiles 13..=50 are still Requested (in flight); 1..=12 are Ready.
+    let mut want: Vec<(i64, u64)> = (13..=50).map(|id| (id, token_of(&tiles, id))).collect();
+    want.sort_unstable();
     let fx = tiles.step(1.0, TileEvent::Rest);
     assert_eq!(tiles.activity, Activity::Resting);
     assert_eq!(tiles.generation(), 0, "Rest must not bump the generation (#18)");
     assert_eq!((tiles.reserved(), tiles.len()), (10 * 256 * 256 * 4, 10));
-    let mut cancelled: Vec<i64> = fx
+    let mut cancelled: Vec<(i64, u64)> = fx
         .iter()
         .flat_map(|e| match e {
-            TileEffect::CancelThumbnails { ids, generation } => {
+            TileEffect::CancelThumbnails { requests, generation } => {
                 assert_eq!(*generation, 0);
-                ids.clone()
+                requests.iter().map(|r| (r.id, r.token)).collect()
             }
             _ => Vec::new(),
         })
         .collect();
     cancelled.sort_unstable();
     assert_eq!(
-        cancelled,
-        (13..=50).collect::<Vec<_>>(),
-        "only dropped ring fetches may cancel, never visible tiles"
+        cancelled, want,
+        "only dropped ring fetches may cancel, with their attempt tokens, never visible tiles"
     );
     assert!(
         !fx.iter().any(|e| matches!(e, TileEffect::DecodeGeneration(_))),
@@ -327,6 +363,7 @@ fn decode_full_backs_off_without_incrementing_attempt() {
             TileEvent::ThumbReady {
                 id: 1,
                 generation: 0,
+                token: token_of(&tiles, 1),
                 jpeg: vec![1],
             },
         );
@@ -334,7 +371,10 @@ fn decode_full_backs_off_without_incrementing_attempt() {
             now,
             TileEvent::DecodeFull {
                 generation: 0,
-                ids: vec![1],
+                requests: vec![TileToken {
+                    id: 1,
+                    token: token_of(&tiles, 1),
+                }],
             },
         );
         assert!(
@@ -370,13 +410,11 @@ fn synced_reload_resets_visible_failed_only_and_keeps_ring_failed() {
     let mut now = 0.0f64;
     for _ in 0..=crate::tiles::MAX_ATTEMPTS {
         let generation = tiles.generation();
-        tiles.step(
-            now,
-            TileEvent::RequestFailed {
-                generation,
-                ids: vec![1, 2],
-            },
-        );
+        let requests: Vec<TileToken> = [1, 2]
+            .iter()
+            .filter_map(|&id| token_of_opt(&tiles, id).map(|token| TileToken { id, token }))
+            .collect();
+        tiles.step(now, TileEvent::RequestFailed { generation, requests });
         if let Some(due) = tiles.next_wake() {
             now = due;
             tiles.step(now, TileEvent::Wake);
@@ -397,7 +435,7 @@ fn synced_reload_resets_visible_failed_only_and_keeps_ring_failed() {
     let requested: Vec<i64> = fx
         .iter()
         .flat_map(|e| match e {
-            TileEffect::RequestThumbnails { ids, .. } => ids.clone(),
+            TileEffect::RequestThumbnails { requests, .. } => requests.iter().map(|r| r.id).collect(),
             _ => Vec::new(),
         })
         .collect();
@@ -406,6 +444,7 @@ fn synced_reload_resets_visible_failed_only_and_keeps_ring_failed() {
         tiles.get(&1).map(|t| t.state),
         Some(TileState::Requested {
             generation: tiles.generation(),
+            token: token_of(&tiles, 1),
             attempt: 0,
             bytes: 64 * 64 * 4,
         }),
@@ -430,8 +469,26 @@ fn retain_resets_visible_failed_only_and_keeps_ring_failed() {
         },
     );
     let generation = tiles.generation();
-    tiles.step(0.0, TileEvent::ThumbFailed { id: 1, generation });
-    tiles.step(0.0, TileEvent::ThumbFailed { id: 2, generation });
+    let failed = |tiles: &Tiles, id: i64| TileToken {
+        id,
+        token: token_of_opt(tiles, id).unwrap_or(u64::MAX),
+    };
+    tiles.step(
+        0.0,
+        TileEvent::ThumbFailed {
+            id: 1,
+            generation,
+            token: failed(&tiles, 1).token,
+        },
+    );
+    tiles.step(
+        0.0,
+        TileEvent::ThumbFailed {
+            id: 2,
+            generation,
+            token: failed(&tiles, 2).token,
+        },
+    );
     assert_eq!(tiles.get(&1).map(|t| t.state), Some(TileState::Failed));
     assert_eq!(tiles.get(&2).map(|t| t.state), Some(TileState::Failed));
 
@@ -446,7 +503,7 @@ fn retain_resets_visible_failed_only_and_keeps_ring_failed() {
     let requested: Vec<i64> = fx
         .iter()
         .flat_map(|e| match e {
-            TileEffect::RequestThumbnails { ids, .. } => ids.clone(),
+            TileEffect::RequestThumbnails { requests, .. } => requests.iter().map(|r| r.id).collect(),
             _ => Vec::new(),
         })
         .collect();
@@ -479,6 +536,7 @@ fn synced_reload_at_rest_stays_resting_and_skips_ring_prefetch() {
                         TileEvent::ThumbReady {
                             id,
                             generation,
+                            token: token_of(&tiles, id),
                             jpeg: vec![1],
                         },
                     );
@@ -488,6 +546,7 @@ fn synced_reload_at_rest_stays_resting_and_skips_ring_prefetch() {
                     TileEvent::Decoded {
                         id,
                         generation,
+                        token: token_of(&tiles, id),
                         result: Ok(rgba(64)),
                     },
                 );
@@ -507,7 +566,9 @@ fn synced_reload_at_rest_stays_resting_and_skips_ring_prefetch() {
             let mut requested_or_decoded = Vec::new();
             for effect in &fx {
                 match effect {
-                    TileEffect::RequestThumbnails { ids, .. } => requested_or_decoded.extend(ids.iter().copied()),
+                    TileEffect::RequestThumbnails { requests, .. } => {
+                        requested_or_decoded.extend(requests.iter().map(|r| r.id));
+                    }
                     TileEffect::Decode(job) => requested_or_decoded.push(job.id),
                     _ => {}
                 }

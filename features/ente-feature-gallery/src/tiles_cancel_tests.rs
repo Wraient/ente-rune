@@ -1,5 +1,12 @@
 use super::*;
 
+fn token_of(tiles: &Tiles, id: i64) -> u64 {
+    match tiles.get(&id).map(|t| t.state) {
+        Some(TileState::Requested { token, .. } | TileState::Decoding { token, .. }) => token,
+        other => panic!("tile {id} has no in-flight token: {other:?}"),
+    }
+}
+
 fn rgba(target_px: u32) -> Rgba {
     Rgba {
         width: target_px,
@@ -24,11 +31,13 @@ fn window_shift_keeps_retained_attempt_and_cancels_only_dropped_by_id() {
     // Complete 1..=50 so 257..=300 are admitted.
     for id in 1..=50 {
         let generation = tiles.generation();
+        let token = token_of(&tiles, id);
         tiles.step(
             now,
             TileEvent::ThumbReady {
                 id,
                 generation,
+                token,
                 jpeg: vec![1],
             },
         );
@@ -37,6 +46,7 @@ fn window_shift_keeps_retained_attempt_and_cancels_only_dropped_by_id() {
             TileEvent::Decoded {
                 id,
                 generation,
+                token,
                 result: Ok(rgba(64)),
             },
         );
@@ -48,7 +58,10 @@ fn window_shift_keeps_retained_attempt_and_cancels_only_dropped_by_id() {
             now,
             TileEvent::Overloaded {
                 generation,
-                ids: vec![300],
+                requests: vec![TileToken {
+                    id: 300,
+                    token: token_of(&tiles, 300),
+                }],
                 overflowed: false,
             },
         );
@@ -61,7 +74,8 @@ fn window_shift_keeps_retained_attempt_and_cancels_only_dropped_by_id() {
     }
 
     // Shift the window: in-flight tile 51 leaves while 20 new front tiles arrive.
-    // Issue #18: no generation bump; only dropped tile 51 cancels, by id.
+    // Issue #18: no generation bump; only dropped tile 51 cancels, by (id, token).
+    let tok51 = token_of(&tiles, 51);
     let mut next_visible: Vec<i64> = (1001..=1020).collect();
     next_visible.extend(52..=300);
     let fx = tiles.step(
@@ -73,18 +87,22 @@ fn window_shift_keeps_retained_attempt_and_cancels_only_dropped_by_id() {
         },
     );
     assert_eq!(tiles.generation(), 0, "window shift must not bump the generation (#18)");
-    let mut cancelled: Vec<i64> = fx
+    let mut cancelled: Vec<(i64, u64)> = fx
         .iter()
         .flat_map(|e| match e {
-            TileEffect::CancelThumbnails { ids, generation } => {
+            TileEffect::CancelThumbnails { requests, generation } => {
                 assert_eq!(*generation, 0);
-                ids.clone()
+                requests.iter().map(|r| (r.id, r.token)).collect()
             }
             _ => Vec::new(),
         })
         .collect();
     cancelled.sort_unstable();
-    assert_eq!(cancelled, vec![51], "only the dropped tile may cancel");
+    assert_eq!(
+        cancelled,
+        vec![(51, tok51)],
+        "only the dropped tile may cancel, with its attempt token"
+    );
     assert!(
         !fx.iter().any(|e| matches!(e, TileEffect::DecodeGeneration(_))),
         "no Decoding tile left, so the pool generation must not move"
@@ -124,16 +142,17 @@ fn scenario_n_scrolls_keep_visible_in_flight_without_generation_churn() {
         let mut now = 0.0f64;
         for expected in 1u8..=2 {
             let cur_gen = tiles.generation();
+            let token = token_of(&tiles, 10);
             let ev = if source == Source::Engine {
                 TileEvent::Overloaded {
                     generation: cur_gen,
-                    ids: vec![10],
+                    requests: vec![TileToken { id: 10, token }],
                     overflowed: false,
                 }
             } else {
                 TileEvent::DecodeRejected {
                     generation: cur_gen,
-                    ids: vec![10],
+                    requests: vec![TileToken { id: 10, token }],
                 }
             };
             tiles.step(now, ev);
@@ -159,7 +178,7 @@ fn scenario_n_scrolls_keep_visible_in_flight_without_generation_churn() {
             );
             assert_eq!(tiles.generation(), 0, "scroll {scroll} must not bump the generation");
             let re_requested = fx.iter().any(|e| match e {
-                TileEffect::RequestThumbnails { ids, .. } => ids.iter().any(|id| visible.contains(id)),
+                TileEffect::RequestThumbnails { requests, .. } => requests.iter().any(|r| visible.contains(&r.id)),
                 TileEffect::Decode(j) => visible.contains(&j.id),
                 _ => false,
             });
@@ -194,18 +213,21 @@ fn scenario_n_scrolls_keep_visible_in_flight_without_generation_churn() {
                     TileEvent::Decoded {
                         id: 1,
                         generation: 1,
+                        token: u64::MAX,
                         result: Ok(rgba(128))
                     }
                 )
                 .is_empty()
         );
         for &id in &visible {
+            let token = token_of(&tiles, id);
             if source == Source::Engine {
                 tiles.step(
                     now,
                     TileEvent::ThumbReady {
                         id,
                         generation: 0,
+                        token,
                         jpeg: vec![1],
                     },
                 );
@@ -215,6 +237,7 @@ fn scenario_n_scrolls_keep_visible_in_flight_without_generation_churn() {
                 TileEvent::Decoded {
                     id,
                     generation: 0,
+                    token,
                     result: Ok(rgba(128)),
                 },
             );
@@ -246,28 +269,33 @@ fn rest_and_scroll_reversal_keep_visible_in_flight_without_restart() {
         "setup: all visible tiles must be in flight"
     );
     // Slow network: nothing has answered yet. Rest drops the prefetch ring.
+    let mut want: Vec<(i64, u64)> = ring.iter().map(|&id| (id, token_of(&tiles, id))).collect();
+    want.sort_unstable();
     let fx = tiles.step(1.0, TileEvent::Rest);
     assert_eq!(
         tiles.generation(),
         0,
         "Rest must not bump generation while visible fetches are in flight (#18)"
     );
-    let mut cancelled: Vec<i64> = fx
+    let mut cancelled: Vec<(i64, u64)> = fx
         .iter()
         .flat_map(|e| match e {
-            TileEffect::CancelThumbnails { ids, generation } => {
+            TileEffect::CancelThumbnails { requests, generation } => {
                 assert_eq!(*generation, 0);
-                ids.clone()
+                requests.iter().map(|r| (r.id, r.token)).collect()
             }
             _ => Vec::new(),
         })
         .collect();
     cancelled.sort_unstable();
-    assert_eq!(cancelled, ring, "only the dropped ring may cancel, never visible tiles");
+    assert_eq!(
+        cancelled, want,
+        "only the dropped ring may cancel, with its attempt tokens"
+    );
     let re_requested: Vec<i64> = fx
         .iter()
         .flat_map(|e| match e {
-            TileEffect::RequestThumbnails { ids, .. } => ids.clone(),
+            TileEffect::RequestThumbnails { requests, .. } => requests.iter().map(|r| r.id).collect(),
             _ => Vec::new(),
         })
         .collect();
@@ -306,7 +334,7 @@ fn rest_and_scroll_reversal_keep_visible_in_flight_without_restart() {
     let re_requested: Vec<i64> = fx
         .iter()
         .flat_map(|e| match e {
-            TileEffect::RequestThumbnails { ids, .. } => ids.clone(),
+            TileEffect::RequestThumbnails { requests, .. } => requests.iter().map(|r| r.id).collect(),
             _ => Vec::new(),
         })
         .collect();
@@ -350,7 +378,7 @@ fn repeated_rest_and_same_viewport_stay_quiet_and_keep_attempts() {
             },
         );
         let visible_requested = fx.iter().any(|e| match e {
-            TileEffect::RequestThumbnails { ids, .. } => ids.iter().any(|id| visible.contains(id)),
+            TileEffect::RequestThumbnails { requests, .. } => requests.iter().any(|r| visible.contains(&r.id)),
             _ => false,
         });
         assert!(
@@ -371,11 +399,16 @@ fn repeated_rest_and_same_viewport_stay_quiet_and_keep_attempts() {
     }
     // And the same failure a thousand times ends Failed and quiet, never looping.
     for _ in 0..1000 {
+        let token = match tiles.get(&1).map(|t| t.state) {
+            Some(TileState::Requested { token, .. } | TileState::Decoding { token, .. }) => token,
+            // Once Failed the token no longer matters: the answer is ignored anyway.
+            _ => u64::MAX,
+        };
         tiles.step(
             0.0,
             TileEvent::Overloaded {
                 generation: 0,
-                ids: vec![1],
+                requests: vec![TileToken { id: 1, token }],
                 overflowed: false,
             },
         );

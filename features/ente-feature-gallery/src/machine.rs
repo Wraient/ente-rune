@@ -23,9 +23,9 @@ mod engine;
 
 use crate::Item;
 use crate::dates::Calendar;
-use crate::layout::{self, Grid, Row};
-use crate::tiles::{self, ScrollDir, TileEffect, TileEvent};
+use crate::layout::{self, Grid, Row, ScrollDir};
 pub use crate::tiles::{Activity, Source, Tile, TileState, Tiles};
+use crate::tiles::{TileEffect, TileEvent, TileToken};
 
 /// Timeline rows per `LoadTimeline` (the engine's maximum).
 pub const PAGE: usize = 1000;
@@ -129,17 +129,17 @@ pub enum GalleryEvent {
     Decoded(Decoded),
     /// Sending `RequestThumbnails` failed at the engine command queue.
     RequestFailed {
-        ids: Vec<i64>,
+        requests: Vec<TileToken>,
         generation: u64,
     },
     /// Submitting a `Decode` job to the pool was rejected (e.g. decoder unavailable).
     DecodeRejected {
-        ids: Vec<i64>,
+        requests: Vec<TileToken>,
         generation: u64,
     },
     /// Submitting a `Decode` job hit transient pool backpressure (`SubmitError::Full`).
     DecodeFull {
-        ids: Vec<i64>,
+        requests: Vec<TileToken>,
         generation: u64,
     },
     /// Backoff timer became due for retryable tiles.
@@ -165,15 +165,15 @@ pub enum GalleryEffect {
     },
     Sync,
     RequestThumbnails {
-        ids: Vec<i64>,
+        requests: Vec<TileToken>,
         generation: u64,
     },
     CancelThumbnails {
-        ids: Vec<i64>,
+        requests: Vec<TileToken>,
         generation: u64,
     },
     CancelDecodes {
-        ids: Vec<i64>,
+        requests: Vec<TileToken>,
     },
     Decode(Job),
     DecodeGeneration(u64),
@@ -271,17 +271,31 @@ pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
             refresh_viewport(m, &mut fx);
         }
         GalleryEvent::Engine(event) => engine::handle_engine(m, event, &mut fx),
-        GalleryEvent::Decoded(Decoded { id, generation, result }) => {
-            step_tiles(m, TileEvent::Decoded { id, generation, result }, &mut fx);
+        GalleryEvent::Decoded(Decoded {
+            id,
+            generation,
+            token,
+            result,
+        }) => {
+            step_tiles(
+                m,
+                TileEvent::Decoded {
+                    id,
+                    generation,
+                    token,
+                    result,
+                },
+                &mut fx,
+            );
         }
-        GalleryEvent::RequestFailed { ids, generation } => {
-            step_tiles(m, TileEvent::RequestFailed { generation, ids }, &mut fx);
+        GalleryEvent::RequestFailed { requests, generation } => {
+            step_tiles(m, TileEvent::RequestFailed { generation, requests }, &mut fx);
         }
-        GalleryEvent::DecodeRejected { ids, generation } => {
-            step_tiles(m, TileEvent::DecodeRejected { generation, ids }, &mut fx);
+        GalleryEvent::DecodeRejected { requests, generation } => {
+            step_tiles(m, TileEvent::DecodeRejected { generation, requests }, &mut fx);
         }
-        GalleryEvent::DecodeFull { ids, generation } => {
-            step_tiles(m, TileEvent::DecodeFull { generation, ids }, &mut fx);
+        GalleryEvent::DecodeFull { requests, generation } => {
+            step_tiles(m, TileEvent::DecodeFull { generation, requests }, &mut fx);
         }
         GalleryEvent::Wake => step_tiles(m, TileEvent::Wake, &mut fx),
         GalleryEvent::RetrySync => match m.feed {
@@ -365,9 +379,13 @@ pub fn target_px(tile: f32, scale: f32) -> u32 {
 fn step_tiles(m: &mut Model, event: TileEvent, fx: &mut Vec<GalleryEffect>) {
     for effect in m.tiles.step(m.now, event) {
         fx.push(match effect {
-            TileEffect::RequestThumbnails { ids, generation } => GalleryEffect::RequestThumbnails { ids, generation },
-            TileEffect::CancelThumbnails { ids, generation } => GalleryEffect::CancelThumbnails { ids, generation },
-            TileEffect::CancelDecodes { ids } => GalleryEffect::CancelDecodes { ids },
+            TileEffect::RequestThumbnails { requests, generation } => {
+                GalleryEffect::RequestThumbnails { requests, generation }
+            }
+            TileEffect::CancelThumbnails { requests, generation } => {
+                GalleryEffect::CancelThumbnails { requests, generation }
+            }
+            TileEffect::CancelDecodes { requests } => GalleryEffect::CancelDecodes { requests },
             TileEffect::Decode(job) => GalleryEffect::Decode(job),
             TileEffect::DecodeGeneration(generation) => GalleryEffect::DecodeGeneration(generation),
             TileEffect::Paint { pixels, image } => GalleryEffect::Paint { pixels, image },
@@ -393,7 +411,7 @@ fn step_measured_viewport(m: &mut Model, timeline_clear_failed: Option<bool>, fx
         return false;
     };
     let target_px = l.target_px;
-    let (visible_ids, ring) = tiles::candidates(&l.rows, &m.items, visible, m.scroll_dir, target_px);
+    let (visible_ids, ring) = layout::candidates(&l.rows, &m.items, visible, m.scroll_dir, target_px);
     let event = match timeline_clear_failed {
         Some(clear_failed) => TileEvent::TimelineViewport {
             visible: visible_ids,
@@ -448,3 +466,7 @@ mod tests;
 #[cfg(test)]
 #[path = "machine_followup_tests.rs"]
 mod followup_tests;
+
+#[cfg(test)]
+#[path = "machine_property_tests.rs"]
+mod property_tests;

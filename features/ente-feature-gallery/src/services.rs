@@ -164,30 +164,32 @@ impl Services {
                         events.push(failure(Operation::Sync, e));
                     }
                 }
-                GalleryEffect::RequestThumbnails { ids, generation } => {
+                GalleryEffect::RequestThumbnails { requests, generation } => {
                     let command = Command::RequestThumbnails {
-                        ids: ids.clone(),
+                        requests: requests.clone(),
                         priority: 1,
                         generation,
                     };
                     if self.send(command).is_err() {
-                        events.push(GalleryEvent::RequestFailed { ids, generation });
+                        events.push(GalleryEvent::RequestFailed { requests, generation });
                     }
                 }
-                GalleryEffect::CancelThumbnails { ids, generation } => {
-                    // A full queue only delays cancellation of dropped tiles: their late
-                    // answers find no entry and are ignored, so correctness holds and only
-                    // the dropped batch's bandwidth is wasted. Retained tiles are never
-                    // named here, so their fetches keep running (issue #18).
-                    let _ = self.send(Command::CancelThumbnails { ids, generation });
+                GalleryEffect::CancelThumbnails { requests, generation } => {
+                    // A full queue only delays cancellation of dropped attempts: their orphaned
+                    // answers carry the old token and match no current attempt, so correctness
+                    // holds and only the dropped batch's bandwidth is wasted. A re-admitted
+                    // tile's new token supersedes the orphan at the engine anyway (issue #18).
+                    // Retained tiles are never named here, so their fetches keep running.
+                    let _ = self.send(Command::CancelThumbnails { requests, generation });
                 }
-                GalleryEffect::CancelDecodes { ids } => {
+                GalleryEffect::CancelDecodes { requests } => {
                     if let ExecutorSlot::Started(pool) = &self.executor {
-                        pool.cancel(&ids);
+                        let targets: Vec<(i64, u64)> = requests.iter().map(|r| (r.id, r.token)).collect();
+                        pool.cancel(&targets);
                     }
                 }
                 GalleryEffect::Decode(job) => {
-                    let (id, generation) = (job.id, job.generation);
+                    let (id, generation, token) = (job.id, job.generation, job.token);
                     match &self.executor {
                         ExecutorSlot::Started(pool) => match pool.submit(job) {
                             Ok(()) => {}
@@ -195,12 +197,13 @@ impl Services {
                                 events.push(GalleryEvent::Decoded(ente_media::Decoded {
                                     id,
                                     generation,
+                                    token,
                                     result: Err(ente_media::DecodeError::TooLarge),
                                 }));
                             }
                             Err(ente_media::SubmitError::Full) => {
                                 events.push(GalleryEvent::DecodeFull {
-                                    ids: vec![id],
+                                    requests: vec![crate::tile_events::TileToken { id, token }],
                                     generation,
                                 });
                             }
@@ -208,7 +211,7 @@ impl Services {
                         },
                         ExecutorSlot::Default | ExecutorSlot::Custom(_) => {
                             events.push(GalleryEvent::DecodeRejected {
-                                ids: vec![id],
+                                requests: vec![crate::tile_events::TileToken { id, token }],
                                 generation,
                             });
                         }

@@ -33,39 +33,56 @@ Per-tile state (no entry = **Absent** = not requested in this window, nothing el
 
 | State | Reserves bytes | Meaning |
 |---|---|---|
-| `Requested { gen, attempt }` | yes | fetch in flight at the engine |
-| `Decoding { gen, attempt }` | yes | job in the decode pool |
+| `Requested { gen, token, attempt }` | yes | fetch in flight at the engine, keyed by attempt token |
+| `Decoding { gen, token, attempt }` | yes | job in the decode pool, keyed by attempt token |
 | `Backoff { attempt, due }` | no | waiting to retry |
 | `Ready` | yes | pixels painted |
 | `Failed` | no | terminal while the tile stays in the window |
 
 Transitions (`step(model, now, event) -> Vec<Effect>`; `now` is passed in):
 
-- `ThumbReady{id,gen}`: Requested → Decoding, emit `Decode`.
-- `Decoded Ok` → Ready, emit `Paint`. `Decoded Err` or `ThumbFailed` → Failed (deterministic, no retry).
-- `ThumbnailsOverloaded{ids}`, engine send failure, `DecodeRejected` (e.g. decoder unavailable): →
+- Every admission mints a fresh per-attempt token (`Tiles::next_token`, never reused): the
+  fetch, the decode job and every answer for that attempt carry it. An answer whose
+  generation or token does not match the tile's current attempt is a no-op — so a drop →
+  re-admit at the same generation can never mistake the old request's answer for the new one.
+- `ThumbReady{id,gen,token}`: Requested(token) → Decoding(token), emit `Decode` (same token).
+  `Decoded Ok` → Ready, emit `Paint`. `Decoded Err` or `ThumbFailed` (same token) → Failed
+  (deterministic, no retry); a stale token's failure changes nothing, never `Backoff`/`Failed`.
+- `ThumbnailsOverloaded{requests}`, engine send failure, `DecodeRejected` (e.g. decoder unavailable): →
   `Backoff{attempt+1, due = now + 50 ms·2^attempt (cap 2 s)}`; after 5 attempts → Failed.
-  `overflowed = true` ⇒ every `Requested` tile → Backoff.
+  Batches name `(id, token)` pairs, so only the matching attempt backs off.
+  `overflowed = true` ⇒ the notice list was truncated: the named attempts are charged as above,
+  every other current-generation `Requested` attempt only defers (`Backoff{attempt}`, no count) —
+  it may hold a healthy in-flight fetch — so an overload storm never marches healthy tiles to
+  `Failed`, the same rule as pool `Full` backpressure.
 - Pool `Full` (`SubmitError::Full`): → `Backoff{attempt, due = now + 50 ms·2^attempt (cap 2 s)}`
   without incrementing `attempt`, so transient decode-pool backpressure never moves a visible tile
   toward `Failed`. Pool `Stale` is ignored because a newer generation already superseded that job.
 - `Viewport` / `Rest`: recompute the window; every tile outside it → Absent (free pixels,
-  release reservation, late answers ignored by `gen`); emit `CancelThumbnails{ids}` for dropped
-  `Requested` tiles and `CancelDecodes{ids}` for dropped `Decoding` tiles, with **no generation
-  bump**: retained in-window tiles keep their `Requested`/`Decoding` state, generation and
-  attempt, so a `Rest` that drops the prefetch ring — or a scroll reversal — never restarts
-  visible tiles' in-flight fetches (issue #18). A `Viewport`/`Rest` that drops no in-flight
-  tile emits no cancel at all.
-  Only a `target_px` change (wrong-resolution bytes) or `Clear` bumps the generation (`gen+1`)
-  with `CancelThumbnails{ids, gen+1}` + `DecodeGeneration(gen+1)`; every entry is dropped on
-  that path so nothing is retained or re-requested under the new generation.
+  release reservation, late answers ignored by `gen` + token); emit
+  `CancelThumbnails{requests}` for dropped `Requested` tiles and `CancelDecodes{requests}` for
+  dropped `Decoding` tiles, with **no generation bump**: retained in-window tiles keep their
+  `Requested`/`Decoding` state, generation, token and attempt, so a `Rest` that drops the
+  prefetch ring — or a scroll reversal — never restarts visible tiles' in-flight fetches
+  (issue #18). Cancels and answers are keyed by attempt token, so a dropped cancel (full
+  command queue) is only wasted bandwidth: the re-admission's new token supersedes the orphan
+  at the engine and the orphan's late answer matches no current attempt. A `Viewport`/`Rest`
+  that drops no in-flight tile emits no cancel at all.
+  Only `Clear` bumps the generation (`gen+1`) with `CancelThumbnails{requests, gen+1}` +
+  `DecodeGeneration(gen+1)`; every entry is dropped on that path so nothing is retained or
+  re-requested under the new generation.
+- A `target_px` change (same window, new resolution): fetched bytes are resolution-independent
+  (`media::thumbnail` takes no size; only `decode_cover` sees `target_px`), so in-flight fetches
+  are kept at the same token — zero fetch cancels — while wrong-resolution decodes and pixels are
+  dropped and re-admitted with fresh tokens (`CancelDecodes` + `RequestThumbnails`, no generation
+  change, no `DecodeGeneration`).
 - `TimelineViewport{visible, ring, target_px, clear_failed}` (live prune path on a measured layout):
   reconcile removed items and stale out-of-window entries against the updated timeline window
   **before** admitting new requests, preserving `Resting` activity (so an idle gallery at rest
   admits only visible tiles and never restarts ring prefetch) and clearing only still-**visible**
   `Failed` entries when `clear_failed` is set (ring `Failed` entries stay `Failed`), so failed
   tiles that leave the window are never re-requested and healthy requests are not churned; removed
-  in-flight tiles cancel by id through `CancelThumbnails`/`CancelDecodes` with no generation bump,
+  in-flight tiles cancel by (id, token) through `CancelThumbnails`/`CancelDecodes` with no generation bump,
   so retained tiles keep their fetches. `Retain{present, clear_failed}` only runs as the unmeasured-layout
   fallback when no measured viewport rows exist yet (before any tile entries are created).
 - `Wake`: clear the armed timer and admit `Backoff` tiles whose `due` time has passed, without
@@ -92,9 +109,11 @@ carrying the deadline; none when no tile is in Backoff.
 
 **Decode pool** — shares `ACTIVE_BYTES` (48 MiB) with the gallery and enforces a result limit ≥
 `ACTIVE_BYTES` + headroom (`64 MiB`). `submit` reserves `target_px² × 4` result bytes; `drain`,
-dropping a stale generation, or `cancel(ids)` for tiles that left the window releases them.
-A decode already running when `cancel` lands is discarded at completion, so a late decode
-can never paint a re-admitted tile. Results can never exceed the pool's byte limit.
+dropping a stale generation, or `cancel((id, token))` for attempts whose tile left the window
+releases them. A decode already running when `cancel` lands is discarded at completion — keyed
+by its full `(id, generation, token)`, so a late decode can never paint a re-admitted tile
+while the re-admission's own decode always delivers. Results can never exceed the pool's byte
+limit.
 
 ## Invariants (property-tested over random event sequences)
 
@@ -103,12 +122,16 @@ can never paint a re-admitted tile. Results can never exceed the pool's byte lim
 2. `#Requested ≤ MAX_PENDING`.
 3. Every non-Absent tile is in the window.
 4. No request for a tile already Requested or Decoding.
-5. Between explicit resets (leaving the window, a target-size change, or a synced reload clearing a
-   visible `Failed` entry with `clear_failed: true` to restart at attempt 0 without leaving the
-   window), a tile uses at most `MAX_ATTEMPTS` overload/reject retries; window changes never bump
-   the generation, so retained tiles keep `attempt` unchanged and are never moved to `Failed` by a
-   cancel; pool `Full` backpressure also keeps `attempt` unchanged.
-6. An answer with a stale `gen` (both older-than-current after a cancel and future) changes nothing.
+5. Between explicit resets (leaving the window, a target-size change redoing decodes, or a synced
+   reload clearing a visible `Failed` entry with `clear_failed: true` to restart at attempt 0
+   without leaving the window), a tile uses at most `MAX_ATTEMPTS` overload/reject retries; window
+   changes never bump the generation, so retained tiles keep `attempt` unchanged and are never
+   moved to `Failed` by a cancel; pool `Full` backpressure and truncation-deferred overloads also
+   keep `attempt` unchanged. A
+   re-admission mints a fresh token and supersedes the orphaned attempt at the engine, so the
+   orphan's late answer is ignored.
+6. An answer with a stale `gen` (both older-than-current after a cancel and future) or a stale
+   attempt token changes nothing.
 7. A repeated identical active `Viewport` (with no `Backoff` tile whose `due` time has arrived) emits
    no Request or Decode.
 8. Quiescence: once all answers have arrived and no events come, every visible tile is Ready or
