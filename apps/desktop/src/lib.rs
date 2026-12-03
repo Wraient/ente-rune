@@ -144,11 +144,20 @@ pub fn spec() -> AppSpec<State> {
         }),
         ("gallery-scrubber-hover", |s| {
             s.section = Section::Photos;
+            // Scenes run on fixture(0) without --fixture; seed a multi-year library like
+            // gallery-degraded does, or they render the empty welcome screen. Snapshots
+            // pass --fixture 10000, so this only affects bare scene runs.
+            if s.gallery.model.items.is_empty() {
+                s.gallery = Gallery::fixture(600);
+            }
             s.gallery.jump_to(0.5);
             s.gallery.scroll.arm_hover_preview(0.5);
         }),
         ("gallery-scrubber-focus", |s| {
             s.section = Section::Photos;
+            if s.gallery.model.items.is_empty() {
+                s.gallery = Gallery::fixture(600);
+            }
             s.gallery.jump_to(0.5);
             s.gallery.scroll.arm_focus_preview();
         }),

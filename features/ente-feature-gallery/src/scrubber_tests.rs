@@ -197,15 +197,50 @@ fn arrow_keys_walk_months_home_and_end_jump() {
         rt.frame(1.0 / 60.0);
     };
     assert_eq!(rt.state.scroll.scroll_at()[0], 0.0);
+    // Distinct reachable months newest-first, derived from the fixture dates (not the
+    // scrubber's month list): each Arrow press must advance exactly one month, so a
+    // handler skipping every other month fails here.
+    let distinct: Vec<(i32, u8)> = {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for item in &rt.state.model.items {
+            let key = (item.day.year() as i32, item.day.month() as u8);
+            if seen.insert(key) {
+                out.push(key);
+            }
+        }
+        out
+    };
+    assert!(distinct.len() > 3, "fixture spans months: {distinct:?}");
+    let visible_ym = |rt: &rune::Runtime<crate::Gallery>| {
+        let range = rt.state.model.visible.clone().expect("visible rows");
+        let day = {
+            use crate::layout::Row;
+            use crate::machine::LayoutState;
+            let LayoutState::Measured(layout) = &rt.state.model.layout else {
+                panic!("measured");
+            };
+            let idx = match &layout.rows[range.start] {
+                Row::Title => 0,
+                Row::Dates(cells) => cells.first().map(|c| c.first).unwrap_or(0),
+                Row::Tiles(groups) => groups.first().map(|g| g.start).unwrap_or(0),
+            };
+            rt.state.model.items[idx].day
+        };
+        (day.year() as i32, day.month() as u8)
+    };
     press(&mut rt, Key::Down);
     let first = rt.state.scroll.scroll_at()[0];
     assert!(first > 0.0, "Down seeks to an older month: {first}");
+    assert_eq!(visible_ym(&rt), distinct[1], "first Down reaches month 2");
     press(&mut rt, Key::Down);
     let second = rt.state.scroll.scroll_at()[0];
     assert!(second > first, "Down walks month by month: {second} vs {first}");
+    assert_eq!(visible_ym(&rt), distinct[2], "second Down reaches month 3, no skipping");
     press(&mut rt, Key::Up);
     let back = rt.state.scroll.scroll_at()[0];
     assert!(back < second, "Up seeks to a newer month: {back} vs {second}");
+    assert_eq!(visible_ym(&rt), distinct[1], "Up returns to month 2");
     press(&mut rt, Key::End);
     let [deep, max] = rt.state.scroll.scroll_at();
     assert!(
@@ -281,16 +316,24 @@ fn hover_fade_runs_then_stops_with_no_idle_frames() {
         "no timer keeps the scrubber awake at rest"
     );
     assert!(!rt.animating, "no animation runs after the fade");
-    // 144 Hz-equivalent: 36 frames of ~6.9 ms land the same 250 ms tween.
+    // 144 Hz-equivalent: the 250 ms tween is still running at ~150 ms and done after.
     let mut rt = probe_harness();
     let (x, y) = rt.find("scrubber").expect("scrubber mounted");
     rt.pointer_move(x, y);
-    for _ in 0..36 {
+    for _ in 0..22 {
+        rt.frame(1.0 / 144.0);
+    }
+    let mid_144 = opacity(&rt);
+    assert!(
+        mid_144 > 0.3 && mid_144 < 1.0,
+        "144 Hz still running at ~150 ms (a 104 ms fade would have landed): {mid_144}"
+    );
+    for _ in 0..20 {
         rt.frame(1.0 / 144.0);
     }
     assert!(
         (opacity(&rt) - 1.0).abs() < 0.03,
-        "144 Hz lands in ~250 ms: {}",
+        "144 Hz lands after ~250 ms: {}",
         opacity(&rt)
     );
 }

@@ -355,33 +355,66 @@ fn thumb_press_wins_over_the_year_button_beneath_it() {
 /// Perf: the month scan is skipped while hidden and reused while the layout is unchanged.
 #[test]
 fn month_scan_skipped_when_hidden_and_reused_while_layout_unchanged() {
-    use crate::layout::Grid;
-    use crate::machine::{Layout, LayoutState};
-    let gallery = crate::Gallery::fixture(60);
-    // Hidden overlays never sync months: a fresh live previews nothing.
-    let hidden = ScrollLive::default();
-    assert!(hidden.pill_label().is_none());
-    // Build a measured layout from the fixture days (as view.rs does on Resized).
-    let days: Vec<jiff::civil::Date> = gallery.model.items.iter().map(|i| i.day).collect();
-    let grid = Grid::for_width(1063.0);
-    let rows = crate::layout::rows(&days, &grid);
-    let layout = LayoutState::Measured(Layout {
-        width: 1063.0,
-        scale: 1.0,
-        grid,
-        rows,
-        version: 1,
-        target_px: 200,
-    });
-    // First sync populates; set a hover, re-sync identical inputs, hover survives.
-    let live = ScrollLive::default();
-    live.sync_months(&gallery.model.items, &layout, 587.0);
-    assert!(!live.months_for_test().is_empty(), "months built");
-    live.set_hover_frac(0.5);
-    live.sync_months(&gallery.model.items, &layout, 587.0);
-    assert!(live.hover_for_test().is_some(), "reuse keeps the hover");
-    live.sync_months(&gallery.model.items, &layout, 600.0);
-    assert!(live.hover_for_test().is_none(), "height change clears the hover");
+    use crate::machine::LayoutState;
+    // Drive through the real call site: overlays() skips sync_months while hidden.
+    let mut gallery = crate::Gallery::fixture(60);
+    gallery.handle(
+        crate::machine::GalleryEvent::Resized {
+            width: 1063.0,
+            scale: 1.0,
+        },
+        None,
+    );
+    let LayoutState::Measured(_) = &gallery.model.layout else {
+        panic!("resized gallery measures");
+    };
+    let p = Palette::for_dark(true);
+    let hidden_which = Overlays {
+        scrubber: false,
+        back_to_top: false,
+    };
+    let scans_before = gallery.scroll.scans_for_test();
+    let _ = crate::scrubber_view::overlays(&gallery, &p, hidden_which);
+    assert_eq!(
+        gallery.scroll.scans_for_test(),
+        scans_before,
+        "hidden overlays skip the month scan"
+    );
+    assert!(gallery.scroll.months_for_test().is_empty());
+    // Shown once: the scan runs. Shown again with the same layout: reused, not rescanned.
+    let shown_which = Overlays {
+        scrubber: true,
+        back_to_top: false,
+    };
+    let _ = crate::scrubber_view::overlays(&gallery, &p, shown_which);
+    assert!(!gallery.scroll.months_for_test().is_empty(), "months built");
+    let scans_after_first = gallery.scroll.scans_for_test();
+    assert!(scans_after_first > scans_before, "shown overlays scan once");
+    gallery.scroll.set_hover_frac(0.5);
+    let _ = crate::scrubber_view::overlays(&gallery, &p, shown_which);
+    assert_eq!(
+        gallery.scroll.scans_for_test(),
+        scans_after_first,
+        "same layout reuses the scan"
+    );
+    assert!(gallery.scroll.hover_for_test().is_some(), "reuse keeps the hover");
+    // A viewport-height change rescans and clears the hover.
+    let LayoutState::Measured(layout) = &gallery.model.layout else {
+        panic!("measured");
+    };
+    let version = layout.version;
+    let _ = version;
+    gallery
+        .scroll
+        .sync_months(&gallery.model.items, &gallery.model.layout, 600.0);
+    assert!(
+        gallery.scroll.scans_for_test() > scans_after_first,
+        "height change rescans"
+    );
+    assert!(
+        gallery.scroll.hover_for_test().is_none(),
+        "height change clears the hover"
+    );
 }
 
 /// Year gap pin: 48 px year-year, 24 px year-month with realistic spacing.
@@ -399,11 +432,11 @@ fn year_gap_48_vs_24_with_realistic_spacing() {
     // Two year starts 6 rows apart: 30 px on a 500 pt track over 100 rows. A 24 px gap
     // would keep both; the 48 px year-year gap suppresses the second.
     let months = vec![row_mark(0, 2026, true), row_mark(6, 2025, true)];
-    let markers = timeline_markers(&months, 100, 500.0);
+    let markers = timeline_markers(&months, 100, 500.0, 1e9);
     assert_eq!(markers.len(), 1, "48 px year-year gap: {markers:?}");
     // A year and a month 6 rows apart (30 px) clear the 24 px year-month gap.
     let months = vec![row_mark(0, 2026, true), row_mark(6, 2026, false)];
-    let markers = timeline_markers(&months, 100, 500.0);
+    let markers = timeline_markers(&months, 100, 500.0, 1e9);
     assert_eq!(markers.len(), 2, "24 px year-month gap: {markers:?}");
 }
 

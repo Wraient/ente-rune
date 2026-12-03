@@ -264,6 +264,10 @@ pub struct ScrollLive {
     focus_pending: Rc<Cell<bool>>,
     last_version: Rc<Cell<u64>>,
     last_height_bits: Rc<Cell<u32>>,
+    scan_count: Rc<Cell<usize>>,
+    /// A year button's month previewed by hover/focus: the button's own month, even when
+    /// several months share its row (packed date rows). Cleared with the hover.
+    hover_month: Rc<Cell<Option<(i32, u8)>>>,
 }
 
 impl Default for ScrollLive {
@@ -291,6 +295,8 @@ impl Default for ScrollLive {
             focus_pending: Rc::new(Cell::new(false)),
             last_version: Rc::new(Cell::new(u64::MAX)),
             last_height_bits: Rc::new(Cell::new(0)),
+            scan_count: Rc::new(Cell::new(0)),
+            hover_month: Rc::new(Cell::new(None)),
         }
     }
 }
@@ -337,8 +343,18 @@ impl ScrollLive {
         self.hover.set(Some(frac.clamp(0.0, 1.0)));
     }
 
+    /// Hovering or focusing a year button previews that button's own month, even when
+    /// several months share its row (packed date rows): the row fraction alone would
+    /// resolve to the row's first month (e.g. January 2026 for a shared row also
+    /// introducing December 2025).
+    pub(crate) fn set_hover_marker(&self, year: i32, month: u8, frac: f32) {
+        self.hover_month.set(Some((year, month)));
+        self.set_hover_frac(frac);
+    }
+
     pub(crate) fn clear_hover(&self) {
         self.hover.set(None);
+        self.hover_month.set(None);
     }
 
     /// The viewport's presented rows, for the row-based pill.
@@ -381,11 +397,12 @@ impl ScrollLive {
         }
     }
 
-    /// The pill's month from one space: hover maps to its row, dragging and keyboard focus
-    /// read the viewport's presented first row. Row keys land exactly, so the pill names the
-    /// month on screen even as estimates shift. During a drag the hover fraction is stale
-    /// (it previews the press point while the pill tracks the live scroll), so drags read the
-    /// presented row like focus does.
+    /// The pill's month: the drag reads the presented first row (the hover fraction is
+    /// stale mid-drag), a year button previews its own month even on packed rows, a rail
+    /// hover maps to its row, and keyboard focus reads the presented row. The pill shows
+    /// only while dragging, hovering or focused (DateScrubber.tsx:312-328 renders it when
+    /// `hoverOffset !== undefined || dragging || focused`): a bare Pointed strip with no
+    /// hover, e.g. right after a drag ends inside, shows ticks and thumb but no pill.
     fn pill_month(&self) -> Option<MonthMark> {
         if !self.active() {
             return None;
@@ -398,12 +415,20 @@ impl ScrollLive {
             let start = self.visible.borrow().as_ref().map(|r| r.start)?;
             return month_for_row(&months, start).cloned();
         }
+        if let Some((year, month)) = self.hover_month.get()
+            && let Some(found) = months.iter().find(|m| m.year == year && m.month == month)
+        {
+            return Some(found.clone());
+        }
         let total = self.total_rows.get().max(1) as f32;
         if let Some(frac) = self.hover.get() {
             // `round` inverts `row / total` exactly; `floor` can slip one row down when
             // the `f32` product lands a hair under the integer (e.g. 28.999998).
             let row = (frac * total).round() as usize;
             return month_for_row(&months, row.min(self.total_rows.get().saturating_sub(1))).cloned();
+        }
+        if !matches!(self.focus.get(), FocusState::Focused) {
+            return None;
         }
         let start = self.visible.borrow().as_ref().map(|r| r.start)?;
         month_for_row(&months, start).cloned()
@@ -496,10 +521,11 @@ impl ScrollLive {
         let track = (viewport_h - 2.0 * INSET).max(1.0);
         // No overflow: no ticks, like `timelineMarkers` returning [] when its maximum
         // is not positive (timeline.ts:96-124).
-        let markers = if (total - viewport_h).max(0.0) <= 0.0 {
+        let max_exact = (total - viewport_h).max(0.0);
+        let markers = if max_exact <= 0.0 {
             Vec::new()
         } else {
-            timeline_markers(&months, total_rows, track)
+            timeline_markers(&months, total_rows, track, max_exact)
         };
         let mut keys = Vec::with_capacity(total_rows);
         for (i, row) in layout.rows.iter().enumerate() {
@@ -517,6 +543,7 @@ impl ScrollLive {
             let _ = i;
             keys.push(key);
         }
+        self.scan_count.set(self.scan_count.get().wrapping_add(1));
         *self.months.borrow_mut() = months;
         *self.markers.borrow_mut() = markers;
         *self.row_keys.borrow_mut() = keys;
@@ -646,6 +673,11 @@ impl ScrollLive {
     #[cfg(test)]
     pub(crate) fn markers_for_test(&self) -> Vec<Marker> {
         self.markers.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scans_for_test(&self) -> usize {
+        self.scan_count.get()
     }
 
     pub(crate) fn viewport_h(&self) -> f32 {

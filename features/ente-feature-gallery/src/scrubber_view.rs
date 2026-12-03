@@ -188,7 +188,7 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
 fn year_tick(live: &ScrollLive, p: &Palette, marker: &Marker, top: &Live<[f32; 2]>) -> El {
     let (pressed, hovered, focused) = (live.clone(), live.clone(), live.clone());
     let key = pressed.marker_key(marker);
-    let frac = marker.frac;
+    let (year, month, frac) = (marker.year, marker.month, marker.frac);
     el().key(format!("scrubber-year-{}", marker.year))
         .role("button")
         .label(format!("Jump to {}", marker.label))
@@ -200,7 +200,7 @@ fn year_tick(live: &ScrollLive, p: &Palette, marker: &Marker, top: &Live<[f32; 2
         .on_pointer_move_any(move |_, tx| {
             // Hovering snaps the pill to this year's month (DateScrubber.tsx
             // `onPointerMove` stops propagation and sets `hoverOffset`).
-            hovered.set_hover_frac(frac);
+            hovered.set_hover_marker(year, month, frac);
             hovered.refresh();
             if hovered.pill_text_current() {
                 tx.live_only();
@@ -209,7 +209,7 @@ fn year_tick(live: &ScrollLive, p: &Palette, marker: &Marker, top: &Live<[f32; 2
         .on_press_tx_any(move |tx| {
             if pressed.active() {
                 // Snap the pill like a hover would, then seek by row key.
-                pressed.set_hover_frac(frac);
+                pressed.set_hover_marker(year, month, frac);
                 pressed.refresh();
                 if let Some(key) = key.clone() {
                     tx.scroll_key_to(key, 0.0);
@@ -218,7 +218,7 @@ fn year_tick(live: &ScrollLive, p: &Palette, marker: &Marker, top: &Live<[f32; 2
         })
         .on_focus_change_any(move |inside, tx| {
             if inside {
-                focused.set_hover_frac(frac);
+                focused.set_hover_marker(year, month, frac);
             } else {
                 focused.clear_hover();
             }

@@ -50,6 +50,8 @@ pub struct Marker {
     /// Index into `Layout::rows` of the month's introducing row, for row-key seeks.
     pub row: usize,
     pub year: i32,
+    /// 1-12, for the year button's own-month pill preview on packed rows.
+    pub month: u8,
     pub year_start: bool,
     /// The month's `"June 2024"` label (the year button's accessible name).
     pub label: String,
@@ -160,7 +162,11 @@ pub fn month_at(months: &[MonthMark], offset: f32, bottom: f32) -> Option<&Month
 /// only when no kept tick sits within its gap (48 year-year, 24 year-month, 12 month-month).
 /// `total_rows` is the laid-out row count: ticks sit at `row / total_rows` along the track,
 /// the thumb's single space (Rune has no exact per-row-height API, so offset fractions drift).
-pub fn timeline_markers(months: &[MonthMark], total_rows: usize, track: f32) -> Vec<Marker> {
+/// `max_offset` is the exact scroll maximum (`total height - viewport`, timeline.ts:43-46):
+/// a marker whose row starts at or past it cannot reach the viewport top (seeking clamps to
+/// the end), so like upstream `Math.min(month.offset, maxOffset)` it sits at the thumb's
+/// endpoint (`frac` 1.0) instead of floating above it.
+pub fn timeline_markers(months: &[MonthMark], total_rows: usize, track: f32, max_offset: f32) -> Vec<Marker> {
     if total_rows == 0 || track <= 0.0 {
         return Vec::new();
     }
@@ -172,7 +178,11 @@ pub fn timeline_markers(months: &[MonthMark], total_rows: usize, track: f32) -> 
         .filter(|m| m.year_start)
         .chain(months.iter().filter(|m| !m.year_start))
     {
-        let position = (mark.row as f32 / total * track).min(track);
+        let position = if max_offset > 0.0 && mark.offset >= max_offset {
+            track
+        } else {
+            (mark.row as f32 / total * track).min(track)
+        };
         let gap = |other_year_start: bool| {
             if mark.year_start && other_year_start {
                 48.0
@@ -193,6 +203,7 @@ pub fn timeline_markers(months: &[MonthMark], total_rows: usize, track: f32) -> 
             frac: if track > 0.0 { position / track } else { 0.0 },
             row: mark.row,
             year: mark.year,
+            month: mark.month,
             year_start: mark.year_start,
             label: mark.label.clone(),
         });
@@ -324,7 +335,7 @@ mod tests {
             row_mark(2, 2026, false),
             row_mark(90, 2025, true),
         ];
-        let markers = timeline_markers(&months, 100, 500.0);
+        let markers = timeline_markers(&months, 100, 500.0, 1e9);
         assert_eq!(markers.len(), 2);
         assert!(markers.iter().all(|m| m.year_start));
         assert_eq!((markers[0].frac, markers[1].frac), (0.0, 0.9));
@@ -341,15 +352,30 @@ mod tests {
             row_mark(60, 2026, false),
             row_mark(90, 2025, true),
         ];
-        let markers = timeline_markers(&months, 100, 500.0);
+        let markers = timeline_markers(&months, 100, 500.0, 1e9);
         assert_eq!(markers.len(), 4, "{markers:?}");
     }
 
     #[test]
     fn markers_vanish_without_something_to_scroll() {
         let months = vec![row_mark(0, 2026, true)];
-        assert!(timeline_markers(&months, 0, 500.0).is_empty());
-        assert!(timeline_markers(&months, 100, 0.0).is_empty());
+        assert!(timeline_markers(&months, 0, 500.0, 1e9).is_empty());
+        assert!(timeline_markers(&months, 100, 0.0, 1e9).is_empty());
+    }
+
+    #[test]
+    fn oldest_tick_sits_at_the_endpoint_when_its_row_cannot_reach_the_top() {
+        // Like upstream `Math.min(month.offset, maxOffset)`: a marker starting at or past
+        // the exact maximum cannot be placed at the viewport top (seeking clamps to the
+        // end), so it sits at the thumb's endpoint instead of floating above it.
+        let mut old = row_mark(90, 2025, true);
+        old.offset = 950.0;
+        let months = vec![row_mark(0, 2026, true), old];
+        let markers = timeline_markers(&months, 100, 500.0, 900.0);
+        assert_eq!(markers.len(), 2, "{markers:?}");
+        assert_eq!(markers[0].frac, 0.0);
+        assert_eq!(markers[1].frac, 1.0, "clamped to the endpoint: {markers:?}");
+        assert_eq!(markers[1].row, 90);
     }
 
     #[test]
@@ -390,7 +416,7 @@ mod tests {
         // The tile row right after the packed date row still holds the group's first
         // month, like `index_at_offset` holding the first equal offset.
         assert_eq!(month_for_row(&months, 8).unwrap().label, "January 2026");
-        let markers = timeline_markers(&months, 100, 500.0);
+        let markers = timeline_markers(&months, 100, 500.0, 1e9);
         assert_eq!(
             markers.len(),
             1,
