@@ -285,7 +285,14 @@ impl Default for ScrollLive {
             visible: Rc::new(RefCell::new(None)),
             tick_tops: Rc::new(RefCell::new(Vec::new())),
             thumb_y: Live::new([0.0; 2]),
-            thumb_opacity: Live::new(0.0),
+            // Rest values up front, like the official stylesheet's resting
+            // `.date-handle { opacity: 0.3 }` / `.date-tick { opacity: 0 }`: CSS
+            // transitions never run on the initial render, so the thumb is simply
+            // 0.3 on load — and headless snapshots capture a deterministic rest
+            // instead of racing the 250 ms tween the first follow would otherwise
+            // start from 0.0 (the gallery scenes capture at settle, which does not
+            // wait for live tweens).
+            thumb_opacity: Live::new(REST),
             tick_opacity: Live::new(0.0),
             seek_frac: Live::new(0.0),
             pill_y: Live::new([0.0; 2]),
