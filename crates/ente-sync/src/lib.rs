@@ -348,18 +348,14 @@ impl Events {
     }
 }
 
-/// A panicking host waker must not abort the engine or demote a saved
-/// credential: the event is already queued, so the panic is logged and
-/// swallowed. Post-save replica/cache bookkeeping in `auth_worker::commit`
-/// relies on this: its `Error` report must not prevent the fence from
-/// recording `SignedIn`.
+/// A panicking host waker must not abort the engine: the event is already queued,
+/// so the panic is logged and swallowed.
 fn wake(waker: &Arc<dyn Fn() + Send + Sync>) {
     // reason: host UI wakers are foreign code; engine invariants must not depend on them.
     if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (waker)())) {
         log::warn!("event waker panicked; event remains queued");
         // The caught payload drops here; a panicking Drop would otherwise unwind
-        // out of `push` (e.g. during post-save error reporting) and prevent the
-        // commit from recording `SignedIn`. Dispose of it inside a second unwind
+        // out of `push` and abort its caller. Dispose of it inside a second unwind
         // boundary, and forget any nested payload so it is never dropped outside
         // a boundary either.
         if let Err(nested) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload))) {

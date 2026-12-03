@@ -199,7 +199,11 @@ impl Fence {
         effects
     }
     /// Only Running -> Committing holds the lock; storage I/O runs outside it.
-    pub fn commit(&self, action: impl FnOnce() -> anyhow::Result<Answer>) {
+    ///
+    /// `save` returns as soon as the credential is durable. The fence records
+    /// `Commit(answer)` before `after_save` runs, so a panic in post-save
+    /// bookkeeping cannot demote a credential the vault already holds.
+    pub fn commit(&self, save: impl FnOnce() -> anyhow::Result<Answer>, after_save: impl FnOnce()) {
         let mut state = self.state.blocking_lock();
         let event = if self.clock.now() >= self.deadline {
             ExecutionEvent::Deadline
@@ -214,11 +218,16 @@ impl Fence {
         if !admitted {
             return;
         }
-        let event = match action() {
-            Ok(answer) => ExecutionEvent::Commit(answer),
-            Err(_) => ExecutionEvent::Fail,
+        let Ok(answer) = save() else {
+            self.perform(step(&mut self.state.blocking_lock(), ExecutionEvent::Fail, self.poll));
+            return;
         };
-        self.perform(step(&mut self.state.blocking_lock(), event, self.poll));
+        self.perform(step(
+            &mut self.state.blocking_lock(),
+            ExecutionEvent::Commit(answer),
+            self.poll,
+        ));
+        after_save();
     }
     pub fn complete(&self, answer: Answer) {
         let mut state = self.state.blocking_lock();

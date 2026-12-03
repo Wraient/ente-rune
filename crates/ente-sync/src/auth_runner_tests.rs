@@ -63,6 +63,7 @@ struct Barrier {
     before: Option<Arc<Gate>>,
     during: Option<Arc<Gate>>,
     after: Option<Arc<Gate>>,
+    post_save_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     finished: Arc<Notify>,
 }
 impl CommitBarrier for Barrier {
@@ -103,6 +104,11 @@ impl CommitBarrier for Barrier {
     fn finished(&self) -> HookFuture {
         self.finished.notify_one();
         Box::pin(std::future::ready(()))
+    }
+    fn post_save(&self) {
+        if let Some(hook) = &self.post_save_hook {
+            hook();
+        }
     }
 }
 fn fixture(dir: &std::path::Path) -> Result<Runner> {
@@ -211,7 +217,7 @@ async fn wiring_runner_resolves_poll_completion_vs_deadline_atomically() -> Resu
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
             .await
             .expect("worker reached its commit barrier");
-        // Neither arm has saved yet: `during` holds inside `AuthEnv::commit`
+        // Neither arm has saved yet: `during` holds inside `AuthEnv::save`
         // (state `Committing`), `before` holds ahead of it (state `Running`).
         assert_eq!(runner.vault.load()?.map(|s| s.user_id), None);
         clock.advance();
@@ -456,58 +462,159 @@ async fn pending_and_error_completions_each_suppress_later_expiry() -> Result<()
 }
 
 #[tokio::test]
-async fn post_save_error_with_panicking_waker_still_commits_signed_in() -> Result<()> {
-    // Evidence for the post-save finding: `AuthEnv::commit` reports replica-owner
-    // and cache failures via `events.error` after `vault.save` succeeds, then returns
-    // `SignedIn`. If the host waker panics, the old `push` propagated it, aborting
-    // the commit closure: the fence stayed `Committing`, `supervise` turned the
-    // resulting `JoinError` into `Fail` → `Retryable`, and the runner restored the
-    // prior auth step while a resumable credential sat in the vault. A later logout
-    // then had no client handle for server revocation. The `wake` wrapper swallows
-    // the panic (the Error is already queued), so the same post-save reports settle
-    // as `Committed(SignedIn)`.
+async fn logout_revokes_a_committed_login_while_post_save_is_gated() -> Result<()> {
+    // The fence records `SignedIn` before post-save bookkeeping. Logout must not
+    // wait for that bookkeeping: it takes the committed client and revokes it.
+    let dir = tempfile::tempdir()?;
+    let mut runner = fixture(dir.path())?;
+    runner.config.endpoint = "fixture://offline".into();
+    runner.vault = Arc::new(Vault::with_entry(
+        None,
+        &runner.config.data_dir,
+        &runner.config.endpoint,
+        true,
+    ));
+    let gate = Arc::new(Gate::default());
+    let _release = ReleaseOnDrop(gate.clone());
+    let hook_gate = gate.clone();
+    let barrier = Arc::new(Barrier {
+        post_save_hook: Some(Arc::new(move || {
+            tokio::runtime::Handle::current().block_on(hook_gate.pass());
+        })),
+        ..Barrier::default()
+    });
+    start(&mut runner, FakeClock::new(), barrier.clone(), async {
+        Ok(Output::Commit(Box::new(dummy_account(9))))
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("worker reached the post-save gate");
+    assert_eq!(runner.vault.load()?.unwrap().user_id, 9);
+    tokio::time::timeout(Duration::from_secs(5), runner.command(Command::Logout))
+        .await
+        .expect("logout did not wait for post-save bookkeeping")?;
+    assert!(runner.vault.load()?.is_none());
+    let events = drain(&runner);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::Error {
+                operation: Operation::RevokeSession,
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::AuthResult {
+                outcome: AuthOutcome::Refused(crate::AuthRefusal::Superseded),
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+    gate.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), barrier.finished.notified())
+        .await
+        .expect("worker finished after the post-save gate");
+    finish(&mut runner).await;
+    assert!(drain(&runner).is_empty());
+    assert!(runner.vault.load()?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn post_save_cache_error_with_panicking_waker_still_commits_signed_in() -> Result<()> {
+    // Drives the real `AuthEnv::save` and post-save bookkeeping through the
+    // supervisor: the cache directory becomes a file after the vault save, so
+    // `enter_owner_cache` fails and reports an `Error`. The host waker panics on
+    // that report; the credential is already saved, so the fence must still deliver
+    // `SignedIn`.
     use std::collections::VecDeque;
     let dir = tempfile::tempdir()?;
-    let runner = fixture(dir.path())?;
-    let panicking = Events {
+    let mut runner = fixture(dir.path())?;
+    let cache = runner.config.cache_dir.clone();
+    let barrier = Arc::new(Barrier {
+        post_save_hook: Some(Arc::new(move || {
+            std::fs::remove_dir_all(&cache).expect("fixture cache dir");
+            std::fs::write(&cache, b"not a directory").expect("fixture cache file");
+        })),
+        ..Barrier::default()
+    });
+    runner.events = Events {
         queue: Arc::new(Mutex::new(VecDeque::new())),
         waker: Arc::new(|| panic!("fixture host waker")),
         drained: Arc::new(Notify::new()),
     };
-    let (client, storage) = runner.vault.save(&dummy_account(9))?;
-    let clock = FakeClock::new();
-    let fence = Arc::new(Fence::new(
-        AuthTicket {
-            generation: 1,
-            attempt: 1,
-        },
-        clock.now() + Duration::from_secs(45),
-        clock,
-        false,
-    ));
-    // `Fence::commit` uses a blocking mutex: run it on the blocking pool, as the
-    // real worker does, not on this test's async runtime thread.
-    let worker_fence = fence.clone();
-    let worker_events = panicking.clone();
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::task::spawn_blocking(move || {
-            worker_fence.commit(|| {
-                worker_events.error(Operation::RecordReplicaOwner, "fixture owner failure");
-                worker_events.error(Operation::Cache, "fixture cache failure");
-                Ok(Answer::SignedIn(Arc::new(client), storage))
-            });
-        }),
-    )
-    .await
-    .expect("commit worker finished")
-    .expect("commit thread still installed");
+    start(&mut runner, FakeClock::new(), barrier, async {
+        Ok(Output::Commit(Box::new(dummy_account(9))))
+    });
+    finish(&mut runner).await;
+    let events = drain(&runner);
     assert!(
-        matches!(fence.take().await, Some(Answer::SignedIn(_, _))),
-        "post-save Error reports with a panicking waker must not demote the saved credential"
+        events.iter().any(|e| matches!(
+            e,
+            Event::Error {
+                operation: Operation::Cache,
+                ..
+            }
+        )),
+        "{events:?}"
     );
-    assert_eq!(lock(&panicking.queue).len(), 2);
+    assert!(
+        matches!(
+            events.iter().find(|e| matches!(e, Event::AuthResult { .. })),
+            Some(Event::AuthResult {
+                outcome: AuthOutcome::SignedIn { user_id: 9, .. },
+                ..
+            })
+        ),
+        "{events:?}"
+    );
     assert_eq!(runner.vault.load()?.unwrap().user_id, 9);
+    Ok(())
+}
+
+#[tokio::test]
+async fn post_save_panic_after_real_commit_still_signs_in() -> Result<()> {
+    // The save is already durable when the post-save hook panics. The fence must
+    // keep the committed `SignedIn` answer; a `JoinError` from the blocking worker
+    // must not turn it into `Retryable` while the vault holds a working credential.
+    let dir = tempfile::tempdir()?;
+    let mut runner = fixture(dir.path())?;
+    let barrier = Arc::new(Barrier {
+        post_save_hook: Some(Arc::new(|| panic!("fixture post-save panic"))),
+        ..Barrier::default()
+    });
+    start(&mut runner, FakeClock::new(), barrier, async {
+        Ok(Output::Commit(Box::new(dummy_account(9))))
+    });
+    let done = tokio::time::timeout(Duration::from_secs(5), runner.auth_tasks.join_next())
+        .await
+        .expect("post-save panic worker finished")
+        .expect("auth supervisor task still installed");
+    runner.auth_finished(done).await;
+    let events = drain(&runner);
+    assert!(
+        matches!(
+            events.iter().find(|e| matches!(e, Event::AuthResult { .. })),
+            Some(Event::AuthResult {
+                outcome: AuthOutcome::SignedIn { user_id: 9, .. },
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AuthChanged(AuthState::SignedIn { user_id: 9, .. }))),
+        "{events:?}"
+    );
+    assert_eq!(runner.vault.load()?.unwrap().user_id, 9);
+    assert!(runner.auth_job.is_none());
     Ok(())
 }
 

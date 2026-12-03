@@ -35,6 +35,9 @@ pub(crate) trait CommitBarrier: Send + Sync {
     fn after(&self) -> HookFuture {
         Box::pin(std::future::ready(()))
     }
+    /// Runs after the vault save returns and before post-save bookkeeping. Tests
+    /// inject post-save errors or panics here; production leaves it a no-op.
+    fn post_save(&self) {}
 }
 pub(crate) struct NoBarrier;
 impl CommitBarrier for NoBarrier {}
@@ -50,18 +53,25 @@ pub(crate) struct AuthEnv {
     pub blocking: Arc<tokio::sync::Semaphore>,
 }
 impl AuthEnv {
-    fn commit(&self, account: &ente_accounts::AuthenticatedAccount) -> anyhow::Result<Answer> {
+    /// Wipes the previous owner and saves. Returns as soon as the vault save
+    /// returns; the fence records `SignedIn` before [`Self::after_save`] runs.
+    fn save(&self, account: &ente_accounts::AuthenticatedAccount) -> anyhow::Result<Answer> {
         tokio::runtime::Handle::current().block_on(self.barrier.during());
         self.gate.wipe(|| clear_local(&self.store, &self.config.cache_dir))?;
         let (client, storage) = self.vault.save(account)?;
-        let owner = replica_owner(&self.config.endpoint, client.user_id);
-        if let Err(e) = lock(&self.store).set_owner(&owner) {
+        Ok(Answer::SignedIn(Arc::new(client), storage))
+    }
+
+    /// Post-save bookkeeping. The fence has already recorded `SignedIn`, so an
+    /// error or panic here cannot demote a credential the vault already holds.
+    fn after_save(&self, owner: &str) {
+        self.barrier.post_save();
+        if let Err(e) = lock(&self.store).set_owner(owner) {
             self.events.error(Operation::RecordReplicaOwner, e);
         }
-        if let Err(e) = enter_owner_cache(&self.config.cache_dir, &owner) {
+        if let Err(e) = enter_owner_cache(&self.config.cache_dir, owner) {
             self.events.error(Operation::Cache, e);
         }
-        Ok(Answer::SignedIn(Arc::new(client), storage))
     }
 }
 
@@ -120,7 +130,8 @@ pub(crate) async fn supervise(
             Some(Ok(Output::Answer(answer))) => work_fence.complete(answer),
             Some(Ok(Output::Commit(account))) => {
                 handle.block_on(env.barrier.before());
-                work_fence.commit(|| env.commit(&account));
+                let owner = replica_owner(&env.config.endpoint, account.user_id);
+                work_fence.commit(|| env.save(&account), || env.after_save(&owner));
                 handle.block_on(env.barrier.after());
             }
             Some(Err(_)) => work_fence.complete(Answer::Outcome(AuthOutcome::Retryable {
