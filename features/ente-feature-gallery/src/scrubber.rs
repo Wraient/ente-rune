@@ -545,6 +545,18 @@ impl ScrollLive {
             let frac = if max > 0.0 { at / max } else { 0.0 };
             self.pill_y.set([0.0, INSET + frac * track - PILL_HALF]);
         }
+        // The pill sits on its own month's tick, in the same row-fraction space as the
+        // ticks and the thumb: a focused pill at the End lands on the visible row's
+        // tick instead of sliding to the track end with the live offset, so it stays
+        // beside the thumb. While dragging the pill tracks the live scroll instead
+        // (offset space, like the thumb), so both glide together.
+        if !self.is_dragging()
+            && let Some(month) = self.pill_month()
+            && self.total_rows.get() > 0
+        {
+            let frac = month.row as f32 / self.total_rows.get() as f32;
+            self.pill_y.set([0.0, INSET + frac * track - PILL_HALF]);
+        }
     }
 
     /// Recompute months and markers from the laid-out rows (runs with every view, before it

@@ -116,78 +116,6 @@ fn hovering_the_strip_shows_year_ticks_and_month_pill() {
 }
 
 #[test]
-fn thumb_reports_a_vertical_slider_with_a_live_percent() {
-    // The strip exposes the thumb as a named vertical slider (DateScrubber.tsx:261-270):
-    // role, name, vertical orientation and a 0-100 number tracking the scroll.
-    let mut rt = probe_harness();
-    let grip = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("scrubber-thumb"))
-        .expect("scrubber-thumb mounted");
-    assert_eq!(grip.role, "slider");
-    assert_eq!(grip.label.as_deref(), Some("Browse photos by date"));
-    assert!(grip.focusable, "slider is Tab-reachable");
-    let slider_json = |rt: &rune::Runtime<crate::Gallery>| {
-        let json = rt.accessibility_json();
-        let mut out: Vec<serde_json::Value> = Vec::new();
-        let mut stack = vec![json];
-        while let Some(v) = stack.pop() {
-            if v.get("role").and_then(|r| r.as_str()) == Some("slider")
-                && v.get("name").and_then(|n| n.as_str()) == Some("Browse photos by date")
-            {
-                out.push(v.clone());
-            }
-            if let Some(children) = v.get("children").and_then(|c| c.as_array()) {
-                stack.extend(children.iter().cloned());
-            }
-        }
-        out
-    };
-    let sliders = slider_json(&rt);
-    assert_eq!(sliders.len(), 1, "one named slider in the a11y tree: {sliders:?}");
-    assert_eq!(
-        sliders[0].get("orientation").and_then(|o| o.as_str()),
-        Some("vertical"),
-        "slider is vertical: {}",
-        sliders[0]
-    );
-    let range = |v: &serde_json::Value| {
-        v.get("range")
-            .and_then(|r| r.as_array())
-            .map(|a| a.iter().filter_map(serde_json::Value::as_f64).collect::<Vec<_>>())
-    };
-    let top_range = range(&sliders[0]).expect("slider has a numeric range");
-    assert!(
-        (top_range[0] - 0.0).abs() < 1.0 && top_range[1] == 0.0 && top_range[2] == 100.0,
-        "top of the list reads 0 of 0-100: {top_range:?}"
-    );
-    rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 1e9));
-    rt.frame(1.0 / 60.0);
-    settle(&mut rt);
-    let grip = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("scrubber-thumb"))
-        .expect("scrubber-thumb mounted");
-    assert!(
-        grip.label.as_deref() == Some("Browse photos by date"),
-        "name survives scrolling: {grip:?}"
-    );
-    assert!(
-        (rt.state.scroll.seek_percent() - 100.0).abs() < 1.0,
-        "live value tracks the scroll to the end: {}",
-        rt.state.scroll.seek_percent()
-    );
-    let sliders = slider_json(&rt);
-    let end_range = range(&sliders[0]).expect("slider keeps its range at the end");
-    assert!(
-        (end_range[0] - 100.0).abs() < 1.0,
-        "bottom of the list reads 100: {end_range:?}"
-    );
-}
-
-#[test]
 fn arrow_keys_walk_months_home_and_end_jump() {
     // Keyboard seeking (DateScrubber.tsx:273-295): arrows move exactly one month per press,
     // Home/End jump, on both a 600- and a 2000-photo fixture. Pointer presses never focus
@@ -385,7 +313,9 @@ fn hover_fade_runs_then_stops_with_no_idle_frames() {
         "no timer keeps the scrubber awake at rest"
     );
     assert!(!rt.animating, "no animation runs after the fade");
-    // 144 Hz-equivalent: the 250 ms tween is still running at ~150 ms and done after.
+    // 144 Hz-equivalent: the 250 ms tween is still running just before 250 ms and done
+    // just after. A 15-frame counted fade would finish in ~104 ms and fail the
+    // just-before check, proving the fade is wall-clock, not frame-counted.
     let mut rt = probe_harness();
     let (x, y) = rt.find("scrubber").expect("scrubber mounted");
     rt.pointer_move(x, y);
@@ -397,12 +327,21 @@ fn hover_fade_runs_then_stops_with_no_idle_frames() {
         mid_144 > 0.3 && mid_144 < 1.0,
         "144 Hz still running at ~150 ms (a 104 ms fade would have landed): {mid_144}"
     );
-    for _ in 0..14 {
+    for _ in 0..12 {
+        rt.frame(1.0 / 144.0);
+    }
+    let almost_144 = opacity(&rt);
+    assert!(
+        almost_144 > 0.3 && almost_144 < 1.0,
+        "144 Hz still active just before 250 ms (~236 ms): {almost_144}"
+    );
+    assert!(rt.animating, "tween animation pending just before 250 ms");
+    for _ in 0..4 {
         rt.frame(1.0 / 144.0);
     }
     assert!(
         (opacity(&rt) - 1.0).abs() < 0.03,
-        "144 Hz lands after ~250 ms: {}",
+        "144 Hz lands just after 250 ms (~264 ms): {}",
         opacity(&rt)
     );
 }

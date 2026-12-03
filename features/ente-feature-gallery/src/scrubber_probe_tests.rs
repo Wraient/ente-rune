@@ -5,8 +5,8 @@
 #![forbid(unsafe_code)]
 
 use crate::scrubber::{
-    ACTIVE, FocusEvent, INSET, Overlays, PointerState, REST, ScrollLive, ThumbEvent, dragged_offset, press_anchor,
-    thumb_centre,
+    ACTIVE, FocusEvent, GRIP, INSET, Overlays, PILL_HALF, PointerState, REST, ScrollLive, THUMB, ThumbEvent,
+    dragged_offset, press_anchor, thumb_centre,
 };
 use ente_ui::tokens::{Palette, Width};
 use rune::ScrollPos;
@@ -332,6 +332,133 @@ fn pill_clears_on_leave_but_survives_drag_and_focus() {
     assert!(
         rt.find("scrubber-pill").is_some(),
         "pill stays beside the thumb after a drag ends inside"
+    );
+    // The pill sits on the thumb's track position and names its month: the drag ended
+    // at the live scroll offset, and the row-based pill lands on the same row the
+    // row-based thumb draws from (not the track end the live offset would give).
+    let thumb_y = rt.state.scroll.thumb_y.get()[1];
+    let pill_y = rt.state.scroll.pill_y.get()[1];
+    let thumb_centre = thumb_y + GRIP.1 + THUMB.1 / 2.0;
+    let pill_centre = pill_y + PILL_HALF;
+    assert!(
+        (pill_centre - thumb_centre).abs() < 3.0,
+        "pill sits beside the thumb: pill {pill_centre} vs thumb {thumb_centre}"
+    );
+    // The pill names the month upstream `monthAt` reports for the visible row's exact
+    // top: exact row tops with first-equal-position grouping, derived from the fixture
+    // dates and layout (not the scrubber's month list).
+    let pill = pill_text(&rt).expect("pill names the thumb's month after the drag");
+    let expected = {
+        use crate::layout::Row;
+        use std::collections::HashSet;
+        let crate::machine::LayoutState::Measured(layout) = &rt.state.model.layout else {
+            panic!("measured")
+        };
+        let range = rt.state.model.visible.clone().expect("visible rows");
+        let mut probe = Vec::new();
+        let mut seen = HashSet::new();
+        let mut top = 0.0f32;
+        let mut row_tops = Vec::with_capacity(layout.rows.len() + 1);
+        for row in &layout.rows {
+            if let Row::Dates(cells) = row {
+                for cell in cells {
+                    if let Some(item) = rt.state.model.items.get(cell.first) {
+                        let key = (item.day.year(), item.day.month());
+                        if seen.insert(key) {
+                            probe.push(crate::timeline::MonthMark {
+                                offset: top,
+                                row: 0,
+                                year: item.day.year() as i32,
+                                month: item.day.month() as u8,
+                                label: crate::timeline::month_label(item.day.year() as i32, item.day.month() as u8),
+                                year_start: false,
+                            });
+                        }
+                    }
+                }
+            }
+            row_tops.push(top);
+            top += row.height(&layout.grid);
+        }
+        row_tops.push(top);
+        let bottom = (top - rt.state.scroll.viewport_h()).max(0.0).floor();
+        crate::timeline::month_at(&probe, row_tops[range.start], bottom).map(|m| m.label.clone())
+    };
+    assert_eq!(
+        pill,
+        expected.as_deref().unwrap_or(""),
+        "pill names the upstream month for the visible row"
+    );
+}
+
+#[test]
+fn thumb_reports_a_vertical_slider_with_a_live_percent() {
+    // The strip exposes the thumb as a named vertical slider (DateScrubber.tsx:261-270):
+    // role, name, vertical orientation and a 0-100 number tracking the scroll.
+    let mut rt = probe_harness();
+    let grip = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("scrubber-thumb"))
+        .expect("scrubber-thumb mounted");
+    assert_eq!(grip.role, "slider");
+    assert_eq!(grip.label.as_deref(), Some("Browse photos by date"));
+    assert!(grip.focusable, "slider is Tab-reachable");
+    fn slider_json(rt: &rune::Runtime<crate::Gallery>) -> serde_json::Value {
+        // The one named slider subtree in the accessibility tree.
+        fn find(v: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+            if v.get("role").and_then(|r| r.as_str()) == Some("slider")
+                && v.get("name").and_then(|n| n.as_str()) == Some("Browse photos by date")
+            {
+                out.push(v.clone());
+            }
+            if let Some(kids) = v.get("children").and_then(|c| c.as_array()) {
+                kids.iter().for_each(|c| find(c, out));
+            }
+        }
+        let mut out = Vec::new();
+        find(&rt.accessibility_json(), &mut out);
+        assert_eq!(out.len(), 1, "one named slider in the a11y tree");
+        out.into_iter().next().unwrap()
+    }
+    let slider = slider_json(&rt);
+    assert_eq!(
+        slider.get("orientation").and_then(|o| o.as_str()),
+        Some("vertical"),
+        "slider is vertical"
+    );
+    let range = |v: &serde_json::Value| {
+        v.get("range")
+            .and_then(|r| r.as_array())
+            .map(|a| a.iter().filter_map(serde_json::Value::as_f64).collect::<Vec<_>>())
+    };
+    let top_range = range(&slider).expect("slider has a numeric range");
+    assert!(
+        (top_range[0] - 0.0).abs() < 1.0 && top_range[1] == 0.0 && top_range[2] == 100.0,
+        "top of the list reads 0 of 0-100: {top_range:?}"
+    );
+    rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 1e9));
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    let grip = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("scrubber-thumb"))
+        .expect("scrubber-thumb mounted");
+    assert!(
+        grip.label.as_deref() == Some("Browse photos by date"),
+        "name survives scrolling: {grip:?}"
+    );
+    assert!(
+        (rt.state.scroll.seek_percent() - 100.0).abs() < 1.0,
+        "live value tracks the scroll to the end: {}",
+        rt.state.scroll.seek_percent()
+    );
+    let slider = slider_json(&rt);
+    let end_range = range(&slider).expect("slider keeps its range at the end");
+    assert!(
+        (end_range[0] - 100.0).abs() < 1.0,
+        "bottom of the list reads 100: {end_range:?}"
     );
 }
 
