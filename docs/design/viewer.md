@@ -174,15 +174,15 @@ this pure-machine PR does not claim those runner guarantees are implemented.
 PR-2: services run effects (engine fetch, full-size decode, pixel hand-off,
 timers, fullscreen) and route engine/decoder answers back as events. Decode runs
 off the thumbnail pool — that pool's 64 MiB result budget fits thumbnails, not
-full pixels — on dedicated blocking tasks honoring `DecodeFull.max_bytes` and
+full pixels — in a dedicated full-image lane honoring `DecodeFull.max_bytes` and
 dropping generations older than `DecodeGeneration`. Decode permit: PR-2 runs at
 most one decode at a time and holds that permit until the running task exits and
 drops its buffer or hands it off. A queued decode from an older generation that
 has not started is discarded without allocating; a running decode from an older
 generation runs to exit and its result is dropped before hand-off (the machine
 ignores the stale attempt and releases nothing). So even when a fetch completes
-while a cancelled decode still exits, allocations never overlap: at most one
-live decode buffer beside the serial fetch. The permit stays with a decoded
+while a cancelled decode still exits, allocations never overlap: at most one decode operation
+with its reserved output/codec pixel planes beside the serial fetch. The permit stays with a decoded
 result through the hand-off queue until the UI transfers it into the accounted
 cache or drops it: a newer decode waits for the permit even when its own fetch
 already finished, so a select landing mid-decode waits for hand-off, then
@@ -197,3 +197,117 @@ official single tap toggles controls without H's persistent lock, while
 a click on a zoomable still zooms, else nothing (upstream `imageClickAction`
 default `zoom-or-close`, close disabled by ente at `photoswipe-core.ts:149`); a
 background click toggles visibility lock-free (`bgClickAction` at `:151`).
+
+### Full-image lane (S4 PR-2a, media slice)
+
+`ente_media::full` provides a dedicated bounded lane, separate from the gallery's
+64 MiB thumbnail pool. It owns one named thread, one queued/running/result permit,
+and at most the issued `max_bytes` (clamped to 128 MiB) of output and codec pixel-plane
+storage. `FullTicket { generation, attempt, file_id }` follows every handoff.
+`LaneState` / `LaneEvent` / `LaneEffect` and the total `step` arbitrate admission,
+begin, retirement, completion, release and close. The caller's admission closure
+rechecks the absolute deadline on the worker, before decoding; retiring during
+that check prevents the decoder from starting. No lock crosses decode or I/O.
+
+A `FullImage` retains the permit through the result queue. Dropping it frees its
+buffer **before** releasing the lane; `into_rgba` transfers ownership into the
+consumer's already-reserved cache. Never clone/unaccount those pixels in the
+adapter. A stale completion cannot release another ticket's reservation.
+
+Hard timeout policy for #31 item 3: the supervisor retires the ticket and answers
+its owning machine with a tagged terminal rejection. `Running -> Wedged` keeps
+both the permit and issued bytes reserved. New submissions receive typed
+`FullBusy::Wedged` immediately until that worker exits, drops its result, and
+transitions back to `Ready`. There is **no replacement thread** while wedged.
+Ordinary `Handoff` saturation is `Busy`: the runner may wait under its original
+absolute deadline. Close enters `Closing { ticket, bytes }` while storage is
+live; the worker/lease's eventual release enters `Closed`, without publishing. Completion linearizes in `Complete`: if it wins before
+retirement/close, its tagged callback may already be in flight. The owning runner
+must retire its consumer fence before closing, so that earlier handoff cannot
+publish into a reopened viewer. `Handoff` retirement alone never frees pixels.
+
+The runner must share the lane across engine generations, including restarts;
+creating another lane beside a hung one would invalidate this bound. A permanent
+hang therefore disables full-size decoding for this desktop process (gallery
+thumbnails and network dispatch remain separate). Retry may fetch again but
+cannot repair that decoder until it exits; process restart is the recovery for a
+truly permanent hang. Process isolation is deferred to [#40](https://github.com/Wraient/ente-rune/issues/40),
+only if observed hangs justify three-platform packaging, IPC/security and large
+pixel-transfer costs. This media slice does not implement the timeout supervisor,
+engine fetch, consumer adapter, or UI; those follow after it lands.
+
+The codec preserves native resolution for JPEG, PNG and **static** WebP, with
+EXIF orientation. RGB/greyscale conversion expands in place; orientation uses a
+visited bitset (at most 4 MiB). A 16-bit native buffer larger than RGBA also
+reserves its exact-capacity handoff. Output capacity matches length.
+
+WebP's pinned `image-webp =0.2.4` decoder is the authority for admission.
+After constructing it on the immutable, bounded RIFF slice, the lane rejects
+`is_animated() || num_frames() != 0`: ANMF chunks are refused even if the VP8X
+animation flag is clear. The codec itself rejects ambiguous VP8 + VP8L coding.
+A narrow header check validates VP8 dimensions against the codec's canvas before
+YUV allocation; it never selects coding or estimates storage. No parallel chunk
+scanner determines memory reservations. The declared RIFF slice also prevents
+trailing chunks from changing the codec's parsed state.
+
+The public API does not expose alpha compression or selected chunk ranges.
+Admission therefore conservatively reserves from `dimensions`, `has_alpha` and
+`is_lossy`, including the worst alpha path for every alpha image. Let
+`N = width * height`, and `Y = ceil(width/16) * ceil(height/16) * 384`:
+
+| Static WebP API state | Reserved pixel bytes |
+|---|---|
+| Any alpha | `9*N + Y` (output RGBA, possible ALPH RGBA + green, padded YUV) |
+| Lossy opaque | `4*N + Y` |
+| Lossless opaque | `8*N` (output RGBA + codec RGBA) |
+
+This intentionally over-reserves lossless/raw alpha and can refuse an image
+whose actual peak would fit. A peak above the issued cap is `TooLarge`; the
+existing full-cap promotion remains available. The pinned codec misreports a
+simple lossless 16,384-axis image as zero-sized; that case currently returns a
+typed malformed-image error (ledger records the upstream bug). No codec fork is
+maintained here. Updating the pin requires another allocation/parser audit.
+
+Encoded input is capped at **128 MiB independently of the issued pixel cap**;
+that encoded storage sits **outside the viewer's RGBA budget**, even for a tiny
+image. Preflight rejects oversized files before codec reads. The reader bounds
+actual reads/seeks and reports overflow when a read crosses the limit; bytes the
+codec does not read are outside that live bound. PNG stops after final image
+data and may never read trailing/appended bytes. No silently truncated image is
+handed to the codec. These limits are not a process-RSS bound: encoded buffers,
+parser/transform metadata, thread stacks, the orientation bitset and GPU textures
+are separate. In particular VP8 partition decoding copies encoded data into
+partition buffers and temporarily holds both the remaining input Vec and padded
+four-byte chunks (`image-webp` 0.2.4 `vp8.rs:1031-1052`). PNG's backend receives
+`image::Limits.max_alloc` as a best-effort scratch limit. JPEG does not use
+`max_alloc` for scratch; its lane output cap remains enforced. WebP metadata has
+`set_memory_limit`, which does not bound every codec allocation.
+
+Admission, decoder, answer and wake panics are caught outside the state lock.
+Unused callbacks and retired results are disposed inside separate panic boundaries
+**before** releasing capacity, including captures whose destructors panic.
+Admission/decoder panics produce one `FullError::Worker` while live, or are silent
+if already retired. Answer panic is a delivery failure (the owning runner must
+handle receiver disconnect); unwinding drops its image before releasing the
+permit. If the callback retained an image before panicking, that lease still
+holds the reservation until the consumer drops it: it must never be released
+early. Wake panic is swallowed after the capacity transition; the host may need
+to poll or repair its failed wake callback. All callbacks must remain nonblocking.
+
+Every admitted operation ends as follows (offline tests use gates, no sleeps):
+
+| Exit | Result ownership |
+|---|---|
+| Success | One `FullImage`; permit stays with it through handoff |
+| Codec/I/O error or panic | One typed error (I/O remains distinct from corrupt bytes); permit released before callback |
+| Deadline before start | Admission denies allocation; caller owns the timeout answer |
+| Retire/timeout during decode | No late callback; buffer and reservation held until worker exit |
+| Close/shutdown before completion | No callback; Closing retains reservation until worker/lease exits |
+
+Lane tests gate inside worker admission, completion and running decode, prove
+drop-before-release and every close boundary, exercise 1,000 refused replacements,
+and decode JPEG files with all eight EXIF orientations. Real WebP fixtures check
+conservative admission thresholds and the reservation at pixel admission; over-cap attempts
+must reach no pixel allocation. The public preflight test observes zero codec reads,
+and the growing-input gate checks the codec stage after format detection. They do not claim engine deadline,
+network, UI or real-service validation.

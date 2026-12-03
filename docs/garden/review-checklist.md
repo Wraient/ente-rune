@@ -191,3 +191,37 @@ line in the same PR that fixes it: the list only grows from real escapes.
     explicit notifications, not a delayed release. An ended consumer generation may
     discard replies only with documented startup reconciliation and tests on both
     sides of durable commit entry. *(#32)*
+
+54. **Preflight sizes are not live bounds.** Does an input-size check only inspect
+    metadata while a codec can read a growing file afterward? Bound actual reads
+    and seeks, detect overflow without silently truncating, and gate a test during
+    the real codec read. *(S4 full-image lane local review)*
+
+55. **Codec pixels are pixels.** Audit the exact codec version for simultaneous
+    full-image buffers, padded YUV, alpha extraction and animation canvases before
+    reserving output. Pin format-specific peaks with real files; preflight tests
+    must observe zero codec reads, and growth gates must fire after format
+    detection. *(#42 external review)*
+
+56. **Caller closures are failure boundaries.** Admission, delivery and wake
+    panics (including unused captures' destructors) must not kill a decode lane or
+    strand its permit. Dispose each unused foreign owner in its own boundary before
+    advertising capacity. If delivery retained
+    an image before panicking, keep that lease reserved until actual drop; test
+    the post-callback checkpoint as well as ordinary unwind cleanup. *(#42)*
+
+57. **Watchdogs are not terminal answers.** Retired/closed receivers must
+    disconnect, not merely time out. Signal a race checkpoint only after the
+    participant observes the intended contention/phase, not before its call.
+    *(#42 local follow-up review)*
+
+58. **Disconnect is not worker release.** If callback disposal disconnects a
+    receiver before releasing capacity, await the post-release wake before
+    asserting terminal lane state. Pin shutdown ordering with the real worker,
+    not the answer channel alone. *(#42 Linux CI race)*
+
+59. **One parser owns admission.** Derive codec reservations from its parsed
+    state, not a parallel scanner. Reject hidden frame chunks, share the exact
+    RIFF boundary, and use conservative API-visible bounds when codec details
+    are private. Pin decoys, mismatched canvas/frame sizes and upstream rejection
+    reasons independently; do not let another error satisfy a guard test. *(#42)*

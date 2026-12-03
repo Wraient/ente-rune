@@ -1,6 +1,6 @@
 [package]
 name = "ente-media"
-description = "Thumbnail decode on a bounded worker pool, and a byte-bounded LRU for decoded pixels."
+description = "Bounded thumbnail workers and a dedicated full-image decode lane."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,10 @@ publish.workspace = true
 
 [dependencies]
 image = { workspace = true, features = ["jpeg", "png", "webp"] }
+image-webp.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

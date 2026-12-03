@@ -39,3 +39,26 @@ This ledger records implemented behavior; an empty shell is not library parity.
 | Session storage event ordering | Implemented | Login and resume emit `AuthChanged(SignedIn)` before `SessionStorage` so a consumer entering its signed-in state can retain the backend. Offline runner and vault fixtures verify both paths; no real service used |
 | Passkey poll lifetime | Differs (headless contract) | At official rev `82415edd33928745d9b0ac1b2eccbe6755d7ee7d`, `web/packages/accounts/components/LoginComponents.tsx:119-134` awaits the check; `web/apps/photos/src/components/auth/PasskeyVerificationForm.tsx:52-57,120-125` disables navigation meanwhile. S3 preserves that policy but specifies a worker-owned 45-second deadline with atomic completion selection and retirement effects. Runner deadlines, cancellation and commit fencing are tracked in [#28](https://github.com/Wraient/ente-rune/issues/28); no real-service claim here |
 | Auth execution bounds | Differs (implemented headless slice) | Official rev `82415edd33928745d9b0ac1b2eccbe6755d7ee7d`, `web/packages/accounts/components/LoginComponents.tsx:119-134` awaits manual status; Rune adds absolute worker deadlines, atomic outcome arbitration and retirement fences. Vendored `LoginFlow::poll_passkey` now executes the check. Offline controlled-clock/commit-barrier tests verify durability races; recovery backend, tagged logout and app wiring remain pending under #28. See `docs/design/auth-execution.md` for the synchronous storage critical-section limit |
+
+## S4 full-image decode lane
+
+Native-size JPEG/PNG/WebP pixels and EXIF orientation are decoded off-thread;
+reference viewer remains `web/packages/gallery/components/viewer/data-source-core.ts`
+at `82415edd33928745d9b0ac1b2eccbe6755d7ee7d` (full-size content loading), alongside
+`download-progress.ts:4-16` for the later runner's phases. This slice supplies no
+screen or engine adapter. Intentional resource policy: one bounded full-image
+lane; a timed-out non-cancelable worker stays Wedged until it exits, with its
+bytes reserved. The Electron viewer has no matching bounded native decode lane.
+See `docs/design/viewer.md` and #31/#40 for limits and the process-restart caveat.
+
+S4 WebP resource accounting follows pinned `image-webp =0.2.4`'s own parsed
+state. Static admission rejects both flagged animation and any parsed ANMF frame,
+including hidden animation chunks with a clear VP8X flag. Opaque lossless reserves
+8N, opaque lossy 4N+Y, and every alpha image conservatively reserves 9N+Y; this
+intentionally refuses some raw/lossless-alpha images whose true peak could fit.
+VP8 dimensions are checked before its YUV allocation. Encoded snapshots and codec
+encoded partition copies sit outside that pixel budget (viewer design explains).
+The upstream simple-VP8L max-axis header bug reports 16,384 as zero; these valid
+images currently receive a typed malformed error. An upstream issue draft is in
+PR #42; no codec fork is carried. Existing Ente reference and revision above
+remain the native-resolution/EXIF parity evidence.

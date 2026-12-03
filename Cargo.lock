@@ -1436,6 +1436,8 @@ name = "ente-media"
 version = "0.1.0"
 dependencies = [
  "image",
+ "image-webp",
+ "tempfile",
 ]
 
 [[package]]
