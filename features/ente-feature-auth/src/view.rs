@@ -14,7 +14,9 @@
 
 use rune::{Key, KeyEvent, TextEdit};
 
-use crate::machine::{AuthEffect, AuthEvent, AuthState, EmailField, FormSnapshot, IdleResend, ResendPhase};
+use crate::machine::{
+    AuthEffect, AuthEvent, AuthState, EmailField, EmailValidity, FormSnapshot, IdleResend, ResendPhase,
+};
 use crate::secret::Secret;
 
 /// OTP length (`VerifyEmailForm.tsx:17`, `/^\d{6}$/`).
@@ -23,10 +25,10 @@ pub const CODE_LEN: usize = 6;
 /// Whether the code form shows its local incomplete hint. The machine stays on
 /// `EmailCode` for an incomplete submit (`docs/design/auth.md` §3.1, `+ inline
 /// "Required" hint`), so the view tracks the attempt: armed by a submit while the
-/// buffer holds fewer than six digits, cleared by any edit that completes it (which
-/// auto-submits and leaves the screen) or by emptying the buffer. Official formik
-/// behaves the same: `errors.code` is set on submit and revalidates on every change
-/// (`VerifyEmailForm.tsx:26-44`).
+/// buffer holds fewer than six digits, cleared by the next edit (which
+/// revalidates from scratch). Official formik behaves the same: `errors.code`
+/// is set on submit and cleared by the next `setFieldValue`
+/// (`VerifyEmailForm.tsx:26-57`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodeValidity {
     Unchecked,
@@ -42,7 +44,9 @@ pub enum CodeValidityEvent {
     Submitted { complete: bool },
 }
 
-/// Total transition for [`CodeValidity`].
+/// Total transition for [`CodeValidity`]: any edit resets to `Unchecked`
+/// (official formik clears the field error on the next `setFieldValue`,
+/// `VerifyEmailForm.tsx:26-57`); only an incomplete submit arms `Incomplete`.
 pub fn step_validity(hint: &mut CodeValidity, event: CodeValidityEvent) {
     match (*hint, event) {
         // reason: typing the first digits never hints; only a submit attempt arms it.
@@ -51,10 +55,9 @@ pub fn step_validity(hint: &mut CodeValidity, event: CodeValidityEvent) {
             *hint = CodeValidity::Incomplete;
         }
         (CodeValidity::Unchecked, CodeValidityEvent::Submitted { complete: true }) => {}
-        (CodeValidity::Incomplete, CodeValidityEvent::Edited { complete: false }) => {}
-        // reason: completing the buffer auto-submits and leaves the screen, so the
-        // hint resets instead of following the user onto `Busy`.
-        (CodeValidity::Incomplete, CodeValidityEvent::Edited { complete: true }) => {
+        // reason: the next keystroke, delete or paste revalidates from scratch,
+        // so a stale `Required` never survives an edit.
+        (CodeValidity::Incomplete, CodeValidityEvent::Edited { .. }) => {
             *hint = CodeValidity::Unchecked;
         }
         (CodeValidity::Incomplete, CodeValidityEvent::Submitted { complete: false }) => {}
@@ -104,6 +107,31 @@ impl LoginView {
 
     pub fn email_edit_mut(&mut self) -> &mut TextEdit {
         &mut self.email
+    }
+
+    /// Effective email validity for the screens. The `TextEdit` is the fresher
+    /// copy — Rune edits it in place with no post-edit hook — so a mismatch
+    /// with the machine text means an unsubmitted edit, which clears a stale
+    /// `Required` / `Enter a valid email` (official formik clears the field
+    /// error on the next `setFieldValue`). A submit resyncs both copies via
+    /// `EditEmail`, and snapshots only ever carry `Unchecked`, so the diff
+    /// only ever disarms a live stale validity — focusing the field without
+    /// typing changes nothing.
+    #[must_use]
+    pub fn email_validity(&self) -> EmailValidity {
+        let field = match &self.auth {
+            AuthState::Email(field) => Some(field),
+            AuthState::Busy { return_to, .. } | AuthState::Failed { return_to, .. } => match return_to.as_ref() {
+                FormSnapshot::Email(field) => Some(field),
+                _ => None,
+            },
+            _ => None,
+        };
+        match field {
+            Some(field) if self.email.text != field.text => EmailValidity::Unchecked,
+            Some(field) => field.validity,
+            None => EmailValidity::Unchecked,
+        }
     }
 
     #[must_use]
@@ -339,23 +367,24 @@ impl LoginView {
         self.hint = CodeValidity::Unchecked;
     }
 
-    /// Paste `text` into the OTP boxes from the first empty box while a code screen
-    /// shows (Rune routes paste to the tree root, which cannot see which box holds
-    /// focus, so a mid-code focus pastes at the end). A paste that completes the code
-    /// auto-submits (`VerifyEmailForm.tsx:47-57`). Returns the submit events plus the
-    /// OTP box to focus, if any.
+    /// Paste `text` into the OTP boxes while a code screen shows. The paste
+    /// replaces the buffer from box 0: Rune routes command-paste to the tree
+    /// root, which cannot see which box holds focus (`Tx` exposes no focus
+    /// query), so box 0 is the only focus-blind start that cannot append past
+    /// the end (`OTPField.tsx:150-169` writes from the focused box, truncated
+    /// to the remaining length). Non-digits are filtered (deliberate
+    /// difference: official rejects the whole paste when any character is not
+    /// a digit; filtering still accepts grouped `123 456` input). A paste
+    /// that completes the code auto-submits (`VerifyEmailForm.tsx:47-57`),
+    /// unless a resend is in flight (see [`Self::submit_code_chain`]).
+    /// Returns the submit events plus the OTP box to focus, if any.
     pub fn paste(&mut self, text: &str) -> (Vec<AuthEvent>, Option<usize>) {
         if !self.on_code_form() {
             return (Vec::new(), None);
         }
         let was_complete = self.is_six_digits();
-        let room = CODE_LEN.saturating_sub(self.code.expose().len());
-        if room == 0 {
-            return (Vec::new(), Some(CODE_LEN - 1));
-        }
         let mut next = String::with_capacity(CODE_LEN);
-        next.push_str(self.code.expose());
-        next.extend(text.chars().filter(char::is_ascii_digit).take(room));
+        next.extend(text.chars().filter(char::is_ascii_digit).take(CODE_LEN));
         self.code.set(next);
         self.note_edited();
         let focus = self.code_focus_box();
@@ -417,9 +446,20 @@ impl LoginView {
     }
 
     /// A code submit from the boxes or `Enter`: plain on `EmailCode`, chained after
-    /// `Retry` on `Failed`, and nothing anywhere else.
+    /// `Retry` on `Failed`, and nothing anywhere else — including while a resend
+    /// is in flight. A submit the machine would ignore must not be emitted:
+    /// it would consume the incomplete-to-complete edge without sending, so a
+    /// code completed during `Sending` waits for `Ready`, where one Verify
+    /// press submits it (`docs/design/auth.md` §1.1 mutual exclusion).
     fn submit_code_chain(&mut self) -> Vec<AuthEvent> {
         let events = match &self.auth {
+            // reason: submit and resend are mutually exclusive (`docs/design/auth.md`
+            // §1.1); the machine ignores `SubmitCode` during `Sending`, so the
+            // view emits nothing instead of a dead submit.
+            AuthState::EmailCode {
+                resend: ResendPhase::Sending { .. },
+                ..
+            } => Vec::new(),
             AuthState::EmailCode { .. } => vec![self.submit_code()],
             AuthState::Failed { error, return_to }
                 if error.retryable() && matches!(return_to.as_ref(), FormSnapshot::EmailCode { .. }) =>

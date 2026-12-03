@@ -50,7 +50,7 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
             .on_key_preview(esc_to_back(lens_mut));
     }
     let body: El = match v.auth() {
-        AuthState::Email(field) => email_screen(v, ap, lens_mut, field.validity, FormMode::Live),
+        AuthState::Email(_) => email_screen(v, ap, lens_mut, v.email_validity(), FormMode::Live),
         AuthState::EmailCode { email, resend, .. } => code_screen(v, ap, lens_mut, email, *resend, FormMode::Live),
         AuthState::Busy { return_to, .. } => busy_screen(v, ap, lens_mut, return_to),
         AuthState::Failed { error, return_to } => failed_screen(v, ap, lens_mut, error, return_to),
@@ -174,7 +174,7 @@ fn busy_screen<S: 'static>(
     return_to: &FormSnapshot,
 ) -> El {
     match return_to {
-        FormSnapshot::Email(field) => email_screen(v, ap, lens_mut, field.validity, FormMode::Busy),
+        FormSnapshot::Email(_) => email_screen(v, ap, lens_mut, v.email_validity(), FormMode::Busy),
         FormSnapshot::EmailCode { email, resend, .. } => {
             code_screen(v, ap, lens_mut, email, resend.to_phase(), FormMode::Busy)
         }
@@ -198,7 +198,7 @@ fn failed_screen<S: 'static>(
         message: error.message(),
     };
     match return_to {
-        FormSnapshot::Email(field) => email_screen(v, ap, lens_mut, field.validity, mode),
+        FormSnapshot::Email(_) => email_screen(v, ap, lens_mut, v.email_validity(), mode),
         FormSnapshot::EmailCode { email, resend, .. } => code_screen(v, ap, lens_mut, email, resend.to_phase(), mode),
         // reason: as above; a `Failed` over a future screen shows the placeholder.
         FormSnapshot::Password { .. }
@@ -490,7 +490,15 @@ fn email_field<S: 'static>(
     error: Option<&str>,
     busy: bool,
 ) -> El {
-    let stroke = if error.is_some() { ap.warning } else { ap.stroke };
+    let stroke = if busy {
+        // reason: a disabled field drops the inset ring (`TextField.tsx:218-222`
+        // `boxShadow: none`); the muted fill alone marks it non-interactive.
+        ap.field_disabled
+    } else if error.is_some() {
+        ap.warning
+    } else {
+        ap.stroke
+    };
     let ring = if error.is_some() { ap.warning } else { ap.primary };
     let mut input = text_input(v.email_edit(), atype::BODY)
         .key(EMAIL_KEY)
@@ -506,7 +514,14 @@ fn email_field<S: 'static>(
         .align_y(Align::Center)
         .radius(aspace::FIELD_RADIUS)
         .fill(if busy { ap.field_disabled } else { ap.field })
-        .color(if busy { ap.text_disabled } else { ap.text })
+        // reason: deliberate difference — official dims a disabled value to
+        // `text_disabled` (`TextField.tsx:244-248`), which is `#d6d6d6` on the
+        // `#dedede` fill in this theme (~1.06:1, illegible). The busy screen
+        // confirms the address just submitted, so it keeps a muted but legible
+        // value on the muted fill (official never dims this far anywhere its
+        // disabled content must stay readable — its OTP boxes keep
+        // full-strength text, `OTPField.tsx:235-264`).
+        .color(if busy { ap.text_muted } else { ap.text })
         .border(1.0, stroke)
         .focus_within_ring(1.0, -1.0, ring)
         .focusable(!busy);
@@ -641,10 +656,13 @@ fn code_boxes<S: 'static>(
     error: bool,
     busy: bool,
 ) -> El {
-    let digits: Vec<char> = v.code().expose().chars().collect();
+    // reason: the buffer only ever holds ASCII digits (every writer filters),
+    // so one byte is one digit; `get` yields `None` (empty box) instead of
+    // panicking on a non-boundary, with no `Vec` copy per rebuild.
+    let exposed = v.code().expose();
     let mut boxes = row().gap(aspace::OTP_GAP);
     for index in 0..CODE_LEN {
-        let digit = digits.get(index).map_or(String::new(), ToString::to_string);
+        let digit = exposed.get(index..index + 1).unwrap_or("");
         let stroke = if error { ap.warning } else { ap.stroke };
         let ring = if error { ap.warning } else { ap.primary };
         // reason: the 400 pt column gives 60 pt boxes, 71 pt tall at 44/52;

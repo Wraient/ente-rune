@@ -1,9 +1,9 @@
 //! Auth screen behaviour pins: footer links survive errors, incomplete submits
 //! show `Required`, pastes submit, and disabled links emit nothing. Each drives
-//! the production press/paste path through a headless runtime.
+//! the production press/paste/key path through a headless runtime.
 
 use super::*;
-use rune::Env;
+use rune::{Env, Key, KeyEvent};
 
 fn headless_scene_rt(scene: &str) -> rune::Runtime<State> {
     let env = Env {
@@ -106,5 +106,67 @@ fn cooldown_resend_press_does_nothing() {
             }
         ),
         "disabled resend must leave the cooldown alone"
+    );
+}
+
+/// Rendered texts of every element, for asserting hints appear and clear.
+/// Elements playing their exit transition are gone for lookups (`find`
+/// treats them as gone), so they are excluded too.
+fn texts(rt: &rune::Runtime<State>) -> Vec<String> {
+    rt.elements()
+        .into_iter()
+        .filter(|e| !e.exiting)
+        .filter_map(|e| e.text)
+        .collect()
+}
+
+fn press(rt: &mut rune::Runtime<State>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key}"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    rt.frame(3.0 / 60.0);
+}
+
+fn type_text(rt: &mut rune::Runtime<State>, field: &str, text: &str) {
+    // Focus the field with a click, then type through the production key path.
+    let (x, y) = rt.find(field).unwrap_or_else(|| panic!("{field}"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    for c in text.chars() {
+        rt.key(KeyEvent::from(Key::Text(c.to_string())));
+    }
+    rt.frame(3.0 / 60.0);
+    rt.frame(4.0 / 60.0);
+}
+
+#[test]
+fn empty_submit_then_typing_clears_required() {
+    // Submitting the empty email shows `Required`; typing a valid address
+    // through the production key path clears it without another submit.
+    let mut rt = headless_scene_rt("auth-email");
+    press(&mut rt, "auth-primary");
+    assert!(texts(&rt).iter().any(|t| t == "Required"), "{:?}", texts(&rt));
+    type_text(&mut rt, "auth-email", "user@example.com");
+    assert!(
+        !texts(&rt).iter().any(|t| t == "Required"),
+        "typing must clear Required: {:?}",
+        texts(&rt)
+    );
+}
+
+#[test]
+fn incomplete_submit_then_digit_clears_required() {
+    // Submitting the empty code shows `Required`; typing one digit through
+    // the production key path clears it without submitting.
+    let mut rt = headless_scene_rt("auth-code");
+    press(&mut rt, "auth-primary");
+    assert!(texts(&rt).iter().any(|t| t == "Required"), "{:?}", texts(&rt));
+    type_text(&mut rt, "auth-code-0", "1");
+    assert!(
+        !texts(&rt).iter().any(|t| t == "Required"),
+        "typing must clear Required: {:?}",
+        texts(&rt)
     );
 }
