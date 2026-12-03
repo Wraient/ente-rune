@@ -10,13 +10,16 @@ rebut a finding with evidence, so the next push doesn't get the same finding aga
 A local CodeRabbit review suggested representing fence post-save bookkeeping completion as an
 explicit state enum with a transition function instead of the `post_save_done` flag beside
 `Committed`/`Published`. Rebutted with evidence: the flag has one meaning (bookkeeping can no
-longer write) and mirrors the existing `settled` Notify; folding it into the `ExecutionState`
-matrix would multiply the 42-pair totality for no new transition (no event changes state on
-bookkeeping completion). The "only a `SignedIn` take may wait" invariant is enforced at the single
-call site (`Runner::sign_out`), documented on `Fence::wait_post_save`, and pinned by tests: every
-other answer path never waits, and the gated-logout, panic-logout and
-`logout_supersedes_committed_unpublished_login` tests cover the wait, unwind-signal and no-wait
-orderings. No change made.
+longer write). The `MarkPostSaveDone` guard's destructor is itself the completion signal: it runs
+when bookkeeping returns and also while a panic unwinds, so a waiting logout is never parked on a
+dead worker. Folding the flag into the `ExecutionState` matrix would multiply the 42-pair totality
+for no new transition (no event changes state on bookkeeping completion). The "only a `SignedIn`
+take may wait" rule is enforced by the single caller (`Runner::sign_out`, after `take` returned
+`Answer::SignedIn`) and documented on `Fence::wait_post_save`; no test pins that every other answer
+path never waits. `logout_waits_for_post_save_then_clears_owner_and_cache` and
+`logout_after_panicking_post_save_still_cleans_up` cover the wait and the unwind signal;
+`logout_supersedes_committed_unpublished_login_and_preserves_answers` takes a committed answer after
+bookkeeping finished. No change made.
 
 ## `LoginView::new` keeps empty buffers by contract (#44)
 

@@ -619,6 +619,36 @@ async fn logout_after_panicking_post_save_still_cleans_up() -> Result<()> {
 }
 
 #[tokio::test]
+async fn post_save_panic_still_records_the_replica_owner() -> Result<()> {
+    // Sibling of `logout_after_panicking_post_save_still_cleans_up` without the
+    // logout: the hook panics after `Committed` but before `after_save` writes
+    // the owner, so `auth_finished` must claim the replica before publishing
+    // `SignedIn`, or every cache write fails until the next start.
+    let dir = tempfile::tempdir()?;
+    let mut runner = fixture(dir.path())?;
+    let gate = Arc::new(Gate::default());
+    let hook_gate = gate.clone();
+    let barrier = Arc::new(Barrier {
+        post_save_hook: Some(Arc::new(move || {
+            hook_gate.entered.notify_one();
+            panic!("fixture post-save panic");
+        })),
+        ..Barrier::default()
+    });
+    start(&mut runner, FakeClock::new(), barrier, async {
+        Ok(Output::Commit(Box::new(dummy_account(9))))
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("worker reached post-save before panicking");
+    tokio::time::timeout(Duration::from_secs(5), finish(&mut runner)).await?;
+    // Literal: the fixture endpoint is `ORIGIN` in `runner_tests.rs`.
+    assert_eq!(lock(&runner.store).owner()?.as_deref(), Some("https://test.invalid#9"));
+    assert!(runner.cache_of(9)?.is_dir());
+    Ok(())
+}
+
+#[tokio::test]
 async fn post_save_cache_error_with_panicking_waker_still_commits_signed_in() -> Result<()> {
     // Drives the real `AuthEnv::save` and post-save bookkeeping through the
     // supervisor: the cache directory becomes a file after the vault save, so
@@ -708,6 +738,9 @@ async fn post_save_panic_after_real_commit_still_signs_in() -> Result<()> {
     );
     assert_eq!(runner.vault.load()?.unwrap().user_id, 9);
     assert!(runner.auth_job.is_none());
+    // The panicking worker never wrote the owner or the cache dir; publication
+    // must still leave the session usable.
+    assert!(runner.cache_of(9)?.is_dir());
     Ok(())
 }
 

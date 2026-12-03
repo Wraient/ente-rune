@@ -452,6 +452,19 @@ impl Runner {
             Answer::SignedIn(client, storage) => {
                 let user_id = client.user_id;
                 self.flow = FlowState::Empty;
+                // `after_save` normally records the owner and enters the owner cache, but a
+                // panic or error there leaves the replica ownerless while the credential is
+                // already durable. Claim it again here, before sync starts: the call is
+                // idempotent (a matching owner only re-enters its cache), and the replica was
+                // cleared before the vault save, so no other owner's data can survive it.
+                // On failure still publish `SignedIn`: the credential is saved, the cache
+                // writes miss exactly as they would without the claim, and the next start
+                // wipes the ownerless replica (as it already does) and resyncs. Refusing
+                // would strand a durable credential behind a restart instead.
+                let owner = replica_owner(&self.config.endpoint, user_id);
+                if let Err(e) = claim_replica(&self.store, &self.config.cache_dir, &owner) {
+                    self.events.error(Operation::RecordReplicaOwner, e);
+                }
                 self.apply(EngineEvent::SignedIn(client)).await;
                 self.events.push(Event::AuthResult {
                     ticket,
