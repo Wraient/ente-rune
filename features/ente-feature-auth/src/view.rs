@@ -407,7 +407,15 @@ impl LoginView {
     /// stays in the returned list so a secret-consuming send earlier in the same list
     /// reads the buffers before the shell clears them.
     pub fn dispatch(&mut self, event: AuthEvent) -> Vec<AuthEffect> {
-        let restart = matches!(event, AuthEvent::Restart);
+        // reason: the editor follows the machine only across a reset to an
+        // empty email from another state (`Back`/`Restart` out of `Failed`):
+        // while staying on `Email` the view is the fresher copy (the user may
+        // have typed since the last submit), so the `TextEdit` wins there and
+        // the next submit's `EditEmail` syncs the machine. Without the reset,
+        // a `Back` from a restart-only failure would leave the abandoned
+        // address visible while the machine holds an empty email, and the
+        // next Login would resubmit the discarded address.
+        let reset = matches!(event, AuthEvent::Restart) || !matches!(&self.auth, AuthState::Email(_));
         let effects = crate::step::step(&mut self.auth, event);
         let mut pending = Vec::with_capacity(effects.len());
         for effect in effects {
@@ -416,11 +424,7 @@ impl LoginView {
                 other => pending.push(other),
             }
         }
-        // `Restart` lands on a fresh empty email while the `TextEdit` still holds
-        // the abandoned address; the field follows the machine. Everywhere else the
-        // view is the fresher copy (the user may have typed while `Failed`), so the
-        // `TextEdit` wins and the next submit's `EditEmail` syncs the machine.
-        if restart && matches!(&self.auth, AuthState::Email(field) if field.text.is_empty()) {
+        if reset && matches!(&self.auth, AuthState::Email(field) if field.text.is_empty()) {
             self.email.replace_text(String::new());
         }
         pending

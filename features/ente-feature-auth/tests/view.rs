@@ -144,6 +144,45 @@ fn invalid_submit_then_typing_clears_the_error() {
 }
 
 #[test]
+fn back_from_a_restart_only_failure_clears_the_abandoned_address() {
+    // `Back` from a non-retryable failure resets the machine to an empty
+    // email; the editor must follow it there, or the next Login would
+    // resubmit the abandoned visible address the machine discarded (the
+    // editor is the single source of truth only while staying on `Email`).
+    let mut view = failed_over(
+        FormSnapshot::Email(EmailField::empty()),
+        ente_feature_auth::AuthError::new(ente_feature_auth::AuthErrorKind::SessionExpired),
+    );
+    view.email_edit_mut().replace_text("user@example.com");
+    let _ = view.dispatch_all(vec![view.back_event()]);
+    assert!(
+        matches!(view.auth(), AuthState::Email(field) if field.text.is_empty()),
+        "{:?}",
+        view.auth()
+    );
+    assert!(
+        view.email_edit().text.is_empty(),
+        "editor must follow the machine reset, got {:?}",
+        view.email_edit().text
+    );
+    // The following Login submits the (empty) editor, arming `Required`
+    // instead of logging in with the discarded address.
+    let events = view.primary_events();
+    let effects = view.dispatch_all(events);
+    assert!(
+        matches!(view.auth(), AuthState::Email(field) if field.validity == ente_feature_auth::EmailValidity::Empty),
+        "{:?}",
+        view.auth()
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, AuthEffect::SendLoginStart { .. })),
+        "{effects:?}"
+    );
+}
+
+#[test]
 fn typing_the_sixth_digit_auto_submits_the_code() {
     let mut view = code_view(ResendPhase::Ready);
     for (index, numeral) in (0..6).zip(['1', '2', '3', '4', '5', '6']) {
