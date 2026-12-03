@@ -44,7 +44,8 @@ fn stale_thumbnail_queued_before_newer_generation_is_not_drained() {
 fn undrained_overload_notices_stay_bounded_and_say_when_they_overflowed() {
     let events = test_events();
     let overloaded = |generation, ids: Vec<i64>| {
-        // Each batch covers its own tokens; the merge keeps the highest seen.
+        // Each batch covers its own tokens; the merge extends the range only for
+        // truncated batches and tokens the merge cap itself drops.
         let watermark = ids.iter().map(|&id| id as u64).max().unwrap_or(0);
         Event::ThumbnailsOverloaded {
             generation,
