@@ -212,9 +212,10 @@ fn zoom_toggle_pan_and_reclamp() {
 
 #[test]
 fn zoom_limit_is_four_times_fit_and_epsilon_is_exact() {
-    // A wide panorama in a short viewport: fit ~= 4e-5. A fixed 1e-4 tolerance would
+    // A tall still in a short viewport: fit ~= 3e-5, at the 8192 render-axis
+    // ceiling so the axis gate lets it through. A fixed 1e-4 tolerance would
     // swallow the whole preset; the exact comparison keeps it.
-    let all = vec![big_item(0, 1000, 24000)];
+    let all = vec![big_item(0, 1000, 8192)];
     let (mut state, fx) = open_of(all, 0);
     let attempt = fetch_attempt(&fx, 0);
     let fx = step(
@@ -233,7 +234,7 @@ fn zoom_limit_is_four_times_fit_and_epsilon_is_exact() {
         ViewerEvent::Decoded {
             file_id: 0,
             attempt: decode,
-            result: Ok(fixture_image(1000, 24000)),
+            result: Ok(fixture_image(1000, 8192)),
         },
     );
     assert!(fx.iter().any(|e| matches!(e, ViewerEffect::PaintFull { .. })));
@@ -241,7 +242,7 @@ fn zoom_limit_is_four_times_fit_and_epsilon_is_exact() {
         &mut state,
         0.0,
         ViewerEvent::Resized {
-            viewport: Viewport::new(1000.0, 71.0),
+            viewport: Viewport::new(1000.0, 70.25),
         },
     );
     let _ = fx;

@@ -36,6 +36,12 @@ pub(crate) fn handle_slot_event(
     let Some(pos) = open.slots.iter().position(|s| s.file_id == file_id) else {
         return;
     };
+    // Attempts the coming decode consumed: the transition below drops the
+    // Decoding state, so a terminal render-capability refusal records them here.
+    let pre_retries = match (&open.slots[pos].state, &event) {
+        (SlotState::Decoding { retries, .. }, SlotEvent::Decoded { .. }) => Some(*retries),
+        _ => None,
+    };
     let outcome = step_slot(&mut open.slots[pos], now, &mut open.next_attempt, event);
     match outcome {
         SlotStep::NoChange => {}
@@ -91,7 +97,23 @@ pub(crate) fn handle_slot_event(
             }
         }
         SlotStep::DecodedReady { image } => {
-            settle_ready(open, file_id, image, fx);
+            // Rune's atlas never places a side past the GPU's texture limit
+            // (`rune::image::pixels::max_side`, 8192 before first paint): the
+            // decode is valid but unpaintable, so fail terminally instead of
+            // publishing a Ready slide with no pixels. No PaintFull; the grid
+            // thumbnail stays behind the message.
+            let limit = rune::image::pixels::max_side();
+            if image.width > limit || image.height > limit {
+                if let Some(slot) = open.slots.iter_mut().find(|s| s.file_id == file_id) {
+                    slot.state = SlotState::Failed {
+                        message: "image exceeds the render size limit".into(),
+                        disposition: FailureDisposition::Permanent,
+                        retries: pre_retries.map_or(0, |r| r + 1),
+                    };
+                }
+            } else {
+                settle_ready(open, file_id, image, fx);
+            }
             reconcile_and_admit(open, now, fx);
             if file_id == open.current_item().id {
                 fx.push(ViewerEffect::Rebuild);
