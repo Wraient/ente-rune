@@ -3,7 +3,7 @@
 use crate::{
     lock, media,
     session::Client,
-    viewer_execution::{FetchProgress, FetchedFile, ViewerFailure},
+    viewer_execution::{FetchProgress, FetchedFile, PlaintextReservation, ViewerFailure},
 };
 use ente_core::{
     b64,
@@ -30,6 +30,7 @@ pub(crate) async fn fetch(
     ticket: crate::ViewerTicket,
     progress: watch::Sender<FetchProgress>,
     limit: u64,
+    reservation: Option<PlaintextReservation>,
 ) -> Result<FetchedFile, ViewerFailure> {
     fn error(_: impl std::fmt::Display) -> ViewerFailure {
         ViewerFailure::Transient
@@ -54,7 +55,9 @@ pub(crate) async fn fetch(
         options.mode(0o600);
     }
     let output = options.open(&path).map_err(error)?;
-    lease = match FetchedFile::new(&path) {
+    // Admission's reserved slot becomes the live lease in one registry step; a
+    // failed install drops the reservation, which releases the slot.
+    lease = match FetchedFile::install(&path, reservation) {
         Ok(lease) => lease,
         Err(_) => {
             // With no lease there is no drop path that owns this file: remove

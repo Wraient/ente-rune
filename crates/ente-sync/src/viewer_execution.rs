@@ -36,6 +36,30 @@ pub enum ViewerAnswer {
 pub struct FetchedFile(Arc<FileLease>);
 #[derive(Debug)]
 struct FileLease(PathBuf);
+/// One admitted fetch's claim on a `.viewer` slot. The reservation lives in the
+/// same registry as the leases, so check-and-reserve is one atomic step under
+/// that lock. The fetch's blocking closure owns it until a [`FetchedFile`]
+/// replaces it under the same lock, or until it drops (including panic/unwind)
+/// without a file.
+pub struct PlaintextReservation {
+    armed: bool,
+}
+impl PlaintextReservation {
+    fn disarm(&mut self, leases: &mut Leases) {
+        if self.armed {
+            self.armed = false;
+            leases.reserved -= 1;
+        }
+    }
+}
+impl Drop for PlaintextReservation {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut leases = lock(&LEASES);
+            self.disarm(&mut leases);
+        }
+    }
+}
 #[derive(Default)]
 struct Leases {
     /// Paths with a live `FetchedFile`. Only these protect a file from a sweep.
@@ -44,6 +68,10 @@ struct Leases {
     /// worker. A queued deletion is not a confirmed deletion, so it never
     /// protects a file; a sweep may reclaim it first.
     pending: std::collections::HashSet<PathBuf>,
+    /// Admitted fetches that have not installed a lease or exited without a
+    /// file yet. A retired job keeps its reservation while its blocking
+    /// closure can still create the file.
+    reserved: usize,
 }
 static LEASES: std::sync::LazyLock<Mutex<Leases>> = std::sync::LazyLock::new(|| Mutex::new(Leases::default()));
 enum CleanupJob {
@@ -65,7 +93,16 @@ pub(crate) fn start_cleanup() -> std::io::Result<()> {
                 for job in rx {
                     match job {
                         CleanupJob::Remove(path) => {
-                            let _ = std::fs::remove_file(&path);
+                            match std::fs::remove_file(&path) {
+                                Ok(()) => {}
+                                // Already gone: the path may leave the charged set.
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                                // Unknown outcome (permission, I/O): the file may
+                                // still exist. Keep its pending entry charged
+                                // against the plaintext bound; the startup sweep
+                                // reconciles it.
+                                Err(_) => continue,
+                            }
                             lock(&LEASES).pending.remove(&path);
                         }
                         #[cfg(test)]
@@ -86,10 +123,23 @@ pub(crate) fn start_cleanup() -> std::io::Result<()> {
     }
     Ok(())
 }
-/// Total `.viewer` plaintext: live leases plus queued deletions.
+/// Total `.viewer` plaintext: live leases, queued deletions and fetch
+/// reservations that have not installed their file yet.
+#[cfg(test)]
 pub(crate) fn plaintext_files() -> usize {
     let leases = lock(&LEASES);
-    leases.live.len() + leases.pending.len()
+    leases.live.len() + leases.pending.len() + leases.reserved
+}
+/// Reserves one fetch's plaintext slot. The check and the reservation are one
+/// step under the registry lock, so two concurrent admissions cannot both pass
+/// a bound either will later fill.
+pub(crate) fn reserve_plaintext(bound: usize) -> Option<PlaintextReservation> {
+    let mut leases = lock(&LEASES);
+    if leases.live.len() + leases.pending.len() + leases.reserved >= bound {
+        return None;
+    }
+    leases.reserved += 1;
+    Some(PlaintextReservation { armed: true })
 }
 /// Test-only barrier: every removal queued before this call has been processed.
 /// Both the enqueue and the wait are bounded so a stuck worker fails the test
@@ -126,23 +176,48 @@ pub(crate) fn leased(path: &Path) -> bool {
 }
 impl Drop for FileLease {
     fn drop(&mut self) {
-        lock(&LEASES).live.remove(&self.0);
-        if let Some(cleanup) = CLEANUP.get() {
-            lock(&LEASES).pending.insert(self.0.clone());
-            if cleanup.try_send(CleanupJob::Remove(self.0.clone())).is_err() {
-                // Saturation/failure leaves a startup-sweepable orphan, never
-                // blocks the decoder or the submitting UI/runtime thread.
-                lock(&LEASES).pending.remove(&self.0);
+        // Move live -> pending under one lock, so the file is continuously
+        // counted while it still exists; release the lock before enqueueing so
+        // the cleanup worker and admission never contend on a send. A queued
+        // deletion stays reclaimable by the startup sweep.
+        let cleanup = CLEANUP.get();
+        {
+            let mut leases = lock(&LEASES);
+            leases.live.remove(&self.0);
+            if cleanup.is_some() {
+                leases.pending.insert(self.0.clone());
             }
+        }
+        if let Some(cleanup) = cleanup {
+            // A full queue leaves the orphan charged for this process; the
+            // startup sweep reclaims it. Enqueue never blocks and never does
+            // filesystem I/O on the submitting thread.
+            let _ = cleanup.try_send(CleanupJob::Remove(self.0.clone()));
         }
     }
 }
 impl FetchedFile {
-    pub(crate) fn new(path: &Path) -> std::io::Result<Self> {
+    /// Registers an existing file as a live lease. An admitted fetch's
+    /// reservation becomes this live lease in one registry step, so the slot is
+    /// never counted twice; a direct test without one only adds the live entry.
+    pub(crate) fn install(path: &Path, reservation: Option<PlaintextReservation>) -> std::io::Result<Self> {
         let path = path.canonicalize()?;
         let lease = Arc::new(FileLease(path.clone()));
-        lock(&LEASES).live.insert(path);
+        let mut reservation = reservation;
+        {
+            let mut leases = lock(&LEASES);
+            leases.live.insert(path);
+            if let Some(reservation) = reservation.as_mut() {
+                reservation.disarm(&mut leases);
+            }
+        }
+        // Disarmed above; dropping it here never touches the counter again.
+        drop(reservation);
         Ok(Self(lease))
+    }
+    #[cfg(test)]
+    pub(crate) fn new(path: &Path) -> std::io::Result<Self> {
+        Self::install(path, None)
     }
     pub fn path(&self) -> &Path {
         &self.0.0

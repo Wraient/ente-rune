@@ -20,7 +20,10 @@ impl FakeClock {
         Arc::new(Self(watch::channel(Instant::now()).0))
     }
     fn advance(&self) {
-        self.0.send_modify(|now| *now += Duration::from_secs(10));
+        self.advance_by(Duration::from_secs(10));
+    }
+    fn advance_by(&self, by: Duration) {
+        self.0.send_modify(|now| *now += by);
     }
 }
 impl Clock for FakeClock {
@@ -40,17 +43,26 @@ impl Clock for FakeClock {
 }
 struct FakeFetch {
     entered: Notify,
+    /// Held until the test releases it, so progress can arrive at a chosen
+    /// point on the fake clock. `Harness::fake` pre-arms it.
+    progress: Notify,
     release: Notify,
     result: u8,
     path: PathBuf,
     calls: AtomicUsize,
 }
 impl FetchBackend for Arc<FakeFetch> {
-    fn fetch(&self, _: Arc<Fence>, progress: watch::Sender<FetchProgress>) -> FetchFuture {
+    fn fetch(
+        &self,
+        _: Arc<Fence>,
+        progress: watch::Sender<FetchProgress>,
+        _: Option<PlaintextReservation>,
+    ) -> FetchFuture {
         let this = self.clone();
         Box::pin(async move {
             this.calls.fetch_add(1, Ordering::SeqCst);
             this.entered.notify_one();
+            this.progress.notified().await;
             progress.send_replace(FetchProgress::Downloading {
                 loaded: 7,
                 total: Some(9),
@@ -84,7 +96,7 @@ struct PublishCheckFetch {
     store: Arc<Mutex<ente_store::Store>>,
 }
 impl FetchBackend for Arc<PublishCheckFetch> {
-    fn fetch(&self, _: Arc<Fence>, _: watch::Sender<FetchProgress>) -> FetchFuture {
+    fn fetch(&self, _: Arc<Fence>, _: watch::Sender<FetchProgress>, _: Option<PlaintextReservation>) -> FetchFuture {
         let file = self.file.clone();
         let store = self.store.clone();
         Box::pin(async move {
@@ -157,8 +169,14 @@ impl Harness {
         self.runner.execute(command, None, 1);
     }
     fn fake(&self, result: u8) -> Arc<FakeFetch> {
+        let fake = self.fake_holding_progress(result);
+        fake.progress.notify_one();
+        fake
+    }
+    fn fake_holding_progress(&self, result: u8) -> Arc<FakeFetch> {
         Arc::new(FakeFetch {
             entered: Notify::new(),
+            progress: Notify::new(),
             release: Notify::new(),
             result,
             path: self.dir.path().join("file.viewer"),
@@ -170,6 +188,7 @@ impl Harness {
             ViewerCommand::Fetch {
                 ticket: self.ticket(attempt),
                 deadline: self.deadline(),
+                reservation: None,
             },
             Some(Arc::new(fake)),
             1,
@@ -220,33 +239,6 @@ impl Harness {
             }
         }
     }
-}
-
-#[tokio::test]
-async fn hung_fetch_progress_does_not_extend_absolute_deadline_and_silence() {
-    let mut h = Harness::new();
-    let fake = h.fake(0);
-    h.fetch(1, fake.clone());
-    tokio::time::timeout(Duration::from_secs(10), fake.entered.notified())
-        .await
-        .expect("fetch never entered");
-    h.clock.advance();
-    assert!(matches!(
-        h.reply().await.take(),
-        Some(ViewerAnswer::Failed(ViewerFailure::Deadline))
-    ));
-    fake.release.notify_one();
-    h.settled().await;
-    for _ in 0..1000 {
-        h.runner.fetch.as_ref().unwrap().fence.expire();
-        h.command(ViewerCommand::CancelWake { timer: 88 });
-    }
-    assert!(
-        !lock(&h.runner.events.queue)
-            .iter()
-            .any(|e| matches!(e, Event::Viewer(_)))
-    );
-    assert!(matches!(*lock(&h.runner.timer), TimerState::Idle));
 }
 
 #[tokio::test]
@@ -528,7 +520,7 @@ fn blocking_fetch_admission_rechecks_absolute_clock() {
         };
         let fence = h.runner.fence(h.ticket(1), h.deadline());
         let (progress, _) = watch::channel(FetchProgress::Preparing);
-        let mut operation = backend.fetch(fence, progress);
+        let mut operation = backend.fetch(fence, progress, None);
         // Poll production future to the blocking JoinHandle wait, while the
         // sole worker is occupied; this is a queue checkpoint, not a sleep.
         assert!(futures_util::poll!(&mut operation).is_pending());
@@ -599,16 +591,11 @@ fn detached_decode_lease_survives_runtime_restart_and_startup_sweep() {
     release.send(()).unwrap();
     exited.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(lane.state(), LaneState::Ready);
-    // Cleanup is asynchronous and independent of either runtime. A watchdog
-    // bounds the probe; no delay orders the worker or file-handle release.
-    let end = std::time::Instant::now() + Duration::from_secs(10);
-    while path.exists() || crate::viewer_execution::leased(&path) {
-        assert!(
-            std::time::Instant::now() < end,
-            "plaintext cleanup did not run after runtime exit"
-        );
-        std::thread::yield_now();
-    }
+    // The lane's wake after answer disposal proves the retained lease is gone.
+    // The checkpoint then processes every removal queued before it, with no
+    // wall-clock polling.
+    crate::viewer_execution::cleanup_checkpoint().unwrap();
+    assert!(!path.exists(), "plaintext cleanup did not run after runtime exit");
     assert!(!crate::viewer_execution::leased(&path));
 }
 
@@ -756,6 +743,7 @@ async fn publication_rechecks_visibility_after_backend_returns() {
         ViewerCommand::Fetch {
             ticket: h.ticket(1),
             deadline: h.deadline(),
+            reservation: None,
         },
         Some(Arc::new(fake)),
         1,

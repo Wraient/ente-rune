@@ -1,5 +1,6 @@
 //! Headless effect runner on the existing engine runtime. The feature adapter
 //! maps these types to ViewerEffect/ViewerEvent; this tier never imports Rune.
+pub use crate::viewer_execution::PlaintextReservation;
 use crate::{Clock, Event, Events, lock, session::Client, viewer_execution::Fence};
 use crate::{FetchProgress, FetchedFile, ViewerAnswer, ViewerFailure, ViewerTicket};
 use ente_media::full::{FullBusy, FullDecodeLane, FullSource};
@@ -24,6 +25,9 @@ pub enum ViewerCommand {
     Fetch {
         ticket: ViewerTicket,
         deadline: Instant,
+        /// Admission's owned plaintext slot, installed as the live lease or
+        /// released when this fetch exits without a file (`Engine::send` sets it).
+        reservation: Option<PlaintextReservation>,
     },
     CancelFetch {
         attempt: u64,
@@ -46,12 +50,18 @@ pub enum ViewerCommand {
 }
 type FetchFuture = Pin<Box<dyn Future<Output = Result<FetchedFile, ViewerFailure>> + Send>>;
 pub(crate) trait FetchBackend: Send + Sync {
-    fn fetch(&self, fence: Arc<Fence>, progress: watch::Sender<FetchProgress>) -> FetchFuture;
+    fn fetch(
+        &self,
+        fence: Arc<Fence>,
+        progress: watch::Sender<FetchProgress>,
+        reservation: Option<PlaintextReservation>,
+    ) -> FetchFuture;
     /// Publish-point replica check. Fakes bypass the store and stay visible;
-    /// the real backend re-reads the replica so a file hidden after the
-    /// blocking fetch returned is rejected instead of published. Store errors
-    /// stay retryable. Runs on the engine thread like the legacy publish
-    /// paths, with no await between the check and publication.
+    /// the real backend re-reads the replica, so a hide committed before this
+    /// check is rejected instead of published. A hide committing between the
+    /// check and completion can still publish, the legacy publish paths' window.
+    /// Store errors stay retryable. Runs on the engine thread like those paths,
+    /// with no await between the check and publication.
     fn visible(&self, _file_id: i64) -> Result<bool, ViewerFailure> {
         Ok(true)
     }
@@ -70,7 +80,12 @@ impl FetchBackend for Backend {
             .is_visible(file_id)
             .map_err(|_| ViewerFailure::Transient)
     }
-    fn fetch(&self, fence: Arc<Fence>, progress: watch::Sender<FetchProgress>) -> FetchFuture {
+    fn fetch(
+        &self,
+        fence: Arc<Fence>,
+        progress: watch::Sender<FetchProgress>,
+        reservation: Option<PlaintextReservation>,
+    ) -> FetchFuture {
         let (session, store, cache, owner) = (
             self.session.clone(),
             self.store.clone(),
@@ -95,6 +110,9 @@ impl FetchBackend for Backend {
             let fence_for_queue = fence.fetch_queued.clone();
             let task = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
+                // The reservation stays owned by this closure: a retired
+                // supervisor aborts its future, not this started blocking work,
+                // so a file it is about to create remains charged to the bound.
                 if !fence.begin() {
                     return Err(ViewerFailure::Deadline);
                 }
@@ -105,7 +123,7 @@ impl FetchBackend for Backend {
                     tokio::select! {
                         biased;
                         _ = cancelled => Err(ViewerFailure::Transient),
-                        result = crate::viewer_fetch::fetch(session, store, cache, fence.ticket, progress, limit) => result,
+                        result = crate::viewer_fetch::fetch(session, store, cache, fence.ticket, progress, limit, reservation) => result,
                     }
                 })
             });
@@ -341,7 +359,11 @@ impl ViewerRunner {
     }
     fn execute(&mut self, command: ViewerCommand, backend: Option<Arc<dyn FetchBackend>>, generation: u64) {
         match command {
-            ViewerCommand::Fetch { ticket, deadline } => {
+            ViewerCommand::Fetch {
+                ticket,
+                deadline,
+                reservation,
+            } => {
                 let fence = self.fence(ticket, deadline);
                 if ticket.generation != generation
                     || !admission_step(&mut self.admission, AdmissionEvent::Fetch(ticket))
@@ -381,7 +403,13 @@ impl ViewerRunner {
                     ticket,
                     progress: FetchProgress::Preparing,
                 });
-                let task = tokio::spawn(fetch(fence.clone(), backend, self.clock.clone(), self.events.clone()));
+                let task = tokio::spawn(fetch(
+                    fence.clone(),
+                    backend,
+                    self.clock.clone(),
+                    self.events.clone(),
+                    reservation,
+                ));
                 self.fetch = Some(Job { fence, task });
             }
             ViewerCommand::CancelFetch { attempt } => {
@@ -521,7 +549,13 @@ async fn sleep_to(clock: &Arc<dyn Clock>, deadline: Instant) {
     }
 }
 
-async fn fetch(fence: Arc<Fence>, backend: Option<Arc<dyn FetchBackend>>, clock: Arc<dyn Clock>, events: Events) {
+async fn fetch(
+    fence: Arc<Fence>,
+    backend: Option<Arc<dyn FetchBackend>>,
+    clock: Arc<dyn Clock>,
+    events: Events,
+    reservation: Option<PlaintextReservation>,
+) {
     if !fence.begin() {
         return;
     }
@@ -530,7 +564,8 @@ async fn fetch(fence: Arc<Fence>, backend: Option<Arc<dyn FetchBackend>>, clock:
         return;
     };
     let (progress, mut changed) = watch::channel(FetchProgress::Preparing);
-    let result = std::panic::AssertUnwindSafe(async { backend.fetch(fence.clone(), progress).await }).catch_unwind();
+    let result = std::panic::AssertUnwindSafe(async { backend.fetch(fence.clone(), progress, reservation).await })
+        .catch_unwind();
     let result = std::pin::pin!(result);
     let deadline = sleep_to(&clock, fence.deadline);
     let mut deadline = std::pin::pin!(deadline);
@@ -547,9 +582,11 @@ async fn fetch(fence: Arc<Fence>, backend: Option<Arc<dyn FetchBackend>>, clock:
                 }
                 // Publish-point recheck on the engine thread, mirroring the
                 // legacy thumbnail/full publish paths: sync hid or removed the
-                // file after the blocking fetch returned. The guard drops
-                // inside `visible`; no await separates the check from the
-                // completion below, so no replica update can interleave.
+                // file after the blocking fetch returned. The store lock drops
+                // inside `visible`, so this refuses a hide committed before the
+                // query. No await separates the check from completion, but a
+                // concurrent replica write between the query and `complete` can
+                // still publish, the same window as the legacy publish paths.
                 let answer = match result {
                     Ok(Ok(file)) => match backend.visible(fence.ticket.file_id) {
                         Ok(true) => ViewerAnswer::Fetched(file),

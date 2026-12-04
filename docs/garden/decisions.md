@@ -259,10 +259,11 @@ runs first. Degrading viewer work while serving everything else needs the sweep
 moved after resume and split per file class, which changes logout and
 multi-profile guarantees; that is new scope, not a review-round fix.
 
-Size budget 1471 vs 1000 (round 5 final; +1414/−57 counted lines): a
+Size budget 1574 vs 1000 (round 6 final; +1517/−57 counted lines): a
 fetch | decode+wake seam exists (about 900 / 400 lines), declined at round 5
-for review cost, the code being reviewed and stable. `guardrails.sh` passes
-with a warning; the number is also stated in the PR body.
+for review cost, the code being reviewed and stable. The round-6 reservation
+adds about 100 counted lines without a new capability seam. `guardrails.sh`
+passes with a warning; the number is also stated in the PR body.
 
 One-worker fetch-limit doc (local minor): already at
 `viewer-runner.md:137-143` ("One runner-owned fetch permit ... cannot grow
@@ -280,12 +281,38 @@ operation is the supported scope until it lands.
 
 The lease registry separates `live` leases from `pending` deletions: only a live `FetchedFile`
 protects a `.viewer` from the startup sweep, so a deletion queued with (or failing in) the cleanup
-worker cannot leave an orphan that this startup skips. Pinned by
+worker cannot leave an orphan that this startup skips. A deletion that fails with anything other
+than NotFound keeps its pending entry, so the remaining file stays charged against the plaintext
+bound until the startup sweep reclaims it; a saturated cleanup queue likewise leaves the orphan
+charged. Pinned by
 `startup_sweep_reclaims_a_viewer_with_a_queued_deletion`; counting `pending` as owned fails it.
 The cleanup checkpoint (a timed flush job) keeps the retention test free of wall-clock polling.
-Total plaintext is bounded at four live or queued files: a fifth fetch is refused with the retryable
-`SendRefusal::ViewerPlaintextBound` and admitted after one lease is released and cleaned, pinned by
-`viewer_plaintext_bound_refuses_and_recovers`.
+Total plaintext is bounded at four live, queued or reserved files: a fifth fetch is refused
+with the retryable `SendRefusal::ViewerPlaintextBound` and admitted after one lease is
+released and cleaned, pinned by `viewer_plaintext_bound_refuses_and_recovers`.
+
+## Fetch admission reserves its plaintext slot (#46)
+
+The four-file bound is enforced at admission, not only observed there. `Engine::send`
+reserves an owned `PlaintextReservation` from the same process-wide registry that holds the
+live leases and queued deletions, under that registry's lock, so a concurrent admission
+cannot pass a bound the first one will fill. The reservation travels with the fetch command
+and is owned by the blocking closure: installing the created file converts it into the live
+lease under the same lock (never double-counted), and a fetch that retires, fails or unwinds
+before creating a file releases it from `Drop`. A retired closure keeps its slot until it
+exits, so it cannot write a fifth `.viewer` beside its replacement. Pinned by
+`retired_fetch_past_begin_cannot_exceed_the_plaintext_bound` (a gated blocking closure past
+`fence.begin()` is retired, then a replacement arrives: 5 files without the reservation, 4
+with), `retired_fetch_releases_its_plaintext_slot` (retire before creation, let the closure
+exit, then a later fetch is admitted only because the slot was released) and
+`installed_lease_consumes_its_reservation_once` (installation leaves the total unchanged).
+
+The registry is process-wide, so independently locked engines would share the four slots.
+Today the app hosts one profile engine per process: `apps/desktop/src/lib.rs:247` builds the
+single `Gallery`, `features/ente-feature-gallery/src/lib.rs:93` creates its one `Services`,
+and `services.rs:105` starts one engine from `Config::standard()`. Per-registry scoping is
+therefore deferred with the rest of the process-wide viewer lane ownership; a second engine
+per process is not reachable from the app.
 
 ## A refused engine command returns its ownership (#46)
 
@@ -298,17 +325,19 @@ results, viewer replies, viewer wakes, full/closed queue), so a refused
 
 The fetch supervisor rechecks the replica through `FetchBackend::visible`
 immediately before `fence.complete`, with no await between the check and the
-terminal answer, so a hide landing after the blocking fetch returned is still
-refused instead of published. This runs a synchronous indexed `is_visible`
-under the store lock on the engine thread — the same shape as the legacy
-publish paths (`publish_thumbnail` at `lib.rs:702`, `publish_full` at
-`lib.rs:735`), which recheck visibility on the engine thread right before
-queueing their events. A point SELECT on the local replica is microseconds
-against work the engine thread already does there (timeline reads, gate
-accounting); moving it off-thread would reopen the check-to-publish race this
-closes. The blocking worker keeps its own post-stream gate as defense in
-depth. Pinned by `publication_rechecks_visibility_after_backend_returns`
-(the fake verifies the file is visible when its fetch starts, hides it as the
-lease returns, and the publish-point check refuses it → `Permanent`; deleting
-the supervisor call publishes `Fetched`, and a check made only before the
-fetch would also publish it).
+terminal answer, so a hide committed before the recheck is refused instead of
+published. A hide committing between the check and `fence.complete` can still
+publish: the store lock is released when `visible` returns, the same short
+check-to-publish window as the legacy publish paths (`publish_thumbnail` at
+`lib.rs:702`, `publish_full` at `lib.rs:735`), which recheck visibility on the
+engine thread right before queueing their events. No async task interposes
+between the check and completion; only a concurrent replica writer can. This runs
+a synchronous indexed `is_visible` under the store lock on the engine thread. A
+point SELECT on the local replica is microseconds against work the engine thread
+already does there (timeline reads, gate accounting); moving it off-thread would
+add an await and widen the check-to-publish window. The blocking worker keeps its
+own post-stream gate as defense in depth. Pinned by
+`publication_rechecks_visibility_after_backend_returns` (the fake verifies the
+file is visible when its fetch starts, hides it as the lease returns, and the
+publish-point check refuses it → `Permanent`; deleting the supervisor call
+publishes `Fetched`, and a check made only before the fetch would also publish it).

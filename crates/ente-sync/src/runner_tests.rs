@@ -353,17 +353,19 @@ async fn viewer_initialization_failure_child() -> Result<()> {
     // `load()` returns None from the sign-out marker alone, so pin the durable
     // side effect directly: exactly one plaintext fallback exists now.
     let data_dir = config.data_dir.clone();
-    let fallbacks = move || {
-        std::fs::read_dir(&data_dir)
-            .unwrap()
-            .filter_map(|entry| {
-                let path = entry.ok()?.path();
-                (path.file_name()?.to_str()?.starts_with("session-") && path.extension()?.to_str()? == "json")
-                    .then_some(path)
-            })
-            .collect::<Vec<_>>()
+    let fallbacks = move || -> Result<Vec<std::path::PathBuf>> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&data_dir)? {
+            let path = entry?.path();
+            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+            if name.starts_with("session-") && path.extension().and_then(|extension| extension.to_str()) == Some("json")
+            {
+                found.push(path);
+            }
+        }
+        Ok(found)
     };
-    assert_eq!(fallbacks().len(), 1, "fixture did not write its fallback session");
+    assert_eq!(fallbacks()?.len(), 1, "fixture did not write its fallback session");
     let events = Events {
         queue: Arc::new(Mutex::new(VecDeque::new())),
         waker: Arc::new(|| {}),
@@ -388,7 +390,7 @@ async fn viewer_initialization_failure_child() -> Result<()> {
     assert!(!cached.exists());
     assert!(vault.load()?.is_none());
     assert!(
-        fallbacks().is_empty(),
+        fallbacks()?.is_empty(),
         "sign-out cleanup reported success without removing its fallback file"
     );
     runner.scheduler = Scheduler::new(Some(client(7)?));

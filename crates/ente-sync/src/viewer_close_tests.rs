@@ -172,3 +172,289 @@ async fn close_after_deadline_before_expiry_poll_enqueues_no_terminal_reply() {
             .any(|e| matches!(e, Event::Viewer(_)))
     );
 }
+
+/// A fetch backend whose file creation runs in a real blocking closure, gated
+/// after the supervisor's `fence.begin()`. Retiring the job aborts the future
+/// but not the started closure, exactly like production's `spawn_blocking`.
+struct GatedBlockingFetch {
+    dir: PathBuf,
+    name: &'static str,
+    create: bool,
+    began: tokio::sync::mpsc::UnboundedSender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    done: tokio::sync::mpsc::UnboundedSender<()>,
+}
+impl FetchBackend for Arc<GatedBlockingFetch> {
+    fn fetch(
+        &self,
+        _: Arc<Fence>,
+        _: watch::Sender<FetchProgress>,
+        reservation: Option<PlaintextReservation>,
+    ) -> FetchFuture {
+        let this = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let _ = this.began.send(());
+                let release = this.release.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = release.recv_timeout(Duration::from_secs(10));
+                drop(release);
+                let path = this.dir.join(this.name);
+                let result = if this.create {
+                    match std::fs::write(&path, b"fixture") {
+                        Ok(()) => FetchedFile::install(&path, reservation).map_err(|_| ViewerFailure::Transient),
+                        Err(_) => {
+                            drop(reservation);
+                            Err(ViewerFailure::Transient)
+                        }
+                    }
+                } else {
+                    // A job retired before creating a file releases its slot here.
+                    drop(reservation);
+                    Err(ViewerFailure::Transient)
+                };
+                let _ = this.done.send(());
+                result
+            })
+            .await
+            .unwrap_or(Err(ViewerFailure::Transient))
+        })
+    }
+}
+
+fn bound_engine(events: Events, bound: usize) -> (crate::Engine, tokio::sync::mpsc::Receiver<crate::Command>) {
+    let (commands, receiver) = tokio::sync::mpsc::channel(8);
+    let engine = crate::Engine {
+        commands,
+        events,
+        generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        worker_generation: 1,
+        stop: None,
+        thread: None,
+        viewer_plaintext_bound: bound,
+    };
+    (engine, receiver)
+}
+
+fn bound_fetch(attempt: u64, deadline: Instant) -> crate::Command {
+    crate::Command::Viewer(ViewerCommand::Fetch {
+        ticket: ViewerTicket {
+            generation: 1,
+            attempt,
+            file_id: 9,
+        },
+        deadline,
+        reservation: None,
+    })
+}
+
+fn dispatch_fetch(runner: &mut ViewerRunner, command: crate::Command, backend: Arc<GatedBlockingFetch>) {
+    let crate::Command::Viewer(command) = command else {
+        panic!("not a viewer command")
+    };
+    runner.execute(command, Some(Arc::new(backend)), 1);
+}
+
+fn plaintext_fixtures(dir: &std::path::Path, count: usize) -> anyhow::Result<Vec<FetchedFile>> {
+    let mut leases = Vec::new();
+    for i in 0..count {
+        let path = dir.join(format!("fixture-{i}.viewer"));
+        std::fs::write(&path, b"fixture")?;
+        leases.push(FetchedFile::new(&path)?);
+    }
+    Ok(leases)
+}
+
+fn viewer_file_count(dir: &std::path::Path) -> std::io::Result<usize> {
+    Ok(std::fs::read_dir(dir)?
+        .filter_map(std::result::Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "viewer"))
+        .count())
+}
+
+#[test]
+fn retired_fetch_past_begin_cannot_exceed_the_plaintext_bound() {
+    let output = crate::tests::isolated_case("viewer::tests::close::retired_fetch_past_begin_child");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "isolated child invoked by retired_fetch_past_begin_cannot_exceed_the_plaintext_bound"]
+async fn retired_fetch_past_begin_child() -> anyhow::Result<()> {
+    let mut h = Harness::new();
+    let dir = h.dir.path().to_owned();
+    let _fixtures = plaintext_fixtures(&dir, 3)?;
+    let (engine, mut receiver) = bound_engine(h.runner.events.clone(), crate::send_refused::MAX_VIEWER_PLAINTEXT_FILES);
+    // Park the cleanup worker: a retired fetch's file stays on disk while its
+    // deletion is queued, so the count below sees the fifth file.
+    let (release_cleanup, hold) = std::sync::mpsc::channel();
+    let (entered, ready) = std::sync::mpsc::sync_channel(0);
+    crate::viewer_execution::cleanup_hold(hold, entered);
+    ready.recv_timeout(Duration::from_secs(5))?;
+
+    let (began, mut began_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let (done, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let first = Arc::new(GatedBlockingFetch {
+        dir: dir.clone(),
+        name: "first.viewer",
+        create: true,
+        began,
+        release: Mutex::new(release_rx),
+        done,
+    });
+    engine.send(bound_fetch(1, h.deadline()))?;
+    dispatch_fetch(&mut h.runner, receiver.try_recv()?, first);
+    began_rx.recv().await.expect("fetch closure did not begin");
+
+    // Retiring the job must not release its slot while the gated closure can
+    // still create the file; only the closure exiting without install does.
+    engine.send(crate::Command::Viewer(ViewerCommand::CancelFetch { attempt: 1 }))?;
+    let crate::Command::Viewer(cancel) = receiver.try_recv()? else {
+        panic!("not a viewer command")
+    };
+    h.runner.execute(cancel, None, 1);
+
+    // The replacement arrives while the first closure is past `begin` but has
+    // not created its file. Admission must already count the first fetch's
+    // reservation, or both closures write a file.
+    let (replacement_began, _) = tokio::sync::mpsc::unbounded_channel();
+    let (replacement_release, replacement_release_rx) = std::sync::mpsc::channel();
+    let (replacement_done, mut replacement_done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let replacement = Arc::new(GatedBlockingFetch {
+        dir: dir.clone(),
+        name: "replacement.viewer",
+        create: true,
+        began: replacement_began,
+        release: Mutex::new(replacement_release_rx),
+        done: replacement_done,
+    });
+    let mut admitted = None;
+    match engine.send(bound_fetch(2, h.deadline())) {
+        Err(refused) => assert_eq!(refused.reason, crate::SendRefusal::ViewerPlaintextBound),
+        Ok(()) => {
+            // Without admission's reservation this replacement is admitted.
+            // Drive it so the file count below observes the fifth file instead
+            // of stopping at an earlier assertion.
+            admitted = Some(receiver.try_recv()?);
+        }
+    }
+    if let Some(command) = admitted {
+        dispatch_fetch(&mut h.runner, command, replacement);
+        replacement_release.send(())?;
+        replacement_done_rx
+            .recv()
+            .await
+            .expect("replacement closure did not finish");
+    }
+
+    release.send(())?;
+    done_rx.recv().await.expect("fetch closure did not finish");
+    let files = viewer_file_count(&dir)?;
+    drop(release_cleanup);
+    crate::viewer_execution::cleanup_checkpoint()?;
+    assert_eq!(files, 4, "the plaintext bound admitted a fifth .viewer file");
+    Ok(())
+}
+
+#[test]
+fn retired_fetch_releases_its_plaintext_slot() {
+    let output = crate::tests::isolated_case("viewer::tests::close::retired_fetch_releases_its_slot_child");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "isolated child invoked by retired_fetch_releases_its_plaintext_slot"]
+async fn retired_fetch_releases_its_slot_child() -> anyhow::Result<()> {
+    let mut h = Harness::new();
+    let dir = h.dir.path().to_owned();
+    let _fixtures = plaintext_fixtures(&dir, 3)?;
+    let (engine, mut receiver) = bound_engine(h.runner.events.clone(), crate::send_refused::MAX_VIEWER_PLAINTEXT_FILES);
+    let (began, mut began_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let (done, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let backend = Arc::new(GatedBlockingFetch {
+        dir,
+        name: "retired.viewer",
+        create: false,
+        began,
+        release: Mutex::new(release_rx),
+        done,
+    });
+    engine.send(bound_fetch(1, h.deadline()))?;
+    dispatch_fetch(&mut h.runner, receiver.try_recv()?, backend);
+    began_rx.recv().await.expect("fetch closure did not begin");
+
+    engine.send(crate::Command::Viewer(ViewerCommand::CancelFetch { attempt: 1 }))?;
+    let crate::Command::Viewer(cancel) = receiver.try_recv()? else {
+        panic!("not a viewer command")
+    };
+    h.runner.execute(cancel, None, 1);
+    release.send(())?;
+    done_rx.recv().await.expect("fetch closure did not finish");
+    assert_eq!(crate::viewer_execution::plaintext_files(), 3);
+    engine
+        .send(bound_fetch(2, h.deadline()))
+        .expect("retired fetch retained its plaintext slot");
+    Ok(())
+}
+
+#[tokio::test]
+async fn hung_fetch_progress_does_not_extend_absolute_deadline_and_silence() {
+    let mut h = Harness::new();
+    let fake = h.fake_holding_progress(0);
+    h.fetch(1, fake.clone());
+    tokio::time::timeout(Duration::from_secs(10), fake.entered.notified())
+        .await
+        .expect("fetch never entered");
+    // Byte progress arrives at t+9, after most of the original deadline. A
+    // supervisor that restarted its deadline on progress would now wait until
+    // t+19, so the advance to t+10 below must still expire the original one.
+    h.clock.advance_by(Duration::from_secs(9));
+    fake.progress.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let notified = h.wake.notified();
+            if lock(&h.runner.events.queue).iter().any(|e| {
+                matches!(
+                    e,
+                    Event::ViewerProgress {
+                        progress: crate::FetchProgress::Downloading { .. },
+                        ..
+                    }
+                )
+            }) {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("late progress was not queued before the original deadline");
+    h.clock.advance_by(Duration::from_secs(1));
+    assert!(matches!(
+        h.reply().await.take(),
+        Some(ViewerAnswer::Failed(ViewerFailure::Deadline))
+    ));
+    fake.release.notify_one();
+    h.settled().await;
+    for _ in 0..1000 {
+        h.runner.fetch.as_ref().unwrap().fence.expire();
+        h.command(ViewerCommand::CancelWake { timer: 88 });
+    }
+    assert!(
+        !lock(&h.runner.events.queue)
+            .iter()
+            .any(|e| matches!(e, Event::Viewer(_)))
+    );
+    assert!(matches!(*lock(&h.runner.timer), TimerState::Idle));
+}

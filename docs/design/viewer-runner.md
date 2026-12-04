@@ -51,11 +51,23 @@ restart is the recovery. Pixel and codec limits remain those documented in
 Fetch creates a private, exclusive, generation/attempt/file-specific `.viewer`
 file. Encrypted transfer and plaintext disk storage are capped at 129 MiB per
 file (128 MiB codec input plus framing headroom); oversized declared or streamed
-responses fail permanently. At most four live or queued `.viewer` files may
-exist at once; `Engine::send` refuses a new fetch with the retryable
-`SendRefusal::ViewerPlaintextBound` until a lease is released and its deletion
-is processed. A lease is installed only after successful creation, and its declaration
+responses fail permanently. At most four live, queued-for-deletion or
+admitted-but-not-yet-installed `.viewer` files may exist at once. Fetch admission
+reserves an owned plaintext slot in the same process-wide registry that holds the
+leases, so the count and the reservation are one atomic step; installing the
+created file converts that reservation into the live lease under the same lock,
+never double-counted, while a fetch that retires or fails before creating a file
+(including panic/unwind of the blocking closure) releases it. A retired closure
+keeps its slot charged until it exits, so it cannot create a fifth file beside
+its replacement. `Engine::send` refuses excess fetches with the retryable
+`SendRefusal::ViewerPlaintextBound` until a lease is released and its deletion is
+processed. A lease is installed only after successful creation, and its declaration
 precedes the writer so unwind/cancel closes the writer before dropping the lease.
+The registry is process-wide, like the decode lane and cleanup worker; the shipped
+app starts exactly one profile engine per process (one `Gallery`, one
+`Engine::start` from `Config::standard()`), so the four-slot bound belongs to that
+profile. A second independently locked engine in the same process would share it;
+that scope is not reachable from the app today.
 The callback retains the lease through decode exit, including retirement. Refused
 media submissions return unused callback captures to this supervisor; these
 captures contain only a sender, a fence Arc and a lease whose destructor enqueues
@@ -63,8 +75,10 @@ cleanup. They execute no filesystem I/O or foreign callback on the submitting
 runtime thread. Existing `submit` callers keep their panic-isolated disposal API.
 
 Last-drop cleanup uses a process-owned thread, independent of Tokio runtime
-lifetimes. The queue holds at most 64 paths. A process-local registry keeps live
-or queued-for-deletion paths out of the startup staging sweep. Fetch and sweep
+lifetimes. The queue holds at most 64 paths. The process-local registry keeps
+live leases out of the startup staging sweep; a path whose deletion is merely
+queued still counts toward admission but is not protected, so the sweep may
+reclaim it. Fetch and sweep
 file identities are canonicalized so alternate path spellings cannot bypass
 lease protection; an unknown sweep identity is preserved. If cleanup wins
 between inspection and removal, NotFound is treated as already removed; other
@@ -75,8 +89,10 @@ so deletion is not attempted while that handle is open. This is reasoned from
 `full_decode.rs`'s lexical input ownership and exercised with a gated decoder
 holding a real file handle across runtime destruction; it is not a Windows run.
 
-Deletion is best effort: failed deletes or a saturated cleanup queue leave an
-orphan for the next engine startup sweep. No cleanup retry timer churns while
+Deletion is best effort: a failed delete (other than NotFound) or a saturated
+cleanup queue leaves an orphan for the next engine startup sweep, and the orphan
+stays charged in the pending set for this process, so admission still counts it
+even though the sweep may reclaim it. No cleanup retry timer churns while
 idle. Process termination can similarly leave files for startup; this is not a
 secure-erasure guarantee. External filesystem stalls can delay cleanup without
 bound, while at most 64 queued paths remain in memory. Fetch filesystem/crypto

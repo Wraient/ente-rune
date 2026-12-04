@@ -78,6 +78,7 @@ async fn identity_admission_rejects_zero_replay_foreign_and_minimum_floor() {
         ViewerCommand::Fetch {
             ticket: wrong,
             deadline: h.deadline(),
+            reservation: None,
         },
         Some(Arc::new(fake.clone())),
         1,
@@ -156,6 +157,7 @@ fn retired_fetches_bound_queued_blocking_captures() {
                 ViewerCommand::Fetch {
                     ticket: h.ticket(attempt),
                     deadline: h.deadline(),
+                    reservation: None,
                 },
                 Some(session.clone()),
                 store.clone(),
@@ -187,6 +189,7 @@ fn retired_fetches_bound_queued_blocking_captures() {
             ViewerCommand::Fetch {
                 ticket: h.ticket(1001),
                 deadline: h.deadline(),
+                reservation: None,
             },
             Some(session.clone()),
             store,
@@ -448,7 +451,7 @@ fn process_decode_lane_child() {
             wake: wake.clone(),
             dir: tempfile::tempdir().unwrap(),
         };
-        let old_lane = h.runner.lane().clone();
+        let old_lane = Arc::downgrade(h.runner.lane());
         h.command(ViewerCommand::Decode {
             ticket: h.ticket(1),
             deadline: h.deadline(),
@@ -466,14 +469,21 @@ fn process_decode_lane_child() {
     // The first runtime is gone while the decoder is still blocked: this is
     // the real teardown the single-runtime version never reproduced.
     drop(rt1);
+    // A weak probe proves the process registry still owns the lane after the
+    // first runtime and engine are gone; drop the upgraded Arc before building
+    // the replacement runner so this test does not keep it alive itself.
+    let lane_identity = old_lane.upgrade().expect("process lane dropped with first runtime");
+    let lane_ptr = Arc::as_ptr(&lane_identity);
+    drop(lane_identity);
     let rt2 = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt2.block_on(async {
         let second = ViewerRunner::new(events, clock.clone());
-        assert!(
-            Arc::ptr_eq(&old_lane, second.lane()),
+        assert_eq!(
+            Arc::as_ptr(second.lane()),
+            lane_ptr,
             "engine restart replaced process lane"
         );
         assert!(matches!(second.lane().state(), LaneState::Wedged { .. }));
@@ -539,7 +549,8 @@ async fn progress_is_coalesced_per_ticket_and_reply_cap_refuses_only_new_work() 
         engine
             .send(crate::Command::Viewer(ViewerCommand::Fetch {
                 ticket: h.ticket(5),
-                deadline: h.deadline()
+                deadline: h.deadline(),
+                reservation: None,
             }))
             .is_err()
     );
@@ -564,7 +575,8 @@ async fn progress_is_coalesced_per_ticket_and_reply_cap_refuses_only_new_work() 
         engine
             .send(crate::Command::Viewer(ViewerCommand::Fetch {
                 ticket: h.ticket(5),
-                deadline: h.deadline()
+                deadline: h.deadline(),
+                reservation: None,
             }))
             .is_ok()
     );
@@ -624,6 +636,7 @@ async fn envelope_lookup_failure_is_retryable() {
         ViewerCommand::Fetch {
             ticket: h.ticket(1),
             deadline: h.deadline(),
+            reservation: None,
         },
         Some(client()),
         store,

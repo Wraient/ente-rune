@@ -485,7 +485,7 @@ impl Engine {
 
     /// Nonblocking bounded channel. A refusal returns the command and a typed
     /// reason, so owned captures (e.g. a fetched plaintext lease) survive it.
-    pub fn send(&self, command: Command) -> std::result::Result<(), SendRefused> {
+    pub fn send(&self, mut command: Command) -> std::result::Result<(), SendRefused> {
         let auth_payload_too_large = matches!(
             &command,
             Command::Auth { command, .. } if command.payload_bytes() > MAX_AUTH_PAYLOAD_BYTES
@@ -527,12 +527,6 @@ impl Engine {
                 reason: SendRefusal::ViewerWakesUndrained,
             });
         }
-        if send_refused::viewer_plaintext_full(&command, self.viewer_plaintext_bound) {
-            return Err(SendRefused {
-                command,
-                reason: SendRefusal::ViewerPlaintextBound,
-            });
-        }
         if let Command::CancelThumbnails { generation, .. } = &command {
             // A newer generation still fences immediately even if the command queue is full:
             // stale answers are dropped at `drain_events`. A same-generation cancel that hits
@@ -547,6 +541,12 @@ impl Engine {
                 reason: SendRefusal::QueueFullOrClosed,
             });
         };
+        if !send_refused::reserve_fetch_plaintext(&mut command, self.viewer_plaintext_bound) {
+            return Err(SendRefused {
+                command,
+                reason: SendRefusal::ViewerPlaintextBound,
+            });
+        }
         if let Command::RequestThumbnails { generation, .. } = &command {
             self.generation.fetch_max(*generation, Ordering::AcqRel);
         }

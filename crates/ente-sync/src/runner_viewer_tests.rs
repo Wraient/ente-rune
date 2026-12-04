@@ -292,11 +292,12 @@ async fn viewer_engine_fetch_with(case: ViewerTransfer, blob_accept_timeout: Dur
                 let (mut stream, _) = {
                     // The first connection is the lookup; keep the generous
                     // bound there. Only the blob accept gets the short test
-                    // timeout.
-                    let accept_bound = if index == 0 {
-                        Duration::from_secs(15)
+                    // timeout. The phase names the failure so the test proves
+                    // that it was the blob accept that expired.
+                    let (phase, accept_bound) = if index == 0 {
+                        ("lookup", Duration::from_secs(15))
                     } else {
-                        blob_accept_timeout
+                        ("blob", blob_accept_timeout)
                     };
                     let end = std::time::Instant::now() + accept_bound;
                     loop {
@@ -304,7 +305,7 @@ async fn viewer_engine_fetch_with(case: ViewerTransfer, blob_accept_timeout: Dur
                             Ok(pair) => break pair,
                             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                                 if std::time::Instant::now() >= end {
-                                    anyhow::bail!("loopback server accept expired");
+                                    anyhow::bail!("loopback server {phase} accept expired");
                                 }
                                 std::thread::sleep(Duration::from_millis(10));
                             }
@@ -312,7 +313,13 @@ async fn viewer_engine_fetch_with(case: ViewerTransfer, blob_accept_timeout: Dur
                         }
                     }
                 };
+                // macOS inherits the listener's nonblocking flag on accept; the
+                // request read below must block (bounded by its timeout).
+                stream.set_nonblocking(false)?;
                 stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+                // A client that stops reading must not block a response write
+                // past the join watchdogs.
+                stream.set_write_timeout(Some(Duration::from_secs(10)))?;
                 let mut request = vec![];
                 let mut byte = [0];
                 while !request.ends_with(b"\r\n\r\n") {
@@ -428,6 +435,7 @@ async fn viewer_engine_fetch_with(case: ViewerTransfer, blob_accept_timeout: Dur
         .command(Command::Viewer(ViewerCommand::Fetch {
             ticket,
             deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+            reservation: None,
         }))
         .await?;
     // The server thread is joined on every path below (success, test error
@@ -624,8 +632,8 @@ async fn viewer_engine_fetch_with(case: ViewerTransfer, blob_accept_timeout: Dur
     if missing_blob {
         match finish_with_watchdog(server, Duration::from_secs(5)) {
             Err(error) => assert!(
-                error.to_string().contains("loopback server accept expired"),
-                "server ended without its accept timeout: {error:#}"
+                error.to_string().contains("blob accept expired"),
+                "server ended without its blob accept timeout: {error:#}"
             ),
             Ok(()) => anyhow::bail!("server ended without its accept timeout"),
         }

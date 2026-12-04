@@ -2,11 +2,22 @@
 //! of captures such as a fetched plaintext lease instead of forcing a refetch.
 use crate::{Command, viewer::ViewerCommand, viewer_execution};
 
-/// Total live or queued `.viewer` files one engine may keep on disk.
+/// Total live, queued-for-deletion or reserved `.viewer` files the process-wide
+/// registry allows.
 pub(crate) const MAX_VIEWER_PLAINTEXT_FILES: usize = 4;
-/// True when a new fetch would exceed the engine's plaintext-file bound.
-pub(crate) fn viewer_plaintext_full(command: &Command, bound: usize) -> bool {
-    matches!(command, Command::Viewer(ViewerCommand::Fetch { .. })) && viewer_execution::plaintext_files() >= bound
+/// Reserves the slot a Fetch will fill and moves the owned reservation into the
+/// command. Returns false at the bound; the command then carries no reservation.
+/// Runs after the command channel admitted the send, so a refused command never
+/// retains a slot.
+pub(crate) fn reserve_fetch_plaintext(command: &mut Command, bound: usize) -> bool {
+    let Command::Viewer(ViewerCommand::Fetch { reservation, .. }) = command else {
+        return true;
+    };
+    let Some(slot) = viewer_execution::reserve_plaintext(bound) else {
+        return false;
+    };
+    *reservation = Some(slot);
+    true
 }
 
 /// A command refused before admission, returned with a typed reason so callers

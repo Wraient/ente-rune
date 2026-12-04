@@ -124,6 +124,7 @@ fn viewer_plaintext_bound_child() -> Result<()> {
                 file_id: 9,
             },
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            reservation: None,
         })
     };
     let refused = engine.send(fetch()).unwrap_err();
@@ -134,5 +135,75 @@ fn viewer_plaintext_bound_child() -> Result<()> {
     engine
         .send(fetch())
         .expect("fetch admitted after one lease was released");
+    Ok(())
+}
+
+#[test]
+fn installed_lease_consumes_its_reservation_once() {
+    let output = isolated_case("tests::viewer_plaintext::installed_lease_consumes_reservation_child");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "isolated child invoked by installed_lease_consumes_its_reservation_once"]
+fn installed_lease_consumes_reservation_child() -> Result<()> {
+    use crate::viewer_execution::{FetchedFile, plaintext_files, reserve_plaintext, start_cleanup};
+    start_cleanup()?;
+    let dir = tempfile::tempdir()?;
+    let mut leases = Vec::new();
+    for i in 0..3 {
+        let path = dir.path().join(format!("{i}.viewer"));
+        std::fs::write(&path, b"fixture")?;
+        leases.push(FetchedFile::new(&path)?);
+    }
+    assert_eq!(plaintext_files(), 3);
+    let slot = reserve_plaintext(4).expect("reserved below the bound");
+    assert_eq!(plaintext_files(), 4, "the reservation was not charged");
+    let path = dir.path().join("installed.viewer");
+    std::fs::write(&path, b"fixture")?;
+    let installed = FetchedFile::install(&path, Some(slot))?;
+    assert_eq!(
+        plaintext_files(),
+        4,
+        "installation kept charging its reservation beside the live lease"
+    );
+    drop(installed);
+    crate::viewer_execution::cleanup_checkpoint()?;
+    assert_eq!(plaintext_files(), 3);
+    Ok(())
+}
+
+#[test]
+fn failed_plaintext_deletion_stays_charged() {
+    let output = isolated_case("tests::viewer_plaintext::failed_plaintext_deletion_child");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "isolated child invoked by failed_plaintext_deletion_stays_charged"]
+fn failed_plaintext_deletion_child() -> Result<()> {
+    use crate::viewer_execution::{FetchedFile, cleanup_checkpoint, plaintext_files, start_cleanup};
+    start_cleanup()?;
+    let dir = tempfile::tempdir()?;
+    // A directory cannot be unlinked by remove_file: the worker's delete fails
+    // with something other than NotFound, so the slot must stay charged.
+    let path = dir.path().join("stuck.viewer");
+    std::fs::create_dir(&path)?;
+    let lease = FetchedFile::new(&path)?;
+    assert_eq!(plaintext_files(), 1);
+    drop(lease);
+    cleanup_checkpoint()?;
+    assert!(path.exists());
+    assert_eq!(plaintext_files(), 1, "failed deletion released its plaintext slot");
     Ok(())
 }
