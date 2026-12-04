@@ -17,6 +17,8 @@ mod bench;
 mod chrome;
 pub mod options;
 mod report;
+#[cfg(test)]
+mod scrubber_scene_tests;
 
 use std::sync::Arc;
 use std::time::Duration;

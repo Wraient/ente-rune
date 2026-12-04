@@ -4,9 +4,11 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "scrubber_end_tests.rs"]
+mod end_tests;
+
 use crate::scrubber::{
-    ACTIVE, FocusEvent, GRIP, INSET, Overlays, PILL_HALF, PointerState, REST, ScrollLive, THUMB, ThumbEvent,
-    dragged_offset, press_anchor, thumb_centre,
+    ACTIVE, FocusEvent, GRIP, Overlays, PILL_HALF, PointerState, REST, ScrollLive, THUMB, ThumbEvent, thumb_centre,
 };
 use ente_ui::tokens::{Palette, Width};
 use rune::ScrollPos;
@@ -14,7 +16,7 @@ use rune::{App, AppSpec, Cx, Env};
 
 /// Deterministic fixture settle: runs virtual frames and drains the manual decode executor
 /// synchronously after each frame until layout, decodes, animations and backoff wakes are idle.
-fn settle(rt: &mut rune::Runtime<crate::Gallery>) {
+pub(super) fn settle(rt: &mut rune::Runtime<crate::Gallery>) {
     const BUDGET: u32 = 500;
     for _ in 0..BUDGET {
         rt.frame(1.0 / 60.0);
@@ -28,7 +30,7 @@ fn settle(rt: &mut rune::Runtime<crate::Gallery>) {
     panic!("gallery did not settle within {BUDGET} frames");
 }
 
-fn probe_harness() -> rune::Runtime<crate::Gallery> {
+pub(super) fn probe_harness() -> rune::Runtime<crate::Gallery> {
     let spec = AppSpec {
         setup: Some(|g: &mut crate::Gallery, waker| g.start(&waker)),
         poll: Some(|g: &mut crate::Gallery, now, tx| g.poll(now, tx)),
@@ -45,7 +47,7 @@ fn probe_harness() -> rune::Runtime<crate::Gallery> {
                     |g| g,
                     Overlays {
                         scrubber: true,
-                        back_to_top: false,
+                        back_to_top: true,
                     },
                     Width::Wide,
                 )
@@ -94,43 +96,6 @@ fn the_thumb_runs_between_the_insets_as_the_web_places_it() {
     assert_eq!(thumb_centre(25_000.0, 25_000.0, 587.0), 563.0);
     assert_eq!(thumb_centre(12_500.0, 25_000.0, 587.0), 293.5);
     assert_eq!(thumb_centre(10.0, 0.0, 587.0), 24.0, "nothing to scroll");
-}
-
-#[test]
-fn dragging_the_thumb_scrolls_in_proportion_and_stops_at_the_ends() {
-    let (max, height) = (25_000.0, 587.0);
-    let track = height - 2.0 * INSET;
-    assert_eq!(dragged_offset(0.0, track / 2.0, max, height), 12_500.0);
-    assert_eq!(dragged_offset(100.0, -track, max, height), 0.0);
-    assert_eq!(dragged_offset(24_000.0, track, max, height), max);
-}
-
-#[test]
-fn press_anchor_matches_the_drawn_thumb_for_fractional_and_overscrolled_offsets() {
-    // CodeRabbit r4775770401: a fractional maximum (offset=max=0.5, height=560) draws
-    // the centre at 536 but the raw `offset / max.max(1) * track` anchor stored only
-    // 256 track points, so the first Move jumped. The anchor must equal the drawn
-    // centre's travel along the track.
-    assert_eq!(thumb_centre(0.5, 0.5, 560.0), 536.0);
-    assert_eq!(press_anchor(0.5, 0.5, 560.0), thumb_centre(0.5, 0.5, 560.0) - INSET);
-    // The official `position()` clamps the scroll offset (DateScrubber.tsx:39-41) but
-    // the anchor used it raw, so a rubber-banded negative offset at press stored a
-    // negative anchor: the first points of travel only climbed back to zero and the
-    // thumb sat still. The anchor clamps exactly like the draw.
-    assert_eq!(thumb_centre(-30.0, 9_000.0, 587.0), INSET);
-    assert_eq!(press_anchor(-30.0, 9_000.0, 587.0), 0.0);
-    // Ordinary offsets are untouched: the anchor is the travel along the track.
-    assert_eq!(press_anchor(12_500.0, 25_000.0, 587.0), 269.5);
-    assert_eq!(press_anchor(0.0, 25_000.0, 587.0), 0.0);
-    assert_eq!(press_anchor(25_000.0, 25_000.0, 587.0), 539.0);
-    // A 1-pt move from an overscrolled press moves the thumb at once through the real
-    // Move mapping, instead of dying inside the clamp.
-    let (max, height) = (9_000.0, 587.0);
-    let request = dragged_offset(0.0, press_anchor(-30.0, max, height) + 1.0, max, height);
-    assert!(
-        request > 0.0,
-        "1-pt move from an overscrolled press still clamps to 0: {request}"
-    );
 }
 
 #[test]
@@ -264,7 +229,21 @@ fn year_ticks_land_on_their_year_and_the_pill_names_the_top_row() {
         while first > 0 && rt.state.model.items[first - 1].day == day {
             first -= 1;
         }
-        let expected_label = crate::timeline::month_label(year, day.month() as u8);
+        let names = [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ];
+        let expected_label = format!("{} {year}", names[day.month() as usize - 1]);
         let expected_row = {
             use crate::layout::Row;
             use crate::machine::LayoutState;
@@ -301,6 +280,10 @@ fn pill_clears_on_leave_but_survives_drag_and_focus() {
     // Leaving the strip hides the pill with the ticks.
     rt.pointer_move(x - 200.0, y);
     rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.scroll.hover_for_test().is_none(),
+        "leave retires the hover sample"
+    );
     for _ in 0..30 {
         rt.frame(1.0 / 60.0);
     }
@@ -388,6 +371,24 @@ fn pill_clears_on_leave_but_survives_drag_and_focus() {
         pill,
         expected.as_deref().unwrap_or(""),
         "pill names the upstream month for the visible row"
+    );
+    // A scroll answer can arrive after release. No pointer event refreshes the old
+    // sample: the live follow must move the still-mounted pill with the thumb.
+    rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 0.0));
+    settle(&mut rt);
+    let thumb = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("scrubber-thumb"))
+        .unwrap();
+    let pill = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("scrubber-pill"))
+        .unwrap();
+    assert!(
+        (pill.rect[1] + pill.rect[3] / 2.0 - thumb.rect[1] - thumb.rect[3] / 2.0).abs() < 1.0,
+        "post-release scroll answers move the pill with the displayed thumb"
     );
 }
 

@@ -16,7 +16,7 @@ use crate::Gallery;
 use crate::scrubber::{
     BACK_TO_TOP, BACK_TO_TOP_MARGIN, DOT, DOT_RIGHT, FocusEvent, GRIP, INSET, Overlays, PILL_BORDER, PILL_PAD,
     PILL_RADIUS, PILL_RIGHT, PointerState, ScrollLive, THUMB, THUMB_RIGHT, TRACK_WIDTH, ThumbEvent, YEAR_BUTTON,
-    YEAR_DASH, YEAR_LABEL_RIGHT, dragged_offset, press_anchor,
+    YEAR_DASH, YEAR_LABEL_RIGHT,
 };
 use crate::timeline::Marker;
 use crate::view::VIEWPORT;
@@ -66,8 +66,6 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
         .cursor(rune::Cursor::ResizeNs)
         .on_key_any(move |ev: &KeyEvent, tx: &mut rune::Tx| keyed.seek_key(&ev.key, tx))
         .on_drag_any(move |d, tx| {
-            let [offset, max] = dragged.at.get();
-            let height = dragged.height.get();
             match d.phase {
                 // Press-anchored drag, matching the official scrubber: the web stores a
                 // grab offset at Down and seeks `offsetAtPointer(clientY - grabOffset)`
@@ -76,20 +74,15 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
                 // what `d.data + d.dy` carries here (`dy` is total travel since the
                 // press, in window points). The rail is pinned to the list column
                 // (`view.rs grid`), so its top stays fixed and window-point travel maps
-                // directly; max/height are re-read live each Move for mid-drag resizes.
+                // directly; row count/height are re-read each Move for mid-drag resizes.
                 Phase::Down => {
-                    // Transition first: the thumb redraws in offset space at the live
-                    // scroll, then the anchor reads back that drawn place
-                    // (`press_anchor`: the same clamped mapping the thumb draws with
-                    // while dragging). Reading after the transition keeps press and
-                    // thumb together with no first-move jump.
+                    // Capture the pre-press drawn centre; all phases retain row space.
+                    d.data = dragged.thumb_y.get()[1] + GRIP.1 + THUMB.1 / 2.0 - INSET;
                     dragged.transition(ThumbEvent::Grab);
                     dragged.refresh();
-                    d.data = press_anchor(offset, max, height);
                 }
                 Phase::Move => {
-                    let request = dragged_offset(0.0, d.data + d.dy, max, height);
-                    tx.scroll_to_instant(VIEWPORT, 0.0, request);
+                    dragged.seek_track(d.data + d.dy, tx);
                     dragged.refresh();
                     // The pill tracks the scroll through lives; only a new month
                     // rebuilds its text.
@@ -194,6 +187,7 @@ fn year_tick(live: &ScrollLive, p: &Palette, marker: &Marker, top: &Live<[f32; 2
     let (year, month, frac) = (marker.year, marker.month, marker.frac);
     el().key(format!("scrubber-year-{}", marker.year))
         .role("button")
+        .press_on_return()
         .label(format!("Jump to {}", marker.label))
         .focusable(true)
         .keyboard_focus_only()
@@ -279,6 +273,7 @@ fn month_pill(live: &ScrollLive, p: &Palette, label: &str) -> El {
 fn back_to_top(live: &ScrollLive, p: &Palette) -> El {
     el().key("back-to-top")
         .role("button")
+        .press_on_return()
         .label("scroll to top")
         .focusable(true)
         .size(BACK_TO_TOP, BACK_TO_TOP)

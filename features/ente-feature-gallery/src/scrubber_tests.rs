@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::scrubber::{BACK_TO_TOP_AFTER, INSET, Overlays, PILL_HALF, PointerState, ScrollLive, ThumbEvent};
+use crate::scrubber::{BACK_TO_TOP_AFTER, INSET, Overlays};
 use ente_ui::tokens::{Palette, Width};
 use rune::{App, AppSpec, Cx, Env, Key, KeyEvent, Mods};
 
@@ -539,7 +539,13 @@ fn scrubber_drag_keeps_tracking_across_a_mid_drag_resize() {
     assert!(max_old > 0.0, "fixture must overflow");
     assert!((deep - max_old).abs() < 1.0, "deep={deep} max={max_old}");
 
-    // Press the thumb; the gesture now starts from the deep offset.
+    let row_before = rt.state.model.visible.as_ref().unwrap().start;
+    let crate::machine::LayoutState::Measured(layout) = &rt.state.model.layout else {
+        panic!("measured")
+    };
+    let rows_before = end_row(layout, rt.state.scroll.viewport_h());
+    let track_before = rt.state.scroll.viewport_h() - 2.0 * INSET;
+    // Press the thumb at its displayed row fraction.
     let (sx, sy) = rt.find("scrubber-thumb").expect("scrubber-thumb mounted");
     rt.pointer_move(sx, sy);
     rt.pointer_down(sx, sy);
@@ -565,6 +571,7 @@ fn scrubber_drag_keeps_tracking_across_a_mid_drag_resize() {
     rt.pointer_move(sx, sy - 40.0);
     rt.frame(1.0 / 60.0);
     let after_first = rt.state.scroll.scroll_at()[0];
+    let first_row = rt.state.model.visible.as_ref().unwrap().start;
     rt.pointer_move(sx, sy - 80.0);
     rt.frame(1.0 / 60.0);
     let after_second = rt.state.scroll.scroll_at()[0];
@@ -576,12 +583,13 @@ fn scrubber_drag_keeps_tracking_across_a_mid_drag_resize() {
         after_second < after_first - 1.0,
         "thumb stopped following the pointer on the second step: {after_second} vs {after_first}"
     );
-    let track = (height_new - 2.0 * INSET).max(1.0);
-    let expect_first = (clamped - 40.0 / track * max_new).clamp(0.0, max_new);
-    assert!(
-        (after_first - expect_first).abs() < 2.0,
-        "first step missed below the new end: {after_first} vs {expect_first}"
-    );
+    let crate::machine::LayoutState::Measured(layout) = &rt.state.model.layout else {
+        panic!("measured")
+    };
+    let anchored = row_before as f32 / rows_before as f32 * track_before;
+    let expected =
+        ((anchored - 40.0) / (height_new - 2.0 * INSET) * end_row(layout, height_new) as f32).round() as usize;
+    assert_eq!(first_row, expected, "resize uses the fresh row count and track");
 }
 
 /// Two pointer moves arriving before one frame (what a 125 Hz mouse does at 60 fps):
@@ -592,8 +600,12 @@ fn scrubber_coalesced_moves_apply_the_whole_travel() {
     rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 1e9));
     rt.frame(1.0 / 60.0);
     settle(&mut rt);
-    let [deep, max] = rt.state.scroll.scroll_at();
     let height = rt.state.scroll.viewport_h();
+    let row_before = rt.state.model.visible.as_ref().unwrap().start;
+    let crate::machine::LayoutState::Measured(layout) = &rt.state.model.layout else {
+        panic!("measured")
+    };
+    let rows = end_row(layout, height);
     let (sx, sy) = rt.find("scrubber-thumb").expect("scrubber-thumb mounted");
     rt.pointer_move(sx, sy);
     rt.pointer_down(sx, sy);
@@ -603,12 +615,12 @@ fn scrubber_coalesced_moves_apply_the_whole_travel() {
     rt.pointer_move(sx, sy - 60.0);
     rt.frame(1.0 / 60.0);
 
-    let after = rt.state.scroll.scroll_at()[0];
     let track = (height - 2.0 * INSET).max(1.0);
-    let expect = (deep - 60.0 / track * max).clamp(0.0, max);
-    assert!(
-        (after - expect).abs() < 2.0,
-        "pointer moved 60 up but offset is {after}, expected {expect} (deep={deep}, max={max})"
+    let expected_row = (row_before as f32 - 60.0 / track * rows as f32).max(0.0).round() as usize;
+    assert_eq!(
+        rt.state.model.visible.as_ref().unwrap().start,
+        expected_row,
+        "coalesced moves must seek the full 60 points in row space"
     );
 }
 
@@ -737,55 +749,13 @@ fn scrubber_press_during_overscroll_moves_on_the_first_point() {
 // Thumb/focus machine and geometry unit tests live in `scrubber_probe_tests.rs` (moved to
 // keep this file under the 800-line cap).
 
-#[test]
-fn hovered_pill_tracks_the_pointer_not_the_month_start() {
-    use crate::layout::Grid;
-    use crate::machine::{Layout, LayoutState};
-    use jiff::civil::date;
-    // One month only: hovering near the bottom first positions the pill at the
-    // pointer fraction. It must stay there, not jump to the row that introduces the
-    // month (DateScrubber.tsx positions the pill at `position(previewOffset)`).
-    let items = vec![
-        crate::Item {
-            id: 3,
-            day: date(2026, 5, 20),
-        },
-        crate::Item {
-            id: 2,
-            day: date(2026, 5, 20),
-        },
-        crate::Item {
-            id: 1,
-            day: date(2026, 5, 20),
-        },
-    ];
-    let grid = Grid::for_width(1063.0);
-    let days: Vec<jiff::civil::Date> = items.iter().map(|i| i.day).collect();
-    let rows = crate::layout::rows(&days, &grid);
-    let layout = LayoutState::Measured(Layout {
-        width: 1063.0,
-        scale: 1.0,
-        grid,
-        rows,
-        version: 1,
-        target_px: 200,
-    });
-    let live = ScrollLive::default();
-    live.sync_months(&items, &layout, 587.0);
-    assert_eq!(live.months_for_test().len(), 1, "single-month library");
-    let view_h = 587.0f32;
-    let mut at = rune::ScrollPos::default();
-    at.offset = [0.0, 0.0];
-    at.max = [0.0, 9_000.0];
-    at.viewport = [1063.0, view_h];
-    live.follow(at);
-    live.transition(ThumbEvent::Pointer(PointerState::Inside));
-    live.set_hover_frac(0.9);
-    live.refresh();
-    let track = (view_h - 2.0 * INSET).max(1.0);
-    let pill_y = live.pill_y.get()[1];
-    assert!(
-        (pill_y - (INSET + 0.9 * track - PILL_HALF)).abs() < 1.0,
-        "pill stays at the pointer fraction: {pill_y}"
-    );
+fn end_row(layout: &crate::machine::Layout, height: f32) -> usize {
+    let mut remaining = height;
+    for i in (0..layout.rows.len()).rev() {
+        remaining -= layout.rows[i].height(&layout.grid);
+        if remaining <= 0.0 {
+            return i;
+        }
+    }
+    0
 }

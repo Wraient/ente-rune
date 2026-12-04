@@ -5,15 +5,11 @@
 //! live values set from the viewport's `on_scroll_offset`, so scrolling never runs the view.
 //! Months and tick placement come from `timeline.rs` (timeline.ts at the same rev).
 //!
-//! Rune owns the drag gesture in `Drag::data`, which carries the press-anchored thumb
-//! position across its phases. At Down the thumb's drawn place along the track is stored
-//! (read back from the `thumb_y` live, so the anchor always equals the displayed thumb
-//! centre's place on the track, clamped like the draw); every Move re-maps
-//! `anchor + total travel` through the live max/height, so coalesced moves in one
-//! frame share one anchor instead of racing on a stale live offset, overshoot stays
-//! clamped until the pointer re-enters the track, and a resize mid-drag is absorbed by
-//! the fresh geometry. The explicit thumb and focus machines consume overflow, pointer,
-//! focus and drag events and return opacity effects; live values only publish their output.
+//! Rune owns the press anchor in `Drag::data`. It stores the displayed row-fraction
+//! position; moves seek row keys using total anchored travel and the fresh track/row
+//! count. Down and Up retain the same display mapping, so neither can jump the thumb.
+//! The explicit thumb and focus machines consume overflow, pointer, focus and drag
+//! events and return opacity effects; live values only publish their output.
 //! The thumb's 250 ms fade (DateScrubber.tsx:166-168) is a time-based Rune tween:
 //! the view binds `thumb_opacity`/`tick_opacity` with
 //! `.smooth_with(Curve::tween(0.25, Easing::EASE_IN_OUT))` and the machines publish
@@ -21,7 +17,7 @@
 //! stays at zero frames. Ticks fade with the thumb while the pill mounts instantly
 //! (`.date-label` has no transition, DateScrubber.tsx:173-181).
 //!
-//! One space: ticks sit at `row / total_rows` along the track, seeks go by row key
+//! One space: ticks sit at `row / last_reachable_row` along the track, seeks go by row key
 //! (`Tx::scroll_key_to`), and the pill names the viewport's presented first row. Rune
 //! 45e2375 has no exact per-row-height API (`virtual_rows` estimates every unmeasured row
 //! with one height), so offset-based ticks drift from the viewport's maximum; row keys
@@ -262,7 +258,7 @@ pub struct ScrollLive {
     markers: Rc<RefCell<Vec<Marker>>>,
     /// `virtual_rows` keys for every laid-out row, for row-key seeks.
     row_keys: Rc<RefCell<Vec<String>>>,
-    total_rows: Rc<Cell<usize>>,
+    track_rows: Rc<Cell<usize>>,
     /// The viewport's presented first-row range (`on_visible_rows`).
     visible: Rc<RefCell<Option<Range<usize>>>>,
     tick_tops: Rc<RefCell<Vec<Live<[f32; 2]>>>>,
@@ -297,7 +293,7 @@ impl Default for ScrollLive {
             months: Rc::new(RefCell::new(Vec::new())),
             markers: Rc::new(RefCell::new(Vec::new())),
             row_keys: Rc::new(RefCell::new(Vec::new())),
-            total_rows: Rc::new(Cell::new(0)),
+            track_rows: Rc::new(Cell::new(0)),
             visible: Rc::new(RefCell::new(None)),
             tick_tops: Rc::new(RefCell::new(Vec::new())),
             thumb_y: Live::new([0.0; 2]),
@@ -402,25 +398,20 @@ impl ScrollLive {
         matches!(self.thumb.get().look(self.focus.get()), ThumbLook::Active)
     }
 
-    /// The previewed offset for pill positioning: while dragging the live scroll, while
-    /// hovering the hovered point, otherwise the live scroll the presented row tracks
-    /// (`previewOffset`, DateScrubber.tsx:109-111 falls back to `scrollOffset` when there
-    /// is no hover sample). Inactive states preview nothing, so the pill hides with the
-    /// ticks.
+    /// The previewed track fraction: explicit rail/year preview, or the displayed
+    /// first row while dragging/focused. Inactive strips preview nothing.
     pub(crate) fn preview(&self) -> Option<f32> {
         if !self.active() {
             return None;
         }
-        let [offset, max] = self.at.get();
-        let max = max.max(0.0);
-        if self.is_dragging() {
-            Some(offset.clamp(0.0, max))
-        } else {
+        if !self.is_dragging() {
             match self.hover.get() {
-                Hover::Rail(frac) | Hover::Year { frac, .. } => Some((frac * max).clamp(0.0, max)),
-                Hover::None => Some(offset.clamp(0.0, max)),
+                Hover::Rail(frac) | Hover::Year { frac, .. } => return Some(frac),
+                Hover::None => {}
             }
         }
+        let row = self.visible.borrow().as_ref().map_or(0, |r| r.start);
+        Some((row as f32 / self.track_rows.get().max(1) as f32).clamp(0.0, 1.0))
     }
 
     /// The pill's month: the drag reads the presented first row (the hover fraction is
@@ -448,12 +439,12 @@ impl ScrollLive {
         {
             return Some(found.clone());
         }
-        let total = self.total_rows.get().max(1) as f32;
+        let total = self.track_rows.get().max(1) as f32;
         if let Hover::Rail(frac) = self.hover.get() {
             // `round` inverts `row / total` exactly; `floor` can slip one row down when
             // the `f32` product lands a hair under the integer (e.g. 28.999998).
             let row = (frac * total).round() as usize;
-            return month_for_row(&months, row.min(self.total_rows.get().saturating_sub(1))).cloned();
+            return month_for_row(&months, row.min(self.row_keys.borrow().len().saturating_sub(1))).cloned();
         }
         let start = self.visible.borrow().as_ref().map(|r| r.start)?;
         month_for_row(&months, start).cloned()
@@ -498,31 +489,16 @@ impl ScrollLive {
         let [offset, max] = self.at.get();
         let height = self.height.get();
         let track = (height - 2.0 * INSET).max(1.0);
-        // The thumb lives in the same row-fraction space as the ticks: the presented
-        // first row over the total rows. Offset fractions drift from tick fractions by
-        // 10-15 px because Rune estimates every unmeasured row with one height; row
-        // fractions put the thumb exactly on its tick after a seek. While dragging the
-        // thumb tracks the live scroll instead (offset space), so the pointer never
-        // slips off it; the Down anchor is read back from the drawn position, so the
-        // hand-off between the two spaces moves nothing. Falls back to the offset
-        // mapping only before the first visible range arrives.
-        let thumb_frac = if self.is_dragging() {
-            None
-        } else {
-            match self.visible.borrow().as_ref() {
-                Some(range) if self.total_rows.get() > 0 => Some(range.start as f32 / self.total_rows.get() as f32),
-                _ => None,
-            }
-        };
-        match thumb_frac {
-            Some(frac) => {
-                self.thumb_y.set([0.0, INSET + frac * track - THUMB.1 / 2.0 - GRIP.1]);
-            }
-            None => {
-                self.thumb_y
-                    .set([0.0, thumb_centre(offset, max, height) - THUMB.1 / 2.0 - GRIP.1]);
-            }
-        }
+        // One row-space mapping in every interaction phase: pressing/releasing must
+        // not switch to Rune's estimated offset fraction (DateScrubber.tsx:126-134).
+        let frac = self
+            .visible
+            .borrow()
+            .as_ref()
+            .filter(|_| self.track_rows.get() > 0)
+            .map(|range| range.start as f32 / self.track_rows.get() as f32);
+        let centre = frac.map_or_else(|| thumb_centre(offset, max, height), |f| INSET + f * track);
+        self.thumb_y.set([0.0, centre - THUMB.1 / 2.0 - GRIP.1]);
         let clamped = offset.clamp(0.0, max.max(0.0));
         self.seek_frac.set(if max > 0.0 { clamped / max * 100.0 } else { 0.0 });
         let markers = self.markers.borrow();
@@ -531,24 +507,26 @@ impl ScrollLive {
             let half = if marker.year_start { YEAR_HALF } else { DOT_HALF };
             top.set([0.0, INSET + marker.frac * track - half]);
         }
-        if let Some(at) = self.preview() {
-            let frac = if max > 0.0 { at / max } else { 0.0 };
+        if let Some(frac) = self.preview() {
             self.pill_y.set([0.0, INSET + frac * track - PILL_HALF]);
         }
-        // The pill sits on its own month's tick, in the same row-fraction space as the
-        // ticks and the thumb, when there is no hover sample: a focused pill at the End
-        // lands on the visible row's tick instead of sliding to the track end with the
-        // live offset, so it stays beside the thumb. While hovering, the pill tracks
-        // the pointer (offset space, like the thumb while dragging), so both glide
-        // together; only the month text comes from the hovered row.
-        if !self.is_dragging()
-            && matches!(self.hover.get(), Hover::None)
-            && let Some(month) = self.pill_month()
-            && self.total_rows.get() > 0
-        {
-            let frac = month.row as f32 / self.total_rows.get() as f32;
-            self.pill_y.set([0.0, INSET + frac * track - PILL_HALF]);
+    }
+
+    /// Map anchored track travel into a row-key seek. The runtime owns its estimated
+    /// pixel offsets; never combine them with exact content heights or row fractions.
+    pub(crate) fn seek_track(&self, position: f32, tx: &mut rune::Tx) {
+        let keys = self.row_keys.borrow();
+        if keys.is_empty() {
+            return;
         }
+        let track = (self.height.get() - 2.0 * INSET).max(1.0);
+        let row = ((position / track).clamp(0.0, 1.0) * self.track_rows.get() as f32).round() as usize;
+        let target = if row >= self.track_rows.get() {
+            keys.len() - 1
+        } else {
+            row
+        };
+        tx.scroll_key_to(keys[target.min(keys.len() - 1)].clone(), 0.0);
     }
 
     /// Recompute months and markers from the laid-out rows (runs with every view, before it
@@ -561,7 +539,7 @@ impl ScrollLive {
             *self.months.borrow_mut() = Vec::new();
             *self.markers.borrow_mut() = Vec::new();
             *self.row_keys.borrow_mut() = Vec::new();
-            self.total_rows.set(0);
+            self.track_rows.set(0);
             self.height.set(viewport_h);
             self.last_version.set(u64::MAX);
             self.refresh();
@@ -579,7 +557,19 @@ impl ScrollLive {
         }
         let changed = version != self.last_version.get() || height_bits != self.last_height_bits.get();
         let (months, total) = build_months(items, layout);
-        let total_rows = layout.rows.len();
+        // At End the viewport contains several tail rows. Normalize every control to
+        // the first (possibly partial) tail row, so End is also the track endpoint.
+        let mut tail = 0.0;
+        let track_rows = layout
+            .rows
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, row)| {
+                tail += row.height(&layout.grid);
+                (tail >= viewport_h).then_some(i)
+            })
+            .unwrap_or(0);
         let track = (viewport_h - 2.0 * INSET).max(1.0);
         // No overflow: no ticks, like `timelineMarkers` returning [] when its maximum
         // is not positive (timeline.ts:96-124).
@@ -587,9 +577,9 @@ impl ScrollLive {
         let markers = if max_exact <= 0.0 {
             Vec::new()
         } else {
-            timeline_markers(&months, total_rows, track, max_exact)
+            timeline_markers(&months, track_rows, track, max_exact)
         };
-        let mut keys = Vec::with_capacity(total_rows);
+        let mut keys = Vec::with_capacity(layout.rows.len());
         for row in &layout.rows {
             let key = match row {
                 Row::Title => "title".to_owned(),
@@ -608,7 +598,7 @@ impl ScrollLive {
         *self.months.borrow_mut() = months;
         *self.markers.borrow_mut() = markers;
         *self.row_keys.borrow_mut() = keys;
-        self.total_rows.set(total_rows);
+        self.track_rows.set(track_rows);
         {
             let markers = self.markers.borrow();
             let mut tops = self.tick_tops.borrow_mut();
@@ -764,29 +754,9 @@ impl ScrollLive {
 }
 
 /// Where the thumb's centre sits for `offset` of `max` in a list `height` tall: the
-/// offset-space mapping the thumb draws with while dragging (it tracks the live scroll
-/// then, so the pointer never slips off it).
+/// fallback used before the first presented-row range is available. Once mounted,
+/// every input phase uses the same row-space mapping.
 pub(crate) fn thumb_centre(offset: f32, max: f32, height: f32) -> f32 {
     let fraction = if max > 0.0 { (offset / max).clamp(0.0, 1.0) } else { 0.0 };
     INSET + fraction * (height - 2.0 * INSET).max(1.0)
-}
-
-/// The thumb centre's place along the track at the press, in points: the Down anchor the
-/// Move arm re-maps as `anchor + total travel`. This is the same clamped mapping
-/// `thumb_centre` draws with while dragging, minus the rail-top inset. The Down handler
-/// transitions to `Dragging` (which redraws the thumb in offset space) before reading
-/// it, so the anchor always equals the displayed thumb centre's place on the track: a
-/// fractional maximum or a rubber-banded (negative) offset at press draws the thumb
-/// clamped, and the anchor matches it instead of storing raw `offset / max.max(1) * track`
-/// below zero or mid-track.
-pub(crate) fn press_anchor(offset: f32, max: f32, height: f32) -> f32 {
-    thumb_centre(offset, max, height) - INSET
-}
-
-/// The scroll offset for a thumb whose centre sits `dy` points along the track from the
-/// press anchor `from`, with the live maximum and height: every Move re-maps the whole
-/// anchored travel, never one step from a stale live offset.
-pub(crate) fn dragged_offset(from: f32, dy: f32, max: f32, height: f32) -> f32 {
-    let track = (height - 2.0 * INSET).max(1.0);
-    (from + dy / track * max).clamp(0.0, max.max(0.0))
 }

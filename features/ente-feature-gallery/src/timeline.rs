@@ -3,9 +3,8 @@
 //! Source: web/apps/photos/src/components/date-scrubber/timeline.ts at ente 82415ed
 //! (`createTimeline`, `indexAtOffset`, `adjacentMonthOffset`, `timelineMarkers`) and
 //! web/apps/photos/src/components/date-scrubber/DateScrubber.tsx (`monthAt`, `seek`).
-//! Offsets are content points from the list's top; the strip maps them through the live
-//! maximum and height exactly as `position()` (DateScrubber.tsx:39-41) does. Ticks use
-//! row-index fractions (`row / total_rows`) in the track's space so every scrubber
+//! Offsets are exact content points used for overflow and month grouping. Ticks use
+//! row-index fractions (`min(row / last_reachable_row, 1)`) in the track's space so every scrubber
 //! computation shares one space with the thumb: Rune 45e2375 has no exact per-row-height
 //! API (`virtual_rows` estimates every unmeasured row with one height), so offset-based
 //! ticks drift from the viewport's scroll maximum. Seeks go by row key
@@ -43,7 +42,7 @@ pub struct MonthMark {
 /// A drawn tick: a year button (`yearStart`) or a month dot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Marker {
-    /// `row / total_rows`: the tick's place along the track, so a resize only
+    /// `min(row / last_reachable_row, 1)`: the tick's place along the track, so a resize only
     /// re-multiplies instead of recomputing months. Row fractions share the thumb's
     /// track space without needing Rune's exact per-row heights.
     pub frac: f32,
@@ -160,17 +159,15 @@ pub fn month_at(months: &[MonthMark], offset: f32, bottom: f32) -> Option<&Month
 
 /// Which months draw ticks (timeline.ts:96-124): year starts first, then the rest, each kept
 /// only when no kept tick sits within its gap (48 year-year, 24 year-month, 12 month-month).
-/// `total_rows` is the laid-out row count: ticks sit at `row / total_rows` along the track,
-/// the thumb's single space (Rune has no exact per-row-height API, so offset fractions drift).
-/// `max_offset` is the exact scroll maximum (`total height - viewport`, timeline.ts:43-46):
-/// a marker whose row starts at or past it cannot reach the viewport top (seeking clamps to
-/// the end), so like upstream `Math.min(month.offset, maxOffset)` it sits at the thumb's
-/// endpoint (`frac` 1.0) instead of floating above it.
-pub fn timeline_markers(months: &[MonthMark], total_rows: usize, track: f32, max_offset: f32) -> Vec<Marker> {
-    if total_rows == 0 || track <= 0.0 {
+/// `last_reachable_row` is the first visible row at End, derived from the laid-out
+/// tail heights and viewport. Every marker and the thumb use this row-space endpoint;
+/// months below it clamp to 1, like upstream `Math.min(month.offset, maxOffset)`.
+/// `max_offset` only determines whether the library overflows.
+pub fn timeline_markers(months: &[MonthMark], last_reachable_row: usize, track: f32, max_offset: f32) -> Vec<Marker> {
+    if last_reachable_row == 0 || track <= 0.0 || max_offset <= 0.0 {
         return Vec::new();
     }
-    let total = total_rows as f32;
+    let total = last_reachable_row as f32;
     let mut placed: Vec<(f32, bool)> = Vec::new();
     let mut out = Vec::new();
     for mark in months
@@ -178,11 +175,7 @@ pub fn timeline_markers(months: &[MonthMark], total_rows: usize, track: f32, max
         .filter(|m| m.year_start)
         .chain(months.iter().filter(|m| !m.year_start))
     {
-        let position = if max_offset > 0.0 && mark.offset >= max_offset {
-            track
-        } else {
-            (mark.row as f32 / total * track).min(track)
-        };
+        let position = (mark.row as f32 / total * track).min(track);
         let gap = |other_year_start: bool| {
             if mark.year_start && other_year_start {
                 48.0
@@ -365,13 +358,12 @@ mod tests {
 
     #[test]
     fn oldest_tick_sits_at_the_endpoint_when_its_row_cannot_reach_the_top() {
-        // Like upstream `Math.min(month.offset, maxOffset)`: a marker starting at or past
-        // the exact maximum cannot be placed at the viewport top (seeking clamps to the
-        // end), so it sits at the thumb's endpoint instead of floating above it.
+        // Like upstream clamping at the maximum: the last reachable top row is 80.
+        // A marker at row 90 seeks the end, so it shares the thumb's endpoint.
         let mut old = row_mark(90, 2025, true);
         old.offset = 950.0;
         let months = vec![row_mark(0, 2026, true), old];
-        let markers = timeline_markers(&months, 100, 500.0, 900.0);
+        let markers = timeline_markers(&months, 80, 500.0, 900.0);
         assert_eq!(markers.len(), 2, "{markers:?}");
         assert_eq!(markers[0].frac, 0.0);
         assert_eq!(markers[1].frac, 1.0, "clamped to the endpoint: {markers:?}");

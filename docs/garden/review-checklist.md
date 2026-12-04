@@ -225,3 +225,8 @@ line in the same PR that fixes it: the list only grows from real escapes.
     RIFF boundary, and use conservative API-visible bounds when codec details
     are private. Pin decoys, mismatched canvas/frame sizes and upstream rejection
     reasons independently; do not let another error satisfy a guard test. *(#42)*
+
+60. **Scrubber geometry survives phase changes.** Probe the rendered centres at End
+    before Down, during Move and after Up; test pill/thumbnail positions and focus,
+    not only mounted presence. Named focus scenes must exercise their own focus request.
+    Keep marker, pointer and focused previews in one coordinate space. *(#43)*
