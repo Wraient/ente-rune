@@ -32,13 +32,21 @@ fn scrubber_focus_scene_focuses_the_mounted_slider_without_hover() {
             "scene settles before capture"
         );
         let elements = rt.elements();
+        let thumb = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("scrubber-thumb"))
+            .expect("scrubber-thumb mounted");
+        assert!(thumb.focused, "scene must focus the actual slider before capture");
+        let pill = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("scrubber-pill"))
+            .expect("keyboard focus displays its month");
+        let thumb_centre = thumb.rect[1] + thumb.rect[3] / 2.0;
+        let pill_centre = pill.rect[1] + pill.rect[3] / 2.0;
         assert!(
-            elements
-                .iter()
-                .any(|e| e.key.as_deref() == Some("scrubber-thumb") && e.focused),
-            "scene must focus the actual slider before capture"
+            (pill_centre - thumb_centre).abs() < 1.0,
+            "focused pill sits beside the focused thumb: {pill_centre} vs {thumb_centre}"
         );
-        assert!(rt.find("scrubber-pill").is_some(), "keyboard focus displays its month");
         rt.update(|_, tx| tx.blur());
         rt.frame(1.0 / 60.0);
         assert!(

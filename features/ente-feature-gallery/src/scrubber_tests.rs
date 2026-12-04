@@ -235,9 +235,10 @@ fn arrow_keys_walk_months_home_and_end_jump() {
             (still - max).abs() < 1.0,
             "Down at the last month stays at the end: {still} vs {max}"
         );
-        // Up walk back through every stop: each press lands on the previous one,
-        // proving End did not stick the seeker mid-list.
-        for (want, row) in expected.iter().rev().skip(1) {
+        // Up walk back through every stop, starting with the oldest month's header:
+        // End can sit below that header, and the first Up aligns it instead of skipping
+        // to the previous month (timeline.ts:77-83).
+        for (want, row) in expected.iter().rev() {
             press(&mut rt, Key::Up);
             assert!(
                 visible_months(&rt).contains(want),
@@ -457,7 +458,13 @@ fn dragging_scrubber_scrolls_and_loads_tiles_then_back_to_top_returns_home() {
     assert!(rt.state.settled());
     let scrolled_offset = rt.state.scroll.scroll_at()[0];
     assert!(scrolled_offset > BACK_TO_TOP_AFTER, "offset={scrolled_offset}");
-    assert_eq!(rt.state.scroll.back_to_top_live().get(), 1.0);
+    // The pointer is still over the strip, and Electron hides back to top while the
+    // scrubber is active (FileList.tsx:931-934).
+    assert_eq!(
+        rt.state.scroll.back_to_top_live().get(),
+        0.0,
+        "a hovered strip hides back to top"
+    );
     let scrolled_visible = rt.state.model.visible.clone().unwrap();
     assert!(
         scrolled_visible.start > initial_visible.start + 10,
@@ -487,8 +494,11 @@ fn dragging_scrubber_scrolls_and_loads_tiles_then_back_to_top_returns_home() {
     assert!(checked > 0, "no scrolled tiles to check");
     assert!(rt.state.stats().painted > initial_painted);
 
-    // Press `back-to-top` and let the scroll glide return to offset 0.
+    // Leaving the strip restores `back-to-top`; press it and let the scroll glide home.
     let (bx, by) = rt.find("back-to-top").expect("back-to-top mounted");
+    rt.pointer_move(bx, by);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.scroll.back_to_top_live().get(), 1.0);
     rt.pointer_down(bx, by);
     rt.pointer_up(bx, by);
     settle(&mut rt);

@@ -7,12 +7,16 @@
 #[path = "scrubber_end_tests.rs"]
 mod end_tests;
 
+#[path = "scrubber_state_tests.rs"]
+mod state_tests;
+
 use crate::scrubber::{
-    ACTIVE, FocusEvent, GRIP, Overlays, PILL_HALF, PointerState, REST, ScrollLive, THUMB, ThumbEvent, thumb_centre,
+    ACTIVE, FocusEvent, GRIP, INSET, Overlays, PILL_HALF, PointerState, REST, ScrollLive, THUMB, ThumbEvent,
+    thumb_centre,
 };
 use ente_ui::tokens::{Palette, Width};
 use rune::ScrollPos;
-use rune::{App, AppSpec, Cx, Env};
+use rune::{App, AppSpec, Cx, Env, Key, KeyEvent, Mods};
 
 /// Deterministic fixture settle: runs virtual frames and drains the manual decode executor
 /// synchronously after each frame until layout, decodes, animations and backoff wakes are idle.
@@ -31,158 +35,121 @@ pub(super) fn settle(rt: &mut rune::Runtime<crate::Gallery>) {
 }
 
 pub(super) fn probe_harness() -> rune::Runtime<crate::Gallery> {
+    probe_harness_sized("scrubber-probe", (1063.0, 623.0), fixture_600)
+}
+
+fn fixture_600() -> crate::Gallery {
+    crate::Gallery::fixture(600).with_manual_decoder()
+}
+
+fn fixture_1() -> crate::Gallery {
+    crate::Gallery::fixture(1).with_manual_decoder()
+}
+
+fn probe_view(g: &crate::Gallery, cx: &mut Cx<crate::Gallery>) -> rune::El {
+    let p = Palette::for_dark(cx.system_dark());
+    crate::view::view(
+        g,
+        &p,
+        |g| g,
+        |g| g,
+        Overlays {
+            scrubber: true,
+            back_to_top: true,
+        },
+        Width::Wide,
+    )
+    // Test-only decoy: the pill helper must read the mounted pill, never a month-shaped
+    // string elsewhere in the tree.
+    .child(rune::text("June 2024").absolute(0.0, 0.0).opacity(0.0))
+}
+
+/// A probe at a chosen window size; the list viewport is 36 pt shorter than the window.
+pub(super) fn probe_harness_sized(
+    name: &'static str,
+    size: (f32, f32),
+    fixture: fn() -> crate::Gallery,
+) -> rune::Runtime<crate::Gallery> {
     let spec = AppSpec {
         setup: Some(|g: &mut crate::Gallery, waker| g.start(&waker)),
         poll: Some(|g: &mut crate::Gallery, now, tx| g.poll(now, tx)),
-        ..AppSpec::new(
-            "scrubber-probe",
-            (1063.0, 623.0),
-            || crate::Gallery::fixture(600).with_manual_decoder(),
-            |g: &crate::Gallery, cx: &mut Cx<crate::Gallery>| {
-                let p = Palette::for_dark(cx.system_dark());
-                crate::view::view(
-                    g,
-                    &p,
-                    |g| g,
-                    |g| g,
-                    Overlays {
-                        scrubber: true,
-                        back_to_top: true,
-                    },
-                    Width::Wide,
-                )
-            },
-        )
+        ..AppSpec::new(name, size, fixture, probe_view)
     };
-    let mut rt = App::new(spec).headless_runtime((1063.0, 623.0), Env::new(true, 1.0));
+    let mut rt = App::new(spec).headless_runtime(size, Env::new(true, 1.0));
     settle(&mut rt);
     rt
 }
 
-fn pill_text(rt: &rune::Runtime<crate::Gallery>) -> Option<String> {
-    let months = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    // The pill reads `"June 2024"` (full month + year, no comma); date headers read
-    // `"Today"`, `"Yesterday"` or `"Sat, Nov 21"` (with a comma), year buttons read `"2026"`.
-    rt.elements().into_iter().filter_map(|e| e.text).find(|t| {
-        if t.contains(',') {
-            return false;
-        }
-        let mut parts = t.split_whitespace();
-        matches!(
-            (parts.next(), parts.next(), parts.next()),
-            (Some(m), Some(y), None)
-                if months.contains(&m) && y.parse::<i32>().is_ok_and(|y| (2015..=2027).contains(&y))
-        )
-    })
+thread_local! {
+    /// The item list for the next `custom_fixture()` call on this test thread.
+    static CUSTOM_ITEMS: std::cell::RefCell<Option<Vec<crate::Item>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// Thumb/focus machine and geometry unit tests (moved from `scrubber_tests.rs`).
-#[test]
-fn the_thumb_runs_between_the_insets_as_the_web_places_it() {
-    assert_eq!(thumb_centre(0.0, 25_000.0, 587.0), 24.0);
-    assert_eq!(thumb_centre(25_000.0, 25_000.0, 587.0), 563.0);
-    assert_eq!(thumb_centre(12_500.0, 25_000.0, 587.0), 293.5);
-    assert_eq!(thumb_centre(10.0, 0.0, 587.0), 24.0, "nothing to scroll");
+fn custom_fixture() -> crate::Gallery {
+    gallery_with(
+        CUSTOM_ITEMS
+            .with(|slot| slot.borrow_mut().take())
+            .expect("custom items for this probe"),
+    )
 }
 
-#[test]
-fn back_to_top_shows_past_500_and_the_thumb_only_when_there_is_somewhere_to_scroll() {
-    let live = ScrollLive::default();
-    let at = |offset: f32, max: f32| {
-        let mut at = ScrollPos::default();
-        at.offset = [0.0, offset];
-        at.max = [0.0, max];
-        at.viewport = [1063.0, 587.0];
-        at
-    };
-    live.follow(at(0.0, 0.0));
-    assert_eq!((live.thumb_opacity.get(), live.back_to_top.get()), (0.0, 0.0));
-    live.follow(at(500.0, 9_000.0));
-    assert_eq!((live.thumb_opacity.get(), live.back_to_top.get()), (REST, 0.0));
-    live.follow(at(501.0, 9_000.0));
-    assert_eq!(live.back_to_top.get(), 1.0);
-    live.transition(ThumbEvent::Pointer(PointerState::Inside));
-    assert_eq!(live.thumb_opacity.get(), ACTIVE);
+/// A probe over an explicit item list (set before the runtime starts on this thread).
+pub(super) fn probe_harness_items(
+    name: &'static str,
+    size: (f32, f32),
+    items: Vec<crate::Item>,
+) -> rune::Runtime<crate::Gallery> {
+    CUSTOM_ITEMS.with(|slot| *slot.borrow_mut() = Some(items));
+    probe_harness_sized(name, size, custom_fixture)
 }
 
-#[test]
-fn thumb_stays_active_while_dragging_without_hover() {
-    let live = ScrollLive::default();
-    let at = |offset: f32, max: f32| {
-        let mut at = ScrollPos::default();
-        at.offset = [0.0, offset];
-        at.max = [0.0, max];
-        at.viewport = [1063.0, 587.0];
-        at
-    };
-    live.follow(at(0.0, 9_000.0));
-    assert_eq!(live.thumb_opacity.get(), REST);
-    live.transition(ThumbEvent::Grab);
-    live.transition(ThumbEvent::Pointer(PointerState::Outside));
-    live.follow(at(200.0, 9_000.0));
-    assert_eq!(live.thumb_opacity.get(), ACTIVE);
-    live.transition(ThumbEvent::Release);
-    assert_eq!(live.thumb_opacity.get(), REST);
+/// A gallery over an explicit item list (the fixture calendar), for layouts whose
+/// month/row geometry a test derives from its own dates.
+pub(super) fn gallery_with(items: Vec<crate::Item>) -> crate::Gallery {
+    crate::Gallery {
+        model: crate::machine::Model::new(crate::machine::Source::Fixture, crate::fixture::calendar(), items),
+        scroll: ScrollLive::default(),
+        services: crate::services::Services::new(),
+    }
+    .with_manual_decoder()
 }
 
-#[test]
-fn keyboard_focus_activates_the_thumb_without_the_pointer() {
-    let live = ScrollLive::default();
-    let at = |offset: f32, max: f32| {
-        let mut at = ScrollPos::default();
-        at.offset = [0.0, offset];
-        at.max = [0.0, max];
-        at.viewport = [1063.0, 587.0];
-        at
-    };
-    live.follow(at(0.0, 9_000.0));
-    assert_eq!(live.thumb_opacity.get(), REST);
-    assert!(live.preview().is_none());
-    live.focus_transition(FocusEvent::Focus);
-    assert_eq!(live.thumb_opacity.get(), ACTIVE);
-    assert_eq!(live.preview(), Some(0.0));
-    live.focus_transition(FocusEvent::Blur);
-    assert_eq!(live.thumb_opacity.get(), REST);
-    assert!(live.preview().is_none());
+/// The pill's own text: the descendant of the element keyed `scrubber-pill`, never a
+/// month-shaped string elsewhere in the tree.
+pub(super) fn pill_text(rt: &rune::Runtime<crate::Gallery>) -> Option<String> {
+    let elements = rt.elements();
+    let pill = elements.iter().find(|e| e.key.as_deref() == Some("scrubber-pill"))?;
+    elements
+        .iter()
+        .find(|e| e.path.starts_with(&(pill.path.clone() + "/")) && e.text.is_some())
+        .and_then(|e| e.text.clone())
 }
 
+/// The pill helper reads the mounted pill's own text, not the probe view's decoy month.
 #[test]
-fn pointer_drag_without_keyboard_focus_returns_to_rest_after_release() {
-    let live = ScrollLive::default();
-    let at = |offset: f32, max: f32| {
-        let mut at = ScrollPos::default();
-        at.offset = [0.0, offset];
-        at.max = [0.0, max];
-        at.viewport = [1063.0, 587.0];
-        at
-    };
-    live.follow(at(0.0, 9_000.0));
-    live.transition(ThumbEvent::Grab);
-    live.transition(ThumbEvent::Pointer(PointerState::Outside));
-    live.transition(ThumbEvent::Release);
-    live.transition(ThumbEvent::Pointer(PointerState::Outside));
-    assert_eq!(live.thumb_opacity.get(), REST);
-    assert!(live.preview().is_none());
-    live.transition(ThumbEvent::Grab);
-    live.focus_transition(FocusEvent::Focus);
-    live.transition(ThumbEvent::Release);
-    live.transition(ThumbEvent::Pointer(PointerState::Outside));
-    assert_eq!(live.thumb_opacity.get(), ACTIVE);
-    live.focus_transition(FocusEvent::Blur);
-    assert_eq!(live.thumb_opacity.get(), REST);
+fn pill_text_reads_only_the_mounted_pill() {
+    let mut rt = probe_harness();
+    assert_eq!(
+        pill_text(&rt),
+        None,
+        "no pill at rest, even with a month-shaped decoy mounted"
+    );
+    let (x, y) = rt.find("scrubber").expect("scrubber mounted");
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    let elements = rt.elements();
+    let pill = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("scrubber-pill"))
+        .expect("hover shows the pill");
+    let own = elements
+        .iter()
+        .find(|e| e.path.starts_with(&(pill.path.clone() + "/")) && e.text.is_some())
+        .and_then(|e| e.text.clone())
+        .expect("the pill's own text");
+    assert_eq!(pill_text(&rt), Some(own.clone()), "reads the pill's own descendant");
+    assert_ne!(own, "June 2024", "the hovered month is not the decoy");
 }
 
 /// CRITICAL coordinate spaces: clicking each year tick lands the top visible row in that
@@ -338,6 +305,20 @@ fn pill_clears_on_leave_but_survives_drag_and_focus() {
             panic!("measured")
         };
         let range = rt.state.model.visible.clone().expect("visible rows");
+        let names = [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ];
         let mut probe = Vec::new();
         let mut seen = HashSet::new();
         let mut top = 0.0f32;
@@ -353,7 +334,9 @@ fn pill_clears_on_leave_but_survives_drag_and_focus() {
                                 row: 0,
                                 year: item.day.year() as i32,
                                 month: item.day.month() as u8,
-                                label: crate::timeline::month_label(item.day.year() as i32, item.day.month() as u8),
+                                // Literal month names: an independent oracle from the
+                                // production formatter (review 6186663561).
+                                label: format!("{} {}", names[item.day.month() as usize - 1], item.day.year()),
                                 year_start: false,
                             });
                         }
@@ -567,171 +550,4 @@ fn thumb_press_wins_over_the_year_button_beneath_it() {
     assert!((held - deep).abs() < 2.0, "press alone seeks nothing: {held} vs {deep}");
     rt.pointer_up(sx, sy);
     rt.frame(1.0 / 60.0);
-}
-
-/// Perf: the month scan is skipped while hidden and reused while the layout is unchanged.
-#[test]
-fn month_scan_skipped_when_hidden_and_reused_while_layout_unchanged() {
-    use crate::machine::LayoutState;
-    // Drive through the real call site: overlays() skips sync_months while hidden.
-    let mut gallery = crate::Gallery::fixture(60);
-    gallery.handle(
-        crate::machine::GalleryEvent::Resized {
-            width: 1063.0,
-            scale: 1.0,
-        },
-        None,
-    );
-    let LayoutState::Measured(_) = &gallery.model.layout else {
-        panic!("resized gallery measures");
-    };
-    let p = Palette::for_dark(true);
-    let hidden_which = Overlays {
-        scrubber: false,
-        back_to_top: false,
-    };
-    let scans_before = gallery.scroll.scans_for_test();
-    let _ = crate::scrubber_view::overlays(&gallery, &p, hidden_which);
-    assert_eq!(
-        gallery.scroll.scans_for_test(),
-        scans_before,
-        "hidden overlays skip the month scan"
-    );
-    assert!(gallery.scroll.months_for_test().is_empty());
-    // Shown once: the scan runs. Shown again with the same layout: reused, not rescanned.
-    let shown_which = Overlays {
-        scrubber: true,
-        back_to_top: false,
-    };
-    let _ = crate::scrubber_view::overlays(&gallery, &p, shown_which);
-    assert!(!gallery.scroll.months_for_test().is_empty(), "months built");
-    let scans_after_first = gallery.scroll.scans_for_test();
-    assert!(scans_after_first > scans_before, "shown overlays scan once");
-    gallery.scroll.set_hover_frac(0.5);
-    let _ = crate::scrubber_view::overlays(&gallery, &p, shown_which);
-    assert_eq!(
-        gallery.scroll.scans_for_test(),
-        scans_after_first,
-        "same layout reuses the scan"
-    );
-    assert!(gallery.scroll.hover_for_test().is_some(), "reuse keeps the hover");
-    // A viewport-height change rescans and clears the hover.
-    let LayoutState::Measured(layout) = &gallery.model.layout else {
-        panic!("measured");
-    };
-    let version = layout.version;
-    let _ = version;
-    gallery
-        .scroll
-        .sync_months(&gallery.model.items, &gallery.model.layout, 600.0);
-    assert!(
-        gallery.scroll.scans_for_test() > scans_after_first,
-        "height change rescans"
-    );
-    assert!(
-        gallery.scroll.hover_for_test().is_none(),
-        "height change clears the hover"
-    );
-}
-
-/// Year gap pin: 48 px year-year, 24 px year-month with realistic spacing.
-#[test]
-fn year_gap_48_vs_24_with_realistic_spacing() {
-    use crate::timeline::{MonthMark, month_label, timeline_markers};
-    let row_mark = |row: usize, year: i32, year_start: bool| MonthMark {
-        offset: row as f32 * 250.0,
-        row,
-        year,
-        month: 6,
-        label: month_label(year, 6),
-        year_start,
-    };
-    // Two year starts 6 rows apart: 30 px on a 500 pt track over 100 rows. A 24 px gap
-    // would keep both; the 48 px year-year gap suppresses the second.
-    let months = vec![row_mark(0, 2026, true), row_mark(6, 2025, true)];
-    let markers = timeline_markers(&months, 100, 500.0, 1e9);
-    assert_eq!(markers.len(), 1, "48 px year-year gap: {markers:?}");
-    // A year and a month 6 rows apart (30 px) clear the 24 px year-month gap.
-    let months = vec![row_mark(0, 2026, true), row_mark(6, 2026, false)];
-    let markers = timeline_markers(&months, 100, 500.0, 1e9);
-    assert_eq!(markers.len(), 2, "24 px year-month gap: {markers:?}");
-}
-
-/// Inactive presses seek nothing; key seeks clear the hover.
-#[test]
-fn inactive_year_press_seeks_nothing_and_key_seek_clears_hover() {
-    use rune::{Key, KeyEvent, Mods};
-    // No overflow: the thumb hides, so even a hovered strip previews nothing.
-    let live = ScrollLive::default();
-    assert!(!live.active(), "empty live is inactive");
-    assert!(live.preview().is_none(), "inactive previews nothing");
-    live.set_hover_frac(0.5);
-    assert!(
-        live.preview().is_none(),
-        "hover without overflow still previews nothing"
-    );
-    // Key seeks clear the hover through the runtime, so the pill follows the scroll.
-    let mut rt = probe_harness();
-    let (x, y) = rt.find("scrubber").expect("scrubber mounted");
-    rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
-    assert!(rt.find("scrubber-pill").is_some(), "hover shows the pill");
-    assert!(
-        rt.state.scroll.hover_for_test().is_some(),
-        "hover armed through the runtime"
-    );
-    rt.update(|_, tx| tx.focus("scrubber-thumb", true));
-    rt.frame(1.0 / 60.0);
-    rt.key(KeyEvent {
-        key: Key::Down,
-        mods: Mods::default(),
-    });
-    rt.frame(1.0 / 60.0);
-    assert!(
-        rt.state.scroll.hover_for_test().is_none(),
-        "a key seek clears the runtime hover"
-    );
-    assert!(rt.state.scroll.scroll_at()[0] > 0.0, "the key seek scrolled");
-    // An inactive year press (no overflow) seeks nothing through the runtime.
-    let mut rt = {
-        let spec = AppSpec {
-            setup: Some(|g: &mut crate::Gallery, waker| g.start(&waker)),
-            poll: Some(|g: &mut crate::Gallery, now, tx| g.poll(now, tx)),
-            ..AppSpec::new(
-                "scrubber-inactive",
-                (1063.0, 623.0),
-                || crate::Gallery::fixture(5).with_manual_decoder(),
-                |g: &crate::Gallery, cx: &mut Cx<crate::Gallery>| {
-                    let p = Palette::for_dark(cx.system_dark());
-                    crate::view::view(
-                        g,
-                        &p,
-                        |g| g,
-                        |g| g,
-                        Overlays {
-                            scrubber: true,
-                            back_to_top: false,
-                        },
-                        Width::Wide,
-                    )
-                },
-            )
-        };
-        let mut rt = App::new(spec).headless_runtime((1063.0, 623.0), Env::new(true, 1.0));
-        settle(&mut rt);
-        rt
-    };
-    let before = rt.state.scroll.scroll_at()[0];
-    assert_eq!(before, 0.0, "tiny fixture does not overflow");
-    let (x, y) = rt.find("scrubber").expect("scrubber mounted");
-    rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
-    // No year ticks without overflow-driven months; pressing the strip seeks nothing.
-    assert!(
-        rt.elements()
-            .into_iter()
-            .all(|e| e.key.as_deref().is_none_or(|k| !k.starts_with("scrubber-year-"))),
-        "inactive strip mounts no year buttons"
-    );
-    assert_eq!(rt.state.scroll.scroll_at()[0], before);
 }

@@ -285,3 +285,154 @@ fn inactive_year_accessibility_press_is_ignored_but_active_press_seeks() {
     assert_eq!(pill_text(&rt), expected);
     assert!(rt.elements().iter().all(|e| !e.focused));
 }
+
+/// End can show a tile row whose header is the last reachable month; ArrowUp must first
+/// seek that header, not jump past it to the previous month (timeline.ts:77-83).
+#[test]
+fn up_from_end_reaches_the_last_month_start_before_the_maximum() {
+    use jiff::civil::date;
+    let mut items = Vec::new();
+    let mut id = 26i64;
+    for _ in 0..15 {
+        items.push(crate::Item {
+            id,
+            day: date(2026, 11, 1),
+        });
+        id -= 1;
+    }
+    for _ in 0..10 {
+        items.push(crate::Item {
+            id,
+            day: date(2026, 10, 1),
+        });
+        id -= 1;
+    }
+    items.push(crate::Item {
+        id,
+        day: date(2026, 9, 1),
+    });
+    let mut rt = super::probe_harness_items("scrubber-end-months", (1063.0, 623.0), items);
+    rt.update(|_, tx| tx.focus("scrubber-thumb", true));
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent {
+        key: Key::End,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+
+    // Month rows from the fixture's own dates and the laid-out Dates rows.
+    let names = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let crate::machine::LayoutState::Measured(layout) = &rt.state.model.layout else {
+        panic!("measured")
+    };
+    let mut months: Vec<(String, usize)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (idx, item) in rt.state.model.items.iter().enumerate() {
+        let key = (item.day.year(), item.day.month());
+        if !seen.insert(key) {
+            continue;
+        }
+        let row = layout
+            .rows
+            .iter()
+            .position(|r| {
+                matches!(r, crate::layout::Row::Dates(cells)
+                    if cells.iter().any(|c| c.first == idx))
+            })
+            .expect("dates row introducing the month");
+        months.push((
+            format!("{} {}", names[item.day.month() as usize - 1], item.day.year()),
+            row,
+        ));
+    }
+    let start = rt.state.model.visible.as_ref().unwrap().start;
+    let (label, row) = months
+        .iter()
+        .rev()
+        .find(|(_, row)| *row < start)
+        .expect("a month starts above the End viewport");
+    assert!(
+        *row < start,
+        "End starts on a tile row after the last reachable header: start {start}, month row {row}"
+    );
+    assert_eq!(label, "October 2026", "fixture's last header above the End viewport");
+
+    rt.key(KeyEvent {
+        key: Key::Up,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.model.visible.as_ref().unwrap().start,
+        *row,
+        "Up from End lands on the last reachable month header, not the one before it"
+    );
+    assert_eq!(pill_text(&rt), *label, "the pill names that header's month");
+    rt.key(KeyEvent {
+        key: Key::Up,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.model.visible.as_ref().unwrap().start,
+        months[0].1,
+        "the next Up steps to the newer month"
+    );
+    assert_eq!(pill_text(&rt), months[0].0);
+}
+
+/// A pointer press at End without travel must keep the thumb and pill exactly where they
+/// were drawn before the press (the old offset-space jump).
+#[test]
+fn pointer_press_at_end_without_travel_keeps_the_drawn_thumb_and_pill() {
+    let mut rt = probe_harness();
+    rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 1e9));
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    let (x, y) = rt.find("scrubber-thumb").expect("thumb mounted");
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    let before_thumb = centre(&rt, "scrubber-thumb");
+    let before_pill = centre(&rt, "scrubber-pill");
+    let before_offset = rt.state.scroll.scroll_at()[0];
+    rt.pointer_down(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.scroll.is_dragging(), "press starts the drag");
+    assert!(
+        (centre(&rt, "scrubber-thumb") - before_thumb).abs() < 0.1,
+        "Down moved the thumb without travel"
+    );
+    assert!(
+        (centre(&rt, "scrubber-pill") - before_pill).abs() < 0.1,
+        "Down moved the pill without travel"
+    );
+    assert_eq!(
+        rt.state.scroll.scroll_at()[0],
+        before_offset,
+        "Down sought without travel"
+    );
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert!(
+        (centre(&rt, "scrubber-thumb") - before_thumb).abs() < 0.1,
+        "Up moved the thumb without travel"
+    );
+    assert!(
+        (centre(&rt, "scrubber-pill") - before_pill).abs() < 0.1,
+        "Up moved the pill without travel"
+    );
+}

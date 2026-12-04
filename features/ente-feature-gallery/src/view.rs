@@ -180,8 +180,11 @@ fn list<S: 'static>(g: &Gallery, p: &Palette, lens: fn(&S) -> &Gallery, lens_mut
         .virtual_overscan(0.35, 0.2)
         .on_visible_rows(move |s: &mut S, range| {
             let gallery = lens_mut(s);
-            gallery.scroll.set_visible(range.clone());
-            gallery.handle(GalleryEvent::VisibleRows(range), None)
+            let relabeled = gallery.scroll.set_visible(range.clone());
+            let changed = gallery.handle(GalleryEvent::VisibleRows(range), None);
+            // A month change on scroll rebuilds the pill's own text; positions and the
+            // thumb update through lives.
+            relabeled || changed
         });
     viewport.child(rows)
 }

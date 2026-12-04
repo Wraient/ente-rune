@@ -1,0 +1,489 @@
+//! ScrollLive state-machine and geometry tests: the thumb/focus machines, scan reuse,
+//! marker gaps, End's zero-tail fallback and relayout/visibility invalidation. Mounted
+//! probes stay in `scrubber_probe_tests.rs`.
+#![forbid(unsafe_code)]
+
+use super::*;
+
+/// Thumb/focus machine and geometry unit tests (moved from `scrubber_tests.rs`).
+#[test]
+fn the_thumb_runs_between_the_insets_as_the_web_places_it() {
+    assert_eq!(thumb_centre(0.0, 25_000.0, 587.0), 24.0);
+    assert_eq!(thumb_centre(25_000.0, 25_000.0, 587.0), 563.0);
+    assert_eq!(thumb_centre(12_500.0, 25_000.0, 587.0), 293.5);
+    assert_eq!(thumb_centre(10.0, 0.0, 587.0), 24.0, "nothing to scroll");
+}
+
+#[test]
+fn back_to_top_shows_past_500_and_the_thumb_only_when_there_is_somewhere_to_scroll() {
+    let live = ScrollLive::default();
+    let at = |offset: f32, max: f32| {
+        let mut at = ScrollPos::default();
+        at.offset = [0.0, offset];
+        at.max = [0.0, max];
+        at.viewport = [1063.0, 587.0];
+        at
+    };
+    live.follow(at(0.0, 0.0));
+    assert_eq!((live.thumb_opacity.get(), live.back_to_top.get()), (0.0, 0.0));
+    live.follow(at(500.0, 9_000.0));
+    assert_eq!((live.thumb_opacity.get(), live.back_to_top.get()), (REST, 0.0));
+    live.follow(at(501.0, 9_000.0));
+    assert_eq!(live.back_to_top.get(), 1.0);
+    live.transition(ThumbEvent::Pointer(PointerState::Inside));
+    assert_eq!(live.thumb_opacity.get(), ACTIVE);
+    assert_eq!(live.back_to_top.get(), 0.0, "hovering the strip hides back to top");
+    live.transition(ThumbEvent::Pointer(PointerState::Outside));
+    assert_eq!(live.back_to_top.get(), 1.0, "leaving restores it past the threshold");
+    live.focus_transition(FocusEvent::Focus);
+    assert_eq!(live.back_to_top.get(), 0.0, "keyboard focus hides it");
+    live.focus_transition(FocusEvent::Blur);
+    assert_eq!(live.back_to_top.get(), 1.0, "blur restores it");
+    live.transition(ThumbEvent::Grab);
+    assert_eq!(live.back_to_top.get(), 0.0, "dragging hides it");
+    live.transition(ThumbEvent::Pointer(PointerState::Inside));
+    live.transition(ThumbEvent::Release);
+    assert_eq!(live.back_to_top.get(), 0.0, "a drag released inside keeps it hidden");
+    live.transition(ThumbEvent::Pointer(PointerState::Outside));
+    assert_eq!(live.back_to_top.get(), 1.0, "an inactive strip restores it");
+}
+
+#[test]
+fn thumb_stays_active_while_dragging_without_hover() {
+    let live = ScrollLive::default();
+    let at = |offset: f32, max: f32| {
+        let mut at = ScrollPos::default();
+        at.offset = [0.0, offset];
+        at.max = [0.0, max];
+        at.viewport = [1063.0, 587.0];
+        at
+    };
+    live.follow(at(0.0, 9_000.0));
+    assert_eq!(live.thumb_opacity.get(), REST);
+    live.transition(ThumbEvent::Grab);
+    live.transition(ThumbEvent::Pointer(PointerState::Outside));
+    live.follow(at(200.0, 9_000.0));
+    assert_eq!(live.thumb_opacity.get(), ACTIVE);
+    live.transition(ThumbEvent::Release);
+    assert_eq!(live.thumb_opacity.get(), REST);
+}
+
+#[test]
+fn keyboard_focus_activates_the_thumb_without_the_pointer() {
+    let live = ScrollLive::default();
+    let at = |offset: f32, max: f32| {
+        let mut at = ScrollPos::default();
+        at.offset = [0.0, offset];
+        at.max = [0.0, max];
+        at.viewport = [1063.0, 587.0];
+        at
+    };
+    live.follow(at(0.0, 9_000.0));
+    assert_eq!(live.thumb_opacity.get(), REST);
+    assert!(live.preview().is_none());
+    live.focus_transition(FocusEvent::Focus);
+    assert_eq!(live.thumb_opacity.get(), ACTIVE);
+    assert_eq!(live.preview(), Some(0.0));
+    live.focus_transition(FocusEvent::Blur);
+    assert_eq!(live.thumb_opacity.get(), REST);
+    assert!(live.preview().is_none());
+}
+
+#[test]
+fn pointer_drag_without_keyboard_focus_returns_to_rest_after_release() {
+    let live = ScrollLive::default();
+    let at = |offset: f32, max: f32| {
+        let mut at = ScrollPos::default();
+        at.offset = [0.0, offset];
+        at.max = [0.0, max];
+        at.viewport = [1063.0, 587.0];
+        at
+    };
+    live.follow(at(0.0, 9_000.0));
+    live.transition(ThumbEvent::Grab);
+    live.transition(ThumbEvent::Pointer(PointerState::Outside));
+    live.transition(ThumbEvent::Release);
+    live.transition(ThumbEvent::Pointer(PointerState::Outside));
+    assert_eq!(live.thumb_opacity.get(), REST);
+    assert!(live.preview().is_none());
+    live.transition(ThumbEvent::Grab);
+    live.focus_transition(FocusEvent::Focus);
+    live.transition(ThumbEvent::Release);
+    live.transition(ThumbEvent::Pointer(PointerState::Outside));
+    assert_eq!(live.thumb_opacity.get(), ACTIVE);
+    live.focus_transition(FocusEvent::Blur);
+    assert_eq!(live.thumb_opacity.get(), REST);
+}
+
+/// Perf: the month scan is skipped while hidden and reused while the layout is unchanged.
+#[test]
+fn month_scan_skipped_when_hidden_and_reused_while_layout_unchanged() {
+    use crate::machine::LayoutState;
+    // Drive through the real call site: overlays() skips sync_months while hidden.
+    let mut gallery = crate::Gallery::fixture(60);
+    gallery.handle(
+        crate::machine::GalleryEvent::Resized {
+            width: 1063.0,
+            scale: 1.0,
+        },
+        None,
+    );
+    let LayoutState::Measured(_) = &gallery.model.layout else {
+        panic!("resized gallery measures");
+    };
+    let p = Palette::for_dark(true);
+    let hidden_which = Overlays {
+        scrubber: false,
+        back_to_top: false,
+    };
+    let scans_before = gallery.scroll.scans_for_test();
+    let _ = crate::scrubber_view::overlays(&gallery, &p, hidden_which);
+    assert_eq!(
+        gallery.scroll.scans_for_test(),
+        scans_before,
+        "hidden overlays skip the month scan"
+    );
+    assert!(gallery.scroll.months_for_test().is_empty());
+    // Shown once: the scan runs. Shown again with the same layout: reused, not rescanned.
+    let shown_which = Overlays {
+        scrubber: true,
+        back_to_top: false,
+    };
+    let _ = crate::scrubber_view::overlays(&gallery, &p, shown_which);
+    assert!(!gallery.scroll.months_for_test().is_empty(), "months built");
+    let scans_after_first = gallery.scroll.scans_for_test();
+    assert!(scans_after_first > scans_before, "shown overlays scan once");
+    gallery.scroll.set_hover_frac(0.5);
+    let _ = crate::scrubber_view::overlays(&gallery, &p, shown_which);
+    assert_eq!(
+        gallery.scroll.scans_for_test(),
+        scans_after_first,
+        "same layout reuses the scan"
+    );
+    assert!(gallery.scroll.hover_for_test().is_some(), "reuse keeps the hover");
+    // A viewport-height change rescans and clears the hover.
+    let LayoutState::Measured(layout) = &gallery.model.layout else {
+        panic!("measured");
+    };
+    let version = layout.version;
+    let _ = version;
+    gallery
+        .scroll
+        .sync_months(&gallery.model.items, &gallery.model.layout, 600.0);
+    assert!(
+        gallery.scroll.scans_for_test() > scans_after_first,
+        "height change rescans"
+    );
+    assert!(
+        gallery.scroll.hover_for_test().is_none(),
+        "height change clears the hover"
+    );
+}
+
+/// Year gap pin: 48 px year-year, 24 px year-month with realistic spacing.
+#[test]
+fn year_gap_48_vs_24_with_realistic_spacing() {
+    use crate::timeline::{MonthMark, month_label, timeline_markers};
+    let row_mark = |row: usize, year: i32, year_start: bool| MonthMark {
+        offset: row as f32 * 250.0,
+        row,
+        year,
+        month: 6,
+        label: month_label(year, 6),
+        year_start,
+    };
+    // Two year starts 6 rows apart: 30 px on a 500 pt track over 100 rows. A 24 px gap
+    // would keep both; the 48 px year-year gap suppresses the second.
+    let months = vec![row_mark(0, 2026, true), row_mark(6, 2025, true)];
+    let markers = timeline_markers(&months, 100, 500.0, 1e9);
+    assert_eq!(markers.len(), 1, "48 px year-year gap: {markers:?}");
+    // A year and a month 6 rows apart (30 px) clear the 24 px year-month gap.
+    let months = vec![row_mark(0, 2026, true), row_mark(6, 2026, false)];
+    let markers = timeline_markers(&months, 100, 500.0, 1e9);
+    assert_eq!(markers.len(), 2, "24 px year-month gap: {markers:?}");
+}
+
+/// Inactive presses seek nothing; key seeks clear the hover.
+#[test]
+fn inactive_year_press_seeks_nothing_and_key_seek_clears_hover() {
+    use rune::{Key, KeyEvent, Mods};
+    // No overflow: the thumb hides, so even a hovered strip previews nothing.
+    let live = ScrollLive::default();
+    assert!(!live.active(), "empty live is inactive");
+    assert!(live.preview().is_none(), "inactive previews nothing");
+    live.set_hover_frac(0.5);
+    assert!(
+        live.preview().is_none(),
+        "hover without overflow still previews nothing"
+    );
+    // Key seeks clear the hover through the runtime, so the pill follows the scroll.
+    let mut rt = probe_harness();
+    let (x, y) = rt.find("scrubber").expect("scrubber mounted");
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("scrubber-pill").is_some(), "hover shows the pill");
+    assert!(
+        rt.state.scroll.hover_for_test().is_some(),
+        "hover armed through the runtime"
+    );
+    rt.update(|_, tx| tx.focus("scrubber-thumb", true));
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.scroll.hover_for_test().is_none(),
+        "a key seek clears the runtime hover"
+    );
+    assert!(rt.state.scroll.scroll_at()[0] > 0.0, "the key seek scrolled");
+    // An inactive year press (no overflow) seeks nothing through the runtime.
+    let mut rt = {
+        let spec = AppSpec {
+            setup: Some(|g: &mut crate::Gallery, waker| g.start(&waker)),
+            poll: Some(|g: &mut crate::Gallery, now, tx| g.poll(now, tx)),
+            ..AppSpec::new(
+                "scrubber-inactive",
+                (1063.0, 623.0),
+                || crate::Gallery::fixture(5).with_manual_decoder(),
+                |g: &crate::Gallery, cx: &mut Cx<crate::Gallery>| {
+                    let p = Palette::for_dark(cx.system_dark());
+                    crate::view::view(
+                        g,
+                        &p,
+                        |g| g,
+                        |g| g,
+                        Overlays {
+                            scrubber: true,
+                            back_to_top: false,
+                        },
+                        Width::Wide,
+                    )
+                },
+            )
+        };
+        let mut rt = App::new(spec).headless_runtime((1063.0, 623.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        rt
+    };
+    let before = rt.state.scroll.scroll_at()[0];
+    assert_eq!(before, 0.0, "tiny fixture does not overflow");
+    let (x, y) = rt.find("scrubber").expect("scrubber mounted");
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    // No year ticks without overflow-driven months; pressing the strip seeks nothing.
+    assert!(
+        rt.elements()
+            .into_iter()
+            .all(|e| e.key.as_deref().is_none_or(|k| !k.starts_with("scrubber-year-"))),
+        "inactive strip mounts no year buttons"
+    );
+    assert_eq!(rt.state.scroll.scroll_at()[0], before);
+}
+
+/// Back to top follows Electron `FileList.tsx:931-934`: past 500 points it hides while the
+/// scrubber is hovered, dragged or keyboard-focused, and returns when the strip is inactive.
+#[test]
+fn back_to_top_hides_while_the_scrubber_is_active_and_returns_after_leave() {
+    let mut rt = probe_harness();
+    rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 1e9));
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    let [deep, _max] = rt.state.scroll.scroll_at();
+    assert!(deep > 500.0, "fixture is past the back-to-top threshold: {deep}");
+    let opacity = |rt: &rune::Runtime<crate::Gallery>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("back-to-top"))
+            .map(|e| e.opacity)
+    };
+    assert_eq!(opacity(&rt), Some(1.0), "visible past 500 with the strip inactive");
+
+    // Hovering the rail hides the button; its old rectangle no longer takes the press.
+    let (x, y) = rt.find("scrubber").expect("scrubber mounted");
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(opacity(&rt), Some(0.0), "hovering the scrubber hides back to top");
+    let (bx, by) = rt.find("back-to-top").expect("button stays mounted while hidden");
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    assert!(
+        (rt.state.scroll.scroll_at()[0] - deep).abs() < 1.0,
+        "a hidden back-to-top must not take the press"
+    );
+
+    // Leaving the strip restores it.
+    rt.pointer_move(x - 200.0, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(opacity(&rt), Some(1.0), "leaving the strip restores the button");
+
+    // Keyboard focus inside the strip hides it too; blur restores it.
+    rt.update(|_, tx| tx.focus("scrubber-thumb", true));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(opacity(&rt), Some(0.0), "focused scrubber hides back to top");
+    rt.update(|_, tx| tx.blur());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(opacity(&rt), Some(1.0), "blur restores the button");
+
+    // A drag hides it; releasing inside the strip keeps it hidden until the pointer leaves.
+    let (sx, sy) = rt.find("scrubber-thumb").expect("thumb mounted");
+    rt.pointer_move(sx, sy);
+    rt.pointer_down(sx, sy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(opacity(&rt), Some(0.0), "dragging hides back to top");
+    rt.pointer_up(sx, sy);
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    assert_eq!(opacity(&rt), Some(0.0), "a drag released inside keeps the strip active");
+    rt.pointer_move(x - 200.0, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(opacity(&rt), Some(1.0), "the button returns with the strip inactive");
+}
+
+/// A relayout must not divide the previous layout's visible row by the new row count, and
+/// a fresh visible range must reposition the thumb and pill immediately.
+#[test]
+fn relayout_drops_a_stale_visible_row_and_set_visible_repositions() {
+    use crate::layout::Grid;
+    use crate::machine::{Layout, LayoutState};
+    use jiff::civil::date;
+
+    let grid = Grid::for_width(1063.0);
+    let layout_of = |items: &[crate::Item], version: u64| {
+        let days: Vec<jiff::civil::Date> = items.iter().map(|i| i.day).collect();
+        let rows = crate::layout::rows(&days, &grid);
+        LayoutState::Measured(Layout {
+            width: 1063.0,
+            scale: 1.0,
+            grid,
+            rows,
+            version,
+            target_px: 200,
+        })
+    };
+    let items_a: Vec<crate::Item> = (0..30)
+        .map(|i| crate::Item {
+            id: 30 - i as i64,
+            day: date(2026, 11, 1).checked_sub(jiff::Span::new().days(i as i64)).unwrap(),
+        })
+        .collect();
+    let items_b: Vec<crate::Item> = (0..10)
+        .map(|i| crate::Item {
+            id: 10 - i as i64,
+            day: if i < 5 { date(2026, 11, 20) } else { date(2026, 11, 19) },
+        })
+        .collect();
+    let layout_a = layout_of(&items_a, 1);
+    let layout_b = layout_of(&items_b, 2);
+    let mut at = ScrollPos::default();
+    at.offset = [0.0, 0.0];
+    at.max = [0.0, 9_000.0];
+    at.viewport = [1063.0, 300.0];
+
+    let live = ScrollLive::default();
+    live.follow(at);
+    live.sync_months(&items_a, &layout_a, 300.0);
+    live.set_visible(20..25);
+    live.focus_transition(FocusEvent::Focus);
+    live.refresh();
+
+    // The smaller layout is laid out while `visible` still starts at row 20.
+    live.sync_months(&items_b, &layout_b, 300.0);
+    let centre = live.thumb_y.get()[1] + GRIP.1 + THUMB.1 / 2.0;
+    assert!(
+        (INSET..=300.0 - INSET).contains(&centre),
+        "a stale row must not push the thumb past the rail: centre {centre}"
+    );
+
+    // The viewport's fresh range arrives: row 1 of a 2-row tail is halfway down.
+    live.set_visible(1..4);
+    let track = 300.0 - 2.0 * INSET;
+    let expected = INSET + 0.5 * track;
+    let centre = live.thumb_y.get()[1] + GRIP.1 + THUMB.1 / 2.0;
+    assert!(
+        (centre - expected).abs() < 0.1,
+        "set_visible repositions the thumb: {centre} vs {expected}"
+    );
+    let pill_centre = live.pill_y.get()[1] + PILL_HALF;
+    assert!(
+        (pill_centre - centre).abs() < 0.1,
+        "the pill follows the fresh thumb position: {pill_centre} vs {centre}"
+    );
+}
+
+/// A 300-pt list viewport can overflow by ~24 pt while End still shows the title row, so the
+/// tail row index is zero. Drag seeks and the no-hover pill must use the clamped offset
+/// fraction there instead of collapsing every Move onto the last row.
+#[test]
+fn short_viewport_end_drag_and_focused_pill_share_offset_space() {
+    let mut rt = probe_harness_sized("scrubber-short", (1063.0, 300.0), fixture_1);
+    let height = rt.state.scroll.viewport_h();
+    assert!((height - 300.0).abs() < 0.5, "list viewport is 300 pt: {height}");
+    let [_offset, max] = rt.state.scroll.scroll_at();
+    assert!(
+        max > 1.0 && max < 100.0,
+        "the one-item fixture overflows slightly: {max}"
+    );
+    let track = height - 2.0 * INSET;
+    let centre = |rt: &rune::Runtime<crate::Gallery>, key: &str| {
+        let e = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap();
+        e.rect[1] + e.rect[3] / 2.0
+    };
+
+    let (sx, sy) = rt.find("scrubber-thumb").expect("thumb mounted");
+    rt.pointer_move(sx, sy);
+    rt.pointer_down(sx, sy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(sx, sy + 20.0);
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    let [after_small, max] = rt.state.scroll.scroll_at();
+    assert!(
+        after_small > 0.0 && after_small < max * 0.5,
+        "20 pt of drag must not jump to the last row: {after_small} of {max}"
+    );
+    let expected = INSET + after_small / max * track;
+    assert!(
+        (centre(&rt, "scrubber-thumb") - expected).abs() < 2.0,
+        "the thumb draws the dragged offset fraction: {} vs {expected}",
+        centre(&rt, "scrubber-thumb")
+    );
+
+    rt.pointer_move(sx, sy + 400.0);
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    let [bottom, max] = rt.state.scroll.scroll_at();
+    assert!(
+        (bottom - max).abs() < 1.0,
+        "the drag reaches the end: {bottom} of {max}"
+    );
+    rt.pointer_move(sx, sy + 100.0);
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    let [up, _max] = rt.state.scroll.scroll_at();
+    assert!(up < bottom - 1.0, "dragging back up leaves the end: {up} vs {bottom}");
+    rt.pointer_up(sx, sy + 100.0);
+    rt.frame(1.0 / 60.0);
+
+    // Focused End: the pill and thumb share the offset endpoint.
+    rt.update(|_, tx| tx.focus("scrubber-thumb", true));
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent {
+        key: Key::End,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    let thumb = centre(&rt, "scrubber-thumb");
+    let pill = centre(&rt, "scrubber-pill");
+    assert!(
+        (pill - thumb).abs() < 1.0,
+        "focused pill stays beside the thumb at a zero-row endpoint: {pill} vs {thumb}"
+    );
+}
