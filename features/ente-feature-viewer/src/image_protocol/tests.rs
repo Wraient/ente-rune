@@ -251,32 +251,32 @@ fn wrong_ticket_cannot_reduce_current_plan_or_consume_its_preview() {
     assert!(matches!(state, ImageState::Decoding { ticket: live, .. } if live == ticket));
 }
 #[test]
-#[ignore = "requires bounded decoder and original-detail runner"]
+#[ignore = "viewer decoder/runner slice: bounded pixels and original-detail handoff"]
 fn huge_panorama_fit_then_original_detail_stays_within_leases() {
-    todo!()
+    panic!("not yet implemented: viewer decoder/runner slice")
 }
 #[test]
-#[ignore = "requires progressive DC and PNG pass accumulators"]
+#[ignore = "progressive JPEG and PNG slice: bounded pass accumulation"]
 fn dc_fit_and_adam7_pass_accumulation_stay_bounded() {
-    todo!()
+    panic!("not yet implemented: progressive JPEG and PNG slice")
 }
 #[test]
-#[ignore = "requires refinement planner and renderer upload acknowledgement"]
+#[ignore = "viewer renderer slice: refinement planning and upload acknowledgement"]
 fn provisional_upload_refines_without_more_user_input() {
-    todo!()
+    panic!("not yet implemented: viewer renderer slice")
 }
 #[test]
-#[ignore = "requires real broker allocation and GPU retirement"]
+#[ignore = "broker/renderer slice: CPU ownership through GPU retirement"]
 fn upload_ack_drops_cpu_pixels_and_retains_only_gpu_lease() {
-    todo!()
+    panic!("not yet implemented: broker/renderer slice")
 }
 #[test]
-#[ignore = "requires parent multi-image candidate routing"]
+#[ignore = "prefetch slice: mixed-media candidate routing"]
 fn direction_reversal_and_mixed_media_keep_photoswipe_window() {
-    todo!()
+    panic!("not yet implemented: prefetch slice")
 }
 #[test]
-#[ignore = "requires broker admission accounting across engine generations"]
+#[ignore = "broker slice: retired bytes across engine generations"]
 fn broker_holds_retired_bytes_until_actual_release() {
-    todo!()
+    panic!("not yet implemented: broker slice")
 }
