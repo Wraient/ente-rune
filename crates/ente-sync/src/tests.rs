@@ -137,22 +137,40 @@ fn refused_decode_returns_its_fetched_lease() -> Result<()> {
     };
     drop(engine);
     drop(receiver);
-    // Nothing else owns the plaintext. It must still be there; with the
-    // refusal dropping the command, the cleanup thread removes it promptly.
-    let end = std::time::Instant::now() + std::time::Duration::from_millis(500);
-    while std::time::Instant::now() < end {
-        assert!(path.exists(), "refusal dropped the fetched lease");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    // A checkpoint processes every removal queued before it. If the refusal
+    // had dropped the command, the lease's removal would be done now; nothing
+    // else owns the file, so it must still exist.
+    crate::viewer_execution::cleanup_checkpoint();
+    assert!(path.exists(), "refusal dropped the fetched lease");
     drop(lease);
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while path.exists() {
-        assert!(
-            std::time::Instant::now() < end,
-            "returned lease did not clean up after its last owner dropped"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    crate::viewer_execution::cleanup_checkpoint();
+    assert!(!path.exists(), "returned lease cleanup did not run");
+    Ok(())
+}
+
+#[test]
+fn startup_sweep_reclaims_a_viewer_with_a_queued_deletion() -> Result<()> {
+    use crate::viewer_execution::FetchedFile;
+    crate::viewer_execution::start_cleanup()?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("queued.viewer");
+    std::fs::write(&path, b"fixture")?;
+    let lease = FetchedFile::new(&path)?;
+    // Park the worker so the deletion is still queued when the sweep runs.
+    let (release, hold) = std::sync::mpsc::channel();
+    let (entered, ready) = std::sync::mpsc::sync_channel(0);
+    crate::viewer_execution::cleanup_hold(hold, entered);
+    ready
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("cleanup worker did not take the hold");
+    drop(lease);
+    // A queued deletion is not a confirmed deletion: only a live lease may
+    // protect a file from the startup sweep.
+    crate::media::clear_full_staging(dir.path())?;
+    assert!(!path.exists(), "sweep skipped a queued deletion and left plaintext");
+    drop(release);
+    crate::viewer_execution::cleanup_checkpoint();
+    assert!(!path.exists());
     Ok(())
 }
 

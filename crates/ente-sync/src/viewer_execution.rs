@@ -36,18 +36,48 @@ pub enum ViewerAnswer {
 pub struct FetchedFile(Arc<FileLease>);
 #[derive(Debug)]
 struct FileLease(PathBuf);
-type Leases = std::collections::HashSet<PathBuf>;
-static LEASES: std::sync::LazyLock<Mutex<Leases>> = std::sync::LazyLock::new(|| Mutex::new(Leases::new()));
-static CLEANUP: std::sync::OnceLock<std::sync::mpsc::SyncSender<PathBuf>> = std::sync::OnceLock::new();
+#[derive(Default)]
+struct Leases {
+    /// Paths with a live `FetchedFile`. Only these protect a file from a sweep.
+    live: std::collections::HashSet<PathBuf>,
+    /// Paths whose deletion is queued with, or being run by, the cleanup
+    /// worker. A queued deletion is not a confirmed deletion, so it never
+    /// protects a file; a sweep may reclaim it first.
+    pending: std::collections::HashSet<PathBuf>,
+}
+static LEASES: std::sync::LazyLock<Mutex<Leases>> = std::sync::LazyLock::new(|| Mutex::new(Leases::default()));
+enum CleanupJob {
+    Remove(PathBuf),
+    /// Test-only: block the worker until the test drops its sender.
+    #[cfg(test)]
+    Hold(std::sync::mpsc::Receiver<()>, std::sync::mpsc::SyncSender<()>),
+    /// Test-only: acknowledge every job queued before this one.
+    #[cfg(test)]
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+static CLEANUP: std::sync::OnceLock<std::sync::mpsc::SyncSender<CleanupJob>> = std::sync::OnceLock::new();
 pub(crate) fn start_cleanup() -> std::io::Result<()> {
     if CLEANUP.get().is_none() {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<PathBuf>(64);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<CleanupJob>(64);
         std::thread::Builder::new()
             .name("ente-viewer-cleanup".into())
             .spawn(move || {
-                for path in rx {
-                    let _ = std::fs::remove_file(&path);
-                    lock(&LEASES).remove(&path);
+                for job in rx {
+                    match job {
+                        CleanupJob::Remove(path) => {
+                            let _ = std::fs::remove_file(&path);
+                            lock(&LEASES).pending.remove(&path);
+                        }
+                        #[cfg(test)]
+                        CleanupJob::Hold(release, entered) => {
+                            let _ = entered.send(());
+                            let _ = release.recv();
+                        }
+                        #[cfg(test)]
+                        CleanupJob::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
                 }
             })?;
         // Concurrent initializers may create an extra idle thread, which exits
@@ -56,11 +86,29 @@ pub(crate) fn start_cleanup() -> std::io::Result<()> {
     }
     Ok(())
 }
+/// Test-only barrier: every removal queued before this call has been processed.
+#[cfg(test)]
+pub(crate) fn cleanup_checkpoint() {
+    if let Some(cleanup) = CLEANUP.get() {
+        let (ack, wait) = std::sync::mpsc::sync_channel(0);
+        if cleanup.send(CleanupJob::Flush(ack)).is_ok() {
+            let _ = wait.recv();
+        }
+    }
+}
+/// Test-only: park the cleanup worker so a deletion stays queued.
+#[cfg(test)]
+pub(crate) fn cleanup_hold(release: std::sync::mpsc::Receiver<()>, entered: std::sync::mpsc::SyncSender<()>) {
+    if let Some(cleanup) = CLEANUP.get() {
+        let _ = cleanup.send(CleanupJob::Hold(release, entered));
+    }
+}
 pub(crate) fn leased(path: &Path) -> bool {
-    // Keep the registry entry through queued deletion, including after the last
-    // Arc drops. Startup must not race a detached decoder or its cleanup.
+    // Only a live lease protects a file. A deletion queued with the worker is
+    // unconfirmed: a sweep may reclaim it, and a failed unlink must not leave
+    // plaintext behind.
     match path.canonicalize() {
-        Ok(path) => lock(&LEASES).contains(&path),
+        Ok(path) => lock(&LEASES).live.contains(&path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         // Unknown identity cannot authorize deletion of a potentially live file.
         Err(_) => true,
@@ -68,12 +116,14 @@ pub(crate) fn leased(path: &Path) -> bool {
 }
 impl Drop for FileLease {
     fn drop(&mut self) {
-        if let Some(cleanup) = CLEANUP.get()
-            && cleanup.try_send(self.0.clone()).is_err()
-        {
-            // Saturation/failure leaves a startup-sweepable orphan, never
-            // blocks the decoder or the submitting UI/runtime thread.
-            lock(&LEASES).remove(&self.0);
+        lock(&LEASES).live.remove(&self.0);
+        if let Some(cleanup) = CLEANUP.get() {
+            lock(&LEASES).pending.insert(self.0.clone());
+            if cleanup.try_send(CleanupJob::Remove(self.0.clone())).is_err() {
+                // Saturation/failure leaves a startup-sweepable orphan, never
+                // blocks the decoder or the submitting UI/runtime thread.
+                lock(&LEASES).pending.remove(&self.0);
+            }
         }
     }
 }
@@ -81,7 +131,7 @@ impl FetchedFile {
     pub(crate) fn new(path: &Path) -> std::io::Result<Self> {
         let path = path.canonicalize()?;
         let lease = Arc::new(FileLease(path.clone()));
-        lock(&LEASES).insert(path);
+        lock(&LEASES).live.insert(path);
         Ok(Self(lease))
     }
     pub fn path(&self) -> &Path {

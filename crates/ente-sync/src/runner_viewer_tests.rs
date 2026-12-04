@@ -53,6 +53,40 @@ async fn viewer_engine_refuses_trailing_ciphertext() -> Result<()> {
 async fn viewer_engine_refuses_declared_body_without_final_tag() -> Result<()> {
     viewer_engine_fetch(ViewerTransfer::MissingFinalTag).await
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn loopback_accept_times_out_without_a_blob_connection() -> Result<()> {
+    viewer_engine_fetch_with(ViewerTransfer::MissingBlob, Duration::from_millis(100)).await
+}
+
+#[test]
+fn loopback_guard_joins_after_an_early_error() -> Result<()> {
+    let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = exited.clone();
+    let (release, blocked) = std::sync::mpsc::sync_channel(0);
+    let server = Loopback {
+        thread: Some(std::thread::Builder::new().name("viewer-guard".into()).spawn(move || {
+            // Parked on the gate until the guard drops its sender.
+            blocked.recv_timeout(Duration::from_secs(10)).unwrap_err();
+            // A delayed exit makes a missing join visible: without it,
+            // drop returns before this flag is set.
+            std::thread::sleep(Duration::from_millis(100));
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })?),
+        release: Some(release),
+    };
+    // A command error returns before the normal cleanup block; the `?`/drop
+    // still runs the guard.
+    let early: Result<()> = Err(anyhow::anyhow!("injected command failure"));
+    assert!(early.is_err());
+    drop(server);
+    assert!(
+        exited.load(std::sync::atomic::Ordering::SeqCst),
+        "guard returned before the server thread finished"
+    );
+    Ok(())
+}
 #[derive(Clone, Copy)]
 enum ViewerTransfer {
     Complete,
@@ -64,7 +98,30 @@ enum ViewerTransfer {
     CorruptFirstChunk,
     TrailingData,
     MissingFinalTag,
+    MissingBlob,
     TruncatedStream,
+}
+/// Join the guard with a watchdog: a server that loses its accept timeout must
+/// fail the test, not hang it.
+fn finish_with_watchdog(server: Loopback, wait: Duration) -> Result<()> {
+    let (send, recv) = std::sync::mpsc::channel();
+    let joiner = std::thread::Builder::new()
+        .name("viewer-loopback-join".into())
+        .spawn(move || {
+            let _ = send.send(server.finish());
+        })?;
+    match recv.recv_timeout(wait) {
+        Ok(result) => {
+            joiner.join().unwrap();
+            result
+        }
+        Err(_) => {
+            // A blocked listener thread cannot be interrupted; leave it for
+            // process exit and fail loudly instead of hanging the suite.
+            std::mem::forget(joiner);
+            anyhow::bail!("loopback server did not join within {wait:?}")
+        }
+    }
 }
 /// Owns the loopback thread: every exit path drops the gate sender (so a
 /// server parked in `recv_timeout` disconnects) and joins the thread.
@@ -92,6 +149,9 @@ impl Drop for Loopback {
     }
 }
 async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
+    viewer_engine_fetch_with(case, Duration::from_secs(15)).await
+}
+async fn viewer_engine_fetch_with(case: ViewerTransfer, accept_timeout: Duration) -> Result<()> {
     let oversized = matches!(
         case,
         ViewerTransfer::DeclaredOversized | ViewerTransfer::StreamedOversized
@@ -110,6 +170,9 @@ async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
     let truncated = matches!(case, ViewerTransfer::TruncatedStream);
     // The lookup body is rejected before any blob traffic: no gating applies.
     let lookup = matches!(case, ViewerTransfer::OversizedLookup);
+    // A valid lookup whose signed URL points at a closed port: the server
+    // must time out waiting for the blob connection it never gets.
+    let missing_blob = matches!(case, ViewerTransfer::MissingBlob);
     use crate::{
         ViewerAnswer, ViewerTicket,
         viewer::{DecodeSource, ViewerCommand},
@@ -126,6 +189,14 @@ async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
     // leave this thread parked in accept() past the test's watchdogs.
     listener.set_nonblocking(true)?;
     let origin = format!("http://{}", listener.local_addr()?);
+    let blob_url = if missing_blob {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/blob", closed.local_addr()?);
+        drop(closed);
+        url
+    } else {
+        format!("{origin}/blob")
+    };
     let master = Key::generate();
     let collection_key = Key::generate();
     let file_key = Key::generate();
@@ -209,7 +280,7 @@ async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
             // Watchdogs bound EOF/read failures; the gate, rather than elapsed time,
             // synchronizes the actual downloading step against the dispatcher.
             for (index, body) in [
-                serde_json::json!({"url":format!("{origin}/blob")})
+                serde_json::json!({"url":blob_url})
                     .to_string()
                     .into_bytes(),
                 body,
@@ -217,7 +288,7 @@ async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
                 // Poll instead of blocking: the blob connection may never come
                 // (lookup rejected, fetch failed), and error paths join below.
                 let (mut stream, _) = {
-                    let end = std::time::Instant::now() + Duration::from_secs(15);
+                    let end = std::time::Instant::now() + accept_timeout;
                     loop {
                         match listener.accept() {
                             Ok(pair) => break pair,
@@ -352,7 +423,9 @@ async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
     // or panic unwind through the test harness): accepts, reads and gates are
     // all bounded, so the join cannot hang the suite.
     let outcome: Result<()> = async {
-        if !lookup {
+        // The missing-blob case never reaches the server's blob gate; the
+        // fetch answers from the failed connection instead.
+        if !lookup && !missing_blob {
             tokio::time::timeout(Duration::from_secs(10), during.notified()).await?;
         }
         if streamed {
@@ -449,7 +522,12 @@ async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
             runner.teardown().await;
             return Ok(());
         }
-        release.send(())?;
+        // The missing-blob case never reaches the gate the release unblocks;
+        // sending on the rendezvous channel would only block until the server
+        // exits.
+        if !missing_blob {
+            release.send(())?;
+        }
         if declared {
             // The refusal was already pinned above while the body was withheld;
             // only unblock the mock server before leaving.
@@ -478,6 +556,13 @@ async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
             .unwrap()
         }
         let answer = reply(&runner, &wake).await.take().context("retired")?;
+        if missing_blob {
+            assert!(
+                matches!(answer, ViewerAnswer::Failed(crate::ViewerFailure::Transient)),
+                "a failed blob connection must stay retryable: {answer:?}"
+            );
+            return Ok(());
+        }
         if oversized
             || hide
             || lookup
@@ -525,6 +610,16 @@ async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
     }
     .await;
     drop(release);
+    if missing_blob {
+        match finish_with_watchdog(server, Duration::from_secs(5)) {
+            Err(error) => assert!(
+                error.to_string().contains("loopback server accept expired"),
+                "server ended without its accept timeout: {error:#}"
+            ),
+            Ok(()) => anyhow::bail!("server ended without its accept timeout"),
+        }
+        return Ok(());
+    }
     // The guard joins on every exit path, including a panic in the body or a
     // `?` before the async block; a server panic resumes here so its assertion
     // message still fails the test, and a server error fails the test only
