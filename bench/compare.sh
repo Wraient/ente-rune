@@ -45,7 +45,7 @@ done
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 APP_URL="https://github.com/ente/photos-desktop/releases/download/v2.0.0/ente-2.0.0-x86_64.AppImage"
-APP_SHA512_B64="232JDuPN6syMDPctKLQBSQiOoFr3IYJEGUNju47awEZikf6/cjkNExwBb+qs2bkKisM9oK2QaKILzVw=="
+APP_SHA512_B64="232JDuPN6syMDPctKLQBSQiOoFr3IYJEGUNju47awKtEN41eMZikf6/cjkNExwBb+qs2bkKisM9oK2QaKILzVw=="
 APP_SIZE=185427880
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ente-bench"
 APPIMAGE="$CACHE_DIR/ente-2.0.0-x86_64.AppImage"
