@@ -55,6 +55,12 @@ creation is itself not directory-durable on Windows, so a power loss can still l
 it. This is the documented Windows double-fault limitation: power loss during a
 logout and a cleanup failure on the next start. (CodeRabbit review 6190235109.)
 
+A fenced save that takes the plaintext fallback first deletes the prior keyring
+entry. The failed keyring write cannot have replaced it, so committing the
+fallback and clearing the fence would otherwise retain credential material with
+no remaining cleanup obligation. If that delete fails (other than `NoEntry`), the
+save returns before writing the fallback and the fence keeps its reason.
+
 The synchronous storage path adds no async operation, lock, timer or retry.
 External auth inputs and completions still pass through `auth_execution::step`;
 `Fence::commit` releases its state lock before invoking storage. The cases are:

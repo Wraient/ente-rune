@@ -538,7 +538,7 @@ impl Vault {
             // before a new credential exists. The keyring delete is not retried here.
             self.clear_files()?;
         }
-        let storage = self.store_record(text)?;
+        let storage = self.store_record(text, previous.is_some())?;
         if storage != CredentialStorage::MemoryOnly {
             // Commit point: the durable fence removal is the last fallible operation. If
             // its parent fsync fails after the unlink, `unmark_signed_out` restores the
@@ -548,7 +548,7 @@ impl Vault {
         Ok(storage)
     }
 
-    fn store_record(&self, text: &str) -> Result<CredentialStorage> {
+    fn store_record(&self, text: &str, was_fenced: bool) -> Result<CredentialStorage> {
         if let Some(entry) = &self.entry {
             // The previous fallback survives until its replacement is durable.
             match entry.set_password(text) {
@@ -578,6 +578,14 @@ impl Vault {
             // A plaintext session from when the user had opted in is superseded: remove it.
             self.remove_fallback()?;
             return Ok(CredentialStorage::MemoryOnly);
+        }
+        // A fenced profile may still hold the previous account's keyring entry; delete
+        // it before a fallback that clears the fence, else retain the credential.
+        if was_fenced
+            && let Some(entry) = &self.entry
+            && !matches!(entry.delete_credential(), Ok(()) | Err(keyring::Error::NoEntry))
+        {
+            bail!("could not remove the previous keyring credential before the fallback save");
         }
         // Restrictive permissions at creation, never a chmod-after-write window. The
         // parent-directory fsync makes the rename durable before the fence is cleared.

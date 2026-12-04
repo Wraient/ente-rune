@@ -1,6 +1,7 @@
 //! A login over a fenced profile finishes the file cleanup the previous logout or failed
 //! save owed before it writes a credential (CodeRabbit reviews 6187962933 and 6189309749).
 
+use super::support::WriteFailingCredential;
 use super::*;
 
 #[test]
@@ -207,5 +208,65 @@ fn a_sweep_retry_syncs_even_with_nothing_to_remove() -> Result<()> {
         super::super::take_parent_syncs().contains(&vault.fallback),
         "the retry sweep did not sync the parent directory"
     );
+    Ok(())
+}
+
+fn write_failing_vault(dir: &Path, delete_fails: bool) -> Vault {
+    Vault::with_entry(
+        Some(keyring::Entry::new_with_credential(Box::new(WriteFailingCredential {
+            delete_fails,
+            ..Default::default()
+        }))),
+        dir,
+        "https://test.invalid",
+        true,
+    )
+}
+
+fn write_failing_mock(vault: &Vault) -> &WriteFailingCredential {
+    vault
+        .entry
+        .as_ref()
+        .unwrap()
+        .get_credential()
+        .downcast_ref::<WriteFailingCredential>()
+        .unwrap()
+}
+
+#[test]
+fn a_fenced_fallback_login_deletes_the_prior_keyring_entry() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = write_failing_vault(dir.path(), false);
+    write_failing_mock(&vault).seed(b"previous-account-key")?;
+    vault.mark_signed_out(FenceReason::Logout)?;
+    let (client, storage) = vault.save(&test_account(1))?;
+    assert_eq!(client.user_id, 1);
+    assert_eq!(storage, CredentialStorage::PlaintextFile);
+    assert!(vault.fallback.exists(), "the fallback was not written");
+    assert!(!vault.signed_out(), "the commit point left the fence");
+    assert!(
+        matches!(
+            vault.entry.as_ref().unwrap().get_password(),
+            Err(keyring::Error::NoEntry)
+        ),
+        "the previous keyring credential survived the fallback commit"
+    );
+    assert_eq!(vault.load()?.unwrap().user_id, 1);
+    Ok(())
+}
+
+#[test]
+fn a_fenced_fallback_login_keeps_the_fence_when_the_keyring_delete_fails() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = write_failing_vault(dir.path(), true);
+    write_failing_mock(&vault).seed(b"previous-account-key")?;
+    vault.mark_signed_out(FenceReason::Logout)?;
+    assert!(vault.save(&test_account(1)).is_err());
+    assert!(
+        !vault.fallback.exists(),
+        "a failed keyring delete still wrote the fallback"
+    );
+    assert_eq!(vault.fence_reason(), FenceReason::Logout);
+    assert!(vault.entry.as_ref().unwrap().get_password().is_ok());
     Ok(())
 }
