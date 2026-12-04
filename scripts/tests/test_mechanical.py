@@ -353,6 +353,9 @@ else:
         try:
             os.environ.clear()
             os.environ.update(self.git_env, BASE="base", PR_SIZE_BUDGET="10")
+            # Each case below selects its own mode; never inherit one from the runner.
+            os.environ.pop("PR_SIZE_STRICT", None)
+            os.environ.pop("PR_SIZE_EXCEPTION", None)
 
             # Local default: warns, never fails.
             out = io.StringIO()
