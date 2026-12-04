@@ -284,6 +284,17 @@ caller degrades to `Overflowed` exactly as before, but no longer walks a large c
 that cannot be reported id by id. The before/after probes are now one temp-table join per
 commit instead of one prepared lookup per id.
 
+A restore is merged into the timeline in one linear pass (existing entries win on a duplicate
+id), never by scanning every survivor and inserting: 100,000 entries plus 4096 tombstones is
+O(n + m), not the ~410 million comparisons the first draft performed in the event handler.
+Buffered `Loading` pages hold `Item`s, so a file pruned while a retry's page load is still in
+flight is tombstoned and restored into both the shown list and the buffered pages; the
+completed load cannot omit it. Undrained removal/restore events are bounded at 32 entries
+(32 x 512 KiB payload): alternating removals and restores cannot merge without changing
+their order, so an over-long run collapses to one explicit `Overflowed` marker at its oldest
+position instead of growing the queue; pages keep their relative order and the gallery
+reloads, so nothing is dropped silently.
+
 Paired in-memory SQLite fixture on 2026-12-04, debug test profile, one collection with
 100,000 memberships, archiving it in one stage: before this round 491.6 ms and 99,999
 reported ids (every membership enumerated, then 100k per-id probes before and after);

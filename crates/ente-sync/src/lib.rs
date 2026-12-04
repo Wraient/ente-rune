@@ -290,6 +290,11 @@ impl Events {
             wake(&self.waker);
             return;
         }
+        // Alternating removals and restores cannot merge without changing their order, so an
+        // over-long undrained run becomes one explicit overflow marker at its oldest position.
+        if let Event::FilesRemoved { generation, .. } | Event::FilesRestored { generation, .. } = &event {
+            removal::collapse_sync_notifications(&mut queue, *generation);
+        }
         // Progress is replaceable; never accumulate one event per replica page.
         if matches!(&event, Event::SyncProgress(_)) {
             queue.retain(|e| !matches!(e, Event::SyncProgress(_)));

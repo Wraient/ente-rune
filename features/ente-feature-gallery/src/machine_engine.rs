@@ -66,15 +66,27 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
                     let removed: HashSet<_> = ids.into_iter().collect();
                     // Keep the dropped entries so a later stage that makes them visible again
                     // can put them back without waiting for the reload (bounded metadata only).
-                    m.tombstones.remember(
-                        generation,
-                        m.items.iter().filter(|item| removed.contains(&item.id)).copied(),
-                    );
-                    m.items.retain(|item| !removed.contains(&item.id));
+                    // Entries pruned from a buffered load are kept too: a retry may be loading
+                    // a fresh timeline while the restore arrives.
+                    let mut gone = Vec::new();
+                    m.items.retain(|item| {
+                        let keep = !removed.contains(&item.id);
+                        if !keep {
+                            gone.push(*item);
+                        }
+                        keep
+                    });
                     if let FeedState::Loading { offset, pages, .. } = &mut m.feed {
-                        pages.retain(|file| !removed.contains(&file.id));
+                        pages.retain(|item| {
+                            let keep = !removed.contains(&item.id);
+                            if !keep {
+                                gone.push(*item);
+                            }
+                            keep
+                        });
                         *offset = pages.len();
                     }
+                    m.tombstones.remember(generation, gone);
                 }
                 ente_sync::RemovedFiles::Overflowed => return,
             }
@@ -97,14 +109,12 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
             if restored.is_empty() {
                 return;
             }
-            for item in restored {
-                if m.items.iter().any(|present| present.id == item.id) {
-                    continue;
-                }
-                let at = m
-                    .items
-                    .partition_point(|present| (present.creation_time, present.id) > (item.creation_time, item.id));
-                m.items.insert(at, item);
+            let items = std::mem::take(&mut m.items);
+            m.items = merge_timeline(items, restored.iter().copied());
+            if let FeedState::Loading { offset, pages, .. } = &mut m.feed {
+                let buffered = std::mem::take(pages);
+                *pages = merge_timeline(buffered, restored.iter().copied());
+                *offset = pages.len();
             }
             after_timeline_items_changed(m, fx);
         }
@@ -220,27 +230,45 @@ fn after_timeline_items_changed(m: &mut Model, fx: &mut Vec<GalleryEffect>) {
     reconcile_timeline_viewport(m, false, fx);
 }
 
+/// Merge restored entries into an already sorted (newest first, then id descending) list.
+/// One pass; an id already present wins, and restored ids keep their timeline position.
+fn merge_timeline(existing: Vec<Item>, incoming: impl IntoIterator<Item = Item>) -> Vec<Item> {
+    let mut incoming = incoming.into_iter().peekable();
+    let mut merged = Vec::with_capacity(existing.len());
+    for item in existing {
+        while let Some(next) = incoming.peek()
+            && (next.creation_time, next.id) > (item.creation_time, item.id)
+        {
+            merged.push(*next);
+            incoming.next();
+        }
+        if incoming.peek().is_some_and(|next| next.id == item.id) {
+            incoming.next();
+        }
+        merged.push(item);
+    }
+    merged.extend(incoming);
+    merged
+}
+
 fn timeline(m: &mut Model, files: Vec<File>, fx: &mut Vec<GalleryEffect>) {
+    let calendar = &m.calendar;
     let FeedState::Loading { purpose, offset, pages } = &mut m.feed else {
         return;
     };
     let full = files.len() == PAGE;
     *offset += files.len();
-    pages.extend(files);
+    pages.extend(files.into_iter().map(|file| Item {
+        id: file.id,
+        creation_time: file.creation_time,
+        day: calendar.day(file.creation_time),
+    }));
     if full {
         fx.push(GalleryEffect::LoadTimeline { offset: *offset });
         return;
     }
     let purpose = *purpose;
-    let pages = std::mem::take(pages);
-    m.items = pages
-        .iter()
-        .map(|f| Item {
-            id: f.id,
-            creation_time: f.creation_time,
-            day: m.calendar.day(f.creation_time),
-        })
-        .collect();
+    m.items = std::mem::take(pages);
     // A completed reload replaces the list: tombstones from the interrupted sync are stale.
     m.tombstones.clear(m.tiles.generation());
     let present: HashSet<i64> = m.items.iter().map(|i| i.id).collect();

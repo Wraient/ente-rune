@@ -2,10 +2,21 @@
 //!
 //! A committed replica stage can only publish at most [`MAX_REMOVAL_IDS`] ids; undrained
 //! events coalesce by merging sorted batches in one linear pass, so the queue lock never
-//! pays repeated vector insertions.
+//! pays repeated vector insertions. Alternating removals and restores cannot merge (their
+//! order matters), so at [`MAX_SYNC_NOTIFICATIONS`] the whole undrained notification run is
+//! collapsed into one explicit `Overflowed` marker: the gallery then keeps its tiles until
+//! the reload instead of growing the queue without bound.
+
+use crate::Event;
+use std::collections::VecDeque;
 
 /// Most ids one removal or restore notification carries (512 KiB of `i64`).
 pub(crate) const MAX_REMOVAL_IDS: usize = 65_536;
+
+/// Most undrained removal/restore notification events kept in the queue (32 × 512 KiB of
+/// payload at the per-event cap). Past this, order cannot be preserved by merging, so the
+/// run becomes one explicit overflow notice.
+pub(crate) const MAX_SYNC_NOTIFICATIONS: usize = 32;
 
 /// Bounded invalidation payload. Overflow retains the gallery until timeline reload.
 #[derive(Debug)]
@@ -87,6 +98,33 @@ pub(crate) fn merge_sorted_ids(target: &mut Vec<i64>, incoming: &mut Vec<i64>) -
     }
     *target = merged;
     false
+}
+
+/// Collapse an over-long undrained removal/restore run into one `Overflowed` notice at the
+/// oldest notification's position. Pages keep their relative order; the overflow marker means
+/// "keep the current gallery until the reload", so retiring the whole run loses nothing the
+/// cap does not already degrade explicitly.
+pub(crate) fn collapse_sync_notifications(queue: &mut VecDeque<Event>, generation: u64) {
+    let positions = queue
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, Event::FilesRemoved { .. } | Event::FilesRestored { .. }))
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>();
+    if positions.len() < MAX_SYNC_NOTIFICATIONS {
+        return;
+    }
+    for &i in positions.iter().rev() {
+        queue.remove(i);
+    }
+    let at = positions[0].min(queue.len());
+    queue.insert(
+        at,
+        Event::FilesRemoved {
+            generation,
+            files: RemovedFiles::Overflowed,
+        },
+    );
 }
 
 /// Merge a new removal payload into a queued one of the same generation.

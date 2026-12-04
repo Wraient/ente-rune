@@ -85,8 +85,10 @@ per generation and re-inserts the entries in timeline order, clearing them on
 therefore cannot leave a restored file missing.
 
 Undrained notifications merge at 65,536 unique ids (512 KiB, about 1% of D6's
-48 MiB active decoded-pixel budget). Beyond that, `RemovedFiles::Overflowed`
-retains current tiles and relies on the next successful timeline reload to prune,
-matching the previous behavior for this exceptional case. Publication never waits
+48 MiB active decoded-pixel budget); at most 32 undrained notification events are kept,
+and an over-long alternating removal/restore run collapses to one explicit
+`Overflowed` notice at its oldest position (32 × 512 KiB payload bound). Beyond that,
+`RemovedFiles::Overflowed` retains current tiles and relies on the next successful
+timeline reload to prune, matching the previous behavior for this exceptional case. Publication never waits
 for a UI consumer. A partial sync failure or failed timeline reload after overflow
 can retain stale tiles until Retry succeeds; ordinary batches prune immediately.

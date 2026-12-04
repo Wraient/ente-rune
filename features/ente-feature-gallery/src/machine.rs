@@ -13,7 +13,6 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use ente_media::{Decoded, Job};
-use ente_store::File;
 use ente_sync::Event as EngineEvent;
 #[cfg(test)]
 use ente_sync::auth::AuthState;
@@ -131,7 +130,7 @@ pub enum FeedState {
     Loading {
         purpose: Purpose,
         offset: usize,
-        pages: Vec<File>,
+        pages: Vec<Item>,
     },
     /// The cached timeline is shown; a diff sync runs.
     Syncing,
@@ -532,6 +531,10 @@ mod tests;
 #[cfg(test)]
 #[path = "machine_followup_tests.rs"]
 mod followup_tests;
+
+#[cfg(test)]
+#[path = "machine_removal_tests.rs"]
+mod removal_tests;
 
 #[cfg(test)]
 #[path = "machine_property_tests.rs"]

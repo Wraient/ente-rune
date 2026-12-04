@@ -38,7 +38,11 @@ that page resurrect it, so the later removal is appended behind the page instead
 The engine also keeps, per gallery generation, the bounded set of ids it has reported
 removed (same 65,536 cap; the set overflowing degrades to the `Overflowed` path above).
 After each committed stage it checks which of those ids are visible again and publishes
-`FilesRestored { generation, ids }` behind the same FIFO and bound rules. A restore, or a
+`FilesRestored { generation, ids }` behind the same FIFO and bound rules. At most 32
+undrained removal/restore notifications are kept (32 × 512 KiB of payload at the per-event
+cap). Because alternating removals and restores cannot merge without changing their order,
+an over-long run collapses to one explicit `Overflowed` notice at its oldest position: the
+gallery keeps its tiles until the reload, and nothing is dropped silently. A restore, or a
 move whose destination album sorts after its source, therefore returns the tile without
 waiting for the reload; a failed reload cannot leave it missing. The gallery keeps the
 removed entries, bounded at 4096 metadata-only tombstones per generation, re-inserts

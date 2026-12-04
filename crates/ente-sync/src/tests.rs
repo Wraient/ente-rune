@@ -451,6 +451,57 @@ fn unusable_cache_dir_still_finishes_a_pending_logouts_credential_cleanup() -> R
 }
 
 #[test]
+fn undrained_removal_and_restore_run_collapses_to_one_overflow_notice() {
+    let events = test_events();
+    events.push(Event::Timeline(vec![]));
+    let mut pushes = 0;
+    for id in 0..crate::removal::MAX_SYNC_NOTIFICATIONS as i64 + 8 {
+        if id % 2 == 0 {
+            events.push(Event::FilesRemoved {
+                generation: 5,
+                files: RemovedFiles::Ids(vec![id]),
+            });
+        } else {
+            events.push(Event::FilesRestored {
+                generation: 5,
+                ids: vec![id],
+            });
+        }
+        pushes += 1;
+    }
+    assert!(pushes > crate::removal::MAX_SYNC_NOTIFICATIONS as i64);
+    let queue = lock(&events.queue);
+    assert!(
+        queue.len() <= crate::removal::MAX_SYNC_NOTIFICATIONS + 1,
+        "notification backlog grew past its bound: {}",
+        queue.len()
+    );
+    assert_eq!(queue.iter().filter(|e| matches!(e, Event::Timeline(_))).count(), 1);
+    let marker = queue
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                Event::FilesRemoved {
+                    files: RemovedFiles::Overflowed,
+                    ..
+                }
+            )
+        })
+        .expect("over-long run must degrade to an explicit overflow notice");
+    assert!(
+        queue.iter().skip(marker + 1).all(|e| !matches!(
+            e,
+            Event::FilesRemoved {
+                files: RemovedFiles::Overflowed,
+                ..
+            }
+        )),
+        "one overflow notice is enough"
+    );
+}
+
+#[test]
 fn full_event_queue_never_evicts_the_latest_auth_state() {
     let events = test_events();
     events.push(Event::AuthChanged(AuthState::SignedIn {
