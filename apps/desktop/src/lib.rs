@@ -31,13 +31,16 @@ mod wiring;
 mod wiring_tests;
 
 pub use startup::app;
+use startup::{auth_esc, fixture_login};
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use auth_link::ResendTimer;
 use boot::{BootState, EngineBoot, EngineConfig};
-use ente_feature_auth::{AuthState, EmailField, LoginView, SignedInSession};
+#[cfg(test)]
+use ente_feature_auth::SignedInSession;
+use ente_feature_auth::{AuthState, EmailField, LoginView};
 use ente_feature_gallery::Gallery;
 use ente_feature_gallery::calendar_clock::{self, MidnightEffect, MidnightEvent, MidnightState};
 #[cfg(test)]
@@ -50,7 +53,7 @@ use ente_sync::EngineHandle;
 use ente_ui::tokens::{Palette, auth::AuthPalette, radius, space, type_};
 #[cfg(test)]
 use options::Options;
-use rune::{App, AppSpec, Cx, El, KeyEvent, PowerEvent, Tx, Waker, col, row, text};
+use rune::{App, AppSpec, Cx, El, PowerEvent, Tx, Waker, col, row, text};
 
 use report::Report;
 use wiring::app_poll;
@@ -207,15 +210,6 @@ impl Default for State {
     }
 }
 
-/// The signed-in fixture session scenes and headless runs start from.
-pub(crate) fn fixture_login() -> LoginView {
-    LoginView::new(AuthState::SignedIn(SignedInSession {
-        user_id: 7,
-        resumed: true,
-        storage: None,
-    }))
-}
-
 pub fn spec() -> AppSpec<State> {
     // `--snap <png> --scene <name>`; `--theme light|dark` picks the appearance, `--size WxH`
     // the window; `--fixture N` swaps the account for N synthetic items (when omitted,
@@ -243,7 +237,14 @@ pub fn spec() -> AppSpec<State> {
         }),
         ("gallery-loading", |s| {
             s.section = Section::Photos;
-            s.gallery = Gallery::library(ente_feature_gallery::fixture::calendar());
+            // Deterministic skeleton: a fixture library forced into `Loading`, because the
+            // app shell (not the gallery) owns the engine that a real load would wait on.
+            s.gallery = Gallery::fixture(0);
+            s.gallery.model.feed = ente_feature_gallery::machine::FeedState::Loading {
+                purpose: ente_feature_gallery::machine::Purpose::Cached,
+                offset: 0,
+                pages: Vec::new(),
+            };
             s.midnight = MidnightState::Fixed;
         }),
         ("settings", |s| s.section = Section::Settings),
@@ -268,19 +269,6 @@ pub fn spec() -> AppSpec<State> {
         on_key: Some(auth_esc),
         ..AppSpec::new("Ente Photos", space::WINDOW, State::default, view)
     }
-}
-
-/// `Esc` while the auth tree shows and nothing inside it has focus. The card's
-/// `on_key_preview` (`features/ente-feature-auth/src/screen.rs`) only runs for
-/// a focused subtree, so unfocused screens would swallow it; Rune routes keys
-/// no focused handler consumed here, and every key while nothing has focus
-/// (rune rev `45e2375`, `crates/rune/src/runtime/input/keys.rs` `route_key`),
-/// so this never double-fires with the preview.
-fn auth_esc(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.root() == Root::Auth {
-        return ente_feature_auth::screen::esc_unfocused(&mut s.auth, ev, tx);
-    }
-    false
 }
 
 /// Execute the gallery calendar-clock effects through Rune. The feature owns the date and
@@ -316,7 +304,15 @@ pub(crate) fn configure_app(app: App<State>, settle: Duration) -> App<State> {
 /// shows, but the auth tree builds no gallery, so an auth scene with a nonempty
 /// fixture is ready once sampling ends instead of waiting out the settle limit.
 pub(crate) fn ready(s: &State) -> bool {
-    (s.root() == Root::Auth || s.section != Section::Photos || s.gallery.settled()) && !s.report.is_sampling()
+    // A fixture skeleton has no engine work to settle; waiting for `settled()` would time
+    // out the `gallery-loading` snapshot.
+    let fixture_loading = s.gallery.model.source() == ente_feature_gallery::machine::Source::Fixture
+        && matches!(
+            s.gallery.model.feed,
+            ente_feature_gallery::machine::FeedState::Loading { .. }
+        );
+    (fixture_loading || s.root() == Root::Auth || s.section != Section::Photos || s.gallery.settled())
+        && !s.report.is_sampling()
 }
 
 pub fn run() {

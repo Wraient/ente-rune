@@ -192,3 +192,43 @@ mod passkey_redaction_tests {
         assert!(effect_debug.contains("REDACTED"), "{effect_debug}");
     }
 }
+
+#[cfg(test)]
+mod outbox_bound_tests {
+    use crate::error::{AuthError, AuthErrorKind};
+    use crate::machine::{AuthEvent, AuthState, FormSnapshot};
+    use crate::view::LoginView;
+
+    #[test]
+    fn a_primary_chain_never_emits_more_than_one_submit() {
+        // The outbox bound follows the transition contract: Retry + at most one submit.
+        for state in [
+            AuthState::Password {
+                email: "fixture@example.com".into(),
+            },
+            AuthState::Failed {
+                error: AuthError::new(AuthErrorKind::IncorrectPassword),
+                return_to: Box::new(FormSnapshot::Password {
+                    email: "fixture@example.com".into(),
+                }),
+            },
+        ] {
+            let mut view = LoginView::new(state);
+            let submits = view
+                .primary_events()
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event,
+                        AuthEvent::SubmitEmail
+                            | AuthEvent::SubmitCode { .. }
+                            | AuthEvent::SubmitPassword { .. }
+                            | AuthEvent::ResendCode
+                            | AuthEvent::RecoverAccount
+                    )
+                })
+                .count();
+            assert!(submits <= 1);
+        }
+    }
+}

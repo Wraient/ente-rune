@@ -257,3 +257,38 @@ fn after_sign_in_and_quiet_sync_the_app_requests_zero_frames() {
     drop(rt);
     api.finish().unwrap();
 }
+
+#[test]
+fn gallery_loading_scene_is_snapshot_ready_without_an_engine() {
+    // The scene is a deterministic fixture skeleton: the shell owns the engine, so the
+    // old `Gallery::library`/`Connecting` form never settled and `--settle` timed out.
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = app(&Options {
+        fixture: Some(100),
+        rune: vec![
+            "--scene".into(),
+            "gallery-loading".into(),
+            "--snap".into(),
+            "out.png".into(),
+        ],
+        ..Options::default()
+    })
+    .headless_runtime(space::WINDOW, env);
+    let (_, apply_scene) = spec()
+        .scenes
+        .iter()
+        .find(|(name, _)| *name == "gallery-loading")
+        .expect("gallery-loading scene");
+    apply_scene(&mut rt.state);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(
+        rt.state.gallery.screen(),
+        ente_feature_gallery::Screen::Starting
+    ));
+    assert!(ready(&rt.state), "the loading scene must not wait for an engine");
+    assert!(rt.find("gallery-skeleton").is_some());
+}

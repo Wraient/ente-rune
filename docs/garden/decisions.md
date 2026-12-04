@@ -41,6 +41,14 @@ rebut a finding with evidence, so the next push doesn't get the same finding aga
 - **Idle keeps the calendar's next midnight wake.** The wiring tests assert no per-frame
   work and no auth/resend timer after sign-in; a single ~24 h calendar wake is the
   existing day-label contract, not idle churn (`docs/design/auth.md` §2.2).
+- **The auth outbox is transition-bounded, not backlog-bounded.** A CodeRabbit minor
+  asked for an entry/byte cap on `LoginView::requests`. It is a one-transition outbox:
+  `step` emits at most one `Send*` per event, the primary chain adds at most `Retry` +
+  one submit, and the shell drains it in a loop on every poll and after every answer.
+  A hard cap would have to drop a command whose attempt is owed a terminal answer, which
+  is the stuck-Busy bug this slice fixes. `queue_request` carries a debug assertion and
+  `a_primary_chain_never_emits_more_than_one_submit` pins the transition bound; no cap
+  added.
 - **The wiring mock's sync 404 is not a parity claim.** End-to-end tests serve only the
   accounts routes; the first sync fails visibly. Sync itself is covered by its own
   fixtures, and the orchestrator's real-account smoke run is the live check.
