@@ -53,11 +53,12 @@ validation; its interval ends 60 seconds after launch, not after mapping, and it
 duration is reported as idle_interval_s. The probe opens before launch timing;
 the main PID and first window must survive to the end, with elapsed time
 within ±1 second and first map strictly before the deadline.
-Failed reads/probes reject the row. The recursive real-profile guard runs
-only after scope teardown and rejects incomplete inspection. A pre-launch root
-baseline also detects whole-profile removal or rename. HOME/XDG
+Failed reads/probes reject the row. The real-profile guard runs only after
+scope teardown, inspects the allowlisted direct Ente data-directory children of
+each real base, and rejects incomplete inspection. A pre-launch root baseline
+also detects whole-profile removal or rename. HOME/XDG
 redirection is profile separation for cooperating apps, not filesystem
-confinement. Symlink XDG bases or matching profile roots reject the row;
+confinement. Symlink XDG bases or allowlisted profile roots reject the row;
 config, data, state and cache bases are inspected. Apps receive an environment
 allowlist and a disabled session bus. Failed resource queries reject the run;
 every measure requires ≥5 GiB on both the checkout and sample filesystems
