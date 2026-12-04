@@ -33,11 +33,21 @@ def profile_entries(real):
             continue
         if stat.S_ISLNK(mode):
             raise ValueError("real XDG base is a symlink; inspection cannot prove separation")
+        if not stat.S_ISDIR(mode):
+            raise ValueError("real XDG base is not a directory")
         for path in entries(base):
             parts = path.relative_to(base).parts
             if parts and 'ente' in parts[-1].lower() and stat.S_ISLNK(path.lstat().st_mode):
                 raise ValueError("real Ente profile root is a symlink; inspection cannot prove separation")
             yield path, parts
+
+
+def check_workdir(work, real):
+    work = Path(work).resolve()
+    for base in real:
+        base = Path(base).resolve()
+        if work == base or work in base.parents or base in work.parents:
+            raise ValueError("benchmark workdir overlaps a real XDG profile tree; choose another TMPDIR")
 
 
 def snapshot(real):
@@ -72,6 +82,9 @@ def check(marker, isolated, real, before=()):
 def main():
     try:
         args = sys.argv[1:]
+        if args[0] == '--workdir':
+            check_workdir(args[1], args[2:])
+            return 0
         if args[0] == '--snapshot':
             Path(args[1]).write_text(json.dumps(snapshot(args[2:])))
             return 0
@@ -82,7 +95,8 @@ def main():
         split = args.index('--')
         check(args[0], args[1:split], args[split + 1:], before)
     except (OSError, ValueError) as error:
-        print(f"profile guard: incomplete or failed inspection: {error}", file=sys.stderr)
+        reason = str(error) if isinstance(error, ValueError) else "filesystem inspection failed"
+        print(f"profile guard: incomplete or failed inspection: {reason}", file=sys.stderr)
         return 1
     print("profile guard: run-directory writes found; real Ente profiles untouched through shutdown")
     return 0

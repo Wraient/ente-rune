@@ -3,8 +3,8 @@
 #   official Ente Photos Desktop v2.0.0 (AppImage) vs this repo's ente-desktop.
 #
 # What it measures, per app, at the unauthenticated first screen on one machine:
-#   start to first window (s, existing page cache), RSS/PSS summed over the whole cgroup at the end of a true 60 s
-#   window (MiB), cumulative CPU since process start (s, cgroup cpu.stat
+#   start to first window (s, existing page cache), RSS/PSS summed over the whole cgroup at the end of the requested --idle
+#   window (60 s by default, MiB), cumulative CPU since process start (s, cgroup cpu.stat
 #   lifetime counter, includes startup) AND idle CPU after the first window
 #   (s), on-disk/installer size (MiB). 3 warm runs each; median and range.
 #
@@ -33,7 +33,7 @@
 # Output: human-readable log on stdout; raw per-run numbers inline.
 # The AppImage is cached under ${XDG_CACHE_HOME:-~/.cache}/ente-bench and
 # re-verified (size + SHA-512) on reuse. On success the per-run work dir is
-# removed (it holds only logs/screenshots/trees already printed); --keep
+# removed (it holds logs, screenshots and process trees); --keep
 # retains it. Exit non-zero when any run fails or a sample is incomplete:
 # failed runs are never recorded as valid rows.
 set -euo pipefail
@@ -60,10 +60,7 @@ APP_SHA512_B64="232JDuPN6syMDPctKLQBSQiOoFr3IYJEGUNju47awKtEN41eMZikf6/cjkNExwBb
 APP_SIZE=185427880
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ente-bench"
 APPIMAGE="$CACHE_DIR/ente-2.0.0-x86_64.AppImage"
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/ente-compare.XXXXXX")"
-chmod 700 "$WORK"
-RUNS_TSV="$WORK/runs.tsv"
-: > "$RUNS_TSV"
+WORK=""
 DL=""
 XVNC_PID=""
 SCOPE_UNIT=""
@@ -86,13 +83,6 @@ on_bus() {
 
 log() { printf '%s\n' "$*"; }
 need() { command -v "$1" >/dev/null || { echo "missing: $1" >&2; exit 1; }; }
-for c in Xvnc xdpyinfo python3 curl sha512sum stat awk sort import date ss systemctl systemd-run; do need "$c"; done
-
-CPU_MODEL=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)
-MEM_KB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
-KERNEL=$(uname -r)
-log "machine: $CPU_MODEL | mem_kib=$MEM_KB | kernel=$KERNEL"
-[ "$KEEP" -eq 0 ] || log "workdir: $WORK"
 
 process_identity() {
     python3 -I "$REPO/bench/process_guard.py" identity "$1"
@@ -144,6 +134,30 @@ on_exit() {
 trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/ente-compare.XXXXXX")"
+chmod 700 "$WORK"
+RUNS_TSV="$WORK/runs.tsv"
+: > "$RUNS_TSV"
+for c in Xvnc xdpyinfo python3 curl sha512sum stat awk sort import xauth mcookie ss systemctl systemd-run; do need "$c"; done
+
+CPU_MODEL=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)
+MEM_KB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+KERNEL=$(uname -r)
+log "machine: $CPU_MODEL | mem_kib=$MEM_KB | kernel=$KERNEL"
+[ "$KEEP" -eq 0 ] || log "workdir: $WORK"
+
+# Fail closed on older managers rather than allow a second argument expansion.
+require_literal_args() {
+    local help
+    help=$(systemd-run --help) || return 1
+    [[ "$help" == *--expand-environment=* ]] || {
+        log "systemd-run requires --expand-environment=no support" >&2; return 1;
+    }
+}
+require_literal_args
+python3 -I "$REPO/bench/profile_guard.py" --workdir "$WORK" \
+    "$REAL_XDG_CONFIG_HOME" "$REAL_XDG_DATA_HOME" "$REAL_XDG_STATE_HOME" "$REAL_XDG_CACHE_HOME"
 
 # --- provenance ---------------------------------------------------------------
 HEAD_REV=$(git -C "$REPO" rev-parse HEAD)
@@ -282,6 +296,10 @@ check_uint() {
     esac
 }
 
+# CLOCK_MONOTONIC is shared with xprobe across processes; wall-clock steps
+# cannot shorten the sample. https://docs.python.org/3/library/time.html#time.monotonic_ns
+monotonic_ns() { python3 -I -c 'import time; print(time.monotonic_ns())'; }
+
 cgroup_procs() { cat "/sys/fs/cgroup/$1/cgroup.procs"; }
 read_app_env() { tr '\0' '\n' < "/proc/$1/environ"; }
 
@@ -305,14 +323,17 @@ check_listeners() {
 # A completed scope alone is insufficient: helpers can outlive the main app.
 validate_window_end() {
     python3 -I "$REPO/bench/process_guard.py" alive "$ROOT_PID" "$SDRUN_IDENTITY" || return 1
-    awk -v baseline="$ELAPSED" -v map="$MAP_S" -v elapsed="$ELAPSED_S" -v cpu_elapsed="$CPU_ELAPSED_S" -v idle="$IDLE_S" -v interval="$IDLE_INTERVAL_S" \
-        'BEGIN {exit !(map >= 0 && map < idle && baseline < idle && interval > 0 && elapsed >= idle-1 && elapsed <= idle+1 && cpu_elapsed >= idle-1 && cpu_elapsed <= idle+1)}' || return 1
+    awk -v baseline="$ELAPSED" -v map="$MAP_S" -v elapsed="$OBSERVED_S" -v cpu_elapsed="$ELAPSED_S" -v idle="$IDLE_S" -v interval="$IDLE_INTERVAL_S" \
+        'BEGIN {exit !(map >= 0 && map < idle && baseline <= idle-1 && interval >= 1 && elapsed >= idle-1 && elapsed <= idle+1 && cpu_elapsed >= idle-1 && cpu_elapsed <= idle+1)}' || return 1
     [ -n "$WINDOWS" ] || return 1
     printf '%s\n' "$WINDOWS" | awk -v xid="$FIRST_XID" '$1 == xid {found=1} END {exit !found}'
 }
 
 # measure LABEL RUN CMD... — one start + IDLE_S window; appends to $RUNS_TSV:
-# label run map_s elapsed_s rss_mib pss_mib cpu_total_s cpu_idle_s procs windows memcg_mib idle_interval_s
+# elapsed_s: launch to CPU endpoint; cpu_total_s: scope lifetime through it.
+# cpu_idle_s: baseline-to-end delta over idle_interval_s; observed_s: launch
+# to completion of memory/window probes (separate from the CPU endpoint).
+# label run map_s elapsed_s rss_mib pss_mib cpu_total_s cpu_idle_s procs windows memcg_mib idle_interval_s observed_s
 measure() {
     label="$1"; run="$2"; shift 2
     wait_for_quiet
@@ -320,8 +341,17 @@ measure() {
     log "--- run $run: $label ---"
     log "contention:"; contention
     D=$(free_display)
+    # Xserver -auth requires a cookie for local X11 clients; TCP stays disabled.
+    # https://xorg.freedesktop.org/archive/X11R7.5/doc/man/man1/Xserver.1.html
+    export XAUTHORITY="$WORK/auth-$label-$run"
+    touch "$XAUTHORITY"
+    chmod 600 "$XAUTHORITY"
+    COOKIE=$(mcookie) || return 1
+    [[ "$COOKIE" =~ ^[0-9a-fA-F]{32}$ ]] || return 1
+    printf 'add :%s MIT-MAGIC-COOKIE-1 %s\n' "$D" "$COOKIE" | xauth -f "$XAUTHORITY" source -
+    unset COOKIE
     Xvnc ":$D" -geometry 1280x800 -depth 24 -nolisten tcp -rfbport -1 \
-        -rfbunixpath "$WORK/vnc-$label-$run.sock" -SecurityTypes None \
+        -rfbunixpath "$WORK/vnc-$label-$run.sock" -SecurityTypes None -auth "$XAUTHORITY" \
         > "$WORK/xvnc-$label-$run.log" 2>&1 &
     XVNC_PID=$!
     XVNC_IDENTITY=$(process_identity "$XVNC_PID") || return 1
@@ -352,9 +382,8 @@ measure() {
     export XDG_CACHE_HOME="$HOME/.cache"
     export XDG_RUNTIME_DIR="$WORK/runtime-$label-$run"
     mkdir -p -m 700 "$XDG_RUNTIME_DIR"
-    export XAUTHORITY="$HOME/.Xauthority"
     if ! python3 -I "$REPO/bench/profile_guard.py" --snapshot "$WORK/profiles-$label-$run.json" \
-            "$REAL_XDG_CONFIG_HOME" "$REAL_XDG_DATA_HOME" "$REAL_XDG_STATE_HOME" "$REAL_XDG_CACHE_HOME"; then
+            "$REAL_XDG_CONFIG_HOME" "$REAL_XDG_DATA_HOME" "$REAL_XDG_STATE_HOME" "$REAL_XDG_CACHE_HOME" 2>"$WORK/profile-$label-$run.err"; then
         log "run $run $label: incomplete pre-launch profile inspection — rejecting the row"
         cleanup_processes; return 1
     fi
@@ -371,14 +400,14 @@ measure() {
     [ -f "$WORK/probe-ready-$label-$run" ] || { cleanup_processes; return 1; }
     touch "$WORK/start-$label-$run.marker"
     SCOPE_UNIT="ente-bench-$label-$run-$$.scope"
-    START_NS=$(date +%s%N)
+    START_NS=$(monotonic_ns)
     # --scope execs the app in the client PID. env -i drops inherited app,
     # loader and desktop overrides; the bus is deliberately disabled.
     # -E NAME= would set an empty value, not unset it. Keep the manager's
     # environment only for systemd-run; supply the app's allowlist via env.
     APP_RUNTIME_DIR="$XDG_RUNTIME_DIR"
     ( export DBUS_SESSION_BUS_ADDRESS="$ORIG_DBUS" XDG_RUNTIME_DIR="$ORIG_XDGR"
-      exec systemd-run --user --scope --quiet --collect --unit="$SCOPE_UNIT" \
+      exec systemd-run --user --scope --expand-environment=no --quiet --collect --unit="$SCOPE_UNIT" \
         -- env -i HOME="$HOME" DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" \
         PATH="$PATH" LANG="${LANG:-C.UTF-8}" XDG_SESSION_TYPE=x11 \
         DBUS_SESSION_BUS_ADDRESS=disabled: \
@@ -437,19 +466,19 @@ measure() {
     fi
     UW=$(cpu_usage_usec "$CGPATH")
     check_uint "cpu-baseline" "$UW" || return 1
-    NOW_NS=$(date +%s%N)
+    NOW_NS=$(monotonic_ns)
     ELAPSED=$(awk "BEGIN {printf \"%.3f\", ($NOW_NS - $START_NS) / 1000000000}")
     BASELINE_NS=$NOW_NS
     REM=$(awk "BEGIN {d = $IDLE_S - $ELAPSED; printf \"%.3f\", (d > 0 ? d : 0)}")
     sleep "$REM"
-    END_NS=$(date +%s%N)
-    ELAPSED_S=$(awk "BEGIN {printf \"%.9f\", ($END_NS - $START_NS) / 1000000000}")
-    IDLE_INTERVAL_S=$(awk "BEGIN {printf \"%.9f\", ($END_NS - $BASELINE_NS) / 1000000000}")
     # The CPU interval ends here: read the lifetime counter before any
     # diagnostic work (screenshot, memory scan), whose own CPU must not
     # leak into cpu_total_s / cpu_idle_s.
     UE=$(cpu_usage_usec "$CGPATH")
     check_uint "cpu-final" "$UE" || return 1
+    END_NS=$(monotonic_ns)
+    ELAPSED_S=$(awk "BEGIN {printf \"%.9f\", ($END_NS - $START_NS) / 1000000000}")
+    IDLE_INTERVAL_S=$(awk "BEGIN {printf \"%.9f\", ($END_NS - $BASELINE_NS) / 1000000000}")
     if ! on_bus systemctl --user is-active "$SCOPE_UNIT" >/dev/null 2>&1; then
         log "run $run $label: app scope exited during the window — rejecting zero sample"
         cleanup_processes; return 1
@@ -483,23 +512,22 @@ measure() {
         log "run $run $label: window probe failed — rejecting"
         cleanup_processes; return 1
     fi
-    CPU_ELAPSED_S=$ELAPSED_S
-    OBSERVED_NS=$(date +%s%N)
-    ELAPSED_S=$(awk "BEGIN {printf \"%.9f\", ($OBSERVED_NS - $START_NS) / 1000000000}")
+    OBSERVED_NS=$(monotonic_ns)
+    OBSERVED_S=$(awk "BEGIN {printf \"%.9f\", ($OBSERVED_NS - $START_NS) / 1000000000}")
     validate_window_end || { log "invalid end-of-window sample — rejecting"; cleanup_processes; return 1; }
     import -window root "$WORK/shot-$label-$run.png" 2>/dev/null || true
     # Stop the scope before inspecting profiles, so shutdown writes are covered.
     cleanup_processes
     if ! python3 -I "$REPO/bench/profile_guard.py" --baseline "$WORK/profiles-$label-$run.json" \
             "$WORK/start-$label-$run.marker" \
-            "$HOME" "$XDG_RUNTIME_DIR" -- "$REAL_XDG_CONFIG_HOME" "$REAL_XDG_DATA_HOME" "$REAL_XDG_STATE_HOME" "$REAL_XDG_CACHE_HOME"; then
+            "$HOME" "$XDG_RUNTIME_DIR" -- "$REAL_XDG_CONFIG_HOME" "$REAL_XDG_DATA_HOME" "$REAL_XDG_STATE_HOME" "$REAL_XDG_CACHE_HOME" 2>"$WORK/profile-$label-$run.err"; then
         log "run $run $label: profile guard failed — rejecting the row"
         return 1
     fi
     NWINDOWS=$(printf '%s\n' "$WINDOWS" | grep -c . || true)
-    log "run $run $label: map_s=$MAP_S elapsed_s=$ELAPSED_S rss_mib=$RSS_MIB pss_mib=$PSS_MIB cpu_total_s=$CPU_TOTAL_S cpu_idle_s=$CPU_IDLE_S idle_interval_s=$IDLE_INTERVAL_S procs=$PROCS windows=$NWINDOWS memcg_mib=$MEMCG_MIB first='$FIRST'"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$label" "$run" "$MAP_S" "$ELAPSED_S" "$RSS_MIB" "$PSS_MIB" "$CPU_TOTAL_S" "$CPU_IDLE_S" "$PROCS" "$NWINDOWS" "$MEMCG_MIB" "$IDLE_INTERVAL_S" >> "$RUNS_TSV"
+    log "run $run $label: map_s=$MAP_S elapsed_s=$ELAPSED_S observed_s=$OBSERVED_S rss_mib=$RSS_MIB pss_mib=$PSS_MIB cpu_total_s=$CPU_TOTAL_S cpu_idle_s=$CPU_IDLE_S idle_interval_s=$IDLE_INTERVAL_S procs=$PROCS windows=$NWINDOWS memcg_mib=$MEMCG_MIB first='$FIRST'"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$label" "$run" "$MAP_S" "$ELAPSED_S" "$RSS_MIB" "$PSS_MIB" "$CPU_TOTAL_S" "$CPU_IDLE_S" "$PROCS" "$NWINDOWS" "$MEMCG_MIB" "$IDLE_INTERVAL_S" "$OBSERVED_S" >> "$RUNS_TSV"
     if [ "$KEEP" -eq 1 ]; then
         log "run $run $label home contents (isolation evidence):"
         find "$HOME" -maxdepth 3 > "$WORK/home-$label-$run.txt"
@@ -528,7 +556,7 @@ while [ "$i" -le "$RUNS" ]; do measure rune "$i" "$RQ_BIN"; i=$((i + 1)); done
 
 log "=== summary (median, range) ==="
 for m in electron rune; do
-    log "[$m] map_s: $(summary "$m" 3) | elapsed_s: $(summary "$m" 4) | rss_mib: $(summary "$m" 5) | pss_mib: $(summary "$m" 6) | cpu_total_s: $(summary "$m" 7) | cpu_idle_s: $(summary "$m" 8) | procs: $(summary "$m" 9) | windows: $(summary "$m" 10) | memcg_mib: $(summary "$m" 11) | idle_interval_s: $(summary "$m" 12)"
+    log "[$m] map_s: $(summary "$m" 3) | elapsed_s: $(summary "$m" 4) | rss_mib: $(summary "$m" 5) | pss_mib: $(summary "$m" 6) | cpu_total_s: $(summary "$m" 7) | cpu_idle_s: $(summary "$m" 8) | procs: $(summary "$m" 9) | windows: $(summary "$m" 10) | memcg_mib: $(summary "$m" 11) | idle_interval_s: $(summary "$m" 12) | observed_s: $(summary "$m" 13)"
 done
 log "sizes_mib: electron_installer=$(awk "BEGIN {printf \"%.1f\", $APP_SIZE / 1048576}") rune_release_quick=$(awk "BEGIN {printf \"%.1f\", $(stat -c%s "$RQ_BIN") / 1048576}")"
 [ -n "$RELEASE_BIN" ] && log "sizes_mib: rune_release_fatlto=$(awk "BEGIN {printf \"%.1f\", $(stat -c%s "$RELEASE_BIN") / 1048576}")" || true

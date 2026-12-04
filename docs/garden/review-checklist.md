@@ -259,3 +259,9 @@ line in the same PR that fixes it: the list only grows from real escapes.
 68. **Staging cleanup covers transfer failure and interruption.** Remove partial
     downloads on EXIT as well as checksum failure, and mock readiness events
     for synthetic pidfds instead of polling arbitrary real descriptors. *(#53 final local review)*
+
+69. **Measurement setup fails closed too.** Install cleanup before tool checks, reject
+    work/profile overlap and non-directory bases, authenticate local X11 clients,
+    and disable launcher argument expansion. Use one monotonic clock, preserve CPU
+    and observation endpoints separately, require a minimum idle interval, and count
+    only positive-size windows with one output record per XID. *(#53 polish review)*

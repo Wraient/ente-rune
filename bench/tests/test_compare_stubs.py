@@ -19,7 +19,8 @@ BENCH = Path(__file__).resolve().parents[1]
 def load(name):
     spec = importlib.util.spec_from_file_location(name, BENCH / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # Read source directly: same-size mutations within one second must not reuse pyc.
+    exec(compile((BENCH / f'{name}.py').read_text(), str(BENCH / f'{name}.py'), 'exec'), module.__dict__)
     return module
 
 
@@ -101,14 +102,16 @@ for key in HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_
     export "$key=value"
 done
 APP_ENV=$(env)
-check_app_env
+'''
+        self.assertEqual(shell(script + "check_app_env").returncode, 0)
+        script += r'''
 APP_ENV=$(printf '%s\n' "$APP_ENV" | grep -v '^HOME=')
 check_app_env
 '''
         self.assertNotEqual(shell(script).returncode, 0)
 
     def measure(self, mode):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(prefix="literal-${USER}-") as directory:
             funcs = ''.join(function(n) for n in ('check_uint', 'check_app_env', 'check_listeners', 'validate_window_end', 'measure'))
             script = 'REPO="$1"; WORK="$2"; MODE="$3"\n' + funcs + r'''
 RUNS_TSV="$WORK/rows"; : > "$RUNS_TSV"
@@ -117,6 +120,9 @@ ORIG_DBUS=fixture; ORIG_XDGR=/fixture/runtime
 mkdir "$WORK/bin"
 cat > "$WORK/bin/systemd-run" <<'LAUNCH'
 #!/bin/bash
+found=0
+for arg in "$@"; do [ "$arg" != --expand-environment=no ] || found=1; done
+[ "$found" = 1 ] || exit 2
 while [ "$1" != -- ]; do shift; done
 shift
 exec "$@"
@@ -141,7 +147,18 @@ cleanup_processes() {
     done
     SDRUN_PID=; XPROBE_PID=; XVNC_PID=
 }
-Xvnc() { exec /usr/bin/sleep 30; }
+mcookie() { echo 0123456789abcdef0123456789abcdef; }
+xauth() { [ "$1" = -f ] && [ "$2" = "$XAUTHORITY" ] || return 1; cat > "$WORK/auth-input"; }
+Xvnc() {
+    local found=0
+    while [ $# -gt 0 ]; do
+        if [ "$1" = -auth ]; then shift; [ "$1" = "$XAUTHORITY" ] || return 1; found=1; fi
+        shift
+    done
+    [ "$found" = 1 ] && [ -s "$WORK/auth-input" ] || return 1
+    touch "$WORK/auth-checked"
+    exec /usr/bin/sleep 30
+}
 xdpyinfo() { :; }; ss() { echo header; }; import() { touch "$WORK/shot-delay"; }
 # Only cgroup existence is synthetic; ordinary filesystem checks stay real.
 [() {
@@ -170,20 +187,21 @@ export ELECTRON_OVERRIDE_DIST_PATH=/unwanted LD_PRELOAD= RUNE_OVERRIDE=/unwanted
 sleep() { :; }
 kill() { builtin kill "$@"; }
 cgroup_of_scope() { echo fixture; }
-cgroup_procs() { read -r _ < "$WORK/app-checkpoint"; printf '999999\n'; cat "$HOME/pid"; }
+cgroup_procs() { read -r -t 2 _ <> "$WORK/app-checkpoint" || return 1; printf '999999\n'; cat "$HOME/pid"; }
 read_app_env() {
     cat "$HOME/env"
 }
 cpu_usage_usec() { if [ -f "$WORK/cpu-read" ]; then echo 1040000; else touch "$WORK/cpu-read"; echo 1000000; fi; }
-date() {
+date() { echo wall-clock-must-not-be-used >&2; return 1; }
+monotonic_ns() {
     if [ -f "$WORK/shot-delay" ]; then echo 164000000000; return; fi
     local n=0
     [ ! -f "$WORK/clock" ] || n=$(cat "$WORK/clock")
     echo $((n+1)) > "$WORK/clock"
     case "$n" in
-        3) if [ "$MODE" = late-probes ]; then echo 164000000000; elif [ "$MODE" = late-baseline ]; then echo 160300000000; else echo 160000000000; fi;;
+        3) if [ "$MODE" = late-probes ]; then echo 164000000000; elif [ "$MODE" = late-baseline ]; then echo 160300000000; elif [ "$MODE" = distinct-observation ]; then echo 160500000000; else echo 160000000000; fi;;
         0) [ -f "$WORK/probe-ready-$label-$run" ] || return 1; echo 100000000000;;
-        1) if [ "$MODE" = late-baseline ]; then echo 160100000000; else echo 105000000000; fi;;
+        1) if [ "$MODE" = late-baseline ]; then echo 160100000000; elif [ "$MODE" = near-deadline ]; then echo 159500000000; else echo 105000000000; fi;;
         *) if [ "$MODE" = late-elapsed ]; then echo 162000000000; elif [ "$MODE" = late-baseline ]; then echo 160200000000; else echo 160000000000; fi;;
     esac
 }
@@ -216,19 +234,22 @@ cat() {
 }
 measure fixture 1 "$WORK/app"
 cat "$RUNS_TSV"
+[ -f "$WORK/auth-checked" ]
 '''
             return shell(script, str(BENCH.parent), directory, mode)
 
     def test_measure_end_validity_and_timing(self):
-        for mode in ('ok', 'main-died-at-20', 'late-map', 'late-elapsed', 'no-windows', 'replaced-window', 'resources-low', 'late-probes', 'late-baseline'):
+        for mode in ('ok', 'main-died-at-20', 'late-map', 'late-elapsed', 'no-windows', 'replaced-window', 'resources-low', 'late-probes', 'late-baseline', 'near-deadline', 'distinct-observation'):
             result = self.measure(mode)
-            self.assertEqual(result.returncode == 0, mode == 'ok', (mode, result.stdout, result.stderr))
-            if mode == 'ok':
+            self.assertEqual(result.returncode == 0, mode in ('ok', 'distinct-observation'), (mode, result.stdout, result.stderr))
+            if mode in ('ok', 'distinct-observation'):
                 # Probe mapped at 100.1, discovery/baseline clock is 105.0.
                 self.assertIn('map_s=0.100000000', result.stdout)
                 self.assertIn('idle_interval_s=55.000000000', result.stdout)
                 self.assertIn('windows=1', result.stdout)
                 self.assertIn('cpu_idle_s=0.040000', result.stdout)
+                self.assertIn('elapsed_s=60.000000000', result.stdout)
+                self.assertIn('observed_s=' + ('60.500000000' if mode == 'distinct-observation' else '60.000000000'), result.stdout)
             else:
                 self.assertNotIn('rss_mib=', result.stdout)
 
@@ -343,6 +364,92 @@ curl() {
             self.assertNotIn('fixture-secret', out.getvalue())
             self.assertIn('TOTAL NA NA 0' if expected == 2 else 'TOTAL 10 5 1', out.getvalue())
 
+    def test_workdir_and_non_directory_bases(self):
+        guard = load('profile_guard')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = root / 'cache'
+            base.mkdir()
+            guard.check_workdir(root / 'work', [base])
+            for work in (base, base / 'ente-compare.x', root):
+                with self.assertRaisesRegex(ValueError, 'overlaps'):
+                    guard.check_workdir(work, [base])
+            alias = root / 'alias'
+            alias.symlink_to(base, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, 'overlaps'):
+                guard.check_workdir(alias / 'work', [base])
+            base.rmdir()
+            base.touch()
+            with self.assertRaisesRegex(ValueError, 'not a directory'):
+                guard.snapshot([base])
+            base.unlink()
+            self.assertEqual(guard.snapshot([base]), [])
+
+    def test_missing_tool_cleans_workdir(self):
+        source = (BENCH / 'compare.sh').read_text().split('# --- provenance', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            script = r'''
+export TMPDIR="$1"
+set --
+python3() { :; }
+command() { if [ "$1" = -v ] && [ "$2" = Xvnc ]; then return 1; fi; builtin command "$@"; }
+''' + source
+            result = shell(script, directory)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('missing: Xvnc', result.stderr)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_setup_rejects_real_profile_overlap(self):
+        source = (BENCH / 'compare.sh').read_text().split('# --- provenance', 1)[0]
+        source = '\n'.join('REPO="$FIXTURE_REPO"' if line.startswith('REPO=') else line
+                           for line in source.splitlines())
+        with tempfile.TemporaryDirectory() as directory:
+            script = r'''
+export TMPDIR="$1" XDG_CACHE_HOME="$1"
+FIXTURE_REPO="$2"
+set --
+python3() { if [[ "$2" == */process_guard.py ]]; then return 0; fi; command python3 "$@"; }
+command() { if [ "$1" = -v ]; then return 0; fi; builtin command "$@"; }
+systemd-run() { echo --expand-environment=BOOL; }
+''' + source
+            result = shell(script, directory, str(BENCH.parent))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('overlaps a real XDG profile tree', result.stderr)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_literal_args_support_required(self):
+        source = function('require_literal_args') + 'log() { :; }\n'
+        for support in (True, False):
+            result = shell(source + 'systemd-run() { echo "' +
+                           ('--expand-environment=BOOL' if support else 'old manager') +
+                           '"; }\nrequire_literal_args')
+            self.assertEqual(result.returncode == 0, support)
+
+    def test_xprobe_readiness_and_monotonic_timestamp(self):
+        probe = load('xprobe')
+        class Function:
+            def __call__(self, *args): return 0
+        class Xlib:
+            XCloseDisplay = Function()
+        for failure in (FileExistsError('private/path'), PermissionError('private/path'), 'write', None):
+            out, err = io.StringIO(), io.StringIO()
+            with patch.object(probe.sys, 'argv', ['probe', '--wait', '1', '--ready', 'private/path', '--timestamp']), \
+                 patch.object(probe.ctypes, 'CDLL', return_value=Xlib()), \
+                 patch.object(probe, '_install_handler'), patch.object(probe, '_open', return_value=(1, 1)), \
+                 patch.object(probe, '_one_shot', return_value=['42 fixture']), \
+                 patch('builtins.open', side_effect=None if failure == 'write' else failure) as opened, \
+                 patch.object(probe.time, 'monotonic', side_effect=[0, 0.5]), \
+                 patch.object(probe.time, 'monotonic_ns', return_value=123), \
+                 patch.object(probe.time, 'time_ns', side_effect=AssertionError('wall clock')), \
+                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                if failure == 'write':
+                    opened.return_value.__enter__.return_value.write.side_effect = OSError('private/path')
+                self.assertEqual(probe.main(), 2 if failure else 0)
+            opened.assert_called_once_with('private/path', 'x')
+            self.assertNotIn('private/path', err.getvalue())
+            if not failure:
+                self.assertEqual(out.getvalue(), '123 42 fixture\n')
+
     def test_xprobe_deadline_and_destroyed_name(self):
         probe = load('xprobe')
         class Function:
@@ -358,18 +465,25 @@ curl() {
                  patch.object(probe, '_one_shot', return_value=['42 fixture']), \
                  patch.object(probe.time, 'monotonic', side_effect=[0, now]), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(probe.main(), expected)
-        children = (ctypes.c_ulong * 1)(42)
+        children = (ctypes.c_ulong * 4)(39, 40, 41, 42)
         def tree(_display, _root, _parent, _returned, kids, count):
             ctypes.cast(kids, ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)))[0] = children
-            count._obj.value = 1
+            count._obj.value = 4
             return 1
         def attrs(_display, _wid, result):
+            result._obj.width = 0 if _wid in (39, 40) else 400
+            result._obj.height = 0 if _wid in (39, 41) else 300
             result._obj.map_state = probe.IsViewable
             return 1
         x.XQueryTree = Function(tree); x.XGetWindowAttributes = Function(attrs)
         x.XFree = Function(); x.XSync = Function()
         x.XFetchName = Function()
         self.assertEqual(probe._one_shot(x, 1, 1), ['42 '])
+        def title(_display, _wid, result):
+            result._obj.value = b'Ente\nPhotos\rTitle'
+            return 1
+        x.XFetchName = Function(title)
+        self.assertEqual(probe._one_shot(x, 1, 1), ['42 Ente Photos Title'])
         def gone(*_args):
             probe._error_seen['count'] += 1
             return 0

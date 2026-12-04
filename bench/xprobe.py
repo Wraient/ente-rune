@@ -162,7 +162,7 @@ def _one_shot(x11, disp, root):
             attr = Attrs()
             if not x11.XGetWindowAttributes(disp, wid, ctypes.byref(attr)):
                 continue
-            if attr.map_state != IsViewable:
+            if attr.map_state != IsViewable or attr.width <= 0 or attr.height <= 0:
                 continue
             if attr.override_redirect:
                 continue
@@ -170,7 +170,7 @@ def _one_shot(x11, disp, root):
             name = ctypes.c_char_p()
             label = ""
             if x11.XFetchName(disp, wid, ctypes.byref(name)) and name.value:
-                label = name.value.decode("utf-8", "replace")
+                label = " ".join(name.value.decode("utf-8", "replace").splitlines())
                 x11.XFree(name)
             x11.XSync(disp, 0)
             if _error_seen["count"] == errors_before:
@@ -187,7 +187,7 @@ def _one_shot(x11, disp, root):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ready", help="write readiness file after opening the display")
-    ap.add_argument("--timestamp", action="store_true", help="prefix detection with wall-clock nanoseconds")
+    ap.add_argument("--timestamp", action="store_true", help="prefix detection with monotonic nanoseconds")
     ap.add_argument("--wait", type=float, default=0.0)
     ap.add_argument("--interval", type=float, default=0.02)
     args = ap.parse_args()
@@ -213,8 +213,12 @@ def main() -> int:
                 print(line)
             return 0
         if args.ready:
-            with open(args.ready, "x") as ready:
-                ready.write("ready\n")
+            try:
+                with open(args.ready, "x") as ready:
+                    ready.write("ready\n")
+            except OSError:
+                print("window probe: readiness file creation/write failed", file=sys.stderr)
+                return 2
         deadline = time.monotonic() + args.wait
         while True:
             found = _one_shot(x11, disp, root)
@@ -223,7 +227,7 @@ def main() -> int:
             if time.monotonic() >= deadline:
                 return 1
             if found:
-                print(f"{time.time_ns()} {found[0]}" if args.timestamp else found[0])
+                print(f"{time.monotonic_ns()} {found[0]}" if args.timestamp else found[0])
                 return 0
             if time.monotonic() >= deadline:
                 return 1
