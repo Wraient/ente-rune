@@ -581,11 +581,11 @@ impl Vault {
         }
         // A fenced profile may still hold the previous account's keyring entry; delete
         // it before a fallback that clears the fence, else retain the credential.
-        if was_fenced
-            && let Some(entry) = &self.entry
-            && !matches!(entry.delete_credential(), Ok(()) | Err(keyring::Error::NoEntry))
-        {
-            bail!("could not remove the previous keyring credential before the fallback save");
+        if was_fenced && let Some(entry) = &self.entry {
+            match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => (),
+                Err(e) => bail!("could not remove the previous keyring credential before the fallback save: {e}"),
+            }
         }
         // Restrictive permissions at creation, never a chmod-after-write window. The
         // parent-directory fsync makes the rename durable before the fence is cleared.
@@ -721,16 +721,15 @@ fn hex_bytes(bytes: &[u8]) -> String {
 }
 
 /// `private_write` plus the directory entry. On Unix the rename survives a power loss;
-/// Windows has no directory fsync, so its metadata stays consistent but an acknowledged
-/// rename is not guaranteed durable across power loss (a lost fence fails closed).
+/// on Windows a lost fence write can let an unconfirmed save resume, and a lost unlink re-blocks one.
 fn durable_write(path: &Path, bytes: &[u8]) -> Result<()> {
     private_write(path, bytes)?;
     sync_parent(path)
 }
 
 /// Makes a rename or unlink at `path` durable. On Unix that needs a parent-directory
-/// fsync. Windows has no directory fsync: metadata stays consistent, but an acknowledged
-/// rename/unlink is not guaranteed to survive power loss, which fails closed for the fence.
+/// fsync. On Windows an acknowledged rename/unlink is not guaranteed to survive power
+/// loss: a lost fence write can resume an unconfirmed save; a lost unlink re-blocks one.
 fn sync_parent(path: &Path) -> Result<()> {
     #[cfg(unix)]
     if let Some(dir) = path.parent() {

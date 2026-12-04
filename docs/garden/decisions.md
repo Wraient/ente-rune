@@ -59,7 +59,10 @@ A fenced save that takes the plaintext fallback first deletes the prior keyring
 entry. The failed keyring write cannot have replaced it, so committing the
 fallback and clearing the fence would otherwise retain credential material with
 no remaining cleanup obligation. If that delete fails (other than `NoEntry`), the
-save returns before writing the fallback and the fence keeps its reason.
+save returns before writing the fallback and the fence keeps its reason. This is
+deliberately stricter than the general rule that a delete failure must not block
+a login: a fallback commit would clear the only cleanup marker while retaining
+the credential, so this branch fails instead.
 
 The synchronous storage path adds no async operation, lock, timer or retry.
 External auth inputs and completions still pass through `auth_execution::step`;

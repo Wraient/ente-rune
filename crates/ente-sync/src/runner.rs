@@ -28,25 +28,16 @@ use tokio::{
 
 type Effect = EngineEffect<Arc<Client>>;
 
-struct Completed {
-    ticket: Ticket,
-    result: Result<Option<Payload>>,
-}
-enum Payload {
-    Thumbnail(Vec<u8>),
-    Full(PathBuf),
-}
-/// A running media job; full downloads on a blocking worker are always awaited.
+#[path = "runner_types.rs"]
+mod types;
+use types::{AuthJob, Completed, Payload};
+
+/// A running media job. Full downloads run on a blocking worker that `abort` cannot stop;
+/// dropping `cancel` signals them instead, and they are always awaited.
 struct Task {
     ticket: Ticket,
     abort: task::AbortHandle,
     cancel: Option<oneshot::Sender<()>>,
-}
-
-struct AuthJob {
-    fence: Arc<Fence>,
-    abort: task::AbortHandle,
-    previous: AuthState,
 }
 
 enum Wake {
@@ -100,12 +91,10 @@ pub(crate) async fn run(
         &config.endpoint,
         config.plaintext_session_fallback,
     )?);
-    if vault.signed_out() {
-        // An unfinished logout removes credentials before any cache step that could fail.
-        // `resume` repeats this, reports its error and finishes the rest of the cleanup.
-        let v = vault.clone();
-        let _ = tokio::task::spawn_blocking(move || v.clear()).await?;
-    }
+    // An unfinished logout removes credentials before any cache step that could fail;
+    // `resume` repeats this, reports its error and finishes the rest of the cleanup.
+    let v = vault.clone();
+    let _ = tokio::task::spawn_blocking(move || v.signed_out().then(|| v.clear())).await?;
     media::clear_full_staging(&config.cache_dir)?;
     let mut runner = Runner::new(config, vault, events, generation, worker_generation)?;
     runner.resume().await?;
@@ -147,6 +136,9 @@ pub(crate) async fn run(
     Ok(())
 }
 
+/// Removes an unfinished logout's credentials using only the data directory, for
+/// `Engine::start`; it runs on the caller's thread only when the cache directory is
+/// unusable: a broken cache never leaves logout credentials behind.
 pub(crate) fn finish_pending_credential_cleanup(config: &Config) -> Result<()> {
     let vault = Vault::new(&config.data_dir, &config.endpoint, config.plaintext_session_fallback)?;
     if vault.signed_out() {
@@ -200,6 +192,8 @@ impl Runner {
         owner_cache(&self.config.cache_dir, &replica_owner(&self.config.endpoint, user_id))
     }
 
+    /// Trims this account's thumbnails to the budget on the blocking pool, never on the
+    /// engine's only async thread.
     async fn trim(&self, user_id: i64) -> Result<()> {
         let dir = self.cache_of(user_id)?;
         let budget = self.config.thumbnail_cache_bytes;
@@ -208,9 +202,9 @@ impl Runner {
 
     /// A durable fence means cleanup did not finish: finish it, never resume.
     async fn resume(&mut self) -> Result<()> {
-        if self.vault.signed_out() {
-            let vault = self.vault.clone();
-            let reason = tokio::task::spawn_blocking(move || vault.fence_reason()).await?;
+        let vault = self.vault.clone();
+        let fence = tokio::task::spawn_blocking(move || vault.signed_out().then(|| vault.fence_reason())).await?;
+        if let Some(reason) = fence {
             if let Err(e) = self.finish_sign_out(reason).await {
                 self.events.error(Operation::LogoutStorage, e);
                 // A failed explicit logout keeps `Logout` retry; an unconfirmed save admits
@@ -701,7 +695,12 @@ impl Runner {
         lock(&self.events.queue).retain(|e| matches!(e, Event::AuthResult { .. }));
         // Without the record, a cleanup that failed or a process that died mid-revocation
         // would resume this session at the next start. Change nothing; `Logout` retries.
-        if let Err(e) = self.vault.mark_signed_out(FenceReason::Logout) {
+        let vault = self.vault.clone();
+        let marked = tokio::task::spawn_blocking(move || vault.mark_signed_out(FenceReason::Logout))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result);
+        if let Err(e) = marked {
             self.events.error(
                 Operation::Logout,
                 e.context("could not record the sign-out; nothing was removed"),
@@ -737,7 +736,8 @@ impl Runner {
         self.events.push(Event::AuthChanged(self.auth.clone()));
     }
 
-    /// Clears the replica, cache and credentials; a start retries anything left (`SignOutFailed`).
+    /// Clears the replica, cache and credentials. Errs while credentials remain; the record is
+    /// removed only once everything is gone, so a start retries whatever is left.
     async fn finish_sign_out(&self, reason: FenceReason) -> Result<()> {
         let mut complete = true;
         if let Err(e) = lock(&self.store).clear() {
@@ -775,7 +775,9 @@ impl Runner {
     }
 
     async fn teardown(&mut self) {
-        // Stop ends the consumer's generation; a replacement consumer reconciles at resume.
+        // Stop ends the consumer's generation, unlike logout. Drop its replies;
+        // Engine's runtime drop awaits entered saves before releasing profile locks.
+        // A replacement consumer reconciles their durable state through resume.
         self.retire_auth().await;
         self.auth_tasks.abort_all();
         while self.auth_tasks.join_next().await.is_some() {}

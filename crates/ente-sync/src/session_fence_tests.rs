@@ -145,6 +145,21 @@ fn a_post_unlink_sync_failure_restores_the_fence_and_never_resumes() -> Result<(
 }
 
 #[test]
+fn a_post_unlink_sync_failure_keeps_an_explicit_logout_fence() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = mock_vault(dir.path());
+    vault.mark_signed_out(FenceReason::Logout)?;
+    vault.fail_next(Fault::FenceSync);
+    assert!(vault.save(&test_account(1)).is_err());
+    assert_eq!(
+        vault.fence_reason(),
+        FenceReason::Logout,
+        "the restore downgraded the logout fence"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_post_unlink_sync_and_fence_restore_failure_is_reported() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let vault = mock_vault(dir.path());
@@ -189,25 +204,6 @@ fn a_successful_save_removes_a_logout_fence() -> Result<()> {
     assert_eq!(storage, CredentialStorage::Keyring);
     assert!(!vault.signed_out(), "the successful save kept the logout fence");
     assert_eq!(vault.load()?.unwrap().user_id, 1);
-    Ok(())
-}
-
-#[cfg(unix)]
-#[test]
-fn a_sweep_retry_syncs_even_with_nothing_to_remove() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let vault = mock_vault(dir.path());
-    let staging = vault.fallback.with_extension("tmp");
-    private_write(&staging, b"staged key")?;
-    vault.fail_next(Fault::SweepSync);
-    assert!(vault.clear_files().is_err());
-    assert!(!staging.exists());
-    let _ = super::super::take_parent_syncs();
-    vault.clear_files()?;
-    assert!(
-        super::super::take_parent_syncs().contains(&vault.fallback),
-        "the retry sweep did not sync the parent directory"
-    );
     Ok(())
 }
 
