@@ -34,6 +34,118 @@ Owner-approved review-loop changes:
   budget means counted lines after the documented exclusions, not GitHub's raw additions; #52 and #68
   pass on counted lines.
 
+## A save is fenced before writing credentials (#38)
+
+`Vault::store` durably creates the existing per-endpoint sign-out record before
+writing either backend. It removes the fence only after a persistent save's
+cleanup succeeds, as the last fallible operation. Every save-path rename and
+unlink is followed by a parent-directory fsync on Unix (`durable_write` /
+`durable_unlink`), so an acknowledged save or fence removal survives a power
+loss; a missing file is success for the unlink. Windows has no directory fsync:
+metadata stays consistent, but an acknowledged rename/unlink is not guaranteed
+durable across power loss. A lost fence write can leave the later credential
+durable without a fence, so a restart can resume an unconfirmed save; a lost
+unlink re-blocks a committed save until the next cleanup. The Unix post-unlink
+restore below cannot observe a sync error on Windows because there is no
+directory fsync to fail. Memory-only saves retain the fence. `save` constructs
+the client before calling `store`, so a client-construction error cannot follow
+this commit point. No credential format, keyring service, generation, or epoch
+migration is needed. Failure also fences any previous session for this endpoint;
+the next successful login clears it. Other endpoints are unaffected.
+
+The fence's content is its durable reason. A save writes the fixed marker
+`save` (`FenceReason::UnconfirmedSave`); a logout writes empty content
+(`FenceReason::Logout`). Empty, unknown or unreadable content reads as
+`Logout`, the pre-reason format and the fail-safe: a fence that cannot be
+classified keeps the logout retry instead of admitting a login as a failed
+save. A logout started over an unconfirmed save's fence rewrites it as
+`Logout`. `store` never downgrades a logout fence: when one exists it keeps
+that reason (and its cleanup requirement) through the save, still runs
+`clear_files`, and removes the fence only after a durable successful save. A
+save on an unfenced profile writes `UnconfirmedSave`. `store` on a profile
+that was already fenced also finishes the file half of the old cleanup
+(`clear_files`: the plaintext fallback and every `session-*.tmp` /
+`signed-out-*.tmp` staging file) before writing a credential, and returns
+before writing if that fails. The staging sweep always ends with a
+parent-directory sync, even when it removed nothing, so a retry after an
+unlink whose sync failed still makes the directory durable. It deliberately
+does not retry the keyring delete: `set_password` overwrites this endpoint's
+one entry, and a delete failure must not block every login on a fenced profile.
+
+**Windows in-place fence replacement (residual).** A logout rewrites the save fence
+in place. If its acknowledgement survives but the rename-replace is lost (NTFS has
+no directory fsync), the older `save` marker can survive; the next start's cleanup
+failure then publishes `SignedOut` (login admitted) instead of `SignOutFailed`. No
+record resumes while any fence exists, so only the admission restriction is lost.
+A separate logout marker with logout-wins precedence was evaluated but not adopted:
+it adds a second durable marker and two-marker removal/restore logic (about 30
+non-test lines plus tests) to a file already at the 800-line guardrail, and its
+creation is itself not directory-durable on Windows, so a power loss can still lose
+it. This is the documented Windows double-fault limitation: power loss during a
+logout and a cleanup failure on the next start. (CodeRabbit review 6190235109.)
+
+A fenced save that takes the plaintext fallback first deletes the prior keyring
+entry. The failed keyring write cannot have replaced it, so committing the
+fallback and clearing the fence would otherwise retain credential material with
+no remaining cleanup obligation. If that delete fails (other than `NoEntry`), the
+save returns before writing the fallback and the fence keeps its reason. This is
+deliberately stricter than the general rule that a delete failure must not block
+a login: a fallback commit would clear the only cleanup marker while retaining
+the credential, so this branch fails instead.
+
+The synchronous storage path adds no async operation, lock, timer or retry.
+External auth inputs and completions still pass through `auth_execution::step`;
+`Fence::commit` releases its state lock before invoking storage. The cases are:
+
+| Exit / interruption | Restart outcome |
+|---|---|
+| Generation reservation fails | No new backend record; a previous session may still resume if the counter did not advance |
+| Serialization, recovery-key or client construction fails after reservation | No new backend record; the advanced counter or fresh epoch already supersedes the previous record |
+| Initial fence write fails | No credential was written; the advanced counter or fresh epoch already supersedes the previous record |
+| Keyring write fails fatally | No credential was written and the fence stays; no resume |
+| Keyring unavailable; opted-in fallback succeeds | Fence clears last; new fallback resumes |
+| Keyring unavailable; fallback write/cleanup fails | Fence stays; no resume |
+| Keyring unavailable; memory-only succeeds | Fence stays; no resume, current login stays in memory |
+| Keyring succeeds; fallback cleanup succeeds | Fence clears last; new keyring record resumes |
+| Fallback cleanup fails; rollback succeeds | Fence stays; no resume |
+| Fallback cleanup and rollback both fail | Fence stays; no resume |
+| Final fence removal fails before the unlink | Fence remains (including a directory at its path); error and no resume |
+| Panic or process death before any new credential write | No new session to resume; old successful session or signed out, depending on durable progress |
+| Panic or process death after credential write, before fence removal | Durable fence blocks every surviving record |
+| Process death/panic during or after successful fence removal, before success delivery | Commit may have happened; restart may resume although the UI never confirmed login |
+
+A failure once the fence is written leaves it; an earlier failure writes no
+credential and may leave the previous session resumable or already supersede
+it, depending on whether the counter advanced. The final row is the unavoidable
+commit/acknowledgment window, not a returned storage error. A user can see an
+interrupted login and then be signed in on the next start. The fence removal is
+followed by a parent-directory fsync. If the unlink lands but that fsync fails,
+`unmark_signed_out` rewrites the same reason durably before returning the error,
+so a delivered failure still cannot resume; only if that rewrite also fails can
+the fence be gone while the credential is durable, the documented double-fault
+residual. The OS keyring's own persistence is the keyring service's contract.
+Hardware or storage that violates acknowledged fsync durability is outside the
+contract; no new platform durability guarantees are claimed.
+
+A fence found at startup with local cleanup still failing reports its reason:
+`Logout` becomes `SignOutFailed` (the UI retries `Logout`), while
+`UnconfirmedSave` becomes `SignedOut` (a login is admitted). No credential can
+resume while the fence exists. A new login's save wipes the local replica and
+cache, then `store` finishes the fenced file cleanup before writing credentials
+(and fails before writing if either step fails); an explicit logout is still
+retried at every start. This keeps a failed save's fence from making an ordinary
+login retry depend on finishing logout storage (CodeRabbit review 6185893793)
+without presenting an unfinished explicit logout as a plain sign-in (CodeRabbit
+review 6187962933).
+
+The existing execution machine owns exactly-once answers: success/error settle
+`Commit`/`Fail`; a worker panic settles `Fail`. Deadline or retirement before
+commit prevents storage; during commit it owes the single winning answer.
+Logout waits for the entered save and then fences/clears it. Shutdown retires the
+consumer and joins the worker; it can discard the old reply, with restart
+reconciliation as documented below (#32). Process death has no live consumer to
+answer. None of these exits adds a second answer or bypasses the machine.
+
 ## The publish point is the only replica-owner writer (#47)
 
 CodeRabbit review 6166169048 flagged that every login ran a second owner/cache pass and waited for
