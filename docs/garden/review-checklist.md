@@ -234,3 +234,13 @@ line in the same PR that fixes it: the list only grows from real escapes.
 61. **A final walk cannot see deleted roots.** Snapshot matching profile roots
     before launch; reject their removal or rename after teardown, while accepting
     bases already absent before launch. *(#53)*
+
+62. **Symlink roots are not inspection evidence.** Reject symlink real XDG bases
+    and matching profile roots when the guard does not follow them; scan config,
+    data, state and cache. *(#53)*
+63. **A live scope is not a live app.** Require the launched root and original
+    window at sample end, enforce the full interval, report actual idle duration,
+    and separate probe startup/discovery from detection timing. *(#53)*
+64. **Probe status precedes its output.** Failed df/ss calls must reject samples;
+    check resource floors before each run and verify process identity before
+    signalling a saved PID. Use explicit manifests and clean app environments. *(#53)*

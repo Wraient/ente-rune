@@ -2,7 +2,8 @@
 """Check cooperating apps' profile separation after their scope is stopped.
 
 Not filesystem confinement. Missing real base directories are acceptable;
-any other inspection error rejects the row. Symlinks are inspected, not followed.
+any other inspection error rejects the row. Symlink bases or matching profile
+roots reject inspection; descendant symlinks are inspected, not followed.
 """
 import json
 import os
@@ -27,11 +28,16 @@ def profile_entries(real):
     for base in real:
         base = Path(base)
         try:
-            base.lstat()
+            mode = base.lstat().st_mode
         except FileNotFoundError:
             continue
+        if stat.S_ISLNK(mode):
+            raise ValueError("real XDG base is a symlink; inspection cannot prove separation")
         for path in entries(base):
-            yield path, path.relative_to(base).parts
+            parts = path.relative_to(base).parts
+            if parts and 'ente' in parts[-1].lower() and stat.S_ISLNK(path.lstat().st_mode):
+                raise ValueError("real Ente profile root is a symlink; inspection cannot prove separation")
+            yield path, parts
 
 
 def snapshot(real):

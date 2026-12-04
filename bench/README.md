@@ -42,8 +42,12 @@ available; otherwise Cargo runs directly. Each worktree uses its own target.
 
 CPU is exclusively the scope's `cpu.stat`: lifetime CPU includes startup;
 the second metric subtracts the baseline after the first-window observation.
-The idle interval ends 60 seconds after launch, not 60 seconds after mapping.
-Window detection records its own timestamp concurrently with scope discovery.
+The idle interval ends 60 seconds after launch, not 60 seconds after mapping;
+`idle_interval_s` reports its actual duration for comparing CPU totals.
+The main PID and the first XID must survive through the end; a missing window,
+map at/after the deadline, or elapsed time outside ±1 second rejects the row.
+The persistent window probe opens before the launch clock starts and records
+its own timestamp concurrently with scope discovery.
 Any failed probe/read rejects the row and exits nonzero; unavailable memory
 is unknown (`NA` in diagnostics, `n/a` in reports), never measured zero.
 There are no sample retries or separate cold-cache probes. Window-map time
@@ -52,13 +56,23 @@ uses the host's existing page cache; it is not cold start or first paint.
 HOME/XDG redirection provides profile separation for cooperating apps, **not
 filesystem confinement**. After stopping the app's scope, the guard checks
 all descendants of real `*ente*` profile roots under the original config and
-data directories against the run marker. An unreadable directory or incomplete
+data, state and cache directories against the run marker. Symlink bases or
+matching profile roots fail closed because they cannot prove separation. An unreadable directory or incomplete
 inspection fails the row. Matching roots are captured before launch so removed
 or renamed roots also reject the row; previously absent bases remain acceptable.
 It also requires writes inside the redirected run
 directories. This observes modifications through shutdown; it does not prevent
 writes or detect changes subsequently restored with original metadata.
 Xvnc has TCP disabled for X11 and RFB, using only a private Unix socket.
+
+Apps launch through `env -i` with only HOME, redirected XDG directories,
+DISPLAY, XAUTHORITY, PATH and LANG; XDG_SESSION_TYPE is x11 and the session bus
+address is `disabled:` (no desktop session bus). The manager still uses the
+original bus. Each measure requires ≥5 GiB free disk and ≥6 GiB MemAvailable;
+a failed resource query aborts. Builds use this checkout's explicit manifest.
+Cleanup verifies recorded starttime through a pidfd before signalling helpers.
+Only `--keep` retains the workdir and prints diagnostic paths.
+Size comparisons are **AppImage (compressed) vs release-quick binary**.
 
 Tests: `python3 -I bench/tests/test_helpers.py` (real local cgroup/X11
 fixtures plus synthetic filesystem/error fixtures; no account or service login).

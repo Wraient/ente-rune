@@ -8,7 +8,7 @@ Arch Linux, kernel 6.18.64-1-lts, Hyprland/Wayland host; private Xvnc
 
 **No complete paired result is available.** One invocation requested three
 60-second samples per app. Free disk fell from 6.8 GiB before the build to
-below the required 5 GiB stop threshold while other worktrees were compiling
+below 5 GiB (the minimum now enforced before each measure) while other worktrees were compiling
 (1.2 GiB at the final resource check). The harness was terminated during
 its first Electron sample. It exited nonzero and recorded zero valid rows;
 there was no retry. App scope and Xvnc were torn down.
@@ -29,7 +29,7 @@ not measured zero. No runtime ratio can be calculated from a rejected run.
 | Scope CPU since launch | n/a | n/a | n/a |
 | Scope CPU since post-map baseline | n/a | n/a | n/a |
 | Processes at idle | n/a | n/a | n/a |
-| Installer / binary size | 176.8 MiB | 45.3 MiB | 3.90× |
+| AppImage (compressed) vs release-quick binary | 176.8 MiB | 45.3 MiB | 3.90× |
 
 Official AppImage: 185427880 bytes; cached official v2.0.0 artifact, size and
 SHA-512 verified without a download:
@@ -49,15 +49,21 @@ CPU comes only from the fresh systemd scope's lifetime `cpu.stat`. Window
 mapping is detected every 0.02 s on a persistent X connection, with the
 detection timestamp retained independently of scope discovery. Mapping is
 neither first paint nor cold start. The post-map CPU baseline follows scope
-validation; its interval ends 60 seconds after launch, not after mapping.
+validation; its interval ends 60 seconds after launch, not after mapping, and its actual
+duration is reported as idle_interval_s. The probe opens before launch timing;
+the main PID and first window must survive to the end, with elapsed time
+within ±1 second and first map strictly before the deadline.
 Failed reads/probes reject the row. The recursive real-profile guard runs
 only after scope teardown and rejects incomplete inspection. A pre-launch root
 baseline also detects whole-profile removal or rename. HOME/XDG
 redirection is profile separation for cooperating apps, not filesystem
-confinement; symlinks are inspected without following their targets.
+confinement. Symlink XDG bases or matching profile roots reject the row;
+config, data, state and cache bases are inspected. Apps receive an environment
+allowlist and a disabled session bus. Failed resource queries reject the run;
+every measure requires ≥5 GiB disk and ≥6 GiB MemAvailable.
 
 This leaves out authenticated gallery/library/sync/upload/video/thumbnail
 work, real compositor/GPU presentation, shipping packaging and fat-LTO size.
-The Electron compressed installer and the Rune executable are different
+The AppImage (compressed) and release-quick binary are different
 packaging stages. Their first screens also differ (Electron login card versus
 Rune signed-out gallery shell), so future measurements must retain that caveat.

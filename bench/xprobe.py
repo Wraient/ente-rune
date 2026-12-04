@@ -183,6 +183,7 @@ def _one_shot(x11, disp, root):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--ready", help="write readiness file after opening the display")
     ap.add_argument("--timestamp", action="store_true", help="prefix detection with wall-clock nanoseconds")
     ap.add_argument("--wait", type=float, default=0.0)
     ap.add_argument("--interval", type=float, default=0.02)
@@ -208,6 +209,9 @@ def main() -> int:
             for line in found:
                 print(line)
             return 0
+        if args.ready:
+            with open(args.ready, "x") as ready:
+                ready.write("ready\n")
         deadline = time.monotonic() + args.wait
         while True:
             found = _one_shot(x11, disp, root)

@@ -141,6 +141,8 @@ TREE_B = (
 
 
 def main():
+    stubs = run(os.path.join(REPO, "tests", "test_compare_stubs.py"))
+    check("comparison shell/error fixtures", stubs.returncode == 0, stubs.stdout + stubs.stderr)
     tmp_a = tempfile.mkdtemp(prefix="bench-tree-a-")
     try:
         info_a = os.path.join(tmp_a, "ready")
@@ -251,9 +253,14 @@ def main():
     cleanup = Path(REPO, "compare.sh").read_text().split("cleanup_processes() {", 1)[1].split("\non_exit()", 1)[0]
     sleepers = [subprocess.Popen(["sleep", "30"]) for _ in range(3)]
     try:
-        script = "cleanup_processes() {" + cleanup + "\n"
+        script = f'REPO={str(Path(REPO).parent)!r}\n'
+        source = Path(REPO, "compare.sh").read_text()
+        for name in ("process_identity", "stop_owned"):
+            script += name + "() {" + source.split(name + "() {", 1)[1].split("\n}", 1)[0] + "\n}\n"
+        script += "cleanup_processes() {" + cleanup + "\n"
         script += "on_bus() { return 1; }; log() { printf '%s\\n' \"$*\"; }\n"
         script += f"SCOPE_UNIT=fixture; SDRUN_PID={sleepers[0].pid}; XPROBE_PID={sleepers[1].pid}; XVNC_PID={sleepers[2].pid}\n"
+        script += 'SDRUN_IDENTITY=$(process_identity "$SDRUN_PID"); XPROBE_IDENTITY=$(process_identity "$XPROBE_PID"); XVNC_IDENTITY=$(process_identity "$XVNC_PID")\n'
         script += "cleanup_processes"
         stopped = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
         check("scope-stop failure rejects cleanup", stopped.returncode != 0, stopped.stderr)
@@ -426,7 +433,8 @@ def main():
             check("wait finds the mapped window",
                   waited.returncode == 0 and "bench-fixture-window" in waited.stdout,
                   repr(waited.stdout))
-            stamped = run(XPROBE, "--timestamp", "--wait", "5", display=f":{disp}")
+            stamped = run(XPROBE, "--ready", os.path.join(tmp, "probe-ready"), "--timestamp", "--wait", "5", display=f":{disp}")
+            check("probe announces connection readiness", Path(tmp, "probe-ready").read_text() == "ready\n")
             stamp, _, window = stamped.stdout.partition(" ")
             check("probe retains detection timestamp", stamp.isdigit() and "bench-fixture-window" in window)
             check("xid matches", got.stdout.split()[0] == waited.stdout.split()[0],
