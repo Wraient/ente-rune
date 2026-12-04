@@ -40,6 +40,10 @@ pub enum AuthErrorKind {
     /// `Protocol`, `Decode`, `Serialization`, `Crypto`, `Srp`, `MissingField`,
     /// `InvalidInput`, `SessionIdsUnsupported`, unexpected API status).
     Transient,
+    /// The engine refused this auth request as not implemented in the current slice
+    /// (recovery, 2FA recovery and the tagged passkey commands, `AuthOutcome::Unsupported`).
+    /// Terminal for the attempt: the machine leaves `Busy`/resend `Sending` visibly.
+    Unsupported,
     /// Saving the signed-in session failed (`runner.rs:341-344`): nothing was resumed,
     /// restart-only.
     SaveFailed,
@@ -77,8 +81,9 @@ impl AuthErrorKind {
             Self::NetworkUnavailable => "Couldn't connect. Check your connection and try again.",
             // Official web/packages/base/locales/en-US/translation.json:33 (generic_error_retry).
             Self::Transient => "Something went wrong, please try again",
+            Self::Unsupported => "This sign-in option isn't available yet. Try signing in another way.",
             Self::SaveFailed => "Could not save the session. Nothing was kept; please try again.",
-            Self::EngineFatal => "The background engine isn't running. Restart the app to try again.",
+            Self::EngineFatal => "The background engine isn't running. Try again to restart it.",
         }
     }
 
@@ -88,7 +93,7 @@ impl AuthErrorKind {
     pub const fn is_retryable(self) -> bool {
         !matches!(
             self,
-            Self::TotpRateLimited | Self::SessionExpired | Self::SaveFailed | Self::EngineFatal
+            Self::TotpRateLimited | Self::SessionExpired | Self::Unsupported | Self::SaveFailed | Self::EngineFatal
         )
     }
 }
@@ -166,7 +171,7 @@ mod tests {
         let fatal = AuthError::new(AuthErrorKind::EngineFatal);
         assert_eq!(
             fatal.message(),
-            "The background engine isn't running. Restart the app to try again."
+            "The background engine isn't running. Try again to restart it."
         );
     }
 }
