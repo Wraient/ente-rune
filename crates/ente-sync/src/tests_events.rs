@@ -74,6 +74,55 @@ fn repeated_undrained_timeline_requests_keep_one_owed_answer() {
 }
 
 #[test]
+fn undrained_sync_completions_coalesce_and_reopen_media_admission() {
+    let events = test_events();
+    for files in 0..200 {
+        events.push(Event::SyncDone(Counts {
+            collections: 1,
+            files,
+            trash: 0,
+        }));
+    }
+    {
+        let queue = lock(&events.queue);
+        assert_eq!(queue.len(), 1, "undrained sync completions must coalesce");
+        let Event::SyncDone(counts) = &queue[0] else {
+            panic!("expected one sync completion: {queue:?}");
+        };
+        assert_eq!(counts.files, 199, "the latest completion wins");
+        assert!(
+            queue.len() < crate::engine::MAX_BACKLOG,
+            "one completion keeps media admission open"
+        );
+    }
+    events.push(Event::Error {
+        operation: Operation::Sync,
+        message: "stage failed".into(),
+    });
+    events.push(Event::SyncDone(Counts {
+        collections: 1,
+        files: 7,
+        trash: 0,
+    }));
+    let queue = lock(&events.queue);
+    assert_eq!(
+        queue.iter().filter(|e| matches!(e, Event::SyncDone(_))).count(),
+        1,
+        "only the latest completion is queued"
+    );
+    assert!(
+        queue.iter().any(|e| matches!(
+            e,
+            Event::Error {
+                operation: Operation::Sync,
+                ..
+            }
+        )),
+        "a later success must not mask the earlier error event"
+    );
+}
+
+#[test]
 fn full_event_queue_never_evicts_the_owed_timeline_page() {
     let events = test_events();
     for id in 0..40 {

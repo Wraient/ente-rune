@@ -8,6 +8,7 @@
 //! the reload instead of growing the queue without bound.
 
 use crate::Event;
+use ente_store::File;
 use std::collections::VecDeque;
 
 /// Most ids one removal or restore notification carries (512 KiB of `i64`).
@@ -98,6 +99,24 @@ pub(crate) fn merge_sorted_ids(target: &mut Vec<i64>, incoming: &mut Vec<i64>) -
     }
     *target = merged;
     false
+}
+
+/// Keep one undrained `Timeline` answer: a newer request replaces the queued page in place.
+/// Returns true when the answer was superseded (the caller must not append another event).
+pub(crate) fn supersede_timeline(queue: &mut VecDeque<Event>, files: &mut Vec<File>) -> bool {
+    if let Some(Event::Timeline(queued)) = queue.iter_mut().rev().find(|e| matches!(e, Event::Timeline(_))) {
+        *queued = std::mem::take(files);
+        true
+    } else {
+        false
+    }
+}
+
+/// Keep one undrained sync completion: the latest `Counts` replaces the older queued one.
+/// `SyncDone` only reports success; failures are `Error { operation: Sync | SyncWorker }` and
+/// are never folded into it, so a later success cannot mask an earlier error event.
+pub(crate) fn coalesce_sync_done(queue: &mut VecDeque<Event>) {
+    queue.retain(|e| !matches!(e, Event::SyncDone(_)));
 }
 
 /// Collapse an over-long undrained removal/restore run into one `Overflowed` notice at the

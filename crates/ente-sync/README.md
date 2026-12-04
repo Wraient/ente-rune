@@ -47,7 +47,15 @@ gallery keeps its tiles until the reload, and nothing is dropped silently.
 Only one undrained `Timeline` answer is kept. A newer `LoadTimeline` supersedes an
 undrained answer in place: the page slot stays at its original queue position and the
 newest request's page is the one delivered, so repeated undrained timeline requests
-cannot grow the protected set beyond one answer. A restore, or a
+cannot grow the protected set beyond one answer.
+
+At most one undrained `SyncDone` is kept: a newer completion replaces the older queued
+one and its `Counts` is the delivered outcome. `SyncDone` is success-only; failures arrive
+as `Error { operation: Sync | SyncWorker }` and are never folded into it, so a later
+success cannot mask an earlier error event (ordinary queue pressure can still evict an
+old error). Both bounds keep the protected event set constant regardless of how many
+undrained requests or completions a consumer leaves behind, so media admission reopens
+as soon as the queue drains below its backlog threshold. A restore, or a
 move whose destination album sorts after its source, therefore returns the tile without
 waiting for the reload; a failed reload cannot leave it missing. The gallery keeps the
 removed entries, bounded at 4096 metadata-only tombstones per generation, re-inserts

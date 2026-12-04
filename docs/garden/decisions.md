@@ -297,6 +297,10 @@ position instead of growing the queue; pages keep their relative order and the g
 reloads, so nothing is dropped silently. Only one undrained `Timeline` answer is kept:
 a newer `LoadTimeline` replaces the queued page in place (the newest request wins), so
 a client submitting many undrained timeline requests cannot grow the protected set.
+`SyncDone` coalesces the same way: one undrained completion is kept, a newer one replaces
+it with the latest `Counts`, and failures remain separate `Error { operation: Sync |
+SyncWorker }` events, so a later success cannot mask an earlier error. Together these keep
+the protected set constant and let media admission reopen once the queue drains.
 
 Paired in-memory SQLite fixture on 2026-12-04, debug test profile, one collection with
 100,000 memberships, archiving it in one stage: before this round 491.6 ms and 99,999
