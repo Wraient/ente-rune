@@ -136,8 +136,8 @@ resampling halos increase this reservation before admission. Each of four
 Fit outputs reserves at most F (actual aspect-fit output may be smaller). This is a hard bound
 for a given window, recomputed with admission on resize/DPI change, not a fixed native-image cap.
 High-DPI windows require a larger finite viewport reservation; do not silently reduce final Fit
-sharpness. Tiled rendering respects device texture limits. If resize cannot immediately reserve
-new storage, retain the old preview and refine after releasing old allocations.
+sharpness. Tiled rendering respects device texture limits. On resize, keep the old viewport budget lease until its remaining allocations retire;
+the smaller new steady-state ceiling does not apply prematurely to retained old pixels.
 
 | Pool | Hard live allocation bound | 1920 × 1080 | 3840 × 2160 |
 |---|---|---|---|
@@ -150,8 +150,16 @@ new storage, retain the old preview and refine after releasing old allocations.
 | GPU Fit + detail textures, including pending retirement | 4F + D | 63.65 MiB | 166.57 MiB |
 
 Table ceilings are rounded upward to 0.01 MiB. No extra handoff or upload copy is free: workspace owns it until transferred, or decoding waits
-for a Fit/detail slot to be released. On resize, old plus new allocations share the new ceiling;
-rebuild incrementally rather than keeping eight Fit frames. Tile count includes halo allocation,
+for a Fit/detail slot to be released. On resize, stop prefetch and retire old detail/neighbour outputs first, retaining only
+the current old Fit preview. Old and replacement previews share a transition ceiling equal
+to the maximum of the old and new viewport envelopes; one old F plus one new F fits within
+`4 × max(F_old, F_new)`. Keep the old budget lease until its pixels and GPU resources actually
+retire, then lower the ceiling to the new viewport envelope. A resize superseding an in-flight
+replacement first drains that job/upload under its already-issued viewport lease; no further
+replacement allocation starts until it releases. Thus repeated resizes cannot accumulate
+preview generations: peak is bounded by the largest **still-live** viewport lease (plus the
+fixed workspace), not the sum of historical windows. Rebuild incrementally, never eight Fit
+frames, and resume prefetch/detail only after the current replacement has mounted. Tile count includes halo allocation,
 so payload size shrinks below 512 if a halo would overflow 1 MiB. Gallery's separate 48 MiB active
 thumbnail budget, render targets/framebuffer, runtime overhead and video pools are not in this
 viewer-still table; report them separately in paired RSS/GPU measurements. Unlike the old 144 MiB
