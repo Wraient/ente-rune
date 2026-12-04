@@ -289,7 +289,7 @@ fn corrupt_input_is_an_error_result_not_a_dead_worker() {
         generation: 0,
         token: 0,
         target_px: 16,
-        source: JobSource::Encoded(b"garbage".to_vec()),
+        source: JobSource::from(b"garbage".to_vec()),
     })
     .unwrap();
     pool.submit(job(2, 0)).unwrap();
@@ -385,21 +385,21 @@ fn enforces_per_job_queued_and_undrained_result_byte_budgets() {
         generation: 0,
         token: 0,
         target_px: 32,
-        source: JobSource::Encoded(vec![0; MAX_ENCODED_BYTES + 1]),
+        source: JobSource::from(vec![0; MAX_ENCODED_BYTES + 1]),
     });
     let r_first = pool.submit(Job {
         id: 2,
         generation: 0,
         token: 0,
         target_px: 1,
-        source: JobSource::Encoded(vec![0; 60]),
+        source: JobSource::from(vec![0; 60]),
     });
     let r_second = pool.submit(Job {
         id: 3,
         generation: 0,
         token: 0,
         target_px: 1,
-        source: JobSource::Encoded(vec![0; 60]),
+        source: JobSource::from(vec![0; 60]),
     });
 
     // Open gate before asserting so a failing assertion never hangs worker join on drop.
@@ -506,4 +506,71 @@ fn result_budget_covers_active_bytes_with_headroom() {
         let _ = wakes.recv_timeout(Duration::from_millis(200));
         received += pool.drain().len();
     }
+}
+
+#[test]
+fn a_silent_completion_reports_one_freed_slot_and_never_a_result() {
+    let shared = Shared::new(16, MAX_QUEUED_ENCODED_BYTES, MAX_RESULT_BYTES, Arc::new(|| {}));
+    shared.submit(job_tokened(0, 0, 7)).unwrap();
+    let (running, bytes, est) = {
+        let mut inner = shared.lock();
+        Shared::take_next_job(&mut inner).expect("job taken as running")
+    };
+    shared.cancel(&[(0, 7)]);
+    assert_eq!(
+        shared.take_freed(),
+        0,
+        "a cancelled running job still holds its slot until it finishes"
+    );
+    shared.execute(&running, bytes, est);
+    assert!(shared.drain().is_empty(), "the cancelled decode must not deliver");
+    assert_eq!(
+        shared.take_freed(),
+        1,
+        "the silent completion frees exactly one slot for a held payload"
+    );
+    assert_eq!(shared.take_freed(), 0, "freed capacity is taken once");
+}
+
+#[test]
+fn cancelling_queued_work_reports_each_freed_slot_without_a_completion() {
+    let shared = Shared::new(16, MAX_QUEUED_ENCODED_BYTES, MAX_RESULT_BYTES, Arc::new(|| {}));
+    for id in 1..=3 {
+        shared.submit(job_tokened(id, 0, 0)).unwrap();
+    }
+    shared.cancel(&[(1, 0), (3, 0)]);
+    assert_eq!(shared.take_freed(), 2, "each dropped queued job frees one slot");
+    // The retained job delivers a result; that slot is driven by its `Decoded` answer,
+    // never double-counted as silent capacity.
+    let (next, next_bytes, next_est) = {
+        let mut inner = shared.lock();
+        Shared::take_next_job(&mut inner).expect("job 2 still queued")
+    };
+    shared.execute(&next, next_bytes, next_est);
+    assert_eq!(shared.drain().len(), 1);
+    assert_eq!(shared.take_freed(), 0);
+}
+
+#[test]
+fn a_silent_completion_wakes_the_ui_for_a_held_retry() {
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&wakes);
+    let shared = Shared::new(
+        16,
+        MAX_QUEUED_ENCODED_BYTES,
+        MAX_RESULT_BYTES,
+        Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    shared.submit(job_tokened(0, 0, 9)).unwrap();
+    let (running, bytes, est) = {
+        let mut inner = shared.lock();
+        Shared::take_next_job(&mut inner).expect("job taken as running")
+    };
+    shared.cancel(&[(0, 9)]);
+    shared.execute(&running, bytes, est);
+    assert!(shared.drain().is_empty());
+    assert_eq!(wakes.load(Ordering::SeqCst), 1, "a silent completion must wake the UI");
+    assert_eq!(shared.take_freed(), 1);
 }

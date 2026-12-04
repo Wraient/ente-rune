@@ -66,6 +66,13 @@ pub enum TileEvent {
         generation: u64,
         requests: Vec<TileToken>,
     },
+    /// Decode capacity released without a `Decoded` answer (silent completion or cancelled
+    /// queued work). Retries up to `slots` held payloads without another engine fetch
+    /// (issue #17). A global signal, not an answer: it only touches current `DecodeHeld`
+    /// attempts, so a stale event after `Clear` finds nothing to retry.
+    DecodeCapacity {
+        slots: usize,
+    },
     Retain {
         present: std::collections::HashSet<i64>,
         clear_failed: bool,

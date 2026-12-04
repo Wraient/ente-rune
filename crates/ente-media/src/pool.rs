@@ -28,6 +28,12 @@ pub trait DecodeExecutor: Send + Sync {
     fn submit(&self, job: Job) -> Result<(), SubmitError>;
     fn drain(&self) -> Vec<Decoded>;
     fn busy(&self) -> usize;
+    /// Capacity released without a `Decoded` answer since the last call: silent completions
+    /// and cancelled queued work. Executors that always answer every submission may keep the
+    /// default `0`; the gallery still retries one held payload per delivered result.
+    fn take_freed(&self) -> usize {
+        0
+    }
     /// Executes queued decode work synchronously on the caller's thread when backed by a manual
     /// executor; background pools return `0` without blocking.
     fn drive(&self) -> usize {
@@ -38,18 +44,14 @@ pub trait DecodeExecutor: Send + Sync {
 /// Active decoded thumbnail budget shared with the gallery working-set machine (PLAN D6).
 pub const ACTIVE_BYTES: usize = 48 * 1024 * 1024;
 /// Matches `ente-sync`'s 4 MiB encrypted thumbnail cap so cache hits are bounded too.
-const MAX_ENCODED_BYTES: usize = 4 * 1024 * 1024;
-pub(super) const MAX_QUEUED_ENCODED_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_ENCODED_BYTES: usize = 4 * 1024 * 1024;
+/// Encoded bytes queued or decoding in the pool. The gallery's retained tile payloads are
+/// bounded by the same total (issue #17); the two budgets overlap on shared allocations, so
+/// combined encoded memory is at most 64 MiB.
+pub const MAX_QUEUED_ENCODED_BYTES: usize = 32 * 1024 * 1024;
 /// Undrained decoded result limit: exceeds [`ACTIVE_BYTES`] with headroom so a full active burst
 /// plus cancelled in-flight jobs does not trigger `SubmitError::Full`.
 pub const MAX_RESULT_BYTES: usize = ACTIVE_BYTES + 16 * 1024 * 1024;
-
-fn encoded_bytes(source: &JobSource) -> usize {
-    match source {
-        JobSource::Encoded(bytes) => bytes.len(),
-        JobSource::Synthetic { .. } => 0,
-    }
-}
 
 fn result_bytes(decoded: &Decoded) -> usize {
     decoded.result.as_ref().map_or(0, Rgba::bytes)
@@ -63,10 +65,28 @@ fn result_estimate(target_px: u32) -> usize {
 /// What to decode.
 #[derive(Clone, PartialEq, Eq)]
 pub enum JobSource {
-    /// Encoded JPEG, PNG or WebP bytes (a decrypted Ente thumbnail).
-    Encoded(Vec<u8>),
+    /// Encoded JPEG, PNG or WebP bytes (a decrypted Ente thumbnail). Shared with the gallery
+    /// tile that fetched it, so a decode rejected with `SubmitError::Full` can be retried
+    /// later without another fetch (issue #17).
+    Encoded(Arc<Vec<u8>>),
     /// A deterministic synthetic thumbnail (`--fixture` libraries); see [`crate::synthetic`].
     Synthetic { seed: u64 },
+}
+
+impl JobSource {
+    /// Encoded input bytes, counted against the pool's queue budget.
+    pub fn encoded_bytes(&self) -> usize {
+        match self {
+            JobSource::Encoded(bytes) => bytes.len(),
+            JobSource::Synthetic { .. } => 0,
+        }
+    }
+}
+
+impl From<Vec<u8>> for JobSource {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Encoded(Arc::new(bytes))
+    }
 }
 
 impl std::fmt::Debug for JobSource {
@@ -125,6 +145,10 @@ pub(super) struct Inner {
     /// A re-admitted tile mints a new token, so its key never matches and its decode always
     /// delivers. Entries are removed when their job finishes; a generation bump clears the rest.
     cancelled: std::collections::HashSet<(i64, u64, u64)>,
+    /// Capacity released without a `Decoded` answer since the last [`Shared::take_freed`]:
+    /// silent completions and cancelled queued work. The gallery turns each count into one
+    /// retry of a payload it held after `SubmitError::Full` (issue #17).
+    freed: usize,
     pub(super) closed: bool,
 }
 
@@ -152,6 +176,7 @@ impl Shared {
                 running_result_bytes: 0,
                 running_ids: std::collections::HashSet::new(),
                 cancelled: std::collections::HashSet::new(),
+                freed: 0,
                 closed: false,
             }),
             work: Condvar::new(),
@@ -183,7 +208,7 @@ impl Shared {
         }
         inner.generation = generation;
         inner.queue.retain(|j| j.generation >= generation);
-        inner.queued_bytes = inner.queue.iter().map(|j| encoded_bytes(&j.source)).sum();
+        inner.queued_bytes = inner.queue.iter().map(|j| j.source.encoded_bytes()).sum();
         inner.queued_result_bytes = inner.queue.iter().map(|j| result_estimate(j.target_px)).sum();
         inner.results.retain(|r| r.generation >= generation);
         inner.result_bytes = inner.results.iter().map(result_bytes).sum();
@@ -204,10 +229,14 @@ impl Shared {
             return;
         }
         let mut inner = self.lock();
+        let queued_before = inner.queue.len();
         inner.queue.retain(|j| !targets.contains(&(j.id, j.token)));
-        inner.queued_bytes = inner.queue.iter().map(|j| encoded_bytes(&j.source)).sum();
+        let queued_dropped = queued_before - inner.queue.len();
+        inner.queued_bytes = inner.queue.iter().map(|j| j.source.encoded_bytes()).sum();
         inner.queued_result_bytes = inner.queue.iter().map(|j| result_estimate(j.target_px)).sum();
+        let results_before = inner.results.len();
         inner.results.retain(|r| !targets.contains(&(r.id, r.token)));
+        let results_dropped = results_before - inner.results.len();
         inner.result_bytes = inner.results.iter().map(result_bytes).sum();
         for key in inner
             .running_ids
@@ -218,6 +247,11 @@ impl Shared {
         {
             inner.cancelled.insert(key);
         }
+        // Dropped queued jobs and undelivered results release capacity with no answer to
+        // deliver; the caller takes it with `take_freed` to retry a held payload (issue #17).
+        // No wake here: completion wakes keep their one-per-result meaning, and the gallery
+        // that issued this cancel reads `take_freed` inline.
+        inner.freed += queued_dropped + results_dropped;
     }
 
     pub(super) fn submit(&self, job: Job) -> Result<(), SubmitError> {
@@ -225,7 +259,7 @@ impl Shared {
         if job.generation < inner.generation {
             return Err(SubmitError::Stale);
         }
-        let job_bytes = encoded_bytes(&job.source);
+        let job_bytes = job.source.encoded_bytes();
         let est_result = result_estimate(job.target_px);
         if job_bytes > MAX_ENCODED_BYTES || est_result > self.max_result_bytes {
             return Err(SubmitError::TooLarge);
@@ -259,9 +293,15 @@ impl Shared {
         inner.queue.len() + inner.running
     }
 
+    /// Takes the capacity released since the last call without a `Decoded` answer: silent
+    /// (cancelled, stale or result-budget-dropped) completions and cancelled queued work.
+    pub(super) fn take_freed(&self) -> usize {
+        std::mem::take(&mut self.lock().freed)
+    }
+
     pub(super) fn take_next_job(inner: &mut Inner) -> Option<(Job, usize, usize)> {
         while let Some(job) = inner.queue.pop_front() {
-            let bytes = encoded_bytes(&job.source);
+            let bytes = job.source.encoded_bytes();
             let est = result_estimate(job.target_px);
             inner.queued_bytes -= bytes;
             inner.queued_result_bytes -= est;
@@ -279,7 +319,7 @@ impl Shared {
     pub(super) fn execute(&self, job: &Job, job_bytes: usize, est_result: usize) {
         let result = catch_unwind(AssertUnwindSafe(|| run(job)))
             .unwrap_or_else(|_| Err(DecodeError::Malformed("decoder panicked".into())));
-        let delivered = {
+        {
             let mut inner = self.lock();
             inner.running -= 1;
             inner.running_bytes -= job_bytes;
@@ -291,7 +331,7 @@ impl Shared {
             // new token, so only the cancelled key matches here.
             let dropped = inner.cancelled.remove(&key);
             let current = !dropped && job.generation >= inner.generation && !inner.closed;
-            if current {
+            let delivered = if current {
                 let decoded = Decoded {
                     id: job.id,
                     generation: job.generation,
@@ -308,11 +348,17 @@ impl Shared {
                 }
             } else {
                 false
+            };
+            if !delivered {
+                // The completion freed a running slot but answers nobody: cancelled, stale or
+                // over the result budget. Count it so a gallery tile holding a payload after
+                // `Full` can try the pool again (issue #17).
+                inner.freed += 1;
             }
         };
-        if delivered {
-            self.wake();
-        }
+        // A delivered result and a silent completion both free decode capacity; the caller
+        // drains results and `take_freed` after this wake.
+        self.wake();
     }
 }
 
@@ -395,6 +441,12 @@ impl DecodePool {
     pub fn busy(&self) -> usize {
         self.shared.busy()
     }
+
+    /// Capacity released since the last call with no `Decoded` answer (see [`Self::cancel`]
+    /// and silent completions). Each count may admit one held gallery payload (issue #17).
+    pub fn take_freed(&self) -> usize {
+        self.shared.take_freed()
+    }
 }
 
 impl DecodeExecutor for DecodePool {
@@ -420,6 +472,10 @@ impl DecodeExecutor for DecodePool {
 
     fn busy(&self) -> usize {
         self.busy()
+    }
+
+    fn take_freed(&self) -> usize {
+        self.take_freed()
     }
 }
 
@@ -453,7 +509,7 @@ fn worker(shared: &Shared) {
 
 fn run(job: &Job) -> Result<Rgba, DecodeError> {
     match &job.source {
-        JobSource::Encoded(bytes) => decode_cover(bytes, job.target_px),
+        JobSource::Encoded(bytes) => decode_cover(bytes.as_slice(), job.target_px),
         JobSource::Synthetic { seed } => decode_cover(&crate::synthetic::jpeg(*seed), job.target_px),
     }
 }

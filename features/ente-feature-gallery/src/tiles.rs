@@ -5,17 +5,22 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ente_media::{DecodeError, Job, JobSource, Rgba};
+use ente_media::{DecodeError, Job, JobSource, MAX_ENCODED_BYTES, Rgba};
 use rune::Pixels;
 
 pub use crate::tile_events::{TileEffect, TileEvent, TileToken};
 
+#[path = "tile_state.rs"]
+mod state;
+pub use state::{MAX_ATTEMPTS, Tile, TileState};
+use state::{MAX_RETAINED_ENCODED_BYTES, backoff_defer, backoff_or_fail, ids_to_drop, pixel_cost};
+
 pub use ente_media::ACTIVE_BYTES;
 pub const ENTRY_BUDGET: usize = 4096;
 pub const MAX_PENDING: usize = 256;
-pub const MAX_ATTEMPTS: u8 = 5;
-const BACKOFF_BASE_SECS: f64 = 0.050;
-const BACKOFF_CAP_SECS: f64 = 2.0;
+
+#[path = "tiles_hold.rs"]
+mod hold;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -29,46 +34,6 @@ pub enum Source {
 pub enum Activity {
     Active,
     Resting,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum TileState {
-    Requested {
-        generation: u64,
-        token: u64,
-        attempt: u8,
-        bytes: usize,
-    },
-    Decoding {
-        generation: u64,
-        token: u64,
-        attempt: u8,
-        bytes: usize,
-    },
-    Backoff {
-        attempt: u8,
-        due: f64,
-    },
-    Ready {
-        bytes: usize,
-    },
-    Failed,
-}
-
-impl TileState {
-    pub fn reserved_bytes(self) -> usize {
-        match self {
-            TileState::Requested { bytes, .. } | TileState::Decoding { bytes, .. } | TileState::Ready { bytes } => {
-                bytes
-            }
-            TileState::Backoff { .. } | TileState::Failed => 0,
-        }
-    }
-}
-
-pub struct Tile {
-    pub pixels: Pixels,
-    pub state: TileState,
 }
 
 #[derive(Clone, Copy)]
@@ -89,6 +54,9 @@ pub struct Tiles {
     pub visible: HashSet<i64>,
     entries: HashMap<i64, Tile>,
     reserved: usize,
+    /// Encoded bytes retained by `Decoding` and `DecodeHeld` states. Kept separate from
+    /// `reserved` (decoded-pixel cost) and bounded by [`MAX_RETAINED_ENCODED_BYTES`] (issue #17).
+    retained_encoded: usize,
     pub peak_bytes: usize,
     wake_armed: Option<f64>,
     /// Next per-attempt token minted by `admit`; never reused while these tiles live, so a
@@ -110,6 +78,7 @@ impl Tiles {
             visible: HashSet::new(),
             entries: HashMap::new(),
             reserved: 0,
+            retained_encoded: 0,
             peak_bytes: 0,
             wake_armed: None,
             next_token: 0,
@@ -122,6 +91,17 @@ impl Tiles {
 
     pub fn reserved(&self) -> usize {
         self.reserved
+    }
+
+    pub fn retained_encoded_bytes(&self) -> usize {
+        self.retained_encoded
+    }
+
+    pub fn held_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|t| matches!(t.state, TileState::DecodeHeld { .. }))
+            .count()
     }
 
     pub fn len(&self) -> usize {
@@ -152,7 +132,7 @@ impl Tiles {
             .iter()
             .filter(|id| {
                 !matches!(
-                    self.entries.get(id).map(|t| t.state),
+                    self.entries.get(id).map(|t| &t.state),
                     Some(TileState::Ready { .. } | TileState::Failed)
                 )
             })
@@ -162,8 +142,8 @@ impl Tiles {
     pub fn next_wake(&self) -> Option<f64> {
         self.entries
             .values()
-            .filter_map(|t| match t.state {
-                TileState::Backoff { due, .. } => Some(due),
+            .filter_map(|t| match &t.state {
+                TileState::Backoff { due, .. } => Some(*due),
                 _ => None,
             })
             .reduce(f64::min)
@@ -236,7 +216,7 @@ impl Tiles {
                 if generation != self.generation {
                     return fx;
                 }
-                self.thumb_ready(id, generation, token, jpeg, &mut fx);
+                self.thumb_ready(now, id, generation, token, jpeg, &mut fx);
             }
             TileEvent::ThumbFailed { id, generation, token } => {
                 if generation != self.generation {
@@ -254,6 +234,9 @@ impl Tiles {
                     return fx;
                 }
                 self.decoded(id, generation, token, result, &mut fx);
+                // The answer freed one decode slot; give it to a payload held after `Full`
+                // instead of letting a re-admission fetch it again (issue #17).
+                self.retry_held(1, &mut fx);
             }
             TileEvent::Overloaded {
                 generation,
@@ -282,8 +265,9 @@ impl Tiles {
                 if generation != self.generation {
                     return fx;
                 }
-                self.reject(generation, &requests, false, false, now);
+                self.decode_full(generation, &requests);
             }
+            TileEvent::DecodeCapacity { slots } => self.retry_held(slots, &mut fx),
             TileEvent::Clear => {
                 self.clear_all(&mut fx);
                 return fx;
@@ -390,7 +374,11 @@ impl Tiles {
                 freed += tile.state.reserved_bytes();
                 match tile.state {
                     TileState::Requested { token, .. } => engine.push(TileToken { id: *id, token }),
-                    TileState::Decoding { token, .. } => decodes.push(TileToken { id: *id, token }),
+                    TileState::Decoding { token, source, .. } => {
+                        self.retained_encoded -= source.encoded_bytes();
+                        decodes.push(TileToken { id: *id, token });
+                    }
+                    TileState::DecodeHeld { source, .. } => self.retained_encoded -= source.encoded_bytes(),
                     TileState::Ready { .. } | TileState::Backoff { .. } | TileState::Failed => {}
                 }
             }
@@ -408,13 +396,14 @@ impl Tiles {
     }
 
     /// Resolution changed: keep in-flight fetches (their bytes are resolution-independent),
-    /// drop wrong-resolution decodes and pixels for re-admission, keep `Backoff`, and drop
-    /// entries outside the new window with their cancels. A synced reload that also changes
-    /// size (`clear_failed`) retries still-visible `Failed` tiles like the same-size path;
-    /// ring `Failed` entries stay `Failed`. No generation bump: every answer stays keyed by
-    /// its attempt token. Dropped `Decoding`/`Ready` tiles come back through `admit` in the
-    /// same step with fresh tokens; kept `Requested` tiles are never re-requested, so a resize
-    /// cancels no fetch.
+    /// keep `DecodeHeld` payloads and re-cost them (only the decode target changes), drop
+    /// wrong-resolution decodes and pixels for re-admission, keep `Backoff`, and drop entries
+    /// outside the new window with their cancels. A synced reload that also changes size
+    /// (`clear_failed`) retries still-visible `Failed` tiles like the same-size path; ring
+    /// `Failed` entries stay `Failed`. No generation bump: every answer stays keyed by its
+    /// attempt token. Dropped `Decoding`/`Ready` tiles come back through `admit` in the same
+    /// step with fresh tokens; kept `Requested` and `DecodeHeld` tiles are never re-requested,
+    /// so a resize cancels no fetch for them.
     fn resize_for_target_px(
         &mut self,
         keep: &HashSet<i64>,
@@ -427,34 +416,58 @@ impl Tiles {
         let source = self.source;
         let mut engine = Vec::new();
         let mut decodes = Vec::new();
+        let mut held_dropped = 0usize;
         self.entries.retain(|id, tile| {
             if !keep.contains(id) {
-                match tile.state {
-                    TileState::Requested { token, .. } => engine.push(TileToken { id: *id, token }),
-                    TileState::Decoding { token, .. } => decodes.push(TileToken { id: *id, token }),
+                match &tile.state {
+                    TileState::Requested { token, .. } => engine.push(TileToken { id: *id, token: *token }),
+                    TileState::Decoding { token, source, .. } => {
+                        held_dropped += source.encoded_bytes();
+                        decodes.push(TileToken { id: *id, token: *token });
+                    }
+                    TileState::DecodeHeld { source, .. } => held_dropped += source.encoded_bytes(),
                     _ => {}
                 }
                 return false;
             }
-            match tile.state {
+            match &tile.state {
                 TileState::Requested { token, attempt, .. } => {
                     tile.state = TileState::Requested {
                         generation,
-                        token,
-                        attempt,
+                        token: *token,
+                        attempt: *attempt,
                         bytes: cost,
                     };
                     true
                 }
-                TileState::Decoding { token, .. } => {
-                    decodes.push(TileToken { id: *id, token });
+                TileState::Decoding { token, source, .. } => {
+                    held_dropped += source.encoded_bytes();
+                    decodes.push(TileToken { id: *id, token: *token });
                     false
+                }
+                TileState::DecodeHeld {
+                    generation: held_generation,
+                    token,
+                    attempt,
+                    source,
+                    ..
+                } => {
+                    // The payload is resolution-independent; only the decode target changed.
+                    tile.state = TileState::DecodeHeld {
+                        generation: *held_generation,
+                        token: *token,
+                        attempt: *attempt,
+                        bytes: cost,
+                        source: source.clone(),
+                    };
+                    true
                 }
                 TileState::Ready { .. } => false,
                 TileState::Failed if clear_failed && visible.contains(id) => false,
                 TileState::Backoff { .. } | TileState::Failed => true,
             }
         });
+        self.retained_encoded -= held_dropped;
         self.reserved = self.entries.values().map(|t| t.state.reserved_bytes()).sum();
         // Re-costing retained fetches can raise the total without admitting anything, so the
         // high-water mark moves here too (never down: a smaller target keeps the old peak).
@@ -492,6 +505,7 @@ impl Tiles {
             }
         }
         self.reserved = 0;
+        self.retained_encoded = 0;
         self.generation += 1;
         if self.source == Source::Engine {
             // Possibly empty: an empty cancel at the new generation still aborts
@@ -507,47 +521,67 @@ impl Tiles {
     /// A fetch answer is accepted only for the attempt that is still `Requested`: same
     /// generation *and* same token. A stale token's answer (drop → re-admit, or an
     /// overload-moved tile) changes nothing instead of failing the new attempt.
-    fn thumb_ready(&mut self, id: i64, generation: u64, token: u64, jpeg: Vec<u8>, fx: &mut Vec<TileEffect>) {
+    fn thumb_ready(&mut self, now: f64, id: i64, generation: u64, token: u64, jpeg: Vec<u8>, fx: &mut Vec<TileEffect>) {
         let Some(tile) = self.entries.get_mut(&id) else { return };
-        if let TileState::Requested {
-            generation: g,
-            token: t,
-            attempt,
-            bytes,
-        } = tile.state
-            && g == generation
-            && t == token
-        {
-            tile.state = TileState::Decoding {
-                generation,
-                token,
+        let Some((attempt, bytes)) = (match &tile.state {
+            TileState::Requested {
+                generation: g,
+                token: t,
                 attempt,
                 bytes,
-            };
-            fx.push(TileEffect::Decode(Job {
-                id,
-                generation,
-                token,
-                target_px: self.target_px.max(1),
-                source: JobSource::Encoded(jpeg),
-            }));
+            } if *g == generation && *t == token => Some((*attempt, *bytes)),
+            _ => None,
+        }) else {
+            return;
+        };
+        if jpeg.len() > MAX_ENCODED_BYTES {
+            // The pool refuses this as `TooLarge` and the tile fails; failing it here avoids
+            // retaining bytes past the per-thumbnail cap.
+            self.reserved -= bytes;
+            tile.state = TileState::Failed;
+            return;
         }
+        if self.retained_encoded + jpeg.len() > MAX_RETAINED_ENCODED_BYTES {
+            // Every retained payload counts against the tile budget, so the stated 64 MiB
+            // ceiling includes `Decoding` payloads awaiting their answer. Overflow refetches
+            // later, which costs engine work: count it so persistent saturation ends at Failed.
+            self.reserved -= bytes;
+            tile.state = backoff_or_fail(attempt, now);
+            return;
+        }
+        self.retained_encoded += jpeg.len();
+        let source = JobSource::from(jpeg);
+        tile.state = TileState::Decoding {
+            generation,
+            token,
+            attempt,
+            bytes,
+            source: source.clone(),
+        };
+        fx.push(TileEffect::Decode(Job {
+            id,
+            generation,
+            token,
+            target_px: self.target_px.max(1),
+            source,
+        }));
     }
 
     fn thumb_failed(&mut self, id: i64, generation: u64, token: u64) {
         let Some(tile) = self.entries.get_mut(&id) else { return };
-        if let TileState::Requested {
-            generation: g,
-            token: t,
-            bytes,
-            ..
-        } = tile.state
-            && g == generation
-            && t == token
-        {
-            self.reserved -= bytes;
-            tile.state = TileState::Failed;
-        }
+        let Some(bytes) = (match &tile.state {
+            TileState::Requested {
+                generation: g,
+                token: t,
+                bytes,
+                ..
+            } if *g == generation && *t == token => Some(*bytes),
+            _ => None,
+        }) else {
+            return;
+        };
+        self.reserved -= bytes;
+        tile.state = TileState::Failed;
     }
 
     fn decoded(
@@ -559,27 +593,30 @@ impl Tiles {
         fx: &mut Vec<TileEffect>,
     ) {
         let Some(tile) = self.entries.get_mut(&id) else { return };
-        if let TileState::Decoding {
-            generation: g,
-            token: t,
-            bytes,
-            ..
-        } = tile.state
-            && g == generation
-            && t == token
-        {
-            match result {
-                Ok(image) => {
-                    tile.state = TileState::Ready { bytes };
-                    fx.push(TileEffect::Paint {
-                        pixels: tile.pixels.clone(),
-                        image,
-                    });
-                }
-                Err(_) => {
-                    self.reserved -= bytes;
-                    tile.state = TileState::Failed;
-                }
+        let Some((bytes, encoded)) = (match &tile.state {
+            TileState::Decoding {
+                generation: g,
+                token: t,
+                bytes,
+                source,
+                ..
+            } if *g == generation && *t == token => Some((*bytes, source.encoded_bytes())),
+            _ => None,
+        }) else {
+            return;
+        };
+        self.retained_encoded -= encoded;
+        match result {
+            Ok(image) => {
+                tile.state = TileState::Ready { bytes };
+                fx.push(TileEffect::Paint {
+                    pixels: tile.pixels.clone(),
+                    image,
+                });
+            }
+            Err(_) => {
+                self.reserved -= bytes;
+                tile.state = TileState::Failed;
             }
         }
     }
@@ -598,12 +635,12 @@ impl Tiles {
                     token: t,
                     attempt,
                     bytes,
-                } = tile.state
-                    && (g == generation && t <= watermark)
-                    && !requests.iter().any(|r| r.id == *id && r.token == t)
+                } = &tile.state
+                    && (*g == generation && *t <= watermark)
+                    && !requests.iter().any(|r| r.id == *id && r.token == *t)
                 {
                     self.reserved -= bytes;
-                    tile.state = backoff_defer(attempt, now);
+                    tile.state = backoff_defer(*attempt, now);
                 }
             }
         } else {
@@ -623,26 +660,29 @@ impl Tiles {
             let Some(tile) = self.entries.get_mut(&req.id) else {
                 continue;
             };
-            match tile.state {
+            let next = match &tile.state {
                 TileState::Requested {
                     generation: g,
                     token: t,
                     attempt,
                     bytes,
-                } if requested && g == generation && t == req.token => {
-                    self.reserved -= bytes;
-                    tile.state = next_state(attempt);
-                }
+                } if requested && *g == generation && *t == req.token => Some((*attempt, *bytes, 0)),
                 TileState::Decoding {
                     generation: g,
                     token: t,
                     attempt,
                     bytes,
-                } if !requested && g == generation && t == req.token => {
-                    self.reserved -= bytes;
-                    tile.state = next_state(attempt);
+                    source,
+                    ..
+                } if !requested && *g == generation && *t == req.token => {
+                    Some((*attempt, *bytes, source.encoded_bytes()))
                 }
-                _ => {}
+                _ => None,
+            };
+            if let Some((attempt, bytes, encoded)) = next {
+                self.reserved -= bytes;
+                self.retained_encoded -= encoded;
+                tile.state = next_state(attempt);
             }
         }
     }
@@ -661,11 +701,12 @@ impl Tiles {
         let mut created = false;
         // Retained in-flight tiles keep state, generation, token and attempt; only Absent
         // and due Backoff tiles are admitted with a fresh token, and tiles that do not fit
-        // stay Absent until completions free capacity (issue #18).
+        // stay Absent until completions free capacity (issue #18). `DecodeHeld` payloads are
+        // not re-admitted here: only a capacity signal retries them (issue #17).
         for &id in &self.window {
-            let attempt = match self.entries.get(&id).map(|t| t.state) {
+            let attempt = match self.entries.get(&id).map(|t| &t.state) {
                 None => 0,
-                Some(TileState::Backoff { attempt, due }) if now >= due => attempt,
+                Some(TileState::Backoff { attempt, due }) if now >= *due => *attempt,
                 _ => continue,
             };
             if self.reserved + self.cost > budget {
@@ -688,18 +729,20 @@ impl Tiles {
                     }
                 }
                 Source::Fixture => {
+                    let source = JobSource::Synthetic { seed: id as u64 };
                     fx.push(TileEffect::Decode(Job {
                         id,
                         generation: self.generation,
                         token,
                         target_px: self.target_px,
-                        source: JobSource::Synthetic { seed: id as u64 },
+                        source: source.clone(),
                     }));
                     TileState::Decoding {
                         generation: self.generation,
                         token,
                         attempt,
                         bytes: self.cost,
+                        source,
                     }
                 }
             };
@@ -736,49 +779,6 @@ impl Tiles {
     }
 }
 
-fn pixel_cost(target_px: u32) -> usize {
-    let side = target_px.max(1) as usize;
-    side.saturating_mul(side).saturating_mul(4).max(1)
-}
-
-/// Ids that leave the window: outside `keep`, or still-visible `Failed` tiles cleared by a
-/// synced reload. Pure: the removal and its cancels happen in [`Tiles::remove_dropped`].
-fn ids_to_drop(
-    entries: &HashMap<i64, Tile>,
-    keep: &HashSet<i64>,
-    visible: &HashSet<i64>,
-    clear_failed: bool,
-) -> Vec<i64> {
-    entries
-        .iter()
-        .filter(|(id, tile)| {
-            !keep.contains(id) || (clear_failed && visible.contains(id) && tile.state == TileState::Failed)
-        })
-        .map(|(id, _)| *id)
-        .collect()
-}
-
-fn backoff_delay(attempt: u8) -> f64 {
-    (BACKOFF_BASE_SECS * f64::from(1u32 << attempt)).min(BACKOFF_CAP_SECS)
-}
-
-fn backoff_defer(attempt: u8, now: f64) -> TileState {
-    TileState::Backoff {
-        attempt,
-        due: now + backoff_delay(attempt),
-    }
-}
-
-fn backoff_or_fail(attempt: u8, now: f64) -> TileState {
-    if attempt >= MAX_ATTEMPTS {
-        return TileState::Failed;
-    }
-    TileState::Backoff {
-        attempt: attempt + 1,
-        due: now + backoff_delay(attempt),
-    }
-}
-
 #[cfg(test)]
 #[path = "tiles_tests.rs"]
 mod tests;
@@ -790,3 +790,11 @@ mod cancel_tests;
 #[cfg(test)]
 #[path = "tiles_token_tests.rs"]
 mod token_tests;
+
+#[cfg(test)]
+#[path = "tiles_hold_tests.rs"]
+mod hold_tests;
+
+#[cfg(test)]
+#[path = "tiles_overload_tests.rs"]
+mod overload_tests;

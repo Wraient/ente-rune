@@ -48,6 +48,10 @@ impl ManualDecodePool {
         self.shared.busy()
     }
 
+    pub fn take_freed(&self) -> usize {
+        self.shared.take_freed()
+    }
+
     /// Pops and decodes at most one current-generation job synchronously.
     pub fn step_one(&self) -> bool {
         let next = {
@@ -98,6 +102,10 @@ impl DecodeExecutor for ManualDecodePool {
 
     fn busy(&self) -> usize {
         self.busy()
+    }
+
+    fn take_freed(&self) -> usize {
+        self.take_freed()
     }
 
     fn drive(&self) -> usize {

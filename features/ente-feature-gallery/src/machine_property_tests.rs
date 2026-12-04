@@ -91,14 +91,14 @@ fn run_property_suite(vary_target_px: bool) {
                                 }
                             };
                             let before_states: HashMap<i64, TileState> =
-                                tiles.iter().map(|(&id, t)| (id, t.state)).collect();
+                                tiles.iter().map(|(&id, t)| (id, t.state.clone())).collect();
                             let stale_fx = drive_and_check(&mut tiles, now, stale_ev, &mut oracle);
                             assert!(
                                 stale_fx.is_empty(),
                                 "older-gen answer after cancel must emit nothing: {stale_fx:?}"
                             );
                             let after_states: HashMap<i64, TileState> =
-                                tiles.iter().map(|(&id, t)| (id, t.state)).collect();
+                                tiles.iter().map(|(&id, t)| (id, t.state.clone())).collect();
                             assert_eq!(after_states, before_states, "older-gen answer changed tile state");
                         }
                     }
@@ -206,8 +206,8 @@ fn run_property_suite(vary_target_px: bool) {
                         // all: any unlisted Requested attempt predates it and still defers.
                         let watermark = tiles
                             .iter()
-                            .filter_map(|(_, t)| match t.state {
-                                TileState::Requested { token, .. } => Some(token),
+                            .filter_map(|(_, t)| match &t.state {
+                                TileState::Requested { token, .. } => Some(*token),
                                 _ => None,
                             })
                             .max()
@@ -235,16 +235,16 @@ fn run_property_suite(vary_target_px: bool) {
                                     token: token_of(&tiles, id).expect("decoding tile holds its token"),
                                 })
                                 .collect();
-                            if rng.range(2) == 0 {
-                                TileEvent::DecodeFull {
+                            match rng.range(3) {
+                                0 => TileEvent::DecodeFull {
                                     generation: tiles.generation(),
                                     requests: dec_tokens,
-                                }
-                            } else {
-                                TileEvent::DecodeRejected {
+                                },
+                                1 => TileEvent::DecodeRejected {
                                     generation: tiles.generation(),
                                     requests: dec_tokens,
-                                }
+                                },
+                                _ => TileEvent::DecodeCapacity { slots: rng.range(3) },
                             }
                         };
                         drive_and_check(&mut tiles, now, ev, &mut oracle);
@@ -263,7 +263,7 @@ fn run_property_suite(vary_target_px: bool) {
                         };
                         // Keep a live token when the target is in-flight, so the probe fails
                         // on the generation alone — a token-only check must not pass it.
-                        let stale_token = match tiles.get(&target_id).map(|t| t.state) {
+                        let stale_token = match tiles.get(&target_id).map(|t| t.state.clone()) {
                             Some(TileState::Requested { token, .. } | TileState::Decoding { token, .. }) => token,
                             _ => u64::MAX,
                         };
@@ -299,14 +299,14 @@ fn run_property_suite(vary_target_px: bool) {
                         let before_len = tiles.len();
                         let before_wake = tiles.next_wake();
                         let before_states: HashMap<i64, TileState> =
-                            tiles.iter().map(|(&id, t)| (id, t.state)).collect();
+                            tiles.iter().map(|(&id, t)| (id, t.state.clone())).collect();
                         let stale_fx = drive_and_check(&mut tiles, now, stale_ev, &mut oracle);
                         assert!(stale_fx.is_empty(), "stale generation must emit nothing: {stale_fx:?}");
                         assert_eq!(tiles.len(), before_len);
                         assert_eq!(tiles.reserved(), before_reserved);
                         assert_eq!(tiles.next_wake(), before_wake);
                         let after_states: HashMap<i64, TileState> =
-                            tiles.iter().map(|(&id, t)| (id, t.state)).collect();
+                            tiles.iter().map(|(&id, t)| (id, t.state.clone())).collect();
                         assert_eq!(after_states, before_states, "stale generation changed tile state");
                     }
                     11 => {
@@ -440,6 +440,25 @@ fn run_property_suite(vary_target_px: bool) {
                     }
                     continue;
                 }
+                let held: Vec<i64> = tiles
+                    .window
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        tiles
+                            .get(id)
+                            .is_some_and(|t| matches!(t.state, TileState::DecodeHeld { .. }))
+                    })
+                    .collect();
+                if !held.is_empty() {
+                    drive_and_check(
+                        &mut tiles,
+                        now,
+                        TileEvent::DecodeCapacity { slots: held.len() },
+                        &mut oracle,
+                    );
+                    continue;
+                }
                 if let Some(due) = tiles.next_wake() {
                     now = now.max(due) + 0.001;
                     drive_and_check(&mut tiles, now, TileEvent::Wake, &mut oracle);
@@ -451,7 +470,7 @@ fn run_property_suite(vary_target_px: bool) {
             for id in &oracle.visible {
                 assert!(
                     matches!(
-                        tiles.get(id).map(|t| t.state),
+                        tiles.get(id).map(|t| t.state.clone()),
                         Some(TileState::Ready { .. } | TileState::Failed)
                     ),
                     "visible tile {id} not settled (seed={seed}, source={source:?})"
@@ -461,6 +480,13 @@ fn run_property_suite(vary_target_px: bool) {
                 !tiles.iter().any(|(_, t)| matches!(t.state, TileState::Backoff { .. })),
                 "backoff tile left at quiescence"
             );
+            assert!(
+                !tiles
+                    .iter()
+                    .any(|(_, t)| matches!(t.state, TileState::DecodeHeld { .. })),
+                "held payload left at quiescence"
+            );
+            assert_eq!(tiles.retained_encoded_bytes(), 0);
             assert!(tiles.next_wake().is_none());
             assert_eq!(tiles.pending(), 0);
             assert!(tiles.step(now + 5.0, TileEvent::Wake).is_empty());

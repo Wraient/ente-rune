@@ -126,6 +126,10 @@ impl Services {
         }
         if let ExecutorSlot::Started(pool) = &self.executor {
             out.extend(pool.drain().into_iter().map(GalleryEvent::Decoded));
+            let freed = pool.take_freed();
+            if freed > 0 {
+                out.push(GalleryEvent::DecodeCapacity { slots: freed });
+            }
         }
         out
     }
@@ -186,6 +190,12 @@ impl Services {
                     if let ExecutorSlot::Started(pool) = &self.executor {
                         let targets: Vec<(i64, u64)> = requests.iter().map(|r| (r.id, r.token)).collect();
                         pool.cancel(&targets);
+                        // A cancelled queued job releases its slot with no answer to deliver;
+                        // give it to a payload held after `Full` (issue #17).
+                        let freed = pool.take_freed();
+                        if freed > 0 {
+                            events.push(GalleryEvent::DecodeCapacity { slots: freed });
+                        }
                     }
                 }
                 GalleryEffect::Decode(job) => {
@@ -270,10 +280,88 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use ente_media::ManualDecodePool;
+    use ente_media::{Decoded, Job, JobSource, ManualDecodePool, SubmitError};
+    use rune::Waker;
 
     use super::*;
+    use crate::tile_events::TileToken;
     use crate::{Gallery, Screen};
+
+    #[test]
+    fn cancelling_a_queued_decode_reports_capacity_for_a_held_payload() {
+        let mut services = Services::new();
+        services.set_executor_factory(|wake| Ok(ManualDecodePool::new(1, wake)));
+        let waker: Waker = Arc::new(|| {});
+        for event in services.start(Source::Fixture, &waker) {
+            let _ = event;
+        }
+        let job = Job {
+            id: 7,
+            generation: 0,
+            token: 3,
+            target_px: 64,
+            source: JobSource::Synthetic { seed: 7 },
+        };
+        let (_, events) = services.run(vec![GalleryEffect::Decode(job)], 0.0, None);
+        assert!(events.is_empty(), "the pool accepts the first job: {events:?}");
+        let (_, events) = services.run(
+            vec![GalleryEffect::CancelDecodes {
+                requests: vec![TileToken { id: 7, token: 3 }],
+            }],
+            0.0,
+            None,
+        );
+        assert!(
+            matches!(events.as_slice(), [GalleryEvent::DecodeCapacity { slots: 1 }]),
+            "dropping a queued job must hand its slot to a held payload: {events:?}"
+        );
+    }
+
+    /// Executor whose only job is to report silent capacity; it never delivers a result.
+    struct SilentExecutor {
+        freed: Arc<AtomicUsize>,
+    }
+
+    impl DecodeExecutor for SilentExecutor {
+        fn set_wake(&self, _wake: Wake) {}
+        fn set_generation(&self, _generation: u64) {}
+        fn cancel(&self, _targets: &[(i64, u64)]) {}
+        fn submit(&self, _job: Job) -> Result<(), SubmitError> {
+            Ok(())
+        }
+        fn drain(&self) -> Vec<Decoded> {
+            Vec::new()
+        }
+        fn busy(&self) -> usize {
+            0
+        }
+        fn take_freed(&self) -> usize {
+            self.freed.swap(0, Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn drain_turns_silent_completions_into_decode_capacity() {
+        let freed = Arc::new(AtomicUsize::new(0));
+        let report = Arc::clone(&freed);
+        let mut services = Services::new();
+        services.set_executor_factory(move |_wake| {
+            Ok(SilentExecutor {
+                freed: Arc::clone(&report),
+            })
+        });
+        let waker: Waker = Arc::new(|| {});
+        for event in services.start(Source::Fixture, &waker) {
+            let _ = event;
+        }
+        freed.store(2, Ordering::SeqCst);
+        let events = services.drain();
+        assert!(
+            matches!(events.as_slice(), [GalleryEvent::DecodeCapacity { slots: 2 }]),
+            "silent completions must be offered to held payloads: {events:?}"
+        );
+        assert!(services.drain().is_empty(), "capacity is reported once");
+    }
 
     #[test]
     fn decode_pool_startup_failure_stops_engine_and_surfaces_failed_screen() {

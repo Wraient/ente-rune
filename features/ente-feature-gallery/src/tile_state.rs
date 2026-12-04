@@ -1,0 +1,119 @@
+//! Per-tile states and byte accounting (docs/design/thumbnails.md).
+//!
+//! A fetched payload is kept in [`TileState::Decoding`] and, if the pool rejects the submit,
+//! in [`TileState::DecodeHeld`] until capacity frees (issue #17). Both states reserve the
+//! tile's decoded-pixel cost; held payloads additionally count toward
+//! [`MAX_RETAINED_ENCODED_BYTES`], the same total the pool uses for queued+running bytes.
+
+use ente_media::{JobSource, MAX_QUEUED_ENCODED_BYTES};
+use rune::Pixels;
+
+use std::collections::{HashMap, HashSet};
+
+pub const MAX_ATTEMPTS: u8 = 5;
+pub const BACKOFF_BASE_SECS: f64 = 0.050;
+pub const BACKOFF_CAP_SECS: f64 = 2.0;
+
+/// Encoded payloads retained by tile states (`Decoding` and `DecodeHeld`) are bounded by the
+/// pool's own queued+running total. A submitted payload is shared with the pool through an
+/// `Arc`, so the pool's 32 MiB and this 32 MiB overlap: combined encoded memory is at most
+/// 64 MiB, and no payload is counted twice in the same budget. Exceeding this cap drops the
+/// payload and defers the tile with a counted attempt, so saturation always terminates.
+pub const MAX_RETAINED_ENCODED_BYTES: usize = MAX_QUEUED_ENCODED_BYTES;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TileState {
+    Requested {
+        generation: u64,
+        token: u64,
+        attempt: u8,
+        bytes: usize,
+    },
+    /// Fetched payload kept while the decode pool is full (issue #17). Holds the same
+    /// generation, token and attempt as the fetch that produced it, so a later decode
+    /// answers exactly this attempt; capacity events retry it without another engine fetch.
+    DecodeHeld {
+        generation: u64,
+        token: u64,
+        attempt: u8,
+        bytes: usize,
+        source: JobSource,
+    },
+    Decoding {
+        generation: u64,
+        token: u64,
+        attempt: u8,
+        bytes: usize,
+        /// The submitted payload. Shared with the pool job (`Arc`), so retaining it for a
+        /// possible `DecodeFull` costs no second allocation and drops with the tile.
+        source: JobSource,
+    },
+    Backoff {
+        attempt: u8,
+        due: f64,
+    },
+    Ready {
+        bytes: usize,
+    },
+    Failed,
+}
+
+impl TileState {
+    pub fn reserved_bytes(&self) -> usize {
+        match self {
+            TileState::Requested { bytes, .. }
+            | TileState::DecodeHeld { bytes, .. }
+            | TileState::Decoding { bytes, .. }
+            | TileState::Ready { bytes } => *bytes,
+            TileState::Backoff { .. } | TileState::Failed => 0,
+        }
+    }
+}
+
+pub struct Tile {
+    pub pixels: Pixels,
+    pub state: TileState,
+}
+
+pub(super) fn pixel_cost(target_px: u32) -> usize {
+    let side = target_px.max(1) as usize;
+    side.saturating_mul(side).saturating_mul(4).max(1)
+}
+
+/// Ids that leave the window: outside `keep`, or still-visible `Failed` tiles cleared by a
+/// synced reload. Pure: the removal and its cancels happen in `Tiles::remove_dropped`.
+pub(super) fn ids_to_drop(
+    entries: &HashMap<i64, Tile>,
+    keep: &HashSet<i64>,
+    visible: &HashSet<i64>,
+    clear_failed: bool,
+) -> Vec<i64> {
+    entries
+        .iter()
+        .filter(|(id, tile)| {
+            !keep.contains(id) || (clear_failed && visible.contains(id) && tile.state == TileState::Failed)
+        })
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+pub fn backoff_delay(attempt: u8) -> f64 {
+    (BACKOFF_BASE_SECS * f64::from(1u32 << attempt)).min(BACKOFF_CAP_SECS)
+}
+
+pub fn backoff_defer(attempt: u8, now: f64) -> TileState {
+    TileState::Backoff {
+        attempt,
+        due: now + backoff_delay(attempt),
+    }
+}
+
+pub fn backoff_or_fail(attempt: u8, now: f64) -> TileState {
+    if attempt >= MAX_ATTEMPTS {
+        return TileState::Failed;
+    }
+    TileState::Backoff {
+        attempt: attempt + 1,
+        due: now + backoff_delay(attempt),
+    }
+}
