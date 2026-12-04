@@ -166,7 +166,7 @@ impl RemovalLedger {
     }
 
     #[cfg(test)]
-    fn tracked(&self) -> &[i64] {
+    pub(crate) fn tracked(&self) -> &[i64] {
         &self.ids
     }
 

@@ -675,6 +675,23 @@ mod tests {
         assert!(db.is_visible(6)?);
         Ok(())
     }
+    #[test]
+    fn an_archived_collection_past_the_report_cap_stops_at_the_cap() -> Result<()> {
+        let mut db = Store::memory()?;
+        db.0.execute("INSERT INTO collections VALUES(1,'Album','album','visible','{}')", [])?;
+        db.0.execute_batch(
+            "WITH RECURSIVE ids(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM ids WHERE x<100000)
+            INSERT INTO files(id,title,creation_time,kind,width,height,visibility)
+            SELECT x,'x',x,'image',1,1,'visible' FROM ids;
+            INSERT INTO memberships SELECT id,1,'{}' FROM files;",
+        )?;
+        let mut archived = album(1);
+        archived.1.as_mut().unwrap().visibility = "archived".into();
+        let removed = db.apply_collections(&[archived], &[], 2)?;
+        assert_eq!(removed.len(), MAX_REPORTED_REMOVALS + 1);
+        assert_eq!(db.counts()?.files, 100_000, "the collection update still committed");
+        Ok(())
+    }
 }
 
 #[cfg(test)]
