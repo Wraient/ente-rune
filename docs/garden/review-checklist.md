@@ -276,3 +276,7 @@ line in the same PR that fixes it: the list only grows from real escapes.
 72. **Audit the difference inside Matches.** A matching label cannot hide a suppressed zoom preset,
     lost submit/correction intent or incomplete platform handoff. Track any worse behavior as a gap
     unless representative evidence establishes no worse. *(viewer parity audit)*
+
+73. **Ignored acceptance stubs still compile and lint.** Check the workspace lint policy before
+    choosing a stub body; `#[ignore]` does not exempt `todo!` or `expect` from `-D warnings`.
+    Keep explicit slice reasons, and use no lint suppression to hide unfinished behavior. *(#68 CI)*
