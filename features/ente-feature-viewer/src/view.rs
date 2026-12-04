@@ -59,20 +59,13 @@ impl ViewerView {
         };
         // PR-3b renders the Info/Shortcuts panels; until then keep them inactive so
         // I/? can never open an invisible overlay that swallows the other keys.
-        if !matches!(
-            crate::map_key(open.overlay, input),
-            Some(
-                KeyAction::CloseViewer
-                    | KeyAction::CloseInfo
-                    | KeyAction::CloseShortcuts
-                    | KeyAction::Prev
-                    | KeyAction::Next
-                    | KeyAction::ToggleZoom
-                    | KeyAction::ToggleControls
-                    | KeyAction::Pan(_)
-                    | KeyAction::ToggleFullscreen
-            )
-        ) {
+        // Zoom and pan stay inactive while an over-limit Ready slide shows only
+        // the thumbnail placeholder (issue #57).
+        let action = match crate::map_key(open.overlay, input) {
+            None | Some(KeyAction::OpenInfo | KeyAction::OpenShortcuts) => return false,
+            Some(action) => action,
+        };
+        if matches!(action, KeyAction::ToggleZoom | KeyAction::Pan(_)) && self.over_limit_ready() {
             return false;
         }
         self.input(ViewerEvent::KeyPressed(input), tx);
@@ -82,7 +75,19 @@ impl ViewerView {
     /// Rune owns focus; its Tx queues focus after the current control activation.
     /// The host receives I/O effects separately through dispatch (PR-2 integration).
     fn input(&mut self, event: ViewerEvent, tx: &mut Tx) {
-        let effects = self.dispatch(tx.clock(), event);
+        // An over-limit Ready slide shows only the thumbnail placeholder
+        // (issue #57): zoom and pan inputs would change a ZoomState the screen
+        // does not show, so they are dropped here — the machine never learns
+        // paintability, and keyboard/wheel/button paths all funnel through.
+        let effects = if matches!(
+            event,
+            ViewerEvent::ToggleZoom | ViewerEvent::ZoomBy { .. } | ViewerEvent::PanBy { .. }
+        ) && self.over_limit_ready()
+        {
+            Vec::new()
+        } else {
+            self.dispatch(tx.clock(), event)
+        };
         if !effects.iter().any(|e| matches!(e, ViewerEffect::Rebuild)) {
             tx.live_only();
         }
@@ -96,6 +101,14 @@ impl ViewerView {
             },
             false,
         );
+    }
+
+    fn over_limit_ready(&self) -> bool {
+        let ViewerState::Open(open) = &self.state else {
+            return false;
+        };
+        let limit = rune::image::pixels::max_side();
+        open.current_image_dims().is_some_and(|(w, h)| w > limit || h > limit)
     }
 
     fn image_rect(&self) -> Option<[f32; 4]> {
@@ -118,11 +131,8 @@ impl ViewerView {
     }
 
     fn click(&mut self, at: [f32; 2], touch: bool, tx: &mut Tx) {
-        let inside = self
-            .image_rect()
-            .is_some_and(|[x, y, w, h]| at[0] >= x && at[0] <= x + w && at[1] >= y && at[1] <= y + h);
         // 82415ed web/packages/gallery/components/viewer/photoswipe-core.ts:149-151.
-        let event = if touch || !inside {
+        let event = if touch || !self.image_contains(at) {
             ViewerEvent::TapBackground
         } else {
             let ViewerState::Open(open) = &self.state else {
@@ -134,6 +144,11 @@ impl ViewerView {
             }
         };
         self.input(event, tx);
+    }
+
+    fn image_contains(&self, at: [f32; 2]) -> bool {
+        self.image_rect()
+            .is_some_and(|[x, y, w, h]| at[0] >= x && at[0] <= x + w && at[1] >= y && at[1] <= y + h)
     }
 }
 
@@ -330,8 +345,9 @@ pub fn view<S: 'static>(
             }
         }
         // Zoom sorts next to the counter/status group (order 6), ahead of the
-        // spacer that pushes fullscreen/close to the trailing edge.
-        if open.is_zoomable() {
+        // spacer that pushes fullscreen/close to the trailing edge. Hidden
+        // while an over-limit Ready slide shows only the placeholder.
+        if open.is_zoomable() && !v.over_limit_ready() {
             bar = bar.child(button(
                 "viewer-zoom",
                 "Zoom",
@@ -465,7 +481,14 @@ fn bind<S: 'static>(root: El, lens: Lens<S>, touch: bool) -> El {
         }
     })
     .on_double_press_tx(move |s: &mut S, tx| {
-        if touch && let Some(p) = tx.press_point() {
+        // Double press zooms only on an image hit; on the background it is a
+        // no-op (the two ordinary presses already toggled controls exactly
+        // twice, so a third toggle would end hidden). The coarse touch gate
+        // stays: a mouse double-click toggles twice and stops there.
+        if touch
+            && let Some(p) = tx.press_point()
+            && double(s).image_contains([p.x, p.y])
+        {
             double(s).click([p.x, p.y], false, tx);
         } else {
             tx.live_only();

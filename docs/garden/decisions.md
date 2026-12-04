@@ -306,3 +306,14 @@ we reject baselines later than deadline minus one second and idle intervals belo
 one second, and report CPU duration and observation completion separately.
 The near-deadline and distinct-observation fixtures pin rejection/reporting.
 No sample retries are added, and runtime results remain unmeasured.
+
+## Viewer review deferral: thumbnail restore on window entry (S4 PR-3a round 3)
+
+A local CodeRabbit review noted that `trim_thumbs_to_window` discards an
+out-of-window slide's thumbnail at open, and navigation to that slide before
+its full image is ready shows no placeholder until a timeline sync resupplies
+thumbs. Restoring it on entry would need a gallery/engine fetch-by-id effect —
+a new async path owned by PR-2's gallery wiring, not this slice (the design
+deliberately keeps thumbnails flowing in through timeline updates, which is
+also what trims them back into the window). Deferred to the gallery wiring
+follow-up; the placeholder path itself stays covered by the grid-thumb scenes.

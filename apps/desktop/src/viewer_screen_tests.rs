@@ -312,6 +312,15 @@ fn over_limit_ready_shows_thumbnail_placeholder() {
     assert!(rt.find("viewer-image").is_none(), "over-limit pixels never paint");
     assert!(rt.find("viewer-error").is_none(), "never terminal");
     assert!(rt.find("viewer-retry").is_none(), "no retry offered");
+    // Zoom controls would change a ZoomState the screen does not show.
+    assert!(rt.find("viewer-zoom").is_none(), "no dead zoom control");
+    rt.wheel_event(WheelEvent::new(0.0, 200.0).at(585.0, 355.0));
+    rt.frame(0.0);
+    assert_eq!(open_zoom(&rt), ZoomState::Fit, "wheel must not zoom the placeholder");
+    rt.key(KeyEvent::from(Key::Text("z".into())));
+    rt.frame(0.0);
+    assert_eq!(open_zoom(&rt), ZoomState::Fit, "Z must not zoom the placeholder");
+    focus(&rt);
 }
 
 #[test]
@@ -404,6 +413,38 @@ fn info_and_shortcut_keys_stay_inactive_until_pr3b() {
     rt.frame(0.0);
     assert!(!rt.state.viewer.state().is_open());
     assert_eq!(rt.presented_focus_key(), Some("viewer-closed"));
+}
+
+#[test]
+fn background_double_click_is_a_no_op_after_two_toggles() {
+    // The two ordinary background taps toggle hidden then visible; the paired
+    // double-press must not toggle a third time and end hidden.
+    let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
+    rt.pointer_down(18.0, 110.0);
+    rt.pointer_up(18.0, 110.0);
+    rt.frame(0.0);
+    assert_eq!(controls(&rt), ControlsState::WindowedHidden);
+    rt.pointer_down(18.0, 110.0);
+    rt.pointer_up(18.0, 110.0);
+    rt.frame(0.0);
+    assert_eq!(controls(&rt), ControlsState::WindowedVisible);
+    focus(&rt);
+}
+
+#[test]
+fn touch_double_tap_on_background_does_not_toggle_a_third_time() {
+    // Same as above for touch: two taps toggle, and the paired double-press
+    // is a no-op on the background (it only zooms on an image hit).
+    let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
+    rt.touch(1, TouchPhase::Started, 18.0, 110.0, 0.0);
+    rt.touch(1, TouchPhase::Ended, 18.0, 110.0, 0.05);
+    rt.frame(0.0);
+    assert_eq!(controls(&rt), ControlsState::WindowedHidden);
+    rt.touch(2, TouchPhase::Started, 18.0, 110.0, 0.1);
+    rt.touch(2, TouchPhase::Ended, 18.0, 110.0, 0.15);
+    rt.frame(0.0);
+    assert_eq!(controls(&rt), ControlsState::WindowedVisible);
+    focus(&rt);
 }
 
 #[test]

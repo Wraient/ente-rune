@@ -104,7 +104,9 @@ limit by contract; display-resolution decode for Fit and higher-res/region
 decode for zoom (plus routing a paint-time placement refusal back for a
 smaller decode) is the decode lane's job — see issue #57. Until that lane
 lands, a Ready image that still exceeds the limit shows the thumbnail
-placeholder, never a terminal error and never a blank slide.
+placeholder instead of a terminal error; without a supplied thumbnail that
+slide stays dark (still non-terminal: no message, no retry — the placeholder
+needs an item thumb to draw).
 The fullscreen button is an S4 addition: the official island only registers it
 when `showFullscreenButton` is set (`photoswipe-core.ts:1414`), which the
 photos app never sets — fullscreen there is F-key only; touch users need the
