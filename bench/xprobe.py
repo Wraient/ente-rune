@@ -32,14 +32,17 @@ IsViewable = 2
 
 
 class XErrorEvent(ctypes.Structure):
+    # Native Xlib layout (X11/Xlib.h): type, display, resourceid, serial,
+    # error_code, request_code, minor_code. error_code lives at offset 32
+    # on LP64; reading it from the serial field misclassifies errors.
     _fields_ = [
         ("type", ctypes.c_int),
         ("display", ctypes.c_void_p),
+        ("resourceid", ctypes.c_ulong),
         ("serial", ctypes.c_ulong),
         ("error_code", ctypes.c_ubyte),
         ("request_code", ctypes.c_ubyte),
         ("minor_code", ctypes.c_ubyte),
-        ("resourceid", ctypes.c_void_p),
     ]
 
 

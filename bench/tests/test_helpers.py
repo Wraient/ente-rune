@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Tiny fixture test for bench/proctree.py and bench/xprobe.py.
 
-Covers the exact failure modes the benchmark relies on:
- 1. exited CPU-burning child retained via cutime/cstime (would read ~0
-    with a utime+stime-only total), and zombies reported as genuine 0
-    rather than NA;
- 2. a live double-forked (reparented) grandchild found through its
-    cgroup, plus CPU of a reparented grandchild that exits mid-window
-    retained by --follow peak tracking (a plain end-snapshot loses it);
- 3. error = unknown: bad cgroup path exits 2, unreadable fields are NA
-    rather than 0;
- 4. xprobe lists a mapped window (one-shot and --wait) and exits 2 when
+Covers exactly what the benchmark relies on:
+ 1. proctree lists a live tree including a zombie (genuine 0, not NA),
+    prints a TOTAL line, and exits 0;
+ 2. a live double-forked (reparented) daemon is found through --cgroup;
+ 3. error = unknown: bad cgroup path exits 2, unreadable fields print NA
+    rather than 0, missing pids are skipped;
+ 4. the XErrorEvent layout matches native Xlib (regression test for the
+    error_code offset);
+ 5. xprobe lists a mapped window (one-shot and --wait) and exits 2 when
     the display cannot be opened.
+
+CPU is intentionally untested here: the benchmark's only CPU source is
+the systemd scope's cpu.stat, not these probes.
 
 Stdlib only. Run: python3 -I bench/tests/test_helpers.py
 Exit 0 when everything passes, 1 on the first failure; SKIP lines are
@@ -30,45 +32,6 @@ import time
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROCTREE = os.path.join(REPO, "proctree.py")
 XPROBE = os.path.join(REPO, "xprobe.py")
-
-BURN = (
-    "    t0 = os.times()\n"
-    "    x = 0\n"
-    "    while True:\n"
-    "        x += sum(range(2000))\n"
-    "        t1 = os.times()\n"
-    "        if t1.user + t1.system - t0.user - t0.system >= {secs}:\n"
-    "            break\n"
-)
-
-
-def wait_for(path, marker, timeout=60):
-    """Poll a fixture info file for `marker` (explicit readiness checkpoint)."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            with open(path) as f:
-                if marker in f.read():
-                    return True
-        except OSError:
-            pass
-        time.sleep(0.1)
-    return False
-
-
-def pid_in_tree(root_pid, pid):
-    """Checkpoint: is pid currently reported under root_pid's tree?"""
-    p = run(PROCTREE, str(root_pid))
-    if p.returncode != 0:
-        return False
-    want = str(pid)
-    for line in p.stdout.splitlines():
-        if line.startswith("TOTAL "):
-            continue
-        parts = line.split(None, 1)
-        if parts and parts[0] == want:
-            return True
-    return False
 
 
 def run(*argv, display=None):
@@ -92,23 +55,42 @@ def check(name, cond, detail=""):
         sys.exit(1)
 
 
+def wait_for(path, marker, timeout=60):
+    """Poll a fixture info file for `marker` (explicit readiness checkpoint)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with open(path) as f:
+                if marker in f.read():
+                    return True
+        except OSError:
+            pass
+        time.sleep(0.1)
+    return False
+
+
+def kill_tree(proc):
+    """Signal the fixture's whole process group, not just the direct child."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def total_of(output):
     for line in output.splitlines():
         if line.startswith("TOTAL "):
             parts = line.split()
-            return {
-                "rss": parts[1],
-                "pss": parts[2],
-                "cpu": int(parts[3]),
-                "procs": int(parts[4]),
-            }
+            return {"rss": parts[1], "pss": parts[2], "procs": int(parts[3])}
     return None
 
 
-# A parent with a sleeper, an unreaped quick exiter (zombie at snapshot
-# time), and a CPU burner that is reaped (cutime-charged). The burner
-# consumes measured process CPU (os.times), and the parent signals
-# readiness on argv[1] only after waitpid confirms the reaping.
+# A parent with a sleeper and an unreaped quick exiter (zombie at
+# snapshot time). Signals readiness on argv[1].
 TREE_A = (
     "import os, time, sys\n"
     "info = open(sys.argv[1], 'w')\n"
@@ -119,19 +101,14 @@ TREE_A = (
     "r2 = os.fork()\n"
     "if r2 == 0:\n"
     "    os._exit(0)\n"
-    "r4 = os.fork()\n"
-    "if r4 == 0:\n"
-    + BURN.format(secs=1.2) +
-    "    os._exit(0)\n"
-    "os.waitpid(r4, 0)\n"
     "info.write('ready=yes\\n')\n"
     "info.close()\n"
     "time.sleep(30)\n"
 )
 
-# A parent with a sleeper, a live double-forked daemon grandchild (the
-# middle process exits, so the grandchild is reparented away), and a
-# reaped CPU burner. PIDs go to argv[1] for the cgroup assertions.
+# A parent with a sleeper and a live double-forked daemon grandchild (the
+# middle process exits, so the grandchild is reparented away). PIDs go to
+# argv[1] for the cgroup assertions.
 TREE_B = (
     "import os, time, sys\n"
     "info = open(sys.argv[1], 'w')\n"
@@ -151,11 +128,6 @@ TREE_B = (
     "    info.flush()\n"
     "    os._exit(0)\n"
     "os.waitpid(r2, 0)\n"
-    "r4 = os.fork()\n"
-    "if r4 == 0:\n"
-    + BURN.format(secs=1.5) +
-    "    os._exit(0)\n"
-    "os.waitpid(r4, 0)\n"
     "info.write('ready=yes\\n')\n"
     "info.close()\n"
     "time.sleep(30)\n"
@@ -166,21 +138,21 @@ def main():
     tmp_a = tempfile.mkdtemp(prefix="bench-tree-a-")
     try:
         info_a = os.path.join(tmp_a, "ready")
-        a = subprocess.Popen([sys.executable, "-c", TREE_A, info_a])
+        a = subprocess.Popen(
+            [sys.executable, "-c", TREE_A, info_a], start_new_session=True,
+        )
         try:
-            # Explicit checkpoint: the burner has exited AND been reaped
-            # (waitpid happened before the ready write); no wall sleep.
-            check("tree-A burner reaped (ready checkpoint)", wait_for(info_a, "ready=yes"),
-                  "burner never signaled completion")
+            check("tree-A ready checkpoint", wait_for(info_a, "ready=yes"),
+                  "fixture never signaled startup")
             p = run(PROCTREE, str(a.pid))
             check("proctree exit 0 with a zombie present", p.returncode == 0, p.stderr[-300:])
             t = total_of(p.stdout)
             check("proctree TOTAL line", t is not None, p.stdout[-300:])
             check("proctree counts zombie as a process", t["procs"] >= 3, f"procs={t['procs']}")
-            check("proctree retains reaped burner CPU via cutime", t["cpu"] > 50, f"cpu={t['cpu']} jiffies")
-            check("proctree RSS numeric", t["rss"] != "NA", f"rss={t['rss']}")
+            check("proctree RSS numeric and nonzero", t["rss"] not in ("NA", "0"), f"rss={t['rss']}")
+            check("no NA fields in a healthy tree", "NA" not in p.stdout, p.stdout[-300:])
         finally:
-            a.kill()
+            kill_tree(a)
     finally:
         shutil.rmtree(tmp_a, ignore_errors=True)
 
@@ -196,18 +168,20 @@ def main():
              "--collect", f"--unit={unit}", "--", sys.executable, "-c", TREE_B, info],
         )
         try:
-            deadline = time.time() + 10
             pids = {}
+            deadline = time.time() + 15
             while time.time() < deadline:
-                if os.path.exists(info):
-                    for line in open(info):
-                        k, _, v = line.strip().partition("=")
-                        pids[k] = v
-                    if pids.get("ready") == "yes":
-                        break
+                try:
+                    with open(info) as f:
+                        for line in f:
+                            k, _, v = line.strip().partition("=")
+                            pids[k] = v
+                except OSError:
+                    pass
+                if pids.get("ready") == "yes":
+                    break
                 time.sleep(0.2)
             check("scope tree started", pids.get("ready") == "yes", repr(pids))
-            # 'ready' is written after waitpid reaped the burner: no sleep.
             cg = subprocess.run(
                 ["systemctl", "--user", "show", unit, "-p", "ControlGroup", "--value"],
                 capture_output=True, text=True, timeout=30,
@@ -220,7 +194,7 @@ def main():
             daemon = pids.get("daemon", "")
             check("cgroup finds the reparented daemon", f"\n{daemon} " in f"\n{c.stdout}",
                   f"daemon={daemon}\n{c.stdout[-500:]}")
-            check("cgroup retains reaped burner CPU", ct["cpu"] > 50, f"cpu={ct['cpu']} jiffies")
+            check("cgroup RSS nonzero", ct["rss"] not in ("NA", "0"), f"rss={ct['rss']}")
         finally:
             subprocess.run(["systemctl", "--user", "stop", unit],
                            capture_output=True, timeout=30)
@@ -230,114 +204,26 @@ def main():
                 proc.kill()
             shutil.rmtree(tmp, ignore_errors=True)
 
-    # --follow retains a reparented grandchild that exits mid-window, as
-    # long as at least one sample saw it while still a descendant. The
-    # grandchild burns measured CPU; the middle process exits only after
-    # observing >= 80 ticks in the grandchild (explicit handoff, no wall
-    # timing), and the grandchild signals completion before exiting.
-    # Follow starts BEFORE the descendant checkpoint so its early samples
-    # cannot miss the descendant window behind subprocess spawn latency.
-    burn_follow = "\n".join(
-        ("    " + ln) if ln else ln for ln in BURN.format(secs=1.5).split("\n")
-    )
-    gp_code = (
-        "import os, time, sys\n"
-        "info = open(sys.argv[1], 'w')\n"
-        "r = os.fork()\n"
-        "if r == 0:\n"
-        "    g = os.fork()\n"
-        "    if g == 0:\n"
-        + burn_follow +
-        "        info.write('done=yes\\n')\n"
-        "        info.close()\n"
-        "        os._exit(0)\n"
-        "    info.write(f'grandchild={g}\\n')\n"
-        "    info.flush()\n"
-        "    deadline = time.time() + 300\n"
-        "    while time.time() < deadline:\n"
-        "        try:\n"
-        "            with open(f'/proc/{g}/stat') as sf:\n"
-        "                parts = sf.read().rsplit(')', 1)[1].split()\n"
-        "                if int(parts[11]) + int(parts[12]) >= 80:\n"
-        "                    break\n"
-        "        except OSError:\n"
-        "            break\n"
-        "        time.sleep(0.05)\n"
-        "    os._exit(0)\n"
-        "time.sleep(60)\n"
-    )
-    tmp_g = tempfile.mkdtemp(prefix="bench-follow-")
-    gp = None
-    follow_proc = None
-    try:
-        info_g = os.path.join(tmp_g, "pids")
-        gp = subprocess.Popen([sys.executable, "-c", gp_code, info_g])
-        # Follow is already sampling before the checkpoint below, so the
-        # descendant window cannot hide behind spawn latency.
-        follow_out = os.path.join(tmp_g, "follow.txt")
-        follow_err = os.path.join(tmp_g, "follow.err")
-        with open(follow_out, "w") as fout, open(follow_err, "w") as ferr:
-            follow_proc = subprocess.Popen(
-                [sys.executable, "-I", PROCTREE, "--follow", "15",
-                 "--interval", "0.2", str(gp.pid)],
-                stdout=fout, stderr=ferr,
-            )
-        # Checkpoint 1: the grandchild is observed inside gp's tree, i.e.
-        # still a descendant — the precondition for peak retention. Follow
-        # has been running since before this loop, so its early samples
-        # cover this same window.
-        gpid = None
-        deadline = time.time() + 60
-        while time.time() < deadline and gpid is None:
-            try:
-                with open(info_g) as f:
-                    for line in f:
-                        k, _, v = line.strip().partition("=")
-                        if k == "grandchild" and v.isdigit():
-                            gpid = v
-                            break
-            except OSError:
-                pass
-            time.sleep(0.1)
-        check("follow fixture grandchild pid known", gpid is not None, "no grandchild line")
-        seen = False
-        deadline = time.time() + 60
-        while time.time() < deadline:
-            if pid_in_tree(gp.pid, gpid):
-                seen = True
-                break
-            time.sleep(0.1)
-        check("grandchild seen while still a descendant", seen, f"gpid={gpid}")
-        rc = follow_proc.wait(timeout=120)
-        follow_proc = None
-        check("follow exit 0", rc == 0, open(follow_err).read()[-300:])
-        ft = total_of(open(follow_out).read())
-        check("follow TOTAL line", ft is not None, open(follow_out).read()[-300:])
-        check("follow retains exited grandchild CPU", ft["cpu"] > 50, f"cpu={ft['cpu']} jiffies")
-        # Checkpoint 2: the grandchild finished its measured burn, so the
-        # plain snapshot below must show less than the retained peak.
-        check("grandchild completed its burn", wait_for(info_g, "done=yes", timeout=240),
-              "grandchild never signaled completion")
-        late = run(PROCTREE, str(gp.pid))
-        lt = total_of(late.stdout)
-        check(
-            "plain snapshot loses the exited grandchild",
-            lt is not None and lt["cpu"] < ft["cpu"],
-            f"late={lt} follow={ft}",
-        )
-    finally:
-        if follow_proc is not None:
-            follow_proc.kill()
-        if gp is not None:
-            gp.kill()
-        shutil.rmtree(tmp_g, ignore_errors=True)
-
     # error = unknown, never zero
     bad = run(PROCTREE, "--cgroup", "/nonexistent-cgroup-path")
     check("bad cgroup exits 2", bad.returncode == 2, bad.stderr[-200:])
     missing = run(PROCTREE, "99999999")
     check("missing pid skipped, exit 0", missing.returncode == 0, missing.stderr[-200:])
     check("missing pid TOTAL zeros", total_of(missing.stdout)["procs"] == 0, missing.stdout[-200:])
+
+    # XErrorEvent layout matches native Xlib: type@0 display@8
+    # resourceid@16 serial@24 error_code@32 request_code@33 minor_code@34.
+    lib = ctypes.CDLL("libX11.so.6")
+    check("libX11 loads", bool(lib))
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("xprobe_mod", XPROBE)
+    xm = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(xm)
+    off = {f: getattr(xm.XErrorEvent, f).offset for f, _ in xm.XErrorEvent._fields_}
+    check("XErrorEvent native offsets",
+          off == {"type": 0, "display": 8, "resourceid": 16, "serial": 24,
+                  "error_code": 32, "request_code": 33, "minor_code": 34},
+          repr(off))
 
     # xprobe
     nodel = run(XPROBE, display="")
@@ -368,7 +254,6 @@ def main():
             time.sleep(0.2)
         one = run(XPROBE, display=f":{disp}")
         check("empty display exit 0, no windows", one.returncode == 0 and one.stdout == "", repr(one.stdout))
-        lib = ctypes.CDLL("libX11.so.6")
         lib.XOpenDisplay.restype = ctypes.c_void_p
         lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
         d = lib.XOpenDisplay(f":{disp}".encode())
@@ -391,7 +276,6 @@ def main():
             lib.XStoreName(d, w, b"bench-fixture-window")
             lib.XMapWindow(d, w)
             lib.XFlush(d)
-            # Poll (not a timing assumption): the map request is async.
             got = None
             deadline = time.time() + 10
             while time.time() < deadline:
