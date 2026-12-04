@@ -30,9 +30,15 @@ fn private_fallback_roundtrip_endpoint_binding_and_clear() -> Result<()> {
     fs::remove_file(&other.fallback)?;
     let staging = vault.fallback.with_extension("tmp");
     std::fs::write(&staging, b"interrupted plaintext session")?;
+    let fence_staging = vault.tombstone().with_extension("tmp");
+    std::fs::write(&fence_staging, b"interrupted sign-out record")?;
+    let unrelated = dir.path().join("keep.txt");
+    std::fs::write(&unrelated, b"not ours")?;
     vault.clear()?;
     assert!(vault.load()?.is_none());
     assert!(!staging.exists(), "clear left the fallback staging file");
+    assert!(!fence_staging.exists(), "clear left the sign-out staging file");
+    assert!(unrelated.exists(), "clear removed a file it does not own");
     Ok(())
 }
 
@@ -54,6 +60,34 @@ fn saved_with_epoch(user_id: i64, generation: u64, epoch: &str) -> Result<String
     let mut value: serde_json::Value = serde_json::from_str(&saved(user_id, generation)?)?;
     value["epoch"] = epoch.into();
     Ok(value.to_string())
+}
+
+/// A power-loss harness is out of reach; this pins that every save-path rename and unlink
+/// reaches the parent-directory fsync, and that a missing fence is a no-op.
+#[cfg(unix)]
+#[test]
+fn save_path_directory_entries_are_synced_after_rename_and_unlink() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = Vault::with_entry(None, dir.path(), "https://test.invalid", true);
+    let _ = take_parent_syncs();
+    assert_eq!(vault.store(&saved(1, 1)?)?, CredentialStorage::PlaintextFile);
+    let synced = take_parent_syncs();
+    assert!(
+        synced.contains(&vault.fallback),
+        "fallback rename was not made durable: {synced:?}"
+    );
+    assert_eq!(
+        synced.iter().filter(|path| **path == vault.tombstone()).count(),
+        2,
+        "the fence write and its removal were not both made durable: {synced:?}"
+    );
+    // A commit-point removal with no fence is already the wanted state.
+    vault.unmark_signed_out()?;
+    assert!(
+        take_parent_syncs().is_empty(),
+        "NotFound unlink still opened the parent"
+    );
+    Ok(())
 }
 
 #[test]
@@ -490,21 +524,17 @@ fn keyring_save_is_rolled_back_when_the_old_fallback_cannot_be_removed() -> Resu
 
 #[path = "session_test_support.rs"]
 mod support;
-use support::{AfterSet, DeleteFailingCredential, test_account};
+use support::{AfterSet, DeleteFailingCredential, delete_failing_vault, test_account};
 
 #[test]
 fn failed_save_with_failed_rollback_never_resumes() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let vault = Vault::with_entry(
-        Some(keyring::Entry::new_with_credential(Box::new(
-            DeleteFailingCredential::default(),
-        ))),
-        dir.path(),
-        "https://test.invalid",
-        true,
-    );
-    // A non-empty directory where the fallback file is makes its removal fail.
-    fs::create_dir(&vault.fallback)?;
+    let vault = delete_failing_vault(dir.path(), AfterSet::None);
+    // A previous fallback exists, so its removal is attempted; the fault makes that fail
+    // deterministically (permission bits are bypassed by root/CAP_DAC_OVERRIDE) and the
+    // mock rejects the keyring rollback delete.
+    private_write(&vault.fallback, saved(9, 1)?.as_bytes())?;
+    vault.fail_next(Fault::FallbackRemove);
     let (epoch, generation) = vault.reserve_generation()?;
     assert!(vault.store(&saved_with_epoch(1, generation, &epoch)?).is_err());
     assert!(
@@ -512,32 +542,8 @@ fn failed_save_with_failed_rollback_never_resumes() -> Result<()> {
         "double failure left no sign-out record; the failed save could resume"
     );
     assert!(vault.load()?.is_none(), "a save the UI saw fail resumed");
-    Ok(())
-}
-
-#[cfg(unix)]
-#[test]
-fn failed_save_with_failed_rollback_and_sign_out_write_never_resumes() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir()?;
-    if !support::write_denial_effective(dir.path())? {
-        return Ok(());
-    }
-    let vault = support::delete_failing_vault(dir.path(), AfterSet::DenyWrites(dir.path().to_owned()));
-    // Inject DURING the real keyring write: fallback removal and the later sign-out
-    // write fail under a read-only parent; the mock also rejects rollback deletes.
-    fs::create_dir(&vault.fallback)?;
-    let result = vault.save(&test_account(1));
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
-    let error = result.err().context("triple-fault save unexpectedly succeeded")?;
-    let error = error.to_string();
-    assert!(error.contains("failed save could not be recorded as signed out"));
-    assert!(
-        vault.entry.as_ref().unwrap().get_password().is_ok(),
-        "rollback must leave the new record"
-    );
-    // Remove the broken fallback so only the surviving keyring record is considered.
-    fs::remove_dir(&vault.fallback)?;
+    // The new keyring record survived the failed rollback; only the fence blocks it.
+    assert!(vault.entry.as_ref().unwrap().get_password().is_ok());
     let restarted = Vault::with_entry(vault.entry, dir.path(), "https://test.invalid", true);
     assert!(restarted.load()?.is_none(), "a save the UI saw fail resumed");
     Ok(())
@@ -546,19 +552,12 @@ fn failed_save_with_failed_rollback_and_sign_out_write_never_resumes() -> Result
 #[test]
 fn failed_fence_clear_after_keyring_write_never_resumes() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let mut vault = mock_vault(dir.path());
-    vault.entry = Some(keyring::Entry::new_with_credential(Box::new(DeleteFailingCredential {
-        after_set: AfterSet::ReplaceFence(vault.tombstone()),
-        ..Default::default()
-    })));
-    // During the write, replace the fence file with a directory: remove_file
-    // must fail at the commit point, with the keyring record already present.
+    let vault = mock_vault(dir.path());
+    // The keyring record is written, then the commit-point fence removal fails.
+    vault.fail_next(Fault::FenceClear);
     assert!(vault.save(&test_account(1)).is_err());
     assert!(vault.entry.as_ref().unwrap().get_password().is_ok());
-    assert!(
-        vault.tombstone().is_dir(),
-        "the injected fence-clear fault did not fire"
-    );
+    assert!(vault.signed_out(), "the failed fence clear removed the fence");
     let restarted = Vault::with_entry(vault.entry, dir.path(), "https://test.invalid", true);
     assert!(restarted.load()?.is_none(), "failed fence clear resumed");
     Ok(())
@@ -588,7 +587,7 @@ fn panic_after_keyring_write_never_resumes() -> Result<()> {
 fn failed_initial_fence_write_never_writes_credentials() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let vault = mock_vault(dir.path());
-    fs::create_dir(vault.tombstone())?;
+    vault.fail_next(Fault::FenceWrite);
     assert!(vault.save(&test_account(1)).is_err());
     assert!(matches!(
         vault.entry.as_ref().unwrap().get_password(),

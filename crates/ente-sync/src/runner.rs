@@ -217,7 +217,8 @@ impl Runner {
         if self.vault.signed_out() {
             if let Err(e) = self.finish_sign_out().await {
                 self.events.error(Operation::LogoutStorage, e);
-                self.auth = AuthState::SignOutFailed;
+                // The fence still blocks resume and the next login's save repeats this
+                // cleanup before writing; only a live logout reports SignOutFailed (#38).
             }
             self.events.push(Event::AuthChanged(self.auth.clone()));
             return Ok(());

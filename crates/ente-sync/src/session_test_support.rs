@@ -12,27 +12,16 @@ pub(super) struct DeleteFailingCredential {
 pub(super) enum AfterSet {
     #[default]
     None,
-    #[cfg(unix)]
-    DenyWrites(PathBuf),
-    ReplaceFence(PathBuf),
     Panic,
 }
 
 impl keyring::credential::CredentialApi for DeleteFailingCredential {
     fn set_secret(&self, secret: &[u8]) -> keyring::Result<()> {
         self.inner.set_secret(secret)?;
-        let fault = match &self.after_set {
+        match &self.after_set {
             AfterSet::None => Ok(()),
-            #[cfg(unix)]
-            AfterSet::DenyWrites(path) => {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o500))
-            }
-            AfterSet::ReplaceFence(path) => fs::remove_file(path).and_then(|()| fs::create_dir(path)),
             AfterSet::Panic => panic!("injected panic after keyring write"),
-        };
-        fault.map_err(|e| keyring::Error::PlatformFailure(Box::new(e)))?;
-        Ok(())
+        }
     }
     fn get_secret(&self) -> keyring::Result<Vec<u8>> {
         self.inner.get_secret()
@@ -69,24 +58,6 @@ pub(super) fn test_account(user_id: i64) -> ente_accounts::AuthenticatedAccount 
             public_key: vec![],
         },
         recovery_key: "ab".repeat(32),
-    }
-}
-
-#[cfg(unix)]
-pub(super) fn write_denial_effective(path: &Path) -> Result<bool> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o500))?;
-    let probe = path.join("write-denial-probe");
-    let result = fs::write(&probe, b"");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    match result {
-        Ok(()) => {
-            fs::remove_file(probe)?;
-            eprintln!("skipping permission-fault probe: filesystem write denial is ineffective");
-            Ok(false)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(true),
-        Err(e) => Err(e.into()),
     }
 }
 

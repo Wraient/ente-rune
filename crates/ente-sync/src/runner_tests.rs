@@ -1,6 +1,6 @@
 use super::*;
 use crate::CredentialStorage;
-use crate::session::test_vault_with_session;
+use crate::session::{Fault, test_vault_with_session};
 use crate::tests::replica_with_file;
 use anyhow::Context;
 use ente_core::{
@@ -293,6 +293,76 @@ async fn resume_reports_storage_after_sign_in() -> Result<()> {
         drained[1],
         Event::SessionStorage(CredentialStorage::PlaintextFile)
     ));
+    Ok(())
+}
+
+/// CodeRabbit review 6185893793: a failed save's fence must not make an ordinary login
+/// retry depend on finishing the previous logout's local cleanup. The fence still blocks
+/// resume, and the login's own save repeats the cleanup before writing credentials.
+#[tokio::test(flavor = "current_thread")]
+async fn restart_with_pending_cleanup_presents_sign_in_and_refuses_to_resume() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config {
+        endpoint: ORIGIN.into(),
+        data_dir: dir.path().join("data"),
+        cache_dir: dir.path().join("cache"),
+        thumbnail_cache_bytes: 1 << 20,
+        plaintext_session_fallback: true,
+    };
+    crate::session::private_dir(&config.data_dir)?;
+    crate::session::private_dir(&config.cache_dir)?;
+    let vault = Arc::new(test_vault_with_session(&config.data_dir, ORIGIN, 7)?);
+    vault.mark_signed_out()?;
+    vault.fail_next(Fault::Clear);
+    let events = Events {
+        queue: Arc::new(Mutex::new(VecDeque::new())),
+        waker: Arc::new(|| ()),
+        drained: Arc::new(tokio::sync::Notify::new()),
+    };
+    let mut runner = Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)), 1)?;
+    tokio::time::timeout(Duration::from_secs(5), runner.resume())
+        .await
+        .expect("resume finished")?;
+    assert_eq!(runner.auth, AuthState::SignedOut, "unfinished cleanup blocked sign-in");
+    assert!(
+        runner.vault.signed_out(),
+        "the fence was removed before cleanup finished"
+    );
+    assert!(runner.vault.load()?.is_none(), "an unconfirmed record resumed");
+    let drained = drain(&runner);
+    assert!(
+        drained.iter().any(|e| matches!(
+            e,
+            Event::Error {
+                operation: Operation::LogoutStorage,
+                ..
+            }
+        )),
+        "cleanup failure was not reported: {drained:?}"
+    );
+    assert!(
+        drained
+            .iter()
+            .any(|e| matches!(e, Event::AuthChanged(AuthState::SignedOut))),
+        "{drained:?}"
+    );
+    // The retry the old `SignOutFailed` state refused is admitted; the vault is untouched
+    // until the login's own save runs its cleanup.
+    let ticket = AuthTicket {
+        generation: 1,
+        attempt: 1,
+    };
+    runner
+        .start_auth(
+            ticket,
+            runner.clock.now() + Duration::from_secs(30),
+            AuthCommand::LoginStart {
+                email: "user@example.com".into(),
+            },
+        )
+        .await;
+    assert_eq!(runner.auth, AuthState::Busy, "a new login was refused");
+    runner.teardown().await;
     Ok(())
 }
 
