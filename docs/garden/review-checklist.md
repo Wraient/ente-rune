@@ -246,7 +246,8 @@ line in the same PR that fixes it: the list only grows from real escapes.
     signalling a saved PID. Use explicit manifests and clean app environments. *(#53)*
 
 65. **Endpoint probes share a deadline.** Take memory/window observations before
-    diagnostics and validate their completion time as well as CPU time. Bound
+    diagnostics and validate their completion time as well as CPU time. Reject
+    an idle baseline at/after the deadline even if mapping was timely. Bound
     helper retirement and check pidfd prerequisites before any spawn. *(#53 local review)*
 66. **Artifact publication follows verification.** Verify staged downloads before
     publishing the cache; verify a private launch copy too. Reject zero sample

@@ -179,10 +179,10 @@ date() {
     [ ! -f "$WORK/clock" ] || n=$(cat "$WORK/clock")
     echo $((n+1)) > "$WORK/clock"
     case "$n" in
-        3) if [ "$MODE" = late-probes ]; then echo 164000000000; else echo 160000000000; fi;;
+        3) if [ "$MODE" = late-probes ]; then echo 164000000000; elif [ "$MODE" = late-baseline ]; then echo 160300000000; else echo 160000000000; fi;;
         0) [ -f "$WORK/probe-ready-$label-$run" ] || return 1; echo 100000000000;;
-        1) echo 105000000000;;
-        *) if [ "$MODE" = late-elapsed ]; then echo 162000000000; else echo 160000000000; fi;;
+        1) if [ "$MODE" = late-baseline ]; then echo 160100000000; else echo 105000000000; fi;;
+        *) if [ "$MODE" = late-elapsed ]; then echo 162000000000; elif [ "$MODE" = late-baseline ]; then echo 160200000000; else echo 160000000000; fi;;
     esac
 }
 python3() {
@@ -218,7 +218,7 @@ cat "$RUNS_TSV"
             return shell(script, str(BENCH.parent), directory, mode)
 
     def test_measure_end_validity_and_timing(self):
-        for mode in ('ok', 'main-died-at-20', 'late-map', 'late-elapsed', 'no-windows', 'replaced-window', 'resources-low', 'late-probes'):
+        for mode in ('ok', 'main-died-at-20', 'late-map', 'late-elapsed', 'no-windows', 'replaced-window', 'resources-low', 'late-probes', 'late-baseline'):
             result = self.measure(mode)
             self.assertEqual(result.returncode == 0, mode == 'ok', (mode, result.stdout, result.stderr))
             if mode == 'ok':
@@ -357,7 +357,7 @@ cp() { if [ "$MODE" = bad-copy ]; then printf bad > "$2"; else command cp "$@"; 
         lines = [line.strip() for line in source.splitlines() if 'cargo build ' in line]
         with tempfile.TemporaryDirectory() as directory:
             for line in lines:
-                repo = str(Path(directory) / "repo'with\\backslash")
+                repo = str(Path(directory) / "repo\\withbackslash")
                 result = shell('cd "$1"\nREPO="$2"\nBUILD_RUN=\n'
                                + 'cargo() { printf "%s\\n" "$@"; }\n' + line, directory, repo)
                 args = result.stdout.splitlines()

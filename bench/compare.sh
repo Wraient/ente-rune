@@ -302,8 +302,8 @@ check_listeners() {
 # A completed scope alone is insufficient: helpers can outlive the main app.
 validate_window_end() {
     python3 -I "$REPO/bench/process_guard.py" alive "$ROOT_PID" "$SDRUN_IDENTITY" || return 1
-    awk -v map="$MAP_S" -v elapsed="$ELAPSED_S" -v cpu_elapsed="$CPU_ELAPSED_S" -v idle="$IDLE_S" -v interval="$IDLE_INTERVAL_S" \
-        'BEGIN {exit !(map >= 0 && map < idle && interval > 0 && elapsed >= idle-1 && elapsed <= idle+1 && cpu_elapsed >= idle-1 && cpu_elapsed <= idle+1)}' || return 1
+    awk -v baseline="$ELAPSED" -v map="$MAP_S" -v elapsed="$ELAPSED_S" -v cpu_elapsed="$CPU_ELAPSED_S" -v idle="$IDLE_S" -v interval="$IDLE_INTERVAL_S" \
+        'BEGIN {exit !(map >= 0 && map < idle && baseline < idle && interval > 0 && elapsed >= idle-1 && elapsed <= idle+1 && cpu_elapsed >= idle-1 && cpu_elapsed <= idle+1)}' || return 1
     [ -n "$WINDOWS" ] || return 1
     printf '%s\n' "$WINDOWS" | awk -v xid="$FIRST_XID" '$1 == xid {found=1} END {exit !found}'
 }
@@ -328,7 +328,7 @@ measure() {
         sleep 0.2
     done
     if [ "$ready" -ne 1 ]; then
-        log "run $run $label: Xvnc never ready (see $WORK/xvnc-$label-$run.log)"
+        log "run $run $label: Xvnc never ready"
         cleanup_processes; return 1
     fi
     if ! kill -0 "$XVNC_PID" 2>/dev/null; then
@@ -412,9 +412,9 @@ measure() {
         XPROBE_PID=""
         cleanup_processes
         if [ "$XRC" -eq 1 ]; then
-            log "run $run $label: NO WINDOW within 120 s (see $WORK/app-$label-$run.log)"
+            log "run $run $label: NO WINDOW within 120 s"
         else
-            log "run $run $label: window probe failed rc=$XRC (see $WORK/first-$label-$run.err) — rejecting, not recording zero windows"
+            log "run $run $label: window probe failed rc=$XRC — rejecting, not recording zero windows"
         fi
         return 1
     fi
@@ -452,7 +452,7 @@ measure() {
         cleanup_processes; return 1
     fi
     SNAP=$(python3 -I "$REPO/bench/proctree.py" --cgroup "/sys/fs/cgroup/$CGPATH" 2>"$WORK/proctree-$label-$run.err") || {
-        log "run $run $label: incomplete memory sample (see $WORK/proctree-$label-$run.err) — rejecting"
+        log "run $run $label: incomplete memory sample — rejecting"
         cleanup_processes; return 1
     }
     # CPU comes ONLY from the scope's cpu.stat lifetime counter.
