@@ -411,6 +411,50 @@ async fn logout_rewrites_an_unconfirmed_save_fence_as_logout() -> Result<()> {
     Ok(())
 }
 
+/// CodeRabbit 6190235109: the durable fence removal does parent fsync work; it must run on
+/// the blocking pool, not the async runtime thread.
+#[tokio::test(flavor = "current_thread")]
+async fn resume_removes_the_fence_on_a_blocking_thread() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config {
+        endpoint: ORIGIN.into(),
+        data_dir: dir.path().join("data"),
+        cache_dir: dir.path().join("cache"),
+        thumbnail_cache_bytes: 1 << 20,
+        plaintext_session_fallback: true,
+    };
+    crate::session::private_dir(&config.data_dir)?;
+    crate::session::private_dir(&config.cache_dir)?;
+    let vault = Arc::new(Vault::with_entry(
+        Some(keyring::Entry::new_with_credential(Box::new(
+            keyring::mock::MockCredential::default(),
+        ))),
+        &config.data_dir,
+        ORIGIN,
+        true,
+    ));
+    vault.mark_signed_out(FenceReason::UnconfirmedSave)?;
+    let events = Events {
+        queue: Arc::new(Mutex::new(VecDeque::new())),
+        waker: Arc::new(|| ()),
+        drained: Arc::new(tokio::sync::Notify::new()),
+    };
+    let mut runner = Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)), 1)?;
+    let runtime_thread = std::thread::current().id();
+    runner.vault.clear_fence_threads();
+    tokio::time::timeout(Duration::from_secs(5), runner.resume())
+        .await
+        .expect("resume finished")?;
+    assert!(!runner.vault.signed_out(), "the fence was not removed");
+    let threads = runner.vault.fence_read_threads();
+    assert!(!threads.is_empty(), "the fence was not touched");
+    assert!(
+        threads.iter().all(|thread| *thread != runtime_thread),
+        "the fence removal ran on the async runtime thread"
+    );
+    Ok(())
+}
+
 /// CodeRabbit 6189309749: the fence reason is `fs::read`; it must not run on the engine's
 /// async thread. A current-thread runtime makes the test thread the runtime thread.
 #[tokio::test(flavor = "current_thread")]
@@ -418,6 +462,7 @@ async fn resume_reads_the_fence_on_a_blocking_thread() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut runner = fenced_runner(dir.path(), FenceReason::UnconfirmedSave)?;
     let runtime_thread = std::thread::current().id();
+    runner.vault.clear_fence_threads();
     tokio::time::timeout(Duration::from_secs(5), runner.resume())
         .await
         .expect("resume finished")?;

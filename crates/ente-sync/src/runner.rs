@@ -36,8 +36,7 @@ enum Payload {
     Thumbnail(Vec<u8>),
     Full(PathBuf),
 }
-/// A running media job. Full downloads run on a blocking worker that `abort` cannot stop;
-/// dropping `cancel` signals them instead, and they are always awaited.
+/// A running media job; full downloads on a blocking worker are always awaited.
 struct Task {
     ticket: Ticket,
     abort: task::AbortHandle,
@@ -148,8 +147,6 @@ pub(crate) async fn run(
     Ok(())
 }
 
-/// Removes an unfinished logout's credentials using only the data directory, for `Engine::start`
-/// when the cache is unusable: a broken cache never leaves logout credentials behind.
 pub(crate) fn finish_pending_credential_cleanup(config: &Config) -> Result<()> {
     let vault = Vault::new(&config.data_dir, &config.endpoint, config.plaintext_session_fallback)?;
     if vault.signed_out() {
@@ -203,14 +200,13 @@ impl Runner {
         owner_cache(&self.config.cache_dir, &replica_owner(&self.config.endpoint, user_id))
     }
 
-    /// Trims this account's thumbnails to the budget on the blocking pool, never on the engine thread.
     async fn trim(&self, user_id: i64) -> Result<()> {
         let dir = self.cache_of(user_id)?;
         let budget = self.config.thumbnail_cache_bytes;
         tokio::task::spawn_blocking(move || trim_cache(&dir, budget)).await?
     }
 
-    /// A durable fence means a logout or save did not finish: finish cleanup, never resume.
+    /// A durable fence means cleanup did not finish: finish it, never resume.
     async fn resume(&mut self) -> Result<()> {
         if self.vault.signed_out() {
             let vault = self.vault.clone();
@@ -499,8 +495,7 @@ impl Runner {
         self.events.push(Event::AuthResult { ticket, outcome });
     }
 
-    /// The login Complete arm delegates all auth/storage publication here. Tested
-    /// through a fixture runner so reversing the real emission order is observable.
+    /// The login Complete arm delegates publication here; a fixture makes the order observable.
     fn finish_login(&mut self, user_id: i64, storage: crate::CredentialStorage) {
         self.auth = auth::step(
             &self.auth,
@@ -766,18 +761,21 @@ impl Runner {
         // Without a keyring handle a saved keyring credential cannot be confirmed gone; the
         // record keeps blocking its resume until a new login replaces it. That is not a
         // failure: there is nothing more this engine can remove.
-        if self.vault.keyring_available()
-            && let Err(e) = self.vault.unmark_signed_out(reason)
-        {
-            self.events.error(Operation::Logout, e);
+        if self.vault.keyring_available() {
+            let vault = self.vault.clone();
+            let unmarked = tokio::task::spawn_blocking(move || vault.unmark_signed_out(reason))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result);
+            if let Err(e) = unmarked {
+                self.events.error(Operation::Logout, e);
+            }
         }
         Ok(())
     }
 
     async fn teardown(&mut self) {
-        // Stop ends the consumer's generation, unlike logout. Drop its replies;
-        // Engine's runtime drop awaits entered saves before releasing profile locks.
-        // A replacement consumer reconciles their durable state through resume.
+        // Stop ends the consumer's generation; a replacement consumer reconciles at resume.
         self.retire_auth().await;
         self.auth_tasks.abort_all();
         while self.auth_tasks.join_next().await.is_some() {}

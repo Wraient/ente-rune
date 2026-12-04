@@ -12,6 +12,13 @@ use std::{
     path::{Path, PathBuf},
 };
 use zeroize::{ZeroizeOnDrop, Zeroizing};
+#[cfg(test)]
+#[path = "session_faults.rs"]
+mod faults;
+#[cfg(test)]
+pub(crate) use faults::Fault;
+#[cfg(test)]
+use faults::FaultQueue;
 
 #[derive(Serialize, Deserialize, ZeroizeOnDrop)]
 struct SavedSession {
@@ -60,40 +67,6 @@ impl std::ops::Deref for Client {
     type Target = Session;
     fn deref(&self) -> &Session {
         &self.session
-    }
-}
-
-/// A save-path failure a test injects deterministically. Permission bits cannot do this
-/// on every runner: root and `CAP_DAC_OVERRIDE` bypass them.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Fault {
-    /// Fail the next sign-out fence write (before any credential write).
-    FenceWrite,
-    /// Fail the next commit-point fence removal.
-    FenceClear,
-    /// Fail the parent-directory sync after the fence unlink succeeded.
-    FenceSync,
-    /// Fail the next removal of the plaintext fallback.
-    FallbackRemove,
-    /// Fail the next sign-out cleanup as a whole.
-    Clear,
-}
-
-#[cfg(test)]
-#[derive(Default)]
-struct FaultQueue(std::sync::Mutex<std::collections::VecDeque<Fault>>);
-
-#[cfg(test)]
-impl FaultQueue {
-    /// Consumes one queued fault of this kind, if any.
-    fn fail(&self, fault: Fault) -> bool {
-        let mut queue = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(index) = queue.iter().position(|f| *f == fault) else {
-            return false;
-        };
-        queue.remove(index);
-        true
     }
 }
 
@@ -179,11 +152,7 @@ impl Vault {
     /// Queues one deterministic failure for the next call of that kind. Test-only.
     #[cfg(test)]
     pub(crate) fn fail_next(&self, fault: Fault) {
-        self.faults
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_back(fault);
+        self.faults.push(fault);
     }
 
     #[cfg(test)]
@@ -483,6 +452,15 @@ impl Vault {
             .clone()
     }
 
+    /// Drops recorded fence threads before the operation under test. Test-only.
+    #[cfg(test)]
+    pub(crate) fn clear_fence_threads(&self) {
+        self.fence_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     /// False when the OS keyring could not be opened: clearing then cannot confirm that a
     /// saved keyring credential is gone, so the sign-out record must stay.
     pub fn keyring_available(&self) -> bool {
@@ -500,6 +478,11 @@ impl Vault {
         if self.faults.fail(Fault::FenceClear) {
             bail!("injected fence-clear failure");
         }
+        #[cfg(test)]
+        self.fence_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(std::thread::current().id());
         match fs::remove_file(self.tombstone()) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -638,7 +621,13 @@ impl Vault {
                 durable_unlink(&dir.join(entry))?;
             }
         }
-        Ok(())
+        // A retry after an unlink whose parent sync failed no longer sees the file, so the
+        // sweep always syncs the directory before reporting success.
+        #[cfg(test)]
+        if self.faults.fail(Fault::SweepSync) {
+            bail!("injected staging-sweep sync failure");
+        }
+        sync_parent(&self.fallback)
     }
 }
 

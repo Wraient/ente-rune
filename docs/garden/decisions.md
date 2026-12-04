@@ -37,9 +37,23 @@ save on an unfenced profile writes `UnconfirmedSave`. `store` on a profile
 that was already fenced also finishes the file half of the old cleanup
 (`clear_files`: the plaintext fallback and every `session-*.tmp` /
 `signed-out-*.tmp` staging file) before writing a credential, and returns
-before writing if that fails. It deliberately does not retry the keyring
-delete: `set_password` overwrites this endpoint's one entry, and a delete
-failure must not block every login on a fenced profile.
+before writing if that fails. The staging sweep always ends with a
+parent-directory sync, even when it removed nothing, so a retry after an
+unlink whose sync failed still makes the directory durable. It deliberately
+does not retry the keyring delete: `set_password` overwrites this endpoint's
+one entry, and a delete failure must not block every login on a fenced profile.
+
+**Windows in-place fence replacement (residual).** A logout rewrites the save fence
+in place. If its acknowledgement survives but the rename-replace is lost (NTFS has
+no directory fsync), the older `save` marker can survive; the next start's cleanup
+failure then publishes `SignedOut` (login admitted) instead of `SignOutFailed`. No
+record resumes while any fence exists, so only the admission restriction is lost.
+A separate logout marker with logout-wins precedence was evaluated but not adopted:
+it adds a second durable marker and two-marker removal/restore logic (about 30
+non-test lines plus tests) to a file already at the 800-line guardrail, and its
+creation is itself not directory-durable on Windows, so a power loss can still lose
+it. This is the documented Windows double-fault limitation: power loss during a
+logout and a cleanup failure on the next start. (CodeRabbit review 6190235109.)
 
 The synchronous storage path adds no async operation, lock, timer or retry.
 External auth inputs and completions still pass through `auth_execution::step`;
