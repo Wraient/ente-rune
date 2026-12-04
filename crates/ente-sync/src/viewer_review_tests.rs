@@ -528,6 +528,7 @@ async fn progress_is_coalesced_per_ticket_and_reply_cap_refuses_only_new_work() 
         worker_generation: 1,
         stop: None,
         thread: None,
+        viewer_plaintext_bound: usize::MAX,
     };
     for attempt in 1..=4 {
         h.runner

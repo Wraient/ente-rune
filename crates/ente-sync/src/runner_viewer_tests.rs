@@ -61,29 +61,26 @@ async fn loopback_accept_times_out_without_a_blob_connection() -> Result<()> {
 
 #[test]
 fn loopback_guard_joins_after_an_early_error() -> Result<()> {
-    let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = exited.clone();
+    let joined = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (release, blocked) = std::sync::mpsc::sync_channel(0);
     let server = Loopback {
         thread: Some(std::thread::Builder::new().name("viewer-guard".into()).spawn(move || {
             // Parked on the gate until the guard drops its sender.
             blocked.recv_timeout(Duration::from_secs(10)).unwrap_err();
-            // A delayed exit makes a missing join visible: without it,
-            // drop returns before this flag is set.
-            std::thread::sleep(Duration::from_millis(100));
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         })?),
         release: Some(release),
+        joined: Some(joined.clone()),
     };
     // A command error returns before the normal cleanup block; the `?`/drop
-    // still runs the guard.
+    // still runs the guard. The flag is set after the Drop join, so a guard
+    // that drops the handle without joining leaves it false deterministically.
     let early: Result<()> = Err(anyhow::anyhow!("injected command failure"));
     assert!(early.is_err());
     drop(server);
     assert!(
-        exited.load(std::sync::atomic::Ordering::SeqCst),
-        "guard returned before the server thread finished"
+        joined.load(std::sync::atomic::Ordering::SeqCst),
+        "guard returned without joining the server thread"
     );
     Ok(())
 }
@@ -128,6 +125,8 @@ fn finish_with_watchdog(server: Loopback, wait: Duration) -> Result<()> {
 struct Loopback {
     thread: Option<std::thread::JoinHandle<Result<()>>>,
     release: Option<std::sync::mpsc::SyncSender<()>>,
+    /// Set after the Drop join, so a test can prove the join ran.
+    joined: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 impl Loopback {
     fn finish(mut self) -> Result<()> {
@@ -145,13 +144,16 @@ impl Drop for Loopback {
             // A panic is already failing the test; a second panic from Drop
             // would abort, so the server's result is only joined here.
             let _ = thread.join();
+            if let Some(joined) = &self.joined {
+                joined.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         }
     }
 }
 async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
     viewer_engine_fetch_with(case, Duration::from_secs(15)).await
 }
-async fn viewer_engine_fetch_with(case: ViewerTransfer, accept_timeout: Duration) -> Result<()> {
+async fn viewer_engine_fetch_with(case: ViewerTransfer, blob_accept_timeout: Duration) -> Result<()> {
     let oversized = matches!(
         case,
         ViewerTransfer::DeclaredOversized | ViewerTransfer::StreamedOversized
@@ -288,7 +290,15 @@ async fn viewer_engine_fetch_with(case: ViewerTransfer, accept_timeout: Duration
                 // Poll instead of blocking: the blob connection may never come
                 // (lookup rejected, fetch failed), and error paths join below.
                 let (mut stream, _) = {
-                    let end = std::time::Instant::now() + accept_timeout;
+                    // The first connection is the lookup; keep the generous
+                    // bound there. Only the blob accept gets the short test
+                    // timeout.
+                    let accept_bound = if index == 0 {
+                        Duration::from_secs(15)
+                    } else {
+                        blob_accept_timeout
+                    };
+                    let end = std::time::Instant::now() + accept_bound;
                     loop {
                         match listener.accept() {
                             Ok(pair) => break pair,
@@ -399,6 +409,7 @@ async fn viewer_engine_fetch_with(case: ViewerTransfer, accept_timeout: Duration
     let server = Loopback {
         thread: Some(thread),
         release: Some(release),
+        joined: None,
     };
     let release = server.release.as_ref().unwrap().clone();
     let wake = Arc::new(tokio::sync::Notify::new());
@@ -618,7 +629,8 @@ async fn viewer_engine_fetch_with(case: ViewerTransfer, accept_timeout: Duration
             ),
             Ok(()) => anyhow::bail!("server ended without its accept timeout"),
         }
-        return Ok(());
+        // The timeout is expected; the fetch outcome is still part of the test.
+        return outcome;
     }
     // The guard joins on every exit path, including a panic in the body or a
     // `?` before the async block; a server panic resumes here so its assertion

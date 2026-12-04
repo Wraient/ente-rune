@@ -1,0 +1,138 @@
+//! Viewer plaintext lifetime: refusal ownership, queued-deletion reclamation
+//! and the total-file admission bound.
+use super::*;
+
+#[test]
+fn refused_decode_returns_its_fetched_lease() -> Result<()> {
+    // A refused Decode owns the only reference to a decrypted plaintext. The
+    // refusal returns the command, so dropping the error must not delete the
+    // file; a caller can retry the same lease instead of refetching.
+    use crate::{ViewerTicket, viewer::DecodeSource, viewer_execution::FetchedFile};
+    crate::viewer_execution::start_cleanup()?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("held.viewer");
+    std::fs::write(&path, b"fixture")?;
+    let lease = FetchedFile::new(&path)?;
+    let events = test_events();
+    let (commands, receiver) = tokio::sync::mpsc::channel(1);
+    let engine = crate::Engine {
+        commands,
+        events,
+        generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        worker_generation: 1,
+        stop: None,
+        thread: None,
+        viewer_plaintext_bound: usize::MAX,
+    };
+    // Fill the one-slot command channel so the Decode is refused.
+    engine.send(crate::Command::Sync).unwrap();
+    let refused = engine
+        .send(crate::Command::Viewer(crate::viewer::ViewerCommand::Decode {
+            ticket: ViewerTicket {
+                generation: 1,
+                attempt: 1,
+                file_id: 9,
+            },
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            max_bytes: 16,
+            source: DecodeSource::Fetched(lease),
+        }))
+        .unwrap_err();
+    assert_eq!(refused.reason, crate::SendRefusal::QueueFullOrClosed);
+    let crate::Command::Viewer(crate::viewer::ViewerCommand::Decode {
+        source: DecodeSource::Fetched(lease),
+        ..
+    }) = refused.command
+    else {
+        panic!("refusal did not return the fetched lease");
+    };
+    drop(engine);
+    drop(receiver);
+    // A checkpoint processes every removal queued before it. If the refusal
+    // had dropped the command, the lease's removal would be done now; nothing
+    // else owns the file, so it must still exist.
+    crate::viewer_execution::cleanup_checkpoint()?;
+    assert!(path.exists(), "refusal dropped the fetched lease");
+    drop(lease);
+    crate::viewer_execution::cleanup_checkpoint()?;
+    assert!(!path.exists(), "returned lease cleanup did not run");
+    Ok(())
+}
+#[test]
+fn startup_sweep_reclaims_a_viewer_with_a_queued_deletion() -> Result<()> {
+    use crate::viewer_execution::FetchedFile;
+    crate::viewer_execution::start_cleanup()?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("queued.viewer");
+    std::fs::write(&path, b"fixture")?;
+    let lease = FetchedFile::new(&path)?;
+    // Park the worker so the deletion is still queued when the sweep runs.
+    let (release, hold) = std::sync::mpsc::channel();
+    let (entered, ready) = std::sync::mpsc::sync_channel(0);
+    crate::viewer_execution::cleanup_hold(hold, entered);
+    ready
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("cleanup worker did not take the hold");
+    drop(lease);
+    // A queued deletion is not a confirmed deletion: only a live lease may
+    // protect a file from the startup sweep.
+    crate::media::clear_full_staging(dir.path())?;
+    assert!(!path.exists(), "sweep skipped a queued deletion and left plaintext");
+    drop(release);
+    crate::viewer_execution::cleanup_checkpoint()?;
+    assert!(!path.exists());
+    Ok(())
+}
+#[test]
+fn viewer_plaintext_bound_refuses_and_recovers() {
+    let output = isolated_case("tests::viewer_plaintext::viewer_plaintext_bound_child");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+#[test]
+#[ignore = "isolated child invoked by viewer_plaintext_bound_refuses_and_recovers"]
+fn viewer_plaintext_bound_child() -> Result<()> {
+    use crate::viewer_execution::FetchedFile;
+    crate::viewer_execution::start_cleanup()?;
+    let events = test_events();
+    let (commands, _receiver) = tokio::sync::mpsc::channel(32);
+    let engine = crate::Engine {
+        commands,
+        events,
+        generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        worker_generation: 1,
+        stop: None,
+        thread: None,
+        viewer_plaintext_bound: crate::send_refused::MAX_VIEWER_PLAINTEXT_FILES,
+    };
+    let dir = tempfile::tempdir()?;
+    let mut leases = Vec::new();
+    for i in 0..crate::send_refused::MAX_VIEWER_PLAINTEXT_FILES {
+        let path = dir.path().join(format!("{i}.viewer"));
+        std::fs::write(&path, b"fixture")?;
+        leases.push(FetchedFile::new(&path)?);
+    }
+    let fetch = || {
+        crate::Command::Viewer(crate::viewer::ViewerCommand::Fetch {
+            ticket: crate::ViewerTicket {
+                generation: 1,
+                attempt: 1,
+                file_id: 9,
+            },
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+        })
+    };
+    let refused = engine.send(fetch()).unwrap_err();
+    assert_eq!(refused.reason, crate::SendRefusal::ViewerPlaintextBound);
+    // Releasing one lease makes room once its pending deletion is processed.
+    drop(leases.pop());
+    crate::viewer_execution::cleanup_checkpoint()?;
+    engine
+        .send(fetch())
+        .expect("fetch admitted after one lease was released");
+    Ok(())
+}

@@ -282,7 +282,10 @@ The lease registry separates `live` leases from `pending` deletions: only a live
 protects a `.viewer` from the startup sweep, so a deletion queued with (or failing in) the cleanup
 worker cannot leave an orphan that this startup skips. Pinned by
 `startup_sweep_reclaims_a_viewer_with_a_queued_deletion`; counting `pending` as owned fails it.
-The cleanup checkpoint (a flush job) keeps the retention test free of wall-clock polling.
+The cleanup checkpoint (a timed flush job) keeps the retention test free of wall-clock polling.
+Total plaintext is bounded at four live or queued files: a fifth fetch is refused with the retryable
+`SendRefusal::ViewerPlaintextBound` and admitted after one lease is released and cleaned, pinned by
+`viewer_plaintext_bound_refuses_and_recovers`.
 
 ## A refused engine command returns its ownership (#46)
 

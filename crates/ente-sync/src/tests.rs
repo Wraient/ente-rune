@@ -2,6 +2,8 @@
 mod engine_tests;
 #[path = "tests_media.rs"]
 mod media_tests;
+#[path = "viewer_plaintext_tests.rs"]
+mod viewer_plaintext;
 
 use super::*;
 use ente_core::{
@@ -52,6 +54,7 @@ fn undrained_viewer_wakes_refuse_new_timers() {
         worker_generation: 1,
         stop: None,
         thread: None,
+        viewer_plaintext_bound: usize::MAX,
     };
     let _receiver = receiver;
     let mut refused_at = None;
@@ -90,88 +93,6 @@ fn undrained_viewer_wakes_refuse_new_timers() {
             .send(crate::Command::Viewer(crate::viewer::ViewerCommand::Close))
             .is_ok()
     );
-}
-
-#[test]
-fn refused_decode_returns_its_fetched_lease() -> Result<()> {
-    // A refused Decode owns the only reference to a decrypted plaintext. The
-    // refusal returns the command, so dropping the error must not delete the
-    // file; a caller can retry the same lease instead of refetching.
-    use crate::{ViewerTicket, viewer::DecodeSource, viewer_execution::FetchedFile};
-    crate::viewer_execution::start_cleanup()?;
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("held.viewer");
-    std::fs::write(&path, b"fixture")?;
-    let lease = FetchedFile::new(&path)?;
-    let events = test_events();
-    let (commands, receiver) = tokio::sync::mpsc::channel(1);
-    let engine = crate::Engine {
-        commands,
-        events,
-        generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        worker_generation: 1,
-        stop: None,
-        thread: None,
-    };
-    // Fill the one-slot command channel so the Decode is refused.
-    engine.send(crate::Command::Sync).unwrap();
-    let refused = engine
-        .send(crate::Command::Viewer(crate::viewer::ViewerCommand::Decode {
-            ticket: ViewerTicket {
-                generation: 1,
-                attempt: 1,
-                file_id: 9,
-            },
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
-            max_bytes: 16,
-            source: DecodeSource::Fetched(lease),
-        }))
-        .unwrap_err();
-    assert_eq!(refused.reason, crate::SendRefusal::QueueFullOrClosed);
-    let crate::Command::Viewer(crate::viewer::ViewerCommand::Decode {
-        source: DecodeSource::Fetched(lease),
-        ..
-    }) = refused.command
-    else {
-        panic!("refusal did not return the fetched lease");
-    };
-    drop(engine);
-    drop(receiver);
-    // A checkpoint processes every removal queued before it. If the refusal
-    // had dropped the command, the lease's removal would be done now; nothing
-    // else owns the file, so it must still exist.
-    crate::viewer_execution::cleanup_checkpoint();
-    assert!(path.exists(), "refusal dropped the fetched lease");
-    drop(lease);
-    crate::viewer_execution::cleanup_checkpoint();
-    assert!(!path.exists(), "returned lease cleanup did not run");
-    Ok(())
-}
-
-#[test]
-fn startup_sweep_reclaims_a_viewer_with_a_queued_deletion() -> Result<()> {
-    use crate::viewer_execution::FetchedFile;
-    crate::viewer_execution::start_cleanup()?;
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("queued.viewer");
-    std::fs::write(&path, b"fixture")?;
-    let lease = FetchedFile::new(&path)?;
-    // Park the worker so the deletion is still queued when the sweep runs.
-    let (release, hold) = std::sync::mpsc::channel();
-    let (entered, ready) = std::sync::mpsc::sync_channel(0);
-    crate::viewer_execution::cleanup_hold(hold, entered);
-    ready
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .expect("cleanup worker did not take the hold");
-    drop(lease);
-    // A queued deletion is not a confirmed deletion: only a live lease may
-    // protect a file from the startup sweep.
-    crate::media::clear_full_staging(dir.path())?;
-    assert!(!path.exists(), "sweep skipped a queued deletion and left plaintext");
-    drop(release);
-    crate::viewer_execution::cleanup_checkpoint();
-    assert!(!path.exists());
-    Ok(())
 }
 
 #[test]

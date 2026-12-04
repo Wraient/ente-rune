@@ -86,15 +86,25 @@ pub(crate) fn start_cleanup() -> std::io::Result<()> {
     }
     Ok(())
 }
+/// Total `.viewer` plaintext: live leases plus queued deletions.
+pub(crate) fn plaintext_files() -> usize {
+    let leases = lock(&LEASES);
+    leases.live.len() + leases.pending.len()
+}
 /// Test-only barrier: every removal queued before this call has been processed.
+/// Both the enqueue and the wait are bounded so a stuck worker fails the test
+/// instead of hanging it.
 #[cfg(test)]
-pub(crate) fn cleanup_checkpoint() {
+pub(crate) fn cleanup_checkpoint() -> std::io::Result<()> {
     if let Some(cleanup) = CLEANUP.get() {
         let (ack, wait) = std::sync::mpsc::sync_channel(0);
-        if cleanup.send(CleanupJob::Flush(ack)).is_ok() {
-            let _ = wait.recv();
-        }
+        cleanup
+            .try_send(CleanupJob::Flush(ack))
+            .map_err(|_| std::io::Error::other("viewer cleanup did not accept the checkpoint"))?;
+        wait.recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| std::io::Error::other("viewer cleanup checkpoint did not complete"))?;
     }
+    Ok(())
 }
 /// Test-only: park the cleanup worker so a deletion stays queued.
 #[cfg(test)]

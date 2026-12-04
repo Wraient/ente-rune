@@ -374,11 +374,7 @@ impl Events {
             message: error.to_string(),
         });
     }
-    /// Drop queued viewer wakes. `Some(id)` retires a superseded (re-armed) or
-    /// cancelled timer's wake; `None` (viewer close) retires them all. A late
-    /// publication for a dropped id stays bounded by per-timer coalescing and
-    /// the send gate, and adapters ignore wakes whose id or time no longer
-    /// matches the armed timer.
+    /// Drop queued viewer wakes: `Some(id)` for a re-armed/cancelled timer, `None` for close.
     fn drop_viewer_wakes(&self, timer: Option<u64>) {
         let mut queue = lock(&self.queue);
         match timer {
@@ -411,6 +407,7 @@ pub struct Engine {
     worker_generation: u64,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
+    viewer_plaintext_bound: usize,
 }
 
 static NEXT_WORKER: AtomicU64 = AtomicU64::new(1);
@@ -479,6 +476,7 @@ impl Engine {
             worker_generation,
             stop: Some(stop),
             thread: Some(thread),
+            viewer_plaintext_bound: send_refused::MAX_VIEWER_PLAINTEXT_FILES,
         })
     }
     pub fn worker_generation(&self) -> u64 {
@@ -498,8 +496,7 @@ impl Engine {
                 reason: SendRefusal::AuthPayloadTooLarge,
             });
         }
-        // Bound protected auth answers: at most 16 already queued, 32 commands in
-        // transit, and two supervisors. Media retains its separate scheduler budget.
+        // Bound protected auth answers; media has its own scheduler budget.
         let queue = lock(&self.events.queue);
         let auth_results_undrained = matches!(&command, Command::Auth { .. })
             && queue.iter().filter(|e| matches!(e, Event::AuthResult { .. })).count() >= 16;
@@ -528,6 +525,12 @@ impl Engine {
             return Err(SendRefused {
                 command,
                 reason: SendRefusal::ViewerWakesUndrained,
+            });
+        }
+        if send_refused::viewer_plaintext_full(&command, self.viewer_plaintext_bound) {
+            return Err(SendRefused {
+                command,
+                reason: SendRefusal::ViewerPlaintextBound,
             });
         }
         if let Command::CancelThumbnails { generation, .. } = &command {

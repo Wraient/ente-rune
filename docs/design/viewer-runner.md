@@ -51,7 +51,10 @@ restart is the recovery. Pixel and codec limits remain those documented in
 Fetch creates a private, exclusive, generation/attempt/file-specific `.viewer`
 file. Encrypted transfer and plaintext disk storage are capped at 129 MiB per
 file (128 MiB codec input plus framing headroom); oversized declared or streamed
-responses fail permanently. A lease is installed only after successful creation, and its declaration
+responses fail permanently. At most four live or queued `.viewer` files may
+exist at once; `Engine::send` refuses a new fetch with the retryable
+`SendRefusal::ViewerPlaintextBound` until a lease is released and its deletion
+is processed. A lease is installed only after successful creation, and its declaration
 precedes the writer so unwind/cancel closes the writer before dropping the lease.
 The callback retains the lease through decode exit, including retirement. Refused
 media submissions return unused callback captures to this supervisor; these
