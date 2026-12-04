@@ -165,7 +165,9 @@ clone with `git config core.hooksPath .githooks`, and never bypass it with `--no
   "missing item" errors, or a test run executing another branch's binary (a stress rerun counted
   121 tests in a tree with 124). A branch that changes vendored crates or a first-party crate's
   public API builds, tests and mutation-checks with its own target (`CARGO_TARGET_DIR=$PWD/target`)
-  and deletes it after pushing. Never work around it by touching sources or reusing partial results.
+  and deletes it after pushing. So does any mutation run (a reviewer reverting a fix in a scratch
+  worktree rebuilt `ente-sync` into artifacts the author's run then linked). Never work around it by
+  touching sources or reusing partial results.
 - Machine-local overrides go in the gitignored `.cargo/local.toml`, which `.cargo/config.toml`
   includes when present. A low-disk example that shares Rune's build artifacts:
 
