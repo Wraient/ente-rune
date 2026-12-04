@@ -94,7 +94,10 @@ undrained `Timeline` answer is kept: a newer `LoadTimeline` supersedes it in pla
 repeated undrained timeline requests cannot grow the protected queue. One undrained
 `SyncDone` is kept as well: a newer completion replaces the older and the latest `Counts`
 is delivered; failures stay separate `Error { operation: Sync | SyncWorker }` events, so a
-later success never masks an earlier error. Beyond that,
+later success never masks an earlier error. Sign-out resets the removal ledger with the
+replica, so overflow never crosses sessions. A completion is published only after the
+store count read succeeds; a failed read keeps the ledger for a same-generation retry,
+which still reports restores. Beyond that,
 `RemovedFiles::Overflowed` retains current tiles and relies on the next successful
 timeline reload to prune, matching the previous behavior for this exceptional case. Publication never waits
 for a UI consumer. A partial sync failure or failed timeline reload after overflow

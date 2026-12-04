@@ -302,6 +302,13 @@ it with the latest `Counts`, and failures remain separate `Error { operation: Sy
 SyncWorker }` events, so a later success cannot mask an earlier error. Together these keep
 the protected set constant and let media admission reopen once the queue drains.
 
+Sign-out resets the removal ledger at the same point it clears the replica: a bounded
+overflow from the previous session must not make the next session's first sync keep
+ineligible tiles. `SyncDone` is published only after the store counts read succeeds; a
+failed count read after committed stages leaves the ledger in place, so a same-generation
+retry still probes its ids and can publish the restores, while the gallery receives the
+sync error and retries.
+
 Paired in-memory SQLite fixture on 2026-12-04, debug test profile, one collection with
 100,000 memberships, archiving it in one stage: before this round 491.6 ms and 99,999
 reported ids (every membership enumerated, then 100k per-id probes before and after);

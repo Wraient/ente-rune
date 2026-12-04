@@ -165,9 +165,22 @@ impl RemovalLedger {
         Recorded::Ids(removed)
     }
 
+    /// Sign-out clears the replica; the reported-removal state belongs to that replica and
+    /// must not leak into the next session (an overflow would suppress its first removals).
+    pub(crate) fn reset(&mut self) {
+        self.ids.clear();
+        self.overflowed = false;
+        self.generation = 0;
+    }
+
     #[cfg(test)]
     pub(crate) fn tracked(&self) -> &[i64] {
         &self.ids
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overflowed(&self) -> bool {
+        self.overflowed
     }
 
     pub(crate) fn finish(&mut self, generation: u64) {
@@ -189,8 +202,23 @@ pub async fn sync(
     let result = sync_stages(session, &store, events, &mut skipped, &generation, &ledger).await;
     skipped.report(events);
     result?;
-    lock(&ledger).finish(generation.load(Ordering::Acquire));
-    events.push(Event::SyncDone(lock(&store).counts()?));
+    publish_sync_done(events, &ledger, generation.load(Ordering::Acquire), || {
+        lock(&store).counts()
+    })
+}
+
+/// Publish `SyncDone` only after the count read succeeds. A failed post-commit read keeps the
+/// ledger so a same-generation retry can still report the restores it has not delivered yet;
+/// the gallery gets the sync error and retries.
+pub(crate) fn publish_sync_done(
+    events: &Events,
+    ledger: &Mutex<RemovalLedger>,
+    generation: u64,
+    counts: impl FnOnce() -> Result<ente_store::Counts>,
+) -> Result<()> {
+    let counts = counts()?;
+    lock(ledger).finish(generation);
+    events.push(Event::SyncDone(counts));
     Ok(())
 }
 
@@ -278,7 +306,7 @@ async fn sync_stages(
 /// Publish a committed stage's removals, then any earlier removal that this stage made
 /// visible again. Both notifications carry one generation and stay behind every event already
 /// queued (the queue merges only a same-generation tail).
-fn report_stage(
+pub(crate) fn report_stage(
     events: &Events,
     store: &Mutex<Store>,
     ledger: &Mutex<RemovalLedger>,

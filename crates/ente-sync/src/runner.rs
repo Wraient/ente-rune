@@ -25,7 +25,6 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::{self, JoinError, JoinSet},
 };
-
 type Effect = EngineEffect<Arc<Client>>;
 
 struct Completed {
@@ -86,7 +85,6 @@ pub(crate) struct Runner {
     #[cfg(test)]
     owner_probe: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
 }
-
 pub(crate) async fn run(
     config: Config,
     mut commands: mpsc::Receiver<Command>,
@@ -744,6 +742,7 @@ impl Runner {
     /// Fails, keeping the record, while the replica or cache could not be removed, so the UI
     /// shows `SignOutFailed` and `Logout` retries.
     async fn finish_sign_out(&self) -> Result<()> {
+        lock(&self.removal_ledger).reset();
         let mut complete = true;
         if let Err(e) = lock(&self.store).clear() {
             self.events.error(Operation::LogoutReplica, e);

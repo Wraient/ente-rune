@@ -55,7 +55,13 @@ as `Error { operation: Sync | SyncWorker }` and are never folded into it, so a l
 success cannot mask an earlier error event (ordinary queue pressure can still evict an
 old error). Both bounds keep the protected event set constant regardless of how many
 undrained requests or completions a consumer leaves behind, so media admission reopens
-as soon as the queue drains below its backlog threshold. A restore, or a
+as soon as the queue drains below its backlog threshold.
+
+The removal ledger is reset as part of the sign-out transition, where the replica is
+cleared: overflow from the old session can never suppress the next session's first
+removals. A sync publishes `SyncDone` only after reading the store counts successfully;
+if that read fails after stages committed, the ledger stays intact and a same-generation
+retry still probes and reports the restores, while the gallery sees the sync error. A restore, or a
 move whose destination album sorts after its source, therefore returns the tile without
 waiting for the reload; a failed reload cannot leave it missing. The gallery keeps the
 removed entries, bounded at 4096 metadata-only tombstones per generation, re-inserts

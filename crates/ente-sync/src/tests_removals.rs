@@ -280,6 +280,44 @@ async fn a_later_album_membership_restores_a_reported_removal_before_a_failed_st
 }
 
 #[test]
+fn a_failed_count_read_keeps_the_ledger_for_the_retry() -> Result<()> {
+    let events = test_events();
+    let store = Arc::new(Mutex::new(replica_with_file(1)?));
+    let ledger = Arc::new(Mutex::new(replica::RemovalLedger::default()));
+    lock(&ledger).record(3, vec![1]);
+    let failed = replica::publish_sync_done(&events, &ledger, 3, || {
+        Err(anyhow::anyhow!("injected count read failure"))
+    });
+    assert!(failed.is_err(), "the injected count failure must surface");
+    assert!(
+        lock(&events.queue).iter().all(|e| !matches!(e, Event::SyncDone(_))),
+        "no completion may be published after a failed count read"
+    );
+    assert_eq!(lock(&ledger).tracked(), [1], "the retry still owns the ids to re-check");
+    // A same-generation retry probes the retained ids and still emits the restore.
+    replica::report_stage(&events, store.as_ref(), &ledger, 3, Vec::new())?;
+    assert!(
+        lock(&events.queue)
+            .iter()
+            .any(|e| matches!(e, Event::FilesRestored { ids, .. } if ids == &[1])),
+        "retry did not publish the restore"
+    );
+    replica::publish_sync_done(&events, &ledger, 3, || {
+        Ok(ente_store::Counts {
+            collections: 1,
+            files: 1,
+            trash: 0,
+        })
+    })?;
+    assert!(
+        lock(&ledger).tracked().is_empty(),
+        "successful completion retires the ledger"
+    );
+    assert!(lock(&events.queue).iter().any(|e| matches!(e, Event::SyncDone(_))));
+    Ok(())
+}
+
+#[test]
 fn ledger_resets_with_the_generation_and_stops_tracking_after_overflow() {
     let mut ledger = replica::RemovalLedger::default();
     assert!(matches!(ledger.record(3, vec![7]), replica::Recorded::Ids(ids) if ids == [7]));
