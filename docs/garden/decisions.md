@@ -251,3 +251,23 @@ which descendant owns focus and whether focus is visible separately: only the sl
 focus keeps the scroll preview, and only focus-visible (not pointer focus) keeps Back to top
 hidden. Pinned by `pointer_press_on_a_year_button_focuses_it_and_seeks` and
 `back_to_top_hides_while_the_scrubber_is_active_and_returns_after_leave`.
+
+- Benchmark scope-stop failure remains terminal (#53 local review, 2026-12-04).
+  Do not retry probes, samples or manager stop requests automatically: the
+  comparison brief requires fail-closed operation with no retries.
+  `cleanup_processes` logs the exact failed unit, returns nonzero, and continues
+  identity-checked helper cleanup. The `scope-stop failure rejects cleanup`
+  fixture proves rejection and helper retirement, not descendant containment.
+  An unacknowledged stop requires operator investigation of the logged unit;
+  neither a failed row nor helper termination proves the scope is gone.
+
+## Comparison idle interval ends at the launch deadline (#53)
+
+CodeRabbit thread 4803914762 requested a full `IDLE_S` idle interval after mapping.
+The comparison's defined endpoint remains `--idle` seconds after launch; startup
+and discovery therefore reduce the post-map CPU interval. Requiring another full
+`IDLE_S` would change that measurement. All timestamps now use CLOCK_MONOTONIC;
+we reject baselines later than deadline minus one second and idle intervals below
+one second, and report CPU duration and observation completion separately.
+The near-deadline and distinct-observation fixtures pin rejection/reporting.
+No sample retries are added, and runtime results remain unmeasured.

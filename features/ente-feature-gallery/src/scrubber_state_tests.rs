@@ -312,6 +312,17 @@ fn back_to_top_hides_while_the_scrubber_is_active_and_returns_after_leave() {
     rt.pointer_move(x, y);
     rt.frame(1.0 / 60.0);
     assert_eq!(opacity(&rt), Some(0.0), "hovering the scrubber hides back to top");
+    // A retained AccessKit node can still deliver Click while the button is hidden;
+    // it must neither scroll nor blur.
+    assert!(
+        rt.accessibility_action("back-to-top", rune::accesskit::Action::Click, None),
+        "the retained AccessKit node still accepts Click"
+    );
+    settle(&mut rt);
+    assert!(
+        (rt.state.scroll.scroll_at()[0] - deep).abs() < 1.0,
+        "a hidden back-to-top ignores a retained AccessKit Click"
+    );
     // Leaving the strip restores it.
     rt.pointer_move(x - 200.0, y);
     rt.frame(1.0 / 60.0);

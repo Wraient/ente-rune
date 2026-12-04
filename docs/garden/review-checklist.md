@@ -226,7 +226,48 @@ line in the same PR that fixes it: the list only grows from real escapes.
     are private. Pin decoys, mismatched canvas/frame sizes and upstream rejection
     reasons independently; do not let another error satisfy a guard test. *(#42)*
 
-60. **Scrubber geometry survives phase changes.** Probe the rendered centres at End
+60. **Profile guards cover the whole run.** Inspect descendants of matching profile
+    roots after scope teardown; incomplete traversal fails instead of proving
+    untouched state; metadata predicates must not hide traversal errors.
+    Environment redirection is separation, not confinement. *(#53)*
+
+61. **A final walk cannot see deleted roots.** Snapshot matching profile roots
+    before launch; reject their removal or rename after teardown, while accepting
+    bases already absent before launch. *(#53)*
+
+62. **Symlink roots are not inspection evidence.** Reject symlink real XDG bases
+    and matching profile roots when the guard does not follow them; scan config,
+    data, state and cache. *(#53)*
+63. **A live scope is not a live app.** Require the launched root and original
+    window at sample end, enforce the full interval, report actual idle duration,
+    and separate probe startup/discovery from detection timing. *(#53)*
+64. **Probe status precedes its output.** Failed df/ss calls must reject samples;
+    check resource floors before each run and verify process identity before
+    signalling a saved PID. Use explicit manifests and clean app environments. *(#53)*
+
+65. **Endpoint probes share a deadline.** Take memory/window observations before
+    diagnostics and validate their completion time as well as CPU time. Reject
+    an idle baseline at/after the deadline even if mapping was timely. Bound
+    helper retirement and check pidfd prerequisites before any spawn. *(#53 local review)*
+66. **Artifact publication follows verification.** Verify staged downloads before
+    publishing the cache; verify a private launch copy too. Reject zero sample
+    counts, preserve small CPU deltas, and never print process arguments. *(#53 local review)*
+67. **Fixture isolation is transitive.** Isolate child interpreters, inject access
+    failures independently of runner privileges, and pass shell paths as arguments.
+    Exec background launchers explicitly across Bash versions. *(#53 local review)*
+
+68. **Staging cleanup covers transfer failure and interruption.** Remove partial
+    downloads on EXIT as well as checksum failure, and mock readiness events
+    for synthetic pidfds instead of polling arbitrary real descriptors. *(#53 final local review)*
+
+69. **Measurement setup fails closed too.** Install cleanup before tool checks, reject
+    work/profile overlap and non-directory bases, authenticate local X11 clients,
+    disable launcher argument expansion, and reject infeasible arguments before
+    setup. Use one monotonic clock, preserve CPU
+    and observation endpoints separately, require a minimum idle interval, and count
+    only positive-size windows with one output record per XID. *(#53 polish review)*
+
+70. **Scrubber geometry survives phase changes.** Probe the rendered centres at End
     before Down, during Move and after Up; test pill/thumbnail positions and focus,
     not only mounted presence. Named focus scenes must exercise their own focus request.
     Keep marker, pointer and focused previews in one coordinate space. Read the pill's
