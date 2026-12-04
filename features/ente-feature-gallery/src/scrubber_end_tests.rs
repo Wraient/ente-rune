@@ -12,6 +12,52 @@ fn centre(rt: &rune::Runtime<crate::Gallery>, key: &str) -> f32 {
     e.rect[1] + e.rect[3] / 2.0
 }
 
+fn pill_text(rt: &rune::Runtime<crate::Gallery>) -> String {
+    let elements = rt.elements();
+    let pill = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("scrubber-pill"))
+        .unwrap();
+    elements
+        .iter()
+        .find(|e| e.path.starts_with(&(pill.path.clone() + "/")) && e.text.is_some())
+        .and_then(|e| e.text.clone())
+        .expect("pill's own text")
+}
+
+fn year_destination(rt: &rune::Runtime<crate::Gallery>, year: i32) -> (usize, String) {
+    let items = &rt.state.model.items;
+    let idx = items.iter().position(|i| i.day.year() as i32 == year).unwrap();
+    let day = items[idx].day;
+    let first = items.iter().position(|i| i.day == day).unwrap();
+    let crate::machine::LayoutState::Measured(layout) = &rt.state.model.layout else {
+        panic!("measured")
+    };
+    let row = layout
+        .rows
+        .iter()
+        .position(|r| {
+            matches!(r, crate::layout::Row::Dates(cells)
+        if cells.iter().any(|c| c.first == first))
+        })
+        .unwrap();
+    let months = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    (row, format!("{} {year}", months[day.month() as usize - 1]))
+}
+
 #[test]
 fn end_press_move_release_preserves_the_displayed_position() {
     let mut rt = probe_harness();
@@ -32,6 +78,10 @@ fn end_press_move_release_preserves_the_displayed_position() {
         (before - (rail.rect[1] + rail.rect[3] - crate::scrubber::INSET)).abs() < 1.0,
         "End must place the thumb at the shared track endpoint"
     );
+    assert!(
+        (centre(&rt, "scrubber-pill") - before).abs() < 1.0,
+        "focused pill before Down"
+    );
     let offset = rt.state.scroll.scroll_at()[0];
     let (x, y) = rt.find("scrubber-thumb").unwrap();
     rt.pointer_move(x, y);
@@ -47,6 +97,10 @@ fn end_press_move_release_preserves_the_displayed_position() {
     settle(&mut rt);
     assert!(rt.state.scroll.scroll_at()[0] < offset);
     let held = centre(&rt, "scrubber-thumb");
+    assert!(
+        (centre(&rt, "scrubber-pill") - held).abs() < 1.0,
+        "held pill separated during Move"
+    );
     rt.pointer_up(x, y - 60.0);
     settle(&mut rt);
     assert!((centre(&rt, "scrubber-thumb") - held).abs() < 0.1, "Up moved the thumb");
@@ -92,11 +146,8 @@ fn year_button_keyboard_activation_keeps_focus_and_seeks_its_named_month() {
             .find(|e| e.key.as_deref() == Some("scrubber-year-2025"))
             .unwrap();
         assert!(button.focused);
-        let expected = button.label.unwrap().strip_prefix("Jump to ").unwrap().to_owned();
-        assert!(
-            rt.elements().iter().any(|e| e.text.as_deref() == Some(&expected)),
-            "focus previews the named month"
-        );
+        let (expected_row, expected) = year_destination(&rt, 2025);
+        assert_eq!(pill_text(&rt), expected, "focus previews the fixture month");
         rt.key(KeyEvent {
             key: activation,
             mods: Mods::default(),
@@ -107,18 +158,12 @@ fn year_button_keyboard_activation_keeps_focus_and_seeks_its_named_month() {
                 .iter()
                 .any(|e| e.key.as_deref() == Some("scrubber-year-2025") && e.focused)
         );
-        let crate::machine::LayoutState::Measured(layout) = &rt.state.model.layout else {
-            panic!("measured")
-        };
-        let row = rt.state.model.visible.as_ref().unwrap().start;
-        let crate::layout::Row::Dates(cells) = &layout.rows[row] else {
-            panic!("year seek must present its date header")
-        };
-        assert!(cells.iter().any(|c| rt.state.model.items[c.first].day.year() == 2025));
-        assert!(
-            rt.elements().iter().any(|e| e.text.as_deref() == Some(&expected)),
-            "activation keeps the named pill"
+        assert_eq!(
+            rt.state.model.visible.as_ref().unwrap().start,
+            expected_row,
+            "keyboard activation seeks the fixture's exact date row"
         );
+        assert_eq!(pill_text(&rt), expected, "the pill itself names the fixture month");
     }
 }
 
@@ -203,4 +248,40 @@ fn hovered_pill_tracks_the_pointer_not_the_month_start() {
         (pill_y - (crate::scrubber::INSET + 0.9 * track - crate::scrubber::PILL_HALF)).abs() < 1.0,
         "pill stays at the pointer fraction: {pill_y}"
     );
+}
+
+#[test]
+fn inactive_year_accessibility_press_is_ignored_but_active_press_seeks() {
+    let mut rt = probe_harness();
+    rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 1e9));
+    settle(&mut rt);
+    let before = rt.state.scroll.scroll_at()[0];
+    // While the ticks fade out, AccessKit can still activate a mounted year target
+    // without moving the pointer back into the strip. This reaches the real guard.
+    let (x, y) = rt.find("scrubber").unwrap();
+    rt.pointer_move(x, y);
+    settle(&mut rt);
+    rt.pointer_move(x - 200.0, y);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.scroll.active());
+    assert!(rt.find("scrubber-year-2026").is_some());
+    assert!(rt.accessibility_action("scrubber-year-2026", rune::accesskit::Action::Click, None));
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.scroll.scroll_at()[0],
+        before,
+        "inactive press must seek nothing"
+    );
+    assert!(rt.find("scrubber-pill").is_none());
+    assert!(rt.elements().iter().all(|e| !e.focused));
+    let (x, y) = rt.find("scrubber").unwrap();
+    rt.pointer_move(x, y);
+    settle(&mut rt);
+    assert!(rt.state.scroll.active());
+    let (expected_row, expected) = year_destination(&rt, 2026);
+    assert!(rt.accessibility_action("scrubber-year-2026", rune::accesskit::Action::Click, None));
+    settle(&mut rt);
+    assert_eq!(rt.state.model.visible.as_ref().unwrap().start, expected_row);
+    assert_eq!(pill_text(&rt), expected);
+    assert!(rt.elements().iter().all(|e| !e.focused));
 }
