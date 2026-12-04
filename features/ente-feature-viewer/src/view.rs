@@ -181,10 +181,10 @@ pub fn view<S: 'static>(
                 .fill(p.bg),
         );
     }
-    // Contract (issue #63): Ready pixels fit the texture limit — oversize is
+    // Contract (issue #57): Ready pixels fit the texture limit — oversize is
     // the decode lane's job. If one still arrives over-limit (or the per-GPU
     // limit drops below it), show the thumbnail placeholder, never a terminal
-    // error: the lane, not the viewer, owns refitting. TODO(#63): route a
+    // error: the lane, not the viewer, owns refitting. TODO(#57): route a
     // paint-time placement refusal back for a smaller decode.
     let limit = rune::image::pixels::max_side();
     let unpaintable = open.current_image_dims().is_some_and(|(w, h)| w > limit || h > limit);

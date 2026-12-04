@@ -262,7 +262,7 @@ fn image_click_background_tap_and_pointer_move_have_distinct_behaviour() {
 
 #[test]
 fn over_limit_ready_shows_thumbnail_placeholder() {
-    // Contract (issue #63): the lane delivers fittable pixels; if a Ready
+    // Contract (issue #57): the lane delivers fittable pixels; if a Ready
     // image still exceeds the atlas limit, the view shows the thumbnail
     // placeholder — never a terminal error, never a blank Ready slide.
     let mut rt = scene_rt("viewer-loading", true, space::WINDOW);

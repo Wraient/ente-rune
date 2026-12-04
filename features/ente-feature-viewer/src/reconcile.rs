@@ -91,7 +91,7 @@ pub(crate) fn handle_slot_event(
             }
         }
         SlotStep::DecodedReady { image } => {
-            // Contract (issue #63): Ready pixels fit the texture limit by the
+            // Contract (issue #57): Ready pixels fit the texture limit by the
             // time they arrive — oversize is the decode lane's job, which
             // delivers display-resolution pixels for Fit and higher-res/region
             // pixels for zoom. A placement refusal must route back for a
