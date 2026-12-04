@@ -165,6 +165,11 @@ impl RemovalLedger {
         Recorded::Ids(removed)
     }
 
+    #[cfg(test)]
+    fn tracked(&self) -> &[i64] {
+        &self.ids
+    }
+
     pub(crate) fn finish(&mut self, generation: u64) {
         self.begin(generation);
         self.ids.clear();

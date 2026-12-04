@@ -43,7 +43,6 @@ struct Task {
     abort: task::AbortHandle,
     cancel: Option<oneshot::Sender<()>>,
 }
-
 struct AuthJob {
     fence: Arc<Fence>,
     abort: task::AbortHandle,
@@ -58,7 +57,6 @@ enum Wake {
     Command(Option<Command>),
     Auth(std::result::Result<AuthDone, JoinError>),
 }
-
 pub(crate) struct Runner {
     config: Config,
     store: Arc<Mutex<Store>>,
@@ -81,8 +79,7 @@ pub(crate) struct Runner {
     tasks: HashMap<task::Id, Task>,
     sync: JoinSet<()>,
     sync_attempts: HashMap<task::Id, u64>,
-    /// Committed-stage removals already reported for the current gallery generation; kept
-    /// across retries so a later stage's restores are announced even after a failed sync.
+    /// Reported removals for the current gallery generation, kept across sync retries.
     removal_ledger: Arc<Mutex<replica::RemovalLedger>>,
     gate: media::CacheGate,
     /// A publish-before-owner reorder has no external symptom yet, so tests probe here.
@@ -532,10 +529,8 @@ impl Runner {
                     if let Some(probe) = &self.owner_probe {
                         probe("start-sync");
                     }
-                    let store = self.store.clone();
-                    let events = self.events.clone();
-                    let generation = self.generation.clone();
-                    let ledger = self.removal_ledger.clone();
+                    let (store, events) = (self.store.clone(), self.events.clone());
+                    let (generation, ledger) = (self.generation.clone(), self.removal_ledger.clone());
                     let handle = self.sync.spawn(async move {
                         if let Err(e) = replica::sync(session, store, &events, generation, ledger).await {
                             events.error(Operation::Sync, e);

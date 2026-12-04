@@ -283,8 +283,10 @@ async fn a_later_album_membership_restores_a_reported_removal_before_a_failed_st
 fn ledger_resets_with_the_generation_and_stops_tracking_after_overflow() {
     let mut ledger = replica::RemovalLedger::default();
     assert!(matches!(ledger.record(3, vec![7]), replica::Recorded::Ids(ids) if ids == [7]));
+    assert_eq!(ledger.tracked(), [7]);
     // A retired gallery generation owns no ids.
     assert!(matches!(ledger.record(4, vec![8]), replica::Recorded::Ids(ids) if ids == [8]));
+    assert_eq!(ledger.tracked(), [8], "the previous generation's ids must not survive");
     // The cap is shared with the event payload: one past it overflows for good.
     assert!(matches!(
         ledger.record(4, (0..crate::removal::MAX_REMOVAL_IDS as i64 + 1).collect()),

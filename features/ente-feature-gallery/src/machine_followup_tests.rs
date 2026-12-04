@@ -620,7 +620,7 @@ fn sync_done_clears_tombstones() {
 }
 
 #[test]
-fn pruned_loading_pages_keep_the_fetch_offset_in_step() {
+fn pruned_loading_pages_keep_the_fetch_offset_aligned() {
     let mut m = super::tests::engine_model();
     step(&mut m, super::tests::signed_in());
     let first = (1..=PAGE as i64)
