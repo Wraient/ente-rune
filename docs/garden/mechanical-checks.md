@@ -8,14 +8,23 @@ base with `origin/main` (`BASE` overrides it).
 
 ## Size and exhaustive steps
 
-Guardrails warns above 1,000 added/deleted lines, excluding docs, vendor, tests, fixtures, benches and
-Cargo.lock. Binary files have no line count; missing bases are reported as skipped. Local runs stay
-warn-only so pre-push is never blocked; CI sets `PR_SIZE_STRICT=1` on pull requests, where over budget
-fails the `guardrails` job. The escape hatch is the `size-exception` PR label: the workflow reads
-`github.event.pull_request.labels` into `PR_SIZE_EXCEPTION=1`, and the PR must add a matching
-`docs/garden/decisions.md` entry explaining why the change cannot split. Adding or removing the label
-reruns CI so the gate sees the current label set. `PR_SIZE_BUDGET` overrides the
-threshold; the check measures added+deleted lines at HEAD against the merge base.
+Guardrails measures 1,000 changed lines (added + deleted) against the merge base, excluding docs,
+vendor, tests, fixtures, `bench/`, `benches/` and Cargo.lock; binary files have no line count. It
+warns locally, fails in CI: CI sets `PR_SIZE_STRICT=1` on pull requests, where over budget fails the
+`guardrails` job, as does an unresolvable base or a failed diff. The escape hatch is the
+`size-exception` PR label: the workflow reads `github.event.pull_request.labels` into
+`PR_SIZE_EXCEPTION=1`, and the diff must also change `docs/garden/decisions.md` with the reason it
+cannot split. Adding or removing the label reruns CI so the gate sees the current label set.
+`--no-renames` means a pure move counts as a full delete plus add: split moves into their own PR, or
+use the size-exception path. `PR_SIZE_BUDGET` overrides the threshold and `BASE` the comparison base.
+
+## Follow-up issues (bounded review rounds)
+
+After two hosted CodeRabbit review rounds on a PR, new sub-Major findings from CodeRabbit, Greptile or
+Codex-bot do not go into that PR. Open one issue per PR titled `Follow-ups from PR #N review`, label
+it `review-followup`, and list every finding as a checklist item with a link to its review thread.
+Reply to each thread with the issue link, then resolve the thread. Critical and Major findings still
+block the PR until fixed or rebutted with evidence.
 
 Every first-party `fn step` or `fn *_step` (including const/unsafe qualifiers) uses this single rustfmt-compatible line immediately
 before its declaration:
@@ -140,7 +149,8 @@ tolerance — but GPUs still vary by vendor, so CI stays the source of truth.
 fake build trees and a fake OpenCode executable. It checks default dry-run,
 oldest-first deletion, symlink containment, lock contention, invalid inputs,
 review allowlisting/isolation, failed refs and incomplete model answers, and the
-PR size gate's warn-only, strict and exception modes.
+PR size gate's warn-only, strict, fail-closed, binary-row and
+decisions-entry modes.
 It does not contact the real review provider or build Cargo artifacts.
 
 The installed OpenCode 2.4.3 `debug config --standalone` was also probed with a

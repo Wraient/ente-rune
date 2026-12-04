@@ -134,20 +134,21 @@ def check_files(files):
 
 # PR size budget: PRs stay reviewable when they split by capability. Local runs
 # (scripts/guardrails.sh) warn only, so pre-push is never blocked; CI sets
-# PR_SIZE_STRICT=1 on pull requests, where over budget fails. The single escape
-# hatch is the `size-exception` PR label, which the workflow maps to
-# PR_SIZE_EXCEPTION=1; the PR must then record why it cannot split in
-# docs/garden/decisions.md. BASE selects the comparison base (default
-# origin/main); PR_SIZE_BUDGET the line budget (default 1000). Counts
-# added+deleted lines vs the merge base, excluding tests, fixtures, docs, vendor,
-# benches and Cargo.lock. When the base cannot be resolved (shallow clone,
-# missing remote) it reports that the check was skipped.
+# PR_SIZE_STRICT=1 on pull requests, where over budget fails (as does an
+# unresolvable base or failed diff: the strict gate never passes unmeasured).
+# The single escape hatch is the `size-exception` PR label, which the workflow
+# maps to PR_SIZE_EXCEPTION=1; the diff must also touch
+# docs/garden/decisions.md with the reason it cannot split. BASE selects the
+# comparison base (default origin/main); PR_SIZE_BUDGET the line budget
+# (default 1000). Counts changed lines (added+deleted) vs the merge base,
+# excluding tests, fixtures, docs, vendor, benches and Cargo.lock. `--no-renames`
+# counts a pure move as a delete plus an add.
 PR_SIZE_BUDGET = 1000
 PR_SIZE_TOP = 10
 
 
 def _size_counted(path):
-    if path.startswith(("docs/", "vendor/", "bench/")):
+    if path.startswith(("docs/", "vendor/", "bench/", "benches/")):
         return False
     parts = path.split("/")
     if parts[-1] == "Cargo.lock":
@@ -197,15 +198,22 @@ def check_pr_size():
         budget = PR_SIZE_BUDGET
     mb = git("merge-base", base_ref, "HEAD")
     if mb.returncode != 0:
-        print(f"guardrails: PR size check skipped (cannot resolve base {base_ref})")
+        if strict:
+            fail(f"PR size check cannot resolve base {base_ref}; fetch it or set BASE")
+        else:
+            print(f"guardrails: PR size check skipped (cannot resolve base {base_ref})")
         return
     # Measured at HEAD, not the worktree: the same commit reports the same
     # number in a clean or dirty checkout (the outgoing PR is what counts).
     diff = git("diff", "--numstat", "--no-renames", "-z", mb.stdout.strip(), "HEAD", "--", raw=True)
     if diff.returncode != 0:
-        print(f"guardrails: PR size check skipped (cannot diff against the merge base)")
+        if strict:
+            fail("PR size check cannot diff against the merge base")
+        else:
+            print(f"guardrails: PR size check skipped (cannot diff against the merge base)")
         return
-    counts = {p: n for p, n in _parse_numstat_z(diff.stdout).items() if _size_counted(p)}
+    files = _parse_numstat_z(diff.stdout)
+    counts = {p: n for p, n in files.items() if _size_counted(p)}
     total = sum(counts.values())
     if total <= budget:
         return
@@ -217,11 +225,17 @@ def check_pr_size():
             f"split by capability. Largest: {largest}"
         )
     elif exception:
-        print(
-            f"guardrails: size exception: PR touches {total} non-test lines (budget {budget}); "
-            f"the `size-exception` label allows it. Record why it cannot split in "
-            f"docs/garden/decisions.md. Largest: {largest}"
-        )
+        if "docs/garden/decisions.md" not in files:
+            fail(
+                f"PR touches {total} non-test lines (budget {budget}) and has the `size-exception` "
+                f"label, but `docs/garden/decisions.md` is unchanged; record why it cannot split. "
+                f"Largest: {largest}"
+            )
+        else:
+            print(
+                f"guardrails: size exception: PR touches {total} non-test lines (budget {budget}); "
+                f"the `size-exception` label and decisions.md entry allow it. Largest: {largest}"
+            )
     else:
         fail(
             f"PR touches {total} non-test lines (budget {budget}); split by capability or "

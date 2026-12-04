@@ -333,6 +333,7 @@ else:
         spec = importlib.util.spec_from_file_location("guardrails", ROOT / "scripts/guardrails.py")
         guard = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(guard)
+        saved_root = guard.ROOT
         self.git("init", "-q")
         self.git("config", "user.email", "fixture@example.invalid")
         self.git("config", "user.name", "Fixture")
@@ -343,6 +344,8 @@ else:
         source = self.root / "crates/a/src/lib.rs"
         source.parent.mkdir(parents=True)
         source.write_text("line\n" * 11)
+        # A binary row is uncountable (`- -` in --numstat), even in strict mode.
+        (self.root / "crates/a/binary.png").write_bytes(b"\x00\x01binary")
         self.git("add", ".")
         self.git("commit", "-qm", "over budget")
         guard.ROOT = self.root
@@ -357,15 +360,26 @@ else:
             os.environ.pop("PR_SIZE_STRICT", None)
             os.environ.pop("PR_SIZE_EXCEPTION", None)
 
-            # Local default: warns, never fails.
+            # Local default: warns (binary excluded from the count), never fails.
             out = io.StringIO()
             guard.problems.clear()
             with contextlib.redirect_stdout(out):
                 guard.check_pr_size()
             self.assertEqual(guard.problems, [])
             self.assertIn("WARNING", out.getvalue())
+            self.assertIn("PR touches 11 non-test lines", out.getvalue())
 
-            # CI strict mode: over budget fails.
+            # Local bad base stays a printed skip.
+            os.environ["BASE"] = "missing"
+            out = io.StringIO()
+            guard.problems.clear()
+            with contextlib.redirect_stdout(out):
+                guard.check_pr_size()
+            self.assertEqual(guard.problems, [])
+            self.assertIn("skipped", out.getvalue())
+
+            # CI strict: over budget fails and a bad base fails closed.
+            os.environ["BASE"] = "base"
             os.environ["PR_SIZE_STRICT"] = "1"
             guard.problems.clear()
             with contextlib.redirect_stdout(io.StringIO()):
@@ -373,8 +387,27 @@ else:
             self.assertEqual(len(guard.problems), 1)
             self.assertIn("PR touches 11 non-test lines", guard.problems[0])
 
-            # The label is the single escape hatch, even in strict mode.
+            os.environ["BASE"] = "missing"
+            guard.problems.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                guard.check_pr_size()
+            self.assertEqual(len(guard.problems), 1)
+            self.assertIn("cannot resolve base", guard.problems[0])
+
+            # The label alone is not enough: the same diff must record the reason.
+            os.environ["BASE"] = "base"
             os.environ["PR_SIZE_EXCEPTION"] = "1"
+            guard.problems.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                guard.check_pr_size()
+            self.assertEqual(len(guard.problems), 1)
+            self.assertIn("docs/garden/decisions.md", guard.problems[0])
+
+            decisions = self.root / "docs/garden/decisions.md"
+            decisions.parent.mkdir(parents=True)
+            decisions.write_text("## Size exception\n")
+            self.git("add", ".")
+            self.git("commit", "-qm", "record the size exception")
             out = io.StringIO()
             guard.problems.clear()
             with contextlib.redirect_stdout(out):
@@ -390,6 +423,7 @@ else:
                 guard.check_pr_size()
             self.assertEqual(guard.problems, [])
         finally:
+            guard.ROOT = saved_root
             os.environ.clear()
             os.environ.update(saved_env)
 

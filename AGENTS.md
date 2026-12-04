@@ -106,10 +106,10 @@ also follow [docs/garden/agent-protocols.md](docs/garden/agent-protocols.md): pr
 scan for regressions, mutation-verify claimed test pins.
 
 1. `scripts/pre-pr.sh`: guardrails, fmt, clippy, tests, a stress re-run of the touched crates' tests
-   (flake detector), and a local CodeRabbit review gated at `major` when the CLI is signed in. Fix
-   **every** CodeRabbit finding it prints, minor included, or rebut it in the PR body (and add the
-   decision to [docs/garden/decisions.md](docs/garden/decisions.md)): each leaked minor costs a full
-   CI and review round.
+   (flake detector), and a local CodeRabbit review when the CLI is signed in. Rounds 1–2 (local or
+   hosted) fix or rebut every CodeRabbit, Greptile and Codex-bot finding, minor included, or add the
+   decision to [docs/garden/decisions.md](docs/garden/decisions.md); each leaked minor costs a full
+   CI and review round. After two hosted CodeRabbit rounds, follow "Bounded review rounds" below.
 2. **Cross-model review.** A reviewer that is a *different model* from the author reviews the whole
    diff against [docs/garden/review-checklist.md](docs/garden/review-checklist.md) and
    [docs/garden/decisions.md](docs/garden/decisions.md), given the diff, the checklist and the task,
@@ -149,16 +149,20 @@ clone with `git config core.hooksPath .githooks`, and never bypass it with `--no
   (`feat:`, `fix:`, `chore:`, `docs:`, `refactor:`, `test:`, `perf:`, `ci:`). No AI attribution or
   co-author lines in commits or PR bodies.
 - **Merge gate:** squash-merge only when every CI check is green **and** every review-bot finding is
-  fixed or rebutted with evidence, and its thread is resolved — except CodeRabbit sub-Major findings
-  after two hosted rounds (next bullet). Never force-push `main`.
-- **Bounded review rounds:** rounds 1–2 fix or rebut every CodeRabbit finding, minor included, and
-  resolve its thread. After two hosted CodeRabbit review rounds on a PR, Critical and Major findings
-  still block until fixed or rebutted; every new finding below Major (Minor, Trivial/nitpick,
-  "architecture" notes) is not fixed in that PR — put all of them in one follow-up issue per PR
-  (checklist with links), reply to each thread citing the issue, then resolve it.
+  fixed or rebutted with evidence, and its thread is resolved — except sub-Major findings after two
+  hosted rounds (next bullet). Never force-push `main`.
+- **Bounded review rounds:** rounds 1–2 (local or hosted) fix or rebut every CodeRabbit, Greptile and
+  Codex-bot finding, minor included, and resolve its thread. After two hosted CodeRabbit review rounds
+  on a PR, Critical and Major findings still block until fixed or rebutted; every new finding below
+  Major from any of those bots (Minor, Trivial/nitpick, "architecture" notes) is not fixed in that
+  PR — put all of them in one follow-up issue per PR titled `Follow-ups from PR #N review`, label it
+  `review-followup`, checklist with thread links, reply to each thread with the issue link, then
+  resolve it.
 - **WIP limit:** at most ~4 open feature PRs at once, prioritised along the MVP path (login → gallery
-  → viewer → wiring → logout); hardening that no user-visible flow needs waits. Don't open a new PR
-  while 4 are open unless the orchestrator says so.
+  → viewer → wiring → logout); hardening that no user-visible flow needs waits. A feature PR changes
+  product behaviour (`feat`/`fix`/`perf`); docs, CI and bench PRs don't count. This is
+  orchestrator-enforced, not a CI check: don't open a new PR while 4 are open unless the orchestrator
+  says so.
 - `main` is branch-protected, admins included: changes land by PR with the `guardrails`, `linux`,
   `build (macos-latest)`, `build (windows-latest)` and `CodeRabbit` checks green on an
   up-to-date branch (so auto-merge waits for CodeRabbit's review; Greptile reviews when it has
