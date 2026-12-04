@@ -161,6 +161,11 @@ clone with `git config core.hooksPath .githooks`, and never bypass it with `--no
   6 GB of RAM are free; otherwise one at a time, waiting for the cargo lock. Stop below 5 GB of disk.
   Agents in separate worktrees may use their own target dir when sharing one serialises them. Never
   `cargo clean` a shared target directory.
+- A shared target can serve another worktree's build of a crate whose source differs: phantom
+  "missing item" errors, or a test run executing another branch's binary (a stress rerun counted
+  121 tests in a tree with 124). A branch that changes vendored crates or a first-party crate's
+  public API builds, tests and mutation-checks with its own target (`CARGO_TARGET_DIR=$PWD/target`)
+  and deletes it after pushing. Never work around it by touching sources or reusing partial results.
 - Machine-local overrides go in the gitignored `.cargo/local.toml`, which `.cargo/config.toml`
   includes when present. A low-disk example that shares Rune's build artifacts:
 
