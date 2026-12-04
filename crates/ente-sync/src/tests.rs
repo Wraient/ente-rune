@@ -500,7 +500,7 @@ fn unusable_cache_dir_still_finishes_a_pending_logouts_credential_cleanup() -> R
     let data = dir.path().join("data");
     session::private_dir(&data)?;
     let vault = session::test_vault_with_session(&data, "https://test.invalid", 7)?;
-    vault.mark_signed_out()?;
+    vault.mark_signed_out(session::FenceReason::Logout)?;
     let credentials = || -> Result<usize> {
         Ok(std::fs::read_dir(&data)?
             .filter(|e| {

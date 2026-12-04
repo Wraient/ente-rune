@@ -12,6 +12,13 @@ use std::{
     path::{Path, PathBuf},
 };
 use zeroize::{ZeroizeOnDrop, Zeroizing};
+#[cfg(test)]
+#[path = "session_faults.rs"]
+mod faults;
+#[cfg(test)]
+pub(crate) use faults::Fault;
+#[cfg(test)]
+use faults::FaultQueue;
 
 #[derive(Serialize, Deserialize, ZeroizeOnDrop)]
 struct SavedSession {
@@ -63,6 +70,37 @@ impl std::ops::Deref for Client {
     }
 }
 
+/// Why a sign-out fence exists. Empty content is a logout fence, the pre-reason format
+/// and the fail-safe reading; the save marker distinguishes an unconfirmed save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FenceReason {
+    /// A user-requested logout whose local cleanup has not finished.
+    Logout,
+    /// A save that wrote or was about to write credentials but was not confirmed.
+    UnconfirmedSave,
+}
+
+impl FenceReason {
+    const UNCONFIRMED_SAVE: &'static [u8] = b"save";
+
+    fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Logout => b"",
+            Self::UnconfirmedSave => Self::UNCONFIRMED_SAVE,
+        }
+    }
+
+    /// Empty, unknown or unreadable content is [`Self::Logout`]: a fence we cannot classify
+    /// must keep the explicit-logout retry instead of admitting a login as a failed save.
+    fn from_bytes(bytes: &[u8]) -> Self {
+        if bytes == Self::UNCONFIRMED_SAVE {
+            Self::UnconfirmedSave
+        } else {
+            Self::Logout
+        }
+    }
+}
+
 pub struct Vault {
     entry: Option<keyring::Entry>,
     /// Plaintext fallback, one file per origin like the keyring entry.
@@ -71,6 +109,11 @@ pub struct Vault {
     /// written (only removed), and a keyring outage keeps the session in memory only.
     allow_fallback: bool,
     origin: String,
+    #[cfg(test)]
+    faults: FaultQueue,
+    /// Threads that read the fence reason, so a test can pin the blocking-pool read.
+    #[cfg(test)]
+    fence_reads: std::sync::Mutex<Vec<std::thread::ThreadId>>,
 }
 
 fn hex(text: &str) -> String {
@@ -99,12 +142,29 @@ impl Vault {
             fallback: data_dir.join(format!("session-{}.json", hex(origin))),
             allow_fallback,
             origin: origin.into(),
+            #[cfg(test)]
+            faults: FaultQueue::default(),
+            #[cfg(test)]
+            fence_reads: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Queues one deterministic failure for the next call of that kind. Test-only.
+    #[cfg(test)]
+    pub(crate) fn fail_next(&self, fault: Fault) {
+        self.faults.push(fault);
     }
 
     #[cfg(test)]
     pub fn load(&self) -> Result<Option<Client>> {
         Ok(self.load_with_backend()?.map(|(client, _)| client))
+    }
+
+    /// Whether the keyring holds a credential, for tests outside this module. The fence
+    /// blocks `load`, so it cannot answer this.
+    #[cfg(test)]
+    pub(crate) fn keyring_credential_present(&self) -> bool {
+        self.entry.as_ref().is_some_and(|entry| entry.get_password().is_ok())
     }
 
     /// The saved session plus the durable backend that holds its winning record, so
@@ -345,16 +405,11 @@ impl Vault {
             epoch: Some(epoch),
         };
         let text = Zeroizing::new(serde_json::to_string(&saved)?);
+        // Build before committing: invalid keys or client setup must not report a
+        // failed login after its credentials have become resumable.
+        let client = saved.to_session()?;
         let storage = self.store(&text)?;
-        if storage == CredentialStorage::MemoryOnly {
-            // Nothing was saved: an older credential for this endpoint, perhaps in a keyring
-            // that is unreachable right now, must not resume at the next start either.
-            self.mark_signed_out()?;
-        } else {
-            // Removed only after the new session is durable: a crash in between signs out.
-            self.unmark_signed_out()?;
-        }
-        Ok((saved.to_session()?, storage))
+        Ok((client, storage))
     }
 
     /// One record per endpoint, like the keyring entry: cleaning up another endpoint's
@@ -364,9 +419,46 @@ impl Vault {
             .with_file_name(format!("signed-out-{}", hex(&self.origin)))
     }
 
-    /// Durable record that a logout started; written before any credential is removed.
-    pub fn mark_signed_out(&self) -> Result<()> {
-        durable_write(&self.tombstone(), b"")
+    /// Durable record that a logout started or a save has not been confirmed; written
+    /// before any credential is written and removed only at a save's commit point. The
+    /// content records the reason a restart needs to choose retry-logout or sign-in.
+    pub fn mark_signed_out(&self, reason: FenceReason) -> Result<()> {
+        #[cfg(test)]
+        if self.faults.fail(Fault::FenceWrite) {
+            bail!("injected fence-write failure");
+        }
+        durable_write(&self.tombstone(), reason.as_bytes())
+    }
+
+    /// The fence's durable reason. An unreadable fence is still a fence (`signed_out()`);
+    /// it reads as [`FenceReason::Logout`], the fail-safe.
+    pub(crate) fn fence_reason(&self) -> FenceReason {
+        #[cfg(test)]
+        self.fence_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(std::thread::current().id());
+        fs::read(self.tombstone())
+            .map(|bytes| FenceReason::from_bytes(&bytes))
+            .unwrap_or(FenceReason::Logout)
+    }
+
+    /// Threads that read the fence reason, oldest first. Test-only.
+    #[cfg(test)]
+    pub(crate) fn fence_read_threads(&self) -> Vec<std::thread::ThreadId> {
+        self.fence_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Drops recorded fence threads before the operation under test. Test-only.
+    #[cfg(test)]
+    pub(crate) fn clear_fence_threads(&self) {
+        self.fence_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// False when the OS keyring could not be opened: clearing then cannot confirm that a
@@ -379,36 +471,99 @@ impl Vault {
         self.tombstone().exists()
     }
 
-    pub fn unmark_signed_out(&self) -> Result<()> {
-        match fs::remove_file(self.tombstone()) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
+    /// Removes the fence durably; if the unlink lands but its parent fsync fails, restore
+    /// the same reason before returning (a restore failure is the double-fault residual).
+    pub fn unmark_signed_out(&self, reason: FenceReason) -> Result<()> {
+        #[cfg(test)]
+        if self.faults.fail(Fault::FenceClear) {
+            bail!("injected fence-clear failure");
         }
+        #[cfg(test)]
+        self.fence_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(std::thread::current().id());
+        match fs::remove_file(self.tombstone()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+        #[cfg(test)]
+        let synced = if self.faults.fail(Fault::FenceSync) {
+            Err(anyhow::anyhow!("injected post-unlink fence sync failure"))
+        } else {
+            sync_parent(&self.tombstone())
+        };
+        #[cfg(not(test))]
+        let synced = sync_parent(&self.tombstone());
+        if let Err(e) = synced {
+            return match self.mark_signed_out(reason) {
+                Ok(()) => Err(e.context("the removed sign-out record could not be made durable; it was restored")),
+                Err(restore) => Err(e.context(format!(
+                    "the removed sign-out record could not be made durable, and restoring it failed: {restore:#}"
+                ))),
+            };
+        }
+        Ok(())
+    }
+
+    /// Removes the plaintext fallback durably, so a power loss cannot resurrect it beside
+    /// a newer record or after the fence is cleared.
+    fn remove_fallback(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.faults.fail(Fault::FallbackRemove) {
+            bail!("injected fallback-removal failure");
+        }
+        durable_unlink(&self.fallback)
     }
 
     fn store(&self, text: &str) -> Result<CredentialStorage> {
+        // Native two-backend durability rule; official safe-storage failure handling:
+        // web/packages/base/session-storage.ts:70-77 (rev recorded in parity ledger).
+        // Never downgrade a logout fence: its cleanup requirement survives a failed save.
+        let previous = if self.signed_out() {
+            Some(self.fence_reason())
+        } else {
+            None
+        };
+        let reason = match previous {
+            Some(FenceReason::Logout) => FenceReason::Logout,
+            Some(FenceReason::UnconfirmedSave) | None => FenceReason::UnconfirmedSave,
+        };
+        if previous.is_none() {
+            self.mark_signed_out(reason)?;
+        }
+        if previous.is_some() {
+            // A pending logout or failed save left files behind; finish the file half
+            // before a new credential exists. The keyring delete is not retried here.
+            self.clear_files()?;
+        }
+        let storage = self.store_record(text, previous.is_some())?;
+        if storage != CredentialStorage::MemoryOnly {
+            // Commit point: the durable fence removal is the last fallible operation. If
+            // its parent fsync fails after the unlink, `unmark_signed_out` restores the
+            // fence before returning. Memory-only saves keep it intentionally.
+            self.unmark_signed_out(reason)?;
+        }
+        Ok(storage)
+    }
+
+    fn store_record(&self, text: &str, was_fenced: bool) -> Result<CredentialStorage> {
         if let Some(entry) = &self.entry {
             // The previous fallback survives until its replacement is durable.
             match entry.set_password(text) {
                 Ok(()) => {
                     if self.fallback.exists()
-                        && let Err(e) = fs::remove_file(&self.fallback)
+                        && let Err(e) = self.remove_fallback()
                     {
                         // All or nothing: a failed save must not resume at the next start.
+                        // The fence written by `store` still blocks the new record.
                         if let Err(rollback) = entry.delete_credential() {
-                            // The new keyring record may have survived the rollback: block
-                            // its resume with the durable sign-out record, so the failed
-                            // save stays failed. The next login replaces the record.
-                            if let Err(mark) = self.mark_signed_out() {
-                                return Err(mark.context(format!(
-                                    "failed save could not be recorded as signed out; remove the previous plaintext session failed: {e:#}; keyring rollback also failed: {rollback:#}"
-                                )));
-                            }
                             bail!(
                                 "remove the previous plaintext session: {e:#} (keyring rollback also failed: {rollback:#})"
                             );
                         }
-                        return Err(anyhow::Error::from(e).context("remove the previous plaintext session"));
+                        return Err(e.context("remove the previous plaintext session"));
                     }
                     return Ok(CredentialStorage::Keyring);
                 }
@@ -421,17 +576,28 @@ impl Vault {
         // saveMasterKeyInSessionAndSafeStore), credentials stay in memory unless the user opted in.
         if !self.allow_fallback {
             // A plaintext session from when the user had opted in is superseded: remove it.
-            if self.fallback.exists() {
-                fs::remove_file(&self.fallback)?;
-            }
+            self.remove_fallback()?;
             return Ok(CredentialStorage::MemoryOnly);
         }
-        // Restrictive permissions at creation, never a chmod-after-write window.
-        private_write(&self.fallback, text.as_bytes())?;
+        // A fenced profile may still hold the previous account's keyring entry; delete
+        // it before a fallback that clears the fence, else retain the credential.
+        if was_fenced && let Some(entry) = &self.entry {
+            match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => (),
+                Err(e) => bail!("could not remove the previous keyring credential before the fallback save: {e}"),
+            }
+        }
+        // Restrictive permissions at creation, never a chmod-after-write window. The
+        // parent-directory fsync makes the rename durable before the fence is cleared.
+        durable_write(&self.fallback, text.as_bytes())?;
         Ok(CredentialStorage::PlaintextFile)
     }
 
     pub fn clear(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.faults.fail(Fault::Clear) {
+            bail!("injected sign-out cleanup failure");
+        }
         let mut keyring_error = false;
         if let Some(entry) = &self.entry {
             match entry.delete_credential() {
@@ -439,24 +605,37 @@ impl Vault {
                 Err(_) => keyring_error = true,
             }
         }
-        if self.fallback.exists() {
-            fs::remove_file(&self.fallback)?;
-        }
-        // An interrupted private_write can leave the plaintext session in a staging file.
-        // The data directory is locked to this engine, so no other write is in flight.
-        if let Some(dir) = self.fallback.parent() {
-            for entry in fs::read_dir(dir)? {
-                let name = entry?.file_name();
-                let name = name.to_string_lossy();
-                if name.starts_with("session") && name.ends_with(".tmp") {
-                    fs::remove_file(dir.join(name.as_ref()))?;
-                }
-            }
-        }
+        self.clear_files()?;
         if keyring_error {
             bail!("could not remove OS keyring credential; local replica was cleared");
         }
         Ok(())
+    }
+
+    /// The file half of `clear`: the plaintext fallback and every interrupted staging file.
+    /// `store` also runs it before overwriting a profile that was already fenced.
+    fn clear_files(&self) -> Result<()> {
+        self.remove_fallback()?;
+        // An interrupted `private_write` can leave a credential in a staging file, for the
+        // session, counter or fence. The data directory is locked to this engine, so no
+        // other write is in flight.
+        let Some(dir) = self.fallback.parent() else {
+            return Ok(());
+        };
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?.file_name();
+            let name = entry.to_string_lossy();
+            if is_staging_file(&name) {
+                durable_unlink(&dir.join(entry))?;
+            }
+        }
+        // A retry after an unlink whose parent sync failed no longer sees the file, so the
+        // sweep always syncs the directory before reporting success.
+        #[cfg(test)]
+        if self.faults.fail(Fault::SweepSync) {
+            bail!("injected staging-sweep sync failure");
+        }
+        sync_parent(&self.fallback)
     }
 }
 
@@ -541,15 +720,57 @@ fn hex_bytes(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `private_write` plus the directory entry: the rename itself survives a power loss.
-/// Windows has no directory fsync; NTFS journals the rename.
+/// `private_write` plus the directory entry. On Unix the rename survives a power loss;
+/// on Windows a lost fence write can let an unconfirmed save resume, and a lost unlink re-blocks one.
 fn durable_write(path: &Path, bytes: &[u8]) -> Result<()> {
     private_write(path, bytes)?;
+    sync_parent(path)
+}
+
+/// Makes a rename or unlink at `path` durable. On Unix that needs a parent-directory
+/// fsync. On Windows an acknowledged rename/unlink is not guaranteed to survive power
+/// loss: a lost fence write can resume an unconfirmed save; a lost unlink re-blocks one.
+fn sync_parent(path: &Path) -> Result<()> {
     #[cfg(unix)]
     if let Some(dir) = path.parent() {
+        #[cfg(test)]
+        record_parent_sync(path);
         fs::File::open(dir)?.sync_all()?;
     }
     Ok(())
+}
+
+/// Removes `path` and makes the removal durable. A missing file is success: the caller
+/// wanted nothing there, and treating it as an error would fail a retried cleanup.
+fn durable_unlink(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => sync_parent(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// A `private_write` staging file for the session, its counter or the sign-out fence.
+/// Written before cleanup, so `clear` must remove them for either prefix.
+fn is_staging_file(name: &str) -> bool {
+    (name.starts_with("session-") || name.starts_with("signed-out-")) && name.ends_with(".tmp")
+}
+
+// Directory entries whose change this thread made durable. A power-loss harness is out of
+// reach, so tests assert the save path reaches the parent sync for each rename/unlink.
+#[cfg(all(test, unix))]
+thread_local! {
+    static PARENT_SYNCS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(test, unix))]
+fn record_parent_sync(path: &Path) {
+    PARENT_SYNCS.with(|synced| synced.borrow_mut().push(path.to_path_buf()));
+}
+
+#[cfg(all(test, unix))]
+fn take_parent_syncs() -> Vec<PathBuf> {
+    PARENT_SYNCS.with(|synced| std::mem::take(&mut *synced.borrow_mut()))
 }
 
 /// A vault without a keyring whose plaintext fallback holds a session for `user_id`.
