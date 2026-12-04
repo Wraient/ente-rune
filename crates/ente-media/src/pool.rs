@@ -31,6 +31,9 @@ pub trait DecodeExecutor: Send + Sync {
     /// share the executor's capacity, so repeated submit/cancel cannot grow undelivered drops
     /// without bound.
     fn submit(&self, job: Job) -> Result<(), SubmitError>;
+    /// Returns decoded results only. `drain` is one of two outcome streams: callers must also
+    /// call [`Self::take_dropped`], or cancelled/dropped jobs keep their admission slots
+    /// reserved and `submit` can eventually return `Full` with no job left to run.
     fn drain(&self) -> Vec<Decoded>;
     fn busy(&self) -> usize;
     /// Every accepted job that ended without a `Decoded` answer, keyed by `(id, generation,
@@ -504,6 +507,10 @@ impl DecodePool {
     /// the window) without touching the generation, so retained tiles' decodes keep running.
     /// Jobs already decoding are discarded at completion, so a late decode can
     /// never paint a re-admitted tile.
+    ///
+    /// Cancelled work becomes token-scoped [`Dropped`] outcomes. A direct caller must also
+    /// call [`Self::take_dropped`] after `cancel`/`drain`; otherwise those outcomes keep their
+    /// admission slots reserved and `submit` can return `Full` with no live job.
     pub fn cancel(&self, targets: &[(i64, u64)]) {
         self.shared.cancel(targets);
     }
@@ -513,6 +520,11 @@ impl DecodePool {
     }
 
     /// Results for the current generation, in completion order.
+    ///
+    /// This is one of two outcome streams. Direct callers must also call
+    /// [`Self::take_dropped`] after every `drain`/`cancel`; dropping after a cancel or a
+    /// result-budget drop would otherwise strand an admission slot. The gallery's `Services`
+    /// is the only in-tree caller and collects both streams together.
     pub fn drain(&self) -> Vec<Decoded> {
         self.shared.drain()
     }

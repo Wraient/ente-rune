@@ -222,6 +222,24 @@ starts at zero; other drop reasons still retire the attempt without charging it.
 `a_persistently_budget_dropping_executor_bounds_refetches_and_fails_the_tile`; removing the
 bound makes the tile keep refetching instead of quiescing.
 
+## Direct pool callers must consume both outcome streams (#55)
+
+CodeRabbit review 6196095355 flagged that a direct `DecodePool`/`ManualDecodePool` caller can
+`drain()` while ignoring `take_dropped`, leaving cancelled/dropped outcomes holding admission
+slots. The requirement is now documented on `drain`/`cancel` and in `docs/design/thumbnails.md`;
+`Services` is the only in-tree caller and already drains both. No behavioural change: silently
+discarding the drops to free slots would reintroduce the token-outcome loss the new admission
+slots exist to prevent.
+
+## Admission headroom is checked once per pass (#55)
+
+The final review noted the admission gate is checked once per pass, so several fetches can start
+on one worst-case payload of headroom. Making it per-fetch with the 4 MiB worst case would cap a
+pass at eight fetches and serialize the 5K/`MAX_PENDING` admission that the gallery's bounded
+batches rely on, so the documented claim is now pass-wide: the pass starts no gated fetch when
+`retained_encoded + 4 MiB` exceeds the budget, and a returned payload that still overflows
+becomes an uncharged `Deferred`. This is a wording correction, not a behaviour change.
+
 ## Product rules
 
 - **Visible thumbnails are always sharp.** The decoded-pixel target (48 MiB active, PLAN D6) bounds

@@ -153,11 +153,14 @@ Transitions (`step(model, now, event) -> Vec<Effect>`; `now` is passed in):
 **Admission** — one pass at the end of every `step`: walk the window in priority order (visible
 first) and admit tiles that are Absent, `Deferred`, or Backoff with `due ≤ now`, while
 `reserved + cost ≤ budget(activity)` and `#Requested < MAX_PENDING (256)` on `Engine`. On
-`Source::Engine` the pass starts no new fetch when `retained_encoded + 4 MiB` would exceed
-`MAX_RETAINED_ENCODED_BYTES`, or while any `DecodeHeld` payload waits for decoder capacity; a
-`Deferred` tile is admitted as soon as that gate opens. An initial fetch alone does not reserve
-encoded bytes (the payload size arrives with `ThumbReady`), so a burst can still overflow; that
-overflow is the uncharged `Deferred` above. Due `Backoff` refetches are not gated. Admission
+`Source::Engine` the pass checks one worst-case 4 MiB payload of headroom once, then admits
+every eligible tile until `MAX_PENDING`; it starts no gated fetch when
+`retained_encoded + 4 MiB` would exceed `MAX_RETAINED_ENCODED_BYTES`, or while any `DecodeHeld`
+payload waits for decoder capacity. That headroom can therefore seed several fetches in the
+same pass: the check is pass-wide, not a per-fetch reservation. A `Deferred` tile is admitted as
+soon as the gate opens. An initial fetch alone does not reserve encoded bytes (the payload size
+arrives with `ThumbReady`), so a payload can still overflow; that overflow is the uncharged
+`Deferred` above. Due `Backoff` refetches are not gated. Admission
 reserves `cost` and emits one batched `RequestThumbnails` (or `Decode` on `Fixture`); tiles that do
 not fit stay unadmitted and are admitted as completions free capacity. `DecodeHeld` tiles are
 never admitted by this pass — only a decode outcome retries them. Within the same `Tiles::step`,
@@ -184,7 +187,9 @@ There is no anonymous freed counter. Each accepted job reserves one terminal-out
 admission, released only when the consumer takes its `Decoded`/`Dropped` (or a generation bump
 supersedes it); queued + running + undelivered outcomes ≤ capacity, and outcomes are never
 discarded just to admit more work. Repeated submit/cancel cycles therefore stop at `Full`
-instead of growing the dropped list without bound.
+instead of growing the dropped list without bound. Direct users of the pool APIs must consume
+both `drain` and `take_dropped`; `Services` is the only in-tree caller and collects both
+streams. A caller that only drains results keeps cancelled/dropped slots reserved.
 `submit` reports `TooLarge` for a job that can never fit the pool (encoded bytes above the
 per-thumbnail limit or above the pool's whole encoded budget, or a result estimate above the
 result budget), even on an empty queue; that is a permanent per-job rejection, not backpressure.

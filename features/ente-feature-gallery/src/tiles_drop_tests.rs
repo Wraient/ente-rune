@@ -2,7 +2,7 @@
 //! release its bytes/reservation, and ignore stale or superseded tokens.
 
 use super::*;
-use ente_media::DropReason;
+use ente_media::{DropReason, JobSource};
 
 fn token_of(tiles: &Tiles, id: i64) -> u64 {
     match tiles.get(&id).map(|t| &t.state) {
@@ -159,4 +159,92 @@ fn a_dropped_cancelled_or_superseded_token_changes_nothing() {
         "a superseded token after Clear finds no tile"
     );
     assert!(tiles.is_empty());
+}
+
+#[test]
+fn a_live_cancelled_stale_or_closed_drop_leaves_the_tile_deferred() {
+    for reason in [DropReason::Cancelled, DropReason::Stale, DropReason::Closed] {
+        let mut tiles = Tiles::new(Source::Engine);
+        tiles.step(
+            0.0,
+            TileEvent::Viewport {
+                visible: vec![1],
+                ring: Vec::new(),
+                target_px: 64,
+            },
+        );
+        let token = token_of(&tiles, 1);
+        ready(&mut tiles, 1, vec![0; 96]);
+        let mut fx = Vec::new();
+        tiles.dropped(1, 0, token, reason, &mut fx);
+        assert_eq!(
+            tiles.get(&1).map(|t| &t.state),
+            Some(&TileState::Deferred { attempt: 0 }),
+            "{reason:?} must defer the live attempt, never fail it"
+        );
+        assert_eq!(tiles.retained_encoded_bytes(), 0, "{reason:?} releases the payload");
+        assert_eq!(tiles.reserved(), 0, "{reason:?} releases the pixel reservation");
+    }
+}
+
+#[test]
+fn a_successful_decode_resets_the_budget_drop_count() {
+    let mut tiles = Tiles::new(Source::Engine);
+    tiles.step(
+        0.0,
+        TileEvent::Viewport {
+            visible: vec![1],
+            ring: Vec::new(),
+            target_px: 64,
+        },
+    );
+    // Two budget drops retire two live attempts and re-admit the tile each time.
+    for _ in 0..2 {
+        let token = token_of(&tiles, 1);
+        ready(&mut tiles, 1, vec![0; 96]);
+        tiles.step(
+            0.0,
+            TileEvent::Dropped {
+                id: 1,
+                generation: 0,
+                token,
+                reason: DropReason::Budget,
+            },
+        );
+    }
+    let token = token_of(&tiles, 1);
+    ready(&mut tiles, 1, vec![0; 96]);
+    tiles.step(
+        0.0,
+        TileEvent::Decoded {
+            id: 1,
+            generation: 0,
+            token,
+            result: Ok(rgba64()),
+        },
+    );
+    assert!(matches!(tiles.get(&1).map(|t| &t.state), Some(TileState::Ready { .. })));
+    assert_eq!(
+        tiles.get(&1).map(|t| t.budget_drops),
+        Some(0),
+        "a successful decode clears the budget-drop count"
+    );
+
+    // Re-enter Decoding on the same mounted tile (no remount) so only the decode reset can
+    // prevent the next two drops from reaching the cap.
+    for (index, token) in [101u64, 102].into_iter().enumerate() {
+        tiles.entries.get_mut(&1).unwrap().state = TileState::Decoding {
+            generation: 0,
+            token,
+            attempt: 0,
+            bytes: 0,
+            source: JobSource::Synthetic { seed: 1 },
+        };
+        let mut fx = Vec::new();
+        tiles.dropped(1, 0, token, DropReason::Budget, &mut fx);
+        assert!(
+            matches!(tiles.get(&1).map(|t| &t.state), Some(TileState::Deferred { .. })),
+            "budget drop {index} after Ready must not fail the tile"
+        );
+    }
 }

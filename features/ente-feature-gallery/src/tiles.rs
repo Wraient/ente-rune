@@ -679,6 +679,8 @@ impl Tiles {
             .count();
         let mut fetch_ids = Vec::new();
         let mut created = false;
+        // One pass can start several fetches on the same headroom (up to `MAX_PENDING`):
+        // this is a pass-wide memory check, not a per-fetch reservation; overflow is Deferred.
         let gate_closed = self.source == Source::Engine && self.fetch_gate_closed();
         // Retained in-flight tiles keep state, generation, token and attempt; Absent, Deferred
         // and due Backoff tiles are admitted with a fresh token, and tiles that do not fit

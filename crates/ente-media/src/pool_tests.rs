@@ -195,6 +195,23 @@ fn undrained_results_hold_admission_capacity_until_drained() {
 }
 
 #[test]
+fn a_generation_bump_releases_the_slots_of_superseded_jobs() {
+    let shared = Shared::new(1, MAX_QUEUED_ENCODED_BYTES, MAX_RESULT_BYTES, Arc::new(|| {}));
+    shared.submit(job(1, 0)).unwrap();
+    assert_eq!(
+        shared.submit(job(2, 0)),
+        Err(SubmitError::Full),
+        "the first job fills the only admission slot"
+    );
+    shared.set_generation(1);
+    assert_eq!(
+        shared.submit(job(3, 1)),
+        Ok(()),
+        "a generation bump releases the superseded job's slot without an outcome"
+    );
+}
+
+#[test]
 fn cancel_by_ids_drops_only_listed_queued_work_without_a_generation_bump() {
     // One worker behind a gate so queued jobs stay queued while we cancel.
     let (tx, wakes) = mpsc::channel();

@@ -64,8 +64,19 @@ impl Harness {
     /// Feeds one event through the real gallery `step` and services, capturing `RequestThumbnails`
     /// for the fake engine instead of sending them to a real one.
     fn dispatch(&mut self, event: GalleryEvent) {
+        const MAX_DISPATCH_EVENTS: usize = 4096;
         let mut queue = vec![event];
+        let mut dispatched = 0usize;
         while let Some(event) = queue.pop() {
+            dispatched += 1;
+            assert!(
+                dispatched <= MAX_DISPATCH_EVENTS,
+                "dispatch did not quiesce after {dispatched} events; last={event:?} \
+                 pending={} decoding={} fetches={}",
+                self.model.tiles.pending(),
+                self.services.decoding(),
+                self.total_fetches
+            );
             let mut local = Vec::new();
             for effect in crate::machine::step(&mut self.model, event) {
                 match effect {

@@ -45,7 +45,15 @@ fn scenario_5k_visible_admits_past_256_in_bounded_batches_and_settles() {
         })
         .collect();
     assert_eq!(queue.len(), MAX_PENDING);
+    const MAX_FETCH_ANSWERS: usize = MAX_PENDING * 8;
+    let mut answered = 0usize;
     while let Some((id, generation, token)) = queue.pop() {
+        answered += 1;
+        assert!(
+            answered <= MAX_FETCH_ANSWERS,
+            "fetch driver did not quiesce after {answered} answers; queue={}",
+            queue.len()
+        );
         for e in tiles.step(
             0.0,
             TileEvent::ThumbReady {

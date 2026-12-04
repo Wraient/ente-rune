@@ -24,8 +24,9 @@ pub const BACKOFF_CAP_SECS: f64 = 2.0;
 /// Encoded payloads retained by tile states (`Decoding` and `DecodeHeld`) are bounded by the
 /// pool's own queued+running total. A submitted payload is shared with the pool through an
 /// `Arc`, so the pool's 32 MiB and this 32 MiB overlap: combined encoded memory is at most
-/// 64 MiB, and no payload is counted twice in the same budget. Admission leaves one worst-case
-/// payload of headroom; a payload that still overflows drops to `Deferred` uncharged.
+/// 64 MiB, and no payload is counted twice in the same budget. Admission checks one worst-case
+/// payload of headroom once per pass; that slack can seed several fetches in the same pass (up
+/// to `MAX_PENDING`), and a payload that arrives over budget drops to `Deferred` uncharged.
 pub const MAX_RETAINED_ENCODED_BYTES: usize = MAX_QUEUED_ENCODED_BYTES;
 
 #[derive(Clone, Debug, PartialEq)]
