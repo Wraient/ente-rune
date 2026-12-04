@@ -2,6 +2,8 @@ name: ci
 
 on:
   pull_request:
+    # A size-exception label change must rerun the gate with the current labels.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main]
 

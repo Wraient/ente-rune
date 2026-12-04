@@ -13,7 +13,8 @@ Cargo.lock. Binary files have no line count; missing bases are reported as skipp
 warn-only so pre-push is never blocked; CI sets `PR_SIZE_STRICT=1` on pull requests, where over budget
 fails the `guardrails` job. The escape hatch is the `size-exception` PR label: the workflow reads
 `github.event.pull_request.labels` into `PR_SIZE_EXCEPTION=1`, and the PR must add a matching
-`docs/garden/decisions.md` entry explaining why the change cannot split. `PR_SIZE_BUDGET` overrides the
+`docs/garden/decisions.md` entry explaining why the change cannot split. Adding or removing the label
+reruns CI so the gate sees the current label set. `PR_SIZE_BUDGET` overrides the
 threshold; the check measures added+deleted lines at HEAD against the merge base.
 
 Every first-party `fn step` or `fn *_step` (including const/unsafe qualifiers) uses this single rustfmt-compatible line immediately
