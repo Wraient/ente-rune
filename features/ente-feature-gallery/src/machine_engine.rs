@@ -112,8 +112,16 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
             let items = std::mem::take(&mut m.items);
             m.items = merge_timeline(items, restored.iter().copied());
             if let FeedState::Loading { offset, pages, .. } = &mut m.feed {
+                // Only items inside the already-read prefix belong in the buffer; an older
+                // restored item is left to the outstanding pagination, so the buffer stays
+                // sorted and a later page cannot append it twice.
+                let boundary = pages.last().map(|item| (item.creation_time, item.id));
+                let in_prefix = restored
+                    .iter()
+                    .copied()
+                    .filter(|item| boundary.is_some_and(|end| (item.creation_time, item.id) >= end));
                 let buffered = std::mem::take(pages);
-                *pages = merge_timeline(buffered, restored.iter().copied());
+                *pages = merge_timeline(buffered, in_prefix);
                 *offset = pages.len();
             }
             after_timeline_items_changed(m, fx);

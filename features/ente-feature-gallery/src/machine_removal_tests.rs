@@ -205,6 +205,56 @@ fn a_restore_reinserts_a_file_pruned_from_buffered_pages() {
 }
 
 #[test]
+fn a_restore_outside_the_buffered_prefix_waits_for_pagination() {
+    let mut m = super::tests::engine_model();
+    step(&mut m, super::tests::signed_in());
+    for page in 0..3 {
+        let files = ((page * 1000 + 1)..=((page + 1) * 1000))
+            .map(|id| super::tests::file(id, 10_000 - id))
+            .collect::<Vec<_>>();
+        step(&mut m, GalleryEvent::Engine(EngineEvent::Timeline(files)));
+    }
+    step(&mut m, GalleryEvent::Engine(EngineEvent::Timeline(vec![])));
+    assert_eq!(m.items.len(), 3000);
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::SyncDone(ente_store::Counts {
+            collections: 1,
+            files: 3000,
+            trash: 0,
+        })),
+    );
+    let buffered = (1..=1000)
+        .map(|id| super::tests::file(id, 10_000 - id))
+        .collect::<Vec<_>>();
+    step(&mut m, GalleryEvent::Engine(EngineEvent::Timeline(buffered)));
+    let generation = m.tiles.generation();
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::FilesRemoved {
+            generation,
+            files: ente_sync::RemovedFiles::Ids(vec![2500]),
+        }),
+    );
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::FilesRestored {
+            generation,
+            ids: vec![2500],
+        }),
+    );
+    assert!(
+        m.items.iter().any(|item| item.id == 2500),
+        "the displayed item returned"
+    );
+    assert!(
+        matches!(&m.feed, FeedState::Loading { offset: 1000, pages, .. }
+            if pages.len() == 1000 && !pages.iter().any(|item| item.id == 2500)),
+        "an unread suffix item must stay out of the sorted buffered prefix"
+    );
+}
+
+#[test]
 fn restored_items_reinsert_in_timeline_order() {
     let mut m = super::tests::engine_model();
     step(&mut m, super::tests::signed_in());

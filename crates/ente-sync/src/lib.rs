@@ -361,6 +361,7 @@ impl Events {
                 matches!(
                     e,
                     Event::AuthResult { .. }
+                        | Event::Timeline(_)
                         | Event::FilesRemoved { .. }
                         | Event::FilesRestored { .. }
                         | Event::ThumbnailReady { .. }

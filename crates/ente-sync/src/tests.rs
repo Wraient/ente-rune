@@ -502,6 +502,49 @@ fn undrained_removal_and_restore_run_collapses_to_one_overflow_notice() {
 }
 
 #[test]
+fn full_event_queue_never_evicts_the_owed_timeline_page() {
+    let events = test_events();
+    for id in 0..40 {
+        events.push(Event::ThumbnailReady {
+            id,
+            generation: 1,
+            token: id as u64,
+            jpeg: vec![],
+        });
+    }
+    events.push(Event::Timeline(vec![]));
+    for id in 0..23 {
+        if id % 2 == 0 {
+            events.push(Event::FilesRemoved {
+                generation: 2,
+                files: RemovedFiles::Ids(vec![id]),
+            });
+        } else {
+            events.push(Event::FilesRestored {
+                generation: 2,
+                ids: vec![id],
+            });
+        }
+    }
+    // The queue is full and every notification is protected; without protecting the page,
+    // this push evicts the only Timeline answer and the gallery waits in Loading forever.
+    events.push(Event::FilesRemoved {
+        generation: 2,
+        files: RemovedFiles::Ids(vec![99]),
+    });
+    let queue = lock(&events.queue);
+    assert!(
+        queue.iter().any(|e| matches!(e, Event::Timeline(_))),
+        "the owed timeline page was evicted"
+    );
+    assert!(
+        queue.len() <= 65,
+        "queue grew past its protected bound: {}",
+        queue.len()
+    );
+}
+
+#[test]
 fn full_event_queue_never_evicts_the_latest_auth_state() {
     let events = test_events();
     events.push(Event::AuthChanged(AuthState::SignedIn {
