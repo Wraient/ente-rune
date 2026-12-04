@@ -61,12 +61,17 @@ There are no sample retries or separate cold-cache probes. Window-map time
 uses the host's existing page cache; it is not cold start or first paint.
 
 HOME/XDG redirection provides profile separation for cooperating apps, **not
-filesystem confinement**. After stopping the app's scope, the guard checks
-all descendants of real `*ente*` profile roots under the original config and
-data, state and cache directories against the run marker. Symlink bases or
-matching profile roots fail closed because they cannot prove separation. An unreadable directory or incomplete
-inspection fails the row. Matching roots are captured before launch so removed
-or renamed roots also reject the row; previously absent bases remain acceptable.
+filesystem confinement**. After stopping the app's scope, the guard checks all
+descendants of the real Ente profile roots against the run marker. Those roots
+are only direct children of the original config, data, state and cache
+directories whose names (case-insensitive) are in a fixed allowlist: `ente`
+(Electron `name`/`productName`), plus `io.ente.rune` (the keyring service) and
+`ente-desktop`/`ente-rune` (future data directory names). Nothing else under those
+bases is walked or compared. Symlink bases or matching profile roots fail
+closed because they cannot prove separation. An unreadable directory or
+incomplete inspection fails the row. Matching roots are captured before launch
+so removed or renamed roots also reject the row; previously absent bases remain
+acceptable.
 It also requires writes inside the redirected run
 directories. This observes modifications through shutdown; it does not prevent
 writes or detect changes subsequently restored with original metadata.

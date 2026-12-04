@@ -10,7 +10,10 @@ Covers exactly what the benchmark relies on:
  4. the XErrorEvent layout matches native Xlib (regression test for the
     error_code offset);
  5. xprobe lists a mapped window (one-shot and --wait) and exits 2 when
-    the display cannot be opened.
+    the display cannot be opened;
+ 6. the profile guard treats only allowlisted direct children as Ente
+    profile roots: unrelated *ente*-named paths are ignored, while symlinked
+    roots, root removal and changes inside roots still reject.
 
 CPU is intentionally untested here: the benchmark's only CPU source is
 the systemd scope's cpu.stat, not these probes.
@@ -298,6 +301,30 @@ def main():
         profile.mkdir(parents=True)
         state = profile / "state.json"
         state.write_text("old")
+        upper = real / "Ente-Rune"
+        upper.mkdir()
+        (upper / "state.json").write_text("old")
+        target = base / "target"
+        target.mkdir()
+        # Unrelated paths whose names merely contain "ente" are not profiles:
+        # their symlinks must not reject inspection and their changes must not
+        # count as profile changes.
+        unrelated = real / "quickshell" / "shell"
+        unrelated.mkdir(parents=True)
+        (unrelated / "Center.qml").symlink_to(target, target_is_directory=True)
+        timers = real / "systemd" / "user" / "timers.target.wants"
+        timers.mkdir(parents=True)
+        (timers / "ente-wt-gc.timer").symlink_to(target)
+        content = real / "wine-mono" / "content.txt"
+        content.parent.mkdir(parents=True)
+        content.write_text("old")
+        performance = real / "ente-performance"
+        performance.mkdir()
+        (performance / "state.json").write_text("old")
+        # Only direct children of a base are profile roots.
+        nested = real / "nested" / "ente"
+        nested.mkdir(parents=True)
+        (nested / "state.json").write_text("old")
         marker = base / "marker"
         marker.touch()
         # Future marker makes an untouched fixture deterministic without sleeps.
@@ -308,22 +335,55 @@ def main():
         written = isolated / "profile"
         written.touch()
         os.utime(written, ns=(boundary + 1, boundary + 1))
-        guard.check(marker, [isolated], [real, base / "missing"])
-        check("untouched real profile accepted", True)
+        roots = guard.snapshot([real])
+        check("only allowlisted direct children are profile roots",
+              set(roots) == {str(profile), str(upper)}, repr(roots))
+        try:
+            guard.check(marker, [isolated], [real, base / "missing"])
+        except ValueError as error:
+            check("unrelated *ente*-named symlinks accepted", False, str(error))
+        else:
+            check("unrelated *ente*-named symlinks accepted", True)
+        os.utime(content, ns=(boundary + 1, boundary + 1))
+        os.utime(performance / "state.json", ns=(boundary + 1, boundary + 1))
+        os.utime(nested / "state.json", ns=(boundary + 1, boundary + 1))
+        try:
+            guard.check(marker, [isolated], [real, base / "missing"])
+        except ValueError as error:
+            check("unrelated changes during the run accepted", False, str(error))
+        else:
+            check("unrelated changes during the run accepted", True)
         parent_time = profile.stat().st_mtime_ns
         os.utime(state, ns=(boundary + 1, boundary + 1))
         try:
             guard.check(marker, [isolated], [real])
-        except ValueError:
-            check("modified descendant rejected with unchanged parent", profile.stat().st_mtime_ns == parent_time)
+        except ValueError as error:
+            check("modified descendant rejected with unchanged parent",
+                  "changed during the run" in str(error) and profile.stat().st_mtime_ns == parent_time)
         else:
             check("modified descendant rejected", False)
+        os.utime(state, ns=(boundary - 1, boundary - 1))
+        try:
+            guard.check(marker, [isolated], [real], [str(profile), str(upper)])
+        except ValueError as error:
+            check("untouched roots accepted before new-root case", False, str(error))
+        else:
+            check("untouched roots accepted before new-root case", True)
+        new_root = real / "ente-desktop"
+        new_root.mkdir()
+        os.utime(new_root, ns=(boundary + 1, boundary + 1))
+        try:
+            guard.check(marker, [isolated], [real], [str(profile), str(upper)])
+        except ValueError as error:
+            check("new allowlisted root during the run rejected", "changed during the run" in str(error))
+        else:
+            check("new allowlisted root during the run rejected", False)
+        shutil.rmtree(new_root)
         # Inject denied nested metadata even under DAC override. Directory
         # enumeration can succeed while strict child metadata still fails.
-        os.utime(state, ns=(boundary - 1, boundary - 1))
-        blocked = real / "blocked"
-        (blocked / "nested" / "ente").mkdir(parents=True)
-        (blocked / "nested" / "ente" / "state.json").write_text("old")
+        blocked = profile / "blocked"
+        (blocked / "nested").mkdir(parents=True)
+        (blocked / "nested" / "state.json").write_text("old")
         original_lstat = Path.lstat
         def denied_nested(path, *args, **kwargs):
             if path == blocked / "nested":

@@ -229,7 +229,10 @@ line in the same PR that fixes it: the list only grows from real escapes.
 60. **Profile guards cover the whole run.** Inspect descendants of matching profile
     roots after scope teardown; incomplete traversal fails instead of proving
     untouched state; metadata predicates must not hide traversal errors.
-    Environment redirection is separation, not confinement. *(#53)*
+    Identify a root by an exact allowlisted app data-directory name as a direct
+    child of the base, never by substring: `ente-wt-gc.timer` or `Center.qml`
+    must not reject a row. Environment redirection is separation, not
+    confinement. *(#53)*
 
 61. **A final walk cannot see deleted roots.** Snapshot matching profile roots
     before launch; reject their removal or rename after teardown, while accepting

@@ -1,6 +1,6 @@
 use super::*;
 use crate::CredentialStorage;
-use crate::session::test_vault_with_session;
+use crate::session::{Fault, FenceReason, test_vault_with_session};
 use crate::tests::replica_with_file;
 use anyhow::Context;
 use ente_core::{
@@ -310,6 +310,185 @@ async fn resume_reports_storage_after_sign_in() -> Result<()> {
         drained[1],
         Event::SessionStorage(CredentialStorage::PlaintextFile)
     ));
+    Ok(())
+}
+
+/// A runner whose vault carries `reason`'s fence and whose next cleanup fails.
+fn fenced_runner(dir: &std::path::Path, reason: FenceReason) -> Result<Runner> {
+    let config = Config {
+        endpoint: ORIGIN.into(),
+        data_dir: dir.join("data"),
+        cache_dir: dir.join("cache"),
+        thumbnail_cache_bytes: 1 << 20,
+        plaintext_session_fallback: true,
+    };
+    crate::session::private_dir(&config.data_dir)?;
+    crate::session::private_dir(&config.cache_dir)?;
+    let vault = Arc::new(test_vault_with_session(&config.data_dir, ORIGIN, 7)?);
+    vault.mark_signed_out(reason)?;
+    vault.fail_next(Fault::Clear);
+    let events = Events {
+        queue: Arc::new(Mutex::new(VecDeque::new())),
+        waker: Arc::new(|| ()),
+        drained: Arc::new(tokio::sync::Notify::new()),
+    };
+    Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)), 1)
+}
+
+/// CodeRabbit review 6185893793: a failed save's fence must not make an ordinary login
+/// retry depend on finishing the previous cleanup. The fence still blocks resume, and the
+/// login's own save repeats the cleanup before writing credentials.
+#[tokio::test(flavor = "current_thread")]
+async fn restart_with_pending_save_cleanup_presents_sign_in_and_refuses_to_resume() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = fenced_runner(dir.path(), FenceReason::UnconfirmedSave)?;
+    tokio::time::timeout(Duration::from_secs(5), runner.resume())
+        .await
+        .expect("resume finished")?;
+    assert_eq!(runner.auth, AuthState::SignedOut, "unfinished cleanup blocked sign-in");
+    assert!(
+        runner.vault.signed_out(),
+        "the fence was removed before cleanup finished"
+    );
+    assert!(runner.vault.load()?.is_none(), "an unconfirmed record resumed");
+    let drained = drain(&runner);
+    assert!(
+        drained.iter().any(|e| matches!(
+            e,
+            Event::Error {
+                operation: Operation::LogoutStorage,
+                ..
+            }
+        )),
+        "cleanup failure was not reported: {drained:?}"
+    );
+    assert!(
+        drained
+            .iter()
+            .any(|e| matches!(e, Event::AuthChanged(AuthState::SignedOut))),
+        "{drained:?}"
+    );
+    // The retry the old `SignOutFailed` state refused is admitted; the vault is untouched
+    // until the login's own save runs its cleanup.
+    let ticket = AuthTicket {
+        generation: 1,
+        attempt: 1,
+    };
+    runner
+        .start_auth(
+            ticket,
+            runner.clock.now() + Duration::from_secs(30),
+            AuthCommand::LoginStart {
+                email: "user@example.com".into(),
+            },
+        )
+        .await;
+    assert_eq!(runner.auth, AuthState::Busy, "a new login was refused");
+    runner.teardown().await;
+    Ok(())
+}
+
+/// An explicit logout whose cleanup failed keeps the logout retry; it is not a failed save.
+#[tokio::test(flavor = "current_thread")]
+async fn restart_with_an_unfinished_logout_requires_logout_retry() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = fenced_runner(dir.path(), FenceReason::Logout)?;
+    // `Logout` writes an empty fence, the legacy representation.
+    tokio::time::timeout(Duration::from_secs(5), runner.resume())
+        .await
+        .expect("resume finished")?;
+    assert_eq!(
+        runner.auth,
+        AuthState::SignOutFailed,
+        "unfinished logout admitted a new login"
+    );
+    assert_eq!(runner.vault.fence_reason(), FenceReason::Logout);
+    assert!(runner.vault.signed_out());
+    assert!(runner.vault.load()?.is_none());
+    let (next, effect) = auth::step(&runner.auth, AuthEvent::Start);
+    assert_eq!(next, AuthState::SignOutFailed);
+    assert!(effect.is_none(), "a new login was admitted during an unfinished logout");
+    let (next, effect) = auth::step(&runner.auth, AuthEvent::Logout);
+    assert_eq!(next, AuthState::SignedOut);
+    assert!(effect.is_some(), "the logout retry was not offered");
+    Ok(())
+}
+
+/// If an unconfirmed save's fence is present and the user logs out, the fence becomes a
+/// logout fence so the next start retries the logout, not a login.
+#[tokio::test(flavor = "current_thread")]
+async fn logout_rewrites_an_unconfirmed_save_fence_as_logout() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = signed_in_runner(dir.path())?;
+    runner.vault.mark_signed_out(FenceReason::UnconfirmedSave)?;
+    tokio::time::timeout(Duration::from_secs(5), runner.sign_out(None))
+        .await
+        .expect("sign-out finished");
+    assert_eq!(runner.vault.fence_reason(), FenceReason::Logout);
+    Ok(())
+}
+
+/// CodeRabbit 6190235109: the durable fence removal does parent fsync work; it must run on
+/// the blocking pool, not the async runtime thread.
+#[tokio::test(flavor = "current_thread")]
+async fn resume_removes_the_fence_on_a_blocking_thread() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config {
+        endpoint: ORIGIN.into(),
+        data_dir: dir.path().join("data"),
+        cache_dir: dir.path().join("cache"),
+        thumbnail_cache_bytes: 1 << 20,
+        plaintext_session_fallback: true,
+    };
+    crate::session::private_dir(&config.data_dir)?;
+    crate::session::private_dir(&config.cache_dir)?;
+    let vault = Arc::new(Vault::with_entry(
+        Some(keyring::Entry::new_with_credential(Box::new(
+            keyring::mock::MockCredential::default(),
+        ))),
+        &config.data_dir,
+        ORIGIN,
+        true,
+    ));
+    vault.mark_signed_out(FenceReason::UnconfirmedSave)?;
+    let events = Events {
+        queue: Arc::new(Mutex::new(VecDeque::new())),
+        waker: Arc::new(|| ()),
+        drained: Arc::new(tokio::sync::Notify::new()),
+    };
+    let mut runner = Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)), 1)?;
+    let runtime_thread = std::thread::current().id();
+    runner.vault.clear_fence_threads();
+    tokio::time::timeout(Duration::from_secs(5), runner.resume())
+        .await
+        .expect("resume finished")?;
+    assert!(!runner.vault.signed_out(), "the fence was not removed");
+    let threads = runner.vault.fence_read_threads();
+    assert!(!threads.is_empty(), "the fence was not touched");
+    assert!(
+        threads.iter().all(|thread| *thread != runtime_thread),
+        "the fence removal ran on the async runtime thread"
+    );
+    Ok(())
+}
+
+/// CodeRabbit 6189309749: the fence reason is `fs::read`; it must not run on the engine's
+/// async thread. A current-thread runtime makes the test thread the runtime thread.
+#[tokio::test(flavor = "current_thread")]
+async fn resume_reads_the_fence_on_a_blocking_thread() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = fenced_runner(dir.path(), FenceReason::UnconfirmedSave)?;
+    let runtime_thread = std::thread::current().id();
+    runner.vault.clear_fence_threads();
+    tokio::time::timeout(Duration::from_secs(5), runner.resume())
+        .await
+        .expect("resume finished")?;
+    let reads = runner.vault.fence_read_threads();
+    assert!(!reads.is_empty(), "resume did not read the fence reason");
+    assert!(
+        reads.iter().all(|thread| *thread != runtime_thread),
+        "the fence reason was read on the async runtime thread"
+    );
     Ok(())
 }
 

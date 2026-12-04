@@ -18,8 +18,8 @@
 # HOME/XDG_*/XDG_RUNTIME_DIR per run. This separates profiles for cooperating
 # apps; it is not filesystem confinement. Profile separation is
 # asserted per run: live-environ check when readable, plus filesystem
-# proof (profile writes land inside the run dir; the real profile's
-# *ente* paths are untouched since run start). Each app runs
+# proof (profile writes land inside the run dir; the real Ente profile
+# roots are untouched since run start). Each app runs
 # in its own systemd user scope: CPU includes exited children; memory is a
 # live snapshot of the whole scope. Stopping the scope reaps orphans.
 # First window comes from bench/xprobe.py on a persistent X connection;
