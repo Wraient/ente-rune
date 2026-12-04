@@ -259,7 +259,7 @@ runs first. Degrading viewer work while serving everything else needs the sweep
 moved after resume and split per file class, which changes logout and
 multi-profile guarantees; that is new scope, not a review-round fix.
 
-Size budget 1289 vs 1000 (round 5 final; +1248/−41 counted lines): a
+Size budget 1445 vs 1000 (round 5 final; +1390/−55 counted lines): a
 fetch | decode+wake seam exists (about 900 / 400 lines), declined at round 5
 for review cost, the code being reviewed and stable. `guardrails.sh` passes
 with a warning; the number is also stated in the PR body.
@@ -275,6 +275,14 @@ on the deterministic `{generation}-{attempt}-{file_id}.viewer` name behind
 the process-local lease registry. Follow-up:
 [#49](https://github.com/Wraient/ente-rune/issues/49); single-process
 operation is the supported scope until it lands.
+
+## A queued plaintext deletion is reclaimable (#46)
+
+The lease registry separates `live` leases from `pending` deletions: only a live `FetchedFile`
+protects a `.viewer` from the startup sweep, so a deletion queued with (or failing in) the cleanup
+worker cannot leave an orphan that this startup skips. Pinned by
+`startup_sweep_reclaims_a_viewer_with_a_queued_deletion`; counting `pending` as owned fails it.
+The cleanup checkpoint (a flush job) keeps the retention test free of wall-clock polling.
 
 ## A refused engine command returns its ownership (#46)
 
