@@ -25,11 +25,10 @@ fn reserve(mut work: Work) -> (ImageState, Vec<ImageEffect>) {
         generation: work.source.generation,
         attempt: work.source.next_attempt,
     };
-    work.source.next_attempt = work
-        .source
-        .next_attempt
-        .checked_add(1)
-        .expect("image attempt exhausted");
+    work.source.next_attempt = match work.source.next_attempt.checked_add(1) {
+        Some(next) => next,
+        None => panic!("image attempt exhausted"),
+    };
     let effect = ImageEffect::Reserve {
         ticket,
         plan: work.plan,
