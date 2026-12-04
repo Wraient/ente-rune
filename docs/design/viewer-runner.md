@@ -8,8 +8,9 @@ Drain replies before new work; rejected `Engine::send` has admitted nothing.
 queue/waker references so undrained replies cannot retain an ended engine. Progress is coalesced per
 ticket; wake events are coalesced per timer id, so a superseded timer's wake can
 coexist with the armed timer's wake and the adapter must match each wake's
-`timer` id against its armed timer. The existing 32-command transit queue plus
-four undrained-reply admission threshold bounds live-generation terminal traffic.
+`timer` id (and its time against the armed deadline) before acting on it.
+The existing 32-command transit queue plus four-undrained-reply and
+eight-undrained-wake admission thresholds bound live-generation terminal traffic.
 
 The dependency graph is engine -> viewer supervisor -> execution fence / fetch
 backend -> media full lane. The media lane landed first (#42); this independent
@@ -87,9 +88,12 @@ and timer arbitration remain live. Deadlines fence publication, not OS I/O compl
 
 Logout's existing whole-cache wipe is separate from the startup staging sweep.
 On Unix it may unlink an open retired decode input; the open handle remains
-valid. On Windows it can fail while that input is open. The profile then reports
-cleanup failure with its sign-out tombstone retained; retry after worker exit
-(or process restart) completes cleanup. A permanent decode hang can therefore
+valid. On Windows it can fail while that input is open. Sign-out closes the
+viewer but does not await a fetch closure already running on the blocking pool,
+so an in-flight `.viewer` writer can also be open during the wipe. The profile
+then reports cleanup failure with its sign-out tombstone retained; retry after
+worker exit (or the startup sweep after a crash) completes cleanup. A permanent
+decode hang can therefore
 block logout cleanup and subsequent login for that cache profile on Windows.
 This does not block other cache profiles' auth, but their full decoding shares
 the same wedged lane. The lease registry protects same-process engine restarts;

@@ -259,12 +259,13 @@ runs first. Degrading viewer work while serving everything else needs the sweep
 moved after resume and split per file class, which changes logout and
 multi-profile guarantees; that is new scope, not a review-round fix.
 
-Size budget 1086 vs 1000: one cohesive capability (engine fetch/decode/wake
-plus its probes); `guardrails.sh` passes with a warning, and splitting by
-capability would strand the runner without its regression pins.
+Size budget: one cohesive capability (engine fetch/decode/wake plus its
+probes); `guardrails.sh` passes with a warning, and splitting by capability
+would leave a half-wired runner without its regression pins. The final number
+is stated in the PR body.
 
 One-worker fetch-limit doc (local minor): already at
-`viewer-runner.md:132-137` ("One runner-owned fetch permit ... cannot grow
+`viewer-runner.md:137-143` ("One runner-owned fetch permit ... cannot grow
 the blocking queue"), so it left the NOT-done list without a new edit.
 
 Cross-process `.viewer` names: rebutted as fixed-scope, not as impossible.
@@ -274,3 +275,22 @@ on the deterministic `{generation}-{attempt}-{file_id}.viewer` name behind
 the process-local lease registry. Follow-up:
 [#49](https://github.com/Wraient/ente-rune/issues/49); single-process
 operation is the supported scope until it lands.
+
+## The viewer publish point rechecks visibility on the engine thread (#46)
+
+The fetch supervisor rechecks the replica through `FetchBackend::visible`
+immediately before `fence.complete`, with no await between the check and the
+terminal answer, so a hide landing after the blocking fetch returned is still
+refused instead of published. This runs a synchronous indexed `is_visible`
+under the store lock on the engine thread — the same shape as the legacy
+publish paths (`publish_thumbnail` at `lib.rs:702`, `publish_full` at
+`lib.rs:735`), which recheck visibility on the engine thread right before
+queueing their events. A point SELECT on the local replica is microseconds
+against work the engine thread already does there (timeline reads, gate
+accounting); moving it off-thread would reopen the check-to-publish race this
+closes. The blocking worker keeps its own post-stream gate as defense in
+depth. Pinned by `publication_rechecks_visibility_after_backend_returns`
+(the fake verifies the file is visible when its fetch starts, hides it as the
+lease returns, and the publish-point check refuses it → `Permanent`; deleting
+the supervisor call publishes `Fetched`, and a check made only before the
+fetch would also publish it).

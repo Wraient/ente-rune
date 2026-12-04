@@ -75,6 +75,44 @@ struct Harness {
     wake: Arc<Notify>,
     dir: tempfile::TempDir,
 }
+
+/// A backend that returns a prebuilt lease immediately, so the supervisor
+/// reaches its publish-point check on the test's schedule, and that reads
+/// visibility from the shared store instead of bypassing it.
+struct PublishCheckFetch {
+    file: FetchedFile,
+    store: Arc<Mutex<ente_store::Store>>,
+}
+impl FetchBackend for Arc<PublishCheckFetch> {
+    fn fetch(&self, _: Arc<Fence>, _: watch::Sender<FetchProgress>) -> FetchFuture {
+        let file = self.file.clone();
+        let store = self.store.clone();
+        Box::pin(async move {
+            // The file is visible when the fetch starts; hide it only as the
+            // lease returns, so a pre-fetch check still sees it and only the
+            // publish-point recheck can refuse it.
+            assert!(lock(&store).is_visible(9).unwrap());
+            lock(&store)
+                .apply_files(
+                    1,
+                    &[ente_store::FileChange {
+                        id: 9,
+                        file: None,
+                        remote_json: "{}".into(),
+                    }],
+                    &[],
+                    2,
+                )
+                .unwrap();
+            Ok(file)
+        })
+    }
+    fn visible(&self, file_id: i64) -> Result<bool, ViewerFailure> {
+        lock(&self.store)
+            .is_visible(file_id)
+            .map_err(|_| ViewerFailure::Transient)
+    }
+}
 impl Harness {
     fn new() -> Self {
         let wake = Arc::new(Notify::new());
@@ -365,26 +403,6 @@ async fn running_decode_timeout_stays_wedged_until_worker_drops_then_recovers() 
 }
 
 #[tokio::test]
-async fn close_reopen_fences_late_fetch_and_decode_answers() {
-    let mut h = Harness::new();
-    let fake = h.fake(0);
-    h.fetch(1, fake.clone());
-    tokio::time::timeout(Duration::from_secs(10), fake.entered.notified())
-        .await
-        .expect("fetch never entered");
-    h.decode(1);
-    let old = h.reply().await;
-    h.command(ViewerCommand::Close);
-    assert!(old.take().is_none());
-    fake.release.notify_one();
-    h.decode(2);
-    let reply = h.reply().await;
-    assert_eq!(reply.ticket().attempt, 2);
-    assert!(matches!(reply.take(), Some(ViewerAnswer::Decoded(_))));
-    h.settled().await;
-}
-
-#[tokio::test]
 async fn wake_uses_exact_deadline_replaces_and_cancels_by_id_then_stays_quiet() {
     let mut h = Harness::new();
     h.command(ViewerCommand::WakeAt {
@@ -616,34 +634,6 @@ fn startup_sweep_accepts_cleanup_winning_during_removal() {
 }
 
 #[tokio::test]
-async fn undrained_replies_do_not_retain_the_ended_engine_queue() {
-    let mut h = Harness::new();
-    let queue = Arc::downgrade(&h.runner.events.queue);
-    h.decode(1);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let notified = h.wake.notified();
-            if lock(&h.runner.events.queue)
-                .iter()
-                .any(|e| matches!(e, Event::Viewer(_)))
-            {
-                break;
-            }
-            notified.await;
-        }
-    })
-    .await
-    .unwrap();
-    // Leave the reply undrained, like a consumer ending at window shutdown.
-    h.command(ViewerCommand::Close);
-    drop(h);
-    assert!(
-        queue.upgrade().is_none(),
-        "reply -> fence -> notifier must not own its queue"
-    );
-}
-
-#[tokio::test]
 async fn successful_fetch_flushes_final_progress_before_handoff() {
     let mut h = Harness::new();
     let fake = h.fake(0);
@@ -678,24 +668,6 @@ async fn successful_fetch_flushes_final_progress_before_handoff() {
     );
     let reply = h.reply().await;
     assert!(matches!(reply.take(), Some(ViewerAnswer::Fetched(_))));
-}
-
-#[tokio::test]
-async fn close_after_deadline_before_expiry_poll_enqueues_no_terminal_reply() {
-    let mut h = Harness::new();
-    let fake = h.fake(0);
-    h.fetch(1, fake.clone());
-    tokio::time::timeout(Duration::from_secs(10), fake.entered.notified())
-        .await
-        .unwrap();
-    h.clock.advance();
-    // Current-thread runtime: no supervisor poll between advancing and Close.
-    h.command(ViewerCommand::Close);
-    assert!(
-        !lock(&h.runner.events.queue)
-            .iter()
-            .any(|e| matches!(e, Event::Viewer(_)))
-    );
 }
 
 #[tokio::test]
@@ -770,5 +742,33 @@ async fn admitted_fetch_reports_preparing_before_byte_progress() {
     h.settled().await;
 }
 
+#[tokio::test]
+async fn publication_rechecks_visibility_after_backend_returns() {
+    let mut h = Harness::new();
+    let store = Arc::new(Mutex::new(crate::tests::replica_with_file(9).unwrap()));
+    let path = h.dir.path().join("publish.viewer");
+    std::fs::write(&path, b"fixture").unwrap();
+    let fake = Arc::new(PublishCheckFetch {
+        file: FetchedFile::new(&path).unwrap(),
+        store: store.clone(),
+    });
+    h.runner.execute(
+        ViewerCommand::Fetch {
+            ticket: h.ticket(1),
+            deadline: h.deadline(),
+        },
+        Some(Arc::new(fake)),
+        1,
+    );
+    assert!(matches!(
+        h.reply().await.take(),
+        Some(ViewerAnswer::Failed(ViewerFailure::Permanent))
+    ));
+    h.settled().await;
+}
+
 #[path = "viewer_review_tests.rs"]
 mod review;
+
+#[path = "viewer_close_tests.rs"]
+mod close;

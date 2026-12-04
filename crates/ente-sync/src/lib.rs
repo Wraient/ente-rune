@@ -372,6 +372,18 @@ impl Events {
             message: error.to_string(),
         });
     }
+    /// Drop queued viewer wakes. `Some(id)` retires a superseded (re-armed) or
+    /// cancelled timer's wake; `None` (viewer close) retires them all. A late
+    /// publication for a dropped id stays bounded by per-timer coalescing and
+    /// the send gate, and adapters ignore wakes whose id or time no longer
+    /// matches the armed timer.
+    fn drop_viewer_wakes(&self, timer: Option<u64>) {
+        let mut queue = lock(&self.queue);
+        match timer {
+            Some(id) => queue.retain(|e| !matches!(e, Event::ViewerWake { timer: t, .. } if *t == id)),
+            None => queue.retain(|e| !matches!(e, Event::ViewerWake { .. })),
+        }
+    }
 }
 
 /// A panicking host waker must not abort the engine: the event is already queued,
@@ -492,6 +504,14 @@ impl Engine {
         ) && queue.iter().filter(|e| matches!(e, Event::Viewer(_))).count() >= 4
         {
             anyhow::bail!("drain viewer replies before issuing more work");
+        }
+        // Undrained wakes are terminal and never evicted: without a bound,
+        // firing timers with distinct ids and never draining would grow the
+        // queue without limit. Cancel/Close must still pass to retire timers.
+        if matches!(command, Command::Viewer(viewer::ViewerCommand::WakeAt { .. }))
+            && queue.iter().filter(|e| matches!(e, Event::ViewerWake { .. })).count() >= 8
+        {
+            anyhow::bail!("drain viewer wakes before arming more timers");
         }
         if let Command::CancelThumbnails { generation, .. } = &command {
             // A newer generation still fences immediately even if the command queue is full:

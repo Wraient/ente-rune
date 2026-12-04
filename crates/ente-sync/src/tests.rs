@@ -38,6 +38,61 @@ fn published_wake_keeps_the_armed_timer_wake() {
 }
 
 #[test]
+fn undrained_viewer_wakes_refuse_new_timers() {
+    // Wakes are terminal and never evicted, so arming timers with distinct ids
+    // and never draining would grow the queue without limit. The send gate
+    // stops new arms once 8 wakes are queued; Cancel/Close stay admittable so
+    // timers can always be retired.
+    let events = test_events();
+    let (commands, receiver) = tokio::sync::mpsc::channel(32);
+    let engine = crate::Engine {
+        commands,
+        events: events.clone(),
+        generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        worker_generation: 1,
+        stop: None,
+        thread: None,
+    };
+    let _receiver = receiver;
+    let mut refused_at = None;
+    for id in 0..100u64 {
+        let armed = engine.send(crate::Command::Viewer(crate::viewer::ViewerCommand::WakeAt {
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            timer: id,
+        }));
+        match armed {
+            Ok(()) => events.push(Event::ViewerWake {
+                timer: id,
+                now: tokio::time::Instant::now(),
+            }),
+            Err(error) => {
+                assert!(
+                    error.to_string().contains("drain viewer wakes"),
+                    "unexpected refusal: {error:#}"
+                );
+                refused_at = Some(id);
+                break;
+            }
+        }
+    }
+    assert_eq!(refused_at, Some(8), "wake admission did not trip at 8 queued wakes");
+    assert!(lock(&events.queue).len() <= 8, "wake queue exceeded its bound");
+    // Retirement paths stay open under a full wake queue.
+    assert!(
+        engine
+            .send(crate::Command::Viewer(crate::viewer::ViewerCommand::CancelWake {
+                timer: 0
+            }))
+            .is_ok()
+    );
+    assert!(
+        engine
+            .send(crate::Command::Viewer(crate::viewer::ViewerCommand::Close))
+            .is_ok()
+    );
+}
+
+#[test]
 fn panicking_waker_does_not_abort_event_queue() {
     // A host waker is foreign code: its panic must not abort the engine or demote
     // a saved credential. The event is already queued before the waker runs.
@@ -631,7 +686,7 @@ pub(crate) fn isolated_case(name: &str) -> std::process::Output {
             let _ = child.wait();
             panic!("isolated case {name} exceeded its watchdog");
         }
-        std::thread::yield_now();
+        std::thread::sleep(std::time::Duration::from_millis(10));
     };
     let stdout = std::fs::read(&out_path).unwrap();
     let stderr = std::fs::read(&err_path).unwrap();

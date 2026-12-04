@@ -163,8 +163,11 @@ payloads across saturation instead of re-fetching is the existing #17
 limitation. Queueing behind the permit applies to `FullBusy::Busy` only: when
 a timed-out worker is still running, the lane reports `FullBusy::Wedged` and
 the runner publishes the decoder failure immediately instead of waiting, so
-the adapter must not expect the same wait in both cases. Runner deadline timers
-are separate from the machine's single retry/control `WakeAt` timer.
+the adapter must not expect the same wait in both cases. A supervisor already
+parked in `Busy`, however, still answers its own deadline: expiry publishes
+`Deadline`, not `Decoder(Wedged)`, even if the lane has since become wedged.
+Runner deadline timers are separate from the machine's single retry/control
+`WakeAt` timer.
 
 Cancelling or timing out a non-cancelable decode must not release its permit while
 its buffer is still live: the worker retains ownership until it exits and drops

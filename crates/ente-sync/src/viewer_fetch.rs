@@ -7,7 +7,7 @@ use crate::{
 };
 use ente_core::{
     b64,
-    crypto::{Header, stream::DecryptingWriter},
+    crypto::{Error as CryptoError, Header, stream::DecryptingWriter},
 };
 use ente_store::Store;
 use futures_util::StreamExt;
@@ -20,6 +20,8 @@ use tokio::sync::watch;
 // The codec accepts 128 MiB encoded inputs. One extra MiB accommodates
 // secretstream framing; streaming plaintext never exceeds ciphertext length.
 pub(crate) const MAX_FETCH_BYTES: u64 = ente_media::full::MAX_FULL_BYTES as u64 + 1024 * 1024;
+// Signed download URLs are short JSON; nothing legitimate approaches this.
+pub(crate) const MAX_LOOKUP_BYTES: u64 = 64 * 1024;
 
 pub(crate) async fn fetch(
     session: Arc<Client>,
@@ -63,16 +65,28 @@ pub(crate) async fn fetch(
         .send()
         .await
         .map_err(error)?;
-    if matches!(response.status(), 404 | 410) {
-        return Err(ViewerFailure::Permanent);
+    // Check the status before touching the body, and never buffer an error
+    // body: only the status decides here (gone vs retryable).
+    let status = response.status();
+    if !(200..300).contains(&status) {
+        if matches!(status, 404 | 410) {
+            return Err(ViewerFailure::Permanent);
+        }
+        return Err(ViewerFailure::Transient);
     }
-    let signed: SignedUrl = response
-        .error_for_code()
-        .await
-        .map_err(error)?
-        .json()
-        .await
-        .map_err(error)?;
+    let success = response.error_for_status().map_err(error)?;
+    // Bound the lookup body before parsing: a misbehaving API or proxy must
+    // not grow memory here (the blob download has its own bound below).
+    let mut lookup = Vec::new();
+    let mut lookup_body = std::pin::pin!(success.bytes_stream());
+    while let Some(chunk) = lookup_body.next().await {
+        let chunk = chunk.map_err(error)?;
+        if lookup.len() as u64 + chunk.len() as u64 > MAX_LOOKUP_BYTES {
+            return Err(ViewerFailure::Permanent);
+        }
+        lookup.extend_from_slice(&chunk);
+    }
+    let signed: SignedUrl = serde_json::from_slice(&lookup).map_err(error)?;
     let response = session
         .api
         .http()
@@ -102,11 +116,24 @@ pub(crate) async fn fetch(
         if loaded > limit {
             return Err(ViewerFailure::Permanent);
         }
-        decryptor.write(&chunk).map_err(error)?;
+        // Authenticated bytes that fail here are persistently corrupt: the
+        // peer delivered a complete chunk whose tag does not verify, and no
+        // retry will decrypt it. Transport and filesystem failures below stay
+        // retryable.
+        decryptor.write(&chunk).map_err(|e| match e {
+            CryptoError::StreamPullFailed | CryptoError::StreamTrailingData => ViewerFailure::Permanent,
+            _ => ViewerFailure::Transient,
+        })?;
         progress.send_replace(FetchProgress::Downloading { loaded, total });
     }
     progress.send_replace(FetchProgress::Decrypting);
-    let output = decryptor.finish().map_err(error)?;
+    let output = decryptor.finish().map_err(|e| match e {
+        // A complete blob that fails authentication is persistently corrupt.
+        // Truncation (or a short declared length) may be a transport cut and
+        // stays retryable, as do I/O errors.
+        CryptoError::StreamPullFailed if total == Some(loaded) => ViewerFailure::Permanent,
+        _ => ViewerFailure::Transient,
+    })?;
     output.sync_all().map_err(error)?;
     // Publish-time gate on the blocking worker (never the dispatcher): sync may
     // have hidden or removed the file while this fetch streamed. A rejection

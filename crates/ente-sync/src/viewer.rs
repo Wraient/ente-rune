@@ -47,6 +47,14 @@ pub enum ViewerCommand {
 type FetchFuture = Pin<Box<dyn Future<Output = Result<FetchedFile, ViewerFailure>> + Send>>;
 pub(crate) trait FetchBackend: Send + Sync {
     fn fetch(&self, fence: Arc<Fence>, progress: watch::Sender<FetchProgress>) -> FetchFuture;
+    /// Publish-point replica check. Fakes bypass the store and stay visible;
+    /// the real backend re-reads the replica so a file hidden after the
+    /// blocking fetch returned is rejected instead of published. Store errors
+    /// stay retryable. Runs on the engine thread like the legacy publish
+    /// paths, with no await between the check and publication.
+    fn visible(&self, _file_id: i64) -> Result<bool, ViewerFailure> {
+        Ok(true)
+    }
 }
 struct Backend {
     session: Arc<Client>,
@@ -57,6 +65,11 @@ struct Backend {
     limit: u64,
 }
 impl FetchBackend for Backend {
+    fn visible(&self, file_id: i64) -> Result<bool, ViewerFailure> {
+        lock(&self.store)
+            .is_visible(file_id)
+            .map_err(|_| ViewerFailure::Transient)
+    }
     fn fetch(&self, fence: Arc<Fence>, progress: watch::Sender<FetchProgress>) -> FetchFuture {
         let (session, store, cache, owner) = (
             self.session.clone(),
@@ -428,6 +441,9 @@ impl ViewerRunner {
                 }
             }
             ViewerCommand::WakeAt { deadline, timer } => {
+                // A queued wake for this id belongs to a superseded arm; the new
+                // arm owns the id from here on.
+                self.events.drop_viewer_wakes(Some(timer));
                 self.timer_event(TimerEvent::Arm { timer, deadline });
                 let (state, clock, events) = (self.timer.clone(), self.clock.clone(), self.events.clone());
                 self.timer_task = Some(tokio::spawn(async move {
@@ -444,7 +460,10 @@ impl ViewerRunner {
                     }
                 }));
             }
-            ViewerCommand::CancelWake { timer } => self.timer_event(TimerEvent::Cancel(timer)),
+            ViewerCommand::CancelWake { timer } => {
+                self.events.drop_viewer_wakes(Some(timer));
+                self.timer_event(TimerEvent::Cancel(timer));
+            }
             ViewerCommand::Close => self.close(),
         }
     }
@@ -474,6 +493,7 @@ impl ViewerRunner {
             job.retire();
         }
         self.retire_decode();
+        self.events.drop_viewer_wakes(None);
         self.timer_event(TimerEvent::Close);
     }
 }
@@ -522,10 +542,21 @@ async fn fetch(fence: Arc<Fence>, backend: Option<Arc<dyn FetchBackend>>, clock:
                     let progress = *changed.borrow_and_update();
                     events.push(Event::ViewerProgress { ticket: fence.ticket, progress });
                 }
-                // The replica recheck for a file hidden mid-download already ran
-                // on the bounded blocking worker inside the fetch above, so this
-                // dispatcher only arbitrates the terminal outcome, never I/O.
-                fence.complete(match result { Ok(Ok(file)) => ViewerAnswer::Fetched(file), Ok(Err(error)) => ViewerAnswer::Failed(error), Err(_) => ViewerAnswer::Failed(ViewerFailure::Transient) });
+                // Publish-point recheck on the engine thread, mirroring the
+                // legacy thumbnail/full publish paths: sync hid or removed the
+                // file after the blocking fetch returned. The guard drops
+                // inside `visible`; no await separates the check from the
+                // completion below, so no replica update can interleave.
+                let answer = match result {
+                    Ok(Ok(file)) => match backend.visible(fence.ticket.file_id) {
+                        Ok(true) => ViewerAnswer::Fetched(file),
+                        Ok(false) => ViewerAnswer::Failed(ViewerFailure::Permanent),
+                        Err(error) => ViewerAnswer::Failed(error),
+                    },
+                    Ok(Err(error)) => ViewerAnswer::Failed(error),
+                    Err(_) => ViewerAnswer::Failed(ViewerFailure::Transient),
+                };
+                fence.complete(answer);
                 // Keep the deadline live while a successful answer awaits handoff.
                 tokio::select! { _ = fence.cancelled.notified() => {}, () = &mut deadline => fence.expire() }
                 return;

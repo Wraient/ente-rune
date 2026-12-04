@@ -314,6 +314,82 @@ async fn early_clock_expiry_keeps_decode_armed() {
     h.settled().await;
 }
 
+#[tokio::test]
+async fn early_clock_advance_expires_blocked_fetch() {
+    let mut h = Harness::new();
+    let early = Arc::new(EarlyClock {
+        clock: h.clock.clone(),
+        calls: AtomicUsize::new(0),
+        waiting: Notify::new(),
+    });
+    h.runner.clock = early.clone();
+    let fake = h.fake(0);
+    h.fetch(1, fake.clone());
+    tokio::time::timeout(Duration::from_secs(10), fake.entered.notified())
+        .await
+        .expect("fetch never entered");
+    // The supervisor re-armed after the early wake; keep the backend blocked.
+    tokio::time::timeout(Duration::from_secs(10), early.waiting.notified())
+        .await
+        .expect("fetch did not re-arm its deadline wait");
+    h.clock.advance();
+    assert!(matches!(
+        h.reply().await.take(),
+        Some(ViewerAnswer::Failed(ViewerFailure::Deadline))
+    ));
+    drop(fake);
+    h.settled().await;
+}
+
+#[tokio::test]
+async fn early_clock_advance_expires_blocked_decode() {
+    let mut h = Harness::new();
+    let early = Arc::new(EarlyClock {
+        clock: h.clock.clone(),
+        calls: AtomicUsize::new(0),
+        waiting: Notify::new(),
+    });
+    h.runner.clock = early.clone();
+    let (release, blocked) = mpsc::sync_channel(0);
+    let (entered, mut during) = tokio::sync::mpsc::unbounded_channel();
+    let a = h.runner.available().clone();
+    h.install_lane(Arc::new(
+        FullDecodeLane::with_decoder(Arc::new(move || a.notify_waiters()), move |_, _| {
+            entered.send(()).unwrap();
+            blocked.recv().unwrap();
+            Ok(Rgba {
+                width: 1,
+                height: 1,
+                pixels: vec![0; 4],
+            })
+        })
+        .unwrap(),
+    ));
+    h.decode(1);
+    tokio::time::timeout(Duration::from_secs(10), during.recv())
+        .await
+        .expect("decoder never blocked")
+        .unwrap();
+    // The supervisor re-armed after the early wake; keep the decoder blocked.
+    tokio::time::timeout(Duration::from_secs(10), early.waiting.notified())
+        .await
+        .expect("decode did not re-arm its deadline wait");
+    h.clock.advance();
+    assert!(matches!(
+        h.reply().await.take(),
+        Some(ViewerAnswer::Failed(ViewerFailure::Deadline))
+    ));
+    let notification = h.runner.available().clone();
+    let notified = notification.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), notified)
+        .await
+        .expect("decoder never released capacity");
+    assert_eq!(h.runner.lane().state(), LaneState::Ready);
+}
+
 // Run global ownership probes alone: unrelated unit fixtures initialize the same static.
 #[test]
 fn process_decode_lane_survives_engine_replacement() {
