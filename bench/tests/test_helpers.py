@@ -90,7 +90,10 @@ def total_of(output):
 
 
 # A parent with a sleeper and an unreaped quick exiter (zombie at
-# snapshot time). Signals readiness on argv[1].
+# snapshot time). The parent waits for the child's exit without reaping
+# it (waitid WEXITED|WNOWAIT leaves the zombie in place), records the
+# zombie's pid, and only then signals readiness — so the snapshot below
+# provably exercises zombie handling, not a lucky race.
 TREE_A = (
     "import os, time, sys\n"
     "info = open(sys.argv[1], 'w')\n"
@@ -101,6 +104,8 @@ TREE_A = (
     "r2 = os.fork()\n"
     "if r2 == 0:\n"
     "    os._exit(0)\n"
+    "os.waitid(os.P_PID, r2, os.WEXITED | os.WNOWAIT)\n"
+    "info.write(f'zombie={r2}\\n')\n"
     "info.write('ready=yes\\n')\n"
     "info.close()\n"
     "time.sleep(30)\n"
@@ -144,11 +149,23 @@ def main():
         try:
             check("tree-A ready checkpoint", wait_for(info_a, "ready=yes"),
                   "fixture never signaled startup")
+            got = {}
+            try:
+                with open(info_a) as f:
+                    for line in f:
+                        k, _, v = line.strip().partition("=")
+                        got[k] = v
+            except OSError:
+                pass
+            check("tree-A zombie pid recorded", got.get("zombie", "").isdigit(), repr(got))
             p = run(PROCTREE, str(a.pid))
             check("proctree exit 0 with a zombie present", p.returncode == 0, p.stderr[-300:])
             t = total_of(p.stdout)
             check("proctree TOTAL line", t is not None, p.stdout[-300:])
             check("proctree counts zombie as a process", t["procs"] >= 3, f"procs={t['procs']}")
+            check("snapshot contains the zombie itself as 0 0",
+                  any(ln.split()[:3] == [got["zombie"], "0", "0"] for ln in p.stdout.splitlines()),
+                  p.stdout[-500:])
             check("proctree RSS numeric and nonzero", t["rss"] not in ("NA", "0"), f"rss={t['rss']}")
             check("no NA fields in a healthy tree", "NA" not in p.stdout, p.stdout[-300:])
         finally:

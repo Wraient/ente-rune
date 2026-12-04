@@ -390,6 +390,11 @@ measure() {
     sleep "$REM"
     END_NS=$(date +%s%N)
     ELAPSED_S=$(awk "BEGIN {printf \"%.1f\", ($END_NS - $START_NS) / 1000000000}")
+    # The CPU interval ends here: read the lifetime counter before any
+    # diagnostic work (screenshot, memory scan), whose own CPU must not
+    # leak into cpu_total_s / cpu_idle_s.
+    UE=$(cpu_usage_usec "$CGPATH")
+    check_uint "cpu-final" "$UE" || return 1
     import -window root "$WORK/shot-$label-$run.png" 2>/dev/null || true
     if ! on_bus systemctl --user is-active "$SCOPE_UNIT" >/dev/null 2>&1; then
         log "run $run $label: app scope exited during the window — rejecting zero sample"
@@ -400,8 +405,6 @@ measure() {
         cleanup_processes; return 1
     }
     # CPU comes ONLY from the scope's cpu.stat lifetime counter.
-    UE=$(cpu_usage_usec "$CGPATH")
-    check_uint "cpu-final" "$UE" || return 1
     MEMCG_BYTES=$(cat "/sys/fs/cgroup/$CGPATH/memory.current" 2>/dev/null || true)
     check_uint "memory.current" "$MEMCG_BYTES" || return 1
     MEMCG_KIB=$(awk "BEGIN {printf \"%d\", $MEMCG_BYTES / 1024}")
