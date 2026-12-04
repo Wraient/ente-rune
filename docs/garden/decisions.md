@@ -294,7 +294,9 @@ entries are left to pagination. Undrained removal/restore events are bounded at 
 (32 x 512 KiB payload): alternating removals and restores cannot merge without changing
 their order, so an over-long run collapses to one explicit `Overflowed` marker at its oldest
 position instead of growing the queue; pages keep their relative order and the gallery
-reloads, so nothing is dropped silently.
+reloads, so nothing is dropped silently. Only one undrained `Timeline` answer is kept:
+a newer `LoadTimeline` replaces the queued page in place (the newest request wins), so
+a client submitting many undrained timeline requests cannot grow the protected set.
 
 Paired in-memory SQLite fixture on 2026-12-04, debug test profile, one collection with
 100,000 memberships, archiving it in one stage: before this round 491.6 ms and 99,999

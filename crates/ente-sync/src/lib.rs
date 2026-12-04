@@ -290,6 +290,18 @@ impl Events {
             wake(&self.waker);
             return;
         }
+        // A later LoadTimeline supersedes an undrained answer: only the newest requested page
+        // is owed, so N undrained requests keep one protected Timeline event, not N. The
+        // replacement stays at the older position (order with removals/restores is unchanged)
+        // and the newer request's data is the one delivered.
+        if let Event::Timeline(files) = &mut event
+            && let Some(Event::Timeline(queued)) = queue.iter_mut().rev().find(|e| matches!(e, Event::Timeline(_)))
+        {
+            *queued = std::mem::take(files);
+            drop(queue);
+            wake(&self.waker);
+            return;
+        }
         // Alternating removals and restores cannot merge without changing their order, so an
         // over-long undrained run becomes one explicit overflow marker at its oldest position.
         if let Event::FilesRemoved { generation, .. } | Event::FilesRestored { generation, .. } = &event {

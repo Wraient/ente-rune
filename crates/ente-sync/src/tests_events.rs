@@ -52,6 +52,28 @@ fn undrained_removal_and_restore_run_collapses_to_one_overflow_notice() {
 }
 
 #[test]
+fn repeated_undrained_timeline_requests_keep_one_owed_answer() {
+    let events = test_events();
+    for id in 0..200 {
+        events.push(Event::Timeline(vec![File {
+            id,
+            title: format!("{id}.jpg"),
+            creation_time: id,
+            kind: "image".into(),
+            width: None,
+            height: None,
+            visibility: "visible".into(),
+        }]));
+    }
+    let queue = lock(&events.queue);
+    assert_eq!(queue.len(), 1, "undrained timeline answers must coalesce");
+    let Event::Timeline(files) = &queue[0] else {
+        panic!("expected one owed timeline answer: {queue:?}");
+    };
+    assert_eq!(files.last().map(|file| file.id), Some(199), "the newest request wins");
+}
+
+#[test]
 fn full_event_queue_never_evicts_the_owed_timeline_page() {
     let events = test_events();
     for id in 0..40 {
