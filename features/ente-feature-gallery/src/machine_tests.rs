@@ -1,9 +1,9 @@
+use ente_store::File;
 use ente_sync::Operation;
 
 use super::*;
 use crate::fixture;
 use crate::tiles::TileState;
-
 fn fixture_model(n: usize) -> Model {
     let calendar = fixture::calendar();
     let items = fixture::library(n, &calendar);
