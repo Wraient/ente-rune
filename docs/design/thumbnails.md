@@ -73,9 +73,11 @@ Transitions (`step(model, now, event) -> Vec<Effect>`; `now` is passed in):
     `Decoded Err` to `Failed` instead of holding forever.
   - `Dropped{id,gen,token,reason}`: only `Decoding{gen,token}` → `Deferred{attempt}`, releasing
     its payload and decoded-pixel reservation. A reason is a token-scoped terminal outcome from
-    the executor; the retry is uncharged and a fresh fetch resumes on admission. A stale or
-    superseded token changes no tile. Every `Decoded` or `Dropped` outcome also retries one held
-    payload (capacity is never anonymous).
+    the executor; the retry is uncharged and a fresh fetch resumes on admission. A `Budget` drop
+    also increments the tile's budget-drop count; after `MAX_BUDGET_DROPS` (3) the tile
+    becomes `Failed` instead of refetching forever, and a successful decode resets the count
+    (a re-mounted tile starts at zero). A stale or superseded token changes no tile. Every
+    `Decoded` or `Dropped` outcome also retries one held payload (capacity is never anonymous).
   - Truncated `Overloaded{overflowed:true, watermark}`: listed attempts are charged as below;
     an unlisted current-generation `Requested` attempt defers (`Backoff{attempt}`, no charge)
     only when its token is within the notice's covered range (`token ≤ watermark`); a newer
@@ -178,7 +180,11 @@ limit. Every accepted job the gallery has not cancelled or superseded ends in ex
 token-scoped outcome: `drain`'s `Decoded`, or `take_dropped`'s `Dropped{id, generation, token,
 reason}`. Queued cancellations and undelivered results also report a `Dropped` so a held payload
 can use the freed slot. The matching tile retires on its own token; a stale token changes no tile.
-There is no anonymous freed counter.
+There is no anonymous freed counter. Each accepted job reserves one terminal-outcome slot at
+admission, released only when the consumer takes its `Decoded`/`Dropped` (or a generation bump
+supersedes it); queued + running + undelivered outcomes ≤ capacity, and outcomes are never
+discarded just to admit more work. Repeated submit/cancel cycles therefore stop at `Full`
+instead of growing the dropped list without bound.
 `submit` reports `TooLarge` for a job that can never fit the pool (encoded bytes above the
 per-thumbnail limit or above the pool's whole encoded budget, or a result estimate above the
 result budget), even on an empty queue; that is a permanent per-job rejection, not backpressure.

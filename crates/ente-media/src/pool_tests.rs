@@ -142,6 +142,59 @@ fn running_reservations_count_toward_the_result_budget() {
 }
 
 #[test]
+fn undelivered_dropped_outcomes_hold_admission_capacity_until_taken() {
+    // A submit that is immediately cancelled keeps its terminal-outcome slot until the
+    // consumer takes the `Dropped`; otherwise capacity-1 submit/cancel cycles could grow
+    // `dropped` without bound.
+    let shared = Shared::new(2, MAX_QUEUED_ENCODED_BYTES, MAX_RESULT_BYTES, Arc::new(|| {}));
+    let mut accepted = 0;
+    for id in 0..64i64 {
+        let token = id as u64;
+        if shared.submit(job_tokened(id, 0, token)).is_ok() {
+            accepted += 1;
+            shared.cancel(&[(id, token)]);
+        }
+    }
+    assert_eq!(
+        accepted, 2,
+        "only `capacity` terminal outcomes may be pending; the rest must be refused"
+    );
+    let dropped = shared.take_dropped();
+    assert_eq!(
+        dropped.len(),
+        2,
+        "the pending outcomes are never discarded: {dropped:?}"
+    );
+    assert_eq!(
+        shared.submit(job_tokened(100, 0, 100)),
+        Ok(()),
+        "taking the outcomes releases their admission slots"
+    );
+}
+
+#[test]
+fn undrained_results_hold_admission_capacity_until_drained() {
+    let shared = Shared::new(1, MAX_QUEUED_ENCODED_BYTES, MAX_RESULT_BYTES, Arc::new(|| {}));
+    shared.submit(job(1, 0)).unwrap();
+    let (running, bytes, est) = {
+        let mut inner = shared.lock();
+        Shared::take_next_job(&mut inner).expect("job taken into running")
+    };
+    shared.execute(&running, bytes, est);
+    assert_eq!(
+        shared.submit(job(2, 0)),
+        Err(SubmitError::Full),
+        "an undrained result still occupies the only terminal-outcome slot"
+    );
+    assert_eq!(shared.drain().len(), 1);
+    assert_eq!(
+        shared.submit(job(2, 0)),
+        Ok(()),
+        "draining the result releases its admission slot"
+    );
+}
+
+#[test]
 fn cancel_by_ids_drops_only_listed_queued_work_without_a_generation_bump() {
     // One worker behind a gate so queued jobs stay queued while we cancel.
     let (tx, wakes) = mpsc::channel();

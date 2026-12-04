@@ -12,7 +12,7 @@ pub use crate::tile_events::{TileEffect, TileEvent, TileToken};
 
 #[path = "tile_state.rs"]
 mod state;
-pub use state::{MAX_ATTEMPTS, Tile, TileState};
+pub use state::{MAX_ATTEMPTS, MAX_BUDGET_DROPS, Tile, TileState};
 use state::{MAX_RETAINED_ENCODED_BYTES, backoff_defer, backoff_or_fail, ids_to_drop, pixel_cost};
 
 pub use ente_media::ACTIVE_BYTES;
@@ -641,6 +641,7 @@ impl Tiles {
         self.retained_encoded -= encoded;
         match result {
             Ok(image) => {
+                tile.budget_drops = 0;
                 tile.state = TileState::Ready { bytes };
                 fx.push(TileEffect::Paint {
                     pixels: tile.pixels.clone(),
@@ -747,6 +748,7 @@ impl Tiles {
                     Tile {
                         pixels: Pixels::new(),
                         state,
+                        budget_drops: 0,
                     },
                 );
                 created = true;

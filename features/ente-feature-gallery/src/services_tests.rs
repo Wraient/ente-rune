@@ -5,8 +5,9 @@ use ente_media::{Decoded, DropReason, Dropped, Job, JobSource, ManualDecodePool,
 use rune::Waker;
 
 use super::*;
+use crate::machine::TileState;
 use crate::tile_events::{TileEffect, TileEvent, TileToken};
-use crate::tiles::Tiles;
+use crate::tiles::{MAX_BUDGET_DROPS, Tiles};
 use crate::{Gallery, Screen};
 
 #[test]
@@ -353,4 +354,88 @@ fn a_silently_cancelled_executor_job_reports_its_token() {
         tiles.get(&1).map(|t| &t.state),
         Some(crate::machine::TileState::Ready { .. })
     ));
+}
+
+/// Executor that accepts every job and immediately reports it as a `Budget` drop, never
+/// delivering a decode. Models an executor whose result budget is permanently exhausted for
+/// this item.
+struct AlwaysBudgetDrop {
+    submissions: Arc<AtomicUsize>,
+    dropped: Mutex<Vec<Dropped>>,
+}
+
+impl DecodeExecutor for AlwaysBudgetDrop {
+    fn set_wake(&self, _wake: Wake) {}
+    fn set_generation(&self, _generation: u64) {}
+    fn cancel(&self, _targets: &[(i64, u64)]) {}
+    fn submit(&self, job: Job) -> Result<(), SubmitError> {
+        self.submissions.fetch_add(1, Ordering::SeqCst);
+        self.dropped.lock().unwrap().push(Dropped {
+            id: job.id,
+            generation: job.generation,
+            token: job.token,
+            reason: DropReason::Budget,
+        });
+        Ok(())
+    }
+    fn drain(&self) -> Vec<Decoded> {
+        Vec::new()
+    }
+    fn busy(&self) -> usize {
+        0
+    }
+    fn take_dropped(&self) -> Vec<Dropped> {
+        std::mem::take(&mut *self.dropped.lock().unwrap())
+    }
+}
+
+#[test]
+fn a_persistently_budget_dropping_executor_bounds_refetches_and_fails_the_tile() {
+    let submissions = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&submissions);
+    let mut gallery = Gallery::fixture(1).with_decode_executor(move |_wake| {
+        Ok(AlwaysBudgetDrop {
+            submissions: Arc::clone(&count),
+            dropped: Mutex::new(Vec::new()),
+        })
+    });
+    let waker: Waker = Arc::new(|| {});
+    gallery.start(&waker);
+    gallery.handle(
+        GalleryEvent::Resized {
+            width: 1063.0,
+            scale: 1.0,
+        },
+        None,
+    );
+    gallery.handle(GalleryEvent::VisibleRows(0..3), None);
+    assert_eq!(
+        submissions.load(Ordering::SeqCst),
+        1,
+        "the visible tile starts exactly one decode"
+    );
+
+    let mut rounds = 0;
+    loop {
+        let events = gallery.services.drain();
+        if events.is_empty() {
+            break;
+        }
+        for event in events {
+            gallery.handle(event, None);
+        }
+        rounds += 1;
+        assert!(rounds <= 16, "drop handling did not quiesce after {rounds} rounds");
+    }
+    assert_eq!(
+        submissions.load(Ordering::SeqCst),
+        usize::from(MAX_BUDGET_DROPS),
+        "a persistently under-budget executor must get a bounded number of decodes"
+    );
+    assert!(
+        matches!(gallery.model.tiles.get(&1).map(|t| &t.state), Some(TileState::Failed)),
+        "the tile must end terminal, not retry forever"
+    );
+    assert_eq!(gallery.model.tiles.pending(), 0);
+    assert!(gallery.model.tiles.next_wake().is_none());
 }

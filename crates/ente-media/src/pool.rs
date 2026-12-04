@@ -25,6 +25,11 @@ pub trait DecodeExecutor: Send + Sync {
     /// never paint a re-admitted tile. A newer admission of the same tile mints a new
     /// token, so its decode is never caught by an older admission's cancel.
     fn cancel(&self, targets: &[(i64, u64)]);
+    /// Accepts a job for decoding. Admission reserves one terminal-outcome slot, released only
+    /// when the consumer takes the job's outcome from [`Self::drain`] or [`Self::take_dropped`]
+    /// (or a generation bump supersedes it). Queued, running and undelivered outcomes therefore
+    /// share the executor's capacity, so repeated submit/cancel cannot grow undelivered drops
+    /// without bound.
     fn submit(&self, job: Job) -> Result<(), SubmitError>;
     fn drain(&self) -> Vec<Decoded>;
     fn busy(&self) -> usize;
@@ -141,7 +146,9 @@ pub struct Dropped {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SubmitError {
-    /// The queue holds `capacity` jobs or hits its byte budget; the caller may ask again later.
+    /// The executor already holds `capacity` accepted jobs whose terminal outcomes the
+    /// consumer has not taken (queued, running, or undelivered results/drops), or the job hits
+    /// a byte budget; the caller may ask again later.
     Full,
     /// The job's generation is older than the pool's; it would be dropped anyway.
     Stale,
@@ -171,6 +178,11 @@ pub(super) struct Inner {
     /// Accepted jobs that ended without an answer, keyed by their full identity. The gallery
     /// retires the exact attempt on `Dropped`; a silent drop can no longer strand a tile.
     dropped: Vec<Dropped>,
+    /// Accepted jobs whose terminal outcome the consumer has not taken yet: queued, running,
+    /// or sitting in `results`/`dropped`. Admission refuses past `capacity`, so terminal
+    /// outcomes can never pile up unboundedly; taking one (or a generation superseding it)
+    /// releases its slot. Outcomes are never discarded to enforce the bound.
+    accepted: usize,
     pub(super) closed: bool,
 }
 
@@ -199,6 +211,7 @@ impl Shared {
                 running_ids: std::collections::HashSet::new(),
                 cancelled: std::collections::HashSet::new(),
                 dropped: Vec::new(),
+                accepted: 0,
                 closed: false,
             }),
             work: Condvar::new(),
@@ -229,11 +242,19 @@ impl Shared {
             return;
         }
         inner.generation = generation;
+        let queued_before = inner.queue.len();
+        let results_before = inner.results.len();
         inner.queue.retain(|j| j.generation >= generation);
         inner.queued_bytes = inner.queue.iter().map(|j| j.source.encoded_bytes()).sum();
         inner.queued_result_bytes = inner.queue.iter().map(|j| result_estimate(j.target_px)).sum();
         inner.results.retain(|r| r.generation >= generation);
         inner.result_bytes = inner.results.iter().map(result_bytes).sum();
+        // A generation bump supersedes the old work: release the terminal-outcome slots of the
+        // abandoned jobs. Nothing is delivered for them, mirroring the pre-existing rule that
+        // the gallery itself superseded them; no outcome is discarded just to make room.
+        let superseded = (queued_before - inner.queue.len()) + (results_before - inner.results.len());
+        debug_assert!(inner.accepted >= superseded, "accepted slot accounting underflow");
+        inner.accepted = inner.accepted.saturating_sub(superseded);
         // A bump never resurrects a cancelled attempt: marks for still-running jobs are kept
         // until their completion discards them; dropped queued jobs never run, so their marks
         // go with them and the set stays bounded by in-flight work.
@@ -305,13 +326,14 @@ impl Shared {
             // this job fit. Returning `Full` would strand a caller that holds the payload.
             return Err(SubmitError::TooLarge);
         }
-        if inner.queue.len() >= self.capacity
+        if inner.accepted >= self.capacity
             || inner.queued_bytes + inner.running_bytes + job_bytes > self.max_queued_bytes
             || inner.queued_result_bytes + inner.running_result_bytes + inner.result_bytes + est_result
                 > self.max_result_bytes
         {
             return Err(SubmitError::Full);
         }
+        inner.accepted += 1;
         inner.queued_bytes += job_bytes;
         inner.queued_result_bytes += est_result;
         inner.queue.push_back(job);
@@ -323,9 +345,12 @@ impl Shared {
     pub(super) fn drain(&self) -> Vec<Decoded> {
         let mut inner = self.lock();
         let generation = inner.generation;
+        let taken = inner.results.len();
         inner.result_bytes = 0;
         let mut out = std::mem::take(&mut inner.results);
         out.retain(|r| r.generation >= generation);
+        debug_assert!(inner.accepted >= taken, "accepted slot accounting underflow");
+        inner.accepted = inner.accepted.saturating_sub(taken);
         out
     }
 
@@ -336,7 +361,11 @@ impl Shared {
 
     /// Takes the accepted jobs that ended without a `Decoded` answer.
     pub(super) fn take_dropped(&self) -> Vec<Dropped> {
-        std::mem::take(&mut self.lock().dropped)
+        let mut inner = self.lock();
+        let taken = inner.dropped.len();
+        debug_assert!(inner.accepted >= taken, "accepted slot accounting underflow");
+        inner.accepted = inner.accepted.saturating_sub(taken);
+        std::mem::take(&mut inner.dropped)
     }
 
     pub(super) fn take_next_job(inner: &mut Inner) -> Option<(Job, usize, usize)> {
@@ -352,6 +381,8 @@ impl Shared {
                 inner.running_ids.insert((job.id, job.generation, job.token));
                 return Some((job, bytes, est));
             }
+            // A stale queue entry was superseded before it ran; release its outcome slot.
+            inner.accepted = inner.accepted.saturating_sub(1);
         }
         None
     }

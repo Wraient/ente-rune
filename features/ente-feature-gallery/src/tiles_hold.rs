@@ -103,8 +103,10 @@ impl Tiles {
     /// An accepted decode job ended without an answer. A matching live attempt is retired:
     /// any reason releases its payload and reservation and leaves the tile `Deferred` for an
     /// uncharged re-fetch, so it can never stay `Decoding` after the executor forgot it. A
-    /// stale or superseded token changes no tile. Every dropped outcome frees a decode slot,
-    /// so one held payload is retried afterwards.
+    /// `Budget` drop is bounded: after [`MAX_BUDGET_DROPS`] drops for the same mounted item
+    /// the tile becomes `Failed` instead of refetching forever; a successful decode resets
+    /// the count. A stale or superseded token changes no tile. Every dropped
+    /// outcome frees a decode slot, so one held payload is retried afterwards.
     pub(super) fn dropped(
         &mut self,
         id: i64,
@@ -113,7 +115,6 @@ impl Tiles {
         reason: DropReason,
         fx: &mut Vec<TileEffect>,
     ) {
-        let _ = reason;
         if let Some(tile) = self.entries.get_mut(&id) {
             let retired = match &tile.state {
                 TileState::Decoding {
@@ -134,7 +135,16 @@ impl Tiles {
             if let Some((attempt, bytes, encoded)) = retired {
                 self.reserved -= bytes;
                 self.retained_encoded -= encoded;
-                tile.state = TileState::Deferred { attempt };
+                if reason == DropReason::Budget {
+                    tile.budget_drops = tile.budget_drops.saturating_add(1);
+                    if tile.budget_drops >= MAX_BUDGET_DROPS {
+                        tile.state = TileState::Failed;
+                    } else {
+                        tile.state = TileState::Deferred { attempt };
+                    }
+                } else {
+                    tile.state = TileState::Deferred { attempt };
+                }
             }
         }
         self.retry_held(1, fx);

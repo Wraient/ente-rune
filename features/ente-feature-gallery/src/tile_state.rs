@@ -13,6 +13,11 @@ use rune::Pixels;
 use std::collections::{HashMap, HashSet};
 
 pub const MAX_ATTEMPTS: u8 = 5;
+/// `DropReason::Budget` outcomes allowed for one mounted tile. A budget drop
+/// releases the attempt uncharged and leaves the tile `Deferred`, so without a bound an
+/// executor that persistently drops the same item could drive fetch/decode forever. The count
+/// resets on a successful decode and a re-mounted tile starts at zero.
+pub const MAX_BUDGET_DROPS: u8 = 3;
 pub const BACKOFF_BASE_SECS: f64 = 0.050;
 pub const BACKOFF_CAP_SECS: f64 = 2.0;
 
@@ -84,6 +89,10 @@ impl TileState {
 pub struct Tile {
     pub pixels: Pixels,
     pub state: TileState,
+    /// `DropReason::Budget` outcomes seen for this mounted item since its last successful
+    /// decode. Bounded by [`MAX_BUDGET_DROPS`] so a persistently under-budget executor cannot
+    /// refetch and decode the same tile forever; a new tile starts at zero.
+    pub budget_drops: u8,
 }
 
 pub(super) fn pixel_cost(target_px: u32) -> usize {

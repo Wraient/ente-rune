@@ -196,9 +196,31 @@ or superseded tokens change no tile; each outcome may retry one held payload. `D
 `ManualDecodePool` and the test fakes report queued cancellations and undelivered results too,
 so capacity always follows an outcome. Pinned by
 `a_dropped_current_attempt_releases_bytes_and_recovers`,
-`a_dropped_stale_or_superseded_token_changes_nothing`, and
+`a_dropped_cancelled_or_superseded_token_changes_nothing`, and
 `a_silently_cancelled_executor_job_reports_its_token`; removing the `Dropped` transition makes
 the first test fail.
+
+## Decode admission counts pending terminal outcomes (#55)
+
+CodeRabbit discussion r4804465101: with capacity 1, repeated submit/cancel cycles each appended
+a `Dropped` without draining, so `dropped` grew without bound. `Shared` now tracks `accepted`,
+the jobs whose terminal outcome the consumer has not taken (queued, running, undelivered
+results and drops). `submit` refuses at `capacity`; `drain`/`take_dropped` release one slot
+per taken outcome, and a generation bump releases the slots it supersedes. Outcomes are never
+discarded to make room. Pinned by
+`undelivered_dropped_outcomes_hold_admission_capacity_until_taken` and
+`undrained_results_hold_admission_capacity_until_drained`; counting only `queue.len()` makes
+the first fail.
+
+## Repeated budget drops are bounded per tile (#55)
+
+CodeRabbit review 6194953407: a token-scoped `Budget` drop leaves the tile `Deferred` for an
+uncharged refetch, so an executor that always drops drives an endless fetch/decode loop.
+`Tile::budget_drops` now counts `Budget` outcomes since the last successful decode; at
+`MAX_BUDGET_DROPS` (3) the tile goes `Failed`. The count resets on `Ready` and a re-mounted tile
+starts at zero; other drop reasons still retire the attempt without charging it. Pinned by
+`a_persistently_budget_dropping_executor_bounds_refetches_and_fails_the_tile`; removing the
+bound makes the tile keep refetching instead of quiescing.
 
 ## Product rules
 
