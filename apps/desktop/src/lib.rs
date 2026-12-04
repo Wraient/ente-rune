@@ -21,8 +21,6 @@ mod boot;
 #[cfg(test)]
 mod boot_tests;
 mod chrome;
-#[cfg(test)]
-mod mock_accounts_tests;
 pub mod options;
 mod report;
 mod startup;
@@ -36,7 +34,6 @@ use startup::{auth_esc, fixture_login};
 use std::sync::Arc;
 use std::time::Duration;
 
-use auth_link::ResendTimer;
 use boot::{BootState, EngineBoot, EngineConfig};
 #[cfg(test)]
 use ente_feature_auth::SignedInSession;
@@ -129,9 +126,9 @@ pub struct State {
     boot: BootState,
     engine_boot: EngineBoot,
     engine_config: EngineConfig,
-    resend: ResendTimer,
-    /// Passkey retirements the command queue has not admitted yet; retried every poll.
-    retires: Vec<ente_feature_auth::Attempt>,
+    /// Set by Rune's presented-frame read after a frame is presented; the boot machine
+    /// launches only on this signal, never on a poll alone.
+    painted: Arc<std::sync::atomic::AtomicBool>,
     /// Set by `AppSpec::setup`; the boot worker receives it to wake the window.
     waker: Option<Waker>,
 }
@@ -140,7 +137,14 @@ pub struct State {
 pub type Scene = (&'static str, fn(&mut State));
 
 impl State {
-    fn new(gallery: Gallery, report: Report, midnight: MidnightState, now: Now, engine_config: EngineConfig) -> Self {
+    fn new(
+        gallery: Gallery,
+        report: Report,
+        midnight: MidnightState,
+        now: Now,
+        engine_config: EngineConfig,
+        painted: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         let boot = match engine_config {
             EngineConfig::Fixture => BootState::Fixture,
             EngineConfig::Standard => BootState::Starting,
@@ -157,8 +161,7 @@ impl State {
             boot,
             engine_boot: EngineBoot::default(),
             engine_config,
-            resend: ResendTimer::Idle,
-            retires: Vec::new(),
+            painted,
             waker: None,
         }
     }
@@ -185,11 +188,7 @@ impl State {
             BootState::Resuming(engine) | BootState::Ready(engine) | BootState::Failed(engine) => {
                 let _ = engine.shutdown();
             }
-            BootState::Starting
-            | BootState::FirstFrame
-            | BootState::Launching
-            | BootState::Unavailable
-            | BootState::Fixture => {}
+            BootState::Starting | BootState::Launching | BootState::Unavailable | BootState::Fixture => {}
         }
     }
 }
@@ -204,6 +203,7 @@ impl Default for State {
             MidnightState::Fixed,
             Arc::new(|| jiff::Timestamp::UNIX_EPOCH),
             EngineConfig::Fixture,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
         state.auth = fixture_login();
         state
@@ -421,6 +421,7 @@ mod tests {
                     MidnightState::Fixed,
                     Arc::new(|| jiff::Timestamp::UNIX_EPOCH),
                     EngineConfig::Fixture,
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 );
                 state.auth = LoginView::new(AuthState::SignedIn(SignedInSession {
                     user_id: 7,
@@ -697,7 +698,14 @@ mod tests {
                         day: date(2026, 11, 30),
                     },
                 ];
-                let mut state = State::new(gallery, Report::Off, MidnightState::Unarmed, now, EngineConfig::Fixture);
+                let mut state = State::new(
+                    gallery,
+                    Report::Off,
+                    MidnightState::Unarmed,
+                    now,
+                    EngineConfig::Fixture,
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                );
                 state.auth = LoginView::new(AuthState::SignedIn(SignedInSession {
                     user_id: 7,
                     resumed: true,
