@@ -1,11 +1,12 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use ente_media::{Decoded, Job, JobSource, ManualDecodePool, SubmitError};
+use ente_media::{Decoded, Job, JobSource, ManualDecodePool, Rgba, SubmitError};
 use rune::Waker;
 
 use super::*;
-use crate::tile_events::TileToken;
+use crate::tile_events::{TileEffect, TileEvent, TileToken};
+use crate::tiles::Tiles;
 use crate::{Gallery, Screen};
 
 #[test]
@@ -158,4 +159,133 @@ fn installing_a_factory_after_start_panics() {
         let _ = event;
     }
     services.set_executor_factory(|wake| Ok(ManualDecodePool::new(DECODE_QUEUE, wake)));
+}
+
+#[derive(Default)]
+struct SilentCancelExecutor {
+    accepted: AtomicBool,
+    freed: AtomicUsize,
+}
+
+impl DecodeExecutor for SilentCancelExecutor {
+    fn set_wake(&self, _wake: Wake) {}
+    fn set_generation(&self, _generation: u64) {}
+    fn cancel(&self, targets: &[(i64, u64)]) {
+        for _ in targets {
+            if self.accepted.swap(false, Ordering::SeqCst) {
+                self.freed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+    fn submit(&self, _job: Job) -> Result<(), SubmitError> {
+        if self.accepted.swap(true, Ordering::SeqCst) {
+            Err(SubmitError::Full)
+        } else {
+            Ok(())
+        }
+    }
+    fn drain(&self) -> Vec<Decoded> {
+        Vec::new()
+    }
+    fn busy(&self) -> usize {
+        0
+    }
+    fn take_freed(&self) -> usize {
+        self.freed.swap(0, Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn a_silently_cancelled_executor_job_reports_the_freed_slot() {
+    // The trait has no default `take_freed`: an executor that accepts a job, refuses another,
+    // then silently drops the accepted job must report the slot or the held payload strands.
+    let mut services = Services::new();
+    services.set_executor_factory(|_wake| Ok(SilentCancelExecutor::default()));
+    let waker: Waker = Arc::new(|| {});
+    for event in services.start(Source::Fixture, &waker) {
+        let _ = event;
+    }
+    let job = |id: i64| Job {
+        id,
+        generation: 0,
+        token: id as u64,
+        target_px: 64,
+        source: JobSource::Synthetic { seed: id as u64 },
+    };
+    let (_, events) = services.run(vec![GalleryEffect::Decode(job(1))], 0.0, None);
+    assert!(events.is_empty(), "first submit accepted");
+    let (_, events) = services.run(vec![GalleryEffect::Decode(job(2))], 0.0, None);
+    assert!(
+        matches!(events.as_slice(), [GalleryEvent::DecodeFull { .. }]),
+        "second submit is backpressure: {events:?}"
+    );
+    let (_, events) = services.run(
+        vec![GalleryEffect::CancelDecodes {
+            requests: vec![TileToken { id: 1, token: 1 }],
+        }],
+        0.0,
+        None,
+    );
+    assert!(
+        matches!(events.as_slice(), [GalleryEvent::DecodeCapacity { slots: 1 }]),
+        "a silent cancel must report its slot: {events:?}"
+    );
+    assert!(services.drain().is_empty(), "capacity is taken once");
+
+    // The reported slot is what retries a still-visible held tile and lets it finish.
+    let mut tiles = Tiles::new(Source::Engine);
+    let fx = tiles.step(
+        0.0,
+        TileEvent::Viewport {
+            visible: vec![1],
+            ring: Vec::new(),
+            target_px: 64,
+        },
+    );
+    let token = fx
+        .iter()
+        .find_map(|effect| match effect {
+            TileEffect::RequestThumbnails { requests, .. } => requests.first().map(|r| r.token),
+            _ => None,
+        })
+        .expect("held-tile fixture requests its thumbnail");
+    tiles.step(
+        0.0,
+        TileEvent::ThumbReady {
+            id: 1,
+            generation: 0,
+            token,
+            jpeg: vec![0; 32],
+        },
+    );
+    tiles.step(
+        0.0,
+        TileEvent::DecodeFull {
+            generation: 0,
+            requests: vec![TileToken { id: 1, token }],
+        },
+    );
+    let fx = tiles.step(0.0, TileEvent::DecodeCapacity { slots: 1 });
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, TileEffect::Decode(job) if job.token == token)),
+        "the reported capacity retries the held payload"
+    );
+    tiles.step(
+        0.0,
+        TileEvent::Decoded {
+            id: 1,
+            generation: 0,
+            token,
+            result: Ok(Rgba {
+                width: 64,
+                height: 64,
+                pixels: vec![0; 64 * 64 * 4],
+            }),
+        },
+    );
+    assert!(matches!(
+        tiles.get(&1).map(|t| &t.state),
+        Some(crate::machine::TileState::Ready { .. })
+    ));
 }

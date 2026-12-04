@@ -28,12 +28,12 @@ pub trait DecodeExecutor: Send + Sync {
     fn submit(&self, job: Job) -> Result<(), SubmitError>;
     fn drain(&self) -> Vec<Decoded>;
     fn busy(&self) -> usize;
-    /// Capacity released without a `Decoded` answer since the last call: silent completions
-    /// and cancelled queued work. Executors that always answer every submission may keep the
-    /// default `0`; the gallery still retries one held payload per delivered result.
-    fn take_freed(&self) -> usize {
-        0
-    }
+    /// Every decode slot freed without a delivered `Decoded` answer since the last call:
+    /// jobs cancelled while queued or running, stale-generation completions and results
+    /// dropped over the result budget. There is deliberately no default: a silent drop would
+    /// leave a gallery tile holding its payload and reservation forever (issue #17 review).
+    /// Implementations must count each such slot exactly once.
+    fn take_freed(&self) -> usize;
     /// Executes queued decode work synchronously on the caller's thread when backed by a manual
     /// executor; background pools return `0` without blocking.
     fn drive(&self) -> usize {
