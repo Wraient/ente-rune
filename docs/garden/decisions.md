@@ -5,6 +5,21 @@ evidence on a PR; don't re-raise it as a finding. To challenge one, show new evi
 finding that repeats an entry here is answered with a link to it. Authors add an entry whenever they
 rebut a finding with evidence, so the next push doesn't get the same finding again.
 
+## Parity or better in every user-visible domain (2026-12-05)
+
+Source: owner directive, “we need to support all media that is supported in electron version.
+if anything we can do better than electron in any domain not worse.” Resource savings must never
+cost supported media or features. An intentional difference requires evidence that it is no worse
+for the user; otherwise it is a parity gap tracked as work. A smaller implementation slice is
+allowed, but does not settle a missing feature as an acceptable difference.
+
+The previous full-cap refusal, narrower prefetch and “no user-visible loss” resend rationale are
+withdrawn. [Viewer design](../design/viewer.md) specifies the replacement; the
+[ledger audit](../parity/ledger.md#difference-audit-2026-12-05) records every former `Differs` row.
+Auth deadlines are also gaps until slow-success reconciliation is demonstrated (#61). Existing
+S3 scope deferrals below remain work, not exceptions to this rule; in particular mutual exclusion
+must preserve the user's submit intent (#59).
+
 ## The publish point is the only replica-owner writer (#47)
 
 CodeRabbit review 6166169048 flagged that every login ran a second owner/cache pass and waited for
@@ -79,7 +94,7 @@ Recorded with evidence in [docs/parity/ledger.md](../parity/ledger.md). Current 
 - No custom-server field in S3 (the official app hides it behind a developer dialog); deferred to the
   settings slice.
 - Resend code and code submission are mutually exclusive (the official app allows Verify during a
-  resend); simpler machine, no user-visible loss.
+  resend); backend serialization only; lost submit/navigation intent is a parity gap (#59).
 - Post-recovery key re-encryption deferred.
 
 ## Review scope
