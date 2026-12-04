@@ -562,6 +562,7 @@ impl ScrollLive {
             self.track_rows.set(0);
             self.height.set(viewport_h);
             self.last_version.set(u64::MAX);
+            self.visible_version.set(u64::MAX);
             self.refresh();
             return;
         };
@@ -575,7 +576,8 @@ impl ScrollLive {
             self.refresh();
             return;
         }
-        let changed = version != self.last_version.get() || height_bits != self.last_height_bits.get();
+        let layout_changed = version != self.last_version.get();
+        let height_changed = height_bits != self.last_height_bits.get();
         let (months, total) = build_months(items, layout);
         // At End the viewport contains several tail rows. Normalize every control to
         // the first (possibly partial) tail row, so End is also the track endpoint.
@@ -629,10 +631,15 @@ impl ScrollLive {
         self.height.set(viewport_h);
         self.last_version.set(version);
         self.last_height_bits.set(height_bits);
-        if changed {
-            // The presented range belongs to the previous layout/height; never divide
-            // its row index by the new row count. The viewport's next report re-stamps it.
+        if layout_changed {
+            // The presented range belongs to the previous row set; never divide its row
+            // index by the new row count. The viewport's next report re-stamps it. A
+            // height-only change keeps the same rows, so the stamp stays valid: Rune
+            // reports rows only when the range changes, and the focused pill must not go
+            // blank on a resize that leaves the range unchanged.
             self.visible_version.set(u64::MAX);
+        }
+        if layout_changed || height_changed {
             // Timeline or height changed: the hovered point no longer maps to the same month.
             self.clear_hover();
         }
@@ -786,12 +793,4 @@ impl ScrollLive {
     pub(crate) fn seek_percent(&self) -> f64 {
         f64::from(self.seek_frac.get())
     }
-}
-
-/// Where the thumb's centre sits for `offset` of `max` in a list `height` tall: the
-/// fallback used before the first presented-row range is available. Once mounted,
-/// every input phase uses the same row-space mapping.
-pub(crate) fn thumb_centre(offset: f32, max: f32, height: f32) -> f32 {
-    let fraction = if max > 0.0 { (offset / max).clamp(0.0, 1.0) } else { 0.0 };
-    INSET + fraction * (height - 2.0 * INSET).max(1.0)
 }

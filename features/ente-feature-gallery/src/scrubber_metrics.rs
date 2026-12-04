@@ -38,3 +38,11 @@ pub(crate) const PILL_BORDER: f32 = 0.5;
 pub(crate) const BACK_TO_TOP: f32 = 40.0;
 pub(crate) const BACK_TO_TOP_MARGIN: f32 = 24.0;
 pub(crate) const BACK_TO_TOP_AFTER: f32 = 500.0;
+
+/// Where the thumb's centre sits for `offset` of `max` in a list `height` tall: the
+/// fallback used before the first presented-row range is available. Once mounted,
+/// every input phase uses the same row-space mapping.
+pub(crate) fn thumb_centre(offset: f32, max: f32, height: f32) -> f32 {
+    let fraction = if max > 0.0 { (offset / max).clamp(0.0, 1.0) } else { 0.0 };
+    INSET + fraction * (height - 2.0 * INSET).max(1.0)
+}

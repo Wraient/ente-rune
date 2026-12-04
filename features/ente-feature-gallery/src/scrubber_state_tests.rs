@@ -414,6 +414,59 @@ fn relayout_drops_a_stale_visible_row_and_set_visible_repositions() {
     );
 }
 
+/// A height-only resize keeps the same rows: the presented-row stamp stays valid, so the
+/// focused pill keeps its month instead of going blank until the next scroll.
+#[test]
+fn height_only_resize_keeps_the_focused_pill_and_presented_row() {
+    use crate::layout::Grid;
+    use crate::machine::{Layout, LayoutState};
+    use jiff::civil::date;
+
+    let grid = Grid::for_width(1063.0);
+    let items: Vec<crate::Item> = (0..10)
+        .map(|i| crate::Item {
+            id: 10 - i as i64,
+            day: if i < 5 { date(2026, 11, 20) } else { date(2026, 11, 19) },
+        })
+        .collect();
+    let days: Vec<jiff::civil::Date> = items.iter().map(|i| i.day).collect();
+    let layout = LayoutState::Measured(Layout {
+        width: 1063.0,
+        scale: 1.0,
+        grid,
+        rows: crate::layout::rows(&days, &grid),
+        version: 1,
+        target_px: 200,
+    });
+    let mut at = ScrollPos::default();
+    at.offset = [0.0, 0.0];
+    at.max = [0.0, 9_000.0];
+    at.viewport = [1063.0, 300.0];
+    let live = ScrollLive::default();
+    live.follow(at);
+    live.sync_months(&items, &layout, 300.0);
+    live.set_visible(1..4);
+    live.focus_transition(FocusEvent::Focus);
+    live.refresh();
+    let label = live.pill_label();
+    assert_eq!(label.as_deref(), Some("November 2026"), "focused pill has its month");
+
+    // Same layout version, shorter viewport: the range does not change, so Rune sends no
+    // new report. The start row (1) is still valid; only the track mapping changes.
+    live.sync_months(&items, &layout, 200.0);
+    assert_eq!(
+        live.pill_label(),
+        label,
+        "a height-only resize keeps the focused pill's month"
+    );
+    let centre = live.thumb_y.get()[1] + GRIP.1 + THUMB.1 / 2.0;
+    let expected = INSET + 0.25 * (200.0 - 2.0 * INSET);
+    assert!(
+        (centre - expected).abs() < 0.1,
+        "the thumb re-maps row 1 of the 4-row tail: {centre} vs {expected}"
+    );
+}
+
 /// A 300-pt list viewport can overflow by ~24 pt while End still shows the title row, so the
 /// tail row index is zero. Drag seeks and the no-hover pill must use the clamped offset
 /// fraction there instead of collapsing every Move onto the last row.
