@@ -82,7 +82,7 @@ fn save_path_directory_entries_are_synced_after_rename_and_unlink() -> Result<()
         "the fence write and its removal were not both made durable: {synced:?}"
     );
     // A commit-point removal with no fence is already the wanted state.
-    vault.unmark_signed_out()?;
+    vault.unmark_signed_out(FenceReason::Logout)?;
     assert!(
         take_parent_syncs().is_empty(),
         "NotFound unlink still opened the parent"
@@ -303,7 +303,7 @@ fn unfinished_logout_never_resumes_and_a_new_login_clears_it() -> Result<()> {
     assert!(vault.load()?.is_none(), "surviving credential resumed after logout");
     // Retrying finishes the cleanup; the record goes only when the caller says so.
     vault.clear()?;
-    vault.unmark_signed_out()?;
+    vault.unmark_signed_out(FenceReason::Logout)?;
     assert!(!vault.signed_out());
     assert!(vault.load()?.is_none());
     Ok(())
@@ -317,7 +317,7 @@ fn another_endpoints_cleanup_never_clears_this_endpoints_sign_out_record() -> Re
     a.mark_signed_out(FenceReason::Logout)?;
     assert!(!b.signed_out());
     b.mark_signed_out(FenceReason::Logout)?;
-    b.unmark_signed_out()?;
+    b.unmark_signed_out(FenceReason::Logout)?;
     assert!(a.signed_out(), "endpoint B removed endpoint A's record");
     Ok(())
 }

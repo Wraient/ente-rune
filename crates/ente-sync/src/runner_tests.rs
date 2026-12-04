@@ -411,6 +411,25 @@ async fn logout_rewrites_an_unconfirmed_save_fence_as_logout() -> Result<()> {
     Ok(())
 }
 
+/// CodeRabbit 6189309749: the fence reason is `fs::read`; it must not run on the engine's
+/// async thread. A current-thread runtime makes the test thread the runtime thread.
+#[tokio::test(flavor = "current_thread")]
+async fn resume_reads_the_fence_on_a_blocking_thread() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = fenced_runner(dir.path(), FenceReason::UnconfirmedSave)?;
+    let runtime_thread = std::thread::current().id();
+    tokio::time::timeout(Duration::from_secs(5), runner.resume())
+        .await
+        .expect("resume finished")?;
+    let reads = runner.vault.fence_read_threads();
+    assert!(!reads.is_empty(), "resume did not read the fence reason");
+    assert!(
+        reads.iter().all(|thread| *thread != runtime_thread),
+        "the fence reason was read on the async runtime thread"
+    );
+    Ok(())
+}
+
 #[test]
 fn login_reports_storage_after_sign_in_without_network() -> Result<()> {
     // Exercise the actual emitter called by LoginStep::Complete, using a fixture runner.

@@ -14,13 +14,15 @@ unlink is followed by a parent-directory fsync on Unix (`durable_write` /
 `durable_unlink`), so an acknowledged save or fence removal survives a power
 loss; a missing file is success for the unlink. Windows has no directory fsync:
 metadata stays consistent, but an acknowledged rename/unlink is not guaranteed
-durable across power loss; a lost fence fails closed (no resume), and a lost
-unlink can re-block a committed save until the next cleanup. Memory-only saves
-retain the fence. `save` constructs the client before calling `store`, so a
-client-construction error cannot follow this commit point. No credential format,
-keyring service, generation, or epoch migration is needed. Failure also fences
-any previous session for this endpoint; the next successful login clears it.
-Other endpoints are unaffected.
+durable across power loss. A lost fence write can leave the later credential
+durable without a fence, so a restart can resume an unconfirmed save; a lost
+unlink re-blocks a committed save until the next cleanup. The Unix post-unlink
+restore below cannot observe a sync error on Windows because there is no
+directory fsync to fail. Memory-only saves retain the fence. `save` constructs
+the client before calling `store`, so a client-construction error cannot follow
+this commit point. No credential format, keyring service, generation, or epoch
+migration is needed. Failure also fences any previous session for this endpoint;
+the next successful login clears it. Other endpoints are unaffected.
 
 The fence's content is its durable reason. A save writes the fixed marker
 `save` (`FenceReason::UnconfirmedSave`); a logout writes empty content
@@ -28,12 +30,16 @@ The fence's content is its durable reason. A save writes the fixed marker
 `Logout`, the pre-reason format and the fail-safe: a fence that cannot be
 classified keeps the logout retry instead of admitting a login as a failed
 save. A logout started over an unconfirmed save's fence rewrites it as
-`Logout`. `store` on a profile that was already fenced first finishes the file
-half of the old cleanup (`clear_files`: the plaintext fallback and every
-`session-*.tmp` / `signed-out-*.tmp` staging file) before writing a credential,
-and returns before writing if that fails. It deliberately does not retry the
-keyring delete: `set_password` overwrites this endpoint's one entry, and a
-delete failure must not block every login on a fenced profile.
+`Logout`. `store` never downgrades a logout fence: when one exists it keeps
+that reason (and its cleanup requirement) through the save, still runs
+`clear_files`, and removes the fence only after a durable successful save. A
+save on an unfenced profile writes `UnconfirmedSave`. `store` on a profile
+that was already fenced also finishes the file half of the old cleanup
+(`clear_files`: the plaintext fallback and every `session-*.tmp` /
+`signed-out-*.tmp` staging file) before writing a credential, and returns
+before writing if that fails. It deliberately does not retry the keyring
+delete: `set_password` overwrites this endpoint's one entry, and a delete
+failure must not block every login on a fenced profile.
 
 The synchronous storage path adds no async operation, lock, timer or retry.
 External auth inputs and completions still pass through `auth_execution::step`;
@@ -61,12 +67,13 @@ credential and may leave the previous session resumable or already supersede
 it, depending on whether the counter advanced. The final row is the unavoidable
 commit/acknowledgment window, not a returned storage error. A user can see an
 interrupted login and then be signed in on the next start. The fence removal is
-followed by a parent-directory fsync; if the unlink itself succeeds but that
-fsync fails, the save reports an error while the running process already sees
-the fence gone, which is the same acknowledgment window. The OS keyring's own
-persistence is the keyring service's contract. Hardware or storage that violates
-acknowledged fsync durability is outside the contract; no new platform
-durability guarantees are claimed.
+followed by a parent-directory fsync. If the unlink lands but that fsync fails,
+`unmark_signed_out` rewrites the same reason durably before returning the error,
+so a delivered failure still cannot resume; only if that rewrite also fails can
+the fence be gone while the credential is durable, the documented double-fault
+residual. The OS keyring's own persistence is the keyring service's contract.
+Hardware or storage that violates acknowledged fsync durability is outside the
+contract; no new platform durability guarantees are claimed.
 
 A fence found at startup with local cleanup still failing reports its reason:
 `Logout` becomes `SignOutFailed` (the UI retries `Logout`), while

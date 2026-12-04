@@ -72,6 +72,8 @@ pub(crate) enum Fault {
     FenceWrite,
     /// Fail the next commit-point fence removal.
     FenceClear,
+    /// Fail the parent-directory sync after the fence unlink succeeded.
+    FenceSync,
     /// Fail the next removal of the plaintext fallback.
     FallbackRemove,
     /// Fail the next sign-out cleanup as a whole.
@@ -95,9 +97,8 @@ impl FaultQueue {
     }
 }
 
-/// Why a sign-out fence exists. The durable file content distinguishes an explicit logout
-/// from an unconfirmed save; empty or unknown content is a logout fence, the pre-reason
-/// format and the fail-safe reading.
+/// Why a sign-out fence exists. Empty content is a logout fence, the pre-reason format
+/// and the fail-safe reading; the save marker distinguishes an unconfirmed save.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FenceReason {
     /// A user-requested logout whose local cleanup has not finished.
@@ -137,6 +138,9 @@ pub struct Vault {
     origin: String,
     #[cfg(test)]
     faults: FaultQueue,
+    /// Threads that read the fence reason, so a test can pin the blocking-pool read.
+    #[cfg(test)]
+    fence_reads: std::sync::Mutex<Vec<std::thread::ThreadId>>,
 }
 
 fn hex(text: &str) -> String {
@@ -167,6 +171,8 @@ impl Vault {
             origin: origin.into(),
             #[cfg(test)]
             faults: FaultQueue::default(),
+            #[cfg(test)]
+            fence_reads: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -458,9 +464,23 @@ impl Vault {
     /// The fence's durable reason. An unreadable fence is still a fence (`signed_out()`);
     /// it reads as [`FenceReason::Logout`], the fail-safe.
     pub(crate) fn fence_reason(&self) -> FenceReason {
+        #[cfg(test)]
+        self.fence_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(std::thread::current().id());
         fs::read(self.tombstone())
             .map(|bytes| FenceReason::from_bytes(&bytes))
             .unwrap_or(FenceReason::Logout)
+    }
+
+    /// Threads that read the fence reason, oldest first. Test-only.
+    #[cfg(test)]
+    pub(crate) fn fence_read_threads(&self) -> Vec<std::thread::ThreadId> {
+        self.fence_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// False when the OS keyring could not be opened: clearing then cannot confirm that a
@@ -473,13 +493,35 @@ impl Vault {
         self.tombstone().exists()
     }
 
-    /// Removes the fence durably: a lost unlink would resurrect the record it blocks.
-    pub fn unmark_signed_out(&self) -> Result<()> {
+    /// Removes the fence durably; if the unlink lands but its parent fsync fails, restore
+    /// the same reason before returning (a restore failure is the double-fault residual).
+    pub fn unmark_signed_out(&self, reason: FenceReason) -> Result<()> {
         #[cfg(test)]
         if self.faults.fail(Fault::FenceClear) {
             bail!("injected fence-clear failure");
         }
-        durable_unlink(&self.tombstone())
+        match fs::remove_file(self.tombstone()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+        #[cfg(test)]
+        let synced = if self.faults.fail(Fault::FenceSync) {
+            Err(anyhow::anyhow!("injected post-unlink fence sync failure"))
+        } else {
+            sync_parent(&self.tombstone())
+        };
+        #[cfg(not(test))]
+        let synced = sync_parent(&self.tombstone());
+        if let Err(e) = synced {
+            return match self.mark_signed_out(reason) {
+                Ok(()) => Err(e.context("the removed sign-out record could not be made durable; it was restored")),
+                Err(restore) => Err(e.context(format!(
+                    "the removed sign-out record could not be made durable, and restoring it failed: {restore:#}"
+                ))),
+            };
+        }
+        Ok(())
     }
 
     /// Removes the plaintext fallback durably, so a power loss cannot resurrect it beside
@@ -495,24 +537,30 @@ impl Vault {
     fn store(&self, text: &str) -> Result<CredentialStorage> {
         // Native two-backend durability rule; official safe-storage failure handling:
         // web/packages/base/session-storage.ts:70-77 (rev recorded in parity ledger).
-        // Fence before touching either backend. Even if cleanup and rollback both fail,
-        // this durable record already blocks resume.
-        let was_fenced = self.signed_out();
-        self.mark_signed_out(FenceReason::UnconfirmedSave)?;
-        if was_fenced {
+        // Never downgrade a logout fence: its cleanup requirement survives a failed save.
+        let previous = if self.signed_out() {
+            Some(self.fence_reason())
+        } else {
+            None
+        };
+        let reason = match previous {
+            Some(FenceReason::Logout) => FenceReason::Logout,
+            Some(FenceReason::UnconfirmedSave) | None => FenceReason::UnconfirmedSave,
+        };
+        if previous.is_none() {
+            self.mark_signed_out(reason)?;
+        }
+        if previous.is_some() {
             // A pending logout or failed save left files behind; finish the file half
-            // before a new credential exists. The keyring delete is deliberately not
-            // retried: `set_password` overwrites this endpoint's one entry, and a delete
-            // failure must not block every login on a fenced profile.
+            // before a new credential exists. The keyring delete is not retried here.
             self.clear_files()?;
         }
         let storage = self.store_record(text)?;
         if storage != CredentialStorage::MemoryOnly {
-            // Commit point: the durable fence removal is the last fallible operation. A
-            // removal that fails before the unlink leaves the fence in place; if only the
-            // parent fsync fails, the unlink may already be visible (the acknowledged
-            // window in decisions.md). Memory-only saves keep the fence intentionally.
-            self.unmark_signed_out()?;
+            // Commit point: the durable fence removal is the last fallible operation. If
+            // its parent fsync fails after the unlink, `unmark_signed_out` restores the
+            // fence before returning. Memory-only saves keep it intentionally.
+            self.unmark_signed_out(reason)?;
         }
         Ok(storage)
     }
@@ -587,7 +635,7 @@ impl Vault {
             let entry = entry?.file_name();
             let name = entry.to_string_lossy();
             if is_staging_file(&name) {
-                fs::remove_file(dir.join(entry))?;
+                durable_unlink(&dir.join(entry))?;
             }
         }
         Ok(())

@@ -213,8 +213,9 @@ impl Runner {
     /// A durable fence means a logout or save did not finish: finish cleanup, never resume.
     async fn resume(&mut self) -> Result<()> {
         if self.vault.signed_out() {
-            let reason = self.vault.fence_reason();
-            if let Err(e) = self.finish_sign_out().await {
+            let vault = self.vault.clone();
+            let reason = tokio::task::spawn_blocking(move || vault.fence_reason()).await?;
+            if let Err(e) = self.finish_sign_out(reason).await {
                 self.events.error(Operation::LogoutStorage, e);
                 // A failed explicit logout keeps `Logout` retry; an unconfirmed save admits
                 // sign-in, whose save repeats this cleanup before writing (#38).
@@ -730,7 +731,7 @@ impl Runner {
                 self.events.error(Operation::RevokeSession, e);
             }
         }
-        let event = match self.finish_sign_out().await {
+        let event = match self.finish_sign_out(FenceReason::Logout).await {
             Ok(()) => AuthEvent::Logout,
             Err(e) => {
                 self.events.error(Operation::LogoutStorage, e);
@@ -741,9 +742,8 @@ impl Runner {
         self.events.push(Event::AuthChanged(self.auth.clone()));
     }
 
-    /// Clears the replica, cache and credentials, removing the record only once all are
-    /// gone. A start retries anything left; the UI shows `SignOutFailed` and `Logout` retries.
-    async fn finish_sign_out(&self) -> Result<()> {
+    /// Clears the replica, cache and credentials; a start retries anything left (`SignOutFailed`).
+    async fn finish_sign_out(&self, reason: FenceReason) -> Result<()> {
         let mut complete = true;
         if let Err(e) = lock(&self.store).clear() {
             self.events.error(Operation::LogoutReplica, e);
@@ -767,7 +767,7 @@ impl Runner {
         // record keeps blocking its resume until a new login replaces it. That is not a
         // failure: there is nothing more this engine can remove.
         if self.vault.keyring_available()
-            && let Err(e) = self.vault.unmark_signed_out()
+            && let Err(e) = self.vault.unmark_signed_out(reason)
         {
             self.events.error(Operation::Logout, e);
         }

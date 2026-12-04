@@ -729,8 +729,7 @@ async fn resume_retires_inflight_work_before_untagged_signin() -> Result<()> {
     Ok(())
 }
 
-/// Opus review: deleting `AuthEnv::save`'s local wipe left every test green. A fenced
-/// profile with replica rows must not get a credential when that wipe fails.
+/// Opus review: deleting `AuthEnv::save`'s local wipe left every test green; this pins it.
 #[tokio::test]
 async fn failed_local_wipe_before_a_save_writes_no_credential() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -769,6 +768,24 @@ async fn failed_local_wipe_before_a_save_writes_no_credential() -> Result<()> {
         })
         .count();
     assert_eq!(plaintext, 0, "a failed local wipe still wrote a plaintext session");
+    Ok(())
+}
+
+/// CodeRabbit 6189309749: a failed save must not downgrade an explicit logout's fence.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_save_keeps_the_logout_retry() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = fixture(dir.path())?;
+    let (data, origin) = (&runner.config.data_dir, runner.config.endpoint.as_str());
+    let vault = Arc::new(crate::session::test_vault_with_session(data, origin, 7)?);
+    vault.mark_signed_out(FenceReason::Logout)?;
+    vault.fail_next(crate::session::Fault::FallbackRemove);
+    assert!(vault.save(&dummy_account(7)).is_err());
+    assert_eq!(vault.fence_reason(), FenceReason::Logout);
+    vault.fail_next(crate::session::Fault::Clear);
+    runner.vault = vault;
+    tokio::time::timeout(Duration::from_secs(5), runner.resume()).await??;
+    assert_eq!(runner.auth, AuthState::SignOutFailed);
     Ok(())
 }
 
