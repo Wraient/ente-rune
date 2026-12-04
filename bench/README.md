@@ -29,3 +29,34 @@ paired runs of the same build when comparing.
 
 `bench/baseline.json` is committed only when three consecutive runs agree; see the PR that
 added it for the runs.
+
+## Linux app comparison
+
+Run `bench/compare.sh --runs 3 --idle 60 --keep` for official Ente Photos
+Desktop v2.0.0 versus `ente-desktop --profile release-quick`. The AppImage
+is reused from `${XDG_CACHE_HOME:-$HOME/.cache}/ente-bench` after size and
+SHA-512 verification; a missing or invalid cache triggers a download from
+the pinned official release. Requires Xvnc, X11 tools, ImageMagick, Python 3,
+and a working systemd user manager. `build-slot` is used from PATH when
+available; otherwise Cargo runs directly. Each worktree uses its own target.
+
+CPU is exclusively the scope's `cpu.stat`: lifetime CPU includes startup;
+the second metric subtracts the baseline after the first-window observation.
+The idle interval ends 60 seconds after launch, not 60 seconds after mapping.
+Window detection records its own timestamp concurrently with scope discovery.
+Any failed probe/read rejects the row and exits nonzero; unavailable memory
+is unknown (`NA` in diagnostics, `n/a` in reports), never measured zero.
+There are no sample retries or separate cold-cache probes. Window-map time
+uses the host's existing page cache; it is not cold start or first paint.
+
+HOME/XDG redirection provides profile separation for cooperating apps, **not
+filesystem confinement**. After stopping the app's scope, the guard checks
+all descendants of real `*ente*` profile roots under the original config and
+data directories against the run marker. An unreadable directory or incomplete
+inspection fails the row. It also requires writes inside the redirected run
+directories. This observes modifications through shutdown; it does not prevent
+writes or detect changes subsequently restored with original metadata.
+Xvnc has TCP disabled for X11 and RFB, using only a private Unix socket.
+
+Tests: `python3 -I bench/tests/test_helpers.py` (real local cgroup/X11
+fixtures plus synthetic filesystem/error fixtures; no account or service login).

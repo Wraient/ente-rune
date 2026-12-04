@@ -183,6 +183,7 @@ def _one_shot(x11, disp, root):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--timestamp", action="store_true", help="prefix detection with wall-clock nanoseconds")
     ap.add_argument("--wait", type=float, default=0.0)
     ap.add_argument("--interval", type=float, default=0.02)
     args = ap.parse_args()
@@ -213,7 +214,7 @@ def main() -> int:
             if found is None:
                 return 2
             if found:
-                print(found[0])
+                print(f"{time.time_ns()} {found[0]}" if args.timestamp else found[0])
                 return 0
             if time.monotonic() >= deadline:
                 return 1

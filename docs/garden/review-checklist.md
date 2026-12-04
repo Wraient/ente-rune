@@ -225,3 +225,7 @@ line in the same PR that fixes it: the list only grows from real escapes.
     RIFF boundary, and use conservative API-visible bounds when codec details
     are private. Pin decoys, mismatched canvas/frame sizes and upstream rejection
     reasons independently; do not let another error satisfy a guard test. *(#42)*
+
+60. **Profile guards cover the whole run.** Inspect descendants of matching profile
+    roots after scope teardown; incomplete traversal fails instead of proving
+    untouched state. Environment redirection is separation, not confinement. *(#53)*

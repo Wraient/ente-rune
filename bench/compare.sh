@@ -3,8 +3,7 @@
 #   official Ente Photos Desktop v2.0.0 (AppImage) vs this repo's ente-desktop.
 #
 # What it measures, per app, at the unauthenticated first screen on one machine:
-#   start to first window (s, warm page cache; cold is a separate best-effort
-#   probe), RSS/PSS summed over the whole cgroup at the end of a true 60 s
+#   start to first window (s, existing page cache), RSS/PSS summed over the whole cgroup at the end of a true 60 s
 #   window (MiB), cumulative CPU since process start (s, cgroup cpu.stat
 #   lifetime counter, includes startup) AND idle CPU after the first window
 #   (s), on-disk/installer size (MiB). 3 warm runs each; median and range.
@@ -16,8 +15,8 @@
 #
 # Method: a private Xvnc headless display per run (never the user's screen;
 # RFB TCP disabled, X11 TCP disabled, Unix socket only) with isolated
-# HOME/XDG_*/XDG_RUNTIME_DIR per run (the Electron app never touches the
-# real profile; everything it launches is killed afterwards). Isolation is
+# HOME/XDG_*/XDG_RUNTIME_DIR per run. This separates profiles for cooperating
+# apps; it is not filesystem confinement. Profile separation is
 # asserted per run: live-environ check when readable, plus filesystem
 # proof (profile writes land inside the run dir; the real profile's
 # *ente* paths are untouched since run start). Each app runs
@@ -63,7 +62,6 @@ RUNS_TSV="$WORK/runs.tsv"
 : > "$RUNS_TSV"
 XVNC_PID=""
 SCOPE_UNIT=""
-APP_PIDS=""
 SDRUN_PID=""
 XPROBE_PID=""
 # The user bus address before per-run isolation rewrites it; every
@@ -91,8 +89,12 @@ log "machine: $CPU_MODEL | mem_kib=$MEM_KB | kernel=$KERNEL"
 log "workdir: $WORK (owner-only mktemp; removed on success unless --keep)"
 
 cleanup_processes() {
+    local cleanup_rc=0
     if [ -n "$SCOPE_UNIT" ]; then
-        on_bus systemctl --user stop "$SCOPE_UNIT" >/dev/null 2>&1 || true
+        if ! on_bus systemctl --user stop "$SCOPE_UNIT"; then
+            log "failed to stop owned scope $SCOPE_UNIT — rejecting" >&2
+            cleanup_rc=1
+        fi
         SCOPE_UNIT=""
     fi
     if [ -n "$SDRUN_PID" ]; then
@@ -105,24 +107,17 @@ cleanup_processes() {
         wait "$XPROBE_PID" 2>/dev/null || true
         XPROBE_PID=""
     fi
-    if [ -n "$APP_PIDS" ]; then
-        # shellcheck disable=SC2086
-        kill -TERM $APP_PIDS >/dev/null 2>&1 || true
-        sleep 2
-        # shellcheck disable=SC2086
-        kill -KILL $APP_PIDS >/dev/null 2>&1 || true
-        APP_PIDS=""
-    fi
     if [ -n "$XVNC_PID" ]; then
         kill "$XVNC_PID" >/dev/null 2>&1 || true
         wait "$XVNC_PID" 2>/dev/null || true
         XVNC_PID=""
     fi
+    return "$cleanup_rc"
 }
 
 on_exit() {
     rc=$?
-    cleanup_processes
+    cleanup_processes || rc=1
     if [ "$rc" -ne 0 ]; then
         log "FAILED (exit $rc); kept workdir for diagnosis: $WORK"
     elif [ "$KEEP" -eq 1 ]; then
@@ -167,11 +162,15 @@ log "electron: $APP_URL"
 log "electron: size_bytes=$APP_SIZE sha512=$(sha512sum "$APPIMAGE" | awk '{print $1}')"
 
 # --- ente-desktop builds ------------------------------------------------------
-contention() { pgrep -af 'cargo|rustc|cc|ld' || true; uptime; }
+contention() {
+    # Log names only: unrelated process arguments can contain credentials.
+    ps -eo pid,comm | awk '$2 ~ /^(cargo|rustc|cc|ld|gcc|clang|lld|ld.lld)$/ {print}'
+    uptime
+}
 log "contention before build:"; contention
 
-if [ "$(df --output=avail -k ~ | tail -1)" -lt 6291456 ]; then
-    echo "refusing to build: less than 6 GiB free under ~" >&2; exit 1
+if [ "$(df --output=avail -k ~ | tail -1)" -lt 5242880 ]; then
+    echo "refusing to build: less than 5 GiB free under ~" >&2; exit 1
 fi
 
 # build-slot is optional: use it only when present, else plain cargo.
@@ -212,7 +211,7 @@ free_display() {
 # Wait up to 20 min for other agents' compiler builds to finish; always log.
 wait_for_quiet() {
     waited=0
-    while pgrep -f '[c]argo|[r]ustc' >/dev/null; do
+    while pgrep -x 'cargo|rustc' >/dev/null; do
         if [ "$waited" -ge 1200 ]; then
             log "builds still active after 20 min; proceeding WITH contention (recorded below)"
             break
@@ -245,25 +244,8 @@ check_uint() {
     esac
 }
 
-drop_page_cache() {
-    # Best-effort cold start: discard clean file pages we own (no sudo).
-    python3 - "$@" <<'EOF'
-import os, sys
-for f in sys.argv[1:]:
-    try:
-        fd = os.open(f, os.O_RDONLY)
-        try:
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-        finally:
-            os.close(fd)
-        print(f"evicted (best effort): {f}")
-    except OSError as e:
-        print(f"evict failed, cold-cache not measurable for: {f}: {e}")
-EOF
-}
-
 # measure LABEL RUN CMD... — one start + IDLE_S window; appends to $RUNS_TSV:
-# label run cold_s elapsed_s rss_mib pss_mib cpu_total_s cpu_idle_s procs windows memcg_mib
+# label run map_s elapsed_s rss_mib pss_mib cpu_total_s cpu_idle_s procs windows memcg_mib
 measure() {
     label="$1"; run="$2"; shift 2
     wait_for_quiet
@@ -332,7 +314,7 @@ measure() {
     # persistent X connection: START_NS to first-window detection contains
     # no scope-setup waits. Scope discovery and env validation below run in
     # parallel with the probe and never sit on the measured path.
-    python3 "$REPO/bench/xprobe.py" --wait 120 \
+    python3 -I "$REPO/bench/xprobe.py" --timestamp --wait 120 \
         > "$WORK/first-$label-$run.txt" 2>"$WORK/first-$label-$run.err" &
     XPROBE_PID=$!
     CGPATH=""
@@ -373,24 +355,20 @@ measure() {
         fi
         return 1
     fi
-    WINDOW_NS=$(date +%s%N)
-    COLD_S=$(awk "BEGIN {printf \"%.1f\", ($WINDOW_NS - $START_NS) / 1000000000}")
+    WINDOW_NS=${FIRST%% *}
+    FIRST=${FIRST#* }
+    MAP_S=$(awk "BEGIN {printf \"%.1f\", ($WINDOW_NS - $START_NS) / 1000000000}")
     if ! kill -0 "$ROOT_PID" 2>/dev/null; then
         log "run $run $label: app died before its first window settled"
         cleanup_processes; return 1
     fi
-    # Isolation assertion, two paths. The scope was launched with --setenv
+    # Profile separation assertion, two paths. The scope was launched with --setenv
     # HOME/XDG_* pointing inside the run dir (systemd guarantees the
     # child's initial environment), and DBUS_SESSION_BUS_ADDRESS unset.
     # Path 1 (strict, when readable): the live root's own /proc environ
     # must show the run-dir HOME/XDG_CONFIG_HOME and no session bus.
-    # Path 2 (always): filesystem proof. A marker file is touched at
-    # START_NS; afterwards the run HOME must contain files newer than the
-    # marker (the app wrote its profile inside the run dir — e.g.
-    # Electron's .config/ente), and no *ente* path under the REAL
-    # XDG_CONFIG_HOME/XDG_DATA_HOME may be newer than the marker (the real
-    # profile is untouched). Path 2 covers apps like Electron whose
-    # processes wipe /proc/PID/environ (all NULs) or sandbox it away.
+    # Path 2 runs after scope teardown: profile_guard.py inspects every
+    # descendant of real *ente* roots, failing on incomplete inspections.
     APP_ENV="$(tr '\0' '\n' < "/proc/$ROOT_PID/environ" 2>/dev/null | grep -a . || true)"
     if [ -n "$APP_ENV" ]; then
         case "$APP_ENV" in
@@ -403,23 +381,13 @@ measure() {
         esac
         DBUS_LINE="$(printf '%s\n' "$APP_ENV" | grep '^DBUS_SESSION_BUS_ADDRESS=' || true)"
         if [ -n "$DBUS_LINE" ] && [ "$DBUS_LINE" != "DBUS_SESSION_BUS_ADDRESS=" ]; then
-            log "run $run $label: app sees a session bus ($DBUS_LINE)"
+            log "run $run $label: app sees a session bus"
             cleanup_processes; return 1
         fi
         log "run $run $label: isolation via live environ (HOME/XDG inside run dir, no session bus)"
     else
         log "run $run $label: live environ unreadable (app wipes it, e.g. Electron) — using filesystem proof"
     fi
-    if [ -z "$(find "$HOME" "$XDG_RUNTIME_DIR" -newer "$WORK/start-$label-$run.marker" 2>/dev/null | head -n 1)" ]; then
-        log "run $run $label: app wrote nothing inside the run dirs — rejecting"
-        cleanup_processes; return 1
-    fi
-    REAL_LEAK="$(find "$REAL_XDG_CONFIG_HOME" "$REAL_XDG_DATA_HOME" -iname '*ente*' -newer "$WORK/start-$label-$run.marker" 2>/dev/null | head -n 5 || true)"
-    if [ -n "$REAL_LEAK" ]; then
-        log "run $run $label: app touched the REAL profile ($REAL_LEAK) — rejecting"
-        cleanup_processes; return 1
-    fi
-    log "run $run $label: isolation via filesystem proof (profile writes inside run dir, real profile untouched)"
     UW=$(cpu_usage_usec "$CGPATH")
     check_uint "cpu-baseline" "$UW" || return 1
     NOW_NS=$(date +%s%N)
@@ -438,7 +406,7 @@ measure() {
         log "run $run $label: app scope exited during the window — rejecting zero sample"
         cleanup_processes; return 1
     fi
-    SNAP=$(python3 "$REPO/bench/proctree.py" --cgroup "/sys/fs/cgroup/$CGPATH" 2>"$WORK/proctree-$label-$run.err") || {
+    SNAP=$(python3 -I "$REPO/bench/proctree.py" --cgroup "/sys/fs/cgroup/$CGPATH" 2>"$WORK/proctree-$label-$run.err") || {
         log "run $run $label: incomplete memory sample (see $WORK/proctree-$label-$run.err) — rejecting"
         cleanup_processes; return 1
     }
@@ -463,66 +431,24 @@ measure() {
     RSS_MIB=$(awk "BEGIN {printf \"%.1f\", $RSS_KIB / 1024}")
     PSS_MIB=$(awk "BEGIN {printf \"%.1f\", $PSS_KIB / 1024}")
     MEMCG_MIB=$(awk "BEGIN {printf \"%.1f\", $MEMCG_KIB / 1024}")
-    WINDOWS=""
-    WOK=0
-    for _ in 1 2 3; do
-        if WINDOWS=$(python3 "$REPO/bench/xprobe.py" 2>/dev/null); then WOK=1; break; fi
-        sleep 0.5
-    done
-    if [ "$WOK" -ne 1 ]; then
-        log "run $run $label: window probe failed (no successful snapshot) — rejecting, not recording zero windows"
+    if ! WINDOWS=$(python3 -I "$REPO/bench/xprobe.py" 2>"$WORK/windows-$label-$run.err"); then
+        log "run $run $label: window probe failed — rejecting"
         cleanup_processes; return 1
     fi
+    # Stop the scope before inspecting profiles, so shutdown writes are covered.
+    cleanup_processes
+    if ! python3 -I "$REPO/bench/profile_guard.py" "$WORK/start-$label-$run.marker" \
+            "$HOME" "$XDG_RUNTIME_DIR" -- "$REAL_XDG_CONFIG_HOME" "$REAL_XDG_DATA_HOME"; then
+        log "run $run $label: profile guard failed — rejecting the row"
+        return 1
+    fi
     NWINDOWS=$(printf '%s\n' "$WINDOWS" | grep -c . || true)
-    log "run $run $label: cold_s=$COLD_S elapsed_s=$ELAPSED_S rss_mib=$RSS_MIB pss_mib=$PSS_MIB cpu_total_s=$CPU_TOTAL_S cpu_idle_s=$CPU_IDLE_S procs=$PROCS windows=$NWINDOWS memcg_mib=$MEMCG_MIB first='$FIRST'"
+    log "run $run $label: map_s=$MAP_S elapsed_s=$ELAPSED_S rss_mib=$RSS_MIB pss_mib=$PSS_MIB cpu_total_s=$CPU_TOTAL_S cpu_idle_s=$CPU_IDLE_S procs=$PROCS windows=$NWINDOWS memcg_mib=$MEMCG_MIB first='$FIRST'"
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$label" "$run" "$COLD_S" "$ELAPSED_S" "$RSS_MIB" "$PSS_MIB" "$CPU_TOTAL_S" "$CPU_IDLE_S" "$PROCS" "$NWINDOWS" "$MEMCG_MIB" >> "$RUNS_TSV"
+        "$label" "$run" "$MAP_S" "$ELAPSED_S" "$RSS_MIB" "$PSS_MIB" "$CPU_TOTAL_S" "$CPU_IDLE_S" "$PROCS" "$NWINDOWS" "$MEMCG_MIB" >> "$RUNS_TSV"
     log "run $run $label home contents (isolation evidence):"
-    find "$HOME" -maxdepth 3 | head -n 20
-    cleanup_processes
-    rm -rf "$HOME" "$XDG_RUNTIME_DIR"
-    return 0
-}
-
-# cold LABEL CMD... — one best-effort cold start after page-cache eviction.
-cold_probe() {
-    label="$1"; shift
-    wait_for_quiet
-    log "--- cold probe: $label (fadvise-evicted, best effort) ---"
-    drop_page_cache "$@"
-    D=$(free_display)
-    Xvnc ":$D" -geometry 1280x800 -depth 24 -nolisten tcp -rfbport -1 \
-        -rfbunixpath "$WORK/vnc-cold-$label.sock" -SecurityTypes None \
-        > "$WORK/xvnc-cold-$label.log" 2>&1 &
-    XVNC_PID=$!
-    ready=0
-    for _ in $(seq 1 50); do
-        if DISPLAY=":$D" xdpyinfo >/dev/null 2>&1; then ready=1; break; fi
-        sleep 0.2
-    done
-    if [ "$ready" -ne 1 ] || ! kill -0 "$XVNC_PID" 2>/dev/null; then
-        log "cold probe $label: Xvnc not ready; skipping (cold-cache not measured for $label)"
-        cleanup_processes; return 0
-    fi
-    export DISPLAY=":$D"
-    unset WAYLAND_DISPLAY
-    unset DBUS_SESSION_BUS_ADDRESS
-    export HOME="$WORK/home-cold-$label"
-    mkdir -p "$HOME"; chmod 700 "$HOME"
-    export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
-    export XDG_STATE_HOME="$HOME/.local/state" XDG_CACHE_HOME="$HOME/.cache"
-    export XDG_RUNTIME_DIR="$WORK/runtime-cold-$label"; mkdir -p -m 700 "$XDG_RUNTIME_DIR"
-    START_NS=$(date +%s%N)
-    "$@" > "$WORK/app-cold-$label.log" 2>&1 &
-    APP_PIDS="$!"
-    if FIRST=$(python3 "$REPO/bench/xprobe.py" --wait 120); then
-        WINDOW_NS=$(date +%s%N)
-        COLD_S=$(awk "BEGIN {printf \"%.1f\", ($WINDOW_NS - $START_NS) / 1000000000}")
-        log "cold probe $label: cold_s=$COLD_S first='$FIRST' (fadvise-evicted, best effort; deps may still be cached)"
-    else
-        log "cold probe $label: NO WINDOW within 120 s"
-    fi
-    cleanup_processes
+    find "$HOME" -maxdepth 3 > "$WORK/home-$label-$run.txt"
+    head -n 20 "$WORK/home-$label-$run.txt"
     rm -rf "$HOME" "$XDG_RUNTIME_DIR"
     return 0
 }
@@ -537,9 +463,6 @@ summary() {
         }'
 }
 
-cold_probe electron "$APPIMAGE"
-cold_probe rune "$RQ_BIN"
-
 # One attempt per sample: any failure aborts that app's row with a clear
 # message and a non-zero exit. No retries, no partial tables.
 i=1
@@ -549,7 +472,7 @@ while [ "$i" -le "$RUNS" ]; do measure rune "$i" "$RQ_BIN"; i=$((i + 1)); done
 
 log "=== summary (median, range) ==="
 for m in electron rune; do
-    log "[$m] cold_s: $(summary "$m" 3) | elapsed_s: $(summary "$m" 4) | rss_mib: $(summary "$m" 5) | pss_mib: $(summary "$m" 6) | cpu_total_s: $(summary "$m" 7) | cpu_idle_s: $(summary "$m" 8) | procs: $(summary "$m" 9) | windows: $(summary "$m" 10) | memcg_mib: $(summary "$m" 11)"
+    log "[$m] map_s: $(summary "$m" 3) | elapsed_s: $(summary "$m" 4) | rss_mib: $(summary "$m" 5) | pss_mib: $(summary "$m" 6) | cpu_total_s: $(summary "$m" 7) | cpu_idle_s: $(summary "$m" 8) | procs: $(summary "$m" 9) | windows: $(summary "$m" 10) | memcg_mib: $(summary "$m" 11)"
 done
 log "sizes_mib: electron_installer=$(awk "BEGIN {printf \"%.1f\", $APP_SIZE / 1048576}") rune_release_quick=$(awk "BEGIN {printf \"%.1f\", $(stat -c%s "$RQ_BIN") / 1048576}")"
 [ -n "$RELEASE_BIN" ] && log "sizes_mib: rune_release_fatlto=$(awk "BEGIN {printf \"%.1f\", $(stat -c%s "$RELEASE_BIN") / 1048576}")" || true

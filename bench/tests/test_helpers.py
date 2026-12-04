@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROCTREE = os.path.join(REPO, "proctree.py")
@@ -219,6 +220,13 @@ def main():
                 proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 proc.kill()
+            daemon = pids.get("daemon")
+            if daemon:
+                try:
+                    state = Path(f"/proc/{daemon}/stat").read_text().rsplit(")", 1)[1].split()[0]
+                except FileNotFoundError:
+                    state = "gone"
+                check("scope stop retires reparented daemon", state in ("gone", "Z", "X", "x"), state)
             shutil.rmtree(tmp, ignore_errors=True)
 
     # error = unknown, never zero
@@ -227,6 +235,84 @@ def main():
     missing = run(PROCTREE, "99999999")
     check("missing pid skipped, exit 0", missing.returncode == 0, missing.stderr[-200:])
     check("missing pid TOTAL zeros", total_of(missing.stdout)["procs"] == 0, missing.stdout[-200:])
+
+    # Denied memory reads stay unknown, distinct from genuine zero.
+    import importlib.util
+    from unittest.mock import patch
+    spec = importlib.util.spec_from_file_location("memory", PROCTREE)
+    memory = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(memory)
+    with patch("builtins.open", side_effect=PermissionError("fixture denied")):
+        check("denied RSS is unknown", memory.rss_of("1") is None)
+        check("denied PSS is unknown", memory.pss_of("1") is None)
+
+    # Run the real cleanup function with an injected systemctl failure and
+    # real owned sleepers. The remaining cleanup must still signal every child.
+    cleanup = Path(REPO, "compare.sh").read_text().split("cleanup_processes() {", 1)[1].split("\non_exit()", 1)[0]
+    sleepers = [subprocess.Popen(["sleep", "30"]) for _ in range(3)]
+    try:
+        script = "cleanup_processes() {" + cleanup + "\n"
+        script += "on_bus() { return 1; }; log() { printf '%s\\n' \"$*\"; }\n"
+        script += f"SCOPE_UNIT=fixture; SDRUN_PID={sleepers[0].pid}; XPROBE_PID={sleepers[1].pid}; XVNC_PID={sleepers[2].pid}\n"
+        script += "cleanup_processes"
+        stopped = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
+        check("scope-stop failure rejects cleanup", stopped.returncode != 0, stopped.stderr)
+        for child in sleepers:
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                check("scope-stop failure still stops owned helpers", False)
+        check("scope-stop failure still stops owned helpers", True)
+    finally:
+        for child in sleepers:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+
+    # Existing profile file modification must be caught even when its parent
+    # directory timestamp is unchanged. These are synthetic filesystem fixtures.
+    spec = __import__('importlib.util', fromlist=['util']).spec_from_file_location(
+        "guard", os.path.join(REPO, "profile_guard.py"))
+    guard = __import__('importlib.util', fromlist=['util']).module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as directory:
+        base = Path(directory)
+        real = base / "config"
+        profile = real / "ente"
+        profile.mkdir(parents=True)
+        state = profile / "state.json"
+        state.write_text("old")
+        marker = base / "marker"
+        marker.touch()
+        # Future marker makes an untouched fixture deterministic without sleeps.
+        boundary = time.time_ns() + 10_000_000_000
+        os.utime(marker, ns=(boundary, boundary))
+        isolated = base / "isolated"
+        isolated.mkdir()
+        written = isolated / "profile"
+        written.touch()
+        os.utime(written, ns=(boundary + 1, boundary + 1))
+        guard.check(marker, [isolated], [real, base / "missing"])
+        check("untouched real profile accepted", True)
+        parent_time = profile.stat().st_mtime_ns
+        os.utime(state, ns=(boundary + 1, boundary + 1))
+        try:
+            guard.check(marker, [isolated], [real])
+        except ValueError:
+            check("modified descendant rejected with unchanged parent", profile.stat().st_mtime_ns == parent_time)
+        else:
+            check("modified descendant rejected", False)
+        with patch.object(guard.os, "scandir", side_effect=PermissionError("fixture denied")):
+            try:
+                guard.check(marker, [written], [real])
+            except PermissionError:
+                check("incomplete inspection fails closed", True)
+            else:
+                check("incomplete inspection fails closed", False)
+        failed = run(os.path.join(REPO, "profile_guard.py"), str(marker),
+                     str(written), "--", str(state / "not-a-directory"))
+        check("inspection I/O error exits nonzero", failed.returncode != 0, failed.stderr)
 
     # XErrorEvent layout matches native Xlib: type@0 display@8
     # resourceid@16 serial@24 error_code@32 request_code@33 minor_code@34.
@@ -257,7 +343,7 @@ def main():
     check("free display found", disp is not None)
     tmp = tempfile.mkdtemp(prefix="bench-test-")
     xvnc = subprocess.Popen(
-        ["Xvnc", f":{disp}", "-geometry", "400x300", "-depth", "24",
+        ["Xvnc", f":{disp}", "-nolisten", "tcp", "-geometry", "400x300", "-depth", "24",
          "-rfbport", "-1", "-rfbunixpath", os.path.join(tmp, "v.sock"),
          "-SecurityTypes", "None"],
         stdout=subprocess.DEVNULL,
@@ -306,6 +392,9 @@ def main():
             check("wait finds the mapped window",
                   waited.returncode == 0 and "bench-fixture-window" in waited.stdout,
                   repr(waited.stdout))
+            stamped = run(XPROBE, "--timestamp", "--wait", "5", display=f":{disp}")
+            stamp, _, window = stamped.stdout.partition(" ")
+            check("probe retains detection timestamp", stamp.isdigit() and "bench-fixture-window" in window)
             check("xid matches", got.stdout.split()[0] == waited.stdout.split()[0],
                   f"{got.stdout!r} vs {waited.stdout!r}")
         finally:
