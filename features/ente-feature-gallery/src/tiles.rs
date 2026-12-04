@@ -270,7 +270,12 @@ impl Tiles {
                 }
                 self.decode_full(generation, &requests);
             }
-            TileEvent::DecodeCapacity { slots } => self.retry_held(slots, &mut fx),
+            TileEvent::Dropped {
+                id,
+                generation,
+                token,
+                reason,
+            } => self.dropped(id, generation, token, reason, &mut fx),
             TileEvent::Clear => {
                 self.clear_all(&mut fx);
                 return fx;
@@ -677,7 +682,7 @@ impl Tiles {
         // Retained in-flight tiles keep state, generation, token and attempt; Absent, Deferred
         // and due Backoff tiles are admitted with a fresh token, and tiles that do not fit
         // stay unadmitted until completions free capacity (issue #18). `DecodeHeld` payloads
-        // are not re-admitted here: only a capacity signal retries them (issue #17).
+        // are not re-admitted here: only a decode outcome retries them (issue #17).
         for &id in &self.window {
             let (attempt, gated) = match self.entries.get(&id).map(|t| &t.state) {
                 None => (0, true),
@@ -780,6 +785,10 @@ mod token_tests;
 #[cfg(test)]
 #[path = "tiles_hold_tests.rs"]
 mod hold_tests;
+
+#[cfg(test)]
+#[path = "tiles_drop_tests.rs"]
+mod drop_tests;
 
 #[cfg(test)]
 #[path = "tiles_overload_tests.rs"]

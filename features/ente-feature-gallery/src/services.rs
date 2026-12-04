@@ -126,10 +126,12 @@ impl Services {
         }
         if let ExecutorSlot::Started(pool) = &self.executor {
             out.extend(pool.drain().into_iter().map(GalleryEvent::Decoded));
-            let freed = pool.take_freed();
-            if freed > 0 {
-                out.push(GalleryEvent::DecodeCapacity { slots: freed });
-            }
+            out.extend(pool.take_dropped().into_iter().map(|dropped| GalleryEvent::Dropped {
+                id: dropped.id,
+                generation: dropped.generation,
+                token: dropped.token,
+                reason: dropped.reason,
+            }));
         }
         out
     }
@@ -190,12 +192,14 @@ impl Services {
                     if let ExecutorSlot::Started(pool) = &self.executor {
                         let targets: Vec<(i64, u64)> = requests.iter().map(|r| (r.id, r.token)).collect();
                         pool.cancel(&targets);
-                        // A cancelled queued job releases its slot with no answer to deliver;
-                        // give it to a payload held after `Full` (issue #17).
-                        let freed = pool.take_freed();
-                        if freed > 0 {
-                            events.push(GalleryEvent::DecodeCapacity { slots: freed });
-                        }
+                        // Cancelled queued jobs and undelivered results are token-scoped
+                        // outcomes; deliver them now so a held payload can use the slot.
+                        events.extend(pool.take_dropped().into_iter().map(|dropped| GalleryEvent::Dropped {
+                            id: dropped.id,
+                            generation: dropped.generation,
+                            token: dropped.token,
+                            reason: dropped.reason,
+                        }));
                     }
                 }
                 GalleryEffect::Decode(job) => {

@@ -33,7 +33,7 @@ pub enum TileState {
     },
     /// Fetched payload kept while the decode pool is full (issue #17). Holds the same
     /// generation, token and attempt as the fetch that produced it, so a later decode
-    /// answers exactly this attempt; capacity events retry it without another engine fetch.
+    /// answers exactly this attempt; decode outcomes retry it without another engine fetch.
     DecodeHeld {
         generation: u64,
         token: u64,

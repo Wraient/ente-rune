@@ -28,12 +28,11 @@ pub trait DecodeExecutor: Send + Sync {
     fn submit(&self, job: Job) -> Result<(), SubmitError>;
     fn drain(&self) -> Vec<Decoded>;
     fn busy(&self) -> usize;
-    /// Every decode slot freed without a delivered `Decoded` answer since the last call:
-    /// jobs cancelled while queued or running, stale-generation completions and results
-    /// dropped over the result budget. There is deliberately no default: a silent drop would
-    /// leave a gallery tile holding its payload and reservation forever (issue #17 review).
-    /// Implementations must count each such slot exactly once.
-    fn take_freed(&self) -> usize;
+    /// Every accepted job that ended without a `Decoded` answer, keyed by `(id, generation,
+    /// token)`. An executor must report each accepted job the gallery has not itself
+    /// cancelled or superseded exactly once here or in `drain`; a silent drop would leave the
+    /// tile `Decoding` with its encoded bytes and reservation. There is no default.
+    fn take_dropped(&self) -> Vec<Dropped>;
     /// Executes queued decode work synchronously on the caller's thread when backed by a manual
     /// executor; background pools return `0` without blocking.
     fn drive(&self) -> usize {
@@ -118,6 +117,28 @@ pub struct Decoded {
     pub result: Result<Rgba, DecodeError>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropReason {
+    /// The executor could not retain or deliver the decoded result (its own result budget).
+    /// The gallery retires the attempt and retries it uncharged.
+    Budget,
+    /// The gallery cancelled the job before it ran or finished. A live tile should not match
+    /// it; the report exists so capacity follows an outcome, never a separate counter.
+    Cancelled,
+    /// The job's generation was superseded before it finished (a `Clear`).
+    Stale,
+    /// The pool was shut down before the job finished.
+    Closed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dropped {
+    pub id: i64,
+    pub generation: u64,
+    pub token: u64,
+    pub reason: DropReason,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum SubmitError {
     /// The queue holds `capacity` jobs or hits its byte budget; the caller may ask again later.
@@ -147,10 +168,9 @@ pub(super) struct Inner {
     /// A re-admitted tile mints a new token, so its key never matches and its decode always
     /// delivers. Entries are removed when their job finishes; a generation bump clears the rest.
     cancelled: std::collections::HashSet<(i64, u64, u64)>,
-    /// Capacity released without a `Decoded` answer since the last [`Shared::take_freed`]:
-    /// silent completions and cancelled queued work. The gallery turns each count into one
-    /// retry of a payload it held after `SubmitError::Full` (issue #17).
-    freed: usize,
+    /// Accepted jobs that ended without an answer, keyed by their full identity. The gallery
+    /// retires the exact attempt on `Dropped`; a silent drop can no longer strand a tile.
+    dropped: Vec<Dropped>,
     pub(super) closed: bool,
 }
 
@@ -178,7 +198,7 @@ impl Shared {
                 running_result_bytes: 0,
                 running_ids: std::collections::HashSet::new(),
                 cancelled: std::collections::HashSet::new(),
-                freed: 0,
+                dropped: Vec::new(),
                 closed: false,
             }),
             work: Condvar::new(),
@@ -231,14 +251,35 @@ impl Shared {
             return;
         }
         let mut inner = self.lock();
-        let queued_before = inner.queue.len();
-        inner.queue.retain(|j| !targets.contains(&(j.id, j.token)));
-        let queued_dropped = queued_before - inner.queue.len();
+        let mut dropped = Vec::new();
+        inner.queue.retain(|j| {
+            if targets.contains(&(j.id, j.token)) {
+                dropped.push(Dropped {
+                    id: j.id,
+                    generation: j.generation,
+                    token: j.token,
+                    reason: DropReason::Cancelled,
+                });
+                false
+            } else {
+                true
+            }
+        });
         inner.queued_bytes = inner.queue.iter().map(|j| j.source.encoded_bytes()).sum();
         inner.queued_result_bytes = inner.queue.iter().map(|j| result_estimate(j.target_px)).sum();
-        let results_before = inner.results.len();
-        inner.results.retain(|r| !targets.contains(&(r.id, r.token)));
-        let results_dropped = results_before - inner.results.len();
+        inner.results.retain(|r| {
+            if targets.contains(&(r.id, r.token)) {
+                dropped.push(Dropped {
+                    id: r.id,
+                    generation: r.generation,
+                    token: r.token,
+                    reason: DropReason::Cancelled,
+                });
+                false
+            } else {
+                true
+            }
+        });
         inner.result_bytes = inner.results.iter().map(result_bytes).sum();
         for key in inner
             .running_ids
@@ -249,11 +290,7 @@ impl Shared {
         {
             inner.cancelled.insert(key);
         }
-        // Dropped queued jobs and undelivered results release capacity with no answer to
-        // deliver; the caller takes it with `take_freed` to retry a held payload (issue #17).
-        // No wake here: completion wakes keep their one-per-result meaning, and the gallery
-        // that issued this cancel reads `take_freed` inline.
-        inner.freed += queued_dropped + results_dropped;
+        inner.dropped.extend(dropped);
     }
 
     pub(super) fn submit(&self, job: Job) -> Result<(), SubmitError> {
@@ -297,10 +334,9 @@ impl Shared {
         inner.queue.len() + inner.running
     }
 
-    /// Takes the capacity released since the last call without a `Decoded` answer: silent
-    /// (cancelled, stale or result-budget-dropped) completions and cancelled queued work.
-    pub(super) fn take_freed(&self) -> usize {
-        std::mem::take(&mut self.lock().freed)
+    /// Takes the accepted jobs that ended without a `Decoded` answer.
+    pub(super) fn take_dropped(&self) -> Vec<Dropped> {
+        std::mem::take(&mut self.lock().dropped)
     }
 
     pub(super) fn take_next_job(inner: &mut Inner) -> Option<(Job, usize, usize)> {
@@ -333,9 +369,9 @@ impl Shared {
             // A drop-while-running cancel discards the result even when the tile was
             // re-admitted under the same generation meanwhile: the re-admission minted a
             // new token, so only the cancelled key matches here.
-            let dropped = inner.cancelled.remove(&key);
-            let current = !dropped && job.generation >= inner.generation && !inner.closed;
-            let delivered = if current {
+            let was_cancelled = inner.cancelled.remove(&key);
+            let current = !was_cancelled && job.generation >= inner.generation && !inner.closed;
+            if current {
                 let decoded = Decoded {
                     id: job.id,
                     generation: job.generation,
@@ -346,22 +382,31 @@ impl Shared {
                 if inner.result_bytes + bytes <= self.max_result_bytes {
                     inner.result_bytes += bytes;
                     inner.results.push(decoded);
-                    true
                 } else {
-                    false
+                    inner.dropped.push(Dropped {
+                        id: job.id,
+                        generation: job.generation,
+                        token: job.token,
+                        reason: DropReason::Budget,
+                    });
                 }
             } else {
-                false
-            };
-            if !delivered {
-                // The completion freed a running slot but answers nobody: cancelled, stale or
-                // over the result budget. Count it so a gallery tile holding a payload after
-                // `Full` can try the pool again (issue #17).
-                inner.freed += 1;
+                let reason = if was_cancelled {
+                    DropReason::Cancelled
+                } else if inner.closed {
+                    DropReason::Closed
+                } else {
+                    DropReason::Stale
+                };
+                inner.dropped.push(Dropped {
+                    id: job.id,
+                    generation: job.generation,
+                    token: job.token,
+                    reason,
+                });
             }
-        };
-        // A delivered result and a silent completion both free decode capacity; the caller
-        // drains results and `take_freed` after this wake.
+        }
+        // Every completion frees a slot and yields either a result or a dropped outcome.
         self.wake();
     }
 }
@@ -446,10 +491,9 @@ impl DecodePool {
         self.shared.busy()
     }
 
-    /// Capacity released since the last call with no `Decoded` answer (see [`Self::cancel`]
-    /// and silent completions). Each count may admit one held gallery payload (issue #17).
-    pub fn take_freed(&self) -> usize {
-        self.shared.take_freed()
+    /// Accepted jobs that ended without a `Decoded` answer since the last call.
+    pub fn take_dropped(&self) -> Vec<Dropped> {
+        self.shared.take_dropped()
     }
 }
 
@@ -478,8 +522,8 @@ impl DecodeExecutor for DecodePool {
         self.busy()
     }
 
-    fn take_freed(&self) -> usize {
-        self.take_freed()
+    fn take_dropped(&self) -> Vec<Dropped> {
+        self.take_dropped()
     }
 }
 

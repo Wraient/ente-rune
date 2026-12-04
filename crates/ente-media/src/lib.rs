@@ -12,6 +12,6 @@ pub mod synthetic;
 pub use decode::{DecodeError, Rgba, decode_cover};
 pub use manual::ManualDecodePool;
 pub use pool::{
-    ACTIVE_BYTES, DecodeExecutor, DecodePool, Decoded, Job, JobSource, MAX_ENCODED_BYTES, MAX_QUEUED_ENCODED_BYTES,
-    MAX_RESULT_BYTES, SubmitError, Wake,
+    ACTIVE_BYTES, DecodeExecutor, DecodePool, Decoded, DropReason, Dropped, Job, JobSource, MAX_ENCODED_BYTES,
+    MAX_QUEUED_ENCODED_BYTES, MAX_RESULT_BYTES, SubmitError, Wake,
 };

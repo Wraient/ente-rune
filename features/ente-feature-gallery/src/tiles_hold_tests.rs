@@ -2,6 +2,7 @@
 //! immediate cancellation, bounded retries and a drive-to-silence probe.
 
 use super::*;
+use ente_media::DropReason;
 
 fn token_of(tiles: &Tiles, id: i64) -> u64 {
     match tiles.get(&id).map(|t| &t.state) {
@@ -80,6 +81,20 @@ fn ready(tiles: &mut Tiles, id: i64, payload: Vec<u8>) {
     );
 }
 
+/// A dropped outcome for a token no tile owns: it frees one decode slot, so it retries
+/// exactly one held payload without touching any tile state.
+fn stale_drop(tiles: &mut Tiles) -> Vec<TileEffect> {
+    tiles.step(
+        0.0,
+        TileEvent::Dropped {
+            id: 0,
+            generation: 0,
+            token: u64::MAX,
+            reason: DropReason::Cancelled,
+        },
+    )
+}
+
 fn full(tiles: &mut Tiles, id: i64) -> Vec<TileEffect> {
     tiles.step(
         0.0,
@@ -143,13 +158,16 @@ fn retained_encoded_bytes_stop_at_the_budget_and_overflow_defers_uncharged() {
     assert_eq!(tiles.held_count(), total);
     assert_eq!(tiles.retained_encoded_bytes(), MAX_RETAINED_ENCODED_BYTES);
 
-    // Capacity retries the held payloads. The gate stays closed while the budget is full, so
-    // the deferred tile starts no new fetch.
-    let fx = tiles.step(0.0, TileEvent::DecodeCapacity { slots: total });
+    // Each token-scoped dropped outcome retries exactly one held payload. The gate stays
+    // closed while the budget is full, so the deferred tile starts no new fetch.
+    let mut fx = Vec::new();
+    for _ in 0..total {
+        fx.extend(stale_drop(&mut tiles));
+    }
     assert_eq!(
         fx.iter().filter(|e| matches!(e, TileEffect::Decode(_))).count(),
         total,
-        "one freed slot retries one held payload"
+        "one dropped outcome retries one held payload"
     );
     assert!(
         !fx.iter().any(|e| matches!(e, TileEffect::RequestThumbnails { .. })),
@@ -347,7 +365,7 @@ fn drive_to_silence_under_a_thousand_saturations() {
     // Every round submits the held payload again and refuses that fresh submit. The retry must
     // keep the same token, bytes and attempt, with no fetch and no timer.
     for round in 0..1000 {
-        let fx = tiles.step(0.0, TileEvent::DecodeCapacity { slots: 1 });
+        let fx = stale_drop(&mut tiles);
         let retried: Vec<(i64, u64)> = fx
             .iter()
             .filter_map(|effect| match effect {
@@ -406,8 +424,8 @@ fn drive_to_silence_under_a_thousand_saturations() {
         Some(TileState::DecodeHeld { token: t, attempt: 0, .. }) if *t == token
     ));
 
-    // One final capacity signal and one successful result finish the tile; no fetch, no timer.
-    let fx = tiles.step(0.0, TileEvent::DecodeCapacity { slots: 1 });
+    // One final dropped outcome and one successful result finish the tile; no fetch, no timer.
+    let fx = stale_drop(&mut tiles);
     assert!(
         fx.iter()
             .any(|e| matches!(e, TileEffect::Decode(job) if job.token == token))
@@ -432,7 +450,7 @@ fn drive_to_silence_under_a_thousand_saturations() {
 }
 
 #[test]
-fn retry_held_is_bounded_by_the_reported_slots() {
+fn each_dropped_outcome_retries_exactly_one_held_payload() {
     let mut tiles = Tiles::new(Source::Engine);
     tiles.step(
         0.0,
@@ -448,7 +466,7 @@ fn retry_held_is_bounded_by_the_reported_slots() {
     }
     assert_eq!(tiles.held_count(), 3);
 
-    let fx = tiles.step(0.0, TileEvent::DecodeCapacity { slots: 2 });
+    let fx = stale_drop(&mut tiles);
     let retried: Vec<i64> = fx
         .iter()
         .filter_map(|e| match e {
@@ -456,22 +474,22 @@ fn retry_held_is_bounded_by_the_reported_slots() {
             _ => None,
         })
         .collect();
-    assert_eq!(retried, vec![1, 2], "window order, never more than the freed slots");
-    assert_eq!(tiles.held_count(), 1);
+    assert_eq!(retried, vec![1], "one outcome retries one held payload in window order");
+    assert_eq!(tiles.held_count(), 2);
 
-    let fx = tiles.step(0.0, TileEvent::DecodeCapacity { slots: 1 });
+    let fx = stale_drop(&mut tiles);
     assert_eq!(fx.iter().filter(|e| matches!(e, TileEffect::Decode(_))).count(), 1);
+    assert_eq!(tiles.held_count(), 1);
+    let _ = stale_drop(&mut tiles);
     assert_eq!(tiles.held_count(), 0);
 
     // No repeated submission of an already-retried tile.
     assert!(
-        tiles
-            .step(0.0, TileEvent::DecodeCapacity { slots: 1 })
+        stale_drop(&mut tiles)
             .iter()
             .all(|e| !matches!(e, TileEffect::Decode(_)))
     );
 }
-
 #[test]
 fn a_resize_keeps_the_held_payload_and_reuses_its_attempt_token() {
     let mut tiles = Tiles::new(Source::Engine);
@@ -512,7 +530,7 @@ fn a_resize_keeps_the_held_payload_and_reuses_its_attempt_token() {
         })
     );
 
-    let fx = tiles.step(0.0, TileEvent::DecodeCapacity { slots: 1 });
+    let fx = stale_drop(&mut tiles);
     let job = fx
         .iter()
         .find_map(|e| match e {
@@ -670,8 +688,12 @@ fn long_scroll_with_a_saturated_pool_and_over_budget_payloads_never_fails_a_visi
     assert_eq!(tiles.retained_encoded_bytes(), 6 * PAYLOAD);
     assert!(tiles.next_wake().is_none());
 
-    // Decoder capacity retries the six held payloads and admission fetches the six new tiles.
-    let fx = tiles.step(0.0, TileEvent::DecodeCapacity { slots: 6 });
+    // Six dropped outcomes free six slots: retry the held payloads, then admission fetches
+    // the six new tiles.
+    let mut fx = Vec::new();
+    for _ in 0..6 {
+        fx.extend(stale_drop(&mut tiles));
+    }
     collect_effects(fx, &mut requests, &mut decodes);
     assert_eq!(requests.len(), 6, "new window tiles start fetching: {requests:?}");
     assert_eq!(decodes.len(), 6, "six held payloads retry: {decodes:?}");

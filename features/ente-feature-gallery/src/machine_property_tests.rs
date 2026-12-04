@@ -255,7 +255,12 @@ fn run_property_suite(vary_target_px: bool) {
                                     generation: tiles.generation(),
                                     requests: dec_tokens,
                                 },
-                                _ => TileEvent::DecodeCapacity { slots: rng.range(3) },
+                                _ => TileEvent::Dropped {
+                                    id: 0,
+                                    generation: tiles.generation(),
+                                    token: u64::MAX,
+                                    reason: ente_media::DropReason::Cancelled,
+                                },
                             }
                         };
                         drive_and_check(&mut tiles, now, ev, &mut oracle);
@@ -463,12 +468,18 @@ fn run_property_suite(vary_target_px: bool) {
                     .collect();
                 if !held.is_empty() {
                     // Liveness is assumed here: the machine only retries held payloads on
-                    // capacity signals. `thumb_saturation_tests` pins the real ManualDecodePool
-                    // path (delivered results and `take_freed` capacity).
+                    // decode outcomes. `thumb_saturation_tests` pins the real ManualDecodePool
+                    // path (delivered results and token-scoped dropped outcomes).
+                    let generation = tiles.generation();
                     drive_and_check(
                         &mut tiles,
                         now,
-                        TileEvent::DecodeCapacity { slots: held.len() },
+                        TileEvent::Dropped {
+                            id: 0,
+                            generation,
+                            token: u64::MAX,
+                            reason: ente_media::DropReason::Cancelled,
+                        },
                         &mut oracle,
                     );
                     continue;
@@ -485,7 +496,18 @@ fn run_property_suite(vary_target_px: bool) {
                     .collect();
                 if !deferred.is_empty() {
                     // Admission-only step; the same liveness assumption as the held branch.
-                    drive_and_check(&mut tiles, now, TileEvent::DecodeCapacity { slots: 0 }, &mut oracle);
+                    let generation = tiles.generation();
+                    drive_and_check(
+                        &mut tiles,
+                        now,
+                        TileEvent::Dropped {
+                            id: 0,
+                            generation,
+                            token: u64::MAX,
+                            reason: ente_media::DropReason::Cancelled,
+                        },
+                        &mut oracle,
+                    );
                     continue;
                 }
                 if let Some(due) = tiles.next_wake() {

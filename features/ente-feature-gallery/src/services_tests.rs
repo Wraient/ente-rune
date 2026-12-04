@@ -1,7 +1,7 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
-use ente_media::{Decoded, Job, JobSource, ManualDecodePool, Rgba, SubmitError};
+use ente_media::{Decoded, DropReason, Dropped, Job, JobSource, ManualDecodePool, Rgba, SubmitError};
 use rune::Waker;
 
 use super::*;
@@ -10,7 +10,7 @@ use crate::tiles::Tiles;
 use crate::{Gallery, Screen};
 
 #[test]
-fn cancelling_a_queued_decode_reports_capacity_for_a_held_payload() {
+fn cancelling_a_queued_decode_reports_its_token() {
     let mut services = Services::new();
     services.set_executor_factory(|wake| Ok(ManualDecodePool::new(1, wake)));
     let waker: Waker = Arc::new(|| {});
@@ -34,14 +34,22 @@ fn cancelling_a_queued_decode_reports_capacity_for_a_held_payload() {
         None,
     );
     assert!(
-        matches!(events.as_slice(), [GalleryEvent::DecodeCapacity { slots: 1 }]),
-        "dropping a queued job must hand its slot to a held payload: {events:?}"
+        matches!(
+            events.as_slice(),
+            [GalleryEvent::Dropped {
+                id: 7,
+                generation: 0,
+                token: 3,
+                reason: DropReason::Cancelled,
+            }]
+        ),
+        "dropping a queued job reports its exact token: {events:?}"
     );
 }
 
-/// Executor whose only job is to report silent capacity; it never delivers a result.
+/// Executor whose only job is to report dropped outcomes; it never delivers a result.
 struct SilentExecutor {
-    freed: Arc<AtomicUsize>,
+    dropped: Arc<Mutex<Vec<Dropped>>>,
 }
 
 impl DecodeExecutor for SilentExecutor {
@@ -57,32 +65,59 @@ impl DecodeExecutor for SilentExecutor {
     fn busy(&self) -> usize {
         0
     }
-    fn take_freed(&self) -> usize {
-        self.freed.swap(0, Ordering::SeqCst)
+    fn take_dropped(&self) -> Vec<Dropped> {
+        std::mem::take(&mut *self.dropped.lock().unwrap())
     }
 }
 
 #[test]
-fn drain_turns_silent_completions_into_decode_capacity() {
-    let freed = Arc::new(AtomicUsize::new(0));
-    let report = Arc::clone(&freed);
+fn drain_turns_dropped_outcomes_into_token_events() {
+    let dropped = Arc::new(Mutex::new(vec![
+        Dropped {
+            id: 1,
+            generation: 0,
+            token: 11,
+            reason: DropReason::Budget,
+        },
+        Dropped {
+            id: 2,
+            generation: 0,
+            token: 12,
+            reason: DropReason::Cancelled,
+        },
+    ]));
+    let report = Arc::clone(&dropped);
     let mut services = Services::new();
     services.set_executor_factory(move |_wake| {
         Ok(SilentExecutor {
-            freed: Arc::clone(&report),
+            dropped: Arc::clone(&report),
         })
     });
     let waker: Waker = Arc::new(|| {});
     for event in services.start(Source::Fixture, &waker) {
         let _ = event;
     }
-    freed.store(2, Ordering::SeqCst);
     let events = services.drain();
-    assert!(
-        matches!(events.as_slice(), [GalleryEvent::DecodeCapacity { slots: 2 }]),
-        "silent completions must be offered to held payloads: {events:?}"
-    );
-    assert!(services.drain().is_empty(), "capacity is reported once");
+    assert_eq!(events.len(), 2, "each dropped token is one event: {events:?}");
+    assert!(matches!(
+        &events[0],
+        GalleryEvent::Dropped {
+            id: 1,
+            token: 11,
+            reason: DropReason::Budget,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[1],
+        GalleryEvent::Dropped {
+            id: 2,
+            token: 12,
+            reason: DropReason::Cancelled,
+            ..
+        }
+    ));
+    assert!(services.drain().is_empty(), "outcomes are reported once");
 }
 
 #[test]
@@ -161,20 +196,25 @@ fn installing_a_factory_after_start_panics() {
     services.set_executor_factory(|wake| Ok(ManualDecodePool::new(DECODE_QUEUE, wake)));
 }
 
-#[derive(Default)]
 struct SilentCancelExecutor {
     accepted: AtomicBool,
-    freed: AtomicUsize,
+    dropped: Mutex<Vec<Dropped>>,
 }
 
 impl DecodeExecutor for SilentCancelExecutor {
     fn set_wake(&self, _wake: Wake) {}
     fn set_generation(&self, _generation: u64) {}
     fn cancel(&self, targets: &[(i64, u64)]) {
-        for _ in targets {
-            if self.accepted.swap(false, Ordering::SeqCst) {
-                self.freed.fetch_add(1, Ordering::SeqCst);
-            }
+        let Some(&(id, token)) = targets.first() else {
+            return;
+        };
+        if self.accepted.swap(false, Ordering::SeqCst) {
+            self.dropped.lock().unwrap().push(Dropped {
+                id,
+                generation: 0,
+                token,
+                reason: DropReason::Cancelled,
+            });
         }
     }
     fn submit(&self, _job: Job) -> Result<(), SubmitError> {
@@ -190,15 +230,24 @@ impl DecodeExecutor for SilentCancelExecutor {
     fn busy(&self) -> usize {
         0
     }
-    fn take_freed(&self) -> usize {
-        self.freed.swap(0, Ordering::SeqCst)
+    fn take_dropped(&self) -> Vec<Dropped> {
+        std::mem::take(&mut *self.dropped.lock().unwrap())
+    }
+}
+
+impl Default for SilentCancelExecutor {
+    fn default() -> Self {
+        Self {
+            accepted: AtomicBool::new(false),
+            dropped: Mutex::new(Vec::new()),
+        }
     }
 }
 
 #[test]
-fn a_silently_cancelled_executor_job_reports_the_freed_slot() {
-    // The trait has no default `take_freed`: an executor that accepts a job, refuses another,
-    // then silently drops the accepted job must report the slot or the held payload strands.
+fn a_silently_cancelled_executor_job_reports_its_token() {
+    // An executor that accepts a job, refuses another, then silently drops the accepted job
+    // must report that exact token; the outcome can retry a held payload.
     let mut services = Services::new();
     services.set_executor_factory(|_wake| Ok(SilentCancelExecutor::default()));
     let waker: Waker = Arc::new(|| {});
@@ -227,8 +276,16 @@ fn a_silently_cancelled_executor_job_reports_the_freed_slot() {
         None,
     );
     assert!(
-        matches!(events.as_slice(), [GalleryEvent::DecodeCapacity { slots: 1 }]),
-        "a silent cancel must report its slot: {events:?}"
+        matches!(
+            events.as_slice(),
+            [GalleryEvent::Dropped {
+                id: 1,
+                generation: 0,
+                token: 1,
+                reason: DropReason::Cancelled,
+            }]
+        ),
+        "a silent cancel must report its exact token: {events:?}"
     );
     assert!(services.drain().is_empty(), "capacity is taken once");
 
@@ -265,7 +322,15 @@ fn a_silently_cancelled_executor_job_reports_the_freed_slot() {
             requests: vec![TileToken { id: 1, token }],
         },
     );
-    let fx = tiles.step(0.0, TileEvent::DecodeCapacity { slots: 1 });
+    let fx = tiles.step(
+        0.0,
+        TileEvent::Dropped {
+            id: 0,
+            generation: 0,
+            token: u64::MAX,
+            reason: DropReason::Cancelled,
+        },
+    );
     assert!(
         fx.iter()
             .any(|e| matches!(e, TileEffect::Decode(job) if job.token == token)),

@@ -48,8 +48,8 @@ impl ManualDecodePool {
         self.shared.busy()
     }
 
-    pub fn take_freed(&self) -> usize {
-        self.shared.take_freed()
+    pub fn take_dropped(&self) -> Vec<crate::pool::Dropped> {
+        self.shared.take_dropped()
     }
 
     /// Pops and decodes at most one current-generation job synchronously.
@@ -104,8 +104,8 @@ impl DecodeExecutor for ManualDecodePool {
         self.busy()
     }
 
-    fn take_freed(&self) -> usize {
-        self.take_freed()
+    fn take_dropped(&self) -> Vec<crate::pool::Dropped> {
+        self.take_dropped()
     }
 
     fn drive(&self) -> usize {

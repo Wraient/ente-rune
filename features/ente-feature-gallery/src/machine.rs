@@ -142,10 +142,12 @@ pub enum GalleryEvent {
         requests: Vec<TileToken>,
         generation: u64,
     },
-    /// Decode capacity released without a `Decoded` answer (a silent completion or cancelled
-    /// queued work). Retries up to `slots` payloads held after `DecodeFull` (issue #17).
-    DecodeCapacity {
-        slots: usize,
+    /// An accepted decode job that ended without a `Decoded` answer, keyed by its attempt.
+    Dropped {
+        id: i64,
+        generation: u64,
+        token: u64,
+        reason: ente_media::DropReason,
     },
     /// Backoff timer became due for retryable tiles.
     Wake,
@@ -302,8 +304,22 @@ pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
         GalleryEvent::DecodeFull { requests, generation } => {
             step_tiles(m, TileEvent::DecodeFull { generation, requests }, &mut fx);
         }
-        GalleryEvent::DecodeCapacity { slots } => {
-            step_tiles(m, TileEvent::DecodeCapacity { slots }, &mut fx);
+        GalleryEvent::Dropped {
+            id,
+            generation,
+            token,
+            reason,
+        } => {
+            step_tiles(
+                m,
+                TileEvent::Dropped {
+                    id,
+                    generation,
+                    token,
+                    reason,
+                },
+                &mut fx,
+            );
         }
         GalleryEvent::Wake => step_tiles(m, TileEvent::Wake, &mut fx),
         GalleryEvent::RetrySync => match m.feed {

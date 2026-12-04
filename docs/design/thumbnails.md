@@ -71,9 +71,11 @@ Transitions (`step(model, now, event) -> Vec<Effect>`; `now` is passed in):
     Any other state, mismatch or duplicate notice is ignored. A `TooLarge` answer from the pool
     (for example an injected executor whose encoded budget can never fit this job) follows
     `Decoded Err` to `Failed` instead of holding forever.
-  - `DecodeCapacity{slots}`: up to `slots` current `DecodeHeld` tiles in window order →
-    `Decoding` + `Decode` (same token); every other state is ignored, and it never touches
-    `Requested`/`Backoff`.
+  - `Dropped{id,gen,token,reason}`: only `Decoding{gen,token}` → `Deferred{attempt}`, releasing
+    its payload and decoded-pixel reservation. A reason is a token-scoped terminal outcome from
+    the executor; the retry is uncharged and a fresh fetch resumes on admission. A stale or
+    superseded token changes no tile. Every `Decoded` or `Dropped` outcome also retries one held
+    payload (capacity is never anonymous).
   - Truncated `Overloaded{overflowed:true, watermark}`: listed attempts are charged as below;
     an unlisted current-generation `Requested` attempt defers (`Backoff{attempt}`, no charge)
     only when its token is within the notice's covered range (`token ≤ watermark`); a newer
@@ -90,11 +92,10 @@ Transitions (`step(model, now, event) -> Vec<Effect>`; `now` is passed in):
   and a complete batch grows it only for tokens the merge cap itself drops (rejected but
   unlisted); a complete batch that fits the cap never extends it.
 - Pool `Full` (`SubmitError::Full`): the tile keeps its fetched payload in `DecodeHeld` with the
-  same generation, token and attempt, and releases no bytes. The payload is retried when the pool
-  reports capacity: one held payload per `Decoded` answer, plus `DecodeCapacity{slots}` for
-  completions that delivered no answer (cancelled running jobs, cancelled queued jobs, results
-  dropped over the result budget). A retry never re-requests the engine and never spends an
-  attempt; a submit that is still `Full` returns the tile to `DecodeHeld` unchanged.
+  same generation, token and attempt, and releases no bytes. The payload is retried by decode
+  outcomes: one held payload per `Decoded` answer or token-scoped `Dropped` outcome. A retry never
+  re-requests the engine and never spends an attempt; a submit that is still `Full` returns the
+  tile to `DecodeHeld` unchanged.
   Every payload retained by a tile (`Decoding` or `DecodeHeld`, from fetch answer to applied
   decode answer) counts against `MAX_RETAINED_ENCODED_BYTES`, 32 MiB, the same total the pool
   uses for queued+running bytes. Submitted payloads are shared with the pool through an `Arc`,
@@ -103,10 +104,9 @@ Transitions (`step(model, now, event) -> Vec<Effect>`; `now` is passed in):
   headroom (and starts no new Engine fetch while any `DecodeHeld` payload waits for capacity);
   a fetch started before the headroom closed that still overflows drops to `Deferred`, which
   waits without a timer and without spending an attempt.
-- `DecodeCapacity{slots}` is a global capacity signal, not an answer: it retries up to `slots`
-  current `DecodeHeld` attempts in window order. It carries no token because it only touches
-  payloads already admitted under the current generation; after a `Clear` there is nothing held.
-- Pool `Stale` is ignored because a newer generation already superseded that job.
+- Pool `Stale` is ignored because a newer generation already superseded that job. Executor
+  drops still carry their token (`Dropped`), so a stale one changes no tile while it frees one
+  slot for a held payload.
 - `Viewport` / `Rest`: recompute the window; every tile outside it → Absent (free pixels, drop a
   `DecodeHeld` payload immediately, release reservation, late answers ignored by `gen` + token);
   emit `CancelThumbnails{requests}` for dropped `Requested` tiles and `CancelDecodes{requests}` for
@@ -158,7 +158,7 @@ encoded bytes (the payload size arrives with `ThumbReady`), so a burst can still
 overflow is the uncharged `Deferred` above. Due `Backoff` refetches are not gated. Admission
 reserves `cost` and emits one batched `RequestThumbnails` (or `Decode` on `Fixture`); tiles that do
 not fit stay unadmitted and are admitted as completions free capacity. `DecodeHeld` tiles are
-never admitted by this pass — only a capacity signal retries them. Within the same `Tiles::step`,
+never admitted by this pass — only a decode outcome retries them. Within the same `Tiles::step`,
 `ThumbFailed`, `Decoded Err`, overload/reject backoff (`Overloaded`, `RequestFailed`,
 `DecodeRejected`) release their tile's byte reservation without changing the window, so `admit`
 may start waiting work afterward; `DecodeFull` keeps its reservation in `DecodeHeld`; **admission
@@ -174,9 +174,11 @@ dropping a stale generation, or `cancel((id, token))` for attempts whose tile le
 releases them. A decode already running when `cancel` lands is discarded at completion — keyed
 by its full `(id, generation, token)`, so a late decode can never paint a re-admitted tile
 while the re-admission's own decode always delivers. Results can never exceed the pool's byte
-limit. Every completion that delivers no result (cancelled running job, stale generation,
-result-budget drop) and every cancelled queued job frees capacity without an answer; the pool
-counts those in `take_freed` and wakes the window so the gallery can retry a held payload.
+limit. Every accepted job the gallery has not cancelled or superseded ends in exactly one
+token-scoped outcome: `drain`'s `Decoded`, or `take_dropped`'s `Dropped{id, generation, token,
+reason}`. Queued cancellations and undelivered results also report a `Dropped` so a held payload
+can use the freed slot. The matching tile retires on its own token; a stale token changes no tile.
+There is no anonymous freed counter.
 `submit` reports `TooLarge` for a job that can never fit the pool (encoded bytes above the
 per-thumbnail limit or above the pool's whole encoded budget, or a result estimate above the
 result budget), even on an empty queue; that is a permanent per-job rejection, not backpressure.

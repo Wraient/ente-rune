@@ -1,10 +1,12 @@
 //! Held payloads after decode-pool backpressure (issue #17).
 //!
 //! `DecodeFull` keeps the fetched encoded bytes in `TileState::DecodeHeld` instead of dropping
-//! them and going `Backoff`; capacity events (`Decoded` answers and `DecodeCapacity`) retry the
-//! held job with its original attempt token. No path here requests the engine again.
+//! them and going `Backoff`; `Decoded` answers retry held jobs with their original attempt
+//! token. Token-scoped `Dropped` outcomes retire exactly the attempt that ended without an
+//! answer. No path here requests the engine again.
 
 use super::*;
+use ente_media::DropReason;
 
 impl Tiles {
     /// Pool backpressure: keep the fetched payload (already counted in the retained encoded
@@ -94,5 +96,47 @@ impl Tiles {
             }));
             retried += 1;
         }
+    }
+}
+
+impl Tiles {
+    /// An accepted decode job ended without an answer. A matching live attempt is retired:
+    /// any reason releases its payload and reservation and leaves the tile `Deferred` for an
+    /// uncharged re-fetch, so it can never stay `Decoding` after the executor forgot it. A
+    /// stale or superseded token changes no tile. Every dropped outcome frees a decode slot,
+    /// so one held payload is retried afterwards.
+    pub(super) fn dropped(
+        &mut self,
+        id: i64,
+        generation: u64,
+        token: u64,
+        reason: DropReason,
+        fx: &mut Vec<TileEffect>,
+    ) {
+        let _ = reason;
+        if let Some(tile) = self.entries.get_mut(&id) {
+            let retired = match &tile.state {
+                TileState::Decoding {
+                    generation: g,
+                    token: t,
+                    attempt,
+                    bytes,
+                    source,
+                } if *g == generation && *t == token => Some((*attempt, *bytes, source.encoded_bytes())),
+                TileState::Requested { .. }
+                | TileState::DecodeHeld { .. }
+                | TileState::Decoding { .. }
+                | TileState::Deferred { .. }
+                | TileState::Backoff { .. }
+                | TileState::Ready { .. }
+                | TileState::Failed => None,
+            };
+            if let Some((attempt, bytes, encoded)) = retired {
+                self.reserved -= bytes;
+                self.retained_encoded -= encoded;
+                tile.state = TileState::Deferred { attempt };
+            }
+        }
+        self.retry_held(1, fx);
     }
 }

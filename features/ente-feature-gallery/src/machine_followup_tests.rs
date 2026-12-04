@@ -314,8 +314,9 @@ pub(crate) fn drive_and_check(
                         Some(TileState::Requested { generation, token, .. })
                             if *generation == job.generation && *token == job.token
                     );
-                // A capacity signal retries a held payload with its original token; that is
-                // the one allowed Decode for a pre-step in-flight tile without a generation bump.
+                // A token-scoped dropped outcome retries a held payload with its original
+                // token; that is the one allowed Decode for a pre-step in-flight tile without a
+                // generation bump.
                 let retried_held = matches!(
                     pre_in_flight.get(&job.id),
                     Some(TileState::DecodeHeld { generation, token, .. })

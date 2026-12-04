@@ -509,7 +509,7 @@ fn result_budget_covers_active_bytes_with_headroom() {
 }
 
 #[test]
-fn a_silent_completion_reports_one_freed_slot_and_never_a_result() {
+fn a_silent_completion_reports_one_dropped_token_and_never_a_result() {
     let shared = Shared::new(16, MAX_QUEUED_ENCODED_BYTES, MAX_RESULT_BYTES, Arc::new(|| {}));
     shared.submit(job_tokened(0, 0, 7)).unwrap();
     let (running, bytes, est) = {
@@ -517,38 +517,60 @@ fn a_silent_completion_reports_one_freed_slot_and_never_a_result() {
         Shared::take_next_job(&mut inner).expect("job taken as running")
     };
     shared.cancel(&[(0, 7)]);
-    assert_eq!(
-        shared.take_freed(),
-        0,
+    assert!(
+        shared.take_dropped().is_empty(),
         "a cancelled running job still holds its slot until it finishes"
     );
     shared.execute(&running, bytes, est);
     assert!(shared.drain().is_empty(), "the cancelled decode must not deliver");
     assert_eq!(
-        shared.take_freed(),
-        1,
-        "the silent completion frees exactly one slot for a held payload"
+        shared.take_dropped(),
+        vec![Dropped {
+            id: 0,
+            generation: 0,
+            token: 7,
+            reason: DropReason::Cancelled,
+        }],
+        "the silent completion reports its exact token"
     );
-    assert_eq!(shared.take_freed(), 0, "freed capacity is taken once");
+    assert!(shared.take_dropped().is_empty(), "the outcome is taken once");
 }
 
 #[test]
-fn cancelling_queued_work_reports_each_freed_slot_without_a_completion() {
+fn cancelling_queued_work_reports_each_dropped_token_without_a_completion() {
     let shared = Shared::new(16, MAX_QUEUED_ENCODED_BYTES, MAX_RESULT_BYTES, Arc::new(|| {}));
     for id in 1..=3 {
         shared.submit(job_tokened(id, 0, 0)).unwrap();
     }
     shared.cancel(&[(1, 0), (3, 0)]);
-    assert_eq!(shared.take_freed(), 2, "each dropped queued job frees one slot");
-    // The retained job delivers a result; that slot is driven by its `Decoded` answer,
-    // never double-counted as silent capacity.
+    let mut dropped = shared.take_dropped();
+    dropped.sort_by_key(|d| d.id);
+    assert_eq!(
+        dropped,
+        vec![
+            Dropped {
+                id: 1,
+                generation: 0,
+                token: 0,
+                reason: DropReason::Cancelled,
+            },
+            Dropped {
+                id: 3,
+                generation: 0,
+                token: 0,
+                reason: DropReason::Cancelled,
+            },
+        ],
+        "each dropped queued job reports its exact token"
+    );
+    // The retained job delivers a result; that is its one outcome, never a dropped token.
     let (next, next_bytes, next_est) = {
         let mut inner = shared.lock();
         Shared::take_next_job(&mut inner).expect("job 2 still queued")
     };
     shared.execute(&next, next_bytes, next_est);
     assert_eq!(shared.drain().len(), 1);
-    assert_eq!(shared.take_freed(), 0);
+    assert!(shared.take_dropped().is_empty());
 }
 
 #[test]
@@ -572,7 +594,15 @@ fn a_silent_completion_wakes_the_ui_for_a_held_retry() {
     shared.execute(&running, bytes, est);
     assert!(shared.drain().is_empty());
     assert_eq!(wakes.load(Ordering::SeqCst), 1, "a silent completion must wake the UI");
-    assert_eq!(shared.take_freed(), 1);
+    assert_eq!(
+        shared.take_dropped(),
+        vec![Dropped {
+            id: 0,
+            generation: 0,
+            token: 9,
+            reason: DropReason::Cancelled,
+        }]
+    );
 }
 
 #[test]

@@ -184,6 +184,22 @@ never stale-empty on a populated form. Every code-scene fixture seeds the editor
 pinned by `back_from_code_scene_keeps_the_typed_email_visible`); the `code_view` helper the finding
 cited is test-only. No change made.
 
+## Token-scoped decode outcomes, not anonymous capacity (#55)
+
+An executor must report every accepted job that ends without a `Decoded` answer as a
+`Dropped { id, generation, token, reason }`; `DecodeExecutor::take_dropped` is required and
+`take_freed` was removed (review 6192513827). Anonymous capacity could retry a different held
+tile while the tile whose job was silently dropped stayed `Decoding` with its bytes and
+reservation, closing the fetch gate while the executor was idle. The gallery retires only the
+matching attempt: it releases the payload and reservation into `Deferred` (uncharged); stale
+or superseded tokens change no tile; each outcome may retry one held payload. `DecodePool`,
+`ManualDecodePool` and the test fakes report queued cancellations and undelivered results too,
+so capacity always follows an outcome. Pinned by
+`a_dropped_current_attempt_releases_bytes_and_recovers`,
+`a_dropped_stale_or_superseded_token_changes_nothing`, and
+`a_silently_cancelled_executor_job_reports_its_token`; removing the `Dropped` transition makes
+the first test fail.
+
 ## Product rules
 
 - **Visible thumbnails are always sharp.** The decoded-pixel target (48 MiB active, PLAN D6) bounds

@@ -417,7 +417,15 @@ fn decode_full_holds_the_payload_and_retries_without_incrementing_attempt_or_ref
     assert!(tiles.next_wake().is_none());
 
     // One freed decode slot retries the held payload with the same token, no fetch.
-    let fx = tiles.step(0.0, TileEvent::DecodeCapacity { slots: 1 });
+    let fx = tiles.step(
+        0.0,
+        TileEvent::Dropped {
+            id: 0,
+            generation: 0,
+            token: u64::MAX,
+            reason: ente_media::DropReason::Cancelled,
+        },
+    );
     assert!(
         fx.iter()
             .any(|e| matches!(e, TileEffect::Decode(job) if job.id == 1 && job.token == token)),
@@ -436,8 +444,16 @@ fn decode_full_holds_the_payload_and_retries_without_incrementing_attempt_or_ref
         tiles.get(&1).map(|t| t.state.clone()),
         Some(TileState::Decoding { token: t, attempt: 0, .. }) if t == token
     ));
-    // A second capacity event must not submit the in-flight tile again.
-    let fx = tiles.step(0.0, TileEvent::DecodeCapacity { slots: 1 });
+    // A second dropped outcome must not submit the in-flight tile again.
+    let fx = tiles.step(
+        0.0,
+        TileEvent::Dropped {
+            id: 0,
+            generation: 0,
+            token: u64::MAX,
+            reason: ente_media::DropReason::Cancelled,
+        },
+    );
     assert!(!fx.iter().any(|e| matches!(e, TileEffect::Decode(_))), "{fx:?}");
 
     tiles.step(
