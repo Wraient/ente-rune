@@ -657,3 +657,32 @@ async fn committed_collection_removal_is_reported_before_following_page_fails() 
     server.join().unwrap();
     Ok(())
 }
+
+#[test]
+fn shutdown_does_not_wait_for_pending_removal_notification_to_be_drained() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config {
+        endpoint: "https://test.invalid".into(),
+        data_dir: dir.path().join("data"),
+        cache_dir: dir.path().join("cache"),
+        thumbnail_cache_bytes: 0,
+        plaintext_session_fallback: false,
+    };
+    let (finished, answer) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("pending-removal-shutdown".into())
+        .spawn(move || {
+            let result = (|| -> Result<()> {
+                let engine = Engine::start(config, Arc::new(|| ()))?;
+                engine.events.push(Event::FilesRemoved {
+                    generation: 0,
+                    files: RemovedFiles::Ids(vec![33]),
+                });
+                engine.shutdown()
+            })();
+            let _ = finished.send(result);
+        })?;
+    answer.recv_timeout(std::time::Duration::from_secs(10))??;
+    worker.join().expect("shutdown fixture worker panicked");
+    Ok(())
+}
