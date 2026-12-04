@@ -13,10 +13,12 @@ mod engine;
 mod media;
 mod replica;
 mod runner;
+mod send_refused;
 mod session;
 pub mod viewer;
 mod viewer_execution;
 mod viewer_fetch;
+pub use send_refused::{SendRefusal, SendRefused};
 pub use viewer_execution::{FetchProgress, FetchedFile, ViewerAnswer, ViewerFailure, ViewerReply, ViewerTicket};
 
 use anyhow::{Context, Result};
@@ -483,35 +485,50 @@ impl Engine {
         self.worker_generation
     }
 
-    /// Nonblocking bounded channel. A full queue is reported to the caller.
-    pub fn send(&self, command: Command) -> Result<()> {
-        if let Command::Auth { command, .. } = &command
-            && command.payload_bytes() > MAX_AUTH_PAYLOAD_BYTES
-        {
-            anyhow::bail!("auth payload exceeds the 8 KiB allocation budget");
+    /// Nonblocking bounded channel. A refusal returns the command and a typed
+    /// reason, so owned captures (e.g. a fetched plaintext lease) survive it.
+    pub fn send(&self, command: Command) -> std::result::Result<(), SendRefused> {
+        let auth_payload_too_large = matches!(
+            &command,
+            Command::Auth { command, .. } if command.payload_bytes() > MAX_AUTH_PAYLOAD_BYTES
+        );
+        if auth_payload_too_large {
+            return Err(SendRefused {
+                command,
+                reason: SendRefusal::AuthPayloadTooLarge,
+            });
         }
         // Bound protected auth answers: at most 16 already queued, 32 commands in
         // transit, and two supervisors. Media retains its separate scheduler budget.
         let queue = lock(&self.events.queue);
-        if matches!(command, Command::Auth { .. })
-            && queue.iter().filter(|e| matches!(e, Event::AuthResult { .. })).count() >= 16
-        {
-            anyhow::bail!("drain auth results before sending more requests");
+        let auth_results_undrained = matches!(&command, Command::Auth { .. })
+            && queue.iter().filter(|e| matches!(e, Event::AuthResult { .. })).count() >= 16;
+        if auth_results_undrained {
+            return Err(SendRefused {
+                command,
+                reason: SendRefusal::AuthResultsUndrained,
+            });
         }
-        if matches!(
-            command,
+        let viewer_replies_undrained = matches!(
+            &command,
             Command::Viewer(viewer::ViewerCommand::Fetch { .. } | viewer::ViewerCommand::Decode { .. })
-        ) && queue.iter().filter(|e| matches!(e, Event::Viewer(_))).count() >= 4
-        {
-            anyhow::bail!("drain viewer replies before issuing more work");
+        ) && queue.iter().filter(|e| matches!(e, Event::Viewer(_))).count() >= 4;
+        if viewer_replies_undrained {
+            return Err(SendRefused {
+                command,
+                reason: SendRefusal::ViewerRepliesUndrained,
+            });
         }
         // Undrained wakes are terminal and never evicted: without a bound,
         // firing timers with distinct ids and never draining would grow the
         // queue without limit. Cancel/Close must still pass to retire timers.
-        if matches!(command, Command::Viewer(viewer::ViewerCommand::WakeAt { .. }))
-            && queue.iter().filter(|e| matches!(e, Event::ViewerWake { .. })).count() >= 8
-        {
-            anyhow::bail!("drain viewer wakes before arming more timers");
+        let viewer_wakes_undrained = matches!(&command, Command::Viewer(viewer::ViewerCommand::WakeAt { .. }))
+            && queue.iter().filter(|e| matches!(e, Event::ViewerWake { .. })).count() >= 8;
+        if viewer_wakes_undrained {
+            return Err(SendRefused {
+                command,
+                reason: SendRefusal::ViewerWakesUndrained,
+            });
         }
         if let Command::CancelThumbnails { generation, .. } = &command {
             // A newer generation still fences immediately even if the command queue is full:
@@ -521,10 +538,12 @@ impl Engine {
             // re-request mints a new token that supersedes the orphan at the scheduler.
             self.generation.fetch_max(*generation, Ordering::AcqRel);
         }
-        let permit = self
-            .commands
-            .try_reserve()
-            .map_err(|_| anyhow::anyhow!("engine command queue full or closed"))?;
+        let Ok(permit) = self.commands.try_reserve() else {
+            return Err(SendRefused {
+                command,
+                reason: SendRefusal::QueueFullOrClosed,
+            });
+        };
         if let Command::RequestThumbnails { generation, .. } = &command {
             self.generation.fetch_max(*generation, Ordering::AcqRel);
         }

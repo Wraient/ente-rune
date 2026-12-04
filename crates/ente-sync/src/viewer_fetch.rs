@@ -54,7 +54,16 @@ pub(crate) async fn fetch(
         options.mode(0o600);
     }
     let output = options.open(&path).map_err(error)?;
-    lease = FetchedFile::new(&path).map_err(error)?;
+    lease = match FetchedFile::new(&path) {
+        Ok(lease) => lease,
+        Err(_) => {
+            // With no lease there is no drop path that owns this file: remove
+            // it now so a failed canonicalize/registration cannot orphan it.
+            drop(output);
+            let _ = std::fs::remove_file(&path);
+            return Err(ViewerFailure::Transient);
+        }
+    };
     #[derive(serde::Deserialize)]
     struct SignedUrl {
         url: String,
@@ -74,6 +83,8 @@ pub(crate) async fn fetch(
         }
         return Err(ViewerFailure::Transient);
     }
+    // `error_for_status` is the accessor that exposes the streaming body
+    // (`SuccessResponse`); the status itself was already decided above.
     let success = response.error_for_status().map_err(error)?;
     // Bound the lookup body before parsing: a misbehaving API or proxy must
     // not grow memory here (the blob download has its own bound below).
@@ -128,10 +139,12 @@ pub(crate) async fn fetch(
     }
     progress.send_replace(FetchProgress::Decrypting);
     let output = decryptor.finish().map_err(|e| match e {
-        // A complete blob that fails authentication is persistently corrupt.
-        // Truncation (or a short declared length) may be a transport cut and
-        // stays retryable, as do I/O errors.
-        CryptoError::StreamPullFailed if total == Some(loaded) => ViewerFailure::Permanent,
+        // A declared-length body that fails authentication or lacks its final
+        // tag is persistently corrupt. A shorter body may be a transport cut
+        // and stays retryable, as do I/O errors.
+        CryptoError::StreamPullFailed | CryptoError::StreamTruncated if total == Some(loaded) => {
+            ViewerFailure::Permanent
+        }
         _ => ViewerFailure::Transient,
     })?;
     output.sync_all().map_err(error)?;

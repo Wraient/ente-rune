@@ -93,6 +93,70 @@ fn undrained_viewer_wakes_refuse_new_timers() {
 }
 
 #[test]
+fn refused_decode_returns_its_fetched_lease() -> Result<()> {
+    // A refused Decode owns the only reference to a decrypted plaintext. The
+    // refusal returns the command, so dropping the error must not delete the
+    // file; a caller can retry the same lease instead of refetching.
+    use crate::{ViewerTicket, viewer::DecodeSource, viewer_execution::FetchedFile};
+    crate::viewer_execution::start_cleanup()?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("held.viewer");
+    std::fs::write(&path, b"fixture")?;
+    let lease = FetchedFile::new(&path)?;
+    let events = test_events();
+    let (commands, receiver) = tokio::sync::mpsc::channel(1);
+    let engine = crate::Engine {
+        commands,
+        events,
+        generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        worker_generation: 1,
+        stop: None,
+        thread: None,
+    };
+    // Fill the one-slot command channel so the Decode is refused.
+    engine.send(crate::Command::Sync).unwrap();
+    let refused = engine
+        .send(crate::Command::Viewer(crate::viewer::ViewerCommand::Decode {
+            ticket: ViewerTicket {
+                generation: 1,
+                attempt: 1,
+                file_id: 9,
+            },
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            max_bytes: 16,
+            source: DecodeSource::Fetched(lease),
+        }))
+        .unwrap_err();
+    assert_eq!(refused.reason, crate::SendRefusal::QueueFullOrClosed);
+    let crate::Command::Viewer(crate::viewer::ViewerCommand::Decode {
+        source: DecodeSource::Fetched(lease),
+        ..
+    }) = refused.command
+    else {
+        panic!("refusal did not return the fetched lease");
+    };
+    drop(engine);
+    drop(receiver);
+    // Nothing else owns the plaintext. It must still be there; with the
+    // refusal dropping the command, the cleanup thread removes it promptly.
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while std::time::Instant::now() < end {
+        assert!(path.exists(), "refusal dropped the fetched lease");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    drop(lease);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while path.exists() {
+        assert!(
+            std::time::Instant::now() < end,
+            "returned lease did not clean up after its last owner dropped"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[test]
 fn panicking_waker_does_not_abort_event_queue() {
     // A host waker is foreign code: its panic must not abort the engine or demote
     // a saved credential. The event is already queued before the waker runs.

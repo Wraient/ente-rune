@@ -38,6 +38,21 @@ async fn viewer_engine_refuses_corrupt_complete_blob() -> Result<()> {
 async fn viewer_engine_retries_truncated_blob() -> Result<()> {
     viewer_engine_fetch(ViewerTransfer::TruncatedStream).await
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn viewer_engine_refuses_corrupt_first_chunk() -> Result<()> {
+    viewer_engine_fetch(ViewerTransfer::CorruptFirstChunk).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn viewer_engine_refuses_trailing_ciphertext() -> Result<()> {
+    viewer_engine_fetch(ViewerTransfer::TrailingData).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn viewer_engine_refuses_declared_body_without_final_tag() -> Result<()> {
+    viewer_engine_fetch(ViewerTransfer::MissingFinalTag).await
+}
 #[derive(Clone, Copy)]
 enum ViewerTransfer {
     Complete,
@@ -46,7 +61,35 @@ enum ViewerTransfer {
     HiddenMidStream,
     OversizedLookup,
     CorruptComplete,
+    CorruptFirstChunk,
+    TrailingData,
+    MissingFinalTag,
     TruncatedStream,
+}
+/// Owns the loopback thread: every exit path drops the gate sender (so a
+/// server parked in `recv_timeout` disconnects) and joins the thread.
+struct Loopback {
+    thread: Option<std::thread::JoinHandle<Result<()>>>,
+    release: Option<std::sync::mpsc::SyncSender<()>>,
+}
+impl Loopback {
+    fn finish(mut self) -> Result<()> {
+        drop(self.release.take());
+        match self.thread.take().unwrap().join() {
+            Err(payload) => std::panic::resume_unwind(payload),
+            Ok(result) => result,
+        }
+    }
+}
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        if let Some(thread) = self.thread.take() {
+            // A panic is already failing the test; a second panic from Drop
+            // would abort, so the server's result is only joined here.
+            let _ = thread.join();
+        }
+    }
 }
 async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
     let oversized = matches!(
@@ -58,6 +101,12 @@ async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
     // A tampered blob still arrives complete, so only authentication rejects
     // it; a cut connection truncates the stream instead.
     let corrupt = matches!(case, ViewerTransfer::CorruptComplete);
+    let corrupt_first = matches!(case, ViewerTransfer::CorruptFirstChunk);
+    let trailing = matches!(case, ViewerTransfer::TrailingData);
+    let missing_final = matches!(case, ViewerTransfer::MissingFinalTag);
+    // The write() crypto mapping only runs once a full 4 MiB chunk flushes;
+    // these cases exceed that chunk so the error is raised inside write().
+    let large = corrupt_first || trailing;
     let truncated = matches!(case, ViewerTransfer::TruncatedStream);
     // The lookup body is rejected before any blob traffic: no gating applies.
     let lookup = matches!(case, ViewerTransfer::OversizedLookup);
@@ -84,9 +133,34 @@ async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
     let fk = secretbox::encrypt(file_key.as_bytes(), &collection_key);
     let mut png = std::io::Cursor::new(Vec::new());
     image::DynamicImage::new_rgba8(8, 6).write_to(&mut png, image::ImageFormat::Png)?;
-    let encrypted = blob::encrypt(&png.into_inner(), &file_key)?;
+    let plaintext = if large {
+        vec![0u8; ente_core::crypto::stream::ENCRYPTION_CHUNK_SIZE]
+    } else {
+        png.into_inner()
+    };
+    let (decryption_header, encrypted_data) = if missing_final {
+        // A complete HTTP body whose secretstream has no final tag: the
+        // declared length matches, so only the crypto mapping can refuse it.
+        let mut encryptor = ente_core::crypto::stream::Encryptor::new(&file_key);
+        let header = *encryptor.header();
+        (header, encryptor.push(&plaintext, false)?)
+    } else {
+        let blob = blob::encrypt(&plaintext, &file_key)?;
+        (blob.decryption_header, blob.encrypted_data)
+    };
     let collection = serde_json::json!({ "id":1,"owner":{"id":7},"encryptedKey":b64::encode(&ck.encrypted_data),"keyDecryptionNonce":b64::encode(ck.nonce.as_bytes()),"name":"Album","type":"album","updationTime":1 });
-    let remote = serde_json::json!({"id":33,"ownerID":7,"collectionID":1,"encryptedKey":b64::encode(&fk.encrypted_data),"keyDecryptionNonce":b64::encode(fk.nonce.as_bytes()),"file":{"decryptionHeader":b64::encode(encrypted.decryption_header.as_bytes()),"objectKey":"full"},"metadata":{"decryptionHeader":"","encryptedData":""},"isDeleted":false,"updationTime":1 });
+    let remote = serde_json::json!({"id":33,"ownerID":7,"collectionID":1,"encryptedKey":b64::encode(&fk.encrypted_data),"keyDecryptionNonce":b64::encode(fk.nonce.as_bytes()),"file":{"decryptionHeader":b64::encode(decryption_header.as_bytes()),"objectKey":"full"},"metadata":{"decryptionHeader":"","encryptedData":""},"isDeleted":false,"updationTime":1 });
+    let mut body = encrypted_data;
+    if corrupt {
+        let middle = body.len() / 2;
+        body[middle] ^= 0xFF;
+    }
+    if corrupt_first {
+        body[100] ^= 0xFF;
+    }
+    if trailing {
+        body.push(0xAA);
+    }
     let mut store = replica_with_file(33)?;
     store.apply_collections(
         &[(
@@ -129,7 +203,7 @@ async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
     let (release, blocked) = std::sync::mpsc::sync_channel(0);
     let during = Arc::new(tokio::sync::Notify::new());
     let entered = during.clone();
-    let server = std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("viewer-loopback".into())
         .spawn(move || -> Result<()> {
             // Watchdogs bound EOF/read failures; the gate, rather than elapsed time,
@@ -138,7 +212,7 @@ async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
                 serde_json::json!({"url":format!("{origin}/blob")})
                     .to_string()
                     .into_bytes(),
-                encrypted.encrypted_data,
+                body,
             ].into_iter().enumerate() {
                 // Poll instead of blocking: the blob connection may never come
                 // (lookup rejected, fetch failed), and error paths join below.
@@ -169,7 +243,8 @@ async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
                 if lookup && index == 0 {
                     // 100 KiB of trailing garbage after a valid-looking prefix:
                     // only the 64 KiB lookup cap rejects this before parsing,
-                    // and the blob is never requested.
+                    // so the server intentionally ends here. Reaching the
+                    // second accept would mean the blob was requested anyway.
                     let mut big = serde_json::json!({"url":format!("{origin}/blob")}).to_string().into_bytes();
                     big.extend(std::iter::repeat_n(b'x', 100 * 1024));
                     write!(
@@ -178,22 +253,24 @@ async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
                         big.len()
                     )?;
                     stream.write_all(&big)?;
+                    drop(stream);
+                    // The cap must refuse this before any blob request. Poll
+                    // the second accept briefly: a connection here would mean
+                    // the client requested the blob anyway.
+                    let end = std::time::Instant::now() + Duration::from_millis(200);
+                    loop {
+                        match listener.accept() {
+                            Ok(_) => anyhow::bail!("oversized lookup still requested the blob"),
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                if std::time::Instant::now() >= end {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
                     return Ok(());
-                }
-                if corrupt && index == 1 {
-                    // A complete blob with one flipped byte: authentication of
-                    // the delivered bytes fails, so only the crypto mapping
-                    // can refuse it as permanent.
-                    let mut tampered = body.clone();
-                    tampered[body.len() / 2] ^= 0xFF;
-                    write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        tampered.len()
-                    )?;
-                    stream.write_all(&tampered)?;
-                    entered.notify_one(); blocked.recv_timeout(Duration::from_secs(10))?;
-                    continue;
                 }
                 if truncated && index == 1 {
                     // A clean chunked end after half the ciphertext: the body
@@ -248,6 +325,11 @@ async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
             }
             Ok(())
         })?;
+    let server = Loopback {
+        thread: Some(thread),
+        release: Some(release),
+    };
+    let release = server.release.as_ref().unwrap().clone();
     let wake = Arc::new(tokio::sync::Notify::new());
     let w = wake.clone();
     runner.events.waker = Arc::new(move || w.notify_one());
@@ -396,7 +478,14 @@ async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
             .unwrap()
         }
         let answer = reply(&runner, &wake).await.take().context("retired")?;
-        if oversized || hide || lookup || corrupt {
+        if oversized
+            || hide
+            || lookup
+            || corrupt
+            || corrupt_first
+            || trailing
+            || missing_final
+        {
             assert!(matches!(answer, ViewerAnswer::Failed(crate::ViewerFailure::Permanent)));
             runner.teardown().await;
             return Ok(());
@@ -436,15 +525,17 @@ async fn viewer_engine_fetch(case: ViewerTransfer) -> Result<()> {
     }
     .await;
     drop(release);
-    // Reap the server on every Result path. Every wait in the thread is
-    // bounded (accept 15 s, read 10 s, both gates), so even a panic that skips
-    // this join leaves a thread that exits on its own; a thread panic resumes
-    // here so its assertion message still fails the test, and a server error
-    // fails the test only when the test body itself succeeded.
-    match server.join() {
-        Err(payload) => std::panic::resume_unwind(payload),
-        Ok(Err(error)) if outcome.is_ok() => return Err(error),
-        _ => {}
+    // The guard joins on every exit path, including a panic in the body or a
+    // `?` before the async block; a server panic resumes here so its assertion
+    // message still fails the test, and a server error fails the test only
+    // when the body itself succeeded. Every wait in the thread is bounded
+    // (accept 15 s, read 10 s, both gates).
+    match server.finish() {
+        Ok(()) => {}
+        Err(error) if outcome.is_ok() => return Err(error),
+        // `finish` already resumes a server panic; an error on a failing body
+        // keeps the body's own failure.
+        Err(_) => {}
     }
     outcome
 }

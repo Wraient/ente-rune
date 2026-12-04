@@ -259,10 +259,10 @@ runs first. Degrading viewer work while serving everything else needs the sweep
 moved after resume and split per file class, which changes logout and
 multi-profile guarantees; that is new scope, not a review-round fix.
 
-Size budget 1289 vs 1000 (round 5 final; +1248/−41 counted lines): one cohesive
-capability (engine fetch/decode/wake plus its probes); `guardrails.sh` passes
-with a warning, and splitting by capability would leave a half-wired runner
-without its regression pins. The final number is also stated in the PR body.
+Size budget 1289 vs 1000 (round 5 final; +1248/−41 counted lines): a
+fetch | decode+wake seam exists (about 900 / 400 lines), declined at round 5
+for review cost, the code being reviewed and stable. `guardrails.sh` passes
+with a warning; the number is also stated in the PR body.
 
 One-worker fetch-limit doc (local minor): already at
 `viewer-runner.md:137-143` ("One runner-owned fetch permit ... cannot grow
@@ -275,6 +275,13 @@ on the deterministic `{generation}-{attempt}-{file_id}.viewer` name behind
 the process-local lease registry. Follow-up:
 [#49](https://github.com/Wraient/ente-rune/issues/49); single-process
 operation is the supported scope until it lands.
+
+## A refused engine command returns its ownership (#46)
+
+`Engine::send` returns `SendRefused { command, reason }` on every admission refusal (auth payload/
+results, viewer replies, viewer wakes, full/closed queue), so a refused
+`DecodeSource::Fetched` keeps its `.viewer` lease and a retry does not refetch. Pinned by
+`refused_decode_returns_its_fetched_lease`; dropping the command in the refusal path fails it.
 
 ## The viewer publish point rechecks visibility on the engine thread (#46)
 

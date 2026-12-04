@@ -195,6 +195,9 @@ fn admission_step(state: &mut AdmissionState, event: AdmissionEvent) -> bool {
         AdmissionEvent::Fetch(t) => (t, fetch),
         AdmissionEvent::Decode(t) => (t, decode),
         AdmissionEvent::Generation(g) => {
+            // One floor shared by fetch and decode admission; DecodeGeneration
+            // raises both. Safe because viewer `reconcile.rs` allocates the
+            // attempt and pushes its Fetch/Decode effect in one batch.
             *minimum = (*minimum).max(g);
             return true;
         }
