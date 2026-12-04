@@ -17,7 +17,10 @@
 # Method: a private Xvnc headless display per run (never the user's screen;
 # RFB TCP disabled, X11 TCP disabled, Unix socket only) with isolated
 # HOME/XDG_*/XDG_RUNTIME_DIR per run (the Electron app never touches the
-# real profile; everything it launches is killed afterwards). Each app runs
+# real profile; everything it launches is killed afterwards). Isolation is
+# asserted per run: live-environ check when readable, plus filesystem
+# proof (profile writes land inside the run dir; the real profile's
+# *ente* paths are untouched since run start). Each app runs
 # in its own systemd user scope so cpu.stat/memory count the whole tree
 # including exited children, and stopping the scope reaps orphans.
 # First window comes from bench/xprobe.py on a persistent X connection;
@@ -68,6 +71,11 @@ XPROBE_PID=""
 # user manager after XDG_RUNTIME_DIR/DBUS_* are redirected for the app.
 ORIG_DBUS="${DBUS_SESSION_BUS_ADDRESS:-}"
 ORIG_XDGR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+# Real user dirs, captured before per-run isolation rewrites them. The
+# filesystem isolation proof compares the real profile against these.
+REAL_HOME="$HOME"
+REAL_XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+REAL_XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 on_bus() {
     DBUS_SESSION_BUS_ADDRESS="$ORIG_DBUS" XDG_RUNTIME_DIR="$ORIG_XDGR" "$@"
 }
@@ -299,6 +307,7 @@ measure() {
     mkdir -p -m 700 "$XDG_RUNTIME_DIR"
     export XAUTHORITY="$HOME/.Xauthority"
     START_NS=$(date +%s%N)
+    touch "$WORK/start-$label-$run.marker"
     SCOPE_UNIT="ente-bench-$label-$run-$$.scope"
     # --scope waits for the app to exit, so it runs in the background; the
     # app's environment comes from --setenv (an empty value unsets the
@@ -339,7 +348,11 @@ measure() {
         cleanup_processes; return 1
     fi
     APP_PIDS="$(cat "/sys/fs/cgroup/$CGPATH/cgroup.procs" 2>/dev/null | tr '\n' ' ')"
-    ROOT_PID="$(echo "$APP_PIDS" | awk '{print $1}')"
+    # The scope root is systemd-run's direct child (first fork). Never the
+    # first cgroup.procs entry: cgroup order is arbitrary and for Electron
+    # that is often a sandboxed zygote whose environ is unreadable.
+    ROOT_PID="$(pgrep -P "$SDRUN_PID" 2>/dev/null | sort -n | head -1 || true)"
+    [ -n "$ROOT_PID" ] || ROOT_PID="$(echo "$APP_PIDS" | awk '{print $1}')"
     if [ -z "$ROOT_PID" ] || ! kill -0 "$ROOT_PID" 2>/dev/null; then
         log "run $run $label: app exited immediately (see $WORK/app-$label-$run.log)"
         cleanup_processes; return 1
@@ -366,22 +379,47 @@ measure() {
         log "run $run $label: app died before its first window settled"
         cleanup_processes; return 1
     fi
-    # Strong isolation assertion: the live app's own environment must point
-    # inside the run dir, and it must not see the real session bus.
-    APP_ENV="$(tr '\0' '\n' < "/proc/$ROOT_PID/environ" 2>/dev/null || true)"
-    case "$APP_ENV" in
-        *"HOME=$HOME"*) ;;
-        *) log "run $run $label: app HOME not inside run dir"; cleanup_processes; return 1 ;;
-    esac
-    case "$APP_ENV" in
-        *"XDG_CONFIG_HOME=$XDG_CONFIG_HOME"*) ;;
-        *) log "run $run $label: app XDG_CONFIG_HOME not inside run dir"; cleanup_processes; return 1 ;;
-    esac
-    DBUS_LINE="$(printf '%s\n' "$APP_ENV" | grep '^DBUS_SESSION_BUS_ADDRESS=' || true)"
-    if [ -n "$DBUS_LINE" ] && [ "$DBUS_LINE" != "DBUS_SESSION_BUS_ADDRESS=" ]; then
-        log "run $run $label: app sees a session bus ($DBUS_LINE)"
+    # Isolation assertion, two paths. The scope was launched with --setenv
+    # HOME/XDG_* pointing inside the run dir (systemd guarantees the
+    # child's initial environment), and DBUS_SESSION_BUS_ADDRESS unset.
+    # Path 1 (strict, when readable): the live root's own /proc environ
+    # must show the run-dir HOME/XDG_CONFIG_HOME and no session bus.
+    # Path 2 (always): filesystem proof. A marker file is touched at
+    # START_NS; afterwards the run HOME must contain files newer than the
+    # marker (the app wrote its profile inside the run dir — e.g.
+    # Electron's .config/ente), and no *ente* path under the REAL
+    # XDG_CONFIG_HOME/XDG_DATA_HOME may be newer than the marker (the real
+    # profile is untouched). Path 2 covers apps like Electron whose
+    # processes wipe /proc/PID/environ (all NULs) or sandbox it away.
+    APP_ENV="$(tr '\0' '\n' < "/proc/$ROOT_PID/environ" 2>/dev/null | grep -a . || true)"
+    if [ -n "$APP_ENV" ]; then
+        case "$APP_ENV" in
+            *"HOME=$HOME"*) ;;
+            *) log "run $run $label: app HOME not inside run dir"; cleanup_processes; return 1 ;;
+        esac
+        case "$APP_ENV" in
+            *"XDG_CONFIG_HOME=$XDG_CONFIG_HOME"*) ;;
+            *) log "run $run $label: app XDG_CONFIG_HOME not inside run dir"; cleanup_processes; return 1 ;;
+        esac
+        DBUS_LINE="$(printf '%s\n' "$APP_ENV" | grep '^DBUS_SESSION_BUS_ADDRESS=' || true)"
+        if [ -n "$DBUS_LINE" ] && [ "$DBUS_LINE" != "DBUS_SESSION_BUS_ADDRESS=" ]; then
+            log "run $run $label: app sees a session bus ($DBUS_LINE)"
+            cleanup_processes; return 1
+        fi
+        log "run $run $label: isolation via live environ (HOME/XDG inside run dir, no session bus)"
+    else
+        log "run $run $label: live environ unreadable (app wipes it, e.g. Electron) — using filesystem proof"
+    fi
+    if [ -z "$(find "$HOME" "$XDG_RUNTIME_DIR" -newer "$WORK/start-$label-$run.marker" 2>/dev/null | head -n 1)" ]; then
+        log "run $run $label: app wrote nothing inside the run dirs — rejecting"
         cleanup_processes; return 1
     fi
+    REAL_LEAK="$(find "$REAL_XDG_CONFIG_HOME" "$REAL_XDG_DATA_HOME" -iname '*ente*' -newer "$WORK/start-$label-$run.marker" 2>/dev/null | head -n 5 || true)"
+    if [ -n "$REAL_LEAK" ]; then
+        log "run $run $label: app touched the REAL profile ($REAL_LEAK) — rejecting"
+        cleanup_processes; return 1
+    fi
+    log "run $run $label: isolation via filesystem proof (profile writes inside run dir, real profile untouched)"
     UW=$(cpu_usage_usec "$CGPATH")
     check_uint "cpu-baseline" "$UW" || return 1
     NOW_NS=$(date +%s%N)
