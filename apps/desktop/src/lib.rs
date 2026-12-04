@@ -10,9 +10,6 @@
 
 #[cfg(test)]
 mod auth_esc_tests;
-mod auth_link;
-#[cfg(test)]
-mod auth_link_tests;
 mod auth_scenes;
 #[cfg(test)]
 mod auth_screen_tests;

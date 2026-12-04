@@ -25,7 +25,6 @@ use crate::machine::{
 use crate::password::{
     PasswordShown, PasswordShownEvent, PasswordValidity, PasswordValidityEvent, step_password_validity, step_shown,
 };
-use crate::request::AuthRequest;
 use crate::secret::Secret;
 
 /// OTP length (`VerifyEmailForm.tsx:17`, `/^\d{6}$/`).
@@ -123,8 +122,6 @@ pub struct LoginView {
     shown: PasswordShown,
     password_hint: PasswordValidity,
     server_error: ServerError,
-    /// Shell-bound effects queued by the last dispatch; the app drains them each frame.
-    requests: Vec<AuthRequest>,
 }
 
 impl LoginView {
@@ -142,19 +139,7 @@ impl LoginView {
             // reason: a view built directly over `Failed` (scene fixture, test)
             // must show its message; `dispatch` re-arms on every later arrival.
             server_error: ServerError::Fresh,
-            requests: Vec::new(),
         }
-    }
-
-    /// Shell-bound requests queued since the last call, in effect order.
-    pub fn take_requests(&mut self) -> Vec<AuthRequest> {
-        std::mem::take(&mut self.requests)
-    }
-
-    /// Queue one app-bound effect. This slice only carries `RestartEngine`; the interactive
-    /// command outbox arrives with the next slice.
-    pub fn queue_request(&mut self, request: AuthRequest) {
-        self.requests.push(request);
     }
 
     /// An email screen with `text` already typed (scene fixture).
@@ -278,8 +263,6 @@ impl LoginView {
                 events
             }
             AuthState::Failed { .. } => vec![AuthEvent::Restart],
-            // The dead worker cannot retry; the only action re-launches the engine.
-            AuthState::BootFailed { .. } => vec![AuthEvent::Restart],
             AuthState::Booting
             | AuthState::SecondFactor(_)
             | AuthState::PasskeyWaiting { .. }
@@ -289,7 +272,8 @@ impl LoginView {
             | AuthState::SignedIn(_)
             | AuthState::SigningOutConfirm(_)
             | AuthState::SigningOutInProgress
-            | AuthState::SignOutFailed => Vec::new(),
+            | AuthState::SignOutFailed
+            | AuthState::BootFailed { .. } => Vec::new(),
         };
         if events.iter().any(|event| matches!(event, AuthEvent::SubmitCode { .. })) {
             self.note_submit();

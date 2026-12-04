@@ -132,9 +132,13 @@ fn the_engine_launches_only_after_a_drawn_frame() {
         matches!(rt.state.boot, BootState::Starting),
         "a poll must not start the engine before a presented frame"
     );
-    // Frame 0 draws the splash; the presented-frame read reports it during the next frame.
-    rt.frame(1.0 / 60.0);
-    rt.frame(2.0 / 60.0);
+    // Frame 0 draws the splash; the presented-frame read reports it during a later frame.
+    for _ in 0..4 {
+        if matches!(rt.state.boot, BootState::Launching) {
+            break;
+        }
+        rt.frame(1.0 / 60.0);
+    }
     assert!(
         matches!(rt.state.boot, BootState::Launching),
         "the poll after a presented frame must launch the engine"

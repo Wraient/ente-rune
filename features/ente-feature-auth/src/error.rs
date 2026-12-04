@@ -40,9 +40,8 @@ pub enum AuthErrorKind {
     /// `Protocol`, `Decode`, `Serialization`, `Crypto`, `Srp`, `MissingField`,
     /// `InvalidInput`, `SessionIdsUnsupported`, unexpected API status).
     Transient,
-    /// The engine refused this auth request as not implemented in the current slice
-    /// (recovery, 2FA recovery and the tagged passkey commands, `AuthOutcome::Unsupported`).
-    /// Terminal for the attempt: the machine leaves `Busy`/resend `Sending` visibly.
+    /// The interactive login slice has not landed; a submit is answered immediately as this
+    /// terminal kind instead of leaving `Busy`/resend `Sending` pending.
     Unsupported,
     /// Saving the signed-in session failed (`runner.rs:341-344`): nothing was resumed,
     /// restart-only.
@@ -81,9 +80,9 @@ impl AuthErrorKind {
             Self::NetworkUnavailable => "Couldn't connect. Check your connection and try again.",
             // Official web/packages/base/locales/en-US/translation.json:33 (generic_error_retry).
             Self::Transient => "Something went wrong, please try again",
-            Self::Unsupported => "This sign-in option isn't available yet. Try signing in another way.",
+            Self::Unsupported => "Sign-in is not available in this build yet. Try again in a later update.",
             Self::SaveFailed => "Could not save the session. Nothing was kept; please try again.",
-            Self::EngineFatal => "The background engine isn't running. Try again to restart it.",
+            Self::EngineFatal => "The background engine isn't running. Restart the app to try again.",
         }
     }
 
@@ -171,7 +170,7 @@ mod tests {
         let fatal = AuthError::new(AuthErrorKind::EngineFatal);
         assert_eq!(
             fatal.message(),
-            "The background engine isn't running. Try again to restart it."
+            "The background engine isn't running. Restart the app to try again."
         );
     }
 }

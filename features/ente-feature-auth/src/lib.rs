@@ -13,12 +13,10 @@
 
 #![forbid(unsafe_code)]
 
-pub mod effects;
 pub mod error;
 pub mod machine;
 pub mod password;
 pub mod password_screen;
-pub mod request;
 pub mod screen;
 pub mod secret;
 pub mod step;
@@ -36,7 +34,6 @@ pub use password::{
     PasswordShown, PasswordShownEffect, PasswordShownEvent, PasswordValidity, PasswordValidityEvent,
     step_password_validity, step_shown,
 };
-pub use request::AuthRequest;
 pub use secret::Secret;
 pub use step::step;
 pub use view::{
