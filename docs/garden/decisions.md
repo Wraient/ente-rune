@@ -29,9 +29,10 @@ Owner-approved review-loop changes:
   wiring is visible in its diff; the orchestrator's cross-model reviewer checks that the gate was not
   weakened for that PR before merge. No base-checkout machinery is added.
 - **Grandfathered over-budget PRs** (opened before the gate): #43, #46, #51, #54, #55 and #56. They
-  carry the `size-exception` label and need no separate entries; new exceptions do. Over budget means
-  counted lines after the documented exclusions, not GitHub's raw additions; #52 and #68 pass on
-  counted lines.
+  carry the `size-exception` label and need no separate entries; CI passes the PR number and
+  guardrails exempts this set from the decisions-diff check. New exceptions do need an entry. Over
+  budget means counted lines after the documented exclusions, not GitHub's raw additions; #52 and #68
+  pass on counted lines.
 
 ## The publish point is the only replica-owner writer (#47)
 

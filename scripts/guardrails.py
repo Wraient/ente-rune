@@ -138,13 +138,16 @@ def check_files(files):
 # unresolvable base or failed diff: the strict gate never passes unmeasured).
 # The single escape hatch is the `size-exception` PR label, which the workflow
 # maps to PR_SIZE_EXCEPTION=1; the diff must also touch
-# docs/garden/decisions.md with the reason it cannot split. BASE selects the
-# comparison base (default origin/main); PR_SIZE_BUDGET the line budget
+# docs/garden/decisions.md with the reason it cannot split (except the
+# grandfathered PRs below). BASE selects the comparison base (default origin/main); PR_SIZE_BUDGET the line budget
 # (default 1000). Counts changed lines (added+deleted) vs the merge base,
 # excluding tests, fixtures, docs, vendor, benches and Cargo.lock. `--no-renames`
 # counts a pure move as a delete plus an add.
 PR_SIZE_BUDGET = 1000
 PR_SIZE_TOP = 10
+# Over-budget PRs opened before the gate (docs/garden/decisions.md). CI passes
+# the trusted PR number; only these skip the decisions-diff requirement.
+PR_SIZE_GRANDFATHERED = {43, 46, 51, 54, 55, 56}
 
 
 def _size_counted(path):
@@ -187,6 +190,8 @@ def check_pr_size():
     base_ref = os.environ.get("BASE", "origin/main")
     strict = os.environ.get("PR_SIZE_STRICT") == "1"
     exception = os.environ.get("PR_SIZE_EXCEPTION") == "1"
+    pr_number = os.environ.get("PR_NUMBER", "")
+    grandfathered = pr_number.isdigit() and int(pr_number) in PR_SIZE_GRANDFATHERED
     try:
         budget = int(os.environ.get("PR_SIZE_BUDGET", str(PR_SIZE_BUDGET)))
     except ValueError:
@@ -225,16 +230,22 @@ def check_pr_size():
             f"split by capability. Largest: {largest}"
         )
     elif exception:
-        if "docs/garden/decisions.md" not in files:
+        if "docs/garden/decisions.md" in files:
+            print(
+                f"guardrails: size exception: PR touches {total} non-test lines (budget {budget}); "
+                f"the `size-exception` label and decisions.md entry allow it. Largest: {largest}"
+            )
+        elif grandfathered:
+            print(
+                f"guardrails: size exception: PR touches {total} non-test lines (budget {budget}); "
+                f"PR #{pr_number} is on the grandfathered list (docs/garden/decisions.md). "
+                f"Largest: {largest}"
+            )
+        else:
             fail(
                 f"PR touches {total} non-test lines (budget {budget}) and has the `size-exception` "
                 f"label, but `docs/garden/decisions.md` is unchanged; record why it cannot split. "
                 f"Largest: {largest}"
-            )
-        else:
-            print(
-                f"guardrails: size exception: PR touches {total} non-test lines (budget {budget}); "
-                f"the `size-exception` label and decisions.md entry allow it. Largest: {largest}"
             )
     else:
         fail(

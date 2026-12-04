@@ -359,6 +359,7 @@ else:
             # Each case below selects its own mode; never inherit one from the runner.
             os.environ.pop("PR_SIZE_STRICT", None)
             os.environ.pop("PR_SIZE_EXCEPTION", None)
+            os.environ.pop("PR_NUMBER", None)
 
             # Local default: warns (binary excluded from the count), never fails.
             out = io.StringIO()
@@ -402,6 +403,22 @@ else:
                 guard.check_pr_size()
             self.assertEqual(len(guard.problems), 1)
             self.assertIn("docs/garden/decisions.md", guard.problems[0])
+
+            # The documented grandfathered PRs skip the entry requirement.
+            os.environ["PR_NUMBER"] = "43"
+            out = io.StringIO()
+            guard.problems.clear()
+            with contextlib.redirect_stdout(out):
+                guard.check_pr_size()
+            self.assertEqual(guard.problems, [])
+            self.assertIn("grandfathered", out.getvalue())
+
+            os.environ["PR_NUMBER"] = "999"
+            guard.problems.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                guard.check_pr_size()
+            self.assertEqual(len(guard.problems), 1)
+            os.environ.pop("PR_NUMBER")
 
             decisions = self.root / "docs/garden/decisions.md"
             decisions.parent.mkdir(parents=True)

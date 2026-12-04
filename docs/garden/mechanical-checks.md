@@ -14,7 +14,9 @@ warns locally, fails in CI: CI sets `PR_SIZE_STRICT=1` on pull requests, where o
 `guardrails` job, as does an unresolvable base or a failed diff. The escape hatch is the
 `size-exception` PR label: the workflow reads `github.event.pull_request.labels` into
 `PR_SIZE_EXCEPTION=1`, and the diff must also change `docs/garden/decisions.md` with the reason it
-cannot split. Adding or removing the label reruns CI so the gate sees the current label set.
+cannot split. The workflow also passes the trusted PR number; the grandfathered set (#43, #46, #51,
+#54, #55, #56) in `scripts/guardrails.py` skips the decisions-diff requirement. Adding or removing
+the label reruns CI so the gate sees the current label set.
 `--no-renames` means a pure move counts as a full delete plus add: split moves into their own PR, or
 use the size-exception path. `PR_SIZE_BUDGET` overrides the threshold and `BASE` the comparison base.
 
