@@ -51,7 +51,8 @@ detection timestamp retained independently of scope discovery. Mapping is
 neither first paint nor cold start. The post-map CPU baseline follows scope
 validation; its interval ends 60 seconds after launch, not after mapping.
 Failed reads/probes reject the row. The recursive real-profile guard runs
-only after scope teardown and rejects incomplete inspection. HOME/XDG
+only after scope teardown and rejects incomplete inspection. A pre-launch root
+baseline also detects whole-profile removal or rename. HOME/XDG
 redirection is profile separation for cooperating apps, not filesystem
 confinement; symlinks are inspected without following their targets.
 

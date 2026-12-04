@@ -4,6 +4,7 @@
 Not filesystem confinement. Missing real base directories are acceptable;
 any other inspection error rejects the row. Symlinks are inspected, not followed.
 """
+import json
 import os
 import stat
 from pathlib import Path
@@ -22,14 +23,7 @@ def entries(root):
                 yield from entries(Path(child.path))
 
 
-def check(marker, isolated, real):
-    boundary = Path(marker).stat().st_mtime_ns
-    if not any(p.lstat().st_mtime_ns > boundary
-               for root in isolated for p in entries(Path(root))):
-        raise ValueError("app wrote nothing inside the run directories")
-    # Discover matching roots, then inspect ALL descendants, regardless of name.
-    # Exhaust every walk: a later unreadable directory must still fail the check.
-    changed = False
+def profile_entries(real):
     for base in real:
         base = Path(base)
         try:
@@ -37,18 +31,50 @@ def check(marker, isolated, real):
         except FileNotFoundError:
             continue
         for path in entries(base):
-            if any('ente' in part.lower() for part in path.relative_to(base).parts):
-                st = path.lstat()
-                if max(st.st_mtime_ns, st.st_ctime_ns) > boundary:
-                    changed = True
+            yield path, path.relative_to(base).parts
+
+
+def snapshot(real):
+    # Keep only matching roots, not every descendant. The final walk checks
+    # modifications; these identities also detect whole-root removal/rename.
+    return [str(path) for path, parts in profile_entries(real)
+            if parts and 'ente' in parts[-1].lower()
+            and not any('ente' in part.lower() for part in parts[:-1])]
+
+
+def check(marker, isolated, real, before=()):
+    boundary = Path(marker).stat().st_mtime_ns
+    for path in before:
+        try:
+            Path(path).lstat()
+        except FileNotFoundError:
+            raise ValueError("real Ente profile root removed or renamed") from None
+    if not any(p.lstat().st_mtime_ns > boundary
+               for root in isolated for p in entries(Path(root))):
+        raise ValueError("app wrote nothing inside the run directories")
+    # Exhaust every walk: a later unreadable directory must still fail the check.
+    changed = False
+    for path, parts in profile_entries(real):
+        if any('ente' in part.lower() for part in parts):
+            st = path.lstat()
+            if max(st.st_mtime_ns, st.st_ctime_ns) > boundary:
+                changed = True
     if changed:
         raise ValueError("real Ente profile changed during the run")
 
 
 def main():
     try:
-        split = sys.argv.index('--')
-        check(sys.argv[1], sys.argv[2:split], sys.argv[split + 1:])
+        args = sys.argv[1:]
+        if args[0] == '--snapshot':
+            Path(args[1]).write_text(json.dumps(snapshot(args[2:])))
+            return 0
+        if args[0] != '--baseline':
+            raise ValueError("pre-launch profile baseline required")
+        before = json.loads(Path(args[1]).read_text())
+        args = args[2:]
+        split = args.index('--')
+        check(args[0], args[1:split], args[split + 1:], before)
     except (OSError, ValueError) as error:
         print(f"profile guard: incomplete or failed inspection: {error}", file=sys.stderr)
         return 1

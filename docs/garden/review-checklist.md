@@ -230,3 +230,7 @@ line in the same PR that fixes it: the list only grows from real escapes.
     roots after scope teardown; incomplete traversal fails instead of proving
     untouched state; metadata predicates must not hide traversal errors.
     Environment redirection is separation, not confinement. *(#53)*
+
+61. **A final walk cannot see deleted roots.** Snapshot matching profile roots
+    before launch; reject their removal or rename after teardown, while accepting
+    bases already absent before launch. *(#53)*

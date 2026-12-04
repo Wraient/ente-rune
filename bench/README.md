@@ -53,7 +53,9 @@ HOME/XDG redirection provides profile separation for cooperating apps, **not
 filesystem confinement**. After stopping the app's scope, the guard checks
 all descendants of real `*ente*` profile roots under the original config and
 data directories against the run marker. An unreadable directory or incomplete
-inspection fails the row. It also requires writes inside the redirected run
+inspection fails the row. Matching roots are captured before launch so removed
+or renamed roots also reject the row; previously absent bases remain acceptable.
+It also requires writes inside the redirected run
 directories. This observes modifications through shutdown; it does not prevent
 writes or detect changes subsequently restored with original metadata.
 Xvnc has TCP disabled for X11 and RFB, using only a private Unix socket.

@@ -288,6 +288,11 @@ measure() {
     export XDG_RUNTIME_DIR="$WORK/runtime-$label-$run"
     mkdir -p -m 700 "$XDG_RUNTIME_DIR"
     export XAUTHORITY="$HOME/.Xauthority"
+    if ! python3 -I "$REPO/bench/profile_guard.py" --snapshot "$WORK/profiles-$label-$run.json" \
+            "$REAL_XDG_CONFIG_HOME" "$REAL_XDG_DATA_HOME"; then
+        log "run $run $label: incomplete pre-launch profile inspection — rejecting the row"
+        cleanup_processes; return 1
+    fi
     START_NS=$(date +%s%N)
     touch "$WORK/start-$label-$run.marker"
     SCOPE_UNIT="ente-bench-$label-$run-$$.scope"
@@ -437,7 +442,8 @@ measure() {
     fi
     # Stop the scope before inspecting profiles, so shutdown writes are covered.
     cleanup_processes
-    if ! python3 -I "$REPO/bench/profile_guard.py" "$WORK/start-$label-$run.marker" \
+    if ! python3 -I "$REPO/bench/profile_guard.py" --baseline "$WORK/profiles-$label-$run.json" \
+            "$WORK/start-$label-$run.marker" \
             "$HOME" "$XDG_RUNTIME_DIR" -- "$REAL_XDG_CONFIG_HOME" "$REAL_XDG_DATA_HOME"; then
         log "run $run $label: profile guard failed — rejecting the row"
         return 1

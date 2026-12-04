@@ -326,9 +326,27 @@ def main():
                 check("incomplete inspection fails closed", True)
             else:
                 check("incomplete inspection fails closed", False)
-        failed = run(os.path.join(REPO, "profile_guard.py"), str(marker),
+        baseline_file = base / "baseline.json"
+        baseline_file.write_text("[]")
+        failed = run(os.path.join(REPO, "profile_guard.py"), "--baseline", str(baseline_file), str(marker),
                      str(written), "--", str(state / "not-a-directory"))
         check("inspection I/O error exits nonzero", failed.returncode != 0, failed.stderr)
+
+        # Actual CLI baseline/check round trip: deleting an existing root
+        # must fail, while a base absent before launch remains acceptable.
+        captured = run(os.path.join(REPO, "profile_guard.py"), "--snapshot",
+                       str(baseline_file), str(real), str(base / "absent"))
+        check("profile baseline captured", captured.returncode == 0, captured.stderr)
+        intact = run(os.path.join(REPO, "profile_guard.py"), "--baseline",
+                     str(baseline_file), str(marker), str(written), "--",
+                     str(real), str(base / "absent"))
+        check("untouched baseline and absent base accepted", intact.returncode == 0, intact.stderr)
+        shutil.rmtree(profile)
+        deleted = run(os.path.join(REPO, "profile_guard.py"), "--baseline",
+                      str(baseline_file), str(marker), str(written), "--",
+                      str(real), str(base / "absent"))
+        check("removed profile root rejected", deleted.returncode != 0
+              and "removed or renamed" in deleted.stderr, deleted.stderr)
 
     # XErrorEvent layout matches native Xlib: type@0 display@8
     # resourceid@16 serial@24 error_code@32 request_code@33 minor_code@34.
