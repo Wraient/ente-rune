@@ -288,8 +288,9 @@ A restore is merged into the timeline in one linear pass (existing entries win o
 id), never by scanning every survivor and inserting: 100,000 entries plus 4096 tombstones is
 O(n + m), not the ~410 million comparisons the first draft performed in the event handler.
 Buffered `Loading` pages hold `Item`s, so a file pruned while a retry's page load is still in
-flight is tombstoned and restored into both the shown list and the buffered pages; the
-completed load cannot omit it. Undrained removal/restore events are bounded at 32 entries
+flight is tombstoned and restored into the shown list immediately, and into the buffered pages only when the
+item sorts inside the already-read prefix, so the buffer stays ordered and unread suffix
+entries are left to pagination. Undrained removal/restore events are bounded at 32 entries
 (32 x 512 KiB payload): alternating removals and restores cannot merge without changing
 their order, so an over-long run collapses to one explicit `Overflowed` marker at its oldest
 position instead of growing the queue; pages keep their relative order and the gallery

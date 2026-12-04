@@ -528,9 +528,9 @@ fn full_event_queue_never_evicts_the_owed_timeline_page() {
     }
     // The queue is full and every notification is protected; without protecting the page,
     // this push evicts the only Timeline answer and the gallery waits in Loading forever.
-    events.push(Event::FilesRemoved {
+    events.push(Event::FilesRestored {
         generation: 2,
-        files: RemovedFiles::Ids(vec![99]),
+        ids: vec![99],
     });
     let queue = lock(&events.queue);
     assert!(
