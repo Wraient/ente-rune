@@ -86,8 +86,10 @@ item. Terminal preview errors use the centred message from `photoswipe-core.ts:1
 retryable failure/backoff/decode slots reuse the reference download status copy (`photoswipe-core.ts:1097-1155` and
 `download-progress.ts:4-43`), although the reference custom percentage UI is
 video-only (`photoswipe-core.ts:1072-1075,1144-1147`). Native still downloads expose
-progress, so the same copy is used for stills. Video/live/unknown show “File type
-not supported” (PLAN D8; `web/packages/base/locales/en-US/translation.json:137`).
+progress, so the same copy is used for stills. Video/live/unknown show “This file
+could not be previewed” (PLAN D8 stills scope; `web/packages/base/locales/en-US/translation.json:1046`
+`unpreviewable_file_message` — the upload-flow “File type not supported” (:137) is
+the wrong source for a viewer slide).
 Touch limitation: on touch devices a tap cannot reveal auto-hidden fullscreen
 controls — Rune's touch-down synthetic move dispatches `PointerMoved` (reveal)
 before the tap commits, so the release tap toggles back to hidden (`TapBackground`
@@ -96,3 +98,17 @@ hover is unaffected; fixing it needs Rune touch modality on move events (the
 Rune issue is drafted; filing awaits the maintainer). Pinned as an ignored
 `touch_tap_on_autohidden_fullscreen_reveals` probe, not as passing behavior.
 No progress animation runs: repaint happens on progress/state changes only.
+The viewer never refuses a large image: “could not be previewed” means the
+file/format is truly undecodable, as in Electron. Ready pixels fit the texture
+limit by contract; display-resolution decode for Fit and higher-res/region
+decode for zoom (plus routing a paint-time placement refusal back for a
+smaller decode) is the decode lane's job — see issue #57. Until that lane
+lands, a Ready image that still exceeds the limit shows the thumbnail
+placeholder, never a terminal error and never a blank slide.
+The fullscreen button is an S4 addition: the official island only registers it
+when `showFullscreenButton` is set (`photoswipe-core.ts:1414`), which the
+photos app never sets — fullscreen there is F-key only; touch users need the
+button. A background tap clears the H lock and rearms the standard auto-hide
+instead of preserving the lock as official taps do (PhotoSwipe
+`tap-handler.js:110-117` only toggles `ui-visible`): one tap semantic for all
+modalities, recorded as a deliberate difference in `docs/garden/decisions.md`.

@@ -345,3 +345,9 @@ Reduced-cap failures share the retryable presentation. Tests retain separate
 machine/input probes where the behaviours differ.
 I/? keep their machine mappings but the view holds them inactive until PR-3b
 renders the panels, so they can never open an invisible overlay that swallows keys.
+
+Ready pixels fit the texture limit by contract; oversize is the decode lane's
+job (display-resolution decode for Fit, higher-res/region decode for zoom —
+see issue #57). If a Ready image still exceeds the limit, the view shows the
+thumbnail placeholder, never a terminal error; a paint-time placement refusal
+must route back for a smaller decode, never fail the slide.

@@ -263,15 +263,19 @@ push does not get the same finding again.
   F, ? — no Tab), and H is the documented keyboard reveal path. Which element
   takes Tab focus when the chrome is absent is focus-traversal parity that
   belongs to PR-3b's overlay-focus work, not this slice. No change made.
-- **A tap reveal clears the fullscreen H lock (rebutted).** Official
-  `photoswipe-core.ts:1647-1658` (`handleToggleUIControls`) clears
-  `areFullscreenUIControlsHiddenByShortcut` on *every* reveal toggle and
-  schedules the auto-hide, and H (`:1784`) routes through that same toggle.
-  Our `TapBackground` (hidden fullscreen → `FullscreenVisible` with a fresh
-  three-second deadline) matches the official H reveal semantics exactly, as
-  documented in `docs/design/viewer.md`. The PhotoSwipe-internal path of a
-  background tap is unverifiable in this checkout (no `node_modules`), so the
-  documented behavior stands. No change made.
+- **A tap reveal clears the fullscreen H lock (deliberate difference).**
+  Correction to the earlier rebuttal: the official tap path only toggles the
+  `pswp--ui-visible` class (PhotoSwipe `tap-handler.js:110-117`) and keeps the
+  `areFullscreenUIControlsHiddenByShortcut` H lock; only H
+  (`photoswipe-core.ts:1647-1658`, `:1784`) touches the flag and the auto-hide
+  timer. Ours deliberately differs: `TapBackground` toggles visibility *and*
+  (re)arms the standard three-second auto-hide (`docs/design/viewer.md`), so a
+  tap always reaches the same transient-visible state instead of a second,
+  sticky visible-but-locked state. Rationale: one tap semantic for all
+  modalities (touch users get a transient reveal they can re-trigger; no
+  hidden sixth control state), at the cost that an H-locked session resumes
+  auto-hiding after any tap. Recorded in the ledger; revisit if upstream
+  evidence shows taps must preserve the lock.
 - **Both taps of a double-tap toggle controls (deferred).** The end state is
   correct — controls end visible and the image ends zoomed — pinned by
   `touch_double_tap_zooms_and_cancelled_drag_never_clicks` plus the new
