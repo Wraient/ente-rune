@@ -550,4 +550,19 @@ fn accesskit_increment_steps_the_slider_one_month() {
     );
     let newer = slider_value(&rt);
     assert!(newer > older, "Increment raises the exposed value: {newer} vs {older}");
+    // Native Decrement moves older and lowers the value.
+    assert!(
+        rt.accessibility_action("scrubber-thumb", rune::accesskit::Action::Decrement, None),
+        "the slider exposes Decrement"
+    );
+    settle(&mut rt);
+    let decremented = slider_value(&rt);
+    assert!(
+        decremented < newer,
+        "Decrement lowers the exposed value: {decremented} vs {newer}"
+    );
+    assert!(
+        rt.state.model.visible.as_ref().unwrap().start > first_month_row,
+        "Decrement moves to an older month row"
+    );
 }

@@ -22,12 +22,12 @@ use crate::view::VIEWPORT;
 /// The overlays for the list they're drawn over (stacked after the viewport in a column).
 /// Skips the month scan while the scrubber hides, and reuses the cached months while the
 /// layout version and viewport height are unchanged (`sync_months` owns the cache).
-pub fn overlays(g: &Gallery, p: &Palette, which: Overlays) -> Vec<El> {
+pub fn overlays<S: 'static>(g: &Gallery, p: &Palette, which: Overlays) -> Vec<El> {
     let mut out = Vec::new();
     if which.scrubber {
         let viewport_h = rune::memo::layout_size(VIEWPORT).map_or_else(|| g.scroll.viewport_h(), |size| size[1]);
         g.scroll.sync_months(&g.model.items, &g.model.layout, viewport_h);
-        out.push(scrubber(&g.scroll, p));
+        out.push(scrubber::<S>(&g.scroll, p));
     }
     if which.back_to_top {
         out.push(back_to_top(&g.scroll, p));
@@ -35,8 +35,9 @@ pub fn overlays(g: &Gallery, p: &Palette, which: Overlays) -> Vec<El> {
     out
 }
 
-fn scrubber(live: &ScrollLive, p: &Palette) -> El {
-    let (hovered, moved, dragged, focused, focused_owner, stepped, limited) = (
+fn scrubber<S: 'static>(live: &ScrollLive, p: &Palette) -> El {
+    let (hovered, moved, dragged, focused_owner, grip_focus, rail_focus, stepped, limited) = (
+        live.clone(),
         live.clone(),
         live.clone(),
         live.clone(),
@@ -71,7 +72,7 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
         .live_offset(&live.thumb_y)
         .live_opacity(live.thumb_opacity.smooth_with(Curve::tween(0.25, Easing::EASE_IN_OUT)))
         .cursor(rune::Cursor::ResizeNs)
-        .on_step(move |_: &mut crate::Gallery, delta, tx| {
+        .on_step(move |_: &mut S, delta, tx| {
             // Arrow keys keep Electron's direction (DateScrubber.tsx:279-289): Up/Right
             // move newer, Down/Left older. Rune maps Up/Right and AccessKit Increment to
             // +1, so the exposed value is inverted (newest = 100) to keep Increment raising
@@ -79,12 +80,17 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
             let key = if delta < 0 { Key::Down } else { Key::Up };
             stepped.seek_key(&key, tx);
         })
-        .on_step_limit(move |_: &mut crate::Gallery, end, tx| {
+        .on_step_limit(move |_: &mut S, end, tx| {
             let key = if end { Key::End } else { Key::Home };
             limited.seek_key(&key, tx);
         })
-        .on_focus_change_any(move |inside, _| {
+        .on_focus_change_any(move |inside, tx| {
             focused_owner.set_focus_owner(if inside { FocusOwner::Slider } else { FocusOwner::None });
+            // Focus can transfer between the rail's descendants without the ancestor
+            // focus-within callback firing; update modality and opacity here too.
+            let visible = inside && tx.focus_visible();
+            grip_focus.set_focus_visible(visible);
+            grip_focus.focus_transition(if visible { FocusEvent::Focus } else { FocusEvent::Blur });
         })
         .on_drag_any(move |d, tx| {
             match d.phase {
@@ -155,9 +161,9 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
         })
         .on_focus_within_change_any(move |within, tx| {
             let visible = within && tx.focus_visible();
-            focused.set_focus_visible(visible);
-            focused.focus_transition(if visible { FocusEvent::Focus } else { FocusEvent::Blur });
-            focused.refresh();
+            rail_focus.set_focus_visible(visible);
+            rail_focus.focus_transition(if visible { FocusEvent::Focus } else { FocusEvent::Blur });
+            rail_focus.refresh();
         });
     let mut dots = 0;
     let ticks: Vec<El> = live
@@ -235,8 +241,11 @@ fn year_tick(live: &ScrollLive, p: &Palette, marker: &Marker, top: &Live<[f32; 2
                 }
             }
         })
-        .on_focus_change_any(move |inside, _| {
+        .on_focus_change_any(move |inside, tx| {
             focused.set_focus_owner(if inside { FocusOwner::Year } else { FocusOwner::None });
+            let visible = inside && tx.focus_visible();
+            focused.set_focus_visible(visible);
+            focused.focus_transition(if visible { FocusEvent::Focus } else { FocusEvent::Blur });
             if inside {
                 focused.set_hover_marker(year, month, frac);
             } else {

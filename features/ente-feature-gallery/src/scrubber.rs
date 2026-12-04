@@ -339,7 +339,7 @@ impl ScrollLive {
         // until the endpoint is actually reached. Both conditions are required; when the
         // tail row has no distinct index (End in row zero), only the offset can tell.
         let [offset, max] = self.at.get();
-        if max <= 0.0 || offset <= 0.0 || (offset - max).abs() >= 1.0 {
+        if max <= 0.0 || offset <= 0.0 || offset < max.floor() {
             return false;
         }
         self.track_rows.get() == 0 || self.row_fraction().is_some_and(|f| f >= 1.0)
@@ -502,12 +502,26 @@ impl ScrollLive {
         if keys.is_empty() {
             return;
         }
+        if position <= 0.0 {
+            // An explicit seek to the start still reaches offset zero; a tiny move that
+            // rounds back to the starting top row must not pull a partially scrolled
+            // viewport back to it.
+            tx.scroll_to_instant(VIEWPORT, 0.0, 0.0);
+            return;
+        }
         let row = (frac * self.track_rows.get() as f32).round() as usize;
         let target = if row >= self.track_rows.get() {
             keys.len() - 1
         } else {
             row
         };
+        let current = self
+            .visible_start()
+            .unwrap_or(0)
+            .min(self.track_rows.get().saturating_sub(1));
+        if target == current {
+            return;
+        }
         tx.scroll_key_to(keys[target.min(keys.len() - 1)].clone(), 0.0);
     }
 

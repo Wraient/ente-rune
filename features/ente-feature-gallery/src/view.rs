@@ -144,7 +144,7 @@ fn grid<S: 'static>(
         .min_h(0.0)
         .w_full()
         .child(viewport)
-        .children(scrubber_view::overlays(g, p, overlays))
+        .children(scrubber_view::overlays::<S>(g, p, overlays))
 }
 
 fn list<S: 'static>(g: &Gallery, p: &Palette, lens: fn(&S) -> &Gallery, lens_mut: fn(&mut S) -> &mut Gallery) -> El {

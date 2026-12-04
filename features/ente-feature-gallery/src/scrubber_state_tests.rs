@@ -144,7 +144,7 @@ fn month_scan_skipped_when_hidden_and_reused_while_layout_unchanged() {
         back_to_top: false,
     };
     let scans_before = gallery.scroll.scans_for_test();
-    let _ = crate::scrubber_view::overlays(&gallery, &p, hidden_which);
+    let _ = crate::scrubber_view::overlays::<crate::Gallery>(&gallery, &p, hidden_which);
     assert_eq!(
         gallery.scroll.scans_for_test(),
         scans_before,
@@ -156,12 +156,12 @@ fn month_scan_skipped_when_hidden_and_reused_while_layout_unchanged() {
         scrubber: true,
         back_to_top: false,
     };
-    let _ = crate::scrubber_view::overlays(&gallery, &p, shown_which);
+    let _ = crate::scrubber_view::overlays::<crate::Gallery>(&gallery, &p, shown_which);
     assert!(!gallery.scroll.months_for_test().is_empty(), "months built");
     let scans_after_first = gallery.scroll.scans_for_test();
     assert!(scans_after_first > scans_before, "shown overlays scan once");
     gallery.scroll.set_hover_frac(0.5);
-    let _ = crate::scrubber_view::overlays(&gallery, &p, shown_which);
+    let _ = crate::scrubber_view::overlays::<crate::Gallery>(&gallery, &p, shown_which);
     assert_eq!(
         gallery.scroll.scans_for_test(),
         scans_after_first,
