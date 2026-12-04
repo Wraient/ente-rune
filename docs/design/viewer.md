@@ -178,8 +178,8 @@ enum FallbackState {
     Refining { backend: Backend, provisional: Extent, remaining: BackendChoices },
     AtFloor { backend: Backend, blocked_epoch: CapacityEpoch },
 }
-enum RetainedView {
-    Empty,
+enum RetainedView { Empty, Visible(VisibleView) }
+enum VisibleView {
     Preview { pixels: PixelLease, geometry: SourceGeometry },
     Tiled { preview: PixelLease, tiles: TileLeases, geometry: SourceGeometry },
 }
@@ -189,7 +189,7 @@ enum ImageState {
                retained: RetainedView, reservation: ReservationId },
     Uploading { ticket: Ticket, source: SourceLease, target: DecodeTarget,
                 retained: RetainedView, reservation: ReservationId },
-    Visible { source: SourceLease, view: RetainedView },
+    Visible { source: SourceLease, view: VisibleView },
     Recoverable { source: SourceLease, view: RetainedView,
                   target: DecodeTarget, cause: RecoveryCause },
     Undecodable { source: SourceLease, reason: DecodeDiagnosis },
