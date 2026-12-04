@@ -13,12 +13,27 @@ cleanup succeeds, as the last fallible operation. Every save-path rename and
 unlink is followed by a parent-directory fsync on Unix (`durable_write` /
 `durable_unlink`), so an acknowledged save or fence removal survives a power
 loss; a missing file is success for the unlink. Windows has no directory fsync:
-NTFS journals renames and unlinks. Memory-only saves retain the fence. `save`
-constructs the client before calling `store`, so a client-construction error
-cannot follow this commit point. No credential format, keyring service,
-generation, or epoch migration is needed. Failure also fences any previous
-session for this endpoint; the next successful login clears it. Other endpoints
-are unaffected.
+metadata stays consistent, but an acknowledged rename/unlink is not guaranteed
+durable across power loss; a lost fence fails closed (no resume), and a lost
+unlink can re-block a committed save until the next cleanup. Memory-only saves
+retain the fence. `save` constructs the client before calling `store`, so a
+client-construction error cannot follow this commit point. No credential format,
+keyring service, generation, or epoch migration is needed. Failure also fences
+any previous session for this endpoint; the next successful login clears it.
+Other endpoints are unaffected.
+
+The fence's content is its durable reason. A save writes the fixed marker
+`save` (`FenceReason::UnconfirmedSave`); a logout writes empty content
+(`FenceReason::Logout`). Empty, unknown or unreadable content reads as
+`Logout`, the pre-reason format and the fail-safe: a fence that cannot be
+classified keeps the logout retry instead of admitting a login as a failed
+save. A logout started over an unconfirmed save's fence rewrites it as
+`Logout`. `store` on a profile that was already fenced first finishes the file
+half of the old cleanup (`clear_files`: the plaintext fallback and every
+`session-*.tmp` / `signed-out-*.tmp` staging file) before writing a credential,
+and returns before writing if that fails. It deliberately does not retry the
+keyring delete: `set_password` overwrites this endpoint's one entry, and a
+delete failure must not block every login on a fenced profile.
 
 The synchronous storage path adds no async operation, lock, timer or retry.
 External auth inputs and completions still pass through `auth_execution::step`;
@@ -53,13 +68,16 @@ persistence is the keyring service's contract. Hardware or storage that violates
 acknowledged fsync durability is outside the contract; no new platform
 durability guarantees are claimed.
 
-A fence found at startup with local cleanup still failing is reported as
-`SignedOut`, not `SignOutFailed`: no credential can resume while the fence
-exists, the next login's save wipes the local replica and cache before writing
-credentials (and fails before writing if that wipe fails), and the cleanup is
-retried at every start. A live logout still reports `SignOutFailed` so the user
-can retry it. This keeps a failed save's fence from making an ordinary login
-retry depend on finishing logout storage (CodeRabbit review 6185893793).
+A fence found at startup with local cleanup still failing reports its reason:
+`Logout` becomes `SignOutFailed` (the UI retries `Logout`), while
+`UnconfirmedSave` becomes `SignedOut` (a login is admitted). No credential can
+resume while the fence exists. A new login's save wipes the local replica and
+cache, then `store` finishes the fenced file cleanup before writing credentials
+(and fails before writing if either step fails); an explicit logout is still
+retried at every start. This keeps a failed save's fence from making an ordinary
+login retry depend on finishing logout storage (CodeRabbit review 6185893793)
+without presenting an unfinished explicit logout as a plain sign-in (CodeRabbit
+review 6187962933).
 
 The existing execution machine owns exactly-once answers: success/error settle
 `Commit`/`Fail`; a worker panic settles `Fail`. Deadline or retirement before

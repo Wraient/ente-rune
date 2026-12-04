@@ -4,7 +4,7 @@ use crate::auth_admission::{self, AdmissionEffect, AdmissionEvent, AdmissionStat
 use crate::auth_execution::{Answer, AuthCommand, AuthOutcome, AuthTicket, Fence, FlowState, TokioClock};
 use crate::auth_worker::{self, AuthDone, AuthEnv, CommitBarrier, NoBarrier};
 use crate::engine::{EngineEffect, EngineEvent, Job, Media, Scheduler, Ticket};
-use crate::session::{Client, Vault};
+use crate::session::{Client, FenceReason, Vault};
 use crate::{
     Command, Config, Event, Events, Operation, auth, claim_replica, clear_cache, enter_owner_cache, lock, media,
     owner_cache, publish_full, publish_thumbnail, replica, replica_owner, trim_cache,
@@ -148,9 +148,8 @@ pub(crate) async fn run(
     Ok(())
 }
 
-/// Removes an unfinished logout's credentials using only the data directory. `Engine::start`
-/// runs this (on the caller's thread) only when the cache directory is unusable, so a broken
-/// cache never leaves credentials behind that a logout was meant to remove.
+/// Removes an unfinished logout's credentials using only the data directory, for `Engine::start`
+/// when the cache is unusable: a broken cache never leaves logout credentials behind.
 pub(crate) fn finish_pending_credential_cleanup(config: &Config) -> Result<()> {
     let vault = Vault::new(&config.data_dir, &config.endpoint, config.plaintext_session_fallback)?;
     if vault.signed_out() {
@@ -204,21 +203,25 @@ impl Runner {
         owner_cache(&self.config.cache_dir, &replica_owner(&self.config.endpoint, user_id))
     }
 
-    /// Trims this account's thumbnails to the budget on the blocking pool, never on the
-    /// engine's only async thread.
+    /// Trims this account's thumbnails to the budget on the blocking pool, never on the engine thread.
     async fn trim(&self, user_id: i64) -> Result<()> {
         let dir = self.cache_of(user_id)?;
         let budget = self.config.thumbnail_cache_bytes;
         tokio::task::spawn_blocking(move || trim_cache(&dir, budget)).await?
     }
 
-    /// A durable sign-out record means a logout did not finish: finish it, never resume.
+    /// A durable fence means a logout or save did not finish: finish cleanup, never resume.
     async fn resume(&mut self) -> Result<()> {
         if self.vault.signed_out() {
+            let reason = self.vault.fence_reason();
             if let Err(e) = self.finish_sign_out().await {
                 self.events.error(Operation::LogoutStorage, e);
-                // The fence still blocks resume and the next login's save repeats this
-                // cleanup before writing; only a live logout reports SignOutFailed (#38).
+                // A failed explicit logout keeps `Logout` retry; an unconfirmed save admits
+                // sign-in, whose save repeats this cleanup before writing (#38).
+                self.auth = match reason {
+                    FenceReason::Logout => AuthState::SignOutFailed,
+                    FenceReason::UnconfirmedSave => AuthState::SignedOut,
+                };
             }
             self.events.push(Event::AuthChanged(self.auth.clone()));
             return Ok(());
@@ -682,8 +685,7 @@ impl Runner {
         self.apply(EngineEvent::Published { bytes }).await;
     }
 
-    /// All work has stopped. A durable record is written first, so an interrupted or failed
-    /// logout is finished at the next start instead of resuming the session.
+    /// All work has stopped. The durable record written first lets startup finish the logout.
     async fn sign_out(&mut self, mut session: Option<Arc<Client>>) {
         let displaced = self.auth_job.as_ref().map(|job| job.fence.ticket);
         if !self.retire_auth().await
@@ -703,7 +705,7 @@ impl Runner {
         lock(&self.events.queue).retain(|e| matches!(e, Event::AuthResult { .. }));
         // Without the record, a cleanup that failed or a process that died mid-revocation
         // would resume this session at the next start. Change nothing; `Logout` retries.
-        if let Err(e) = self.vault.mark_signed_out() {
+        if let Err(e) = self.vault.mark_signed_out(FenceReason::Logout) {
             self.events.error(
                 Operation::Logout,
                 e.context("could not record the sign-out; nothing was removed"),
@@ -739,10 +741,8 @@ impl Runner {
         self.events.push(Event::AuthChanged(self.auth.clone()));
     }
 
-    /// Clears the replica, cache and credentials. Errs only while credentials remain; the
-    /// sign-out record is removed only once everything is gone, so a start retries the rest.
-    /// Fails, keeping the record, while the replica or cache could not be removed, so the UI
-    /// shows `SignOutFailed` and `Logout` retries.
+    /// Clears the replica, cache and credentials, removing the record only once all are
+    /// gone. A start retries anything left; the UI shows `SignOutFailed` and `Logout` retries.
     async fn finish_sign_out(&self) -> Result<()> {
         let mut complete = true;
         if let Err(e) = lock(&self.store).clear() {

@@ -51,7 +51,7 @@ pub(crate) struct AuthEnv {
 impl AuthEnv {
     /// Wipes the previous owner and saves. Returns once the credential is
     /// durable; the runner records the owner before publishing and starting sync.
-    fn save(&self, account: &ente_accounts::AuthenticatedAccount) -> anyhow::Result<Answer> {
+    pub(crate) fn save(&self, account: &ente_accounts::AuthenticatedAccount) -> anyhow::Result<Answer> {
         tokio::runtime::Handle::current().block_on(self.barrier.during());
         self.gate.wipe(|| clear_local(&self.store, &self.config.cache_dir))?;
         let (client, storage) = self.vault.save(account)?;

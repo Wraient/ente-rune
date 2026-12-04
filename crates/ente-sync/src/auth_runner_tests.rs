@@ -729,6 +729,49 @@ async fn resume_retires_inflight_work_before_untagged_signin() -> Result<()> {
     Ok(())
 }
 
+/// Opus review: deleting `AuthEnv::save`'s local wipe left every test green. A fenced
+/// profile with replica rows must not get a credential when that wipe fails.
+#[tokio::test]
+async fn failed_local_wipe_before_a_save_writes_no_credential() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = fixture(dir.path())?;
+    let vault = Arc::new(Vault::with_entry(
+        Some(keyring::Entry::new_with_credential(Box::new(
+            keyring::mock::MockCredential::default(),
+        ))),
+        &runner.config.data_dir,
+        "https://test.invalid",
+        true,
+    ));
+    vault.mark_signed_out(FenceReason::UnconfirmedSave)?;
+    runner.vault = vault;
+    // A regular file where the cache directory belongs makes `clear_cache` fail without
+    // permission tricks; the replica rows are cleared before it.
+    let cache_file = dir.path().join("cache-file");
+    std::fs::write(&cache_file, b"not a directory")?;
+    runner.config.cache_dir = cache_file;
+    let env = env(&runner, Arc::new(Barrier::default()));
+    let passed = tokio::task::spawn_blocking(move || env.save(&dummy_account(7)).is_ok()).await?;
+    assert!(!passed, "a save reported success after its local wipe failed");
+    assert!(
+        runner.vault.signed_out(),
+        "the fence was removed although no credential was written"
+    );
+    assert!(
+        !runner.vault.keyring_credential_present(),
+        "a failed local wipe still wrote a keyring credential"
+    );
+    let plaintext = std::fs::read_dir(&runner.config.data_dir)?
+        .filter_map(std::result::Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with("session-") && name.ends_with(".json")
+        })
+        .count();
+    assert_eq!(plaintext, 0, "a failed local wipe still wrote a plaintext session");
+    Ok(())
+}
+
 #[path = "auth_owner_tests.rs"]
 mod owner_tests;
 

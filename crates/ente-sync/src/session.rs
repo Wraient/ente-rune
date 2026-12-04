@@ -95,6 +95,38 @@ impl FaultQueue {
     }
 }
 
+/// Why a sign-out fence exists. The durable file content distinguishes an explicit logout
+/// from an unconfirmed save; empty or unknown content is a logout fence, the pre-reason
+/// format and the fail-safe reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FenceReason {
+    /// A user-requested logout whose local cleanup has not finished.
+    Logout,
+    /// A save that wrote or was about to write credentials but was not confirmed.
+    UnconfirmedSave,
+}
+
+impl FenceReason {
+    const UNCONFIRMED_SAVE: &'static [u8] = b"save";
+
+    fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Logout => b"",
+            Self::UnconfirmedSave => Self::UNCONFIRMED_SAVE,
+        }
+    }
+
+    /// Empty, unknown or unreadable content is [`Self::Logout`]: a fence we cannot classify
+    /// must keep the explicit-logout retry instead of admitting a login as a failed save.
+    fn from_bytes(bytes: &[u8]) -> Self {
+        if bytes == Self::UNCONFIRMED_SAVE {
+            Self::UnconfirmedSave
+        } else {
+            Self::Logout
+        }
+    }
+}
+
 pub struct Vault {
     entry: Option<keyring::Entry>,
     /// Plaintext fallback, one file per origin like the keyring entry.
@@ -151,6 +183,13 @@ impl Vault {
     #[cfg(test)]
     pub fn load(&self) -> Result<Option<Client>> {
         Ok(self.load_with_backend()?.map(|(client, _)| client))
+    }
+
+    /// Whether the keyring holds a credential, for tests outside this module. The fence
+    /// blocks `load`, so it cannot answer this.
+    #[cfg(test)]
+    pub(crate) fn keyring_credential_present(&self) -> bool {
+        self.entry.as_ref().is_some_and(|entry| entry.get_password().is_ok())
     }
 
     /// The saved session plus the durable backend that holds its winning record, so
@@ -406,13 +445,22 @@ impl Vault {
     }
 
     /// Durable record that a logout started or a save has not been confirmed; written
-    /// before any credential is written and removed only at a save's commit point.
-    pub fn mark_signed_out(&self) -> Result<()> {
+    /// before any credential is written and removed only at a save's commit point. The
+    /// content records the reason a restart needs to choose retry-logout or sign-in.
+    pub fn mark_signed_out(&self, reason: FenceReason) -> Result<()> {
         #[cfg(test)]
         if self.faults.fail(Fault::FenceWrite) {
             bail!("injected fence-write failure");
         }
-        durable_write(&self.tombstone(), b"")
+        durable_write(&self.tombstone(), reason.as_bytes())
+    }
+
+    /// The fence's durable reason. An unreadable fence is still a fence (`signed_out()`);
+    /// it reads as [`FenceReason::Logout`], the fail-safe.
+    pub(crate) fn fence_reason(&self) -> FenceReason {
+        fs::read(self.tombstone())
+            .map(|bytes| FenceReason::from_bytes(&bytes))
+            .unwrap_or(FenceReason::Logout)
     }
 
     /// False when the OS keyring could not be opened: clearing then cannot confirm that a
@@ -449,7 +497,15 @@ impl Vault {
         // web/packages/base/session-storage.ts:70-77 (rev recorded in parity ledger).
         // Fence before touching either backend. Even if cleanup and rollback both fail,
         // this durable record already blocks resume.
-        self.mark_signed_out()?;
+        let was_fenced = self.signed_out();
+        self.mark_signed_out(FenceReason::UnconfirmedSave)?;
+        if was_fenced {
+            // A pending logout or failed save left files behind; finish the file half
+            // before a new credential exists. The keyring delete is deliberately not
+            // retried: `set_password` overwrites this endpoint's one entry, and a delete
+            // failure must not block every login on a fenced profile.
+            self.clear_files()?;
+        }
         let storage = self.store_record(text)?;
         if storage != CredentialStorage::MemoryOnly {
             // Commit point: the durable fence removal is the last fallible operation. A
@@ -510,21 +566,29 @@ impl Vault {
                 Err(_) => keyring_error = true,
             }
         }
+        self.clear_files()?;
+        if keyring_error {
+            bail!("could not remove OS keyring credential; local replica was cleared");
+        }
+        Ok(())
+    }
+
+    /// The file half of `clear`: the plaintext fallback and every interrupted staging file.
+    /// `store` also runs it before overwriting a profile that was already fenced.
+    fn clear_files(&self) -> Result<()> {
         self.remove_fallback()?;
         // An interrupted `private_write` can leave a credential in a staging file, for the
         // session, counter or fence. The data directory is locked to this engine, so no
         // other write is in flight.
-        if let Some(dir) = self.fallback.parent() {
-            for entry in fs::read_dir(dir)? {
-                let entry = entry?.file_name();
-                let name = entry.to_string_lossy();
-                if is_staging_file(&name) {
-                    fs::remove_file(dir.join(entry))?;
-                }
+        let Some(dir) = self.fallback.parent() else {
+            return Ok(());
+        };
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?.file_name();
+            let name = entry.to_string_lossy();
+            if is_staging_file(&name) {
+                fs::remove_file(dir.join(entry))?;
             }
-        }
-        if keyring_error {
-            bail!("could not remove OS keyring credential; local replica was cleared");
         }
         Ok(())
     }
@@ -611,15 +675,17 @@ fn hex_bytes(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `private_write` plus the directory entry: the rename itself survives a power loss.
-/// Windows has no directory fsync; NTFS journals the rename.
+/// `private_write` plus the directory entry. On Unix the rename survives a power loss;
+/// Windows has no directory fsync, so its metadata stays consistent but an acknowledged
+/// rename is not guaranteed durable across power loss (a lost fence fails closed).
 fn durable_write(path: &Path, bytes: &[u8]) -> Result<()> {
     private_write(path, bytes)?;
     sync_parent(path)
 }
 
 /// Makes a rename or unlink at `path` durable. On Unix that needs a parent-directory
-/// fsync; Windows has no directory fsync and NTFS journals the change.
+/// fsync. Windows has no directory fsync: metadata stays consistent, but an acknowledged
+/// rename/unlink is not guaranteed to survive power loss, which fails closed for the fence.
 fn sync_parent(path: &Path) -> Result<()> {
     #[cfg(unix)]
     if let Some(dir) = path.parent() {

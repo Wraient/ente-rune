@@ -295,7 +295,7 @@ fn unfinished_logout_never_resumes_and_a_new_login_clears_it() -> Result<()> {
         CredentialStorage::Keyring,
         vault.store(&saved_with_epoch(1, generation, &epoch)?)?
     );
-    vault.mark_signed_out()?;
+    vault.mark_signed_out(FenceReason::Logout)?;
     // The keyring delete failed (or the process died) after the record was written.
     fail_keyring_once(&vault);
     assert!(vault.clear().is_err());
@@ -314,9 +314,9 @@ fn another_endpoints_cleanup_never_clears_this_endpoints_sign_out_record() -> Re
     let dir = tempfile::tempdir()?;
     let a = mock_vault(dir.path());
     let b = Vault::with_entry(None, dir.path(), "https://other.invalid", true);
-    a.mark_signed_out()?;
+    a.mark_signed_out(FenceReason::Logout)?;
     assert!(!b.signed_out());
-    b.mark_signed_out()?;
+    b.mark_signed_out(FenceReason::Logout)?;
     b.unmark_signed_out()?;
     assert!(a.signed_out(), "endpoint B removed endpoint A's record");
     Ok(())
@@ -377,8 +377,8 @@ fn without_keyring_or_opt_in_the_session_stays_in_memory_and_never_resumes() -> 
     assert!(vault.load()?.is_none(), "opted-out vault read the plaintext file");
     assert_eq!(vault.store(&saved(2, 2)?)?, CredentialStorage::MemoryOnly);
     assert!(!vault.fallback.exists(), "superseded plaintext session left on disk");
-    // `save` marks memory-only sessions signed out, so nothing older resumes later.
-    vault.mark_signed_out()?;
+    // `save` fences a memory-only session as an unconfirmed save, so nothing older resumes.
+    vault.mark_signed_out(FenceReason::UnconfirmedSave)?;
     let opted_in = Vault::with_entry(None, dir.path(), "https://test.invalid", true);
     assert!(opted_in.load()?.is_none());
     // Logout removes the plaintext file even when the fallback is off.
@@ -558,6 +558,7 @@ fn failed_fence_clear_after_keyring_write_never_resumes() -> Result<()> {
     assert!(vault.save(&test_account(1)).is_err());
     assert!(vault.entry.as_ref().unwrap().get_password().is_ok());
     assert!(vault.signed_out(), "the failed fence clear removed the fence");
+    assert_eq!(vault.fence_reason(), FenceReason::UnconfirmedSave);
     let restarted = Vault::with_entry(vault.entry, dir.path(), "https://test.invalid", true);
     assert!(restarted.load()?.is_none(), "failed fence clear resumed");
     Ok(())
@@ -792,3 +793,6 @@ fn load_with_backend_reports_the_winning_backend() -> Result<()> {
     assert_eq!(backend, CredentialStorage::Keyring);
     Ok(())
 }
+
+#[path = "session_fence_tests.rs"]
+mod fence_tests;
