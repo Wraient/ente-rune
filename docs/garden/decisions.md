@@ -256,3 +256,23 @@ cancels are keyed by it, and a stale token's answer is a no-op. Settled alongsid
   answer is unusable under token identity (accepting it reintroduces the stale-paint major),
   while aborting frees the slot for other tiles. The watermark fix above removes the
   spurious-defer churn; genuine omission retries must re-request (no answer will ever come).
+
+- Benchmark scope-stop failure remains terminal (#53 local review, 2026-12-04).
+  Do not retry probes, samples or manager stop requests automatically: the
+  comparison brief requires fail-closed operation with no retries.
+  `cleanup_processes` logs the exact failed unit, returns nonzero, and continues
+  identity-checked helper cleanup. The `scope-stop failure rejects cleanup`
+  fixture proves rejection and helper retirement, not descendant containment.
+  An unacknowledged stop requires operator investigation of the logged unit;
+  neither a failed row nor helper termination proves the scope is gone.
+
+## Comparison idle interval ends at the launch deadline (#53)
+
+CodeRabbit thread 4803914762 requested a full `IDLE_S` idle interval after mapping.
+The comparison's defined endpoint remains `--idle` seconds after launch; startup
+and discovery therefore reduce the post-map CPU interval. Requiring another full
+`IDLE_S` would change that measurement. All timestamps now use CLOCK_MONOTONIC;
+we reject baselines later than deadline minus one second and idle intervals below
+one second, and report CPU duration and observation completion separately.
+The near-deadline and distinct-observation fixtures pin rejection/reporting.
+No sample retries are added, and runtime results remain unmeasured.
