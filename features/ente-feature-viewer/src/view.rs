@@ -226,7 +226,10 @@ pub fn view<S: 'static>(
         );
     }
     let status = if open.current_item().kind != FileKind::Image {
-        Some(("File type not supported".to_owned(), false)) // PLAN D8: videos/live photos intentionally unsupported.
+        // translation.json:1046 (unpreviewable_file_message): the upload-flow
+        // "File type not supported" (:137) is the wrong source for a viewer
+        // slide; PLAN D8 stills scope shows videos/live photos as unpreviewable.
+        Some(("This file could not be previewed".to_owned(), false))
     } else {
         // Official 82415ed download-progress.ts:4-43 and photoswipe-core.ts:1097-1155.
         match open.current_progress() {

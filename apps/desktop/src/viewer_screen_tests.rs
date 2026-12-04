@@ -86,7 +86,9 @@ fn every_scene_exposes_its_visible_content_in_both_themes() {
                 "viewer-decoding" | "viewer-decrypting" => Some("Decrypting"),
                 "viewer-failed-retry" => Some("Couldn't download"),
                 "viewer-failed-permanent" => Some("This file could not be previewed"),
-                "viewer-unsupported" | "viewer-live-photo" | "viewer-unknown" => Some("File type not supported"),
+                "viewer-unsupported" | "viewer-live-photo" | "viewer-unknown" => {
+                    Some("This file could not be previewed")
+                }
                 _ => None,
             };
             if let Some(status) = status {
@@ -461,8 +463,8 @@ fn hidden_variants_and_busy_variants_share_pixels_but_keep_their_behaviour() {
     for (name, status) in [
         ("viewer-backoff", "Preparing download"),
         ("viewer-decrypting", "Decrypting"),
-        ("viewer-live-photo", "File type not supported"),
-        ("viewer-unknown", "File type not supported"),
+        ("viewer-live-photo", "This file could not be previewed"),
+        ("viewer-unknown", "This file could not be previewed"),
     ] {
         let mut rt = scene_rt("viewer-loading", true, space::WINDOW);
         rt.state.viewer = ente_feature_viewer::fixture::scene(name);
