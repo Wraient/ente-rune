@@ -203,7 +203,7 @@ pub async fn sync(
     skipped.report(events);
     result?;
     publish_sync_done(events, &ledger, generation.load(Ordering::Acquire), || {
-        lock(&store).counts()
+        Ok(lock(&store).counts()?)
     })
 }
 
