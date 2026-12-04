@@ -271,7 +271,8 @@ cleanup_processes
     def test_argument_validation_before_setup(self):
         prefix = (BENCH / 'compare.sh').read_text().split('REPO=', 1)[0]
         for args, valid in [(['--runs', '0'], False), (['--runs', '-1'], False),
-                            (['--idle', '0'], False), (['--runs', '2', '--idle', '0.5'], True)]:
+                            (['--idle', '0'], False), (['--runs', '2', '--idle', '0.5'], False),
+                            (['--idle', '1'], True), (['--idle', '1.5'], True)]:
             result = shell(prefix + '\necho accepted', *args)
             self.assertEqual(result.returncode == 0, valid, result.stderr)
 

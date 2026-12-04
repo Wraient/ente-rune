@@ -262,6 +262,7 @@ line in the same PR that fixes it: the list only grows from real escapes.
 
 69. **Measurement setup fails closed too.** Install cleanup before tool checks, reject
     work/profile overlap and non-directory bases, authenticate local X11 clients,
-    and disable launcher argument expansion. Use one monotonic clock, preserve CPU
+    disable launcher argument expansion, and reject infeasible arguments before
+    setup. Use one monotonic clock, preserve CPU
     and observation endpoints separately, require a minimum idle interval, and count
     only positive-size windows with one output record per XID. *(#53 polish review)*

@@ -51,7 +51,7 @@ while [ $# -gt 0 ]; do
 done
 
 [[ "$RUNS" =~ ^[1-9][0-9]*$ ]] || { echo "--runs requires a positive integer" >&2; exit 2; }
-[[ "$IDLE_S" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v idle="$IDLE_S" 'BEGIN {exit !(idle > 0)}' || { echo "--idle requires positive seconds" >&2; exit 2; }
+[[ "$IDLE_S" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v idle="$IDLE_S" 'BEGIN {exit !(idle >= 1)}' || { echo "--idle requires at least one second" >&2; exit 2; }
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 python3 -I "$REPO/bench/process_guard.py" check
