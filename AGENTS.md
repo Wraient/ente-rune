@@ -92,7 +92,8 @@ login and session, sync and retry, thumbnail loading, viewer, dialogs, focus, qu
 1. `scripts/guardrails.sh` — seconds, no compile: layering, crate names, `#![forbid(unsafe_code)]` on
    every crate root, `[lints] workspace = true`, 800-line `.rs` cap (ratchet:
    `scripts/file-size-exceptions.json` ceilings only go down), `// reason:` on every
-   `#[allow(`/`#[expect(`, no machine home paths, Rune pins.
+   `#[allow(`/`#[expect(`, no machine home paths, Rune pins, and the PR size budget (warn-only
+   locally; CI gates it).
 2. `cargo fmt --all --check`, `scripts/clippy.sh` (`-D warnings`), `scripts/test.sh`.
 3. CI repeats all of this plus a release-quick build, a headless snapshot (artifact `snapshots`), and
    macOS/Windows builds.
@@ -137,16 +138,27 @@ clone with `git config core.hooksPath .githooks`, and never bypass it with `--no
 
 ## Pull requests and the merge gate
 
-- **Size budget:** about 1,000 changed lines per PR, excluding tests, fixtures, docs and `vendor/`;
-  split larger work by capability. (#4 at +7.5k lines took 20 commits, 44 threads and 16 hours.)
+- **Size budget:** 1,000 changed lines per PR, excluding tests, fixtures, docs, `vendor/`, benches and
+  `Cargo.lock`; CI fails a PR over budget (local guardrails only warns). Split larger work by
+  capability, or add the `size-exception` label **and** a matching
+  [decisions](docs/garden/decisions.md) entry explaining why it cannot split. (#4 at +7.5k lines took
+  20 commits, 44 threads and 16 hours.)
 - **No stacking:** branch from `main`, never from another open PR. If work depends on an unmerged
   PR, land that PR first; run independent slices in parallel instead.
 - Small PRs, one concern each; [Conventional Commits](https://www.conventionalcommits.org/) titles
   (`feat:`, `fix:`, `chore:`, `docs:`, `refactor:`, `test:`, `perf:`, `ci:`). No AI attribution or
   co-author lines in commits or PR bodies.
-- **Merge gate:** squash-merge only when every CI check is green **and** every CodeRabbit (and
-  Greptile / Codex-bot, when present) finding is fixed or rebutted with evidence, and its thread is
-  resolved. Never force-push `main`.
+- **Merge gate:** squash-merge only when every CI check is green **and** every review-bot finding is
+  fixed or rebutted with evidence, and its thread is resolved — except CodeRabbit sub-Major findings
+  after two hosted rounds (next bullet). Never force-push `main`.
+- **Bounded review rounds:** rounds 1–2 fix or rebut every CodeRabbit finding, minor included, and
+  resolve its thread. After two hosted CodeRabbit review rounds on a PR, Critical and Major findings
+  still block until fixed or rebutted; every new finding below Major (Minor, Trivial/nitpick,
+  "architecture" notes) is not fixed in that PR — put all of them in one follow-up issue per PR
+  (checklist with links), reply to each thread citing the issue, then resolve it.
+- **WIP limit:** at most ~4 open feature PRs at once, prioritised along the MVP path (login → gallery
+  → viewer → wiring → logout); hardening that no user-visible flow needs waits. Don't open a new PR
+  while 4 are open unless the orchestrator says so.
 - `main` is branch-protected, admins included: changes land by PR with the `guardrails`, `linux`,
   `build (macos-latest)`, `build (windows-latest)` and `CodeRabbit` checks green on an
   up-to-date branch (so auto-merge waits for CodeRabbit's review; Greptile reviews when it has

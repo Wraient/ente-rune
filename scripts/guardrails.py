@@ -132,12 +132,16 @@ def check_files(files):
                 fail(f"{path}:{i + 1}: lint suppression needs a `// reason:` comment on or above it")
 
 
-# PR size budget (warn-only): PRs stay reviewable when they split by capability.
-# BASE selects the comparison base (default origin/main); PR_SIZE_BUDGET the line
-# budget (default 1000). Counts added+deleted lines vs the merge base, excluding
-# tests, fixtures, docs, vendor, benches and Cargo.lock. Never fails: it prints a
-# WARNING naming the largest files. When the base cannot be resolved (shallow
-# clone, missing remote) it reports that the check was skipped.
+# PR size budget: PRs stay reviewable when they split by capability. Local runs
+# (scripts/guardrails.sh) warn only, so pre-push is never blocked; CI sets
+# PR_SIZE_STRICT=1 on pull requests, where over budget fails. The single escape
+# hatch is the `size-exception` PR label, which the workflow maps to
+# PR_SIZE_EXCEPTION=1; the PR must then record why it cannot split in
+# docs/garden/decisions.md. BASE selects the comparison base (default
+# origin/main); PR_SIZE_BUDGET the line budget (default 1000). Counts
+# added+deleted lines vs the merge base, excluding tests, fixtures, docs, vendor,
+# benches and Cargo.lock. When the base cannot be resolved (shallow clone,
+# missing remote) it reports that the check was skipped.
 PR_SIZE_BUDGET = 1000
 PR_SIZE_TOP = 10
 
@@ -180,10 +184,12 @@ def _parse_numstat_z(raw):
 
 def check_pr_size():
     base_ref = os.environ.get("BASE", "origin/main")
+    strict = os.environ.get("PR_SIZE_STRICT") == "1"
+    exception = os.environ.get("PR_SIZE_EXCEPTION") == "1"
     try:
         budget = int(os.environ.get("PR_SIZE_BUDGET", str(PR_SIZE_BUDGET)))
     except ValueError:
-        # Warn-only check: a bad budget falls back to the default, never fails.
+        # A bad budget falls back to the default; strict CI then still gates on it.
         print(
             f"guardrails: WARNING: bad PR_SIZE_BUDGET={os.environ.get('PR_SIZE_BUDGET')!r}; "
             f"using default {PR_SIZE_BUDGET}"
@@ -205,10 +211,23 @@ def check_pr_size():
         return
     top = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:PR_SIZE_TOP]
     largest = ", ".join(f"{p} ({n})" for p, n in top)
-    print(
-        f"guardrails: WARNING: PR touches {total} non-test lines (budget {budget}); "
-        f"split by capability. Largest: {largest}"
-    )
+    if not strict:
+        print(
+            f"guardrails: WARNING: PR touches {total} non-test lines (budget {budget}); "
+            f"split by capability. Largest: {largest}"
+        )
+    elif exception:
+        print(
+            f"guardrails: size exception: PR touches {total} non-test lines (budget {budget}); "
+            f"the `size-exception` label allows it. Record why it cannot split in "
+            f"docs/garden/decisions.md. Largest: {largest}"
+        )
+    else:
+        fail(
+            f"PR touches {total} non-test lines (budget {budget}); split by capability or "
+            f"add the `size-exception` label with a docs/garden/decisions.md entry. "
+            f"Largest: {largest}"
+        )
 
 
 # This checks our rustfmt source convention, not Rust syntax. Clippy supplies the

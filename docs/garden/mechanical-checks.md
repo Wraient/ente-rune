@@ -3,14 +3,18 @@
 `scripts/pre-pr.sh` runs guardrails, script fixtures, Rust checks/tests, stress
 repeats and local CodeRabbit when signed in. Cache pruning is a separate opt-in command.
 `XREVIEW_AUTHOR_MODEL=provider/model scripts/xreview.sh 'task description'` is the separate cross-model step. Commit
-first; both the size warning and review use the committed diff against the merge
+first; both the size check and review use the committed diff against the merge
 base with `origin/main` (`BASE` overrides it).
 
 ## Size and exhaustive steps
 
-Guardrails warns above 1,000 added/deleted lines, excluding docs, vendor, tests,
-fixtures, benches and Cargo.lock. Binary files have no line count. Missing bases
-are reported as skipped. `PR_SIZE_BUDGET` overrides the warning threshold.
+Guardrails warns above 1,000 added/deleted lines, excluding docs, vendor, tests, fixtures, benches and
+Cargo.lock. Binary files have no line count; missing bases are reported as skipped. Local runs stay
+warn-only so pre-push is never blocked; CI sets `PR_SIZE_STRICT=1` on pull requests, where over budget
+fails the `guardrails` job. The escape hatch is the `size-exception` PR label: the workflow reads
+`github.event.pull_request.labels` into `PR_SIZE_EXCEPTION=1`, and the PR must add a matching
+`docs/garden/decisions.md` entry explaining why the change cannot split. `PR_SIZE_BUDGET` overrides the
+threshold; the check measures added+deleted lines at HEAD against the merge base.
 
 Every first-party `fn step` or `fn *_step` (including const/unsafe qualifiers) uses this single rustfmt-compatible line immediately
 before its declaration:
@@ -134,7 +138,8 @@ tolerance — but GPUs still vary by vendor, so CI stays the source of truth.
 `python3 -I scripts/tests/test_mechanical.py` uses temporary Git repositories,
 fake build trees and a fake OpenCode executable. It checks default dry-run,
 oldest-first deletion, symlink containment, lock contention, invalid inputs,
-review allowlisting/isolation, failed refs and incomplete model answers.
+review allowlisting/isolation, failed refs and incomplete model answers, and the
+PR size gate's warn-only, strict and exception modes.
 It does not contact the real review provider or build Cargo artifacts.
 
 The installed OpenCode 2.4.3 `debug config --standalone` was also probed with a

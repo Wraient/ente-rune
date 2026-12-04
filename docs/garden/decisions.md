@@ -5,6 +5,25 @@ evidence on a PR; don't re-raise it as a finding. To challenge one, show new evi
 finding that repeats an entry here is answered with a link to it. Authors add an entry whenever they
 rebut a finding with evidence, so the next push doesn't get the same finding again.
 
+## Loop v2: bounded CodeRabbit rounds, hard PR size gate, WIP limit (2026-12-05)
+
+Owner-approved review-loop changes:
+
+- **CodeRabbit rounds are bounded.** Rounds 1–2 keep the existing rule: fix or rebut every finding,
+  minor included, and resolve its thread. After two hosted CodeRabbit review rounds on a PR, Critical
+  and Major findings still block until fixed or rebutted with evidence; every new finding below Major
+  (Minor, Trivial/nitpick, "architecture" note) is not fixed in that PR — it goes into one follow-up
+  issue per PR (a checklist with links), each thread gets a reply citing the issue, then is resolved.
+- **The 1,000-line PR size budget is a hard gate at open.** CI fails a pull request over budget
+  (`PR_SIZE_STRICT=1`); local pre-push guardrails stays warn-only. The only escape hatch is the
+  `size-exception` PR label (`PR_SIZE_EXCEPTION=1` in CI) plus an entry here explaining why the
+  change cannot split.
+- **WIP limit.** At most ~4 open feature PRs at once, prioritised along the MVP path (login → gallery
+  → viewer → wiring → logout); hardening that no user-visible flow needs waits. Agents don't open a
+  new PR while 4 are open unless the orchestrator says so.
+- **Grandfathered over-budget PRs** (opened before the gate): #43, #46, #51, #53, #54, #55 and #56.
+  They carry the `size-exception` label and need no separate entries; new exceptions do.
+
 ## The publish point is the only replica-owner writer (#47)
 
 CodeRabbit review 6166169048 flagged that every login ran a second owner/cache pass and waited for

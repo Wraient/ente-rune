@@ -1,6 +1,8 @@
 """Local fixtures only: fake build trees, Git repos and OpenCode (no service)."""
+import contextlib
 import fcntl
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -326,6 +328,70 @@ else:
         for name in ("docs/a.md", "vendor/a.rs", "crates/a/tests/a.rs", "crates/a/src/tests.rs"):
             self.assertFalse(guard._size_counted(name))
         self.assertTrue(guard._size_counted("crates/a/src/lib.rs"))
+
+    def test_pr_size_gate_warn_only_strict_and_exception(self):
+        spec = importlib.util.spec_from_file_location("guardrails", ROOT / "scripts/guardrails.py")
+        guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard)
+        self.git("init", "-q")
+        self.git("config", "user.email", "fixture@example.invalid")
+        self.git("config", "user.name", "Fixture")
+        (self.root / "README.md").write_text("base\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
+        self.git("branch", "base")
+        source = self.root / "crates/a/src/lib.rs"
+        source.parent.mkdir(parents=True)
+        source.write_text("line\n" * 11)
+        self.git("add", ".")
+        self.git("commit", "-qm", "over budget")
+        guard.ROOT = self.root
+
+        keys = ("BASE", "PR_SIZE_BUDGET", "PR_SIZE_STRICT", "PR_SIZE_EXCEPTION")
+        saved = {k: os.environ.get(k) for k in keys}
+        try:
+            os.environ.update(BASE="base", PR_SIZE_BUDGET="10")
+            for key in ("PR_SIZE_STRICT", "PR_SIZE_EXCEPTION"):
+                os.environ.pop(key, None)
+
+            # Local default: warns, never fails.
+            out = io.StringIO()
+            guard.problems.clear()
+            with contextlib.redirect_stdout(out):
+                guard.check_pr_size()
+            self.assertEqual(guard.problems, [])
+            self.assertIn("WARNING", out.getvalue())
+
+            # CI strict mode: over budget fails.
+            os.environ["PR_SIZE_STRICT"] = "1"
+            guard.problems.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                guard.check_pr_size()
+            self.assertEqual(len(guard.problems), 1)
+            self.assertIn("PR touches 11 non-test lines", guard.problems[0])
+
+            # The label is the single escape hatch, even in strict mode.
+            os.environ["PR_SIZE_EXCEPTION"] = "1"
+            out = io.StringIO()
+            guard.problems.clear()
+            with contextlib.redirect_stdout(out):
+                guard.check_pr_size()
+            self.assertEqual(guard.problems, [])
+            self.assertIn("size exception", out.getvalue())
+
+            # At the budget line strict mode passes.
+            os.environ["PR_SIZE_BUDGET"] = "11"
+            os.environ.pop("PR_SIZE_EXCEPTION")
+            guard.problems.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                guard.check_pr_size()
+            self.assertEqual(guard.problems, [])
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
     def test_vendor_patch_failure_preserves_existing_crates(self):
         self.git("init", "-q")
