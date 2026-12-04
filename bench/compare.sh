@@ -64,6 +64,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/ente-compare.XXXXXX")"
 chmod 700 "$WORK"
 RUNS_TSV="$WORK/runs.tsv"
 : > "$RUNS_TSV"
+DL=""
 XVNC_PID=""
 SCOPE_UNIT=""
 SDRUN_PID=""
@@ -128,6 +129,7 @@ cleanup_processes() {
 on_exit() {
     rc=$?
     cleanup_processes || rc=1
+    if [ -n "$DL" ]; then rm -f -- "$DL" || rc=1; fi
     if [ "$rc" -ne 0 ]; then
         if [ "$KEEP" -eq 1 ]; then log "FAILED (exit $rc); kept workdir: $WORK";
         else rm -rf "$WORK"; log "FAILED (exit $rc)"; fi
@@ -167,6 +169,7 @@ else
     curl -fL -o "$DL" "$APP_URL"
     verify_appimage "$DL" || { rm -f "$DL"; echo "downloaded AppImage failed verification" >&2; exit 1; }
     mv "$DL" "$APPIMAGE"
+    DL=""
 fi
 cp "$APPIMAGE" "$WORK/official.AppImage"
 APPIMAGE="$WORK/official.AppImage"

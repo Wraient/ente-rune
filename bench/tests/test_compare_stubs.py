@@ -54,8 +54,10 @@ class CompareFixtures(unittest.TestCase):
         guard = load('process_guard')
         with patch.object(guard.os, 'pidfd_open', return_value=42), \
              patch.object(guard.os, 'close'), \
+             patch.object(guard.select, 'poll') as poll, \
              patch.object(guard, 'identity', return_value='new'), \
              patch.object(guard.signal, 'pidfd_send_signal') as send:
+            poll.return_value.poll.return_value = [(42, guard.select.POLLIN)]
             self.assertTrue(guard.guard('stop', 123, 'old'))
             send.assert_not_called()
             self.assertFalse(guard.guard('alive', 123, 'old'))
@@ -272,6 +274,28 @@ cp() { if [ "$MODE" = bad-copy ]; then printf bad > "$2"; else command cp "$@"; 
                     self.assertFalse(cached.exists())
                 else:
                     self.assertEqual(cached.read_bytes(), b'ok')
+
+    def test_failed_and_interrupted_transfer_removes_staged_file(self):
+        source = (BENCH / 'compare.sh').read_text()
+        block = source.split('mkdir -p "$CACHE_DIR"', 1)[1].split('# --- ente-desktop builds', 1)[0]
+        digest = base64.b64encode(hashlib.sha512(b'ok').digest()).decode()
+        for mode in ('failure', 'interrupt'):
+            with tempfile.TemporaryDirectory() as directory:
+                script = function('on_exit') + r'''
+WORK="$1/work"; CACHE_DIR="$1/cache"; mkdir "$WORK" "$CACHE_DIR"
+APPIMAGE="$CACHE_DIR/app"; APP_SIZE=2; APP_SHA512_B64="$2"; MODE="$3"; APP_URL=fixture
+KEEP=0; DL=
+cleanup_processes() { :; }; log() { :; }
+trap on_exit EXIT
+trap 'exit 143' TERM
+curl() {
+    printf partial > "$3"
+    if [ "$MODE" = interrupt ]; then kill -TERM $$; else return 1; fi
+}
+''' + 'mkdir -p "$CACHE_DIR"' + block
+                result = shell(script, directory, digest, mode)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(list(Path(directory, 'cache').iterdir()), [])
 
     def test_pidfd_prerequisite_and_bounded_stop(self):
         guard = load('process_guard')

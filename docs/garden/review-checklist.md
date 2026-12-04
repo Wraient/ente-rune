@@ -255,3 +255,7 @@ line in the same PR that fixes it: the list only grows from real escapes.
 67. **Fixture isolation is transitive.** Isolate child interpreters, inject access
     failures independently of runner privileges, and pass shell paths as arguments.
     Exec background launchers explicitly across Bash versions. *(#53 local review)*
+
+68. **Staging cleanup covers transfer failure and interruption.** Remove partial
+    downloads on EXIT as well as checksum failure, and mock readiness events
+    for synthetic pidfds instead of polling arbitrary real descriptors. *(#53 final local review)*
