@@ -188,17 +188,6 @@ impl State {
     fn engine(&self) -> Option<&EngineHandle> {
         self.gallery.engine()
     }
-
-    #[cfg(test)]
-    fn shutdown_engine(&mut self) {
-        let boot = std::mem::replace(&mut self.boot, BootState::Fixture);
-        match boot {
-            BootState::Resuming(engine) | BootState::Ready(engine) | BootState::Failed(engine) => {
-                let _ = engine.shutdown();
-            }
-            BootState::Starting | BootState::Launching | BootState::Unavailable | BootState::Fixture => {}
-        }
-    }
 }
 
 impl Default for State {

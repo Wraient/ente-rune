@@ -107,6 +107,17 @@ fn wait_until(rt: &mut Runtime<State>, what: &str, ready: impl Fn(&State) -> boo
     }
 }
 
+/// Join the test engine before its profile lock is reused.
+fn shutdown_engine(state: &mut State) {
+    let boot = std::mem::replace(&mut state.boot, BootState::Fixture);
+    match boot {
+        BootState::Resuming(engine) | BootState::Ready(engine) | BootState::Failed(engine) => {
+            let _ = engine.shutdown();
+        }
+        BootState::Starting | BootState::Launching | BootState::Unavailable | BootState::Fixture => {}
+    }
+}
+
 fn signal_runtime(config: Config) -> (Runtime<State>, std::sync::mpsc::Receiver<()>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let mut rt = app_with_engine_wake(&Options::default(), config, tx).headless_runtime(
@@ -214,7 +225,7 @@ fn the_engine_launches_only_after_a_drawn_frame() {
     wait_for_signal(&mut rt, &wake, "resume answer", |s| {
         matches!(s.boot, BootState::Ready(_))
     });
-    rt.state.shutdown_engine();
+    shutdown_engine(&mut rt.state);
 }
 
 #[test]
@@ -245,7 +256,7 @@ fn boot_email_code_password_signs_in_and_shows_the_gallery() {
         matches!(s.gallery.screen(), ente_feature_gallery::Screen::Failed { .. })
     });
     assert!(rt.find("gallery-message").is_some());
-    rt.state.shutdown_engine();
+    shutdown_engine(&mut rt.state);
     drop(rt);
     api.finish().unwrap();
 }
@@ -260,7 +271,7 @@ fn a_stored_session_boots_straight_to_the_gallery() {
     sign_in(&mut first);
     // Before the engine answers, the auth machine is still Booting (the anti-flash state).
     assert!(matches!(first.state.boot, BootState::Ready(_)));
-    first.state.shutdown_engine();
+    shutdown_engine(&mut first.state);
     drop(first);
 
     let mut second = runtime(config);
@@ -279,7 +290,7 @@ fn a_stored_session_boots_straight_to_the_gallery() {
         second.state.auth.auth(),
         AuthState::SignedIn(session) if session.storage == Some(ente_sync::CredentialStorage::PlaintextFile)
     ));
-    second.state.shutdown_engine();
+    shutdown_engine(&mut second.state);
     drop(second);
     api.finish().unwrap();
 }
@@ -305,7 +316,7 @@ fn after_sign_in_and_quiet_sync_the_app_requests_zero_frames() {
         "a resend cooldown survived sign-in"
     );
     assert!(rt.state.retires.is_empty(), "a passkey retirement stayed queued");
-    rt.state.shutdown_engine();
+    shutdown_engine(&mut rt.state);
     drop(rt);
     api.finish().unwrap();
 }
@@ -335,7 +346,7 @@ fn a_wrong_code_is_a_typed_incorrect_code_error() {
         }
         other => panic!("expected typed code failure, got {other:?}"),
     }
-    rt.state.shutdown_engine();
+    shutdown_engine(&mut rt.state);
     drop(rt);
     api.finish().unwrap();
 }
