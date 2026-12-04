@@ -79,19 +79,19 @@ fn every_scene_exposes_its_visible_content_in_both_themes() {
             );
             assert_eq!(rt.find("viewer-close").is_none(), hidden, "{scene}");
             let texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
-            let status = match scene {
-                "viewer-loading" | "viewer-backoff" => Some("Preparing download"),
-                "viewer-progress" => Some("Downloading 42%"),
-                "viewer-progress-unknown" => Some("Downloading"),
-                "viewer-decoding" | "viewer-decrypting" => Some("Decrypting"),
-                "viewer-failed-retry" => Some("Couldn't download"),
-                "viewer-failed-permanent" => Some("This file could not be previewed"),
-                "viewer-unsupported" | "viewer-live-photo" | "viewer-unknown" => {
-                    Some("This file could not be previewed")
-                }
-                _ => None,
+            // Status words and percentage are separate elements
+            // (photoswipe-core.ts:1097-1155).
+            let status: &[&str] = match scene {
+                "viewer-loading" | "viewer-backoff" => &["Preparing download"],
+                "viewer-progress" => &["Downloading", "42%"],
+                "viewer-progress-unknown" => &["Downloading"],
+                "viewer-decoding" | "viewer-decrypting" => &["Decrypting"],
+                "viewer-failed-retry" => &["Couldn't download"],
+                "viewer-failed-permanent" => &["This file could not be previewed"],
+                "viewer-unsupported" | "viewer-live-photo" | "viewer-unknown" => &["This file could not be previewed"],
+                _ => &[],
             };
-            if let Some(status) = status {
+            for status in status {
                 assert!(texts.iter().any(|s| s == status), "{scene}: {texts:?}");
             }
             assert_eq!(
@@ -99,7 +99,7 @@ fn every_scene_exposes_its_visible_content_in_both_themes() {
                 scene == "viewer-failed-retry",
                 "{scene}"
             );
-            assert_eq!(rt.find("viewer-image").is_some(), status.is_none(), "{scene}");
+            assert_eq!(rt.find("viewer-image").is_some(), status.is_empty(), "{scene}");
             // data-source-core.ts:240-255: the grid thumbnail stays visible until
             // the full image paints; stills show it while fetching, decoding or
             // failed, never beside the painted full image or for non-images.
@@ -176,13 +176,14 @@ fn controls(rt: &rune::Runtime<State>) -> ControlsState {
 
 #[test]
 fn wheel_pinch_keys_and_drag_use_the_same_measured_geometry() {
-    for size in [space::WINDOW, (390.0, 710.0)] {
+    for size in [space::WINDOW, (390.0, 710.0), (390.0, 844.0)] {
         let mut rt = scene_rt("viewer-ready-fit", true, size);
         let Some(([x, y, w, h], _)) = rt.presented("viewer-image") else {
             panic!("image rect");
         };
+        // Pan area mirrors `pan_area`: 182/70 pt pads wide, 16/16 below 450.
         let fit = ((size.0 - if size.0 < 450.0 { 16.0 } else { 182.0 }) / 1600.0)
-            .min((size.1 - 70.0) / 1000.0)
+            .min((size.1 - if size.0 < 450.0 { 16.0 } else { 70.0 }) / 1000.0)
             .min(1.0);
         assert!((w - 1600.0 * fit).abs() < 1.0 && (h - 1000.0 * fit).abs() < 1.0);
         assert!((x + w * 0.5 - size.0 * 0.5).abs() < 1.0 && (y + h * 0.5 - size.1 * 0.5).abs() < 1.0);
@@ -311,6 +312,16 @@ fn over_limit_ready_shows_thumbnail_placeholder() {
     assert!(rt.find("viewer-image").is_none(), "over-limit pixels never paint");
     assert!(rt.find("viewer-error").is_none(), "never terminal");
     assert!(rt.find("viewer-retry").is_none(), "no retry offered");
+}
+
+#[test]
+fn narrow_progress_shows_only_the_percentage() {
+    // photoswipe-core.ts:1097-1155: below 450 px the status words hide and the
+    // percentage carries the state on its own.
+    let rt = scene_rt("viewer-progress", true, (390.0, 710.0));
+    let texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(texts.iter().any(|s| s == "42%"), "{texts:?}");
+    assert!(!texts.iter().any(|s| s == "Downloading"), "{texts:?}");
 }
 
 #[test]

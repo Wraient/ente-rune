@@ -48,7 +48,9 @@ pub(crate) fn pointer_step(state: &mut PointerState, event: PointerEvent) -> Vec
         }
         (PointerState::Pressed { at: start }, PointerEvent::Move { at }) => {
             let (dx, dy) = (at[0] - start[0], at[1] - start[1]);
-            if dx.abs().max(dy.abs()) <= 4.0 {
+            // PhotoSwipe gestures.js:14: a drag starts past 10 pt, not on
+            // every sub-pixel move.
+            if dx.abs().max(dy.abs()) <= 10.0 {
                 return vec![];
             }
             *state = PointerState::Panning { last: at };
@@ -101,5 +103,25 @@ pub(crate) fn key_input(ev: &KeyEvent) -> KeyInput {
             ctrl: ev.mods.ctrl,
             meta: ev.mods.logo || ev.mods.cmd,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drag_starts_past_ten_points() {
+        // PhotoSwipe gestures.js:14. An 8 pt move stays pressed without
+        // panning; a 12 pt move starts the pan with the full travel.
+        let mut state = PointerState::default();
+        assert!(pointer_step(&mut state, PointerEvent::Down { at: [0.0, 0.0] }).is_empty());
+        assert!(pointer_step(&mut state, PointerEvent::Move { at: [8.0, 0.0] }).is_empty());
+        assert!(matches!(state, PointerState::Pressed { .. }));
+        let pans = pointer_step(&mut state, PointerEvent::Move { at: [12.0, 5.0] });
+        assert_eq!(pans.len(), 1);
+        match pans[0] {
+            PointerEffect::Pan { dx, dy } => assert!((dx - 12.0).abs() < 0.001 && (dy - 5.0).abs() < 0.001),
+        }
     }
 }

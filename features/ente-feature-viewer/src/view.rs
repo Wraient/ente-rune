@@ -229,19 +229,17 @@ pub fn view<S: 'static>(
         // translation.json:1046 (unpreviewable_file_message): the upload-flow
         // "File type not supported" (:137) is the wrong source for a viewer
         // slide; PLAN D8 stills scope shows videos/live photos as unpreviewable.
-        Some(("This file could not be previewed".to_owned(), false))
+        Some(("This file could not be previewed".to_owned(), None, false))
     } else {
-        // Official 82415ed download-progress.ts:4-43 and photoswipe-core.ts:1097-1155.
+        // Official 82415ed download-progress.ts:4-43 and photoswipe-core.ts:1097-1155:
+        // the status words and the percentage are separate elements.
         match open.current_progress() {
-            Some(ViewerProgress::Preparing) => Some(("Preparing download".into(), false)),
-            Some(ViewerProgress::Decrypting) => Some(("Decrypting".into(), false)),
-            Some(ViewerProgress::Downloading { percentage, .. }) => Some((
-                percentage.map_or_else(|| "Downloading".into(), |n| format!("Downloading {n}%")),
-                false,
-            )),
-            Some(ViewerProgress::Failed { retryable: true, .. }) => Some(("Couldn't download".into(), true)),
+            Some(ViewerProgress::Preparing) => Some(("Preparing download".into(), None, false)),
+            Some(ViewerProgress::Decrypting) => Some(("Decrypting".into(), None, false)),
+            Some(ViewerProgress::Downloading { percentage, .. }) => Some(("Downloading".into(), percentage, false)),
+            Some(ViewerProgress::Failed { retryable: true, .. }) => Some(("Couldn't download".into(), None, true)),
             Some(ViewerProgress::Failed { retryable: false, .. }) => {
-                Some(("This file could not be previewed".into(), false))
+                Some(("This file could not be previewed".into(), None, false))
             }
             None => None,
         }
@@ -253,7 +251,7 @@ pub fn view<S: 'static>(
             open.current_progress(),
             Some(ViewerProgress::Failed { retryable: false, .. })
         );
-    if terminal && let Some((label, _)) = &status {
+    if terminal && let Some((label, _, _)) = &status {
         root = root.child(
             el().key("viewer-error")
                 .role("alert")
@@ -289,22 +287,37 @@ pub fn view<S: 'static>(
                     .color(p.text_muted),
             );
         }
-        if let Some((label, retry)) = status.filter(|_| !terminal) {
-            bar = bar.child(
-                row()
-                    .shrink()
-                    .items_center()
-                    .gap(6.0)
-                    .child(el().w(1.0).h(20.0).fill(p.divider))
-                    .child(text("↓").font(type_::SMALL_LINE).color(p.text_muted))
-                    .child(
-                        text(label)
-                            .key("viewer-status")
-                            .truncate()
-                            .font(if w < 700.0 { type_::MINI } else { type_::SMALL_LINE })
-                            .color(p.text_muted),
-                    ),
-            );
+        if let Some((label, percentage, retry)) = status.filter(|_| !terminal) {
+            // photoswipe-core.ts:1097-1155: status words and percentage are
+            // separate elements; narrow viewports show only the percentage.
+            let show_label = !(narrow && percentage.is_some());
+            let mut group = row()
+                .shrink()
+                .items_center()
+                .gap(6.0)
+                .child(el().w(1.0).h(20.0).fill(p.divider))
+                .child(text("↓").font(type_::SMALL_LINE).color(p.text_muted));
+            if show_label {
+                group = group.child(
+                    text(label)
+                        .key("viewer-status")
+                        .truncate()
+                        .font(if w < 700.0 { type_::MINI } else { type_::SMALL_LINE })
+                        .color(p.text_muted),
+                );
+            }
+            if let Some(n) = percentage {
+                group = group.child(
+                    text(format!("{n}%"))
+                        .key("viewer-progress")
+                        .font(if w < 700.0 { type_::MINI } else { type_::SMALL_LINE })
+                        .color(p.text_muted),
+                );
+            }
+            if retry {
+                group = group.child(text("·").font(type_::SMALL_LINE).color(p.text_muted));
+            }
+            bar = bar.child(group);
             if retry {
                 bar = bar.child(button(
                     "viewer-retry",

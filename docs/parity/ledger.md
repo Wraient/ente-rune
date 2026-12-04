@@ -112,3 +112,11 @@ button. A background tap clears the H lock and rearms the standard auto-hide
 instead of preserving the lock as official taps do (PhotoSwipe
 `tap-handler.js:110-117` only toggles `ui-visible`): one tap semantic for all
 modalities, recorded as a deliberate difference in `docs/garden/decisions.md`.
+Gestures intentionally stop at pan/zoom: a drag starts past 10 pt like the
+official threshold (`gestures.js:14`); there is no rubber-band overscroll
+(`drag-handler.js:331-355` clamps hard instead), no swipe navigation,
+drag-to-close or pinch-to-close, and no open/close fade — repaint happens on
+state changes only. The progress island matches the official composition
+(`photoswipe-core.ts:1097-1156`): status words and percentage are separate
+elements, the `·` separator shows on failure, and viewports below 450 px show
+only the percentage.
