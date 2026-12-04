@@ -5,14 +5,18 @@ Not filesystem confinement. Missing real base directories are acceptable;
 any other inspection error rejects the row. Symlinks are inspected, not followed.
 """
 import os
+import stat
 from pathlib import Path
 import sys
 
 
 def entries(root):
     """Yield every entry, including directories, without hiding walk errors."""
+    # Python 3.14 is_dir() suppresses OSError; use strict metadata reads.
+    # https://docs.python.org/3.14/library/pathlib.html#querying-file-type-and-status
+    mode = root.lstat().st_mode
     yield root
-    if root.is_dir() and not root.is_symlink():
+    if stat.S_ISDIR(mode):
         with os.scandir(root) as children:
             for child in children:
                 yield from entries(Path(child.path))

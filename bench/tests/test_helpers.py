@@ -303,6 +303,22 @@ def main():
             check("modified descendant rejected with unchanged parent", profile.stat().st_mtime_ns == parent_time)
         else:
             check("modified descendant rejected", False)
+        # A readable directory without search permission lets scandir list
+        # children, but their metadata is inaccessible. is_dir() may hide this.
+        os.utime(state, ns=(boundary - 1, boundary - 1))
+        blocked = real / "blocked"
+        (blocked / "nested" / "ente").mkdir(parents=True)
+        (blocked / "nested" / "ente" / "state.json").write_text("old")
+        blocked.chmod(0o400)
+        try:
+            try:
+                guard.check(marker, [isolated], [real])
+            except PermissionError:
+                check("unsearchable ancestor fails inspection", True)
+            else:
+                check("unsearchable ancestor fails inspection", False)
+        finally:
+            blocked.chmod(0o700)
         with patch.object(guard.os, "scandir", side_effect=PermissionError("fixture denied")):
             try:
                 guard.check(marker, [written], [real])

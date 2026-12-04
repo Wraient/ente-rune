@@ -228,4 +228,5 @@ line in the same PR that fixes it: the list only grows from real escapes.
 
 60. **Profile guards cover the whole run.** Inspect descendants of matching profile
     roots after scope teardown; incomplete traversal fails instead of proving
-    untouched state. Environment redirection is separation, not confinement. *(#53)*
+    untouched state; metadata predicates must not hide traversal errors.
+    Environment redirection is separation, not confinement. *(#53)*
