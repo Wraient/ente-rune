@@ -26,15 +26,12 @@ mod wiring;
 mod wiring_tests;
 
 pub use startup::app;
-use startup::{auth_esc, fixture_login};
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use boot::{BootState, EngineBoot, EngineConfig};
-#[cfg(test)]
-use ente_feature_auth::SignedInSession;
-use ente_feature_auth::{AuthState, EmailField, LoginView};
+use ente_feature_auth::{AuthState, EmailField, LoginView, SignedInSession};
 use ente_feature_gallery::Gallery;
 use ente_feature_gallery::calendar_clock::{self, MidnightEffect, MidnightEvent, MidnightState};
 #[cfg(test)]
@@ -47,7 +44,7 @@ use ente_sync::EngineHandle;
 use ente_ui::tokens::{Palette, auth::AuthPalette, radius, space, type_};
 #[cfg(test)]
 use options::Options;
-use rune::{App, AppSpec, Cx, El, PowerEvent, Tx, Waker, col, row, text};
+use rune::{App, AppSpec, Cx, El, KeyEvent, PowerEvent, Tx, Waker, col, row, text};
 
 use report::Report;
 use wiring::app_poll;
@@ -205,6 +202,28 @@ impl Default for State {
         state.auth = fixture_login();
         state
     }
+}
+
+/// `Esc` while the auth tree shows and nothing inside it has focus. The card's
+/// `on_key_preview` (`features/ente-feature-auth/src/screen.rs`) only runs for
+/// a focused subtree, so unfocused screens would swallow it; Rune routes keys
+/// no focused handler consumed here, and every key while nothing has focus
+/// (rune rev `45e2375`, `crates/rune/src/runtime/input/keys.rs` `route_key`),
+/// so this never double-fires with the preview.
+pub(crate) fn auth_esc(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.root() == Root::Auth {
+        return ente_feature_auth::screen::esc_unfocused(&mut s.auth, ev, tx);
+    }
+    false
+}
+
+/// The signed-in fixture session scenes and headless runs start from.
+pub(crate) fn fixture_login() -> LoginView {
+    LoginView::new(AuthState::SignedIn(SignedInSession {
+        user_id: 7,
+        resumed: true,
+        storage: None,
+    }))
 }
 
 pub fn spec() -> AppSpec<State> {

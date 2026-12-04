@@ -5,16 +5,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ente_feature_auth::{AuthState, LoginView, SignedInSession};
 use ente_feature_gallery::Gallery;
 use ente_feature_gallery::calendar_clock::MidnightState;
 use ente_feature_gallery::dates::Calendar;
-use rune::{App, KeyEvent, Tx};
+use rune::App;
 
 use crate::boot::EngineConfig;
 use crate::options::Options;
 use crate::report::Report;
-use crate::{Root, State, configure_app, spec};
+use crate::{State, configure_app, spec};
 
 enum StartupSource {
     Fixture(usize),
@@ -99,26 +98,4 @@ fn local_zone() -> jiff::tz::TimeZone {
     }
     let _ = overridden;
     jiff::tz::TimeZone::system()
-}
-
-/// `Esc` while the auth tree shows and nothing inside it has focus. The card's
-/// `on_key_preview` (`features/ente-feature-auth/src/screen.rs`) only runs for
-/// a focused subtree, so unfocused screens would swallow it; Rune routes keys
-/// no focused handler consumed here, and every key while nothing has focus
-/// (rune rev `45e2375`, `crates/rune/src/runtime/input/keys.rs` `route_key`),
-/// so this never double-fires with the preview.
-pub(crate) fn auth_esc(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.root() == Root::Auth {
-        return ente_feature_auth::screen::esc_unfocused(&mut s.auth, ev, tx);
-    }
-    false
-}
-
-/// The signed-in fixture session scenes and headless runs start from.
-pub(crate) fn fixture_login() -> LoginView {
-    LoginView::new(AuthState::SignedIn(SignedInSession {
-        user_id: 7,
-        resumed: true,
-        storage: None,
-    }))
 }
