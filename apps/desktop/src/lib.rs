@@ -14,24 +14,40 @@ mod auth_scenes;
 #[cfg(test)]
 mod auth_screen_tests;
 mod bench;
+mod boot;
+#[cfg(test)]
+mod boot_tests;
 mod chrome;
 pub mod options;
 mod report;
+mod startup;
+mod wiring;
+#[cfg(test)]
+mod wiring_tests;
+
+pub use startup::app;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use ente_feature_auth::{AuthState, EmailField, LoginView};
+use boot::{BootState, EngineBoot, EngineConfig};
+use ente_feature_auth::{AuthState, EmailField, LoginView, SignedInSession};
 use ente_feature_gallery::Gallery;
 use ente_feature_gallery::calendar_clock::{self, MidnightEffect, MidnightEvent, MidnightState};
+#[cfg(test)]
 use ente_feature_gallery::dates::Calendar;
 use ente_feature_gallery::machine::GalleryEvent;
 use ente_feature_gallery::scrubber::Overlays;
+#[cfg(test)]
+use ente_sync::Config;
+use ente_sync::EngineHandle;
 use ente_ui::tokens::{Palette, auth::AuthPalette, radius, space, type_};
-use rune::{App, AppSpec, Cx, El, KeyEvent, PowerEvent, Tx, col, row, text};
-
+#[cfg(test)]
 use options::Options;
+use rune::{App, AppSpec, Cx, El, KeyEvent, PowerEvent, Tx, Waker, col, row, text};
+
 use report::Report;
+use wiring::app_poll;
 
 /// A top-level destination on the navigation rail. Only Photos (Home), Albums and Settings have
 /// screens yet; the rest open the placeholder.
@@ -85,7 +101,8 @@ impl Section {
 
 type Now = Arc<dyn Fn() -> jiff::Timestamp + Send + Sync>;
 
-/// Which top-level UI fills the window: the gallery shell or the auth card.
+/// Which top-level UI fills the window: the gallery shell or the auth card. Derived from the
+/// auth machine (`SignedIn` -> gallery), never stored as a second mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Root {
     #[default]
@@ -95,40 +112,118 @@ pub enum Root {
 
 pub struct State {
     pub section: Section,
-    pub root: Root,
     pub gallery: Gallery,
     pub auth: LoginView,
     report: Report,
     midnight: MidnightState,
     now: Now,
+    boot: BootState,
+    engine_boot: EngineBoot,
+    engine_config: EngineConfig,
+    /// Set by Rune's presented-frame read after a frame is presented; the boot machine
+    /// launches only on this signal, never on a poll alone.
+    painted: Arc<std::sync::atomic::AtomicBool>,
+    /// Set by `AppSpec::setup`; the boot worker receives it to wake the window.
+    waker: Option<Waker>,
 }
 
 /// A named headless snapshot scene: modifies the initial state for `--snap`.
 pub type Scene = (&'static str, fn(&mut State));
 
 impl State {
-    fn new(gallery: Gallery, report: Report, midnight: MidnightState, now: Now) -> Self {
+    fn new(
+        gallery: Gallery,
+        report: Report,
+        midnight: MidnightState,
+        now: Now,
+        engine_config: EngineConfig,
+        painted: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        let boot = match engine_config {
+            EngineConfig::Fixture => BootState::Fixture,
+            EngineConfig::Standard => BootState::Starting,
+            #[cfg(test)]
+            EngineConfig::Fixed(_) => BootState::Starting,
+        };
         Self {
             section: Section::Photos,
-            root: Root::Main,
             gallery,
             auth: LoginView::default(),
             report,
             midnight,
             now,
+            boot,
+            engine_boot: EngineBoot::default(),
+            engine_config,
+            painted,
+            waker: None,
+        }
+    }
+
+    /// The auth machine is the single owner of signed-in state: the gallery shows exactly
+    /// while it is `SignedIn` (sign-out dialogs render over the auth tree in this slice).
+    #[must_use]
+    pub fn root(&self) -> Root {
+        if matches!(self.auth.auth(), AuthState::SignedIn(_)) {
+            Root::Main
+        } else {
+            Root::Auth
+        }
+    }
+
+    fn engine(&self) -> Option<&EngineHandle> {
+        self.gallery.engine()
+    }
+
+    #[cfg(test)]
+    fn shutdown_engine(&mut self) {
+        let boot = std::mem::replace(&mut self.boot, BootState::Fixture);
+        match boot {
+            BootState::Resuming(engine) | BootState::Ready(engine) | BootState::Failed(engine) => {
+                let _ = engine.shutdown();
+            }
+            BootState::Starting | BootState::Launching | BootState::Unavailable | BootState::Fixture => {}
         }
     }
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self::new(
+        // Scene state: a signed-in fixture so `gallery*` scenes draw the shell without an
+        // engine. Production init (`app`) overrides this with `Booting` + `Starting`.
+        let mut state = Self::new(
             Gallery::fixture(0),
             Report::Off,
             MidnightState::Fixed,
             Arc::new(|| jiff::Timestamp::UNIX_EPOCH),
-        )
+            EngineConfig::Fixture,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        state.auth = fixture_login();
+        state
     }
+}
+
+/// `Esc` while the auth tree shows and nothing inside it has focus. The card's
+/// `on_key_preview` (`features/ente-feature-auth/src/screen.rs`) only runs for
+/// a focused subtree, so unfocused screens would swallow it; Rune routes keys
+/// no focused handler consumed here, and every key while nothing has focus
+/// (rune rev `45e2375`, `crates/rune/src/runtime/input/keys.rs` `route_key`),
+/// so this never double-fires with the preview.
+pub(crate) fn auth_esc(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.root() == Root::Auth {
+        return ente_feature_auth::screen::esc_unfocused(&mut s.auth, ev, tx);
+    }
+    false
+}
+
+/// The signed-in fixture session scenes and headless runs start from.
+pub(crate) fn fixture_login() -> LoginView {
+    LoginView::new(AuthState::SignedIn(SignedInSession {
+        user_id: 7,
+        resumed: true,
+        storage: None,
+    }))
 }
 
 pub fn spec() -> AppSpec<State> {
@@ -158,18 +253,23 @@ pub fn spec() -> AppSpec<State> {
         }),
         ("gallery-loading", |s| {
             s.section = Section::Photos;
-            s.gallery = Gallery::library(ente_feature_gallery::fixture::calendar());
+            // Deterministic skeleton: a fixture library forced into `Loading`, because the
+            // app shell (not the gallery) owns the engine that a real load would wait on.
+            s.gallery = Gallery::fixture(0);
+            s.gallery.model.feed = ente_feature_gallery::machine::FeedState::Loading {
+                purpose: ente_feature_gallery::machine::Purpose::Cached,
+                offset: 0,
+                pages: Vec::new(),
+            };
             s.midnight = MidnightState::Fixed;
         }),
         ("settings", |s| s.section = Section::Settings),
         ("auth-booting", |s| {
-            s.root = Root::Auth;
             s.auth = LoginView::default();
         }),
         ("auth-shell", |s| {
             // Non-booting card: two-column with the brand panel at 1024+,
             // padded single column below (same `view` wide switch).
-            s.root = Root::Auth;
             s.auth = LoginView::new(AuthState::Email(EmailField::empty()));
         }),
     ];
@@ -177,31 +277,14 @@ pub fn spec() -> AppSpec<State> {
     AppSpec {
         scenes: Box::leak(scenes.into_boxed_slice()),
         setup: Some(|s, waker| {
+            s.waker = Some(waker.clone());
             s.gallery.start(&waker);
             s.report.set_waker(&waker);
         }),
-        poll: Some(|s, now, tx| {
-            let mut changed = s.gallery.poll(now, tx);
-            changed |= refresh_calendar(s, MidnightEvent::Poll { clock: now }, tx);
-            s.report.observe(&s.gallery);
-            changed
-        }),
+        poll: Some(app_poll),
         on_key: Some(auth_esc),
         ..AppSpec::new("Ente Photos", space::WINDOW, State::default, view)
     }
-}
-
-/// `Esc` while the auth tree shows and nothing inside it has focus. The card's
-/// `on_key_preview` (`features/ente-feature-auth/src/screen.rs`) only runs for
-/// a focused subtree, so unfocused screens would swallow it; Rune routes keys
-/// no focused handler consumed here, and every key while nothing has focus
-/// (rune rev `45e2375`, `crates/rune/src/runtime/input/keys.rs` `route_key`),
-/// so this never double-fires with the preview.
-fn auth_esc(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.root == Root::Auth {
-        return ente_feature_auth::screen::esc_unfocused(&mut s.auth, ev, tx);
-    }
-    false
 }
 
 /// Execute the gallery calendar-clock effects through Rune. The feature owns the date and
@@ -220,40 +303,7 @@ fn refresh_calendar(s: &mut State, event: MidnightEvent, tx: &mut Tx) -> bool {
     changed
 }
 
-/// The app for `options`, before Rune flags are applied.
-pub fn app(options: &Options) -> App<State> {
-    enum StartupSource {
-        Fixture(usize),
-        Engine(Calendar),
-    }
-
-    // Headless scenes without `--fixture` stay offline on an empty fixture; resolved before the
-    // window exists, never inside `init` or a frame.
-    let source = match options.fixture {
-        Some(n) => StartupSource::Fixture(n),
-        None if options.is_scene_or_headless() => StartupSource::Fixture(0),
-        None => StartupSource::Engine(local_calendar()),
-    };
-    let report = if options.report { Report::start() } else { Report::Off };
-    let settle = Duration::from_secs(match source {
-        StartupSource::Fixture(_) => 30,
-        StartupSource::Engine(_) => 120,
-    });
-    ente_ui::fonts::register();
-    let now: Now = Arc::new(wall_now);
-    configure_app(
-        App::new(spec()).init(move || {
-            let (gallery, midnight) = match source {
-                StartupSource::Fixture(n) => (Gallery::fixture(n), MidnightState::Fixed),
-                StartupSource::Engine(calendar) => (Gallery::library(calendar), MidnightState::Unarmed),
-            };
-            State::new(gallery, report, midnight, now)
-        }),
-        settle,
-    )
-}
-
-fn configure_app(app: App<State>, settle: Duration) -> App<State> {
+pub(crate) fn configure_app(app: App<State>, settle: Duration) -> App<State> {
     app.on_power(|s, event, tx| {
         if matches!(event, PowerEvent::DidWake { .. } | PowerEvent::ScreenUnlocked) {
             refresh_calendar(s, MidnightEvent::Poll { clock: tx.clock() }, tx);
@@ -269,8 +319,16 @@ fn configure_app(app: App<State>, settle: Duration) -> App<State> {
 /// Snapshot/bench readiness: the gallery must be laid out and settled while it
 /// shows, but the auth tree builds no gallery, so an auth scene with a nonempty
 /// fixture is ready once sampling ends instead of waiting out the settle limit.
-fn ready(s: &State) -> bool {
-    (s.root == Root::Auth || s.section != Section::Photos || s.gallery.settled()) && !s.report.is_sampling()
+pub(crate) fn ready(s: &State) -> bool {
+    // A fixture skeleton has no engine work to settle; waiting for `settled()` would time
+    // out the `gallery-loading` snapshot.
+    let fixture_loading = s.gallery.model.source() == ente_feature_gallery::machine::Source::Fixture
+        && matches!(
+            s.gallery.model.feed,
+            ente_feature_gallery::machine::FeedState::Loading { .. }
+        );
+    (fixture_loading || s.root() == Root::Auth || s.section != Section::Photos || s.gallery.settled())
+        && !s.report.is_sampling()
 }
 
 pub fn run() {
@@ -287,41 +345,13 @@ pub fn run() {
     app(&options).args(options.rune.clone()).run();
 }
 
-fn wall_now() -> jiff::Timestamp {
-    #[expect(clippy::disallowed_methods)] // reason: app clock boundary for startup and midnight day refresh
-    let now = std::time::SystemTime::now();
-    jiff::Timestamp::try_from(now).unwrap_or(jiff::Timestamp::UNIX_EPOCH)
-}
-
-/// The user's time zone and today's date, read once at startup (the clock boundary).
-fn local_calendar() -> Calendar {
-    Calendar::new(local_zone(), wall_now())
-}
-
-/// The system time zone. On Unix one small file, `/etc/localtime`, is enough; jiff's general
-/// lookup also walks the whole zoneinfo tree, which costs up to a second on a cold disk.
-/// A `TZ` override still goes through jiff, which honours it.
-fn local_zone() -> jiff::tz::TimeZone {
-    #[expect(clippy::disallowed_methods)] // reason: startup boundary; only checks for an override
-    let overridden = std::env::var_os("TZ").is_some();
-    #[cfg(unix)]
-    if !overridden
-        && let Ok(bytes) = std::fs::read("/etc/localtime")
-        && let Ok(tz) = jiff::tz::TimeZone::tzif("Local", &bytes)
-    {
-        return tz;
-    }
-    let _ = overridden;
-    jiff::tz::TimeZone::system()
-}
-
 pub use ente_ui::tokens::Width;
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
     let p = Palette::for_dark(dark);
     cx.help_look(chrome::help_look(dark, &p));
-    if s.root == Root::Auth {
+    if s.root() == Root::Auth {
         // The auth tree's own root carries the width; the main shell's `root` key
         // does not exist while it shows.
         let px = cx.layout_with("auth-root", |r| r[2]).unwrap_or(space::WINDOW.0);
@@ -401,12 +431,20 @@ mod tests {
         };
         let mut rt = configure_app(
             App::new(spec()).init(|| {
-                State::new(
+                let mut state = State::new(
                     Gallery::fixture(300).with_manual_decoder(),
                     Report::Off,
                     MidnightState::Fixed,
                     Arc::new(|| jiff::Timestamp::UNIX_EPOCH),
-                )
+                    EngineConfig::Fixture,
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                );
+                state.auth = LoginView::new(AuthState::SignedIn(SignedInSession {
+                    user_id: 7,
+                    resumed: true,
+                    storage: None,
+                }));
+                state
             }),
             Duration::from_secs(30),
         )
@@ -562,7 +600,6 @@ mod tests {
             ..Options::default()
         })
         .headless_runtime(space::WINDOW, env);
-        rt.state.root = Root::Auth;
         rt.state.auth = LoginView::new(AuthState::EmailCode {
             email: "user@example.com".into(),
             purpose: FlowPurpose::Login,
@@ -677,7 +714,20 @@ mod tests {
                         day: date(2026, 11, 30),
                     },
                 ];
-                State::new(gallery, Report::Off, MidnightState::Unarmed, now)
+                let mut state = State::new(
+                    gallery,
+                    Report::Off,
+                    MidnightState::Unarmed,
+                    now,
+                    EngineConfig::Fixture,
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                );
+                state.auth = LoginView::new(AuthState::SignedIn(SignedInSession {
+                    user_id: 7,
+                    resumed: true,
+                    storage: None,
+                }));
+                state
             }),
             Duration::from_secs(30),
         )

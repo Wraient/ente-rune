@@ -40,6 +40,9 @@ pub enum AuthErrorKind {
     /// `Protocol`, `Decode`, `Serialization`, `Crypto`, `Srp`, `MissingField`,
     /// `InvalidInput`, `SessionIdsUnsupported`, unexpected API status).
     Transient,
+    /// The interactive login slice has not landed; a submit is answered immediately as this
+    /// terminal kind instead of leaving `Busy`/resend `Sending` pending.
+    Unsupported,
     /// Saving the signed-in session failed (`runner.rs:341-344`): nothing was resumed,
     /// restart-only.
     SaveFailed,
@@ -77,6 +80,7 @@ impl AuthErrorKind {
             Self::NetworkUnavailable => "Couldn't connect. Check your connection and try again.",
             // Official web/packages/base/locales/en-US/translation.json:33 (generic_error_retry).
             Self::Transient => "Something went wrong, please try again",
+            Self::Unsupported => "Sign-in is not available in this build yet. Try again in a later update.",
             Self::SaveFailed => "Could not save the session. Nothing was kept; please try again.",
             Self::EngineFatal => "The background engine isn't running. Restart the app to try again.",
         }
@@ -88,7 +92,7 @@ impl AuthErrorKind {
     pub const fn is_retryable(self) -> bool {
         !matches!(
             self,
-            Self::TotpRateLimited | Self::SessionExpired | Self::SaveFailed | Self::EngineFatal
+            Self::TotpRateLimited | Self::SessionExpired | Self::Unsupported | Self::SaveFailed | Self::EngineFatal
         )
     }
 }

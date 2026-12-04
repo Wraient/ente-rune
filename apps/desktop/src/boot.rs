@@ -1,0 +1,209 @@
+//! Engine boot and handle lifetime (`docs/design/auth.md` §2, §7 PR-3).
+//!
+//! `Starting` waits for Rune's presented-frame boundary (`Tx::read_presented`); the next
+//! poll asks [`step`] to launch the engine on a named worker thread (never in a view, input
+//! or frame callback on the UI thread). The answer re-enters through
+//! `Started`/`StartFailed`, and only a started engine is linked into the gallery. Resume
+//! itself is an engine event; its first `AuthChanged` moves `Resuming` to `Ready`, while the
+//! auth machine selects the screen.
+//!
+//! Scenes and headless runs use [`BootState::Fixture`], which never opens a profile.
+
+use ente_sync::{Config, Engine, EngineHandle};
+use rune::Waker;
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+/// Where the boot worker should open the engine.
+#[derive(Clone)]
+pub enum EngineConfig {
+    /// The production profile (`Config::standard`), resolved on the boot worker.
+    Standard,
+    /// A test profile (temporary dirs and a loopback endpoint).
+    #[cfg(test)]
+    Fixed(Config),
+    /// Scenes and headless runs: never open a profile.
+    Fixture,
+}
+
+impl EngineConfig {
+    /// Resolve on the boot worker: `Config::standard` reads the environment and the HOME
+    /// directories, so it never runs on the UI thread.
+    fn resolve(&self) -> Result<Config, String> {
+        match self {
+            Self::Standard => Config::standard().map_err(|e| format!("{e:#}")),
+            #[cfg(test)]
+            Self::Fixed(config) => Ok(config.clone()),
+            Self::Fixture => Err("fixture mode has no engine".into()),
+        }
+    }
+}
+
+/// Engine boot phase. `SignedOut`/`SignedIn` are not duplicated here: they are explicit
+/// `AuthState` variants, and the root screen is derived from that machine.
+pub enum BootState {
+    /// App constructed; no frame has been presented yet.
+    Starting,
+    /// Start (or restart) requested; the worker's answer is owed.
+    Launching,
+    /// Engine running, waiting for the startup resume answer (`AuthChanged`).
+    Resuming(Engine),
+    /// Engine running; startup answered.
+    Ready(Engine),
+    /// The engine worker reported a fatal error. The dead handle is kept so a restart can
+    /// join it before a replacement takes the profile lock.
+    Failed(Engine),
+    /// `Engine::start` failed; there is no engine to join.
+    Unavailable,
+    /// Scene/headless run: no engine and never one.
+    Fixture,
+}
+
+pub enum BootEvent {
+    /// Rune reported a presented frame; only `Starting` uses it.
+    FrameDrawn,
+    /// The boot worker successfully opened the engine.
+    Started(Engine),
+    /// The boot worker could not open the engine; the text is for logs only.
+    StartFailed(String),
+    /// The worker's startup sequence answered (resume succeeded or signed out).
+    Resumed,
+    /// `Event::Error { operation: Engine }`: the worker exited fatally.
+    WorkerLost,
+}
+
+pub enum BootEffect {
+    /// Spawn the boot worker. `previous` is joined there before a replacement starts.
+    StartEngine { previous: Option<Engine> },
+    /// Hand the running engine's command/event handle to the gallery.
+    LinkGallery(EngineHandle),
+}
+
+/// Total transition; every state × event pair is written out, no wildcard arms.
+#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
+pub fn step(state: &mut BootState, event: BootEvent) -> Vec<BootEffect> {
+    use BootEffect::{LinkGallery, StartEngine};
+    use BootEvent::{FrameDrawn, Resumed, StartFailed, Started, WorkerLost};
+    use BootState::{Failed, Fixture, Launching, Ready, Resuming, Starting, Unavailable};
+    // Engine is not `Default`; the placeholder is unobservable because every arm writes a
+    // real next state before `step` returns.
+    let current = std::mem::replace(state, Starting);
+    let (next, effects) = match current {
+        Starting => match event {
+            FrameDrawn => (Launching, vec![StartEngine { previous: None }]),
+            // A start answer is not owed yet; `drop` only signals the stray engine's worker.
+            Started(engine) => {
+                drop(engine);
+                (Starting, vec![])
+            }
+            StartFailed(_) | Resumed | WorkerLost => (Starting, vec![]),
+        },
+        Launching => match event {
+            Started(engine) => {
+                let handle = engine.handle();
+                (Resuming(engine), vec![LinkGallery(handle)])
+            }
+            StartFailed(message) => {
+                log::warn!("engine start failed: {message}");
+                (Unavailable, vec![])
+            }
+            FrameDrawn | Resumed | WorkerLost => (Launching, vec![]),
+        },
+        Resuming(engine) => match event {
+            Resumed => (Ready(engine), vec![]),
+            WorkerLost => (Failed(engine), vec![]),
+            Started(stray) => {
+                drop(stray);
+                (Resuming(engine), vec![])
+            }
+            FrameDrawn | StartFailed(_) => (Resuming(engine), vec![]),
+        },
+        Ready(engine) => match event {
+            WorkerLost => (Failed(engine), vec![]),
+            Started(stray) => {
+                drop(stray);
+                (Ready(engine), vec![])
+            }
+            FrameDrawn | StartFailed(_) | Resumed => (Ready(engine), vec![]),
+        },
+        Failed(engine) => match event {
+            Started(stray) => {
+                drop(stray);
+                (Failed(engine), vec![])
+            }
+            FrameDrawn | StartFailed(_) | Resumed | WorkerLost => (Failed(engine), vec![]),
+        },
+        Unavailable => match event {
+            Started(stray) => {
+                drop(stray);
+                (Unavailable, vec![])
+            }
+            FrameDrawn | StartFailed(_) | Resumed | WorkerLost => (Unavailable, vec![]),
+        },
+        Fixture => match event {
+            Started(stray) => {
+                drop(stray);
+                (Fixture, vec![])
+            }
+            FrameDrawn | StartFailed(_) | Resumed | WorkerLost => (Fixture, vec![]),
+        },
+    };
+    *state = next;
+    effects
+}
+
+/// A one-shot engine boot worker. Starting joins a previous engine (a dead worker or a
+/// deliberate restart) before opening one on the same profile, so the profile lock is free.
+#[derive(Default)]
+pub enum EngineBoot {
+    #[default]
+    Idle,
+    Waiting(Receiver<Result<Engine, String>>),
+}
+
+impl EngineBoot {
+    /// Spawns the worker; `EngineConfig::resolve` and `Engine::start` both run there.
+    pub fn start(&mut self, config: EngineConfig, waker: Waker, previous: Option<Engine>) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let thread_waker = waker.clone();
+        let failure_waker = thread_waker.clone();
+        let spawned = std::thread::Builder::new().name("ente-boot".into()).spawn(move || {
+            let result = match previous {
+                Some(engine) => engine.shutdown().map_err(|e| format!("stop the old engine: {e:#}")),
+                None => Ok(()),
+            }
+            .and_then(|()| config.resolve())
+            .and_then(|config| Engine::start(config, waker).map_err(|e| format!("{e:#}")));
+            let _ = sender.send(result);
+            // A failed start produces no engine event, so wake the shell explicitly.
+            thread_waker();
+        });
+        *self = match spawned {
+            Ok(_) => Self::Waiting(receiver),
+            Err(e) => {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let _ = sender.send(Err(format!("spawn the engine worker: {e}")));
+                // No engine can produce a start event, so wake the shell directly.
+                failure_waker();
+                Self::Waiting(receiver)
+            }
+        };
+    }
+
+    /// Nonblocking answer poll. A disconnected worker is reported as a failed start.
+    pub fn poll(&mut self) -> Option<Result<Engine, String>> {
+        let Self::Waiting(receiver) = self else {
+            return None;
+        };
+        match receiver.try_recv() {
+            Ok(result) => {
+                *self = Self::Idle;
+                Some(result)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                *self = Self::Idle;
+                Some(Err("the engine boot worker stopped without an answer".into()))
+            }
+        }
+    }
+}
