@@ -24,20 +24,32 @@ drive zoom/pan, Info and the original-size preset. A preview may paint while wor
 zoom requests a higher-resolution level or original-source region tiles, never magnifies the
 Fit bitmap as the final result. Tile boundaries include the resampling halo and cannot seam.
 
-Keep original **ciphertext** on private disk and stream-decrypt for every decode/replay. The
-existing 128 MiB encoded-input ceiling becomes a RAM-window bound, not a file-size rejection.
-`vendor/ente/core/src/crypto/stream.rs:16-20,72-97` uses 4 MiB secretstream messages, authenticates
-each and requires the final tag. Never publish incomplete content as a verified final image.
-Repeated replay begins from the stream header; do not seek plaintext offsets in secretstream.
+Keep original **ciphertext** on private disk. Remove the encoded-input size rejection entirely:
+a measured 600 MP 4:4:4 JPEG is 168 MiB. The bound applies to windows, never the file length.
+`vendor/ente/core/src/crypto/stream.rs:16-20,72-97` uses 4 MiB secretstream messages with
+`ABYTES = 17` authentication bytes. Random plaintext seeking cannot skip earlier stream state.
 
-Encrypt any derived spill, source-region tiles or replay index with an ephemeral in-memory,
-zeroizing session key; authenticate file identity, tile/level and generation with unique nonces.
-Use private directories/0600 files, erase the key on logout/close, and sweep stale ciphertext at
-startup before admission. A crash must leave no plaintext media scratch. This matches the privacy
-intent of Electron's in-memory originals and tightly scoped conversion temp files
-(`desktop/src/main/services/image.ts:24-30`, deletion in `finally`). Disk quotas bound speculation;
-disk-full/I/O faults retain a visible preview and enter recoverable storage failure, not corrupt
-media. Replays reuse ciphertext, never re-download merely because a decode/placement was refused.
+Choose a **session-key-encrypted seekable encoded-source spool**, rather than snapshots of the
+private secretstream state. Sequentially authenticate/decrypt the original, re-encrypt into
+independent 64 KiB AEAD pages with a fresh zeroizing in-memory session key, then require the
+original final tag and EOF before publishing the spool. Authenticate source revision, page number,
+length and generation; use unique nonces. Reject page substitution, truncation and reorder.
+Only then start random-access decoding, sharing an 8 MiB page/window cache across scan cursors.
+The two secretstream buffers and decoder page cache do not coexist: spool creation and decoding
+are separate admitted phases. Per-scan cursors have small windows within that shared cap.
+This avoids cloning/exporting cryptographic internals; the new headless spool adapter is explicit
+implementation work, not an API the current decryptor already exposes. First-open decrypt/spool
+latency and encrypted disk I/O are **not included** in the codec spike timings below.
+
+Use private directories/0600 files, erase the session key on close/logout, and sweep stale encrypted
+spools/tiles at startup before admission. Persist no plaintext media or key; a crash leaves only
+ciphertext. This encoded-source spool is not coefficient paging: **no coefficient paging fallback**
+is planned. Encrypt any persisted tile/index too, or keep the bounded index only in memory.
+Electron keeps originals in blobs and scopes conversion temp files with `finally`
+(`desktop/src/main/services/image.ts:24-30`). Disk quotas bound speculation; disk-full/I/O failure
+keeps the thumbnail/preview and offers storage recovery, not a corrupt-media diagnosis. Account
+for both original ciphertext and roughly one encoded-size encrypted spool (plus page tags),
+reuse them for pan/replay, and never re-download merely because placement was refused.
 
 Decode workers own one admission lease through scratch, result queues and upload. Every CPU/GPU
 allocation (including codec planes, row/coefficients, metadata, colour transform, orientation,
@@ -75,8 +87,8 @@ consume. These are API/source findings, not measured decode benchmarks.
 
 | Format/backend | Actual locked API and limit | Bounded Fit and full-detail zoom plan |
 |---|---|---|
-| JPEG, baseline/sequential | Locked `image-0.25.10/src/codecs/jpeg/decoder.rs:30-40,148-164` buffers input/native output; `zune-jpeg-0.5.15/src/decoder.rs:265-271,827-844` requires full output. Core's scale option has no consumer in that locked JPEG version. | Pin newer upstream zune directly: rc4 `scanline_output` and `read_scanlines` supply bounded rows now; use an area downscaler without a full intermediate. Zoom replays source rows, crops to requested regions and returns tiles. Scaled scanlines are an upstream speed improvement, not a baseline blocker. |
-| JPEG, progressive | Locked `zune-jpeg-0.5.15/src/mcu_prog.rs:99-105` allocates full coefficients; rc4 scanlines also wait for stable coefficients. | Implement DC-only <=1/8 Fit, skipping AC scans, then area downscale. Zoom replays all scans retaining full coefficients only for the requested source blocks. Prototype refinement/entropy-skip context and time/memory before claiming bounded progressive support; encrypted paged coefficients are a fallback only if measured replay latency is unacceptable. |
+| JPEG, baseline/sequential | Locked `image-0.25.10/src/codecs/jpeg/decoder.rs:30-40,148-164` buffers input/native output; `zune-jpeg-0.5.15/src/decoder.rs:265-271,827-844` requires full output. Core's scale option has no consumer in that locked JPEG version. | Keep locked zune 0.5.15 for normal-size output that already fits the requested density and full working-set lease. For large/resized Fit use our headless lockstep row decoder, reduced IDCT and incremental area downscale; zoom uses row checkpoints. No rc4 dependency change. |
+| JPEG, progressive | Locked `zune-jpeg-0.5.15/src/mcu_prog.rs:99-105` allocates full coefficients; rc4 scanlines also wait for stable coefficients. | Use the same lockstep decoder: DC-only at <=1/8, reduced IDCT otherwise. Advance all scans per MCU row, keeping that row’s complete refinement history. Full-detail zoom restores all scan cursors from a row checkpoint; same-band tiles share decoding. No visible-block-only replay or coefficient paging. |
 | PNG, static/16-bit/Adam7 | `png-0.18.1/src/decoder/mod.rs:516-547` has row/pass APIs, but width-sized scratch; `:155-177` excludes caller storage. `unfiltering_buffer.rs:53-90` also reserves unfilter/drain buffers. | Decode rows, area-downscale incrementally. Adam7 Fit accumulates pass contributions one output tile at a time, replaying as needed, so no source canvas/spool is needed. Wide-precision accumulation lives in the charged codec workspace, not an uncounted viewport-sized float canvas. Zoom replays rows/passes and keeps only the requested original samples. Extremely wide rows beyond workspace need an upstream chunked-unfilter API; current row APIs alone are not dimension-independent. |
 | WebP, lossy/lossless/alpha | `image-webp-0.2.4/src/decoder.rs:659-687` requires complete output and may allocate another alpha frame. `:752-870` adds animation frames/canvas. No public scale/region API. `:421-422` masks after adding one, mapping simple VP8L 16,384 to zero. | Upstream fix the dimension bug, then add bounded sink/tile decoding: page lossless history/transform planes and animation disposal canvases to disk; stream lossy rows into the scaler. Keep current audited full decode only when no resized Fit output is required and **all** simultaneous storage fits. For a source larger than Fit, bounded sink/tile decoding is required even if a whole frame could fit the RAM ceiling. Falling back to a whole WebP buffer and resizing is forbidden. |
 | GIF / APNG / animated WebP / animated AVIF where Electron plays it | Animation not implemented by this lane (GIF first-frame decoding may be enabled by desktop feature union); WebP explicitly rejected at `full_decode.rs:272-273`. | Incremental frame decode, bounded current/next frames and disposal tiles on disk; frame timers only while playing. Zoom uses the same source-resolution tile contract; never silently freeze animation to claim support. |
@@ -84,56 +96,70 @@ consume. These are API/source findings, not measured decode benchmarks.
 | AVIF, BMP, SVG and other stills | AVIF not enabled by media; Rune's `avif` feature has avif-parse/rav1d/yuv. Native `rune-image/Cargo.toml:36-37` unifies GIF/BMP/ICO; its default `svg` feature uses resvg. | Evaluate extracting/reusing the safe headless codec boundary for AVIF, without depending on Rune from ente-media. BMP/ICO need explicit media features/tests; SVG needs safe rasterization and verified official fixtures. Audit scaled/region output and codec reference planes before claiming a bound. |
 | Video/HLS/live/motion photos | No player in the current viewer. | Bounded demux/decrypt/decoder queues, viewport-sized output surfaces, audio/seek clocks and disk spool for required conversion; live photos combine the still tile machine with a separately owned playback machine. Codec reference-frame peaks must be counted; no whole movie in RAM (#62). |
 
-### Current upstream JPEG choice and concrete peak
+### JPEG choice and measured feasibility
 
-Source freshness checked 2026-12-05: published `zune-jpeg 0.5.16-rc3` adds
-`RawDecodeSession::decode_next_imcu_row` (`src/decoder.rs:609,734`). Upstream rc4 at
-[`8e90e5c5f` (2026-12-02)](https://github.com/etemesi254/zune-image/tree/8e90e5c5f)
-adds converted `scanline_output` (`crates/zune-jpeg/src/decoder.rs:2547`),
-`read_scanlines` (`:845`) and `skip_scanlines` (`:944`). The same file's `:751-757` explicitly
-excludes scaled/cropped output and provisional progressive rows; packed full-output scaling uses
-`jpeg_get_scale` (`:2271,2363,3748,4149`). Thus **baseline Fit is bounded using rc4 scanlines plus
-our area downscaler now**, without waiting for upstream work. Directly pin this source in a
-headless dependency slice, verify fixtures and retire the image JPEG wrapper; do not add a Rune
-patch or keep the obsolete claim that all row output needs inventing upstream.
+Keep `zune-jpeg 0.5.15` for the existing bounded normal-size path; **do not upgrade to rc4** for
+this work. The 2026-12-05 spike compared rc4 row/scaled output and our own lockstep decoder.
+Its sanitized measurements and source evidence are recorded in
+[the spike note](../research/jpeg-fit-spike.md). Production code belongs in headless `ente-media`,
+roughly 1,000 lines split into reviewable slices, with zune's public SIMD IDCT where compatible.
+No first-party FFI/unsafe or Rune dependency is needed. The spike is feasibility evidence, not a
+hardened production decoder: malformed streams, resource accounting and complete JPEG coverage
+remain acceptance work.
 
-Choose a safe Rust scanline adapter. libjpeg-turbo also has scanline/scaled/partial output
-([3.1.3 usage](https://github.com/libjpeg-turbo/libjpeg-turbo/blob/3.1.3/doc/libjpeg.txt)),
-but its standard backend has no backing store
-([`jmemnobs.c:61-86`](https://github.com/libjpeg-turbo/libjpeg-turbo/blob/3.1.3/src/jmemnobs.c#L61-L86)).
-It adds native packaging and safe-wrapper work; direct FFI conflicts with first-party
-`#![forbid(unsafe_code)]`. Dependency-internal unsafe is not transitively forbidden, but requires
-its own audit. rc4 scanlines avoid that new FFI. Upstream requests are **scaled scanlines for
-speed** and **bounded progressive decoding**, not baseline streaming. They run off the critical path.
+A progressive refinement scan depends on previous nonzero coefficients, including blocks outside
+the requested crop. Therefore replaying scans while retaining only visible blocks is invalid for
+ordinary libjpeg progressive scripts. Instead keep one entropy cursor per scan and advance **all
+scans for each MCU row**, then discard that row after reduced IDCT/downscale or tile extraction.
+For Fit at least 8× smaller on both axes, DC gives the 8×8 block mean before rounding/colour;
+skip AC-only scans. Larger Fit uses reduced/full IDCT and streaming area downscale, not a full
+source canvas. At 30,000×20,000, native RGBA8 alone would be 2,288.82 MiB; the selected path
+never allocates it. Full-row 4:4:4 i16 coefficients are about 1.38 MiB, rather than 3.43 GiB
+for the entire image. The row width, component sampling and scan-table allocations must be
+checked before admission; exceptionally complex headers use bounded encrypted metadata storage
+or sparse indexing, not file-size refusal.
 
-For progressive JPEG, a DC term represents the exact DCT 8×8 block mean (before output rounding
-and colour/upsampling). A <=1/8 preview needs DC coefficients only: at 30,000 × 20,000 (600 MP),
-4:4:4 i16 DC storage is about 56.25 MB / 53.65 MiB, or 28.125 MB / 26.83 MiB for 4:2:0.
-This fits the proposed 64 MiB codec workspace with bounded row/scaler state; quantify all extra
-context in the prototype. Skip AC scans for that preview. Above 1/8 Fit, progressively refine the
-visible source regions; DC-only output is provisional, never the final sharp Fit on a larger display.
+After Fit, build a background **row-checkpoint index every eight MCU rows**, storing each scan's
+byte offset, bit accumulator/count, marker/EOB-run state and DC predictors. Restore every cursor
+at the closest earlier row checkpoint, decode the short band in lockstep, and return requested
+original-detail tiles. Same-row-band requests share one decode. Index construction uses the same
+serial codec lane as decode and yields to navigation; speculative tiles cannot multiply workers.
+The measured 600 MP index was about 75 KB. Reserve a 4 MiB total index pool across four sources;
+when needed increase checkpoint spacing/evict and rebuild, trading seek latency rather than
+rejecting media. No full coefficient file or paging fallback is needed.
 
-For full-detail zoom, replay every scan and retain full coefficients for visible blocks only:
-a 512² 4:4:4 tile needs about 1.5 MiB of i16 coefficients, processed serially. Entropy/refinement
-skip context outside the region still needs an audit; do not assume cropping the output removes
-its cost. Replay from the encrypted source, area-downscale when needed, and bound all context.
-**Prototype both region replay and encrypted coefficient paging on a 600 MP file**, recording
-Fit time, first-detail time, pan latency, replay count, CPU peak, scratch bytes and disk-full
-behavior. Prefer replay/DC Fit. Page full coefficients only if that evidence shows replay too
-slow; the roughly 3.6 GB / 3,433.23 MiB 4:4:4 coefficient file is an encrypted fallback, not the
-default design. Neither progressive path is already supplied by rc4.
+| Offline spike case (600 MP unless noted) | Time | Process peak RSS |
+|---|---|---|
+| Progressive 4:2:0 Fit 1080p, DC lockstep | 0.76 s quiet / 1.49 s loaded | 9.8 MiB |
+| Same, 4K Fit | 0.84 / 1.76 s | 25 MiB |
+| Baseline 4:2:0 Fit 1080p | 3.2 s | 9.8 MiB |
+| Progressive 512² detail tile, checkpoint index | 155 ms quiet / 220–315 ms loaded | 10.4 MiB |
+| Index construction | 5.5–6.9 s | about 75 KB index (not total RSS) |
+| Progressive rc4 eighth-scale comparison | 9.2 s | 1,810 MiB |
 
-Native RGBA for 600 MP is 2,400,000,000 bytes / 2,288.82 MiB. A complete 1/8 RGBA image is
-still 37,500,000 bytes / 35.76 MiB; baseline must stream rows even at that scale. At 1920×1080,
-Fit for the 3:2 source is 1620×1080 (6.67 MiB), filled directly by row/pass accumulation. A
-30,000-wide 16-bit RGBA PNG row is 240,000 bytes; decoder unfilter/drain plus output/scaler buffers
-need roughly **1.7 MB**, not the earlier three-row estimate (`png-0.18.1/src/decoder/unfiltering_buffer.rs:53-90`).
-Adam7 Fit uses pass accumulation; zoom replays passes, without a full source canvas in RAM.
+Medians of 3–5 runs; machine load 9–18 on 12 cores. These are headless plaintext-file timings,
+not app/crypto/GPU results or universal bounds. Every measured lockstep case stayed <=25 MiB.
+The 32 MiB codec/scaler reservation below is a proposed allocation ceiling to enforce and verify,
+not an inference that all JPEG variants fit because these fixtures did. Baseline's 3.2 s exceeds
+the ~1.5 s target; retain the thumbnail placeholder throughout, with progress/cancellation.
+DRI restart-marker parallelism is a follow-up, not a reason to hide this delay.
 
-Both formats target the envelope below: <=151.65 MiB CPU and <=71.65 MiB GPU at 1920×1080,
-independent of the 600 MP source size. These are proposed allocation ceilings, not measured RSS.
-Progressive parsing beyond the audited workspace, enormous PNG rows and codec scratch remain
-explicit backend work, not hidden allocations or permission to reject valid supported media.
+Track **DRI/restart correctness, arithmetic coding, CMYK/colour and EXIF orientation** before
+claiming full JPEG parity. The current path/converter remains available only when its whole
+working set is admitted; missing large-variant support stays a #57/#62 gap. Validate corrupted
+input, chroma quality and metadata; the scalar spike used nearest chroma (not final quality).
+Ask [zune upstream](https://github.com/etemesi254/zune-image/issues/new) for bounded lockstep
+progressive, DC extraction skipping AC scans, and scaled scanlines; these are issue links **to
+file later**, not already-filed work or dependencies on the critical path. rc4 has scanlines,
+but they do not solve bounded progressive storage and were slower on the baseline fixture.
+
+For PNG, a 30,000-wide 16-bit RGBA row is 240,000 bytes. Unfilter/drain and output/scaler scratch
+need roughly **1.7 MB** (`png-0.18.1/src/decoder/unfiltering_buffer.rs:53-90`), plus charged
+Fit output/accumulation. Adam7 Fit accumulates each pass into bounded output tiles; replay passes
+for zoom without a full source canvas or spool. The 600 MP JPEG/PNG allocation targets are
+<=123.65 MiB CPU / <=71.65 MiB GPU at 1080p, and <=240.57 / <=188.57 MiB at 4K, as below.
+Extremely wide PNG row APIs still need chunked unfiltering upstream; these ceilings are not a
+claim that the existing wrappers implement dimension-independent decoding.
 
 ### Converter baseline and packaging
 
@@ -176,8 +202,9 @@ uses travel direction and looped indices. Its cache floor is five entries (`:9,8
 from the four requested slides: this design restores the preload window, not a claim of equal
 cache retention or measured swipe latency. Measure these against Electron before closing #58.
 
-Let `F = 4 × ceil(physical viewport width) × ceil(physical viewport height)` bytes. Let
-`D = max(32 MiB, (ceil(width/510)+1) × (ceil(height/510)+1) × 1 MiB)` reserve all visible
+All figures below assume **SDR RGBA8 (4 bytes/pixel)**. Let `W,H` be the physical viewport
+width/height rounded up, and `F = 4 × W × H` bytes. Let
+`D = max(32 MiB, (ceil(W/510)+1) × (ceil(H/510)+1) × 1 MiB)` reserve all visible
 512-square detail tiles with a one-pixel halo on each edge (510-square payload). Wider
 resampling halos increase this reservation before admission. Tiles use a fixed source-level
 grid: panning can intersect one extra tile per axis (54 tiles at 4K). Reserve another
@@ -193,10 +220,11 @@ the smaller new steady-state ceiling does not apply prematurely to retained old 
 |---|---|---|---|
 | CPU Fit outputs in decode/upload flight; drop on upload acknowledgement | at most 4F reserved | 31.65 MiB | 126.57 MiB |
 | Current-detail tiles + level transition | D+Z; 1 MiB per tile including halo | 40 MiB | 62 MiB |
-| Single codec/scaler/page workspace | 64 MiB | 64 MiB | 64 MiB |
+| Single codec/scaler workspace | 32 MiB | 32 MiB | 32 MiB |
+| Source row-checkpoint indexes (four sources, total) | 4 MiB | 4 MiB | 4 MiB |
 | Encoded/decrypt windows | 8 MiB + 2×ABYTES | 8.01 MiB | 8.01 MiB |
 | Metadata/colour/orientation workspace | 8 MiB | 8 MiB | 8 MiB |
-| **CPU subtotal** | **4F + D + Z + 80 MiB + 2×ABYTES** | **151.65 MiB** | **268.57 MiB** |
+| **CPU subtotal** | **4F + D + Z + 52 MiB + 2×ABYTES** | **123.65 MiB** | **240.57 MiB** |
 | GPU Fit + detail textures, including pending retirement | 4F + D + Z | 71.65 MiB | 188.57 MiB |
 
 Table ceilings are rounded upward to 0.01 MiB (the subtotal uses exact authentication overhead,
@@ -206,8 +234,9 @@ returns a Vec retaining authentication-overhead capacity, so reserve two 4 MiB+A
 Visible retains GPU leases only. Re-decode from ciphertext on device loss. No extra handoff or upload copy is free: workspace owns it until transferred, or decoding waits
 for a Fit/detail slot to be released. On resize, stop prefetch and retire old detail/neighbour outputs first, retaining only
 the current old Fit preview. Old and replacement previews share a transition ceiling equal
-to the maximum of the old and new viewport envelopes; one old F plus one new F fits within
-`4 × max(F_old, F_new)`. Keep the old budget lease until its pixels and GPU resources actually
+to the maximum of the old and new viewport envelopes; gate the fourth new Fit/prefetch until actual GPU retirement of the old preview.
+At most **one old plus three new Fits** coexist, within `4 × max(F_old, F_new)`.
+Mounting the replacement alone does not release the old GPU charge. Keep the old budget lease until its pixels and GPU resources actually
 retire, then lower the ceiling to the new viewport envelope. A resize superseding an in-flight
 replacement first drains that job/upload under its already-issued viewport lease; no further
 replacement allocation starts until it releases. Thus repeated resizes cannot accumulate
@@ -216,9 +245,14 @@ fixed workspace), not the sum of historical windows. Rebuild incrementally, neve
 frames, and resume prefetch/detail only after the current replacement has mounted. Tile count includes halo allocation,
 so payload size shrinks below 512 if a halo would overflow 1 MiB. Gallery's separate 48 MiB active
 thumbnail budget, render targets/framebuffer, runtime overhead and video pools are not in this
-viewer-still table; report them separately in paired RSS/GPU measurements. Unlike the old 144 MiB
+viewer-still table; report them separately in paired RSS/GPU measurements.
+16-bit/HDR output requires RGBA16 (8 bytes/pixel): double F and tile-byte reservations
+(D = max(64 MiB, tile count × 2 MiB), Z = 16 MiB), and separately measure colour/codec scratch.
+At 1080p/4K those output terms are 143.29/377.13 MiB CPU or GPU, plus CPU workspace.
+HDR/16-bit presentation and precision-preserving conversion are an explicit #62 slice; an RGBA8
+budget is not evidence of colour-preserving HDR parity. Unlike the old 144 MiB
 policy, this does not pretend encoded/codec scratch is free. Disk quotas bound speculative cache;
-current ciphertext and exceptional encrypted fallback scratch may need several GiB and a storage-recovery UI. Disk availability and
+current ciphertext plus the encrypted encoded-source spool may need substantial disk and a storage-recovery UI. Disk availability and
 slower replay are honest operational limits, not settled parity exceptions.
 
 ## Explicit machine: reservation, decode and presentation
@@ -249,12 +283,12 @@ with no futile Retry control. The broker's exhaustive design stub performs no al
 `step` owns no shared budget mutation. `Reserve` goes to the single explicit worker/budget broker,
 which accounts for **all images and retired workers across engine generations** and answers
 `Granted` or `ResourceLimited` with the exact ticket. `MediaLease` reserves CPU/codec/staging and
-GPU capacity before work; it moves to the worker and through upload. `ReservationId` is just an
+GPU capacity before work; it moves to the worker and through upload. `Ticket` is just an
 identity. The broker's existing lane state machine is extended for these reservations; no helper
 may allocate, dispose a lease or edit shared capacity from inside image step.
 
 On matching `Uploaded`, the runner has dropped CPU decoded storage and transfers its GPU
-`TextureLease` into `VisibleView` (or the affected tile). That view is the sole texture owner until
+`TextureLease` into the `Visible` state (or the affected tile). That view is the sole texture owner until
 replacement/eviction/close emits Release; the broker counts it until GPU retirement is acknowledged.
 If that upload is provisional or leaves requested regions uncovered, compute the next bounded
 source-region plan immediately, keep the newly mounted texture as retained, and enter Reserving
@@ -263,15 +297,22 @@ retained view and a capacity cause. Do not enter Visible until the requested den
 complete. Consequently an idle user still receives refinement; no repeated pointer/Demand event
 is required. Each successful refinement covers new requested samples, or waits for a genuinely
 new capacity epoch. It cannot cycle between the same provisional upload and the same refused plan.
-Device loss retires old texture leases and re-decodes from ciphertext. Every transition leaving a state with mounted textures must either move that view into the next
+`DeviceLost { generation, texture }` from Visible verifies both identities, releases the view,
+emits Rebuild and Reserve for the current request, and re-decodes from encrypted source.
+Stale device-loss events do nothing; the runner must invalidate retained views in other phases
+before this protocol is wired (named acceptance work). Every transition leaving a state with mounted textures must either move that view into the next
 state or emit Release plus Rebuild; terminal/Unsupported/Retired targets have no hidden view owner.
 The broker still charges the texture until actual GPU retirement. A retained view in
 Reserving/Decoding/Uploading/Superseding contains only previously mounted GPU leases. Stale
 Uploaded payloads are released and never painted. No invisible runner-owned texture remains.
 
 Demand preserves FallbackState for the same source/capability plan, including refusals and already
-tried backends. Identical requests are no-ops; a new viewport/region changes intent but does not
-reset a failed capability choice. Only explicit user Retry resets recoverable attempt planning.
+tried backends. Identical active requests are no-ops. Visible coverage also makes a smaller Fit a no-op;
+Region coverage conservatively requires the same source-level rectangle/level and sufficient
+output extent. `rect` is [x,y,width,height] in that source level; `extent` is output pixels.
+Changed intent replans from the **new extent**, preserving backend/remaining choices, never the
+old reduced dimensions or one-pixel floor. Thus layout cannot restart a same-intent refusal loop,
+while an actual changed request gets its correct density. Only explicit user Retry resets recoverable attempt planning.
 It never retries Unsupported or Undecodable. New content revision creates a new image machine.
 Valid unsupported formats show an honest unsupported-yet presentation with no futile Retry and
 link to #62; they are not malformed media. A genuine decode diagnosis is allowed only after
@@ -281,12 +322,17 @@ Superseding holds the latest requested intent while retiring the one issued tick
 new Reserve/Decode until matching Released. Repeated Demand replaces next without allocating.
 Yield cancels speculative work, releases mounted detail/preview as appropriate and returns to
 Dormant **keeping the source and fallback history** after release; Yielding carries the ticket during that wait.
-Retire is teardown and releases source ownership too, once any worker reader exits. Cancellation
+Retire releases the **controller's** source ownership immediately. Each Decode effect causes
+the runner to acquire a separate refcounted reader lease before starting work; releasing the
+controller ref cannot unlink/delete source/spool/key under that worker. The worker ref and its
+byte reservation survive until exit/Released. The opaque SourceLease here names controller
+ownership; actual refcounts belong to the future runner, not this pure protocol. Cancellation
 never consumes retry history. Released means actual reservation/worker/GPU release, not merely
 logical cancellation. An unstarted Reserve retires with a correlated Released too.
 
 The complete transition matrices below and this dispatch define every state × event pair. Each
-helper must also exhaustively match all image states with **no wildcard**; the dispatcher alone
+helper that matches ImageState must also name every image-state variant with **no wildcard**;
+helpers over other enums must exhaust their own enum variants; the dispatcher alone
 is not a sufficient total-transition proof. All async helpers verify ticket and expected stage
 before any mutation; stale payloads release only their incoming lease and otherwise do nothing.
 A ResourceLimited/Failed answer ends its operation's lease first (or the broker holds admission
@@ -306,7 +352,7 @@ upload/refinement and real broker release acknowledgements.
 | Decoded | release incoming | release incoming | live -> Uploading + Upload | release incoming | release incoming |
 | Uploaded | release incoming | release incoming | release incoming | live: transfer texture, Release replaced texture + Rebuild; complete density/coverage -> Visible; provisional -> retained new view, next plan Reserving + Reserve, or Recoverable at capacity/floor | release incoming |
 | ResourceLimited | ignored | live -> reduce plan/alternate backend + Reserve, or Recoverable | live -> preserve view, reduce plan/alternate backend -> Reserving + Reserve, or Recoverable | live -> release failed upload, smaller texture/decode plan -> Reserving + Reserve, or Recoverable | ignored |
-| Failed | ignored | live infrastructure -> Recoverable; unsupported -> try remaining backend + Reserve, retaining view; exhausted -> Unsupported with view | live diagnosis -> Release retained view + Rebuild, Undecodable; unsupported -> try remaining backend + Reserve, retaining view; exhausted -> Unsupported with view; infrastructure -> Recoverable with view | live unsupported -> try remaining backend + Reserve with view, exhausted -> Unsupported with view; other failure -> Recoverable with view (content diagnosis invalid at upload) | ignored |
+| Failed | ignored | live diagnosis -> try remaining backend + Reserve, exhausted -> Undecodable + release view; infrastructure -> Recoverable; unsupported -> try remaining backend + Reserve, retaining view; exhausted -> Unsupported with view | live diagnosis -> Native then Converter + Reserve with retained view; only exhausted -> Release retained view + Rebuild, Undecodable; unsupported -> try remaining backend + Reserve, retaining view; exhausted -> Unsupported with view; infrastructure -> Recoverable with view | live unsupported -> try remaining backend + Reserve with view, exhausted -> Unsupported with view; other failure -> Recoverable with view (content diagnosis invalid at upload) | ignored |
 | Released | ignored | ignored | ignored | ignored | ignored |
 | CapacityAvailable | unchanged | unchanged | unchanged | unchanged | unchanged |
 | Yield | unchanged (source kept) | retire -> Yielding | retire -> Yielding | retire -> Yielding | release view -> Dormant (source kept) |
@@ -318,13 +364,32 @@ upload/refinement and real broker release acknowledgements.
 | Retry | ignored | ignored | reset recoverable retry/plan -> Reserving + Reserve | ignored, no Retry control | ignored | ignored |
 | Granted | release incoming | release incoming | release incoming | release incoming | release incoming | release incoming |
 | Decoded | release incoming | release incoming | release incoming | release incoming | release incoming | release incoming |
-| Uploaded | release incoming | release incoming | release incoming | release incoming | release incoming | release incoming | release incoming |
+| Uploaded | release incoming | release incoming | release incoming | release incoming | release incoming | release incoming |
 | ResourceLimited | ignored | ignored | ignored | ignored | ignored | ignored |
 | Failed | ignored | ignored | ignored | ignored | ignored | ignored |
 | Released | live retiring -> plan next, Reserving + Reserve | live retiring -> release view, Dormant with source | ignored | ignored | ignored | ignored |
 | CapacityAvailable | unchanged | unchanged | new actionable epoch for capacity cause -> Reserving + Reserve; same epoch/other cause unchanged | unchanged | unchanged | unchanged |
-| Yield | -> Yielding, keep source | unchanged | release view -> Dormant | unchanged, retain unsupported diagnosis | unchanged, retain diagnosis | ignored |
+| Yield | -> Yielding, keep source | unchanged | release view -> Dormant | release retained view + Rebuild, retain unsupported diagnosis | unchanged, retain diagnosis | ignored |
 | Retire | Release view + Rebuild + Release source -> Retired; runner keeps any reader lease until exit | Release view + Rebuild + Release source -> Retired | Release view/source -> Retired | Release retained view + Rebuild + Release source -> Retired | release source -> Retired | unchanged |
+
+`Exhausted { work }` is a separate identity-exhaustion state: at `next_attempt == u64::MAX`,
+Reserve emits ShowRecovery(AttemptExhausted), preserves source/preview and never panics or reuses
+a ticket. Demand/Retry/completions cannot restart it; Yield releases its preview, Retire releases
+controller ownership. The runner must mint a new unique source generation to resume.
+`DeviceLost` is ignored outside matching Visible in this skeleton; all enum pairs remain named.
+
+The independent source-scoped checkpoint machine lives in `image_protocol/index.rs`:
+`IndexState::{Empty,Building,Ready,Retired}`, `IndexEvent::{FitPresented,Indexed,TileDemand,Retire}`
+and `IndexEffect::{BuildIndex,DecodeFromCheckpoint,Cancel,Release}`. Empty + FitPresented starts
+background index construction; matching Indexed transfers its lease to Ready. Wrong-stage/stale
+Indexed releases only its incoming lease. Ready + same-generation Region TileDemand emits
+DecodeFromCheckpoint with the image operation's ticket; completion returns ImageEvent::Decoded
+for that exact ticket. Parent routing holds demands while building, coalesces row bands, reserves
+workspace before dispatch, and leases the index while a worker uses it. Retire cancels Building
+or releases Ready's controller index ref; worker refs survive until exit. Other named pairs are
+no-ops. The source machine and index machine have independent tickets; source generation must
+match, while an index build is not a replacement image decode attempt. Parent/broker integration
+is an ignored acceptance stub, not implemented scheduling.
 
 Fallback decreases provisional dimensions to a one-pixel floor, or chooses each remaining backend
 once. At the floor it waits for a new capacity epoch or explicit action; it never polls absent
@@ -340,15 +405,16 @@ grant-vs-retire, close/reopen, late upload, Yield/Demand and a hung worker acros
 
 ### Executable acceptance coverage
 
-The real tests in `image_protocol/tests.rs` drive Demand -> Granted -> decode/upload refusal,
-superseding -> Retire, and Native-unsupported -> Converter -> exhausted. They assert the exact
-triggering effect batch, retained-view ownership and stale-ticket behavior. The two refusal
-paths, retirement release and backend fallback are mutation-verified on the production `step`.
-No network, decoder, allocator or renderer is involved in these offline fixtures.
+Offline tests cover refusal reservations, retirement in each live phase, converter fallback for
+both Unsupported and Undecodable, identity exhaustion, changed intent after refinement/floor,
+shrink coverage, lease-tagged device loss, Unsupported Yield, Region semantics and checkpoint
+routing. Stale replies assert unchanged plan **and** retained preview after each event.
+Mutation verification removes the relevant production transition and requires its test to fail.
+No network, actual decoder, allocator or renderer is involved.
 
-Named `#[ignore = "reason"]` stubs cover huge panorama/detail decode, progressive DC/PNG passes,
-provisional upload refinement without more input, CPU drop on GPU acknowledgement, mixed-media
-parent routing and real broker bytes through retirement. These are not passing runtime claims.
+Named ignored stubs cover huge panorama/detail, DC/Adam7, provisional upload refinement, CPU drop
+on GPU acknowledgement, mixed-media parent routing, checkpoint scheduling and real broker
+retirement. They are lint-compatible explicit panics with slice reasons, not runtime success claims.
 
 Keep keyboard parity already specified by official `FileViewer.tsx:1968-2047` and
 `photoswipe-core.ts:1688-1810`: Esc, arrows/Alt+arrows, WASD 80 pt, Z, H, I, F, ?;
@@ -359,27 +425,27 @@ Each new render state gets `--scene viewer-*`, both themes, with inspected PNGs.
 
 ## Landing order (all branches from main; no stacking)
 
-Each slice targets <=1,000 changed production lines excluding docs/tests/fixtures; split a
-larger slice again. Land prerequisites before branching dependent work. Upstream changes run
-in parallel, never block baseline rc4 JPEG or PNG on hypothetical new APIs.
+Each slice targets <=1,000 production lines excluding docs/tests/fixtures; split again if needed.
+Land prerequisites before branching dependent work. Keep upstream zune work parallel/off the critical path.
 
 | Order | Slice / acceptance evidence | Tracking |
 |---|---|---|
-| 1 | Protocol: intent-only Demand, Retry, Reserve/Granted, Superseding/Released, Yield and Unsupported; total steps/helpers and resource-refusal tests | #57 |
-| 2 | Attempt-tagged ciphertext download/decrypt/replay leases, progress/cancel/deadlines, ephemeral spill encryption/startup sweep; race/crash tests | #57, #31, #17 |
-| 3 | Rune tiled upload/refusal contract upstream if needed; then runner/view, GPU-only retained surfaces, Fit/zoom scenes and real journeys using fixtures | #57 |
-| 4 | PNG row/pass Fit accumulator, region replay and wide-row bound; measured peaks/original-detail crops | #57 |
-| 5 | Direct rc4 zune dependency + baseline scanline/area-scaler adapter; 600 MP peaks, CMYK and EXIF equivalence | #57 |
-| 6 | Progressive DC-only Fit and visible-region replay prototype versus encrypted paging; record 600 MP timings/bytes, refinement context and disk-full recovery before selecting fallback | #57 |
-| 7 | Package vips 8.18.7 per Linux/Windows architecture, built-in sips path on macOS, license/hash/update/installer-size checks; validate non-persistent plaintext I/O or encrypted scratch per OS | #62; owner approved |
-| 8 | Converter adapters one family per PR (HEIC, RAW, TIFF, PSD, JP2), bounded thumbnail/region and privacy tests; AVIF headless extraction/native adapter independently | #62 |
-| 9 | Upstream WebP dimension fix then lossy/lossless/alpha bounded adapters in separate PRs; animation/disposal separately | #57, #62 |
-| 10 | Directional [1,2] mixed-media prefetch; paired swipe/memory evidence | #58 |
-| 11 | Video/demux/seek, HLS, conversion and live-photo composition in separate slices; three-platform fixtures | #62 |
-| Parallel | Upstream scaled scanlines (speed), bounded progressive APIs, and very-wide PNG chunked unfiltering; integrate only after evidence | #57 |
+| 1 | Protocol artifacts, intent replanning/coverage, lease-tagged device loss, exhaustion and fallback tests; wire only after target no-op pairs are implemented | #57 |
+| 2 | Ciphertext fetch/decrypt and authenticated seekable encoded spool, per-page AEAD/session-key lifecycle, disk-full/crash/startup-sweep tests; no encoded size cap | #57, #31, #17 |
+| 3 | Rune tiled upload/refusal contract; runner/view/broker leases, GPU-only retention and resize fourth-prefetch gate; named scenes and real fixture journeys | #57 |
+| 4 | PNG row/pass Fit accumulation, region replay and wide-row bound; measured peaks/original crops | #57 |
+| 5 | Dependency/API audit: retain zune 0.5.15 normal path, expose/reuse public SIMD IDCT from headless crate where possible; no rc4 upgrade, safe fallback IDCT if API incompatible | #57 |
+| 6 | Harden lockstep baseline/progressive DC Fit parser and row decoder in ente-media (split parser/row engine if >1,000 lines); compare 600 MP timings/precision to spike | #57 |
+| 7 | Reduced IDCT, row-checkpoint construction/restore, shared-band tile scheduler; 600 MP first detail/pan/crypto-inclusive peaks and index-size evidence | #57 |
+| 8 | DRI correctness then restart-marker parallelism; arithmetic JPEG, CMYK/ICC and EXIF orientation in separately reviewable slices; same-format coverage fixtures | #57, #62 |
+| 9 | Package owner-approved vips 8.18.7 per Linux/Windows architecture, sips macOS; licenses/hashes/updates/size and non-persistent plaintext I/O validation | #62 |
+| 10 | One converter family per PR: HEIC, RAW, TIFF, PSD, JP2 with bounded thumbnail/region/privacy tests; AVIF headless adapter independently | #62 |
+| 11 | WebP dimension fix and bounded lossy/lossless/alpha adapters, then animation/disposal; separate RGBA16/HDR preservation and byte accounting | #57, #62 |
+| 12 | Directional [1,2] mixed-media prefetch; paired swipe/memory evidence | #58 |
+| 13 | Video/demux/seek, HLS, conversion and live-photo composition, separate slices with three-platform fixtures | #62 |
+| Parallel | File zune asks: bounded lockstep progressive, DC extraction, scaled scanlines; PNG chunked unfiltering. Integrate only after measured benefit | #57 |
 
-Auth submit intent (#59), official art (#60), slow-success reconciliation (#61), code correction
-([#65](https://github.com/Wraient/ente-rune/issues/65)), sub-fit preset
-([#66](https://github.com/Wraient/ente-rune/issues/66)) and scrubber layout
-([#67](https://github.com/Wraient/ente-rune/issues/67)) gaps are independent branches from main. This roadmap is not
-a claim of prototype or real-service success. The ledger links each tracked issue.
+Auth submit intent (#59), art (#60), slow-success reconciliation (#61), code correction (#65),
+sub-fit presets (#66), scrubber layout (#67) and password correction (#71) are independent branches
+from main. The ledger links each issue. This roadmap does not claim those implementation slices
+or full end-to-end decoder parity are already complete.

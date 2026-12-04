@@ -30,6 +30,21 @@ later where they are better. Packaging, loader coverage, thumbnail/region memory
 crash-safe encrypted scratch remain implementation acceptance work under #62; approval to bundle
 does not claim stock converter RSS or plaintext temp paths already satisfy that contract.
 
+## Bounded JPEG and seekable encrypted source (2026-12-05)
+
+The 600 MP [spike](../research/jpeg-fit-spike.md) invalidated visible-block-only progressive
+replay: refinement scans need prior nonzero history. Select a headless lockstep multi-scan
+row decoder with checkpoints every eight MCU rows; keep zune 0.5.15 for admitted ordinary
+outputs. Drop the rc4 upgrade and coefficient-paging fallback. Background index construction
+and region tiles share the serial admitted codec lane. DRI, arithmetic coding, CMYK and
+orientation remain tracked acceptance work, not implied coverage.
+
+Owner/orchestrator accepted the authenticated session-key-encrypted **encoded-source spool**
+for random access (2026-12-05). Originals and spool stay ciphertext at rest; keys remain in
+zeroizing memory and stale files are swept on startup. Sequential original authentication must
+finish before random decode. This is encoded-byte storage, not coefficient paging. Storage
+failure is recoverable, never a content diagnosis; crypto-inclusive latency remains unmeasured.
+
 ## The publish point is the only replica-owner writer (#47)
 
 CodeRabbit review 6166169048 flagged that every login ran a second owner/cache pass and waited for

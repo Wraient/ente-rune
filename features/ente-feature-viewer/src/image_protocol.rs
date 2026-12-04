@@ -4,9 +4,6 @@
 //! hold their byte reservations until actual worker/GPU release (docs/design/viewer.md).
 //! Reference: ente 82415ed, web/packages/gallery/components/viewer/data-source-core.ts:278-284.
 
-#[cfg(test)]
-#[path = "image_protocol/tests.rs"]
-mod tests;
 #[path = "image_protocol/transition.rs"]
 mod transition;
 pub use transition::step;
@@ -27,9 +24,28 @@ pub enum Request {
     Region { extent: Extent, level: u8, rect: [u32; 4] },
 }
 impl Request {
-    fn extent(self) -> Extent {
+    pub fn extent(self) -> Extent {
         match self {
             Self::Fit(extent) | Self::Region { extent, .. } => extent,
+        }
+    }
+    /// Regions use source-level [x, y, width, height]; extent is output density.
+    pub fn covers(self, requested: Self) -> bool {
+        match (self, requested) {
+            (Self::Fit(have), Self::Fit(need)) => have.width >= need.width && have.height >= need.height,
+            (
+                Self::Region {
+                    extent: have,
+                    level: a,
+                    rect: r,
+                },
+                Self::Region {
+                    extent: need,
+                    level: b,
+                    rect: q,
+                },
+            ) => a == b && r == q && have.width >= need.width && have.height >= need.height,
+            (Self::Fit(..), Self::Region { .. }) | (Self::Region { .. }, Self::Fit(..)) => false,
         }
     }
 }
@@ -91,6 +107,7 @@ pub enum RecoveryCause {
     Capacity(u64),
     Infrastructure,
     Renderer,
+    AttemptExhausted,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaFormat {
@@ -163,6 +180,9 @@ pub enum ImageState {
     Undecodable {
         source: SourceLease,
     },
+    Exhausted {
+        work: Work,
+    },
     Retired,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -176,6 +196,7 @@ pub enum ImageEvent {
     Failed { ticket: Ticket, failure: ImageFailure },
     Released { ticket: Ticket },
     CapacityAvailable(u64),
+    DeviceLost { generation: u64, texture: u64 },
     Yield,
     Retire,
 }
@@ -227,6 +248,7 @@ pub enum BrokerEffect {
 pub struct ViewerMediaState {
     pub images: [ImageState; 4],
     pub broker: BrokerState,
+    pub indexes: [index::IndexState; 4],
 }
 
 /// Exhaustive broker design stub; allocation awaits the broker implementation slice.
@@ -242,3 +264,10 @@ pub fn broker_step(state: &mut BrokerState, event: BrokerEvent) -> Vec<BrokerEff
         ) => vec![],
     }
 }
+
+#[path = "image_protocol/index.rs"]
+pub mod index;
+
+#[cfg(test)]
+#[path = "image_protocol/tests.rs"]
+mod tests;

@@ -131,8 +131,8 @@ plans per family are in [viewer.md](../design/viewer.md#locked-decoder-audit-202
 
 | Format / media path | Electron/web behavior (reference keys) | ente-rune now (R) | Status |
 |---|---|---|---|
-| JPEG/JPG, baseline/progressive | I: original browser image, EXIF handled by browser | Native full decode + EXIF, cap-refused | Partial — Gap #57 |
-| PNG, 8/16-bit and Adam7 | I: original browser image | Native full decode + EXIF, cap-refused | Partial — Gap #57 |
+| JPEG/JPG, baseline/progressive | I: original browser image, EXIF handled by browser | Native full decode + EXIF, cap-refused; planned lockstep Fit/checkpoint zoom, encrypted seekable encoded spool ([design](../design/viewer.md)) | Partial — Gap #57 |
+| PNG, 8/16-bit and Adam7 | I: original browser image | Native full decode + EXIF, cap-refused; planned lockstep Fit/checkpoint zoom, encrypted seekable encoded spool ([design](../design/viewer.md)) | Partial — Gap #57 |
 | WebP static, lossy/lossless/alpha | I: original browser image | Native; conservative caps and max-axis bug | Partial — Gap #57 |
 | WebP animated | I: original animated browser image | Explicitly rejected | Gap #62 |
 | GIF, static/animated | I; known GIF MIME in `web/packages/media/file-type.ts:19` | Not explicitly enabled by media lane | Gap #62 |

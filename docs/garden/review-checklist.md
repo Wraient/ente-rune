@@ -280,3 +280,11 @@ line in the same PR that fixes it: the list only grows from real escapes.
 73. **Ignored acceptance stubs still compile and lint.** Check the workspace lint policy before
     choosing a stub body; `#[ignore]` does not exempt `todo!` or `expect` from `-D warnings`.
     Keep explicit slice reasons, and use no lint suppression to hide unfinished behavior. *(#68 CI)*
+
+74. **New intent and resource recovery are distinct.** Replan changed viewport/region extents while
+    retaining backend history; sufficient visible coverage stays mounted. Test floor/refinement,
+    stale replies including plan/view ownership, device-loss lease identities and attempt exhaustion.
+    A content diagnosis exhausts converters before terminal failure. *(#68 round 2)*
+75. **Resize admission counts the retiring preview.** Four new Fits plus one retained old Fit is
+    five. Gate the fourth on actual retirement or reserve five; state bytes/pixel and HDR separately.
+    Progressive region decoding must preserve refinement history, not merely crop output. *(#68 review)*

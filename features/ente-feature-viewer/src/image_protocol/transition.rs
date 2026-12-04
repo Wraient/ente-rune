@@ -6,10 +6,9 @@ fn work(source: SourceLease, request: Request, fallback: FallbackState, retained
             backend: Backend::Native,
             extent: request.extent(),
         },
-        FallbackState::Refining { backend, extent, .. } => BoundedPlan { backend, extent },
-        FallbackState::AtFloor { backend, .. } => BoundedPlan {
+        FallbackState::Refining { backend, .. } | FallbackState::AtFloor { backend, .. } => BoundedPlan {
             backend,
-            extent: Extent { width: 1, height: 1 },
+            extent: request.extent(),
         },
     };
     Work {
@@ -27,7 +26,12 @@ fn reserve(mut work: Work) -> (ImageState, Vec<ImageEffect>) {
     };
     work.source.next_attempt = match work.source.next_attempt.checked_add(1) {
         Some(next) => next,
-        None => panic!("image attempt exhausted"),
+        None => {
+            return (
+                ImageState::Exhausted { work },
+                vec![ImageEffect::ShowRecovery(RecoveryCause::AttemptExhausted)],
+            );
+        }
     };
     let effect = ImageEffect::Reserve {
         ticket,
@@ -96,7 +100,10 @@ fn limited(mut work: Work, epoch: u64) -> (ImageState, Vec<ImageEffect>) {
 fn failed(work: Work, failure: ImageFailure) -> (ImageState, Vec<ImageEffect>) {
     match failure {
         ImageFailure::Unsupported(format) => unsupported(work, format),
-        ImageFailure::Undecodable => (ImageState::Undecodable { source: work.source }, release(work.retained)),
+        ImageFailure::Undecodable => match choices(work.fallback) {
+            BackendChoices::Next(..) => unsupported(work, MediaFormat::Other),
+            BackendChoices::Exhausted => (ImageState::Undecodable { source: work.source }, release(work.retained)),
+        },
         ImageFailure::Recoverable(cause) => (
             ImageState::Recoverable { work, cause },
             vec![ImageEffect::ShowRecovery(cause)],
@@ -112,9 +119,10 @@ fn retire(state: ImageState) -> Vec<ImageEffect> {
         S::Reserving { ticket, work } | S::Decoding { ticket, work } | S::Uploading { ticket, work } => {
             (work.source, work.retained, vec![ImageEffect::Retire(ticket)])
         }
-        S::Superseding { work, .. } | S::Yielding { work, .. } | S::Recoverable { work, .. } => {
-            (work.source, work.retained, vec![])
-        }
+        S::Superseding { work, .. }
+        | S::Yielding { work, .. }
+        | S::Recoverable { work, .. }
+        | S::Exhausted { work } => (work.source, work.retained, vec![]),
         S::Retired => return vec![],
     };
     effects.extend(release(retained));
@@ -130,6 +138,39 @@ pub fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
     use ImageState as S;
     let current = std::mem::replace(state, S::Retired);
     let (next, effects) = match (current, event) {
+        (
+            S::Visible {
+                source,
+                request,
+                fallback,
+                view,
+            },
+            E::DeviceLost { generation, texture },
+        ) if source.generation == generation && view.0 == texture => {
+            let mut effects = release(RetainedView::Mounted(view));
+            let (next, reserve) = reserve(work(source, request, fallback, RetainedView::Empty));
+            effects.extend(reserve);
+            (next, effects)
+        }
+        (
+            S::Unsupported {
+                source,
+                retained,
+                format,
+            },
+            E::Yield,
+        ) => (
+            S::Unsupported {
+                source,
+                retained: RetainedView::Empty,
+                format,
+            },
+            release(retained),
+        ),
+        (S::Exhausted { mut work }, E::Yield) => {
+            let effects = release(std::mem::replace(&mut work.retained, RetainedView::Empty));
+            (S::Exhausted { work }, effects)
+        }
         (S::Dormant { source, fallback }, E::Demand(request)) => {
             reserve(work(source, request, fallback, RetainedView::Empty))
         }
@@ -141,7 +182,7 @@ pub fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
                 view,
             },
             E::Demand(request),
-        ) if old != request => reserve(work(source, request, fallback, RetainedView::Mounted(view))),
+        ) if !old.covers(request) => reserve(work(source, request, fallback, RetainedView::Mounted(view))),
         (
             S::Reserving { ticket, work } | S::Decoding { ticket, work } | S::Uploading { ticket, work },
             E::Demand(request),
@@ -182,6 +223,7 @@ pub fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
             | S::Yielding { .. }
             | S::Recoverable { .. }
             | S::Unsupported { .. }
+            | S::Exhausted { .. }
             | S::Undecodable { .. }
             | S::Retired),
             E::Granted { lease, .. },
@@ -200,6 +242,7 @@ pub fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
             | S::Yielding { .. }
             | S::Recoverable { .. }
             | S::Unsupported { .. }
+            | S::Exhausted { .. }
             | S::Undecodable { .. }
             | S::Retired),
             E::Decoded { decoded, .. },
@@ -214,6 +257,7 @@ pub fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
             | S::Yielding { .. }
             | S::Recoverable { .. }
             | S::Unsupported { .. }
+            | S::Exhausted { .. }
             | S::Undecodable { .. }
             | S::Retired),
             E::Uploaded { result, .. },
@@ -292,6 +336,7 @@ pub fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
             | S::Yielding { .. }
             | S::Recoverable { .. }
             | S::Unsupported { .. }
+            | S::Exhausted { .. }
             | S::Undecodable { .. }
             | S::Retired),
             E::Retire,
@@ -306,6 +351,7 @@ pub fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
             | S::Yielding { .. }
             | S::Recoverable { .. }
             | S::Unsupported { .. }
+            | S::Exhausted { .. }
             | S::Undecodable { .. }
             | S::Retired),
             E::Demand(..)
@@ -314,6 +360,7 @@ pub fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
             | E::Failed { .. }
             | E::Released { .. }
             | E::CapacityAvailable(..)
+            | E::DeviceLost { .. }
             | E::Yield,
         ) => (s, vec![]),
     };

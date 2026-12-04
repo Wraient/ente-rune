@@ -119,6 +119,16 @@ fn upload_refusal_issues_a_reduced_reservation() {
             }
         }]
     );
+    assert!(matches!(
+        state,
+        ImageState::Reserving {
+            work: Work {
+                retained: RetainedView::Mounted(TextureLease(99)),
+                ..
+            },
+            ..
+        }
+    ));
 }
 #[test]
 fn superseding_retire_releases_preview_without_waiting_for_worker() {
@@ -238,6 +248,8 @@ fn wrong_ticket_cannot_reduce_current_plan_or_consume_its_preview() {
         )
         .is_empty()
     );
+    assert!(matches!(&state, ImageState::Decoding { work, .. }
+        if work.plan.extent == extent() && work.retained == RetainedView::Mounted(TextureLease(99))));
     assert_eq!(
         step(
             &mut state,
@@ -248,7 +260,9 @@ fn wrong_ticket_cannot_reduce_current_plan_or_consume_its_preview() {
         ),
         vec![ImageEffect::Release(Lease::Media(MediaLease(80)))]
     );
-    assert!(matches!(state, ImageState::Decoding { ticket: live, .. } if live == ticket));
+    assert!(matches!(&state, ImageState::Decoding { ticket: live, work }
+        if *live == ticket && work.plan.extent == extent()
+        && work.retained == RetainedView::Mounted(TextureLease(99))));
 }
 #[test]
 #[ignore = "viewer decoder/runner slice: bounded pixels and original-detail handoff"]
@@ -279,4 +293,260 @@ fn direction_reversal_and_mixed_media_keep_photoswipe_window() {
 #[ignore = "broker slice: retired bytes across engine generations"]
 fn broker_holds_retired_bytes_until_actual_release() {
     panic!("not yet implemented: broker slice")
+}
+
+#[test]
+fn attempt_exhaustion_preserves_preview_and_requires_a_new_generation() {
+    let mut state = visible();
+    let ImageState::Visible { source, .. } = &mut state else {
+        panic!("fixture")
+    };
+    source.next_attempt = u64::MAX;
+    assert_eq!(
+        step(&mut state, ImageEvent::Demand(Request::Fit(extent()))),
+        vec![ImageEffect::ShowRecovery(RecoveryCause::AttemptExhausted)]
+    );
+    assert!(
+        matches!(&state, ImageState::Exhausted { work } if work.retained == RetainedView::Mounted(TextureLease(99)))
+    );
+    assert!(step(&mut state, ImageEvent::Retry).is_empty());
+    assert!(step(&mut state, ImageEvent::Demand(Request::Fit(extent()))).is_empty());
+    assert!(step(&mut state, ImageEvent::Retire).contains(&ImageEffect::Release(Lease::Texture(TextureLease(99)))));
+}
+#[test]
+fn undecodable_tries_converter_before_terminal_diagnosis() {
+    let (mut state, ticket) = decoding();
+    let effects = step(
+        &mut state,
+        ImageEvent::Failed {
+            ticket,
+            failure: ImageFailure::Undecodable,
+        },
+    );
+    let [ImageEffect::Reserve { ticket, plan }] = effects.as_slice() else {
+        panic!("must try converter")
+    };
+    assert_eq!(plan.backend, Backend::Converter);
+    let ticket = *ticket;
+    assert!(
+        matches!(&state, ImageState::Reserving { work, .. } if work.retained == RetainedView::Mounted(TextureLease(99)))
+    );
+    let effects = step(
+        &mut state,
+        ImageEvent::Failed {
+            ticket,
+            failure: ImageFailure::Undecodable,
+        },
+    );
+    assert_eq!(
+        effects,
+        vec![
+            ImageEffect::Release(Lease::Texture(TextureLease(99))),
+            ImageEffect::Rebuild
+        ]
+    );
+    assert!(matches!(state, ImageState::Undecodable { .. }));
+}
+#[test]
+fn yield_unsupported_releases_preview_and_preserves_diagnosis() {
+    let mut state = ImageState::Unsupported {
+        source: SourceLease {
+            generation: 71,
+            next_attempt: 3,
+        },
+        retained: RetainedView::Mounted(TextureLease(99)),
+        format: MediaFormat::Heif,
+    };
+    assert_eq!(
+        step(&mut state, ImageEvent::Yield),
+        vec![
+            ImageEffect::Release(Lease::Texture(TextureLease(99))),
+            ImageEffect::Rebuild
+        ]
+    );
+    assert!(matches!(
+        state,
+        ImageState::Unsupported {
+            retained: RetainedView::Empty,
+            format: MediaFormat::Heif,
+            ..
+        }
+    ));
+    assert!(step(&mut state, ImageEvent::Retry).is_empty());
+}
+#[test]
+fn changed_demand_replans_after_refinement_and_floor() {
+    for fallback in [
+        FallbackState::Refining {
+            backend: Backend::Converter,
+            extent: Extent { width: 10, height: 5 },
+            remaining: BackendChoices::Exhausted,
+        },
+        FallbackState::AtFloor {
+            backend: Backend::Converter,
+            epoch: 3,
+            remaining: BackendChoices::Exhausted,
+        },
+    ] {
+        let mut state = visible();
+        let ImageState::Visible { fallback: slot, .. } = &mut state else {
+            panic!("fixture")
+        };
+        *slot = fallback;
+        let effects = step(&mut state, ImageEvent::Demand(Request::Fit(extent())));
+        assert!(matches!(effects.as_slice(), [ImageEffect::Reserve { plan, .. }]
+            if plan.extent == extent() && plan.backend == Backend::Converter));
+        assert!(matches!(&state, ImageState::Reserving { work, .. } if work.fallback == fallback));
+    }
+}
+#[test]
+fn shrinking_demand_keeps_sufficient_visible_texture() {
+    let mut state = visible();
+    assert!(
+        step(
+            &mut state,
+            ImageEvent::Demand(Request::Fit(Extent {
+                width: 400,
+                height: 200
+            }))
+        )
+        .is_empty()
+    );
+    assert_eq!(state, visible());
+}
+#[test]
+fn device_loss_is_lease_tagged_and_reserves_the_current_request() {
+    let mut state = visible();
+    for (generation, texture) in [(70, 99), (71, 98)] {
+        assert!(step(&mut state, ImageEvent::DeviceLost { generation, texture }).is_empty());
+        assert_eq!(state, visible());
+    }
+    let effects = step(
+        &mut state,
+        ImageEvent::DeviceLost {
+            generation: 71,
+            texture: 99,
+        },
+    );
+    assert!(
+        matches!(effects.as_slice(), [ImageEffect::Release(Lease::Texture(TextureLease(99))),
+        ImageEffect::Rebuild, ImageEffect::Reserve { plan, .. }] if plan.extent == Extent { width: 800, height: 400 })
+    );
+    assert!(matches!(
+        state,
+        ImageState::Reserving {
+            work: Work {
+                retained: RetainedView::Empty,
+                ..
+            },
+            ..
+        }
+    ));
+}
+#[test]
+fn retire_each_live_phase_releases_controller_ownership() {
+    for stage in 0..3 {
+        let (mut state, ticket) = decoding();
+        if stage == 0 {
+            step(&mut state, ImageEvent::ResourceLimited { ticket, epoch: 1 });
+        } else if stage == 2 {
+            step(
+                &mut state,
+                ImageEvent::Decoded {
+                    ticket,
+                    decoded: DecodedLease(2),
+                },
+            );
+        }
+        let effects = step(&mut state, ImageEvent::Retire);
+        assert!(matches!(effects.first(), Some(ImageEffect::Retire(..))));
+        assert!(effects.contains(&ImageEffect::Release(Lease::Texture(TextureLease(99)))));
+        assert!(matches!(effects.last(), Some(ImageEffect::Release(Lease::Source(..)))));
+        assert_eq!(state, ImageState::Retired);
+        // Source release is the controller ref only; the runner's worker ref is held until exit.
+    }
+}
+#[test]
+fn region_intent_separates_source_rectangle_from_output_extent() {
+    let request = Request::Region {
+        extent: extent(),
+        level: 2,
+        rect: [4096, 2048, 2048, 1024],
+    };
+    assert_eq!(request.extent(), extent());
+    assert!(request.covers(Request::Region {
+        extent: Extent {
+            width: 512,
+            height: 256
+        },
+        level: 2,
+        rect: [4096, 2048, 2048, 1024]
+    }));
+    assert!(!request.covers(Request::Region {
+        extent: extent(),
+        level: 2,
+        rect: [8192, 2048, 2048, 1024]
+    }));
+    assert!(!request.covers(Request::Fit(extent())));
+}
+#[test]
+fn checkpoint_index_builds_after_fit_and_routes_ready_region_work() {
+    use super::index::*;
+    let ticket = Ticket {
+        generation: 71,
+        attempt: 8,
+    };
+    let mut state = IndexState::Empty { ticket };
+    assert_eq!(
+        index::step(&mut state, IndexEvent::FitPresented),
+        vec![IndexEffect::BuildIndex(ticket)]
+    );
+    let stale = Ticket {
+        generation: 70,
+        ..ticket
+    };
+    assert_eq!(
+        index::step(
+            &mut state,
+            IndexEvent::Indexed {
+                ticket: stale,
+                index: IndexLease(4)
+            }
+        ),
+        vec![IndexEffect::Release(IndexLease(4))]
+    );
+    assert_eq!(state, IndexState::Building { ticket });
+    assert!(
+        index::step(
+            &mut state,
+            IndexEvent::Indexed {
+                ticket,
+                index: IndexLease(5)
+            }
+        )
+        .is_empty()
+    );
+    let request = Request::Region {
+        extent: extent(),
+        level: 0,
+        rect: [0, 0, 512, 512],
+    };
+    assert_eq!(
+        index::step(&mut state, IndexEvent::TileDemand { ticket, request }),
+        vec![IndexEffect::DecodeFromCheckpoint {
+            ticket,
+            request,
+            index_id: 5
+        }]
+    );
+    assert_eq!(
+        index::step(&mut state, IndexEvent::Retire),
+        vec![IndexEffect::Release(IndexLease(5))]
+    );
+}
+
+#[test]
+#[ignore = "runner/index slice: admitted background build, row-band coalescing and loss outside Visible"]
+fn checkpoint_parent_holds_pending_tiles_and_invalidates_retained_device_leases() {
+    panic!("not yet implemented: runner/index slice")
 }
