@@ -9,6 +9,7 @@
 //!
 //! `step` performs no I/O: it returns [`GalleryEffect`]s for `crate::services` to run.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use ente_media::{Decoded, Job};
@@ -29,6 +30,63 @@ use crate::tiles::{TileEffect, TileEvent, TileToken};
 
 /// Timeline rows per `LoadTimeline` (the engine's maximum).
 pub const PAGE: usize = 1000;
+
+/// Removed-but-restorable timeline entries. This is metadata only (an `Item` is 24 bytes):
+/// at most 4096 tombstones, ~96 KiB, counted with the gallery's metadata budget rather than
+/// the decoded-pixel budget (PLAN D6). Past the cap a restored id waits for the reload; its
+/// tile is not resurrected from a page the store no longer contains.
+pub const TOMBSTONE_BUDGET: usize = 4096;
+
+/// Removed items kept for [`crate::machine::GalleryEvent`] `FilesRestored`, tagged with the tile
+/// generation they belong to. A generation change clears them: the old list is gone.
+pub struct RemovedItems {
+    generation: u64,
+    items: HashMap<i64, Item>,
+}
+
+impl RemovedItems {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            items: HashMap::new(),
+        }
+    }
+
+    fn begin(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.items.clear();
+            self.generation = generation;
+        }
+    }
+
+    /// Keep dropped entries, up to [`TOMBSTONE_BUDGET`]; later removed ids wait for the reload.
+    fn remember(&mut self, generation: u64, items: impl IntoIterator<Item = Item>) {
+        self.begin(generation);
+        for item in items {
+            if self.items.len() >= TOMBSTONE_BUDGET && !self.items.contains_key(&item.id) {
+                break;
+            }
+            self.items.insert(item.id, item);
+        }
+    }
+
+    /// Entries that become visible again, in timeline order (newest first, then id descending).
+    fn take(&mut self, generation: u64, ids: &[i64]) -> Vec<Item> {
+        self.begin(generation);
+        let mut restored = ids.iter().filter_map(|id| self.items.remove(id)).collect::<Vec<_>>();
+        restored.sort_by(|a, b| b.creation_time.cmp(&a.creation_time).then_with(|| b.id.cmp(&a.id)));
+        restored
+    }
+
+    fn clear(&mut self, generation: u64) {
+        self.items.clear();
+        self.generation = generation;
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
@@ -113,6 +171,8 @@ pub struct Model {
     pub visible: Option<Range<usize>>,
     pub scroll_dir: ScrollDir,
     pub tiles: Tiles,
+    /// Removed entries kept for a later `FilesRestored`, per tile generation.
+    pub tombstones: RemovedItems,
     pub jump: JumpState,
     /// Latest poll clock timestamp in seconds, passed into `Tiles::step`.
     pub now: f64,
@@ -206,6 +266,7 @@ impl Model {
             visible: None,
             scroll_dir: ScrollDir::Down,
             tiles: Tiles::new(source),
+            tombstones: RemovedItems::new(),
             jump: JumpState::Idle,
             now: 0.0,
         }
@@ -336,6 +397,7 @@ pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
         GalleryEvent::DecoderUnavailable(message) => {
             m.feed = FeedState::DecoderUnavailable(message);
             step_tiles(m, TileEvent::Clear, &mut fx);
+            m.tombstones.clear(m.tiles.generation());
             fx.push(GalleryEffect::Rebuild);
         }
         GalleryEvent::DecoderReady => {

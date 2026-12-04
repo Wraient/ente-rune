@@ -26,6 +26,32 @@ The replica owns migrations and commits each page with its cursor; interrupted
 sync resumes from the last committed page. Trash envelopes and their cursor are
 persisted separately; a trash browsing UI and decrypted trash metadata are deferred.
 
+A committed diff stage publishes `FilesRemoved { generation, files }` before the next
+stage starts, including when later work fails. `RemovedFiles::Ids` carries at most 65,536
+sorted ids (512 KiB, ~1% of D6 active pixels); past that the stage reports
+`RemovedFiles::Overflowed` and the gallery keeps its current tiles until a successful
+timeline reload prunes them. Undrained same-generation removals coalesce by a bounded
+merge, but only into the queue's tail: a queued `Timeline` page or `FilesRestored` is an
+ordering fence. A removal delivered before a page that still contains the file would let
+that page resurrect it, so the later removal is appended behind the page instead.
+
+The engine also keeps, per gallery generation, the bounded set of ids it has reported
+removed (same 65,536 cap; the set overflowing degrades to the `Overflowed` path above).
+After each committed stage it checks which of those ids are visible again and publishes
+`FilesRestored { generation, ids }` behind the same FIFO and bound rules. A restore, or a
+move whose destination album sorts after its source, therefore returns the tile without
+waiting for the reload; a failed reload cannot leave it missing. The gallery keeps the
+removed entries, bounded at 4096 metadata-only tombstones per generation, re-inserts
+them in timeline order, and clears them on `SyncDone`, a completed reload, a generation
+change or sign-out. Publication is synchronous and never waits for a consumer.
+
+The generation is captured before entering the commit; retired gallery generations
+ignore both notifications. No new async job, timer, deadline or terminal answer is
+introduced: existing sync success/error/panic supervision and retire/logout/shutdown
+cancellation continue to own the sync attempt. A committed page's notification is
+published in the same task poll, before any subsequent await, so cancellation cannot
+split them.
+
 At most 256 thumbnails are pending at once; requests that do not fit are returned in one
 `ThumbnailsOverloaded { generation, requests, overflowed, watermark }` event (never dropped silently;
 undrained notices merge into unique requests capped at 256, and `overflowed` then means
@@ -216,14 +242,3 @@ Troubleshooting: `EMAIL_OTP_REQUIRED`/`TOTP_REQUIRED` need an interactive UI; ne
 retry or guess codes. A library with fewer than 20 visible photos stops before the
 media stage. `cargo` waiting on the shared build lock is expected; do not start more
 compilers.
-
-Committed replica pages publish `FilesRemoved { generation, files }` before the
-next stage starts, including when later work fails. `RemovedFiles::Ids` holds at
-most 65,536 ids (512 KiB, ~1% of D6 active pixels); undrained pages coalesce into one protected event, degrading to
-`Overflowed` when the cap is exceeded. Overflow retains the current gallery until
-a successful timeline reload, preserving previous behavior in this exceptional case. Publication is synchronous and never waits for a consumer.
-The generation is captured before entering the commit; retired gallery generations
-ignore the event. No new async job, timer, deadline or terminal answer is introduced:
-existing sync success/error/panic supervision and retire/logout/shutdown cancellation
-continue to own the sync attempt. A committed page's notification is published in
-the same task poll, before any subsequent await, so cancellation cannot split them.

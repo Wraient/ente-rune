@@ -255,3 +255,40 @@ took 75.766 µs versus 198.250 µs. These are one paired headless run, not an I/
 UI latency benchmark. Large collection removals still visit their affected
 memberships, as deletion already does; worst-case disk/large-deletion latency is
 unmeasured and remains part of the existing synchronous commit model.
+
+## Removal FIFO, restores and the large-collection cap (#16 review)
+
+A committed removal may only coalesce into the event queue's tail when that tail is a
+`FilesRemoved` of the same generation. A queued timeline page or `FilesRestored` is an
+ordering fence: the old "find the first removal anywhere" merge could deliver a later
+removal before a page read earlier, and the page would then resurrect the file. The
+merge itself is one linear pass for batches over 64 ids (the reviewer's 32k + 32k case
+no longer performs a billion element moves under the queue lock); small ascending pages
+use binary-search insertion, which appends. Dedup is preserved and `Overflowed` is
+emitted only when the unique union exceeds 65,536 ids.
+
+The restoration path keeps a per-generation ledger of reported-removed ids in the
+engine (same 65,536 cap; exceeding it emits `Overflowed` and stops restore tracking).
+After each committed stage one batched visibility probe (`Store::visible_among`, a
+temp-table join over the same `VISIBLE_FILE` predicate) finds the ids a restore or move
+made visible again; they leave the ledger and publish `FilesRestored`. The gallery keeps
+at most 4096 metadata-only tombstones per generation and re-inserts them by
+`(creation_time, id)` order; a failed reload can no longer leave a restored file missing.
+Tombstones clear on `SyncDone`, a completed reload, a generation change or sign-out. No
+commit moved off the engine runtime; the added work is bounded by the same caps and runs
+in the existing synchronous stage.
+
+`apply_collections` stops enumerating a losing collection's memberships as soon as the
+unique affected set passes 65,536 and returns the over-cap set without probing; the
+caller degrades to `Overflowed` exactly as before, but no longer walks a large collection
+that cannot be reported id by id. The before/after probes are now one temp-table join per
+commit instead of one prepared lookup per id.
+
+Paired in-memory SQLite fixture on 2026-12-04, debug test profile, one collection with
+100,000 memberships, archiving it in one stage: before this round 491.6 ms and 99,999
+reported ids (every membership enumerated, then 100k per-id probes before and after);
+after 48.3 ms and 65,537 ids (enumeration stops at the cap, probes skipped, caller reports
+`Overflowed`). Same ignored `issue16_benchmark` fixture, one run each, not an I/O or UI
+latency benchmark. The remaining 48 ms is dominated by enumerating 65,537 rows and the
+transaction itself, still on the engine runtime and still bounded by the notification cap.
+

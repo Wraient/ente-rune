@@ -81,6 +81,9 @@ pub(crate) struct Runner {
     tasks: HashMap<task::Id, Task>,
     sync: JoinSet<()>,
     sync_attempts: HashMap<task::Id, u64>,
+    /// Committed-stage removals already reported for the current gallery generation; kept
+    /// across retries so a later stage's restores are announced even after a failed sync.
+    removal_ledger: Arc<Mutex<replica::RemovalLedger>>,
     gate: media::CacheGate,
     /// A publish-before-owner reorder has no external symptom yet, so tests probe here.
     #[cfg(test)]
@@ -193,6 +196,7 @@ impl Runner {
             tasks: HashMap::new(),
             sync: JoinSet::new(),
             sync_attempts: HashMap::new(),
+            removal_ledger: Arc::new(Mutex::new(replica::RemovalLedger::default())),
             gate: media::CacheGate::default(),
             #[cfg(test)]
             owner_probe: None,
@@ -531,8 +535,9 @@ impl Runner {
                     let store = self.store.clone();
                     let events = self.events.clone();
                     let generation = self.generation.clone();
+                    let ledger = self.removal_ledger.clone();
                     let handle = self.sync.spawn(async move {
-                        if let Err(e) = replica::sync(session, store, &events, generation).await {
+                        if let Err(e) = replica::sync(session, store, &events, generation, ledger).await {
                             events.error(Operation::Sync, e);
                         }
                     });

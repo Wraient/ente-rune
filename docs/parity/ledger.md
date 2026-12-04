@@ -74,6 +74,16 @@ before starting another page, including collection deletion/visibility, skipped
 updates and trash. The gallery removes those items and cancels their thumbnail
 attempts even if a later stage fails. Generation mismatch is silent.
 
+Removals stay FIFO: an undrained removal coalesces only into a same-generation tail,
+never across a queued timeline page, so a page read before a later commit cannot
+resurrect a file that commit removed. The engine also remembers, per generation, at
+most 65,536 reported-removed ids; after each committed stage it republishes the ones
+that are visible again as `FilesRestored { generation, ids }` (restore, or a move to
+an album that sorts later). The gallery keeps at most 4096 metadata-only tombstones
+per generation and re-inserts the entries in timeline order, clearing them on
+`SyncDone`, a completed reload, a generation change or sign-out. A failed reload
+therefore cannot leave a restored file missing.
+
 Undrained notifications merge at 65,536 unique ids (512 KiB, about 1% of D6's
 48 MiB active decoded-pixel budget). Beyond that, `RemovedFiles::Overflowed`
 retains current tiles and relies on the next successful timeline reload to prune,

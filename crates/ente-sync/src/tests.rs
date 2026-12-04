@@ -2,6 +2,8 @@
 mod engine_tests;
 #[path = "tests_media.rs"]
 mod media_tests;
+#[path = "tests_removals.rs"]
+mod removal_fixtures;
 
 use super::*;
 use ente_core::{
@@ -642,7 +644,13 @@ async fn committed_collection_removal_is_reported_before_following_page_fails() 
     let events = test_events();
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        replica::sync(Arc::new(client), store.clone(), &events, Arc::new(AtomicU64::new(9))),
+        replica::sync(
+            Arc::new(client),
+            store.clone(),
+            &events,
+            Arc::new(AtomicU64::new(9)),
+            Arc::new(Mutex::new(replica::RemovalLedger::default())),
+        ),
     )
     .await?;
     assert!(result.is_err());

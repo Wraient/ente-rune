@@ -33,6 +33,7 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
         }
         EngineEvent::AuthChanged(AuthState::SignOutFailed) => {
             step_tiles(m, TileEvent::Clear, fx);
+            m.tombstones.clear(m.tiles.generation());
             m.items.clear();
             m.feed = FeedState::Failed {
                 phase: FailedPhase::Logout,
@@ -43,6 +44,7 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
         EngineEvent::AuthChanged(_) => {
             if m.feed != FeedState::SignedOut {
                 step_tiles(m, TileEvent::Clear, fx);
+                m.tombstones.clear(m.tiles.generation());
                 m.items.clear();
                 m.feed = FeedState::SignedOut;
                 relayout(m, fx);
@@ -62,31 +64,56 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
             match files {
                 ente_sync::RemovedFiles::Ids(ids) => {
                     let removed: HashSet<_> = ids.into_iter().collect();
+                    // Keep the dropped entries so a later stage that makes them visible again
+                    // can put them back without waiting for the reload (bounded metadata only).
+                    m.tombstones.remember(
+                        generation,
+                        m.items.iter().filter(|item| removed.contains(&item.id)).copied(),
+                    );
                     m.items.retain(|item| !removed.contains(&item.id));
-                    if let FeedState::Loading { pages, .. } = &mut m.feed {
+                    if let FeedState::Loading { offset, pages, .. } = &mut m.feed {
                         pages.retain(|file| !removed.contains(&file.id));
+                        *offset = pages.len();
                     }
                 }
                 ente_sync::RemovedFiles::Overflowed => return,
             }
             if m.items.len() != old_len {
-                let present = m.items.iter().map(|item| item.id).collect();
-                step_tiles(
-                    m,
-                    TileEvent::Retain {
-                        present,
-                        clear_failed: false,
-                    },
-                    fx,
-                );
-                relayout(m, fx);
-                reconcile_timeline_viewport(m, false, fx);
+                after_timeline_items_changed(m, fx);
             }
+        }
+        // A stage that made a previously reported removal visible again (restore, or a move
+        // whose destination album sorts later) re-inserts its tombstoned entry immediately;
+        // the next reload is not required to succeed for the tile to return.
+        EngineEvent::FilesRestored { generation, ids } => {
+            if generation != m.tiles.generation() {
+                return;
+            }
+            match &m.feed {
+                FeedState::Connecting | FeedState::SignedOut | FeedState::DecoderUnavailable(_) => return,
+                FeedState::Loading { .. } | FeedState::Syncing | FeedState::Live | FeedState::Failed { .. } => {}
+            }
+            let restored = m.tombstones.take(generation, &ids);
+            if restored.is_empty() {
+                return;
+            }
+            for item in restored {
+                if m.items.iter().any(|present| present.id == item.id) {
+                    continue;
+                }
+                let at = m
+                    .items
+                    .partition_point(|present| (present.creation_time, present.id) > (item.creation_time, item.id));
+                m.items.insert(at, item);
+            }
+            after_timeline_items_changed(m, fx);
         }
         EngineEvent::Timeline(files) => timeline(m, files, fx),
         // Sync skips undecryptable items via `Error { operation: Operation::Sync }` before `SyncDone`;
-        // still reload the timeline so every readable synced item becomes visible.
-        EngineEvent::SyncDone(_)
+        // still reload the timeline so every readable synced item becomes visible. The reload owns
+        // the final list, so every tombstone from this sync is retired now.
+        EngineEvent::SyncDone(_) => {
+            m.tombstones.clear(m.tiles.generation());
             if matches!(
                 m.feed,
                 FeedState::Syncing
@@ -94,17 +121,17 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
                         phase: FailedPhase::Sync,
                         ..
                     }
-            ) =>
-        {
-            let was_failed = matches!(m.feed, FeedState::Failed { .. });
-            m.feed = FeedState::Loading {
-                purpose: Purpose::Synced,
-                offset: 0,
-                pages: Vec::new(),
-            };
-            fx.push(GalleryEffect::LoadTimeline { offset: 0 });
-            if was_failed {
-                fx.push(GalleryEffect::Rebuild);
+            ) {
+                let was_failed = matches!(m.feed, FeedState::Failed { .. });
+                m.feed = FeedState::Loading {
+                    purpose: Purpose::Synced,
+                    offset: 0,
+                    pages: Vec::new(),
+                };
+                fx.push(GalleryEffect::LoadTimeline { offset: 0 });
+                if was_failed {
+                    fx.push(GalleryEffect::Rebuild);
+                }
             }
         }
         EngineEvent::ThumbnailReady {
@@ -179,6 +206,20 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
     }
 }
 
+fn after_timeline_items_changed(m: &mut Model, fx: &mut Vec<GalleryEffect>) {
+    let present = m.items.iter().map(|item| item.id).collect();
+    step_tiles(
+        m,
+        TileEvent::Retain {
+            present,
+            clear_failed: false,
+        },
+        fx,
+    );
+    relayout(m, fx);
+    reconcile_timeline_viewport(m, false, fx);
+}
+
 fn timeline(m: &mut Model, files: Vec<File>, fx: &mut Vec<GalleryEffect>) {
     let FeedState::Loading { purpose, offset, pages } = &mut m.feed else {
         return;
@@ -196,9 +237,12 @@ fn timeline(m: &mut Model, files: Vec<File>, fx: &mut Vec<GalleryEffect>) {
         .iter()
         .map(|f| Item {
             id: f.id,
+            creation_time: f.creation_time,
             day: m.calendar.day(f.creation_time),
         })
         .collect();
+    // A completed reload replaces the list: tombstones from the interrupted sync are stale.
+    m.tombstones.clear(m.tiles.generation());
     let present: HashSet<i64> = m.items.iter().map(|i| i.id).collect();
     m.feed = match purpose {
         Purpose::Cached => {

@@ -11,9 +11,12 @@ pub use auth_execution::{
 };
 mod engine;
 mod media;
+mod removal;
 mod replica;
 mod runner;
 mod session;
+
+pub use removal::RemovedFiles;
 
 use anyhow::{Context, Result};
 use auth::AuthState;
@@ -99,13 +102,6 @@ pub struct ThumbRequest {
     pub token: u64,
 }
 
-/// Bounded invalidation payload. Overflow retains the gallery until timeline reload.
-#[derive(Debug)]
-pub enum RemovedFiles {
-    Ids(Vec<i64>),
-    Overflowed,
-}
-
 /// A `FullFileReady` path stays valid until the next `FullFileReady` is published; each request
 /// writes its own path, so a repeated request for the same id never touches a delivered one.
 #[derive(Debug)]
@@ -124,6 +120,11 @@ pub enum Event {
     FilesRemoved {
         generation: u64,
         files: RemovedFiles,
+    },
+    /// A later committed stage made previously removed ids visible again (at most 65,536).
+    FilesRestored {
+        generation: u64,
+        ids: Vec<i64>,
     },
     ThumbnailReady {
         id: i64,
@@ -253,41 +254,38 @@ impl Events {
     /// (48) undrained events and at most `MAX_ACTIVE` (8) run, so fewer than 64 are queued.
     fn push(&self, mut event: Event) {
         let mut queue = lock(&self.queue);
+        // Progress is replaceable and carries no ordering for the gallery: drop it first so
+        // one stage's removal can still coalesce with the previous stage's (a timeline page
+        // or restore, by contrast, is never skipped: a removal must stay behind a snapshot
+        // queued earlier or the snapshot would resurrect the removed files).
+        if matches!(&event, Event::FilesRemoved { .. } | Event::FilesRestored { .. }) {
+            queue.retain(|e| !matches!(e, Event::SyncProgress(_)));
+        }
+        // Only the tail may absorb this payload, and only a payload of the same generation.
+        // Anything queued after an older removal (a timeline page, another generation) is an
+        // ordering fence: merging across it would deliver the removal before that event.
         if let Event::FilesRemoved { generation, files } = &mut event
             && let Some(Event::FilesRemoved {
-                generation: old_generation,
-                files: old,
-            }) = queue.iter_mut().find(|e| matches!(e, Event::FilesRemoved { .. }))
+                generation: tail_generation,
+                files: tail,
+            }) = queue.back_mut()
+            && tail_generation == generation
         {
-            if *old_generation <= *generation {
-                if *old_generation == *generation {
-                    match (&mut *old, &mut *files) {
-                        (RemovedFiles::Ids(target), RemovedFiles::Ids(incoming)) => {
-                            let mut overflow = false;
-                            for id in incoming.drain(..) {
-                                if let Err(index) = target.binary_search(&id) {
-                                    if target.len() == 65_536 {
-                                        overflow = true;
-                                        break;
-                                    }
-                                    target.insert(index, id);
-                                }
-                            }
-                            if overflow {
-                                *old = RemovedFiles::Overflowed;
-                            }
-                        }
-                        (RemovedFiles::Ids(_), RemovedFiles::Overflowed) => *old = RemovedFiles::Overflowed,
-                        (RemovedFiles::Overflowed, RemovedFiles::Ids(_) | RemovedFiles::Overflowed) => {}
-                    }
-                } else {
-                    *old_generation = *generation;
-                    *old = std::mem::replace(files, RemovedFiles::Overflowed);
-                    if let RemovedFiles::Ids(ids) = old {
-                        ids.reserve_exact(65_536 - ids.len());
-                    }
-                }
-            }
+            removal::merge_removed(tail, std::mem::replace(files, RemovedFiles::Overflowed));
+            drop(queue);
+            wake(&self.waker);
+            return;
+        }
+        if let Event::FilesRestored { generation, ids } = &mut event
+            && let Some(Event::FilesRestored {
+                generation: tail_generation,
+                ids: tail,
+            }) = queue.back_mut()
+            && tail_generation == generation
+        {
+            // A restored batch is bounded by the producer's ledger; a merge that somehow
+            // exceeds the cap keeps the oldest ids and leaves the rest to the reload.
+            let _ = removal::merge_sorted_ids(tail, ids);
             drop(queue);
             wake(&self.waker);
             return;
@@ -359,6 +357,7 @@ impl Events {
                     e,
                     Event::AuthResult { .. }
                         | Event::FilesRemoved { .. }
+                        | Event::FilesRestored { .. }
                         | Event::ThumbnailReady { .. }
                         | Event::ThumbnailFailed { .. }
                         | Event::ThumbnailsOverloaded { .. }
@@ -388,12 +387,9 @@ impl Events {
                 queue.remove(i);
             }
         }
-        if let Event::FilesRemoved {
-            files: RemovedFiles::Ids(ids),
-            ..
-        } = &mut event
-        {
-            ids.reserve_exact(65_536 - ids.len());
+        if let Event::FilesRestored { ids, .. } = &mut event {
+            ids.sort_unstable();
+            ids.dedup();
         }
         queue.push_back(event);
         drop(queue);
