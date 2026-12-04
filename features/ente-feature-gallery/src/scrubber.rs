@@ -120,8 +120,10 @@ pub struct ScrollLive {
     /// The ticks stay mounted like the official's (their CSS only fades `opacity`), so the
     /// year buttons keep their tab order; presses while inactive are ignored.
     pub(crate) tick_opacity: Live<f32>,
-    /// 0-100 for the slider's accessible value.
-    pub(crate) seek_frac: Live<f32>,
+    /// 0-100 for the slider's accessible value, counted from the newest end: 100 at the
+    /// top, 0 at the oldest. Inverted so AccessKit Increment (which Rune sends as +1, the
+    /// same as Up/Right) raises the value while moving toward newer photos.
+    pub(crate) aria_value: Live<f32>,
     pub(crate) pill_y: Live<[f32; 2]>,
     /// The label the floating pill shows; the view rebuilds the pill text when it changes,
     /// so moves that stay inside one month publish positions through lives only.
@@ -162,7 +164,7 @@ impl Default for ScrollLive {
             // wait for live tweens).
             thumb_opacity: Live::new(REST),
             tick_opacity: Live::new(0.0),
-            seek_frac: Live::new(0.0),
+            aria_value: Live::new(100.0),
             pill_y: Live::new([0.0; 2]),
             built_label: Rc::new(RefCell::new(String::new())),
             back_to_top: Live::new(0.0),
@@ -465,11 +467,13 @@ impl ScrollLive {
             .map_or_else(|| thumb_centre(offset, max, height), |f| INSET + f * track);
         self.thumb_y.set([0.0, centre - THUMB.1 / 2.0 - GRIP.1]);
         let clamped = offset.clamp(0.0, max.max(0.0));
-        // `aria-valuenow` is the rounded percentage (DateScrubber.tsx:269).
-        self.seek_frac.set(if max > 0.0 {
-            (clamped / max * 100.0).round()
+        // `aria-valuenow` is a whole percent, inverted so newest reads 100 and AccessKit
+        // Increment raises it (DateScrubber.tsx:269; the official exposes scroll % but
+        // its Up/Right keys decrease it, which conflicts with Increment).
+        self.aria_value.set(if max > 0.0 {
+            (100.0 - clamped / max * 100.0).round()
         } else {
-            0.0
+            100.0
         });
         let markers = self.markers.borrow();
         let tops = self.tick_tops.borrow();
@@ -750,7 +754,7 @@ impl ScrollLive {
         self.back_to_top.clone()
     }
 
-    pub(crate) fn seek_percent(&self) -> f64 {
-        f64::from(self.seek_frac.get())
+    pub(crate) fn aria_percent(&self) -> f64 {
+        f64::from(self.aria_value.get())
     }
 }

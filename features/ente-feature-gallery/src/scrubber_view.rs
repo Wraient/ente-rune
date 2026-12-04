@@ -61,8 +61,8 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
         .role("slider")
         .label_static("Browse photos by date")
         .orientation(Orientation::Vertical)
-        .range_value(live.seek_percent(), 0.0, 100.0)
-        .live_range_value(&live.seek_frac)
+        .range_value(live.aria_percent(), 0.0, 100.0)
+        .live_range_value(&live.aria_value)
         .focusable(true)
         .keyboard_focus_only()
         .preserve_focus_on_press(true)
@@ -72,10 +72,10 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
         .live_opacity(live.thumb_opacity.smooth_with(Curve::tween(0.25, Easing::EASE_IN_OUT)))
         .cursor(rune::Cursor::ResizeNs)
         .on_step(move |_: &mut crate::Gallery, delta, tx| {
-            // Native AccessKit Increment/Decrement and the arrow keys share the same
-            // month step: positive moves older, negative newer (DateScrubber.tsx:279-289).
-            // Rune's slider deltas are -1 for Down/Left and +1 for Up/Right. Up/Left move
-            // toward newer photos (Key::Up), Down/Right toward older (Key::Down).
+            // Arrow keys keep Electron's direction (DateScrubber.tsx:279-289): Up/Right
+            // move newer, Down/Left older. Rune maps Up/Right and AccessKit Increment to
+            // +1, so the exposed value is inverted (newest = 100) to keep Increment raising
+            // the reading; the same delta then maps to Key::Up (newer).
             let key = if delta < 0 { Key::Down } else { Key::Up };
             stepped.seek_key(&key, tx);
         })

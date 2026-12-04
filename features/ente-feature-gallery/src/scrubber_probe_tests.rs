@@ -429,8 +429,8 @@ fn thumb_reports_a_vertical_slider_with_a_live_percent() {
     };
     let top_range = range(&slider).expect("slider has a numeric range");
     assert!(
-        (top_range[0] - 0.0).abs() < 1.0 && top_range[1] == 0.0 && top_range[2] == 100.0,
-        "top of the list reads 0 of 0-100: {top_range:?}"
+        (top_range[0] - 100.0).abs() < 1.0 && top_range[1] == 0.0 && top_range[2] == 100.0,
+        "top of the list reads 100 (newest) of 0-100: {top_range:?}"
     );
     // A partial scroll publishes a whole percentage, like `Math.round` upstream
     // (DateScrubber.tsx:269), not the raw fraction. Rune's accessibility_json exposes the
@@ -439,7 +439,7 @@ fn thumb_reports_a_vertical_slider_with_a_live_percent() {
     rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 50_000.0));
     rt.frame(1.0 / 60.0);
     settle(&mut rt);
-    let partial = rt.state.scroll.seek_percent();
+    let partial = rt.state.scroll.aria_percent();
     assert!(partial > 1.0 && partial < 100.0, "a true partial percentage: {partial}");
     assert_eq!(partial, partial.round(), "aria-valuenow is rounded: {partial}");
     rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 1e9));
@@ -455,15 +455,15 @@ fn thumb_reports_a_vertical_slider_with_a_live_percent() {
         "name survives scrolling: {grip:?}"
     );
     assert!(
-        (rt.state.scroll.seek_percent() - 100.0).abs() < 1.0,
-        "live value tracks the scroll to the end: {}",
-        rt.state.scroll.seek_percent()
+        (rt.state.scroll.aria_percent() - 0.0).abs() < 1.0,
+        "live value tracks the scroll to the oldest end: {}",
+        rt.state.scroll.aria_percent()
     );
     let slider = slider_json(&rt);
     let end_range = range(&slider).expect("slider keeps its range at the end");
     assert!(
-        (end_range[0] - 100.0).abs() < 1.0,
-        "bottom of the list reads 100: {end_range:?}"
+        (end_range[0] - 0.0).abs() < 1.0,
+        "bottom of the list reads 0 (oldest): {end_range:?}"
     );
 }
 

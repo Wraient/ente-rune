@@ -3,6 +3,24 @@
 use crate::scrubber_probe_tests::{probe_harness, settle};
 use rune::{Key, KeyEvent, Mods};
 
+fn slider_value(rt: &rune::Runtime<crate::Gallery>) -> f64 {
+    fn find(v: &serde_json::Value) -> Option<f64> {
+        if v.get("role").and_then(|r| r.as_str()) == Some("slider")
+            && v.get("name").and_then(|n| n.as_str()) == Some("Browse photos by date")
+        {
+            return v
+                .get("range")
+                .and_then(|r| r.as_array())
+                .and_then(|a| a.first())
+                .and_then(serde_json::Value::as_f64);
+        }
+        v.get("children")
+            .and_then(|c| c.as_array())
+            .and_then(|kids| kids.iter().find_map(find))
+    }
+    find(&rt.accessibility_json()).expect("the named slider's exposed value")
+}
+
 fn centre(rt: &rune::Runtime<crate::Gallery>, key: &str) -> f32 {
     let e = rt
         .elements()
@@ -508,6 +526,8 @@ fn accesskit_increment_steps_the_slider_one_month() {
         .iter()
         .position(|r| matches!(r, crate::layout::Row::Dates(_)))
         .expect("first month header");
+    let newest = slider_value(&rt);
+    assert!((newest - 100.0).abs() < 1.0, "newest reads 100: {newest}");
     // One keyboard step older, then the native Increment steps newer again.
     rt.key(KeyEvent {
         key: Key::Down,
@@ -516,6 +536,8 @@ fn accesskit_increment_steps_the_slider_one_month() {
     settle(&mut rt);
     let deeper = rt.state.model.visible.as_ref().unwrap().start;
     assert!(deeper > first_month_row, "Down moved to the next month row");
+    let older = slider_value(&rt);
+    assert!(older < newest, "moving older lowers the exposed value: {older}");
     assert!(
         rt.accessibility_action("scrubber-thumb", rune::accesskit::Action::Increment, None),
         "the slider exposes Increment"
@@ -526,4 +548,6 @@ fn accesskit_increment_steps_the_slider_one_month() {
         first_month_row,
         "Increment returns to the newer month row"
     );
+    let newer = slider_value(&rt);
+    assert!(newer > older, "Increment raises the exposed value: {newer} vs {older}");
 }
