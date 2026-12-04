@@ -77,7 +77,7 @@ consume. These are API/source findings, not measured decode benchmarks.
 |---|---|---|
 | JPEG, baseline/sequential | Locked `image-0.25.10/src/codecs/jpeg/decoder.rs:30-40,148-164` buffers input/native output; `zune-jpeg-0.5.15/src/decoder.rs:265-271,827-844` requires full output. Core's scale option has no consumer in that locked JPEG version. | Pin newer upstream zune directly: rc4 `scanline_output` and `read_scanlines` supply bounded rows now; use an area downscaler without a full intermediate. Zoom replays source rows, crops to requested regions and returns tiles. Scaled scanlines are an upstream speed improvement, not a baseline blocker. |
 | JPEG, progressive | Locked `zune-jpeg-0.5.15/src/mcu_prog.rs:99-105` allocates full coefficients; rc4 scanlines also wait for stable coefficients. | Implement DC-only <=1/8 Fit, skipping AC scans, then area downscale. Zoom replays all scans retaining full coefficients only for the requested source blocks. Prototype refinement/entropy-skip context and time/memory before claiming bounded progressive support; encrypted paged coefficients are a fallback only if measured replay latency is unacceptable. |
-| PNG, static/16-bit/Adam7 | `png-0.18.1/src/decoder/mod.rs:516-547` has row/pass APIs, but width-sized scratch; `:155-177` excludes caller storage. `unfiltering_buffer.rs:53-90` also reserves unfilter/drain buffers. | Decode rows, area-downscale incrementally. Adam7 Fit accumulates each pass's contributions into the bounded output, so no source canvas/spool is needed. Zoom replays rows/passes and keeps only the requested original samples. Extremely wide rows beyond workspace need an upstream chunked-unfilter API; current row APIs alone are not dimension-independent. |
+| PNG, static/16-bit/Adam7 | `png-0.18.1/src/decoder/mod.rs:516-547` has row/pass APIs, but width-sized scratch; `:155-177` excludes caller storage. `unfiltering_buffer.rs:53-90` also reserves unfilter/drain buffers. | Decode rows, area-downscale incrementally. Adam7 Fit accumulates pass contributions one output tile at a time, replaying as needed, so no source canvas/spool is needed. Wide-precision accumulation lives in the charged codec workspace, not an uncounted viewport-sized float canvas. Zoom replays rows/passes and keeps only the requested original samples. Extremely wide rows beyond workspace need an upstream chunked-unfilter API; current row APIs alone are not dimension-independent. |
 | WebP, lossy/lossless/alpha | `image-webp-0.2.4/src/decoder.rs:659-687` requires complete output and may allocate another alpha frame. `:752-870` adds animation frames/canvas. No public scale/region API. `:421-422` masks after adding one, mapping simple VP8L 16,384 to zero. | Upstream fix the dimension bug, then add bounded sink/tile decoding: page lossless history/transform planes and animation disposal canvases to disk; stream lossy rows into the scaler. Keep current audited full decode only when no resized Fit output is required and **all** simultaneous storage fits. For a source larger than Fit, bounded sink/tile decoding is required even if a whole frame could fit the RAM ceiling. Falling back to a whole WebP buffer and resizing is forbidden. |
 | GIF / APNG / animated WebP / animated AVIF where Electron plays it | Animation not implemented by this lane (GIF first-frame decoding may be enabled by desktop feature union); WebP explicitly rejected at `full_decode.rs:272-273`. | Incremental frame decode, bounded current/next frames and disposal tiles on disk; frame timers only while playing. Zoom uses the same source-resolution tile contract; never silently freeze animation to claim support. |
 | HEIC/HEIF, RAW, TIFF, JPEG 2000, PSD | No explicit lane decoder. Official desktop uses sips/vips, not a Rust-only restriction. | Baseline: same subprocess converter as Electron (owner approved 2026-12-05), with viewport thumbnail/region output. See converter contract below. Native Rust adapters are later improvements. |
@@ -300,7 +300,16 @@ may allocate, dispose a lease or edit shared capacity from inside image step.
 On matching `Uploaded`, the runner has dropped CPU decoded storage and transfers its GPU
 `TextureLease` into `VisibleView` (or the affected tile). That view is the sole texture owner until
 replacement/eviction/close emits Release; the broker counts it until GPU retirement is acknowledged.
-Device loss retires old texture leases and re-decodes from ciphertext. A retained view in
+If that upload is provisional or leaves requested regions uncovered, compute the next bounded
+source-region plan immediately, keep the newly mounted texture as retained, and enter Reserving
+with Reserve. If capacity is unavailable or the floor is reached, enter Recoverable with that
+retained view and a capacity cause. Do not enter Visible until the requested density/coverage is
+complete. Consequently an idle user still receives refinement; no repeated pointer/Demand event
+is required. Each successful refinement covers new requested samples, or waits for a genuinely
+new capacity epoch. It cannot cycle between the same provisional upload and the same refused plan.
+Device loss retires old texture leases and re-decodes from ciphertext. Every transition leaving a state with mounted textures must either move that view into the next
+state or emit Release plus Rebuild; terminal/Unsupported/Retired targets have no hidden view owner.
+The broker still charges the texture until actual GPU retirement. A retained view in
 Reserving/Decoding/Uploading/Superseding contains only previously mounted GPU leases. Stale
 Uploaded payloads are released and never painted. No invisible runner-owned texture remains.
 
@@ -386,13 +395,13 @@ fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
 | Retry | ignored | ignored | ignored | ignored | ignored |
 | Granted | release incoming | live -> Decoding + Decode | release incoming | release incoming | release incoming |
 | Decoded | release incoming | release incoming | live -> Uploading + Upload | release incoming | release incoming |
-| Uploaded | release incoming | release incoming | release incoming | live -> Visible, transfer texture, Release replaced texture + Rebuild | release incoming |
+| Uploaded | release incoming | release incoming | release incoming | live: transfer texture, Release replaced texture + Rebuild; complete density/coverage -> Visible; provisional -> retained new view, next plan Reserving + Reserve, or Recoverable at capacity/floor | release incoming |
 | ResourceLimited | ignored | live -> reduce plan/alternate backend + Reserve, or Recoverable | live -> preserve view, reduce plan/alternate backend -> Reserving, or Recoverable | live -> release failed upload, smaller texture/decode plan -> Reserving, or Recoverable | ignored |
-| Failed | ignored | live infrastructure -> Recoverable; unsupported -> Unsupported | live diagnosis -> Undecodable, unsupported -> Unsupported, infrastructure -> Recoverable | live -> Recoverable (content diagnosis invalid at upload) | ignored |
+| Failed | ignored | live infrastructure -> Recoverable; unsupported -> Release retained view + Rebuild, Unsupported | live diagnosis -> Release retained view + Rebuild, Undecodable; unsupported -> Release retained view + Rebuild, Unsupported; infrastructure -> Recoverable with view | live -> Recoverable with view (content diagnosis invalid at upload) | ignored |
 | Released | ignored | ignored | ignored | ignored | ignored |
 | CapacityAvailable | unchanged | unchanged | unchanged | unchanged | unchanged |
 | Yield | unchanged (source kept) | retire -> Yielding | retire -> Yielding | retire -> Yielding | release view -> Dormant (source kept) |
-| Retire | release source -> Retired | Retire ticket, source reader retains lease -> Retired | same | same | release view/source -> Retired |
+| Retire | release source -> Retired | Retire ticket + Release retained view + Rebuild; source reader retains lease -> Retired | Retire ticket + Release retained view + Rebuild; source reader retains lease -> Retired | Retire ticket + Release retained view + Rebuild; source reader retains lease -> Retired | Release view/source + Rebuild -> Retired |
 
 | Event | Superseding | Yielding | Recoverable | Unsupported | Undecodable | Retired |
 |---|---|---|---|---|---|---|
@@ -435,6 +444,8 @@ only where they require later backend/UI slices); this docs-only PR adds no exec
 #[test] fn grants_and_superseding_yield_release_before_replacement() { todo!() }
 #[test] fn unsupported_media_has_no_futile_retry() { todo!() }
 #[test] fn upload_ack_drops_cpu_pixels_and_retains_only_gpu_lease() { todo!() }
+#[test] fn provisional_upload_refines_without_more_user_input() { todo!() }
+#[test] fn every_terminal_and_retire_path_releases_retained_textures() { todo!() }
 ```
 
 Keep keyboard parity already specified by official `FileViewer.tsx:1968-2047` and
