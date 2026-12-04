@@ -179,9 +179,7 @@ fn a_restore_reinserts_a_file_pruned_from_buffered_pages() {
             files: ente_sync::RemovedFiles::Ids(vec![500]),
         }),
     );
-    assert!(
-        matches!(&m.feed, FeedState::Loading { offset, pages, .. } if *offset == PAGE - 1 && pages.len() == PAGE - 1)
-    );
+    assert!(matches!(&m.feed, FeedState::Loading { offset, pages, .. } if *offset == PAGE && pages.len() == PAGE - 1));
     // The restore arrives while the buffered load is still in flight; the buffered page must
     // get the entry back or the completed load would omit it.
     step(
@@ -202,6 +200,41 @@ fn a_restore_reinserts_a_file_pruned_from_buffered_pages() {
         Some(PAGE / 2 - 1),
         "the restored entry kept its timeline position"
     );
+}
+
+#[test]
+fn a_whole_pruned_page_restores_before_the_final_page() {
+    let mut m = super::tests::engine_model();
+    step(&mut m, super::tests::signed_in());
+    let files = (1..=PAGE as i64)
+        .map(|id| super::tests::file(id, 10_000 - id))
+        .collect::<Vec<_>>();
+    step(&mut m, GalleryEvent::Engine(EngineEvent::Timeline(files)));
+    let generation = m.tiles.generation();
+    let ids = (1..=PAGE as i64).collect::<Vec<_>>();
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::FilesRemoved {
+            generation,
+            files: ente_sync::RemovedFiles::Ids(ids.clone()),
+        }),
+    );
+    assert!(
+        matches!(&m.feed, FeedState::Loading { offset: PAGE, pages, prefix_end: Some(_), .. } if pages.is_empty()),
+        "the whole page is pruned but its boundary is remembered"
+    );
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::FilesRestored { generation, ids }),
+    );
+    assert!(
+        matches!(&m.feed, FeedState::Loading { offset: PAGE, pages, .. } if pages.len() == PAGE),
+        "the restored page is back in the buffer"
+    );
+    step(&mut m, GalleryEvent::Engine(EngineEvent::Timeline(vec![])));
+    assert_eq!(m.items.len(), PAGE, "the final page replaced the restored buffer");
+    assert_eq!(m.items.first().map(|item| item.id), Some(1));
+    assert_eq!(m.items.last().map(|item| item.id), Some(PAGE as i64));
 }
 
 #[test]
@@ -314,7 +347,7 @@ fn sync_done_clears_tombstones() {
 }
 
 #[test]
-fn pruned_loading_pages_keep_the_fetch_offset_aligned() {
+fn pruning_pages_keeps_the_requested_offset() {
     let mut m = super::tests::engine_model();
     step(&mut m, super::tests::signed_in());
     let first = (1..=PAGE as i64)
@@ -332,17 +365,17 @@ fn pruned_loading_pages_keep_the_fetch_offset_aligned() {
         }),
     );
     assert!(
-        matches!(&m.feed, FeedState::Loading { offset, pages, .. } if *offset == PAGE - 1 && pages.len() == PAGE - 1),
-        "a pruned page must move the next fetch offset back with it"
+        matches!(&m.feed, FeedState::Loading { offset, pages, .. } if *offset == PAGE && pages.len() == PAGE - 1),
+        "pruning keeps the requested offset while the buffer shrinks"
     );
     let second = ((PAGE as i64 + 1)..=(PAGE as i64 * 2))
         .map(|id| super::tests::file(id, 20_000 - id))
         .collect::<Vec<_>>();
     let fx = step(&mut m, GalleryEvent::Engine(EngineEvent::Timeline(second)));
     assert!(
-        matches!(&m.feed, FeedState::Loading { offset, pages, .. } if *offset == PAGE * 2 - 1 && pages.len() == PAGE * 2 - 1)
+        matches!(&m.feed, FeedState::Loading { offset, pages, .. } if *offset == PAGE * 2 && pages.len() == PAGE * 2 - 1)
     );
-    assert!(matches!(fx[..], [GalleryEffect::LoadTimeline { offset }] if offset == PAGE * 2 - 1));
+    assert!(matches!(fx[..], [GalleryEffect::LoadTimeline { offset }] if offset == PAGE * 2));
 }
 
 #[test]

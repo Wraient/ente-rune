@@ -131,6 +131,8 @@ pub enum FeedState {
         purpose: Purpose,
         offset: usize,
         pages: Vec<Item>,
+        /// Timeline key of the oldest read row; kept when pruning empties `pages`.
+        prefix_end: Option<(i64, i64)>,
     },
     /// The cached timeline is shown; a diff sync runs.
     Syncing,
@@ -379,6 +381,7 @@ pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
                     purpose: Purpose::Synced,
                     offset: 0,
                     pages: Vec::new(),
+                    prefix_end: None,
                 };
                 fx.push(GalleryEffect::LoadTimeline { offset: 0 });
                 fx.push(GalleryEffect::Rebuild);

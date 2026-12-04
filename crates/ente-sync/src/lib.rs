@@ -362,6 +362,7 @@ impl Events {
                     e,
                     Event::AuthResult { .. }
                         | Event::Timeline(_)
+                        | Event::SyncDone(_)
                         | Event::FilesRemoved { .. }
                         | Event::FilesRestored { .. }
                         | Event::ThumbnailReady { .. }

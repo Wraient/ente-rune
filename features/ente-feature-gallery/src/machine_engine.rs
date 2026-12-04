@@ -26,6 +26,7 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
                     purpose: Purpose::Cached,
                     offset: 0,
                     pages: Vec::new(),
+                    prefix_end: None,
                 };
                 fx.push(GalleryEffect::LoadTimeline { offset: 0 });
                 fx.push(GalleryEffect::Rebuild);
@@ -76,7 +77,7 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
                         }
                         keep
                     });
-                    if let FeedState::Loading { offset, pages, .. } = &mut m.feed {
+                    if let FeedState::Loading { pages, .. } = &mut m.feed {
                         pages.retain(|item| {
                             let keep = !removed.contains(&item.id);
                             if !keep {
@@ -84,7 +85,6 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
                             }
                             keep
                         });
-                        *offset = pages.len();
                     }
                     m.tombstones.remember(generation, gone);
                 }
@@ -111,18 +111,18 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
             }
             let items = std::mem::take(&mut m.items);
             m.items = merge_timeline(items, restored.iter().copied());
-            if let FeedState::Loading { offset, pages, .. } = &mut m.feed {
+            if let FeedState::Loading { pages, prefix_end, .. } = &mut m.feed {
                 // Only items inside the already-read prefix belong in the buffer; an older
                 // restored item is left to the outstanding pagination, so the buffer stays
-                // sorted and a later page cannot append it twice.
-                let boundary = pages.last().map(|item| (item.creation_time, item.id));
+                // sorted and a later page cannot append it twice. The boundary is remembered
+                // separately: pruning may empty `pages` without un-reading the prefix.
+                let boundary = *prefix_end;
                 let in_prefix = restored
                     .iter()
                     .copied()
                     .filter(|item| boundary.is_some_and(|end| (item.creation_time, item.id) >= end));
                 let buffered = std::mem::take(pages);
                 *pages = merge_timeline(buffered, in_prefix);
-                *offset = pages.len();
             }
             after_timeline_items_changed(m, fx);
         }
@@ -145,6 +145,7 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
                     purpose: Purpose::Synced,
                     offset: 0,
                     pages: Vec::new(),
+                    prefix_end: None,
                 };
                 fx.push(GalleryEffect::LoadTimeline { offset: 0 });
                 if was_failed {
@@ -261,7 +262,13 @@ fn merge_timeline(existing: Vec<Item>, incoming: impl IntoIterator<Item = Item>)
 
 fn timeline(m: &mut Model, files: Vec<File>, fx: &mut Vec<GalleryEffect>) {
     let calendar = &m.calendar;
-    let FeedState::Loading { purpose, offset, pages } = &mut m.feed else {
+    let FeedState::Loading {
+        purpose,
+        offset,
+        pages,
+        prefix_end,
+    } = &mut m.feed
+    else {
         return;
     };
     let full = files.len() == PAGE;
@@ -271,6 +278,9 @@ fn timeline(m: &mut Model, files: Vec<File>, fx: &mut Vec<GalleryEffect>) {
         creation_time: file.creation_time,
         day: calendar.day(file.creation_time),
     }));
+    if let Some(last) = pages.last() {
+        *prefix_end = Some((last.creation_time, last.id));
+    }
     if full {
         fx.push(GalleryEffect::LoadTimeline { offset: *offset });
         return;

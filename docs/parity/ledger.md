@@ -81,8 +81,10 @@ most 65,536 reported-removed ids; after each committed stage it republishes the 
 that are visible again as `FilesRestored { generation, ids }` (restore, or a move to
 an album that sorts later). The gallery keeps at most 4096 metadata-only tombstones
 per generation and re-inserts the entries in timeline order, clearing them on
-`SyncDone`, a completed reload, a generation change or sign-out. A failed reload
-therefore cannot leave a restored file missing.
+`SyncDone`, a completed reload, a generation change or sign-out. A failed reload can
+leave a restored file missing: it stays missing until a later successful reload when
+no tombstone is kept for it, either because the generation already holds 4096
+tombstones or because a completed sync or reload cleared it before the restore.
 
 Undrained notifications merge at 65,536 unique ids (512 KiB, about 1% of D6's
 48 MiB active decoded-pixel budget); at most 32 undrained notification events are kept,
