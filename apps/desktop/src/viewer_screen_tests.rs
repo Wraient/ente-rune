@@ -256,6 +256,22 @@ fn image_click_background_tap_and_pointer_move_have_distinct_behaviour() {
 }
 
 #[test]
+#[ignore = "needs Rune touch modality on moves; the tap ends hidden until then (see docs/parity/ledger.md)"]
+fn touch_tap_on_autohidden_fullscreen_reveals() {
+    // Intended: a tap on auto-hidden fullscreen controls reveals them
+    // (machine: Tap on AutoHidden -> Visible). Currently Rune's touch-down
+    // synthetic move reveals through PointerMoved first, so the release tap
+    // toggles back to hidden and the tap ends hidden. Do not un-ignore until
+    // the view can tell a touch-down move from a mouse hover.
+    let mut rt = scene_rt("viewer-auto-hidden", true, space::WINDOW);
+    assert_eq!(controls(&rt), ControlsState::FullscreenAutoHidden);
+    rt.touch(1, TouchPhase::Started, 585.0, 355.0, 1.0);
+    rt.touch(1, TouchPhase::Ended, 585.0, 355.0, 1.05);
+    rt.frame(0.0);
+    assert!(controls(&rt).is_visible(), "tap must reveal auto-hidden controls");
+}
+
+#[test]
 fn touch_double_tap_zooms_and_cancelled_drag_never_clicks() {
     let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
     rt.touch(1, TouchPhase::Started, 585.0, 355.0, 0.0);

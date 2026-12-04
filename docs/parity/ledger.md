@@ -88,4 +88,11 @@ retryable failure/backoff/decode slots reuse the reference download status copy 
 video-only (`photoswipe-core.ts:1072-1075,1144-1147`). Native still downloads expose
 progress, so the same copy is used for stills. Video/live/unknown show “File type
 not supported” (PLAN D8; `web/packages/base/locales/en-US/translation.json:137`).
+Touch limitation: on touch devices a tap cannot reveal auto-hidden fullscreen
+controls — Rune's touch-down synthetic move dispatches `PointerMoved` (reveal)
+before the tap commits, so the release tap toggles back to hidden (`TapBackground`
+on the already-revealed state). The machine transition is correct and mouse/pen
+hover is unaffected; fixing it needs Rune touch modality on move events (the
+Rune issue is drafted; filing awaits the maintainer). Pinned as an ignored
+`touch_tap_on_autohidden_fullscreen_reveals` probe, not as passing behavior.
 No progress animation runs: repaint happens on progress/state changes only.
