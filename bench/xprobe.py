@@ -1,20 +1,79 @@
 #!/usr/bin/env python3
 """List viewable top-level windows on $DISPLAY: one `<xid> <name>` line each.
 
-A tiny ctypes probe around libX11 (no dependencies): the harness polls this
-to timestamp cold start to first window without a window manager running.
-Exit 0 always; empty output means no mapped window yet.
+A ctypes probe around libX11 (no dependencies): the harness polls this
+to timestamp start to first window without a window manager running.
+
+Usage: xprobe.py [--wait SECS [--interval S]]
+
+Without --wait, prints one snapshot and exits 0. With --wait, the
+display connection stays open and the tree is re-polled every
+--interval seconds (default 0.02) until a viewable window appears; the
+first window line is printed and the exit status is 0. On timeout the
+exit status is 1 with no output.
+
+A window that disappears between XQueryTree and XGetWindowAttributes
+raises BadWindow; an X error handler scoped to this probe swallows
+expected window-lifetime races and the window is skipped. Exit status 2
+means a real probe failure (no display, no root, query error): the
+runner must treat that as unknown, never as zero windows.
 """
 
+import argparse
 import ctypes
 import ctypes.util
 import sys
+import time
+
+IsViewable = 2
 
 
-def main() -> int:
-    libname = ctypes.util.find_library("X11") or "libX11.so.6"
-    x11 = ctypes.CDLL(libname, use_errno=True)
+class XErrorEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("serial", ctypes.c_ulong),
+        ("error_code", ctypes.c_ubyte),
+        ("request_code", ctypes.c_ubyte),
+        ("minor_code", ctypes.c_ubyte),
+        ("resourceid", ctypes.c_void_p),
+    ]
 
+
+_error_seen = {"count": 0}
+
+
+def _install_handler(x11):
+    HANDLER = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(XErrorEvent))
+
+    def on_error(_display, event):
+        _error_seen["count"] += 1
+        return 0
+
+    # Kept alive for as long as Xlib may invoke it (module lifetime).
+    global _handler_ref
+    _handler_ref = HANDLER(on_error)
+    x11.XSetErrorHandler.argtypes = [HANDLER]
+    x11.XSetErrorHandler.restype = ctypes.c_void_p
+    x11.XSetErrorHandler(_handler_ref)
+
+
+def _open(x11):
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    disp = x11.XOpenDisplay(None)
+    if not disp:
+        return None
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    root = x11.XDefaultRootWindow(disp)
+    if not root:
+        x11.XCloseDisplay(disp)
+        return None
+    return disp, root
+
+
+def _one_shot(x11, disp, root):
     class Attrs(ctypes.Structure):
         _fields_ = [
             ("x", ctypes.c_int),
@@ -42,8 +101,6 @@ def main() -> int:
             ("screen", ctypes.c_void_p),
         ]
 
-    x11.XOpenDisplay.restype = ctypes.c_void_p
-    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
     x11.XQueryTree.restype = ctypes.c_int
     x11.XQueryTree.argtypes = [
         ctypes.c_void_p,
@@ -59,28 +116,23 @@ def main() -> int:
     x11.XFetchName.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_char_p)]
     x11.XFree.restype = ctypes.c_int
     x11.XFree.argtypes = [ctypes.c_void_p]
-    x11.XCloseDisplay.restype = ctypes.c_int
-    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    x11.XSync.restype = ctypes.c_int
+    x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
 
-    disp = x11.XOpenDisplay(None)
-    if not disp:
-        return 0
+    found = []
+    root_ret = ctypes.c_ulong()
+    parent = ctypes.c_ulong()
+    kids = ctypes.POINTER(ctypes.c_ulong)()
+    n = ctypes.c_uint()
+    if not x11.XQueryTree(disp, root, ctypes.byref(root_ret), ctypes.byref(parent), ctypes.byref(kids), ctypes.byref(n)):
+        return None
     try:
-        x11.XDefaultRootWindow.restype = ctypes.c_ulong
-        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
-        root = x11.XDefaultRootWindow(disp)
-        root_ret = ctypes.c_ulong()
-        parent = ctypes.c_ulong()
-        kids = ctypes.POINTER(ctypes.c_ulong)()
-        n = ctypes.c_uint()
-        if not x11.XQueryTree(disp, root, ctypes.byref(root_ret), ctypes.byref(parent), ctypes.byref(kids), ctypes.byref(n)):
-            return 0
         for i in range(n.value):
             wid = kids[i]
             attr = Attrs()
             if not x11.XGetWindowAttributes(disp, wid, ctypes.byref(attr)):
                 continue
-            if attr.map_state != 2:  # IsViewable
+            if attr.map_state != IsViewable:
                 continue
             if attr.override_redirect:
                 continue
@@ -89,12 +141,54 @@ def main() -> int:
             if x11.XFetchName(disp, wid, ctypes.byref(name)) and name.value:
                 label = name.value.decode("utf-8", "replace")
                 x11.XFree(name)
-            print(f"{wid} {label}")
+            found.append(f"{wid} {label}")
+    finally:
         if n.value:
             x11.XFree(kids)
+    x11.XSync(disp, 0)
+    return found
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--wait", type=float, default=0.0)
+    ap.add_argument("--interval", type=float, default=0.02)
+    args = ap.parse_args()
+
+    libname = ctypes.util.find_library("X11") or "libX11.so.6"
+    try:
+        x11 = ctypes.CDLL(libname, use_errno=True)
+    except OSError:
+        return 2
+    _install_handler(x11)
+    opened = _open(x11)
+    if opened is None:
+        return 2
+    disp, root = opened
+    try:
+        x11.XCloseDisplay.restype = ctypes.c_int
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        if args.wait <= 0:
+            found = _one_shot(x11, disp, root)
+            if found is None:
+                return 2
+            for line in found:
+                print(line)
+            return 0
+        deadline = time.monotonic() + args.wait
+        while True:
+            found = _one_shot(x11, disp, root)
+            if found is None:
+                return 2
+            if found:
+                print(found[0])
+                return 0
+            if time.monotonic() >= deadline:
+                return 1
+            time.sleep(min(args.interval, max(0.005, deadline - time.monotonic())))
     finally:
         x11.XCloseDisplay(disp)
-    return 0
+    return 2
 
 
 if __name__ == "__main__":
