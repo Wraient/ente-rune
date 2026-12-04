@@ -238,6 +238,14 @@ pub fn clear_full_staging(cache: &Path) -> Result<()> {
 }
 
 pub(crate) fn clear_full_staging_with(cache: &Path, before_remove: &impl Fn(&Path)) -> Result<()> {
+    clear_full_staging_in(cache, before_remove)?;
+    // A pending viewer deletion whose file a wipe or an external delete already
+    // removed has no walk entry to visit; reconcile it here.
+    crate::viewer_execution::reconcile_absent(cache);
+    Ok(())
+}
+
+fn clear_full_staging_in(cache: &Path, before_remove: &impl Fn(&Path)) -> Result<()> {
     for entry in std::fs::read_dir(cache)? {
         let entry = entry?;
         // The cleanup worker can unlink an entry after read_dir yields it; a
@@ -249,7 +257,7 @@ pub(crate) fn clear_full_staging_with(cache: &Path, before_remove: &impl Fn(&Pat
             Err(error) => return Err(error.into()),
         };
         if file_type.is_dir() {
-            clear_full_staging_with(&entry.path(), before_remove)?;
+            clear_full_staging_in(&entry.path(), before_remove)?;
         } else if entry.path().extension().is_some_and(|ext| {
             ext == "full"
                 || ext == "part"

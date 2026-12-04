@@ -656,8 +656,7 @@ fn clear_local(store: &Mutex<Store>, cache: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Empties the cache but keeps its lock file: removing a locked file would let a second
-/// engine lock a new one.
+/// Empties the cache but keeps its lock file so a second engine cannot lock a new one.
 fn clear_cache(cache: &Path) -> Result<()> {
     session::private_dir(cache)?;
     for entry in std::fs::read_dir(cache)? {
@@ -671,6 +670,7 @@ fn clear_cache(cache: &Path) -> Result<()> {
             std::fs::remove_file(entry.path())?;
         }
     }
+    crate::viewer_execution::reconcile_absent(cache); // a wiped pending charge has no walk entry
     Ok(())
 }
 

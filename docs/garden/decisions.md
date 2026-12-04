@@ -259,7 +259,7 @@ runs first. Degrading viewer work while serving everything else needs the sweep
 moved after resume and split per file class, which changes logout and
 multi-profile guarantees; that is new scope, not a review-round fix.
 
-Size budget 1653 vs 1000 (round 6 final; +1596/−57 counted lines): a
+Size budget 1693 vs 1000 (round 6 final; +1634/−59 counted lines): a
 fetch | decode+wake seam exists (about 900 / 400 lines), declined at round 5
 for review cost, the code being reviewed and stable. The round-6 reservation
 adds about 100 counted lines without a new capability seam. `guardrails.sh`
@@ -289,8 +289,22 @@ reservation to that pending set instead of releasing it. The sweep releases a pe
 it removes the path or finds it absent, and keeps it charged on any other removal error. Pinned by
 `startup_sweep_reclaims_a_viewer_with_a_queued_deletion` (counting `pending` as owned fails it)
 and `install_failure_charge_transfers_to_the_startup_sweep` (the failed install returns its
-reservation, and the sweep releases the transferred charge). The cleanup checkpoint (a timed flush
-job) keeps the retention test free of wall-clock polling.
+reservation, and the sweep releases the transferred charge). The cleanup checkpoint (a timed
+flush job) keeps the retention test free of wall-clock polling.
+
+## A cache wipe releases pending viewer charges (#46)
+
+`clear_cache` (logout and account switch) and the startup staging walk call
+`viewer_execution::reconcile_absent(root)`: a pending path under the root whose file metadata
+is `NotFound` is released, while a path that still exists or reports another metadata error
+stays charged (error is unknown, never absent). Without this, a viewer deletion that failed
+with a non-NotFound error stayed charged after a later logout removed the file, and four such
+charges blocked every fetch until process exit. Pinned by
+`wiped_pending_viewer_charge_is_released`: a directory named `stuck.viewer` makes the cleanup
+worker's `remove_file` fail and stay charged; `clear_cache` then removes the directory and must
+release the charge, and an absent pending path must be released by the startup walk. Removing
+the wipe reconcile fails the first assertion (1 vs 0); removing the walk reconcile fails the
+second (1 vs 0).
 Total plaintext is bounded at four live, queued or reserved files: a fifth fetch is refused
 with the retryable `SendRefusal::ViewerPlaintextBound` and admitted after one lease is
 released and cleaned, pinned by `viewer_plaintext_bound_refuses_and_recovers`.

@@ -247,3 +247,47 @@ fn install_failure_charge_child() -> Result<()> {
     assert_eq!(plaintext_files(), 0, "sweep left the reclaimed path charged");
     Ok(())
 }
+
+#[test]
+fn wiped_pending_viewer_charge_is_released() {
+    let output = isolated_case("tests::viewer_plaintext::wiped_pending_charge_child");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "isolated child invoked by wiped_pending_viewer_charge_is_released"]
+fn wiped_pending_charge_child() -> Result<()> {
+    use crate::viewer_execution::{
+        FetchedFile, charge_orphan, cleanup_checkpoint, plaintext_files, reserve_plaintext, start_cleanup,
+    };
+    start_cleanup()?;
+    let dir = tempfile::tempdir()?;
+
+    // A failed cleanup deletion keeps the path charged. The logout/account-switch
+    // cache wipe removes the file; the charge must be reconciled, not survive
+    // until process exit.
+    let stuck = dir.path().join("stuck.viewer");
+    std::fs::create_dir(&stuck)?;
+    let lease = FetchedFile::new(&stuck)?;
+    drop(lease);
+    cleanup_checkpoint()?;
+    assert_eq!(plaintext_files(), 1, "failed deletion did not stay charged");
+    crate::clear_cache(dir.path())?;
+    assert!(!stuck.exists());
+    assert_eq!(plaintext_files(), 0, "cache wipe left the viewer charge pending");
+
+    // The startup walk only visits files that still exist; an absent pending
+    // path must still be reconciled.
+    let gone = dir.path().join("gone.viewer");
+    let slot = reserve_plaintext(4).expect("reserved below the bound");
+    charge_orphan(&gone, Some(slot));
+    assert_eq!(plaintext_files(), 1);
+    crate::media::clear_full_staging(dir.path())?;
+    assert_eq!(plaintext_files(), 0, "startup walk left an absent path charged");
+    Ok(())
+}

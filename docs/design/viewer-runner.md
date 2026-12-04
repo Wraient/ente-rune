@@ -95,7 +95,10 @@ stays charged in the pending set for this process, so admission still counts it
 even though the sweep may reclaim it. A creation rollback that cannot unlink its
 just-opened staging file transfers its reservation to the same pending set. When
 the startup sweep removes such a path (or finds it absent), it releases the
-pending charge. No cleanup retry timer churns while
+pending charge; a cache wipe (logout or account switch) does the same for every
+pending path under the wiped root whose file is gone. A pending path whose file
+still exists, or whose metadata fails with anything but NotFound, stays charged.
+No cleanup retry timer churns while
 idle. Process termination can similarly leave files for startup; this is not a
 secure-erasure guarantee. External filesystem stalls can delay cleanup without
 bound, while at most 64 queued paths remain in memory. Fetch filesystem/crypto

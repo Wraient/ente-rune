@@ -75,6 +75,34 @@ pub(crate) fn charge_orphan(path: &Path, reservation: Option<PlaintextReservatio
 pub(crate) fn reclaimed(path: &Path) {
     lock(&LEASES).pending.remove(path);
 }
+/// Releases pending charges under `root` whose files a cache wipe or external
+/// delete removed. A path that still exists (a failed delete) stays charged;
+/// an unknown metadata error is treated as possibly present, never as absent.
+pub(crate) fn reconcile_absent(root: &Path) {
+    // Pending paths are canonical when installed and raw when a rollback
+    // charged them. Compare against both spellings of the root.
+    let canonical = root.canonicalize().ok();
+    let candidates: Vec<PathBuf> = {
+        let leases = lock(&LEASES);
+        leases
+            .pending
+            .iter()
+            .filter(|path| path.starts_with(root) || canonical.as_ref().is_some_and(|root| path.starts_with(root)))
+            .cloned()
+            .collect()
+    };
+    let absent: Vec<PathBuf> = candidates
+        .into_iter()
+        .filter(|path| matches!(std::fs::metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound))
+        .collect();
+    if absent.is_empty() {
+        return;
+    }
+    let mut leases = lock(&LEASES);
+    for path in absent {
+        leases.pending.remove(&path);
+    }
+}
 #[derive(Default)]
 struct Leases {
     /// Paths with a live `FetchedFile`. Only these protect a file from a sweep.
