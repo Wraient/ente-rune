@@ -42,6 +42,16 @@ pub(crate) enum FocusState {
     Focused,
 }
 
+/// Which control owns focus inside the strip. A focused year button previews its own
+/// month while hovered/focused, but only the slider keeps the scroll-position preview
+/// after a pointer leave (upstream `focused` is the handle's own focus, DateScrubber.tsx:312).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FocusOwner {
+    None,
+    Slider,
+    Year,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ThumbEvent {
     Overflow(bool),

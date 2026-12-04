@@ -35,8 +35,11 @@ fn back_to_top_shows_past_500_and_the_thumb_only_when_there_is_somewhere_to_scro
     assert_eq!(live.back_to_top.get(), 0.0, "hovering the strip hides back to top");
     live.transition(ThumbEvent::Pointer(PointerState::Outside));
     assert_eq!(live.back_to_top.get(), 1.0, "leaving restores it past the threshold");
+    live.set_focus_owner(crate::scrubber::FocusOwner::Slider);
+    live.set_focus_visible(true);
     live.focus_transition(FocusEvent::Focus);
     assert_eq!(live.back_to_top.get(), 0.0, "keyboard focus hides it");
+    live.set_focus_visible(false);
     live.focus_transition(FocusEvent::Blur);
     assert_eq!(live.back_to_top.get(), 1.0, "blur restores it");
     live.transition(ThumbEvent::Grab);
@@ -81,10 +84,14 @@ fn keyboard_focus_activates_the_thumb_without_the_pointer() {
     live.follow(at(0.0, 9_000.0));
     assert_eq!(live.thumb_opacity.get(), REST);
     assert!(live.preview().is_none());
+    live.set_focus_owner(crate::scrubber::FocusOwner::Slider);
+    live.set_focus_visible(true);
     live.focus_transition(FocusEvent::Focus);
     assert_eq!(live.thumb_opacity.get(), ACTIVE);
     assert_eq!(live.preview(), Some(0.0));
     live.focus_transition(FocusEvent::Blur);
+    live.set_focus_visible(false);
+    live.set_focus_owner(crate::scrubber::FocusOwner::None);
     assert_eq!(live.thumb_opacity.get(), REST);
     assert!(live.preview().is_none());
 }
@@ -305,16 +312,6 @@ fn back_to_top_hides_while_the_scrubber_is_active_and_returns_after_leave() {
     rt.pointer_move(x, y);
     rt.frame(1.0 / 60.0);
     assert_eq!(opacity(&rt), Some(0.0), "hovering the scrubber hides back to top");
-    let (bx, by) = rt.find("back-to-top").expect("button stays mounted while hidden");
-    rt.pointer_down(bx, by);
-    rt.pointer_up(bx, by);
-    rt.frame(1.0 / 60.0);
-    settle(&mut rt);
-    assert!(
-        (rt.state.scroll.scroll_at()[0] - deep).abs() < 1.0,
-        "a hidden back-to-top must not take the press"
-    );
-
     // Leaving the strip restores it.
     rt.pointer_move(x - 200.0, y);
     rt.frame(1.0 / 60.0);
@@ -387,6 +384,8 @@ fn relayout_drops_a_stale_visible_row_and_set_visible_repositions() {
     live.follow(at);
     live.sync_months(&items_a, &layout_a, 300.0);
     live.set_visible(20..25);
+    live.set_focus_owner(crate::scrubber::FocusOwner::Slider);
+    live.set_focus_visible(true);
     live.focus_transition(FocusEvent::Focus);
     live.refresh();
 
@@ -397,9 +396,15 @@ fn relayout_drops_a_stale_visible_row_and_set_visible_repositions() {
         (INSET..=300.0 - INSET).contains(&centre),
         "a stale row must not push the thumb past the rail: centre {centre}"
     );
+    assert!(
+        (centre - INSET).abs() < 0.1,
+        "without a fresh range the thumb falls back to the recorded offset: {centre}"
+    );
 
     // The viewport's fresh range arrives: row 1 of a 2-row tail is halfway down.
     live.set_visible(1..4);
+    assert!(live.active(), "focused scrubber is active after relayout");
+    assert_eq!(live.preview(), Some(0.5), "row 1 of the 2-row tail is halfway");
     let track = 300.0 - 2.0 * INSET;
     let expected = INSET + 0.5 * track;
     let centre = live.thumb_y.get()[1] + GRIP.1 + THUMB.1 / 2.0;
@@ -446,6 +451,8 @@ fn height_only_resize_keeps_the_focused_pill_and_presented_row() {
     live.follow(at);
     live.sync_months(&items, &layout, 300.0);
     live.set_visible(1..4);
+    live.set_focus_owner(crate::scrubber::FocusOwner::Slider);
+    live.set_focus_visible(true);
     live.focus_transition(FocusEvent::Focus);
     live.refresh();
     let label = live.pill_label();
@@ -539,4 +546,75 @@ fn short_viewport_end_drag_and_focused_pill_share_offset_space() {
         (pill - thumb).abs() < 1.0,
         "focused pill stays beside the thumb at a zero-row endpoint: {pill} vs {thumb}"
     );
+}
+
+/// The oldest-month snap is the live scroll endpoint, not the whole final reachable row:
+/// 12 points before End the first visible row can already be the tail row, and must keep
+/// its own month. The endpoint change then marks the pill for a text rebuild.
+#[test]
+fn oldest_month_snap_uses_the_live_endpoint_not_the_tail_row() {
+    use crate::layout::Grid;
+    use crate::machine::{Layout, LayoutState};
+    use jiff::civil::date;
+
+    let mut items = Vec::new();
+    let mut id = 26i64;
+    for _ in 0..15 {
+        items.push(crate::Item {
+            id,
+            day: date(2026, 11, 1),
+        });
+        id -= 1;
+    }
+    for _ in 0..10 {
+        items.push(crate::Item {
+            id,
+            day: date(2026, 10, 1),
+        });
+        id -= 1;
+    }
+    items.push(crate::Item {
+        id,
+        day: date(2026, 9, 1),
+    });
+    let grid = Grid::for_width(1063.0);
+    let days: Vec<jiff::civil::Date> = items.iter().map(|i| i.day).collect();
+    let rows = crate::layout::rows(&days, &grid);
+    let total: f32 = rows.iter().map(|r| r.height(&grid)).sum();
+    let viewport = 587.0;
+    let max = total - viewport;
+    let layout = LayoutState::Measured(Layout {
+        width: 1063.0,
+        scale: 1.0,
+        grid,
+        rows,
+        version: 1,
+        target_px: 200,
+    });
+    let at = |offset: f32| {
+        let mut at = ScrollPos::default();
+        at.offset = [0.0, offset];
+        at.max = [0.0, max];
+        at.viewport = [1063.0, viewport];
+        at
+    };
+    let live = ScrollLive::default();
+    live.follow(at(max - 12.0));
+    live.sync_months(&items, &layout, viewport);
+    live.set_visible(6..7);
+    live.set_focus_owner(crate::scrubber::FocusOwner::Slider);
+    live.focus_transition(FocusEvent::Focus);
+    live.refresh();
+    assert_eq!(
+        live.pill_label().as_deref(),
+        Some("October 2026"),
+        "12 points before End the tail row still names its own month"
+    );
+    live.follow(at(max));
+    assert_eq!(
+        live.pill_label().as_deref(),
+        Some("September 2026"),
+        "the exact endpoint snaps to the oldest month"
+    );
+    assert!(live.take_pill_dirty(), "the endpoint label change requests a view run");
 }

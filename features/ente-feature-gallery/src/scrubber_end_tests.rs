@@ -453,15 +453,15 @@ fn pointer_press_on_a_year_button_focuses_it_and_seeks() {
     let (x, y) = rt.find("scrubber").expect("scrubber mounted");
     rt.pointer_move(x, y);
     rt.frame(1.0 / 60.0);
-    let (expected_row, expected) = year_destination(&rt, 2025);
-    let (bx, by) = rt.find("scrubber-year-2025").expect("2025 tick mounted");
+    let (expected_row, expected) = year_destination(&rt, 2024);
+    let (bx, by) = rt.find("scrubber-year-2024").expect("2024 tick mounted");
     rt.pointer_down(bx, by);
     rt.pointer_up(bx, by);
     settle(&mut rt);
     assert!(
         rt.elements()
             .iter()
-            .any(|e| e.key.as_deref() == Some("scrubber-year-2025") && e.focused),
+            .any(|e| e.key.as_deref() == Some("scrubber-year-2024") && e.focused),
         "a pointer press focuses the year button like the upstream <button>"
     );
     assert_eq!(
@@ -470,4 +470,60 @@ fn pointer_press_on_a_year_button_focuses_it_and_seeks() {
         "the focused year button seeks its month"
     );
     assert_eq!(pill_text(&rt), expected);
+    assert!(rt.state.scroll.scroll_at()[0] > 500.0, "the 2024 jump is past 500");
+    // Pointer focus on the year is not `:focus-visible`: after the pointer leaves, the
+    // pill clears and Back to top returns (upstream hides it for focus-visible only).
+    rt.pointer_move(x - 200.0, y);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("scrubber-year-2024") && e.focused),
+        "pointer focus stays on the year button"
+    );
+    assert!(
+        rt.find("scrubber-pill").is_none(),
+        "a focused year with no hover sample does not borrow the slider preview"
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("back-to-top") && e.opacity == 1.0),
+        "pointer focus does not keep Back to top hidden"
+    );
+}
+
+/// AccessKit's native Increment action must step the same month stop as ArrowUp.
+#[test]
+fn accesskit_increment_steps_the_slider_one_month() {
+    let mut rt = probe_harness();
+    rt.update(|_, tx| tx.focus("scrubber-thumb", true));
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    let crate::machine::LayoutState::Measured(layout) = &rt.state.model.layout else {
+        panic!("measured")
+    };
+    let first_month_row = layout
+        .rows
+        .iter()
+        .position(|r| matches!(r, crate::layout::Row::Dates(_)))
+        .expect("first month header");
+    // One keyboard step older, then the native Increment steps newer again.
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    let deeper = rt.state.model.visible.as_ref().unwrap().start;
+    assert!(deeper > first_month_row, "Down moved to the next month row");
+    assert!(
+        rt.accessibility_action("scrubber-thumb", rune::accesskit::Action::Increment, None),
+        "the slider exposes Increment"
+    );
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.model.visible.as_ref().unwrap().start,
+        first_month_row,
+        "Increment returns to the newer month row"
+    );
 }

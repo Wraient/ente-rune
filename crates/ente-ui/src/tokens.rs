@@ -101,9 +101,10 @@ impl Palette {
             text_faint: white.alpha(0.50),
             fill_faint: white.alpha(0.12),
             fill_faint_hover: white.alpha(0.16),
-            // `background.elevatedPaper` in the official dark theme is `paper`, #212121
-            // (theme.ts:151,358). Used by the scrubber's month pill and year labels.
-            elevated: srgb(0x212121),
+            // Photos dark `background.elevatedPaper` resolves to `colors.dark.background.paper`,
+            // #1b1b1b (theme.ts:259,358). (#212121 at :151 is the darkShare palette.)
+            // Used by the scrubber's month pill and year labels.
+            elevated: srgb(0x1b1b1b),
             divider: white.alpha(0.16),
             accent: srgb(0x1db954),
             on_accent: white,

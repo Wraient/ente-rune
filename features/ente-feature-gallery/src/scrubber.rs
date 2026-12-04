@@ -96,6 +96,11 @@ pub struct ScrollLive {
     pub(crate) height: Live<f32>,
     thumb: Rc<Cell<ThumbState>>,
     focus: Rc<Cell<FocusState>>,
+    focus_owner: Rc<Cell<FocusOwner>>,
+    focus_visible: Rc<Cell<bool>>,
+    /// A scroll changed the pill's month without a view run (the endpoint snap); the poll
+    /// rebuilds the pill text on the next frame.
+    pill_dirty: Rc<Cell<bool>>,
     /// What the pointer previews on the strip (see [`Hover`]).
     hover: Rc<Cell<Hover>>,
     months: Rc<RefCell<Vec<MonthMark>>>,
@@ -136,6 +141,9 @@ impl Default for ScrollLive {
             height: Live::new(0.0),
             thumb: Rc::new(Cell::new(ThumbState::Hidden(InteractionState::Resting))),
             focus: Rc::new(Cell::new(FocusState::Blurred)),
+            focus_owner: Rc::new(Cell::new(FocusOwner::None)),
+            focus_visible: Rc::new(Cell::new(false)),
+            pill_dirty: Rc::new(Cell::new(false)),
             hover: Rc::new(Cell::new(Hover::None)),
             months: Rc::new(RefCell::new(Vec::new())),
             markers: Rc::new(RefCell::new(Vec::new())),
@@ -171,10 +179,21 @@ impl ScrollLive {
     /// The viewport's `on_scroll_offset`.
     pub fn follow(&self, at: ScrollPos) {
         let (offset, max, height) = (at.offset[1], at.max[1], at.viewport[1]);
+        let before = self.pill_label();
         self.at.set([offset, max]);
         self.height.set(height);
         self.transition(ThumbEvent::Overflow(max > 0.0));
         self.refresh();
+        if self.pill_label() != before {
+            // The endpoint snap can change the month without a visible-range change; the
+            // poll turns this into one view run so the mounted pill's text updates.
+            self.pill_dirty.set(true);
+        }
+    }
+
+    /// Whether a scroll changed the pill's text without a view run.
+    pub(crate) fn take_pill_dirty(&self) -> bool {
+        self.pill_dirty.replace(false)
     }
 
     pub(crate) fn transition(&self, event: ThumbEvent) {
@@ -197,7 +216,8 @@ impl ScrollLive {
     /// keyboard-focused), past its 500-point threshold (`FileList.tsx:931-934`).
     fn publish_back_to_top(&self) {
         let offset = self.at.get()[0];
-        let shown = offset > BACK_TO_TOP_AFTER && !self.active();
+        let keyboard_active = self.focus_visible.get() && self.focus_owner.get() != FocusOwner::None;
+        let shown = offset > BACK_TO_TOP_AFTER && !self.is_dragging() && !self.pointer_over() && !keyboard_active;
         self.back_to_top.set(if shown { 1.0 } else { 0.0 });
     }
 
@@ -283,6 +303,27 @@ impl ScrollLive {
         matches!(self.thumb.get(), ThumbState::Visible(InteractionState::Dragging(_)))
     }
 
+    /// The pointer is over the strip (pointing or dragging), even when no hover sample is
+    /// retained: `:hover` hides Back to top independently of the hoverOffset.
+    pub(crate) fn pointer_over(&self) -> bool {
+        match self.thumb.get() {
+            ThumbState::Hidden(i) | ThumbState::Visible(i) => {
+                matches!(
+                    i,
+                    InteractionState::Pointed | InteractionState::Dragging(PointerState::Inside)
+                )
+            }
+        }
+    }
+
+    pub(crate) fn set_focus_owner(&self, owner: FocusOwner) {
+        self.focus_owner.set(owner);
+    }
+
+    pub(crate) fn set_focus_visible(&self, visible: bool) {
+        self.focus_visible.set(visible);
+    }
+
     /// Whether ticks and pill draw: the thumb is fully active and months are laid out.
     pub(crate) fn active(&self) -> bool {
         matches!(self.thumb.get().look(self.focus.get()), ThumbLook::Active)
@@ -291,16 +332,15 @@ impl ScrollLive {
     /// Whether the scroll is at the bottom. Upstream snaps `monthAt` to the oldest month
     /// at or past `floor(maxOffset)` (DateScrubber.tsx:60-64).
     fn at_end(&self) -> bool {
-        if self.track_rows.get() > 0 {
-            // Row space owns the endpoint whenever it has a distinct tail row: the range
-            // can move off the tail row a frame before the glide publishes an offset
-            // below the old maximum.
-            self.row_fraction().is_some_and(|f| f >= 1.0)
-        } else {
-            // No distinct tail row (End still in row zero): only the offset can tell.
-            let [offset, max] = self.at.get();
-            max > 0.0 && offset > 0.0 && (offset - max).abs() < 1.0
+        // The live scroll endpoint, not the whole final reachable row: the row can be the
+        // first visible one several points before `max`, and must keep its own month
+        // until the endpoint is actually reached. Both conditions are required; when the
+        // tail row has no distinct index (End in row zero), only the offset can tell.
+        let [offset, max] = self.at.get();
+        if max <= 0.0 || offset <= 0.0 || (offset - max).abs() >= 1.0 {
+            return false;
         }
+        self.track_rows.get() == 0 || self.row_fraction().is_some_and(|f| f >= 1.0)
     }
 
     /// The previewed track fraction: an explicit rail/year hover, or the displayed row
@@ -316,7 +356,7 @@ impl ScrollLive {
             match self.hover.get() {
                 Hover::Rail(frac) | Hover::Year { frac, .. } => return Some(frac),
                 Hover::None => {
-                    if !matches!(self.focus.get(), FocusState::Focused) {
+                    if self.focus_owner.get() != FocusOwner::Slider {
                         return None;
                     }
                 }
@@ -356,13 +396,18 @@ impl ScrollLive {
         }
         let total = self.track_rows.get().max(1) as f32;
         if let Hover::Rail(frac) = self.hover.get() {
+            if frac >= 1.0 {
+                // The rail endpoint previews the same oldest month a drag to End seeks.
+                return months.last().cloned();
+            }
             // `round` inverts `row / total` exactly; `floor` can slip one row down when
             // the `f32` product lands a hair under the integer (e.g. 28.999998).
             let row = (frac * total).round() as usize;
             return month_for_row(&months, row.min(self.row_keys.borrow().len().saturating_sub(1))).cloned();
         }
-        if !matches!(self.focus.get(), FocusState::Focused) {
-            // Bare Pointed strip: no hoverOffset upstream, so the pill is not rendered.
+        if self.focus_owner.get() != FocusOwner::Slider {
+            // Bare Pointed strip or a focused year button with no hover sample: upstream
+            // has no hoverOffset and only the slider's own focus keeps the pill.
             return None;
         }
         if self.at_end() {
@@ -627,13 +672,16 @@ impl ScrollLive {
                     .and_then(|m| self.month_key(m.row))
                     .map(Seek::Row)
                     .or_else(|| Some(Seek::Offset(self.at.get()[1].max(0.0)))),
-                Key::Up | Key::Left if at_end => months
-                    .iter()
-                    .rev()
-                    .find(|m| m.row < start)
-                    .and_then(|m| self.month_key(m.row))
-                    .map(Seek::Row)
-                    .or(Some(Seek::Offset(0.0))),
+                Key::Up | Key::Left if at_end => {
+                    let offset = self.at.get()[0];
+                    months
+                        .iter()
+                        .rev()
+                        .find(|m| m.row < start || (m.row == start && m.offset < offset - 0.5))
+                        .and_then(|m| self.month_key(m.row))
+                        .map(Seek::Row)
+                        .or(Some(Seek::Offset(0.0)))
+                }
                 Key::Up | Key::Left => {
                     if current == 0 {
                         Some(Seek::Offset(0.0))

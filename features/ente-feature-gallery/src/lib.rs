@@ -149,7 +149,7 @@ impl Gallery {
     /// 250 ms opacity fade) need no poll work; a pending scene focus is asked for here.
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         self.model.now = now;
-        let mut rebuild = false;
+        let mut rebuild = self.scroll.take_pill_dirty();
         if self.scroll.take_focus_request() {
             tx.focus("scrubber-thumb", true);
             rebuild = true;

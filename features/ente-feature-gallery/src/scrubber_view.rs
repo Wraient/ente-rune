@@ -8,15 +8,13 @@
 
 use ente_ui::icons;
 use ente_ui::tokens::{Palette, type_};
-use rune::{
-    Color, Curve, Easing, El, KeyEvent, Live, Orientation, Phase, PointerEvent, Shadow, Transition, el, icon, text,
-};
+use rune::{Color, Curve, Easing, El, Key, Live, Orientation, Phase, PointerEvent, Shadow, Transition, el, icon, text};
 
 use crate::Gallery;
 use crate::scrubber::{
-    BACK_TO_TOP, BACK_TO_TOP_MARGIN, DOT, DOT_RIGHT, FocusEvent, GRIP, INSET, Overlays, PILL_BORDER, PILL_PAD,
-    PILL_RADIUS, PILL_RIGHT, PointerState, ScrollLive, THUMB, THUMB_RIGHT, TRACK_WIDTH, ThumbEvent, YEAR_BUTTON,
-    YEAR_DASH, YEAR_LABEL_RIGHT,
+    BACK_TO_TOP, BACK_TO_TOP_MARGIN, DOT, DOT_RIGHT, FocusEvent, FocusOwner, GRIP, INSET, Overlays, PILL_BORDER,
+    PILL_PAD, PILL_RADIUS, PILL_RIGHT, PointerState, ScrollLive, THUMB, THUMB_RIGHT, TRACK_WIDTH, ThumbEvent,
+    YEAR_BUTTON, YEAR_DASH, YEAR_LABEL_RIGHT,
 };
 use crate::timeline::Marker;
 use crate::view::VIEWPORT;
@@ -38,8 +36,15 @@ pub fn overlays(g: &Gallery, p: &Palette, which: Overlays) -> Vec<El> {
 }
 
 fn scrubber(live: &ScrollLive, p: &Palette) -> El {
-    let (hovered, moved, dragged, focused, keyed) =
-        (live.clone(), live.clone(), live.clone(), live.clone(), live.clone());
+    let (hovered, moved, dragged, focused, focused_owner, stepped, limited) = (
+        live.clone(),
+        live.clone(),
+        live.clone(),
+        live.clone(),
+        live.clone(),
+        live.clone(),
+        live.clone(),
+    );
     let thumb = el()
         .size(THUMB.0, THUMB.1)
         .absolute(GRIP.0, GRIP.1)
@@ -66,7 +71,21 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
         .live_offset(&live.thumb_y)
         .live_opacity(live.thumb_opacity.smooth_with(Curve::tween(0.25, Easing::EASE_IN_OUT)))
         .cursor(rune::Cursor::ResizeNs)
-        .on_key_any(move |ev: &KeyEvent, tx: &mut rune::Tx| keyed.seek_key(&ev.key, tx))
+        .on_step(move |_: &mut crate::Gallery, delta, tx| {
+            // Native AccessKit Increment/Decrement and the arrow keys share the same
+            // month step: positive moves older, negative newer (DateScrubber.tsx:279-289).
+            // Rune's slider deltas are -1 for Down/Left and +1 for Up/Right. Up/Left move
+            // toward newer photos (Key::Up), Down/Right toward older (Key::Down).
+            let key = if delta < 0 { Key::Down } else { Key::Up };
+            stepped.seek_key(&key, tx);
+        })
+        .on_step_limit(move |_: &mut crate::Gallery, end, tx| {
+            let key = if end { Key::End } else { Key::Home };
+            limited.seek_key(&key, tx);
+        })
+        .on_focus_change_any(move |inside, _| {
+            focused_owner.set_focus_owner(if inside { FocusOwner::Slider } else { FocusOwner::None });
+        })
         .on_drag_any(move |d, tx| {
             match d.phase {
                 // Press-anchored drag, matching the official scrubber: the web stores a
@@ -135,9 +154,10 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
             }
         })
         .on_focus_within_change_any(move |within, tx| {
-            focused.focus_transition(if within { FocusEvent::Focus } else { FocusEvent::Blur });
+            let visible = within && tx.focus_visible();
+            focused.set_focus_visible(visible);
+            focused.focus_transition(if visible { FocusEvent::Focus } else { FocusEvent::Blur });
             focused.refresh();
-            let _ = tx;
         });
     let mut dots = 0;
     let ticks: Vec<El> = live
@@ -215,14 +235,14 @@ fn year_tick(live: &ScrollLive, p: &Palette, marker: &Marker, top: &Live<[f32; 2
                 }
             }
         })
-        .on_focus_change_any(move |inside, tx| {
+        .on_focus_change_any(move |inside, _| {
+            focused.set_focus_owner(if inside { FocusOwner::Year } else { FocusOwner::None });
             if inside {
                 focused.set_hover_marker(year, month, frac);
             } else {
                 focused.clear_hover();
             }
             focused.refresh();
-            let _ = tx;
         })
         .child(
             el().size(YEAR_DASH.0, YEAR_DASH.1)
@@ -273,6 +293,7 @@ fn month_pill(live: &ScrollLive, p: &Palette, label: &str) -> El {
 }
 
 fn back_to_top(live: &ScrollLive, p: &Palette) -> El {
+    let pressed = live.clone();
     el().key("back-to-top")
         .role("button")
         .press_on_return()
@@ -286,6 +307,11 @@ fn back_to_top(live: &ScrollLive, p: &Palette) -> El {
         .hover_fill(p.fill_faint_hover)
         .live_opacity(&live.back_to_top)
         .on_press_tx_any(move |tx| {
+            // A retained AccessKit node can still deliver Click after the scrubber hid
+            // the button; an invisible button must do nothing.
+            if pressed.back_to_top.get() <= 0.5 {
+                return;
+            }
             tx.scroll_to(VIEWPORT, 0.0, 0.0);
             // Upstream unmounts the button at the 500 threshold; never leave keyboard
             // focus on an invisible control (FileList.tsx:967-976).

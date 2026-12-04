@@ -433,11 +433,14 @@ fn thumb_reports_a_vertical_slider_with_a_live_percent() {
         "top of the list reads 0 of 0-100: {top_range:?}"
     );
     // A partial scroll publishes a whole percentage, like `Math.round` upstream
-    // (DateScrubber.tsx:269), not the raw fraction.
-    rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 137.0));
+    // (DateScrubber.tsx:269), not the raw fraction. Rune's accessibility_json exposes the
+    // authored `range_value`, not the live-bound value, so this sample reads the live
+    // value; the top/End samples above pin the authored bounds.
+    rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 50_000.0));
     rt.frame(1.0 / 60.0);
     settle(&mut rt);
     let partial = rt.state.scroll.seek_percent();
+    assert!(partial > 1.0 && partial < 100.0, "a true partial percentage: {partial}");
     assert_eq!(partial, partial.round(), "aria-valuenow is rounded: {partial}");
     rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 1e9));
     rt.frame(1.0 / 60.0);

@@ -114,13 +114,19 @@ fn hovering_the_strip_shows_year_ticks_and_month_pill() {
     };
     assert!(rt.find("scrubber-pill").is_none(), "pill hidden at rest");
     assert_eq!(ticks_opacity(&rt), Some(0.0), "year ticks transparent at rest");
-    let (x, y) = rt.find("scrubber").expect("scrubber mounted");
-    rt.pointer_move(x, y);
+    let (x, _) = rt.find("scrubber").expect("scrubber mounted");
+    let top = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("scrubber"))
+        .map(|e| e.rect[1])
+        .expect("rail rect");
+    // Hover the rail's top: the newest month is the fixture's first item, independent of
+    // the scrubber's own month list.
+    rt.pointer_move(x, top + 1.0);
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("scrubber-pill").is_some(), "hover shows the month pill");
-    assert!(rt.find("scrubber-year-2026").is_some(), "hover mounts year ticks");
-    let months = [
+    let names = [
         "January",
         "February",
         "March",
@@ -134,12 +140,14 @@ fn hovering_the_strip_shows_year_ticks_and_month_pill() {
         "November",
         "December",
     ];
-    let pill_text = rt
-        .elements()
-        .into_iter()
-        .filter_map(|e| e.text)
-        .find(|t| months.iter().any(|m| t.starts_with(m)) && !t.contains(','));
-    assert!(pill_text.is_some(), "pill names the hovered month");
+    let newest = rt.state.model.items.first().expect("fixture items");
+    let expected = format!("{} {}", names[newest.day.month() as usize - 1], newest.day.year());
+    assert_eq!(
+        pill_own_text(&rt),
+        Some(expected),
+        "the pill's own text names the hovered newest month"
+    );
+    assert!(rt.find("scrubber-year-2026").is_some(), "hover mounts year ticks");
     for _ in 0..30 {
         rt.frame(1.0 / 60.0);
     }
