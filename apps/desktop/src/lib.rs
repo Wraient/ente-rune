@@ -125,6 +125,9 @@ pub struct State {
     painted: Arc<std::sync::atomic::AtomicBool>,
     /// Set by `AppSpec::setup`; the boot worker receives it to wake the window.
     waker: Option<Waker>,
+    /// Test-only notification sink wrapped around Rune's waker so integration tests can wait
+    /// for the engine's first event without polling host threads.
+    wake_signal: Option<std::sync::mpsc::Sender<()>>,
 }
 
 /// A named headless snapshot scene: modifies the initial state for `--snap`.
@@ -157,6 +160,7 @@ impl State {
             engine_config,
             painted,
             waker: None,
+            wake_signal: None,
         }
     }
 
@@ -277,9 +281,18 @@ pub fn spec() -> AppSpec<State> {
     AppSpec {
         scenes: Box::leak(scenes.into_boxed_slice()),
         setup: Some(|s, waker| {
-            s.waker = Some(waker.clone());
-            s.gallery.start(&waker);
-            s.report.set_waker(&waker);
+            let effective: rune::Waker = if let Some(signal) = s.wake_signal.clone() {
+                let rune_waker = waker.clone();
+                std::sync::Arc::new(move || {
+                    rune_waker();
+                    let _ = signal.send(());
+                })
+            } else {
+                waker.clone()
+            };
+            s.waker = Some(effective.clone());
+            s.gallery.start(&effective);
+            s.report.set_waker(&effective);
         }),
         poll: Some(app_poll),
         on_key: Some(auth_esc),

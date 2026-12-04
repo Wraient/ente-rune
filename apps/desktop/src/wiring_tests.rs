@@ -4,7 +4,7 @@
 //! fixture session, and the fresh-login test proves the slice's explicit terminal answer.
 
 use super::*;
-use crate::startup::app_with_engine;
+use crate::startup::app_with_engine_wake;
 use ente_core::b64;
 use ente_feature_auth::{AuthErrorKind, AuthState};
 use rune::{Env, Runtime};
@@ -92,8 +92,9 @@ fn write_fixture_session(config: &Config) {
     .unwrap();
 }
 
-fn runtime(config: Config) -> Runtime<State> {
-    let mut rt = app_with_engine(&Options::default(), config).headless_runtime(
+fn signal_runtime(config: Config) -> (Runtime<State>, std::sync::mpsc::Receiver<()>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut rt = app_with_engine_wake(&Options::default(), config, tx).headless_runtime(
         space::WINDOW,
         Env {
             system_dark: true,
@@ -101,29 +102,33 @@ fn runtime(config: Config) -> Runtime<State> {
         },
     );
     rt.frame(0.0);
-    rt
+    (rt, rx)
 }
 
-/// Bounded integration wait: the real engine runs on its own thread and wakes the window.
-fn wait_until(rt: &mut Runtime<State>, what: &str, ready: impl Fn(&State) -> bool) {
-    // Virtual frames bound the wait (30 s at 60 fps); `yield_now` lets the real engine thread
-    // run without a wall-clock sleep. This is a real-thread integration fixture; the engine's
-    // event waker is the synchronization point.
-    for _ in 0..(30 * 60) {
+/// Wait on the engine's own waker notification: each signal means an event was queued or the
+/// boot worker answered, so one frame drains it. `recv_timeout` is a watchdog for a stalled
+/// worker, never the synchronization itself.
+fn wait_for_signal(
+    rt: &mut Runtime<State>,
+    wake: &std::sync::mpsc::Receiver<()>,
+    what: &str,
+    ready: impl Fn(&State) -> bool,
+) {
+    loop {
         rt.frame(1.0 / 60.0);
         if ready(&rt.state) {
             return;
         }
-        std::thread::yield_now();
+        wake.recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}; auth={:?}", rt.state.auth.auth()));
     }
-    panic!("timed out waiting for {what}; auth={:?}", rt.state.auth.auth());
 }
 
 #[test]
 fn the_engine_launches_only_after_a_drawn_frame() {
     once_mock_keyring();
     let dir = tempfile::tempdir().unwrap();
-    let mut rt = runtime(config(dir.path(), "https://test.invalid"));
+    let (mut rt, wake) = signal_runtime(config(dir.path(), "https://test.invalid"));
     // The first poll ran inside `frame(0.0)` before the frame was drawn; the presented-frame read
     // has set the signal, but the poll must not have consumed it yet.
     assert!(
@@ -141,7 +146,9 @@ fn the_engine_launches_only_after_a_drawn_frame() {
         matches!(rt.state.boot, BootState::Launching),
         "the poll after a presented frame must launch the engine"
     );
-    wait_until(&mut rt, "resume answer", |s| matches!(s.boot, BootState::Ready(_)));
+    wait_for_signal(&mut rt, &wake, "resume answer", |s| {
+        matches!(s.boot, BootState::Ready(_))
+    });
     rt.state.shutdown_engine();
 }
 
@@ -151,8 +158,16 @@ fn a_stored_session_boots_straight_to_the_gallery() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), "https://test.invalid");
     write_fixture_session(&config);
-    let mut rt = runtime(config);
-    wait_until(&mut rt, "resumed gallery", |s| {
+    let (mut rt, wake) = signal_runtime(config);
+    // The presented-frame read reports the splash on a later frame, then the engine starts.
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+        if !matches!(rt.state.boot, BootState::Starting) {
+            break;
+        }
+    }
+    assert!(!matches!(rt.state.boot, BootState::Starting), "engine did not launch");
+    wait_for_signal(&mut rt, &wake, "resumed gallery", |s| {
         matches!(
             s.auth.auth(),
             AuthState::SignedIn(session) if session.resumed && session.user_id == 77

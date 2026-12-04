@@ -29,21 +29,31 @@ pub fn app(options: &Options) -> App<State> {
         None if options.is_scene_or_headless() => (StartupSource::Fixture(0), EngineConfig::Fixture),
         None => (StartupSource::Engine(local_calendar()), EngineConfig::Standard),
     };
-    build(options, source, engine_config)
+    build(options, source, engine_config, None)
 }
 
-/// A headless app over a fixed test profile (loopback mock endpoint, temporary dirs). The
-/// boot machine still starts the engine off the UI thread, exactly as production does.
+/// A test profile plus a notification sink wrapped around Rune's waker, so a test can block
+/// until the engine's first event is queued instead of polling real threads.
 #[cfg(test)]
-pub(crate) fn app_with_engine(options: &Options, config: ente_sync::Config) -> App<State> {
+pub(crate) fn app_with_engine_wake(
+    options: &Options,
+    config: ente_sync::Config,
+    signal: std::sync::mpsc::Sender<()>,
+) -> App<State> {
     build(
         options,
         StartupSource::Engine(local_calendar()),
         EngineConfig::Fixed(config),
+        Some(signal),
     )
 }
 
-fn build(options: &Options, source: StartupSource, engine_config: EngineConfig) -> App<State> {
+fn build(
+    options: &Options,
+    source: StartupSource,
+    engine_config: EngineConfig,
+    _wake_signal: Option<std::sync::mpsc::Sender<()>>,
+) -> App<State> {
     let report = if options.report { Report::start() } else { Report::Off };
     let settle = Duration::from_secs(match source {
         StartupSource::Fixture(_) => 30,
@@ -65,6 +75,10 @@ fn build(options: &Options, source: StartupSource, engine_config: EngineConfig) 
             // auth screens set their own state and the production path starts `Booting`.
             if fixture {
                 state.auth = crate::fixture_login();
+            }
+            #[cfg(test)]
+            {
+                state.wake_signal = _wake_signal;
             }
             state
         }),
