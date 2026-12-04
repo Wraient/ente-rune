@@ -20,6 +20,16 @@ Auth deadlines are also gaps until slow-success reconciliation is demonstrated (
 S3 scope deferrals below remain work, not exceptions to this rule; in particular mutual exclusion
 must preserve the user's submit intent (#59).
 
+## Baseline image converters: owner sign-off (2026-12-05)
+
+Wraient approved bundling **libvips 8.18.7 as a helper subprocess on Linux and Windows**, and
+using built-in **sips on macOS**, for HEIC/RAW/TIFF/PSD/JP2, matching Electron's converter choice
+(`desktop/src/main/services/image.ts:33-61`, `desktop/scripts/vips.js:6`, official rev
+`82415edd33928745d9b0ac1b2eccbe6755d7ee7d`). Native Rust decoders may replace individual formats
+later where they are better. Packaging, loader coverage, thumbnail/region memory bounds and
+crash-safe encrypted scratch remain implementation acceptance work under #62; approval to bundle
+does not claim stock converter RSS or plaintext temp paths already satisfy that contract.
+
 ## The publish point is the only replica-owner writer (#47)
 
 CodeRabbit review 6166169048 flagged that every login ran a second owner/cache pass and waited for
@@ -85,9 +95,9 @@ A finding about an unchanged instance of one of these gets a reply linking the i
 an unrelated PR. A change that makes one worse (e.g. raises the visible-set bytes behind #10) or adds
 new code relying on it **is** a finding.
 
-## Intentional differences from the official app
+## Tracked deferrals (not exceptions)
 
-Recorded with evidence in [docs/parity/ledger.md](../parity/ledger.md). Current auth-flow ones
+Recorded with evidence in [docs/parity/ledger.md](../parity/ledger.md). Current auth-flow deferrals
 (docs/design/auth.md §8):
 
 - No sign-up in S3: link out to the web app.
@@ -166,8 +176,7 @@ The light-theme auth link `#08c225` on white measures ~2.4:1, under WCAG 1.4.3.
 It matches the official `--auth-ui-link` token
 (`web/packages/accounts/components/auth/styles.ts:34`, `PhotosAuthShell.tsx:18`)
 exactly, so this client keeps it for parity: the brand-green link is an upstream
-design choice, not a behavior bug, and the parity rules only diverge for plain
-bugs. Revisit if upstream changes the token.
+design choice, not a behavior bug, and this match is not an exception to the parity-or-better rule. Revisit if upstream changes the token.
 
 ## Shutdown retires the reply consumer, not the durable session (#32)
 

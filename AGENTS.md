@@ -39,8 +39,8 @@ The official app ([ente/ente](https://github.com/ente/ente): `web/apps/photos`, 
   never modify it. Behaviour claims cite `path:line` at a recorded rev, not second-hand notes.
 - **Ledger:** record each implemented area, or an intentional difference with its evidence, in
   [docs/parity/ledger.md](docs/parity/ledger.md).
-- **Don't copy bugs:** keep a difference only where the official behaviour is plainly a bug; say so
-  in a comment and in the ledger.
+- **Don't copy bugs:** when improving plainly buggy official behaviour, cite the evidence in a
+  comment and in the ledger.
 
 ## Explicit state machines
 

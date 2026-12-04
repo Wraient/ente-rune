@@ -225,3 +225,13 @@ line in the same PR that fixes it: the list only grows from real escapes.
     RIFF boundary, and use conservative API-visible bounds when codec details
     are private. Pin decoys, mismatched canvas/frame sizes and upstream rejection
     reasons independently; do not let another error satisfy a guard test. *(#42)*
+
+60. **Decoder choices use current upstream evidence.** Compare the locked backend with current
+    upstream before proposing missing APIs. Does the selected row/region path actually scale, and
+    does progressive coefficient storage stay within the claimed bound? *(viewer design review)*
+61. **Viewport bounds include transitions.** Count panned edge tiles, old/new zoom levels and
+    shrinking-window retained leases. Name the owner of uploaded GPU leases and the CPU drop point;
+    reservation identities alone do not own textures. *(viewer design review)*
+62. **Audit the difference inside Matches.** A matching label cannot hide a suppressed zoom preset,
+    lost submit/correction intent or incomplete platform handoff. Track any worse behavior as a gap
+    unless representative evidence establishes no worse. *(viewer parity audit)*
