@@ -49,141 +49,10 @@ pub struct Overlays {
     pub back_to_top: bool,
 }
 
-/// The drawn look is derived from an explicit overflow/interaction/focus machine, never numeric
-/// hover flags. Rune owns the drag origin; we retain the pointer's position during a drag
-/// so releasing outside returns to resting instead of leaving the thumb active.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ThumbLook {
-    Hidden,
-    Resting,
-    Active,
-}
+#[path = "scrubber_machines.rs"]
+mod machines;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PointerState {
-    Outside,
-    Inside,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InteractionState {
-    Resting,
-    Pointed,
-    Dragging(PointerState),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ThumbState {
-    Hidden(InteractionState),
-    Visible(InteractionState),
-}
-
-/// Keyboard focus anywhere inside the strip (the thumb slider or a year button): the web
-/// shows ticks, handle and pill under `:has(:focus-visible)` (DateScrubber.tsx:182-186).
-/// Pointer presses never focus (`keyboard_focus_only`, upstream `preventDefault` on the
-/// handle), so focus means the keyboard is driving.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FocusState {
-    Blurred,
-    Focused,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ThumbEvent {
-    Overflow(bool),
-    Pointer(PointerState),
-    Grab,
-    Release,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum FocusEvent {
-    Focus,
-    Blur,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum ThumbEffect {
-    ThumbOpacity(f32),
-    TicksOpacity(f32),
-}
-
-impl ThumbState {
-    fn look(self, focus: FocusState) -> ThumbLook {
-        match self {
-            Self::Hidden(InteractionState::Resting | InteractionState::Pointed | InteractionState::Dragging(_)) => {
-                ThumbLook::Hidden
-            }
-            Self::Visible(InteractionState::Resting) => match focus {
-                FocusState::Blurred => ThumbLook::Resting,
-                FocusState::Focused => ThumbLook::Active,
-            },
-            Self::Visible(InteractionState::Pointed | InteractionState::Dragging(_)) => ThumbLook::Active,
-        }
-    }
-}
-
-#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
-fn interaction_step(state: InteractionState, event: ThumbEvent) -> InteractionState {
-    use InteractionState::{Dragging, Pointed, Resting};
-    use PointerState::{Inside, Outside};
-    match (state, event) {
-        (Resting | Pointed, ThumbEvent::Pointer(Outside)) => Resting,
-        (Resting | Pointed, ThumbEvent::Pointer(Inside)) => Pointed,
-        (Dragging(_), ThumbEvent::Pointer(pointer)) => Dragging(pointer),
-        (Resting, ThumbEvent::Grab) => Dragging(Outside),
-        (Pointed, ThumbEvent::Grab) => Dragging(Inside),
-        (Dragging(pointer), ThumbEvent::Grab) => Dragging(pointer),
-        (Dragging(Outside) | Resting, ThumbEvent::Release) => Resting,
-        (Dragging(Inside) | Pointed, ThumbEvent::Release) => Pointed,
-        (Resting | Pointed | Dragging(_), ThumbEvent::Overflow(_)) => state,
-    }
-}
-
-#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
-fn focus_step(state: &mut FocusState, thumb: ThumbState, event: FocusEvent) -> Vec<ThumbEffect> {
-    *state = match (*state, event) {
-        (FocusState::Blurred, FocusEvent::Blur) => FocusState::Blurred,
-        (FocusState::Blurred, FocusEvent::Focus) => FocusState::Focused,
-        (FocusState::Focused, FocusEvent::Blur) => FocusState::Blurred,
-        (FocusState::Focused, FocusEvent::Focus) => FocusState::Focused,
-    };
-    let (thumb_opacity, ticks_opacity) = opacities(thumb.look(*state));
-    vec![
-        ThumbEffect::ThumbOpacity(thumb_opacity),
-        ThumbEffect::TicksOpacity(ticks_opacity),
-    ]
-}
-
-#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
-fn thumb_step(state: &mut ThumbState, focus: FocusState, event: ThumbEvent) -> Vec<ThumbEffect> {
-    *state = match (*state, event) {
-        (ThumbState::Hidden(i) | ThumbState::Visible(i), ThumbEvent::Overflow(false)) => ThumbState::Hidden(i),
-        (ThumbState::Hidden(i) | ThumbState::Visible(i), ThumbEvent::Overflow(true)) => ThumbState::Visible(i),
-        (ThumbState::Hidden(i), ThumbEvent::Pointer(_) | ThumbEvent::Grab | ThumbEvent::Release) => {
-            ThumbState::Hidden(interaction_step(i, event))
-        }
-        (ThumbState::Visible(i), ThumbEvent::Pointer(_) | ThumbEvent::Grab | ThumbEvent::Release) => {
-            ThumbState::Visible(interaction_step(i, event))
-        }
-    };
-    let (thumb_opacity, ticks_opacity) = opacities(state.look(focus));
-    vec![
-        ThumbEffect::ThumbOpacity(thumb_opacity),
-        ThumbEffect::TicksOpacity(ticks_opacity),
-    ]
-}
-
-/// The drawn opacities for one look: the thumb rests at 0.3 while the ticks hide
-/// completely, and both read 1 while hovering, dragging or keyboard-focused
-/// (DateScrubber.tsx:166-186).
-fn opacities(look: ThumbLook) -> (f32, f32) {
-    match look {
-        ThumbLook::Hidden => (0.0, 0.0),
-        ThumbLook::Resting => (REST, 0.0),
-        ThumbLook::Active => (ACTIVE, 1.0),
-    }
-}
+pub(crate) use machines::*;
 
 /// A scene's armed hover/focus preview, applied once the months are laid out.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -207,7 +76,15 @@ enum FocusRequest {
 enum Hover {
     None,
     Rail(f32),
-    Year { year: i32, month: u8, frac: f32 },
+    /// A year button previews its own month when several months share its row. Current
+    /// `timeline_markers` gap-suppresses a second year start at the same position, so no
+    /// real marker reaches this variant today; it is kept as future-proofing and driven
+    /// directly by the synthetic packed-row probe.
+    Year {
+        year: i32,
+        month: u8,
+        frac: f32,
+    },
 }
 
 /// What the overlays draw from, updated as the list scrolls.
@@ -411,8 +288,26 @@ impl ScrollLive {
         matches!(self.thumb.get().look(self.focus.get()), ThumbLook::Active)
     }
 
-    /// The previewed track fraction: explicit rail/year preview, or the displayed
-    /// first row while dragging/focused. Inactive strips preview nothing.
+    /// Whether the scroll is at the bottom. Upstream snaps `monthAt` to the oldest month
+    /// at or past `floor(maxOffset)` (DateScrubber.tsx:60-64).
+    fn at_end(&self) -> bool {
+        if self.track_rows.get() > 0 {
+            // Row space owns the endpoint whenever it has a distinct tail row: the range
+            // can move off the tail row a frame before the glide publishes an offset
+            // below the old maximum.
+            self.row_fraction().is_some_and(|f| f >= 1.0)
+        } else {
+            // No distinct tail row (End still in row zero): only the offset can tell.
+            let [offset, max] = self.at.get();
+            max > 0.0 && offset > 0.0 && (offset - max).abs() < 1.0
+        }
+    }
+
+    /// The previewed track fraction: an explicit rail/year hover, or the displayed row
+    /// while dragging or keyboard-focused. A bare Pointed strip (the pointer entered or a
+    /// drag was released without a move) has no `hoverOffset` upstream and previews
+    /// nothing; the pill clears until the pointer moves again (DateScrubber.tsx:103-107,
+    /// :312-328). Inactive strips preview nothing.
     pub(crate) fn preview(&self) -> Option<f32> {
         if !self.active() {
             return None;
@@ -420,7 +315,11 @@ impl ScrollLive {
         if !self.is_dragging() {
             match self.hover.get() {
                 Hover::Rail(frac) | Hover::Year { frac, .. } => return Some(frac),
-                Hover::None => {}
+                Hover::None => {
+                    if !matches!(self.focus.get(), FocusState::Focused) {
+                        return None;
+                    }
+                }
             }
         }
         // Row space whenever the layout has a distinct tail row; otherwise the clamped
@@ -429,13 +328,12 @@ impl ScrollLive {
     }
 
     /// The pill's month: the drag reads the presented first row (the hover fraction is
-    /// stale mid-drag), a year button previews its own month even on packed rows, a rail
-    /// hover maps to its row, and otherwise the pill falls back to the presented row that
-    /// tracks the live scroll — including a bare Pointed strip with no hover, e.g. right
-    /// after a drag ends inside (DateScrubber.tsx:109-111 falls back to `scrollOffset`
-    /// when `hoverOffset` is cleared, so the pill stays beside the thumb instead of
-    /// freezing at a stale position). Row keys land exactly, so the pill names the month
-    /// on screen even as estimates shift.
+    /// stale mid-drag), a year button previews its own month even on packed rows, and a
+    /// rail hover maps to its row. At the bottom upstream snaps `monthAt` to the oldest
+    /// month, because the viewport's top row can still belong to a newer sparse month
+    /// (DateScrubber.tsx:60-64). A focused strip with no hover falls back to the
+    /// presented row. Row keys land exactly, so the pill names the month on screen even
+    /// as estimates shift.
     fn pill_month(&self) -> Option<MonthMark> {
         if !self.active() {
             return None;
@@ -445,6 +343,9 @@ impl ScrollLive {
             return None;
         }
         if self.is_dragging() {
+            if self.at_end() {
+                return months.last().cloned();
+            }
             let start = self.visible_start()?;
             return month_for_row(&months, start).cloned();
         }
@@ -459,6 +360,13 @@ impl ScrollLive {
             // the `f32` product lands a hair under the integer (e.g. 28.999998).
             let row = (frac * total).round() as usize;
             return month_for_row(&months, row.min(self.row_keys.borrow().len().saturating_sub(1))).cloned();
+        }
+        if !matches!(self.focus.get(), FocusState::Focused) {
+            // Bare Pointed strip: no hoverOffset upstream, so the pill is not rendered.
+            return None;
+        }
+        if self.at_end() {
+            return months.last().cloned();
         }
         let start = self.visible_start()?;
         month_for_row(&months, start).cloned()
@@ -512,7 +420,12 @@ impl ScrollLive {
             .map_or_else(|| thumb_centre(offset, max, height), |f| INSET + f * track);
         self.thumb_y.set([0.0, centre - THUMB.1 / 2.0 - GRIP.1]);
         let clamped = offset.clamp(0.0, max.max(0.0));
-        self.seek_frac.set(if max > 0.0 { clamped / max * 100.0 } else { 0.0 });
+        // `aria-valuenow` is the rounded percentage (DateScrubber.tsx:269).
+        self.seek_frac.set(if max > 0.0 {
+            (clamped / max * 100.0).round()
+        } else {
+            0.0
+        });
         let markers = self.markers.borrow();
         let tops = self.tick_tops.borrow();
         for (marker, top) in markers.iter().zip(tops.iter()) {
@@ -684,11 +597,10 @@ impl ScrollLive {
                 return false;
             }
             let start = self.visible_start().unwrap_or(0);
-            let [offset, max] = self.at.get();
             // At End the viewport's first row already belongs to the last reachable
             // month, so the ordinary previous-month step would skip that month's own
             // header. Upstream handles End separately (timeline.ts:77-83).
-            let at_end = max > 0.0 && offset > 0.0 && (offset - max).abs() < 1.0;
+            let at_end = self.at_end();
             let current = month_for_row(&months, start)
                 .and_then(|m| months.iter().position(|x| x == m))
                 .unwrap_or(0);

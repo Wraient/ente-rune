@@ -48,8 +48,9 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
     // The thumb is a named vertical slider (DateScrubber.tsx:260-272): arrows move one
     // month, Home/End jump to the ends. Its number tracks the live scroll; the month name
     // the web also announces (`aria-valuetext`) has no live binding, so it stays unexposed
-    // (docs/parity/ledger.md). Pointer presses never take focus (`preventDefault` upstream,
-    // `keyboard_focus_only` here), so focus means `:focus-visible`.
+    // (docs/parity/ledger.md). A pointer press never *takes* focus (`preventDefault`
+    // upstream, `keyboard_focus_only` here), but an already-focused handle stays focused
+    // (`preserve_focus_on_press`), matching DateScrubber.tsx:122-125.
     let grip = el()
         .key("scrubber-thumb")
         .role("slider")
@@ -59,6 +60,7 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
         .live_range_value(&live.seek_frac)
         .focusable(true)
         .keyboard_focus_only()
+        .preserve_focus_on_press(true)
         .size(THUMB.0 + 2.0 * GRIP.0, THUMB.1 + 2.0 * GRIP.1)
         .absolute(TRACK_WIDTH - THUMB_RIGHT - THUMB.0 - GRIP.0, 0.0)
         .live_offset(&live.thumb_y)
@@ -178,9 +180,10 @@ fn scrubber(live: &ScrollLive, p: &Palette) -> El {
 /// A year tick: a 24 × 24 button seeking the year's first month, with its 8 × 2 dash and
 /// year label (DateScrubber.tsx:209-257). The buttons stay mounted at rest like the
 /// official's (their CSS only fades `opacity`, and `pointer-events: none` guards presses),
-/// so a press while inactive seeks nothing. Pointer presses never focus
-/// (`keyboard_focus_only`); hovering snaps the pill to the year's month
-/// (DateScrubber.tsx `onPointerMove`/`onFocus` set `hoverOffset` to `marker.offset`).
+/// so a press while inactive seeks nothing. A pointer press focuses the button like the
+/// upstream `<button>` default (only the handle calls `preventDefault`); hovering or
+/// focusing snaps the pill to the year's month (DateScrubber.tsx `onPointerMove`/`onFocus`
+/// set `hoverOffset` to `marker.offset`).
 fn year_tick(live: &ScrollLive, p: &Palette, marker: &Marker, top: &Live<[f32; 2]>) -> El {
     let (pressed, hovered, focused) = (live.clone(), live.clone(), live.clone());
     let key = pressed.marker_key(marker);
@@ -190,7 +193,6 @@ fn year_tick(live: &ScrollLive, p: &Palette, marker: &Marker, top: &Live<[f32; 2
         .press_on_return()
         .label(format!("Jump to {}", marker.label))
         .focusable(true)
-        .keyboard_focus_only()
         .absolute(TRACK_WIDTH - YEAR_BUTTON, 0.0)
         .size(YEAR_BUTTON, YEAR_BUTTON)
         .live_offset(top)
@@ -224,7 +226,7 @@ fn year_tick(live: &ScrollLive, p: &Palette, marker: &Marker, top: &Live<[f32; 2
         })
         .child(
             el().size(YEAR_DASH.0, YEAR_DASH.1)
-                .absolute(YEAR_BUTTON - 8.0 - YEAR_DASH.0, (YEAR_BUTTON - YEAR_DASH.1) / 2.0)
+                .absolute(YEAR_BUTTON - 8.0 - YEAR_DASH.0, YEAR_BUTTON / 2.0)
                 .fill(p.text_muted),
         )
         .child(
@@ -283,6 +285,11 @@ fn back_to_top(live: &ScrollLive, p: &Palette) -> El {
         .fill(p.fill_faint)
         .hover_fill(p.fill_faint_hover)
         .live_opacity(&live.back_to_top)
-        .on_press_tx_any(move |tx| tx.scroll_to(VIEWPORT, 0.0, 0.0))
+        .on_press_tx_any(move |tx| {
+            tx.scroll_to(VIEWPORT, 0.0, 0.0);
+            // Upstream unmounts the button at the 500 threshold; never leave keyboard
+            // focus on an invisible control (FileList.tsx:967-976).
+            tx.blur();
+        })
         .child(icon(&icons::ARROW_UP, 24.0).color(p.text))
 }

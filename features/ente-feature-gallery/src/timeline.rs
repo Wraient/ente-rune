@@ -109,7 +109,9 @@ pub fn build_months(items: &[Item], layout: &Layout) -> (Vec<MonthMark>, f32) {
     (months, top)
 }
 
-/// The row holding `offset` (timeline.ts:65-69). Offsets ascend, newest first.
+/// Test reference oracle for the upstream offset index (timeline.ts:65-69). Production
+/// seeks in row space; kept to check the row mapping against the ported offset model.
+#[cfg(test)]
 pub fn index_at_offset(offsets: &[f32], offset: f32) -> usize {
     let end = offsets.partition_point(|v| *v <= offset);
     if end == 0 {
@@ -123,6 +125,8 @@ pub fn index_at_offset(offsets: &[f32], offset: f32) -> usize {
 /// `newer` ArrowUp/Left (DateScrubber.tsx:279-289). `bottom` is the floored maximum scroll
 /// offset: at or past it, newer goes to the last month at or under it (timeline.ts:77-83).
 /// `None` means the key does nothing, as `seek(undefined)` returns early upstream.
+/// Test reference only: `ScrollLive::seek_key` is the production row-space path.
+#[cfg(test)]
 pub fn adjacent_month_offset(offsets: &[f32], offset: f32, older: bool, bottom: f32) -> Option<f32> {
     if !older && offset > 0.0 && offset >= bottom {
         let first = offsets.partition_point(|v| *v < bottom);
@@ -144,7 +148,8 @@ pub fn adjacent_month_offset(offsets: &[f32], offset: f32, older: bool, bottom: 
 }
 
 /// The month `offset` sits in (DateScrubber.tsx:60-64): past the floored maximum everything
-/// is the oldest month.
+/// is the oldest month. Test reference only; the pill seeks months by row.
+#[cfg(test)]
 pub fn month_at(months: &[MonthMark], offset: f32, bottom: f32) -> Option<&MonthMark> {
     if months.is_empty() {
         return None;

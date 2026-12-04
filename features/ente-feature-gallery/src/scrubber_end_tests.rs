@@ -106,13 +106,13 @@ fn end_press_move_release_preserves_the_displayed_position() {
     assert!((centre(&rt, "scrubber-thumb") - held).abs() < 0.1, "Up moved the thumb");
     assert!(
         (centre(&rt, "scrubber-pill") - held).abs() < 1.0,
-        "released pill separated"
+        "the keyboard-focused pill stays beside the thumb after release"
     );
     assert!(
         rt.elements()
             .iter()
-            .any(|e| e.key.as_deref() == Some("scrubber-thumb") && !e.focused),
-        "pointer dragging keeps keyboard focus off the slider"
+            .any(|e| e.key.as_deref() == Some("scrubber-thumb") && e.focused),
+        "an already-focused slider keeps keyboard focus through a pointer drag"
     );
 }
 
@@ -168,7 +168,7 @@ fn year_button_keyboard_activation_keeps_focus_and_seeks_its_named_month() {
 }
 
 #[test]
-fn back_to_top_keyboard_activation_returns_home_with_focus() {
+fn back_to_top_keyboard_activation_returns_home_and_releases_focus() {
     for activation in [Key::Enter, Key::Text(" ".into())] {
         let mut rt = probe_harness();
         rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 1e9));
@@ -188,9 +188,13 @@ fn back_to_top_keyboard_activation_returns_home_with_focus() {
         assert_eq!(rt.state.model.visible.as_ref().unwrap().start, 0);
         assert!(rt.state.scroll.scroll_at()[0] < 1.0);
         assert!(
+            rt.elements().iter().all(|e| !e.focused),
+            "the hidden button must not keep keyboard focus"
+        );
+        assert!(
             rt.elements()
                 .iter()
-                .any(|e| e.key.as_deref() == Some("back-to-top") && e.focused && e.opacity == 0.0)
+                .any(|e| e.key.as_deref() == Some("back-to-top") && e.opacity == 0.0)
         );
     }
 }
@@ -369,6 +373,11 @@ fn up_from_end_reaches_the_last_month_start_before_the_maximum() {
         "End starts on a tile row after the last reachable header: start {start}, month row {row}"
     );
     assert_eq!(label, "October 2026", "fixture's last header above the End viewport");
+    assert_eq!(
+        pill_text(&rt),
+        "September 2026",
+        "End snaps the pill to the oldest month, not the viewport's top row"
+    );
 
     rt.key(KeyEvent {
         key: Key::Up,
@@ -431,8 +440,34 @@ fn pointer_press_at_end_without_travel_keeps_the_drawn_thumb_and_pill() {
         (centre(&rt, "scrubber-thumb") - before_thumb).abs() < 0.1,
         "Up moved the thumb without travel"
     );
+    assert!(rt.find("scrubber-pill").is_none(), "release clears the pointer preview");
+}
+
+/// Upstream year ticks are `<button>`s, so a pointer press focuses the pressed button
+/// (only the handle calls `preventDefault`); the focus preview then names its month.
+#[test]
+fn pointer_press_on_a_year_button_focuses_it_and_seeks() {
+    let mut rt = probe_harness();
+    rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 1e9));
+    settle(&mut rt);
+    let (x, y) = rt.find("scrubber").expect("scrubber mounted");
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    let (expected_row, expected) = year_destination(&rt, 2025);
+    let (bx, by) = rt.find("scrubber-year-2025").expect("2025 tick mounted");
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    settle(&mut rt);
     assert!(
-        (centre(&rt, "scrubber-pill") - before_pill).abs() < 0.1,
-        "Up moved the pill without travel"
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("scrubber-year-2025") && e.focused),
+        "a pointer press focuses the year button like the upstream <button>"
     );
+    assert_eq!(
+        rt.state.model.visible.as_ref().unwrap().start,
+        expected_row,
+        "the focused year button seeks its month"
+    );
+    assert_eq!(pill_text(&rt), expected);
 }

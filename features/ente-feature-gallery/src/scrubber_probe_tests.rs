@@ -143,6 +143,12 @@ fn pill_text_reads_only_the_mounted_pill() {
         .iter()
         .find(|e| e.key.as_deref() == Some("scrubber-pill"))
         .expect("hover shows the pill");
+    assert!(
+        (pill.rect[3] - 2.0 * PILL_HALF).abs() < 0.01,
+        "PILL_HALF is the built pill's half-height: {} vs {}",
+        pill.rect[3],
+        2.0 * PILL_HALF
+    );
     let own = elements
         .iter()
         .find(|e| e.path.starts_with(&(pill.path.clone() + "/")) && e.text.is_some())
@@ -236,7 +242,7 @@ fn year_ticks_land_on_their_year_and_the_pill_names_the_top_row() {
     }
 }
 
-/// HIGH pill cleared when the pointer leaves; dragging and keyboard focus keep theirs.
+/// HIGH pill cleared when the pointer leaves; a drag previews while down, focus keeps it.
 #[test]
 fn pill_clears_on_leave_but_survives_drag_and_focus() {
     let mut rt = probe_harness();
@@ -262,42 +268,40 @@ fn pill_clears_on_leave_but_survives_drag_and_focus() {
     assert!(rt.find("scrubber-pill").is_some(), "focus shows the pill");
     rt.update(|_, tx| tx.blur());
     rt.frame(1.0 / 60.0);
-    // A drag that ends inside the strip keeps the pill beside the thumb at the live
-    // scroll offset (DateScrubber.tsx:109-111 falls back to scrollOffset), instead of
-    // freezing it at a stale position or hiding it while the strip stays active.
+    // A drag previews at the live scroll row while the pointer is down; releasing
+    // inside clears it, matching upstream `stopDragging` (DateScrubber.tsx:103-107,
+    // :312-328): with no hoverOffset and not dragging or focused, the pill unmounts.
     let (sx, sy) = rt.find("scrubber-thumb").expect("thumb mounted");
     rt.pointer_move(sx, sy);
     rt.pointer_down(sx, sy);
     rt.frame(1.0 / 60.0);
     rt.pointer_move(sx, sy + 60.0);
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.scroll.is_dragging(), "dragging tracks the pointer");
-    rt.pointer_up(sx, sy + 60.0);
-    rt.frame(1.0 / 60.0);
     settle(&mut rt);
+    assert!(rt.state.scroll.is_dragging(), "dragging tracks the pointer");
+    assert!(rt.find("scrubber-pill").is_some(), "dragging shows the pill");
+    // Rendered, not only live: the pill drawn during the drag sits on the thumb drawn
+    // in the same frame.
+    let elements = rt.elements();
+    let rendered_thumb = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("scrubber-thumb"))
+        .expect("thumb mounted during the drag");
+    let rendered_pill = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("scrubber-pill"))
+        .expect("pill mounted during the drag");
+    let rendered_thumb_centre = rendered_thumb.rect[1] + rendered_thumb.rect[3] / 2.0;
+    let rendered_pill_centre = rendered_pill.rect[1] + rendered_pill.rect[3] / 2.0;
     assert!(
-        !rt.state.scroll.is_dragging(),
-        "release ends the drag where the pointer stays inside"
-    );
-    assert!(
-        rt.find("scrubber-pill").is_some(),
-        "pill stays beside the thumb after a drag ends inside"
-    );
-    // The pill sits on the thumb's track position and names its month: the drag ended
-    // at the live scroll offset, and the row-based pill lands on the same row the
-    // row-based thumb draws from (not the track end the live offset would give).
-    let thumb_y = rt.state.scroll.thumb_y.get()[1];
-    let pill_y = rt.state.scroll.pill_y.get()[1];
-    let thumb_centre = thumb_y + GRIP.1 + THUMB.1 / 2.0;
-    let pill_centre = pill_y + PILL_HALF;
-    assert!(
-        (pill_centre - thumb_centre).abs() < 3.0,
-        "pill sits beside the thumb: pill {pill_centre} vs thumb {thumb_centre}"
+        (rendered_pill_centre - rendered_thumb_centre).abs() < 1.0,
+        "rendered pill sits beside the rendered thumb during the drag: \
+         {rendered_pill_centre} vs {rendered_thumb_centre}"
     );
     // The pill names the month upstream `monthAt` reports for the visible row's exact
     // top: exact row tops with first-equal-position grouping, derived from the fixture
-    // dates and layout (not the scrubber's month list).
-    let pill = pill_text(&rt).expect("pill names the thumb's month after the drag");
+    // dates and layout with an independent search (not the production helpers).
+    let pill = pill_text(&rt).expect("pill names the thumb's month during the drag");
     let expected = {
         use crate::layout::Row;
         use std::collections::HashSet;
@@ -329,16 +333,10 @@ fn pill_clears_on_leave_but_survives_drag_and_focus() {
                     if let Some(item) = rt.state.model.items.get(cell.first) {
                         let key = (item.day.year(), item.day.month());
                         if seen.insert(key) {
-                            probe.push(crate::timeline::MonthMark {
-                                offset: top,
-                                row: 0,
-                                year: item.day.year() as i32,
-                                month: item.day.month() as u8,
-                                // Literal month names: an independent oracle from the
-                                // production formatter (review 6186663561).
-                                label: format!("{} {}", names[item.day.month() as usize - 1], item.day.year()),
-                                year_start: false,
-                            });
+                            probe.push((
+                                top,
+                                format!("{} {}", names[item.day.month() as usize - 1], item.day.year()),
+                            ));
                         }
                     }
                 }
@@ -347,31 +345,44 @@ fn pill_clears_on_leave_but_survives_drag_and_focus() {
             top += row.height(&layout.grid);
         }
         row_tops.push(top);
+        let top_row = row_tops[range.start];
         let bottom = (top - rt.state.scroll.viewport_h()).max(0.0).floor();
-        crate::timeline::month_at(&probe, row_tops[range.start], bottom).map(|m| m.label.clone())
+        if top_row >= bottom {
+            probe.last().map(|(_, label)| label.clone())
+        } else {
+            probe
+                .iter()
+                .rev()
+                .find(|(offset, _)| *offset <= top_row + 1.0)
+                .map(|(_, label)| label.clone())
+        }
     };
     assert_eq!(
         pill,
         expected.as_deref().unwrap_or(""),
         "pill names the upstream month for the visible row"
     );
-    // A scroll answer can arrive after release. No pointer event refreshes the old
-    // sample: the live follow must move the still-mounted pill with the thumb.
+    rt.pointer_up(sx, sy + 60.0);
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    assert!(
+        !rt.state.scroll.is_dragging(),
+        "release ends the drag where the pointer stays inside"
+    );
+    assert!(
+        rt.find("scrubber-pill").is_none(),
+        "release clears the drag preview like upstream stopDragging"
+    );
+    assert!(
+        rt.state.scroll.hover_for_test().is_none(),
+        "release retires the hover sample"
+    );
+    // A later scroll answer must not remount the pill without a new pointer move.
     rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 0.0));
     settle(&mut rt);
-    let thumb = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("scrubber-thumb"))
-        .unwrap();
-    let pill = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("scrubber-pill"))
-        .unwrap();
     assert!(
-        (pill.rect[1] + pill.rect[3] / 2.0 - thumb.rect[1] - thumb.rect[3] / 2.0).abs() < 1.0,
-        "post-release scroll answers move the pill with the displayed thumb"
+        rt.find("scrubber-pill").is_none(),
+        "post-release scroll does not remount a cleared pill"
     );
 }
 
@@ -421,6 +432,13 @@ fn thumb_reports_a_vertical_slider_with_a_live_percent() {
         (top_range[0] - 0.0).abs() < 1.0 && top_range[1] == 0.0 && top_range[2] == 100.0,
         "top of the list reads 0 of 0-100: {top_range:?}"
     );
+    // A partial scroll publishes a whole percentage, like `Math.round` upstream
+    // (DateScrubber.tsx:269), not the raw fraction.
+    rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 137.0));
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    let partial = rt.state.scroll.seek_percent();
+    assert_eq!(partial, partial.round(), "aria-valuenow is rounded: {partial}");
     rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 1e9));
     rt.frame(1.0 / 60.0);
     settle(&mut rt);
