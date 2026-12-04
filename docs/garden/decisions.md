@@ -259,7 +259,7 @@ runs first. Degrading viewer work while serving everything else needs the sweep
 moved after resume and split per file class, which changes logout and
 multi-profile guarantees; that is new scope, not a review-round fix.
 
-Size budget 1597 vs 1000 (round 6 final; +1540/−57 counted lines): a
+Size budget 1642 vs 1000 (round 6 final; +1585/−57 counted lines): a
 fetch | decode+wake seam exists (about 900 / 400 lines), declined at round 5
 for review cost, the code being reviewed and stable. The round-6 reservation
 adds about 100 counted lines without a new capability seam. `guardrails.sh`
@@ -284,9 +284,13 @@ protects a `.viewer` from the startup sweep, so a deletion queued with (or faili
 worker cannot leave an orphan that this startup skips. A deletion that fails with anything other
 than NotFound keeps its pending entry, so the remaining file stays charged against the plaintext
 bound until the startup sweep reclaims it; a saturated cleanup queue likewise leaves the orphan
-charged. Pinned by
-`startup_sweep_reclaims_a_viewer_with_a_queued_deletion`; counting `pending` as owned fails it.
-The cleanup checkpoint (a timed flush job) keeps the retention test free of wall-clock polling.
+charged. A fetch whose creation rollback cannot unlink its just-opened file transfers its
+reservation to that pending set instead of releasing it. The sweep releases a pending charge when
+it removes the path or finds it absent, and keeps it charged on any other removal error. Pinned by
+`startup_sweep_reclaims_a_viewer_with_a_queued_deletion` (counting `pending` as owned fails it)
+and `install_failure_charge_transfers_to_the_startup_sweep` (the failed install returns its
+reservation, and the sweep releases the transferred charge). The cleanup checkpoint (a timed flush
+job) keeps the retention test free of wall-clock polling.
 Total plaintext is bounded at four live, queued or reserved files: a fifth fetch is refused
 with the retryable `SendRefusal::ViewerPlaintextBound` and admitted after one lease is
 released and cleaned, pinned by `viewer_plaintext_bound_refuses_and_recovers`.

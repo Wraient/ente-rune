@@ -60,6 +60,21 @@ impl Drop for PlaintextReservation {
         }
     }
 }
+/// Keeps a staging file charged after creation rollback could not unlink it:
+/// moves the reservation into `pending` so the startup sweep can reclaim the
+/// path. A direct test with no reservation still records the file.
+pub(crate) fn charge_orphan(path: &Path, reservation: Option<PlaintextReservation>) {
+    let mut leases = lock(&LEASES);
+    leases.pending.insert(path.to_path_buf());
+    if let Some(mut reservation) = reservation {
+        reservation.disarm(&mut leases);
+    }
+}
+/// The startup sweep removed (or found absent) this `.viewer` path: release its
+/// pending-deletion charge. Live leases are never swept.
+pub(crate) fn reclaimed(path: &Path) {
+    lock(&LEASES).pending.remove(path);
+}
 #[derive(Default)]
 struct Leases {
     /// Paths with a live `FetchedFile`. Only these protect a file from a sweep.
@@ -196,12 +211,35 @@ impl Drop for FileLease {
         }
     }
 }
+pub(crate) struct InstallError {
+    /// Only tests inspect the underlying failure; production classifies every
+    /// install failure as a transient fetch failure.
+    #[cfg(test)]
+    pub(crate) error: std::io::Error,
+    pub(crate) reservation: Option<PlaintextReservation>,
+}
 impl FetchedFile {
     /// Registers an existing file as a live lease. An admitted fetch's
     /// reservation becomes this live lease in one registry step, so the slot is
     /// never counted twice; a direct test without one only adds the live entry.
-    pub(crate) fn install(path: &Path, reservation: Option<PlaintextReservation>) -> std::io::Result<Self> {
-        let path = path.canonicalize()?;
+    /// On failure the reservation is returned to the caller, which keeps the
+    /// staging file charged until its rollback removal is confirmed.
+    pub(crate) fn install(
+        path: &Path,
+        reservation: Option<PlaintextReservation>,
+    ) -> std::result::Result<Self, InstallError> {
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(error) => {
+                #[cfg(not(test))]
+                let _error = error;
+                return Err(InstallError {
+                    #[cfg(test)]
+                    error,
+                    reservation,
+                });
+            }
+        };
         let lease = Arc::new(FileLease(path.clone()));
         let mut reservation = reservation;
         {
@@ -217,7 +255,7 @@ impl FetchedFile {
     }
     #[cfg(test)]
     pub(crate) fn new(path: &Path) -> std::io::Result<Self> {
-        Self::install(path, None)
+        Self::install(path, None).map_err(|failed| failed.error)
     }
     pub fn path(&self) -> &Path {
         &self.0.0

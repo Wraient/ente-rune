@@ -265,10 +265,13 @@ fn plaintext_fixtures(dir: &std::path::Path, count: usize) -> anyhow::Result<Vec
 }
 
 fn viewer_file_count(dir: &std::path::Path) -> std::io::Result<usize> {
-    Ok(std::fs::read_dir(dir)?
-        .filter_map(std::result::Result::ok)
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "viewer"))
-        .count())
+    let mut count = 0;
+    for entry in std::fs::read_dir(dir)? {
+        if entry?.path().extension().is_some_and(|ext| ext == "viewer") {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 #[test]

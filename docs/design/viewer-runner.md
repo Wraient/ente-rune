@@ -92,7 +92,10 @@ holding a real file handle across runtime destruction; it is not a Windows run.
 Deletion is best effort: a failed delete (other than NotFound) or a saturated
 cleanup queue leaves an orphan for the next engine startup sweep, and the orphan
 stays charged in the pending set for this process, so admission still counts it
-even though the sweep may reclaim it. No cleanup retry timer churns while
+even though the sweep may reclaim it. A creation rollback that cannot unlink its
+just-opened staging file transfers its reservation to the same pending set. When
+the startup sweep removes such a path (or finds it absent), it releases the
+pending charge. No cleanup retry timer churns while
 idle. Process termination can similarly leave files for startup; this is not a
 secure-erasure guarantee. External filesystem stalls can delay cleanup without
 bound, while at most 64 queued paths remain in memory. Fetch filesystem/crypto

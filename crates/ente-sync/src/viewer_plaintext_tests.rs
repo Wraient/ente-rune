@@ -166,7 +166,7 @@ fn installed_lease_consumes_reservation_child() -> Result<()> {
     assert_eq!(plaintext_files(), 4, "the reservation was not charged");
     let path = dir.path().join("installed.viewer");
     std::fs::write(&path, b"fixture")?;
-    let installed = FetchedFile::install(&path, Some(slot))?;
+    let installed = FetchedFile::install(&path, Some(slot)).map_err(|failed| failed.error)?;
     assert_eq!(
         plaintext_files(),
         4,
@@ -205,5 +205,45 @@ fn failed_plaintext_deletion_child() -> Result<()> {
     cleanup_checkpoint()?;
     assert!(path.exists());
     assert_eq!(plaintext_files(), 1, "failed deletion released its plaintext slot");
+    Ok(())
+}
+
+#[test]
+fn install_failure_charge_transfers_to_the_startup_sweep() {
+    let output = isolated_case("tests::viewer_plaintext::install_failure_charge_child");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "isolated child invoked by install_failure_charge_transfers_to_the_startup_sweep"]
+fn install_failure_charge_child() -> Result<()> {
+    use crate::viewer_execution::{FetchedFile, charge_orphan, plaintext_files, reserve_plaintext, start_cleanup};
+    start_cleanup()?;
+    let dir = tempfile::tempdir()?;
+    // A failed install returns its reservation: the rollback keeps the created
+    // file charged until removal is confirmed.
+    let missing = dir.path().join("missing.viewer");
+    let slot = reserve_plaintext(4).expect("reserved below the bound");
+    let failed = FetchedFile::install(&missing, Some(slot)).expect_err("a missing path installed");
+    assert!(failed.reservation.is_some(), "failed install dropped its reservation");
+    assert_eq!(plaintext_files(), 1);
+    drop(failed);
+    assert_eq!(plaintext_files(), 0);
+
+    // The rollback's transfer keeps the orphan charged; the startup sweep that
+    // removes the file transfers the charge back out.
+    let path = dir.path().join("orphan.viewer");
+    std::fs::write(&path, b"fixture")?;
+    let slot = reserve_plaintext(4).expect("reserved below the bound");
+    charge_orphan(&path, Some(slot));
+    assert_eq!(plaintext_files(), 1, "orphan charge did not transfer");
+    crate::media::clear_full_staging(dir.path())?;
+    assert!(!path.exists());
+    assert_eq!(plaintext_files(), 0, "sweep left the reclaimed path charged");
     Ok(())
 }

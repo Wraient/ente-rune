@@ -256,11 +256,22 @@ pub(crate) fn clear_full_staging_with(cache: &Path, before_remove: &impl Fn(&Pat
                 || ext == "tmp"
                 || (ext == "viewer" && !crate::viewer_execution::leased(&entry.path()))
         }) {
-            before_remove(&entry.path());
-            match std::fs::remove_file(entry.path()) {
+            let path = entry.path();
+            let viewer = path.extension().is_some_and(|ext| ext == "viewer");
+            let identity = if viewer { path.canonicalize().ok() } else { None };
+            before_remove(&path);
+            match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
+            }
+            if viewer {
+                // The sweep may have reclaimed a failed or queued cleanup job;
+                // either way the file is gone, so its pending charge is released.
+                if let Some(identity) = identity {
+                    crate::viewer_execution::reclaimed(&identity);
+                }
+                crate::viewer_execution::reclaimed(&path);
             }
         }
     }

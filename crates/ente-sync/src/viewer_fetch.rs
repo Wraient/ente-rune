@@ -55,15 +55,22 @@ pub(crate) async fn fetch(
         options.mode(0o600);
     }
     let output = options.open(&path).map_err(error)?;
-    // Admission's reserved slot becomes the live lease in one registry step; a
-    // failed install drops the reservation, which releases the slot.
+    // Admission's reserved slot becomes the live lease in one registry step. A
+    // failed install returns the reservation so the rollback below can keep the
+    // staging file charged until its removal is confirmed.
     lease = match FetchedFile::install(&path, reservation) {
         Ok(lease) => lease,
-        Err(_) => {
+        Err(failed) => {
             // With no lease there is no drop path that owns this file: remove
-            // it now so a failed canonicalize/registration cannot orphan it.
+            // it now. The reservation is released only once NotFound or a
+            // successful unlink proves the file gone; an unknown removal error
+            // transfers it to the startup-sweep set.
             drop(output);
-            let _ = std::fs::remove_file(&path);
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => crate::viewer_execution::charge_orphan(&path, failed.reservation),
+            }
             return Err(ViewerFailure::Transient);
         }
     };
