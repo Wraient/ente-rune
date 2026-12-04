@@ -58,6 +58,7 @@ XVNC_PID=""
 SCOPE_UNIT=""
 APP_PIDS=""
 SDRUN_PID=""
+XPROBE_PID=""
 # The user bus address before per-run isolation rewrites it; every
 # systemctl/systemd-run call goes through on_bus so it still reaches the
 # user manager after XDG_RUNTIME_DIR/DBUS_* are redirected for the app.
@@ -87,6 +88,11 @@ cleanup_processes() {
         kill "$SDRUN_PID" >/dev/null 2>&1 || true
         wait "$SDRUN_PID" 2>/dev/null || true
         SDRUN_PID=""
+    fi
+    if [ -n "$XPROBE_PID" ]; then
+        kill "$XPROBE_PID" >/dev/null 2>&1 || true
+        wait "$XPROBE_PID" 2>/dev/null || true
+        XPROBE_PID=""
     fi
     if [ -n "$APP_PIDS" ]; then
         # shellcheck disable=SC2086
@@ -216,6 +222,19 @@ cpu_usage_usec() {
     awk '$1 == "usage_usec" {print $2}' "/sys/fs/cgroup/$1/cpu.stat"
 }
 
+# Reject the run when a required counter read is empty or non-numeric.
+# Never substitute zero for a failed read (error is unknown, never zero).
+check_uint() {
+    case "$2" in
+        ''|*[!0-9]*)
+            log "run $run $label: unreadable counter $1='$2' — rejecting the row"
+            cleanup_processes
+            FAILED_RUNS=$((FAILED_RUNS + 1))
+            return 1
+            ;;
+    esac
+}
+
 drop_page_cache() {
     # Best-effort cold start: discard clean file pages we own (no sudo).
     python3 - "$@" <<'EOF'
@@ -296,28 +315,31 @@ measure() {
             -E WAYLAND_DISPLAY= \
             -- "$@" > "$WORK/app-$label-$run.log" 2>&1 &
     SDRUN_PID=$!
-    sleep 0.5
-    if ! kill -0 "$SDRUN_PID" 2>/dev/null; then
-        wait "$SDRUN_PID" 2>/dev/null || true
-        SDRUN_PID=""
-        log "run $run $label: systemd-run exited before the scope appeared; falling back to direct launch"
-        USE_CGROUP=0
-        SCOPE_UNIT=""
-    else
-        CGPATH=""
+    # Window observation starts concurrently with launch on its own
+    # persistent X connection: START_NS to first-window detection contains
+    # no scope-setup waits. Scope discovery and env validation below run in
+    # parallel with the probe and never sit on the measured path.
+    python3 "$REPO/bench/xprobe.py" --wait 120 \
+        > "$WORK/first-$label-$run.txt" 2>"$WORK/first-$label-$run.err" &
+    XPROBE_PID=$!
+    CGPATH=""
+    if kill -0 "$SDRUN_PID" 2>/dev/null; then
         for _ in $(seq 1 50); do
             CGPATH=$(cgroup_of_scope "$SCOPE_UNIT")
             [ -n "$CGPATH" ] && [ -f "/sys/fs/cgroup/$CGPATH/cgroup.procs" ] && break
             sleep 0.1
         done
-        if [ -z "$CGPATH" ]; then
-            log "run $run $label: scope has no cgroup; falling back to direct launch"
+    fi
+    if [ -z "$CGPATH" ]; then
+        log "run $run $label: no scope cgroup; falling back to direct launch"
+        if [ -n "$SDRUN_PID" ]; then
             kill "$SDRUN_PID" 2>/dev/null || true
             wait "$SDRUN_PID" 2>/dev/null || true
             SDRUN_PID=""
-            USE_CGROUP=0
-            SCOPE_UNIT=""
         fi
+        USE_CGROUP=0
+        SCOPE_UNIT=""
+        CGPATH=""
     fi
     if [ "$USE_CGROUP" -eq 0 ]; then
         "$@" > "$WORK/app-$label-$run.log" 2>&1 &
@@ -328,6 +350,28 @@ measure() {
     ROOT_PID="$(echo "$APP_PIDS" | awk '{print $1}')"
     if [ -z "$ROOT_PID" ] || ! kill -0 "$ROOT_PID" 2>/dev/null; then
         log "run $run $label: app exited immediately (see $WORK/app-$label-$run.log)"
+        cleanup_processes; FAILED_RUNS=$((FAILED_RUNS + 1)); return 1
+    fi
+    # Collect the concurrent window observation. WINDOW_NS is stamped the
+    # moment the probe reports, so scope discovery above never inflates it.
+    if wait "$XPROBE_PID" 2>/dev/null; then
+        FIRST=$(cat "$WORK/first-$label-$run.txt")
+        XPROBE_PID=""
+    else
+        XRC=$?
+        XPROBE_PID=""
+        cleanup_processes
+        if [ "$XRC" -eq 1 ]; then
+            log "run $run $label: NO WINDOW within 120 s (see $WORK/app-$label-$run.log)"
+        else
+            log "run $run $label: window probe failed rc=$XRC (see $WORK/first-$label-$run.err) — rejecting, not recording zero windows"
+        fi
+        FAILED_RUNS=$((FAILED_RUNS + 1)); return 1
+    fi
+    WINDOW_NS=$(date +%s%N)
+    COLD_S=$(awk "BEGIN {printf \"%.1f\", ($WINDOW_NS - $START_NS) / 1000000000}")
+    if ! kill -0 "$ROOT_PID" 2>/dev/null; then
+        log "run $run $label: app died before its first window settled"
         cleanup_processes; FAILED_RUNS=$((FAILED_RUNS + 1)); return 1
     fi
     # Strong isolation assertion: the live app's own environment must point
@@ -346,19 +390,13 @@ measure() {
         log "run $run $label: app sees a session bus ($DBUS_LINE)"
         cleanup_processes; FAILED_RUNS=$((FAILED_RUNS + 1)); return 1
     fi
-    if FIRST=$(python3 "$REPO/bench/xprobe.py" --wait 120); then
-        :
-    else
-        log "run $run $label: NO WINDOW within 120 s (see $WORK/app-$label-$run.log)"
-        cleanup_processes; FAILED_RUNS=$((FAILED_RUNS + 1)); return 1
-    fi
-    WINDOW_NS=$(date +%s%N)
-    COLD_S=$(awk "BEGIN {printf \"%.1f\", ($WINDOW_NS - $START_NS) / 1000000000}")
     if [ "$USE_CGROUP" -eq 1 ]; then
         UW=$(cpu_usage_usec "$CGPATH")
+        check_uint "cpu-baseline" "$UW" || return 1
         CPU0_J=0
     else
         CPU0_J=$(python3 "$REPO/bench/proctree.py" "$ROOT_PID" 2>/dev/null | awk '$1 == "TOTAL" {print $4}')
+        check_uint "cpu-baseline" "$CPU0_J" || return 1
     fi
     NOW_NS=$(date +%s%N)
     ELAPSED=$(awk "BEGIN {printf \"%.3f\", ($NOW_NS - $START_NS) / 1000000000}")
@@ -370,7 +408,12 @@ measure() {
     fi
     sleep "$REM"
     if [ "$USE_CGROUP" -eq 0 ]; then
-        wait "$FOLLOW_PID" 2>/dev/null || true
+        FOLLOW_RC=0
+        wait "$FOLLOW_PID" 2>/dev/null || FOLLOW_RC=$?
+        if [ "$FOLLOW_RC" -ne 0 ]; then
+            log "run $run $label: follow sampler failed rc=$FOLLOW_RC (see $WORK/follow-$label-$run.err) — rejecting the row"
+            cleanup_processes; FAILED_RUNS=$((FAILED_RUNS + 1)); return 1
+        fi
     fi
     END_NS=$(date +%s%N)
     ELAPSED_S=$(awk "BEGIN {printf \"%.1f\", ($END_NS - $START_NS) / 1000000000}")
@@ -385,9 +428,12 @@ measure() {
             cleanup_processes; FAILED_RUNS=$((FAILED_RUNS + 1)); return 1
         }
         UE=$(cpu_usage_usec "$CGPATH")
-        MEMCG_KIB=$(awk "BEGIN {printf \"%d\", $(cat "/sys/fs/cgroup/$CGPATH/memory.current") / 1024}")
+        check_uint "cpu-final" "$UE" || return 1
+        MEMCG_BYTES=$(cat "/sys/fs/cgroup/$CGPATH/memory.current" 2>/dev/null || true)
+        check_uint "memory.current" "$MEMCG_BYTES" || return 1
+        MEMCG_KIB=$(awk "BEGIN {printf \"%d\", $MEMCG_BYTES / 1024}")
         CPU_TOTAL_S=$(awk "BEGIN {printf \"%.1f\", $UE / 1000000}")
-        CPU_IDLE_S=$(awk "BEGIN {printf \"%.1f\", ($UE - ${UW:-0}) / 1000000}")
+        CPU_IDLE_S=$(awk "BEGIN {printf \"%.1f\", ($UE - $UW) / 1000000}")
     else
         SNAP=$(cat "$WORK/follow-$label-$run.txt" 2>/dev/null) || SNAP=""
         [ -n "$SNAP" ] || {
@@ -396,8 +442,9 @@ measure() {
         }
         MEMCG_KIB=0
         TOTAL_J=$(echo "$SNAP" | awk '$1 == "TOTAL" {print $4}')
+        check_uint "cpu-follow-total" "$TOTAL_J" || return 1
         CPU_TOTAL_S=$(awk "BEGIN {printf \"%.1f\", $TOTAL_J / $CLK_TCK}")
-        CPU_IDLE_S=$(awk "BEGIN {printf \"%.1f\", ($TOTAL_J - ${CPU0_J:-0}) / $CLK_TCK}")
+        CPU_IDLE_S=$(awk "BEGIN {printf \"%.1f\", ($TOTAL_J - $CPU0_J) / $CLK_TCK}")
     fi
     echo "$SNAP" > "$WORK/tree-$label-$run.txt"
     TOTAL=$(echo "$SNAP" | awk '$1 == "TOTAL"')
@@ -491,10 +538,28 @@ summary() {
 cold_probe electron "$APPIMAGE"
 cold_probe rune "$RQ_BIN"
 
-i=1
-while [ "$i" -le "$RUNS" ]; do measure electron "$i" "$APPIMAGE" || true; i=$((i + 1)); done
-i=1
-while [ "$i" -le "$RUNS" ]; do measure rune "$i" "$RQ_BIN" || true; i=$((i + 1)); done
+# run_label LABEL BINARY — RUNS successful runs, retrying transient failures
+# up to 3 attempts per run slot. A slot that never succeeds fails the whole
+# harness immediately: partial tables are never reported as results.
+run_label() {
+    label="$1"; bin="$2"
+    i=1
+    while [ "$i" -le "$RUNS" ]; do
+        attempt=1
+        while true; do
+            if measure "$label" "$i" "$bin"; then break; fi
+            attempt=$((attempt + 1))
+            if [ "$attempt" -gt 3 ]; then
+                log "run $i $label failed 3 times; failing the harness (no partial results)"
+                exit 1
+            fi
+            log "run $i $label failed; retrying (attempt $attempt/3)"
+        done
+        i=$((i + 1))
+    done
+}
+run_label electron "$APPIMAGE"
+run_label rune "$RQ_BIN"
 
 log "=== summary (median, range) ==="
 for m in electron rune; do

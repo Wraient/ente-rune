@@ -13,15 +13,18 @@ first window line is printed and the exit status is 0. On timeout the
 exit status is 1 with no output.
 
 A window that disappears between XQueryTree and XGetWindowAttributes
-raises BadWindow; an X error handler scoped to this probe swallows
-expected window-lifetime races and the window is skipped. Exit status 2
-means a real probe failure (no display, no root, query error): the
+raises BadWindow (or BadDrawable for a half-torn-down window); an X
+error handler scoped to this probe swallows exactly those two
+window-lifetime races and the window is skipped. Any other X error, a
+failed XQueryTree, no display, or a broken connection (via
+XSetIOErrorHandler) is a real probe failure with exit status 2: the
 runner must treat that as unknown, never as zero windows.
 """
 
 import argparse
 import ctypes
 import ctypes.util
+import os
 import sys
 import time
 
@@ -41,13 +44,24 @@ class XErrorEvent(ctypes.Structure):
 
 
 _error_seen = {"count": 0}
+_unexpected = {"codes": []}
+# Window-lifetime races only: the window existed at XQueryTree time but is
+# gone by the time we query it. Anything else is a real probe failure.
+_BENIGN_ERRORS = frozenset({3, 9})  # BadWindow, BadDrawable
 
 
 def _install_handler(x11):
     HANDLER = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(XErrorEvent))
 
     def on_error(_display, event):
-        _error_seen["count"] += 1
+        try:
+            code = event.contents.error_code
+        except ValueError:
+            code = -1
+        if code in _BENIGN_ERRORS:
+            _error_seen["count"] += 1
+        else:
+            _unexpected["codes"].append(code)
         return 0
 
     # Kept alive for as long as Xlib may invoke it (module lifetime).
@@ -56,6 +70,18 @@ def _install_handler(x11):
     x11.XSetErrorHandler.argtypes = [HANDLER]
     x11.XSetErrorHandler.restype = ctypes.c_void_p
     x11.XSetErrorHandler(_handler_ref)
+
+    IO_HANDLER = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+
+    def on_io_error(_display):
+        # A broken connection must not look like "no windows" or a timeout.
+        os._exit(2)
+
+    global _io_handler_ref
+    _io_handler_ref = IO_HANDLER(on_io_error)
+    x11.XSetIOErrorHandler.argtypes = [IO_HANDLER]
+    x11.XSetIOErrorHandler.restype = ctypes.c_void_p
+    x11.XSetIOErrorHandler(_io_handler_ref)
 
 
 def _open(x11):
@@ -124,6 +150,7 @@ def _one_shot(x11, disp, root):
     parent = ctypes.c_ulong()
     kids = ctypes.POINTER(ctypes.c_ulong)()
     n = ctypes.c_uint()
+    del _unexpected["codes"][:]
     if not x11.XQueryTree(disp, root, ctypes.byref(root_ret), ctypes.byref(parent), ctypes.byref(kids), ctypes.byref(n)):
         return None
     try:
@@ -146,6 +173,8 @@ def _one_shot(x11, disp, root):
         if n.value:
             x11.XFree(kids)
     x11.XSync(disp, 0)
+    if _unexpected["codes"]:
+        return None
     return found
 
 

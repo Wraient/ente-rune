@@ -60,7 +60,10 @@ def stat_of(pid: str):
         cstime = int(fields[14])
     except (IndexError, ValueError):
         return None
-    return state, ppid, utime + stime + cutime + cstime, comm
+    # self = this process's own CPU; kids = already-reaped children's CPU.
+    # The TOTAL line prints self+kids per process (unchanged format); follow
+    # mode keeps them separate so reaped CPU is counted exactly once.
+    return state, ppid, utime + stime, cutime + cstime, comm
 
 
 def mem_field(pid: str, path: str, key: bytes):
@@ -103,7 +106,7 @@ def pids_in_cgroup(path: str):
 
 
 def descendants(roots: set) -> set:
-    table: dict[str, tuple[str, int, int, str]] = {}
+    table: dict[str, tuple[str, int, int, int, str]] = {}
     for pid in os.listdir("/proc"):
         if not pid.isdigit():
             continue
@@ -115,28 +118,28 @@ def descendants(roots: set) -> set:
     changed = True
     while changed:
         changed = False
-        for pid, (_state, ppid, _cpu, _comm) in table.items():
+        for pid, (_state, ppid, _self, _kids, _comm) in table.items():
             if pid not in keep and str(ppid) in keep:
                 keep.add(pid)
                 changed = True
     return keep
 
 
-def snapshot(member_pids) -> tuple[list, int | None, int | None, int, int, bool]:
-    """One snapshot. Returns (rows, rss, pss, cpu, n, complete).
+def snapshot(member_pids) -> tuple[list, int | None, int | None, int, int, int, bool]:
+    """One snapshot. Returns (rows, rss, pss, self_cpu, kids_cpu, n, complete).
 
     Zombies (state Z/X/x) hold no memory: their 0 is genuine, not a
     failed read. Any other unreadable field is NA and fails the sample.
     """
     rows = []
-    total_rss = total_pss = total_cpu = 0
+    total_rss = total_pss = total_self = total_kids = 0
     n = 0
     complete = True
     for pid in sorted(member_pids, key=int):
         st = stat_of(pid)
         if st is None:
             continue
-        state, _ppid, cpu, comm = st
+        state, _ppid, self_cpu, kids_cpu, comm = st
         if state in ("Z", "X", "x"):
             rss, pss = 0, 0
         else:
@@ -146,15 +149,16 @@ def snapshot(member_pids) -> tuple[list, int | None, int | None, int, int, bool]
             complete = False
         total_rss += rss or 0
         total_pss += pss or 0
-        total_cpu += cpu
+        total_self += self_cpu
+        total_kids += kids_cpu
         n += 1
         rows.append(
             f"{pid} {rss if rss is not None else 'NA'} "
-            f"{pss if pss is not None else 'NA'} {cpu} {cmd_of(pid, comm)}"
+            f"{pss if pss is not None else 'NA'} {self_cpu + kids_cpu} {cmd_of(pid, comm)}"
         )
     if not complete:
-        return rows, None, None, total_cpu, n, False
-    return rows, total_rss, total_pss, total_cpu, n, True
+        return rows, None, None, total_self, total_kids, n, False
+    return rows, total_rss, total_pss, total_self, total_kids, n, True
 
 
 def fmt(v) -> str:
@@ -182,39 +186,95 @@ def main() -> int:
         return descendants({p for p in args.roots if p.isdigit()})
 
     if args.follow > 0:
-        peak: dict[str, int] = {}
-        last = ([], None, None, 0, 0, True)
+        # Lifetime CPU without double counting. Per-PID peaks of *own* CPU
+        # are kept, plus each live PID's final reaped-children CPU. A
+        # disappeared PID's peak is dropped only when its reaping chain
+        # reaches a still-live member whose final kids total actually
+        # contains it (kids_end >= peak): that is the wait() evidence that
+        # the CPU arrived. A reparented-then-exited child keeps its peak
+        # (its last parent chain leads outside the live tree, or the live
+        # end's kids never grew to cover it — e.g. a zombie middle that
+        # exited without reaping). Kept peaks hold own CPU only; a kept
+        # PID's own reaped children are kept as separate peaks, so nothing
+        # is lost and nothing is counted twice.
+        # Residual gaps (fallback mode only; cgroup cpu.stat, the
+        # benchmark's source of truth, has none): a child reparented AND
+        # exited between two samples is still lost, and PID reuse across
+        # samples can merge two processes' peaks.
+        peak_self: dict[str, int] = {}
+        last_info: dict[str, tuple[str, bool]] = {}
+        kids_end: dict[str, int] = {}
+        live: set[str] = set()
+        last = ([], None, None, 0, 0, 0, True)
         deadline = time.monotonic() + args.follow
         any_incomplete = False
         while True:
             m = members()
             if m is None:
                 return 2
-            rows, rss, pss, _cpu, n, complete = snapshot(m)
+            rows, rss, pss, _self, _kids, n, complete = snapshot(m)
             if not complete:
                 any_incomplete = True
+            cur: dict[str, tuple[str, str, int]] = {}
             for row in rows:
-                pid, _r, _p, cpu, _c = row.split(None, 4)
-                cpu = int(cpu)
-                if cpu > peak.get(pid, -1):
-                    peak[pid] = cpu
-            last = (rows, rss, pss, 0, n, complete)
+                pid = row.split(None, 4)[0]
+                st = stat_of(pid)
+                if st is None:
+                    continue
+                state, _ppid, self_cpu, _kids_cpu, _comm = st
+                cur[pid] = (state, str(_ppid), self_cpu)
+            for pid, (_state, ppid, self_cpu) in cur.items():
+                if self_cpu > peak_self.get(pid, -1):
+                    peak_self[pid] = self_cpu
+                parent = cur.get(ppid)
+                last_info[pid] = (
+                    ppid,
+                    parent is not None and parent[0] not in ("Z", "X", "x"),
+                )
+            last = (rows, rss, pss, 0, 0, n, complete)
             if time.monotonic() >= deadline:
                 break
             time.sleep(min(args.interval, max(0.05, deadline - time.monotonic())))
-        rows, rss, pss, _cpu, n, _complete = last
+
+        def absorbed(pid: str) -> bool:
+            peak = peak_self.get(pid, 0)
+            seen = set()
+            p = pid
+            while True:
+                info = last_info.get(p)
+                if info is None:
+                    return False
+                parent, ok = info
+                if not ok:
+                    return False
+                if parent in seen:
+                    return False
+                seen.add(parent)
+                if parent in live:
+                    return kids_end.get(parent, 0) >= peak
+                p = parent
+
+        rows, rss, pss, _self, _kids, n, _complete = last
+        live = set()
+        for row in rows:
+            pid = row.split(None, 4)[0]
+            live.add(pid)
+            st = stat_of(pid)
+            kids_end[pid] = st[3] if st is not None else 0
         for row in rows:
             print(row)
-        print(f"TOTAL {fmt(rss)} {fmt(pss)} {sum(peak.values())} {n}")
+        total = sum(peak_self.get(pid, 0) + kids_end.get(pid, 0) for pid in live)
+        total += sum(cpu for pid, cpu in peak_self.items() if pid not in live and not absorbed(pid))
+        print(f"TOTAL {fmt(rss)} {fmt(pss)} {total} {n}")
         return 2 if any_incomplete else 0
 
     m = members()
     if m is None:
         return 2
-    rows, rss, pss, cpu, n, complete = snapshot(m)
+    rows, rss, pss, self_cpu, kids_cpu, n, complete = snapshot(m)
     for row in rows:
         print(row)
-    print(f"TOTAL {fmt(rss)} {fmt(pss)} {cpu} {n}")
+    print(f"TOTAL {fmt(rss)} {fmt(pss)} {self_cpu + kids_cpu} {n}")
     return 0 if complete else 2
 
 
