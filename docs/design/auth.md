@@ -224,8 +224,9 @@ Landed in `apps/desktop`; interactive login effects and answers are slice B.
   producer that does not exist. No auth command is sent in this slice; `RestartEngine` is
   the only app-bound request. Slice B adds the zeroizing command outbox, attempt-tagged
   `Command::Auth`/`AuthResult` mapping, the resend timer and the real login e2e.
-- **Screens.** `BootFailed` renders a real error screen with **Try again** (restarts the
-  engine), and recovery/2FA/passkey placeholders keep a **Go back** action.
+- **Screens.** `BootFailed` keeps the existing terminal engine-error presentation; the
+  **Try again** restart action arrives with slice B. Recovery/2FA/passkey placeholders keep
+  a **Go back** action.
 
 ## 3. UI state machine (normative)
 
