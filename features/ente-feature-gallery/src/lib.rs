@@ -572,6 +572,7 @@ mod tests {
                         TileState::Requested { attempt, .. }
                         | TileState::DecodeHeld { attempt, .. }
                         | TileState::Decoding { attempt, .. }
+                        | TileState::Deferred { attempt }
                         | TileState::Backoff { attempt, .. } => {
                             assert_eq!(*attempt, 0, "pool backpressure incremented attempt: {:?}", tile.state);
                         }

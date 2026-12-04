@@ -14,7 +14,7 @@ use rune::Waker;
 
 use crate::Item;
 use crate::fixture;
-use crate::machine::{GalleryEffect, GalleryEvent, LayoutState, Model, Source};
+use crate::machine::{GalleryEffect, GalleryEvent, LayoutState, Model, Source, TileState};
 use crate::services::Services;
 
 struct Harness {
@@ -28,13 +28,25 @@ struct Harness {
 
 impl Harness {
     fn new(tiles: i64) -> Self {
+        Self::with_encoded_budget(tiles, None)
+    }
+
+    fn with_encoded_budget(tiles: i64, max_queued_bytes: Option<usize>) -> Self {
         let calendar = fixture::calendar();
         let day = calendar.today();
         let items = (1..=tiles).map(|id| Item { id, day }).collect();
         let model = Model::new(Source::Engine, calendar, items);
         let mut services = Services::new();
         // One queued decode is the whole saturated pool: every other submit is `Full`.
-        services.set_executor_factory(|wake| Ok(ManualDecodePool::new(1, wake)));
+        services.set_executor_factory(move |wake| match max_queued_bytes {
+            Some(max_queued_bytes) => Ok(ManualDecodePool::with_limits(
+                1,
+                max_queued_bytes,
+                ente_media::MAX_RESULT_BYTES,
+                wake,
+            )),
+            None => Ok(ManualDecodePool::new(1, wake)),
+        });
         let waker: Waker = Arc::new(|| {});
         let mut harness = Self {
             model,
@@ -101,7 +113,17 @@ impl Harness {
     }
 
     fn run_decodes(&mut self) {
+        const MAX_DECODE_DRIVES: usize = 1024;
+        let mut drives = 0usize;
         while self.services.drive_decodes() > 0 {
+            drives += 1;
+            assert!(
+                drives <= MAX_DECODE_DRIVES,
+                "decode drive did not quiesce after {drives} rounds: pending={} decoding={} fetches={}",
+                self.model.tiles.pending(),
+                self.services.decoding(),
+                self.total_fetches
+            );
             for event in self.services.drain() {
                 self.dispatch(event);
             }
@@ -162,5 +184,30 @@ fn saturated_decoder_fetches_each_tile_once() {
         harness.fetches.values().all(|&n| n == 1),
         "per-tile fetch count: {:?}",
         harness.fetches
+    );
+}
+
+#[test]
+fn an_empty_executor_too_small_for_the_payload_terminalizes_the_tile() {
+    // A 1-byte encoded budget is below every fetched thumbnail, even with nothing queued.
+    let mut harness = Harness::with_encoded_budget(1, Some(1));
+    harness.layout();
+    harness.answer_fetches();
+
+    assert_eq!(harness.fetches.len(), 1);
+    assert_eq!(
+        harness.model.tiles.pending(),
+        0,
+        "a permanent pool misfit must not leave the tile waiting for an answer"
+    );
+    assert_eq!(harness.model.tiles.held_count(), 0);
+    assert!(
+        matches!(harness.model.tiles.get(&1).map(|t| &t.state), Some(TileState::Failed)),
+        "the tile takes the deterministic TooLarge path: {:?}",
+        harness.model.tiles.get(&1).map(|t| &t.state)
+    );
+    assert!(
+        harness.model.tiles.next_wake().is_none(),
+        "Failed is terminal with no timer or refetch loop"
     );
 }

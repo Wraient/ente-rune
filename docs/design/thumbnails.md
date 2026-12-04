@@ -36,6 +36,7 @@ Per-tile state (no entry = **Absent** = not requested in this window, nothing el
 | `Requested { gen, token, attempt }` | yes | fetch in flight at the engine, keyed by attempt token |
 | `DecodeHeld { gen, token, attempt, source }` | yes | fetched payload held after pool `Full`, waiting for capacity |
 | `Decoding { gen, token, attempt, source }` | yes | job in the decode pool, keyed by attempt token |
+| `Deferred { attempt }` | no | wanted, but no fetch started while the retained budget has no headroom |
 | `Backoff { attempt, due }` | no | waiting to retry |
 | `Ready` | yes | pixels painted |
 | `Failed` | no | terminal while the tile stays in the window |
@@ -57,7 +58,9 @@ Transitions (`step(model, now, event) -> Vec<Effect>`; `now` is passed in):
   `ThumbReady` arriving while already `Decoding`:
   - `ThumbReady{id,gen,token}`: only `Requested{gen,token}` → `Decoding{gen,token}` + `Decode`.
     A payload over the 4 MiB per-thumbnail cap → `Failed` (the pool's `TooLarge` outcome); one
-    that would exceed the 32 MiB retained budget → `Backoff{attempt+1}` with no decode.
+    that would exceed the 32 MiB retained budget → `Deferred{attempt}`, dropping the bytes
+    without a timer and without spending an attempt (local memory backpressure is not a
+    fetch/decode rejection; the admission gate below keeps it from looping).
     Any other state, or any generation/token mismatch, is ignored.
   - `ThumbFailed{id,gen,token}`: only `Requested{gen,token}` → `Failed`. Anything else is
     ignored — a stale token's failure never touches the replacement attempt.
@@ -65,7 +68,9 @@ Transitions (`step(model, now, event) -> Vec<Effect>`; `now` is passed in):
   - `Decoded{id,gen,token,Err}`: only `Decoding{gen,token}` → `Failed`. Otherwise ignored.
   - `DecodeFull{id,gen,token}`: only `Decoding{gen,token}` → `DecodeHeld{gen,token}`, keeping the
     payload; the bytes already count against the retained budget, so no further cap applies.
-    Any other state, mismatch or duplicate notice is ignored.
+    Any other state, mismatch or duplicate notice is ignored. A `TooLarge` answer from the pool
+    (for example an injected executor whose encoded budget can never fit this job) follows
+    `Decoded Err` to `Failed` instead of holding forever.
   - `DecodeCapacity{slots}`: up to `slots` current `DecodeHeld` tiles in window order →
     `Decoding` + `Decode` (same token); every other state is ignored, and it never touches
     `Requested`/`Backoff`.
@@ -94,9 +99,10 @@ Transitions (`step(model, now, event) -> Vec<Effect>`; `now` is passed in):
   decode answer) counts against `MAX_RETAINED_ENCODED_BYTES`, 32 MiB, the same total the pool
   uses for queued+running bytes. Submitted payloads are shared with the pool through an `Arc`,
   so the two 32 MiB budgets overlap: the union of encoded allocations is at most 64 MiB, with
-  no payload counted twice inside one budget. A `ThumbReady` that would exceed the tile budget
-  drops its payload and defers with `Backoff{attempt+1}` — a counted attempt, so persistent
-  saturation reaches `Failed` after `MAX_ATTEMPTS` instead of refetching forever.
+  no payload counted twice inside one budget. Admission leaves one worst-case payload of
+  headroom (and starts no new Engine fetch while any `DecodeHeld` payload waits for capacity);
+  a fetch started before the headroom closed that still overflows drops to `Deferred`, which
+  waits without a timer and without spending an attempt.
 - `DecodeCapacity{slots}` is a global capacity signal, not an answer: it retries up to `slots`
   current `DecodeHeld` attempts in window order. It carries no token because it only touches
   payloads already admitted under the current generation; after a `Clear` there is nothing held.
@@ -143,16 +149,21 @@ Transitions (`step(model, now, event) -> Vec<Effect>`; `now` is passed in):
   entries (leaving ring `Failed` entries failed) so they retry at attempt 0 without a scroll.
 
 **Admission** — one pass at the end of every `step`: walk the window in priority order (visible
-first) and admit tiles that are Absent, or Backoff with `due ≤ now`, while
-`reserved + cost ≤ budget(activity)` and `#Requested < MAX_PENDING (256)` on `Engine`. Admission
+first) and admit tiles that are Absent, `Deferred`, or Backoff with `due ≤ now`, while
+`reserved + cost ≤ budget(activity)` and `#Requested < MAX_PENDING (256)` on `Engine`. On
+`Source::Engine` the pass starts no new fetch when `retained_encoded + 4 MiB` would exceed
+`MAX_RETAINED_ENCODED_BYTES`, or while any `DecodeHeld` payload waits for decoder capacity; a
+`Deferred` tile is admitted as soon as that gate opens. An initial fetch alone does not reserve
+encoded bytes (the payload size arrives with `ThumbReady`), so a burst can still overflow; that
+overflow is the uncharged `Deferred` above. Due `Backoff` refetches are not gated. Admission
 reserves `cost` and emits one batched `RequestThumbnails` (or `Decode` on `Fixture`); tiles that do
-not fit stay Absent and are admitted as completions free capacity. `DecodeHeld` tiles are never
-admitted by this pass — only a capacity signal retries them. Within the same `Tiles::step`,
+not fit stay unadmitted and are admitted as completions free capacity. `DecodeHeld` tiles are
+never admitted by this pass — only a capacity signal retries them. Within the same `Tiles::step`,
 `ThumbFailed`, `Decoded Err`, overload/reject backoff (`Overloaded`, `RequestFailed`,
 `DecodeRejected`) release their tile's byte reservation without changing the window, so `admit`
-may start waiting work afterward; `DecodeFull` keeps its reservation in `DecodeHeld` unless the
-held-byte cap is reached (then it releases and defers); **admission never evicts** existing
-entries—only a window change or timeline prune drops entries to free space.
+may start waiting work afterward; `DecodeFull` keeps its reservation in `DecodeHeld`; **admission
+never evicts** existing entries—only a window change or timeline prune drops entries to free
+space.
 
 **Timer** — one tracker (`wake_armed`), emitting at most one `WakeAt(min due over Backoff tiles)`
 carrying the deadline; none when no tile is in Backoff.
@@ -166,6 +177,9 @@ while the re-admission's own decode always delivers. Results can never exceed th
 limit. Every completion that delivers no result (cancelled running job, stale generation,
 result-budget drop) and every cancelled queued job frees capacity without an answer; the pool
 counts those in `take_freed` and wakes the window so the gallery can retry a held payload.
+`submit` reports `TooLarge` for a job that can never fit the pool (encoded bytes above the
+per-thumbnail limit or above the pool's whole encoded budget, or a result estimate above the
+result budget), even on an empty queue; that is a permanent per-job rejection, not backpressure.
 
 ## Invariants (property-tested over random event sequences)
 
@@ -178,20 +192,24 @@ counts those in `take_freed` and wakes the window so the gallery can retry a hel
    reload clearing a visible `Failed` entry with `clear_failed: true` to restart at attempt 0
    without leaving the window), a tile uses at most `MAX_ATTEMPTS` overload/reject retries; window
    changes never bump the generation, so retained tiles keep `attempt` unchanged and are never
-   moved to `Failed` by a cancel; pool `Full` backpressure and truncation-deferred overloads also
-   keep `attempt` unchanged. A
+   moved to `Failed` by a cancel; pool `Full` backpressure, retained-budget `Deferred` and
+   truncation-deferred overloads also keep `attempt` unchanged. A job the pool can never fit
+   (its encoded budget is below the payload even when empty) is a real `TooLarge` rejection and
+   reaches `Failed`. A
    re-admission mints a fresh token and supersedes the orphaned attempt at the engine, so the
    orphan's late answer is ignored.
 6. An answer with a stale `gen` (both older-than-current after a cancel and future) changes nothing.
    An answer with a stale attempt token leaves its tile unchanged, but the step still runs
    end-of-step admission, which can request a due `Backoff` tile.
-7. A repeated identical active `Viewport` (with no `Backoff` tile whose `due` time has arrived) emits
-   no Request or Decode.
+7. A repeated identical active `Viewport` (with no `Backoff` tile whose `due` time has arrived
+   and no `Deferred` tile) emits no Request or Decode; a `Deferred` tile legitimately starts its
+   first fetch when the gate is open.
 8. Quiescence: once all answers have arrived and no events come, every visible tile is Ready or
-   Failed, no tile is in Backoff or `DecodeHeld`, and `Wake` emits nothing (idle = zero work, zero
-   frames). A held payload always has a pending pool slot or a queued capacity signal; its retry
-   costs no engine fetch.
+   Failed, no tile is in Backoff, `DecodeHeld` or `Deferred`, and `Wake` emits nothing (idle =
+   zero work, zero frames). A held payload always has a pending pool slot or a queued capacity
+   signal; its retry costs no engine fetch. A `Deferred` tile is promoted on the next admission
+   with headroom; it arms no timer.
 9. `retained_encoded_bytes ≤ MAX_RETAINED_ENCODED_BYTES` (32 MiB), counting every `Decoding`
    and `DecodeHeld` payload until its answer is applied. Retained bytes drop immediately when
    their tile leaves the window, is cleared, or is resized out; `reserved` counts held tiles
-   exactly as `Decoding` tiles.
+   exactly as `Decoding` tiles. `Deferred` reserves nothing.

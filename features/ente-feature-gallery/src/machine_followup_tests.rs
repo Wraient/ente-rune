@@ -87,12 +87,29 @@ fn assert_common_invariants(tiles: &Tiles, oracle: &TestOracle) {
         if let TileState::Requested { attempt, .. }
         | TileState::DecodeHeld { attempt, .. }
         | TileState::Decoding { attempt, .. }
+        | TileState::Deferred { attempt }
         | TileState::Backoff { attempt, .. } = &tile.state
         {
             assert!(*attempt <= MAX_ATTEMPTS, "tile {id} attempt {attempt} > {MAX_ATTEMPTS}");
         }
     }
     assert_eq!(tiles.reserved(), actual_sum, "reserved accounting drifted");
+    let independently_retained: usize = tiles
+        .iter()
+        .map(|(_, tile)| match &tile.state {
+            TileState::Decoding { source, .. } | TileState::DecodeHeld { source, .. } => source.encoded_bytes(),
+            TileState::Requested { .. }
+            | TileState::Deferred { .. }
+            | TileState::Backoff { .. }
+            | TileState::Ready { .. }
+            | TileState::Failed => 0,
+        })
+        .sum();
+    assert_eq!(
+        tiles.retained_encoded_bytes(),
+        independently_retained,
+        "retained encoded accounting drifted from the per-tile sources"
+    );
     let expected_vis_bytes = oracle.expected_visible_bytes();
     assert!(
         tiles.reserved() <= ACTIVE_LIMIT.max(expected_vis_bytes),
@@ -387,6 +404,7 @@ pub(crate) fn drive_and_check(
                 TileState::Requested { attempt, .. }
                 | TileState::DecodeHeld { attempt, .. }
                 | TileState::Decoding { attempt, .. }
+                | TileState::Deferred { attempt }
                 | TileState::Backoff { attempt, .. } => {
                     assert_eq!(
                         attempt, old_attempt,
@@ -407,6 +425,7 @@ pub(crate) fn drive_and_check(
         if let TileState::Requested { attempt, .. }
         | TileState::DecodeHeld { attempt, .. }
         | TileState::Decoding { attempt, .. }
+        | TileState::Deferred { attempt }
         | TileState::Backoff { attempt, .. } = &tile.state
         {
             if let Some(&prev) = oracle.attempts.get(&id) {

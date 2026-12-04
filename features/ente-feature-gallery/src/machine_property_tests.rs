@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use ente_media::DecodeError;
+use ente_media::{DecodeError, MAX_ENCODED_BYTES};
 
 use super::followup_tests::{Rng, TestOracle, drive_and_check, rgba, token_of};
 use super::*;
@@ -35,6 +35,16 @@ fn random_window(
         .filter(|&id| id >= 1)
         .collect();
     (visible, ring, target_px)
+}
+
+/// Mostly tiny payloads; one in eight is a worst-case 4 MiB thumbnail so the 32 MiB retained
+/// budget and its overflow path are exercised across windows and scrolls.
+fn payload(rng: &mut Rng) -> Vec<u8> {
+    if rng.range(8) == 0 {
+        vec![1; MAX_ENCODED_BYTES]
+    } else {
+        vec![1]
+    }
 }
 
 fn run_property_suite(vary_target_px: bool) {
@@ -108,6 +118,7 @@ fn run_property_suite(vary_target_px: bool) {
                         if let Some((v, r, px)) = &last_vp {
                             let was_active = !oracle.after_rest;
                             let backoff_became_due = tiles.next_wake().is_some_and(|d| d <= now);
+                            let has_deferred = tiles.iter().any(|(_, t)| matches!(t.state, TileState::Deferred { .. }));
                             let fx = drive_and_check(
                                 &mut tiles,
                                 now,
@@ -118,7 +129,7 @@ fn run_property_suite(vary_target_px: bool) {
                                 },
                                 &mut oracle,
                             );
-                            if was_active && !backoff_became_due {
+                            if was_active && !backoff_became_due && !has_deferred {
                                 assert!(
                                     !fx.iter().any(|e| matches!(
                                         e,
@@ -179,7 +190,7 @@ fn run_property_suite(vary_target_px: bool) {
                                     id,
                                     generation,
                                     token,
-                                    jpeg: vec![1],
+                                    jpeg: payload(&mut rng),
                                 }
                             };
                             drive_and_check(&mut tiles, now, ev, &mut oracle);
@@ -406,7 +417,7 @@ fn run_property_suite(vary_target_px: bool) {
                                 id,
                                 generation,
                                 token,
-                                jpeg: vec![1],
+                                jpeg: payload(&mut rng),
                             },
                             &mut oracle,
                         );
@@ -451,12 +462,30 @@ fn run_property_suite(vary_target_px: bool) {
                     })
                     .collect();
                 if !held.is_empty() {
+                    // Liveness is assumed here: the machine only retries held payloads on
+                    // capacity signals. `thumb_saturation_tests` pins the real ManualDecodePool
+                    // path (delivered results and `take_freed` capacity).
                     drive_and_check(
                         &mut tiles,
                         now,
                         TileEvent::DecodeCapacity { slots: held.len() },
                         &mut oracle,
                     );
+                    continue;
+                }
+                let deferred: Vec<i64> = tiles
+                    .window
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        tiles
+                            .get(id)
+                            .is_some_and(|t| matches!(t.state, TileState::Deferred { .. }))
+                    })
+                    .collect();
+                if !deferred.is_empty() {
+                    // Admission-only step; the same liveness assumption as the held branch.
+                    drive_and_check(&mut tiles, now, TileEvent::DecodeCapacity { slots: 0 }, &mut oracle);
                     continue;
                 }
                 if let Some(due) = tiles.next_wake() {
@@ -479,6 +508,10 @@ fn run_property_suite(vary_target_px: bool) {
             assert!(
                 !tiles.iter().any(|(_, t)| matches!(t.state, TileState::Backoff { .. })),
                 "backoff tile left at quiescence"
+            );
+            assert!(
+                !tiles.iter().any(|(_, t)| matches!(t.state, TileState::Deferred { .. })),
+                "deferred tile left at quiescence"
             );
             assert!(
                 !tiles

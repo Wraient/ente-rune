@@ -23,7 +23,13 @@ impl Tiles {
                     bytes,
                     source,
                 } if *g == generation && *t == req.token => Some((*attempt, *bytes, source.clone())),
-                _ => None,
+                TileState::Requested { .. }
+                | TileState::DecodeHeld { .. }
+                | TileState::Decoding { .. }
+                | TileState::Deferred { .. }
+                | TileState::Backoff { .. }
+                | TileState::Ready { .. }
+                | TileState::Failed => None,
             };
             let Some((attempt, bytes, source)) = held else {
                 continue;
@@ -62,7 +68,12 @@ impl Tiles {
                     bytes,
                     source,
                 } => Some((*generation, *token, *attempt, *bytes, source.clone())),
-                _ => None,
+                TileState::Requested { .. }
+                | TileState::Decoding { .. }
+                | TileState::Deferred { .. }
+                | TileState::Backoff { .. }
+                | TileState::Ready { .. }
+                | TileState::Failed => None,
             };
             let Some((generation, token, attempt, bytes, source)) = held else {
                 continue;

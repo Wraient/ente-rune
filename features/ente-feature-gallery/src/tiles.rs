@@ -22,6 +22,9 @@ pub const MAX_PENDING: usize = 256;
 #[path = "tiles_hold.rs"]
 mod hold;
 
+#[path = "tiles_reject.rs"]
+mod reject;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     /// `--fixture N`: synthetic items and thumbnails, decoded locally.
@@ -216,7 +219,7 @@ impl Tiles {
                 if generation != self.generation {
                     return fx;
                 }
-                self.thumb_ready(now, id, generation, token, jpeg, &mut fx);
+                self.thumb_ready(id, generation, token, jpeg, &mut fx);
             }
             TileEvent::ThumbFailed { id, generation, token } => {
                 if generation != self.generation {
@@ -379,7 +382,10 @@ impl Tiles {
                         decodes.push(TileToken { id: *id, token });
                     }
                     TileState::DecodeHeld { source, .. } => self.retained_encoded -= source.encoded_bytes(),
-                    TileState::Ready { .. } | TileState::Backoff { .. } | TileState::Failed => {}
+                    TileState::Ready { .. }
+                    | TileState::Deferred { .. }
+                    | TileState::Backoff { .. }
+                    | TileState::Failed => {}
                 }
             }
         }
@@ -426,7 +432,10 @@ impl Tiles {
                         decodes.push(TileToken { id: *id, token: *token });
                     }
                     TileState::DecodeHeld { source, .. } => held_dropped += source.encoded_bytes(),
-                    _ => {}
+                    TileState::Ready { .. }
+                    | TileState::Deferred { .. }
+                    | TileState::Backoff { .. }
+                    | TileState::Failed => {}
                 }
                 return false;
             }
@@ -464,7 +473,7 @@ impl Tiles {
                 }
                 TileState::Ready { .. } => false,
                 TileState::Failed if clear_failed && visible.contains(id) => false,
-                TileState::Backoff { .. } | TileState::Failed => true,
+                TileState::Deferred { .. } | TileState::Backoff { .. } | TileState::Failed => true,
             }
         });
         self.retained_encoded -= held_dropped;
@@ -521,7 +530,7 @@ impl Tiles {
     /// A fetch answer is accepted only for the attempt that is still `Requested`: same
     /// generation *and* same token. A stale token's answer (drop → re-admit, or an
     /// overload-moved tile) changes nothing instead of failing the new attempt.
-    fn thumb_ready(&mut self, now: f64, id: i64, generation: u64, token: u64, jpeg: Vec<u8>, fx: &mut Vec<TileEffect>) {
+    fn thumb_ready(&mut self, id: i64, generation: u64, token: u64, jpeg: Vec<u8>, fx: &mut Vec<TileEffect>) {
         let Some(tile) = self.entries.get_mut(&id) else { return };
         let Some((attempt, bytes)) = (match &tile.state {
             TileState::Requested {
@@ -530,7 +539,13 @@ impl Tiles {
                 attempt,
                 bytes,
             } if *g == generation && *t == token => Some((*attempt, *bytes)),
-            _ => None,
+            TileState::Requested { .. }
+            | TileState::DecodeHeld { .. }
+            | TileState::Decoding { .. }
+            | TileState::Deferred { .. }
+            | TileState::Backoff { .. }
+            | TileState::Ready { .. }
+            | TileState::Failed => None,
         }) else {
             return;
         };
@@ -542,11 +557,12 @@ impl Tiles {
             return;
         }
         if self.retained_encoded + jpeg.len() > MAX_RETAINED_ENCODED_BYTES {
-            // Every retained payload counts against the tile budget, so the stated 64 MiB
-            // ceiling includes `Decoding` payloads awaiting their answer. Overflow refetches
-            // later, which costs engine work: count it so persistent saturation ends at Failed.
+            // The admission gate starts no new fetch without a worst-case payload of headroom,
+            // so this only happens for a fetch admitted before the headroom closed. Memory
+            // backpressure is not a fetch/decode rejection: drop the bytes and wait for the
+            // gate to reopen, without a timer and without spending an attempt.
             self.reserved -= bytes;
-            tile.state = backoff_or_fail(attempt, now);
+            tile.state = TileState::Deferred { attempt };
             return;
         }
         self.retained_encoded += jpeg.len();
@@ -576,7 +592,13 @@ impl Tiles {
                 bytes,
                 ..
             } if *g == generation && *t == token => Some(*bytes),
-            _ => None,
+            TileState::Requested { .. }
+            | TileState::DecodeHeld { .. }
+            | TileState::Decoding { .. }
+            | TileState::Deferred { .. }
+            | TileState::Backoff { .. }
+            | TileState::Ready { .. }
+            | TileState::Failed => None,
         }) else {
             return;
         };
@@ -601,7 +623,13 @@ impl Tiles {
                 source,
                 ..
             } if *g == generation && *t == token => Some((*bytes, source.encoded_bytes())),
-            _ => None,
+            TileState::Requested { .. }
+            | TileState::DecodeHeld { .. }
+            | TileState::Decoding { .. }
+            | TileState::Deferred { .. }
+            | TileState::Backoff { .. }
+            | TileState::Ready { .. }
+            | TileState::Failed => None,
         }) else {
             return;
         };
@@ -621,70 +649,16 @@ impl Tiles {
         }
     }
 
-    fn overloaded(&mut self, generation: u64, requests: &[TileToken], overflowed: bool, watermark: u64, now: f64) {
-        if overflowed {
-            // The notice list was truncated at 256: charge the explicitly named rejections,
-            // and defer every other covered attempt without consuming retry budget. Coverage
-            // is by token: an attempt newer than the notice (`token > watermark`, minted by
-            // a re-admission after the notice) may hold a healthy in-flight fetch and must
-            // not be deferred for someone else's overload — the same rule as pool `Full`.
-            self.reject(generation, requests, true, true, now);
-            for (id, tile) in &mut self.entries {
-                if let TileState::Requested {
-                    generation: g,
-                    token: t,
-                    attempt,
-                    bytes,
-                } = &tile.state
-                    && (*g == generation && *t <= watermark)
-                    && !requests.iter().any(|r| r.id == *id && r.token == *t)
-                {
-                    self.reserved -= bytes;
-                    tile.state = backoff_defer(*attempt, now);
-                }
-            }
-        } else {
-            self.reject(generation, requests, true, true, now);
-        }
-    }
-
-    fn reject(&mut self, generation: u64, requests: &[TileToken], requested: bool, count_attempt: bool, now: f64) {
-        let next_state = |attempt| {
-            if count_attempt {
-                backoff_or_fail(attempt, now)
-            } else {
-                backoff_defer(attempt, now)
-            }
-        };
-        for req in requests {
-            let Some(tile) = self.entries.get_mut(&req.id) else {
-                continue;
-            };
-            let next = match &tile.state {
-                TileState::Requested {
-                    generation: g,
-                    token: t,
-                    attempt,
-                    bytes,
-                } if requested && *g == generation && *t == req.token => Some((*attempt, *bytes, 0)),
-                TileState::Decoding {
-                    generation: g,
-                    token: t,
-                    attempt,
-                    bytes,
-                    source,
-                    ..
-                } if !requested && *g == generation && *t == req.token => {
-                    Some((*attempt, *bytes, source.encoded_bytes()))
-                }
-                _ => None,
-            };
-            if let Some((attempt, bytes, encoded)) = next {
-                self.reserved -= bytes;
-                self.retained_encoded -= encoded;
-                tile.state = next_state(attempt);
-            }
-        }
+    /// True while no new Engine fetch may start: the next worst-case payload would exceed the
+    /// retained budget, or a held payload is waiting for decoder capacity (its no-fetch retry
+    /// must win over new upstream work). Due `Backoff` refetches are not gated; an answer that
+    /// still does not fit becomes an uncharged `Deferred`.
+    fn fetch_gate_closed(&self) -> bool {
+        self.retained_encoded + MAX_ENCODED_BYTES > MAX_RETAINED_ENCODED_BYTES
+            || self
+                .entries
+                .values()
+                .any(|t| matches!(t.state, TileState::DecodeHeld { .. }))
     }
 
     fn admit(&mut self, now: f64, fx: &mut Vec<TileEffect>) {
@@ -699,16 +673,28 @@ impl Tiles {
             .count();
         let mut fetch_ids = Vec::new();
         let mut created = false;
-        // Retained in-flight tiles keep state, generation, token and attempt; only Absent
+        let gate_closed = self.source == Source::Engine && self.fetch_gate_closed();
+        // Retained in-flight tiles keep state, generation, token and attempt; Absent, Deferred
         // and due Backoff tiles are admitted with a fresh token, and tiles that do not fit
-        // stay Absent until completions free capacity (issue #18). `DecodeHeld` payloads are
-        // not re-admitted here: only a capacity signal retries them (issue #17).
+        // stay unadmitted until completions free capacity (issue #18). `DecodeHeld` payloads
+        // are not re-admitted here: only a capacity signal retries them (issue #17).
         for &id in &self.window {
-            let attempt = match self.entries.get(&id).map(|t| &t.state) {
-                None => 0,
-                Some(TileState::Backoff { attempt, due }) if now >= *due => *attempt,
-                _ => continue,
+            let (attempt, gated) = match self.entries.get(&id).map(|t| &t.state) {
+                None => (0, true),
+                Some(TileState::Deferred { attempt }) => (*attempt, true),
+                Some(TileState::Backoff { attempt, due }) if now >= *due => (*attempt, false),
+                Some(
+                    TileState::Requested { .. }
+                    | TileState::DecodeHeld { .. }
+                    | TileState::Decoding { .. }
+                    | TileState::Backoff { .. }
+                    | TileState::Ready { .. }
+                    | TileState::Failed,
+                ) => continue,
             };
+            if gated && gate_closed {
+                continue;
+            }
             if self.reserved + self.cost > budget {
                 continue;
             }

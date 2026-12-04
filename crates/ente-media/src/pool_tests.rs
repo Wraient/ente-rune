@@ -574,3 +574,28 @@ fn a_silent_completion_wakes_the_ui_for_a_held_retry() {
     assert_eq!(wakes.load(Ordering::SeqCst), 1, "a silent completion must wake the UI");
     assert_eq!(shared.take_freed(), 1);
 }
+
+#[test]
+fn a_job_larger_than_the_empty_pool_budget_is_permanently_unfit() {
+    let shared = Shared::new(4, 64, MAX_RESULT_BYTES, Arc::new(|| {}));
+    let big = Job {
+        id: 1,
+        generation: 0,
+        token: 0,
+        target_px: 1,
+        source: JobSource::from(vec![0; 65]),
+    };
+    assert_eq!(
+        shared.submit(big),
+        Err(SubmitError::TooLarge),
+        "an empty pool whose budget is below the job size can never take it"
+    );
+    let fits = Job {
+        id: 2,
+        generation: 0,
+        token: 0,
+        target_px: 1,
+        source: JobSource::from(vec![0; 64]),
+    };
+    assert_eq!(shared.submit(fits), Ok(()), "a job exactly at the budget fits");
+}

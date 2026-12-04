@@ -2,8 +2,10 @@
 //!
 //! A fetched payload is kept in [`TileState::Decoding`] and, if the pool rejects the submit,
 //! in [`TileState::DecodeHeld`] until capacity frees (issue #17). Both states reserve the
-//! tile's decoded-pixel cost; held payloads additionally count toward
-//! [`MAX_RETAINED_ENCODED_BYTES`], the same total the pool uses for queued+running bytes.
+//! tile's decoded-pixel cost; both count toward [`MAX_RETAINED_ENCODED_BYTES`], the same total
+//! the pool uses for queued+running bytes. A payload that arrives when the tile budget has no
+//! room is dropped into [`TileState::Deferred`], which waits without a timer and without
+//! spending an attempt for admission to start a fresh fetch when headroom returns.
 
 use ente_media::{JobSource, MAX_QUEUED_ENCODED_BYTES};
 use rune::Pixels;
@@ -17,8 +19,8 @@ pub const BACKOFF_CAP_SECS: f64 = 2.0;
 /// Encoded payloads retained by tile states (`Decoding` and `DecodeHeld`) are bounded by the
 /// pool's own queued+running total. A submitted payload is shared with the pool through an
 /// `Arc`, so the pool's 32 MiB and this 32 MiB overlap: combined encoded memory is at most
-/// 64 MiB, and no payload is counted twice in the same budget. Exceeding this cap drops the
-/// payload and defers the tile with a counted attempt, so saturation always terminates.
+/// 64 MiB, and no payload is counted twice in the same budget. Admission leaves one worst-case
+/// payload of headroom; a payload that still overflows drops to `Deferred` uncharged.
 pub const MAX_RETAINED_ENCODED_BYTES: usize = MAX_QUEUED_ENCODED_BYTES;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -48,6 +50,15 @@ pub enum TileState {
         /// possible `DecodeFull` costs no second allocation and drops with the tile.
         source: JobSource,
     },
+    /// Wanted in the window but not fetched because the retained budget has no room for a
+    /// worst-case payload (or a held payload is waiting for decoder capacity). No reservation,
+    /// no token and no timer: admission starts the fetch when headroom returns. A payload that
+    /// overflowed the budget is dropped here without spending an attempt — local memory
+    /// backpressure is not a fetch/decode rejection (review-checklist #9), and the admission
+    /// gate prevents a refetch loop.
+    Deferred {
+        attempt: u8,
+    },
     Backoff {
         attempt: u8,
         due: f64,
@@ -65,7 +76,7 @@ impl TileState {
             | TileState::DecodeHeld { bytes, .. }
             | TileState::Decoding { bytes, .. }
             | TileState::Ready { bytes } => *bytes,
-            TileState::Backoff { .. } | TileState::Failed => 0,
+            TileState::Deferred { .. } | TileState::Backoff { .. } | TileState::Failed => 0,
         }
     }
 }

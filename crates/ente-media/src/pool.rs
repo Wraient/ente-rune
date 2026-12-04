@@ -124,7 +124,9 @@ pub enum SubmitError {
     Full,
     /// The job's generation is older than the pool's; it would be dropped anyway.
     Stale,
-    /// Encoded input exceeds the per-thumbnail limit.
+    /// The job can never fit this pool: encoded input exceeds the per-thumbnail limit, or the
+    /// pool's encoded budget is smaller than this job even when empty. Permanent for the job,
+    /// unlike transient `Full`.
     TooLarge,
 }
 
@@ -261,7 +263,9 @@ impl Shared {
         }
         let job_bytes = job.source.encoded_bytes();
         let est_result = result_estimate(job.target_px);
-        if job_bytes > MAX_ENCODED_BYTES || est_result > self.max_result_bytes {
+        if job_bytes > MAX_ENCODED_BYTES || est_result > self.max_result_bytes || job_bytes > self.max_queued_bytes {
+            // The last clause is a permanent per-job misfit: no amount of draining can make
+            // this job fit. Returning `Full` would strand a caller that holds the payload.
             return Err(SubmitError::TooLarge);
         }
         if inner.queue.len() >= self.capacity
