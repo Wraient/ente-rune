@@ -1379,6 +1379,7 @@ dependencies = [
  "ente-feature-auth",
  "ente-feature-gallery",
  "ente-feature-viewer",
+ "ente-media",
  "ente-ui",
  "jiff",
  "rune",

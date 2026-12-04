@@ -1,6 +1,8 @@
 //! Real Rune input/scene probes; synthetic answers only, no service or OS fullscreen.
 use super::*;
-use ente_feature_viewer::{ControlsState, SlotState, ViewerEvent, ViewerState, ZoomState};
+use ente_feature_viewer::{
+    ControlsState, DecodedImage, FullSource, SlotState, ViewerEffect, ViewerEvent, ViewerState, ZoomState,
+};
 use rune::{Env, Key, KeyEvent, MagnifyEvent, TouchPhase, WheelEvent};
 
 fn scene_rt(scene: &str, dark: bool, size: (f32, f32)) -> rune::Runtime<State> {
@@ -67,7 +69,10 @@ fn every_scene_exposes_its_visible_content_in_both_themes() {
                 space::WINDOW
             };
             let rt = scene_rt(scene, dark, size);
-            assert!(rt.find("viewer-surface").is_some(), "{scene}");
+            // photoswipe.css:1204-1206: fullscreen hides the #000 island
+            // surface, showing the #161616 ground; windowed scenes keep it.
+            let fullscreen = matches!(scene, "viewer-fullscreen" | "viewer-auto-hidden");
+            assert_eq!(rt.find("viewer-surface").is_some(), !fullscreen, "{scene}");
             let hidden = matches!(
                 scene,
                 "viewer-controls-hidden" | "viewer-auto-hidden" | "viewer-locked-hidden"
@@ -253,6 +258,57 @@ fn image_click_background_tap_and_pointer_move_have_distinct_behaviour() {
     rt.pointer_move(590.0, 360.0);
     rt.frame(0.0);
     assert!(controls(&rt).is_visible());
+}
+
+#[test]
+fn over_limit_ready_shows_thumbnail_placeholder() {
+    // Contract (issue #63): the lane delivers fittable pixels; if a Ready
+    // image still exceeds the atlas limit, the view shows the thumbnail
+    // placeholder — never a terminal error, never a blank Ready slide.
+    let mut rt = scene_rt("viewer-loading", true, space::WINDOW);
+    let ViewerState::Open(open) = rt.state.viewer.state() else {
+        panic!("viewer closed");
+    };
+    let attempt = match &open.current_slot().expect("current slot").state {
+        SlotState::Fetching { attempt, .. } => *attempt,
+        _ => panic!("no live fetch"),
+    };
+    let fx = rt.state.viewer.dispatch(
+        0.0,
+        ViewerEvent::FetchReady {
+            file_id: 1,
+            attempt,
+            source: FullSource::Synthetic { seed: 1 },
+        },
+    );
+    let decode = fx
+        .iter()
+        .find_map(|e| match e {
+            ViewerEffect::DecodeFull { attempt, .. } => Some(*attempt),
+            _ => None,
+        })
+        .expect("decode issued");
+    rt.state.viewer.dispatch(
+        0.0,
+        ViewerEvent::Decoded {
+            file_id: 1,
+            attempt: decode,
+            result: Ok(DecodedImage {
+                rgba: ente_media::Rgba {
+                    width: 8193,
+                    height: 1,
+                    pixels: vec![0xAA; 8193 * 4],
+                },
+                exif: None,
+            }),
+        },
+    );
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(rt.find("viewer-thumb").is_some(), "placeholder shows");
+    assert!(rt.find("viewer-image").is_none(), "over-limit pixels never paint");
+    assert!(rt.find("viewer-error").is_none(), "never terminal");
+    assert!(rt.find("viewer-retry").is_none(), "no retry offered");
 }
 
 #[test]

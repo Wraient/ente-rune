@@ -156,13 +156,13 @@ pub fn view<S: 'static>(
             .fill(p.shell);
     };
     let (w, h) = (open.viewport.width, open.viewport.height);
-    let inset = if open.controls.is_fullscreen() {
-        0.0
-    } else if w < 450.0 {
-        8.0
-    } else {
-        11.0
-    };
+    let fullscreen = open.controls.is_fullscreen();
+    let narrow = w < 450.0;
+    // photoswipe.css:836-842,849-856: the chrome keeps the 11/8pt island inset
+    // even in fullscreen (no :fullscreen override for the bar); only the #000
+    // island surface hides there (:1204-1206), showing the #161616 ground.
+    let bar_inset = if narrow { 8.0 } else { 11.0 };
+    let edge = if fullscreen { 0.0 } else { bar_inset };
     let mut root = el()
         .key("viewer")
         .role("dialog")
@@ -171,15 +171,24 @@ pub fn view<S: 'static>(
         .w_full()
         .h_full()
         .fill(p.shell)
-        .clip_soft(0.0)
-        .child(
+        .clip_soft(0.0);
+    if !fullscreen {
+        root = root.child(
             el().key("viewer-surface")
-                .absolute(inset, inset)
-                .size((w - 2.0 * inset).max(0.0), (h - 2.0 * inset).max(0.0))
-                .radius(if inset == 0.0 { 0.0 } else { 20.0 })
+                .absolute(edge, edge)
+                .size((w - 2.0 * edge).max(0.0), (h - 2.0 * edge).max(0.0))
+                .radius(20.0)
                 .fill(p.bg),
         );
-    if let Some(rect) = v.image_rect() {
+    }
+    // Contract (issue #63): Ready pixels fit the texture limit — oversize is
+    // the decode lane's job. If one still arrives over-limit (or the per-GPU
+    // limit drops below it), show the thumbnail placeholder, never a terminal
+    // error: the lane, not the viewer, owns refitting. TODO(#63): route a
+    // paint-time placement refusal back for a smaller decode.
+    let limit = rune::image::pixels::max_side();
+    let unpaintable = open.current_image_dims().is_some_and(|(w, h)| w > limit || h > limit);
+    if !unpaintable && let Some(rect) = v.image_rect() {
         if let Some(slot) = open.current_slot()
             && let Some(pixels) = v
                 .painted
@@ -253,13 +262,20 @@ pub fn view<S: 'static>(
         );
     }
     if open.controls.is_visible() {
-        // 82415ed web/packages/gallery/styles/photoswipe.css:852-1060: status island,
-        // top toolbar, 38pt controls, 44pt nav arrows, 12pt radii and 11/8pt inset.
-        let top = if w < 450.0 { 16.0 } else { 28.0 };
+        // 82415ed photoswipe.css:849-856 (bar at inset+1, 60 tall), :925-932
+        // (status island) and :1269-1273 (narrow): content starts past the
+        // bar's 16/8pt inline padding plus the island's own 12pt (28/16 from
+        // the bar edge), 16pt below the bar top; the close button overhangs
+        // its side by 6/3pt. Zoom sorts next to the counter/status group
+        // (uiElementsData order 6), ahead of fullscreen/close.
+        let bar_pad = if narrow { 0.0 } else { 12.0 };
+        let bar_x = bar_inset + bar_pad;
+        let bar_y = bar_inset + 1.0;
+        let (pad_l, pad_r, nudge) = if narrow { (16.0, 8.0, 3.0) } else { (28.0, 16.0, 6.0) };
         let mut bar = row()
             .key("viewer-toolbar")
-            .absolute(inset + 12.0, top)
-            .size((w - 2.0 * (inset + 12.0)).max(0.0), 50.0)
+            .absolute(bar_x + pad_l, bar_y + 16.0)
+            .size(((w - bar_x - pad_r + nudge) - (bar_x + pad_l)).max(0.0), 44.0)
             .items_center()
             .gap(8.0);
         if open.items.len() > 1 {
@@ -297,7 +313,8 @@ pub fn view<S: 'static>(
                 ));
             }
         }
-        bar = bar.child(el().grow(1.0));
+        // Zoom sorts next to the counter/status group (order 6), ahead of the
+        // spacer that pushes fullscreen/close to the trailing edge.
         if open.is_zoomable() {
             bar = bar.child(button(
                 "viewer-zoom",
@@ -312,6 +329,7 @@ pub fn view<S: 'static>(
                 &p,
             ));
         }
+        bar = bar.child(el().grow(1.0));
         bar = bar
             .child(button(
                 "viewer-fullscreen",
@@ -349,7 +367,7 @@ pub fn view<S: 'static>(
                         lens.clone(),
                         &p,
                     )
-                    .absolute(inset + 12.0, h * 0.5 - 22.0)
+                    .absolute(edge + 12.0, h * 0.5 - 22.0)
                     .size(44.0, 44.0)
                     .fill(p.rail_button.alpha(0.3)),
                 );
@@ -364,7 +382,7 @@ pub fn view<S: 'static>(
                         lens.clone(),
                         &p,
                     )
-                    .absolute(w - inset - 56.0, h * 0.5 - 22.0)
+                    .absolute(w - edge - 56.0, h * 0.5 - 22.0)
                     .size(44.0, 44.0)
                     .fill(p.rail_button.alpha(0.3)),
                 );
