@@ -259,10 +259,10 @@ runs first. Degrading viewer work while serving everything else needs the sweep
 moved after resume and split per file class, which changes logout and
 multi-profile guarantees; that is new scope, not a review-round fix.
 
-Size budget: one cohesive capability (engine fetch/decode/wake plus its
-probes); `guardrails.sh` passes with a warning, and splitting by capability
-would leave a half-wired runner without its regression pins. The final number
-is stated in the PR body.
+Size budget 1289 vs 1000 (round 5 final; +1248/−41 counted lines): one cohesive
+capability (engine fetch/decode/wake plus its probes); `guardrails.sh` passes
+with a warning, and splitting by capability would leave a half-wired runner
+without its regression pins. The final number is also stated in the PR body.
 
 One-worker fetch-limit doc (local minor): already at
 `viewer-runner.md:137-143` ("One runner-owned fetch permit ... cannot grow
