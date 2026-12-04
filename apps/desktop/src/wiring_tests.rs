@@ -169,7 +169,7 @@ fn only_the_boot_pacing_states_request_another_poll() {
 fn boot_email_code_password_signs_in_and_shows_the_gallery() {
     once_mock_keyring();
     let dir = tempfile::tempdir().unwrap();
-    let mut api = mock_accounts::MockAccounts::start(PASSWORD).unwrap();
+    let mut api = mock_accounts_tests::MockAccounts::start(PASSWORD).unwrap();
     let mut rt = runtime(config(dir.path(), api.endpoint()));
     sign_in(&mut rt);
 
@@ -202,7 +202,7 @@ fn boot_email_code_password_signs_in_and_shows_the_gallery() {
 fn a_stored_session_boots_straight_to_the_gallery() {
     once_mock_keyring();
     let dir = tempfile::tempdir().unwrap();
-    let mut api = mock_accounts::MockAccounts::start(PASSWORD).unwrap();
+    let mut api = mock_accounts_tests::MockAccounts::start(PASSWORD).unwrap();
     let config = config(dir.path(), api.endpoint());
     let mut first = runtime(config.clone());
     sign_in(&mut first);
@@ -236,7 +236,7 @@ fn a_stored_session_boots_straight_to_the_gallery() {
 fn after_sign_in_and_quiet_sync_the_app_requests_zero_frames() {
     once_mock_keyring();
     let dir = tempfile::tempdir().unwrap();
-    let mut api = mock_accounts::MockAccounts::start(PASSWORD).unwrap();
+    let mut api = mock_accounts_tests::MockAccounts::start(PASSWORD).unwrap();
     let mut rt = runtime(config(dir.path(), api.endpoint()));
     sign_in(&mut rt);
     wait_until(&mut rt, "quiet gallery", |s| {

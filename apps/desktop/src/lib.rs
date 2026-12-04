@@ -22,7 +22,7 @@ mod boot;
 mod boot_tests;
 mod chrome;
 #[cfg(test)]
-mod mock_accounts;
+mod mock_accounts_tests;
 pub mod options;
 mod report;
 mod startup;

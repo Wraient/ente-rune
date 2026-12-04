@@ -839,15 +839,19 @@ and `Disarm` whenever an answer drops an armed cooldown even onto another email-
 `Password` answers fail closed into `Failed(Transient)` except where the flow purpose
 is login (account recovery always rejects; §3.1), and
 `Focus(...)` targets are pinned down (§3.1 intro). Of the headless `crates/ente-sync` changes
-listed in step 1 below, the `SessionStorage` ordering landed separately in merged PR #27; the attempt echo on `Command`/`Event` and the auth-session runner over
-`ente_accounts` pub APIs move to the wiring PR (PR-3), whose shell maps engine events onto this
-machine's attempt-carrying `AuthEvent`s; the machine already consumes them. No `Event`/`Command`
-shapes changed, so `ente-feature-gallery` keeps compiling.
+listed in step 1 below, the `SessionStorage` ordering landed in merged PR #27 and the tagged
+execution/fencing (attempt echo, absolute deadlines, commit fence, owned `LoginFlow` snapshot)
+in #32/#47. The shell now consumes that envelope and maps answers onto this machine's
+attempt-carrying `AuthEvent`s (§2.2); the machine already consumed them. The login wiring slice
+does not change `Event`/`Command` shapes beyond the #32 envelope and the new `EngineHandle`
+split, so `ente-feature-gallery` keeps compiling.
 
-1. **Engine auth & correlation (`crates/ente-sync`, wiring PR — was step PR-1, see §7 status; `SessionStorage` ordering landed in PR #27)**:
+1. **Engine auth & correlation (`crates/ente-sync`, wiring PR — was step PR-1, see §7 status; `SessionStorage` ordering landed in PR #27, the tagged execution/fencing in #32)**:
    - Add `attempt: u64` to auth `Command`s and `attempt: Option<u64>` + typed
      `AuthErrorCode` to `Event::AuthChanged` / `Event::Error` (no trailing `Busy` or
-     `AuthChanged(previous)` on error; single terminal event on save fail).
+     `AuthChanged(previous)` on error; single terminal event on save fail). The tagged
+     `Command::Auth`/`AuthResult` envelope from #32 carries the attempt and absolute
+     deadline; the shell wiring in §2.2 consumes it.
    - Emit `Event::SessionStorage` **after** `Event::AuthChanged(SignedIn)` on login and
      report durable backend from `Vault::load` on resume.
    - Replace `runner.rs` `flow: Option<LoginFlow>` with an auth session runner directly

@@ -610,3 +610,20 @@ fn toggle_names_its_input_through_accessibility() {
         "toggle must control the password input: {tree:?}"
     );
 }
+
+#[test]
+fn leaving_the_password_screen_clears_the_typed_secret() {
+    // `Back` from `Password` emits `ClearSecrets` (`docs/design/auth.md` §3.1); the shell
+    // must execute it, or the typed password would survive on the email screen.
+    let mut rt = headless_scene_rt("auth-password");
+    rt.state.auth.set_password("sentinel-hunter2");
+    let (x, y) = rt.find("auth-change-email").expect("change-email link");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    assert!(matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::Email(_)));
+    assert!(
+        rt.state.auth.password_edit().text.is_empty(),
+        "ClearSecrets must wipe the typed password on Back"
+    );
+}
