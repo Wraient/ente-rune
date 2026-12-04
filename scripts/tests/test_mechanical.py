@@ -347,12 +347,12 @@ else:
         self.git("commit", "-qm", "over budget")
         guard.ROOT = self.root
 
-        keys = ("BASE", "PR_SIZE_BUDGET", "PR_SIZE_STRICT", "PR_SIZE_EXCEPTION")
-        saved = {k: os.environ.get(k) for k in keys}
+        # guard.git() inherits os.environ, so isolate measurement like every other
+        # fixture git call: no ambient GIT_* variables, no system/global config.
+        saved_env = os.environ.copy()
         try:
-            os.environ.update(BASE="base", PR_SIZE_BUDGET="10")
-            for key in ("PR_SIZE_STRICT", "PR_SIZE_EXCEPTION"):
-                os.environ.pop(key, None)
+            os.environ.clear()
+            os.environ.update(self.git_env, BASE="base", PR_SIZE_BUDGET="10")
 
             # Local default: warns, never fails.
             out = io.StringIO()
@@ -387,11 +387,8 @@ else:
                 guard.check_pr_size()
             self.assertEqual(guard.problems, [])
         finally:
-            for key, value in saved.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
+            os.environ.clear()
+            os.environ.update(saved_env)
 
     def test_vendor_patch_failure_preserves_existing_crates(self):
         self.git("init", "-q")
