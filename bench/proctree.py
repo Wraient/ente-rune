@@ -21,8 +21,8 @@ Error = unknown, never zero: an unreadable status/smaps_rollup prints
 NA for that field (a genuine zero prints 0; zombies in state Z/X/x
 hold no memory, so their 0 is genuine), the TOTAL line prints NA for
 any column with an unavailable sample, and the exit status is 2. The
-runner must reject NA samples, not record them as 0.0 MiB. Missing
-processes (raced exits, other users) are skipped. Exit 0 on success.
+runner must reject NA samples, not record them as 0.0 MiB. Confirmed missing
+processes (raced exits) are skipped; other stat errors reject cgroup samples. Exit 0 on success.
 """
 
 import argparse
@@ -30,11 +30,15 @@ import os
 import sys
 
 
-def stat_of(pid: str):
+def stat_of(pid: str, *, strict=False):
     try:
         with open(f"/proc/{pid}/stat", "rb") as f:
             raw = f.read()
+    except FileNotFoundError:
+        return None
     except OSError:
+        if strict:
+            raise
         return None
     try:
         head, tail = raw.rsplit(b")", 1)
@@ -43,6 +47,8 @@ def stat_of(pid: str):
         state = fields[0].decode()
         ppid = int(fields[1])
     except (IndexError, ValueError):
+        if strict:
+            raise ValueError("malformed process stat") from None
         return None
     return state, ppid, comm
 
@@ -67,15 +73,6 @@ def pss_of(pid: str):
     return mem_field(pid, "smaps_rollup", b"Pss:")
 
 
-def cmd_of(pid: str, comm: str) -> str:
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            args = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
-        if args:
-            return " ".join(args)[:160]
-    except OSError:
-        pass
-    return f"[{comm}]"
 
 
 def pids_in_cgroup(path: str):
@@ -132,7 +129,11 @@ def main() -> int:
     n = 0
     complete = True
     for pid in sorted(members, key=int):
-        st = stat_of(pid)
+        try:
+            st = stat_of(pid, strict=bool(args.cgroup))
+        except (OSError, ValueError):
+            complete = False
+            continue
         if st is None:
             continue
         state, _ppid, comm = st
@@ -147,7 +148,7 @@ def main() -> int:
         total_rss += rss or 0
         total_pss += pss or 0
         n += 1
-        print(f"{pid} {fmt(rss)} {fmt(pss)} {cmd_of(pid, comm)}")
+        print(f"{pid} {fmt(rss)} {fmt(pss)} [{comm}]")
     if not complete:
         print("TOTAL NA NA 0")
         return 2

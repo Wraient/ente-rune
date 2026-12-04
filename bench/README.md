@@ -36,7 +36,7 @@ Run `bench/compare.sh --runs 3 --idle 60 --keep` for official Ente Photos
 Desktop v2.0.0 versus `ente-desktop --profile release-quick`. The AppImage
 is reused from `${XDG_CACHE_HOME:-$HOME/.cache}/ente-bench` after size and
 SHA-512 verification; a missing or invalid cache triggers a download from
-the pinned official release. Requires Xvnc, X11 tools, ImageMagick, Python 3,
+the pinned official release. Requires Xvnc, X11 tools, ImageMagick, Python 3.9+, Linux 5.3+ with pidfd support,
 and a working systemd user manager. `build-slot` is used from PATH when
 available; otherwise Cargo runs directly. Each worktree uses its own target.
 
@@ -68,9 +68,11 @@ Xvnc has TCP disabled for X11 and RFB, using only a private Unix socket.
 Apps launch through `env -i` with only HOME, redirected XDG directories,
 DISPLAY, XAUTHORITY, PATH and LANG; XDG_SESSION_TYPE is x11 and the session bus
 address is `disabled:` (no desktop session bus). The manager still uses the
-original bus. Each measure requires ≥5 GiB free disk and ≥6 GiB MemAvailable;
+original bus. Each measure requires ≥5 GiB free disk on the checkout and sample filesystems and ≥6 GiB MemAvailable;
 a failed resource query aborts. Builds use this checkout's explicit manifest.
-Cleanup verifies recorded starttime through a pidfd before signalling helpers.
+Cleanup verifies recorded starttime through a pidfd before signalling helpers,
+allows two seconds for TERM, then two seconds for KILL, and rejects an
+unconfirmed exit without waiting indefinitely. Pidfd support is checked before setup.
 Only `--keep` retains the workdir and prints diagnostic paths.
 Size comparisons are **AppImage (compressed) vs release-quick binary**.
 

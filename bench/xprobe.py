@@ -166,12 +166,15 @@ def _one_shot(x11, disp, root):
                 continue
             if attr.override_redirect:
                 continue
+            errors_before = _error_seen["count"]
             name = ctypes.c_char_p()
             label = ""
             if x11.XFetchName(disp, wid, ctypes.byref(name)) and name.value:
                 label = name.value.decode("utf-8", "replace")
                 x11.XFree(name)
-            found.append(f"{wid} {label}")
+            x11.XSync(disp, 0)
+            if _error_seen["count"] == errors_before:
+                found.append(f"{wid} {label}")
     finally:
         if n.value:
             x11.XFree(kids)
@@ -217,6 +220,8 @@ def main() -> int:
             found = _one_shot(x11, disp, root)
             if found is None:
                 return 2
+            if time.monotonic() >= deadline:
+                return 1
             if found:
                 print(f"{time.time_ns()} {found[0]}" if args.timestamp else found[0])
                 return 0

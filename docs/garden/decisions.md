@@ -232,3 +232,12 @@ cancels are keyed by it, and a stale token's answer is a no-op. Settled alongsid
   answer is unusable under token identity (accepting it reintroduces the stale-paint major),
   while aborting frees the slot for other tiles. The watermark fix above removes the
   spurious-defer churn; genuine omission retries must re-request (no answer will ever come).
+
+- Benchmark scope-stop failure remains terminal (#53 local review, 2026-12-04).
+  Do not retry probes, samples or manager stop requests automatically: the
+  comparison brief requires fail-closed operation with no retries.
+  `cleanup_processes` logs the exact failed unit, returns nonzero, and continues
+  identity-checked helper cleanup. The `scope-stop failure rejects cleanup`
+  fixture proves rejection and helper retirement, not descendant containment.
+  An unacknowledged stop requires operator investigation of the logged unit;
+  neither a failed row nor helper termination proves the scope is gone.

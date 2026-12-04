@@ -60,7 +60,9 @@ redirection is profile separation for cooperating apps, not filesystem
 confinement. Symlink XDG bases or matching profile roots reject the row;
 config, data, state and cache bases are inspected. Apps receive an environment
 allowlist and a disabled session bus. Failed resource queries reject the run;
-every measure requires ≥5 GiB disk and ≥6 GiB MemAvailable.
+every measure requires ≥5 GiB on both the checkout and sample filesystems
+and ≥6 GiB MemAvailable. Endpoint probes finish before screenshots and must
+complete within the tolerance; raw CPU seconds retain microsecond precision.
 
 This leaves out authenticated gallery/library/sync/upload/video/thumbnail
 work, real compositor/GPU presentation, shipping packaging and fat-LTO size.

@@ -146,8 +146,11 @@ def main():
     tmp_a = tempfile.mkdtemp(prefix="bench-tree-a-")
     try:
         info_a = os.path.join(tmp_a, "ready")
+        hook_a = Path(tmp_a, "imported-hook")
+        Path(tmp_a, "sitecustomize.py").write_text(f"from pathlib import Path; Path({str(hook_a)!r}).touch()")
+        env_a = dict(os.environ, PYTHONPATH=tmp_a)
         a = subprocess.Popen(
-            [sys.executable, "-c", TREE_A, info_a], start_new_session=True,
+            [sys.executable, "-I", "-c", TREE_A, info_a], start_new_session=True, env=env_a,
         )
         try:
             check("tree-A ready checkpoint", wait_for(info_a, "ready=yes"),
@@ -160,6 +163,7 @@ def main():
                         got[k] = v
             except OSError:
                 pass
+            check("tree-A child ignores ambient Python imports", not hook_a.exists())
             check("tree-A zombie pid recorded", got.get("zombie", "").isdigit(), repr(got))
             p = run(PROCTREE, str(a.pid))
             check("proctree exit 0 with a zombie present", p.returncode == 0, p.stderr[-300:])
@@ -183,9 +187,12 @@ def main():
         tmp = tempfile.mkdtemp(prefix="bench-tree-")
         info = os.path.join(tmp, "pids")
         unit = f"bench-test-{os.getpid()}.scope"
+        hook_b = Path(tmp, "imported-hook")
+        Path(tmp, "sitecustomize.py").write_text(f"from pathlib import Path; Path({str(hook_b)!r}).touch()")
+        env_b = dict(os.environ, PYTHONPATH=tmp)
         proc = subprocess.Popen(
             ["systemd-run", "--user", "--scope", "--quiet",
-             "--collect", f"--unit={unit}", "--", sys.executable, "-c", TREE_B, info],
+             "--collect", f"--unit={unit}", "--", sys.executable, "-I", "-c", TREE_B, info], env=env_b,
         )
         try:
             pids = {}
@@ -201,6 +208,7 @@ def main():
                 if pids.get("ready") == "yes":
                     break
                 time.sleep(0.2)
+            check("scope child ignores ambient Python imports", not hook_b.exists())
             check("scope tree started", pids.get("ready") == "yes", repr(pids))
             cg = subprocess.run(
                 ["systemctl", "--user", "show", unit, "-p", "ControlGroup", "--value"],
@@ -253,7 +261,7 @@ def main():
     cleanup = Path(REPO, "compare.sh").read_text().split("cleanup_processes() {", 1)[1].split("\non_exit()", 1)[0]
     sleepers = [subprocess.Popen(["sleep", "30"]) for _ in range(3)]
     try:
-        script = f'REPO={str(Path(REPO).parent)!r}\n'
+        script = 'REPO="$1"\n'
         source = Path(REPO, "compare.sh").read_text()
         for name in ("process_identity", "stop_owned"):
             script += name + "() {" + source.split(name + "() {", 1)[1].split("\n}", 1)[0] + "\n}\n"
@@ -262,7 +270,7 @@ def main():
         script += f"SCOPE_UNIT=fixture; SDRUN_PID={sleepers[0].pid}; XPROBE_PID={sleepers[1].pid}; XVNC_PID={sleepers[2].pid}\n"
         script += 'SDRUN_IDENTITY=$(process_identity "$SDRUN_PID"); XPROBE_IDENTITY=$(process_identity "$XPROBE_PID"); XVNC_IDENTITY=$(process_identity "$XVNC_PID")\n'
         script += "cleanup_processes"
-        stopped = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
+        stopped = subprocess.run(["bash", "-c", script, "cleanup-fixture", str(Path(REPO).parent)], capture_output=True, text=True, timeout=10)
         check("scope-stop failure rejects cleanup", stopped.returncode != 0, stopped.stderr)
         for child in sleepers:
             try:
@@ -310,22 +318,24 @@ def main():
             check("modified descendant rejected with unchanged parent", profile.stat().st_mtime_ns == parent_time)
         else:
             check("modified descendant rejected", False)
-        # A readable directory without search permission lets scandir list
-        # children, but their metadata is inaccessible. is_dir() may hide this.
+        # Inject denied nested metadata even under DAC override. Directory
+        # enumeration can succeed while strict child metadata still fails.
         os.utime(state, ns=(boundary - 1, boundary - 1))
         blocked = real / "blocked"
         (blocked / "nested" / "ente").mkdir(parents=True)
         (blocked / "nested" / "ente" / "state.json").write_text("old")
-        blocked.chmod(0o400)
-        try:
+        original_lstat = Path.lstat
+        def denied_nested(path, *args, **kwargs):
+            if path == blocked / "nested":
+                raise PermissionError("fixture denied nested metadata")
+            return original_lstat(path, *args, **kwargs)
+        with patch.object(Path, "lstat", denied_nested):
             try:
                 guard.check(marker, [isolated], [real])
             except PermissionError:
                 check("unsearchable ancestor fails inspection", True)
             else:
                 check("unsearchable ancestor fails inspection", False)
-        finally:
-            blocked.chmod(0o700)
         with patch.object(guard.os, "scandir", side_effect=PermissionError("fixture denied")):
             try:
                 guard.check(marker, [written], [real])

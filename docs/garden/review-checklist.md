@@ -244,3 +244,13 @@ line in the same PR that fixes it: the list only grows from real escapes.
 64. **Probe status precedes its output.** Failed df/ss calls must reject samples;
     check resource floors before each run and verify process identity before
     signalling a saved PID. Use explicit manifests and clean app environments. *(#53)*
+
+65. **Endpoint probes share a deadline.** Take memory/window observations before
+    diagnostics and validate their completion time as well as CPU time. Bound
+    helper retirement and check pidfd prerequisites before any spawn. *(#53 local review)*
+66. **Artifact publication follows verification.** Verify staged downloads before
+    publishing the cache; verify a private launch copy too. Reject zero sample
+    counts, preserve small CPU deltas, and never print process arguments. *(#53 local review)*
+67. **Fixture isolation is transitive.** Isolate child interpreters, inject access
+    failures independently of runner privileges, and pass shell paths as arguments.
+    Exec background launchers explicitly across Bash versions. *(#53 local review)*

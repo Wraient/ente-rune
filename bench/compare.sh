@@ -50,7 +50,11 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+[[ "$RUNS" =~ ^[1-9][0-9]*$ ]] || { echo "--runs requires a positive integer" >&2; exit 2; }
+[[ "$IDLE_S" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v idle="$IDLE_S" 'BEGIN {exit !(idle > 0)}' || { echo "--idle requires positive seconds" >&2; exit 2; }
+
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+python3 -I "$REPO/bench/process_guard.py" check
 APP_URL="https://github.com/ente/photos-desktop/releases/download/v2.0.0/ente-2.0.0-x86_64.AppImage"
 APP_SHA512_B64="232JDuPN6syMDPctKLQBSQiOoFr3IYJEGUNju47awKtEN41eMZikf6/cjkNExwBb+qs2bkKisM9oK2QaKILzVw=="
 APP_SIZE=185427880
@@ -107,18 +111,15 @@ cleanup_processes() {
         SCOPE_UNIT=""
     fi
     if [ -n "$SDRUN_PID" ]; then
-        stop_owned "$SDRUN_PID" "${SDRUN_IDENTITY:-}" || cleanup_rc=1
-        wait "$SDRUN_PID" 2>/dev/null || true
+        if stop_owned "$SDRUN_PID" "${SDRUN_IDENTITY:-}"; then wait "$SDRUN_PID" 2>/dev/null || true; else cleanup_rc=1; fi
         SDRUN_PID=""
     fi
     if [ -n "$XPROBE_PID" ]; then
-        stop_owned "$XPROBE_PID" "${XPROBE_IDENTITY:-}" || cleanup_rc=1
-        wait "$XPROBE_PID" 2>/dev/null || true
+        if stop_owned "$XPROBE_PID" "${XPROBE_IDENTITY:-}"; then wait "$XPROBE_PID" 2>/dev/null || true; else cleanup_rc=1; fi
         XPROBE_PID=""
     fi
     if [ -n "$XVNC_PID" ]; then
-        stop_owned "$XVNC_PID" "${XVNC_IDENTITY:-}" || cleanup_rc=1
-        wait "$XVNC_PID" 2>/dev/null || true
+        if stop_owned "$XVNC_PID" "${XVNC_IDENTITY:-}"; then wait "$XVNC_PID" 2>/dev/null || true; else cleanup_rc=1; fi
         XVNC_PID=""
     fi
     return "$cleanup_rc"
@@ -144,7 +145,7 @@ trap 'exit 143' TERM
 
 # --- provenance ---------------------------------------------------------------
 HEAD_REV=$(git -C "$REPO" rev-parse HEAD)
-DIRTY=$(git -C "$REPO" status --porcelain | head -n 5)
+DIRTY=$(git -C "$REPO" status --porcelain | sed -n '1,5p')
 log "repo HEAD: $HEAD_REV"
 if [ -z "$DIRTY" ]; then log "repo dirty: no"; else log "repo dirty: yes:"; log "$DIRTY"; fi
 
@@ -154,19 +155,22 @@ chmod 700 "$CACHE_DIR"
 echo "$APP_SHA512_B64" | base64 -d > "$WORK/expected.sha512raw"
 EXPECTED=$(od -A n -t x1 "$WORK/expected.sha512raw" | tr -d ' \n')
 verify_appimage() {
-    [ -f "$APPIMAGE" ] || return 1
-    [ "$(stat -c%s "$APPIMAGE")" = "$APP_SIZE" ] || return 1
-    [ "$(sha512sum "$APPIMAGE" | awk '{print $1}')" = "$EXPECTED" ] || return 1
+    [ -f "$1" ] || return 1
+    [ "$(stat -c%s "$1")" = "$APP_SIZE" ] || return 1
+    [ "$(sha512sum "$1" | awk '{print $1}')" = "$EXPECTED" ] || return 1
 }
-if verify_appimage; then
+if verify_appimage "$APPIMAGE"; then
     log "electron: cached $APPIMAGE (size + sha512 re-verified, no download)"
 else
     log "downloading $APP_URL"
-    DL="$CACHE_DIR.dl.$$"
+    DL=$(mktemp "$CACHE_DIR/.download.XXXXXX")
     curl -fL -o "$DL" "$APP_URL"
+    verify_appimage "$DL" || { rm -f "$DL"; echo "downloaded AppImage failed verification" >&2; exit 1; }
     mv "$DL" "$APPIMAGE"
-    verify_appimage || { echo "downloaded AppImage failed verification" >&2; exit 1; }
 fi
+cp "$APPIMAGE" "$WORK/official.AppImage"
+APPIMAGE="$WORK/official.AppImage"
+verify_appimage "$APPIMAGE" || { echo "private AppImage failed verification" >&2; exit 1; }
 chmod +x "$APPIMAGE"
 log "electron: $APP_URL"
 log "electron: size_bytes=$APP_SIZE sha512=$(sha512sum "$APPIMAGE" | awk '{print $1}')"
@@ -181,7 +185,7 @@ log "contention before build:"; contention
 
 disk_available_kib() {
     local output value
-    output=$(df --output=avail -k "$REPO") || { log "disk query failed" >&2; return 1; }
+    output=$(df --output=avail -k "$1") || { log "disk query failed" >&2; return 1; }
     value=$(printf '%s\n' "$output" | awk 'NR == 2 && NF == 1 && $1 ~ /^[0-9]+$/ {print $1}')
     case "$value" in ''|*[!0-9]*) log "invalid disk query" >&2; return 1 ;; esac
     printf '%s\n' "$value"
@@ -189,10 +193,14 @@ disk_available_kib() {
 
 require_resources() {
     local disk mem
-    disk=$(disk_available_kib) || return 1
+    local path
+    for path in "$REPO" "$WORK"; do
+        disk=$(disk_available_kib "$path") || return 1
+        [ "$disk" -ge 5242880 ] || { log "refusing: require at least 5 GiB free disk" >&2; return 1; }
+    done
     mem=$(awk '$1 == "MemAvailable:" && $2 ~ /^[0-9]+$/ {print $2}' /proc/meminfo) || return 1
     case "$mem" in ''|*[!0-9]*) log "invalid MemAvailable" >&2; return 1 ;; esac
-    if [ "$disk" -lt 5242880 ] || [ "$mem" -lt 6291456 ]; then
+    if [ "$mem" -lt 6291456 ]; then
         log "refusing: require at least 5 GiB disk and 6 GiB MemAvailable" >&2
         return 1
     fi
@@ -214,7 +222,7 @@ RQ_BIN="$CARGO_TARGET_DIR/release-quick/ente-desktop"
 log "ente-rune release-quick: $(stat -c%s "$RQ_BIN") bytes sha256=$(sha256sum "$RQ_BIN" | awk '{print $1}')"
 
 RELEASE_BIN=""
-DISK_KIB=$(disk_available_kib)
+DISK_KIB=$(disk_available_kib "$REPO")
 if [ "$DISK_KIB" -ge 10485760 ]; then
     log "disk >= 10 GiB free: also building fat-LTO release (size only)"
     if [ -n "$BUILD_RUN" ]; then
@@ -294,8 +302,8 @@ check_listeners() {
 # A completed scope alone is insufficient: helpers can outlive the main app.
 validate_window_end() {
     python3 -I "$REPO/bench/process_guard.py" alive "$ROOT_PID" "$SDRUN_IDENTITY" || return 1
-    awk -v map="$MAP_S" -v elapsed="$ELAPSED_S" -v idle="$IDLE_S" -v interval="$IDLE_INTERVAL_S" \
-        'BEGIN {exit !(map >= 0 && map < idle && interval > 0 && elapsed >= idle-1 && elapsed <= idle+1)}' || return 1
+    awk -v map="$MAP_S" -v elapsed="$ELAPSED_S" -v cpu_elapsed="$CPU_ELAPSED_S" -v idle="$IDLE_S" -v interval="$IDLE_INTERVAL_S" \
+        'BEGIN {exit !(map >= 0 && map < idle && interval > 0 && elapsed >= idle-1 && elapsed <= idle+1 && cpu_elapsed >= idle-1 && cpu_elapsed <= idle+1)}' || return 1
     [ -n "$WINDOWS" ] || return 1
     printf '%s\n' "$WINDOWS" | awk -v xid="$FIRST_XID" '$1 == xid {found=1} END {exit !found}'
 }
@@ -365,13 +373,15 @@ measure() {
     # loader and desktop overrides; the bus is deliberately disabled.
     # -E NAME= would set an empty value, not unset it. Keep the manager's
     # environment only for systemd-run; supply the app's allowlist via env.
-    on_bus systemd-run --user --scope --quiet --collect --unit="$SCOPE_UNIT" \
+    APP_RUNTIME_DIR="$XDG_RUNTIME_DIR"
+    ( export DBUS_SESSION_BUS_ADDRESS="$ORIG_DBUS" XDG_RUNTIME_DIR="$ORIG_XDGR"
+      exec systemd-run --user --scope --quiet --collect --unit="$SCOPE_UNIT" \
         -- env -i HOME="$HOME" DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" \
         PATH="$PATH" LANG="${LANG:-C.UTF-8}" XDG_SESSION_TYPE=x11 \
         DBUS_SESSION_BUS_ADDRESS=disabled: \
         XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" \
         XDG_STATE_HOME="$XDG_STATE_HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME" \
-        XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" "$@" > "$WORK/app-$label-$run.log" 2>&1 &
+        XDG_RUNTIME_DIR="$APP_RUNTIME_DIR" "$@" > "$WORK/app-$label-$run.log" 2>&1 ) &
     SDRUN_PID=$!
     SDRUN_IDENTITY=$(process_identity "$SDRUN_PID") || return 1
     CGPATH=""
@@ -437,7 +447,6 @@ measure() {
     # leak into cpu_total_s / cpu_idle_s.
     UE=$(cpu_usage_usec "$CGPATH")
     check_uint "cpu-final" "$UE" || return 1
-    import -window root "$WORK/shot-$label-$run.png" 2>/dev/null || true
     if ! on_bus systemctl --user is-active "$SCOPE_UNIT" >/dev/null 2>&1; then
         log "run $run $label: app scope exited during the window — rejecting zero sample"
         cleanup_processes; return 1
@@ -450,8 +459,8 @@ measure() {
     MEMCG_BYTES=$(cat "/sys/fs/cgroup/$CGPATH/memory.current" 2>/dev/null || true)
     check_uint "memory.current" "$MEMCG_BYTES" || return 1
     MEMCG_KIB=$(awk "BEGIN {printf \"%d\", $MEMCG_BYTES / 1024}")
-    CPU_TOTAL_S=$(awk "BEGIN {printf \"%.1f\", $UE / 1000000}")
-    CPU_IDLE_S=$(awk "BEGIN {printf \"%.1f\", ($UE - $UW) / 1000000}")
+    CPU_TOTAL_S=$(awk "BEGIN {printf \"%.6f\", $UE / 1000000}")
+    CPU_IDLE_S=$(awk "BEGIN {printf \"%.6f\", ($UE - $UW) / 1000000}")
     echo "$SNAP" > "$WORK/tree-$label-$run.txt"
     TOTAL=$(echo "$SNAP" | awk '$1 == "TOTAL"')
     RSS_KIB=$(echo "$TOTAL" | awk '{print $2}')
@@ -471,7 +480,11 @@ measure() {
         log "run $run $label: window probe failed — rejecting"
         cleanup_processes; return 1
     fi
+    CPU_ELAPSED_S=$ELAPSED_S
+    OBSERVED_NS=$(date +%s%N)
+    ELAPSED_S=$(awk "BEGIN {printf \"%.9f\", ($OBSERVED_NS - $START_NS) / 1000000000}")
     validate_window_end || { log "invalid end-of-window sample — rejecting"; cleanup_processes; return 1; }
+    import -window root "$WORK/shot-$label-$run.png" 2>/dev/null || true
     # Stop the scope before inspecting profiles, so shutdown writes are covered.
     cleanup_processes
     if ! python3 -I "$REPO/bench/profile_guard.py" --baseline "$WORK/profiles-$label-$run.json" \
