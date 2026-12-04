@@ -141,15 +141,15 @@ new storage, retain the old preview and refine after releasing old allocations.
 
 | Pool | Hard live allocation bound | 1920 × 1080 | 3840 × 2160 |
 |---|---|---|---|
-| Four CPU Fit outputs, including replacements in flight | 4F | 31.65 MiB | 126.56 MiB |
+| Four CPU Fit outputs, including replacements in flight | 4F | 31.65 MiB | 126.57 MiB |
 | Current-detail tiles | D; 1 MiB per tile including halo | 32 MiB | 40 MiB |
 | Single codec/scaler/page workspace | 64 MiB | 64 MiB | 64 MiB |
 | Encoded/decrypt windows | 8 MiB | 8 MiB | 8 MiB |
 | Metadata/colour/orientation workspace | 8 MiB | 8 MiB | 8 MiB |
-| **CPU subtotal** | **4F + D + 80 MiB** | **143.65 MiB** | **246.56 MiB** |
-| GPU Fit + detail textures, including pending retirement | 4F + D | 63.65 MiB | 166.56 MiB |
+| **CPU subtotal** | **4F + D + 80 MiB** | **143.65 MiB** | **246.57 MiB** |
+| GPU Fit + detail textures, including pending retirement | 4F + D | 63.65 MiB | 166.57 MiB |
 
-No extra handoff or upload copy is free: workspace owns it until transferred, or decoding waits
+Table ceilings are rounded upward to 0.01 MiB. No extra handoff or upload copy is free: workspace owns it until transferred, or decoding waits
 for a Fit/detail slot to be released. On resize, old plus new allocations share the new ceiling;
 rebuild incrementally rather than keeping eight Fit frames. Tile count includes halo allocation,
 so payload size shrinks below 512 if a halo would overflow 1 MiB. Gallery's separate 48 MiB active
