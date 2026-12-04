@@ -1,4 +1,3 @@
-use ente_store::File;
 use ente_sync::Operation;
 
 use super::*;
