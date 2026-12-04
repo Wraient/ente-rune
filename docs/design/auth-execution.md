@@ -106,11 +106,11 @@ a second implementation of Ente's login protocol.
 Deferred: tagged logout/tombstone-side reporting and feature logout-attempt changes
 need the next independent PR; legacy `Command::Logout` remains. Recovery and tagged
 logout variants currently return typed `Unsupported` under the same request bound.
-Structured backend error classification belongs to the interactive login slice; that
+Structured backend error classification belongs to the recovery slice; the login wiring
 slice maps `Retryable`/deadline expiry to the retryable `Transient` and `Unsupported` to
 its own terminal kind, and stores no raw message in the UI (`docs/design/auth.md` §2.2,
-§3.4). The boot/resume slice only answers fresh-login effects as terminal `Unsupported`.
-This slice uses redacted retryable errors and does not claim recovery protocol parity.
+§3.4). This slice uses redacted retryable errors and does not claim recovery protocol
+parity.
 
 Browser targets are parsed as absolute HTTP(S) URLs before being exposed. Their
 session-bearing values live in a zeroizing, Debug-redacted `PasskeyUrl` wrapper.

@@ -7,7 +7,7 @@ mod auth_backend;
 mod auth_execution;
 mod auth_worker;
 pub use auth_execution::{
-    AuthCommand, AuthOutcome, AuthRefusal, AuthTicket, Clock, MAX_AUTH_PAYLOAD_BYTES, TokioClock,
+    AuthCommand, AuthFailureKind, AuthOutcome, AuthRefusal, AuthTicket, Clock, MAX_AUTH_PAYLOAD_BYTES, TokioClock,
 };
 mod engine;
 mod media;

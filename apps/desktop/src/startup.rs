@@ -32,6 +32,17 @@ pub fn app(options: &Options) -> App<State> {
     build(options, source, engine_config, None)
 }
 
+/// A test profile without a wake signal (interactive login e2e).
+#[cfg(test)]
+pub(crate) fn app_with_engine(options: &Options, config: ente_sync::Config) -> App<State> {
+    build(
+        options,
+        StartupSource::Engine(local_calendar()),
+        EngineConfig::Fixed(config),
+        None,
+    )
+}
+
 /// A test profile plus a notification sink wrapped around Rune's waker, so a test can block
 /// until the engine's first event is queued instead of polling real threads.
 #[cfg(test)]

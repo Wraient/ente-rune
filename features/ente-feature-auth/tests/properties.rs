@@ -10,6 +10,13 @@
 mod property;
 use property::*;
 
+fn fixture_passkey(url: &str) -> ente_sync::auth::PasskeyUrl {
+    match ente_sync::auth::PasskeyUrl::parse(url.into()) {
+        Some(url) => url,
+        None => panic!("fixture passkey url"),
+    }
+}
+
 use ente_feature_auth::{
     Attempt, AuthEffect, AuthEvent, AuthState, EngineAuthState, FlowPurpose, FormSnapshot, IdleResend, PasskeyPhase,
     ResendPhase, SecondFactorMethods, SecondFactorOptions, SignedInSession, step,
@@ -25,7 +32,7 @@ fn drive_to_checking_queued() -> (AuthState, Vec<Attempt>, Option<Attempt>) {
             email: "user@example.com".into(),
             purpose: FlowPurpose::Login,
             factors: SecondFactorMethods::Both {
-                passkey_url: "https://accounts.ente.io/passkeys/verify?s=b".into(),
+                passkey_url: fixture_passkey("https://accounts.ente.io/passkeys/verify?s=b"),
             },
         },
         phase: PasskeyPhase::Waiting,
@@ -227,7 +234,7 @@ fn deep_link_arrival_must_queue_on_the_live_poll() {
         email: "user@example.com".into(),
         purpose: FlowPurpose::Login,
         factors: SecondFactorMethods::Both {
-            passkey_url: "https://accounts.ente.io/passkeys/verify?s=b".into(),
+            passkey_url: fixture_passkey("https://accounts.ente.io/passkeys/verify?s=b"),
         },
     };
     let pre = AuthState::PasskeyWaiting {
@@ -322,7 +329,7 @@ fn oracle_rejects_old_browser_url_for_new_challenge() {
         email: "user@example.com".into(),
         purpose: FlowPurpose::Login,
         factors: SecondFactorMethods::PasskeyOnly {
-            url: "https://accounts.ente.io/passkeys/verify?s=new".into(),
+            url: fixture_passkey("https://accounts.ente.io/passkeys/verify?s=new"),
         },
     };
     check_invariants(
@@ -338,7 +345,7 @@ fn oracle_rejects_old_browser_url_for_new_challenge() {
         &[
             AuthEffect::ClearSecrets,
             AuthEffect::OpenBrowser {
-                url: "https://accounts.ente.io/passkeys/verify?s=b".into(),
+                url: fixture_passkey("https://accounts.ente.io/passkeys/verify?s=b"),
             },
             AuthEffect::Redraw,
         ],
@@ -504,7 +511,7 @@ fn delayed_poll_reply_is_generated_after_the_poll_has_ended() {
             email: "user@example.com".into(),
             purpose: FlowPurpose::Login,
             factors: SecondFactorMethods::PasskeyOnly {
-                url: "https://accounts.ente.io/passkeys/verify?s=done".into(),
+                url: fixture_passkey("https://accounts.ente.io/passkeys/verify?s=done"),
             },
         },
         phase: PasskeyPhase::Stalled,
@@ -659,7 +666,7 @@ fn matching_new_passkey_challenge_ends_old_poll_before_opening_browser() {
         email: "user@example.com".into(),
         purpose: FlowPurpose::Login,
         factors: SecondFactorMethods::PasskeyOnly {
-            url: "https://accounts.ente.io/passkeys/verify?s=fresh".into(),
+            url: fixture_passkey("https://accounts.ente.io/passkeys/verify?s=fresh"),
         },
     };
     let event = AuthEvent::EngineAuthChanged {
@@ -682,7 +689,7 @@ fn matching_new_passkey_challenge_ends_old_poll_before_opening_browser() {
             AuthEffect::RetirePasskeyPoll { attempt },
             AuthEffect::ClearSecrets,
             AuthEffect::OpenBrowser {
-                url: "https://accounts.ente.io/passkeys/verify?s=fresh".into()
+                url: fixture_passkey("https://accounts.ente.io/passkeys/verify?s=fresh")
             },
             AuthEffect::Redraw
         ]
@@ -704,7 +711,7 @@ fn oracle_rejects_new_browser_challenge_while_old_poll_remains_live() {
         email: "user@example.com".into(),
         purpose: FlowPurpose::Login,
         factors: SecondFactorMethods::PasskeyOnly {
-            url: "https://accounts.ente.io/passkeys/verify?s=fresh".into(),
+            url: fixture_passkey("https://accounts.ente.io/passkeys/verify?s=fresh"),
         },
     };
     check_invariants(
@@ -717,7 +724,7 @@ fn oracle_rejects_new_browser_challenge_while_old_poll_remains_live() {
         &[
             AuthEffect::ClearSecrets,
             AuthEffect::OpenBrowser {
-                url: "https://accounts.ente.io/passkeys/verify?s=fresh".into(),
+                url: fixture_passkey("https://accounts.ente.io/passkeys/verify?s=fresh"),
             },
             AuthEffect::Redraw,
         ],

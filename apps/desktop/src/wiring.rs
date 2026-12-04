@@ -1,10 +1,11 @@
-//! App frame pump for the boot/resume slice: boot answers, engine lifecycle answers and
-//! gallery work. Interactive auth effects arrive in the next slice.
+//! App frame pump: boot answers, engine answers, the one-shot resend timer, queued auth
+//! requests and gallery work (`docs/design/auth.md` §2, §3).
 //!
 //! Everything here is nonblocking: the engine and its start run on their own threads and
 //! wake the window. One engine event stream feeds both machines, so auth and gallery see
 //! the same order.
 
+use ente_feature_auth::effects::dispatch_and_run;
 use ente_feature_auth::{AuthError, AuthErrorKind, AuthEvent, EngineAuthState};
 use ente_feature_gallery::machine::GalleryEvent;
 use ente_sync::{Event as EngineEvent, Operation};
@@ -12,7 +13,7 @@ use rune::Tx;
 
 use crate::boot::{self, BootEvent, BootState};
 use crate::{State, refresh_calendar};
-use ente_feature_auth::screen::run_effects;
+use ente_feature_auth::link::{self as auth_link, TimerEvent};
 
 /// `AppSpec::poll` entry point.
 pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
@@ -41,9 +42,15 @@ pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if let Some(engine) = s.engine() {
         for event in engine.drain_events() {
-            changed |= engine_event(s, event, tx);
+            changed |= engine_event(s, event, now, tx);
         }
     }
+    if let Some(event) = auth_link::timer_step(&mut s.resend, TimerEvent::Poll, now) {
+        dispatch_and_run(&mut s.auth, vec![event], tx);
+        changed = true;
+    }
+    changed |= drain_auth_requests(s, now, tx);
+    flush_retires(s);
     changed |= s.gallery.poll(now, tx);
     changed |= refresh_calendar(
         s,
@@ -57,6 +64,9 @@ pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if matches!(&s.boot, BootState::Starting) {
         tx.wake_after(std::time::Duration::from_millis(1));
     }
+    if let Some(due) = auth_link::timer_due(&s.resend) {
+        tx.wake_after(std::time::Duration::from_secs_f64((due - now).max(0.0)));
+    }
     changed
 }
 
@@ -69,13 +79,11 @@ fn run_boot(s: &mut State, event: BootEvent, tx: &mut Tx) -> bool {
         match effect {
             boot::BootEffect::StartEngine { previous } => {
                 let Some(waker) = s.waker.clone() else {
-                    // Never leave `Launching` without a worker; settle the boot visibly.
                     log::warn!("engine launch requested before setup");
-                    let _ = boot::step(&mut s.boot, BootEvent::StartFailed("no window waker".into()));
-                    boot_fatal(s, tx);
-                    changed = true;
                     continue;
                 };
+                // A replacement generation owns no work from the old one.
+                s.retires.clear();
                 s.engine_boot.start(s.engine_config.clone(), waker, previous);
             }
             boot::BootEffect::LinkGallery(handle) => {
@@ -92,57 +100,17 @@ fn run_boot(s: &mut State, event: BootEvent, tx: &mut Tx) -> bool {
 
 /// The engine never opened: the auth machine shows its terminal boot screen.
 fn boot_fatal(s: &mut State, tx: &mut Tx) {
-    let pending = s.auth.dispatch_all(vec![AuthEvent::EngineError {
-        attempt: None,
-        error: AuthError::new(AuthErrorKind::EngineFatal),
-    }]);
-    run_effects(&mut s.auth, pending, tx);
-}
-
-/// Engine lifecycle answers for the feature machine. Interactive `AuthResult` answers are
-/// next slice; a stray one is still terminal so no attempt waits forever.
-fn lifecycle_answers(event: &EngineEvent) -> Vec<AuthEvent> {
-    match event {
-        EngineEvent::AuthChanged(state) => match state {
-            ente_sync::auth::AuthState::SignedOut => vec![untagged(EngineAuthState::SignedOut)],
-            ente_sync::auth::AuthState::SignedIn { user_id, resumed } => vec![untagged(EngineAuthState::SignedIn {
-                user_id: *user_id,
-                resumed: *resumed,
-            })],
-            ente_sync::auth::AuthState::SignOutFailed => vec![untagged(EngineAuthState::SignOutFailed)],
-            ente_sync::auth::AuthState::Busy
-            | ente_sync::auth::AuthState::EmailCode
-            | ente_sync::auth::AuthState::Password
-            | ente_sync::auth::AuthState::SecondFactor { .. } => Vec::new(),
-        },
-        EngineEvent::SessionStorage(storage) => vec![AuthEvent::SessionStorage(*storage)],
-        EngineEvent::Error { operation, message } => match operation {
-            Operation::Engine => vec![AuthEvent::EngineError {
-                attempt: None,
-                error: AuthError::new(AuthErrorKind::EngineFatal),
-            }],
-            Operation::Resume | Operation::ResumeReplica => {
-                log::warn!("resume failed: {message}");
-                vec![AuthEvent::EngineError {
-                    attempt: None,
-                    error: AuthError::new(AuthErrorKind::Transient),
-                }]
-            }
-            _ => Vec::new(),
-        },
-        EngineEvent::AuthResult { ticket, .. } => vec![AuthEvent::EngineError {
-            attempt: Some(ticket.attempt),
-            error: AuthError::new(AuthErrorKind::Unsupported),
+    dispatch_and_run(
+        &mut s.auth,
+        vec![AuthEvent::EngineError {
+            attempt: None,
+            error: AuthError::new(AuthErrorKind::EngineFatal),
         }],
-        _ => Vec::new(),
-    }
+        tx,
+    );
 }
 
-fn untagged(state: EngineAuthState) -> AuthEvent {
-    AuthEvent::EngineAuthChanged { attempt: None, state }
-}
-
-fn engine_event(s: &mut State, event: EngineEvent, tx: &mut Tx) -> bool {
+fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     let boot_event = match &event {
         EngineEvent::AuthChanged(_) => Some(BootEvent::Resumed),
@@ -155,14 +123,100 @@ fn engine_event(s: &mut State, event: EngineEvent, tx: &mut Tx) -> bool {
     if let Some(event) = boot_event {
         changed |= run_boot(s, event, tx);
     }
-    let answers = lifecycle_answers(&event);
+    let answers = auth_link::events(&s.auth, &event);
     if !answers.is_empty() {
-        let pending = s.auth.dispatch_all(answers);
-        run_effects(&mut s.auth, pending, tx);
+        dispatch_and_run(&mut s.auth, answers, tx);
         changed = true;
     }
     // The gallery consumes the same stream (timeline, sync, thumbnails); it ignores auth
     // answers. One pump keeps ordering identical for both machines.
     changed |= s.gallery.handle(GalleryEvent::Engine(event), Some(tx));
+    changed |= drain_auth_requests(s, now, tx);
+    flush_retires(s);
     changed
+}
+
+/// Send every request the view queued. A request the engine refuses becomes the attempt's
+/// terminal error, so `Busy`/resend `Sending` never waits forever.
+fn drain_auth_requests(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    loop {
+        let requests = s.auth.take_requests();
+        if requests.is_empty() {
+            return changed;
+        }
+        changed = true;
+        for request in requests {
+            match request {
+                ente_feature_auth::AuthRequest::OpenBrowser { url } => {
+                    // reason: the app shell is the platform boundary for external links.
+                    #[expect(clippy::disallowed_methods)]
+                    let _ = tx.open_url(&url);
+                }
+                ente_feature_auth::AuthRequest::ArmResendCooldown { timer, secs } => {
+                    let _ = auth_link::timer_step(&mut s.resend, TimerEvent::Arm { timer, secs }, now);
+                }
+                ente_feature_auth::AuthRequest::DisarmResendCooldown => {
+                    let _ = auth_link::timer_step(&mut s.resend, TimerEvent::Disarm, now);
+                }
+                ente_feature_auth::AuthRequest::Retire { attempt } => {
+                    match s.engine() {
+                        Some(engine) if auth_link::retire(engine, attempt) => {}
+                        Some(_) => retain_retire(s, attempt),
+                        // No engine: the attempt cannot exist in fixture mode; drop it.
+                        None => {}
+                    }
+                }
+                ente_feature_auth::AuthRequest::RestartEngine => {
+                    changed |= run_boot(s, BootEvent::Restart, tx);
+                }
+                request => {
+                    let answers = match s.engine() {
+                        Some(engine) => auth_link::send(engine, request),
+                        None => no_engine_answer(&request),
+                    };
+                    if !answers.is_empty() {
+                        dispatch_and_run(&mut s.auth, answers, tx);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Keep an unadmitted retirement, once per attempt; the passkey machine owns at most one.
+fn retain_retire(s: &mut State, attempt: ente_feature_auth::Attempt) {
+    if !s.retires.contains(&attempt) {
+        s.retires.push(attempt);
+    }
+}
+
+/// Retry retained retirements until the engine admits them. A restart drops the old
+/// generation's fences: the new engine owns no work for those attempts.
+fn flush_retires(s: &mut State) {
+    if let Some(engine) = s.engine().cloned() {
+        auth_link::retry_retires(&mut s.retires, |attempt| auth_link::retire(&engine, attempt));
+    }
+}
+
+/// Scenes and headless runs have no engine: a submitted attempt still gets one terminal
+/// answer instead of staying Busy.
+fn no_engine_answer(request: &ente_feature_auth::AuthRequest) -> Vec<AuthEvent> {
+    use ente_feature_auth::AuthRequest;
+    match request {
+        AuthRequest::Auth { attempt, .. } => vec![AuthEvent::EngineError {
+            attempt: Some(*attempt),
+            error: AuthError::new(AuthErrorKind::Transient),
+        }],
+        AuthRequest::Logout => vec![AuthEvent::EngineAuthChanged {
+            attempt: None,
+            state: EngineAuthState::SignOutFailed,
+        }],
+        // An absent engine has nothing to retire or restart in fixture mode.
+        AuthRequest::Retire { .. }
+        | AuthRequest::OpenBrowser { .. }
+        | AuthRequest::ArmResendCooldown { .. }
+        | AuthRequest::DisarmResendCooldown
+        | AuthRequest::RestartEngine => Vec::new(),
+    }
 }

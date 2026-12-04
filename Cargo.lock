@@ -1376,6 +1376,7 @@ dependencies = [
 name = "ente-desktop"
 version = "0.1.0"
 dependencies = [
+ "ente-accounts",
  "ente-core",
  "ente-feature-auth",
  "ente-feature-gallery",
@@ -1387,6 +1388,7 @@ dependencies = [
  "rune",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -1405,7 +1407,9 @@ version = "0.1.0"
 dependencies = [
  "ente-sync",
  "ente-ui",
+ "log",
  "rune",
+ "tokio",
  "zeroize",
 ]
 

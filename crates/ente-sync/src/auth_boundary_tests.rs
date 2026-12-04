@@ -239,7 +239,7 @@ async fn supervisor_panic_answers_current_request_and_postcommit_panic_keeps_suc
     assert!(matches!(
         drain(&runner).as_slice(),
         [Event::AuthResult {
-            outcome: AuthOutcome::Retryable { .. },
+            outcome: AuthOutcome::Failed { .. },
             ..
         }]
     ));
@@ -418,7 +418,7 @@ fn blocking_queue_expiry_never_starts_resend_side_effect() -> Result<()> {
             .await
             .expect("blocker thread released after the gate opened")?;
         assert!(!observed.load(Ordering::SeqCst));
-        assert!(matches!(done.fence.take().await,Some(Answer::Outcome(AuthOutcome::Retryable{message})) if message=="auth request timed out"));
+        assert!(matches!(done.fence.take().await,Some(Answer::Outcome(AuthOutcome::Failed{message, ..})) if message=="auth request timed out"));
         Ok(())
     })
 }

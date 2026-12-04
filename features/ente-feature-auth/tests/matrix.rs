@@ -10,6 +10,13 @@ use ente_feature_auth::{
     TwoFactorKind, step,
 };
 
+fn fixture_passkey(url: &str) -> ente_sync::auth::PasskeyUrl {
+    match ente_sync::auth::PasskeyUrl::parse(url.into()) {
+        Some(url) => url,
+        None => panic!("fixture passkey url"),
+    }
+}
+
 fn opts(factors: SecondFactorMethods) -> SecondFactorOptions {
     SecondFactorOptions {
         email: "user@example.com".into(),
@@ -23,10 +30,10 @@ fn states() -> Vec<AuthState> {
     let email_snap = FormSnapshot::Email(email.clone());
     let totp = opts(SecondFactorMethods::TotpOnly);
     let passkey = opts(SecondFactorMethods::PasskeyOnly {
-        url: "https://accounts.ente.io/passkeys/verify?s=y".into(),
+        url: fixture_passkey("https://accounts.ente.io/passkeys/verify?s=y"),
     });
     let both = opts(SecondFactorMethods::Both {
-        passkey_url: "https://accounts.ente.io/passkeys/verify?s=x".into(),
+        passkey_url: fixture_passkey("https://accounts.ente.io/passkeys/verify?s=x"),
     });
     let session = SignedInSession {
         user_id: 7,

@@ -59,7 +59,7 @@ pub enum BootState {
 }
 
 pub enum BootEvent {
-    /// Rune reported a presented frame; only `Starting` uses it.
+    /// Rune reported a presented frame (`Tx::read_presented`); only `Starting` uses it.
     FrameDrawn,
     /// The boot worker successfully opened the engine.
     Started(Engine),
@@ -69,6 +69,8 @@ pub enum BootEvent {
     Resumed,
     /// `Event::Error { operation: Engine }`: the worker exited fatally.
     WorkerLost,
+    /// The auth machine asked for a fresh engine after `BootFailed`.
+    Restart,
 }
 
 pub enum BootEffect {
@@ -82,7 +84,7 @@ pub enum BootEffect {
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub fn step(state: &mut BootState, event: BootEvent) -> Vec<BootEffect> {
     use BootEffect::{LinkGallery, StartEngine};
-    use BootEvent::{FrameDrawn, Resumed, StartFailed, Started, WorkerLost};
+    use BootEvent::{FrameDrawn, Restart, Resumed, StartFailed, Started, WorkerLost};
     use BootState::{Failed, Fixture, Launching, Ready, Resuming, Starting, Unavailable};
     // Engine is not `Default`; the placeholder is unobservable because every arm writes a
     // real next state before `step` returns.
@@ -95,7 +97,7 @@ pub fn step(state: &mut BootState, event: BootEvent) -> Vec<BootEffect> {
                 drop(engine);
                 (Starting, vec![])
             }
-            StartFailed(_) | Resumed | WorkerLost => (Starting, vec![]),
+            StartFailed(_) | Resumed | WorkerLost | Restart => (Starting, vec![]),
         },
         Launching => match event {
             Started(engine) => {
@@ -106,7 +108,7 @@ pub fn step(state: &mut BootState, event: BootEvent) -> Vec<BootEffect> {
                 log::warn!("engine start failed: {message}");
                 (Unavailable, vec![])
             }
-            FrameDrawn | Resumed | WorkerLost => (Launching, vec![]),
+            FrameDrawn | Resumed | WorkerLost | Restart => (Launching, vec![]),
         },
         Resuming(engine) => match event {
             Resumed => (Ready(engine), vec![]),
@@ -115,7 +117,7 @@ pub fn step(state: &mut BootState, event: BootEvent) -> Vec<BootEffect> {
                 drop(stray);
                 (Resuming(engine), vec![])
             }
-            FrameDrawn | StartFailed(_) => (Resuming(engine), vec![]),
+            FrameDrawn | StartFailed(_) | Restart => (Resuming(engine), vec![]),
         },
         Ready(engine) => match event {
             WorkerLost => (Failed(engine), vec![]),
@@ -123,9 +125,10 @@ pub fn step(state: &mut BootState, event: BootEvent) -> Vec<BootEffect> {
                 drop(stray);
                 (Ready(engine), vec![])
             }
-            FrameDrawn | StartFailed(_) | Resumed => (Ready(engine), vec![]),
+            FrameDrawn | StartFailed(_) | Resumed | Restart => (Ready(engine), vec![]),
         },
         Failed(engine) => match event {
+            Restart => (Launching, vec![StartEngine { previous: Some(engine) }]),
             Started(stray) => {
                 drop(stray);
                 (Failed(engine), vec![])
@@ -133,6 +136,7 @@ pub fn step(state: &mut BootState, event: BootEvent) -> Vec<BootEffect> {
             FrameDrawn | StartFailed(_) | Resumed | WorkerLost => (Failed(engine), vec![]),
         },
         Unavailable => match event {
+            Restart => (Launching, vec![StartEngine { previous: None }]),
             Started(stray) => {
                 drop(stray);
                 (Unavailable, vec![])
@@ -144,7 +148,7 @@ pub fn step(state: &mut BootState, event: BootEvent) -> Vec<BootEffect> {
                 drop(stray);
                 (Fixture, vec![])
             }
-            FrameDrawn | StartFailed(_) | Resumed | WorkerLost => (Fixture, vec![]),
+            FrameDrawn | StartFailed(_) | Resumed | WorkerLost | Restart => (Fixture, vec![]),
         },
     };
     *state = next;

@@ -54,6 +54,22 @@ pub enum AuthRefusal {
     Superseded,
 }
 
+/// Typed, display-safe backend failure classes (B note 2). The feature maps these to its
+/// own `AuthErrorKind`; raw backend text stays in `message` for logs only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthFailureKind {
+    IncorrectPassword,
+    IncorrectEmailCode,
+    EmailCodeExpired,
+    EmailRateLimited,
+    IncorrectTotp,
+    SessionExpired,
+    NotRegistered,
+    SignupIncomplete,
+    Network,
+    Other,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum AuthOutcome {
     Refused(AuthRefusal),
@@ -62,7 +78,7 @@ pub enum AuthOutcome {
     ResendSent,
     PasskeyPending,
     PasskeyPollExpired,
-    Retryable { message: String },
+    Failed { kind: AuthFailureKind, message: String },
     Unsupported,
 }
 
@@ -136,7 +152,8 @@ fn step(state: &mut ExecutionState, event: ExecutionEvent, poll: bool) -> Vec<Ex
         (Running, Complete(answer)) => (Finished(answer), vec![]),
         (Committing, Commit(answer)) => (Committed(answer), vec![Settled]),
         (Running | Committing, Fail) => (
-            Finished(Answer::Outcome(AuthOutcome::Retryable {
+            Finished(Answer::Outcome(AuthOutcome::Failed {
+                kind: AuthFailureKind::Other,
                 message: "auth worker failed".into(),
             })),
             vec![Settled],
@@ -145,7 +162,8 @@ fn step(state: &mut ExecutionState, event: ExecutionEvent, poll: bool) -> Vec<Ex
             let outcome = if poll {
                 AuthOutcome::PasskeyPollExpired
             } else {
-                AuthOutcome::Retryable {
+                AuthOutcome::Failed {
+                    kind: AuthFailureKind::Other,
                     message: "auth request timed out".into(),
                 }
             };

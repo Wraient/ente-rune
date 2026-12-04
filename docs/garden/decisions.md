@@ -5,34 +5,58 @@ evidence on a PR; don't re-raise it as a finding. To challenge one, show new evi
 finding that repeats an entry here is answered with a link to it. Authors add an entry whenever they
 rebut a finding with evidence, so the next push doesn't get the same finding again.
 
-## Boot/resume wiring (S3 slice A, part of #28)
+## Login wiring slice 1 (S3 PR-3, part of #28)
 
-- **A presented frame, not a poll, launches the engine.** A Sol review caught that
-  `Tx::request_poll` can run a same-frame follow-up poll before Rune paints anything.
-  `BootState::Starting` now waits for `Tx::read_presented("auth-splash")` to report the
-  splash in the last presented frame; only then does the next poll emit `FrameDrawn`.
-  The runtime test drives Rune's real headless runtime and asserts the first poll leaves
-  `Starting`; launching on the first poll fails it. `on_frame_presented` is desktop-only,
-  so the presented-frame read is the boundary every runtime has at the pinned rev.
-- **Boot owns only engine lifetime.** `SignedOut`/`SignedIn` stay in the auth machine;
-  the root tree is derived from `AuthState::SignedIn`. A second signed-in flag in the
-  shell would be the duplicate-state bug the design forbids.
-- **One engine, split handle.** `Engine` keeps the worker/profile lock;
-  `EngineHandle` is the cloneable command/event side. The shell owns the engine so boot
-  can precede the gallery; the gallery no longer creates a profile in `setup`, so
-  scene/headless/`--fixture` runs never touch one.
-- **Interactive login is slice B.** Slice A sends no auth commands. Every `Send*` effect
-  is answered immediately as the terminal, non-retryable `Unsupported`, so a fresh-login
-  submit never stays `Busy`/`Sending`; a test pins this. Slice B adds the zeroizing
-  outbox, real `Command::Auth`/`AuthResult` mapping, typed errors, the resend timer and
-  the end-to-end login. The B findings are kept on `wip/pr54-full`.
-- **Fixture-mode submissions terminate the same way.** A scene/headless app has no
-  engine; the immediate `Unsupported` answer is the same terminal path the app uses until
-  B, and the affected screen tests assert `Failed` instead of a forever-`Busy`.
-- **Tagged logout and tombstone-side reporting remain #28.** Slice A has no sign-out UI
-  and does not change legacy logout.
+- **Boot owns only the engine lifetime.** `BootState` is `Starting/FirstFrame/Launching/
+  Resuming/Ready/Failed/Unavailable/Fixture`; `SignedOut`/`SignedIn` stay in the auth
+  machine, and the root tree is derived from `AuthState::SignedIn`. A second signed-in
+  flag in the shell would be the duplicate-state bug the design forbids
+  (`docs/design/auth.md` §2.2).
+- **One engine, split handle.** `Engine` keeps the worker; `EngineHandle` is the
+  cloneable command/event side. The shell owns the engine so boot can precede the
+  gallery; the gallery no longer creates a profile in `setup`, so scene/headless runs
+  and `--fixture` never touch one. `apps/desktop` keeps its private test target.
+- **A refused or unsupported request is a terminal answer.** A full command queue, a
+  stale/busy admission, recovery/2FA-recovery and tagged passkey commands settle the
+  attempt as `EngineError` (`Transient`/`SessionExpired`/`Unsupported`), never by
+  leaving `Busy` or resend `Sending` pending. `Unsupported` is intentionally
+  non-retryable: the screen offers `Back`/`Start over`, not a retry that can never
+  succeed in this slice (`docs/design/auth.md` §3.4).
+- **Fixture-mode submits also settle.** Scene/headless apps have no engine, so a submit
+  in that mode receives one terminal `Transient` refusal. The affected screen tests now
+  assert `Failed` instead of the old forever-`Busy`; the alternative (leave the effect
+  queued with no producer) is exactly #44's stuck-Busy bug.
+- **Secrets move at queue time.** The view owns the buffers; `run_effects` moves a
+  password out of the secure `TextEdit` or a code out of `Secret` into the zeroizing
+  `AuthCommand`, then `ClearSecrets` wipes the empty buffer. The app shell only sends a
+  command already carrying its secret; no secret enters `AuthEvent`, `AuthState`,
+  `AuthEffect` or Debug output.
+- **Passkey targets stay in `PasskeyUrl` end to end.** A CodeRabbit major on the wiring
+  review showed that converting the engine's `PasskeyUrl` to `String` put a live challenge
+  URL into `SecondFactorMethods`/`SecondFactorOptions`/`AuthEffect::OpenBrowser`, whose
+  derived Debug printed it and whose `String` did not zeroize. The feature now carries
+  `ente_sync::auth::PasskeyUrl` in those types, and that wrapper implements a redacting
+  Debug over its zeroizing buffer. Tests pin that neither the options nor the browser
+  effect prints the challenge.
+- **Idle keeps the calendar's next midnight wake.** The wiring tests assert no per-frame
+  work and no auth/resend timer after sign-in; a single ~24 h calendar wake is the
+  existing day-label contract, not idle churn (`docs/design/auth.md` §2.2).
+- **The auth outbox is transition-bounded, not backlog-bounded.** A CodeRabbit minor
+  asked for an entry/byte cap on `LoginView::requests`. It is a one-transition outbox:
+  `step` emits at most one `Send*` per event, the primary chain adds at most `Retry` +
+  one submit, and the shell drains it in a loop on every poll and after every answer.
+  A hard cap would have to drop a command whose attempt is owed a terminal answer, which
+  is the stuck-Busy bug this slice fixes. `queue_request` carries a debug assertion and
+  `a_primary_chain_never_emits_more_than_one_submit` pins the transition bound; no cap
+  added.
+- **The wiring mock's sync 404 is not a parity claim.** End-to-end tests serve only the
+  accounts routes; the first sync fails visibly. Sync itself is covered by its own
+  fixtures, and the orchestrator's real-account smoke run is the live check.
+- **Tagged logout and tombstone-side reporting remain #28.** This slice sends the legacy
+  untagged `Command::Logout` from `SendLogout`; `SigningOutInProgress` is still settled
+  by `AuthChanged(SignedOut|SignOutFailed)`, as before. Do not re-raise the #28 comment
+  as a slice-1 finding.
 
-## The publish point is the only replica-owner writer (#47)
 ## The publish point is the only replica-owner writer (#47)
 
 CodeRabbit review 6166169048 flagged that every login ran a second owner/cache pass and waited for

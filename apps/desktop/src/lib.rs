@@ -10,6 +10,8 @@
 
 #[cfg(test)]
 mod auth_esc_tests;
+#[cfg(test)]
+mod auth_link_tests;
 mod auth_scenes;
 #[cfg(test)]
 mod auth_screen_tests;
@@ -18,6 +20,8 @@ mod boot;
 #[cfg(test)]
 mod boot_tests;
 mod chrome;
+#[cfg(test)]
+mod mock_accounts_tests;
 pub mod options;
 mod report;
 mod startup;
@@ -31,6 +35,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use boot::{BootState, EngineBoot, EngineConfig};
+use ente_feature_auth::link::ResendTimer;
 use ente_feature_auth::{AuthState, EmailField, LoginView, SignedInSession};
 use ente_feature_gallery::Gallery;
 use ente_feature_gallery::calendar_clock::{self, MidnightEffect, MidnightEvent, MidnightState};
@@ -120,6 +125,9 @@ pub struct State {
     boot: BootState,
     engine_boot: EngineBoot,
     engine_config: EngineConfig,
+    resend: ResendTimer,
+    /// Passkey retirements the command queue has not admitted yet; retried every poll.
+    retires: Vec<ente_feature_auth::Attempt>,
     /// Set by Rune's presented-frame read after a frame is presented; the boot machine
     /// launches only on this signal, never on a poll alone.
     painted: Arc<std::sync::atomic::AtomicBool>,
@@ -158,6 +166,8 @@ impl State {
             boot,
             engine_boot: EngineBoot::default(),
             engine_config,
+            resend: ResendTimer::Idle,
+            retires: Vec::new(),
             painted,
             waker: None,
             wake_signal: None,

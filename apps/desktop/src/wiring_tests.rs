@@ -1,26 +1,22 @@
-//! Boot/resume wiring over the real app runtime and engine.
+//! End-to-end wiring over the real app runtime and the real engine.
 //!
-//! No real service is used: the resume test writes the engine's documented plaintext
-//! fixture session, and the fresh-login test proves the slice's explicit terminal answer.
+//! The accounts API is the in-process loopback mock (`mock_accounts.rs`); no test logs in to
+//! the Ente service. Waiting is a bounded integration spin on the headless runtime (the
+//! engine and HTTP run on their own threads); deadline arbitration itself is pinned with the
+//! controlled clock in `crates/ente-sync`.
 
 use super::*;
-use crate::startup::app_with_engine_wake;
-use ente_core::b64;
-use ente_feature_auth::{AuthErrorKind, AuthState};
+use crate::startup::{app_with_engine, app_with_engine_wake};
 use rune::{Env, Runtime};
 
-fn config(dir: &std::path::Path, endpoint: &str) -> Config {
-    Config {
-        endpoint: endpoint.into(),
-        data_dir: dir.join("data"),
-        cache_dir: dir.join("cache"),
-        thumbnail_cache_bytes: 1024 * 1024,
-        plaintext_session_fallback: true,
-    }
-}
+const EMAIL: &str = "fixture@example.com";
+const CODE: &str = "123456";
+const PASSWORD: &str = "hunter2-wiring-sentinel";
 
 /// A keyring that always fails like a headless machine, so the engine takes its durable
-/// plaintext test fallback. The real OS keyring is never touched.
+/// plaintext test fallback. Every operation fails (not just the first), because
+/// `reserve_generation` reads the entry before a save writes it. The real OS keyring is
+/// never touched.
 struct NoKeyring;
 struct BrokenCredential;
 
@@ -63,33 +59,52 @@ fn once_mock_keyring() {
     });
 }
 
-fn hex(text: &str) -> String {
-    text.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+fn config(dir: &std::path::Path, endpoint: String) -> Config {
+    Config {
+        endpoint,
+        data_dir: dir.join("data"),
+        cache_dir: dir.join("cache"),
+        thumbnail_cache_bytes: 1024 * 1024,
+        plaintext_session_fallback: true,
+    }
 }
 
-/// Write the engine's documented plaintext session layout so resume has a durable session
-/// without a login (this slice cannot log in yet).
-fn write_fixture_session(config: &Config) {
-    use serde_json::json;
-    std::fs::create_dir_all(&config.data_dir).unwrap();
-    let epoch = "0123456789abcdef0123456789abcdef".to_string();
-    let stem = config.data_dir.join(format!("session-{}", hex(&config.endpoint)));
-    let session = json!({
-        "origin": config.endpoint,
-        "user_id": 77,
-        "token": b64::encode_url_safe(&[9u8; 32]),
-        "master_key": vec![1u8; 32],
-        "secret_key": vec![2u8; 32],
-        "recovery_key": vec![3u8; 32],
-        "generation": 1u64,
-        "epoch": epoch,
-    });
-    std::fs::write(stem.with_extension("json"), session.to_string()).unwrap();
-    std::fs::write(
-        stem.with_extension("generation"),
-        json!({"epoch": epoch, "generation": 1u64}).to_string(),
-    )
-    .unwrap();
+fn runtime(config: Config) -> Runtime<State> {
+    let mut rt = app_with_engine(&Options::default(), config).headless_runtime(
+        space::WINDOW,
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+    rt
+}
+
+/// Bounded integration wait: the real engine and loopback server run on their own threads.
+fn wait_until(rt: &mut Runtime<State>, what: &str, ready: impl Fn(&State) -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        rt.frame(1.0 / 60.0);
+        if ready(&rt.state) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}; auth={:?}; boot={}",
+            rt.state.auth.auth(),
+            match &rt.state.boot {
+                BootState::Starting => "starting",
+                BootState::Launching => "launching",
+                BootState::Resuming(_) => "resuming",
+                BootState::Ready(_) => "ready",
+                BootState::Failed(_) => "failed",
+                BootState::Unavailable => "unavailable",
+                BootState::Fixture => "fixture",
+            }
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 fn signal_runtime(config: Config) -> (Runtime<State>, std::sync::mpsc::Receiver<()>) {
@@ -105,9 +120,7 @@ fn signal_runtime(config: Config) -> (Runtime<State>, std::sync::mpsc::Receiver<
     (rt, rx)
 }
 
-/// Wait on the engine's own waker notification: each signal means an event was queued or the
-/// boot worker answered, so one frame drains it. `recv_timeout` is a watchdog for a stalled
-/// worker, never the synchronization itself.
+/// Wait on the engine's own waker notification; the timeout is only a stalled-worker watchdog.
 fn wait_for_signal(
     rt: &mut Runtime<State>,
     wake: &std::sync::mpsc::Receiver<()>,
@@ -124,18 +137,70 @@ fn wait_for_signal(
     }
 }
 
+fn click(rt: &mut Runtime<State>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} missing"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+}
+
+fn sign_in(rt: &mut Runtime<State>) {
+    wait_until(rt, "email screen", |s| matches!(s.auth.auth(), AuthState::Email(_)));
+    assert!(rt.find("auth-email-screen").is_some());
+    rt.state.auth.email_edit_mut().replace_text(EMAIL);
+    click(rt, "auth-primary");
+
+    wait_until(rt, "code screen", |s| {
+        matches!(s.auth.auth(), AuthState::EmailCode { .. })
+    });
+    assert!(rt.find("auth-code-screen").is_some());
+    // Partial input is exposed as six labelled boxes in the accessibility tree.
+    rt.state.auth.set_code("123");
+    rt.frame(2.0 / 60.0);
+    let tree = format!("{:?}", rt.accessibility_json());
+    assert!(
+        tree.contains("Verification code digit 1 of 6"),
+        "partial OTP boxes missing from a11y: {tree}"
+    );
+    rt.state.auth.set_code(CODE);
+    click(rt, "auth-primary");
+
+    wait_until(rt, "password screen", |s| {
+        matches!(s.auth.auth(), AuthState::Password { .. })
+    });
+    assert!(rt.find("auth-password-screen").is_some());
+    // The submitted code never lingers in the view or the accessibility tree.
+    assert!(rt.state.auth.code().is_empty());
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        !texts.iter().any(|t| t.contains(CODE)),
+        "code leaked to a11y: {texts:?}"
+    );
+
+    rt.state.auth.set_password(PASSWORD);
+    click(rt, "auth-primary");
+    wait_until(rt, "signed in", |s| matches!(s.auth.auth(), AuthState::SignedIn(_)));
+    assert_eq!(rt.state.root(), Root::Main);
+    assert!(rt.find("auth-card").is_none());
+    assert!(rt.find("root").is_some());
+    // The submit moved the password into the command and wiped the editor.
+    assert!(rt.state.auth.password_edit().text.is_empty());
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        !texts.iter().any(|t| t.contains(PASSWORD)),
+        "password leaked to a11y: {texts:?}"
+    );
+}
+
 #[test]
 fn the_engine_launches_only_after_a_drawn_frame() {
     once_mock_keyring();
     let dir = tempfile::tempdir().unwrap();
-    let (mut rt, wake) = signal_runtime(config(dir.path(), "https://test.invalid"));
-    // The first poll ran inside `frame(0.0)` before the frame was drawn; the presented-frame read
-    // has set the signal, but the poll must not have consumed it yet.
+    let (mut rt, wake) = signal_runtime(config(dir.path(), "https://test.invalid".into()));
     assert!(
         matches!(rt.state.boot, BootState::Starting),
         "a poll must not start the engine before a presented frame"
     );
-    // Frame 0 draws the splash; the presented-frame read reports it during a later frame.
     for _ in 0..4 {
         if matches!(rt.state.boot, BootState::Launching) {
             break;
@@ -153,71 +218,132 @@ fn the_engine_launches_only_after_a_drawn_frame() {
 }
 
 #[test]
+fn boot_email_code_password_signs_in_and_shows_the_gallery() {
+    once_mock_keyring();
+    let dir = tempfile::tempdir().unwrap();
+    let mut api = mock_accounts_tests::MockAccounts::start(PASSWORD).unwrap();
+    let mut rt = runtime(config(dir.path(), api.endpoint()));
+    sign_in(&mut rt);
+
+    {
+        let requests = api.requests.lock().unwrap();
+        assert!(
+            requests[0].starts_with("GET /users/srp/attributes?email="),
+            "{requests:?}"
+        );
+        assert!(requests[1].starts_with("POST /users/ott "), "{requests:?}");
+        assert!(requests[2].starts_with("POST /users/verify-email "), "{requests:?}");
+        assert!(
+            requests.iter().any(|r| r.starts_with("POST /users/srp/setup ")),
+            "login continues after the rejected SRP enrolment: {requests:?}"
+        );
+    }
+
+    // The shell now shows the gallery: an empty flush against sync routes the mock does not
+    // serve is the visible gallery failure, never the auth card.
+    wait_until(&mut rt, "gallery after sign-in", |s| {
+        matches!(s.gallery.screen(), ente_feature_gallery::Screen::Failed { .. })
+    });
+    assert!(rt.find("gallery-message").is_some());
+    rt.state.shutdown_engine();
+    drop(rt);
+    api.finish().unwrap();
+}
+
+#[test]
 fn a_stored_session_boots_straight_to_the_gallery() {
     once_mock_keyring();
     let dir = tempfile::tempdir().unwrap();
-    let config = config(dir.path(), "https://test.invalid");
-    write_fixture_session(&config);
-    let (mut rt, wake) = signal_runtime(config);
-    // The presented-frame read reports the splash on a later frame, then the engine starts.
-    for _ in 0..4 {
-        rt.frame(1.0 / 60.0);
-        if !matches!(rt.state.boot, BootState::Starting) {
-            break;
-        }
-    }
-    assert!(!matches!(rt.state.boot, BootState::Starting), "engine did not launch");
-    wait_for_signal(&mut rt, &wake, "resumed gallery", |s| {
+    let mut api = mock_accounts_tests::MockAccounts::start(PASSWORD).unwrap();
+    let config = config(dir.path(), api.endpoint());
+    let mut first = runtime(config.clone());
+    sign_in(&mut first);
+    // Before the engine answers, the auth machine is still Booting (the anti-flash state).
+    assert!(matches!(first.state.boot, BootState::Ready(_)));
+    first.state.shutdown_engine();
+    drop(first);
+
+    let mut second = runtime(config);
+    wait_until(&mut second, "resumed gallery", |s| {
         matches!(
             s.auth.auth(),
             AuthState::SignedIn(session) if session.resumed && session.user_id == 77
         )
     });
-    assert_eq!(rt.state.root(), Root::Main);
-    assert!(rt.find("auth-card").is_none(), "resume must not flash the login card");
-    rt.state.shutdown_engine();
+    assert_eq!(second.state.root(), Root::Main);
+    assert!(
+        second.find("auth-card").is_none(),
+        "resume must not flash the login card"
+    );
+    assert!(matches!(
+        second.state.auth.auth(),
+        AuthState::SignedIn(session) if session.storage == Some(ente_sync::CredentialStorage::PlaintextFile)
+    ));
+    second.state.shutdown_engine();
+    drop(second);
+    api.finish().unwrap();
 }
 
 #[test]
-fn a_fresh_login_submit_terminates_as_unavailable() {
-    // Until the interactive slice lands, a submit must leave Busy visible, never wait for a
-    // producer that does not exist.
-    let env = Env {
-        system_dark: true,
-        scale: 1.0,
-    };
-    let mut rt = app(&Options {
-        rune: vec!["--scene".into(), "auth-email".into(), "--snap".into(), "out.png".into()],
-        ..Options::default()
-    })
-    .headless_runtime(space::WINDOW, env);
-    let (_, apply_scene) = spec()
-        .scenes
-        .iter()
-        .find(|(name, _)| *name == "auth-email")
-        .expect("auth-email scene");
-    apply_scene(&mut rt.state);
-    rt.frame(0.0);
+fn after_sign_in_and_quiet_sync_the_app_requests_zero_frames() {
+    once_mock_keyring();
+    let dir = tempfile::tempdir().unwrap();
+    let mut api = mock_accounts_tests::MockAccounts::start(PASSWORD).unwrap();
+    let mut rt = runtime(config(dir.path(), api.endpoint()));
+    sign_in(&mut rt);
+    wait_until(&mut rt, "quiet gallery", |s| {
+        matches!(s.gallery.screen(), ente_feature_gallery::Screen::Failed { .. })
+    });
+    // Drain the answer's redraw and any half-frame, then idle.
     rt.frame(1.0 / 60.0);
-    rt.state.auth.email_edit_mut().replace_text("fixture@example.com");
-    let (x, y) = rt.find("auth-primary").expect("login button");
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(2.0 / 60.0);
-    rt.frame(3.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.frame(1.0 / 60.0), "idle frame still ran app work");
+    // No auth/resend timer survives sign-in. The only remaining wake is the calendar's
+    // next local midnight, which `refresh_calendar` owns; that wake is not a frame request.
+    assert!(
+        matches!(rt.state.resend, ResendTimer::Idle),
+        "a resend cooldown survived sign-in"
+    );
+    assert!(rt.state.retires.is_empty(), "a passkey retirement stayed queued");
+    rt.state.shutdown_engine();
+    drop(rt);
+    api.finish().unwrap();
+}
+
+#[test]
+fn a_wrong_code_is_a_typed_incorrect_code_error() {
+    once_mock_keyring();
+    let dir = tempfile::tempdir().unwrap();
+    let mut api = mock_accounts_tests::MockAccounts::start(PASSWORD).unwrap();
+    let mut rt = runtime(config(dir.path(), api.endpoint()));
+    wait_until(&mut rt, "email screen", |s| {
+        matches!(s.auth.auth(), AuthState::Email(_))
+    });
+    rt.state.auth.email_edit_mut().replace_text(EMAIL);
+    click(&mut rt, "auth-primary");
+    wait_until(&mut rt, "code screen", |s| {
+        matches!(s.auth.auth(), AuthState::EmailCode { .. })
+    });
+    rt.state.auth.set_code("000000");
+    click(&mut rt, "auth-primary");
+    wait_until(&mut rt, "failed code", |s| {
+        matches!(s.auth.auth(), AuthState::Failed { .. })
+    });
     match rt.state.auth.auth() {
         AuthState::Failed { error, .. } => {
-            assert_eq!(error.kind(), AuthErrorKind::Unsupported);
-            assert!(!error.retryable());
+            assert_eq!(error.kind(), ente_feature_auth::AuthErrorKind::IncorrectEmailCode)
         }
-        other => panic!("a fresh-login submit must terminate as Unsupported, got {other:?}"),
+        other => panic!("expected typed code failure, got {other:?}"),
     }
+    rt.state.shutdown_engine();
+    drop(rt);
+    api.finish().unwrap();
 }
 
 #[test]
 fn gallery_loading_scene_is_snapshot_ready_without_an_engine() {
-    // The scene is a deterministic fixture skeleton: the shell owns the engine, so the old
-    // `Gallery::library`/`Connecting` form never settled and `--settle` timed out.
+    // The scene is a deterministic fixture skeleton: the shell owns the engine, so the
+    // old `Gallery::library`/`Connecting` form never settled and `--settle` timed out.
     let env = Env {
         system_dark: true,
         scale: 1.0,
