@@ -39,6 +39,10 @@ for theme in dark light; do
   snap "auth-password-busy-$theme" --scene auth-password-busy --theme "$theme"
   snap "auth-password-error-$theme" --scene auth-password-error --theme "$theme"
   snap "auth-password-empty-$theme" --scene auth-password-empty --theme "$theme"
+  for scene in loading progress progress-unknown decoding ready-fit ready-zoomed controls-hidden fullscreen auto-hidden failed-retry failed-permanent unsupported; do
+    snap "viewer-$scene-$theme" --scene "viewer-$scene" --theme "$theme"
+  done
+  snap "viewer-narrow-$theme" --scene viewer-narrow --size 390x710 --theme "$theme"
 done
 snap gallery-1920x1080 --scene gallery --size 1920x1080
 snap gallery-600x710 --scene gallery --size 600x710

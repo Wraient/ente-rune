@@ -232,3 +232,55 @@ cancels are keyed by it, and a stale token's answer is a no-op. Settled alongsid
   answer is unusable under token identity (accepting it reintroduces the stale-paint major),
   while aborting frees the slot for other tiles. The watermark fix above removes the
   spurious-defer churn; genuine omission retries must re-request (no answer will ever come).
+
+## Viewer zoom remains owned by the viewer machine (S4 PR-3a)
+
+Pinned Rune `45e2375` supplies `ImageZoom`/`ZoomPan` widgets, but they own and mutate
+independent zoom state (`crates/rune-kit/src/image_zoom/mod.rs:135-141`,
+`crates/rune-kit/src/zoom_pan/canvas.rs:148-160`). Binding them would bypass
+`ViewerState::step` and its padding, zoom limits and navigation reset. The viewer
+therefore uses Rune's existing `El::on_drag`, `on_wheel`, `on_magnify`, press and
+key primitives, emitting viewer events. Rune still owns pointer capture, click
+slop, cancellation and focus. A small explicit pointer machine only translates
+cumulative gesture positions into incremental pan events; it never owns zoom.
+
+## Viewer PR-3a leftovers answered without code change (CodeRabbit round 2)
+
+Round 2 (after the I/? and touch-cancel fixes) returned four minors, gate
+`major` passed with 0 blocking. Each is answered here with evidence so the next
+push does not get the same finding again.
+
+- **Tab does not reveal hidden controls (rebutted).** Tab is outside the S4 key
+  subset (`docs/design/viewer.md` "Keys": Esc, arrows, WASD/Up/Down, Z, H, I,
+  F, ? — no Tab), and H is the documented keyboard reveal path. Which element
+  takes Tab focus when the chrome is absent is focus-traversal parity that
+  belongs to PR-3b's overlay-focus work, not this slice. No change made.
+- **A tap reveal clears the fullscreen H lock (rebutted).** Official
+  `photoswipe-core.ts:1647-1658` (`handleToggleUIControls`) clears
+  `areFullscreenUIControlsHiddenByShortcut` on *every* reveal toggle and
+  schedules the auto-hide, and H (`:1784`) routes through that same toggle.
+  Our `TapBackground` (hidden fullscreen → `FullscreenVisible` with a fresh
+  three-second deadline) matches the official H reveal semantics exactly, as
+  documented in `docs/design/viewer.md`. The PhotoSwipe-internal path of a
+  background tap is unverifiable in this checkout (no `node_modules`), so the
+  documented behavior stands. No change made.
+- **Both taps of a double-tap toggle controls (deferred).** The end state is
+  correct — controls end visible and the image ends zoomed — pinned by
+  `touch_double_tap_zooms_and_cancelled_drag_never_clicks` plus the new
+  `mouse_double_click_toggles_twice_without_a_third_retoggle`. Suppressing the
+  intermediate toggle would need a tap-delay timer (a new async gesture path
+  holding the first tap past the double-tap window): follow-up scope, not PR-3a.
+- **A stationary touch tap leaves auto-hidden fullscreen controls hidden
+  (CONFIRMED, deferred).** Headless probe (touch Started/Ended on
+  `viewer-auto-hidden`): ends `FullscreenAutoHidden` instead of revealing —
+  Rune's touch-down synthetic move dispatches `PointerMoved` (reveal), then
+  the release tap toggles back to hidden. The machine is correct (`Tap` on
+  `AutoHidden` → `Visible`, pinned by
+  `background_tap_never_creates_the_fullscreen_visibility_lock`); the
+  composition breaks because the view cannot tell a touch-down move from a
+  mouse hover — `Tx::touch_tap` is press-scoped, `PointerEvent` carries only
+  `pressing`, touch sets no button state — so filtering the down-move needs
+  Rune touch modality on move events or implicit view-side touch tracking
+  (forbidden by the explicit-state-machine rule). Needs Rune support; listed
+  in the PR body.
+

@@ -1,0 +1,426 @@
+//! Real Rune input/scene probes; synthetic answers only, no service or OS fullscreen.
+use super::*;
+use ente_feature_viewer::{ControlsState, SlotState, ViewerEvent, ViewerState, ZoomState};
+use rune::{Env, Key, KeyEvent, MagnifyEvent, TouchPhase, WheelEvent};
+
+fn scene_rt(scene: &str, dark: bool, size: (f32, f32)) -> rune::Runtime<State> {
+    let mut rt = app(&Options {
+        fixture: Some(0),
+        ..Options::default()
+    })
+    .headless_runtime(size, Env::new(dark, 1.0));
+    let Some((_, apply)) = spec().scenes.iter().find(|(n, _)| *n == scene) else {
+        panic!("scene {scene}");
+    };
+    apply(&mut rt.state);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    rt
+}
+fn open(rt: &rune::Runtime<State>) -> &ente_feature_viewer::OpenViewer {
+    let ViewerState::Open(open) = rt.state.viewer.state() else {
+        panic!("viewer closed");
+    };
+    open
+}
+fn focus(rt: &rune::Runtime<State>) {
+    assert_eq!(rt.presented_focus_key(), Some("viewer"));
+}
+fn press(rt: &mut rune::Runtime<State>, key: &str, modality: usize) {
+    let Some((x, y)) = rt.find(key) else {
+        panic!("missing control {key}");
+    };
+    match modality {
+        0 => {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        }
+        1 | 3 => {
+            rt.update(|_, tx| tx.focus(key, true));
+            rt.frame(0.0);
+            rt.key(KeyEvent::from(if modality == 1 {
+                Key::Enter
+            } else {
+                Key::Text(" ".into())
+            }));
+        }
+        2 => {
+            rt.touch(1, TouchPhase::Started, x, y, 0.0);
+            rt.touch(1, TouchPhase::Ended, x, y, 0.05);
+        }
+        _ => unreachable!(),
+    }
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+}
+
+#[test]
+fn every_scene_exposes_its_visible_content_in_both_themes() {
+    for &scene in ente_feature_viewer::fixture::SCENES {
+        for dark in [false, true] {
+            let size = if scene == "viewer-narrow" {
+                (390.0, 710.0)
+            } else {
+                space::WINDOW
+            };
+            let rt = scene_rt(scene, dark, size);
+            assert!(rt.find("viewer-surface").is_some(), "{scene}");
+            let hidden = matches!(
+                scene,
+                "viewer-controls-hidden" | "viewer-auto-hidden" | "viewer-locked-hidden"
+            );
+            assert_eq!(rt.find("viewer-close").is_none(), hidden, "{scene}");
+            let texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+            let status = match scene {
+                "viewer-loading" | "viewer-backoff" => Some("Preparing download"),
+                "viewer-progress" => Some("Downloading 42%"),
+                "viewer-progress-unknown" => Some("Downloading"),
+                "viewer-decoding" | "viewer-decrypting" => Some("Decrypting"),
+                "viewer-failed-retry" => Some("Couldn't download"),
+                "viewer-failed-permanent" => Some("This file could not be previewed"),
+                "viewer-unsupported" | "viewer-live-photo" | "viewer-unknown" => Some("File type not supported"),
+                _ => None,
+            };
+            if let Some(status) = status {
+                assert!(texts.iter().any(|s| s == status), "{scene}: {texts:?}");
+            }
+            assert_eq!(
+                rt.find("viewer-retry").is_some(),
+                scene == "viewer-failed-retry",
+                "{scene}"
+            );
+            assert_eq!(rt.find("viewer-image").is_some(), status.is_none(), "{scene}");
+            // data-source-core.ts:240-255: the grid thumbnail stays visible until
+            // the full image paints; stills show it while fetching, decoding or
+            // failed, never beside the painted full image or for non-images.
+            let thumb = matches!(
+                scene,
+                "viewer-loading"
+                    | "viewer-progress"
+                    | "viewer-progress-unknown"
+                    | "viewer-decoding"
+                    | "viewer-failed-retry"
+                    | "viewer-failed-permanent"
+            );
+            assert_eq!(rt.find("viewer-thumb").is_some(), thumb, "{scene}");
+            if scene == "viewer-loading" {
+                // Blur-up: the 192x120 thumb lays out at the 1600x1000 full-image
+                // dims (matching aspect ratios), fit into the 1170x710 viewport.
+                let Some(([x, y, w, h], _)) = rt.presented("viewer-thumb") else {
+                    panic!("thumb rect");
+                };
+                assert!(
+                    (x - 91.0).abs() < 1.0
+                        && (y - 46.25).abs() < 1.0
+                        && (w - 988.0).abs() < 1.0
+                        && (h - 617.5).abs() < 1.0,
+                    "thumb rect [{x}, {y}, {w}, {h}]"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn controls_activate_by_mouse_enter_and_touch_and_return_focus() {
+    for modality in 0..4 {
+        for (key, scene) in [
+            ("viewer-next", "viewer-ready-fit"),
+            ("viewer-prev", "viewer-ready-fit"),
+            ("viewer-zoom", "viewer-ready-fit"),
+            ("viewer-fullscreen", "viewer-ready-fit"),
+            ("viewer-retry", "viewer-failed-retry"),
+            ("viewer-close", "viewer-ready-fit"),
+        ] {
+            let mut rt = scene_rt(scene, true, space::WINDOW);
+            press(&mut rt, key, modality);
+            if key == "viewer-close" {
+                assert!(!rt.state.viewer.state().is_open());
+                assert_eq!(rt.presented_focus_key(), Some("viewer-closed"));
+                continue;
+            }
+            focus(&rt);
+            let open = open(&rt);
+            match key {
+                "viewer-next" => assert_eq!(open.current_item().id, 2),
+                "viewer-prev" => assert_eq!(open.current_item().id, 3),
+                "viewer-zoom" => assert!(matches!(open_zoom(&rt), ZoomState::Zoomed { .. })),
+                "viewer-fullscreen" => assert!(controls(&rt).is_fullscreen()),
+                "viewer-retry" => assert!(matches!(
+                    open.current_slot().map(|s| &s.state),
+                    Some(SlotState::Fetching { .. })
+                )),
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+// Readonly public state accessors also make app-level integration probes possible.
+fn open_zoom(rt: &rune::Runtime<State>) -> ZoomState {
+    open(rt).zoom()
+}
+fn controls(rt: &rune::Runtime<State>) -> ControlsState {
+    open(rt).controls()
+}
+
+#[test]
+fn wheel_pinch_keys_and_drag_use_the_same_measured_geometry() {
+    for size in [space::WINDOW, (390.0, 710.0)] {
+        let mut rt = scene_rt("viewer-ready-fit", true, size);
+        let Some(([x, y, w, h], _)) = rt.presented("viewer-image") else {
+            panic!("image rect");
+        };
+        let fit = ((size.0 - if size.0 < 450.0 { 16.0 } else { 182.0 }) / 1600.0)
+            .min((size.1 - 70.0) / 1000.0)
+            .min(1.0);
+        assert!((w - 1600.0 * fit).abs() < 1.0 && (h - 1000.0 * fit).abs() < 1.0);
+        assert!((x + w * 0.5 - size.0 * 0.5).abs() < 1.0 && (y + h * 0.5 - size.1 * 0.5).abs() < 1.0);
+        rt.wheel_event(WheelEvent::new(0.0, 200.0).at(size.0 * 0.5 + 40.0, size.1 * 0.5));
+        rt.frame(0.0);
+        focus(&rt);
+        let ZoomState::Zoomed { scale, pan_x, .. } = open_zoom(&rt) else {
+            panic!("wheel must zoom");
+        };
+        assert!((scale - fit * 1.319_508).abs() < 0.001);
+        assert!(pan_x < 0.0, "off-centre wheel focal point");
+        rt.magnify_event(MagnifyEvent::new(0.2).at(size.0 * 0.5, size.1 * 0.5));
+        rt.frame(0.0);
+        focus(&rt);
+        let ZoomState::Zoomed { scale: next, .. } = open_zoom(&rt) else {
+            panic!("pinch");
+        };
+        assert!((next - scale * 1.2).abs() < 0.001);
+        rt.pointer_down(size.0 * 0.5, size.1 * 0.5);
+        rt.pointer_move(size.0 * 0.5 - 20.0, size.1 * 0.5 + 10.0);
+        rt.frame(0.0);
+        rt.pointer_move(size.0 * 0.5 - 40.0, size.1 * 0.5 + 20.0);
+        rt.frame(0.0);
+        rt.pointer_up(size.0 * 0.5 - 50.0, size.1 * 0.5 + 25.0);
+        rt.frame(0.0);
+        focus(&rt);
+        let ZoomState::Zoomed {
+            pan_x: drag_x,
+            pan_y: drag_y,
+            ..
+        } = open_zoom(&rt)
+        else {
+            panic!("drag must not click-zoom");
+        };
+        assert!((drag_x - pan_x * 1.2 + 50.0).abs() < 1.0, "incremental pan {drag_x}");
+        rt.settle_all();
+        rt.frame(0.0);
+        let Some(([draw_x, draw_y, draw_w, draw_h], _)) = rt.presented("viewer-image") else {
+            panic!("zoomed image");
+        };
+        assert!((draw_w - 1600.0 * next).abs() < 1.0 && (draw_h - 1000.0 * next).abs() < 1.0);
+        assert!((draw_x + draw_w * 0.5 - size.0 * 0.5 - drag_x).abs() < 1.0);
+        assert!((draw_y + draw_h * 0.5 - size.1 * 0.5 - drag_y).abs() < 1.0);
+        rt.key(KeyEvent::from(Key::Right));
+        rt.frame(0.0);
+        assert_eq!(open(&rt).current_item().id, 2);
+        focus(&rt);
+    }
+}
+
+#[test]
+fn image_click_background_tap_and_pointer_move_have_distinct_behaviour() {
+    let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
+    rt.pointer_down(585.0, 355.0);
+    rt.pointer_up(585.0, 355.0);
+    rt.frame(0.0);
+    assert!(matches!(open_zoom(&rt), ZoomState::Zoomed { .. }));
+    focus(&rt);
+    // Margin outside the image toggles controls instead of zooming/closing.
+    rt.state.viewer.dispatch(0.0, ViewerEvent::ToggleZoom);
+    rt.invalidate();
+    rt.frame(0.0);
+    rt.pointer_down(18.0, 110.0);
+    rt.pointer_up(18.0, 110.0);
+    rt.frame(0.0);
+    assert_eq!(controls(&rt), ControlsState::WindowedHidden);
+    focus(&rt);
+    let mut rt = scene_rt("viewer-fullscreen", true, space::WINDOW);
+    rt.touch(1, TouchPhase::Started, 585.0, 355.0, 0.0);
+    rt.touch(1, TouchPhase::Ended, 585.0, 355.0, 0.05);
+    rt.frame(0.0);
+    assert_eq!(controls(&rt), ControlsState::FullscreenAutoHidden);
+    assert_eq!(open_zoom(&rt), ZoomState::Fit);
+    focus(&rt);
+    rt.pointer_move(590.0, 360.0);
+    rt.frame(0.0);
+    assert!(controls(&rt).is_visible());
+}
+
+#[test]
+fn touch_double_tap_zooms_and_cancelled_drag_never_clicks() {
+    let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
+    rt.touch(1, TouchPhase::Started, 585.0, 355.0, 0.0);
+    rt.touch(1, TouchPhase::Ended, 585.0, 355.0, 0.05);
+    rt.frame(0.0);
+    assert_eq!(open_zoom(&rt), ZoomState::Fit);
+    rt.touch(2, TouchPhase::Started, 585.0, 355.0, 0.1);
+    rt.touch(2, TouchPhase::Ended, 585.0, 355.0, 0.15);
+    rt.frame(0.0);
+    assert!(matches!(open_zoom(&rt), ZoomState::Zoomed { .. }));
+    focus(&rt);
+    rt.touch(3, TouchPhase::Started, 585.0, 355.0, 0.3);
+    rt.touch(3, TouchPhase::Cancelled, 585.0, 355.0, 0.35);
+    rt.frame(0.0);
+    assert!(matches!(open_zoom(&rt), ZoomState::Zoomed { .. }));
+    // A stationary cancellation delivers no tap either: controls are untouched.
+    assert_eq!(controls(&rt), ControlsState::WindowedVisible);
+    focus(&rt);
+}
+
+#[test]
+fn cancelled_touch_drag_pans_but_never_clicks() {
+    let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
+    rt.pointer_down(585.0, 355.0);
+    rt.pointer_up(585.0, 355.0);
+    rt.frame(0.0);
+    let ZoomState::Zoomed { pan_x: before, .. } = open_zoom(&rt) else {
+        panic!("click must zoom");
+    };
+    assert_eq!(controls(&rt), ControlsState::WindowedVisible);
+    // The held drag pans; lifting it as Cancel delivers no tap: no zoom toggle,
+    // no control toggle.
+    rt.touch(9, TouchPhase::Started, 585.0, 355.0, 1.0);
+    rt.touch(9, TouchPhase::Moved, 545.0, 375.0, 1.05);
+    rt.touch(9, TouchPhase::Cancelled, 545.0, 375.0, 1.1);
+    rt.frame(0.0);
+    let ZoomState::Zoomed { pan_x: after, .. } = open_zoom(&rt) else {
+        panic!("cancelled drag must not click-zoom");
+    };
+    assert!(
+        (after - before + 40.0).abs() < 1.0,
+        "held drag pans {before} -> {after}"
+    );
+    assert_eq!(controls(&rt), ControlsState::WindowedVisible);
+    focus(&rt);
+}
+
+#[test]
+fn info_and_shortcut_keys_stay_inactive_until_pr3b() {
+    let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
+    rt.key(KeyEvent::from(Key::Text("i".into())));
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::Text("?".into())));
+    rt.frame(0.0);
+    // No hidden overlay: arrows still navigate and Esc still closes the viewer.
+    rt.key(KeyEvent::from(Key::Right));
+    rt.frame(0.0);
+    assert_eq!(open(&rt).current_item().id, 2);
+    focus(&rt);
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.0);
+    assert!(!rt.state.viewer.state().is_open());
+    assert_eq!(rt.presented_focus_key(), Some("viewer-closed"));
+}
+
+#[test]
+fn mouse_double_click_toggles_twice_without_a_third_retoggle() {
+    let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
+    rt.pointer_down(585.0, 355.0);
+    rt.pointer_up(585.0, 355.0);
+    rt.frame(0.0);
+    assert!(matches!(open_zoom(&rt), ZoomState::Zoomed { .. }), "first click zooms");
+    rt.pointer_down(585.0, 355.0);
+    rt.pointer_up(585.0, 355.0);
+    rt.frame(0.0);
+    // The second press toggles back to Fit; the mouse double-press arm must stay
+    // silent instead of zooming a third time (the `touch` gate in `bind`).
+    assert_eq!(open_zoom(&rt), ZoomState::Fit);
+    focus(&rt);
+}
+
+#[test]
+fn navigation_clamps_two_items_and_hides_unavailable_arrows() {
+    let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
+    // Timeline update is a real machine event; no session-field writes.
+    let items = (1..=2)
+        .map(|id| ente_feature_viewer::ViewerItem {
+            id,
+            title: format!("{id}"),
+            creation_time: 0,
+            kind: ente_feature_viewer::FileKind::Image,
+            width: Some(1600),
+            height: Some(1000),
+            size_bytes: None,
+            thumb: None,
+        })
+        .collect();
+    rt.state.viewer.dispatch(
+        0.0,
+        ViewerEvent::TimelineUpdated {
+            items,
+            clear_failed: false,
+        },
+    );
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(rt.find("viewer-prev").is_none());
+    press(&mut rt, "viewer-next", 0);
+    focus(&rt);
+    assert!(rt.find("viewer-next").is_none());
+    assert_eq!(open(&rt).current_item().id, 2);
+    rt.key(KeyEvent::from(Key::Right));
+    rt.frame(0.0);
+    assert_eq!(open(&rt).current_item().id, 2);
+    let item = open(&rt).current_item().clone();
+    rt.state.viewer.dispatch(
+        0.0,
+        ViewerEvent::TimelineUpdated {
+            items: vec![item],
+            clear_failed: false,
+        },
+    );
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(rt.find("viewer-prev").is_none() && rt.find("viewer-next").is_none());
+    assert!(rt.find("viewer-counter").is_none());
+}
+
+#[test]
+fn hidden_variants_and_busy_variants_share_pixels_but_keep_their_behaviour() {
+    for (name, status) in [
+        ("viewer-backoff", "Preparing download"),
+        ("viewer-decrypting", "Decrypting"),
+        ("viewer-live-photo", "File type not supported"),
+        ("viewer-unknown", "File type not supported"),
+    ] {
+        let mut rt = scene_rt("viewer-loading", true, space::WINDOW);
+        rt.state.viewer = ente_feature_viewer::fixture::scene(name);
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(
+            rt.elements().iter().any(|e| e.text.as_deref() == Some(status)),
+            "{name}"
+        );
+    }
+    let mut rt = scene_rt("viewer-auto-hidden", true, space::WINDOW);
+    rt.state.viewer = ente_feature_viewer::fixture::scene("viewer-locked-hidden");
+    rt.invalidate();
+    rt.frame(0.0);
+    rt.pointer_move(600.0, 350.0);
+    rt.frame(0.0);
+    assert_eq!(controls(&rt), ControlsState::FullscreenLockedHidden);
+    assert!(rt.find("viewer-close").is_none());
+}
+
+#[test]
+fn settled_viewer_requests_no_frames_or_periodic_wakes() {
+    for scene in ["viewer-ready-fit", "viewer-failed-retry", "viewer-auto-hidden"] {
+        let mut rt = scene_rt(scene, true, space::WINDOW);
+        for _ in 0..10 {
+            rt.frame(1.0);
+        }
+        for _ in 0..1000 {
+            assert!(!rt.frame(0.0), "{scene} still requests frames");
+            assert_eq!(rt.wake_deadline(), None, "{scene} armed a runtime wake");
+        }
+    }
+}

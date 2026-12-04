@@ -13,10 +13,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod fixture;
+mod input;
 pub mod keymap;
 pub mod machine;
 pub mod open;
 pub mod slots;
+pub mod view;
 pub mod viewport;
 
 mod reconcile;

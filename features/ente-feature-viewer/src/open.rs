@@ -71,6 +71,13 @@ pub struct OpenViewer {
 }
 
 impl OpenViewer {
+    pub fn zoom(&self) -> ZoomState {
+        self.zoom
+    }
+    pub fn controls(&self) -> ControlsState {
+        self.controls
+    }
+
     pub fn current_item(&self) -> &ViewerItem {
         &self.items[self.index]
     }

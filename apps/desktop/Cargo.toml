@@ -21,6 +21,7 @@ tooling = ["rune/tooling"]
 
 [dependencies]
 ente-feature-auth = { path = "../../features/ente-feature-auth" }
+ente-feature-viewer = { path = "../../features/ente-feature-viewer" }
 ente-feature-gallery = { path = "../../features/ente-feature-gallery" }
 ente-ui.workspace = true
 jiff.workspace = true

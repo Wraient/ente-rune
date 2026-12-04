@@ -191,9 +191,9 @@ decodes at the full cap. PR-3: Rune view
 `--scene viewer-*` snapshots. Gesture binding: `TapImage` and `ZoomBy` focal
 points are logical points measured from the viewport centre (`(0, 0)` zooms
 about the centre); PR-3 converts window coordinates before emitting them.
-Single-tap visibility needs its own transition:
-official single tap toggles controls without H's persistent lock, while
-`ToggleControls` locks hidden and `TapImage` zooms, so neither serves. Mouse:
+Single-tap visibility uses `TapBackground` (PR-3a): official single tap toggles
+controls without H's persistent lock, while `ToggleControls` locks hidden and
+`TapImage` zooms. Mouse:
 a click on a zoomable still zooms, else nothing (upstream `imageClickAction`
 default `zoom-or-close`, close disabled by ente at `photoswipe-core.ts:149`); a
 background click toggles visibility lock-free (`bgClickAction` at `:151`).
@@ -311,3 +311,37 @@ conservative admission thresholds and the reservation at pixel admission; over-c
 must reach no pixel allocation. The public preflight test observes zero codec reads,
 and the growing-input gate checks the codec stage after format detection. They do not claim engine deadline,
 network, UI or real-service validation.
+
+### Slide view and scenes (S4 PR-3a)
+
+`view::ViewerView` renders the current slot and owns only handles acquired through
+`PaintFull`. Each dispatch removes handles not backed by a Ready slot; closing or
+replacing drops all of them. Retired handles are emptied before dropping, so a
+clone in Rune's previous element tree cannot retain CPU bytes until the next commit.
+While the full image is absent, the grid thumbnail stays visible, laid out at the
+full-image dims when its aspect ratio matches within 0.1 (blur-up, mirroring
+`data-source-core.ts` `thumbnailDimensions`), else at its own dims. Root layout measurements arrive as `Resized` events;
+click, wheel and pinch focal points are converted from that untransformed root
+into viewport-centred logical points. Rune owns focus and pointer capture. The
+view's explicit pointer machine translates drag positions into incremental pan.
+
+`TapBackground` now implements lock-free visibility toggling: WindowedVisible ↔
+WindowedHidden; FullscreenVisible → FullscreenAutoHidden; either fullscreen-hidden
+state → FullscreenVisible with a fresh three-second deadline. Closed ignores it;
+both overlays ignore it. Unlike H, it never creates FullscreenLockedHidden.
+PointerMoved can consequently reveal tap-hidden fullscreen controls.
+
+The app exposes fixture-only `viewer-*` scenes, without connecting the gallery or
+engine. Fetch, decode, timer and fullscreen effects are not executed by these
+scenes; every fixture completion carries the issued attempt. There are no new
+asynchronous operations or terminal-answer paths in this slice. WakeAt/Wake stays
+the sole auto-hide path. I/? retain their existing machine mappings; Info and
+Shortcuts UI and overlay focus wait for PR-3b. No editable fields are introduced.
+
+Snapshot coverage merges presentations that are visually identical: Backoff and
+Preparing (including BudgetSkipped); decrypting fetch and Decoding; auto-hidden and locked-hidden
+fullscreen controls; video, live-photo and unknown-kind unsupported messages.
+Reduced-cap failures share the retryable presentation. Tests retain separate
+machine/input probes where the behaviours differ.
+I/? keep their machine mappings but the view holds them inactive until PR-3b
+renders the panels, so they can never open an invisible overlay that swallows keys.

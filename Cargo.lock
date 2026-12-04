@@ -1378,6 +1378,7 @@ version = "0.1.0"
 dependencies = [
  "ente-feature-auth",
  "ente-feature-gallery",
+ "ente-feature-viewer",
  "ente-ui",
  "jiff",
  "rune",
@@ -1420,6 +1421,7 @@ name = "ente-feature-viewer"
 version = "0.1.0"
 dependencies = [
  "ente-media",
+ "ente-ui",
  "rune",
 ]
 

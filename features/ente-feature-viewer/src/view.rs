@@ -1,0 +1,576 @@
+//! Fixture-bindable viewer. No engine, decoder or timer runs here; dispatch returns effects.
+use std::rc::Rc;
+use std::sync::Arc;
+
+use ente_ui::tokens::{Palette, type_};
+use rune::{El, Icon, KeyEvent, Pixels, Tx, el, icon, row, text};
+
+use crate::input::{PointerEffect, PointerState, drag_event, key_input, pointer_step};
+use crate::{
+    FileKind, KeyAction, SlotState, ViewerEffect, ViewerEvent, ViewerProgress, ViewerState, Viewport, ZoomState,
+};
+
+#[derive(Default)]
+pub struct ViewerView {
+    state: ViewerState,
+    painted: Vec<Pixels>,
+    pointer: PointerState,
+}
+
+impl ViewerView {
+    pub fn state(&self) -> &ViewerState {
+        &self.state
+    }
+
+    /// PaintFull is the only acquisition path. Every dispatch prunes handles whose
+    /// corresponding slot is no longer Ready, including close, replacement and eviction.
+    pub fn dispatch(&mut self, now: f64, event: ViewerEvent) -> Vec<ViewerEffect> {
+        let mut unhandled = Vec::new();
+        for effect in crate::step(&mut self.state, now, event) {
+            match effect {
+                ViewerEffect::PaintFull { pixels, image } => {
+                    pixels.set(image.width, image.height, image.pixels);
+                    self.painted.push(pixels);
+                }
+                other => unhandled.push(other),
+            }
+        }
+        self.painted.retain(|pixels| {
+            let ready = match &self.state {
+                ViewerState::Closed { .. } => false,
+                ViewerState::Open(open) => open.slots.iter().any(|slot| {
+                    matches!(slot.state, SlotState::Ready { .. }) && Arc::ptr_eq(&slot.pixels.source, &pixels.source)
+                }),
+            };
+            // Rune's previous element tree can retain a clone until the next commit.
+            // Release its CPU bytes now, before the runner admits more decoded pixels.
+            if !ready {
+                pixels.set(0, 0, Vec::new());
+            }
+            ready
+        });
+        unhandled
+    }
+
+    pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let input = key_input(ev);
+        let ViewerState::Open(open) = &self.state else {
+            return false;
+        };
+        // PR-3b renders the Info/Shortcuts panels; until then keep them inactive so
+        // I/? can never open an invisible overlay that swallows the other keys.
+        if !matches!(
+            crate::map_key(open.overlay, input),
+            Some(
+                KeyAction::CloseViewer
+                    | KeyAction::CloseInfo
+                    | KeyAction::CloseShortcuts
+                    | KeyAction::Prev
+                    | KeyAction::Next
+                    | KeyAction::ToggleZoom
+                    | KeyAction::ToggleControls
+                    | KeyAction::Pan(_)
+                    | KeyAction::ToggleFullscreen
+            )
+        ) {
+            return false;
+        }
+        self.input(ViewerEvent::KeyPressed(input), tx);
+        true
+    }
+
+    /// Rune owns focus; its Tx queues focus after the current control activation.
+    /// The host receives I/O effects separately through dispatch (PR-2 integration).
+    fn input(&mut self, event: ViewerEvent, tx: &mut Tx) {
+        let effects = self.dispatch(tx.clock(), event);
+        if !effects.iter().any(|e| matches!(e, ViewerEffect::Rebuild)) {
+            tx.live_only();
+        }
+        // Scenes deliberately do not execute fetch/decode/timer/fullscreen effects.
+        // PR-3b supplies overlay focus; until then keyboard ownership stays here.
+        tx.focus(
+            if self.state.is_open() {
+                "viewer"
+            } else {
+                "viewer-closed"
+            },
+            false,
+        );
+    }
+
+    fn image_rect(&self) -> Option<[f32; 4]> {
+        let ViewerState::Open(open) = &self.state else {
+            return None;
+        };
+        let (w, h) = open.current_image_dims()?;
+        let (pw, ph) = crate::pan_area(open.viewport, open.controls.is_fullscreen());
+        let (scale, x, y) = match open.zoom {
+            ZoomState::Fit => (crate::fit_scale(w, h, pw, ph), 0.0, 0.0),
+            ZoomState::Zoomed { scale, pan_x, pan_y } => (scale, pan_x, pan_y),
+        };
+        let (w, h) = (w as f32 * scale, h as f32 * scale);
+        Some([
+            (open.viewport.width - w) * 0.5 + x,
+            (open.viewport.height - h) * 0.5 + y,
+            w,
+            h,
+        ])
+    }
+
+    fn click(&mut self, at: [f32; 2], touch: bool, tx: &mut Tx) {
+        let inside = self
+            .image_rect()
+            .is_some_and(|[x, y, w, h]| at[0] >= x && at[0] <= x + w && at[1] >= y && at[1] <= y + h);
+        // 82415ed web/packages/gallery/components/viewer/photoswipe-core.ts:149-151.
+        let event = if touch || !inside {
+            ViewerEvent::TapBackground
+        } else {
+            let ViewerState::Open(open) = &self.state else {
+                return;
+            };
+            ViewerEvent::TapImage {
+                focal_x: at[0] - open.viewport.width * 0.5,
+                focal_y: at[1] - open.viewport.height * 0.5,
+            }
+        };
+        self.input(event, tx);
+    }
+}
+
+type Lens<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut ViewerView>;
+
+/// Entire viewer root is measured by Rune. No estimated layout coordinates enter input.
+pub fn view<S: 'static>(
+    v: &ViewerView,
+    lens: impl for<'a> Fn(&'a mut S) -> &'a mut ViewerView + 'static,
+    touch: bool,
+) -> El {
+    let lens: Lens<S> = Rc::new(lens);
+    let p = ente_ui::tokens::viewer_palette(); // Official island colour-scheme: dark in both themes (photoswipe.css:803-828).
+    let ViewerState::Open(open) = &v.state else {
+        return el()
+            .key("viewer-closed")
+            .w_full()
+            .h_full()
+            .focusable(true)
+            .fill(p.shell);
+    };
+    let (w, h) = (open.viewport.width, open.viewport.height);
+    let inset = if open.controls.is_fullscreen() {
+        0.0
+    } else if w < 450.0 {
+        8.0
+    } else {
+        11.0
+    };
+    let mut root = el()
+        .key("viewer")
+        .role("dialog")
+        .label("Photo viewer")
+        .focusable(true)
+        .w_full()
+        .h_full()
+        .fill(p.shell)
+        .clip_soft(0.0)
+        .child(
+            el().key("viewer-surface")
+                .absolute(inset, inset)
+                .size((w - 2.0 * inset).max(0.0), (h - 2.0 * inset).max(0.0))
+                .radius(if inset == 0.0 { 0.0 } else { 20.0 })
+                .fill(p.bg),
+        );
+    if let Some(rect) = v.image_rect() {
+        if let Some(slot) = open.current_slot()
+            && let Some(pixels) = v
+                .painted
+                .iter()
+                .find(|pixels| Arc::ptr_eq(&slot.pixels.source, &pixels.source))
+        {
+            root = root.child(
+                el().key("viewer-image")
+                    .absolute(rect[0], rect[1])
+                    .size(rect[2], rect[3])
+                    .pixels(pixels),
+            );
+        }
+    } else if let Some(thumb) = &open.current_item().thumb {
+        // data-source-core.ts:240-255,334-349: the thumbnail stays visible while
+        // full-size loads, laid out at the full-image dims when its aspect ratio
+        // matches within 0.1 (blur-up), else at its own dims.
+        let (tw, th) = thumb.size();
+        let item = open.current_item();
+        let (lw, lh) = match (item.width, item.height) {
+            (Some(w), Some(h))
+                if w > 0 && h > 0 && th > 0 && ((tw as f32 / th as f32) - (w as f32 / h as f32)).abs() < 0.1 =>
+            {
+                (w, h)
+            }
+            _ => (tw, th),
+        };
+        let (pw, ph) = crate::pan_area(open.viewport, open.controls.is_fullscreen());
+        let scale = crate::fit_scale(lw, lh, pw, ph);
+        root = root.child(
+            el().key("viewer-thumb")
+                .absolute((w - lw as f32 * scale) * 0.5, (h - lh as f32 * scale) * 0.5)
+                .size(lw as f32 * scale, lh as f32 * scale)
+                .pixels(thumb),
+        );
+    }
+    let status = if open.current_item().kind != FileKind::Image {
+        Some(("File type not supported".to_owned(), false)) // PLAN D8: videos/live photos intentionally unsupported.
+    } else {
+        // Official 82415ed download-progress.ts:4-43 and photoswipe-core.ts:1097-1155.
+        match open.current_progress() {
+            Some(ViewerProgress::Preparing) => Some(("Preparing download".into(), false)),
+            Some(ViewerProgress::Decrypting) => Some(("Decrypting".into(), false)),
+            Some(ViewerProgress::Downloading { percentage, .. }) => Some((
+                percentage.map_or_else(|| "Downloading".into(), |n| format!("Downloading {n}%")),
+                false,
+            )),
+            Some(ViewerProgress::Failed { retryable: true, .. }) => Some(("Couldn't download".into(), true)),
+            Some(ViewerProgress::Failed { retryable: false, .. }) => {
+                Some(("This file could not be previewed".into(), false))
+            }
+            None => None,
+        }
+    };
+    // Official 82415ed photoswipe-core.ts:190 / en-US translation.json:1046:
+    // terminal preview errors stay centred on the slide, even with controls hidden.
+    let terminal = open.current_item().kind != FileKind::Image
+        || matches!(
+            open.current_progress(),
+            Some(ViewerProgress::Failed { retryable: false, .. })
+        );
+    if terminal && let Some((label, _)) = &status {
+        root = root.child(
+            el().key("viewer-error")
+                .role("alert")
+                .label(label)
+                .absolute(56.0, h * 0.5 - 40.0)
+                .size((w - 112.0).max(0.0), 80.0)
+                .center()
+                .child(text(label).font(type_::BODY).color(p.text).wrap()),
+        );
+    }
+    if open.controls.is_visible() {
+        // 82415ed web/packages/gallery/styles/photoswipe.css:852-1060: status island,
+        // top toolbar, 38pt controls, 44pt nav arrows, 12pt radii and 11/8pt inset.
+        let top = if w < 450.0 { 16.0 } else { 28.0 };
+        let mut bar = row()
+            .key("viewer-toolbar")
+            .absolute(inset + 12.0, top)
+            .size((w - 2.0 * (inset + 12.0)).max(0.0), 50.0)
+            .items_center()
+            .gap(8.0);
+        if open.items.len() > 1 {
+            bar = bar.child(
+                text(format!("{} / {}", open.index + 1, open.items.len()))
+                    .key("viewer-counter")
+                    .font(if w < 700.0 { type_::MINI } else { type_::SMALL_LINE })
+                    .color(p.text_muted),
+            );
+        }
+        if let Some((label, retry)) = status.filter(|_| !terminal) {
+            bar = bar.child(
+                row()
+                    .shrink()
+                    .items_center()
+                    .gap(6.0)
+                    .child(el().w(1.0).h(20.0).fill(p.divider))
+                    .child(text("↓").font(type_::SMALL_LINE).color(p.text_muted))
+                    .child(
+                        text(label)
+                            .key("viewer-status")
+                            .truncate()
+                            .font(if w < 700.0 { type_::MINI } else { type_::SMALL_LINE })
+                            .color(p.text_muted),
+                    ),
+            );
+            if retry {
+                bar = bar.child(button(
+                    "viewer-retry",
+                    "Retry",
+                    None,
+                    || ViewerEvent::Retry,
+                    lens.clone(),
+                    &p,
+                ));
+            }
+        }
+        bar = bar.child(el().grow(1.0));
+        if open.is_zoomable() {
+            bar = bar.child(button(
+                "viewer-zoom",
+                "Zoom",
+                Some(if matches!(open.zoom, ZoomState::Fit) {
+                    &ZOOM
+                } else {
+                    &ZOOM_OUT
+                }),
+                || ViewerEvent::ToggleZoom,
+                lens.clone(),
+                &p,
+            ));
+        }
+        bar = bar
+            .child(button(
+                "viewer-fullscreen",
+                if open.controls.is_fullscreen() {
+                    "Exit fullscreen"
+                } else {
+                    "Fullscreen"
+                },
+                Some(if open.controls.is_fullscreen() {
+                    &FULLSCREEN_EXIT
+                } else {
+                    &FULLSCREEN
+                }),
+                || ViewerEvent::ToggleFullscreen,
+                lens.clone(),
+                &p,
+            ))
+            .child(button(
+                "viewer-close",
+                "Close",
+                Some(&CLOSE),
+                || ViewerEvent::Close,
+                lens.clone(),
+                &p,
+            ));
+        root = root.child(bar);
+        if open.items.len() > 1 {
+            if open.items.len() >= 3 || open.index > 0 {
+                root = root.child(
+                    button(
+                        "viewer-prev",
+                        "Previous",
+                        Some(&PREV),
+                        || ViewerEvent::Prev,
+                        lens.clone(),
+                        &p,
+                    )
+                    .absolute(inset + 12.0, h * 0.5 - 22.0)
+                    .size(44.0, 44.0)
+                    .fill(p.rail_button.alpha(0.3)),
+                );
+            }
+            if open.items.len() >= 3 || open.index + 1 < open.items.len() {
+                root = root.child(
+                    button(
+                        "viewer-next",
+                        "Next",
+                        Some(&NEXT),
+                        || ViewerEvent::Next,
+                        lens.clone(),
+                        &p,
+                    )
+                    .absolute(w - inset - 56.0, h * 0.5 - 22.0)
+                    .size(44.0, 44.0)
+                    .fill(p.rail_button.alpha(0.3)),
+                );
+            }
+        }
+    }
+    bind(root, lens, touch)
+}
+
+fn button<S: 'static>(
+    key: &'static str,
+    label: &str,
+    glyph: Option<&'static Icon>,
+    make: fn() -> ViewerEvent,
+    lens: Lens<S>,
+    p: &Palette,
+) -> El {
+    el().key(key)
+        .role("button")
+        .press_on_return()
+        .label(label)
+        .help(label)
+        .focusable(true)
+        .size(38.0, 38.0)
+        .radius(12.0)
+        .hover_fill(p.rail_button_hover)
+        .focus_ring(1.0, 2.0, p.accent)
+        .center()
+        .child(glyph.map_or_else(
+            || text(label).font(type_::SMALL_LINE).color(p.text),
+            |g| icon(g, 24.0).color(p.text),
+        ))
+        .on_press_tx(move |s: &mut S, tx| lens(s).input(make(), tx))
+}
+
+fn bind<S: 'static>(root: El, lens: Lens<S>, touch: bool) -> El {
+    let double = lens.clone();
+    let (layout, keys, clicks, drag, wheel, pinch, moved) = (
+        lens.clone(),
+        lens.clone(),
+        lens.clone(),
+        lens.clone(),
+        lens.clone(),
+        lens.clone(),
+        lens,
+    );
+    root.on_layout_tx(move |s: &mut S, r, tx| {
+        let fx = layout(s).dispatch(
+            tx.clock(),
+            ViewerEvent::Resized {
+                viewport: Viewport::new(r[2], r[3]),
+            },
+        );
+        if !fx.iter().any(|e| matches!(e, ViewerEffect::Rebuild)) {
+            tx.live_only();
+        }
+    })
+    .on_key_preview(move |s: &mut S, ev, tx| keys(s).key(ev, tx))
+    .on_press_tx(move |s: &mut S, tx| {
+        if let Some(p) = tx.press_point() {
+            clicks(s).click([p.x, p.y], tx.touch_tap(), tx);
+        } else {
+            tx.live_only();
+        }
+    })
+    .on_double_press_tx(move |s: &mut S, tx| {
+        if touch && let Some(p) = tx.press_point() {
+            double(s).click([p.x, p.y], false, tx);
+        } else {
+            tx.live_only();
+        }
+    })
+    .on_drag(move |s: &mut S, d, tx| {
+        let events = pointer_step(&mut drag(s).pointer, drag_event(d));
+        if events.is_empty() {
+            tx.live_only();
+        }
+        for PointerEffect::Pan { dx, dy } in events {
+            drag(s).input(ViewerEvent::PanBy { dx, dy }, tx);
+        }
+    })
+    .on_wheel(move |s: &mut S, e, tx| {
+        if e.touch {
+            wheel(s).input(ViewerEvent::PanBy { dx: e.dx, dy: e.dy }, tx);
+        } else {
+            // PhotoSwipe 5.4.4 src/js/scroll-wheel.js:40-47; Rune dy is content-directed points.
+            zoom_at(wheel(s), 2.0_f32.powf(e.dy * 0.002), [e.x, e.y], tx);
+        }
+        true
+    })
+    .on_magnify(move |s: &mut S, e, tx| {
+        zoom_at(pinch(s), 1.0 + e.delta, [e.x, e.y], tx);
+        true
+    })
+    .on_pointer_move_local(move |s: &mut S, _, tx| {
+        let fx = moved(s).dispatch(tx.clock(), ViewerEvent::PointerMoved);
+        if !fx.iter().any(|e| matches!(e, ViewerEffect::Rebuild)) {
+            tx.live_only();
+        }
+    })
+}
+
+fn zoom_at(v: &mut ViewerView, factor: f32, at: [f32; 2], tx: &mut Tx) {
+    if let ViewerState::Open(open) = &v.state {
+        v.input(
+            ViewerEvent::ZoomBy {
+                factor,
+                focal_x: at[0] - open.viewport.width * 0.5,
+                focal_y: at[1] - open.viewport.height * 0.5,
+            },
+            tx,
+        );
+    }
+}
+
+// Official 82415ed web/packages/gallery/components/viewer/icons.tsx:4-9,33-38;
+// PhotoSwipe 5.4.4 default close/zoom paths; Hugeicons ArrowLeft01/ArrowRight01.
+const fn glyph(name: &'static str, body: &'static str) -> Icon {
+    Icon { name, view: 24.0, body }
+}
+// PhotoSwipe default icons have a 32-unit viewBox.
+static CLOSE: Icon = Icon {
+    name: "viewer-close",
+    view: 32.0,
+    body: r#"<path d="M24 10l-2-2-6 6-6-6-2 2 6 6-6 6 2 2 6-6 6 6 2-2-6-6z" fill="currentColor"/>"#,
+};
+static ZOOM: Icon = Icon {
+    name: "viewer-zoom",
+    view: 32.0,
+    body: r##"<path d="M17.426 19.926a6 6 0 1 1 1.5-1.5L23 22.5 21.5 24l-4.074-4.074z" fill="currentColor"/><path d="M11 16v-2h6v2zM13 12h2v6h-2z" fill="#2b2b2b"/>"##,
+};
+static ZOOM_OUT: Icon = Icon {
+    name: "viewer-zoom-out",
+    view: 32.0,
+    body: r##"<path d="M17.426 19.926a6 6 0 1 1 1.5-1.5L23 22.5 21.5 24l-4.074-4.074z" fill="currentColor"/><path d="M11 16v-2h6v2z" fill="#2b2b2b"/>"##,
+};
+static PREV: Icon = glyph(
+    "viewer-prev",
+    r#"<path d="M15 6C15 6 9.00001 10.4189 9 12C8.99999 13.5812 15 18 15 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+);
+static NEXT: Icon = glyph(
+    "viewer-next",
+    r#"<path d="M9 6C9 6 15 10.4189 15 12C15 13.5812 9 18 9 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+);
+static FULLSCREEN: Icon = glyph(
+    "viewer-fullscreen",
+    r#"<path d="M7 14H5v5h5v-2H7zm-2-4h2V7h3V5H5zm12 7h-3v2h5v-5h-2zM14 5v2h3v3h2V5z" fill="currentColor"/>"#,
+);
+static FULLSCREEN_EXIT: Icon = glyph(
+    "viewer-fullscreen-exit",
+    r#"<path d="M5 16h3v3h2v-5H5zm3-8H5v2h5V5H8zm6 11h2v-3h3v-2h-5zm2-11V5h-2v5h5V8z" fill="currentColor"/>"#,
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_and_replacement_release_painted_pixel_owners() {
+        for replace in [false, true] {
+            let mut v = crate::fixture::scene("viewer-ready-fit");
+            assert_eq!(v.painted.len(), 1);
+            let weak = Arc::downgrade(&v.painted[0].source);
+            let event = if replace {
+                ViewerEvent::Open {
+                    source: crate::Source::Engine,
+                    items: vec![],
+                    index: 0,
+                    viewport: Viewport::new(1170.0, 710.0),
+                    fullscreen: false,
+                }
+            } else {
+                ViewerEvent::Close
+            };
+            v.dispatch(0.0, event);
+            assert!(v.painted.is_empty());
+            assert!(weak.upgrade().is_none(), "a retired pixel source is still retained");
+        }
+        let mut v = crate::fixture::scene("viewer-ready-fit");
+        let previous_tree_handle = v.painted[0].clone();
+        v.dispatch(0.0, ViewerEvent::Close);
+        assert_eq!(
+            previous_tree_handle.size(),
+            (0, 0),
+            "retired bytes must not wait for Rune's next commit"
+        );
+        let mut v = crate::fixture::scene("viewer-ready-fit");
+        let weak = Arc::downgrade(&v.painted[0].source);
+        v.dispatch(
+            0.0,
+            ViewerEvent::TimelineUpdated {
+                items: vec![crate::ViewerItem {
+                    id: 42,
+                    title: "Replacement".into(),
+                    creation_time: 0,
+                    kind: crate::FileKind::Image,
+                    width: Some(1600),
+                    height: Some(1000),
+                    size_bytes: None,
+                    thumb: None,
+                }],
+                clear_failed: false,
+            },
+        );
+        assert!(v.state.is_open());
+        assert!(v.painted.is_empty());
+        assert!(weak.upgrade().is_none(), "timeline retirement kept pixels");
+    }
+}

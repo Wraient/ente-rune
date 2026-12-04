@@ -1,6 +1,6 @@
 //! Controls tests for the viewer state machine: keyboard map, overlays, zoom and pan,
-//! fullscreen auto-hide, timers, and progress mapping. PR-2/PR-3 wiring stubs live
-//! here too (they run when those slices land).
+//! fullscreen auto-hide, timers, and progress mapping. PR-2 service wiring stays
+//! ignored until it lands; PR-3a scene/input probes live in the desktop app.
 
 use super::support::*;
 use super::*;
@@ -719,7 +719,33 @@ fn pr2_services_bind_viewer_effects() {
 }
 
 #[test]
-#[ignore = "PR-3: Rune view, scenes, and snapshot for the open viewer"]
-fn pr3_viewer_scene_renders() {
-    panic!("PR-3 has not landed: no viewer view or scenes exist yet");
+fn background_tap_never_creates_the_fullscreen_visibility_lock() {
+    let mut state = ViewerState::new();
+    assert!(step(&mut state, 0.0, ViewerEvent::TapBackground).is_empty());
+    let (mut state, _) = opened(3, 0);
+    step(&mut state, 0.0, ViewerEvent::TapBackground);
+    assert_eq!(open_state(&state).controls, ControlsState::WindowedHidden);
+    step(&mut state, 0.0, ViewerEvent::TapBackground);
+    assert_eq!(open_state(&state).controls, ControlsState::WindowedVisible);
+    step(&mut state, 0.0, ViewerEvent::ToggleFullscreen);
+    let effects = step(&mut state, 1.0, ViewerEvent::TapBackground);
+    assert_eq!(open_state(&state).controls, ControlsState::FullscreenAutoHidden);
+    assert!(effects.iter().any(|fx| matches!(fx, ViewerEffect::CancelWake { .. })));
+    step(&mut state, 1.5, ViewerEvent::TapBackground);
+    assert!(open_state(&state).controls.is_visible());
+    step(&mut state, 1.5, ViewerEvent::TapBackground);
+    step(&mut state, 2.0, ViewerEvent::PointerMoved);
+    assert_eq!(
+        open_state(&state).controls,
+        ControlsState::FullscreenVisible { hide_at: 5.0 }
+    );
+    step(&mut state, 2.0, ViewerEvent::ToggleControls);
+    assert_eq!(open_state(&state).controls, ControlsState::FullscreenLockedHidden);
+    step(&mut state, 2.0, ViewerEvent::TapBackground);
+    assert!(open_state(&state).controls.is_visible());
+    step(&mut state, 2.0, ViewerEvent::OpenInfo);
+    assert!(step(&mut state, 2.0, ViewerEvent::TapBackground).is_empty());
+    step(&mut state, 2.0, ViewerEvent::CloseInfo);
+    step(&mut state, 2.0, ViewerEvent::OpenShortcuts);
+    assert!(step(&mut state, 2.0, ViewerEvent::TapBackground).is_empty());
 }

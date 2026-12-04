@@ -17,6 +17,9 @@ mod bench;
 mod chrome;
 pub mod options;
 mod report;
+mod viewer_scenes;
+#[cfg(test)]
+mod viewer_screen_tests;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -91,6 +94,7 @@ pub enum Root {
     #[default]
     Main,
     Auth,
+    Viewer,
 }
 
 pub struct State {
@@ -98,6 +102,7 @@ pub struct State {
     pub root: Root,
     pub gallery: Gallery,
     pub auth: LoginView,
+    pub viewer: ente_feature_viewer::view::ViewerView,
     report: Report,
     midnight: MidnightState,
     now: Now,
@@ -113,6 +118,7 @@ impl State {
             root: Root::Main,
             gallery,
             auth: LoginView::default(),
+            viewer: ente_feature_viewer::view::ViewerView::default(),
             report,
             midnight,
             now,
@@ -174,6 +180,7 @@ pub fn spec() -> AppSpec<State> {
         }),
     ];
     scenes.extend(auth_scenes::scenes());
+    scenes.extend(viewer_scenes::scenes());
     AppSpec {
         scenes: Box::leak(scenes.into_boxed_slice()),
         setup: Some(|s, waker| {
@@ -196,8 +203,12 @@ pub fn spec() -> AppSpec<State> {
 /// a focused subtree, so unfocused screens would swallow it; Rune routes keys
 /// no focused handler consumed here, and every key while nothing has focus
 /// (rune rev `45e2375`, `crates/rune/src/runtime/input/keys.rs` `route_key`),
-/// so this never double-fires with the preview.
+/// so this never double-fires with the preview. Fixture viewer keys use the same
+/// unfocused fallback; the feature owns their mapping.
 fn auth_esc(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.root == Root::Viewer {
+        return s.viewer.key(ev, tx);
+    }
     if s.root == Root::Auth {
         return ente_feature_auth::screen::esc_unfocused(&mut s.auth, ev, tx);
     }
@@ -267,10 +278,10 @@ fn configure_app(app: App<State>, settle: Duration) -> App<State> {
 }
 
 /// Snapshot/bench readiness: the gallery must be laid out and settled while it
-/// shows, but the auth tree builds no gallery, so an auth scene with a nonempty
-/// fixture is ready once sampling ends instead of waiting out the settle limit.
+/// shows; auth and viewer scenes build no gallery, so those fixtures are ready
+/// once sampling ends instead of waiting out the gallery settle limit.
 fn ready(s: &State) -> bool {
-    (s.root == Root::Auth || s.section != Section::Photos || s.gallery.settled()) && !s.report.is_sampling()
+    (s.root != Root::Main || s.section != Section::Photos || s.gallery.settled()) && !s.report.is_sampling()
 }
 
 pub fn run() {
@@ -321,6 +332,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
     let p = Palette::for_dark(dark);
     cx.help_look(chrome::help_look(dark, &p));
+    if s.root == Root::Viewer {
+        return ente_feature_viewer::view::view(&s.viewer, |s: &mut State| &mut s.viewer, cx.touch_controls());
+    }
     if s.root == Root::Auth {
         // The auth tree's own root carries the width; the main shell's `root` key
         // does not exist while it shows.

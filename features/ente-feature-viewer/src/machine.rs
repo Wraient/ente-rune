@@ -103,6 +103,8 @@ pub enum ViewerEvent {
     PointerMoved,
     ToggleZoom,
     ToggleControls,
+    /// Background click / single touch tap: hide without H's persistent lock.
+    TapBackground,
     OpenInfo,
     CloseInfo,
     OpenShortcuts,
@@ -225,6 +227,7 @@ pub fn step(state: &mut ViewerState, now: f64, event: ViewerEvent) -> Vec<Viewer
             | ViewerEvent::PointerMoved
             | ViewerEvent::ToggleZoom
             | ViewerEvent::ToggleControls
+            | ViewerEvent::TapBackground
             | ViewerEvent::OpenInfo
             | ViewerEvent::CloseInfo
             | ViewerEvent::OpenShortcuts
@@ -360,6 +363,14 @@ fn step_open(state: &mut ViewerState, now: f64, event: ViewerEvent) -> Vec<Viewe
             };
             if matches!(open.overlay, OverlayState::None) {
                 apply_controls_cmd(open, now, ControlsCommand::Toggle, &mut fx);
+            }
+        }
+        ViewerEvent::TapBackground => {
+            let Some(open) = open_mut(state) else {
+                return fx;
+            };
+            if matches!(open.overlay, OverlayState::None) {
+                apply_controls_cmd(open, now, ControlsCommand::Tap, &mut fx);
             }
         }
         ViewerEvent::OpenInfo => {
