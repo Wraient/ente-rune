@@ -160,9 +160,9 @@ fn challenge(view: &LoginView, attempt: Attempt, state: &EngineAuth) -> Vec<Auth
 fn factors(totp: bool, passkey: Option<&PasskeyUrl>) -> Option<SecondFactorMethods> {
     match (totp, passkey) {
         (true, None) => Some(SecondFactorMethods::TotpOnly),
-        (false, Some(url)) => Some(SecondFactorMethods::PasskeyOnly { url: url.to_string() }),
+        (false, Some(url)) => Some(SecondFactorMethods::PasskeyOnly { url: url.clone() }),
         (true, Some(url)) => Some(SecondFactorMethods::Both {
-            passkey_url: url.to_string(),
+            passkey_url: url.clone(),
         }),
         // reason: the vendored flow never publishes an empty factor set; refusing here
         // fails the waiting attempt closed instead of inventing a method.

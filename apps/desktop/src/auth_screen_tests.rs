@@ -627,3 +627,20 @@ fn leaving_the_password_screen_clears_the_typed_secret() {
         "ClearSecrets must wipe the typed password on Back"
     );
 }
+
+#[test]
+fn a_failed_future_form_keeps_its_back_action() {
+    use ente_feature_auth::{AuthState, FlowPurpose, SecondFactorMethods, SecondFactorOptions};
+    let failed = AuthState::Failed {
+        error: ente_feature_auth::AuthError::new(ente_feature_auth::AuthErrorKind::Transient),
+        return_to: Box::new(ente_feature_auth::FormSnapshot::SecondFactor(SecondFactorOptions {
+            email: "user@example.com".into(),
+            purpose: FlowPurpose::Login,
+            factors: SecondFactorMethods::TotpOnly,
+        })),
+    };
+    assert_eq!(
+        ente_feature_auth::screen::placeholder_navigation(&failed),
+        ("auth", true)
+    );
+}

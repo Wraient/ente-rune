@@ -7,6 +7,7 @@
 //! credentials.
 
 use ente_sync::AuthCommand;
+use ente_sync::auth::PasskeyUrl;
 
 use crate::machine::Attempt;
 
@@ -32,7 +33,7 @@ pub enum AuthRequest {
     Logout,
     /// System-browser handoff for a passkey challenge.
     OpenBrowser {
-        url: String,
+        url: PasskeyUrl,
     },
     /// Replace the shell's one-shot resend cooldown, correlated by `timer`.
     ArmResendCooldown {

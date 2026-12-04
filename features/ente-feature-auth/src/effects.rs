@@ -166,3 +166,29 @@ mod tests {
         assert!(!debug.contains("123456"));
     }
 }
+
+#[cfg(test)]
+mod passkey_redaction_tests {
+    use ente_sync::auth::PasskeyUrl;
+
+    use crate::machine::{AuthEffect, FlowPurpose, SecondFactorMethods, SecondFactorOptions};
+
+    #[test]
+    fn passkey_targets_are_zeroizing_and_redacted_in_debug() {
+        let Some(url) = PasskeyUrl::parse("https://accounts.test/passkeys/verify?s=sentinel-session".into()) else {
+            panic!("fixture passkey url");
+        };
+        let options = SecondFactorOptions {
+            email: "fixture@example.com".into(),
+            purpose: FlowPurpose::Login,
+            factors: SecondFactorMethods::Both {
+                passkey_url: url.clone(),
+            },
+        };
+        let options_debug = format!("{options:?}");
+        assert!(!options_debug.contains("sentinel-session"), "{options_debug}");
+        let effect_debug = format!("{:?}", AuthEffect::OpenBrowser { url });
+        assert!(!effect_debug.contains("sentinel-session"), "{effect_debug}");
+        assert!(effect_debug.contains("REDACTED"), "{effect_debug}");
+    }
+}

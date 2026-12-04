@@ -7,6 +7,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ente_sync::CredentialStorage;
+use ente_sync::auth::PasskeyUrl;
 
 use crate::error::{AuthError, AuthErrorKind};
 
@@ -181,13 +182,20 @@ pub enum RecoveryKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecondFactorMethods {
     TotpOnly,
-    PasskeyOnly { url: String },
-    Both { passkey_url: String },
+    PasskeyOnly { url: PasskeyUrl },
+    Both { passkey_url: PasskeyUrl },
 } // invalid (totp=false, passkey=None) is unrepresentable
 
 impl SecondFactorMethods {
     #[must_use]
     pub fn passkey_url(&self) -> Option<&str> {
+        self.passkey_target().map(|url| &**url)
+    }
+
+    /// The typed target, for carrying into a browser-handoff effect without a plain
+    /// `String` copy: `PasskeyUrl` zeroizes and redacts in Debug.
+    #[must_use]
+    pub fn passkey_target(&self) -> Option<&PasskeyUrl> {
         match self {
             Self::TotpOnly => None,
             Self::PasskeyOnly { url } => Some(url),
@@ -484,7 +492,7 @@ pub enum AuthEffect {
     }, // shell reads Secret mnemonic
     SendLogout,
     OpenBrowser {
-        url: String,
+        url: PasskeyUrl,
     },
     ArmResendCooldown {
         timer: Attempt,

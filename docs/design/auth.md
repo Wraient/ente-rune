@@ -152,19 +152,12 @@ Already implemented invariants:
   `Debug` (`vendor/ente/accounts/src/types.rs:70-97`,
   `vendor/ente/accounts/src/models.rs:76-99,134-142,309-316,346-354,394-402`).
 
-Engine changes required (identified against current `runner.rs`/`lib.rs`; item 2 landed separately in merged PR #27, the rest move to the wiring PR — see §7 status):
-1. **Attempt correlation on every auth command and result** (review-checklist 8, wiring PR):
-   current `Command` auth variants and `Event::AuthChanged` / `Event::Error` carry no
-   `attempt` ID (`lib.rs:54-62,84-122`). The wiring PR adds `attempt: u64` to every auth `Command`
-   and `attempt: Option<u64>` to `Event::AuthChanged` and `Event::Error` (plus a typed
-   `code: Option<AuthErrorCode>`), where `Some(attempt)` echoes the UI command and `None`
-   is reserved for startup `resume()` and `Logout`. On an auth command failure, `runner.rs`
-   emits `Event::Error { attempt: Some(a), operation: "auth", code, message }` only — it
-   does **not** push a trailing `Event::AuthChanged(previous)` (`runner.rs:300`) or
-   pre-emptive `Event::AuthChanged(Busy)` (`runner.rs:286`) that would conflict with UI
-   `Failed`/`Busy` state. On save failure (`runner.rs:341-344`), it emits
-   `Event::Error { attempt: Some(a), operation: "save session", code: SaveSessionFailed, .. }`
-   alone (keeping internal `self.auth = SignedOut` without a duplicate `AuthChanged(SignedOut)`).
+Engine changes (the original plan below is kept for history; the landed contract is
+`docs/design/auth-execution.md` and §2.2):
+1. **Attempt correlation** landed in #32 as the tagged `Command::Auth` / `AuthResult`
+   envelope. `AuthChanged` stays untagged (resume, login complete, sign-out); there is no
+   `attempt`/`code` field on it, and no trailing `AuthChanged(previous)` or pre-emptive
+   `AuthChanged(Busy)`.
 2. **`Event::SessionStorage` ordering & resume** (implemented in merged [PR #27](https://github.com/Wraient/ente-rune/pull/27)):
    Login emits `AuthChanged(SignedIn)` before `SessionStorage`. `Vault::load_with_backend`
    reports the durable backend so resume emits the same ordered pair. Storage reports
@@ -172,15 +165,11 @@ Engine changes required (identified against current `runner.rs`/`lib.rs`; item 2
    `finish_login` is the production emitter tested through a fixture runner without a network;
    `resume_reports_storage_after_sign_in` exercises resume with a fixture vault.
    Pre-`SignedIn` UI states explicitly ignore out-of-order storage reports (§3.1.1).
-3. **Recovery + Passkey + Resend commands** (wiring PR): `LoginFlow::state` (`login.rs:33`) is private
-   and has no getter for `AuthResponse`, `two_factor_session_id`, or `kek`. Rather than
-   patching vendored `vendor/ente/accounts/src/login.rs` (`VENDOR.md:19`), the wiring PR maintains
-   `crates/ente-sync`'s runner auth state machine directly over `ente_accounts`'s `pub`
-   APIs (`AccountsClient`, `login::{build_passkey_verification_url, unlock, recover_account}`,
-   `lifecycle::recover_two_factor`, `security::setup_srp`), preserving `LoginFlow` states
-   and transitions 1:1 while enabling `StartAccountRecovery`, `RecoverAccount`,
-   `StartTwoFactorRecovery`, `RecoverTwoFactor`, `ResendEmailCode`, `PollPasskey`, and
-   `CompletePasskeyDeepLink`.
+3. **Recovery + Passkey + Resend commands** — `PollPasskey` and the `ente://` redirect
+   landed in #32 by keeping the vendored `LoginFlow` and its recorded snapshot patch
+   (`VENDOR.md`), not by a second runner over `ente_accounts` pub APIs. `Resend` is
+   implemented; recovery, 2FA recovery and tagged logout still return `Unsupported` and
+   remain later slices (#28).
 
 ### 2.1 `LoginFlow` + `lifecycle` → UI machine map (`AGENTS.md` "Upstream machines")
 
@@ -307,8 +296,8 @@ pub enum RecoveryKind { Account, TwoFactor(TwoFactorKind) }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecondFactorMethods {
     TotpOnly,
-    PasskeyOnly { url: String },
-    Both { passkey_url: String },
+    PasskeyOnly { url: PasskeyUrl }, // zeroizing, Debug-redacted (ente_sync::auth)
+    Both { passkey_url: PasskeyUrl },
 } // invalid (totp=false, passkey=None) is unrepresentable
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -441,7 +430,7 @@ pub enum AuthEffect {
     SendStartTwoFactorRecovery { attempt: Attempt, kind: TwoFactorKind },
     SendRecovery { attempt: Attempt, kind: RecoveryKind }, // shell reads Zeroizing mnemonic
     SendLogout,
-    OpenBrowser { url: String },
+    OpenBrowser { url: PasskeyUrl }, // zeroizing, Debug-redacted
     ArmResendCooldown { timer: Attempt, secs: u64 },
     DisarmResendCooldown,
     /// Fatal boot failure: the shell drops the dead engine worker and starts a new one,
@@ -846,25 +835,15 @@ attempt-carrying `AuthEvent`s (§2.2); the machine already consumed them. The lo
 does not change `Event`/`Command` shapes beyond the #32 envelope and the new `EngineHandle`
 split, so `ente-feature-gallery` keeps compiling.
 
-1. **Engine auth & correlation (`crates/ente-sync`, wiring PR — was step PR-1, see §7 status; `SessionStorage` ordering landed in PR #27, the tagged execution/fencing in #32)**:
-   - Add `attempt: u64` to auth `Command`s and `attempt: Option<u64>` + typed
-     `AuthErrorCode` to `Event::AuthChanged` / `Event::Error` (no trailing `Busy` or
-     `AuthChanged(previous)` on error; single terminal event on save fail). The tagged
-     `Command::Auth`/`AuthResult` envelope from #32 carries the attempt and absolute
-     deadline; the shell wiring in §2.2 consumes it.
-   - Emit `Event::SessionStorage` **after** `Event::AuthChanged(SignedIn)` on login and
-     report durable backend from `Vault::load` on resume.
-   - Replace `runner.rs` `flow: Option<LoginFlow>` with an auth session runner directly
-     over `ente_accounts`'s `pub` APIs (`AccountsClient`, `login::{build_passkey_verification_url,
-     unlock, recover_account}`, `lifecycle::recover_two_factor`, `security::setup_srp`)
-     matching `LoginFlow` 1:1 while adding `ResendEmailCode`, `PollPasskey` (redirect
-     `ente://app/passkeys/finish`, `None` → `Event::PasskeyPending`), `CompletePasskeyDeepLink`,
-     `StartAccountRecovery` (direct if `AuthResponse` held, else login OTT → verify →
-     optional 2FA → hold response), `RecoverAccount`, `StartTwoFactorRecovery`, and
-     `RecoverTwoFactor`.
-   - Verify: existing `session_tests`/`runner_tests` + new tests for attempt echo,
-     `SessionStorage` ordering, resend error, passkey `Pending` vs `Complete`, SRP
-     recovery-via-OTT, and TOTP/passkey 2FA recovery; `scripts/test.sh -p ente-sync`.
+1. **Engine auth & correlation — landed in #27/#32/#47; superseded instructions below.**
+   The tagged envelope is `Command::Auth { ticket, deadline, command }` /
+   `Event::AuthResult { ticket, outcome }`, not extra attempt fields on
+   `AuthChanged`/`Error`; `AuthChanged` stays the untagged lifecycle signal (resume,
+   login complete, sign-out). `SessionStorage` follows `AuthChanged(SignedIn)` (PR #27).
+   The runner keeps `LoginFlow` and uses its vendored snapshot patch rather than a second
+   runner over `ente_accounts` pub APIs (`docs/design/auth-execution.md`). Recovery,
+   2FA-recovery and tagged logout remain later slices; the wiring shell consumes the
+   landed envelope (§2.2).
 2. **Feature machine + tests (`features/ente-feature-auth`, this PR — issue #21)**:
    - §3 enums + total `step` + §3.4 classifier + unit tests for every §3.1/§3.1.1 cell +
      secret-redaction `Debug` test + §6 property test. No Rune views yet.

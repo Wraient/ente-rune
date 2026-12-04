@@ -8,6 +8,13 @@ use ente_feature_auth::{
 };
 use ente_sync::CredentialStorage;
 
+fn fixture_passkey(url: &str) -> ente_sync::auth::PasskeyUrl {
+    match ente_sync::auth::PasskeyUrl::parse(url.into()) {
+        Some(url) => url,
+        None => panic!("fixture passkey url"),
+    }
+}
+
 pub struct Rng(u64);
 
 impl Rng {
@@ -40,10 +47,10 @@ pub fn email_opts(rng: &mut Rng, purpose: FlowPurpose) -> SecondFactorOptions {
     let factors = match rng.below(3) {
         0 => SecondFactorMethods::TotpOnly,
         1 => SecondFactorMethods::PasskeyOnly {
-            url: "https://accounts.ente.io/passkeys/verify?s=p".into(),
+            url: fixture_passkey("https://accounts.ente.io/passkeys/verify?s=p"),
         },
         _ => SecondFactorMethods::Both {
-            passkey_url: "https://accounts.ente.io/passkeys/verify?s=b".into(),
+            passkey_url: fixture_passkey("https://accounts.ente.io/passkeys/verify?s=b"),
         },
     };
     SecondFactorOptions {

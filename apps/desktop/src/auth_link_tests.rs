@@ -217,7 +217,7 @@ fn challenge_answers_rebuild_the_waiting_form_context() {
         AuthState::SecondFactor(opts) => {
             assert!(matches!(
                 &opts.factors,
-                SecondFactorMethods::Both { passkey_url } if passkey_url == &url
+                SecondFactorMethods::Both { passkey_url } if passkey_url == &ente_sync::auth::PasskeyUrl::parse(url.clone()).unwrap()
             ));
             assert_eq!(opts.email, "fixture@example.com");
         }

@@ -252,10 +252,10 @@ pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthSt
             return failed_transient(from);
         }
         Engine::SecondFactor(opts) => {
-            if let Some(url) = opts.factors.passkey_url()
+            if let Some(url) = opts.factors.passkey_target()
                 && matches!(opts.factors, crate::machine::SecondFactorMethods::PasskeyOnly { .. })
             {
-                fx.push(AuthEffect::OpenBrowser { url: url.into() });
+                fx.push(AuthEffect::OpenBrowser { url: url.clone() });
                 AuthState::PasskeyWaiting {
                     prior: opts.clone(),
                     phase: crate::machine::PasskeyPhase::Waiting,
@@ -369,6 +369,6 @@ fn failed_transient(from: &FormSnapshot) -> (AuthState, Vec<AuthEffect>) {
     )
 }
 
-pub(super) fn passkey_browser_url(prior: &SecondFactorOptions) -> Option<String> {
-    prior.factors.passkey_url().map(str::to_string)
+pub(super) fn passkey_browser_url(prior: &SecondFactorOptions) -> Option<ente_sync::auth::PasskeyUrl> {
+    prior.factors.passkey_target().cloned()
 }

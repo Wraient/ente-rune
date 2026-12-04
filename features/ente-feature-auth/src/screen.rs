@@ -343,14 +343,21 @@ fn splash(ap: &AuthPalette) -> El {
         .child(spinner(ap.primary))
 }
 
-/// Placeholder for states whose screens land in later PRs. Every one keeps a Back action,
-/// so a flow this slice cannot finish is never a dead end (`Back` from these states returns
-/// to email entry, `docs/design/auth.md` §3.1).
-fn placeholder<S: 'static>(ap: &AuthPalette, auth: &AuthState, lens_mut: fn(&mut S) -> &mut LoginView) -> El {
-    let (name, can_go_back) = match auth {
+/// Label and Back availability for a placeholder. A failed future form keeps its Back
+/// action: the machine restores the snapshot (retryable) or starts over at email.
+#[must_use]
+pub fn placeholder_navigation(auth: &AuthState) -> (&'static str, bool) {
+    match auth {
         AuthState::SecondFactor(_) => ("two-factor", true),
         AuthState::PasskeyWaiting { .. } => ("passkey", true),
         AuthState::Recovery { .. } | AuthState::RecoveryHelp { .. } => ("recovery", true),
+        AuthState::Failed { return_to, .. } => (
+            "auth",
+            matches!(
+                return_to.as_ref(),
+                FormSnapshot::SecondFactor(_) | FormSnapshot::PasskeyWaiting { .. } | FormSnapshot::Recovery { .. }
+            ),
+        ),
         // reason: these render through their own screen functions; `placeholder` is only
         // called for the states above, and the rest have no Back action of their own.
         AuthState::Booting
@@ -358,13 +365,19 @@ fn placeholder<S: 'static>(ap: &AuthPalette, auth: &AuthState, lens_mut: fn(&mut
         | AuthState::EmailCode { .. }
         | AuthState::Password { .. }
         | AuthState::Busy { .. }
-        | AuthState::Failed { .. }
         | AuthState::SignedIn(_)
         | AuthState::SigningOutConfirm(_)
         | AuthState::SigningOutInProgress
         | AuthState::SignOutFailed
         | AuthState::BootFailed { .. } => ("auth", false),
-    };
+    }
+}
+
+/// Placeholder for states whose screens land in later PRs. Every one keeps a Back action,
+/// so a flow this slice cannot finish is never a dead end (`Back` from these states returns
+/// to email entry, `docs/design/auth.md` §3.1).
+fn placeholder<S: 'static>(ap: &AuthPalette, auth: &AuthState, lens_mut: fn(&mut S) -> &mut LoginView) -> El {
+    let (name, can_go_back) = placeholder_navigation(auth);
     let mut body = col()
         .key("auth-placeholder")
         .w_full()

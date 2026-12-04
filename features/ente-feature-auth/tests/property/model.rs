@@ -154,7 +154,7 @@ pub fn is_email_family(state: &AuthState) -> bool {
 
 /// The passkey URLs an options value carries, matched directly on the enum so the
 /// oracle never calls the machine's own `passkey_url` helper.
-pub fn collect_passkey_url(factors: &SecondFactorMethods, out: &mut Vec<String>) {
+pub fn collect_passkey_url(factors: &SecondFactorMethods, out: &mut Vec<ente_sync::auth::PasskeyUrl>) {
     match factors {
         SecondFactorMethods::TotpOnly => {}
         SecondFactorMethods::PasskeyOnly { url } => out.push(url.clone()),
@@ -162,7 +162,7 @@ pub fn collect_passkey_url(factors: &SecondFactorMethods, out: &mut Vec<String>)
     }
 }
 
-pub fn passkey_urls_in_snapshot(snapshot: &FormSnapshot, out: &mut Vec<String>) {
+pub fn passkey_urls_in_snapshot(snapshot: &FormSnapshot, out: &mut Vec<ente_sync::auth::PasskeyUrl>) {
     let mut push = |o: &SecondFactorOptions| collect_passkey_url(&o.factors, out);
     match snapshot {
         FormSnapshot::SecondFactor(o) => push(o),
@@ -176,7 +176,7 @@ pub fn passkey_urls_in_snapshot(snapshot: &FormSnapshot, out: &mut Vec<String>) 
     }
 }
 
-pub fn passkey_urls_in_state(state: &AuthState) -> Vec<String> {
+pub fn passkey_urls_in_state(state: &AuthState) -> Vec<ente_sync::auth::PasskeyUrl> {
     let mut out = Vec::new();
     let mut push = |o: &SecondFactorOptions| collect_passkey_url(&o.factors, &mut out);
     match state {
@@ -203,7 +203,7 @@ pub fn passkey_urls_in_state(state: &AuthState) -> Vec<String> {
     out
 }
 
-pub fn passkey_urls_in_event(event: &AuthEvent) -> Vec<String> {
+pub fn passkey_urls_in_event(event: &AuthEvent) -> Vec<ente_sync::auth::PasskeyUrl> {
     let mut out = Vec::new();
     if let AuthEvent::EngineAuthChanged {
         state: EngineAuthState::SecondFactor(o),

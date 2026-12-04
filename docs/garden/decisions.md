@@ -31,6 +31,13 @@ rebut a finding with evidence, so the next push doesn't get the same finding aga
   `AuthCommand`, then `ClearSecrets` wipes the empty buffer. The app shell only sends a
   command already carrying its secret; no secret enters `AuthEvent`, `AuthState`,
   `AuthEffect` or Debug output.
+- **Passkey targets stay in `PasskeyUrl` end to end.** A CodeRabbit major on the wiring
+  review showed that converting the engine's `PasskeyUrl` to `String` put a live challenge
+  URL into `SecondFactorMethods`/`SecondFactorOptions`/`AuthEffect::OpenBrowser`, whose
+  derived Debug printed it and whose `String` did not zeroize. The feature now carries
+  `ente_sync::auth::PasskeyUrl` in those types, and that wrapper implements a redacting
+  Debug over its zeroizing buffer. Tests pin that neither the options nor the browser
+  effect prints the challenge.
 - **Idle keeps the calendar's next midnight wake.** The wiring tests assert no per-frame
   work and no auth/resend timer after sign-in; a single ~24 h calendar wake is the
   existing day-label contract, not idle churn (`docs/design/auth.md` §2.2).
