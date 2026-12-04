@@ -1,0 +1,244 @@
+//! Replacement image protocol; not wired to the active viewer yet.
+//!
+//! Tokens name runner-owned resources, not allocated pixels. The future broker must
+//! hold their byte reservations until actual worker/GPU release (docs/design/viewer.md).
+//! Reference: ente 82415ed, web/packages/gallery/components/viewer/data-source-core.ts:278-284.
+
+#[cfg(test)]
+#[path = "image_protocol/tests.rs"]
+mod tests;
+#[path = "image_protocol/transition.rs"]
+mod transition;
+pub use transition::step;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticket {
+    pub generation: u64,
+    pub attempt: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Extent {
+    pub width: u32,
+    pub height: u32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    Fit(Extent),
+    Region { extent: Extent, level: u8, rect: [u32; 4] },
+}
+impl Request {
+    fn extent(self) -> Extent {
+        match self {
+            Self::Fit(extent) | Self::Region { extent, .. } => extent,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Native,
+    Converter,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendChoices {
+    Exhausted,
+    Next(Backend),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FallbackState {
+    Primary,
+    Refining {
+        backend: Backend,
+        extent: Extent,
+        remaining: BackendChoices,
+    },
+    AtFloor {
+        backend: Backend,
+        epoch: u64,
+        remaining: BackendChoices,
+    },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundedPlan {
+    pub backend: Backend,
+    pub extent: Extent,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub struct SourceLease {
+    pub generation: u64,
+    pub next_attempt: u64,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub struct MediaLease(u64);
+#[derive(Debug, PartialEq, Eq)]
+pub struct DecodedLease(u64);
+/// A bundle of mounted textures; the runner owns retirement, never a pixel clone.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TextureLease(u64);
+#[derive(Debug, PartialEq, Eq)]
+pub enum RetainedView {
+    Empty,
+    Mounted(TextureLease),
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum Lease {
+    Source(SourceLease),
+    Media(MediaLease),
+    Decoded(DecodedLease),
+    Texture(TextureLease),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryCause {
+    Capacity(u64),
+    Infrastructure,
+    Renderer,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaFormat {
+    Heif,
+    Raw,
+    Avif,
+    Other,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFailure {
+    Undecodable,
+    Unsupported(MediaFormat),
+    Recoverable(RecoveryCause),
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum UploadState {
+    Complete(TextureLease),
+    Provisional(TextureLease),
+}
+#[derive(Debug, PartialEq, Eq)]
+pub struct Work {
+    pub source: SourceLease,
+    pub request: Request,
+    pub fallback: FallbackState,
+    pub retained: RetainedView,
+    pub plan: BoundedPlan,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum ImageState {
+    Dormant {
+        source: SourceLease,
+        fallback: FallbackState,
+    },
+    Reserving {
+        ticket: Ticket,
+        work: Work,
+    },
+    Decoding {
+        ticket: Ticket,
+        work: Work,
+    },
+    Uploading {
+        ticket: Ticket,
+        work: Work,
+    },
+    Visible {
+        source: SourceLease,
+        request: Request,
+        fallback: FallbackState,
+        view: TextureLease,
+    },
+    Superseding {
+        retiring: Ticket,
+        next: Request,
+        work: Work,
+    },
+    Yielding {
+        retiring: Ticket,
+        work: Work,
+    },
+    Recoverable {
+        work: Work,
+        cause: RecoveryCause,
+    },
+    Unsupported {
+        source: SourceLease,
+        retained: RetainedView,
+        format: MediaFormat,
+    },
+    Undecodable {
+        source: SourceLease,
+    },
+    Retired,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum ImageEvent {
+    Demand(Request),
+    Retry,
+    Granted { ticket: Ticket, lease: MediaLease },
+    Decoded { ticket: Ticket, decoded: DecodedLease },
+    Uploaded { ticket: Ticket, result: UploadState },
+    ResourceLimited { ticket: Ticket, epoch: u64 },
+    Failed { ticket: Ticket, failure: ImageFailure },
+    Released { ticket: Ticket },
+    CapacityAvailable(u64),
+    Yield,
+    Retire,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum ImageEffect {
+    Reserve {
+        ticket: Ticket,
+        plan: BoundedPlan,
+    },
+    Decode {
+        ticket: Ticket,
+        source_generation: u64,
+        request: Request,
+        plan: BoundedPlan,
+        lease: MediaLease,
+    },
+    Upload {
+        ticket: Ticket,
+        decoded: DecodedLease,
+    },
+    Retire(Ticket),
+    Release(Lease),
+    Rebuild,
+    ShowRecovery(RecoveryCause),
+}
+/// Broker artifacts only: no allocator or renderer is implemented in this slice.
+#[derive(Debug)]
+pub enum BrokerState {
+    Ready { cpu_bytes: u64, gpu_bytes: u64 },
+    Reserved { ticket: Ticket, lease: MediaLease },
+    Retiring { ticket: Ticket, lease: MediaLease },
+    Closed,
+}
+#[derive(Debug)]
+pub enum BrokerEvent {
+    Reserve { ticket: Ticket, plan: BoundedPlan },
+    Retire(Ticket),
+    Released(Ticket),
+    Close,
+}
+#[derive(Debug)]
+pub enum BrokerEffect {
+    Granted { ticket: Ticket, lease: MediaLease },
+    Limited(Ticket),
+    Released(Ticket),
+}
+/// Four preload candidates. Actual broker allocation and parent routing are later slices.
+#[derive(Debug)]
+pub struct ViewerMediaState {
+    pub images: [ImageState; 4],
+    pub broker: BrokerState,
+}
+
+/// Exhaustive broker design stub; allocation awaits the broker implementation slice.
+#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
+pub fn broker_step(state: &mut BrokerState, event: BrokerEvent) -> Vec<BrokerEffect> {
+    match (state, event) {
+        (
+            BrokerState::Ready { .. }
+            | BrokerState::Reserved { .. }
+            | BrokerState::Retiring { .. }
+            | BrokerState::Closed,
+            BrokerEvent::Reserve { .. } | BrokerEvent::Retire(..) | BrokerEvent::Released(..) | BrokerEvent::Close,
+        ) => vec![],
+    }
+}

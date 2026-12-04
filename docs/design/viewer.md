@@ -224,71 +224,27 @@ slower replay are honest operational limits, not settled parity exceptions.
 ## Explicit machine: reservation, decode and presentation
 
 Keep the outer fetch/session, controls/fullscreen, overlay, retry clock and zoom geometry
-machines. The image pipeline below is a target specification, not shipped code. `Ticket` includes
-session, file/content revision, attempt, target revision and stage. `Request` carries user/layout
-intent only; the planner's resource history never arrives through Demand.
+machines. The executable first-PR artifacts now live in
+[`image_protocol.rs`](../../features/ente-feature-viewer/src/image_protocol.rs),
+[`transition.rs`](../../features/ente-feature-viewer/src/image_protocol/transition.rs) and
+[`tests.rs`](../../features/ente-feature-viewer/src/image_protocol/tests.rs).
 
-```rust
-enum Request {
-    Fit { physical: Extent },
-    Region { level: Level, source_rect: Rect, physical: Extent },
-}
-enum FallbackState {
-    Primary,
-    Refining { backend: Backend, provisional: Extent, remaining: BackendChoices },
-    AtFloor { backend: Backend, blocked_epoch: CapacityEpoch },
-}
-enum RetainedView { Empty, Visible(VisibleView) }
-enum VisibleView {
-    Preview { texture: TextureLease, geometry: SourceGeometry },
-    Tiled { preview: TextureLease, tiles: TextureTileLeases, geometry: SourceGeometry },
-}
-enum ImageState {
-    Dormant { source: SourceLease, fallback: FallbackState },
-    Reserving { ticket: Ticket, source: SourceLease, request: Request,
-                fallback: FallbackState, retained: RetainedView, plan: BoundedPlan },
-    Decoding { ticket: Ticket, source: SourceLease, request: Request,
-               fallback: FallbackState, retained: RetainedView, reservation: ReservationId },
-    Uploading { ticket: Ticket, source: SourceLease, request: Request,
-                fallback: FallbackState, retained: RetainedView, reservation: ReservationId },
-    Visible { source: SourceLease, request: Request, fallback: FallbackState, view: VisibleView },
-    Superseding { retiring: Ticket, next: Request, retained: RetainedView,
-                  source: SourceLease, fallback: FallbackState },
-    Yielding { retiring: Ticket, retained: RetainedView, source: SourceLease, fallback: FallbackState },
-    Recoverable { source: SourceLease, retained: RetainedView, request: Request,
-                  fallback: FallbackState, cause: RecoveryCause },
-    Unsupported { source: SourceLease, format: MediaFormat },
-    Undecodable { source: SourceLease, reason: DecodeDiagnosis },
-    Retired,
-}
-enum ImageEvent {
-    Demand(Request),
-    Retry,
-    Granted { ticket: Ticket, lease: MediaLease },
-    Decoded { ticket: Ticket, decoded: DecodedLease },
-    Uploaded { ticket: Ticket, texture: TextureLease },
-    ResourceLimited { ticket: Ticket, constraint: ResourceConstraint },
-    Failed { ticket: Ticket, failure: ImageFailure },
-    Released { ticket: Ticket },
-    CapacityAvailable(CapacityEpoch),
-    Yield,
-    Retire,
-}
-enum ImageFailure {
-    Undecodable(DecodeDiagnosis),
-    Unsupported(MediaFormat),
-    Recoverable(RecoveryCause),
-}
-enum ImageEffect {
-    Reserve { ticket: Ticket, plan: BoundedPlan },
-    Decode { ticket: Ticket, source: SourceRef, plan: BoundedPlan, lease: MediaLease },
-    Upload { ticket: Ticket, decoded: DecodedLease },
-    Retire(Ticket),
-    Release(Lease),
-    Rebuild,
-    ShowRecovery(RecoveryCause),
-}
-```
+This is an **unwired protocol skeleton**, not the active viewer or a decoder implementation.
+`ImageState`/`ImageEvent`/`ImageEffect` and broker/parent types compile. The reviewed reservation,
+supersession/retirement and backend-fallback transitions have real tests. Broker allocation,
+parent routing and upload/refinement completion remain named ignored acceptance tests; their
+unimplemented event pairs are explicit no-ops/owned-payload cleanup. Do not connect this module
+to the live viewer until those slices implement their target behavior below.
+
+`Work` carries source/request/fallback/retained-view/plan data valid in each working phase.
+`Ticket { generation, attempt }` binds a source's immutable session/file/content revision through
+a caller-minted unique generation; each intent/attempt receives a fresh attempt. The opaque
+lease tokens identify runner-owned resources rather than allocating storage in step. A
+`TextureLease` represents a whole mounted preview/tile bundle, so its release is a single explicit
+effect; it never contains a CPU pixel clone. `Request` contains intent only. Applicable remaining
+backends are a bounded `BackendChoices` enum; the first prototype models Native/Converter.
+`Unsupported` retains an existing mounted preview after all applicable backends are exhausted,
+with no futile Retry control. The broker's exhaustive design stub performs no allocation yet.
 
 `step` owns no shared budget mutation. `Reserve` goes to the single explicit worker/budget broker,
 which accounts for **all images and retired workers across engine generations** and answers
@@ -336,58 +292,11 @@ before any mutation; stale payloads release only their incoming lease and otherw
 A ResourceLimited/Failed answer ends its operation's lease first (or the broker holds admission
 until its actual release); it cannot overlap fallback allocations with the retired operation.
 
-```rust
-fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
-    use ImageEvent as E;
-    use ImageState as S;
-    match (&*state, event) {
-        (S::Dormant { .. } | S::Reserving { .. } | S::Decoding { .. }
-         | S::Uploading { .. } | S::Visible { .. } | S::Superseding { .. }
-         | S::Yielding { .. } | S::Recoverable { .. } | S::Unsupported { .. }
-         | S::Undecodable { .. } | S::Retired, E::Demand(request)) => demand(state, request),
-        (S::Dormant { .. } | S::Reserving { .. } | S::Decoding { .. }
-         | S::Uploading { .. } | S::Visible { .. } | S::Superseding { .. }
-         | S::Yielding { .. } | S::Recoverable { .. } | S::Unsupported { .. }
-         | S::Undecodable { .. } | S::Retired, E::Retry) => retry(state),
-        (S::Dormant { .. } | S::Reserving { .. } | S::Decoding { .. }
-         | S::Uploading { .. } | S::Visible { .. } | S::Superseding { .. }
-         | S::Yielding { .. } | S::Recoverable { .. } | S::Unsupported { .. }
-         | S::Undecodable { .. } | S::Retired, E::Granted { ticket, lease }) => granted(state, ticket, lease),
-        (S::Dormant { .. } | S::Reserving { .. } | S::Decoding { .. }
-         | S::Uploading { .. } | S::Visible { .. } | S::Superseding { .. }
-         | S::Yielding { .. } | S::Recoverable { .. } | S::Unsupported { .. }
-         | S::Undecodable { .. } | S::Retired, E::Decoded { ticket, decoded }) => decoded(state, ticket, decoded),
-        (S::Dormant { .. } | S::Reserving { .. } | S::Decoding { .. }
-         | S::Uploading { .. } | S::Visible { .. } | S::Superseding { .. }
-         | S::Yielding { .. } | S::Recoverable { .. } | S::Unsupported { .. }
-         | S::Undecodable { .. } | S::Retired, E::Uploaded { ticket, texture }) => uploaded(state, ticket, texture),
-        (S::Dormant { .. } | S::Reserving { .. } | S::Decoding { .. }
-         | S::Uploading { .. } | S::Visible { .. } | S::Superseding { .. }
-         | S::Yielding { .. } | S::Recoverable { .. } | S::Unsupported { .. }
-         | S::Undecodable { .. } | S::Retired, E::ResourceLimited { ticket, constraint }) => limited(state, ticket, constraint),
-        (S::Dormant { .. } | S::Reserving { .. } | S::Decoding { .. }
-         | S::Uploading { .. } | S::Visible { .. } | S::Superseding { .. }
-         | S::Yielding { .. } | S::Recoverable { .. } | S::Unsupported { .. }
-         | S::Undecodable { .. } | S::Retired, E::Failed { ticket, failure }) => failed(state, ticket, failure),
-        (S::Dormant { .. } | S::Reserving { .. } | S::Decoding { .. }
-         | S::Uploading { .. } | S::Visible { .. } | S::Superseding { .. }
-         | S::Yielding { .. } | S::Recoverable { .. } | S::Unsupported { .. }
-         | S::Undecodable { .. } | S::Retired, E::Released { ticket }) => released(state, ticket),
-        (S::Dormant { .. } | S::Reserving { .. } | S::Decoding { .. }
-         | S::Uploading { .. } | S::Visible { .. } | S::Superseding { .. }
-         | S::Yielding { .. } | S::Recoverable { .. } | S::Unsupported { .. }
-         | S::Undecodable { .. } | S::Retired, E::CapacityAvailable(epoch)) => capacity(state, epoch),
-        (S::Dormant { .. } | S::Reserving { .. } | S::Decoding { .. }
-         | S::Uploading { .. } | S::Visible { .. } | S::Superseding { .. }
-         | S::Yielding { .. } | S::Recoverable { .. } | S::Unsupported { .. }
-         | S::Undecodable { .. } | S::Retired, E::Yield) => yield_work(state),
-        (S::Dormant { .. } | S::Reserving { .. } | S::Decoding { .. }
-         | S::Uploading { .. } | S::Visible { .. } | S::Superseding { .. }
-         | S::Yielding { .. } | S::Recoverable { .. } | S::Unsupported { .. }
-         | S::Undecodable { .. } | S::Retired, E::Retire) => retire(state),
-    }
-}
-```
+The total source match spells every state and event variant explicitly, including deliberate
+unhandled skeleton pairs. Its deny lints reject wildcard enum arms. The matrices describe the
+**target** behavior; the ignored tests mark the remaining implementation, including successful
+upload/refinement and real broker release acknowledgements.
+
 
 | Event | Dormant | Reserving | Decoding | Uploading | Visible |
 |---|---|---|---|---|---|
@@ -396,8 +305,8 @@ fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
 | Granted | release incoming | live -> Decoding + Decode | release incoming | release incoming | release incoming |
 | Decoded | release incoming | release incoming | live -> Uploading + Upload | release incoming | release incoming |
 | Uploaded | release incoming | release incoming | release incoming | live: transfer texture, Release replaced texture + Rebuild; complete density/coverage -> Visible; provisional -> retained new view, next plan Reserving + Reserve, or Recoverable at capacity/floor | release incoming |
-| ResourceLimited | ignored | live -> reduce plan/alternate backend + Reserve, or Recoverable | live -> preserve view, reduce plan/alternate backend -> Reserving, or Recoverable | live -> release failed upload, smaller texture/decode plan -> Reserving, or Recoverable | ignored |
-| Failed | ignored | live infrastructure -> Recoverable; unsupported -> Release retained view + Rebuild, Unsupported | live diagnosis -> Release retained view + Rebuild, Undecodable; unsupported -> Release retained view + Rebuild, Unsupported; infrastructure -> Recoverable with view | live -> Recoverable with view (content diagnosis invalid at upload) | ignored |
+| ResourceLimited | ignored | live -> reduce plan/alternate backend + Reserve, or Recoverable | live -> preserve view, reduce plan/alternate backend -> Reserving + Reserve, or Recoverable | live -> release failed upload, smaller texture/decode plan -> Reserving + Reserve, or Recoverable | ignored |
+| Failed | ignored | live infrastructure -> Recoverable; unsupported -> try remaining backend + Reserve, retaining view; exhausted -> Unsupported with view | live diagnosis -> Release retained view + Rebuild, Undecodable; unsupported -> try remaining backend + Reserve, retaining view; exhausted -> Unsupported with view; infrastructure -> Recoverable with view | live unsupported -> try remaining backend + Reserve with view, exhausted -> Unsupported with view; other failure -> Recoverable with view (content diagnosis invalid at upload) | ignored |
 | Released | ignored | ignored | ignored | ignored | ignored |
 | CapacityAvailable | unchanged | unchanged | unchanged | unchanged | unchanged |
 | Yield | unchanged (source kept) | retire -> Yielding | retire -> Yielding | retire -> Yielding | release view -> Dormant (source kept) |
@@ -415,7 +324,7 @@ fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
 | Released | live retiring -> plan next, Reserving + Reserve | live retiring -> release view, Dormant with source | ignored | ignored | ignored | ignored |
 | CapacityAvailable | unchanged | unchanged | new actionable epoch for capacity cause -> Reserving + Reserve; same epoch/other cause unchanged | unchanged | unchanged | unchanged |
 | Yield | -> Yielding, keep source | unchanged | release view -> Dormant | unchanged, retain unsupported diagnosis | unchanged, retain diagnosis | ignored |
-| Retire | release view/source after retiring reader exits -> Retired | same | release view/source -> Retired | release source -> Retired | release source -> Retired | unchanged |
+| Retire | Release view + Rebuild + Release source -> Retired; runner keeps any reader lease until exit | Release view + Rebuild + Release source -> Retired | Release view/source -> Retired | Release retained view + Rebuild + Release source -> Retired | release source -> Retired | unchanged |
 
 Fallback decreases provisional dimensions to a one-pixel floor, or chooses each remaining backend
 once. At the floor it waits for a new capacity epoch or explicit action; it never polls absent
@@ -429,24 +338,17 @@ Every operation selects exactly one completion/expiry answer; expiry is recovera
 failure. Every close/supersede/timeout keeps bytes charged until actual drop. The runner must test
 grant-vs-retire, close/reopen, late upload, Yield/Demand and a hung worker across engine restart.
 
-### Acceptance stubs for the first implementation slice
+### Executable acceptance coverage
 
-The first code PR supplies compilable enums, total steps and exhaustive helpers without `_`, plus these named tests (initially ignored
-only where they require later backend/UI slices); this docs-only PR adds no executable tests:
+The real tests in `image_protocol/tests.rs` drive Demand -> Granted -> decode/upload refusal,
+superseding -> Retire, and Native-unsupported -> Converter -> exhausted. They assert the exact
+triggering effect batch, retained-view ownership and stale-ticket behavior. The two refusal
+paths, retirement release and backend fallback are mutation-verified on the production `step`.
+No network, decoder, allocator or renderer is involved in these offline fixtures.
 
-```rust
-#[test] fn huge_panorama_fit_then_original_detail_stays_within_leases() { todo!() }
-#[test] fn dc_fit_and_adam7_pass_accumulation_stay_bounded() { todo!() }
-#[test] fn placement_refusal_refines_without_terminal_file_failure() { todo!() }
-#[test] fn repeated_limit_or_capacity_epoch_reaches_silence() { todo!() }
-#[test] fn stale_decode_and_upload_cannot_paint_after_close_reopen() { todo!() }
-#[test] fn direction_reversal_and_mixed_media_keep_photoswipe_window() { todo!() }
-#[test] fn grants_and_superseding_yield_release_before_replacement() { todo!() }
-#[test] fn unsupported_media_has_no_futile_retry() { todo!() }
-#[test] fn upload_ack_drops_cpu_pixels_and_retains_only_gpu_lease() { todo!() }
-#[test] fn provisional_upload_refines_without_more_user_input() { todo!() }
-#[test] fn every_terminal_and_retire_path_releases_retained_textures() { todo!() }
-```
+Named `#[ignore = "reason"]` stubs cover huge panorama/detail decode, progressive DC/PNG passes,
+provisional upload refinement without more input, CPU drop on GPU acknowledgement, mixed-media
+parent routing and real broker bytes through retirement. These are not passing runtime claims.
 
 Keep keyboard parity already specified by official `FileViewer.tsx:1968-2047` and
 `photoswipe-core.ts:1688-1810`: Esc, arrows/Alt+arrows, WASD 80 pt, Z, H, I, F, ?;

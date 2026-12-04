@@ -1,0 +1,323 @@
+use super::*;
+
+fn work(source: SourceLease, request: Request, fallback: FallbackState, retained: RetainedView) -> Work {
+    let plan = match fallback {
+        FallbackState::Primary => BoundedPlan {
+            backend: Backend::Native,
+            extent: request.extent(),
+        },
+        FallbackState::Refining { backend, extent, .. } => BoundedPlan { backend, extent },
+        FallbackState::AtFloor { backend, .. } => BoundedPlan {
+            backend,
+            extent: Extent { width: 1, height: 1 },
+        },
+    };
+    Work {
+        source,
+        request,
+        fallback,
+        retained,
+        plan,
+    }
+}
+fn reserve(mut work: Work) -> (ImageState, Vec<ImageEffect>) {
+    let ticket = Ticket {
+        generation: work.source.generation,
+        attempt: work.source.next_attempt,
+    };
+    work.source.next_attempt = work
+        .source
+        .next_attempt
+        .checked_add(1)
+        .expect("image attempt exhausted");
+    let effect = ImageEffect::Reserve {
+        ticket,
+        plan: work.plan,
+    };
+    (ImageState::Reserving { ticket, work }, vec![effect])
+}
+fn release(view: RetainedView) -> Vec<ImageEffect> {
+    match view {
+        RetainedView::Empty => vec![],
+        RetainedView::Mounted(texture) => vec![ImageEffect::Release(Lease::Texture(texture)), ImageEffect::Rebuild],
+    }
+}
+fn choices(fallback: FallbackState) -> BackendChoices {
+    match fallback {
+        FallbackState::Primary => BackendChoices::Next(Backend::Converter),
+        FallbackState::Refining { remaining, .. } | FallbackState::AtFloor { remaining, .. } => remaining,
+    }
+}
+fn unsupported(mut work: Work, format: MediaFormat) -> (ImageState, Vec<ImageEffect>) {
+    match choices(work.fallback) {
+        BackendChoices::Next(backend) => {
+            work.plan.backend = backend;
+            work.fallback = FallbackState::Refining {
+                backend,
+                extent: work.plan.extent,
+                remaining: BackendChoices::Exhausted,
+            };
+            reserve(work)
+        }
+        BackendChoices::Exhausted => (
+            ImageState::Unsupported {
+                source: work.source,
+                retained: work.retained,
+                format,
+            },
+            vec![],
+        ),
+    }
+}
+fn limited(mut work: Work, epoch: u64) -> (ImageState, Vec<ImageEffect>) {
+    let Extent { width, height } = work.plan.extent;
+    if width <= 1 && height <= 1 {
+        work.fallback = FallbackState::AtFloor {
+            backend: work.plan.backend,
+            epoch,
+            remaining: choices(work.fallback),
+        };
+        let cause = RecoveryCause::Capacity(epoch);
+        return (
+            ImageState::Recoverable { work, cause },
+            vec![ImageEffect::ShowRecovery(cause)],
+        );
+    }
+    work.plan.extent = Extent {
+        width: width.div_ceil(2),
+        height: height.div_ceil(2),
+    };
+    work.fallback = FallbackState::Refining {
+        backend: work.plan.backend,
+        extent: work.plan.extent,
+        remaining: choices(work.fallback),
+    };
+    reserve(work)
+}
+fn failed(work: Work, failure: ImageFailure) -> (ImageState, Vec<ImageEffect>) {
+    match failure {
+        ImageFailure::Unsupported(format) => unsupported(work, format),
+        ImageFailure::Undecodable => (ImageState::Undecodable { source: work.source }, release(work.retained)),
+        ImageFailure::Recoverable(cause) => (
+            ImageState::Recoverable { work, cause },
+            vec![ImageEffect::ShowRecovery(cause)],
+        ),
+    }
+}
+fn retire(state: ImageState) -> Vec<ImageEffect> {
+    use ImageState as S;
+    let (source, retained, mut effects) = match state {
+        S::Dormant { source, .. } | S::Undecodable { source } => (source, RetainedView::Empty, vec![]),
+        S::Unsupported { source, retained, .. } => (source, retained, vec![]),
+        S::Visible { source, view, .. } => (source, RetainedView::Mounted(view), vec![]),
+        S::Reserving { ticket, work } | S::Decoding { ticket, work } | S::Uploading { ticket, work } => {
+            (work.source, work.retained, vec![ImageEffect::Retire(ticket)])
+        }
+        S::Superseding { work, .. } | S::Yielding { work, .. } | S::Recoverable { work, .. } => {
+            (work.source, work.retained, vec![])
+        }
+        S::Retired => return vec![],
+    };
+    effects.extend(release(retained));
+    effects.push(ImageEffect::Release(Lease::Source(source)));
+    effects
+}
+
+/// Pure protocol transitions. Unhandled pairs are deliberate skeleton no-ops; ignored
+/// acceptance tests name work requiring the future planner/broker/renderer.
+#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
+pub fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
+    use ImageEvent as E;
+    use ImageState as S;
+    let current = std::mem::replace(state, S::Retired);
+    let (next, effects) = match (current, event) {
+        (S::Dormant { source, fallback }, E::Demand(request)) => {
+            reserve(work(source, request, fallback, RetainedView::Empty))
+        }
+        (
+            S::Visible {
+                source,
+                request: old,
+                fallback,
+                view,
+            },
+            E::Demand(request),
+        ) if old != request => reserve(work(source, request, fallback, RetainedView::Mounted(view))),
+        (
+            S::Reserving { ticket, work } | S::Decoding { ticket, work } | S::Uploading { ticket, work },
+            E::Demand(request),
+        ) if work.request != request => (
+            S::Superseding {
+                retiring: ticket,
+                next: request,
+                work,
+            },
+            vec![ImageEffect::Retire(ticket)],
+        ),
+        (S::Superseding { retiring, work, .. } | S::Yielding { retiring, work }, E::Demand(next)) => {
+            (S::Superseding { retiring, next, work }, vec![])
+        }
+        (S::Recoverable { work: old, .. }, E::Demand(request)) if old.request != request => {
+            reserve(work(old.source, request, old.fallback, old.retained))
+        }
+        (S::Recoverable { work: old, .. }, E::Retry) => {
+            reserve(work(old.source, old.request, FallbackState::Primary, old.retained))
+        }
+        (S::Reserving { ticket: live, work }, E::Granted { ticket, lease }) if live == ticket => {
+            let effect = ImageEffect::Decode {
+                ticket,
+                source_generation: work.source.generation,
+                request: work.request,
+                plan: work.plan,
+                lease,
+            };
+            (S::Decoding { ticket, work }, vec![effect])
+        }
+        (
+            s @ (S::Dormant { .. }
+            | S::Reserving { .. }
+            | S::Decoding { .. }
+            | S::Uploading { .. }
+            | S::Visible { .. }
+            | S::Superseding { .. }
+            | S::Yielding { .. }
+            | S::Recoverable { .. }
+            | S::Unsupported { .. }
+            | S::Undecodable { .. }
+            | S::Retired),
+            E::Granted { lease, .. },
+        ) => (s, vec![ImageEffect::Release(Lease::Media(lease))]),
+        (S::Decoding { ticket: live, work }, E::Decoded { ticket, decoded }) if live == ticket => (
+            S::Uploading { ticket, work },
+            vec![ImageEffect::Upload { ticket, decoded }],
+        ),
+        (
+            s @ (S::Dormant { .. }
+            | S::Reserving { .. }
+            | S::Decoding { .. }
+            | S::Uploading { .. }
+            | S::Visible { .. }
+            | S::Superseding { .. }
+            | S::Yielding { .. }
+            | S::Recoverable { .. }
+            | S::Unsupported { .. }
+            | S::Undecodable { .. }
+            | S::Retired),
+            E::Decoded { decoded, .. },
+        ) => (s, vec![ImageEffect::Release(Lease::Decoded(decoded))]),
+        (
+            s @ (S::Dormant { .. }
+            | S::Reserving { .. }
+            | S::Decoding { .. }
+            | S::Uploading { .. }
+            | S::Visible { .. }
+            | S::Superseding { .. }
+            | S::Yielding { .. }
+            | S::Recoverable { .. }
+            | S::Unsupported { .. }
+            | S::Undecodable { .. }
+            | S::Retired),
+            E::Uploaded { result, .. },
+        ) => {
+            let texture = match result {
+                UploadState::Complete(view) | UploadState::Provisional(view) => view,
+            };
+            (s, vec![ImageEffect::Release(Lease::Texture(texture))])
+        }
+        (
+            S::Reserving { ticket: live, work }
+            | S::Decoding { ticket: live, work }
+            | S::Uploading { ticket: live, work },
+            E::ResourceLimited { ticket, epoch },
+        ) if live == ticket => limited(work, epoch),
+        (S::Reserving { ticket: live, work } | S::Decoding { ticket: live, work }, E::Failed { ticket, failure })
+            if live == ticket =>
+        {
+            failed(work, failure)
+        }
+        (S::Uploading { ticket: live, work }, E::Failed { ticket, failure }) if live == ticket => {
+            let failure = match failure {
+                ImageFailure::Undecodable => ImageFailure::Recoverable(RecoveryCause::Renderer),
+                ImageFailure::Unsupported(format) => ImageFailure::Unsupported(format),
+                ImageFailure::Recoverable(cause) => ImageFailure::Recoverable(cause),
+            };
+            failed(work, failure)
+        }
+        (
+            S::Superseding {
+                retiring,
+                next,
+                work: old,
+            },
+            E::Released { ticket },
+        ) if retiring == ticket => reserve(work(old.source, next, old.fallback, old.retained)),
+        (S::Yielding { retiring, work }, E::Released { ticket }) if retiring == ticket => (
+            S::Dormant {
+                source: work.source,
+                fallback: work.fallback,
+            },
+            release(work.retained),
+        ),
+        (
+            S::Recoverable {
+                work,
+                cause: RecoveryCause::Capacity(old),
+            },
+            E::CapacityAvailable(epoch),
+        ) if epoch > old => reserve(work),
+        (S::Reserving { ticket, work } | S::Decoding { ticket, work } | S::Uploading { ticket, work }, E::Yield) => (
+            S::Yielding { retiring: ticket, work },
+            vec![ImageEffect::Retire(ticket)],
+        ),
+        (S::Superseding { retiring, work, .. }, E::Yield) => (S::Yielding { retiring, work }, vec![]),
+        (
+            S::Visible {
+                source, fallback, view, ..
+            },
+            E::Yield,
+        ) => (S::Dormant { source, fallback }, release(RetainedView::Mounted(view))),
+        (S::Recoverable { work, .. }, E::Yield) => (
+            S::Dormant {
+                source: work.source,
+                fallback: work.fallback,
+            },
+            release(work.retained),
+        ),
+        (
+            s @ (S::Dormant { .. }
+            | S::Reserving { .. }
+            | S::Decoding { .. }
+            | S::Uploading { .. }
+            | S::Visible { .. }
+            | S::Superseding { .. }
+            | S::Yielding { .. }
+            | S::Recoverable { .. }
+            | S::Unsupported { .. }
+            | S::Undecodable { .. }
+            | S::Retired),
+            E::Retire,
+        ) => (S::Retired, retire(s)),
+        (
+            s @ (S::Dormant { .. }
+            | S::Reserving { .. }
+            | S::Decoding { .. }
+            | S::Uploading { .. }
+            | S::Visible { .. }
+            | S::Superseding { .. }
+            | S::Yielding { .. }
+            | S::Recoverable { .. }
+            | S::Unsupported { .. }
+            | S::Undecodable { .. }
+            | S::Retired),
+            E::Demand(..)
+            | E::Retry
+            | E::ResourceLimited { .. }
+            | E::Failed { .. }
+            | E::Released { .. }
+            | E::CapacityAvailable(..)
+            | E::Yield,
+        ) => (s, vec![]),
+    };
+    *state = next;
+    effects
+}
