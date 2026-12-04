@@ -259,7 +259,7 @@ runs first. Degrading viewer work while serving everything else needs the sweep
 moved after resume and split per file class, which changes logout and
 multi-profile guarantees; that is new scope, not a review-round fix.
 
-Size budget 1445 vs 1000 (round 5 final; +1390/−55 counted lines): a
+Size budget 1471 vs 1000 (round 5 final; +1414/−57 counted lines): a
 fetch | decode+wake seam exists (about 900 / 400 lines), declined at round 5
 for review cost, the code being reviewed and stable. `guardrails.sh` passes
 with a warning; the number is also stated in the PR body.
