@@ -45,7 +45,8 @@ impl MockAccounts {
                     Err(_) => return,
                 });
                 let mut request = String::new();
-                if reader.read_line(&mut request).is_err() {
+                if read_line_capped(&mut reader, &mut request).is_err() {
+                    record_overflow(&seen, "request-line");
                     continue;
                 }
                 if request.starts_with("STOP ") {
@@ -55,7 +56,7 @@ impl MockAccounts {
                 let mut header_bytes = 0;
                 loop {
                     let mut header = String::new();
-                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                    if !read_line_capped(&mut reader, &mut header).unwrap_or(false) {
                         break;
                     }
                     header_bytes += header.len();
@@ -109,6 +110,22 @@ impl MockAccounts {
         }
         Ok(())
     }
+}
+
+/// Read one line without ever allocating past the fixture's request budget.
+fn read_line_capped(reader: &mut std::io::BufReader<std::net::TcpStream>, out: &mut String) -> std::io::Result<bool> {
+    let mut buf = Vec::new();
+    let read = (&mut *reader)
+        .take((MAX_REQUEST_BYTES + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if read == 0 {
+        return Ok(false);
+    }
+    if buf.len() > MAX_REQUEST_BYTES || !buf.ends_with(b"\n") {
+        return Err(std::io::Error::other("request line exceeds the fixture budget"));
+    }
+    out.push_str(&String::from_utf8_lossy(&buf));
+    Ok(true)
 }
 
 /// Bound the retained history; a regression fails the order assertions through the marker.

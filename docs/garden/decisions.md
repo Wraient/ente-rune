@@ -91,6 +91,16 @@ failure is recoverable, never a content diagnosis; crypto-inclusive latency rema
   valid credentials as `AuthFailureKind::SaveFailed`, which the feature maps to its
   non-retryable `SaveFailed` copy. Users are not invited to retry a password the server
   already accepted; the tagged outcome settles the attempt only.
+- **The auth outbox is transition-bounded, not backlog-bounded.** A CodeRabbit minor asked
+  for an entry/byte cap on `LoginView::requests`. It is a one-transition outbox: `step`
+  emits at most one `Send*` per event, the primary chain adds at most `Retry` + one submit,
+  and the shell drains it in a loop on every poll and after every answer. A hard cap would
+  have to drop a command whose attempt is owed a terminal answer, which is the stuck-Busy
+  bug this slice fixes. The bound is structural: only `run_effects` can enqueue, and it
+  drains in the same poll; a refused-enqueue path would need a second terminal-answer
+  channel for an attempt that is already owed one. `queue_request` carries a debug assertion
+  and `a_primary_chain_never_emits_more_than_one_submit` pins the transition bound; no cap
+  added. Release builds rely on the structural invariant, not a runtime `assert!`.
 - **Fixture-mode submits also settle.** Scene/headless apps have no engine, so a submit in
   that mode receives one terminal `Transient` refusal; the affected screen tests assert
   `Failed` instead of a forever-`Busy`.
