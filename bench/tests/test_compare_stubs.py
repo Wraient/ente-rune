@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic shell/FS fixtures. Never run compare.sh's entry point or apps."""
+"""Shell/FS fixtures and real observer deadlines. Never launch apps."""
 import base64
 import contextlib
 import ctypes
@@ -7,6 +7,7 @@ import hashlib
 import io
 import importlib.util
 import os
+import signal
 from pathlib import Path
 import subprocess
 import tempfile
@@ -199,6 +200,10 @@ cpu_usage_usec() {
         *) case "$MODE" in steady-counter-bad) echo bad;; steady-counter-decreases) echo 1999000;; *) echo 2002000;; esac;;
     esac
 }
+timeout() {
+    [ "$1" = --foreground ] && [ "$2" = --signal=TERM ] && [ "$3" = --kill-after=1s ] && [ "$4" = 1s ] || return 2
+    shift 4; "$@"
+}
 date() { echo wall-clock-must-not-be-used >&2; return 1; }
 monotonic_ns() {
     if [ -f "$WORK/shot-delay" ]; then echo 164000000000; return; fi
@@ -312,6 +317,53 @@ cat "$RUNS_TSV"
             self.assertEqual(result.returncode, 2)
             self.assertEqual(result.stdout, '')
             self.assertNotIn(directory, result.stderr)
+
+    def test_native_frame_reader_times_out_a_source_that_never_reaches_eof(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fifo = Path(directory, 'frames-rune-fixture-300-1.jsonl')
+            os.mkfifo(fifo)
+            for mode in ('fifo', 'ignores-term'):
+                setup = 'REPO="$1"; WORK="$2"; label=rune-fixture-300; run=1\n'
+                if mode == 'ignores-term':
+                    binary = Path(directory, 'python3')
+                    binary.write_text("#!/bin/bash\ntrap '' TERM\nexec /usr/bin/sleep 30\n")
+                    binary.chmod(0o700)
+                    setup += 'export PATH="$WORK:$PATH"\n'
+                process = subprocess.Popen(['bash', '-c', 'set -euo pipefail\n' + setup +
+                                            function('frame_count') + '\nframe_count\n',
+                                            'fixture', str(BENCH.parent), directory],
+                                           text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           start_new_session=True)
+                try:
+                    out, err = process.communicate(timeout=4)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.communicate()
+                    self.fail(f'{mode}: reader deadline did not terminate the observer')
+                self.assertIn(process.returncode, (124, 137), (mode, err))
+                self.assertEqual(out, '')
+
+    def test_steady_window_probe_times_out_before_the_cleanup_boundary(self):
+        source = (BENCH / 'compare.sh').read_text()
+        line = next(line for line in source.splitlines() if 'windows-steady-$label-$run.err' in line)
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory, 'python3')
+            binary.write_text("#!/bin/bash\ntouch \"$WORK/xprobe-entered\"\ntrap '' TERM\nexec /usr/bin/sleep 30\n")
+            binary.chmod(0o700)
+            script = ('WORK="$1"; REPO="$1"; label=fixture; run=1; export WORK; export PATH="$WORK:$PATH"\n'
+                      'probe() {\n' + line + '\n}; probe\n')
+            process = subprocess.Popen(['bash', '-c', script, 'fixture', directory],
+                                       text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       start_new_session=True)
+            try:
+                out, err = process.communicate(timeout=4)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+                self.fail('steady window observer escaped its deadline')
+            self.assertEqual(process.returncode, 1, err)
+            self.assertEqual(out, '')
+            self.assertTrue(Path(directory, 'xprobe-entered').exists())
 
     def test_electron_frames_are_unavailable_not_zero(self):
         result = shell(function('frame_count') +

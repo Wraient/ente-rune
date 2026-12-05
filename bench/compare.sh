@@ -154,7 +154,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/ente-compare.XXXXXX")"
 chmod 700 "$WORK"
 RUNS_TSV="$WORK/runs.tsv"
 : > "$RUNS_TSV"
-for c in Xvnc xdpyinfo python3 stat awk sort import xauth mcookie ss systemctl systemd-run; do need "$c"; done
+for c in Xvnc xdpyinfo python3 stat awk sort import xauth mcookie ss systemctl systemd-run timeout; do need "$c"; done
 
 CPU_MODEL=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)
 MEM_KB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
@@ -366,7 +366,7 @@ validate_window_end() {
 # Rune's native submission trace is an observer: no --frames flag (which would force frames).
 frame_count() {
     if [[ "$label" == electron-* ]]; then echo NA; return; fi
-    python3 -I "$REPO/bench/frame_count.py" "$WORK/frames-$label-$run.jsonl"
+    timeout --foreground --signal=TERM --kill-after=1s 1s python3 -I "$REPO/bench/frame_count.py" "$WORK/frames-$label-$run.jsonl"
 }
 
 measure_steady() {
@@ -407,7 +407,7 @@ measure_steady() {
     fi
     on_bus systemctl --user is-active "$SCOPE_UNIT" >/dev/null || return 1
     python3 -I "$REPO/bench/process_guard.py" alive "$ROOT_PID" "$SDRUN_IDENTITY" || return 1
-    windows=$(python3 -I "$REPO/bench/xprobe.py" 2>"$WORK/windows-steady-$label-$run.err") || return 1
+    windows=$(timeout --foreground --signal=TERM --kill-after=1s 1s python3 -I "$REPO/bench/xprobe.py" 2>"$WORK/windows-steady-$label-$run.err") || return 1
     printf '%s\n' "$windows" | awk -v xid="$FIRST_XID" '$1 == xid {found=1} END {exit !found}' || { log "first window lost during steady-idle — rejecting"; return 1; }
     observed_ns=$(monotonic_ns) || return 1
     check_uint steady-observation-clock "$observed_ns" || return 1

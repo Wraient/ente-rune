@@ -113,6 +113,11 @@ Cache/build paths and external-tool errors may still appear without it; helper
 inspection errors omit filesystem paths or are captured in workdir diagnostics.
 Size comparisons are **AppImage (compressed) vs release-quick binary**.
 
-Fast deterministic fixtures (also in Linux CI): `python3 -I bench/tests/test_compare_stubs.py`.
+Native trace readers and the steady-window X probe have external deadlines: TERM after one
+second, then KILL after one more second. A timeout rejects the row and reaches normal scope
+cleanup. Observer checks must bound the process itself, not just elapsed time after it returns;
+fixtures cover a FIFO that never reaches EOF and an observer that ignores TERM.
+
+Fast shell/FS and bounded observer-process fixtures (also in Linux CI): `python3 -I bench/tests/test_compare_stubs.py`.
 Real helper checks: `python3 -I bench/tests/test_helpers.py` (real local cgroup/X11
 fixtures plus synthetic filesystem/error fixtures; no account or service login).
