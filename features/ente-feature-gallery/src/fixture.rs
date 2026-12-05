@@ -40,14 +40,24 @@ pub fn library(n: usize, calendar: &Calendar) -> Vec<Item> {
         let day: Date = today.checked_sub(Span::new().days(d as i64)).unwrap_or(today);
         for _ in start..end {
             let id = (n - items.len()) as i64;
-            items.push(Item { id, day });
+            // The synthetic library is ordered newest first with descending ids, so the id is
+            // a valid stable sort key for restoring a removed item into that order.
+            items.push(Item {
+                id,
+                creation_time: id,
+                day,
+            });
         }
     }
     // Rounding can leave a remainder; it lands on the oldest day.
     let oldest = items.last().map_or(today, |i| i.day);
     while items.len() < n {
         let id = (n - items.len()) as i64;
-        items.push(Item { id, day: oldest });
+        items.push(Item {
+            id,
+            creation_time: id,
+            day: oldest,
+        });
     }
     items
 }

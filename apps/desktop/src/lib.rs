@@ -256,6 +256,7 @@ pub fn spec() -> AppSpec<State> {
                 purpose: ente_feature_gallery::machine::Purpose::Cached,
                 offset: 0,
                 pages: Vec::new(),
+                prefix_end: None,
             };
             s.midnight = MidnightState::Fixed;
         }),
@@ -707,14 +708,17 @@ mod tests {
                 gallery.model.items = vec![
                     Item {
                         id: 3,
+                        creation_time: 3,
                         day: date(2026, 12, 2),
                     },
                     Item {
                         id: 2,
+                        creation_time: 2,
                         day: date(2026, 12, 1),
                     },
                     Item {
                         id: 1,
+                        creation_time: 1,
                         day: date(2026, 11, 30),
                     },
                 ];

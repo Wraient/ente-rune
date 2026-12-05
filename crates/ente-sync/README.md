@@ -32,6 +32,55 @@ The replica owns migrations and commits each page with its cursor; interrupted
 sync resumes from the last committed page. Trash envelopes and their cursor are
 persisted separately; a trash browsing UI and decrypted trash metadata are deferred.
 
+A committed diff stage publishes `FilesRemoved { generation, files }` before the next
+stage starts, including when later work fails. `RemovedFiles::Ids` carries at most 65,536
+sorted ids (512 KiB, ~1% of D6 active pixels); past that the stage reports
+`RemovedFiles::Overflowed` and the gallery keeps its current tiles until a successful
+timeline reload prunes them. Undrained same-generation removals coalesce by a bounded
+merge, but only into the queue's tail: a queued `Timeline` page or `FilesRestored` is an
+ordering fence. A removal delivered before a page that still contains the file would let
+that page resurrect it, so the later removal is appended behind the page instead.
+
+The engine also keeps, per gallery generation, the bounded set of ids it has reported
+removed (same 65,536 cap; the set overflowing degrades to the `Overflowed` path above).
+After each committed stage it checks which of those ids are visible again and publishes
+`FilesRestored { generation, ids }` behind the same FIFO and bound rules. At most 32
+undrained removal/restore notifications are kept (32 × 512 KiB of payload at the per-event
+cap). Because alternating removals and restores cannot merge without changing their order,
+an over-long run collapses to one explicit `Overflowed` notice at its oldest position: the
+gallery keeps its tiles until the reload, and nothing is dropped silently.
+
+Only one undrained `Timeline` answer is kept. A newer `LoadTimeline` supersedes an
+undrained answer in place: the page slot stays at its original queue position and the
+newest request's page is the one delivered, so repeated undrained timeline requests
+cannot grow the protected set beyond one answer.
+
+At most one undrained `SyncDone` is kept: a newer completion replaces the older queued
+one and its `Counts` is the delivered outcome. `SyncDone` is success-only; failures arrive
+as `Error { operation: Sync | SyncWorker }` and are never folded into it, so a later
+success cannot mask an earlier error event (ordinary queue pressure can still evict an
+old error). Both bounds keep the protected event set constant regardless of how many
+undrained requests or completions a consumer leaves behind, so media admission reopens
+as soon as the queue drains below its backlog threshold.
+
+The removal ledger is reset as part of the sign-out transition, where the replica is
+cleared: overflow from the old session can never suppress the next session's first
+removals. A sync publishes `SyncDone` only after reading the store counts successfully;
+if that read fails after stages committed, the ledger stays intact and a same-generation
+retry still probes and reports the restores, while the gallery sees the sync error. A restore, or a
+move whose destination album sorts after its source, therefore returns the tile without
+waiting for the reload; a failed reload cannot leave it missing. The gallery keeps the
+removed entries, bounded at 4096 metadata-only tombstones per generation, re-inserts
+them in timeline order, and clears them on `SyncDone`, a completed reload, a generation
+change or sign-out. Publication is synchronous and never waits for a consumer.
+
+The generation is captured before entering the commit; retired gallery generations
+ignore both notifications. No new async job, timer, deadline or terminal answer is
+introduced: existing sync success/error/panic supervision and retire/logout/shutdown
+cancellation continue to own the sync attempt. A committed page's notification is
+published in the same task poll, before any subsequent await, so cancellation cannot
+split them.
+
 At most 256 thumbnails are pending at once; requests that do not fit are returned in one
 `ThumbnailsOverloaded { generation, requests, overflowed, watermark }` event (never dropped silently;
 undrained notices merge into unique requests capped at 256, and `overflowed` then means

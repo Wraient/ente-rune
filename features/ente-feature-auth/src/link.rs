@@ -46,7 +46,9 @@ pub fn engine_events(event: &EngineEvent) -> Vec<AuthEvent> {
         | EngineEvent::ThumbnailReady { .. }
         | EngineEvent::ThumbnailFailed { .. }
         | EngineEvent::ThumbnailsOverloaded { .. }
-        | EngineEvent::FullFileReady { .. } => Vec::new(),
+        | EngineEvent::FullFileReady { .. }
+        | EngineEvent::FilesRemoved { .. }
+        | EngineEvent::FilesRestored { .. } => Vec::new(),
     }
 }
 
