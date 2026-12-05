@@ -1,13 +1,12 @@
 //! Validated private scratch space for the converter helper.
 //!
 //! The vips/sips adapter writes plaintext paths (`image.ts:18-30`); the official app uses
-//! private 0600 files deleted in `finally`. This module supplies a 0700 owner-verified,
-//! non-symlink root; sessions and 0600 files created relative to opened handles with
-//! `O_EXCL | O_NOFOLLOW`; and cleanup on drop and at startup. It does not encrypt the disk
-//! backing; that and Windows ACL/owner checks remain slice-10 work.
-//!
-//! The parent must not be writable by other users: the sweep follows the path after
-//! descriptor validation. Descriptor-relative recursive removal is slice-10 hardening.
+//! private 0600 files deleted in `finally`. This module owns a fixed `ente-<uid>-converter`
+//! leaf below the caller's base: it creates it 0700, refuses an existing non-0700 or
+//! foreign-owned directory instead of chmodding it, creates sessions and 0600 files relative
+//! to opened handles with `O_EXCL | O_NOFOLLOW`, and sweeps at startup. It does not encrypt
+//! the disk backing; that and Windows ACL/owner checks remain slice-10 work. The base parent
+//! must not be writable by others; multi-instance sweeping is recorded in #62.
 
 use std::env;
 use std::fs::{self, File};
@@ -25,17 +24,18 @@ pub struct ScratchRoot {
 }
 
 impl ScratchRoot {
-    /// Create the root if needed, verify it is private and owned by this user, and remove
-    /// leftovers. Call once at startup; a second call would sweep live sessions too.
-    pub fn prepare(path: &Path) -> Result<Self, ScratchError> {
-        let path = normalize_root(path)?;
+    /// Create or open the fixed leaf below `base`, verify it is 0700 and owned by this user,
+    /// and remove leftovers. Refuses a loose directory rather than chmodding it. Call once
+    /// at startup; a second call would sweep live sessions too.
+    pub fn prepare(base: &Path) -> Result<Self, ScratchError> {
+        let root = normalize_root(base)?.join(scratch_directory_name());
         #[cfg(unix)]
         {
-            prepare_unix(&path)
+            prepare_unix(&root)
         }
         #[cfg(not(unix))]
         {
-            prepare_windows(&path)
+            prepare_windows(&root)
         }
     }
 
@@ -59,7 +59,6 @@ impl ScratchRoot {
 
 pub struct ScratchSession {
     path: PathBuf,
-    closed: bool,
     #[cfg(unix)]
     dir: std::os::fd::OwnedFd,
 }
@@ -102,21 +101,15 @@ impl ScratchSession {
     }
 
     /// Remove the session and report failure; an already absent session is success.
-    pub fn close(mut self) -> Result<(), ScratchError> {
-        let result = remove_session(&self.path);
-        self.closed = true;
-        result
+    pub fn close(self) -> Result<(), ScratchError> {
+        remove_session(&self.path)
     }
 }
 
 impl Drop for ScratchSession {
     fn drop(&mut self) {
-        if !self.closed {
-            // Best effort: the startup sweep is the authoritative cleanup. `close` is the
-            // reporting path.
-            let _ = remove_session(&self.path);
-            self.closed = true;
-        }
+        // Best effort; `close` reports. A second removal after `close` is a no-op.
+        let _ = remove_session(&self.path);
     }
 }
 
@@ -166,6 +159,17 @@ impl std::error::Error for ScratchError {
             ScratchError::Io { source, .. } => Some(source),
             _ => None,
         }
+    }
+}
+
+fn scratch_directory_name() -> String {
+    #[cfg(unix)]
+    {
+        format!("ente-{}-converter", rustix::process::geteuid().as_raw())
+    }
+    #[cfg(not(unix))]
+    {
+        "ente-converter".to_owned()
     }
 }
 
@@ -228,27 +232,27 @@ fn prepare_unix(path: &Path) -> Result<ScratchRoot, ScratchError> {
 }
 
 #[cfg(unix)]
-fn prepare_unix_for_owner(path: &Path, owner: u32) -> Result<ScratchRoot, ScratchError> {
-    match create_root(path) {
+fn prepare_unix_for_owner(root: &Path, owner: u32) -> Result<ScratchRoot, ScratchError> {
+    match create_root(root) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             // Linux reports ENOTDIR, not ELOOP, for O_NOFOLLOW|O_DIRECTORY on a symlink.
             // Refuse it here as well so the typed reason stays precise and the target is
-            // never a candidate for chmod; the no-follow open below remains authoritative.
-            let metadata = fs::symlink_metadata(path).map_err(|error| io_error("inspect scratch root", path, error))?;
+            // never swept; the no-follow open below remains authoritative.
+            let metadata = fs::symlink_metadata(root).map_err(|error| io_error("inspect scratch root", root, error))?;
             if metadata.file_type().is_symlink() {
                 return Err(ScratchError::Symlink {
-                    path: path.to_path_buf(),
+                    path: root.to_path_buf(),
                 });
             }
         }
-        Err(error) => return Err(io_error("create scratch root", path, error)),
+        Err(error) => return Err(io_error("create scratch root", root, error)),
     }
-    let dir = open_directory(path)?;
-    validate_directory(&dir, path, owner)?;
-    sweep_entries(path)?;
+    let dir = open_directory(root)?;
+    validate_directory(&dir, root, owner)?;
+    sweep_entries(root)?;
     Ok(ScratchRoot {
-        path: path.to_path_buf(),
+        path: root.to_path_buf(),
         dir,
         owner,
     })
@@ -276,11 +280,7 @@ fn session_unix(root: &ScratchRoot, label: &str) -> Result<ScratchSession, Scrat
     )
     .map_err(|error| open_directory_error(&path, error))?;
     validate_directory(&dir, &path, root.owner)?;
-    Ok(ScratchSession {
-        path,
-        closed: false,
-        dir,
-    })
+    Ok(ScratchSession { path, dir })
 }
 
 #[cfg(unix)]
@@ -311,7 +311,7 @@ fn open_directory_error(path: &Path, error: rustix::io::Errno) -> ScratchError {
 
 #[cfg(unix)]
 fn validate_directory(dir: &std::os::fd::OwnedFd, path: &Path, owner: u32) -> Result<(), ScratchError> {
-    use rustix::fs::{FileType, Mode, fchmod, fstat};
+    use rustix::fs::{FileType, fstat};
     let metadata = fstat(dir).map_err(|error| io_error("inspect scratch directory", path, io::Error::from(error)))?;
     if FileType::from_raw_mode(metadata.st_mode) != FileType::Directory {
         return Err(ScratchError::NotDirectory {
@@ -324,31 +324,25 @@ fn validate_directory(dir: &std::os::fd::OwnedFd, path: &Path, owner: u32) -> Re
         });
     }
     if metadata.st_mode & 0o7777 != 0o700 {
-        fchmod(dir, Mode::RWXU)
-            .map_err(|error| io_error("privatise scratch directory", path, io::Error::from(error)))?;
-        let metadata =
-            fstat(dir).map_err(|error| io_error("reinspect scratch directory", path, io::Error::from(error)))?;
-        if metadata.st_mode & 0o7777 != 0o700 {
-            return Err(ScratchError::InsecureMode {
-                path: path.to_path_buf(),
-                mode: u64::from(metadata.st_mode & 0o7777),
-            });
-        }
+        return Err(ScratchError::InsecureMode {
+            path: path.to_path_buf(),
+            mode: u64::from(metadata.st_mode & 0o7777),
+        });
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn prepare_windows(path: &Path) -> Result<ScratchRoot, ScratchError> {
-    match fs::create_dir(path) {
+fn prepare_windows(root: &Path) -> Result<ScratchRoot, ScratchError> {
+    match fs::create_dir(root) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(io_error("create scratch root", path, error)),
+        Err(error) => return Err(io_error("create scratch root", root, error)),
     }
-    inspect_directory(path)?;
-    sweep_entries(path)?;
+    inspect_directory(root)?;
+    sweep_entries(root)?;
     Ok(ScratchRoot {
-        path: path.to_path_buf(),
+        path: root.to_path_buf(),
     })
 }
 
@@ -357,7 +351,7 @@ fn session_windows(root: &ScratchRoot, label: &str) -> Result<ScratchSession, Sc
     let path = root.path.join(label);
     fs::create_dir(&path).map_err(|error| io_error("create scratch session", &path, error))?;
     inspect_directory(&path)?;
-    Ok(ScratchSession { path, closed: false })
+    Ok(ScratchSession { path })
 }
 
 #[cfg(not(unix))]

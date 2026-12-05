@@ -96,6 +96,9 @@ pub enum UnavailableReason {
         location: ProgramLocation,
         path: PathBuf,
     },
+    RelativeOverride {
+        path: PathBuf,
+    },
     NotAFile {
         location: ProgramLocation,
         path: PathBuf,
@@ -125,18 +128,22 @@ pub enum ConverterAvailability {
 pub struct HostEnvironment {
     /// Absolute path of the running executable; the bundled helper sits in its directory.
     pub executable: PathBuf,
-    /// Value of [`DEV_OVERRIDE_ENV`], if set.
+    /// [`DEV_OVERRIDE_ENV`] in debug builds; `None` in release. Must be absolute.
     pub dev_override: Option<PathBuf>,
     pub os: OperatingSystem,
     pub arch: Architecture,
 }
 
 impl HostEnvironment {
-    #[expect(clippy::disallowed_methods)] // reason: startup boundary reads the one documented dev override
+    #[cfg_attr(debug_assertions, expect(clippy::disallowed_methods))] // reason: debug builds read the one documented dev override
     pub fn current() -> io::Result<Self> {
+        #[cfg(debug_assertions)]
+        let dev_override = env::var_os(DEV_OVERRIDE_ENV).map(PathBuf::from);
+        #[cfg(not(debug_assertions))]
+        let dev_override = None;
         Ok(Self {
             executable: env::current_exe()?,
-            dev_override: env::var_os(DEV_OVERRIDE_ENV).map(PathBuf::from),
+            dev_override,
             os: host_os(),
             arch: host_arch(),
         })
@@ -164,6 +171,13 @@ fn locate_with_sips(host: &HostEnvironment, sips: &Path) -> ConverterAvailabilit
                 return ConverterAvailability::Unavailable(UnavailableReason::UnsupportedPlatform {
                     os: host.os,
                     arch: host.arch,
+                });
+            }
+            if let Some(path) = host.dev_override.as_deref()
+                && !path.is_absolute()
+            {
+                return ConverterAvailability::Unavailable(UnavailableReason::RelativeOverride {
+                    path: path.to_path_buf(),
                 });
             }
             let bundled = bundled_program(host);
@@ -208,8 +222,8 @@ fn bundled_program(host: &HostEnvironment) -> PathBuf {
         _ => "vips",
     };
     match host.executable.parent() {
-        Some(directory) => directory.join(name),
-        None => PathBuf::from(name),
+        Some(directory) => directory.join("helpers").join(name),
+        None => PathBuf::from("helpers").join(name),
     }
 }
 
@@ -218,11 +232,7 @@ fn check_program(
     location: ProgramLocation,
     backend: ConverterBackend,
 ) -> Result<Converter, UnavailableReason> {
-    let program = absolute_program_path(path).map_err(|error| UnavailableReason::UnreadableProgram {
-        location,
-        path: path.to_path_buf(),
-        error: error.kind(),
-    })?;
+    let program = path.to_path_buf();
     let metadata = match fs::metadata(&program) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -260,13 +270,6 @@ fn check_program(
         program,
         location,
     })
-}
-
-fn absolute_program_path(path: &Path) -> io::Result<PathBuf> {
-    if path.is_absolute() {
-        return Ok(path.to_path_buf());
-    }
-    Ok(env::current_dir()?.join(path))
 }
 
 fn host_os() -> OperatingSystem {
