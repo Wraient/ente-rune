@@ -568,7 +568,7 @@ impl LoginView {
     /// Whether the OTP boxes show and take input.
     fn on_code_form(&self) -> bool {
         matches!(&self.auth, AuthState::EmailCode { .. })
-            || matches!(&self.auth, AuthState::Failed { error, return_to } if error.retryable() && matches!(return_to.as_ref(), FormSnapshot::EmailCode { .. }))
+            || matches!(&self.auth, AuthState::Failed { error, return_to } if error.kind().restores_form() && matches!(return_to.as_ref(), FormSnapshot::EmailCode { .. }))
     }
 
     #[must_use]
@@ -696,7 +696,7 @@ impl LoginView {
             } => Vec::new(),
             AuthState::EmailCode { .. } => vec![self.submit_code()],
             AuthState::Failed { error, return_to }
-                if error.retryable() && matches!(return_to.as_ref(), FormSnapshot::EmailCode { .. }) =>
+                if error.kind().restores_form() && matches!(return_to.as_ref(), FormSnapshot::EmailCode { .. }) =>
             {
                 vec![AuthEvent::Retry, self.submit_code()]
             }

@@ -107,6 +107,15 @@ impl MockAccounts {
             thread
                 .join()
                 .map_err(|_| std::io::Error::other("mock accounts thread panicked"))?;
+            if self
+                .requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|request| request.starts_with("OVERFLOW"))
+            {
+                return Err(std::io::Error::other("mock request history overflowed"));
+            }
         }
         Ok(())
     }
