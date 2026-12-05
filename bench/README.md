@@ -66,7 +66,7 @@ Use `--fixture-only N --runs 1 --idle 3 --warmup 3` for an unpaired sanity run:
 it builds only release-quick, skips Electron and the fat-LTO size build, and
 labels the case `rune-fixture-N` (synthetic signed-in). Optional `--rune-bin PATH`
 reuses an executable only in this sanity mode, logging its hash without
-claiming its source revision. It records build contention instead of waiting
+claiming its source/profile provenance. It records build contention instead of waiting
 for quiet; other resource/isolation guards still apply. The steady interval is
 always 60 s. Normal paired cases are labelled `electron-signed-out` and
 `rune-signed-out`. Historical measurements are preserved in COMPARISON.md as

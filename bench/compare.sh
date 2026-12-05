@@ -2,7 +2,7 @@
 # bench/compare.sh — reproducible first-screen comparison:
 #   official Ente Photos Desktop v2.0.0 (AppImage) vs this repo's ente-desktop.
 #
-# What it measures, per app, at the unauthenticated first screen on one machine:
+# What it measures per labelled case (signed-out pair or synthetic fixture):
 #   start to first window (s, existing page cache), RSS/PSS summed over the whole cgroup at the end of the requested --idle
 #   window (60 s by default, MiB), cumulative CPU since process start (s, cgroup cpu.stat
 #   lifetime counter, includes startup), post-map CPU (including startup tail), and
@@ -25,9 +25,9 @@
 # First window comes from bench/xprobe.py on a persistent X connection;
 # memory comes from bench/proctree.py over cgroup.procs.
 #
-# The two first screens are NOT like-for-like (Electron shows its login
-# card, ente-rune boots into the signed-out gallery shell): see
-# bench/COMPARISON.md. Quote the numbers only with that caveat.
+# The historical first screens were NOT like-for-like: Electron login card vs
+# Rune signed-out gallery shell. New builds may show different signed-out UI.
+# Retain case labels and inspect screenshots before comparing (COMPARISON.md).
 #
 # Usage: bench/compare.sh [--runs N] [--idle S] [--warmup S] [--fixture-only N] [--rune-bin PATH] [--keep]
 # Output: human-readable log on stdout; raw per-run numbers inline.
@@ -247,7 +247,7 @@ prepare_rune() {
     if [ -n "$RUNE_BIN" ]; then
         RQ_BIN=$(python3 -I -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$RUNE_BIN")
         [ -x "$RQ_BIN" ] || { log "supplied binary is not executable" >&2; return 1; }
-        log "supplied Rune binary: source revision not inferred from this checkout; sha256=$(sha256sum "$RQ_BIN" | awk '{print $1}')"
+        log "supplied Rune binary: source/profile provenance not inferred from this checkout; sha256=$(sha256sum "$RQ_BIN" | awk '{print $1}')"
         return
     fi
     require_resources
@@ -666,7 +666,7 @@ for m in "${LABELS[@]}"; do
     log "[$m] map_s: $(summary "$m" 3) | elapsed_s: $(summary "$m" 4) | rss_mib: $(summary "$m" 5) | pss_mib: $(summary "$m" 6) | cpu_total_s: $(summary "$m" 7) | cpu_post_map_s: $(summary "$m" 8) | procs: $(summary "$m" 9) | windows: $(summary "$m" 10) | memcg_mib: $(summary "$m" 11) | post_map_interval_s: $(summary "$m" 12) | observed_s: $(summary "$m" 13) | cpu_steady_s: $(summary "$m" 14) | steady_interval_s: $(summary "$m" 15) | steady_start_s: $(summary "$m" 16) | steady_frames: $frames_summary | warmup_elapsed_s: $(summary "$m" 18)"
 done
 [ -n "$FIXTURE_ONLY" ] || log "sizes_mib: electron_installer=$(awk "BEGIN {printf \"%.1f\", $APP_SIZE / 1048576}") rune_release_quick=$(awk "BEGIN {printf \"%.1f\", $(stat -c%s "$RQ_BIN") / 1048576}")"
-log "rune_release_quick_mib=$(awk "BEGIN {printf \"%.1f\", $(stat -c%s "$RQ_BIN") / 1048576}")"
+log "rune_binary_mib=$(awk "BEGIN {printf \"%.1f\", $(stat -c%s "$RQ_BIN") / 1048576}")"
 [ -n "$RELEASE_BIN" ] && log "sizes_mib: rune_release_fatlto=$(awk "BEGIN {printf \"%.1f\", $(stat -c%s "$RELEASE_BIN") / 1048576}")" || true
 [ "$KEEP" -eq 0 ] || log "per-process breakdowns: $WORK/tree-<label>-<run>.txt; screenshots: $WORK/shot-<label>-<run>.png"
 log "raw runs table:"; cat "$RUNS_TSV"

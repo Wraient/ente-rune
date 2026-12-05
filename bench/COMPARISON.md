@@ -91,7 +91,8 @@ bench/compare.sh --runs 3 --idle 60 --warmup 60 --keep
 ```
 
 This runs labelled `electron-signed-out` (login card) and `rune-signed-out`
-cases. The two screens remain different. It does not authenticate or use real
+cases. Inspect the next run's screenshots before claiming equivalent screens;
+the historical UI has since changed. It does not authenticate or use real
 library data. No new paired Electron run was made for this harness change.
 
 | Window | Start / end | Output |
@@ -130,6 +131,6 @@ bench/compare.sh --fixture-only 300 --rune-bin target/release-quick/ente-desktop
 The steady interval is still 60 s. `rune-fixture-300` is a synthetic signed-in
 gallery, not the signed-out case. Sanity mode records compiler contention
 rather than waiting for a quiet machine, so it is not paired performance
-evidence. A supplied binary is hashed but its source revision is not inferred
+evidence. A supplied binary is hashed but its source/profile provenance is not inferred
 from this checkout. All profile, scope, resource and process-lifetime guards
 still apply.
