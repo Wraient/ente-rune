@@ -42,15 +42,14 @@ upload. Capacity wakeups consider the current image before speculative images.
 its payload before publishing worker release. After upload/staging completion, `uploaded`
 drops CPU storage and returns `GpuResource<T>`, which holds only the GPU object. Remove it from
 all draws, move it into an encoder-completion callback via `retire()`, then call `complete()`.
-Dropping a GPU handle without completion deliberately does not refund its charge: handle drop
+Dropping a raw GPU handle or a retirement callback publishes Abandoned without refunding its charge: handle drop
 alone cannot prove that in-flight commands stopped referencing it. A dropped retirement callback
 publishes a distinct Abandoned notice, as Rune's `rune-staging/src/lib.rs:166-183` LostGuard does.
 The runner reports AbandonedTexture(id) and keeps the slot charged and retiring. Slice 3b must
 record lease IDs by device generation, tear that generation down via compositor `release_gpu`,
 then call runner `release_gpu(id)` for its abandoned leases. Never refund at callback drop alone.
 Lease IDs are monotonic and never reused; a late old-generation acknowledgement cannot refund
-a newer texture. The normal callback calls complete(); dropping it without invocation takes
-only the abandoned path. The adapter owns the device-generation registry, not the decoder.
+a newer texture. The normal callback calls complete(); dropping it without invocation takes only the same raw-owner abandonment path. A move-only value field is taken at completion, so Drop cannot publish twice. The adapter owns the device-generation registry, not the decoder.
 
 There are at most two ownership notices per each of four admitted leases, so the inbox has eight
 entries. Notifications wake the host; no idle timer drives polling. Waker panics are isolated.
@@ -113,3 +112,7 @@ loop is acceptable. This custom renderer needs three-platform GPU evidence; sour
 availability is not a claim that those journeys were already tested.
 
 Resize validates the viewport and retained preview again after draining ownership notices. A stale preview or invalid/closed broker returns an explicit `ResizeRefused` host effect alongside the already-produced poll effects; it does not change the current image or admit a demand under the old viewport. The host refreshes its lease identity before trying again. Ownership notices completed in the same poll suppress redundant RetireTexture effects for those IDs.
+
+Mounted acknowledges a newly accepted replacement. Reuse explicitly acknowledges an old preview only when its coverage satisfies the current request; failed grow replacements cannot open the prefetch gate with the old preview. Broker retirement immediately invalidates the matching image view, while physical retirement alone refunds bytes. Close terminalizes image intent before draining notices through the same completed-owner filter, so queued uploads cannot become visible and already-completed owners are not retired again.
+
+The 3b adapter must keep pending uploads (their WorkResource, staging and GPU objects) in an owned registry until submission completion or confirmed device teardown. A CPU decoder exit or dropped upload callback alone cannot refund submitted GPU work: callbacks should carry registry IDs, and failed()/Drop of the work owner must wait for that fence. The post-ack GPU owner then uses the retirement/abandonment path above. This fence is an actual-GPU acceptance test for 3b, not established by the simulated renderer tests here.

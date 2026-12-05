@@ -122,7 +122,7 @@ impl<T> WorkResource<T> {
                 },
             );
             GpuResource {
-                value: texture,
+                value: Some(texture),
                 id: permit.id,
                 sender,
             }
@@ -133,7 +133,7 @@ impl<T> WorkResource<T> {
 }
 /// GPU-only owner; dropping it without retirement confirmation keeps its charge.
 pub struct GpuResource<T> {
-    value: T,
+    value: Option<T>,
     id: LeaseId,
     sender: Port,
 }
@@ -142,28 +142,29 @@ impl<T> GpuResource<T> {
         self.id
     }
     pub fn value(&self) -> &T {
-        &self.value
+        match &self.value {
+            Some(value) => value,
+            None => unreachable!("GPU owner moves into retirement before its value is taken"),
+        }
     }
     /// Remove from every draw first, then carry this owner in an encoder-completion callback.
     pub fn retire(self) -> GpuRetirement<T> {
-        GpuRetirement(Some(self))
+        GpuRetirement(self)
     }
 }
-pub struct GpuRetirement<T>(Option<GpuResource<T>>);
-impl<T> GpuRetirement<T> {
-    /// Called by GPU completion (or confirmed device teardown), never logical cancellation.
-    pub fn complete(mut self) {
-        self.finish(Notice::Released);
-    }
-    fn finish(&mut self, notice: fn(LeaseId) -> Notice) {
-        if let Some(GpuResource { value, id, sender }) = self.0.take() {
+impl<T> Drop for GpuResource<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.value.take() {
             drop(value);
-            publish(&sender, notice(id));
+            publish(&self.sender, Notice::Abandoned(self.id));
         }
     }
 }
-impl<T> Drop for GpuRetirement<T> {
-    fn drop(&mut self) {
-        self.finish(Notice::Abandoned);
+pub struct GpuRetirement<T>(GpuResource<T>);
+impl<T> GpuRetirement<T> {
+    /// Called by GPU completion (or confirmed device teardown), never logical cancellation.
+    pub fn complete(mut self) {
+        drop(self.0.value.take());
+        publish(&self.0.sender, Notice::Released(self.0.id));
     }
 }

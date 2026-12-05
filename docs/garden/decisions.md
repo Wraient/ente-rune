@@ -981,9 +981,9 @@ renderer with GPU-only retention and retirement acknowledgements. Use that suppo
 no upstream missing-contract issue is required for this route. Do not claim actual GPU parity
 until its adapter, resource peaks, device-loss and cross-platform fixture journeys are verified.
 
-## #100 viewer upload broker: size exception (2026-12-05)
+## #101 viewer upload broker: size exception (2026-12-05)
 
-Owner-authorised exception for this one reservation/ownership/publisher capability: 1,061
+Owner-authorised exception for this one reservation/ownership/publisher capability: 1,089
 counted changed lines (tests, fixture and docs excluded). Keep the broker, move-only leases,
 resize gate and ordered runner publication together. Separating the review fixes from this
 boundary would land a broker with known Major accounting and self-wakeup bugs; stacking is

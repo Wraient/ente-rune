@@ -295,10 +295,10 @@ fn mounting_retained_preview_publishes_gate_capacity_once() {
         }]
     ));
     assert_eq!(
-        broker_step(&mut b, BrokerEvent::Mounted(id)),
+        broker_step(&mut b, BrokerEvent::Reuse(id)),
         vec![BrokerEffect::Capacity(2)]
     );
-    assert!(broker_step(&mut b, BrokerEvent::Mounted(id)).is_empty());
+    assert!(broker_step(&mut b, BrokerEvent::Reuse(id)).is_empty());
     reserve(&mut b, 2, 100, Role::Prefetch);
 }
 #[test]

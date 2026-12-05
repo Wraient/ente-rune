@@ -131,7 +131,7 @@ fn superseding_waits_for_actual_worker_drop_and_stale_upload_retires_its_own_gpu
     r.poll();
 }
 #[test]
-fn abandoned_gpu_handle_never_refunds_before_a_completion_signal() {
+fn abandoned_gpu_handle_reports_its_lease_and_waits_for_device_teardown() {
     let mut r = runner();
     let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
     r.decoded(ticket);
@@ -139,9 +139,17 @@ fn abandoned_gpu_handle_never_refunds_before_a_completion_signal() {
         .own(vec![0; 2048])
         .uploaded((), Request::Fit(extent()), Quality::Complete);
     r.poll();
+    let id = gpu.id();
+    r.retire(0).unwrap();
     drop(gpu);
-    assert!(r.poll().is_empty());
+    assert!(
+        r.poll()
+            .iter()
+            .any(|e| matches!(e, HostEffect::AbandonedTexture(old) if *old == id))
+    );
     assert_eq!(r.broker().used().gpu, 2048);
+    r.release_gpu(id);
+    assert_eq!(r.broker().used(), Bytes::default());
 }
 #[test]
 fn failed_worker_releases_before_fallback_admission_and_preserves_publication_epoch() {
@@ -224,8 +232,8 @@ fn close_before_upload_notice_drains_late_gpu_owner_without_presenting_it() {
     let gpu = p
         .own(vec![0; 2048])
         .uploaded((), Request::Fit(extent()), Quality::Complete);
-    assert!(r.close().iter().any(|e| matches!(e, HostEffect::RetireWork(..))));
-    let effects = r.poll();
+    let effects = r.close();
+    assert!(effects.iter().any(|e| matches!(e, HostEffect::RetireWork(..))));
     assert!(effects.iter().any(|e| matches!(e, HostEffect::RetireTexture(..))));
     assert!(!effects.iter().any(|e| matches!(e, HostEffect::Rebuild(..))));
     assert!(matches!(r.image(0), Some(ImageState::Retired)));
@@ -537,11 +545,13 @@ fn uploaded_and_released_in_one_poll_never_return_retirement_for_a_dead_owner() 
     let mut r = runner();
     let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
     r.decoded(ticket);
+    r.retire(0).unwrap();
     let gpu = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
-    r.close();
     gpu.retire().complete();
     let effects = r.poll();
     assert!(!effects.iter().any(|e| matches!(e, HostEffect::RetireTexture(_))));
+    assert_eq!(r.broker().used(), Bytes::default());
+    r.close();
     assert!(matches!(r.broker(), BrokerState::Closed));
 }
 #[test]
@@ -619,11 +629,118 @@ fn external_retirement_during_decode_is_replayed_after_own_upload() {
 }
 #[test]
 fn provisional_resize_mount_epoch_cannot_restart_its_own_refinement() {
+    for coverage in [extent(), Extent { width: 16, height: 8 }] {
+        let mut r = runner();
+        let (ticket, p) = permit(r.resize(0, extent(), Preview::Empty, Request::Fit(extent())).unwrap());
+        r.decoded(ticket);
+        let gpu = p.own(()).uploaded((), Request::Fit(coverage), Quality::Provisional);
+        assert!(!r.poll().iter().any(|e| matches!(e, HostEffect::Decode { .. })));
+        let (_, p) = permit(r.demand(1, Request::Fit(extent())).unwrap());
+        r.close();
+        drop(p);
+        gpu.retire().complete();
+        r.poll();
+    }
+}
+
+#[test]
+fn failed_grow_replacement_keeps_prefetch_gate_closed_on_the_old_preview() {
     let mut r = runner();
-    let (ticket, p) = permit(r.resize(0, extent(), Preview::Empty, Request::Fit(extent())).unwrap());
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
     r.decoded(ticket);
-    let gpu = p.own(()).uploaded((), Request::Fit(extent()), Quality::Provisional);
-    assert!(!r.poll().iter().any(|e| matches!(e, HostEffect::Decode { .. })));
+    let old = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
+    r.poll();
+    let large = Extent { width: 64, height: 32 };
+    let (_, p) = permit(
+        r.resize(0, large, Preview::Retained(old.id()), Request::Fit(large))
+            .unwrap(),
+    );
+    assert!(
+        !r.demand(1, Request::Fit(large))
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, HostEffect::Decode { .. }))
+    );
+    p.failed(ImageFailure::Recoverable(RecoveryCause::Infrastructure));
+    assert!(
+        !r.poll().iter().any(|e| matches!(e, HostEffect::Decode { .. })),
+        "old preview is not a mounted grow replacement"
+    );
+    assert!(
+        !r.demand(2, Request::Fit(large))
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, HostEffect::Decode { .. }))
+    );
+    r.close();
+    old.retire().complete();
+    r.poll();
+}
+#[test]
+fn resize_invalidates_a_retiring_neighbor_before_physical_completion() {
+    let mut r = runner();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let current = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
+    r.poll();
+    let (ticket, p) = permit(r.demand(1, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let neighbour = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
+    r.poll();
+    let large = Extent { width: 64, height: 32 };
+    let effects = r
+        .resize(0, large, Preview::Retained(current.id()), Request::Fit(large))
+        .unwrap();
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::RetireTexture(id) if *id == neighbour.id()))
+    );
+    let (_, p) = permit(effects);
+    assert!(matches!(
+        r.image(1),
+        Some(ImageState::Recoverable {
+            work: Work {
+                retained: RetainedView::Empty,
+                ..
+            },
+            cause: RecoveryCause::Capacity
+        })
+    ));
+    assert!(
+        !r.retire(1).unwrap().iter().any(|e| matches!(e, HostEffect::Rebuild(1))),
+        "retired lease must not be rebuilt again"
+    );
+    r.close();
+    drop(p);
+    neighbour.retire().complete();
+    current.retire().complete();
+    r.poll();
+}
+#[test]
+fn close_reconciles_a_completion_that_was_already_queued() {
+    let mut r = runner();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let gpu = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
+    r.poll();
+    gpu.retire().complete();
+    assert!(!r.close().iter().any(|e| matches!(e, HostEffect::RetireTexture(_))));
+    assert!(matches!(r.broker(), BrokerState::Closed));
+}
+#[test]
+fn source_limited_visible_preview_can_be_reused_after_a_sufficient_shrink() {
+    let mut r = runner();
+    let large = Extent { width: 64, height: 32 };
+    let (ticket, p) = permit(r.resize(0, large, Preview::Empty, Request::Fit(large)).unwrap());
+    r.decoded(ticket);
+    let gpu = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
+    r.poll();
+    assert!(
+        r.resize(0, extent(), Preview::Retained(gpu.id()), Request::Fit(extent()))
+            .unwrap()
+            .is_empty()
+    );
     let (_, p) = permit(r.demand(1, Request::Fit(extent())).unwrap());
     r.close();
     drop(p);

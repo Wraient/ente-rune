@@ -138,6 +138,12 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
             Pending::Broker(BrokerEvent::Resize { extent, preview }),
             Pending::Image(current, ImageEvent::Demand(request)),
         ])));
+        if let Some(ImageState::Visible { view, .. }) = self.image(current)
+            && view.1.covers(request)
+        {
+            let id = LeaseId(view.0);
+            effects.extend(self.run(VecDeque::from([Pending::Broker(BrokerEvent::Reuse(id))])));
+        }
         Ok(effects)
     }
     /// The host still owns WorkResource<decoded payload>; this notification cannot refund bytes.
@@ -164,14 +170,30 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
             queue.push_back(Pending::Image(image, ImageEvent::Retire));
         }
         queue.push_back(Pending::Broker(BrokerEvent::Close));
-        self.run(queue)
+        let effects = self.run(queue);
+        self.poll_after(effects)
     }
     /// Acknowledge only after release_gpu tears down the abandoned lease's device generation.
     pub fn release_gpu(&mut self, id: LeaseId) -> Vec<HostEffect> {
         self.run(VecDeque::from([Pending::Broker(BrokerEvent::Released(id))]))
     }
+    fn invalidate_texture(&self, queue: &mut VecDeque<Pending>, id: LeaseId) {
+        if let Some(ticket) = self.state.broker.by_id(id).and_then(Slot::ticket) {
+            self.answer(
+                queue,
+                ticket,
+                ImageEvent::DeviceLost {
+                    generation: ticket.generation,
+                    texture: id.0,
+                },
+            );
+        }
+    }
     /// Woken by ownership transfer/drop, never polled by an idle timer.
     pub fn poll(&mut self) -> Vec<HostEffect> {
+        self.poll_after(vec![])
+    }
+    fn poll_after(&mut self, mut effects: Vec<HostEffect>) -> Vec<HostEffect> {
         let notices: Vec<_> = self.notices.try_iter().take(8).collect();
         let completed: Vec<_> = notices
             .iter()
@@ -181,7 +203,6 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
             })
             .collect();
         let mut queue = VecDeque::new();
-        let mut effects = vec![];
         for notice in notices {
             match notice {
                 Notice::Uploaded {
@@ -215,16 +236,7 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                 }
                 notice @ (Notice::Released(id) | Notice::Abandoned(id)) => {
                     // DeviceLost also invalidates a normally retired matching lease; stale IDs do nothing.
-                    if let Some(ticket) = self.state.broker.by_id(id).and_then(Slot::ticket) {
-                        self.answer(
-                            &mut queue,
-                            ticket,
-                            ImageEvent::DeviceLost {
-                                generation: ticket.generation,
-                                texture: id.0,
-                            },
-                        );
-                    }
+                    self.invalidate_texture(&mut queue, id);
                     let _ = broker_step(&mut self.state.broker, BrokerEvent::Retire(id));
                     match notice {
                         Notice::Released(..) => queue.push_back(Pending::Broker(BrokerEvent::Released(id))),
@@ -339,15 +351,16 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                         }
                     }
                     let mounted = match &self.state.images[image] {
-                        ImageState::Visible { view, .. } => Some(LeaseId(view.0)),
+                        ImageState::Visible { view, request, .. } => Some((view, *request)),
                         ImageState::Recoverable {
                             work:
                                 Work {
                                     retained: RetainedView::Mounted(view),
+                                    request,
                                     ..
                                 },
                             ..
-                        } => Some(LeaseId(view.0)),
+                        } => Some((view, *request)),
                         ImageState::Dormant { .. }
                         | ImageState::Reserving { .. }
                         | ImageState::Decoding { .. }
@@ -360,17 +373,23 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                         | ImageState::Exhausted { .. }
                         | ImageState::Retired => None,
                     };
-                    if let Some(id) = mounted
+                    if let Some((view, request)) = mounted
                         && image == self.current
                     {
-                        queue.push_back(Pending::Broker(BrokerEvent::Mounted(id)));
+                        let event = if view.1.covers(request) {
+                            BrokerEvent::Reuse(LeaseId(view.0))
+                        } else {
+                            BrokerEvent::Mounted(LeaseId(view.0))
+                        };
+                        queue.push_back(Pending::Broker(event));
                     }
                 }
                 Pending::Broker(event) => {
                     let origin = match event {
-                        BrokerEvent::Uploaded(id) | BrokerEvent::Mounted(id) | BrokerEvent::Released(id) => {
-                            self.state.broker.by_id(id).and_then(Slot::ticket)
-                        }
+                        BrokerEvent::Uploaded(id)
+                        | BrokerEvent::Mounted(id)
+                        | BrokerEvent::Reuse(id)
+                        | BrokerEvent::Released(id) => self.state.broker.by_id(id).and_then(Slot::ticket),
                         BrokerEvent::Reserve { .. }
                         | BrokerEvent::Retire(..)
                         | BrokerEvent::Resize { .. }
@@ -414,7 +433,10 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                                 }
                                 output.push(HostEffect::RetireWork(ticket, id));
                             }
-                            BrokerEffect::RetireTexture(id) => output.push(HostEffect::RetireTexture(id)),
+                            BrokerEffect::RetireTexture(id) => {
+                                self.invalidate_texture(&mut queue, id);
+                                output.push(HostEffect::RetireTexture(id));
+                            }
                             BrokerEffect::Released(ticket) => {
                                 self.answer(&mut queue, ticket, ImageEvent::Released { ticket });
                             }

@@ -95,6 +95,7 @@ pub enum BrokerEvent {
     /// CPU payload and staging have actually dropped; GPU bytes remain charged.
     Uploaded(LeaseId),
     Mounted(LeaseId),
+    Reuse(LeaseId),
     Retire(LeaseId),
     /// Actual worker exit or GPU completion/drop, never logical cancellation.
     Released(LeaseId),
@@ -316,11 +317,15 @@ pub fn broker_step(state: &mut BrokerState, event: BrokerEvent) -> Vec<BrokerEff
                 Slot::Empty | Slot::Texture(..) | Slot::RetiringTexture(..) => vec![],
             }
         }
-        (BrokerState::Open(b), BrokerEvent::Mounted(id)) => {
+        (BrokerState::Open(b), event @ (BrokerEvent::Mounted(id) | BrokerEvent::Reuse(id))) => {
             if !b
                 .slots
                 .iter()
                 .any(|s| matches!(s,Slot::Texture(owner,..) if owner.id==id))
+            {
+                return vec![];
+            }
+            if matches!((b.viewport, event), (ViewportState::Replacing { preview: Preview::Retained(old), .. }, BrokerEvent::Mounted(_)) if old == id)
             {
                 return vec![];
             }
@@ -376,7 +381,7 @@ pub fn broker_step(state: &mut BrokerState, event: BrokerEvent) -> Vec<BrokerEff
         }
         (
             BrokerState::Closing(..) | BrokerState::Closed,
-            BrokerEvent::Mounted(..) | BrokerEvent::Resize { .. } | BrokerEvent::Close,
+            BrokerEvent::Mounted(..) | BrokerEvent::Reuse(..) | BrokerEvent::Resize { .. } | BrokerEvent::Close,
         )
         | (BrokerState::Closed, BrokerEvent::Uploaded(..) | BrokerEvent::Retire(..) | BrokerEvent::Released(..)) => {
             vec![]
