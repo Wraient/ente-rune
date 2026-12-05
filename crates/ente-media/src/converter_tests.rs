@@ -246,6 +246,17 @@ fn macos_without_sips_is_unavailable() {
 }
 
 #[test]
+fn bundled_helper_wins_over_a_relative_override() {
+    let directory = tempdir().expect("tempdir");
+    let bundled = bundled_path(directory.path(), OperatingSystem::Linux);
+    make_executable(&bundled);
+    let mut host = host(directory.path(), OperatingSystem::Linux, Architecture::X86_64);
+    host.dev_override = Some(PathBuf::from("vips"));
+    let converter = available(locate(&host));
+    assert_eq!(converter.program(), bundled);
+}
+
+#[test]
 fn relative_override_is_refused() {
     let directory = tempdir().expect("tempdir");
     let mut host = host(directory.path(), OperatingSystem::Linux, Architecture::X86_64);

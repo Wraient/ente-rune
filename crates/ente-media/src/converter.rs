@@ -3,8 +3,8 @@
 //! Matches official rev `82415edd33928745d9b0ac1b2eccbe6755d7ee7d`:
 //! `desktop/src/main/services/image.ts:33-61` runs `vips copy` on Linux/Windows and
 //! `sips -s format jpeg` on macOS; `desktop/scripts/vips.js:6-28` pins libvips `8.18.7-1`.
-//! Resolution is the bundled helper next to the executable, then [`DEV_OVERRIDE_ENV`]; macOS
-//! always uses `/usr/bin/sips` (`vips.js:96-98`). This module never spawns a process;
+//! Resolution is `<exe dir>/helpers/vips`, then a debug-only absolute [`DEV_OVERRIDE_ENV`];
+//! macOS always uses `/usr/bin/sips` (`vips.js:96-98`). This module never spawns a process;
 //! slice 10 owns bounded I/O and scratch (`packaging/vips/manifest.json`).
 
 use std::env;
@@ -56,15 +56,12 @@ impl Converter {
     pub fn backend(&self) -> ConverterBackend {
         self.backend
     }
-
     pub fn program(&self) -> &Path {
         &self.program
     }
-
     pub fn location(&self) -> ProgramLocation {
         self.location
     }
-
     /// Slice-10 hook: the HEIC adapter spawns this exact argv (`image.ts:33-61`).
     pub fn conversion_command(&self, input: &Path, output: &Path) -> Command {
         let mut command = Command::new(&self.program);
@@ -173,17 +170,15 @@ fn locate_with_sips(host: &HostEnvironment, sips: &Path) -> ConverterAvailabilit
                     arch: host.arch,
                 });
             }
-            if let Some(path) = host.dev_override.as_deref()
-                && !path.is_absolute()
-            {
-                return ConverterAvailability::Unavailable(UnavailableReason::RelativeOverride {
-                    path: path.to_path_buf(),
-                });
-            }
             let bundled = bundled_program(host);
             match check_program(&bundled, ProgramLocation::Bundled, ConverterBackend::Vips) {
                 Ok(converter) => ConverterAvailability::Available(converter),
                 Err(bundled_reason) => match host.dev_override.as_deref() {
+                    Some(path) if !path.is_absolute() => {
+                        ConverterAvailability::Unavailable(UnavailableReason::RelativeOverride {
+                            path: path.to_path_buf(),
+                        })
+                    }
                     Some(override_path) => availability(check_program(
                         override_path,
                         ProgramLocation::DevOverride,

@@ -34,6 +34,26 @@ fn prepare_creates_a_private_root() {
 }
 
 #[test]
+fn parent_components_are_refused_before_sweeping() {
+    let directory = tempdir().expect("tempdir");
+    let sentinel = directory.path().join("keep");
+    fs::write(&sentinel, b"keep me").expect("write sentinel");
+    let base = directory.path().join("scratch").join("..");
+    let error = ScratchRoot::prepare(&base)
+        .map(|_| ())
+        .expect_err("a parent component must be refused");
+    assert!(matches!(error, ScratchError::UnsafePath { .. }));
+    assert_eq!(fs::read(&sentinel).expect("sentinel"), b"keep me");
+}
+
+#[cfg(windows)]
+#[test]
+fn drive_relative_roots_are_refused() {
+    let error = normalize_root(Path::new("C:scratch")).expect_err("drive-relative root must be refused");
+    assert!(matches!(error, ScratchError::UnsafePath { .. }));
+}
+
+#[test]
 fn relative_bases_are_resolved_to_absolute_paths() {
     let root = normalize_root(Path::new("scratch-base")).expect("relative base resolves");
     assert!(root.is_absolute());
