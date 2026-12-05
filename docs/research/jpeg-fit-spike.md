@@ -41,4 +41,9 @@ implemented. No result here establishes coverage for those cases.
 Choose lockstep Fit and checkpointed zoom; discard visible-block-only scan replay and coefficient
 paging. Retain zune 0.5.15 for ordinary admitted outputs; do not move to rc4. Proposed upstream
 asks (not yet filed): bounded lockstep progressive, DC extraction skipping AC-only scans, and
-scaled scanlines. Baseline Huffman latency needs a placeholder and later DRI parallelism.
+scaled scanlines and a supported public SIMD IDCT entry point. Baseline Huffman latency needs a placeholder and later DRI parallelism.
+
+The naive full scalar IDCT made 24 MP at 4K Fit take 1.4 s. Production should use an optimized
+safe separable integer AAN/LLM transform and reduced 4×4/2×2/1×1 variants, validated against
+reference output. Zune 0.5.15's IDCT module is public only with `cfg(fuzzing)` (`src/lib.rs:182-185`);
+request a supported API, never enable fuzzing configuration as a production workaround.

@@ -231,6 +231,20 @@ fn unsupported_backend_preserves_preview_and_tries_converter_before_terminal() {
     }
     assert!(step(&mut state, ImageEvent::Retire).contains(&ImageEffect::Release(Lease::Texture(TextureLease(99)))));
 }
+fn assert_plan_and_preview(state: &ImageState, expected: Ticket) {
+    let ImageState::Decoding { ticket, work } = state else {
+        panic!("live decode must remain")
+    };
+    assert_eq!(*ticket, expected);
+    assert_eq!(
+        work.plan,
+        BoundedPlan {
+            backend: Backend::Native,
+            extent: extent()
+        }
+    );
+    assert_eq!(work.retained, RetainedView::Mounted(TextureLease(99)));
+}
 #[test]
 fn wrong_ticket_cannot_reduce_current_plan_or_consume_its_preview() {
     let (mut state, ticket) = decoding();
@@ -248,8 +262,7 @@ fn wrong_ticket_cannot_reduce_current_plan_or_consume_its_preview() {
         )
         .is_empty()
     );
-    assert!(matches!(&state, ImageState::Decoding { work, .. }
-        if work.plan.extent == extent() && work.retained == RetainedView::Mounted(TextureLease(99))));
+    assert_plan_and_preview(&state, ticket);
     assert_eq!(
         step(
             &mut state,
@@ -260,9 +273,7 @@ fn wrong_ticket_cannot_reduce_current_plan_or_consume_its_preview() {
         ),
         vec![ImageEffect::Release(Lease::Media(MediaLease(80)))]
     );
-    assert!(matches!(&state, ImageState::Decoding { ticket: live, work }
-        if *live == ticket && work.plan.extent == extent()
-        && work.retained == RetainedView::Mounted(TextureLease(99))));
+    assert_plan_and_preview(&state, ticket);
 }
 #[test]
 #[ignore = "viewer decoder/runner slice: bounded pixels and original-detail handoff"]
@@ -549,4 +560,35 @@ fn checkpoint_index_builds_after_fit_and_routes_ready_region_work() {
 #[ignore = "runner/index slice: admitted background build, row-band coalescing and loss outside Visible"]
 fn checkpoint_parent_holds_pending_tiles_and_invalidates_retained_device_leases() {
     panic!("not yet implemented: runner/index slice")
+}
+
+#[test]
+fn changed_demand_after_actual_refusal_and_floor_uses_new_extent() {
+    for at_floor in [false, true] {
+        let (mut state, mut ticket) = decoding();
+        loop {
+            step(&mut state, ImageEvent::ResourceLimited { ticket, epoch: 3 });
+            match &state {
+                ImageState::Reserving { ticket: next, .. } if at_floor => ticket = *next,
+                ImageState::Reserving { .. } | ImageState::Recoverable { .. } => break,
+                _ => panic!("unexpected refusal result"),
+            }
+        }
+        let request = Request::Fit(Extent {
+            width: 200,
+            height: 150,
+        });
+        let mut effects = step(&mut state, ImageEvent::Demand(request));
+        if let ImageState::Superseding { retiring, .. } = &state {
+            let ticket = *retiring;
+            assert_eq!(effects, vec![ImageEffect::Retire(ticket)]);
+            effects = step(&mut state, ImageEvent::Released { ticket });
+        }
+        assert!(matches!(effects.as_slice(), [ImageEffect::Reserve { plan, .. }] if plan.extent == request.extent()));
+        assert!(matches!(&state, ImageState::Reserving { work, .. }
+            if work.retained == RetainedView::Mounted(TextureLease(99)) && work.plan.backend == Backend::Native));
+        for _ in 0..1000 {
+            assert!(step(&mut state, ImageEvent::Demand(request)).is_empty());
+        }
+    }
 }

@@ -102,7 +102,11 @@ Keep `zune-jpeg 0.5.15` for the existing bounded normal-size path; **do not upgr
 this work. The 2026-12-05 spike compared rc4 row/scaled output and our own lockstep decoder.
 Its sanitized measurements and source evidence are recorded in
 [the spike note](../research/jpeg-fit-spike.md). Production code belongs in headless `ente-media`,
-roughly 1,000 lines split into reviewable slices, with zune's public SIMD IDCT where compatible.
+roughly 1,000 lines split into reviewable slices, with an optimized safe Rust separable integer AAN/LLM IDCT (libjpeg's `jidctint` is a
+reference), plus reduced 4×4/2×2/1×1 variants. Locked zune's `src/lib.rs:182-185` exposes
+`idct` only under `cfg(fuzzing)` despite public selectors in `src/idct.rs:51-103`.
+Do not enable that internal configuration in production; request a supported public SIMD
+entry point upstream and adopt it only after API/quality validation.
 No first-party FFI/unsafe or Rune dependency is needed. The spike is feasibility evidence, not a
 hardened production decoder: malformed streams, resource accounting and complete JPEG coverage
 remain acceptance work.
@@ -126,7 +130,9 @@ original-detail tiles. Same-row-band requests share one decode. Index constructi
 serial codec lane as decode and yields to navigation; speculative tiles cannot multiply workers.
 The measured 600 MP index was about 75 KB. Reserve a 4 MiB total index pool across four sources;
 when needed increase checkpoint spacing/evict and rebuild, trading seek latency rather than
-rejecting media. No full coefficient file or paging fallback is needed.
+rejecting media. No full coefficient file or paging fallback is needed. Until a suitable checkpoint is ready,
+first zoom may wait for index construction (5.5–6.9 s for the complete measured pass); the
+155–315 ms figures are indexed tile service, not a guaranteed first-zoom latency.
 
 | Offline spike case (600 MP unless noted) | Time | Process peak RSS |
 |---|---|---|
@@ -148,8 +154,11 @@ Track **DRI/restart correctness, arithmetic coding, CMYK/colour and EXIF orienta
 claiming full JPEG parity. The current path/converter remains available only when its whole
 working set is admitted; missing large-variant support stays a #57/#62 gap. Validate corrupted
 input, chroma quality and metadata; the scalar spike used nearest chroma (not final quality).
+Its naive scalar full-IDCT also makes some Fit timings pessimistic: 24 MP at 4K took 1.4 s.
+Validate the optimized integer variants against reference crops/rounding and measure again; do
+not promise an unmeasured speedup.
 Ask [zune upstream](https://github.com/etemesi254/zune-image/issues/new) for bounded lockstep
-progressive, DC extraction skipping AC scans, and scaled scanlines; these are issue links **to
+progressive, DC extraction skipping AC scans, and scaled scanlines, and a supported public SIMD IDCT entry point; these are issue links **to
 file later**, not already-filed work or dependencies on the critical path. rc4 has scanlines,
 but they do not solve bounded progressive storage and were slower on the baseline fixture.
 
@@ -434,7 +443,7 @@ Land prerequisites before branching dependent work. Keep upstream zune work para
 | 2 | Ciphertext fetch/decrypt and authenticated seekable encoded spool, per-page AEAD/session-key lifecycle, disk-full/crash/startup-sweep tests; no encoded size cap | #57, #31, #17 |
 | 3 | Rune tiled upload/refusal contract; runner/view/broker leases, GPU-only retention and resize fourth-prefetch gate; named scenes and real fixture journeys | #57 |
 | 4 | PNG row/pass Fit accumulation, region replay and wide-row bound; measured peaks/original crops | #57 |
-| 5 | Dependency/API audit: retain zune 0.5.15 normal path, expose/reuse public SIMD IDCT from headless crate where possible; no rc4 upgrade, safe fallback IDCT if API incompatible | #57 |
+| 5 | Dependency/API audit: retain zune 0.5.15 normal path; safe optimized separable integer AAN/LLM IDCT plus 4×4/2×2/1×1 variants, reference-crop tests; no cfg(fuzzing) workaround or rc4 upgrade | #57 |
 | 6 | Harden lockstep baseline/progressive DC Fit parser and row decoder in ente-media (split parser/row engine if >1,000 lines); compare 600 MP timings/precision to spike | #57 |
 | 7 | Reduced IDCT, row-checkpoint construction/restore, shared-band tile scheduler; 600 MP first detail/pan/crypto-inclusive peaks and index-size evidence | #57 |
 | 8 | DRI correctness then restart-marker parallelism; arithmetic JPEG, CMYK/ICC and EXIF orientation in separately reviewable slices; same-format coverage fixtures | #57, #62 |
@@ -443,7 +452,7 @@ Land prerequisites before branching dependent work. Keep upstream zune work para
 | 11 | WebP dimension fix and bounded lossy/lossless/alpha adapters, then animation/disposal; separate RGBA16/HDR preservation and byte accounting | #57, #62 |
 | 12 | Directional [1,2] mixed-media prefetch; paired swipe/memory evidence | #58 |
 | 13 | Video/demux/seek, HLS, conversion and live-photo composition, separate slices with three-platform fixtures | #62 |
-| Parallel | File zune asks: bounded lockstep progressive, DC extraction, scaled scanlines; PNG chunked unfiltering. Integrate only after measured benefit | #57 |
+| Parallel | File zune asks: bounded lockstep progressive, DC extraction, scaled scanlines, supported public SIMD IDCT; PNG chunked unfiltering. Integrate only after measured benefit | #57 |
 
 Auth submit intent (#59), art (#60), slow-success reconciliation (#61), code correction (#65),
 sub-fit presets (#66), scrubber layout (#67) and password correction (#71) are independent branches
