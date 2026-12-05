@@ -132,7 +132,11 @@ pub(crate) fn handle_slot_event(
 /// Downscales decoded pixels to fit the atlas side limit, preserving aspect.
 /// Nearest-neighbour stopgap until the decode lane delivers fittable pixels
 /// itself (issue #57); a 9000x1000 still decodes to 8192x910, never blank.
-pub(crate) fn downscale_to_limit(image: ente_media::Rgba, limit: u32) -> ente_media::Rgba {
+/// Resamples in place with no additional allocation, so the decode's existing
+/// reservation already covers the peak: output rows overwrite input rows from
+/// the top while every read stays ahead of its write (`sy >= y`, and each
+/// element is read before it is written).
+pub(crate) fn downscale_to_limit(mut image: ente_media::Rgba, limit: u32) -> ente_media::Rgba {
     let (w, h) = (image.width, image.height);
     if w <= limit && h <= limit || w == 0 || h == 0 {
         return image;
@@ -142,20 +146,22 @@ pub(crate) fn downscale_to_limit(image: ente_media::Rgba, limit: u32) -> ente_me
         ((w as f32 * scale).round() as u32).min(limit).max(1),
         ((h as f32 * scale).round() as u32).min(limit).max(1),
     );
-    let mut out = vec![0u8; nw as usize * nh as usize * 4];
+    // Nearest-neighbour, in place: output row y reads input row sy >= y, so no
+    // read ever follows its write, and each element is read before it is
+    // written — safe under overlap without a second buffer.
     for y in 0..nh {
         let sy = (y as u64 * h as u64 / nh as u64) as usize;
         for x in 0..nw {
             let sx = (x as u64 * w as u64 / nw as u64) as usize;
-            out[(y as usize * nw as usize + x as usize) * 4..][..4]
-                .copy_from_slice(&image.pixels[(sy * w as usize + sx) * 4..][..4]);
+            let mut pixel = [0u8; 4];
+            pixel.copy_from_slice(&image.pixels[(sy * w as usize + sx) * 4..][..4]);
+            image.pixels[(y as usize * nw as usize + x as usize) * 4..][..4].copy_from_slice(&pixel);
         }
     }
-    ente_media::Rgba {
-        width: nw,
-        height: nh,
-        pixels: out,
-    }
+    image.pixels.truncate(nw as usize * nh as usize * 4);
+    image.width = nw;
+    image.height = nh;
+    image
 }
 
 /// Places a freshly decoded image: while over budget, evicts non-current slots
