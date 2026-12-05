@@ -148,40 +148,31 @@ fn timeout_kills_and_reaps_the_converter() {
 }
 
 #[cfg(target_os = "linux")]
-fn process_alive(pid: &str) -> std::io::Result<bool> {
-    let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => stat,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    Ok(stat.split_whitespace().nth(2).is_some_and(|state| state != "Z"))
-}
-
-#[cfg(target_os = "linux")]
 #[test]
-fn cancel_kills_the_helpers_process_group() {
+fn timeout_kills_the_helpers_process_group() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
     let base = tempdir().expect("tempdir");
-    let fifo = base.path().join("pid.fifo");
-    let fifo_status = std::process::Command::new("mkfifo")
-        .arg(&fifo)
-        .status()
-        .expect("mkfifo");
-    assert!(fifo_status.success());
-    let body = format!(
-        "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nexec sleep 30\n",
-        fifo.display()
-    );
-    let converter = fake_converter(base.path(), &body);
-    let cancel = ConvertCancel::new();
-    let worker_cancel = cancel.clone();
-    let worker = std::thread::spawn(move || converter.convert_with(&worker_cancel, "tiff", b"input"));
-    // The helper blocks writing the FIFO until this read, so readiness needs no timer.
-    let pid = fs::read_to_string(&fifo).expect("grandchild pid");
-    cancel.cancel();
-    let error = worker.join().expect("conversion thread").expect_err("cancelled");
-    assert!(matches!(error, ConvertError::Cancelled), "{error:?}");
-    let alive = process_alive(pid.trim()).expect("inspect grandchild");
-    assert!(!alive, "grandchild survived the group kill");
+    let converter =
+        fake_converter(base.path(), "#!/bin/sh\nsleep 30 &\nexec sleep 30\n").with_timeout(Duration::from_secs(2));
+    let _guard = lock_exec();
+    // The helper and its background child inherit this write end; EOF means both exited.
+    let (mut alive, writer) = UnixStream::pair().expect("socket pair");
+    alive
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    rustix::io::fcntl_setfd(&writer, rustix::io::FdFlags::empty()).expect("clear close-on-exec");
+    let result = converter.convert("tiff", b"input");
+    drop(writer);
+    let error = result.expect_err("timeout");
+    assert!(matches!(error, ConvertError::Timeout { .. }), "{error:?}");
+    let mut byte = [0u8; 1];
+    match alive.read(&mut byte) {
+        Ok(0) => {}
+        Ok(_) => panic!("unexpected data on the liveness socket"),
+        Err(error) => panic!("grandchild survived the group kill: {error}"),
+    }
 }
 
 #[cfg(unix)]

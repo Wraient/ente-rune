@@ -529,6 +529,8 @@ fn stop_error(cause: StopCause, timeout: Option<Duration>) -> ConvertError {
     }
 }
 
+/// On Unix the helper owns its own process group (set at spawn), so this kills the whole
+/// converter tree. Windows has no process groups here, so only the direct helper is killed.
 fn kill_child(child: &mut Child) {
     #[cfg(unix)]
     {
