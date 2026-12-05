@@ -16,8 +16,8 @@ so an old clock cannot answer a later request or worker generation.
 
 | State | `BeginCommit` | `Complete(answer)` | `Commit(answer)` | `Fail` | `Deadline` | `Retire` | `Deliver` |
 |---|---|---|---|---|---|---|---|
-| `Running` | `Committing` + `BeginCommit` | `Finished(answer)` | `Running` (ignored) | `Finished(Failed { kind: Other })` + `Settled` | `Finished(PasskeyPollExpired)` if poll else `Finished(Failed { kind: Other })` + `Cancel` | `Retired` + `Cancel` | `Running` (ignored) |
-| `Committing` | `Committing` (ignored) | `Committing` (ignored) | `Committed(answer)` + `Settled` | `Finished(Failed { kind: Other })` + `Settled` | `Committing` + `Owed` | `Committing` + `Owed` | `Committing` (ignored) |
+| `Running` | `Committing` + `BeginCommit` | `Finished(answer)` | `Running` (ignored) | `Fail(kind)` → `Finished(Failed { kind })` + `Settled` | `Finished(PasskeyPollExpired)` if poll else `Finished(Failed { kind })` + `Cancel` | `Retired` + `Cancel` | `Running` (ignored) |
+| `Committing` | `Committing` (ignored) | `Committing` (ignored) | `Committed(answer)` + `Settled` | `Fail(kind)` → `Finished(Failed { kind })` + `Settled` | `Committing` + `Owed` | `Committing` + `Owed` | `Committing` (ignored) |
 | `Committed(answer)` | `Committed` (ignored) | `Committed` (ignored) | `Committed` (ignored) | `Committed` (ignored) | `Committed` + `Owed` | `Committed` + `Owed` | `Published` + `Publish(answer)` |
 | `Finished(answer)` | `Finished` (ignored) | `Finished` (ignored) | `Finished` (ignored) | `Finished` (ignored) | `Finished` (ignored) | `Retired` + `Cancel` | `Published` + `Publish(answer)` |
 | `Published` | `Published` (ignored) | `Published` (ignored) | `Published` (ignored) | `Published` (ignored) | `Published` (ignored) | `Published` (ignored) | `Published` (ignored) |

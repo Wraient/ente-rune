@@ -69,7 +69,11 @@ fn backend_failure_labels_never_echo_input_or_urls() {
 async fn a_closed_loopback_port_is_a_network_failure() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    drop(listener);
+    // Keep the port owned by this test; accept once and close at the transport layer so
+    // another process can never take the port and answer with HTTP.
+    std::thread::spawn(move || {
+        let _ = listener.accept();
+    });
     let client = ente_accounts::AccountsClient::new(
         ente_accounts::AccountsClientConfig::new("io.ente.rune").with_origin(format!("http://{address}")),
     )

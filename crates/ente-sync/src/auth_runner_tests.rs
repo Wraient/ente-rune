@@ -386,7 +386,7 @@ async fn every_auth_command_has_an_absolute_tagged_queued_deadline() -> Result<(
         finish(&mut runner).await;
         let events = drain(&runner);
         assert!(
-            matches!(events.as_slice(), [Event::AuthResult {ticket:t,outcome}] if *t==ticket && if index==4 { *outcome==AuthOutcome::PasskeyPollExpired } else { matches!(outcome,AuthOutcome::Failed { kind } if *kind==crate::AuthFailureKind::Other) })
+            matches!(events.as_slice(), [Event::AuthResult {ticket:t,outcome}] if *t==ticket && if index==4 { *outcome==AuthOutcome::PasskeyPollExpired } else { matches!(outcome,AuthOutcome::Failed { kind } if *kind==crate::AuthFailureKind::Network) })
         );
     }
     assert!(runner.vault.load()?.is_none());
@@ -438,7 +438,7 @@ async fn pending_and_error_completions_each_suppress_later_expiry() -> Result<()
             if pending {
                 Ok(Output::Answer(Answer::Outcome(AuthOutcome::PasskeyPending)))
             } else {
-                Err(anyhow::anyhow!("offline fixture"))
+                Err(anyhow::Error::new(crate::AuthFailureKind::Network))
             }
         });
         // Join the worker without publishing: expiry must meet the stored answer,
@@ -452,7 +452,7 @@ async fn pending_and_error_completions_each_suppress_later_expiry() -> Result<()
         runner.auth_finished(done).await;
         let events = drain(&runner);
         assert!(
-            matches!(events.as_slice(), [Event::AuthResult {outcome,..}] if if pending { *outcome==AuthOutcome::PasskeyPending } else {matches!(outcome,AuthOutcome::Failed { kind } if *kind==crate::AuthFailureKind::Other)})
+            matches!(events.as_slice(), [Event::AuthResult {outcome,..}] if if pending { *outcome==AuthOutcome::PasskeyPending } else {matches!(outcome,AuthOutcome::Failed { kind } if *kind==crate::AuthFailureKind::Network)})
         );
         assert!(drain(&runner).is_empty());
     }
