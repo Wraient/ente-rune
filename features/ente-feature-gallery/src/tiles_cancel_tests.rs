@@ -1,7 +1,7 @@
 use super::*;
 
 fn token_of(tiles: &Tiles, id: i64) -> u64 {
-    match tiles.get(&id).map(|t| t.state) {
+    match tiles.get(&id).map(|t| t.state.clone()) {
         Some(TileState::Requested { token, .. } | TileState::Decoding { token, .. }) => token,
         other => panic!("tile {id} has no in-flight token: {other:?}"),
     }
@@ -69,7 +69,7 @@ fn window_shift_keeps_retained_attempt_and_cancels_only_dropped_by_id() {
         now = tiles.next_wake().expect("tile 300 backoff");
         tiles.step(now, TileEvent::Wake);
         assert!(matches!(
-            tiles.get(&300).map(|t| t.state),
+            tiles.get(&300).map(|t| t.state.clone()),
             Some(TileState::Requested { attempt, .. }) if attempt == expected
         ));
     }
@@ -111,7 +111,7 @@ fn window_shift_keeps_retained_attempt_and_cancels_only_dropped_by_id() {
     // Retained tile 300 keeps its in-flight fetch and its hard-won attempt count.
     assert!(
         matches!(
-            tiles.get(&300).map(|t| t.state),
+            tiles.get(&300).map(|t| t.state.clone()),
             Some(TileState::Requested {
                 generation: 0,
                 attempt: 2,
@@ -119,7 +119,7 @@ fn window_shift_keeps_retained_attempt_and_cancels_only_dropped_by_id() {
             })
         ),
         "retained tile 300 must keep Requested {{ attempt: 2 }}, got {:?}",
-        tiles.get(&300).map(|t| t.state)
+        tiles.get(&300).map(|t| t.state.clone())
     );
     // The window holds 269 tiles against MAX_PENDING 256: 249 retained Requested
     // (52..=300) plus 7 new ones; the rest stay Absent until completions free
@@ -177,8 +177,8 @@ fn scenario_n_scrolls_keep_visible_in_flight_without_generation_churn() {
             tiles.step(now, ev);
             now = tiles.next_wake().expect("tile 10 in backoff");
             tiles.step(now, TileEvent::Wake);
-            let got = match tiles.get(&10).expect("tile 10").state {
-                TileState::Requested { attempt, .. } | TileState::Decoding { attempt, .. } => attempt,
+            let got = match &tiles.get(&10).expect("tile 10").state {
+                TileState::Requested { attempt, .. } | TileState::Decoding { attempt, .. } => *attempt,
                 other => panic!("expected in-flight after wake, got {other:?}"),
             };
             assert_eq!(got, expected);
@@ -211,14 +211,18 @@ fn scenario_n_scrolls_keep_visible_in_flight_without_generation_churn() {
             );
             for &id in &visible {
                 let want = if id == 10 { 2 } else { 0 };
-                match tiles.get(&id).expect("visible").state {
+                match &tiles.get(&id).expect("visible").state {
                     TileState::Requested {
                         generation, attempt, ..
                     }
                     | TileState::Decoding {
                         generation, attempt, ..
                     } => {
-                        assert_eq!((generation, attempt), (0, want), "tile {id} drifted on scroll {scroll}");
+                        assert_eq!(
+                            (*generation, *attempt),
+                            (0, want),
+                            "tile {id} drifted on scroll {scroll}"
+                        );
                     }
                     other => panic!("scroll {scroll} left visible tile {id} in {other:?}"),
                 }
@@ -260,7 +264,10 @@ fn scenario_n_scrolls_keep_visible_in_flight_without_generation_churn() {
                     result: Ok(rgba(128)),
                 },
             );
-            assert!(matches!(tiles.get(&id).map(|t| t.state), Some(TileState::Ready { .. })));
+            assert!(matches!(
+                tiles.get(&id).map(|t| t.state.clone()),
+                Some(TileState::Ready { .. })
+            ));
         }
     }
 }
@@ -282,9 +289,10 @@ fn rest_and_scroll_reversal_keep_visible_in_flight_without_restart() {
     );
     assert_eq!(tiles.generation(), 0);
     assert!(
-        visible
-            .iter()
-            .all(|id| matches!(tiles.get(id).map(|t| t.state), Some(TileState::Requested { .. }))),
+        visible.iter().all(|id| matches!(
+            tiles.get(id).map(|t| t.state.clone()),
+            Some(TileState::Requested { .. })
+        )),
         "setup: all visible tiles must be in flight"
     );
     // Slow network: nothing has answered yet. Rest drops the prefetch ring.
@@ -325,7 +333,7 @@ fn rest_and_scroll_reversal_keep_visible_in_flight_without_restart() {
     for id in &visible {
         assert!(
             matches!(
-                tiles.get(id).map(|t| t.state),
+                tiles.get(id).map(|t| t.state.clone()),
                 Some(TileState::Requested {
                     generation: 0,
                     attempt: 0,
@@ -333,7 +341,7 @@ fn rest_and_scroll_reversal_keep_visible_in_flight_without_restart() {
                 })
             ),
             "visible tile {id} lost its in-flight fetch: {:?}",
-            tiles.get(id).map(|t| t.state)
+            tiles.get(id).map(|t| t.state.clone())
         );
     }
     assert!(
@@ -410,7 +418,7 @@ fn repeated_rest_and_same_viewport_stay_quiet_and_keep_attempts() {
     for id in &visible {
         assert!(
             matches!(
-                tiles.get(id).map(|t| t.state),
+                tiles.get(id).map(|t| t.state.clone()),
                 Some(TileState::Requested { attempt: 0, .. })
             ),
             "tile {id} must still be Requested at attempt 0"
@@ -418,7 +426,7 @@ fn repeated_rest_and_same_viewport_stay_quiet_and_keep_attempts() {
     }
     // And the same failure a thousand times ends Failed and quiet, never looping.
     for _ in 0..1000 {
-        let token = match tiles.get(&1).map(|t| t.state) {
+        let token = match tiles.get(&1).map(|t| t.state.clone()) {
             Some(TileState::Requested { token, .. } | TileState::Decoding { token, .. }) => token,
             // Once Failed the token no longer matters: the answer is ignored anyway.
             _ => u64::MAX,
@@ -436,7 +444,7 @@ fn repeated_rest_and_same_viewport_stay_quiet_and_keep_attempts() {
             tiles.step(due, TileEvent::Wake);
         }
     }
-    assert_eq!(tiles.get(&1).map(|t| t.state), Some(TileState::Failed));
+    assert_eq!(tiles.get(&1).map(|t| t.state.clone()), Some(TileState::Failed));
     assert!(tiles.next_wake().is_none());
     assert!(tiles.step(9999.0, TileEvent::Wake).is_empty());
 }
@@ -485,7 +493,7 @@ fn empty_and_decode_only_clear_still_fence_the_engine_generation() {
         },
     );
     assert!(
-        matches!(tiles.get(&1).map(|t| t.state), Some(TileState::Decoding { .. })),
+        matches!(tiles.get(&1).map(|t| t.state.clone()), Some(TileState::Decoding { .. })),
         "setup: tile 1 must be Decoding, not Requested"
     );
     let fx = tiles.step(2.0, TileEvent::Clear);
