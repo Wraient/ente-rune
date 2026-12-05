@@ -1,7 +1,7 @@
 //! Offline recovery and broker-delivery contracts, not renderer integration.
 use super::*;
 
-fn half_uploading() -> (ImageState, Ticket) {
+pub(super) fn half_uploading() -> (ImageState, Ticket) {
     let (mut state, ticket) = decoding();
     let effects = step(&mut state, ImageEvent::ResourceLimited { ticket, epoch: 3 });
     let [ImageEffect::Reserve { ticket, .. }] = effects.as_slice() else {
@@ -31,7 +31,13 @@ fn refinement_wakes_on_new_capacity_and_finishes_at_requested_density() {
         &mut state,
         ImageEvent::Uploaded {
             ticket,
-            result: UploadState::Complete(TextureLease(100)),
+            result: UploadState::Complete(TextureLease(
+                100,
+                Request::Fit(Extent {
+                    width: 1024,
+                    height: 512,
+                }),
+            )),
         },
     );
     assert!(
@@ -48,7 +54,7 @@ fn refinement_wakes_on_new_capacity_and_finishes_at_requested_density() {
     assert_eq!(plan.extent, extent());
     let ticket = *ticket;
     assert!(matches!(&state, ImageState::Reserving { work, .. }
-        if work.retained == RetainedView::Mounted(TextureLease(100))));
+        if work.retained == RetainedView::Mounted(TextureLease(100, Request::Fit(Extent { width: 1024, height: 512 })))));
     step(
         &mut state,
         ImageEvent::Granted {
@@ -68,16 +74,28 @@ fn refinement_wakes_on_new_capacity_and_finishes_at_requested_density() {
             &mut state,
             ImageEvent::Uploaded {
                 ticket,
-                result: UploadState::Complete(TextureLease(101))
+                result: UploadState::Complete(TextureLease(
+                    101,
+                    Request::Fit(Extent {
+                        width: 1024,
+                        height: 512
+                    })
+                ))
             }
         ),
         vec![
-            ImageEffect::Release(Lease::Texture(TextureLease(100))),
+            ImageEffect::Release(Lease::Texture(TextureLease(
+                100,
+                Request::Fit(Extent {
+                    width: 1024,
+                    height: 512
+                })
+            ))),
             ImageEffect::Rebuild
         ]
     );
     assert!(
-        matches!(state, ImageState::Visible { view: TextureLease(101), request: Request::Fit(size), .. } if size == extent())
+        matches!(state, ImageState::Visible { view: TextureLease(101, Request::Fit(Extent { width: 1024, height: 512 })), request: Request::Fit(size), .. } if size == extent())
     );
 }
 #[test]
@@ -128,7 +146,13 @@ fn device_loss_invalidates_every_retained_view_without_superseding_live_work() {
         assert_eq!(
             &effects[..2],
             &[
-                ImageEffect::Release(Lease::Texture(TextureLease(99))),
+                ImageEffect::Release(Lease::Texture(TextureLease(
+                    99,
+                    Request::Fit(Extent {
+                        width: 800,
+                        height: 400
+                    })
+                ))),
                 ImageEffect::Rebuild
             ]
         );
@@ -220,6 +244,7 @@ fn undecodable_during_upload_is_recoverable_renderer_failure() {
         step(
             &mut state,
             ImageEvent::Failed {
+                diagnosed_at: 3,
                 ticket,
                 failure: ImageFailure::Undecodable
             }
@@ -228,7 +253,7 @@ fn undecodable_during_upload_is_recoverable_renderer_failure() {
     );
     assert!(
         matches!(state, ImageState::Recoverable { work, cause: RecoveryCause::Renderer }
-        if work.retained == RetainedView::Mounted(TextureLease(99)))
+        if work.retained == RetainedView::Mounted(TextureLease(99, Request::Fit(Extent { width: 800, height: 400 }))))
     );
 }
 #[test]
@@ -253,12 +278,18 @@ fn broker_delivery_orders_refusal_and_replays_capacity_after_upload() {
         &mut state,
         ImageEvent::Uploaded {
             ticket,
-            result: UploadState::Complete(TextureLease(100)),
+            result: UploadState::Complete(TextureLease(
+                100,
+                Request::Fit(Extent {
+                    width: 1024,
+                    height: 512,
+                }),
+            )),
         },
         99,
     );
     assert!(
-        matches!(effects.as_slice(), [ImageEffect::Release(Lease::Texture(TextureLease(99))),
+        matches!(effects.as_slice(), [ImageEffect::Release(Lease::Texture(TextureLease(99, Request::Fit(Extent { width: 800, height: 400 })))),
         ImageEffect::Rebuild, ImageEffect::Reserve { plan, .. }] if plan.extent == extent())
     );
 }
@@ -277,6 +308,7 @@ fn retry_preserves_the_selected_heif_backend() {
         let effects = step(
             &mut state,
             ImageEvent::Failed {
+                diagnosed_at: 3,
                 ticket: current,
                 failure: ImageFailure::Undecodable,
             },
@@ -300,6 +332,7 @@ fn retry_preserves_the_selected_heif_backend() {
     step(
         &mut state,
         ImageEvent::Failed {
+            diagnosed_at: 3,
             ticket,
             failure: ImageFailure::Recoverable(RecoveryCause::Infrastructure),
         },

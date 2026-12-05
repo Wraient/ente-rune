@@ -24,7 +24,7 @@ fn new_capacity_epoch_restores_full_requested_extent_after_floor() {
     let effects = step(&mut state, ImageEvent::CapacityAvailable(4));
     assert!(matches!(effects.as_slice(), [ImageEffect::Reserve { plan, .. }] if plan.extent == extent()));
     assert!(matches!(state, ImageState::Reserving { work, .. }
-        if work.plan.extent == extent() && work.retained == RetainedView::Mounted(TextureLease(99))));
+        if work.plan.extent == extent() && work.retained == RetainedView::Mounted(TextureLease(99, Request::Fit(Extent { width: 800, height: 400 })))));
 }
 #[test]
 fn dormant_decode_upload_complete_reaches_visible() {
@@ -70,13 +70,19 @@ fn dormant_decode_upload_complete_reaches_visible() {
             &mut state,
             ImageEvent::Uploaded {
                 ticket,
-                result: UploadState::Complete(TextureLease(100))
+                result: UploadState::Complete(TextureLease(
+                    100,
+                    Request::Fit(Extent {
+                        width: 1024,
+                        height: 512
+                    })
+                ))
             }
         ),
         vec![ImageEffect::Rebuild]
     );
     assert!(
-        matches!(state, ImageState::Visible { request: Request::Fit(size), view: TextureLease(100), .. } if size == extent())
+        matches!(state, ImageState::Visible { request: Request::Fit(size), view: TextureLease(100, Request::Fit(Extent { width: 1024, height: 512 })), .. } if size == extent())
     );
 }
 #[test]
@@ -91,33 +97,63 @@ fn replacement_upload_retires_old_view_and_keeps_provisional_texture() {
             },
         );
         let result = if provisional {
-            UploadState::Provisional(TextureLease(100))
+            UploadState::Provisional(TextureLease(
+                100,
+                Request::Fit(Extent {
+                    width: 1024,
+                    height: 512,
+                }),
+            ))
         } else {
-            UploadState::Complete(TextureLease(100))
+            UploadState::Complete(TextureLease(
+                100,
+                Request::Fit(Extent {
+                    width: 1024,
+                    height: 512,
+                }),
+            ))
         };
         assert_eq!(
             step(&mut state, ImageEvent::Uploaded { ticket, result }),
             vec![
-                ImageEffect::Release(Lease::Texture(TextureLease(99))),
+                ImageEffect::Release(Lease::Texture(TextureLease(
+                    99,
+                    Request::Fit(Extent {
+                        width: 800,
+                        height: 400
+                    })
+                ))),
                 ImageEffect::Rebuild
             ]
         );
         if provisional {
             assert!(
                 matches!(&state, ImageState::Recoverable { work, cause: RecoveryCause::RefinementPending }
-                if work.retained == RetainedView::Mounted(TextureLease(100)))
+                if work.retained == RetainedView::Mounted(TextureLease(100, Request::Fit(Extent { width: 1024, height: 512 }))))
             );
         } else {
             assert!(matches!(
                 state,
                 ImageState::Visible {
-                    view: TextureLease(100),
+                    view: TextureLease(
+                        100,
+                        Request::Fit(Extent {
+                            width: 1024,
+                            height: 512
+                        })
+                    ),
                     ..
                 }
             ));
         }
         assert!(
-            step(&mut state, ImageEvent::Retire).contains(&ImageEffect::Release(Lease::Texture(TextureLease(100))))
+            step(&mut state, ImageEvent::Retire).contains(&ImageEffect::Release(Lease::Texture(TextureLease(
+                100,
+                Request::Fit(Extent {
+                    width: 1024,
+                    height: 512
+                })
+            ))))
         );
     }
 }
@@ -147,12 +183,18 @@ fn incomplete_density_cannot_become_visible_as_a_complete_fit() {
         &mut state,
         ImageEvent::Uploaded {
             ticket,
-            result: UploadState::Complete(TextureLease(100)),
+            result: UploadState::Complete(TextureLease(
+                100,
+                Request::Fit(Extent {
+                    width: 1024,
+                    height: 512,
+                }),
+            )),
         },
     );
     assert!(
         matches!(state, ImageState::Recoverable { work, cause: RecoveryCause::RefinementPending }
-        if work.retained == RetainedView::Mounted(TextureLease(100)))
+        if work.retained == RetainedView::Mounted(TextureLease(100, Request::Fit(Extent { width: 1024, height: 512 }))))
     );
 }
 #[test]
@@ -173,7 +215,7 @@ fn superseding_waits_for_matching_worker_release() {
     for _ in 0..1000 {
         assert!(step(&mut state, ImageEvent::Released { ticket: stale }).is_empty());
         assert!(matches!(&state, ImageState::Superseding { retiring, work, next }
-            if *retiring == ticket && *next == request && work.retained == RetainedView::Mounted(TextureLease(99))));
+            if *retiring == ticket && *next == request && work.retained == RetainedView::Mounted(TextureLease(99, Request::Fit(Extent { width: 800, height: 400 })))));
     }
     assert!(matches!(step(&mut state, ImageEvent::Released { ticket }).as_slice(),
         [ImageEffect::Reserve { plan, .. }] if plan.extent == request.extent()));
@@ -202,6 +244,7 @@ fn heif_exhausts_native_converter_and_third_backend_in_order() {
         effects = step(
             &mut state,
             ImageEvent::Failed {
+                diagnosed_at: 3,
                 ticket,
                 failure: ImageFailure::Undecodable,
             },
@@ -230,11 +273,23 @@ fn stale_upload_releases_only_the_incoming_texture() {
             &mut state,
             ImageEvent::Uploaded {
                 ticket: wrong,
-                result: UploadState::Complete(TextureLease(77))
+                result: UploadState::Complete(TextureLease(
+                    77,
+                    Request::Fit(Extent {
+                        width: 1024,
+                        height: 512
+                    })
+                ))
             }
         ),
-        vec![ImageEffect::Release(Lease::Texture(TextureLease(77)))]
+        vec![ImageEffect::Release(Lease::Texture(TextureLease(
+            77,
+            Request::Fit(Extent {
+                width: 1024,
+                height: 512
+            })
+        )))]
     );
     assert!(matches!(state, ImageState::Uploading { ticket: live, work }
-        if live == ticket && work.retained == RetainedView::Mounted(TextureLease(99))));
+        if live == ticket && work.retained == RetainedView::Mounted(TextureLease(99, Request::Fit(Extent { width: 800, height: 400 })))));
 }
