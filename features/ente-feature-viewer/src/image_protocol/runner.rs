@@ -1,0 +1,365 @@
+//! Renderer-neutral publisher. Every broker answer and wake uses the ordered delivery boundary.
+use super::{
+    broker::*,
+    leases::{Notice, Port, Quality, WorkPermit},
+    *,
+};
+use std::{
+    collections::VecDeque,
+    sync::mpsc::{self, Receiver},
+};
+pub enum HostEffect {
+    Decode {
+        image: usize,
+        ticket: Ticket,
+        request: Request,
+        plan: BoundedPlan,
+        permit: WorkPermit,
+    },
+    Upload {
+        image: usize,
+        ticket: Ticket,
+        id: LeaseId,
+    },
+    RetireWork(Ticket, LeaseId),
+    RetireTexture(LeaseId),
+    ReleaseSource(SourceLease),
+    Rebuild(usize),
+    Recovery {
+        image: usize,
+        cause: RecoveryCause,
+    },
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum RunnerError {
+    InvalidImage,
+    DuplicateGeneration,
+}
+enum Pending {
+    Image(usize, ImageEvent),
+    Broker(BrokerEvent),
+}
+pub struct MediaRunner<E = fn(usize, BoundedPlan) -> Option<Bytes>> {
+    state: ViewerMediaState,
+    generations: [u64; 4],
+    current: usize,
+    estimate: E,
+    port: Port,
+    notices: Receiver<Notice>,
+}
+impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
+    /// `estimate` must include the pinned codec's actual peak, input and upload staging,
+    /// not merely RGBA output. This boundary does not make the legacy decoder bounded.
+    pub fn new(
+        sources: [SourceLease; 4],
+        current: usize,
+        viewport: Extent,
+        workspace: u64,
+        estimate: E,
+        wake: ente_media::Wake,
+    ) -> Result<Self, RunnerError> {
+        if current >= 4 {
+            return Err(RunnerError::InvalidImage);
+        }
+        let generations = std::array::from_fn(|i| sources[i].generation);
+        if generations
+            .iter()
+            .enumerate()
+            .any(|(i, g)| generations[..i].contains(g))
+        {
+            return Err(RunnerError::DuplicateGeneration);
+        }
+        let (sender, notices) = mpsc::sync_channel(8);
+        Ok(Self {
+            state: ViewerMediaState {
+                images: sources.map(|source| ImageState::Dormant {
+                    source,
+                    fallback: FallbackState::Primary,
+                }),
+                broker: BrokerState::new(viewport, workspace),
+                indexes: std::array::from_fn(|_| index::IndexState::Retired),
+            },
+            generations,
+            current,
+            estimate,
+            port: Port { sender, wake },
+            notices,
+        })
+    }
+    pub fn image(&self, index: usize) -> Option<&ImageState> {
+        self.state.images.get(index)
+    }
+    pub fn broker(&self) -> &BrokerState {
+        &self.state.broker
+    }
+    fn image_for(&self, ticket: Ticket) -> Option<usize> {
+        self.generations.iter().position(|g| *g == ticket.generation)
+    }
+    fn answer(&self, queue: &mut VecDeque<Pending>, ticket: Ticket, event: ImageEvent) {
+        if let Some(image) = self.image_for(ticket) {
+            queue.push_back(Pending::Image(image, event));
+        }
+    }
+    pub fn demand(&mut self, image: usize, request: Request) -> Result<Vec<HostEffect>, RunnerError> {
+        self.intent(image, ImageEvent::Demand(request))
+    }
+    pub fn retry(&mut self, image: usize) -> Result<Vec<HostEffect>, RunnerError> {
+        self.intent(image, ImageEvent::Retry)
+    }
+    pub fn retire(&mut self, image: usize) -> Result<Vec<HostEffect>, RunnerError> {
+        self.intent(image, ImageEvent::Retire)
+    }
+    fn intent(&mut self, image: usize, event: ImageEvent) -> Result<Vec<HostEffect>, RunnerError> {
+        if image >= 4 {
+            return Err(RunnerError::InvalidImage);
+        }
+        let mut effects = self.poll();
+        effects.extend(self.run(VecDeque::from([Pending::Image(image, event)])));
+        Ok(effects)
+    }
+    pub fn resize(
+        &mut self,
+        current: usize,
+        extent: Extent,
+        preview: Preview,
+        request: Request,
+    ) -> Result<Vec<HostEffect>, RunnerError> {
+        if current >= 4 {
+            return Err(RunnerError::InvalidImage);
+        }
+        self.current = current;
+        let mut effects = self.poll();
+        effects.extend(self.run(VecDeque::from([
+            Pending::Broker(BrokerEvent::Resize { extent, preview }),
+            Pending::Image(current, ImageEvent::Demand(request)),
+        ])));
+        Ok(effects)
+    }
+    /// The host still owns WorkResource<decoded payload>; this notification cannot refund bytes.
+    pub fn decoded(&mut self, ticket: Ticket) -> Vec<HostEffect> {
+        let mut effects = self.poll();
+        let id = self.state.broker.by_ticket(ticket).and_then(Slot::id);
+        if let (Some(image), Some(id)) = (self.image_for(ticket), id) {
+            if !matches!(self.image(image), Some(ImageState::Decoding {ticket:live,..}) if *live==ticket) {
+                return effects;
+            }
+            effects.extend(self.run(VecDeque::from([Pending::Image(
+                image,
+                ImageEvent::Decoded {
+                    ticket,
+                    decoded: DecodedLease(id.0),
+                },
+            )])));
+        }
+        effects
+    }
+    pub fn close(&mut self) -> Vec<HostEffect> {
+        let mut queue = VecDeque::new();
+        for image in 0..4 {
+            queue.push_back(Pending::Image(image, ImageEvent::Retire));
+        }
+        queue.push_back(Pending::Broker(BrokerEvent::Close));
+        self.run(queue)
+    }
+    /// Woken by ownership transfer/drop, never polled by an idle timer.
+    pub fn poll(&mut self) -> Vec<HostEffect> {
+        let notices: Vec<_> = self.notices.try_iter().take(8).collect();
+        let mut queue = VecDeque::new();
+        for notice in notices {
+            match notice {
+                Notice::Uploaded {
+                    id,
+                    ticket,
+                    coverage,
+                    quality,
+                } => {
+                    queue.push_back(Pending::Broker(BrokerEvent::Uploaded(id)));
+                    if let Some(image) = self.image_for(ticket) {
+                        let lease = TextureLease(id.0, coverage);
+                        let result = match quality {
+                            Quality::Complete => UploadState::Complete(lease),
+                            Quality::Provisional => UploadState::Provisional(lease),
+                        };
+                        queue.push_back(Pending::Image(image, ImageEvent::Uploaded { ticket, result }));
+                    }
+                }
+                Notice::Failed { id, ticket, failure } => {
+                    let _ = broker_step(&mut self.state.broker, BrokerEvent::Retire(id));
+                    queue.push_back(Pending::Broker(BrokerEvent::Released(id)));
+                    self.answer(
+                        &mut queue,
+                        ticket,
+                        ImageEvent::Failed {
+                            ticket,
+                            failure,
+                            diagnosed_at: 0,
+                        },
+                    );
+                }
+                Notice::Released(id) => {
+                    if let Some(ticket) = self.state.broker.by_id(id).and_then(Slot::ticket) {
+                        self.answer(
+                            &mut queue,
+                            ticket,
+                            ImageEvent::DeviceLost {
+                                generation: ticket.generation,
+                                texture: id.0,
+                            },
+                        );
+                    }
+                    // The owner already dropped. Retire it without requesting cancellation again.
+                    let _ = broker_step(&mut self.state.broker, BrokerEvent::Retire(id));
+                    queue.push_back(Pending::Broker(BrokerEvent::Released(id)));
+                }
+            }
+        }
+        self.run(queue)
+    }
+    fn run(&mut self, mut queue: VecDeque<Pending>) -> Vec<HostEffect> {
+        let mut output = vec![];
+        // Four images, at most 32 extent halvings per refusal chain. The estimator is pure;
+        // each refusal strictly reduces its plan or enters recovery. No I/O runs here.
+        while let Some(pending) = queue.pop_front() {
+            match pending {
+                Pending::Image(image, event) => {
+                    let effects = deliver(&mut self.state.images[image], event, self.state.broker.epoch());
+                    for effect in effects {
+                        match effect {
+                            ImageEffect::Reserve { ticket, plan } => match (self.estimate)(image, plan) {
+                                Some(bytes) => queue.push_back(Pending::Broker(BrokerEvent::Reserve {
+                                    ticket,
+                                    plan,
+                                    bytes,
+                                    role: if image == self.current {
+                                        Role::Current
+                                    } else {
+                                        Role::Prefetch
+                                    },
+                                })),
+                                None => queue.push_back(Pending::Image(
+                                    image,
+                                    ImageEvent::Failed {
+                                        ticket,
+                                        failure: ImageFailure::Recoverable(RecoveryCause::Infrastructure),
+                                        diagnosed_at: self.state.broker.epoch(),
+                                    },
+                                )),
+                            },
+                            ImageEffect::Decode {
+                                ticket,
+                                request,
+                                plan,
+                                lease,
+                                source_generation: _,
+                            } => {
+                                if let Some(slot) = self.state.broker.by_id(LeaseId(lease.0)) {
+                                    output.push(HostEffect::Decode {
+                                        image,
+                                        ticket,
+                                        request,
+                                        plan,
+                                        permit: WorkPermit::new(
+                                            ticket,
+                                            LeaseId(lease.0),
+                                            self.port.clone(),
+                                            slot.bytes(),
+                                        ),
+                                    });
+                                }
+                            }
+                            ImageEffect::Upload { ticket, decoded } => output.push(HostEffect::Upload {
+                                image,
+                                ticket,
+                                id: LeaseId(decoded.0),
+                            }),
+                            ImageEffect::Retire(ticket) => {
+                                if let Some(id) = self.state.broker.by_ticket(ticket).and_then(Slot::id) {
+                                    queue.push_back(Pending::Broker(BrokerEvent::Retire(id)));
+                                } else {
+                                    queue.push_back(Pending::Image(image, ImageEvent::Released { ticket }));
+                                }
+                            }
+                            ImageEffect::Release(Lease::Source(source)) => {
+                                output.push(HostEffect::ReleaseSource(source));
+                            }
+                            ImageEffect::Release(
+                                Lease::Media(MediaLease(id))
+                                | Lease::Decoded(DecodedLease(id))
+                                | Lease::Texture(TextureLease(id, ..)),
+                            ) => queue.push_back(Pending::Broker(BrokerEvent::Retire(LeaseId(id)))),
+                            ImageEffect::Rebuild => output.push(HostEffect::Rebuild(image)),
+                            ImageEffect::ShowRecovery(cause) => output.push(HostEffect::Recovery { image, cause }),
+                        }
+                    }
+                    // Only a selected, still-mounted texture enables replacement prefetch.
+                    let mounted = match &self.state.images[image] {
+                        ImageState::Visible { view, .. } => Some(LeaseId(view.0)),
+                        ImageState::Recoverable {
+                            work:
+                                Work {
+                                    retained: RetainedView::Mounted(view),
+                                    ..
+                                },
+                            ..
+                        } => Some(LeaseId(view.0)),
+                        ImageState::Dormant { .. }
+                        | ImageState::Reserving { .. }
+                        | ImageState::Decoding { .. }
+                        | ImageState::Uploading { .. }
+                        | ImageState::Superseding { .. }
+                        | ImageState::Yielding { .. }
+                        | ImageState::Recoverable { .. }
+                        | ImageState::Unsupported { .. }
+                        | ImageState::Undecodable { .. }
+                        | ImageState::Exhausted { .. }
+                        | ImageState::Retired => None,
+                    };
+                    if let Some(id) = mounted
+                        && image == self.current
+                    {
+                        queue.push_back(Pending::Broker(BrokerEvent::Mounted(id)));
+                    }
+                }
+                Pending::Broker(event) => {
+                    for effect in broker_step(&mut self.state.broker, event) {
+                        match effect {
+                            BrokerEffect::Granted(ticket, id) => self.answer(
+                                &mut queue,
+                                ticket,
+                                ImageEvent::Granted {
+                                    ticket,
+                                    lease: MediaLease(id.0),
+                                },
+                            ),
+                            BrokerEffect::Refused { ticket, reason, epoch } => {
+                                let event = match reason {
+                                    Refusal::Capacity => ImageEvent::ResourceLimited { ticket, epoch },
+                                    Refusal::Invalid | Refusal::Exhausted | Refusal::Closed => ImageEvent::Failed {
+                                        ticket,
+                                        failure: ImageFailure::Recoverable(RecoveryCause::Infrastructure),
+                                        diagnosed_at: epoch,
+                                    },
+                                };
+                                self.answer(&mut queue, ticket, event);
+                            }
+                            BrokerEffect::RetireWork(ticket, id) => {
+                                output.push(HostEffect::RetireWork(ticket, id));
+                            }
+                            BrokerEffect::RetireTexture(id) => output.push(HostEffect::RetireTexture(id)),
+                            BrokerEffect::Released(ticket) => {
+                                self.answer(&mut queue, ticket, ImageEvent::Released { ticket });
+                            }
+                            BrokerEffect::Capacity(epoch) => {
+                                for image in std::iter::once(self.current).chain((0..4).filter(|i| *i != self.current))
+                                {
+                                    queue.push_back(Pending::Image(image, ImageEvent::CapacityAvailable(epoch)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        output
+    }
+}

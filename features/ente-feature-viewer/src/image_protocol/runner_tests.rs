@@ -1,0 +1,375 @@
+//! Real zune JPEG decoding, simulated renderer completion (no GPU/service claims).
+use super::{broker::*, leases::*, runner::*, *};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+fn extent() -> Extent {
+    Extent { width: 32, height: 16 }
+}
+fn estimate(_: usize, plan: BoundedPlan) -> Option<Bytes> {
+    let n = u64::from(plan.extent.width) * u64::from(plan.extent.height) * 4;
+    Some(Bytes {
+        cpu: 2 * n + 32768,
+        gpu: n,
+    })
+}
+fn runner() -> MediaRunner {
+    runner_with_wake(Arc::new(|| {}))
+}
+fn runner_with_wake(wake: ente_media::Wake) -> MediaRunner {
+    MediaRunner::new(
+        std::array::from_fn(|i| SourceLease {
+            generation: i as u64 + 1,
+            next_attempt: 1,
+            format: MediaFormat::Other,
+        }),
+        0,
+        extent(),
+        32768,
+        estimate as fn(usize, BoundedPlan) -> Option<Bytes>,
+        wake,
+    )
+    .unwrap()
+}
+fn permit(effects: Vec<HostEffect>) -> (Ticket, WorkPermit) {
+    effects
+        .into_iter()
+        .find_map(|e| match e {
+            HostEffect::Decode { ticket, permit, .. } => Some((ticket, permit)),
+            _ => None,
+        })
+        .expect("decode issued")
+}
+struct Probe<T> {
+    value: T,
+    drops: Arc<AtomicUsize>,
+}
+impl<T> Drop for Probe<T> {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+#[test]
+fn real_jpeg_travels_from_dormant_to_gpu_only_visible_then_acknowledged_close() {
+    let mut r = runner();
+    let (ticket, permit) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    assert_eq!(permit.limits(), Bytes { cpu: 36864, gpu: 2048 });
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/protocol.jpg");
+    let rgba = ente_media::full::decode_full(&ente_media::full::FullSource::Path(path), 1024 * 1024).unwrap();
+    assert_eq!((rgba.width, rgba.height, rgba.pixels.len()), (32, 16, 2048));
+    assert!(rgba.pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+    let cpu = Arc::new(AtomicUsize::new(0));
+    let gpu = Arc::new(AtomicUsize::new(0));
+    let decoded = permit.own(Probe {
+        value: rgba,
+        drops: cpu.clone(),
+    });
+    assert_eq!(decoded.value().value.pixels.len(), 2048);
+    assert!(matches!(r.decoded(ticket)[..],[HostEffect::Upload {ticket:t,..}] if t==ticket));
+    assert_eq!(r.broker().used(), Bytes { cpu: 36864, gpu: 2048 });
+    let texture = decoded.uploaded(
+        Probe {
+            value: (),
+            drops: gpu.clone(),
+        },
+        Request::Fit(extent()),
+        Quality::Complete,
+    );
+    assert_eq!(cpu.load(Ordering::SeqCst), 1);
+    assert_eq!(gpu.load(Ordering::SeqCst), 0);
+    assert!(r.poll().iter().any(|e| matches!(e, HostEffect::Rebuild(0))));
+    assert!(matches!(r.image(0), Some(ImageState::Visible { .. })));
+    assert_eq!(r.broker().used(), Bytes { cpu: 0, gpu: 2048 });
+    let id = texture.id();
+    assert!(
+        r.close()
+            .iter()
+            .any(|e| matches!(e,HostEffect::RetireTexture(live) if *live==id))
+    );
+    let pending = texture.retire();
+    assert_eq!(gpu.load(Ordering::SeqCst), 0);
+    assert_eq!(r.broker().used().gpu, 2048);
+    pending.complete();
+    assert_eq!(gpu.load(Ordering::SeqCst), 1);
+    r.poll();
+    assert_eq!(r.broker().used(), Bytes::default());
+    assert!(matches!(r.broker(), BrokerState::Closed));
+    for _ in 0..1000 {
+        assert!(r.poll().is_empty());
+    }
+}
+#[test]
+fn superseding_waits_for_actual_worker_drop_and_stale_upload_retires_its_own_gpu() {
+    let mut r = runner();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    let old = p.own(vec![0u8; 2048]);
+    let next = Request::Fit(Extent { width: 16, height: 8 });
+    let effects = r.demand(0, next).unwrap();
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e,HostEffect::RetireWork(t,..) if *t==ticket))
+    );
+    for _ in 0..1000 {
+        assert!(r.demand(0, next).unwrap().is_empty());
+    }
+    let stale = old.uploaded((), Request::Fit(extent()), Quality::Complete);
+    let id = stale.id();
+    assert!(
+        r.poll()
+            .iter()
+            .any(|e| matches!(e,HostEffect::RetireTexture(live) if *live==id))
+    );
+    assert!(matches!(r.image(0), Some(ImageState::Superseding { .. })));
+    assert_eq!(r.broker().used().gpu, 2048);
+    stale.retire().complete();
+    let (replacement, new) = permit(r.poll());
+    assert_ne!(ticket, replacement);
+    assert!(matches!(r.image(0),Some(ImageState::Decoding {ticket:live,..}) if *live==replacement));
+    drop(new);
+    r.poll();
+}
+#[test]
+fn abandoned_gpu_handle_never_refunds_before_a_completion_signal() {
+    let mut r = runner();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let gpu = p
+        .own(vec![0; 2048])
+        .uploaded((), Request::Fit(extent()), Quality::Complete);
+    r.poll();
+    drop(gpu);
+    assert!(r.poll().is_empty());
+    assert_eq!(r.broker().used().gpu, 2048);
+}
+#[test]
+fn failed_worker_releases_before_fallback_admission_and_preserves_publication_epoch() {
+    let mut r = runner();
+    let (_, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    p.failed(ImageFailure::Undecodable);
+    let effects = r.poll();
+    let (_, fallback) = permit(effects);
+    assert!(matches!(
+        r.image(0),
+        Some(ImageState::Decoding {
+            work: Work {
+                plan: BoundedPlan {
+                    backend: Backend::Converter,
+                    ..
+                },
+                ..
+            },
+            ..
+        })
+    ));
+    assert_eq!(r.broker().used().gpu, 2048);
+    drop(fallback);
+    r.poll();
+}
+#[test]
+fn duplicate_decode_notification_cannot_retire_the_live_upload() {
+    let mut r = runner();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    assert!(matches!(r.decoded(ticket)[..], [HostEffect::Upload { .. }]));
+    assert!(r.decoded(ticket).is_empty());
+    assert!(matches!(r.image(0),Some(ImageState::Uploading {ticket:live,..}) if *live==ticket));
+    assert_eq!(r.broker().used(), Bytes { cpu: 36864, gpu: 2048 });
+    drop(p);
+    r.poll();
+}
+#[test]
+fn dropped_unexecuted_decode_command_answers_recovery_instead_of_sticking() {
+    let mut r = runner();
+    let (_, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    drop(p);
+    assert!(r.poll().iter().any(|e| matches!(
+        e,
+        HostEffect::Recovery {
+            image: 0,
+            cause: RecoveryCause::Infrastructure
+        }
+    )));
+    assert!(matches!(r.image(0), Some(ImageState::Recoverable { .. })));
+    assert_eq!(r.broker().used(), Bytes::default());
+}
+#[test]
+fn shrinking_resize_keeps_sharper_current_texture_without_stalling_prefetch() {
+    let mut r = runner();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let gpu = p
+        .own(vec![0; 2048])
+        .uploaded((), Request::Fit(extent()), Quality::Complete);
+    r.poll();
+    let smaller = Extent { width: 16, height: 8 };
+    assert!(
+        r.resize(0, smaller, Preview::Retained(gpu.id()), Request::Fit(smaller))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        r.demand(1, Request::Fit(smaller)).unwrap()[..],
+        [HostEffect::Decode { .. }]
+    ));
+    gpu.retire().complete();
+    r.close();
+    r.poll();
+}
+#[test]
+fn close_before_upload_notice_drains_late_gpu_owner_without_presenting_it() {
+    let mut r = runner();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let gpu = p
+        .own(vec![0; 2048])
+        .uploaded((), Request::Fit(extent()), Quality::Complete);
+    assert!(r.close().iter().any(|e| matches!(e, HostEffect::RetireWork(..))));
+    let effects = r.poll();
+    assert!(effects.iter().any(|e| matches!(e, HostEffect::RetireTexture(..))));
+    assert!(!effects.iter().any(|e| matches!(e, HostEffect::Rebuild(..))));
+    assert!(matches!(r.image(0), Some(ImageState::Retired)));
+    assert_eq!(r.broker().used().gpu, 2048);
+    gpu.retire().complete();
+    r.poll();
+    assert!(matches!(r.broker(), BrokerState::Closed));
+}
+#[test]
+fn payload_drop_precedes_every_wake_and_gpu_refund_waits_for_completion() {
+    let cpu = Arc::new(AtomicUsize::new(0));
+    let gpu = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(std::sync::Mutex::new(vec![]));
+    let (c, g, s) = (cpu.clone(), gpu.clone(), seen.clone());
+    let mut r = runner_with_wake(Arc::new(move || {
+        s.lock()
+            .unwrap()
+            .push((c.load(Ordering::SeqCst), g.load(Ordering::SeqCst)));
+    }));
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let texture = p
+        .own(Probe {
+            value: vec![0; 2048],
+            drops: cpu,
+        })
+        .uploaded(
+            Probe { value: (), drops: gpu },
+            Request::Fit(extent()),
+            Quality::Complete,
+        );
+    assert_eq!(*seen.lock().unwrap(), vec![(1, 0)]);
+    r.poll();
+    r.close();
+    let pending = texture.retire();
+    assert_eq!(*seen.lock().unwrap(), vec![(1, 0)]);
+    pending.complete();
+    assert_eq!(*seen.lock().unwrap(), vec![(1, 0), (1, 1)]);
+    r.poll();
+    assert_eq!(r.broker().used(), Bytes::default());
+}
+#[test]
+fn panicking_waker_cannot_lose_the_release_notice_or_kill_the_worker() {
+    let mut r = runner_with_wake(Arc::new(|| panic!("fixture waker panic")));
+    let (_, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    drop(p);
+    r.poll();
+    assert_eq!(r.broker().used(), Bytes::default());
+    assert!(matches!(r.image(0), Some(ImageState::Recoverable { .. })));
+}
+
+#[test]
+fn released_capacity_wakes_a_waiting_image_at_full_requested_density() {
+    let mut r = runner();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let wait = r.demand(1, Request::Fit(extent())).unwrap();
+    assert!(!wait.iter().any(|e| matches!(e, HostEffect::Decode { .. })));
+    assert!(matches!(
+        r.image(1),
+        Some(ImageState::Recoverable {
+            cause: RecoveryCause::Capacity,
+            ..
+        })
+    ));
+    let gpu = p
+        .own(vec![0; 2048])
+        .uploaded((), Request::Fit(extent()), Quality::Complete);
+    let effects = r.poll();
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e,HostEffect::Decode {image:1,plan:BoundedPlan {extent:e,..},..} if *e==extent()))
+    );
+    drop(effects);
+    r.close();
+    gpu.retire().complete();
+    r.poll();
+}
+#[test]
+fn cancelled_worker_payload_drops_before_the_refund_wake() {
+    let cpu = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(std::sync::Mutex::new(vec![]));
+    let (c, s) = (cpu.clone(), seen.clone());
+    let mut r = runner_with_wake(Arc::new(move || {
+        s.lock().unwrap().push(c.load(Ordering::SeqCst));
+    }));
+    let (_, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    let work = p.own(Probe {
+        value: vec![0; 2048],
+        drops: cpu,
+    });
+    r.retire(0).unwrap();
+    drop(work);
+    assert_eq!(*seen.lock().unwrap(), vec![1]);
+    r.poll();
+    assert_eq!(r.broker().used(), Bytes::default());
+}
+#[test]
+fn capacity_wakeup_admits_current_before_an_earlier_index_prefetch() {
+    let mut r = MediaRunner::new(
+        std::array::from_fn(|i| SourceLease {
+            generation: i as u64 + 1,
+            next_attempt: 1,
+            format: MediaFormat::Other,
+        }),
+        2,
+        extent(),
+        32768,
+        estimate,
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    r.demand(2, Request::Fit(extent())).unwrap();
+    r.demand(1, Request::Fit(extent())).unwrap();
+    let gpu = p
+        .own(vec![0; 2048])
+        .uploaded((), Request::Fit(extent()), Quality::Complete);
+    let effects = r.poll();
+    assert!(effects.iter().any(|e| matches!(e, HostEffect::Decode { image: 2, .. })));
+    assert!(!effects.iter().any(|e| matches!(e, HostEffect::Decode { image: 1, .. })));
+    drop(effects);
+    r.close();
+    gpu.retire().complete();
+    r.poll();
+}
+#[test]
+fn admitted_worker_capacity_failure_cannot_recycle_its_own_release_forever() {
+    let mut r = runner();
+    let (_, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    p.failed(ImageFailure::Recoverable(RecoveryCause::Capacity));
+    let effects = r.poll();
+    assert!(!effects.iter().any(|e| matches!(e, HostEffect::Decode { .. })));
+    assert!(matches!(
+        r.image(0),
+        Some(ImageState::Recoverable {
+            cause: RecoveryCause::Infrastructure,
+            ..
+        })
+    ));
+    for _ in 0..1000 {
+        assert!(r.poll().is_empty());
+    }
+    assert_eq!(r.broker().used(), Bytes::default());
+}

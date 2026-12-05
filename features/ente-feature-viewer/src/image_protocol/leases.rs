@@ -1,0 +1,163 @@
+//! Move-only ownership across worker, upload completion and GPU retirement.
+use super::{
+    ImageFailure, RecoveryCause, Request, Ticket,
+    broker::{Bytes, LeaseId},
+};
+use std::sync::mpsc::SyncSender;
+#[derive(Clone)]
+pub(crate) struct Port {
+    pub sender: SyncSender<Notice>,
+    pub wake: ente_media::Wake,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quality {
+    Complete,
+    Provisional,
+}
+pub(crate) enum Notice {
+    Uploaded {
+        id: LeaseId,
+        ticket: Ticket,
+        coverage: Request,
+        quality: Quality,
+    },
+    Released(LeaseId),
+    Failed {
+        id: LeaseId,
+        ticket: Ticket,
+        failure: ImageFailure,
+    },
+}
+fn publish(port: &Port, notice: Notice) {
+    // At most two notices per each of four live leases; inbox capacity is eight.
+    // A closed receiver means its entire runner is gone. Unexpected overflow fails closed:
+    // no budget is refunded without the notice, so it cannot admit uncharged allocations.
+    // Isolate both the foreign waker and a panicking panic-payload destructor.
+    if port.sender.try_send(notice).is_ok()
+        && let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (port.wake)()))
+        && let Err(nested) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+    {
+        std::mem::forget(nested);
+    }
+}
+/// Sent before allocation. Dropping it after worker exit refunds even a failed/unused command.
+pub struct WorkPermit {
+    ticket: Ticket,
+    id: LeaseId,
+    limits: Bytes,
+    // Option exists solely to move the sender out of a Drop type during GPU transfer.
+    sender: Option<Port>,
+}
+impl WorkPermit {
+    pub(crate) fn new(ticket: Ticket, id: LeaseId, sender: Port, limits: Bytes) -> Self {
+        Self {
+            ticket,
+            id,
+            limits,
+            sender: Some(sender),
+        }
+    }
+    pub fn own<T>(self, value: T) -> WorkResource<T> {
+        WorkResource { value, permit: self }
+    }
+    pub fn limits(&self) -> Bytes {
+        self.limits
+    }
+    pub fn failed(mut self, mut failure: ImageFailure) {
+        // Capacity is decided before admission; an owned worker cannot wake on its own refund.
+        if failure == ImageFailure::Recoverable(RecoveryCause::Capacity) {
+            failure = ImageFailure::Recoverable(RecoveryCause::Infrastructure);
+        }
+        if let Some(sender) = self.sender.take() {
+            publish(
+                &sender,
+                Notice::Failed {
+                    id: self.id,
+                    ticket: self.ticket,
+                    failure,
+                },
+            );
+        }
+    }
+}
+impl Drop for WorkPermit {
+    fn drop(&mut self) {
+        if let Some(sender) = &self.sender {
+            publish(
+                sender,
+                Notice::Failed {
+                    id: self.id,
+                    ticket: self.ticket,
+                    failure: ImageFailure::Recoverable(RecoveryCause::Infrastructure),
+                },
+            );
+        }
+    }
+}
+/// Field order ensures the payload drops BEFORE the permit publishes worker release.
+pub struct WorkResource<T> {
+    value: T,
+    permit: WorkPermit,
+}
+impl<T> WorkResource<T> {
+    pub fn value(&self) -> &T {
+        &self.value
+    }
+    pub fn failed(self, failure: ImageFailure) {
+        let Self { value, permit } = self;
+        drop(value);
+        permit.failed(failure);
+    }
+    /// Invoke only after upload/staging completion. No decoded CPU owner survives this transfer.
+    pub fn uploaded<U>(self, texture: U, coverage: Request, quality: Quality) -> GpuResource<U> {
+        let Self { value, mut permit } = self;
+        drop(value);
+        let sender = permit.sender.take();
+        if let Some(sender) = sender {
+            publish(
+                &sender,
+                Notice::Uploaded {
+                    id: permit.id,
+                    ticket: permit.ticket,
+                    coverage,
+                    quality,
+                },
+            );
+            GpuResource {
+                value: texture,
+                id: permit.id,
+                sender,
+            }
+        } else {
+            unreachable!("work permit transfers exactly once")
+        }
+    }
+}
+/// Contains only the GPU object. Dropping this without `retire().complete()` intentionally
+/// keeps the broker charged: handle drop alone does not prove the GPU stopped using it.
+pub struct GpuResource<T> {
+    value: T,
+    id: LeaseId,
+    sender: Port,
+}
+impl<T> GpuResource<T> {
+    pub fn id(&self) -> LeaseId {
+        self.id
+    }
+    pub fn value(&self) -> &T {
+        &self.value
+    }
+    /// Remove from every draw first, then carry this owner in an encoder-completion callback.
+    pub fn retire(self) -> GpuRetirement<T> {
+        GpuRetirement(self)
+    }
+}
+pub struct GpuRetirement<T>(GpuResource<T>);
+impl<T> GpuRetirement<T> {
+    /// Called by GPU completion (or confirmed device teardown), never logical cancellation.
+    pub fn complete(self) {
+        let GpuResource { value, id, sender } = self.0;
+        drop(value);
+        publish(&sender, Notice::Released(id));
+    }
+}

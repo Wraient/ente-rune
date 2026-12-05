@@ -1,0 +1,106 @@
+# Viewer admission and ownership boundary (slice 3a)
+
+This slice implements the four-lease CPU/GPU broker, resize admission gate, ordered image
+publisher and move-only resource owners. It does **not** wire the desktop, implement a renderer,
+change the native decoder's caps, or establish large-image parity. #57 remains open. The real
+JPEG fixture uses the existing zune path; its upload/retirement acknowledgements are simulated.
+
+The dependency graph is `broker + ownership -> runner publisher -> compositor adapter -> view
+and desktop wiring`. Land 3a (this boundary), 3b (the compositor's tile upload/draw/refusal and GPU
+fixtures), then 3c (view/desktop integration and named real fixture journeys), each from main
+and below 1,000 counted lines. #56 owns the current view, reconciliation and desktop viewer
+files; 3a does not edit them. Encryption/spool, streaming large codecs and directional prefetch
+remain their separately numbered slices in [viewer.md](viewer.md).
+
+## Broker contract
+
+`BrokerState::{Open, Closing, Closed}` owns a fixed four-entry array of explicit slot states:
+Working, Texture, RetiringWork, RetiringTexture and Empty. One working/retiring worker at a
+time; up to four live/retiring Fit allocations. Duplicate live tickets never receive a second
+terminal answer. Invalid, exhausted, closed and capacity refusals are distinct. CPU admission
+includes the caller's audited codec/input/staging peak, not just decoded output. The broker
+checks additions before allocation. This is not a new claim about zune's scratch allocations:
+the eventual decoder adapter must supply that audit; it cannot pass RGBA bytes as its estimate.
+
+For this Fit-only boundary, GPU is bounded by four times the largest still-live physical
+viewport RGBA8 envelope; CPU has that envelope plus the configured decoder workspace. Detail
+and HDR pools are not implemented here. Every slot retains its admitting viewport through
+retirement, so repeated shrink cannot lower the ceiling beneath live allocations or accumulate
+unbounded generations. Retire does not refund. Only actual worker exit or GPU completion does.
+Upload acknowledgement refunds CPU after the payload and staging dropped, retaining GPU bytes.
+
+Resize retires neighbours and any previous in-flight replacement, preserving the selected old
+preview. Prefetch waits until a replacement is mounted. After mount, the four-entry bound allows
+only three new Fits while the old preview still owns a GPU slot; the fourth waits for its actual
+retirement acknowledgement. Cancelling an old worker does not allow another worker alongside it.
+The smaller steady ceiling applies only after the larger live viewport leases disappear.
+Opening the gate publishes capacity even if an already-sharp retained preview needed no new
+upload. Capacity wakeups consider the current image before speculative images.
+
+## Ownership and publication
+
+`WorkPermit` moves into the host's decode command before allocation. `WorkResource<T>` drops
+its payload before publishing worker release. After upload/staging completion, `uploaded`
+drops CPU storage and returns `GpuResource<T>`, which holds only the GPU object. Remove it from
+all draws, move it into an encoder-completion callback via `retire()`, then call `complete()`.
+Dropping a GPU handle without completion deliberately does not refund its charge: handle drop
+alone cannot prove that in-flight commands stopped referencing it. The adapter must also complete
+retirement after confirmed device teardown. An abandoned charge fails closed rather than
+admitting memory whose prior lifetime is unknown.
+
+There are at most two ownership notices per each of four admitted leases, so the inbox has eight
+entries. Notifications wake the host; no idle timer drives polling. Waker panics are isolated.
+The runner processes image answers and the current capacity snapshot through `deliver`, never
+exposes raw step or an externally forgeable grant, and forwards genuine capacity changes to all
+four images. Diagnosis epochs remain separate from publication epochs. Only pre-admission broker refusals
+report capacity: a worker already owns its reservation. A worker's capacity error is classified
+as recoverable infrastructure, so releasing its own reservation cannot retrigger it forever.
+Fixed codec/texture constraints must change the adapter's plan/capabilities, not masquerade as
+new broker capacity; typed placement/refinement policy remains 3b work. A pending Reserve that
+never acquired a lease still receives a correlated Released when superseded.
+
+The app must own one MediaRunner across engine/session generations, retain its Closing state
+until BrokerState::Closed, and only then replace that controller. Constructing independent
+runners is not a process-wide budget. Enforcing that app lifetime and testing close/reopen or
+engine restart with a held old worker/GPU owner are acceptance work for 3c, before live wiring.
+
+The host retains a refcounted source reader while its worker runs. The source token released by
+the image controller is not that reader's sole owner. The legacy engine/decode deadline and
+cancellation contracts still apply; 3a does not replace their supervisor or account isolation.
+
+## Pinned Rune upload audit
+
+Audited Rune `45e2375524e64ba4b45ea3f1800056c8a6774f91`, 2026-12-05. Paths below are in that
+read-only checkout, not in this repository.
+
+The ordinary Pixels path does not provide the required image lease contract:
+
+- `crates/rune-image/src/pixels.rs:205-242` retains producer RGBA in `Pixels`.
+- `pixels.rs:544-552,951-956` says GPU backing drops the atlas-page CPU shadow, while recreating
+  live slots from the retained Pixels source. It is not GPU-only image retention.
+- `crates/rune/src/render/upload.rs:195-245` returns no per-image acknowledgement and drops
+  oversized pages silently; `runtime/paint/content/shape.rs:102-108` omits failed placement.
+
+The **documented custom compositor** is a supported alternative, so these facts do not require
+an upstream issue to unblock our route:
+
+- `crates/rune/README.md:3573-3592`, `crates/rune/src/compose.rs:45-68,99-115` expose the frame's
+  device, queue and encoder plus device replacement/teardown. `release_gpu` drops device objects.
+- `README.md:3630-3684`, `compose.rs:270-288` document effect slots, physical geometry, painter
+  order, clipping and outgoing-slot identity. A tiled image can own standalone textures and draw
+  at `El::effect`, preserving UI ordering without depending on atlas placement.
+- `crates/rune-media/src/native_surface/pipeline/frame.rs:423,481` and
+  `crates/rune-staging/src/lib.rs:516` use `encoder.on_submitted_work_done` for resource lifetime;
+  `crates/rune-gpu/src/metal/submit.rs:605` implements completion on the native Metal path.
+- Locked wgpu 30.0.2 `src/api/device.rs:294,529-543,948-983` exposes texture creation and scoped
+  errors; `src/api/queue.rs:242-260,306-323` documents upload staging and completion. Explicit
+  staging must be reserved until completion, rather than treating `write_texture` as free.
+
+Slice 3b will preflight device extent and broker bytes, capture validation/OOM errors as typed
+placement refusals, and bind upload acknowledgement to the matching encoder completion. Its
+texture handles then retain no decoded RGBA. On replacement/close, retirement callback drops
+all texture/bind-group owners before completing the lease. Device loss fences generations and
+re-decodes from the source. Smaller tiles or provisional output are planning responses, never
+terminal content diagnoses. No periodic polling, cloned hidden CPU copy, or same-placement retry
+loop is acceptable. This custom renderer needs three-platform GPU evidence; source/API
+availability is not a claim that those journeys were already tested.
