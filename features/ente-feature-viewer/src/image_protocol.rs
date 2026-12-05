@@ -209,14 +209,36 @@ pub enum ImageState {
 pub enum ImageEvent {
     Demand(Request),
     Retry,
-    Granted { ticket: Ticket, lease: MediaLease },
-    Decoded { ticket: Ticket, decoded: DecodedLease },
-    Uploaded { ticket: Ticket, result: UploadState },
-    ResourceLimited { ticket: Ticket, epoch: u64 },
-    Failed { ticket: Ticket, failure: ImageFailure },
-    Released { ticket: Ticket },
+    Granted {
+        ticket: Ticket,
+        lease: MediaLease,
+    },
+    Decoded {
+        ticket: Ticket,
+        decoded: DecodedLease,
+    },
+    Uploaded {
+        ticket: Ticket,
+        result: UploadState,
+    },
+    ResourceLimited {
+        ticket: Ticket,
+        epoch: u64,
+    },
+    Failed {
+        ticket: Ticket,
+        failure: ImageFailure,
+        /// Broker epoch evaluated at diagnosis, before releasing the operation lease.
+        diagnosed_at: u64,
+    },
+    Released {
+        ticket: Ticket,
+    },
     CapacityAvailable(u64),
-    DeviceLost { generation: u64, texture: u64 },
+    DeviceLost {
+        generation: u64,
+        texture: u64,
+    },
     Yield,
     Retire,
 }
@@ -297,14 +319,22 @@ pub mod index;
 /// fn bypass(state: &mut ImageState) { step(state, ImageEvent::CapacityAvailable(1)); }
 /// ```
 pub fn deliver(state: &mut ImageState, answer: ImageEvent, capacity_epoch: u64) -> Vec<ImageEffect> {
-    // Only a live diagnosis describes capacity at failure. Progress and stale
+    // Only a live capacity diagnosis describes capacity already evaluated. Progress and stale
     // replies must preserve admission/refusal history for the final wake replay.
-    if matches!((&*state, &answer), (
-        ImageState::Reserving { ticket: live, .. } | ImageState::Decoding { ticket: live, .. }
-        | ImageState::Uploading { ticket: live, .. }, ImageEvent::Failed { ticket, .. }
-    ) if live == ticket)
+    if let (
+        ImageState::Reserving { ticket: live, .. }
+        | ImageState::Decoding { ticket: live, .. }
+        | ImageState::Uploading { ticket: live, .. },
+        ImageEvent::Failed {
+            ticket,
+            failure: ImageFailure::Recoverable(RecoveryCause::Capacity),
+            diagnosed_at,
+        },
+    ) = (&*state, &answer)
+        && live == ticket
     {
-        observe_capacity(state, capacity_epoch);
+        let epoch = *diagnosed_at;
+        observe_capacity(state, epoch);
     }
     let intent = matches!(
         answer,

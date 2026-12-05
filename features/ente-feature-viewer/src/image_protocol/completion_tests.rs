@@ -244,6 +244,7 @@ fn heif_exhausts_native_converter_and_third_backend_in_order() {
         effects = step(
             &mut state,
             ImageEvent::Failed {
+                diagnosed_at: 3,
                 ticket,
                 failure: ImageFailure::Undecodable,
             },

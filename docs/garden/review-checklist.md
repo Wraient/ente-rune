@@ -320,3 +320,5 @@ line in the same PR that fixes it: the list only grows from real escapes.
 84. **Epoch stamping answers the live phase.** Decode progress must not consume a capacity increase before upload replay. Only a matching diagnosis stamps failure capacity; stale replies release payloads and still replay capacity to wake recovery. *(#82 follow-up local review)*
 
 85. **Recovery rejects late success from a failed index attempt.** Failed then Indexed must release the payload and stay Recoverable; retry requires a fresh attempt in the same source generation. Pin actual uploaded coverage independently of the requested plan. *(#82 independent verification)*
+
+86. **Diagnosis and publication are different epochs.** Only capacity diagnoses consume their own recorded epoch; decoder/content failures preserve refusal history. A released Complete payload cannot certify a retained provisional view. Keep every state-machine summary in sync with added recovery variants. *(#87 round 1)*

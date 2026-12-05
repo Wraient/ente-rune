@@ -257,6 +257,7 @@ fn admission_epoch_prevents_redundant_capacity_failure_retry() {
         deliver(
             &mut state,
             ImageEvent::Failed {
+                diagnosed_at: 3,
                 ticket,
                 failure: ImageFailure::Recoverable(RecoveryCause::Capacity)
             },
@@ -314,6 +315,7 @@ fn decode_progress_preserves_new_capacity_for_provisional_upload_replay() {
         deliver(
             &mut state,
             ImageEvent::Failed {
+                diagnosed_at: 4,
                 ticket: Ticket {
                     attempt: ticket.attempt + 1,
                     ..ticket
@@ -376,6 +378,7 @@ fn matching_capacity_diagnosis_consumes_current_epoch_before_replay() {
         deliver(
             &mut state,
             ImageEvent::Failed {
+                diagnosed_at: 4,
                 ticket,
                 failure: ImageFailure::Recoverable(RecoveryCause::Capacity)
             },

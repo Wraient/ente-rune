@@ -299,10 +299,11 @@ pub(crate) fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect
             };
             // Coverage belongs to the uploaded bundle, not the requested decode plan.
             // Do not publish a reduced result over a sharper retained preview.
-            let (retained, effects) = match work.retained {
+            let (retained, effects, complete) = match work.retained {
                 RetainedView::Mounted(old) if old.1.covers(incoming.1) && !incoming.1.covers(old.1) => (
                     RetainedView::Mounted(old),
                     vec![ImageEffect::Release(Lease::Texture(incoming))],
+                    false,
                 ),
                 old @ (RetainedView::Empty | RetainedView::Mounted(..)) => {
                     let mut effects = match old {
@@ -310,7 +311,7 @@ pub(crate) fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect
                         RetainedView::Mounted(old) => vec![ImageEffect::Release(Lease::Texture(old))],
                     };
                     effects.push(ImageEffect::Rebuild);
-                    (RetainedView::Mounted(incoming), effects)
+                    (RetainedView::Mounted(incoming), effects, complete)
                 }
             };
             let next = match retained {
@@ -357,12 +358,11 @@ pub(crate) fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect
             | S::Uploading { ticket: live, work },
             E::ResourceLimited { ticket, epoch },
         ) if live == ticket => limited(work, epoch),
-        (S::Reserving { ticket: live, work } | S::Decoding { ticket: live, work }, E::Failed { ticket, failure })
-            if live == ticket =>
-        {
-            failed(work, failure)
-        }
-        (S::Uploading { ticket: live, work }, E::Failed { ticket, failure }) if live == ticket => {
+        (
+            S::Reserving { ticket: live, work } | S::Decoding { ticket: live, work },
+            E::Failed { ticket, failure, .. },
+        ) if live == ticket => failed(work, failure),
+        (S::Uploading { ticket: live, work }, E::Failed { ticket, failure, .. }) if live == ticket => {
             let failure = match failure {
                 ImageFailure::Undecodable => ImageFailure::Recoverable(RecoveryCause::Renderer),
                 ImageFailure::Unsupported(format) => ImageFailure::Unsupported(format),

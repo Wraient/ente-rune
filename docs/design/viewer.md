@@ -452,7 +452,7 @@ A ResourceLimited/Failed answer ends its operation's lease first (or the broker 
 until its actual release); it cannot overlap fallback allocations with the retired operation.
 
 **Ordered broker delivery is mandatory.** All refusals, grants, decode and upload completions
-must go through `deliver(state, answer, current_capacity_epoch)` in the parent; raw image `step` is crate-private, with a compile-fail API test. Standalone capacity notifications use `notify_capacity(state, epoch)`. Newly admitted intent and ticket/stage-matching diagnoses record the current snapshot; Granted/Decoded progress and stale replies preserve the prior epoch for upload/recovery replay, avoiding a redundant retry at Unseen; older refusals cannot roll back a recorded epoch. This is enforced at the public API boundary in the parent
+must go through `deliver(state, answer, current_capacity_epoch)` in the parent; raw image `step` is crate-private, with a compile-fail API test. Standalone capacity notifications use `notify_capacity(state, epoch)`. Newly admitted intent records the publication snapshot. Only a ticket/stage-matching capacity failure records its separate `diagnosed_at` epoch; content failures, Granted/Decoded progress and stale replies preserve the prior epoch for upload/recovery replay, avoiding a redundant retry at Unseen; older refusals cannot roll back a recorded epoch. This is enforced at the public API boundary in the parent
 adapter. The single broker publisher snapshots its current epoch when publishing, serializes
 answer then capacity snapshot as one indivisible batch, and never coalesces away that snapshot.
 A capacity notification may have arrived while an image was Reserving/Decoding and been ignored;
@@ -473,7 +473,7 @@ unhandled skeleton pairs. Its deny lints reject wildcard enum arms. The matrices
 | Retry | ignored | ignored | ignored | ignored | ignored |
 | Granted | release incoming | live -> Decoding + Decode | release incoming | release incoming | release incoming |
 | Decoded | release incoming | release incoming | live -> Uploading + Upload | release incoming | release incoming |
-| Uploaded | release incoming | release incoming | release incoming | live: if retained coverage is sharper, Release incoming and keep it mounted; otherwise transfer texture, Release replaced texture + Rebuild. Complete requested plan/density/coverage -> Visible; incomplete/provisional -> Recoverable(RefinementPending), waiting for newer capacity | release incoming |
+| Uploaded | release incoming | release incoming | release incoming | live: if retained coverage is sharper, Release incoming and keep it mounted in Recoverable(RefinementPending); otherwise transfer texture, Release replaced texture + Rebuild. Complete requested plan/density/coverage -> Visible; incomplete/provisional -> Recoverable(RefinementPending), waiting for newer capacity | release incoming |
 | ResourceLimited | ignored | live -> reduce plan/alternate backend + Reserve, or Recoverable | live -> preserve view, reduce plan/alternate backend -> Reserving + Reserve, or Recoverable | live -> release failed upload, smaller texture/decode plan -> Reserving + Reserve, or Recoverable | ignored |
 | Failed | ignored | live diagnosis -> try remaining backend + Reserve, exhausted -> Undecodable + release view; infrastructure -> Recoverable; unsupported -> try remaining backend + Reserve, retaining view; exhausted -> Unsupported with view | live diagnosis -> Native then Converter + Reserve with retained view; only exhausted -> Release retained view + Rebuild, Undecodable; unsupported -> try remaining backend + Reserve, retaining view; exhausted -> Unsupported with view; infrastructure -> Recoverable with view | live unsupported -> try remaining backend + Reserve with view, exhausted -> Unsupported with view; other failure -> Recoverable with view (content diagnosis invalid at upload) | ignored |
 | Released | ignored | ignored | ignored | ignored | ignored |
@@ -499,12 +499,12 @@ unhandled skeleton pairs. Its deny lints reject wildcard enum arms. The matrices
 Reserve emits ShowRecovery(AttemptExhausted), preserves source/preview and never panics or reuses
 a ticket. Demand/Retry/completions cannot restart it; Yield releases its preview, Retire releases
 controller ownership. The runner must mint a new unique source generation to resume.
-`DeviceLost` is ignored outside matching Visible in this skeleton; all enum pairs remain named.
+`DeviceLost` invalidates matching retained leases in every owning phase; recovery re-plans while active work keeps its ticket. All enum pairs remain named.
 
 The independent source-scoped checkpoint machine lives in `image_protocol/index.rs`:
-`IndexState::{Empty,Building,Ready,Retired}`, `IndexEvent::{FitPresented,Indexed,TileDemand,Retire}`
-and `IndexEffect::{BuildIndex,DecodeFromCheckpoint,Cancel,Release}`. Empty + FitPresented starts
-background index construction; matching Indexed transfers its lease to Ready. Wrong-stage/stale
+`IndexState::{Empty,Building,Recoverable,Ready,Retired}`, `IndexEvent::{FitPresented,Indexed,Failed,Retry,TileDemand,Retire}`
+and `IndexEffect::{BuildIndex,ShowRecovery,DecodeFromCheckpoint,Cancel,Release}`. Empty + FitPresented starts
+background index construction; matching Indexed transfers its lease to Ready. Matching Failed enters Recoverable with ShowRecovery; Retry requires a strictly newer attempt in the same generation and restarts Building. Late Indexed after failure releases its lease and preserves recovery. Wrong-stage/stale
 Indexed releases only its incoming lease. Ready + same-generation Region TileDemand emits
 DecodeFromCheckpoint with the image operation's ticket; completion returns ImageEvent::Decoded
 for that exact ticket. Parent routing holds demands while building, coalesces row bands, reserves
@@ -585,10 +585,20 @@ replays its pending demands against Ready. Retire from recovery drops that inten
 No automatic retry timer is armed; repeated FitPresented/old Retry events are silent.
 
 Admission snapshots are recorded after Demand, Retry, matching DeviceLost recovery or matching
-Released of a superseded worker emits Reserve for new intent. Only a matching Failed diagnosis
-records its snapshot before recovery; that snapshot describes capacity already considered at
-failure. Granted and Decoded preserve the admission/refusal epoch, as do stale replies. A
+Released of a superseded worker emits Reserve for new intent. Only a ticket/stage-matching
+`Failed { failure: Recoverable(Capacity), diagnosed_at, .. }` records `diagnosed_at` before
+recovery. The broker samples that epoch when it evaluates the failure, before releasing the
+operation lease; it samples the publication epoch later, including any intervening releases.
+Replay compares publication against the recorded diagnosis, so later capacity remains usable.
+Non-capacity failures, Granted/Decoded progress and stale replies preserve refusal history.
+A
 Complete upload with short actual coverage (for example, a texture cap) currently waits in
 RefinementPending and attempts the full request once per genuinely newer epoch. The future
 renderer must diagnose persistent caps or produce bounded tiles to avoid unproductive repeated
 full decodes; a cap is never terminal. Same-epoch replay stays silent.
+
+A Complete flag certifies only the incoming upload. If a smaller incoming bundle is released
+in favour of a sharper retained view, it cannot certify that retained view's refinement: keep
+Recoverable(RefinementPending) until an accepted Complete upload covers the requested plan.
+The conservative rule also keeps an already-sharp retained view pending after a dropped
+smaller completion; a future coverage-reuse optimization may track its provenance explicitly.

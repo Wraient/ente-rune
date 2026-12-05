@@ -205,6 +205,7 @@ fn unsupported_backend_preserves_preview_and_tries_converter_before_terminal() {
         step(
             &mut state,
             ImageEvent::Failed {
+                diagnosed_at: 3,
                 ticket,
                 failure: ImageFailure::Unsupported(MediaFormat::Heif)
             }
@@ -248,6 +249,7 @@ fn unsupported_backend_preserves_preview_and_tries_converter_before_terminal() {
         step(
             &mut state,
             ImageEvent::Failed {
+                diagnosed_at: 3,
                 ticket,
                 failure: ImageFailure::Unsupported(MediaFormat::Heif)
             }
@@ -396,6 +398,7 @@ fn undecodable_tries_converter_before_terminal_diagnosis() {
     let effects = step(
         &mut state,
         ImageEvent::Failed {
+            diagnosed_at: 3,
             ticket,
             failure: ImageFailure::Undecodable,
         },
@@ -411,6 +414,7 @@ fn undecodable_tries_converter_before_terminal_diagnosis() {
     let effects = step(
         &mut state,
         ImageEvent::Failed {
+            diagnosed_at: 3,
             ticket,
             failure: ImageFailure::Undecodable,
         },
@@ -695,3 +699,6 @@ mod wiring;
 
 #[path = "coverage_tests.rs"]
 mod coverage;
+
+#[path = "review_tests.rs"]
+mod review;

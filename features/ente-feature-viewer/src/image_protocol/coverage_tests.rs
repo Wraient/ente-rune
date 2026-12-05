@@ -94,11 +94,12 @@ fn capacity_freed_during_reserve_is_replayed_after_upload() {
 }
 // sharper retained preview survives a changed shrinking demand and becomes the Visible view.
 #[test]
-fn sharper_retained_satisfies_shrunk_request_without_leak() {
+fn sharper_retained_survives_shrunk_completion_without_leak() {
     let (mut state, ticket) = decoding();
     let _ = step(
         &mut state,
         ImageEvent::Failed {
+            diagnosed_at: 3,
             ticket,
             failure: ImageFailure::Recoverable(RecoveryCause::Capacity),
         },
@@ -135,7 +136,7 @@ fn sharper_retained_satisfies_shrunk_request_without_leak() {
     );
     assert_eq!(effects, vec![ImageEffect::Release(Lease::Texture(tex(100, 600, 300)))]);
     assert!(
-        matches!(&state, ImageState::Visible { view, .. } if *view == tex(99, 800, 400)),
+        matches!(&state, ImageState::Recoverable { work, cause: RecoveryCause::RefinementPending } if work.retained == RetainedView::Mounted(tex(99, 800, 400))),
         "{state:?}"
     );
     assert_eq!(

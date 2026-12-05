@@ -244,6 +244,7 @@ fn undecodable_during_upload_is_recoverable_renderer_failure() {
         step(
             &mut state,
             ImageEvent::Failed {
+                diagnosed_at: 3,
                 ticket,
                 failure: ImageFailure::Undecodable
             }
@@ -307,6 +308,7 @@ fn retry_preserves_the_selected_heif_backend() {
         let effects = step(
             &mut state,
             ImageEvent::Failed {
+                diagnosed_at: 3,
                 ticket: current,
                 failure: ImageFailure::Undecodable,
             },
@@ -330,6 +332,7 @@ fn retry_preserves_the_selected_heif_backend() {
     step(
         &mut state,
         ImageEvent::Failed {
+            diagnosed_at: 3,
             ticket,
             failure: ImageFailure::Recoverable(RecoveryCause::Infrastructure),
         },
