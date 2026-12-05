@@ -24,6 +24,13 @@ fn prepare_creates_a_private_root() {
     }
 }
 
+#[test]
+fn relative_roots_are_resolved_to_absolute_paths() {
+    let root = normalize_root(Path::new("scratch-root")).expect("relative root resolves");
+    assert!(root.is_absolute());
+    assert!(root.ends_with("scratch-root"));
+}
+
 #[cfg(unix)]
 #[test]
 fn prepare_tightens_a_loose_root() {
@@ -84,10 +91,9 @@ fn prepare_rejects_a_foreign_owned_root_without_chmod() {
     let path = root_path(&directory);
     fs::create_dir(&path).expect("mkdir");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let dir = open_directory(&path).expect("open root");
     let owner = rustix::process::geteuid().as_raw();
-    let error = prepare_unix_for_owner(&path, owner.wrapping_add(1))
-        .map(|_| ())
-        .expect_err("foreign owner must be refused");
+    let error = validate_directory(&dir, &path, owner.wrapping_add(1)).expect_err("foreign owner must be refused");
     assert!(matches!(error, ScratchError::NotOwned { path: refused } if refused == path));
     assert_eq!(
         fs::metadata(&path).expect("metadata").permissions().mode() & 0o7777,
