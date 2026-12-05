@@ -67,7 +67,8 @@ fn pasting_a_full_code_on_the_auth_screen_submits_it() {
     rt.paste("123456");
     rt.frame(2.0 / 60.0);
     rt.frame(3.0 / 60.0);
-    // No interactive engine in this slice: the submit gets the terminal Unsupported.
+    // Scene/headless mode has no engine, so the submit receives one terminal
+    // refusal instead of staying Busy forever (issue #28 wiring contract).
     assert!(matches!(
         rt.state.auth.auth(),
         ente_feature_auth::AuthState::Failed { .. }
@@ -108,6 +109,25 @@ fn cooldown_resend_press_does_nothing() {
         ),
         "disabled resend must leave the cooldown alone"
     );
+}
+
+#[test]
+fn forgot_password_settles_as_unsupported_instead_of_busy() {
+    // The recovery sender is not wired in this slice; the shell must still answer the
+    // Busy attempt terminally, never leave the password form spinning.
+    let mut rt = headless_scene_rt("auth-password");
+    let (x, y) = rt.find("auth-recover").expect("forgot-password link");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    rt.frame(3.0 / 60.0);
+    match rt.state.auth.auth() {
+        ente_feature_auth::AuthState::Failed { error, .. } => {
+            assert_eq!(error.kind(), ente_feature_auth::AuthErrorKind::Unsupported);
+            assert!(!error.retryable());
+        }
+        other => panic!("forgot password must settle as Unsupported, got {other:?}"),
+    }
 }
 
 /// Rendered texts of every element, for asserting hints appear and clear.
@@ -607,5 +627,22 @@ fn toggle_names_its_input_through_accessibility() {
     assert!(
         tree.contains("\"controls\": Array [String(\"auth-password\")]"),
         "toggle must control the password input: {tree:?}"
+    );
+}
+
+#[test]
+fn leaving_the_password_screen_clears_the_typed_secret() {
+    // `Back` from `Password` emits `ClearSecrets` (`docs/design/auth.md` §3.1); the shell
+    // must execute it, or the typed password would survive on the email screen.
+    let mut rt = headless_scene_rt("auth-password");
+    rt.state.auth.set_password("sentinel-hunter2");
+    let (x, y) = rt.find("auth-change-email").expect("change-email link");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    assert!(matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::Email(_)));
+    assert!(
+        rt.state.auth.password_edit().text.is_empty(),
+        "ClearSecrets must wipe the typed password on Back"
     );
 }

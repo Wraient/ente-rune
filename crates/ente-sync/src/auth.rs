@@ -3,8 +3,13 @@ use zeroize::Zeroizing;
 
 /// Validated HTTP(S) browser target. Session identifiers redact in Debug and zeroize
 /// on drop, including clones retained for browser handoff.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PasskeyUrl(Zeroizing<String>);
+impl std::fmt::Debug for PasskeyUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PasskeyUrl(\"[REDACTED]\")")
+    }
+}
 impl PasskeyUrl {
     pub fn parse(value: String) -> Option<Self> {
         let value = Zeroizing::new(value);

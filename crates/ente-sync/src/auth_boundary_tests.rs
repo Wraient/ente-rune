@@ -1,4 +1,5 @@
 use super::*;
+use crate::AuthFailureKind;
 use futures_util::FutureExt;
 
 #[tokio::test]
@@ -239,9 +240,9 @@ async fn supervisor_panic_answers_current_request_and_postcommit_panic_keeps_suc
     assert!(matches!(
         drain(&runner).as_slice(),
         [Event::AuthResult {
-            outcome: AuthOutcome::Retryable { .. },
+            outcome: AuthOutcome::Failed { kind, .. },
             ..
-        }]
+        }] if *kind == AuthFailureKind::Other
     ));
     struct PanicAfter;
     impl CommitBarrier for PanicAfter {
@@ -394,33 +395,63 @@ async fn wrong_generation_retire_cannot_cancel_live_current_generation() -> Resu
 
 #[test]
 fn blocking_queue_expiry_never_starts_resend_side_effect() -> Result<()> {
-    tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build()?.block_on(async {
-        let dir=tempfile::tempdir()?;let runner=fixture(dir.path())?;let clock=FakeClock::new();
-        let gate=Arc::new(Gate::default());let _release=ReleaseOnDrop(gate.clone());let blocker=gate.clone();let handle=tokio::runtime::Handle::current();
-        let occupied=tokio::task::spawn_blocking(move||handle.block_on(blocker.pass()));
-        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
-            .await
-            .expect("blocker occupied the pool before the queued expiry");
-        let observed=Arc::new(std::sync::atomic::AtomicBool::new(false));let called=observed.clone();
-        let barrier=Arc::new(Barrier::default());
-        let fence=Arc::new(Fence::new(AuthTicket{generation:1,attempt:1},clock.now()+Duration::from_secs(45),clock.clone(),false));
-        let mut job=Box::pin(auth_worker::supervise(env(&runner,barrier.clone()),fence,async move {called.store(true,Ordering::SeqCst);Ok(Output::Answer(Answer::Resent))}));
-        assert!(futures_util::poll!(job.as_mut()).is_pending()); // queues on the occupied pool
-        clock.advance();gate.release.notify_one();
-        // Do not poll the supervisor's timer: the blocking closure must recheck time itself.
-        tokio::time::timeout(Duration::from_secs(5), barrier.finished.notified())
-            .await
-            .expect("queued worker finished after the deadline without starting");
-        let done = tokio::time::timeout(Duration::from_secs(5), job)
-            .await
-            .expect("queued supervisor task joined after the deadline");
-        tokio::time::timeout(Duration::from_secs(5), occupied)
-            .await
-            .expect("blocker thread released after the gate opened")?;
-        assert!(!observed.load(Ordering::SeqCst));
-        assert!(matches!(done.fence.take().await,Some(Answer::Outcome(AuthOutcome::Retryable{message})) if message=="auth request timed out"));
-        Ok(())
-    })
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let dir = tempfile::tempdir()?;
+            let runner = fixture(dir.path())?;
+            let clock = FakeClock::new();
+            let gate = Arc::new(Gate::default());
+            let _release = ReleaseOnDrop(gate.clone());
+            let blocker = gate.clone();
+            let handle = tokio::runtime::Handle::current();
+            let occupied = tokio::task::spawn_blocking(move || handle.block_on(blocker.pass()));
+            tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+                .await
+                .expect("blocker occupied the pool before the queued expiry");
+            let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let called = observed.clone();
+            let barrier = Arc::new(Barrier::default());
+            let fence = Arc::new(Fence::new(
+                AuthTicket {
+                    generation: 1,
+                    attempt: 1,
+                },
+                clock.now() + Duration::from_secs(45),
+                clock.clone(),
+                false,
+            ));
+            let mut job = Box::pin(auth_worker::supervise(
+                env(&runner, barrier.clone()),
+                fence,
+                async move {
+                    called.store(true, Ordering::SeqCst);
+                    Ok(Output::Answer(Answer::Resent))
+                },
+            ));
+            assert!(futures_util::poll!(job.as_mut()).is_pending()); // queues on the occupied pool
+            clock.advance();
+            gate.release.notify_one();
+            // Do not poll the supervisor's timer: the blocking closure must recheck time itself.
+            tokio::time::timeout(Duration::from_secs(5), barrier.finished.notified())
+                .await
+                .expect("queued worker finished after the deadline without starting");
+            let done = tokio::time::timeout(Duration::from_secs(5), job)
+                .await
+                .expect("queued supervisor task joined after the deadline");
+            tokio::time::timeout(Duration::from_secs(5), occupied)
+                .await
+                .expect("blocker thread released after the gate opened")?;
+            assert!(!observed.load(Ordering::SeqCst));
+            assert!(matches!(
+                done.fence.take().await,
+                Some(Answer::Outcome(AuthOutcome::Failed { kind, message }))
+                    if kind == AuthFailureKind::Other && message == "auth request timed out"
+            ));
+            Ok(())
+        })
 }
 
 #[tokio::test]

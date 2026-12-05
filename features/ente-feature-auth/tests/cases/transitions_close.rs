@@ -114,7 +114,7 @@ fn busy_passkey_only_auto_enter_opens_browser() {
     assert!(fx.iter().any(|e| matches!(
         e,
         AuthEffect::OpenBrowser { url }
-        if url == "https://accounts.ente.io/passkeys/verify?s=y"
+        if &**url == "https://accounts.ente.io/passkeys/verify?s=y"
     )));
 }
 

@@ -5,6 +5,13 @@
 
 use crate::common;
 
+fn fixture_passkey(url: &str) -> ente_sync::auth::PasskeyUrl {
+    match ente_sync::auth::PasskeyUrl::parse(url.into()) {
+        Some(url) => url,
+        None => panic!("fixture passkey url"),
+    }
+}
+
 use common::{both_opts, has, has_send, passkey_only_opts, run, totp_opts};
 use ente_feature_auth::{
     AuthEffect, AuthError, AuthErrorKind, AuthEvent, AuthState, EmailField, EngineAuthState, Field, FormSnapshot,
@@ -67,7 +74,7 @@ fn open_passkey_enters_waiting_with_browser() {
         fx,
         [
             AuthEffect::OpenBrowser {
-                url: "https://accounts.ente.io/passkeys/verify?s=x".into()
+                url: fixture_passkey("https://accounts.ente.io/passkeys/verify?s=x")
             },
             AuthEffect::ClearSecrets,
             AuthEffect::Redraw
@@ -439,7 +446,7 @@ fn recovery_back_restores_each_origin() {
         email: "user@example.com".into(),
         purpose: ente_feature_auth::FlowPurpose::Login,
         factors: SecondFactorMethods::PasskeyOnly {
-            url: "https://accounts.ente.io/passkeys/verify?s=y".into(),
+            url: fixture_passkey("https://accounts.ente.io/passkeys/verify?s=y"),
         },
     };
     // reason: each row pins the exact restored screen — including the prior challenge

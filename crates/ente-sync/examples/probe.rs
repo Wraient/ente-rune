@@ -113,7 +113,7 @@ fn main() -> Result<()> {
                     }
                     bail!("unsupported second factor");
                 }
-                AuthOutcome::Retryable { message } => bail!("auth failed: {message}"),
+                AuthOutcome::Failed { message, .. } => bail!("auth failed: {message}"),
                 AuthOutcome::SignedIn { .. } => {}
                 other => bail!("unexpected auth outcome: {other:?}"),
             },

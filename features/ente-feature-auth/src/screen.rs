@@ -10,8 +10,8 @@ use ente_ui::icons;
 use ente_ui::tokens::auth::{AuthPalette, space as aspace, type_ as atype};
 use rune::{Align, Color, El, Key, KeyEvent, Tx, col, el, icon, row, text, text_input};
 
-use crate::error::{AuthError, AuthErrorKind};
-use crate::machine::{AuthEffect, AuthEvent, AuthState, EmailValidity, Field, FormSnapshot, ResendPhase};
+use crate::error::AuthError;
+use crate::machine::{AuthEvent, AuthState, EmailValidity, FormSnapshot, ResendPhase};
 use crate::password_screen::password_screen;
 use crate::view::{CODE_LEN, CodeValidity, LoginView, ServerError};
 use crate::widgets::{error_message, header, primary_button, spinner, subtitle_with_email, text_link};
@@ -56,7 +56,7 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
         AuthState::Password { email } => password_screen(v, ap, lens_mut, email, FormMode::Live),
         AuthState::Busy { return_to, .. } => busy_screen(v, ap, lens_mut, return_to),
         AuthState::Failed { error, return_to } => failed_screen(v, ap, lens_mut, error, return_to),
-        AuthState::BootFailed { error } => boot_failed_screen(ap, error),
+        AuthState::BootFailed { error } => boot_failed_screen(ap, lens_mut, error),
         // reason: second-factor, passkey, recovery, help, sign-out and fatal states
         // render here only as placeholders until their PRs land.
         AuthState::Booting
@@ -101,7 +101,7 @@ pub fn esc_unfocused(view: &mut LoginView, key: &KeyEvent, tx: &mut Tx) -> bool 
     if key.key == Key::Escape && !tx.key_repeat() {
         let back = view.back_event();
         let pending = view.dispatch_all(vec![back]);
-        run_effects(view, pending, tx);
+        crate::effects::run_effects(view, pending, tx);
         return true;
     }
     false
@@ -127,69 +127,7 @@ fn esc_to_back<S: 'static>(
 /// `Focus` moves keyboard focus. Engine effects have no engine yet.
 pub(crate) fn run<S: 'static>(s: &mut S, lens_mut: fn(&mut S) -> &mut LoginView, events: Vec<AuthEvent>, tx: &mut Tx) {
     let pending = lens_mut(s).dispatch_all(events);
-    run_effects(lens_mut(s), pending, tx);
-}
-
-/// Run shell effects returned by [`LoginView::dispatch`]: `Focus` moves keyboard
-/// focus; engine effects have no engine yet. Shared by the card preview and the
-/// app-level `Esc` fallback so both execute the same effects.
-pub fn run_effects(view: &mut LoginView, pending: Vec<AuthEffect>, tx: &mut Tx) {
-    for effect in pending {
-        match effect {
-            AuthEffect::ClearSecrets => view.clear_secrets(),
-            AuthEffect::Focus(field) => match field {
-                Field::Email => tx.focus(EMAIL_KEY, true),
-                Field::Code => tx.focus(code_key(view.code_focus_box()), true),
-                Field::Password => tx.focus(PASSWORD_KEY, true),
-                // reason: no recovery field exists until PR 3b.
-                Field::RecoveryKey => {}
-            },
-            // reason: engine commands, cooldown timers, browser opens and deep-link
-            // drops belong to the wiring PR; `Redraw` needs nothing.
-            AuthEffect::SendLoginStart { .. }
-            | AuthEffect::SendPassword { .. }
-            | AuthEffect::SendCode { .. }
-            | AuthEffect::SendResend { .. }
-            | AuthEffect::SendPollPasskey { .. }
-            | AuthEffect::RetirePasskeyPoll { .. }
-            | AuthEffect::SendPasskeyDeepLink { .. }
-            | AuthEffect::SendStartAccountRecovery { .. }
-            | AuthEffect::SendStartTwoFactorRecovery { .. }
-            | AuthEffect::SendRecovery { .. }
-            | AuthEffect::SendLogout
-            | AuthEffect::OpenBrowser { .. }
-            | AuthEffect::ArmResendCooldown { .. }
-            | AuthEffect::DisarmResendCooldown
-            | AuthEffect::RestartEngine
-            | AuthEffect::Redraw
-            | AuthEffect::DropDeepLink => {}
-        }
-    }
-    // The interactive login slice is not in this build: settle any attempt a send/cooldown
-    // left pending as the explicit terminal Unsupported instead of a forever-Busy screen.
-    if let Some(attempt) = pending_attempt(view) {
-        let pending = view.dispatch_all(vec![AuthEvent::EngineError {
-            attempt: Some(attempt),
-            error: AuthError::new(AuthErrorKind::Unsupported),
-        }]);
-        run_effects(view, pending, tx);
-    }
-}
-
-/// Attempt that a UI action left waiting for an engine answer this slice cannot send.
-fn pending_attempt(view: &LoginView) -> Option<u64> {
-    match view.auth() {
-        AuthState::Busy { attempt, .. } => Some(*attempt),
-        AuthState::EmailCode {
-            resend: ResendPhase::Sending { attempt },
-            ..
-        } => Some(*attempt),
-        AuthState::PasskeyWaiting {
-            phase: crate::machine::PasskeyPhase::Checking { attempt, .. },
-            ..
-        } => Some(*attempt),
-        _ => None,
-    }
+    crate::effects::run_effects(lens_mut(s), pending, tx);
 }
 
 fn busy_screen<S: 'static>(
@@ -233,14 +171,31 @@ fn failed_screen<S: 'static>(
     }
 }
 
-/// Fatal engine failure: a real screen, never the "later PR" placeholder. Slice B adds the
-/// in-app restart action; this slice says to restart the app.
-fn boot_failed_screen(ap: &AuthPalette, error: &AuthError) -> El {
-    col().key("auth-boot-failed").gap(aspace::FORM_GAP).child(header(
-        ap,
-        "Ente couldn't start",
-        text(error.message()).font(atype::SUBTITLE).color(ap.text_muted),
-    ))
+/// Fatal engine failure: the worker that owned every attempt exited, so no Retry can run.
+/// The only action re-launches the engine through `RestartEngine` (`docs/design/auth.md`
+/// §3.4); the shell then replays resume into `Booting`.
+fn boot_failed_screen<S: 'static>(ap: &AuthPalette, lens_mut: fn(&mut S) -> &mut LoginView, error: &AuthError) -> El {
+    col()
+        .key("auth-boot-failed")
+        .w_full()
+        .gap(aspace::FORM_GAP)
+        .child(header(
+            ap,
+            "Ente couldn't start",
+            text(error.message())
+                .font(atype::SUBTITLE)
+                .color(ap.text_muted)
+                .max_w(340.0)
+                .wrap(),
+        ))
+        .child(primary_button(
+            ap,
+            "auth-restart",
+            "Try again",
+            false,
+            false,
+            move |s: &mut S, tx: &mut Tx| run(s, lens_mut, vec![AuthEvent::Restart], tx),
+        ))
 }
 
 /// The page around the card (`AuthPageShell.tsx:204-262`): 40 px page padding below
