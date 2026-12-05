@@ -122,6 +122,12 @@ impl Services {
         let mut out = Vec::new();
         if let ExecutorSlot::Started(pool) = &self.executor {
             out.extend(pool.drain().into_iter().map(GalleryEvent::Decoded));
+            out.extend(pool.take_dropped().into_iter().map(|dropped| GalleryEvent::Dropped {
+                id: dropped.id,
+                generation: dropped.generation,
+                token: dropped.token,
+                reason: dropped.reason,
+            }));
         }
         out
     }
@@ -182,6 +188,14 @@ impl Services {
                     if let ExecutorSlot::Started(pool) = &self.executor {
                         let targets: Vec<(i64, u64)> = requests.iter().map(|r| (r.id, r.token)).collect();
                         pool.cancel(&targets);
+                        // Cancelled queued jobs and undelivered results are token-scoped
+                        // outcomes; deliver them now so a held payload can use the slot.
+                        events.extend(pool.take_dropped().into_iter().map(|dropped| GalleryEvent::Dropped {
+                            id: dropped.id,
+                            generation: dropped.generation,
+                            token: dropped.token,
+                            reason: dropped.reason,
+                        }));
                     }
                 }
                 GalleryEffect::Decode(job) => {
@@ -262,88 +276,5 @@ fn failure(operation: Operation, error: impl std::fmt::Display) -> GalleryEvent 
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use ente_media::ManualDecodePool;
-
-    use super::*;
-    use crate::{Gallery, Screen};
-
-    #[test]
-    fn decode_pool_startup_failure_stops_engine_and_surfaces_failed_screen() {
-        let mut gallery = Gallery::library(crate::fixture::calendar());
-        gallery
-            .services
-            .set_executor_factory(|_| Err::<DecodePool, _>(std::io::Error::other("thread limit reached")));
-        let waker: Waker = Arc::new(|| {});
-        let events = gallery.services.start(&waker);
-        for event in events {
-            gallery.handle(event, None);
-        }
-        assert!(matches!(gallery.services.engine, EngineState::Off));
-        assert!(matches!(
-            gallery.screen(),
-            Screen::Failed {
-                ref message,
-                retryable: false,
-            } if message.contains("thread limit reached")
-        ));
-        assert!(gallery.settled());
-
-        gallery.handle(
-            GalleryEvent::Resized {
-                width: 1063.0,
-                scale: 1.0,
-            },
-            None,
-        );
-        gallery.handle(GalleryEvent::VisibleRows(0..3), None);
-        assert!(gallery.model.tiles.is_empty());
-        assert!(gallery.settled());
-    }
-
-    #[test]
-    fn failing_custom_factory_is_kept_for_retry_instead_of_falling_back_to_default() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut services = Services::new();
-        {
-            let calls = Arc::clone(&calls);
-            services.set_executor_factory(move |wake| {
-                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Err::<ManualDecodePool, _>(std::io::Error::other("thread limit reached"))
-                } else {
-                    Ok(ManualDecodePool::new(DECODE_QUEUE, wake))
-                }
-            });
-        }
-        let waker: Waker = Arc::new(|| {});
-        // Fixture source keeps the engine out of the picture; only the executor slot matters.
-        let events = services.start(&waker);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(events.iter().any(|e| matches!(e, GalleryEvent::DecoderUnavailable(_))));
-        assert!(matches!(services.executor, ExecutorSlot::Custom(_)));
-
-        let events = services.start(&waker);
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            2,
-            "retry must reuse the custom factory, never the default pool"
-        );
-        assert!(events.iter().any(|e| matches!(e, GalleryEvent::DecoderReady)));
-        assert!(matches!(services.executor, ExecutorSlot::Started(_)));
-    }
-
-    #[test]
-    #[should_panic(expected = "decode executor factory cannot be installed after start")]
-    fn installing_a_factory_after_start_panics() {
-        let mut services = Services::new();
-        services.set_executor_factory(|wake| Ok(ManualDecodePool::new(DECODE_QUEUE, wake)));
-        let waker: Waker = Arc::new(|| {});
-        for event in services.start(&waker) {
-            let _ = event;
-        }
-        services.set_executor_factory(|wake| Ok(ManualDecodePool::new(DECODE_QUEUE, wake)));
-    }
-}
+#[path = "services_tests.rs"]
+mod tests;

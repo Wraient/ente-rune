@@ -11,7 +11,7 @@ fn rgba(target_px: u32) -> Rgba {
 }
 
 fn token_of_opt(tiles: &Tiles, id: i64) -> Option<u64> {
-    match tiles.get(&id).map(|t| t.state) {
+    match tiles.get(&id).map(|t| t.state.clone()) {
         Some(TileState::Requested { token, .. } | TileState::Decoding { token, .. }) => Some(token),
         _ => None,
     }
@@ -45,7 +45,15 @@ fn scenario_5k_visible_admits_past_256_in_bounded_batches_and_settles() {
         })
         .collect();
     assert_eq!(queue.len(), MAX_PENDING);
+    const MAX_FETCH_ANSWERS: usize = MAX_PENDING * 8;
+    let mut answered = 0usize;
     while let Some((id, generation, token)) = queue.pop() {
+        answered += 1;
+        assert!(
+            answered <= MAX_FETCH_ANSWERS,
+            "fetch driver did not quiesce after {answered} answers; queue={}",
+            queue.len()
+        );
         for e in tiles.step(
             0.0,
             TileEvent::ThumbReady {
@@ -96,7 +104,7 @@ fn scenario_5k_visible_admits_past_256_in_bounded_batches_and_settles() {
     assert!(
         visible
             .iter()
-            .all(|id| matches!(tiles.get(id).map(|t| t.state), Some(TileState::Ready { .. })))
+            .all(|id| matches!(tiles.get(id).map(|t| t.state.clone()), Some(TileState::Ready { .. })))
     );
     tiles.step(1.0, TileEvent::Rest);
     assert_eq!((tiles.len(), tiles.reserved()), (380, expected_bytes));
@@ -218,7 +226,7 @@ fn scenario_overload_backoff_recovers_or_fails_after_max_attempts() {
         },
     );
     assert!(matches!(
-        tiles.get(&2).map(|e| e.state),
+        tiles.get(&2).map(|e| e.state.clone()),
         Some(TileState::Decoding { attempt: 1, .. })
     ));
     tiles.step(
@@ -232,7 +240,7 @@ fn scenario_overload_backoff_recovers_or_fails_after_max_attempts() {
         },
     );
     assert!(
-        matches!(tiles.get(&2).map(|e| e.state), Some(TileState::Backoff { attempt: 2, due: next }) if (next - (due + 0.1)).abs() < 1e-9)
+        matches!(tiles.get(&2).map(|e| e.state.clone()), Some(TileState::Backoff { attempt: 2, due: next }) if (next - (due + 0.1)).abs() < 1e-9)
     );
 
     tiles.step(
@@ -271,17 +279,17 @@ fn scenario_overload_backoff_recovers_or_fails_after_max_attempts() {
         );
         if round < MAX_ATTEMPTS {
             assert!(
-                matches!(tiles.get(&2).map(|e| e.state), Some(TileState::Backoff { attempt, .. }) if attempt == round + 1),
+                matches!(tiles.get(&2).map(|e| e.state.clone()), Some(TileState::Backoff { attempt, .. }) if attempt == round + 1),
                 "tile 2 must back off toward the cap, not fail early"
             );
             t = tiles.next_wake().expect("tile 2 must retry below the cap");
             tiles.step(t, TileEvent::Wake);
             assert!(
-                matches!(tiles.get(&2).map(|e| e.state), Some(TileState::Requested { attempt, .. }) if attempt == round + 1)
+                matches!(tiles.get(&2).map(|e| e.state.clone()), Some(TileState::Requested { attempt, .. }) if attempt == round + 1)
             );
         }
     }
-    assert_eq!(tiles.get(&2).map(|e| e.state), Some(TileState::Failed));
+    assert_eq!(tiles.get(&2).map(|e| e.state.clone()), Some(TileState::Failed));
     assert!(tiles.next_wake().is_none());
     assert_eq!(tiles.pending(), 0);
 }
@@ -349,58 +357,126 @@ fn scenario_rest_drops_ring_and_keeps_visible_within_idle_budget() {
     assert!(
         visible
             .iter()
-            .all(|id| matches!(tiles.get(id).map(|t| t.state), Some(TileState::Ready { .. })))
+            .all(|id| matches!(tiles.get(id).map(|t| t.state.clone()), Some(TileState::Ready { .. })))
     );
     assert!(tiles.step(2.0, TileEvent::Wake).is_empty());
 }
 
 #[test]
-fn decode_full_backs_off_without_incrementing_attempt() {
+fn decode_full_holds_the_payload_and_retries_without_incrementing_attempt_or_refetching() {
     let mut tiles = Tiles::new(Source::Engine);
-    let mut now = 0.0f64;
     tiles.step(
-        now,
+        0.0,
         TileEvent::Viewport {
             visible: vec![1],
             ring: Vec::new(),
             target_px: 192,
         },
     );
-    for _ in 0..=MAX_ATTEMPTS + 2 {
-        tiles.step(
-            now,
-            TileEvent::ThumbReady {
-                id: 1,
-                generation: 0,
-                token: token_of(&tiles, 1),
-                jpeg: vec![1],
-            },
-        );
-        tiles.step(
-            now,
+    let token = token_of(&tiles, 1);
+    tiles.step(
+        0.0,
+        TileEvent::ThumbReady {
+            id: 1,
+            generation: 0,
+            token,
+            jpeg: vec![7; 64],
+        },
+    );
+    assert!(matches!(
+        tiles.get(&1).map(|t| t.state.clone()),
+        Some(TileState::Decoding { token: t, attempt: 0, .. }) if t == token
+    ));
+    let fx = tiles.step(
+        0.0,
+        TileEvent::DecodeFull {
+            generation: 0,
+            requests: vec![TileToken { id: 1, token }],
+        },
+    );
+    assert!(
+        matches!(
+            tiles.get(&1).map(|t| t.state.clone()),
+            Some(TileState::DecodeHeld { token: t, attempt: 0, .. }) if t == token
+        ),
+        "DecodeFull must hold the payload without spending an attempt: {:?}",
+        tiles.get(&1).map(|t| t.state.clone())
+    );
+    assert_eq!(tiles.retained_encoded_bytes(), 64);
+    assert_eq!(tiles.held_count(), 1);
+    assert!(tiles.next_wake().is_none(), "holding must not arm a timer");
+    assert!(
+        !fx.iter().any(|e| matches!(e, TileEffect::RequestThumbnails { .. })),
+        "a full pool must not trigger another engine fetch: {fx:?}"
+    );
+
+    // Repeated backpressure while already held changes nothing and stays quiet.
+    for _ in 0..1000 {
+        let fx = tiles.step(
+            0.0,
             TileEvent::DecodeFull {
                 generation: 0,
-                requests: vec![TileToken {
-                    id: 1,
-                    token: token_of(&tiles, 1),
-                }],
+                requests: vec![TileToken { id: 1, token }],
             },
         );
-        assert!(
-            matches!(
-                tiles.get(&1).map(|t| t.state),
-                Some(TileState::Backoff { attempt: 0, .. })
-            ),
-            "DecodeFull must not increment attempt: {:?}",
-            tiles.get(&1).map(|t| t.state)
-        );
-        now = tiles.next_wake().expect("tile 1 scheduled for backoff wake");
-        tiles.step(now, TileEvent::Wake);
-        assert!(matches!(
-            tiles.get(&1).map(|t| t.state),
-            Some(TileState::Requested { attempt: 0, .. })
-        ));
+        assert!(fx.is_empty(), "held tile must stay quiet under repeated Full: {fx:?}");
     }
+    assert_eq!(tiles.retained_encoded_bytes(), 64);
+    assert!(tiles.next_wake().is_none());
+
+    // One freed decode slot retries the held payload with the same token, no fetch.
+    let fx = tiles.step(
+        0.0,
+        TileEvent::Dropped {
+            id: 0,
+            generation: 0,
+            token: u64::MAX,
+            reason: ente_media::DropReason::Cancelled,
+        },
+    );
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, TileEffect::Decode(job) if job.id == 1 && job.token == token)),
+        "capacity must retry the held decode: {fx:?}"
+    );
+    assert!(
+        !fx.iter().any(|e| matches!(e, TileEffect::RequestThumbnails { .. })),
+        "retry must not re-request the engine: {fx:?}"
+    );
+    assert_eq!(
+        tiles.retained_encoded_bytes(),
+        64,
+        "a retried payload stays counted until its decode answer is applied"
+    );
+    assert!(matches!(
+        tiles.get(&1).map(|t| t.state.clone()),
+        Some(TileState::Decoding { token: t, attempt: 0, .. }) if t == token
+    ));
+    // A second dropped outcome must not submit the in-flight tile again.
+    let fx = tiles.step(
+        0.0,
+        TileEvent::Dropped {
+            id: 0,
+            generation: 0,
+            token: u64::MAX,
+            reason: ente_media::DropReason::Cancelled,
+        },
+    );
+    assert!(!fx.iter().any(|e| matches!(e, TileEffect::Decode(_))), "{fx:?}");
+
+    tiles.step(
+        0.0,
+        TileEvent::Decoded {
+            id: 1,
+            generation: 0,
+            token,
+            result: Ok(rgba(192)),
+        },
+    );
+    assert_eq!(tiles.ready_count(), 1);
+    assert_eq!(tiles.pending(), 0);
+    assert_eq!(tiles.retained_encoded_bytes(), 0);
+    assert!(tiles.next_wake().is_none());
 }
 
 #[test]
@@ -429,8 +505,8 @@ fn synced_reload_resets_visible_failed_only_and_keeps_ring_failed() {
             tiles.step(now, TileEvent::Wake);
         }
     }
-    assert_eq!(tiles.get(&1).map(|t| t.state), Some(TileState::Failed));
-    assert_eq!(tiles.get(&2).map(|t| t.state), Some(TileState::Failed));
+    assert_eq!(tiles.get(&1).map(|t| t.state.clone()), Some(TileState::Failed));
+    assert_eq!(tiles.get(&2).map(|t| t.state.clone()), Some(TileState::Failed));
 
     let fx = tiles.step(
         now + 0.1,
@@ -450,7 +526,7 @@ fn synced_reload_resets_visible_failed_only_and_keeps_ring_failed() {
         .collect();
     assert_eq!(requested, vec![1], "only visible Failed tile may restart");
     assert_eq!(
-        tiles.get(&1).map(|t| t.state),
+        tiles.get(&1).map(|t| t.state.clone()),
         Some(TileState::Requested {
             generation: tiles.generation(),
             token: token_of(&tiles, 1),
@@ -460,7 +536,7 @@ fn synced_reload_resets_visible_failed_only_and_keeps_ring_failed() {
         "visible Failed tile must restart at attempt 0"
     );
     assert_eq!(
-        tiles.get(&2).map(|t| t.state),
+        tiles.get(&2).map(|t| t.state.clone()),
         Some(TileState::Failed),
         "ring Failed tile must stay Failed across synced reload"
     );
@@ -498,8 +574,8 @@ fn retain_resets_visible_failed_only_and_keeps_ring_failed() {
             token: failed(&tiles, 2).token,
         },
     );
-    assert_eq!(tiles.get(&1).map(|t| t.state), Some(TileState::Failed));
-    assert_eq!(tiles.get(&2).map(|t| t.state), Some(TileState::Failed));
+    assert_eq!(tiles.get(&1).map(|t| t.state.clone()), Some(TileState::Failed));
+    assert_eq!(tiles.get(&2).map(|t| t.state.clone()), Some(TileState::Failed));
 
     let present: std::collections::HashSet<i64> = [1, 2].into_iter().collect();
     let fx = tiles.step(
@@ -518,10 +594,10 @@ fn retain_resets_visible_failed_only_and_keeps_ring_failed() {
         .collect();
     assert_eq!(requested, vec![1]);
     assert!(matches!(
-        tiles.get(&1).map(|t| t.state),
+        tiles.get(&1).map(|t| t.state.clone()),
         Some(TileState::Requested { attempt: 0, .. })
     ));
-    assert_eq!(tiles.get(&2).map(|t| t.state), Some(TileState::Failed));
+    assert_eq!(tiles.get(&2).map(|t| t.state.clone()), Some(TileState::Failed));
 }
 
 #[test]

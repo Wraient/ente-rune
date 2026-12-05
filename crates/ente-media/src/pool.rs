@@ -25,9 +25,22 @@ pub trait DecodeExecutor: Send + Sync {
     /// never paint a re-admitted tile. A newer admission of the same tile mints a new
     /// token, so its decode is never caught by an older admission's cancel.
     fn cancel(&self, targets: &[(i64, u64)]);
+    /// Accepts a job for decoding. Admission reserves one terminal-outcome slot, released only
+    /// when the consumer takes the job's outcome from [`Self::drain`] or [`Self::take_dropped`]
+    /// (or a generation bump supersedes it). Queued, running and undelivered outcomes therefore
+    /// share the executor's capacity, so repeated submit/cancel cannot grow undelivered drops
+    /// without bound.
     fn submit(&self, job: Job) -> Result<(), SubmitError>;
+    /// Returns decoded results only. `drain` is one of two outcome streams: callers must also
+    /// call [`Self::take_dropped`], or cancelled/dropped jobs keep their admission slots
+    /// reserved and `submit` can eventually return `Full` with no job left to run.
     fn drain(&self) -> Vec<Decoded>;
     fn busy(&self) -> usize;
+    /// Every accepted job that ended without a `Decoded` answer, keyed by `(id, generation,
+    /// token)`. An executor must report each accepted job the gallery has not itself
+    /// cancelled or superseded exactly once here or in `drain`; a silent drop would leave the
+    /// tile `Decoding` with its encoded bytes and reservation. There is no default.
+    fn take_dropped(&self) -> Vec<Dropped>;
     /// Executes queued decode work synchronously on the caller's thread when backed by a manual
     /// executor; background pools return `0` without blocking.
     fn drive(&self) -> usize {
@@ -38,18 +51,14 @@ pub trait DecodeExecutor: Send + Sync {
 /// Active decoded thumbnail budget shared with the gallery working-set machine (PLAN D6).
 pub const ACTIVE_BYTES: usize = 48 * 1024 * 1024;
 /// Matches `ente-sync`'s 4 MiB encrypted thumbnail cap so cache hits are bounded too.
-const MAX_ENCODED_BYTES: usize = 4 * 1024 * 1024;
-pub(super) const MAX_QUEUED_ENCODED_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_ENCODED_BYTES: usize = 4 * 1024 * 1024;
+/// Encoded bytes queued or decoding in the pool. The gallery's retained tile payloads are
+/// bounded by the same total (issue #17); the two budgets overlap on shared allocations, so
+/// combined encoded memory is at most 64 MiB.
+pub const MAX_QUEUED_ENCODED_BYTES: usize = 32 * 1024 * 1024;
 /// Undrained decoded result limit: exceeds [`ACTIVE_BYTES`] with headroom so a full active burst
 /// plus cancelled in-flight jobs does not trigger `SubmitError::Full`.
 pub const MAX_RESULT_BYTES: usize = ACTIVE_BYTES + 16 * 1024 * 1024;
-
-fn encoded_bytes(source: &JobSource) -> usize {
-    match source {
-        JobSource::Encoded(bytes) => bytes.len(),
-        JobSource::Synthetic { .. } => 0,
-    }
-}
 
 fn result_bytes(decoded: &Decoded) -> usize {
     decoded.result.as_ref().map_or(0, Rgba::bytes)
@@ -63,10 +72,28 @@ fn result_estimate(target_px: u32) -> usize {
 /// What to decode.
 #[derive(Clone, PartialEq, Eq)]
 pub enum JobSource {
-    /// Encoded JPEG, PNG or WebP bytes (a decrypted Ente thumbnail).
-    Encoded(Vec<u8>),
+    /// Encoded JPEG, PNG or WebP bytes (a decrypted Ente thumbnail). Shared with the gallery
+    /// tile that fetched it, so a decode rejected with `SubmitError::Full` can be retried
+    /// later without another fetch (issue #17).
+    Encoded(Arc<Vec<u8>>),
     /// A deterministic synthetic thumbnail (`--fixture` libraries); see [`crate::synthetic`].
     Synthetic { seed: u64 },
+}
+
+impl JobSource {
+    /// Encoded input bytes, counted against the pool's queue budget.
+    pub fn encoded_bytes(&self) -> usize {
+        match self {
+            JobSource::Encoded(bytes) => bytes.len(),
+            JobSource::Synthetic { .. } => 0,
+        }
+    }
+}
+
+impl From<Vec<u8>> for JobSource {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Encoded(Arc::new(bytes))
+    }
 }
 
 impl std::fmt::Debug for JobSource {
@@ -98,13 +125,39 @@ pub struct Decoded {
     pub result: Result<Rgba, DecodeError>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropReason {
+    /// The executor could not retain or deliver the decoded result (its own result budget).
+    /// The gallery retires the attempt and retries it uncharged.
+    Budget,
+    /// The gallery cancelled the job before it ran or finished. A live tile should not match
+    /// it; the report exists so capacity follows an outcome, never a separate counter.
+    Cancelled,
+    /// The job's generation was superseded before it finished (a `Clear`).
+    Stale,
+    /// The pool was shut down before the job finished.
+    Closed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dropped {
+    pub id: i64,
+    pub generation: u64,
+    pub token: u64,
+    pub reason: DropReason,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum SubmitError {
-    /// The queue holds `capacity` jobs or hits its byte budget; the caller may ask again later.
+    /// The executor already holds `capacity` accepted jobs whose terminal outcomes the
+    /// consumer has not taken (queued, running, or undelivered results/drops), or the job hits
+    /// a byte budget; the caller may ask again later.
     Full,
     /// The job's generation is older than the pool's; it would be dropped anyway.
     Stale,
-    /// Encoded input exceeds the per-thumbnail limit.
+    /// The job can never fit this pool: encoded input exceeds the per-thumbnail limit, or the
+    /// pool's encoded budget is smaller than this job even when empty. Permanent for the job,
+    /// unlike transient `Full`.
     TooLarge,
 }
 
@@ -125,6 +178,14 @@ pub(super) struct Inner {
     /// A re-admitted tile mints a new token, so its key never matches and its decode always
     /// delivers. Entries are removed when their job finishes; a generation bump clears the rest.
     cancelled: std::collections::HashSet<(i64, u64, u64)>,
+    /// Accepted jobs that ended without an answer, keyed by their full identity. The gallery
+    /// retires the exact attempt on `Dropped`; a silent drop can no longer strand a tile.
+    dropped: Vec<Dropped>,
+    /// Accepted jobs whose terminal outcome the consumer has not taken yet: queued, running,
+    /// or sitting in `results`/`dropped`. Admission refuses past `capacity`, so terminal
+    /// outcomes can never pile up unboundedly; taking one (or a generation superseding it)
+    /// releases its slot. Outcomes are never discarded to enforce the bound.
+    accepted: usize,
     pub(super) closed: bool,
 }
 
@@ -152,6 +213,8 @@ impl Shared {
                 running_result_bytes: 0,
                 running_ids: std::collections::HashSet::new(),
                 cancelled: std::collections::HashSet::new(),
+                dropped: Vec::new(),
+                accepted: 0,
                 closed: false,
             }),
             work: Condvar::new(),
@@ -182,11 +245,19 @@ impl Shared {
             return;
         }
         inner.generation = generation;
+        let queued_before = inner.queue.len();
+        let results_before = inner.results.len();
         inner.queue.retain(|j| j.generation >= generation);
-        inner.queued_bytes = inner.queue.iter().map(|j| encoded_bytes(&j.source)).sum();
+        inner.queued_bytes = inner.queue.iter().map(|j| j.source.encoded_bytes()).sum();
         inner.queued_result_bytes = inner.queue.iter().map(|j| result_estimate(j.target_px)).sum();
         inner.results.retain(|r| r.generation >= generation);
         inner.result_bytes = inner.results.iter().map(result_bytes).sum();
+        // A generation bump supersedes the old work: release the terminal-outcome slots of the
+        // abandoned jobs. Nothing is delivered for them, mirroring the pre-existing rule that
+        // the gallery itself superseded them; no outcome is discarded just to make room.
+        let superseded = (queued_before - inner.queue.len()) + (results_before - inner.results.len());
+        debug_assert!(inner.accepted >= superseded, "accepted slot accounting underflow");
+        inner.accepted = inner.accepted.saturating_sub(superseded);
         // A bump never resurrects a cancelled attempt: marks for still-running jobs are kept
         // until their completion discards them; dropped queued jobs never run, so their marks
         // go with them and the set stays bounded by in-flight work.
@@ -204,10 +275,35 @@ impl Shared {
             return;
         }
         let mut inner = self.lock();
-        inner.queue.retain(|j| !targets.contains(&(j.id, j.token)));
-        inner.queued_bytes = inner.queue.iter().map(|j| encoded_bytes(&j.source)).sum();
+        let mut dropped = Vec::new();
+        inner.queue.retain(|j| {
+            if targets.contains(&(j.id, j.token)) {
+                dropped.push(Dropped {
+                    id: j.id,
+                    generation: j.generation,
+                    token: j.token,
+                    reason: DropReason::Cancelled,
+                });
+                false
+            } else {
+                true
+            }
+        });
+        inner.queued_bytes = inner.queue.iter().map(|j| j.source.encoded_bytes()).sum();
         inner.queued_result_bytes = inner.queue.iter().map(|j| result_estimate(j.target_px)).sum();
-        inner.results.retain(|r| !targets.contains(&(r.id, r.token)));
+        inner.results.retain(|r| {
+            if targets.contains(&(r.id, r.token)) {
+                dropped.push(Dropped {
+                    id: r.id,
+                    generation: r.generation,
+                    token: r.token,
+                    reason: DropReason::Cancelled,
+                });
+                false
+            } else {
+                true
+            }
+        });
         inner.result_bytes = inner.results.iter().map(result_bytes).sum();
         for key in inner
             .running_ids
@@ -218,6 +314,7 @@ impl Shared {
         {
             inner.cancelled.insert(key);
         }
+        inner.dropped.extend(dropped);
     }
 
     pub(super) fn submit(&self, job: Job) -> Result<(), SubmitError> {
@@ -225,18 +322,21 @@ impl Shared {
         if job.generation < inner.generation {
             return Err(SubmitError::Stale);
         }
-        let job_bytes = encoded_bytes(&job.source);
+        let job_bytes = job.source.encoded_bytes();
         let est_result = result_estimate(job.target_px);
-        if job_bytes > MAX_ENCODED_BYTES || est_result > self.max_result_bytes {
+        if job_bytes > MAX_ENCODED_BYTES || est_result > self.max_result_bytes || job_bytes > self.max_queued_bytes {
+            // The last clause is a permanent per-job misfit: no amount of draining can make
+            // this job fit. Returning `Full` would strand a caller that holds the payload.
             return Err(SubmitError::TooLarge);
         }
-        if inner.queue.len() >= self.capacity
+        if inner.accepted >= self.capacity
             || inner.queued_bytes + inner.running_bytes + job_bytes > self.max_queued_bytes
             || inner.queued_result_bytes + inner.running_result_bytes + inner.result_bytes + est_result
                 > self.max_result_bytes
         {
             return Err(SubmitError::Full);
         }
+        inner.accepted += 1;
         inner.queued_bytes += job_bytes;
         inner.queued_result_bytes += est_result;
         inner.queue.push_back(job);
@@ -248,9 +348,12 @@ impl Shared {
     pub(super) fn drain(&self) -> Vec<Decoded> {
         let mut inner = self.lock();
         let generation = inner.generation;
+        let taken = inner.results.len();
         inner.result_bytes = 0;
         let mut out = std::mem::take(&mut inner.results);
         out.retain(|r| r.generation >= generation);
+        debug_assert!(inner.accepted >= taken, "accepted slot accounting underflow");
+        inner.accepted = inner.accepted.saturating_sub(taken);
         out
     }
 
@@ -259,9 +362,18 @@ impl Shared {
         inner.queue.len() + inner.running
     }
 
+    /// Takes the accepted jobs that ended without a `Decoded` answer.
+    pub(super) fn take_dropped(&self) -> Vec<Dropped> {
+        let mut inner = self.lock();
+        let taken = inner.dropped.len();
+        debug_assert!(inner.accepted >= taken, "accepted slot accounting underflow");
+        inner.accepted = inner.accepted.saturating_sub(taken);
+        std::mem::take(&mut inner.dropped)
+    }
+
     pub(super) fn take_next_job(inner: &mut Inner) -> Option<(Job, usize, usize)> {
         while let Some(job) = inner.queue.pop_front() {
-            let bytes = encoded_bytes(&job.source);
+            let bytes = job.source.encoded_bytes();
             let est = result_estimate(job.target_px);
             inner.queued_bytes -= bytes;
             inner.queued_result_bytes -= est;
@@ -272,6 +384,8 @@ impl Shared {
                 inner.running_ids.insert((job.id, job.generation, job.token));
                 return Some((job, bytes, est));
             }
+            // A stale queue entry was superseded before it ran; release its outcome slot.
+            inner.accepted = inner.accepted.saturating_sub(1);
         }
         None
     }
@@ -279,7 +393,7 @@ impl Shared {
     pub(super) fn execute(&self, job: &Job, job_bytes: usize, est_result: usize) {
         let result = catch_unwind(AssertUnwindSafe(|| run(job)))
             .unwrap_or_else(|_| Err(DecodeError::Malformed("decoder panicked".into())));
-        let delivered = {
+        {
             let mut inner = self.lock();
             inner.running -= 1;
             inner.running_bytes -= job_bytes;
@@ -289,8 +403,8 @@ impl Shared {
             // A drop-while-running cancel discards the result even when the tile was
             // re-admitted under the same generation meanwhile: the re-admission minted a
             // new token, so only the cancelled key matches here.
-            let dropped = inner.cancelled.remove(&key);
-            let current = !dropped && job.generation >= inner.generation && !inner.closed;
+            let was_cancelled = inner.cancelled.remove(&key);
+            let current = !was_cancelled && job.generation >= inner.generation && !inner.closed;
             if current {
                 let decoded = Decoded {
                     id: job.id,
@@ -302,17 +416,32 @@ impl Shared {
                 if inner.result_bytes + bytes <= self.max_result_bytes {
                     inner.result_bytes += bytes;
                     inner.results.push(decoded);
-                    true
                 } else {
-                    false
+                    inner.dropped.push(Dropped {
+                        id: job.id,
+                        generation: job.generation,
+                        token: job.token,
+                        reason: DropReason::Budget,
+                    });
                 }
             } else {
-                false
+                let reason = if was_cancelled {
+                    DropReason::Cancelled
+                } else if inner.closed {
+                    DropReason::Closed
+                } else {
+                    DropReason::Stale
+                };
+                inner.dropped.push(Dropped {
+                    id: job.id,
+                    generation: job.generation,
+                    token: job.token,
+                    reason,
+                });
             }
-        };
-        if delivered {
-            self.wake();
         }
+        // Every completion frees a slot and yields either a result or a dropped outcome.
+        self.wake();
     }
 }
 
@@ -378,6 +507,10 @@ impl DecodePool {
     /// the window) without touching the generation, so retained tiles' decodes keep running.
     /// Jobs already decoding are discarded at completion, so a late decode can
     /// never paint a re-admitted tile.
+    ///
+    /// Cancelled work becomes token-scoped [`Dropped`] outcomes. A direct caller must also
+    /// call [`Self::take_dropped`] after `cancel`/`drain`; otherwise those outcomes keep their
+    /// admission slots reserved and `submit` can return `Full` with no live job.
     pub fn cancel(&self, targets: &[(i64, u64)]) {
         self.shared.cancel(targets);
     }
@@ -387,6 +520,11 @@ impl DecodePool {
     }
 
     /// Results for the current generation, in completion order.
+    ///
+    /// This is one of two outcome streams. Direct callers must also call
+    /// [`Self::take_dropped`] after every `drain`/`cancel`; dropping after a cancel or a
+    /// result-budget drop would otherwise strand an admission slot. The gallery's `Services`
+    /// is the only in-tree caller and collects both streams together.
     pub fn drain(&self) -> Vec<Decoded> {
         self.shared.drain()
     }
@@ -394,6 +532,11 @@ impl DecodePool {
     /// Jobs queued or decoding, for tools that wait until thumbnails settle.
     pub fn busy(&self) -> usize {
         self.shared.busy()
+    }
+
+    /// Accepted jobs that ended without a `Decoded` answer since the last call.
+    pub fn take_dropped(&self) -> Vec<Dropped> {
+        self.shared.take_dropped()
     }
 }
 
@@ -420,6 +563,10 @@ impl DecodeExecutor for DecodePool {
 
     fn busy(&self) -> usize {
         self.busy()
+    }
+
+    fn take_dropped(&self) -> Vec<Dropped> {
+        self.take_dropped()
     }
 }
 
@@ -453,7 +600,7 @@ fn worker(shared: &Shared) {
 
 fn run(job: &Job) -> Result<Rgba, DecodeError> {
     match &job.source {
-        JobSource::Encoded(bytes) => decode_cover(bytes, job.target_px),
+        JobSource::Encoded(bytes) => decode_cover(bytes.as_slice(), job.target_px),
         JobSource::Synthetic { seed } => decode_cover(&crate::synthetic::jpeg(*seed), job.target_px),
     }
 }

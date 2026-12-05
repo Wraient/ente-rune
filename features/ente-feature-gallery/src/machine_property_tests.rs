@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use ente_media::DecodeError;
+use ente_media::{DecodeError, MAX_ENCODED_BYTES};
 
 use super::followup_tests::{Rng, TestOracle, drive_and_check, rgba, token_of};
 use super::*;
@@ -35,6 +35,16 @@ fn random_window(
         .filter(|&id| id >= 1)
         .collect();
     (visible, ring, target_px)
+}
+
+/// Mostly tiny payloads; one in eight is a worst-case 4 MiB thumbnail so the 32 MiB retained
+/// budget and its overflow path are exercised across windows and scrolls.
+fn payload(rng: &mut Rng) -> Vec<u8> {
+    if rng.range(8) == 0 {
+        vec![1; MAX_ENCODED_BYTES]
+    } else {
+        vec![1]
+    }
 }
 
 fn run_property_suite(vary_target_px: bool) {
@@ -91,14 +101,14 @@ fn run_property_suite(vary_target_px: bool) {
                                 }
                             };
                             let before_states: HashMap<i64, TileState> =
-                                tiles.iter().map(|(&id, t)| (id, t.state)).collect();
+                                tiles.iter().map(|(&id, t)| (id, t.state.clone())).collect();
                             let stale_fx = drive_and_check(&mut tiles, now, stale_ev, &mut oracle);
                             assert!(
                                 stale_fx.is_empty(),
                                 "older-gen answer after cancel must emit nothing: {stale_fx:?}"
                             );
                             let after_states: HashMap<i64, TileState> =
-                                tiles.iter().map(|(&id, t)| (id, t.state)).collect();
+                                tiles.iter().map(|(&id, t)| (id, t.state.clone())).collect();
                             assert_eq!(after_states, before_states, "older-gen answer changed tile state");
                         }
                     }
@@ -108,6 +118,7 @@ fn run_property_suite(vary_target_px: bool) {
                         if let Some((v, r, px)) = &last_vp {
                             let was_active = !oracle.after_rest;
                             let backoff_became_due = tiles.next_wake().is_some_and(|d| d <= now);
+                            let has_deferred = tiles.iter().any(|(_, t)| matches!(t.state, TileState::Deferred { .. }));
                             let fx = drive_and_check(
                                 &mut tiles,
                                 now,
@@ -118,7 +129,7 @@ fn run_property_suite(vary_target_px: bool) {
                                 },
                                 &mut oracle,
                             );
-                            if was_active && !backoff_became_due {
+                            if was_active && !backoff_became_due && !has_deferred {
                                 assert!(
                                     !fx.iter().any(|e| matches!(
                                         e,
@@ -179,7 +190,7 @@ fn run_property_suite(vary_target_px: bool) {
                                     id,
                                     generation,
                                     token,
-                                    jpeg: vec![1],
+                                    jpeg: payload(&mut rng),
                                 }
                             };
                             drive_and_check(&mut tiles, now, ev, &mut oracle);
@@ -206,8 +217,8 @@ fn run_property_suite(vary_target_px: bool) {
                         // all: any unlisted Requested attempt predates it and still defers.
                         let watermark = tiles
                             .iter()
-                            .filter_map(|(_, t)| match t.state {
-                                TileState::Requested { token, .. } => Some(token),
+                            .filter_map(|(_, t)| match &t.state {
+                                TileState::Requested { token, .. } => Some(*token),
                                 _ => None,
                             })
                             .max()
@@ -235,16 +246,21 @@ fn run_property_suite(vary_target_px: bool) {
                                     token: token_of(&tiles, id).expect("decoding tile holds its token"),
                                 })
                                 .collect();
-                            if rng.range(2) == 0 {
-                                TileEvent::DecodeFull {
+                            match rng.range(3) {
+                                0 => TileEvent::DecodeFull {
                                     generation: tiles.generation(),
                                     requests: dec_tokens,
-                                }
-                            } else {
-                                TileEvent::DecodeRejected {
+                                },
+                                1 => TileEvent::DecodeRejected {
                                     generation: tiles.generation(),
                                     requests: dec_tokens,
-                                }
+                                },
+                                _ => TileEvent::Dropped {
+                                    id: 0,
+                                    generation: tiles.generation(),
+                                    token: u64::MAX,
+                                    reason: ente_media::DropReason::Cancelled,
+                                },
                             }
                         };
                         drive_and_check(&mut tiles, now, ev, &mut oracle);
@@ -263,7 +279,7 @@ fn run_property_suite(vary_target_px: bool) {
                         };
                         // Keep a live token when the target is in-flight, so the probe fails
                         // on the generation alone — a token-only check must not pass it.
-                        let stale_token = match tiles.get(&target_id).map(|t| t.state) {
+                        let stale_token = match tiles.get(&target_id).map(|t| t.state.clone()) {
                             Some(TileState::Requested { token, .. } | TileState::Decoding { token, .. }) => token,
                             _ => u64::MAX,
                         };
@@ -299,14 +315,14 @@ fn run_property_suite(vary_target_px: bool) {
                         let before_len = tiles.len();
                         let before_wake = tiles.next_wake();
                         let before_states: HashMap<i64, TileState> =
-                            tiles.iter().map(|(&id, t)| (id, t.state)).collect();
+                            tiles.iter().map(|(&id, t)| (id, t.state.clone())).collect();
                         let stale_fx = drive_and_check(&mut tiles, now, stale_ev, &mut oracle);
                         assert!(stale_fx.is_empty(), "stale generation must emit nothing: {stale_fx:?}");
                         assert_eq!(tiles.len(), before_len);
                         assert_eq!(tiles.reserved(), before_reserved);
                         assert_eq!(tiles.next_wake(), before_wake);
                         let after_states: HashMap<i64, TileState> =
-                            tiles.iter().map(|(&id, t)| (id, t.state)).collect();
+                            tiles.iter().map(|(&id, t)| (id, t.state.clone())).collect();
                         assert_eq!(after_states, before_states, "stale generation changed tile state");
                     }
                     11 => {
@@ -406,7 +422,7 @@ fn run_property_suite(vary_target_px: bool) {
                                 id,
                                 generation,
                                 token,
-                                jpeg: vec![1],
+                                jpeg: payload(&mut rng),
                             },
                             &mut oracle,
                         );
@@ -440,6 +456,60 @@ fn run_property_suite(vary_target_px: bool) {
                     }
                     continue;
                 }
+                let held: Vec<i64> = tiles
+                    .window
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        tiles
+                            .get(id)
+                            .is_some_and(|t| matches!(t.state, TileState::DecodeHeld { .. }))
+                    })
+                    .collect();
+                if !held.is_empty() {
+                    // Liveness is assumed here: the machine only retries held payloads on
+                    // decode outcomes. `thumb_saturation_tests` pins the real ManualDecodePool
+                    // path (delivered results and token-scoped dropped outcomes).
+                    let generation = tiles.generation();
+                    drive_and_check(
+                        &mut tiles,
+                        now,
+                        TileEvent::Dropped {
+                            id: 0,
+                            generation,
+                            token: u64::MAX,
+                            reason: ente_media::DropReason::Cancelled,
+                        },
+                        &mut oracle,
+                    );
+                    continue;
+                }
+                let deferred: Vec<i64> = tiles
+                    .window
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        tiles
+                            .get(id)
+                            .is_some_and(|t| matches!(t.state, TileState::Deferred { .. }))
+                    })
+                    .collect();
+                if !deferred.is_empty() {
+                    // Admission-only step; the same liveness assumption as the held branch.
+                    let generation = tiles.generation();
+                    drive_and_check(
+                        &mut tiles,
+                        now,
+                        TileEvent::Dropped {
+                            id: 0,
+                            generation,
+                            token: u64::MAX,
+                            reason: ente_media::DropReason::Cancelled,
+                        },
+                        &mut oracle,
+                    );
+                    continue;
+                }
                 if let Some(due) = tiles.next_wake() {
                     now = now.max(due) + 0.001;
                     drive_and_check(&mut tiles, now, TileEvent::Wake, &mut oracle);
@@ -451,7 +521,7 @@ fn run_property_suite(vary_target_px: bool) {
             for id in &oracle.visible {
                 assert!(
                     matches!(
-                        tiles.get(id).map(|t| t.state),
+                        tiles.get(id).map(|t| t.state.clone()),
                         Some(TileState::Ready { .. } | TileState::Failed)
                     ),
                     "visible tile {id} not settled (seed={seed}, source={source:?})"
@@ -461,6 +531,17 @@ fn run_property_suite(vary_target_px: bool) {
                 !tiles.iter().any(|(_, t)| matches!(t.state, TileState::Backoff { .. })),
                 "backoff tile left at quiescence"
             );
+            assert!(
+                !tiles.iter().any(|(_, t)| matches!(t.state, TileState::Deferred { .. })),
+                "deferred tile left at quiescence"
+            );
+            assert!(
+                !tiles
+                    .iter()
+                    .any(|(_, t)| matches!(t.state, TileState::DecodeHeld { .. })),
+                "held payload left at quiescence"
+            );
+            assert_eq!(tiles.retained_encoded_bytes(), 0);
             assert!(tiles.next_wake().is_none());
             assert_eq!(tiles.pending(), 0);
             assert!(tiles.step(now + 5.0, TileEvent::Wake).is_empty());

@@ -142,6 +142,76 @@ fn running_reservations_count_toward_the_result_budget() {
 }
 
 #[test]
+fn undelivered_dropped_outcomes_hold_admission_capacity_until_taken() {
+    // A submit that is immediately cancelled keeps its terminal-outcome slot until the
+    // consumer takes the `Dropped`; otherwise capacity-1 submit/cancel cycles could grow
+    // `dropped` without bound.
+    let shared = Shared::new(2, MAX_QUEUED_ENCODED_BYTES, MAX_RESULT_BYTES, Arc::new(|| {}));
+    let mut accepted = 0;
+    for id in 0..64i64 {
+        let token = id as u64;
+        if shared.submit(job_tokened(id, 0, token)).is_ok() {
+            accepted += 1;
+            shared.cancel(&[(id, token)]);
+        }
+    }
+    assert_eq!(
+        accepted, 2,
+        "only `capacity` terminal outcomes may be pending; the rest must be refused"
+    );
+    let dropped = shared.take_dropped();
+    assert_eq!(
+        dropped.len(),
+        2,
+        "the pending outcomes are never discarded: {dropped:?}"
+    );
+    assert_eq!(
+        shared.submit(job_tokened(100, 0, 100)),
+        Ok(()),
+        "taking the outcomes releases their admission slots"
+    );
+}
+
+#[test]
+fn undrained_results_hold_admission_capacity_until_drained() {
+    let shared = Shared::new(1, MAX_QUEUED_ENCODED_BYTES, MAX_RESULT_BYTES, Arc::new(|| {}));
+    shared.submit(job(1, 0)).unwrap();
+    let (running, bytes, est) = {
+        let mut inner = shared.lock();
+        Shared::take_next_job(&mut inner).expect("job taken into running")
+    };
+    shared.execute(&running, bytes, est);
+    assert_eq!(
+        shared.submit(job(2, 0)),
+        Err(SubmitError::Full),
+        "an undrained result still occupies the only terminal-outcome slot"
+    );
+    assert_eq!(shared.drain().len(), 1);
+    assert_eq!(
+        shared.submit(job(2, 0)),
+        Ok(()),
+        "draining the result releases its admission slot"
+    );
+}
+
+#[test]
+fn a_generation_bump_releases_the_slots_of_superseded_jobs() {
+    let shared = Shared::new(1, MAX_QUEUED_ENCODED_BYTES, MAX_RESULT_BYTES, Arc::new(|| {}));
+    shared.submit(job(1, 0)).unwrap();
+    assert_eq!(
+        shared.submit(job(2, 0)),
+        Err(SubmitError::Full),
+        "the first job fills the only admission slot"
+    );
+    shared.set_generation(1);
+    assert_eq!(
+        shared.submit(job(3, 1)),
+        Ok(()),
+        "a generation bump releases the superseded job's slot without an outcome"
+    );
+}
+
+#[test]
 fn cancel_by_ids_drops_only_listed_queued_work_without_a_generation_bump() {
     // One worker behind a gate so queued jobs stay queued while we cancel.
     let (tx, wakes) = mpsc::channel();
@@ -289,7 +359,7 @@ fn corrupt_input_is_an_error_result_not_a_dead_worker() {
         generation: 0,
         token: 0,
         target_px: 16,
-        source: JobSource::Encoded(b"garbage".to_vec()),
+        source: JobSource::from(b"garbage".to_vec()),
     })
     .unwrap();
     pool.submit(job(2, 0)).unwrap();
@@ -385,21 +455,21 @@ fn enforces_per_job_queued_and_undrained_result_byte_budgets() {
         generation: 0,
         token: 0,
         target_px: 32,
-        source: JobSource::Encoded(vec![0; MAX_ENCODED_BYTES + 1]),
+        source: JobSource::from(vec![0; MAX_ENCODED_BYTES + 1]),
     });
     let r_first = pool.submit(Job {
         id: 2,
         generation: 0,
         token: 0,
         target_px: 1,
-        source: JobSource::Encoded(vec![0; 60]),
+        source: JobSource::from(vec![0; 60]),
     });
     let r_second = pool.submit(Job {
         id: 3,
         generation: 0,
         token: 0,
         target_px: 1,
-        source: JobSource::Encoded(vec![0; 60]),
+        source: JobSource::from(vec![0; 60]),
     });
 
     // Open gate before asserting so a failing assertion never hangs worker join on drop.
@@ -506,4 +576,126 @@ fn result_budget_covers_active_bytes_with_headroom() {
         let _ = wakes.recv_timeout(Duration::from_millis(200));
         received += pool.drain().len();
     }
+}
+
+#[test]
+fn a_silent_completion_reports_one_dropped_token_and_never_a_result() {
+    let shared = Shared::new(16, MAX_QUEUED_ENCODED_BYTES, MAX_RESULT_BYTES, Arc::new(|| {}));
+    shared.submit(job_tokened(0, 0, 7)).unwrap();
+    let (running, bytes, est) = {
+        let mut inner = shared.lock();
+        Shared::take_next_job(&mut inner).expect("job taken as running")
+    };
+    shared.cancel(&[(0, 7)]);
+    assert!(
+        shared.take_dropped().is_empty(),
+        "a cancelled running job still holds its slot until it finishes"
+    );
+    shared.execute(&running, bytes, est);
+    assert!(shared.drain().is_empty(), "the cancelled decode must not deliver");
+    assert_eq!(
+        shared.take_dropped(),
+        vec![Dropped {
+            id: 0,
+            generation: 0,
+            token: 7,
+            reason: DropReason::Cancelled,
+        }],
+        "the silent completion reports its exact token"
+    );
+    assert!(shared.take_dropped().is_empty(), "the outcome is taken once");
+}
+
+#[test]
+fn cancelling_queued_work_reports_each_dropped_token_without_a_completion() {
+    let shared = Shared::new(16, MAX_QUEUED_ENCODED_BYTES, MAX_RESULT_BYTES, Arc::new(|| {}));
+    for id in 1..=3 {
+        shared.submit(job_tokened(id, 0, 0)).unwrap();
+    }
+    shared.cancel(&[(1, 0), (3, 0)]);
+    let mut dropped = shared.take_dropped();
+    dropped.sort_by_key(|d| d.id);
+    assert_eq!(
+        dropped,
+        vec![
+            Dropped {
+                id: 1,
+                generation: 0,
+                token: 0,
+                reason: DropReason::Cancelled,
+            },
+            Dropped {
+                id: 3,
+                generation: 0,
+                token: 0,
+                reason: DropReason::Cancelled,
+            },
+        ],
+        "each dropped queued job reports its exact token"
+    );
+    // The retained job delivers a result; that is its one outcome, never a dropped token.
+    let (next, next_bytes, next_est) = {
+        let mut inner = shared.lock();
+        Shared::take_next_job(&mut inner).expect("job 2 still queued")
+    };
+    shared.execute(&next, next_bytes, next_est);
+    assert_eq!(shared.drain().len(), 1);
+    assert!(shared.take_dropped().is_empty());
+}
+
+#[test]
+fn a_silent_completion_wakes_the_ui_for_a_held_retry() {
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&wakes);
+    let shared = Shared::new(
+        16,
+        MAX_QUEUED_ENCODED_BYTES,
+        MAX_RESULT_BYTES,
+        Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    shared.submit(job_tokened(0, 0, 9)).unwrap();
+    let (running, bytes, est) = {
+        let mut inner = shared.lock();
+        Shared::take_next_job(&mut inner).expect("job taken as running")
+    };
+    shared.cancel(&[(0, 9)]);
+    shared.execute(&running, bytes, est);
+    assert!(shared.drain().is_empty());
+    assert_eq!(wakes.load(Ordering::SeqCst), 1, "a silent completion must wake the UI");
+    assert_eq!(
+        shared.take_dropped(),
+        vec![Dropped {
+            id: 0,
+            generation: 0,
+            token: 9,
+            reason: DropReason::Cancelled,
+        }]
+    );
+}
+
+#[test]
+fn a_job_larger_than_the_empty_pool_budget_is_permanently_unfit() {
+    let shared = Shared::new(4, 64, MAX_RESULT_BYTES, Arc::new(|| {}));
+    let big = Job {
+        id: 1,
+        generation: 0,
+        token: 0,
+        target_px: 1,
+        source: JobSource::from(vec![0; 65]),
+    };
+    assert_eq!(
+        shared.submit(big),
+        Err(SubmitError::TooLarge),
+        "an empty pool whose budget is below the job size can never take it"
+    );
+    let fits = Job {
+        id: 2,
+        generation: 0,
+        token: 0,
+        target_px: 1,
+        source: JobSource::from(vec![0; 64]),
+    };
+    assert_eq!(shared.submit(fits), Ok(()), "a job exactly at the budget fits");
 }
