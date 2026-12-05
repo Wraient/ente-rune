@@ -72,6 +72,7 @@ pub(crate) fn clear_cache(cache: &Path) -> Result<()> {
             std::fs::remove_file(entry.path())?;
         }
     }
+    crate::viewer_execution::reconcile_absent(cache); // a wiped pending charge has no walk entry
     Ok(())
 }
 

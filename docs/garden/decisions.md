@@ -458,6 +458,156 @@ cancels are keyed by it, and a stale token's answer is a no-op. Settled alongsid
   while aborting frees the slot for other tiles. The watermark fix above removes the
   spurious-defer churn; genuine omission retries must re-request (no answer will ever come).
 
+## RSS probe is diagnostic, not an allocation proof (#46)
+
+The ignored Linux WebP RSS probe allows twice the encoded file length for encoded
+Vec capacity (growth can retain roughly 1.5–2 times length), plus 1 MiB allocator
+slack. This cannot discriminate every missing plane: at 1024 squared, green is N
+(1 MiB) and each chroma plane N/4 (256 KiB), both within that slack. Exact pinned
+codec-plane admission tests remain authoritative; no process-RSS bound is claimed.
+
+## Viewer round-4 review rebuttals (#46)
+
+Downgrade leaving an orphan `.viewer`: no code fix is possible in the older
+binary — its startup sweep recognizes `.full`, `.part` and `.tmp`, never
+`.viewer`, and it cannot be taught a layout that did not exist when it shipped.
+The current head documents the rollback procedure in
+`docs/design/viewer-runner.md` (finish close/startup cleanup before
+downgrading; a pending sign-out's whole-cache wipe is the other recovery path).
+Mutation evidence is structural: the old sweep's extension set is fixed at
+`media.rs:clear_full_staging_with`, and no in-tree binary predates the layout.
+
+Unremovable `.viewer` aborting startup: the same fail-closed class as the
+existing `.full`/`.part`/`.tmp` sweep — `runner.rs` propagates that sweep's
+error with `?` before resume on `main`, and the credential-clear attempt still
+runs first. Degrading viewer work while serving everything else needs the sweep
+moved after resume and split per file class, which changes logout and
+multi-profile guarantees; that is new scope, not a review-round fix.
+
+Size budget 2050 vs 1000 (round 6 final; +1814/−236 counted lines; the
+`size-exception` label is set on #46). This diff cannot split at a capability
+boundary as it stands:
+- Fetch, decode handoff, deadline delivery and retirement are states of one
+  `viewer_execution::Fence`/`ExecutionState` machine. `ViewerAnswer::Fetched`
+  carries the `FetchedFile` lease that the same runner's decode job consumes and
+  retains through decode exit; splitting fetch from decode would ship an
+  unconsumed lease/cleanup half, or need a duplicate fence and a fake decode
+  source that bypasses the real path.
+- The plaintext lifetime fixes are the same coupling: admission's reservation
+  becomes the live lease at fetch install, and decode keeps that lease through
+  worker exit while the bound counts it. Cutting the PR between fetch and decode
+  would break the invariant those tests pin.
+- `ViewerCommand`, `Event::Viewer/ViewerProgress/ViewerWake` and `Engine::send`
+  admission are one public API revision. A split needs two incompatible command
+  and event revisions and two rounds of the feature-adapter migration.
+- The integration tests are shared by construction: the loopback test drives
+  fetch → stream decrypt → lease → native decode, and the retention/bound tests
+  span fetch admission and decode exit. Splitting them duplicates the harness or
+  replaces real paths with mocks.
+- The `fetch | decode+wake` seam declined in round 5 was an internal code split,
+  not a capability split: cutting there still duplicates the shared fence, event
+  coalescing and lease registry, then rewrites them in the follow-up.
+- About 358 of the 2050 counted lines are the mechanical `impl Events` →
+  `events.rs` move that #51 forced to keep `lib.rs` under the 800-line file cap;
+  the size metric counts both sides of a move. The feature delta before that
+  merge was 1692.
+`guardrails.sh` passes with a warning; the number is also stated in the PR body.
+
+One-worker fetch-limit doc (local minor): already at
+`viewer-runner.md:137-143` ("One runner-owned fetch permit ... cannot grow
+the blocking queue"), so it left the NOT-done list without a new edit.
+
+Cross-process `.viewer` names: rebutted as fixed-scope, not as impossible.
+`engine.lock` drops when the engine thread ends while the process-wide lane
+can still hold a lease, so a new process's sweep or fetch creation can collide
+on the deterministic `{generation}-{attempt}-{file_id}.viewer` name behind
+the process-local lease registry. Follow-up:
+[#49](https://github.com/Wraient/ente-rune/issues/49); single-process
+operation is the supported scope until it lands.
+
+## A queued plaintext deletion is reclaimable (#46)
+
+The lease registry separates `live` leases from `pending` deletions: only a live `FetchedFile`
+protects a `.viewer` from the startup sweep, so a deletion queued with (or failing in) the cleanup
+worker cannot leave an orphan that this startup skips. A deletion that fails with anything other
+than NotFound keeps its pending entry, so the remaining file stays charged against the plaintext
+bound until the startup sweep reclaims it; a saturated cleanup queue likewise leaves the orphan
+charged. A fetch whose creation rollback cannot unlink its just-opened file transfers its
+reservation to that pending set instead of releasing it. The sweep releases a pending charge when
+it removes the path or finds it absent, and keeps it charged on any other removal error. Pinned by
+`startup_sweep_reclaims_a_viewer_with_a_queued_deletion` (counting `pending` as owned fails it)
+and `install_failure_charge_transfers_to_the_startup_sweep` (the failed install returns its
+reservation, and the sweep releases the transferred charge). The cleanup checkpoint (a timed
+flush job) keeps the retention test free of wall-clock polling.
+Total plaintext is bounded at four live, queued or reserved files: a fifth fetch is refused
+with the retryable `SendRefusal::ViewerPlaintextBound` and admitted after one lease is
+released and cleaned, pinned by `viewer_plaintext_bound_refuses_and_recovers`.
+
+## A cache wipe releases pending viewer charges (#46)
+
+`clear_cache` (logout and account switch) and the startup staging walk call
+`viewer_execution::reconcile_absent(root)`: a pending path under the root whose file metadata
+is `NotFound` is released, while a path that still exists or reports another metadata error
+stays charged (error is unknown, never absent). Without this, a viewer deletion that failed
+with a non-NotFound error stayed charged after a later logout removed the file, and four such
+charges blocked every fetch until process exit. Pinned by
+`wiped_pending_viewer_charge_is_released`: a directory named `stuck.viewer` makes the cleanup
+worker's `remove_file` fail and stay charged; `clear_cache` then removes the directory and must
+release the charge, and an absent pending path must be released by the startup walk. Removing
+the wipe reconcile fails the first assertion (1 vs 0); removing the walk reconcile fails the
+second (1 vs 0).
+
+## Fetch admission reserves its plaintext slot (#46)
+
+The four-file bound is enforced at admission, not only observed there. `Engine::send`
+reserves an owned `PlaintextReservation` from the same process-wide registry that holds the
+live leases and queued deletions, under that registry's lock, so a concurrent admission
+cannot pass a bound the first one will fill. The reservation travels with the fetch command
+and is owned by the blocking closure: installing the created file converts it into the live
+lease under the same lock (never double-counted), and a fetch that retires, fails or unwinds
+before creating a file releases it from `Drop`. A retired closure keeps its slot until it
+exits, so it cannot write a fifth `.viewer` beside its replacement. Pinned by
+`retired_fetch_past_begin_cannot_exceed_the_plaintext_bound` (a gated blocking closure past
+`fence.begin()` is retired, then a replacement arrives: 5 files without the reservation, 4
+with), `retired_fetch_releases_its_plaintext_slot` (retire before creation, let the closure
+exit, then a later fetch is admitted only because the slot was released) and
+`installed_lease_consumes_its_reservation_once` (installation leaves the total unchanged).
+
+The registry is process-wide, so independently locked engines would share the four slots.
+Today the app hosts one profile engine per process: `apps/desktop/src/lib.rs:247` builds the
+single `Gallery`, `features/ente-feature-gallery/src/lib.rs:93` creates its one `Services`,
+and `services.rs:105` starts one engine from `Config::standard()`. Per-registry scoping is
+therefore deferred with the rest of the process-wide viewer lane ownership; a second engine
+per process is not reachable from the app.
+
+## A refused engine command returns its ownership (#46)
+
+`Engine::send` returns `SendRefused { command, reason }` on every admission refusal (auth payload/
+results, viewer replies, viewer wakes, full/closed queue), so a refused
+`DecodeSource::Fetched` keeps its `.viewer` lease and a retry does not refetch. Pinned by
+`refused_decode_returns_its_fetched_lease`; dropping the command in the refusal path fails it.
+
+## The viewer publish point rechecks visibility on the engine thread (#46)
+
+The fetch supervisor rechecks the replica through `FetchBackend::visible`
+immediately before `fence.complete`, with no await between the check and the
+terminal answer, so a hide committed before the recheck is refused instead of
+published. A hide committing between the check and `fence.complete` can still
+publish: the store lock is released when `visible` returns, the same short
+check-to-publish window as the legacy publish paths (`publish_thumbnail` at
+`lib.rs:702`, `publish_full` at `lib.rs:735`), which recheck visibility on the
+engine thread right before queueing their events. No async task interposes
+between the check and completion; only a concurrent replica writer can. This runs
+a synchronous indexed `is_visible` under the store lock on the engine thread. A
+point SELECT on the local replica is microseconds against work the engine thread
+already does there (timeline reads, gate accounting); moving it off-thread would
+add an await and widen the check-to-publish window. The blocking worker keeps its
+own post-stream gate as defense in depth. Pinned by
+`publication_rechecks_visibility_after_backend_returns` (the fake verifies the
+file is visible when its fetch starts, hides it as the lease returns, and the
+publish-point check refuses it → `Permanent`; deleting the supervisor call
+publishes `Fetched`, and a check made only before the fetch would also publish it).
+
 ## Incremental eligibility diffs retain the existing commit thread (#16)
 
 The first local review requested moving `apply_collections` into `spawn_blocking`

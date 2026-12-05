@@ -10,12 +10,19 @@ pub use auth_execution::{
     AuthCommand, AuthOutcome, AuthRefusal, AuthTicket, Clock, MAX_AUTH_PAYLOAD_BYTES, TokioClock,
 };
 mod engine;
+mod events;
 mod media;
 mod profile;
 mod removal;
 mod replica;
 mod runner;
+mod send_refused;
 mod session;
+pub mod viewer;
+mod viewer_execution;
+mod viewer_fetch;
+pub use send_refused::{SendRefusal, SendRefused};
+pub use viewer_execution::{FetchProgress, FetchedFile, ViewerAnswer, ViewerFailure, ViewerReply, ViewerTicket};
 
 pub use profile::AlreadyRunning;
 #[cfg(test)]
@@ -77,6 +84,7 @@ pub enum Command {
     RetireAuth {
         ticket: AuthTicket,
     },
+    Viewer(viewer::ViewerCommand),
     Logout,
     Sync,
     LoadTimeline {
@@ -114,6 +122,15 @@ pub struct ThumbRequest {
 /// writes its own path, so a repeated request for the same id never touches a delivered one.
 #[derive(Debug)]
 pub enum Event {
+    Viewer(ViewerReply),
+    ViewerProgress {
+        ticket: ViewerTicket,
+        progress: FetchProgress,
+    },
+    ViewerWake {
+        timer: u64,
+        now: tokio::time::Instant,
+    },
     AuthResult {
         ticket: AuthTicket,
         outcome: AuthOutcome,
@@ -254,182 +271,6 @@ struct Events {
     waker: Arc<dyn Fn() + Send + Sync>,
     drained: Arc<Notify>,
 }
-impl Events {
-    /// Ordinary backlog is bounded at 64 events; protected auth/media answers can
-    /// take it above that (fewer than 128 including admitted commands). Answers to media requests (`ThumbnailReady`, `ThumbnailFailed`,
-    /// the single `ThumbnailsOverloaded`, `FullFileReady`) are never evicted: each request
-    /// must get one. They stay bounded on their own: no media job starts at `MAX_BACKLOG`
-    /// (48) undrained events and at most `MAX_ACTIVE` (8) run, so fewer than 64 are queued.
-    fn push(&self, mut event: Event) {
-        let mut queue = lock(&self.queue);
-        // Progress is replaceable and carries no ordering for the gallery: drop it first so
-        // one stage's removal can still coalesce with the previous stage's (a timeline page
-        // or restore, by contrast, is never skipped: a removal must stay behind a snapshot
-        // queued earlier or the snapshot would resurrect the removed files).
-        if matches!(&event, Event::FilesRemoved { .. } | Event::FilesRestored { .. }) {
-            queue.retain(|e| !matches!(e, Event::SyncProgress(_)));
-        }
-        // Only the tail may absorb this payload, and only a payload of the same generation.
-        // Anything queued after an older removal (a timeline page, another generation) is an
-        // ordering fence: merging across it would deliver the removal before that event.
-        if let Event::FilesRemoved { generation, files } = &mut event
-            && let Some(Event::FilesRemoved {
-                generation: tail_generation,
-                files: tail,
-            }) = queue.back_mut()
-            && tail_generation == generation
-        {
-            removal::merge_removed(tail, std::mem::replace(files, RemovedFiles::Overflowed));
-            drop(queue);
-            wake(&self.waker);
-            return;
-        }
-        if let Event::FilesRestored { generation, ids } = &mut event
-            && let Some(Event::FilesRestored {
-                generation: tail_generation,
-                ids: tail,
-            }) = queue.back_mut()
-            && tail_generation == generation
-        {
-            // A restored batch is bounded by the producer's ledger; a merge that somehow
-            // exceeds the cap keeps the oldest ids and leaves the rest to the reload.
-            let _ = removal::merge_sorted_ids(tail, ids);
-            drop(queue);
-            wake(&self.waker);
-            return;
-        }
-        // A later LoadTimeline supersedes an undrained answer: only the newest requested page
-        // is owed, so N undrained requests keep one protected Timeline event, not N. Only one
-        // undrained SyncDone is kept too: the latest completion replaces the older one.
-        if let Event::Timeline(files) = &mut event
-            && removal::supersede_timeline(&mut queue, files)
-        {
-            drop(queue);
-            wake(&self.waker);
-            return;
-        }
-        if matches!(&event, Event::SyncDone(_)) {
-            removal::coalesce_sync_done(&mut queue);
-        }
-        // Alternating removals and restores cannot merge without changing their order, so an
-        // over-long undrained run becomes one explicit overflow marker at its oldest position.
-        if let Event::FilesRemoved { generation, .. } | Event::FilesRestored { generation, .. } = &event {
-            removal::collapse_sync_notifications(&mut queue, *generation);
-        }
-        // Progress is replaceable; never accumulate one event per replica page.
-        if matches!(&event, Event::SyncProgress(_)) {
-            queue.retain(|e| !matches!(e, Event::SyncProgress(_)));
-        }
-        // The storage report belongs to the latest authentication state: at most one
-        // is queued, so a resumed session can never lose it to a full event queue.
-        if matches!(&event, Event::SessionStorage(_)) {
-            queue.retain(|e| !matches!(e, Event::SessionStorage(_)));
-        }
-        // At most one overload notice is queued: one generation's notices merge, and an older
-        // generation's notice is stale (generations only grow; `drain_events` drops it anyway).
-        // Its requests are unique by (id, token) and at most `MAX_PENDING`; past that it only says `overflowed`.
-        if let Event::ThumbnailsOverloaded {
-            generation,
-            requests,
-            overflowed,
-            watermark,
-        } = &mut event
-        {
-            queue.retain(|e| !matches!(e, Event::ThumbnailsOverloaded { generation: g, .. } if g < generation));
-            let queued = queue.iter_mut().find_map(|e| match e {
-                Event::ThumbnailsOverloaded {
-                    requests,
-                    overflowed,
-                    watermark,
-                    ..
-                } => Some((requests, overflowed, watermark)),
-                _ => None,
-            });
-            let merged = queued.is_some();
-            let (target, flag, cover) = match queued {
-                Some((queued, flag, cover)) => {
-                    queued.append(requests);
-                    // A truncated batch may omit rejections, so its watermark extends the
-                    // covered range. A complete batch lists every token it rejects, so it
-                    // extends nothing — unless the merge cap below drops some of them.
-                    if *overflowed {
-                        *cover = (*cover).max(*watermark);
-                    }
-                    (queued, flag, cover)
-                }
-                None => (requests, overflowed, watermark),
-            };
-            let mut seen = std::collections::HashSet::new();
-            target.retain(|r| seen.insert((r.id, r.token)));
-            if target.len() > engine::MAX_PENDING {
-                let dropped = target[engine::MAX_PENDING..].iter().map(|r| r.token).max();
-                target.truncate(engine::MAX_PENDING);
-                *flag = true;
-                // Tokens dropped by the cap were rejected but are now unlisted: they need
-                // coverage just like a truncated batch's omissions.
-                if let Some(max_dropped) = dropped {
-                    *cover = (*cover).max(max_dropped);
-                }
-            }
-            if merged {
-                drop(queue);
-                wake(&self.waker);
-                return;
-            }
-        }
-        if queue.len() >= 64 {
-            let terminal = |e: &Event| {
-                matches!(
-                    e,
-                    Event::AuthResult { .. }
-                        | Event::Timeline(_)
-                        | Event::SyncDone(_)
-                        | Event::FilesRemoved { .. }
-                        | Event::FilesRestored { .. }
-                        | Event::ThumbnailReady { .. }
-                        | Event::ThumbnailFailed { .. }
-                        | Event::ThumbnailsOverloaded { .. }
-                        | Event::FullFileReady { .. }
-                )
-            };
-            let is_auth = |e: &Event| matches!(e, Event::AuthChanged(_));
-            // Ordinary responses (notably `Timeline`) must never evict the latest
-            // authentication state: it is the only notification that login succeeded.
-            // The storage report is protected the same way: it belongs to that state.
-            // An incoming auth state replaces the oldest queued one, so an auth backlog
-            // stays bounded; anything else coalesces older auth states away but keeps
-            // the latest, even if the queue then exceeds its bound by that one event
-            // (as it already can for never-evicted media answers).
-            let is_storage = |e: &Event| matches!(e, Event::SessionStorage(_));
-            let incoming_auth = is_auth(&event);
-            let last_auth = queue.iter().rposition(&is_auth);
-            let evict = (queue.iter().position(|e| matches!(e, Event::SyncProgress(_))))
-                .or_else(|| queue.iter().position(|e| !terminal(e) && !is_auth(e) && !is_storage(e)))
-                .or_else(|| {
-                    queue
-                        .iter()
-                        .enumerate()
-                        .position(|(i, e)| is_auth(e) && (incoming_auth || Some(i) != last_auth))
-                });
-            if let Some(i) = evict {
-                queue.remove(i);
-            }
-        }
-        if let Event::FilesRestored { ids, .. } = &mut event {
-            ids.sort_unstable();
-            ids.dedup();
-        }
-        queue.push_back(event);
-        drop(queue);
-        wake(&self.waker);
-    }
-    fn error(&self, operation: Operation, error: impl std::fmt::Display) {
-        self.push(Event::Error {
-            operation,
-            message: error.to_string(),
-        });
-    }
-}
 
 /// A panicking host waker must not abort the engine: the event is already queued,
 /// so the panic is logged and swallowed.
@@ -456,6 +297,8 @@ struct EngineCore {
     events: Events,
     generation: Arc<AtomicU64>,
     worker_generation: u64,
+    /// Live/queued/reserved viewer plaintext files admitted through this handle.
+    viewer_plaintext_bound: usize,
 }
 
 #[derive(Clone)]
@@ -468,21 +311,50 @@ impl EngineHandle {
         self.core.worker_generation
     }
 
-    /// Nonblocking bounded channel. A full queue is reported to the caller.
-    pub fn send(&self, command: Command) -> Result<()> {
+    /// Nonblocking bounded channel. A refusal returns the command and a typed
+    /// reason, so owned captures (e.g. a fetched plaintext lease) survive it.
+    pub fn send(&self, mut command: Command) -> std::result::Result<(), SendRefused> {
         let core = &self.core;
-        if let Command::Auth { command, .. } = &command
-            && command.payload_bytes() > MAX_AUTH_PAYLOAD_BYTES
-        {
-            anyhow::bail!("auth payload exceeds the 8 KiB allocation budget");
+        let auth_payload_too_large = matches!(
+            &command,
+            Command::Auth { command, .. } if command.payload_bytes() > MAX_AUTH_PAYLOAD_BYTES
+        );
+        if auth_payload_too_large {
+            return Err(SendRefused {
+                command,
+                reason: SendRefusal::AuthPayloadTooLarge,
+            });
         }
-        // Bound protected auth answers: at most 16 already queued, 32 commands in
-        // transit, and two supervisors. Media retains its separate scheduler budget.
+        // Bound protected auth answers; media has its own scheduler budget.
         let queue = lock(&core.events.queue);
-        if matches!(command, Command::Auth { .. })
-            && queue.iter().filter(|e| matches!(e, Event::AuthResult { .. })).count() >= 16
-        {
-            anyhow::bail!("drain auth results before sending more requests");
+        let auth_results_undrained = matches!(&command, Command::Auth { .. })
+            && queue.iter().filter(|e| matches!(e, Event::AuthResult { .. })).count() >= 16;
+        if auth_results_undrained {
+            return Err(SendRefused {
+                command,
+                reason: SendRefusal::AuthResultsUndrained,
+            });
+        }
+        let viewer_replies_undrained = matches!(
+            &command,
+            Command::Viewer(viewer::ViewerCommand::Fetch { .. } | viewer::ViewerCommand::Decode { .. })
+        ) && queue.iter().filter(|e| matches!(e, Event::Viewer(_))).count() >= 4;
+        if viewer_replies_undrained {
+            return Err(SendRefused {
+                command,
+                reason: SendRefusal::ViewerRepliesUndrained,
+            });
+        }
+        // Undrained wakes are terminal and never evicted: without a bound,
+        // firing timers with distinct ids and never draining would grow the
+        // queue without limit. Cancel/Close must still pass to retire timers.
+        let viewer_wakes_undrained = matches!(&command, Command::Viewer(viewer::ViewerCommand::WakeAt { .. }))
+            && queue.iter().filter(|e| matches!(e, Event::ViewerWake { .. })).count() >= 8;
+        if viewer_wakes_undrained {
+            return Err(SendRefused {
+                command,
+                reason: SendRefusal::ViewerWakesUndrained,
+            });
         }
         if let Command::CancelThumbnails { generation, .. } = &command {
             // A newer generation still fences immediately even if the command queue is full:
@@ -492,10 +364,18 @@ impl EngineHandle {
             // re-request mints a new token that supersedes the orphan at the scheduler.
             core.generation.fetch_max(*generation, Ordering::AcqRel);
         }
-        let permit = core
-            .commands
-            .try_reserve()
-            .map_err(|_| anyhow::anyhow!("engine command queue full or closed"))?;
+        let Ok(permit) = core.commands.try_reserve() else {
+            return Err(SendRefused {
+                command,
+                reason: SendRefusal::QueueFullOrClosed,
+            });
+        };
+        if !send_refused::reserve_fetch_plaintext(&mut command, core.viewer_plaintext_bound) {
+            return Err(SendRefused {
+                command,
+                reason: SendRefusal::ViewerPlaintextBound,
+            });
+        }
         if let Command::RequestThumbnails { generation, .. } = &command {
             core.generation.fetch_max(*generation, Ordering::AcqRel);
         }
@@ -599,6 +479,7 @@ impl Engine {
                     events,
                     generation,
                     worker_generation,
+                    viewer_plaintext_bound: send_refused::MAX_VIEWER_PLAINTEXT_FILES,
                 }),
             },
             stop: Some(stop),
@@ -633,6 +514,18 @@ impl Engine {
         generation: Arc<AtomicU64>,
         worker_generation: u64,
     ) -> Self {
+        Self::fixture_with_bound(commands, events, generation, worker_generation, usize::MAX)
+    }
+
+    /// A workerless engine with an explicit viewer plaintext bound.
+    #[cfg(test)]
+    pub(crate) fn fixture_with_bound(
+        commands: mpsc::Sender<Command>,
+        events: Events,
+        generation: Arc<AtomicU64>,
+        worker_generation: u64,
+        viewer_plaintext_bound: usize,
+    ) -> Self {
         Self {
             handle: EngineHandle {
                 core: Arc::new(EngineCore {
@@ -640,6 +533,7 @@ impl Engine {
                     events,
                     generation,
                     worker_generation,
+                    viewer_plaintext_bound,
                 }),
             },
             stop: None,
@@ -647,8 +541,8 @@ impl Engine {
         }
     }
 
-    /// Nonblocking bounded channel. A full queue is reported to the caller.
-    pub fn send(&self, command: Command) -> Result<()> {
+    /// Nonblocking bounded channel; a refusal returns the command and a typed reason.
+    pub fn send(&self, command: Command) -> std::result::Result<(), SendRefused> {
         self.handle.send(command)
     }
     pub fn drain_events(&self) -> Vec<Event> {

@@ -6,6 +6,8 @@ mod event_queue_tests;
 mod media_tests;
 #[path = "tests_removals.rs"]
 mod removal_fixtures;
+#[path = "viewer_plaintext_tests.rs"]
+mod viewer_plaintext;
 
 use super::*;
 use ente_core::{
@@ -21,6 +23,78 @@ pub(super) fn test_events() -> Events {
         waker: Arc::new(|| ()),
         drained: Arc::new(Notify::new()),
     }
+}
+
+#[test]
+fn published_wake_keeps_the_armed_timer_wake() {
+    // A superseded timer task can publish after a newer WakeAt queued its own
+    // wake. Per-timer coalescing must retain the live timer's wake; only a
+    // same-timer republish replaces.
+    let events = test_events();
+    let now = tokio::time::Instant::now();
+    events.push(Event::ViewerWake { timer: 10, now });
+    events.push(Event::ViewerWake { timer: 9, now });
+    {
+        let queue = lock(&events.queue);
+        assert_eq!(queue.len(), 2, "newer wake lost: {queue:?}");
+        assert!(queue.iter().any(|e| matches!(e, Event::ViewerWake { timer: 10, .. })));
+    }
+    events.push(Event::ViewerWake { timer: 9, now });
+    assert_eq!(lock(&events.queue).len(), 2, "same-timer wake did not replace");
+}
+
+#[test]
+fn undrained_viewer_wakes_refuse_new_timers() {
+    // Wakes are terminal and never evicted, so arming timers with distinct ids
+    // and never draining would grow the queue without limit. The send gate
+    // stops new arms once 8 wakes are queued; Cancel/Close stay admittable so
+    // timers can always be retired.
+    let events = test_events();
+    let (commands, receiver) = tokio::sync::mpsc::channel(32);
+    let engine = crate::Engine::fixture_with_bound(
+        commands,
+        events.clone(),
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        1,
+        usize::MAX,
+    );
+    let _receiver = receiver;
+    let mut refused_at = None;
+    for id in 0..100u64 {
+        let armed = engine.send(crate::Command::Viewer(crate::viewer::ViewerCommand::WakeAt {
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            timer: id,
+        }));
+        match armed {
+            Ok(()) => events.push(Event::ViewerWake {
+                timer: id,
+                now: tokio::time::Instant::now(),
+            }),
+            Err(error) => {
+                assert!(
+                    error.to_string().contains("drain viewer wakes"),
+                    "unexpected refusal: {error:#}"
+                );
+                refused_at = Some(id);
+                break;
+            }
+        }
+    }
+    assert_eq!(refused_at, Some(8), "wake admission did not trip at 8 queued wakes");
+    assert!(lock(&events.queue).len() <= 8, "wake queue exceeded its bound");
+    // Retirement paths stay open under a full wake queue.
+    assert!(
+        engine
+            .send(crate::Command::Viewer(crate::viewer::ViewerCommand::CancelWake {
+                timer: 0
+            }))
+            .is_ok()
+    );
+    assert!(
+        engine
+            .send(crate::Command::Viewer(crate::viewer::ViewerCommand::Close))
+            .is_ok()
+    );
 }
 
 #[test]
@@ -557,4 +631,45 @@ fn shutdown_does_not_wait_for_pending_removal_notification_to_be_drained() -> Re
     answer.recv_timeout(std::time::Duration::from_secs(10))??;
     worker.join().expect("shutdown fixture worker panicked");
     Ok(())
+}
+
+/// Runs one ignored test as an isolated child process and returns its output.
+///
+/// The child writes into temp files instead of pipes: a child that only emits
+/// diagnostics can never block on a full pipe while the watchdog below waits.
+/// The child must exit successfully AND print libtest's `1 passed` summary, so
+/// a renamed selector that matches zero tests (which exits 0) cannot pass.
+pub(crate) fn isolated_case(name: &str) -> std::process::Output {
+    use std::process::{Command, Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    let out_path = dir.path().join("stdout.log");
+    let err_path = dir.path().join("stderr.log");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--ignored", "--nocapture"])
+        .stdout(Stdio::from(std::fs::File::create(&out_path).unwrap()))
+        .stderr(Stdio::from(std::fs::File::create(&err_path).unwrap()))
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            let _ = child.wait();
+            panic!("isolated case {name} exceeded its watchdog");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let stdout = std::fs::read(&out_path).unwrap();
+    let stderr = std::fs::read(&err_path).unwrap();
+    let summary = String::from_utf8_lossy(&stdout);
+    assert!(
+        status.success() && summary.contains("1 passed"),
+        "isolated case {name} did not run its child to completion: {summary}{}{}",
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr),
+    );
+    std::process::Output { status, stdout, stderr }
 }
