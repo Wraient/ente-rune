@@ -66,6 +66,16 @@ pub enum TileEvent {
         generation: u64,
         requests: Vec<TileToken>,
     },
+    /// An accepted decode job that ended without a `Decoded` answer, carrying its exact
+    /// attempt identity. A matching `Decoding` tile releases its payload and reservation and
+    /// becomes `Deferred` (an uncharged refetch); a stale or superseded token changes no tile.
+    /// The outcome always frees a decode slot, so one held payload may be retried after it.
+    Dropped {
+        id: i64,
+        generation: u64,
+        token: u64,
+        reason: ente_media::DropReason,
+    },
     Retain {
         present: std::collections::HashSet<i64>,
         clear_failed: bool,
