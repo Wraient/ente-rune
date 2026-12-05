@@ -224,11 +224,9 @@ impl EngineBoot {
                     }
                 })
             });
-            let _ = exit
-                .sender
-                .as_ref()
-                .expect("the boot sender is live until the guard drops")
-                .send(result);
+            if let Some(sender) = &exit.sender {
+                let _ = sender.send(result);
+            }
             // `exit` drops here: sender first, then the wake.
         });
         *self = match spawned {
