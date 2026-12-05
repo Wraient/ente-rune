@@ -264,10 +264,9 @@ fn image_click_background_tap_and_pointer_move_have_distinct_behaviour() {
 }
 
 #[test]
-fn over_limit_ready_shows_thumbnail_placeholder() {
-    // Contract (issue #57): the lane delivers fittable pixels; if a Ready
-    // image still exceeds the atlas limit, the view shows the thumbnail
-    // placeholder — never a terminal error, never a blank Ready slide.
+fn over_limit_ready_paints_resampled_instead_of_blank() {
+    // Stopgap for issue #57: an over-limit Ready is resampled to fit, so the
+    // slide paints at capped dims — image shown, never an error.
     let mut rt = scene_rt("viewer-loading", true, space::WINDOW);
     let ViewerState::Open(open) = rt.state.viewer.state() else {
         panic!("viewer closed");
@@ -298,9 +297,9 @@ fn over_limit_ready_shows_thumbnail_placeholder() {
             attempt: decode,
             result: Ok(DecodedImage {
                 rgba: ente_media::Rgba {
-                    width: 8193,
-                    height: 1,
-                    pixels: vec![0xAA; 8193 * 4],
+                    width: 9000,
+                    height: 1000,
+                    pixels: vec![0xAA; 9000 * 1000 * 4],
                 },
                 exif: None,
             }),
@@ -308,19 +307,12 @@ fn over_limit_ready_shows_thumbnail_placeholder() {
     );
     rt.invalidate();
     rt.frame(0.0);
-    assert!(rt.find("viewer-thumb").is_some(), "placeholder shows");
-    assert!(rt.find("viewer-image").is_none(), "over-limit pixels never paint");
+    // 9000x1000 resamples to 8192x910 and paints; nothing is terminal.
+    assert!(rt.find("viewer-image").is_some(), "resampled image paints");
+    assert!(rt.find("viewer-thumb").is_none(), "thumbnail yields to paint");
     assert!(rt.find("viewer-error").is_none(), "never terminal");
     assert!(rt.find("viewer-retry").is_none(), "no retry offered");
-    // Zoom controls would change a ZoomState the screen does not show.
-    assert!(rt.find("viewer-zoom").is_none(), "no dead zoom control");
-    rt.wheel_event(WheelEvent::new(0.0, 200.0).at(585.0, 355.0));
-    rt.frame(0.0);
-    assert_eq!(open_zoom(&rt), ZoomState::Fit, "wheel must not zoom the placeholder");
-    rt.key(KeyEvent::from(Key::Text("z".into())));
-    rt.frame(0.0);
-    assert_eq!(open_zoom(&rt), ZoomState::Fit, "Z must not zoom the placeholder");
-    focus(&rt);
+    assert!(rt.find("viewer-zoom").is_some(), "zoom stays live on paint");
 }
 
 #[test]

@@ -722,6 +722,10 @@ mod budget_tests;
 mod decode_cap_tests;
 
 #[cfg(test)]
+#[path = "render_scale_tests.rs"]
+mod render_scale_tests;
+
+#[cfg(test)]
 #[path = "timeline_tests.rs"]
 mod timeline_tests;
 

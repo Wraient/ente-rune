@@ -95,7 +95,26 @@ pub(crate) fn handle_slot_event(
             // time they arrive — oversize is the decode lane's job, which
             // delivers display-resolution pixels for Fit and higher-res/region
             // pixels for zoom. A placement refusal must route back for a
-            // smaller decode, never terminally fail the slide.
+            // smaller decode, never terminally fail the slide. Until that lane
+            // lands, downscale here so the slide paints instead of blanking.
+            // step_slot already recorded Ready with the decoded dims; the
+            // paint boundary clamps them (and the accounted bytes) to what the
+            // atlas can place.
+            let limit = rune::image::pixels::max_side();
+            let image = if image.width > limit || image.height > limit {
+                downscale_to_limit(image, limit)
+            } else {
+                image
+            };
+            if let Some(slot) = open.slots.iter_mut().find(|s| s.file_id == file_id)
+                && let SlotState::Ready {
+                    width, height, bytes, ..
+                } = &mut slot.state
+            {
+                *width = image.width;
+                *height = image.height;
+                *bytes = image.pixels.len();
+            }
             settle_ready(open, file_id, image, fx);
             reconcile_and_admit(open, now, fx);
             if file_id == open.current_item().id {
@@ -107,6 +126,35 @@ pub(crate) fn handle_slot_event(
             reconcile_and_admit(open, now, fx);
             fx.push(ViewerEffect::Rebuild);
         }
+    }
+}
+
+/// Downscales decoded pixels to fit the atlas side limit, preserving aspect.
+/// Nearest-neighbour stopgap until the decode lane delivers fittable pixels
+/// itself (issue #57); a 9000x1000 still decodes to 8192x910, never blank.
+pub(crate) fn downscale_to_limit(image: ente_media::Rgba, limit: u32) -> ente_media::Rgba {
+    let (w, h) = (image.width, image.height);
+    if w <= limit && h <= limit || w == 0 || h == 0 {
+        return image;
+    }
+    let scale = limit as f32 / w.max(h) as f32;
+    let (nw, nh) = (
+        ((w as f32 * scale).round() as u32).min(limit).max(1),
+        ((h as f32 * scale).round() as u32).min(limit).max(1),
+    );
+    let mut out = vec![0u8; nw as usize * nh as usize * 4];
+    for y in 0..nh {
+        let sy = (y as u64 * h as u64 / nh as u64) as usize;
+        for x in 0..nw {
+            let sx = (x as u64 * w as u64 / nw as u64) as usize;
+            out[(y as usize * nw as usize + x as usize) * 4..][..4]
+                .copy_from_slice(&image.pixels[(sy * w as usize + sx) * 4..][..4]);
+        }
+    }
+    ente_media::Rgba {
+        width: nw,
+        height: nh,
+        pixels: out,
     }
 }
 
