@@ -3,7 +3,6 @@ use ente_sync::Operation;
 use super::*;
 use crate::fixture;
 use crate::tiles::TileState;
-
 fn fixture_model(n: usize) -> Model {
     let calendar = fixture::calendar();
     let items = fixture::library(n, &calendar);
@@ -39,8 +38,8 @@ fn shown(n: usize) -> (Model, Vec<GalleryEffect>) {
     (m, fx)
 }
 
-fn file(id: i64, micros: i64) -> File {
-    File {
+pub(super) fn file(id: i64, micros: i64) -> ente_store::File {
+    ente_store::File {
         id,
         title: format!("{id}.jpg"),
         creation_time: micros,
@@ -51,11 +50,11 @@ fn file(id: i64, micros: i64) -> File {
     }
 }
 
-fn engine_model() -> Model {
+pub(super) fn engine_model() -> Model {
     Model::new(Source::Engine, fixture::calendar(), Vec::new())
 }
 
-fn signed_in() -> GalleryEvent {
+pub(super) fn signed_in() -> GalleryEvent {
     GalleryEvent::Engine(EngineEvent::AuthChanged(AuthState::SignedIn {
         user_id: 1,
         resumed: true,
@@ -145,7 +144,7 @@ fn engine_feed_shows_cache_then_syncs_then_reloads() {
     assert_eq!(m.feed, FeedState::Connecting);
     let fx = step(&mut m, signed_in());
     assert!(matches!(fx[0], GalleryEffect::LoadTimeline { offset: 0 }));
-    let page: Vec<File> = (0..PAGE as i64)
+    let page: Vec<ente_store::File> = (0..PAGE as i64)
         .map(|i| file(5000 - i, 1_700_000_000_000_000 - i * 1_000_000))
         .collect();
     let fx = step(&mut m, GalleryEvent::Engine(EngineEvent::Timeline(page)));

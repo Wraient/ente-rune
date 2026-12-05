@@ -5,6 +5,32 @@ use rusqlite::{Connection, OptionalExtension, Result, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+// Evaluate only affected identities inside the page transaction. A connection-local temp
+// table keeps this one query even past SQLite's bound-parameter limit; the store owns its
+// connection, so no other user races on the table.
+fn visible_ids(db: &Connection, ids: impl IntoIterator<Item = i64>) -> Result<std::collections::HashSet<i64>> {
+    let mut unique = std::collections::BTreeSet::new();
+    unique.extend(ids);
+    if unique.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    db.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS visibility_probe(id INTEGER PRIMARY KEY);
+        DELETE FROM visibility_probe;",
+    )?;
+    {
+        let mut insert = db.prepare("INSERT OR IGNORE INTO visibility_probe(id) VALUES(?)")?;
+        for id in unique {
+            insert.execute([id])?;
+        }
+    }
+    db.prepare(&format!(
+        "SELECT f.id FROM visibility_probe p JOIN files f ON f.id=p.id WHERE {VISIBLE_FILE}"
+    ))?
+    .query_map([], |r| r.get::<_, i64>(0))?
+    .collect()
+}
+
 const MIGRATION_1: &str = include_str!("migration_001.sql");
 const MIGRATION_2: &str = include_str!("migration_002.sql");
 const MIGRATION_3: &str = include_str!("migration_003.sql");
@@ -14,10 +40,15 @@ const MIGRATION_4: &str = include_str!("migration_004.sql");
 /// Fail closed on skipped updates: a file with an undecryptable update, or an album with one,
 /// may have been hidden, archived or deleted by it, so it does not count as visible.
 const VISIBLE_FILE: &str = "f.visibility='visible'
+    AND NOT EXISTS (SELECT 1 FROM trash t WHERE t.file_id=f.id)
     AND NOT EXISTS (SELECT 1 FROM skipped_files s WHERE s.file_id=f.id)
     AND EXISTS (SELECT 1 FROM memberships m JOIN collections c ON c.id=m.collection_id
      WHERE m.file_id=f.id AND c.visibility='visible'
      AND NOT EXISTS (SELECT 1 FROM skipped_collections k WHERE k.id=c.id))";
+
+/// Keep in step with `ente-sync`'s `MAX_REMOVAL_IDS`: one stage that loses more candidate
+/// identities than this is reported as `Overflowed`, not id by id.
+const MAX_REPORTED_REMOVALS: usize = 65_536;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Collection {
@@ -99,13 +130,41 @@ impl Store {
 
     /// `skipped` are ids in this page whose update could not be decrypted; they stay
     /// recorded (and their memberships invisible) until a readable update for them arrives.
+    ///
+    /// A stage that loses more than 65,536 candidate identities cannot be reported id by id;
+    /// enumeration stops at the cap and the whole (unique) candidate set is returned, so the
+    /// caller degrades to `RemovedFiles::Overflowed` and the gallery waits for a reload.
     pub fn apply_collections(
         &mut self,
         changes: &[(i64, Option<Collection>)],
         skipped: &[i64],
         cursor: i64,
-    ) -> Result<()> {
+    ) -> Result<Vec<i64>> {
         let tx = self.0.transaction()?;
+        let mut affected = std::collections::BTreeSet::new();
+        let mut overflowed = false;
+        // A readable visible collection (including a name-only update) cannot remove
+        // eligibility. Only disappearing/hidden/skipped memberships need indexed probes.
+        'collections: for id in changes
+            .iter()
+            .filter(|(_, c)| c.as_ref().is_none_or(|c| c.visibility != "visible"))
+            .map(|(id, _)| id)
+            .chain(skipped)
+        {
+            let mut statement = tx.prepare("SELECT file_id FROM memberships WHERE collection_id=?")?;
+            for file_id in statement.query_map([id], |r| r.get::<_, i64>(0))? {
+                affected.insert(file_id?);
+                if affected.len() > MAX_REPORTED_REMOVALS {
+                    overflowed = true;
+                    break 'collections;
+                }
+            }
+        }
+        let before = if overflowed {
+            std::collections::HashSet::new()
+        } else {
+            visible_ids(&tx, affected.iter().copied())?
+        };
         for id in skipped {
             tx.execute("INSERT OR IGNORE INTO skipped_collections VALUES(?)", [id])?;
         }
@@ -120,7 +179,7 @@ impl Store {
                 )?;
             } else {
                 // Only files that lose this album's membership can become orphans.
-                let affected = tx
+                let orphaned = tx
                     .prepare("SELECT file_id FROM memberships WHERE collection_id=?")?
                     .query_map([id], |r| r.get::<_, i64>(0))?
                     .collect::<Result<Vec<_>>>()?;
@@ -135,13 +194,20 @@ impl Store {
                 tx.execute("DELETE FROM collections WHERE id=?", [id])?;
                 tx.execute("DELETE FROM cursors WHERE scope=?", [format!("files:{id}")])?;
                 tx.execute("DELETE FROM skipped_files WHERE collection_id=?", [id])?;
-                for file_id in affected {
+                for file_id in orphaned {
                     delete_if_orphan(&tx, file_id)?;
                 }
             }
         }
         tx.execute("INSERT OR REPLACE INTO cursors VALUES('collections',?)", [cursor])?;
-        tx.commit()
+        let removed = if overflowed {
+            affected.into_iter().collect()
+        } else {
+            let after = visible_ids(&tx, before.iter().copied())?;
+            before.difference(&after).copied().collect()
+        };
+        tx.commit()?;
+        Ok(removed)
     }
 
     /// `skipped` are file ids in this page whose update could not be decrypted; each file stays
@@ -152,8 +218,9 @@ impl Store {
         changes: &[FileChange],
         skipped: &[i64],
         cursor: i64,
-    ) -> Result<()> {
+    ) -> Result<Vec<i64>> {
         let tx = self.0.transaction()?;
+        let before = visible_ids(&tx, changes.iter().map(|c| c.id).chain(skipped.iter().copied()))?;
         for id in skipped {
             tx.execute(
                 "INSERT OR IGNORE INTO skipped_files VALUES(?,?)",
@@ -189,11 +256,15 @@ impl Store {
             "INSERT OR REPLACE INTO cursors VALUES(?,?)",
             params![format!("files:{collection_id}"), cursor],
         )?;
-        tx.commit()
+        let after = visible_ids(&tx, before.iter().copied())?;
+        let removed = before.difference(&after).copied().collect();
+        tx.commit()?;
+        Ok(removed)
     }
 
-    pub fn apply_trash(&mut self, changes: &[TrashChange], cursor: i64) -> Result<()> {
+    pub fn apply_trash(&mut self, changes: &[TrashChange], cursor: i64) -> Result<Vec<i64>> {
         let tx = self.0.transaction()?;
+        let before = visible_ids(&tx, changes.iter().map(|c| c.id))?;
         for c in changes {
             if c.removed {
                 tx.execute(
@@ -208,7 +279,10 @@ impl Store {
             }
         }
         tx.execute("INSERT OR REPLACE INTO cursors VALUES('trash',?)", [cursor])?;
-        tx.commit()
+        let after = visible_ids(&tx, before.iter().copied())?;
+        let removed = before.difference(&after).copied().collect();
+        tx.commit()?;
+        Ok(removed)
     }
 
     pub fn collections(&self) -> Result<Vec<Collection>> {
@@ -258,6 +332,15 @@ impl Store {
             )
             .optional()
             .map(|r| r.is_some())
+    }
+
+    /// The subset of `ids` the timeline may show now, sorted. One batched probe: a committed
+    /// stage uses it to find ids it reported removed that a later membership made visible again.
+    pub fn visible_among(&self, ids: &[i64]) -> Result<Vec<i64>> {
+        let visible = visible_ids(&self.0, ids.iter().copied())?;
+        let mut visible = visible.into_iter().collect::<Vec<_>>();
+        visible.sort_unstable();
+        Ok(visible)
     }
 
     /// Endpoint and account this replica was synced for; None for a fresh or legacy replica.
@@ -355,23 +438,27 @@ mod tests {
     #[test]
     fn memberships_deletion_ordering_and_logout() -> Result<()> {
         let mut db = Store::memory()?;
-        db.apply_collections(&[album(1), album(2)], &[], 10)?;
-        db.apply_files(1, &[change(11), change(12)], &[], 20)?;
-        db.apply_files(2, &[change(11)], &[], 30)?;
+        assert!(db.apply_collections(&[album(1), album(2)], &[], 10)?.is_empty());
+        assert!(db.apply_files(1, &[change(11), change(12)], &[], 20)?.is_empty());
+        assert!(db.apply_files(2, &[change(11)], &[], 30)?.is_empty());
         assert_eq!(db.timeline(10, 0)?.iter().map(|f| f.id).collect::<Vec<_>>(), [12, 11]);
-        db.apply_collections(&[(1, None)], &[], 40)?;
+        // File 11 is still visible through album 2; only file 12 leaves the timeline.
+        assert_eq!(db.apply_collections(&[(1, None)], &[], 40)?, [12]);
         assert_eq!(db.counts()?.files, 1);
         assert_eq!(db.cursor("files:1")?, 0);
-        db.apply_files(
-            2,
-            &[FileChange {
-                id: 11,
-                file: None,
-                remote_json: "{}".into(),
-            }],
-            &[],
-            50,
-        )?;
+        assert_eq!(
+            db.apply_files(
+                2,
+                &[FileChange {
+                    id: 11,
+                    file: None,
+                    remote_json: "{}".into(),
+                }],
+                &[],
+                50,
+            )?,
+            [11]
+        );
         assert_eq!(db.counts()?.files, 0);
         db.clear()?;
         assert_eq!(db.cursor("collections")?, 0);
@@ -499,12 +586,18 @@ mod tests {
         db.apply_collections(&[album(1)], &[], 1)?;
         let mut hidden = change(2);
         hidden.file.as_mut().unwrap().visibility = "hidden".into();
-        db.apply_files(1, &[change(1), hidden], &[], 2)?;
+        assert!(db.apply_files(1, &[change(1), hidden], &[], 2)?.is_empty());
         assert!(db.is_visible(1)?);
         assert!(!db.is_visible(2)?, "hidden file");
+        // Hiding an already visible file reports it; restoring it reports nothing.
+        let mut hidden_one = change(1);
+        hidden_one.file.as_mut().unwrap().visibility = "hidden".into();
+        assert_eq!(db.apply_files(1, &[hidden_one], &[], 3)?, [1]);
+        assert!(db.apply_files(1, &[change(1)], &[], 4)?.is_empty());
+        assert!(db.is_visible(1)?);
         let mut archived = album(1);
         archived.1.as_mut().unwrap().visibility = "archived".into();
-        db.apply_collections(&[archived], &[], 3)?;
+        assert_eq!(db.apply_collections(&[archived], &[], 5)?, [1]);
         assert!(!db.is_visible(1)?, "file whose only album is archived");
         assert!(db.timeline(10, 0)?.is_empty());
         Ok(())
@@ -531,7 +624,9 @@ mod tests {
             removed: false,
             remote_json: "{}".into(),
         };
-        db.apply_trash(&[t], 3)?;
+        assert_eq!(db.apply_trash(&[t], 3)?, [1]);
+        assert!(!db.is_visible(1)?);
+        assert!(db.timeline(10, 0)?.is_empty());
         assert_eq!(db.counts()?.trash, 1);
         t = TrashChange {
             id: 1,
@@ -539,7 +634,8 @@ mod tests {
             removed: true,
             remote_json: "{}".into(),
         };
-        db.apply_trash(&[t], 4)?;
+        assert!(db.apply_trash(&[t], 4)?.is_empty());
+        assert!(db.is_visible(1)?);
         assert_eq!(db.counts()?.trash, 0);
         assert_eq!(db.cursor("trash")?, 4);
         Ok(())
@@ -551,32 +647,111 @@ mod tests {
         db.apply_files(1, &[change(5), change(6)], &[], 2)?;
         db.apply_files(2, &[change(7)], &[], 2)?;
         // An unreadable update to file 5 may have hidden it: fail closed until it is readable.
-        db.apply_files(1, &[], &[5], 3)?;
+        assert_eq!(db.apply_files(1, &[], &[5], 3)?, [5]);
         assert_eq!(db.cursor("files:1")?, 3);
         assert!(!db.is_visible(5)?);
         assert_eq!(db.timeline(10, 0)?.iter().map(|f| f.id).collect::<Vec<_>>(), [7, 6]);
-        db.apply_files(1, &[change(5)], &[], 4)?;
+        assert!(db.apply_files(1, &[change(5)], &[], 4)?.is_empty());
         assert!(db.is_visible(5)?, "a readable update clears the skip");
         // An unreadable update to album 2 may have archived it: its files are not visible.
-        db.apply_collections(&[], &[2], 5)?;
+        assert_eq!(db.apply_collections(&[], &[2], 5)?, [7]);
         assert!(!db.is_visible(7)?);
-        db.apply_collections(&[album(2)], &[], 6)?;
+        assert!(db.apply_collections(&[album(2)], &[], 6)?.is_empty());
         assert!(db.is_visible(7)?);
         // Deleting the album that recorded a skip keeps the file hidden through its other album.
-        db.apply_files(2, &[change(5)], &[], 8)?;
-        db.apply_files(1, &[], &[5], 9)?;
+        assert!(db.apply_files(2, &[change(5)], &[], 8)?.is_empty());
+        assert_eq!(db.apply_files(1, &[], &[5], 9)?, [5]);
         assert!(!db.is_visible(5)?);
-        db.apply_collections(&[(1, None)], &[], 10)?;
+        assert_eq!(db.apply_collections(&[(1, None)], &[], 10)?, [6]);
         assert!(!db.is_visible(5)?, "skip lost when its album was deleted");
-        db.apply_files(2, &[change(5)], &[], 11)?;
+        assert!(db.apply_files(2, &[change(5)], &[], 11)?.is_empty());
         assert!(db.is_visible(5)?);
         db.apply_collections(&[album(1)], &[], 12)?;
         // A resync (clear) forgets every skip.
-        db.apply_files(1, &[], &[6], 7)?;
+        assert!(db.apply_files(1, &[], &[6], 7)?.is_empty());
         db.clear()?;
         db.apply_collections(&[album(1)], &[], 1)?;
-        db.apply_files(1, &[change(6)], &[], 2)?;
+        assert!(db.apply_files(1, &[change(6)], &[], 2)?.is_empty());
         assert!(db.is_visible(6)?);
+        Ok(())
+    }
+    #[test]
+    fn an_archived_collection_past_the_report_cap_stops_at_the_cap() -> Result<()> {
+        let mut db = Store::memory()?;
+        db.0.execute("INSERT INTO collections VALUES(1,'Album','album','visible','{}')", [])?;
+        db.0.execute_batch(
+            "WITH RECURSIVE ids(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM ids WHERE x<100000)
+            INSERT INTO files(id,title,creation_time,kind,width,height,visibility)
+            SELECT x,'x',x,'image',1,1,'visible' FROM ids;
+            INSERT INTO memberships SELECT id,1,'{}' FROM files;",
+        )?;
+        let mut archived = album(1);
+        archived.1.as_mut().unwrap().visibility = "archived".into();
+        let removed = db.apply_collections(&[archived], &[], 2)?;
+        assert_eq!(removed.len(), MAX_REPORTED_REMOVALS + 1);
+        assert_eq!(db.counts()?.files, 100_000, "the collection update still committed");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod issue16_benchmark {
+    use super::*;
+    #[test]
+    #[ignore = "manual paired eligibility-diff benchmark"]
+    fn collection_delta_cost_in_large_replica() -> Result<()> {
+        let mut db = Store::memory()?;
+        db.0.execute("INSERT INTO collections VALUES(1,'album','album','visible','{}')", [])?;
+        db.0.execute_batch("WITH RECURSIVE ids(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM ids WHERE x<100000) INSERT INTO files(id,title,creation_time,kind,width,height,visibility) SELECT x,'x',x,'image',1,1,'visible' FROM ids; INSERT INTO memberships SELECT id,1,'{}' FROM files;")?;
+        let rename = [(
+            1,
+            Some(Collection {
+                id: 1,
+                name: "renamed".into(),
+                kind: "album".into(),
+                visibility: "visible".into(),
+                remote_json: "{}".into(),
+            }),
+        )];
+        let start = std::time::Instant::now();
+        for cursor in 1..=100 {
+            db.apply_collections(&rename, &[], cursor)?;
+        }
+        eprintln!("100 collection renames / 100000 memberships: {:?}", start.elapsed());
+        let change = FileChange {
+            id: 1,
+            file: Some(File {
+                id: 1,
+                title: "one".into(),
+                creation_time: 1,
+                kind: "image".into(),
+                width: None,
+                height: None,
+                visibility: "hidden".into(),
+            }),
+            remote_json: "{}".into(),
+        };
+        let start = std::time::Instant::now();
+        db.apply_files(1, &[change], &[], 101)?;
+        eprintln!("1 file change / 100000 files: {:?}", start.elapsed());
+        let archived = [(
+            1,
+            Some(Collection {
+                id: 1,
+                name: "renamed".into(),
+                kind: "album".into(),
+                visibility: "archived".into(),
+                remote_json: "{}".into(),
+            }),
+        )];
+        let start = std::time::Instant::now();
+        let removed = db.apply_collections(&archived, &[], 102)?;
+        eprintln!(
+            "archive 100000 memberships: {:?} ({} reported ids)",
+            start.elapsed(),
+            removed.len()
+        );
+        assert!(removed.len() > 65_536, "over-cap stages must let the caller overflow");
         Ok(())
     }
 }

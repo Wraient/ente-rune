@@ -27,10 +27,12 @@ use machine::{FailedPhase, FeedState, GalleryEvent, JumpState, Model, Source, st
 use scrubber::ScrollLive;
 use services::Services;
 
-/// One timeline entry: a file id and the local day it was taken.
+/// One timeline entry: a file id, its timeline sort key and the local day it was taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Item {
     pub id: i64,
+    /// Epoch microseconds; the timeline orders newest first, then id descending.
+    pub creation_time: i64,
     pub day: Date,
 }
 
