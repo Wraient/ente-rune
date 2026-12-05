@@ -121,10 +121,10 @@ fn row_keys_are_unique() {
 }
 
 #[test]
-fn target_px_rounds_up_to_64() {
-    assert_eq!(target_px(199.8, 1.0), 256);
-    assert_eq!(target_px(199.8, 2.0), 448);
+fn target_px_tracks_displayed_pixels_in_16_px_steps() {
+    assert_eq!((target_px(199.8, 1.0), target_px(199.8, 2.0)), (208, 400));
     assert_eq!(target_px(114.25, 1.0), 128);
+    assert_eq!(target_px(180.0, 5.0), 720, "never above the official 720 px source");
 }
 
 #[test]
@@ -605,9 +605,10 @@ fn synced_reload_does_not_request_failed_tile_that_moved_out_of_window_or_churn_
     const DAY: i64 = 86_400 * 1_000_000;
     let mut m = engine_model();
     step(&mut m, signed_in());
-    let initial: Vec<_> = (3i64..=12).rev().map(|id| file(id, id * DAY)).collect();
+    let initial: Vec<_> = (1i64..=25).rev().map(|id| file(id, id * DAY)).collect();
     step(&mut m, GalleryEvent::Engine(EngineEvent::Timeline(initial)));
-    // At width 600, scale 8.0, 10 visible tiles fill 47.3 MiB of the 48 MiB active budget (`ring_cap = 0`).
+    // Width 600 / scale 8 caps the target at 720 px: 10 visible tiles (25..16) leave room for
+    // 14 ring tiles (15..2), and item 1 is already outside the window.
     step(
         &mut m,
         GalleryEvent::Resized {
@@ -616,40 +617,33 @@ fn synced_reload_does_not_request_failed_tile_that_moved_out_of_window_or_churn_
         },
     );
     step(&mut m, GalleryEvent::VisibleRows(0..21));
-    assert_eq!(m.tiles.window.len(), 10);
-    let (tok3, tok4) = (token_of(&m, 3), token_of(&m, 4));
-    step(
-        &mut m,
-        GalleryEvent::Engine(EngineEvent::ThumbnailFailed {
-            id: 3,
-            generation: 0,
-            token: tok3,
-            message: "missing".into(),
-        }),
-    );
-    step(
-        &mut m,
-        GalleryEvent::Engine(EngineEvent::ThumbnailFailed {
-            id: 4,
-            generation: 0,
-            token: tok4,
-            message: "transient".into(),
-        }),
-    );
-    assert_eq!(m.tiles.get(&3).map(|t| t.state.clone()), Some(TileState::Failed));
-    assert_eq!(m.tiles.get(&4).map(|t| t.state.clone()), Some(TileState::Failed));
+    assert_eq!(m.tiles.window.len(), 24);
+    let (tok2, tok3, tok17) = (token_of(&m, 2), token_of(&m, 3), token_of(&m, 17));
+    for (id, token, message) in [(17, tok17, "visible"), (2, tok2, "tail"), (3, tok3, "ring")] {
+        step(
+            &mut m,
+            GalleryEvent::Engine(EngineEvent::ThumbnailFailed {
+                id,
+                generation: 0,
+                token,
+                message: message.into(),
+            }),
+        );
+    }
+    assert_eq!(m.tiles.get(&17).map(|t| t.state.clone()), Some(TileState::Failed));
+    assert_eq!(m.tiles.get(&2).map(|t| t.state.clone()), Some(TileState::Failed));
 
-    // Sync completes and prepends one newer item (13), pushing failed item 3 out of the 10-tile window
-    // while failed item 4 remains visible inside the new window.
+    // The synced prepend (26) shifts the window by one item: failed item 2 leaves it, ring-failed
+    // item 3 stays, and synced clearing re-requests the still-visible failed item 17.
     step(
         &mut m,
         GalleryEvent::Engine(EngineEvent::SyncDone(ente_store::Counts {
             collections: 1,
-            files: 11,
+            files: 26,
             trash: 0,
         })),
     );
-    let updated: Vec<_> = (3i64..=13).rev().map(|id| file(id, id * DAY)).collect();
+    let updated: Vec<_> = (1i64..=26).rev().map(|id| file(id, id * DAY)).collect();
     let fx = step(&mut m, GalleryEvent::Engine(EngineEvent::Timeline(updated)));
 
     let requested: Vec<i64> = fx
@@ -663,8 +657,8 @@ fn synced_reload_does_not_request_failed_tile_that_moved_out_of_window_or_churn_
         .collect();
     assert_eq!(
         requested,
-        vec![13, 4],
-        "only new tile 13 and still-visible failed tile 4 should request, without requesting evicted tile 3 or re-requesting healthy tiles: {fx:?}"
+        vec![26, 17],
+        "only new tile 26 and cleared visible tile 17 should request, without requesting the evicted tail or the ring-failed tile or re-requesting healthy tiles: {fx:?}"
     );
     assert!(
         !fx.iter().any(|e| matches!(
@@ -674,9 +668,10 @@ fn synced_reload_does_not_request_failed_tile_that_moved_out_of_window_or_churn_
         "synced reload that evicts only a non-in-flight Failed tile must not churn generations: {fx:?}"
     );
     assert_eq!(m.tiles.generation(), 0);
-    assert!(m.tiles.get(&3).is_none());
+    assert!(m.tiles.get(&2).is_none());
+    assert_eq!(m.tiles.get(&3).map(|t| t.state.clone()), Some(TileState::Failed));
     assert!(matches!(
-        m.tiles.get(&12).map(|t| t.state.clone()),
+        m.tiles.get(&15).map(|t| t.state.clone()),
         Some(TileState::Requested {
             generation: 0,
             attempt: 0,

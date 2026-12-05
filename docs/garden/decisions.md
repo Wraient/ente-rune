@@ -316,8 +316,14 @@ becomes an uncharged `Deferred`. This is a wording correction, not a behaviour c
 - **Visible thumbnails are always sharp.** The decoded-pixel target (48 MiB active, PLAN D6) bounds
   the prefetch ring, not the visible set: the visible set is bounded by window pixel area and an entry
   cap and may exceed 48 MiB on large, high-density windows. At rest, only visible tiles are held.
-  Not a defect. *(docs/design/thumbnails.md; #4)* Capping the visible set on 5K screens is tracked in
-  #10.
+  Not a defect. *(docs/design/thumbnails.md; #4)*
+- **The active cap scales to the visible set; it never downscales it (#10).** `target_px` is the
+  displayed device edge (rounded up to a 16 px resize step, capped at the official 720 px source);
+  the budget is `max(ACTIVE, visible_bytes)` with the ring taking only the remainder. On a full 5K
+  viewport the visible tiles need 53.7 MiB, so decoding 347 px to fit 48 MiB would be blurrier than
+  Electron's 720 px source and dropping tiles would make them vanish; the 48 MiB constant stays the
+  ring target, and the scaled cap is exactly the on-screen demand. A dense 5K grid at the top of the
+  timeline (91 tiles) fits 48 MiB plus one ring tile. *(docs/design/thumbnails.md; #10)*
 - **Idle is zero frames** and zero periodic work (AGENTS.md "Performance").
 
 ## Known follow-ups (tracked; out of scope for other PRs)

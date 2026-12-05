@@ -582,6 +582,15 @@ async fn viewer_initialization_failure_child() -> Result<()> {
     runner.store = Arc::new(Mutex::new(replica_with_file(33)?));
     runner.resume().await?;
     assert_eq!(runner.auth, AuthState::SignedOut);
+    // The startup drain below only looks for `Timeline`: without this assertion
+    // a resume that stops publishing `AuthChanged(SignedOut)` still passes.
+    assert!(
+        lock(&runner.events.queue)
+            .iter()
+            .any(|e| matches!(e, Event::AuthChanged(AuthState::SignedOut))),
+        "startup did not publish its signed-out event"
+    );
+    lock(&runner.events.queue).clear();
     assert_eq!(lock(&runner.store).counts()?.files, 0);
     assert!(!cached.exists());
     assert!(vault.load()?.is_none());
