@@ -546,7 +546,7 @@ fn shutdown_does_not_wait_for_pending_removal_notification_to_be_drained() -> Re
         .spawn(move || {
             let result = (|| -> Result<()> {
                 let engine = Engine::start(config, Arc::new(|| ()))?;
-                engine.events.push(Event::FilesRemoved {
+                engine.core().events.push(Event::FilesRemoved {
                     generation: 0,
                     files: RemovedFiles::Ids(vec![33]),
                 });
