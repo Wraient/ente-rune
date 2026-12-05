@@ -2,7 +2,16 @@ use super::*;
 use crate::converter::{Architecture, ConverterAvailability, HostEnvironment, OperatingSystem, locate};
 use std::fs;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 use tempfile::tempdir;
+
+// A fork in another test can inherit an open script fd and make the next exec fail with
+// ETXTBSY. Serialize script writes and process spawns across these tests.
+static EXEC_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_exec() -> MutexGuard<'static, ()> {
+    EXEC_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 #[test]
 fn format_list_matches_the_official_conversion_extensions() {
@@ -67,6 +76,7 @@ fn stale_attempt_events_change_nothing() {
 #[cfg(unix)]
 fn make_executable(path: &Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
+    let _guard = lock_exec();
     fs::write(path, body).expect("write fake converter");
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fake converter");
 }
@@ -95,6 +105,7 @@ fn timeout_kills_and_reaps_the_converter() {
     let base = tempdir().expect("tempdir");
     let converter = fake_converter(base.path(), "#!/bin/sh\nexec sleep 5\n").with_timeout(Duration::from_millis(50));
     let started = Instant::now();
+    let _guard = lock_exec();
     let error = converter.convert("heic", b"not a real image").expect_err("timeout");
     assert!(matches!(error, ConvertError::Timeout { .. }), "{error:?}");
     assert!(started.elapsed() < Duration::from_secs(2));
@@ -107,6 +118,7 @@ fn cancellation_kills_and_reaps_the_converter() {
     let converter = fake_converter(base.path(), "#!/bin/sh\nexec sleep 5\n");
     let cancel = ConvertCancel::new();
     cancel.cancel();
+    let _guard = lock_exec();
     let error = converter
         .convert_with(&cancel, "tiff", b"not a real image")
         .expect_err("cancelled");
@@ -118,6 +130,7 @@ fn cancellation_kills_and_reaps_the_converter() {
 fn nonzero_exit_is_typed() {
     let base = tempdir().expect("tempdir");
     let converter = fake_converter(base.path(), "#!/bin/sh\nexit 7\n");
+    let _guard = lock_exec();
     let error = converter.convert("tiff", b"input").expect_err("exit");
     assert!(
         matches!(error, ConvertError::NonZeroExit { code: Some(7) }),
@@ -151,6 +164,7 @@ fn output_is_private_inside_the_scratch_session() {
         marker.display()
     );
     let converter = fake_converter(base.path(), &body);
+    let _guard = lock_exec();
     let bytes = converter.convert("jp2", b"input").expect("conversion");
     assert_eq!(bytes, b"x");
     assert_eq!(fs::read_to_string(marker).expect("mode"), "600\n");
@@ -183,6 +197,7 @@ fn real_vips_path() -> Option<PathBuf> {
 
 #[cfg(target_os = "linux")]
 fn run_vips(vips: &Path, args: &[&str]) {
+    let _guard = lock_exec();
     let output = std::process::Command::new(vips)
         .args(args)
         .output()
@@ -246,6 +261,7 @@ fn real_vips_converts_tiff_and_heic_to_jpeg() {
     fixtures.extend(heic.map(|path| ("heic", path)));
     for (extension, path) in fixtures {
         let input = fs::read(path).expect("read fixture");
+        let _guard = lock_exec();
         let jpeg = converter.convert(extension, &input).expect("convert");
         assert!(
             jpeg.starts_with(&[0xff, 0xd8, 0xff]),
