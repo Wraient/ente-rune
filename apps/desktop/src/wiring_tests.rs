@@ -10,6 +10,7 @@ use ente_core::b64;
 use ente_feature_auth::{AuthErrorKind, AuthState, ResendPhase};
 use ente_sync::{Engine, Event as EngineEvent, Operation};
 use rune::{Env, Runtime};
+use std::sync::Mutex;
 
 const EMAIL: &str = "fixture@example.com";
 const CODE: &str = "123456";
@@ -28,17 +29,18 @@ fn config(dir: &std::path::Path, endpoint: impl Into<String>) -> Config {
 /// A keyring that always fails like a headless machine, so the engine takes its durable
 /// plaintext test fallback. The real OS keyring is never touched.
 struct NoKeyring;
-struct BrokenCredential;
-
-static KEYRING_DELETES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct BrokenCredential {
+    user: String,
+}
+static DELETED_KEYRING_USERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn no_keyring() -> keyring::Error {
     keyring::Error::PlatformFailure("test: no OS keyring".into())
 }
 
 impl keyring::credential::CredentialBuilderApi for NoKeyring {
-    fn build(&self, _target: Option<&str>, _service: &str, _user: &str) -> keyring::Result<Box<keyring::Credential>> {
-        Ok(Box::new(BrokenCredential))
+    fn build(&self, _target: Option<&str>, _service: &str, user: &str) -> keyring::Result<Box<keyring::Credential>> {
+        Ok(Box::new(BrokenCredential { user: user.to_string() }))
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -58,7 +60,10 @@ impl keyring::credential::CredentialApi for BrokenCredential {
     fn delete_credential(&self) -> keyring::Result<()> {
         // This profile never saved a keyring credential, so a delete finds nothing. A
         // delete failure would make every logout retry fail at credential cleanup.
-        KEYRING_DELETES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        DELETED_KEYRING_USERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(self.user.clone());
         Err(keyring::Error::NoEntry)
     }
 
@@ -652,9 +657,18 @@ fn logout_from_the_rail_clears_the_session_and_returns_to_login() {
         !names.iter().any(|name| name.starts_with("signed-out-")),
         "the logout fence or its staging file survived: {names:?}"
     );
+    let identity = format!(
+        "{}:{}",
+        probe.endpoint,
+        probe.data_dir.canonicalize().unwrap().display()
+    );
     assert!(
-        KEYRING_DELETES.load(std::sync::atomic::Ordering::Relaxed) > 0,
-        "logout did not ask the keyring to clear the io.ente.rune session"
+        DELETED_KEYRING_USERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|user| user == &identity),
+        "logout did not clear this profile's io.ente.rune credential"
     );
     let cache: Vec<String> = std::fs::read_dir(&probe.cache_dir)
         .unwrap()
