@@ -287,6 +287,9 @@ impl ImageConverter {
     /// Convert `input` with the official extension. The returned JPEG owns the scratch
     /// session; charge its `len()` against your memory budget before reading it. The caller
     /// owns cancellation: cancel on supersede, viewer close or engine shutdown (#31).
+    ///
+    /// The scratch is plaintext 0600 inside a 0700 directory and is swept at startup. Do not
+    /// pass private media until the #62 encrypted/non-persistent backing lands.
     pub fn convert_with(
         &self,
         cancel: &ConvertCancel,

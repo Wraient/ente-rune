@@ -148,34 +148,40 @@ fn timeout_kills_and_reaps_the_converter() {
 }
 
 #[cfg(target_os = "linux")]
-fn process_alive(pid: &str) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|stat| stat.split_whitespace().nth(2).map(|state| state != "Z"))
-        .unwrap_or(false)
+fn process_alive(pid: &str) -> std::io::Result<bool> {
+    let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(stat.split_whitespace().nth(2).is_some_and(|state| state != "Z"))
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn timeout_kills_the_helpers_process_group() {
+fn cancel_kills_the_helpers_process_group() {
     let base = tempdir().expect("tempdir");
-    let marker = base.path().join("grandchild.pid");
+    let fifo = base.path().join("pid.fifo");
+    let fifo_status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(fifo_status.success());
     let body = format!(
         "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nexec sleep 30\n",
-        marker.display()
+        fifo.display()
     );
-    let converter = fake_converter(base.path(), &body).with_timeout(Duration::from_millis(500));
-    let _guard = lock_exec();
-    let error = converter.convert("tiff", b"input").expect_err("timeout");
-    assert!(matches!(error, ConvertError::Timeout { .. }), "{error:?}");
-    let pid = fs::read_to_string(marker).expect("grandchild pid");
-    for _ in 0..50 {
-        if !process_alive(pid.trim()) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("grandchild survived the group kill");
+    let converter = fake_converter(base.path(), &body);
+    let cancel = ConvertCancel::new();
+    let worker_cancel = cancel.clone();
+    let worker = std::thread::spawn(move || converter.convert_with(&worker_cancel, "tiff", b"input"));
+    // The helper blocks writing the FIFO until this read, so readiness needs no timer.
+    let pid = fs::read_to_string(&fifo).expect("grandchild pid");
+    cancel.cancel();
+    let error = worker.join().expect("conversion thread").expect_err("cancelled");
+    assert!(matches!(error, ConvertError::Cancelled), "{error:?}");
+    let alive = process_alive(pid.trim()).expect("inspect grandchild");
+    assert!(!alive, "grandchild survived the group kill");
 }
 
 #[cfg(unix)]
