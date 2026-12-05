@@ -34,7 +34,13 @@ impl Harness {
     fn with_encoded_budget(tiles: i64, max_queued_bytes: Option<usize>) -> Self {
         let calendar = fixture::calendar();
         let day = calendar.today();
-        let items = (1..=tiles).map(|id| Item { id, day }).collect();
+        let items = (1..=tiles)
+            .map(|id| Item {
+                id,
+                creation_time: id,
+                day,
+            })
+            .collect();
         let model = Model::new(Source::Engine, calendar, items);
         let mut services = Services::new();
         // One queued decode is the whole saturated pool: every other submit is `Full`.
