@@ -20,11 +20,12 @@
 use rune::{Key, KeyEvent, TextEdit};
 
 use crate::machine::{
-    AuthEffect, AuthEvent, AuthState, EmailField, EmailValidity, FormSnapshot, IdleResend, ResendPhase,
+    AuthEffect, AuthEvent, AuthState, EmailField, EmailValidity, FlowPurpose, FormSnapshot, IdleResend, ResendPhase,
 };
 use crate::password::{
     PasswordShown, PasswordShownEvent, PasswordValidity, PasswordValidityEvent, step_password_validity, step_shown,
 };
+use crate::request::AuthRequest;
 use crate::secret::Secret;
 
 /// OTP length (`VerifyEmailForm.tsx:17`, `/^\d{6}$/`).
@@ -122,6 +123,8 @@ pub struct LoginView {
     shown: PasswordShown,
     password_hint: PasswordValidity,
     server_error: ServerError,
+    /// Shell-bound effects queued by the last dispatch; the app drains them each frame.
+    requests: Vec<AuthRequest>,
 }
 
 impl LoginView {
@@ -139,7 +142,21 @@ impl LoginView {
             // reason: a view built directly over `Failed` (scene fixture, test)
             // must show its message; `dispatch` re-arms on every later arrival.
             server_error: ServerError::Fresh,
+            requests: Vec::new(),
         }
+    }
+
+    /// Shell-bound requests queued since the last call, in effect order.
+    pub fn take_requests(&mut self) -> Vec<AuthRequest> {
+        std::mem::take(&mut self.requests)
+    }
+
+    /// Queue one shell effect while its secret buffer is still populated. This is a
+    /// one-transition outbox, not a backlog: `step` emits at most one `Send*` per event and
+    /// the shell drains it every poll; the assertion makes a broken transition loud.
+    pub fn queue_request(&mut self, request: AuthRequest) {
+        debug_assert!(self.requests.len() < 4, "auth outbox exceeded its per-transition bound");
+        self.requests.push(request);
     }
 
     /// An email screen with `text` already typed (scene fixture).
@@ -153,6 +170,36 @@ impl LoginView {
     #[must_use]
     pub fn auth(&self) -> &AuthState {
         &self.auth
+    }
+
+    /// Email and flow purpose of the form an engine answer belongs to. Used by the app's
+    /// answer mapping: a `Challenge` carries no email, so the shell rebuilds the
+    /// `EngineAuthState` from the form that is waiting for it.
+    #[must_use]
+    pub fn pending_context(&self) -> Option<(&str, FlowPurpose)> {
+        let snapshot = match &self.auth {
+            AuthState::Busy { return_to, .. } | AuthState::Failed { return_to, .. } => return_to.as_ref(),
+            AuthState::EmailCode {
+                email,
+                purpose,
+                resend: ResendPhase::Sending { .. },
+                ..
+            } => return Some((email.as_str(), *purpose)),
+            AuthState::Email(field) => return Some((field.text.as_str(), FlowPurpose::Login)),
+            AuthState::Password { email } => return Some((email.as_str(), FlowPurpose::Login)),
+            AuthState::SecondFactor(opts) => return Some((opts.email.as_str(), opts.purpose)),
+            AuthState::PasskeyWaiting { prior, .. } => return Some((prior.email.as_str(), prior.purpose)),
+            AuthState::EmailCode { .. }
+            | AuthState::Recovery { .. }
+            | AuthState::RecoveryHelp { .. }
+            | AuthState::Booting
+            | AuthState::SignedIn(_)
+            | AuthState::SigningOutConfirm(_)
+            | AuthState::SigningOutInProgress
+            | AuthState::SignOutFailed
+            | AuthState::BootFailed { .. } => return None,
+        };
+        Some((snapshot.email(), snapshot.purpose()))
     }
 
     #[must_use]
@@ -245,7 +292,9 @@ impl LoginView {
             } => Vec::new(),
             AuthState::EmailCode { .. } => vec![self.submit_code()],
             AuthState::Password { .. } => vec![self.submit_password()],
-            AuthState::Failed { error, return_to } if error.retryable() => {
+            AuthState::Failed { error, return_to }
+                if error.retryable() || error.kind() == crate::error::AuthErrorKind::Unsupported =>
+            {
                 let mut events = vec![AuthEvent::Retry];
                 match return_to.as_ref() {
                     FormSnapshot::Email(_) => {
@@ -263,6 +312,8 @@ impl LoginView {
                 events
             }
             AuthState::Failed { .. } => vec![AuthEvent::Restart],
+            // The dead worker cannot retry; the only action re-launches the engine.
+            AuthState::BootFailed { .. } => vec![AuthEvent::Restart],
             AuthState::Booting
             | AuthState::SecondFactor(_)
             | AuthState::PasskeyWaiting { .. }
@@ -272,8 +323,7 @@ impl LoginView {
             | AuthState::SignedIn(_)
             | AuthState::SigningOutConfirm(_)
             | AuthState::SigningOutInProgress
-            | AuthState::SignOutFailed
-            | AuthState::BootFailed { .. } => Vec::new(),
+            | AuthState::SignOutFailed => Vec::new(),
         };
         if events.iter().any(|event| matches!(event, AuthEvent::SubmitCode { .. })) {
             self.note_submit();
@@ -456,6 +506,25 @@ impl LoginView {
             _ => {}
         }
         (events, focus)
+    }
+
+    /// Move the typed password out for its `AuthCommand` and wipe the editor. Rune's
+    /// `TextEdit` owns the allocation until this call; `replace_text` drops its edit history
+    /// (wiping those copies) and resets the caret, while the moved buffer zeroizes with the
+    /// command. `ClearSecrets` then sees an already-empty editor.
+    #[must_use]
+    pub fn take_password(&mut self) -> zeroize::Zeroizing<String> {
+        let text = std::mem::take(&mut self.password.text);
+        self.password.replace_text(String::new());
+        self.shown = PasswordShown::Hidden;
+        self.password.set_revealed(false);
+        zeroize::Zeroizing::new(text)
+    }
+
+    /// Move the OTP digits out for their `AuthCommand`, leaving the zeroizing buffer empty.
+    #[must_use]
+    pub fn take_code(&mut self) -> zeroize::Zeroizing<String> {
+        self.code.take()
     }
 
     /// Empty all secret buffers. The shell runs this for `ClearSecrets` after any

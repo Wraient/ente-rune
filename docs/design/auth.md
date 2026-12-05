@@ -1,7 +1,8 @@
 # S3 auth flow design: login / sign-out UI
 
-Status: machine, first-factor screens and login wiring implemented; second-factor,
-passkey, recovery and sign-out screens pending. Owner: `features/ente-feature-auth`.
+Status: machine, first-factor screens and interactive login wiring implemented (slice B1);
+second-factor, passkey, recovery, sign-out and logout wiring pending. Owner:
+`features/ente-feature-auth`.
 Reference rev: ente `82415ed` (`82415edd33928745d9b0ac1b2eccbe6755d7ee7d`,
 matching `vendor/ente/VENDOR.md`), verified directly against the official
 `web/`, `desktop/`, and `rust/` sources.
@@ -196,11 +197,12 @@ with validation, `EmailCode` 3s resend phase, `RecoveryHelp` ("No recovery key?"
 dialog), `SigningOutConfirm` / `SigningOutInProgress` / `SignOutFailed`, and monotonic
 `Attempt` correlation (review-checklist 8).
 
-### 2.2 App boot/resume wiring (slice A)
+### 2.2 App wiring (slice 1: login end to end)
 
-Landed in `apps/desktop`; interactive login effects and answers are slice B.
+Landed in `apps/desktop` with small `ente-sync` and feature additions; recovery, 2FA
+recovery, passkey UI and tagged logout remain later slices.
 
-- **Boot (`apps/desktop/src/boot.rs`).** `BootState::{Starting, Launching,
+- **Boot (`apps/desktop/src/boot.rs`).** `BootState::{Starting, FirstFrame, Launching,
   Resuming(Engine), Ready(Engine), Failed(Engine), Unavailable, Fixture}` and a total
   `step(&mut BootState, BootEvent) -> Vec<BootEffect>`. `Starting` waits for Rune's
   presented-frame read (`Tx::read_presented("auth-splash")`), not a poll count: Rune can
@@ -209,11 +211,12 @@ Landed in `apps/desktop`; interactive login effects and answers are slice B.
   hidden, `desktop/src/main.ts:178-186` @82415edd). The launch itself runs on a named
   worker (`EngineConfig::resolve` + `Engine::start`), never in `init`, `setup` or a
   view/input/frame callback. A failed start is terminal in the auth machine
-  (`BootFailed`) and renders a real error screen; a second instance keeps the distinct
-  `AlreadyRunning` copy (the official desktop focuses the first instance instead,
-  `desktop/src/main.ts:42-46,62-66`). `RestartEngine` joins the dead handle before a
-  replacement takes the profile lock. `SignedOut`/`SignedIn` are not duplicated: the auth
-  machine owns them and `State::root()` derives gallery-vs-auth from `AuthState::SignedIn`.
+  (`BootFailed`) and renders a real error screen with **Try again** (`RestartEngine`); a
+  second instance keeps the distinct `AlreadyRunning` copy (the official desktop focuses
+  the first instance instead, `desktop/src/main.ts:42-46,62-66`). `RestartEngine` joins
+  the dead handle before a replacement takes the profile lock. `SignedOut`/`SignedIn` are
+  not duplicated: the auth machine owns them and `State::root()` derives gallery-vs-auth
+  from `AuthState::SignedIn`.
 - **One engine, split handle (`crates/ente-sync`).** `Engine` owns the worker; the
   cloneable `EngineHandle` exposes `send`, `drain_events` and `worker_generation`. The
   shell owns the engine and links its handle into the gallery once, so auth and media
@@ -223,15 +226,39 @@ Landed in `apps/desktop`; interactive login effects and answers are slice B.
   feature's untagged `EngineAuthChanged`; `SessionStorage` follows (PR #27). A resume error
   only logs and lands on a clean login (official `web/packages/base/session-storage.ts:84-88`
   shows no failure UI either), and a dead worker into `BootFailed`.
-- **Interactive login is slice B.** Until it lands, every `AuthEffect::Send*` is answered
-  immediately as the terminal, non-retryable `AuthErrorKind::Unsupported`, so a
-  fresh-login submit leaves `Busy`/resend `Sending` visibly instead of waiting for a
-  producer that does not exist. No auth command is sent in this slice; `RestartEngine` is
-  the only app-bound request. Slice B adds the zeroizing command outbox, attempt-tagged
-  `Command::Auth`/`AuthResult` mapping, the resend timer and the real login e2e.
-- **Screens.** `BootFailed` renders `Ente couldn't start` with the fixed error copy, never
-  the later-PR placeholder; the **Try again** restart action arrives with slice B.
-  Recovery/2FA/passkey placeholders keep a **Go back** action.
+- **Effects (`features/ente-feature-auth/src/effects.rs`, `request.rs`).** Input
+  callbacks never touch the engine. `run_effects` moves each consumed secret out of its
+  zeroizing buffer (password from the secure `TextEdit`, OTP from `Secret`) into the
+  zeroizing `AuthCommand`, then queues an `AuthRequest`; the following `ClearSecrets`
+  wipes the now-empty buffer. The app drains the queue each poll and sends
+  `Command::Auth` with `AuthTicket { generation: engine.worker_generation(), attempt }`
+  and an absolute 45-second deadline (the passkey poll uses its own 45-second constant),
+  `RetireAuth`, or the legacy untagged `Command::Logout`. A refused enqueue is answered
+  as the attempt's terminal retryable error.
+- **Answers (`features/ente-feature-auth/src/link.rs`).** `AuthResult { ticket, outcome }`
+  maps to the feature's attempt-carrying events; a `Challenge` rebuilds its email/purpose
+  from the waiting form. Typed `Failed { kind }` outcomes keep the upstream
+  error classification (the message is logged only); `Unsupported` is the terminal,
+  non-retryable `AuthErrorKind::Unsupported`; `Refused` settles the attempt (`Superseded`
+  is restart-only `SessionExpired`). Untagged `AuthChanged`/`SessionStorage` map to the
+  existing lifecycle events; `Event::Error { operation: Engine }` is `EngineFatal` (plus
+  `BootEvent::WorkerLost`). One pump feeds the same event to the gallery, which ignores
+  auth answers.
+- **Timer and idle.** The 3-second resend cooldown is one one-shot wake correlated by
+  its arming attempt; it disarms on every exit. After sign-in and a quiet sync the app
+  requests no frames; the only remaining wake is the calendar's next local midnight.
+- **Out of scope here (reachable but unsupported).** Passkey polling/retirement, deep
+  links, account/2FA recovery and sign-out are not implemented as engine sends in slice
+  B1. Passkey/recovery screens are placeholders with no control that emits their effects,
+  so those effects are explicit no-ops in `effects.rs` — except the password screen's
+  **Forgot password**, which is reachable: it emits `RecoverAccount`, `effects.rs` queues
+  `AuthRequest::Unsupported { attempt }`, and the shell answers that attempt with the
+  terminal `Unsupported` error instead of leaving the form `Busy`. Tagged
+  `PollPasskey`/`PasskeyDeepLink` already execute the vendored `LoginFlow` poll in the
+  worker, but B1's UI cannot reach them; tagged recovery commands and tagged logout still
+  answer `Unsupported`. Logout (`SendLogout` and the boot fence's `SignOutFailed` screen)
+  is the follow-up slice B2; tagged logout and tombstone-side reporting remain under #28,
+  and the shell sign-out trigger/dialog under #11.
 
 ## 3. UI state machine (normative)
 
@@ -843,11 +870,13 @@ split, so `ente-feature-gallery` keeps compiling.
 3. **PR-3: Views + scenes + wiring (`features/ente-feature-auth`, `crates/ente-ui`, `apps/desktop`)**:
    - §4 screens, light+dark tokens, `Zeroizing` form buffers + `ClearSecrets` plumbing,
      3s resend timer + `OpenBrowser` runner, sign-out confirm + progress + failed dialogs.
-   - **Slice A status (this PR):** boot after a presented frame, engine handle/lifetime,
-     stored-session resume to the gallery, `BootFailed`/placeholder screens, and terminal
-     `Unsupported` for any fresh-login submit. Interactive login (effects, answers, resend
-     timer, end-to-end email → code → password) is slice B on the same branch after this
-     merges.
+   - **Slice B1 status (this PR):** email → code → password → gallery is wired through the
+     real app runtime and engine (§2.2); boot/resume, tagged effects and answers, the
+     resend timer, terminal `Unsupported`, and `BootFailed` with **Try again** are covered
+     by loopback-mock end-to-end tests and `auth-boot-failed`/`auth-unsupported` scenes.
+     Second-factor/passkey/recovery screens, sign-out dialogs and logout wiring (including
+     the boot fence's `SignOutFailed` screen) remain placeholders; slice B2 follows after
+     B1 merges (size budget). Tagged logout/tombstone work stays under #28.
    - Verify: every §4 `--scene` snapped light+dark, eyeballed against `01-login-password*.webp`;
      `scripts/guardrails.sh`; real-account resume check (`<= 1` password login).
 4. **PR-4 (only if PR-3 overflows): Passkey deep-link return**:

@@ -1,21 +1,52 @@
 //! Vendored login protocol, executed on an owned snapshot of the surviving challenge.
 use crate::{
-    AuthCommand, AuthOutcome,
+    AuthCommand, AuthFailureKind, AuthOutcome,
     auth::AuthState,
     auth_execution::{Answer, FlowState},
 };
-use anyhow::{Result, anyhow};
 use ente_accounts::{
-    AccountsClient, AuthenticatedAccount,
+    AccountsClient, AuthenticatedAccount, Error as AccountsError,
     login::{LoginFlow, LoginStep},
 };
+
+pub(crate) type Result<T> = std::result::Result<T, AuthFailureKind>;
+
+impl From<AccountsError> for AuthFailureKind {
+    fn from(error: AccountsError) -> Self {
+        match &error {
+            AccountsError::IncorrectPassword => Self::IncorrectPassword,
+            AccountsError::IncorrectEmailVerificationCode => Self::IncorrectEmailCode,
+            AccountsError::EmailVerificationCodeExpired => Self::EmailCodeExpired,
+            AccountsError::EmailVerificationRateLimited => Self::EmailRateLimited,
+            AccountsError::IncorrectTotp => Self::IncorrectTotp,
+            AccountsError::TotpRateLimited => Self::TotpRateLimited,
+            AccountsError::SrpSessionExpired
+            | AccountsError::SecondFactorSessionExpired
+            | AccountsError::SessionInvalid => Self::SessionExpired,
+            AccountsError::NotRegistered => Self::NotRegistered,
+            AccountsError::SignupIncomplete => Self::SignupIncomplete,
+            AccountsError::Http(ente_core::http::Error::Network(_)) => Self::Network,
+            _ => Self::Other,
+        }
+    }
+}
 
 pub(crate) enum Output {
     Answer(Answer),
     Commit(Box<AuthenticatedAccount>),
 }
 
-pub(crate) async fn execute(client: &AccountsClient, session: FlowState, command: AuthCommand) -> Result<Output> {
+pub(crate) async fn execute(
+    client: &AccountsClient,
+    session: FlowState,
+    command: AuthCommand,
+) -> anyhow::Result<Output> {
+    execute_typed(client, session, command)
+        .await
+        .map_err(anyhow::Error::new)
+}
+
+async fn execute_typed(client: &AccountsClient, session: FlowState, command: AuthCommand) -> Result<Output> {
     let mut flow = match session {
         FlowState::Empty => None,
         FlowState::Ready(f) => Some(f),
@@ -28,13 +59,13 @@ pub(crate) async fn execute(client: &AccountsClient, session: FlowState, command
         }
         AuthCommand::Password(password) => Some(
             flow.as_mut()
-                .ok_or_else(|| anyhow!("login required"))?
+                .ok_or(AuthFailureKind::Other)?
                 .submit_password(client, &password)
                 .await?,
         ),
         AuthCommand::Code(code) => Some(
             flow.as_mut()
-                .ok_or_else(|| anyhow!("login required"))?
+                .ok_or(AuthFailureKind::Other)?
                 .submit_code(client, &code)
                 .await?,
         ),
@@ -42,15 +73,12 @@ pub(crate) async fn execute(client: &AccountsClient, session: FlowState, command
             // Official web/packages/accounts/components/LoginComponents.tsx:119-134
             // (82415edd): manual check queries the active challenge; URL payloads are untrusted.
             flow.as_mut()
-                .ok_or_else(|| anyhow!("login required"))?
+                .ok_or(AuthFailureKind::Other)?
                 .poll_passkey(client)
                 .await?
         }
         AuthCommand::Resend => {
-            flow.as_ref()
-                .ok_or_else(|| anyhow!("login required"))?
-                .resend_code(client)
-                .await?;
+            flow.as_ref().ok_or(AuthFailureKind::Other)?.resend_code(client).await?;
             return Ok(Output::Answer(Answer::Resent));
         }
         AuthCommand::StartAccountRecovery
@@ -60,7 +88,7 @@ pub(crate) async fn execute(client: &AccountsClient, session: FlowState, command
             return Ok(Output::Answer(Answer::Outcome(AuthOutcome::Unsupported)));
         }
     };
-    let flow = flow.ok_or_else(|| anyhow!("login required"))?;
+    let flow = flow.ok_or(AuthFailureKind::Other)?;
     let state = match result {
         None => return Ok(Output::Answer(Answer::Pending(flow))),
         Some(LoginStep::Complete(account)) => return Ok(Output::Commit(account)),

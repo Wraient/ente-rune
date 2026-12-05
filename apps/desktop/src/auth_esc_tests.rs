@@ -11,6 +11,13 @@
 use super::*;
 use rune::Env;
 
+fn fixture_passkey(url: &str) -> ente_sync::auth::PasskeyUrl {
+    match ente_sync::auth::PasskeyUrl::parse(url.into()) {
+        Some(url) => url,
+        None => panic!("fixture passkey url"),
+    }
+}
+
 fn headless_auth_rt() -> rune::Runtime<State> {
     ente_ui::fonts::register();
     let env = Env {
@@ -37,7 +44,7 @@ fn passkey_prior() -> ente_feature_auth::SecondFactorOptions {
         email: "user@example.com".into(),
         purpose: FlowPurpose::Login,
         factors: SecondFactorMethods::Both {
-            passkey_url: "https://accounts.ente.io/passkeys/verify?s=x".into(),
+            passkey_url: fixture_passkey("https://accounts.ente.io/passkeys/verify?s=x"),
         },
     }
 }

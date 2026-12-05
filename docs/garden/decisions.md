@@ -73,6 +73,80 @@ failure is recoverable, never a content diagnosis; crypto-inclusive latency rema
   and does not change legacy logout.
 
 
+## Login wiring slice B1 (S3, part of #28)
+
+- **Interactive login is wired end to end.** `features/ente-feature-auth/src/effects.rs`
+  moves each consumed secret out of its zeroizing buffer into the engine `AuthCommand` at
+  queue time; the app drains `request.rs` on each poll and sends a tagged `Command::Auth`
+  with the worker generation and an absolute 45 s deadline. `link.rs` maps tagged
+  `AuthResult`/`AuthChanged`/`SessionStorage`/`Error` answers back onto the machine,
+  rebuilding a `Challenge`'s email/purpose from the waiting form. The 3 s resend cooldown
+  is one one-shot shell wake correlated by its arming attempt.
+- **A refused request is a terminal answer.** A full command queue or a stale/busy
+  admission settles the attempt as `EngineError` (`Transient`/`SessionExpired`), never by
+  leaving `Busy` or resend `Sending` pending. Typed backend failures keep their class;
+  `TotpRateLimited` is restart-only, and dead-worker/panic failures stay `Other` →
+  retryable `Transient`.
+- **Session-save failures are `SaveFailed`.** `Fence::commit` reports a failed save after
+  valid credentials as `AuthFailureKind::SaveFailed`, which the feature maps to its
+  non-retryable `SaveFailed` copy. Users are not invited to retry a password the server
+  already accepted; the tagged outcome settles the attempt only.
+- **The auth outbox is transition-bounded, not backlog-bounded.** A CodeRabbit minor asked
+  for an entry/byte cap on `LoginView::requests`. It is a one-transition outbox: `step`
+  emits at most one `Send*` per event, the primary chain adds at most `Retry` + one submit,
+  and the shell drains it in a loop on every poll and after every answer. A hard cap would
+  have to drop a command whose attempt is owed a terminal answer, which is the stuck-Busy
+  bug this slice fixes. The bound is structural: only `run_effects` can enqueue, and it
+  drains in the same poll; a refused-enqueue path would need a second terminal-answer
+  channel for an attempt that is already owed one. `queue_request` carries a debug assertion
+  and `a_primary_chain_never_emits_more_than_one_submit` pins the transition bound; no cap
+  added. Release builds rely on the structural invariant, not a runtime `assert!`.
+- **Fixture-mode submits also settle.** Scene/headless apps have no engine, so a submit in
+  that mode receives one terminal `Transient` refusal; the affected screen tests assert
+  `Failed` instead of a forever-`Busy`.
+- **Secrets move at queue time.** The view owns the buffers; `run_effects` moves a password
+  out of the secure `TextEdit` or a code out of `Secret` into the zeroizing `AuthCommand`,
+  then `ClearSecrets` wipes the empty buffer. No secret enters `AuthEvent`, `AuthState`,
+  `AuthEffect` or Debug output.
+- **Passkey targets stay in `PasskeyUrl` end to end.** A CodeRabbit major on the wiring
+  review showed that converting the engine's `PasskeyUrl` to `String` put a live challenge
+  URL into `SecondFactorMethods`/`SecondFactorOptions`/`AuthEffect::OpenBrowser`, whose
+  derived Debug printed it and whose `String` did not zeroize. The feature carries
+  `ente_sync::auth::PasskeyUrl` in those types, and that wrapper implements a redacting
+  Debug over its zeroizing buffer.
+- **Backend error text never leaves the backend.** `AuthOutcome::Failed` carries only the
+  fixed `AuthFailureKind`; `auth_backend::Failure` keeps no raw `to_string()` (reqwest
+  errors include the request URL/email, serde errors echo input). Logs use the kind only.
+- **Forgot password is reachable but unsupported.** The password screen emits
+  `RecoverAccount`; `effects.rs` queues `AuthRequest::Unsupported { attempt }`, and the
+  shell answers the attempt with the terminal `Unsupported` error. The `Busy` transition
+  keeps the originating form, so the user lands back on the password screen (email kept,
+  password cleared) with the fixed message, not an empty email screen. Recovery itself is
+  a tracked ledger gap, not claimed.
+- **The wiring mock's sync 404 is not a parity claim.** End-to-end tests serve only the
+  accounts routes; the first sync fails visibly. Sync itself is covered by its own
+  fixtures, and the orchestrator's real-account smoke run is the live check.
+- **A boot fence failure is slice B2.** Startup resume maps a pending `Logout` fence that
+  still cannot clean up to `AuthChanged(SignOutFailed)`. This slice keeps the later-PR
+  placeholder because logout is unwired; B2 (after B1 merges) renders the dedicated
+  failure screen, wires `SendLogout` so **Try again** retries the legacy untagged
+  `Command::Logout`, and adds the non-cancelable progress screen plus the boot-fence e2e.
+  Deferred for the hard 1,000-line PR budget, not for design reasons.
+- **Tagged logout and tombstone-side reporting remain #28.** Slice B1 sends no logout
+  command: `SendLogout` is an explicit no-op until B2 wires the legacy untagged
+  `Command::Logout`. The shell sign-out trigger and confirmation dialog remain issue #11.
+
+## Slice B is split by capability for the hard size gate (2026-12-05)
+
+The full interactive-login+logout checkpoint measures 1,364 counted non-test lines against
+the 1,000 budget (`BASE=d9bb3a9 scripts/guardrails.sh`). It splits cleanly on the user
+capability: B1 (this PR) wires email → code → password → signed in, the resend timer, typed
+failures, the effect outbox and the `BootFailed` restart. B2 (follow-up, branch
+`wip/slice-b-full` locally) adds logout: `SendLogout`/`Command::Logout`, the boot fence's
+real `SignOutFailed` screen and retry, the non-cancelable progress screen, passkey/recovery
+command queueing and their scenes/parity rows. B2 is not stacked on B1; it starts from the
+B1 merge base after this PR lands. No `size-exception` label is used.
+
 ## Loop v2: bounded review rounds, hard PR size gate, WIP limit (2026-12-05)
 
 Owner-approved review-loop changes:
