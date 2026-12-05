@@ -147,6 +147,7 @@ fn oversize_output_is_typed_and_bounded() {
         "#!/bin/sh\ndd if=/dev/zero of=\"$3\" bs=1024 count=4 2>/dev/null\n",
     )
     .with_output_limit(1024);
+    let _guard = lock_exec();
     let error = converter.convert("psd", b"input").expect_err("oversize");
     assert!(
         matches!(error, ConvertError::OversizeOutput { limit: 1024 }),
@@ -230,10 +231,12 @@ fn real_vips_converts_tiff_and_heic_to_jpeg() {
     run_vips(&vips, &["black", base_str, "32", "32"]);
     run_vips(&vips, &["copy", base_str, tiff_str]);
     run_vips(&vips, &["copy", base_str, png_str]);
-    let heic = match std::process::Command::new("heif-enc")
-        .args(["-o", heic.to_str().expect("heic path"), png_str])
-        .status()
-    {
+    let heic = match {
+        let _guard = lock_exec();
+        std::process::Command::new("heif-enc")
+            .args(["-o", heic.to_str().expect("heic path"), png_str])
+            .status()
+    } {
         Ok(status) if status.success() => Some(heic),
         _ => {
             eprintln!("skipping HEIC fixture: heif-enc with HEVC support is absent");
