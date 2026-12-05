@@ -400,13 +400,34 @@ runs first. Degrading viewer work while serving everything else needs the sweep
 moved after resume and split per file class, which changes logout and
 multi-profile guarantees; that is new scope, not a review-round fix.
 
-Size budget 2050 vs 1000 (round 6 final; +1814/−236 counted lines): a
-fetch | decode+wake seam exists (about 900 / 400 lines), declined at round 5
-for review cost, the code being reviewed and stable. The round-6 reservation
-adds about 100 counted lines without a new capability seam. The main merges
-moved `impl Events` into `events.rs` to keep `lib.rs` under the 800-line file
-cap; the size metric counts both sides of a move. `guardrails.sh` passes with a
-warning; the number is also stated in the PR body.
+Size budget 2050 vs 1000 (round 6 final; +1814/−236 counted lines; the
+`size-exception` label is set on #46). This diff cannot split at a capability
+boundary as it stands:
+- Fetch, decode handoff, deadline delivery and retirement are states of one
+  `viewer_execution::Fence`/`ExecutionState` machine. `ViewerAnswer::Fetched`
+  carries the `FetchedFile` lease that the same runner's decode job consumes and
+  retains through decode exit; splitting fetch from decode would ship an
+  unconsumed lease/cleanup half, or need a duplicate fence and a fake decode
+  source that bypasses the real path.
+- The plaintext lifetime fixes are the same coupling: admission's reservation
+  becomes the live lease at fetch install, and decode keeps that lease through
+  worker exit while the bound counts it. Cutting the PR between fetch and decode
+  would break the invariant those tests pin.
+- `ViewerCommand`, `Event::Viewer/ViewerProgress/ViewerWake` and `Engine::send`
+  admission are one public API revision. A split needs two incompatible command
+  and event revisions and two rounds of the feature-adapter migration.
+- The integration tests are shared by construction: the loopback test drives
+  fetch → stream decrypt → lease → native decode, and the retention/bound tests
+  span fetch admission and decode exit. Splitting them duplicates the harness or
+  replaces real paths with mocks.
+- The `fetch | decode+wake` seam declined in round 5 was an internal code split,
+  not a capability split: cutting there still duplicates the shared fence, event
+  coalescing and lease registry, then rewrites them in the follow-up.
+- About 358 of the 2050 counted lines are the mechanical `impl Events` →
+  `events.rs` move that #51 forced to keep `lib.rs` under the 800-line file cap;
+  the size metric counts both sides of a move. The feature delta before that
+  merge was 1692.
+`guardrails.sh` passes with a warning; the number is also stated in the PR body.
 
 One-worker fetch-limit doc (local minor): already at
 `viewer-runner.md:137-143` ("One runner-owned fetch permit ... cannot grow
