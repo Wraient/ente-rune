@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod image_protocol;
 pub mod keymap;
 pub mod machine;
 pub mod open;

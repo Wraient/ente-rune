@@ -5,6 +5,46 @@ evidence on a PR; don't re-raise it as a finding. To challenge one, show new evi
 finding that repeats an entry here is answered with a link to it. Authors add an entry whenever they
 rebut a finding with evidence, so the next push doesn't get the same finding again.
 
+## Parity or better in every user-visible domain (2026-12-05)
+
+Source: owner directive, “we need to support all media that is supported in electron version.
+if anything we can do better than electron in any domain not worse.” Resource savings must never
+cost supported media or features. An intentional difference requires evidence that it is no worse
+for the user; otherwise it is a parity gap tracked as work. A smaller implementation slice is
+allowed, but does not settle a missing feature as an acceptable difference.
+
+The previous full-cap refusal, narrower prefetch and “no user-visible loss” resend rationale are
+withdrawn. [Viewer design](../design/viewer.md) specifies the replacement; the
+[ledger audit](../parity/ledger.md#difference-audit-2026-12-05) records every former `Differs` row.
+Auth deadlines are also gaps until slow-success reconciliation is demonstrated (#61). Existing
+S3 scope deferrals below remain work, not exceptions to this rule; in particular mutual exclusion
+must preserve the user's submit intent (#59).
+
+## Baseline image converters: owner sign-off (2026-12-05)
+
+Wraient approved bundling **libvips 8.18.7 as a helper subprocess on Linux and Windows**, and
+using built-in **sips on macOS**, for HEIC/RAW/TIFF/PSD/JP2, matching Electron's converter choice
+(`desktop/src/main/services/image.ts:33-61`, `desktop/scripts/vips.js:6`, official rev
+`82415edd33928745d9b0ac1b2eccbe6755d7ee7d`). Native Rust decoders may replace individual formats
+later where they are better. Packaging, loader coverage, thumbnail/region memory bounds and
+crash-safe encrypted scratch remain implementation acceptance work under #62; approval to bundle
+does not claim stock converter RSS or plaintext temp paths already satisfy that contract.
+
+## Bounded JPEG and seekable encrypted source (2026-12-05)
+
+The 600 MP [spike](../research/jpeg-fit-spike.md) invalidated visible-block-only progressive
+replay: refinement scans need prior nonzero history. Select a headless lockstep multi-scan
+row decoder with checkpoints every eight MCU rows; keep zune 0.5.15 for admitted ordinary
+outputs. Drop the rc4 upgrade and coefficient-paging fallback. Background index construction
+and region tiles share the serial admitted codec lane. DRI, arithmetic coding, CMYK and
+orientation remain tracked acceptance work, not implied coverage.
+
+Owner/orchestrator accepted the authenticated session-key-encrypted **encoded-source spool**
+for random access (2026-12-05). Originals and spool stay ciphertext at rest; keys remain in
+zeroizing memory and stale files are swept on startup. Sequential original authentication must
+finish before random decode. This is encoded-byte storage, not coefficient paging. Storage
+failure is recoverable, never a content diagnosis; crypto-inclusive latency remains unmeasured.
+
 ## Boot/resume wiring (S3 slice A, part of #28)
 
 - **A presented frame, not a poll, launches the engine.** A Sol review caught that
@@ -295,16 +335,16 @@ A finding about an unchanged instance of one of these gets a reply linking the i
 an unrelated PR. A change that makes one worse (e.g. raises the visible-set bytes behind #10) or adds
 new code relying on it **is** a finding.
 
-## Intentional differences from the official app
+## Tracked deferrals (not exceptions)
 
-Recorded with evidence in [docs/parity/ledger.md](../parity/ledger.md). Current auth-flow ones
+Recorded with evidence in [docs/parity/ledger.md](../parity/ledger.md). Current auth-flow deferrals
 (docs/design/auth.md §8):
 
 - No sign-up in S3: link out to the web app.
 - No custom-server field in S3 (the official app hides it behind a developer dialog); deferred to the
   settings slice.
 - Resend code and code submission are mutually exclusive (the official app allows Verify during a
-  resend); simpler machine, no user-visible loss.
+  resend); backend serialization only; lost submit/navigation intent is a parity gap (#59).
 - Post-recovery key re-encryption deferred.
 
 ## Review scope
@@ -376,8 +416,7 @@ The light-theme auth link `#08c225` on white measures ~2.4:1, under WCAG 1.4.3.
 It matches the official `--auth-ui-link` token
 (`web/packages/accounts/components/auth/styles.ts:34`, `PhotosAuthShell.tsx:18`)
 exactly, so this client keeps it for parity: the brand-green link is an upstream
-design choice, not a behavior bug, and the parity rules only diverge for plain
-bugs. Revisit if upstream changes the token.
+design choice, not a behavior bug, and this match is not an exception to the parity-or-better rule. Revisit if upstream changes the token.
 
 ## Shutdown retires the reply consumer, not the durable session (#32)
 

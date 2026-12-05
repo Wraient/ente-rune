@@ -278,3 +278,39 @@ line in the same PR that fixes it: the list only grows from real escapes.
 72. **Pin shared lifecycle ownership through constructors.** A per-runner override
     does not prove process-wide reuse. Replace an engine with a wedged shared lane,
     preserve its file lease through startup sweep, and test unavailable initialization.
+
+73. **Decoder choices use current upstream evidence.** Compare the locked backend with current
+    upstream before proposing missing APIs. Does the selected row/region path actually scale, and
+    does progressive coefficient storage stay within the claimed bound? *(viewer design review)*
+74. **Viewport bounds include transitions.** Count panned edge tiles, old/new zoom levels and
+    shrinking-window retained leases. Name the owner of uploaded GPU leases and the CPU drop point;
+    reservation identities alone do not own textures. *(viewer design review)*
+75. **Audit the difference inside Matches.** A matching label cannot hide a suppressed zoom preset,
+    lost submit/correction intent or incomplete platform handoff. Track any worse behavior as a gap
+    unless representative evidence establishes no worse. *(viewer parity audit)*
+
+76. **Ignored acceptance stubs still compile and lint.** Check the workspace lint policy before
+    choosing a stub body; `#[ignore]` does not exempt `todo!` or `expect` from `-D warnings`.
+    Keep explicit slice reasons, and use no lint suppression to hide unfinished behavior. *(#68 CI)*
+
+77. **New intent and resource recovery are distinct.** Replan changed viewport/region extents while
+    retaining backend history; sufficient visible coverage stays mounted. Test floor/refinement,
+    stale replies including plan/view ownership, device-loss lease identities and attempt exhaustion.
+    A content diagnosis exhausts converters before terminal failure. *(#68 round 2)*
+78. **Resize admission counts the retiring preview.** Four new Fits plus one retained old Fit is
+    five. Gate the fourth on actual retirement or reserve five; state bytes/pixel and HDR separately.
+    Progressive region decoding must preserve refinement history, not merely crop output. *(#68 review)*
+
+79. **Executable designs reach success.** Drive the new machine from its initial state through
+    real success to its presented state. Assert old/new lease ownership and density; a live upload
+    cannot be handled by stale-payload disposal. *(#68 Opus verification)*
+80. **Floor recovery changes the plan.** A newer capacity epoch must replan the requested extent,
+    not reserve the exhausted one-pixel plan. Bound refusal probes and mutation-check release
+    identity guards. Keep extent/epoch facts in one owner. *(#68 Opus verification)*
+
+81. **Refinement survives result handoff.** Carry the operation's capacity epoch through upload;
+    a newer epoch must refine a provisional preview. Serialize broker answers with current-capacity
+    snapshots, including uploads, so an early notification cannot be lost. *(#68 final verification)*
+82. **Device loss invalidates every retained owner.** Test all working, retiring, recoverable and
+    diagnosed states, not only Visible. Pin checkpoint generation guards and upload-stage error
+    classification with mutations. *(#68 final verification)*
