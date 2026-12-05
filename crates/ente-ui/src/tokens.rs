@@ -19,6 +19,18 @@ fn srgb(rgb: u32) -> Color {
     }
 }
 
+/// Viewer islands keep the dark colour scheme in either appearance (official rev
+/// 82415ed, web/packages/gallery/styles/photoswipe.css:803-828).
+pub fn viewer_palette() -> Palette {
+    Palette {
+        bg: srgb(0x000000),
+        text_muted: srgb(0xb8b8b8),
+        accent: srgb(0x08c225),
+        divider: srgb(0x3e3e3e),
+        ..Palette::dark()
+    }
+}
+
 /// The window widths the shell changes at: MUI `sm` (600) and `md` (900).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Width {

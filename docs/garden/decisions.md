@@ -758,7 +758,6 @@ after 48.3 ms and 65,537 ids (enumeration stops at the cap, probes skipped, call
 `Overflowed`). Same ignored `issue16_benchmark` fixture, one run each, not an I/O or UI
 latency benchmark. The remaining 48 ms is dominated by enumerating 65,537 rows and the
 transaction itself, still on the engine runtime and still bounded by the notification cap.
-
 - Benchmark scope-stop failure remains terminal (#53 local review, 2026-12-04).
   Do not retry probes, samples or manager stop requests automatically: the
   comparison brief requires fail-closed operation with no retries.
@@ -767,6 +766,61 @@ transaction itself, still on the engine runtime and still bounded by the notific
   fixture proves rejection and helper retirement, not descendant containment.
   An unacknowledged stop requires operator investigation of the logged unit;
   neither a failed row nor helper termination proves the scope is gone.
+
+## Viewer zoom remains owned by the viewer machine (S4 PR-3a)
+
+Pinned Rune `45e2375` supplies `ImageZoom`/`ZoomPan` widgets, but they own and mutate
+independent zoom state (`crates/rune-kit/src/image_zoom/mod.rs:135-141`,
+`crates/rune-kit/src/zoom_pan/canvas.rs:148-160`). Binding them would bypass
+`ViewerState::step` and its padding, zoom limits and navigation reset. The viewer
+therefore uses Rune's existing `El::on_drag`, `on_wheel`, `on_magnify`, press and
+key primitives, emitting viewer events. Rune still owns pointer capture, click
+slop, cancellation and focus. A small explicit pointer machine only translates
+cumulative gesture positions into incremental pan events; it never owns zoom.
+
+## Viewer PR-3a leftovers answered without code change (CodeRabbit round 2)
+
+Round 2 (after the I/? and touch-cancel fixes) returned four minors, gate
+`major` passed with 0 blocking. Each is answered here with evidence so the next
+push does not get the same finding again.
+
+- **Tab does not reveal hidden controls (rebutted).** Tab is outside the S4 key
+  subset (`docs/design/viewer.md` "Keys": Esc, arrows, WASD/Up/Down, Z, H, I,
+  F, ? — no Tab), and H is the documented keyboard reveal path. Which element
+  takes Tab focus when the chrome is absent is focus-traversal parity that
+  belongs to PR-3b's overlay-focus work, not this slice. No change made.
+- **A tap reveal clears the fullscreen H lock (deliberate difference).**
+  Correction to the earlier rebuttal: the official tap path only toggles the
+  `pswp--ui-visible` class (PhotoSwipe `tap-handler.js:110-117`) and keeps the
+  `areFullscreenUIControlsHiddenByShortcut` H lock; only H
+  (`photoswipe-core.ts:1647-1658`, `:1784`) touches the flag and the auto-hide
+  timer. Ours deliberately differs: `TapBackground` toggles visibility *and*
+  (re)arms the standard three-second auto-hide (`docs/design/viewer.md`), so a
+  tap always reaches the same transient-visible state instead of a second,
+  sticky visible-but-locked state. Rationale: one tap semantic for all
+  modalities (touch users get a transient reveal they can re-trigger; no
+  hidden sixth control state), at the cost that an H-locked session resumes
+  auto-hiding after any tap. Recorded in the ledger; revisit if upstream
+  evidence shows taps must preserve the lock.
+- **Both taps of a double-tap toggle controls (deferred).** The end state is
+  correct — controls end visible and the image ends zoomed — pinned by
+  `touch_double_tap_zooms_and_cancelled_drag_never_clicks` plus the new
+  `mouse_double_click_toggles_twice_without_a_third_retoggle`. Suppressing the
+  intermediate toggle would need a tap-delay timer (a new async gesture path
+  holding the first tap past the double-tap window): follow-up scope, not PR-3a.
+- **A stationary touch tap leaves auto-hidden fullscreen controls hidden
+  (CONFIRMED, deferred).** Headless probe (touch Started/Ended on
+  `viewer-auto-hidden`): ends `FullscreenAutoHidden` instead of revealing —
+  Rune's touch-down synthetic move dispatches `PointerMoved` (reveal), then
+  the release tap toggles back to hidden. The machine is correct (`Tap` on
+  `AutoHidden` → `Visible`, pinned by
+  `background_tap_never_creates_the_fullscreen_visibility_lock`); the
+  composition breaks because the view cannot tell a touch-down move from a
+  mouse hover — `Tx::touch_tap` is press-scoped, `PointerEvent` carries only
+  `pressing`, touch sets no button state — so filtering the down-move needs
+  Rune touch modality on move events or implicit view-side touch tracking
+  (forbidden by the explicit-state-machine rule). Needs Rune support; listed
+  in the PR body.
 
 ## Comparison idle interval ends at the launch deadline (#53)
 
@@ -778,6 +832,56 @@ we reject baselines later than deadline minus one second and idle intervals belo
 one second, and report CPU duration and observation completion separately.
 The near-deadline and distinct-observation fixtures pin rejection/reporting.
 No sample retries are added, and runtime results remain unmeasured.
+
+## Viewer review deferral: thumbnail restore on window entry (S4 PR-3a round 3)
+
+A local CodeRabbit review noted that `trim_thumbs_to_window` discards an
+out-of-window slide's thumbnail at open, and navigation to that slide before
+its full image is ready shows no placeholder until a timeline sync resupplies
+thumbs. Restoring it on entry would need a gallery/engine fetch-by-id effect —
+a new async path owned by PR-2's gallery wiring, not this slice (the design
+deliberately keeps thumbnails flowing in through timeline updates, which is
+also what trims them back into the window). Deferred to the gallery wiring
+follow-up; the placeholder path itself stays covered by the grid-thumb scenes.
+
+## Viewer fullscreen is wired to the window (S4 PR-3a merge round)
+
+CodeRabbit Major r4810264487: the toolbar Fullscreen button and the F key
+showed fullscreen chrome while the window stayed windowed. The first fix
+gated the control on a false premise ("no window-fullscreen request at this
+rev") — Rune rev `45e2375` does expose one: `Tx::set_full_screen` /
+`Tx::toggle_full_screen` (`crates/rune/src/el/tx/window.rs`), OS-confirmed
+via `Cx::is_full_screen` (`runtime/cx.rs:456`; `Runtime::set_full_screen`
+for headless). The gate is reverted; the control is wired instead:
+`ViewerView::input` forwards the machine's `SetFullscreen` to the window,
+and a `WindowFullscreenSync` machine (`Unseen`/`Assumed`/`Synced`, total
+`step_sync`, no wildcards) folds every OS report into polled reconciliation
+at the head of `input`/layout. Opus's review asked for an explicit machine
+rather than the two-`Cell` encoding; the `Requested` example variant was
+deliberately omitted — a denied request has no verdict signal at this rev,
+so suppressing the follow-up while "in flight" would leave refused chrome
+stale indefinitely, and the level-triggered poll converges both confirmation
+and refusal (same-turn flicker is bounded by the frame rate and self-corrects).
+`Assumed` holds fixture chrome without a window: unconfirmed reports never
+dislodge it, so interactive fixture tests stay stable. `app_poll`/desktop
+`view` cannot host the converge point (no `Cx`/no `&mut`+`tx` there), so
+`input`/layout own it; the idle test still passes (no transitions, no
+Rebuild churn). `key` reconciles before reading the chrome, so Esc after an
+unconfirmed request (or a lapsed OS exit) closes instead of re-requesting
+fullscreen. Esc in fullscreen exits first per
+`FileViewer.tsx:1219-1225` (second Esc closes). Pinned by
+`step_sync` unit tests (every state × event pair),
+`zoom_button_visible`/`dims_over_limit` unit tests (M11),
+`fullscreen_request` unit tests, plus desktop
+`fullscreen_button_and_key_request_the_window`,
+`os_confirmed_fullscreen_updates_the_chrome`,
+`os_initiated_exit_is_reflected`, `opening_into_fullscreen_converges`,
+`refused_fullscreen_request_reverts`, `escape_exits_fullscreen_before_closing`
+and `escape_after_unconfirmed_fullscreen_closes`.
+The one-line `tx.set_full_screen`
+forward is headless-unobservable (headless drops window requests by design)
+and stands review-verified against Rune's documented example. Toolbar
+baselines regenerated for the restored button.
 
 ## 2026-12-05 — A dropped upload cannot certify a retained preview (#87)
 

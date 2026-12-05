@@ -36,7 +36,31 @@ pub(crate) fn handle_slot_event(
     let Some(pos) = open.slots.iter().position(|s| s.file_id == file_id) else {
         return;
     };
-    let outcome = step_slot(&mut open.slots[pos], now, &mut open.next_attempt, event);
+    // Paint-boundary resample (issue #57 stopgap): an over-limit decode never
+    // enters step — the slot stays Decoding under its live attempt and the
+    // host runs the downscale on a blocking worker, answering through the
+    // normal Decoded path with fittable pixels. A stale answer (retired
+    // attempt, replaced slot) falls through to step's silence below. The
+    // limit read is one atomic load; the pixels never move on this thread.
+    let limit = rune::image::pixels::max_side();
+    let outcome = match event {
+        SlotEvent::Decoded {
+            attempt,
+            result: Ok(image),
+        } if (image.rgba.width > limit || image.rgba.height > limit)
+            && well_formed(&image.rgba)
+            && matches!(&open.slots[pos].state, SlotState::Decoding { attempt: live, .. } if live == &attempt) =>
+        {
+            fx.push(ViewerEffect::Resample {
+                file_id,
+                attempt,
+                decoded: image,
+                max_side: limit,
+            });
+            SlotStep::NoChange
+        }
+        event => step_slot(&mut open.slots[pos], now, &mut open.next_attempt, event),
+    };
     match outcome {
         SlotStep::NoChange => {}
         SlotStep::Rebuild => {
@@ -103,6 +127,64 @@ pub(crate) fn handle_slot_event(
             fx.push(ViewerEffect::Rebuild);
         }
     }
+}
+
+/// Shape check for the resample guard: only well-formed buffers reach the
+/// host downscale.
+fn well_formed(rgba: &ente_media::Rgba) -> bool {
+    let expected = (rgba.width as usize)
+        .saturating_mul(rgba.height as usize)
+        .saturating_mul(4);
+    rgba.width != 0 && rgba.height != 0 && rgba.pixels.len() == expected
+}
+
+/// Downscales decoded pixels to fit the texture side limit, preserving
+/// aspect (the box filter stopgap; see the module docs). Indexes `pixels`
+/// directly, so callers must pass a buffer matching its dims: the resample
+/// guard admits only well-formed input and malformed results fall through to
+/// `step_slot`, which fails them permanently — never Resample.
+pub(crate) fn downscale_to_limit(mut image: ente_media::Rgba, limit: u32) -> ente_media::Rgba {
+    let (w, h) = (image.width, image.height);
+    if w <= limit && h <= limit || w == 0 || h == 0 {
+        return image;
+    }
+    let scale = limit as f32 / w.max(h) as f32;
+    let (nw, nh) = (
+        ((w as f32 * scale).round() as u32).min(limit).max(1),
+        ((h as f32 * scale).round() as u32).min(limit).max(1),
+    );
+    for y in 0..nh {
+        let y0 = (y as u64 * h as u64 / nh as u64) as usize;
+        let y1 = ((y as u64 + 1) * h as u64 / nh as u64) as usize;
+        for x in 0..nw {
+            let x0 = (x as u64 * w as u64 / nw as u64) as usize;
+            let x1 = ((x as u64 + 1) * w as u64 / nw as u64) as usize;
+            let mut sum = [0u64; 4];
+            let mut n = 0u64;
+            for sy in y0..y1.max(y0 + 1) {
+                for sx in x0..x1.max(x0 + 1) {
+                    let pixel = &image.pixels[(sy * w as usize + sx) * 4..][..4];
+                    for (acc, byte) in sum.iter_mut().zip(pixel.iter()) {
+                        *acc += u64::from(*byte);
+                    }
+                    n += 1;
+                }
+            }
+            let mut pixel = [0u8; 4];
+            for (slot, total) in pixel.iter_mut().zip(sum.iter()) {
+                *slot = (total / n.max(1)) as u8;
+            }
+            image.pixels[(y as usize * nw as usize + x as usize) * 4..][..4].copy_from_slice(&pixel);
+        }
+    }
+    image.pixels.truncate(nw as usize * nh as usize * 4);
+    // Shrink to the recorded length: truncate keeps the original allocation,
+    // so the budget would undercount the held bytes (decoder convention at
+    // full_decode.rs: `into_boxed_slice().into_vec()`).
+    image.pixels = image.pixels.into_boxed_slice().into_vec();
+    image.width = nw;
+    image.height = nh;
+    image
 }
 
 /// Places a freshly decoded image: while over budget, evicts non-current slots

@@ -112,6 +112,32 @@ feature/UI wiring remains separate.
 This is the existing transport/deadline contract. Its plaintext staging and fixed input caps
 remain legacy gaps; apply the migration below when wiring the replacement reader.
 
+PR-2: services run effects (engine fetch, full-size decode, pixel hand-off,
+timers, fullscreen) and route engine/decoder answers back as events. Decode runs
+off the thumbnail pool — that pool's 64 MiB result budget fits thumbnails, not
+full pixels — in a dedicated full-image lane honoring `DecodeFull.max_bytes` and
+dropping generations older than `DecodeGeneration`. Decode permit: PR-2 runs at
+most one decode at a time and holds that permit until the running task exits and
+drops its buffer or hands it off. A queued decode from an older generation that
+has not started is discarded without allocating; a running decode from an older
+generation runs to exit and its result is dropped before hand-off (the machine
+ignores the stale attempt and releases nothing). So even when a fetch completes
+while a cancelled decode still exits, allocations never overlap: at most one decode operation
+with its reserved output/codec pixel planes beside the serial fetch. The permit stays with a decoded
+result through the hand-off queue until the UI transfers it into the accounted
+cache or drops it: a newer decode waits for the permit even when its own fetch
+already finished, so a select landing mid-decode waits for hand-off, then
+decodes at the full cap. PR-3: Rune view
+(open/zoomed/info/shortcuts/failed scenes), gestures/keys as events, headless
+`--scene viewer-*` snapshots. Gesture binding: `TapImage` and `ZoomBy` focal
+points are logical points measured from the viewport centre (`(0, 0)` zooms
+about the centre); PR-3 converts window coordinates before emitting them.
+Single-tap visibility uses `TapBackground` (PR-3a): official single tap toggles
+controls without H's persistent lock, while `ToggleControls` locks hidden and
+`TapImage` zooms. Mouse:
+a click on a zoomable still zooms, else nothing (upstream `imageClickAction`
+default `zoom-or-close`, close disabled by ente at `photoswipe-core.ts:149`); a
+background click toggles visibility lock-free (`bgClickAction` at `:151`).
 ### Runner spool migration
 
 The landed #46 runner is a **legacy implementation**, not the encrypted-spool design above.
@@ -220,6 +246,67 @@ rejecting media. No full coefficient file or paging fallback is needed. Until a 
 first zoom may wait for index construction (5.5–6.9 s for the complete measured pass); the
 155–315 ms figures are indexed tile service, not a guaranteed first-zoom latency.
 
+Lane tests gate inside worker admission, completion and running decode, prove
+drop-before-release and every close boundary, exercise 1,000 refused replacements,
+and decode JPEG files with all eight EXIF orientations. Real WebP fixtures check
+conservative admission thresholds and the reservation at pixel admission; over-cap attempts
+must reach no pixel allocation. The public preflight test observes zero codec reads,
+and the growing-input gate checks the codec stage after format detection. They do not claim engine deadline,
+network, UI or real-service validation.
+
+### Slide view and scenes (S4 PR-3a)
+
+`view::ViewerView` renders the current slot and owns only handles acquired through
+`PaintFull`. Each dispatch removes handles not backed by a Ready slot; closing or
+replacing drops all of them. Retired handles are emptied before dropping, so a
+clone in Rune's previous element tree cannot retain CPU bytes until the next commit.
+While the full image is absent, the grid thumbnail stays visible, laid out at the
+full-image dims when its aspect ratio matches within 0.1 (blur-up, mirroring
+`data-source-core.ts` `thumbnailDimensions`), else at its own dims. Root layout measurements arrive as `Resized` events;
+click, wheel and pinch focal points are converted from that untransformed root
+into viewport-centred logical points. Rune owns focus and pointer capture. The
+view's explicit pointer machine translates drag positions into incremental pan.
+
+`TapBackground` now implements lock-free visibility toggling: WindowedVisible ↔
+WindowedHidden; FullscreenVisible → FullscreenAutoHidden; either fullscreen-hidden
+state → FullscreenVisible with a fresh three-second deadline. Closed ignores it;
+both overlays ignore it. Unlike H, it never creates FullscreenLockedHidden.
+PointerMoved can consequently reveal tap-hidden fullscreen controls.
+
+The app exposes fixture-only `viewer-*` scenes, without connecting the gallery or
+engine. Fetch, decode, timer and fullscreen effects are not executed by these
+scenes; every fixture completion carries the issued attempt. There are no new
+asynchronous operations or terminal-answer paths in this slice. WakeAt/Wake stays
+the sole auto-hide path. I/? retain their existing machine mappings; Info and
+Shortcuts UI and overlay focus wait for PR-3b. No editable fields are introduced.
+
+Snapshot coverage merges presentations that are visually identical: Backoff and
+Preparing (including BudgetSkipped); decrypting fetch and Decoding; auto-hidden and locked-hidden
+fullscreen controls; video, live-photo and unknown-kind unsupported messages.
+Reduced-cap failures share the retryable presentation. Tests retain separate
+machine/input probes where the behaviours differ.
+I/? keep their machine mappings but the view holds them inactive until PR-3b
+renders the panels, so they can never open an invisible overlay that swallows keys.
+F and the toolbar Fullscreen button are exposed with a real host path:
+`input` forwards the machine's `SetFullscreen` to the window via
+`tx.set_full_screen`, and a `WindowFullscreenSync` machine
+(`Unseen`/`Assumed`/`Synced`, total `step_sync`) folds the OS-confirmed
+state (`Cx::is_full_screen`) into polled reconciliation at the head of
+`input`/layout, so the chrome converges with the window — including
+open-into-fullscreen and refused requests. Fixture fullscreen scenes declare
+`Assumed` (no window behind them). The rest of the
+PR-2 effect routing (fetch/decode/timer/fullscreen follow-ups) stays deferred.
+
+Ready pixels fit the texture limit by contract; oversize is the decode lane's
+job (display-resolution decode for Fit, higher-res/region decode for zoom —
+see issue #57; the `image_protocol` module is the replacement lane and is
+still unwired). Until that lane lands, an over-limit decode emits a Resample
+effect instead of painting: the slot stays Decoding under its live attempt,
+the host downscales on a blocking worker (box filter, aspect preserved) and
+answers through the normal Decoded path, and a stale answer dies silent. If
+the per-GPU texture limit ever drops below an admitted image, the view shows
+the thumbnail placeholder, never a terminal error; a paint-time placement
+refusal must route back for a smaller decode, never fail the slide.
 | Offline spike case (600 MP unless noted) | Time | Process peak RSS |
 |---|---|---|
 | Progressive 4:2:0 Fit 1080p, DC lockstep | 0.76 s quiet / 1.49 s loaded | 9.8 MiB |
@@ -541,6 +628,7 @@ retirement. They are lint-compatible explicit panics with slice reasons, not run
 
 Keep keyboard parity already specified by official `FileViewer.tsx:1968-2047` and
 `photoswipe-core.ts:1688-1810`: Esc, arrows/Alt+arrows, WASD 80 pt, Z, H, I, F, ?;
+F forwards `SetFullscreen` to the window and follows `Cx::is_full_screen` back;
 video/mutation keys remain tracked work. Add a separate single-tap controls transition (H locks
 hidden and image click zooms). Preserve independent Info/Shortcuts gates, five fullscreen/control
 states and attempt-tagged retry/control timers. Zero-area resize retains geometry without decode.
