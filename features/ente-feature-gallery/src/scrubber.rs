@@ -475,7 +475,7 @@ mod tests {
                         let id = rt.state.model.items[index].id;
                         assert!(
                             matches!(
-                                rt.state.model.tiles.get(&id).map(|t| t.state),
+                                rt.state.model.tiles.get(&id).map(|t| t.state.clone()),
                                 Some(crate::machine::TileState::Ready { .. })
                             ),
                             "scrolled tile {id} did not load"

@@ -184,6 +184,62 @@ never stale-empty on a populated form. Every code-scene fixture seeds the editor
 pinned by `back_from_code_scene_keeps_the_typed_email_visible`); the `code_view` helper the finding
 cited is test-only. No change made.
 
+## Token-scoped decode outcomes, not anonymous capacity (#55)
+
+An executor must report every accepted job that ends without a `Decoded` answer as a
+`Dropped { id, generation, token, reason }`; `DecodeExecutor::take_dropped` is required and
+`take_freed` was removed (review 6192513827). Anonymous capacity could retry a different held
+tile while the tile whose job was silently dropped stayed `Decoding` with its bytes and
+reservation, closing the fetch gate while the executor was idle. The gallery retires only the
+matching attempt: it releases the payload and reservation into `Deferred` (uncharged); stale
+or superseded tokens change no tile; each outcome may retry one held payload. `DecodePool`,
+`ManualDecodePool` and the test fakes report queued cancellations and undelivered results too,
+so capacity always follows an outcome. Pinned by
+`a_dropped_current_attempt_releases_bytes_and_recovers`,
+`a_dropped_cancelled_or_superseded_token_changes_nothing`, and
+`a_silently_cancelled_executor_job_reports_its_token`; removing the `Dropped` transition makes
+the first test fail.
+
+## Decode admission counts pending terminal outcomes (#55)
+
+CodeRabbit discussion r4804465101: with capacity 1, repeated submit/cancel cycles each appended
+a `Dropped` without draining, so `dropped` grew without bound. `Shared` now tracks `accepted`,
+the jobs whose terminal outcome the consumer has not taken (queued, running, undelivered
+results and drops). `submit` refuses at `capacity`; `drain`/`take_dropped` release one slot
+per taken outcome, and a generation bump releases the slots it supersedes. Outcomes are never
+discarded to make room. Pinned by
+`undelivered_dropped_outcomes_hold_admission_capacity_until_taken` and
+`undrained_results_hold_admission_capacity_until_drained`; counting only `queue.len()` makes
+the first fail.
+
+## Repeated budget drops are bounded per tile (#55)
+
+CodeRabbit review 6194953407: a token-scoped `Budget` drop leaves the tile `Deferred` for an
+uncharged refetch, so an executor that always drops drives an endless fetch/decode loop.
+`Tile::budget_drops` now counts `Budget` outcomes since the last successful decode; at
+`MAX_BUDGET_DROPS` (3) the tile goes `Failed`. The count resets on `Ready` and a re-mounted tile
+starts at zero; other drop reasons still retire the attempt without charging it. Pinned by
+`a_persistently_budget_dropping_executor_bounds_refetches_and_fails_the_tile`; removing the
+bound makes the tile keep refetching instead of quiescing.
+
+## Direct pool callers must consume both outcome streams (#55)
+
+CodeRabbit review 6196095355 flagged that a direct `DecodePool`/`ManualDecodePool` caller can
+`drain()` while ignoring `take_dropped`, leaving cancelled/dropped outcomes holding admission
+slots. The requirement is now documented on `drain`/`cancel` and in `docs/design/thumbnails.md`;
+`Services` is the only in-tree caller and already drains both. No behavioural change: silently
+discarding the drops to free slots would reintroduce the token-outcome loss the new admission
+slots exist to prevent.
+
+## Admission headroom is checked once per pass (#55)
+
+The final review noted the admission gate is checked once per pass, so several fetches can start
+on one worst-case payload of headroom. Making it per-fetch with the 4 MiB worst case would cap a
+pass at eight fetches and serialize the 5K/`MAX_PENDING` admission that the gallery's bounded
+batches rely on, so the documented claim is now pass-wide: the pass starts no gated fetch when
+`retained_encoded + 4 MiB` exceeds the budget, and a returned payload that still overflows
+becomes an uncharged `Deferred`. This is a wording correction, not a behaviour change.
+
 ## Product rules
 
 - **Visible thumbnails are always sharp.** The decoded-pixel target (48 MiB active, PLAN D6) bounds

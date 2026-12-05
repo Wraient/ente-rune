@@ -32,6 +32,9 @@ impl ManualDecodePool {
         self.shared.set_generation(generation);
     }
 
+    /// Cancelled work becomes token-scoped [`crate::pool::Dropped`] outcomes. Direct callers
+    /// must also call [`Self::take_dropped`] after `cancel`/`drain`, or those outcomes keep
+    /// their admission slots reserved and `submit` can return `Full` with no live job.
     pub fn cancel(&self, targets: &[(i64, u64)]) {
         self.shared.cancel(targets);
     }
@@ -40,12 +43,19 @@ impl ManualDecodePool {
         self.shared.submit(job)
     }
 
+    /// Results for the current generation. Direct callers must also call
+    /// [`Self::take_dropped`] after every `drain`/`cancel`; the gallery's `Services` is the
+    /// only in-tree caller and collects both streams together.
     pub fn drain(&self) -> Vec<Decoded> {
         self.shared.drain()
     }
 
     pub fn busy(&self) -> usize {
         self.shared.busy()
+    }
+
+    pub fn take_dropped(&self) -> Vec<crate::pool::Dropped> {
+        self.shared.take_dropped()
     }
 
     /// Pops and decodes at most one current-generation job synchronously.
@@ -98,6 +108,10 @@ impl DecodeExecutor for ManualDecodePool {
 
     fn busy(&self) -> usize {
         self.busy()
+    }
+
+    fn take_dropped(&self) -> Vec<crate::pool::Dropped> {
+        self.take_dropped()
     }
 
     fn drive(&self) -> usize {
