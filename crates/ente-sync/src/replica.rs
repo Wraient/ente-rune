@@ -1,11 +1,15 @@
 use crate::lock;
+use crate::removal::{self, MAX_REMOVAL_IDS};
 use crate::session::Client;
 use crate::{Event, Events, Operation};
 use anyhow::Result;
 use ente_collections::client;
 use ente_core::crypto::Key;
 use ente_store::{Collection, File, FileChange, Store, TrashChange};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 /// Items whose keys or metadata could not be decrypted or interpreted.
 ///
@@ -115,17 +119,117 @@ pub fn file_changes(
     Ok(changes)
 }
 
+/// Per gallery generation, the bounded set of ids already reported removed. After every
+/// committed stage the engine checks which of them are visible again and publishes
+/// `FilesRestored`, so a later stage (a restore, or a move whose destination album sorts
+/// after the source) does not have to wait for the timeline reload to succeed.
+#[derive(Default)]
+pub(crate) struct RemovalLedger {
+    generation: u64,
+    ids: Vec<i64>,
+    overflowed: bool,
+}
+
+pub(crate) enum Recorded {
+    None,
+    Ids(Vec<i64>),
+    Overflowed,
+}
+
+impl RemovalLedger {
+    fn begin(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.ids.clear();
+            self.overflowed = false;
+            self.generation = generation;
+        }
+    }
+
+    /// Record this stage's removals. Returns the ids to publish for them, or `Overflowed` when
+    /// restores can no longer be tracked id by id (gallery keeps tiles until a reload).
+    pub(crate) fn record(&mut self, generation: u64, mut removed: Vec<i64>) -> Recorded {
+        self.begin(generation);
+        removed.sort_unstable();
+        removed.dedup();
+        if removed.is_empty() {
+            return Recorded::None;
+        }
+        if self.overflowed {
+            return Recorded::Overflowed;
+        }
+        if removed.len() > MAX_REMOVAL_IDS || removal::merge_sorted_ids(&mut self.ids, &mut removed) {
+            self.ids.clear();
+            self.overflowed = true;
+            return Recorded::Overflowed;
+        }
+        Recorded::Ids(removed)
+    }
+
+    /// Sign-out clears the replica; the reported-removal state belongs to that replica and
+    /// must not leak into the next session (an overflow would suppress its first removals).
+    pub(crate) fn reset(&mut self) {
+        self.ids.clear();
+        self.overflowed = false;
+        self.generation = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked(&self) -> &[i64] {
+        &self.ids
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    pub(crate) fn finish(&mut self, generation: u64) {
+        self.begin(generation);
+        self.ids.clear();
+        self.overflowed = false;
+    }
+}
+
 /// Skips committed before a later stage fails are reported too: the next sync starts after them.
-pub async fn sync(session: Arc<Client>, store: Arc<Mutex<Store>>, events: &Events) -> Result<()> {
+pub async fn sync(
+    session: Arc<Client>,
+    store: Arc<Mutex<Store>>,
+    events: &Events,
+    generation: Arc<AtomicU64>,
+    ledger: Arc<Mutex<RemovalLedger>>,
+) -> Result<()> {
     let mut skipped = Skipped::default();
-    let result = sync_stages(session, &store, events, &mut skipped).await;
+    let result = sync_stages(session, &store, events, &mut skipped, &generation, &ledger).await;
     skipped.report(events);
     result?;
-    events.push(Event::SyncDone(lock(&store).counts()?));
+    publish_sync_done(events, &ledger, generation.load(Ordering::Acquire), || {
+        Ok(lock(&store).counts()?)
+    })
+}
+
+/// Publish `SyncDone` only after the count read succeeds. A failed post-commit read keeps the
+/// ledger so a same-generation retry can still report the restores it has not delivered yet;
+/// the gallery gets the sync error and retries.
+pub(crate) fn publish_sync_done(
+    events: &Events,
+    ledger: &Mutex<RemovalLedger>,
+    generation: u64,
+    counts: impl FnOnce() -> Result<ente_store::Counts>,
+) -> Result<()> {
+    let counts = counts()?;
+    lock(ledger).finish(generation);
+    events.push(Event::SyncDone(counts));
     Ok(())
 }
 
-async fn sync_stages(session: Arc<Client>, store: &Mutex<Store>, events: &Events, skipped: &mut Skipped) -> Result<()> {
+async fn sync_stages(
+    session: Arc<Client>,
+    store: &Mutex<Store>,
+    events: &Events,
+    skipped: &mut Skipped,
+    generation: &AtomicU64,
+    ledger: &Mutex<RemovalLedger>,
+) -> Result<()> {
     let mut cursor = lock(store).cursor("collections")?;
     loop {
         let page = client::diff(&session, cursor).await?;
@@ -136,7 +240,9 @@ async fn sync_stages(session: Arc<Client>, store: &Mutex<Store>, events: &Events
             collection_changes(page.collections, &session, &mut skipped_here).map(|c| (c, skipped_here))
         })
         .await??;
-        lock(store).apply_collections(&changes, &skipped_here, next)?;
+        let epoch = generation.load(Ordering::Acquire);
+        let removed = lock(store).apply_collections(&changes, &skipped_here, next)?;
+        report_stage(events, store, ledger, epoch, removed)?;
         skipped.collections.extend(skipped_here);
         events.push(Event::SyncProgress(lock(store).counts()?));
         if next <= cursor {
@@ -160,7 +266,9 @@ async fn sync_stages(session: Arc<Client>, store: &Mutex<Store>, events: &Events
                 file_changes(page.files, &key, user_id, &mut skipped_here).map(|c| (c, skipped_here))
             })
             .await??;
-            lock(store).apply_files(collection.id, &changes, &skipped_here, next)?;
+            let epoch = generation.load(Ordering::Acquire);
+            let removed = lock(store).apply_files(collection.id, &changes, &skipped_here, next)?;
+            report_stage(events, store, ledger, epoch, removed)?;
             skipped.files.extend(skipped_here);
             events.push(Event::SyncProgress(lock(store).counts()?));
             cursor = next;
@@ -184,11 +292,140 @@ async fn sync_stages(session: Arc<Client>, store: &Mutex<Store>, events: &Events
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        lock(store).apply_trash(&changes, page.cursor)?;
+        let epoch = generation.load(Ordering::Acquire);
+        let removed = lock(store).apply_trash(&changes, page.cursor)?;
+        report_stage(events, store, ledger, epoch, removed)?;
         cursor = page.cursor;
         if !page.has_more {
             break;
         }
     }
     Ok(())
+}
+
+/// Publish a committed stage's removals, then any earlier removal that this stage made
+/// visible again. Both notifications carry one generation and stay behind every event already
+/// queued (the queue merges only a same-generation tail).
+pub(crate) fn report_stage(
+    events: &Events,
+    store: &Mutex<Store>,
+    ledger: &Mutex<RemovalLedger>,
+    generation: u64,
+    removed: Vec<i64>,
+) -> Result<()> {
+    let mut ledger = lock(ledger);
+    match ledger.record(generation, removed) {
+        Recorded::None => {}
+        Recorded::Overflowed => {
+            events.push(Event::FilesRemoved {
+                generation,
+                files: crate::RemovedFiles::Overflowed,
+            });
+            return Ok(());
+        }
+        Recorded::Ids(ids) => events.push(Event::FilesRemoved {
+            generation,
+            files: crate::RemovedFiles::Ids(ids),
+        }),
+    }
+    if ledger.ids.is_empty() {
+        return Ok(());
+    }
+    // Take the set so the visibility probe does not copy up to 65,536 ids under the lock.
+    let mut candidates = std::mem::take(&mut ledger.ids);
+    let visible = match lock(store).visible_among(&candidates) {
+        Ok(visible) => visible,
+        Err(e) => {
+            ledger.ids = candidates;
+            return Err(e.into());
+        }
+    };
+    candidates.retain(|id| visible.binary_search(id).is_err());
+    ledger.ids = candidates;
+    if !visible.is_empty() {
+        events.push(Event::FilesRestored {
+            generation,
+            ids: visible,
+        });
+    }
+    Ok(())
+}
+
+/// Test-only producer for the queue bound; production stages go through [`report_stage`].
+#[cfg(test)]
+fn report_removed(events: &Events, generation: u64, mut ids: Vec<i64>) {
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return;
+    }
+    let files = if ids.len() > MAX_REMOVAL_IDS {
+        crate::RemovedFiles::Overflowed
+    } else {
+        crate::RemovedFiles::Ids(ids)
+    };
+    events.push(Event::FilesRemoved { generation, files });
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+
+    #[test]
+    fn undrained_stages_are_bounded_and_do_not_wait_for_a_consumer() {
+        let events = crate::tests::test_events();
+        for id in 0..10_000 {
+            report_removed(&events, 7, vec![id]);
+        }
+        assert!(
+            matches!(lock(&events.queue).front(), Some(Event::FilesRemoved { files: crate::RemovedFiles::Ids(ids), .. }) if ids.len() == 10_000)
+        );
+        for id in 10_000..70_000 {
+            report_removed(&events, 7, vec![id]);
+        }
+        let queue = lock(&events.queue);
+        assert_eq!(queue.len(), 1);
+        assert!(matches!(
+            queue.front(),
+            Some(Event::FilesRemoved {
+                generation: 7,
+                files: crate::RemovedFiles::Overflowed
+            })
+        ));
+        drop(queue);
+        // A replacement generation owns its own payload; retired reports cannot overwrite it.
+        report_removed(&events, 8, vec![4]);
+        report_removed(&events, 7, vec![5]);
+        // Only the tail coalesces, so a retired generation cannot jump ahead of a newer
+        // queued payload: both are delivered in order and the gallery drops the stale one.
+        let binding = lock(&events.queue);
+        let queue = binding.iter().collect::<Vec<_>>();
+        assert!(
+            matches!(queue[..], [Event::FilesRemoved { generation: 7, .. }, Event::FilesRemoved { generation: 8, files: crate::RemovedFiles::Ids(ids) }, Event::FilesRemoved { generation: 7, files: crate::RemovedFiles::Ids(tail) }] if ids == &[4] && tail == &[5])
+        );
+    }
+
+    #[test]
+    fn removal_behind_a_queued_timeline_page_is_not_coalesced_across_it() {
+        let events = crate::tests::test_events();
+        events.push(Event::FilesRemoved {
+            generation: 3,
+            files: crate::RemovedFiles::Ids(vec![11]),
+        });
+        events.push(Event::Timeline(vec![]));
+        events.push(Event::FilesRemoved {
+            generation: 3,
+            files: crate::RemovedFiles::Ids(vec![22]),
+        });
+        let binding = lock(&events.queue);
+        let queue = binding.iter().collect::<Vec<_>>();
+        assert!(
+            matches!(queue[..], [
+                Event::FilesRemoved { generation: 3, files: crate::RemovedFiles::Ids(first) },
+                Event::Timeline(_),
+                Event::FilesRemoved { generation: 3, files: crate::RemovedFiles::Ids(second) },
+            ] if first == &[11] && second == &[22]),
+            "the later removal must stay behind the queued page: {queue:?}"
+        );
+    }
 }
