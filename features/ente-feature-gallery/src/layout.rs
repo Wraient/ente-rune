@@ -7,6 +7,8 @@
 
 use std::ops::Range;
 
+use crate::budget::{ActiveBudget, Activity, ENTRY_BUDGET, pixel_cost};
+
 /// `thumbnailGap`: between tiles, and below each tile row.
 pub const GAP: f32 = 4.0;
 /// `thumbnailGridPadding`: inline padding of every row.
@@ -180,14 +182,12 @@ pub fn candidates(
     dir: ScrollDir,
     target_px: u32,
 ) -> (Vec<i64>, Vec<i64>) {
-    use crate::tiles::ENTRY_BUDGET;
-    use ente_media::ACTIVE_BYTES;
     let vis = visible.start.min(rows.len())..visible.end.min(rows.len());
     let vis_ids: Vec<i64> = vis.clone().flat_map(|r| rows[r].items()).map(|i| items[i].id).collect();
     let cost = pixel_cost(target_px);
     let visible_count = vis_ids.len().min(ENTRY_BUDGET);
     let visible_bytes = visible_count.saturating_mul(cost);
-    let ring_cap = (ACTIVE_BYTES.saturating_sub(visible_bytes) / cost).min(ENTRY_BUDGET.saturating_sub(visible_count));
+    let ring_cap = ActiveBudget::plan(Activity::Active, visible_bytes, cost, visible_count).ring;
     let mut ring = Vec::with_capacity(ring_cap);
     for d in 1..=rows.len() {
         if ring.len() >= ring_cap {
@@ -207,11 +207,6 @@ pub fn candidates(
         }
     }
     (vis_ids, ring)
-}
-
-fn pixel_cost(target_px: u32) -> usize {
-    let side = target_px.max(1) as usize;
-    side.saturating_mul(side).saturating_mul(4).max(1)
 }
 
 #[cfg(test)]

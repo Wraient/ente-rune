@@ -476,11 +476,9 @@ pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
     fx
 }
 
-/// Thumbnail edge in device pixels, rounded up to a 64 px step so small resizes reuse decodes.
-pub fn target_px(tile: f32, scale: f32) -> u32 {
-    let px = (tile * scale.max(0.5)).ceil().max(1.0) as u32;
-    px.div_ceil(64) * 64
-}
+/// Thumbnail edge in device pixels; the policy (reuse step and official source
+/// cap) lives in [`crate::budget::target_px`].
+pub use crate::budget::target_px;
 
 fn step_tiles(m: &mut Model, event: TileEvent, fx: &mut Vec<GalleryEffect>) {
     for effect in m.tiles.step(m.now, event) {
