@@ -161,11 +161,12 @@ clone with `git config core.hooksPath .githooks`, and never bypass it with `--no
   PR — put all of them in one follow-up issue per PR titled `Follow-ups from PR #N review`, label it
   `review-followup`, checklist with thread links, reply to each thread with the issue link, then
   resolve it.
-- **WIP limit:** at most ~4 open feature PRs at once, prioritised along the MVP path (login → gallery
-  → viewer → wiring → logout); hardening that no user-visible flow needs waits. A feature PR changes
-  product behaviour (`feat`/`fix`/`perf`); docs, CI and bench PRs don't count. This is
-  orchestrator-enforced, not a CI check: don't open a new PR while 4 are open unless the orchestrator
-  says so.
+- **WIP limit:** up to about 8 open feature PRs and concurrent agents, prioritised along the MVP
+  path (login → gallery → viewer → wiring → logout). Concurrent PRs must own disjoint file areas: one
+  agent per crate, module or feature area, named in its brief, so branches never edit the same files.
+  A feature PR changes product behaviour (`feat`/`fix`/`perf`); docs, CI and bench PRs don't count.
+  Review gates are unchanged by concurrency. This is orchestrator-enforced, not a CI check: open a PR
+  only for work the orchestrator assigned.
 - `main` is branch-protected, admins included: changes land by PR with the `guardrails`, `linux`,
   `build (macos-latest)`, `build (windows-latest)` and `CodeRabbit` checks green on an
   up-to-date branch (so auto-merge waits for CodeRabbit's review; Greptile reviews when it has
