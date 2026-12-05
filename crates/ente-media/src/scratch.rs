@@ -2,11 +2,10 @@
 //!
 //! The vips/sips adapter writes plaintext input/output paths (`image.ts:18-30`); the official
 //! app uses private 0600 files and deletes them in `finally`. This module supplies the
-//! viewer-design directory contract: a 0700 owner-verified root, no symlink/reparse
-//! substitution, sessions and 0600 files created relative to opened handles with
-//! `O_EXCL | O_NOFOLLOW`, and cleanup on drop plus a fail-closed startup sweep. It does not
-//! encrypt the disk backing or provide crash-safe non-persistence; that, the bounded
-//! conversion and Windows ACL/owner verification remain slice-10 acceptance work.
+//! viewer-design contract: a 0700 owner-verified, non-symlink root; sessions and 0600 files
+//! created relative to opened handles with `O_EXCL | O_NOFOLLOW`; cleanup on drop plus a
+//! fail-closed startup sweep. It does not encrypt the disk backing or provide crash-safe
+//! non-persistence; that, bounded conversion and Windows ACL/owner checks remain slice-10.
 //!
 //! Threat model: another local user or a stale/corrupt cache, not a same-user process.
 
@@ -375,7 +374,7 @@ fn sweep_entries(path: &Path) -> Result<(), ScratchError> {
         let metadata =
             fs::symlink_metadata(&entry_path).map_err(|error| io_error("inspect scratch entry", &entry_path, error))?;
         let removal = if metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
-            if metadata.is_dir() {
+            if is_directory_link(&metadata) {
                 fs::remove_dir(&entry_path)
             } else {
                 fs::remove_file(&entry_path)
@@ -390,8 +389,21 @@ fn sweep_entries(path: &Path) -> Result<(), ScratchError> {
     Ok(())
 }
 
-/// Windows directory junctions and other reparse points are not always reported as symlinks
-/// by `FileType::is_symlink`, so reject the reparse attribute explicitly.
+/// Windows directory links use `remove_dir`; Unix symlinks are never directory entries.
+fn is_directory_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x10 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
+/// Windows junctions are not always reported as symlinks; reject the reparse attribute.
 fn is_reparse_point(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {

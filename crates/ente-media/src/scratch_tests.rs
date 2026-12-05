@@ -129,6 +129,26 @@ fn prepare_sweeps_stale_entries_without_following_symlinks() {
     assert_eq!(fs::read(&outside).expect("outside survives"), b"keep me");
 }
 
+#[cfg(windows)]
+#[test]
+fn prepare_removes_a_stale_directory_link() {
+    let directory = tempdir().expect("tempdir");
+    let path = root_path(&directory);
+    let outside = directory.path().join("outside");
+    fs::create_dir(&outside).expect("mkdir outside");
+    let root = ScratchRoot::prepare(&path).expect("prepare");
+    match std::os::windows::fs::symlink_dir(&outside, path.join("stale")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return,
+        Err(error) => panic!("symlink_dir: {error}"),
+    }
+    drop(root);
+    let root = ScratchRoot::prepare(&path).expect("prepare");
+    assert_eq!(root.path(), path);
+    assert!(!path.join("stale").exists());
+    assert!(outside.is_dir());
+}
+
 #[cfg(unix)]
 #[test]
 fn prepare_fails_closed_when_a_stale_entry_cannot_be_removed() {
