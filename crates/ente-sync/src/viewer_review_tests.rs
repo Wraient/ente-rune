@@ -531,15 +531,13 @@ async fn progress_is_coalesced_per_ticket_and_reply_cap_refuses_only_new_work() 
     )));
     lock(&h.runner.events.queue).clear();
     let (commands, mut receiver) = tokio::sync::mpsc::channel(32);
-    let engine = crate::Engine {
+    let engine = crate::Engine::fixture_with_bound(
         commands,
-        events: h.runner.events.clone(),
-        generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        worker_generation: 1,
-        stop: None,
-        thread: None,
-        viewer_plaintext_bound: usize::MAX,
-    };
+        h.runner.events.clone(),
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        1,
+        usize::MAX,
+    );
     for attempt in 1..=4 {
         h.runner
             .fence(h.ticket(attempt), h.deadline())

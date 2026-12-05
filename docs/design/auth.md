@@ -1,6 +1,7 @@
 # S3 auth flow design: login / sign-out UI
 
-Status: design (not implemented). Owner: `features/ente-feature-auth` (new).
+Status: machine, first-factor screens and login wiring implemented; second-factor,
+passkey, recovery and sign-out screens pending. Owner: `features/ente-feature-auth`.
 Reference rev: ente `82415ed` (`82415edd33928745d9b0ac1b2eccbe6755d7ee7d`,
 matching `vendor/ente/VENDOR.md`), verified directly against the official
 `web/`, `desktop/`, and `rust/` sources.
@@ -151,19 +152,12 @@ Already implemented invariants:
   `Debug` (`vendor/ente/accounts/src/types.rs:70-97`,
   `vendor/ente/accounts/src/models.rs:76-99,134-142,309-316,346-354,394-402`).
 
-Engine changes required (identified against current `runner.rs`/`lib.rs`; item 2 landed separately in merged PR #27, the rest move to the wiring PR — see §7 status):
-1. **Attempt correlation on every auth command and result** (review-checklist 8, wiring PR):
-   current `Command` auth variants and `Event::AuthChanged` / `Event::Error` carry no
-   `attempt` ID (`lib.rs:54-62,84-122`). The wiring PR adds `attempt: u64` to every auth `Command`
-   and `attempt: Option<u64>` to `Event::AuthChanged` and `Event::Error` (plus a typed
-   `code: Option<AuthErrorCode>`), where `Some(attempt)` echoes the UI command and `None`
-   is reserved for startup `resume()` and `Logout`. On an auth command failure, `runner.rs`
-   emits `Event::Error { attempt: Some(a), operation: "auth", code, message }` only — it
-   does **not** push a trailing `Event::AuthChanged(previous)` (`runner.rs:300`) or
-   pre-emptive `Event::AuthChanged(Busy)` (`runner.rs:286`) that would conflict with UI
-   `Failed`/`Busy` state. On save failure (`runner.rs:341-344`), it emits
-   `Event::Error { attempt: Some(a), operation: "save session", code: SaveSessionFailed, .. }`
-   alone (keeping internal `self.auth = SignedOut` without a duplicate `AuthChanged(SignedOut)`).
+Engine changes (the original plan below is kept for history; the landed contract is
+`docs/design/auth-execution.md` and §2.2):
+1. **Attempt correlation** landed in #32 as the tagged `Command::Auth` / `AuthResult`
+   envelope. `AuthChanged` stays untagged (resume, login complete, sign-out); there is no
+   `attempt`/`code` field on it, and no trailing `AuthChanged(previous)` or pre-emptive
+   `AuthChanged(Busy)`.
 2. **`Event::SessionStorage` ordering & resume** (implemented in merged [PR #27](https://github.com/Wraient/ente-rune/pull/27)):
    Login emits `AuthChanged(SignedIn)` before `SessionStorage`. `Vault::load_with_backend`
    reports the durable backend so resume emits the same ordered pair. Storage reports
@@ -171,15 +165,11 @@ Engine changes required (identified against current `runner.rs`/`lib.rs`; item 2
    `finish_login` is the production emitter tested through a fixture runner without a network;
    `resume_reports_storage_after_sign_in` exercises resume with a fixture vault.
    Pre-`SignedIn` UI states explicitly ignore out-of-order storage reports (§3.1.1).
-3. **Recovery + Passkey + Resend commands** (wiring PR): `LoginFlow::state` (`login.rs:33`) is private
-   and has no getter for `AuthResponse`, `two_factor_session_id`, or `kek`. Rather than
-   patching vendored `vendor/ente/accounts/src/login.rs` (`VENDOR.md:19`), the wiring PR maintains
-   `crates/ente-sync`'s runner auth state machine directly over `ente_accounts`'s `pub`
-   APIs (`AccountsClient`, `login::{build_passkey_verification_url, unlock, recover_account}`,
-   `lifecycle::recover_two_factor`, `security::setup_srp`), preserving `LoginFlow` states
-   and transitions 1:1 while enabling `StartAccountRecovery`, `RecoverAccount`,
-   `StartTwoFactorRecovery`, `RecoverTwoFactor`, `ResendEmailCode`, `PollPasskey`, and
-   `CompletePasskeyDeepLink`.
+3. **Recovery + Passkey + Resend commands** — `PollPasskey` and the `ente://` redirect
+   landed in #32 by keeping the vendored `LoginFlow` and its recorded snapshot patch
+   (`VENDOR.md`), not by a second runner over `ente_accounts` pub APIs. `Resend` is
+   implemented; recovery, 2FA recovery and tagged logout still return `Unsupported` and
+   remain later slices (#28).
 
 ### 2.1 `LoginFlow` + `lifecycle` → UI machine map (`AGENTS.md` "Upstream machines")
 
@@ -205,6 +195,43 @@ Deliberate UI additions over `LoginFlow`: `Booting` (anti-flash resume), `Email`
 with validation, `EmailCode` 3s resend phase, `RecoveryHelp` ("No recovery key?"
 dialog), `SigningOutConfirm` / `SigningOutInProgress` / `SignOutFailed`, and monotonic
 `Attempt` correlation (review-checklist 8).
+
+### 2.2 App boot/resume wiring (slice A)
+
+Landed in `apps/desktop`; interactive login effects and answers are slice B.
+
+- **Boot (`apps/desktop/src/boot.rs`).** `BootState::{Starting, Launching,
+  Resuming(Engine), Ready(Engine), Failed(Engine), Unavailable, Fixture}` and a total
+  `step(&mut BootState, BootEvent) -> Vec<BootEffect>`. `Starting` waits for Rune's
+  presented-frame read (`Tx::read_presented("auth-splash")`), not a poll count: Rune can
+  run a same-frame `request_poll` before anything is presented. A hidden window never
+  presents a frame, so it launches on its first poll instead (Electron keeps syncing while
+  hidden, `desktop/src/main.ts:178-186` @82415edd). The launch itself runs on a named
+  worker (`EngineConfig::resolve` + `Engine::start`), never in `init`, `setup` or a
+  view/input/frame callback. A failed start is terminal in the auth machine
+  (`BootFailed`) and renders a real error screen; a second instance keeps the distinct
+  `AlreadyRunning` copy (the official desktop focuses the first instance instead,
+  `desktop/src/main.ts:42-46,62-66`). `RestartEngine` joins the dead handle before a
+  replacement takes the profile lock. `SignedOut`/`SignedIn` are not duplicated: the auth
+  machine owns them and `State::root()` derives gallery-vs-auth from `AuthState::SignedIn`.
+- **One engine, split handle (`crates/ente-sync`).** `Engine` owns the worker; the
+  cloneable `EngineHandle` exposes `send`, `drain_events` and `worker_generation`. The
+  shell owns the engine and links its handle into the gallery once, so auth and media
+  share one runtime and one queue. Scenes/`--fixture`/headless runs use
+  `EngineState::Off` and never open a profile.
+- **Resume.** The engine's startup `AuthChanged(SignedIn { resumed: true })` maps to the
+  feature's untagged `EngineAuthChanged`; `SessionStorage` follows (PR #27). A resume error
+  only logs and lands on a clean login (official `web/packages/base/session-storage.ts:84-88`
+  shows no failure UI either), and a dead worker into `BootFailed`.
+- **Interactive login is slice B.** Until it lands, every `AuthEffect::Send*` is answered
+  immediately as the terminal, non-retryable `AuthErrorKind::Unsupported`, so a
+  fresh-login submit leaves `Busy`/resend `Sending` visibly instead of waiting for a
+  producer that does not exist. No auth command is sent in this slice; `RestartEngine` is
+  the only app-bound request. Slice B adds the zeroizing command outbox, attempt-tagged
+  `Command::Auth`/`AuthResult` mapping, the resend timer and the real login e2e.
+- **Screens.** `BootFailed` renders `Ente couldn't start` with the fixed error copy, never
+  the later-PR placeholder; the **Try again** restart action arrives with slice B.
+  Recovery/2FA/passkey placeholders keep a **Go back** action.
 
 ## 3. UI state machine (normative)
 
@@ -259,8 +286,8 @@ pub enum RecoveryKind { Account, TwoFactor(TwoFactorKind) }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecondFactorMethods {
     TotpOnly,
-    PasskeyOnly { url: String },
-    Both { passkey_url: String },
+    PasskeyOnly { url: PasskeyUrl }, // zeroizing, Debug-redacted (ente_sync::auth)
+    Both { passkey_url: PasskeyUrl },
 } // invalid (totp=false, passkey=None) is unrepresentable
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -393,7 +420,7 @@ pub enum AuthEffect {
     SendStartTwoFactorRecovery { attempt: Attempt, kind: TwoFactorKind },
     SendRecovery { attempt: Attempt, kind: RecoveryKind }, // shell reads Zeroizing mnemonic
     SendLogout,
-    OpenBrowser { url: String },
+    OpenBrowser { url: PasskeyUrl }, // zeroizing, Debug-redacted
     ArmResendCooldown { timer: Attempt, secs: u64 },
     DisarmResendCooldown,
     /// Fatal boot failure: the shell drops the dead engine worker and starts a new one,
@@ -430,8 +457,9 @@ submitting a 6-digit code and retrying a retryable code error preserve live `Res
 `Focus(...)` targets the destination form's primary field (`EmailCode`/`SecondFactor` →
 `Code`, `Password` → `Password`, `Recovery` → `RecoveryKey`, `Email` → `Email`); arrivals
 on `SignedIn` and the auto-entered `PasskeyWaiting` screen carry no `Focus`.
-An `EngineError` whose kind is `EngineFatal` moves every state except `BootFailed` to
-`BootFailed` whatever its attempt (first row below); all other rows spell out the
+An `EngineError` whose kind is boot-fatal (`EngineFatal`, or `AlreadyRunning` when another
+instance owns the profile) moves every state except `BootFailed` to `BootFailed` whatever its
+attempt (first row below); all other rows spell out the
 non-fatal behavior.
 `PasskeyDeepLinkArrived` deliberately carries no attempt: it is an OS browser handoff,
 not an answer to a machine command, and the engine verifies the passkey challenge
@@ -448,7 +476,7 @@ Retirement runs before secret clearing, new commands or browser navigation (exec
 | `Booting` | `EngineAuthChanged { attempt: None, state: SignedIn { user_id, resumed: true } }` | `SignedIn(SignedInSession { user_id, resumed: true, storage: None })` | `Redraw` |
 | `Booting` | `EngineAuthChanged { attempt: None, state: SignedOut }` | `Email(empty)` | `Redraw`, `Focus(Email)` |
 | `Booting` | `EngineAuthChanged { attempt: None, state: SignOutFailed }` | `SignOutFailed` | `Redraw` |
-| any state except `BootFailed` | `EngineError { error: EngineFatal }` (any `attempt`) | `BootFailed { error }` | `DisarmResendCooldown`, `ClearSecrets`, `Redraw` |
+| any state except `BootFailed` | `EngineError { error }` where `error.is_boot_fatal()` (`EngineFatal` or `AlreadyRunning`, any `attempt`) | `BootFailed { error }` | `DisarmResendCooldown`, `ClearSecrets`, `Redraw` |
 | `Booting` | `EngineError { attempt: None, error }` (any other kind) | `Failed { error, return_to: Email(empty) }` | `Redraw` |
 | `Email(f)` | `EditEmail(t)` | `Email(EmailField { text: t, validity: Unchecked })` | `Redraw` |
 | `Email(f)` | `SubmitEmail` (`f.text` valid) | `Busy { attempt: a, return_to: Email(valid) }` | `SendLoginStart { attempt: a, email }`, `ClearSecrets`, `Redraw` |
@@ -617,7 +645,8 @@ copy, `is_retryable()`):
 | `Http` transport (`:8`) | `"Couldn't connect. Check your connection and try again."` | yes | `Failed` → `return_to` |
 | `MissingKeyAttributes`, `InvalidKeyAttributes`, `Protocol`, `Decode`, `Serialization`, `Crypto`, `Srp`, `MissingField`, `InvalidInput`, `SessionIdsUnsupported`, unexpected API status | `"Something went wrong, please try again"` (detail logged without secrets) | yes | `Failed` → `return_to` (user may `Retry` or `Restart`) |
 | Save session failure (`runner.rs:341-344`) | `"Could not save the session. Nothing was kept; please try again."` | no (restart-only) | `Failed` → `Email(empty)` |
-| Fatal engine failure (the worker exited — vault/replica open at boot via `Vault::new` `?` at `runner.rs:80-84`, `Store::open` `?` at `runner.rs:143-144`, `resume()` `?` at `runner.rs:93`, or any later `runner.command(command).await?` at `runner.rs:124` — reported as `Event::Error { operation: Engine }` before the thread ends at `lib.rs:337-356`) | `"The background engine isn't running. Restart the app to try again."` | no (terminal: restart-only) | `BootFailed` from any state (only `Restart` → `Booting` + `RestartEngine`) |
+| `AuthOutcome::Unsupported` (recovery, 2FA recovery and tagged passkey commands in this slice; #28) | `"This sign-in option isn't available yet. Try signing in another way."` | no (terminal) | `Failed` over the form (`Back` starts over) |
+| Fatal engine failure (the worker exited — vault/replica open at boot via `Vault::new` `?` at `runner.rs:80-84`, `Store::open` `?` at `runner.rs:143-144`, `resume()` `?` at `runner.rs:93`, or any later `runner.command(command).await?` at `runner.rs:124` — reported as `Event::Error { operation: Engine }` before the thread ends at `lib.rs:337-356`) | `"The background engine isn't running. Try again to restart it."` | no (terminal: restart-only) | `BootFailed` from any state (only `Restart` → `Booting` + `RestartEngine`) |
 
 Rate-limit (`TotpRateLimited`) and expiry (`SrpSessionExpired`,
 `SecondFactorSessionExpired`, `SessionInvalid`) errors end the flow server-side, so
@@ -782,36 +811,31 @@ low-end hardware; pixel equality with official card (eyeball `--snap` PNGs again
 state × event pair written out, unhandled ones explicit no-ops), attempt ids on every async
 answer and timer, and the redacting + zeroizing `Secret` buffer type — plus three deliberate
 additions over the merged design, all recorded normatively above:
-`BootFailed` + `AuthErrorKind::EngineFatal` + `AuthEffect::RestartEngine` (a dead engine
-worker goes terminal from any state — boot or post-boot — never `Retry`; §3, §3.1, §3.4),
+`BootFailed` + boot-fatal `AuthErrorKind::{EngineFatal, AlreadyRunning}` +
+`AuthEffect::RestartEngine` (a dead engine worker or a second instance goes terminal from any
+state — boot or post-boot — never `Retry`; §3, §3.1, §3.4),
 `DisarmResendCooldown` on the
 `Busy + EngineTwoFactorRecoveryReady` path (the old row omitted it; §3.2 already required it),
 and `Disarm` whenever an answer drops an armed cooldown even onto another email-code screen.
 `Password` answers fail closed into `Failed(Transient)` except where the flow purpose
 is login (account recovery always rejects; §3.1), and
 `Focus(...)` targets are pinned down (§3.1 intro). Of the headless `crates/ente-sync` changes
-listed in step 1 below, the `SessionStorage` ordering landed separately in merged PR #27; the attempt echo on `Command`/`Event` and the auth-session runner over
-`ente_accounts` pub APIs move to the wiring PR (PR-3), whose shell maps engine events onto this
-machine's attempt-carrying `AuthEvent`s; the machine already consumes them. No `Event`/`Command`
-shapes changed, so `ente-feature-gallery` keeps compiling.
+listed in step 1 below, the `SessionStorage` ordering landed in merged PR #27 and the tagged
+execution/fencing (attempt echo, absolute deadlines, commit fence, owned `LoginFlow` snapshot)
+in #32/#47. The shell now consumes that envelope and maps answers onto this machine's
+attempt-carrying `AuthEvent`s (§2.2); the machine already consumed them. The login wiring slice
+does not change `Event`/`Command` shapes beyond the #32 envelope and the new `EngineHandle`
+split, so `ente-feature-gallery` keeps compiling.
 
-1. **Engine auth & correlation (`crates/ente-sync`, wiring PR — was step PR-1, see §7 status; `SessionStorage` ordering landed in PR #27)**:
-   - Add `attempt: u64` to auth `Command`s and `attempt: Option<u64>` + typed
-     `AuthErrorCode` to `Event::AuthChanged` / `Event::Error` (no trailing `Busy` or
-     `AuthChanged(previous)` on error; single terminal event on save fail).
-   - Emit `Event::SessionStorage` **after** `Event::AuthChanged(SignedIn)` on login and
-     report durable backend from `Vault::load` on resume.
-   - Replace `runner.rs` `flow: Option<LoginFlow>` with an auth session runner directly
-     over `ente_accounts`'s `pub` APIs (`AccountsClient`, `login::{build_passkey_verification_url,
-     unlock, recover_account}`, `lifecycle::recover_two_factor`, `security::setup_srp`)
-     matching `LoginFlow` 1:1 while adding `ResendEmailCode`, `PollPasskey` (redirect
-     `ente://app/passkeys/finish`, `None` → `Event::PasskeyPending`), `CompletePasskeyDeepLink`,
-     `StartAccountRecovery` (direct if `AuthResponse` held, else login OTT → verify →
-     optional 2FA → hold response), `RecoverAccount`, `StartTwoFactorRecovery`, and
-     `RecoverTwoFactor`.
-   - Verify: existing `session_tests`/`runner_tests` + new tests for attempt echo,
-     `SessionStorage` ordering, resend error, passkey `Pending` vs `Complete`, SRP
-     recovery-via-OTT, and TOTP/passkey 2FA recovery; `scripts/test.sh -p ente-sync`.
+1. **Engine auth & correlation — landed in #27/#32/#47; superseded instructions below.**
+   The tagged envelope is `Command::Auth { ticket, deadline, command }` /
+   `Event::AuthResult { ticket, outcome }`, not extra attempt fields on
+   `AuthChanged`/`Error`; `AuthChanged` stays the untagged lifecycle signal (resume,
+   login complete, sign-out). `SessionStorage` follows `AuthChanged(SignedIn)` (PR #27).
+   The runner keeps `LoginFlow` and uses its vendored snapshot patch rather than a second
+   runner over `ente_accounts` pub APIs (`docs/design/auth-execution.md`). Recovery,
+   2FA-recovery and tagged logout remain later slices; the wiring shell consumes the
+   landed envelope (§2.2).
 2. **Feature machine + tests (`features/ente-feature-auth`, this PR — issue #21)**:
    - §3 enums + total `step` + §3.4 classifier + unit tests for every §3.1/§3.1.1 cell +
      secret-redaction `Debug` test + §6 property test. No Rune views yet.
@@ -819,6 +843,11 @@ shapes changed, so `ente-feature-gallery` keeps compiling.
 3. **PR-3: Views + scenes + wiring (`features/ente-feature-auth`, `crates/ente-ui`, `apps/desktop`)**:
    - §4 screens, light+dark tokens, `Zeroizing` form buffers + `ClearSecrets` plumbing,
      3s resend timer + `OpenBrowser` runner, sign-out confirm + progress + failed dialogs.
+   - **Slice A status (this PR):** boot after a presented frame, engine handle/lifetime,
+     stored-session resume to the gallery, `BootFailed`/placeholder screens, and terminal
+     `Unsupported` for any fresh-login submit. Interactive login (effects, answers, resend
+     timer, end-to-end email → code → password) is slice B on the same branch after this
+     merges.
    - Verify: every §4 `--scene` snapped light+dark, eyeballed against `01-login-password*.webp`;
      `scripts/guardrails.sh`; real-account resume check (`<= 1` password login).
 4. **PR-4 (only if PR-3 overflows): Passkey deep-link return**:

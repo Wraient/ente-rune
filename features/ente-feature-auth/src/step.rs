@@ -97,6 +97,9 @@ pub fn step(state: &mut AuthState, event: AuthEvent) -> Vec<AuthEffect> {
 /// The only action restarts the engine; resume then replays into `Booting`. The cooldown
 /// disarm is unconditional: the abandoned flow may hold the shell's resend timer, and a
 /// shell-side disarm with nothing armed is a no-op.
+///
+/// Also used for a boot-time start failure (`AlreadyRunning`): the profile is owned by
+/// another instance, so no in-flow retry can fix it either.
 pub(super) fn engine_dead(error: &AuthError) -> (AuthState, Vec<AuthEffect>) {
     (
         AuthState::BootFailed { error: error.clone() },

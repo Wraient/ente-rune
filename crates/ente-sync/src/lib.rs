@@ -12,6 +12,7 @@ pub use auth_execution::{
 mod engine;
 mod events;
 mod media;
+mod profile;
 mod removal;
 mod replica;
 mod runner;
@@ -23,6 +24,13 @@ mod viewer_fetch;
 pub use send_refused::{SendRefusal, SendRefused};
 pub use viewer_execution::{FetchProgress, FetchedFile, ViewerAnswer, ViewerFailure, ViewerReply, ViewerTicket};
 
+pub use profile::AlreadyRunning;
+#[cfg(test)]
+pub(crate) use profile::LOCK_FILE;
+pub(crate) use profile::{
+    claim_replica, clear_cache, clear_local, ensure_separate_dirs, enter_owner_cache, lock_dir, owner_cache,
+    replica_owner,
+};
 pub use removal::RemovedFiles;
 
 use anyhow::{Context, Result};
@@ -30,7 +38,7 @@ use auth::AuthState;
 use ente_store::{Counts, File, Store};
 use std::{
     collections::VecDeque,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -280,14 +288,129 @@ fn wake(waker: &Arc<dyn Fn() + Send + Sync>) {
     }
 }
 
-pub struct Engine {
+/// Cloneable command/event side of a running engine. The shell keeps the [`Engine`] that
+/// owns the worker and hands features this handle, so auth and media commands still reach
+/// one runtime and one event queue. Dropping a handle never stops the engine.
+#[derive(Clone)]
+struct EngineCore {
     commands: mpsc::Sender<Command>,
     events: Events,
     generation: Arc<AtomicU64>,
     worker_generation: u64,
+    /// Live/queued/reserved viewer plaintext files admitted through this handle.
+    viewer_plaintext_bound: usize,
+}
+
+#[derive(Clone)]
+pub struct EngineHandle {
+    core: Arc<EngineCore>,
+}
+
+impl EngineHandle {
+    pub fn worker_generation(&self) -> u64 {
+        self.core.worker_generation
+    }
+
+    /// Nonblocking bounded channel. A refusal returns the command and a typed
+    /// reason, so owned captures (e.g. a fetched plaintext lease) survive it.
+    pub fn send(&self, mut command: Command) -> std::result::Result<(), SendRefused> {
+        let core = &self.core;
+        let auth_payload_too_large = matches!(
+            &command,
+            Command::Auth { command, .. } if command.payload_bytes() > MAX_AUTH_PAYLOAD_BYTES
+        );
+        if auth_payload_too_large {
+            return Err(SendRefused {
+                command,
+                reason: SendRefusal::AuthPayloadTooLarge,
+            });
+        }
+        // Bound protected auth answers; media has its own scheduler budget.
+        let queue = lock(&core.events.queue);
+        let auth_results_undrained = matches!(&command, Command::Auth { .. })
+            && queue.iter().filter(|e| matches!(e, Event::AuthResult { .. })).count() >= 16;
+        if auth_results_undrained {
+            return Err(SendRefused {
+                command,
+                reason: SendRefusal::AuthResultsUndrained,
+            });
+        }
+        let viewer_replies_undrained = matches!(
+            &command,
+            Command::Viewer(viewer::ViewerCommand::Fetch { .. } | viewer::ViewerCommand::Decode { .. })
+        ) && queue.iter().filter(|e| matches!(e, Event::Viewer(_))).count() >= 4;
+        if viewer_replies_undrained {
+            return Err(SendRefused {
+                command,
+                reason: SendRefusal::ViewerRepliesUndrained,
+            });
+        }
+        // Undrained wakes are terminal and never evicted: without a bound,
+        // firing timers with distinct ids and never draining would grow the
+        // queue without limit. Cancel/Close must still pass to retire timers.
+        let viewer_wakes_undrained = matches!(&command, Command::Viewer(viewer::ViewerCommand::WakeAt { .. }))
+            && queue.iter().filter(|e| matches!(e, Event::ViewerWake { .. })).count() >= 8;
+        if viewer_wakes_undrained {
+            return Err(SendRefused {
+                command,
+                reason: SendRefusal::ViewerWakesUndrained,
+            });
+        }
+        if let Command::CancelThumbnails { generation, .. } = &command {
+            // A newer generation still fences immediately even if the command queue is full:
+            // stale answers are dropped at `drain_events`. A same-generation cancel that hits
+            // a full queue is dropped, but that is only wasted bandwidth: answers carry the
+            // per-attempt token, so the gallery ignores the orphaned old attempt, and a
+            // re-request mints a new token that supersedes the orphan at the scheduler.
+            core.generation.fetch_max(*generation, Ordering::AcqRel);
+        }
+        let Ok(permit) = core.commands.try_reserve() else {
+            return Err(SendRefused {
+                command,
+                reason: SendRefusal::QueueFullOrClosed,
+            });
+        };
+        if !send_refused::reserve_fetch_plaintext(&mut command, core.viewer_plaintext_bound) {
+            return Err(SendRefused {
+                command,
+                reason: SendRefusal::ViewerPlaintextBound,
+            });
+        }
+        if let Command::RequestThumbnails { generation, .. } = &command {
+            core.generation.fetch_max(*generation, Ordering::AcqRel);
+        }
+        permit.send(command);
+        drop(queue);
+        Ok(())
+    }
+
+    pub fn drain_events(&self) -> Vec<Event> {
+        self.drain_events_with(|| {})
+    }
+
+    fn drain_events_with(&self, on_lock: impl FnOnce()) -> Vec<Event> {
+        let core = &self.core;
+        // The generation is read under the queue lock: a newer generation's answer pushed
+        // between the read and the lock would otherwise be dropped as stale.
+        let events = {
+            let mut queue = lock_with(&core.events.queue, on_lock);
+            // Refusals are produced by this live worker in response to incorrectly
+            // tagged requests: retain their echoed ticket so callers receive a terminal
+            // rejection. Ordinary completions from retired generations remain stale.
+            queue.retain(
+                |e| !matches!(e, Event::AuthResult { ticket, .. } if ticket.generation != core.worker_generation && !matches!(e, Event::AuthResult {outcome: AuthOutcome::Refused(_),..})),
+            );
+            drain_current(&mut queue, core.generation.load(Ordering::Acquire))
+        };
+        core.events.drained.notify_one();
+        events
+    }
+}
+
+pub struct Engine {
+    handle: EngineHandle,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
-    viewer_plaintext_bound: usize,
 }
 
 static NEXT_WORKER: AtomicU64 = AtomicU64::new(1);
@@ -350,109 +473,80 @@ impl Engine {
             }
         })?;
         Ok(Self {
-            commands,
-            events,
-            generation,
-            worker_generation,
+            handle: EngineHandle {
+                core: Arc::new(EngineCore {
+                    commands,
+                    events,
+                    generation,
+                    worker_generation,
+                    viewer_plaintext_bound: send_refused::MAX_VIEWER_PLAINTEXT_FILES,
+                }),
+            },
             stop: Some(stop),
             thread: Some(thread),
-            viewer_plaintext_bound: send_refused::MAX_VIEWER_PLAINTEXT_FILES,
         })
     }
     pub fn worker_generation(&self) -> u64 {
-        self.worker_generation
+        self.handle.worker_generation()
     }
 
-    /// Nonblocking bounded channel. A refusal returns the command and a typed
-    /// reason, so owned captures (e.g. a fetched plaintext lease) survive it.
-    pub fn send(&self, mut command: Command) -> std::result::Result<(), SendRefused> {
-        let auth_payload_too_large = matches!(
-            &command,
-            Command::Auth { command, .. } if command.payload_bytes() > MAX_AUTH_PAYLOAD_BYTES
-        );
-        if auth_payload_too_large {
-            return Err(SendRefused {
-                command,
-                reason: SendRefusal::AuthPayloadTooLarge,
-            });
+    /// Cloneable command/event handle, so the shell can keep the owner and features can
+    /// still send and drain through one runtime.
+    pub fn handle(&self) -> EngineHandle {
+        self.handle.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn core(&self) -> &EngineCore {
+        &self.handle.core
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_events_with(&self, on_lock: impl FnOnce()) -> Vec<Event> {
+        self.handle.drain_events_with(on_lock)
+    }
+
+    /// A workerless engine for unit tests that exercise queue fencing only.
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        commands: mpsc::Sender<Command>,
+        events: Events,
+        generation: Arc<AtomicU64>,
+        worker_generation: u64,
+    ) -> Self {
+        Self::fixture_with_bound(commands, events, generation, worker_generation, usize::MAX)
+    }
+
+    /// A workerless engine with an explicit viewer plaintext bound.
+    #[cfg(test)]
+    pub(crate) fn fixture_with_bound(
+        commands: mpsc::Sender<Command>,
+        events: Events,
+        generation: Arc<AtomicU64>,
+        worker_generation: u64,
+        viewer_plaintext_bound: usize,
+    ) -> Self {
+        Self {
+            handle: EngineHandle {
+                core: Arc::new(EngineCore {
+                    commands,
+                    events,
+                    generation,
+                    worker_generation,
+                    viewer_plaintext_bound,
+                }),
+            },
+            stop: None,
+            thread: None,
         }
-        // Bound protected auth answers; media has its own scheduler budget.
-        let queue = lock(&self.events.queue);
-        let auth_results_undrained = matches!(&command, Command::Auth { .. })
-            && queue.iter().filter(|e| matches!(e, Event::AuthResult { .. })).count() >= 16;
-        if auth_results_undrained {
-            return Err(SendRefused {
-                command,
-                reason: SendRefusal::AuthResultsUndrained,
-            });
-        }
-        let viewer_replies_undrained = matches!(
-            &command,
-            Command::Viewer(viewer::ViewerCommand::Fetch { .. } | viewer::ViewerCommand::Decode { .. })
-        ) && queue.iter().filter(|e| matches!(e, Event::Viewer(_))).count() >= 4;
-        if viewer_replies_undrained {
-            return Err(SendRefused {
-                command,
-                reason: SendRefusal::ViewerRepliesUndrained,
-            });
-        }
-        // Undrained wakes are terminal and never evicted: without a bound,
-        // firing timers with distinct ids and never draining would grow the
-        // queue without limit. Cancel/Close must still pass to retire timers.
-        let viewer_wakes_undrained = matches!(&command, Command::Viewer(viewer::ViewerCommand::WakeAt { .. }))
-            && queue.iter().filter(|e| matches!(e, Event::ViewerWake { .. })).count() >= 8;
-        if viewer_wakes_undrained {
-            return Err(SendRefused {
-                command,
-                reason: SendRefusal::ViewerWakesUndrained,
-            });
-        }
-        if let Command::CancelThumbnails { generation, .. } = &command {
-            // A newer generation still fences immediately even if the command queue is full:
-            // stale answers are dropped at `drain_events`. A same-generation cancel that hits
-            // a full queue is dropped, but that is only wasted bandwidth: answers carry the
-            // per-attempt token, so the gallery ignores the orphaned old attempt, and a
-            // re-request mints a new token that supersedes the orphan at the scheduler.
-            self.generation.fetch_max(*generation, Ordering::AcqRel);
-        }
-        let Ok(permit) = self.commands.try_reserve() else {
-            return Err(SendRefused {
-                command,
-                reason: SendRefusal::QueueFullOrClosed,
-            });
-        };
-        if !send_refused::reserve_fetch_plaintext(&mut command, self.viewer_plaintext_bound) {
-            return Err(SendRefused {
-                command,
-                reason: SendRefusal::ViewerPlaintextBound,
-            });
-        }
-        if let Command::RequestThumbnails { generation, .. } = &command {
-            self.generation.fetch_max(*generation, Ordering::AcqRel);
-        }
-        permit.send(command);
-        drop(queue);
-        Ok(())
+    }
+
+    /// Nonblocking bounded channel; a refusal returns the command and a typed reason.
+    pub fn send(&self, command: Command) -> std::result::Result<(), SendRefused> {
+        self.handle.send(command)
     }
     pub fn drain_events(&self) -> Vec<Event> {
-        self.drain_events_with(|| {})
-    }
-
-    fn drain_events_with(&self, on_lock: impl FnOnce()) -> Vec<Event> {
-        // The generation is read under the queue lock: a newer generation's answer pushed
-        // between the read and the lock would otherwise be dropped as stale.
-        let events = {
-            let mut queue = lock_with(&self.events.queue, on_lock);
-            // Refusals are produced by this live worker in response to incorrectly
-            // tagged requests: retain their echoed ticket so callers receive a terminal
-            // rejection. Ordinary completions from retired generations remain stale.
-            queue.retain(
-                |e| !matches!(e, Event::AuthResult { ticket, .. } if ticket.generation != self.worker_generation && !matches!(e, Event::AuthResult {outcome: AuthOutcome::Refused(_),..})),
-            );
-            drain_current(&mut queue, self.generation.load(Ordering::Acquire))
-        };
-        self.events.drained.notify_one();
-        events
+        self.handle.drain_events()
     }
     /// Ends this consumer/worker generation and waits outside the UI render path.
     /// Shutdown is not logout: an entered save may finish without its old tagged
@@ -486,117 +580,6 @@ fn drain_current(queue: &mut VecDeque<Event>, generation: u64) -> Vec<Event> {
             _ => true,
         })
         .collect()
-}
-
-/// Another engine (in this or another process) owns the data directory. A desktop app
-/// can treat this like Electron's `requestSingleInstanceLock` failing.
-#[derive(Debug)]
-pub struct AlreadyRunning;
-impl std::fmt::Display for AlreadyRunning {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("another engine already owns this data directory")
-    }
-}
-impl std::error::Error for AlreadyRunning {}
-
-const LOCK_FILE: &str = "engine.lock";
-
-/// One engine per profile: the replica, cache and credentials have a single owner. Both the
-/// data and the cache directory are locked, so profiles cannot share decrypted thumbnails.
-/// The OS releases this advisory lock when the file is closed, including when the process dies.
-fn lock_dir(dir: &Path) -> Result<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join(LOCK_FILE))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err(AlreadyRunning.into()),
-        Err(std::fs::TryLockError::Error(e)) => Err(anyhow::Error::from(e).context("lock engine directory")),
-    }
-}
-
-/// Logout and account switches empty the cache directory, so it must not contain data.
-fn ensure_separate_dirs(data: &Path, cache: &Path) -> Result<()> {
-    let (data, cache) = (data.canonicalize()?, cache.canonicalize()?);
-    if data.starts_with(&cache) {
-        anyhow::bail!("data_dir must not be the cache_dir or inside it");
-    }
-    Ok(())
-}
-
-fn clear_local(store: &Mutex<Store>, cache: &Path) -> Result<()> {
-    lock(store).clear()?;
-    clear_cache(cache)?;
-    // Compaction must not fail the switch: the replica and cache are already gone.
-    if let Err(e) = lock(store).compact() {
-        log::warn!("replica compaction failed after account cleanup: {e}");
-    }
-    Ok(())
-}
-
-/// Empties the cache but keeps its lock file so a second engine cannot lock a new one.
-fn clear_cache(cache: &Path) -> Result<()> {
-    session::private_dir(cache)?;
-    for entry in std::fs::read_dir(cache)? {
-        let entry = entry?;
-        if entry.file_name() == LOCK_FILE {
-            continue;
-        }
-        if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(entry.path())?;
-        } else {
-            std::fs::remove_file(entry.path())?;
-        }
-    }
-    crate::viewer_execution::reconcile_absent(cache); // a wiped pending charge has no walk entry
-    Ok(())
-}
-
-fn replica_owner(endpoint: &str, user_id: i64) -> String {
-    format!("{endpoint}#{user_id}")
-}
-
-/// Decrypted media of one owner (endpoint and account) lives in its own subdirectory of the
-/// cache, so a profile that shares the cache root can never serve another owner's file that
-/// has the same id. The name is a hash, so the cache does not list endpoints or user ids.
-fn owner_cache(root: &Path, owner: &str) -> Result<PathBuf> {
-    let digest = ente_core::crypto::hash::hash(owner.as_bytes(), Some(16), None)?;
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(root.join(format!("owner-{hex}")))
-}
-
-/// Creates this owner's cache directory and deletes everything else in the cache root
-/// except the lock file: other owners' directories and files from older layouts.
-fn enter_owner_cache(root: &Path, owner: &str) -> Result<PathBuf> {
-    let dir = owner_cache(root, owner)?;
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        if entry.file_name() == LOCK_FILE || entry.path() == dir {
-            continue;
-        }
-        if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(entry.path())?;
-        } else {
-            std::fs::remove_file(entry.path())?;
-        }
-    }
-    session::private_dir(&dir)?;
-    Ok(dir)
-}
-
-/// Wipes a replica that belongs to another endpoint or account (or to an unknown one, from
-/// before owners were recorded) before this session uses it, and every cache but this owner's.
-/// Returns whether the replica was wiped.
-fn claim_replica(store: &Mutex<Store>, cache: &Path, owner: &str) -> Result<bool> {
-    let foreign = lock(store).owner()?.as_deref() != Some(owner);
-    if foreign {
-        clear_local(store, cache)?;
-        lock(store).set_owner(owner)?;
-    }
-    enter_owner_cache(cache, owner)?;
-    Ok(foreign)
 }
 
 /// Sync can delete, hide or archive a file while its thumbnail is fetched or decrypted, so

@@ -22,9 +22,17 @@ tooling = ["rune/tooling"]
 [dependencies]
 ente-feature-auth = { path = "../../features/ente-feature-auth" }
 ente-feature-gallery = { path = "../../features/ente-feature-gallery" }
+ente-sync.workspace = true
 ente-ui.workspace = true
 jiff.workspace = true
+log.workspace = true
 rune.workspace = true
+
+[dev-dependencies]
+ente-core.workspace = true
+keyring.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true
