@@ -1,7 +1,11 @@
 #[path = "tests_engine.rs"]
 mod engine_tests;
+#[path = "tests_events.rs"]
+mod event_queue_tests;
 #[path = "tests_media.rs"]
 mod media_tests;
+#[path = "tests_removals.rs"]
+mod removal_fixtures;
 #[path = "viewer_plaintext_tests.rs"]
 mod viewer_plaintext;
 
@@ -524,142 +528,111 @@ fn unusable_cache_dir_still_finishes_a_pending_logouts_credential_cleanup() -> R
     Ok(())
 }
 
-#[test]
-fn full_event_queue_never_evicts_the_latest_auth_state() {
-    let events = test_events();
-    events.push(Event::AuthChanged(AuthState::SignedIn {
-        user_id: 7,
-        resumed: true,
-    }));
-    for _ in 0..64 {
-        events.push(Event::Timeline(vec![]));
-    }
-    let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
-    assert!(
-        queued
-            .iter()
-            .any(|e| matches!(e, Event::AuthChanged(AuthState::SignedIn { user_id: 7, .. }))),
-        "signed-in auth state was evicted by timeline responses: {queued:?}"
-    );
-    assert!(queued.len() <= 65);
-    // An auth backlog stays bounded too, keeping the latest state.
-    for user_id in 0..65 {
-        events.push(Event::AuthChanged(AuthState::SignedIn {
-            user_id,
-            resumed: false,
-        }));
-    }
-    let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
-    assert_eq!(queued.len(), 64);
-    assert!(
-        matches!(
-            queued.last(),
-            Some(Event::AuthChanged(AuthState::SignedIn { user_id: 64, .. }))
-        ),
-        "latest auth state was not kept: {queued:?}"
-    );
-    // Terminal answers are never evicted, so a full queue of them plus one auth state
-    // has nothing evictable for an ordinary response: the auth state still survives.
-    for id in 0..63 {
-        events.push(Event::ThumbnailReady {
-            id,
-            generation: 1,
-            token: id as u64,
-            jpeg: vec![],
-        });
-    }
-    events.push(Event::AuthChanged(AuthState::SignedIn {
-        user_id: 7,
-        resumed: true,
-    }));
-    events.push(Event::Timeline(vec![]));
-    let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
-    assert!(
-        queued
-            .iter()
-            .any(|e| matches!(e, Event::AuthChanged(AuthState::SignedIn { user_id: 7, .. }))),
-        "latest auth state was evicted although nothing else was evictable: {queued:?}"
-    );
-    assert!(queued.len() <= 65);
-}
-
-#[test]
-fn full_event_queue_never_evicts_the_session_storage_report() {
-    // reason: the report belongs to the latest authentication state; evicting it
-    // would leave the new session with `storage: None` forever.
-    let events = test_events();
-    events.push(Event::SessionStorage(CredentialStorage::MemoryOnly));
-    for _ in 0..64 {
-        events.push(Event::Timeline(vec![]));
-    }
-    let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
-    assert!(
-        queued.iter().any(|e| matches!(e, Event::SessionStorage(_))),
-        "session storage report was evicted: {queued:?}"
-    );
-    // A newer report replaces the older one instead of accumulating.
-    events.push(Event::SessionStorage(CredentialStorage::MemoryOnly));
-    events.push(Event::SessionStorage(CredentialStorage::Keyring));
-    let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
-    assert_eq!(
-        queued.iter().filter(|e| matches!(e, Event::SessionStorage(_))).count(),
-        1
-    );
-    assert!(matches!(
-        queued.last(),
-        Some(Event::SessionStorage(CredentialStorage::Keyring))
-    ));
-}
-
-#[test]
-fn full_event_queue_never_evicts_an_answer_to_an_admitted_request() {
-    let events = test_events();
-    let ready = |id| Event::ThumbnailReady {
-        id,
-        generation: 1,
-        token: id as u64,
-        jpeg: vec![],
+// Offline HTTP fixture: exercise the real sync producer, including the durable first page.
+#[tokio::test(flavor = "current_thread")]
+async fn committed_collection_removal_is_reported_before_following_page_fails() -> Result<()> {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    listener.set_nonblocking(true)?;
+    let server = std::thread::Builder::new()
+        .name("sync-page-fixture".into())
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    for id in [1, 0] {
+                        let (socket, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        let mut socket = socket.into_std().unwrap();
+                        socket.set_nonblocking(false).unwrap();
+                        socket
+                            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                            .unwrap();
+                        let mut request = [0; 4096];
+                        assert!(socket.read(&mut request).unwrap() > 0);
+                        let body = json!({"collections": [{"id": id, "owner": {"id": 7},
+                "encryptedKey": "", "type": "album", "updationTime": 2, "isDeleted": true}]})
+                        .to_string();
+                        write!(
+                            socket,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .unwrap();
+                    }
+                });
+        })?;
+    let client = session::Client {
+        session: Session::new(
+            ApiConfig::new(origin.clone()),
+            7,
+            Key::generate(),
+            Key::generate(),
+            SecretKey::try_from_slice(&[4; 32])?,
+        )?,
+        thumbnails: ente_core::http::Api::new(ente_core::http::Http::new()?, ApiConfig::new(origin)),
+        production: false,
     };
-    events.push(Event::Error {
-        operation: Operation::Sync,
-        message: "old".into(),
-    });
-    for id in 0..40 {
-        events.push(ready(id));
-    }
-    // Overload notices of one generation merge instead of filling the queue.
-    for id in 100..140 {
-        events.push(Event::ThumbnailsOverloaded {
-            generation: 1,
-            requests: vec![ThumbRequest { id, token: id as u64 }],
-            overflowed: false,
-            watermark: id as u64,
-        });
-    }
-    for id in 40..63 {
-        events.push(ready(id));
-    }
-    events.push(Event::ThumbnailFailed {
-        id: 63,
-        generation: 1,
-        token: 63,
-        message: "x".into(),
-    });
-    let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
-    let answered = queued
-        .iter()
-        .filter(|e| matches!(e, Event::ThumbnailReady { .. } | Event::ThumbnailFailed { .. }))
-        .count();
-    assert_eq!(answered, 64, "a terminal thumbnail answer was evicted");
-    let overloaded: Vec<_> = queued
-        .iter()
-        .filter_map(|e| match e {
-            Event::ThumbnailsOverloaded { requests, .. } => Some(requests.len()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(overloaded, [40]);
-    assert!(queued.len() <= 65);
+    let store = Arc::new(Mutex::new(replica_with_file(33)?));
+    let events = test_events();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        replica::sync(
+            Arc::new(client),
+            store.clone(),
+            &events,
+            Arc::new(AtomicU64::new(9)),
+            Arc::new(Mutex::new(replica::RemovalLedger::default())),
+        ),
+    )
+    .await?;
+    assert!(result.is_err());
+    assert_eq!(lock(&store).cursor("collections")?, 2);
+    assert!(!lock(&store).is_visible(33)?);
+    assert!(
+        lock(&events.queue)
+            .iter()
+            .any(|e| matches!(e, Event::FilesRemoved { generation: 9, files: RemovedFiles::Ids(ids) } if ids == &[33]))
+    );
+    assert!(!lock(&events.queue).iter().any(|e| matches!(e, Event::SyncDone(_))));
+    server.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn shutdown_does_not_wait_for_pending_removal_notification_to_be_drained() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config {
+        endpoint: "https://test.invalid".into(),
+        data_dir: dir.path().join("data"),
+        cache_dir: dir.path().join("cache"),
+        thumbnail_cache_bytes: 0,
+        plaintext_session_fallback: false,
+    };
+    let (finished, answer) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("pending-removal-shutdown".into())
+        .spawn(move || {
+            let result = (|| -> Result<()> {
+                let engine = Engine::start(config, Arc::new(|| ()))?;
+                engine.events.push(Event::FilesRemoved {
+                    generation: 0,
+                    files: RemovedFiles::Ids(vec![33]),
+                });
+                engine.shutdown()
+            })();
+            let _ = finished.send(result);
+        })?;
+    answer.recv_timeout(std::time::Duration::from_secs(10))??;
+    worker.join().expect("shutdown fixture worker panicked");
+    Ok(())
 }
 
 /// Runs one ignored test as an isolated child process and returns its output.
