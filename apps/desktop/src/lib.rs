@@ -139,6 +139,8 @@ impl State {
             EngineConfig::Standard => BootState::Starting,
             #[cfg(test)]
             EngineConfig::Fixed(_) => BootState::Starting,
+            #[cfg(test)]
+            EngineConfig::Panic => BootState::Starting,
         };
         Self {
             section: Section::Photos,

@@ -1,7 +1,7 @@
 //! Engine boot-machine pins: launch only after a drawn frame, keep the dead handle for a
 //! joined restart, and never open a profile in fixture mode.
 
-use super::boot::{BootEffect, BootEvent, BootState, step};
+use super::boot::{BootEffect, BootEvent, BootState, EngineBoot, EngineConfig, step};
 use ente_sync::{Config, Engine};
 use std::sync::Arc;
 
@@ -61,4 +61,22 @@ fn fixture_mode_never_starts_an_engine() {
     assert!(step(&mut state, BootEvent::FrameDrawn).is_empty());
 
     assert!(matches!(state, BootState::Fixture));
+}
+
+#[test]
+fn a_panicking_boot_worker_wakes_the_poll_with_a_failed_start() {
+    let (wake, woken) = std::sync::mpsc::channel();
+    let mut boot = EngineBoot::default();
+    boot.start(
+        EngineConfig::Panic,
+        Arc::new(move || {
+            let _ = wake.send(());
+        }),
+        None,
+    );
+    woken
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("a panicking worker must wake the window");
+    let answer = boot.poll().expect("the disconnected worker must be reported");
+    assert!(matches!(answer, Err(super::boot::BootFailure::Start(_))));
 }

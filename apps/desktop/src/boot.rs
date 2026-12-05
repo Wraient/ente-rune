@@ -21,6 +21,9 @@ pub enum EngineConfig {
     /// A test profile (temporary dirs and a loopback endpoint).
     #[cfg(test)]
     Fixed(Config),
+    /// A test-only worker that panics before it can answer; pins the wake-on-unwind path.
+    #[cfg(test)]
+    Panic,
     /// Scenes and headless runs: never open a profile.
     Fixture,
 }
@@ -33,6 +36,8 @@ impl EngineConfig {
             Self::Standard => Config::standard().map_err(|e| format!("{e:#}")),
             #[cfg(test)]
             Self::Fixed(config) => Ok(config.clone()),
+            #[cfg(test)]
+            Self::Panic => unreachable!("the panicking test config never reaches resolve"),
             Self::Fixture => Err("fixture mode has no engine".into()),
         }
     }
@@ -180,6 +185,29 @@ impl EngineBoot {
         let thread_waker = waker.clone();
         let failure_waker = thread_waker.clone();
         let spawned = std::thread::Builder::new().name("ente-boot".into()).spawn(move || {
+            // Own the sender: dropping it before the wake means a poll woken by a panicking
+            // worker sees `Disconnected`, not `Empty`. The guard runs on every exit, so a
+            // panic cannot leave the splash waiting for an unrelated event.
+            struct WakeOnExit {
+                sender: Option<std::sync::mpsc::Sender<Result<Engine, BootFailure>>>,
+                waker: Option<Waker>,
+            }
+            impl Drop for WakeOnExit {
+                fn drop(&mut self) {
+                    drop(self.sender.take());
+                    if let Some(waker) = self.waker.take() {
+                        waker();
+                    }
+                }
+            }
+            let exit = WakeOnExit {
+                sender: Some(sender),
+                waker: Some(thread_waker),
+            };
+            #[cfg(test)]
+            if matches!(&config, EngineConfig::Panic) {
+                panic!("test boot worker panic");
+            }
             let result = match previous {
                 Some(engine) => engine
                     .shutdown()
@@ -196,9 +224,12 @@ impl EngineBoot {
                     }
                 })
             });
-            let _ = sender.send(result);
-            // A failed start produces no engine event, so wake the shell explicitly.
-            thread_waker();
+            let _ = exit
+                .sender
+                .as_ref()
+                .expect("the boot sender is live until the guard drops")
+                .send(result);
+            // `exit` drops here: sender first, then the wake.
         });
         *self = match spawned {
             Ok(_) => Self::Waiting(receiver),
