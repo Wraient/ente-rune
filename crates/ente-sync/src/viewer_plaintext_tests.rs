@@ -289,5 +289,17 @@ fn wiped_pending_charge_child() -> Result<()> {
     assert_eq!(plaintext_files(), 1);
     crate::media::clear_full_staging(dir.path())?;
     assert_eq!(plaintext_files(), 0, "startup walk left an absent path charged");
+
+    // Reconciliation releases only confirmed-absent paths: a pending file that
+    // still exists (a sweep skipped it, or its delete failed) stays charged.
+    let present = dir.path().join("present.viewer");
+    std::fs::write(&present, b"fixture")?;
+    let slot = reserve_plaintext(4).expect("reserved below the bound");
+    charge_orphan(&present, Some(slot));
+    crate::viewer_execution::reconcile_absent(dir.path());
+    assert_eq!(plaintext_files(), 1, "reconcile released a file still on disk");
+    std::fs::remove_file(&present)?;
+    crate::viewer_execution::reconcile_absent(dir.path());
+    assert_eq!(plaintext_files(), 0, "reconcile kept an absent path charged");
     Ok(())
 }

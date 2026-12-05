@@ -148,7 +148,10 @@ pub(crate) async fn fetch(
         progress.send_replace(FetchProgress::Downloading { loaded, total });
     }
     progress.send_replace(FetchProgress::Decrypting);
-    let output = decryptor.finish().map_err(|e| match e {
+    // No sync_all: the decoder reads through this process's page cache, and
+    // forcing a short-lived plaintext to the device only makes it likelier to
+    // outlive its deletion on flash (cross-model review of #46).
+    decryptor.finish().map_err(|e| match e {
         // A declared-length body that fails authentication or lacks its final
         // tag is persistently corrupt. A shorter body may be a transport cut
         // and stays retryable, as do I/O errors.
@@ -157,7 +160,6 @@ pub(crate) async fn fetch(
         }
         _ => ViewerFailure::Transient,
     })?;
-    output.sync_all().map_err(error)?;
     // Publish-time gate on the blocking worker (never the dispatcher): sync may
     // have hidden or removed the file while this fetch streamed. A rejection
     // drops the lease with the file; a store error stays retryable.

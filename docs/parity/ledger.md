@@ -75,6 +75,12 @@ remain the native-resolution/EXIF parity evidence.
   `data-source-core.ts:278-284`. Intentional difference: streaming decryption
   overlaps download, with final verification reported as Decrypting; no whole
   plaintext byte buffer. Feature/view adapter remains subsequent work.
+- Intentional, temporary difference: up to 4 decrypted originals live on disk as
+  0600 files in a 0700 cache dir, deleted when their last holder drops, swept
+  at startup and wiped at logout (best effort). Electron keeps originals in
+  memory as object URLs (`web/packages/gallery/services/download-core.ts:61-62,311-316`)
+  and writes plaintext only for conversions (`desktop/src/main/utils/temp.ts:10-24`).
+  #68 replaces this with a session-key-encrypted spool.
 - Ownership, restart cleanup and Windows logout caveats:
   [viewer-runner.md](../design/viewer-runner.md). Offline loopback integration,
   not real-service or Windows validation.
