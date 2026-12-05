@@ -9,47 +9,25 @@ use ente_accounts::{
     login::{LoginFlow, LoginStep},
 };
 
-/// A typed, display-safe backend failure. Only the fixed kind label is displayable: backend
-/// errors can echo URLs (with the email), serde input or response values, so raw text is
-/// never carried, logged or shown.
-#[derive(Debug)]
-pub(crate) struct Failure {
-    pub kind: AuthFailureKind,
-}
-impl std::fmt::Display for Failure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "auth backend failure: {:?}", self.kind)
-    }
-}
-impl std::error::Error for Failure {}
-pub(crate) type Result<T> = std::result::Result<T, Failure>;
+pub(crate) type Result<T> = std::result::Result<T, AuthFailureKind>;
 
-impl Failure {
-    fn other() -> Self {
-        Self {
-            kind: AuthFailureKind::Other,
-        }
-    }
-}
-
-impl From<AccountsError> for Failure {
+impl From<AccountsError> for AuthFailureKind {
     fn from(error: AccountsError) -> Self {
-        let kind = match &error {
-            AccountsError::IncorrectPassword => AuthFailureKind::IncorrectPassword,
-            AccountsError::IncorrectEmailVerificationCode => AuthFailureKind::IncorrectEmailCode,
-            AccountsError::EmailVerificationCodeExpired => AuthFailureKind::EmailCodeExpired,
-            AccountsError::EmailVerificationRateLimited => AuthFailureKind::EmailRateLimited,
-            AccountsError::IncorrectTotp => AuthFailureKind::IncorrectTotp,
-            AccountsError::TotpRateLimited => AuthFailureKind::TotpRateLimited,
+        match &error {
+            AccountsError::IncorrectPassword => Self::IncorrectPassword,
+            AccountsError::IncorrectEmailVerificationCode => Self::IncorrectEmailCode,
+            AccountsError::EmailVerificationCodeExpired => Self::EmailCodeExpired,
+            AccountsError::EmailVerificationRateLimited => Self::EmailRateLimited,
+            AccountsError::IncorrectTotp => Self::IncorrectTotp,
+            AccountsError::TotpRateLimited => Self::TotpRateLimited,
             AccountsError::SrpSessionExpired
             | AccountsError::SecondFactorSessionExpired
-            | AccountsError::SessionInvalid => AuthFailureKind::SessionExpired,
-            AccountsError::NotRegistered => AuthFailureKind::NotRegistered,
-            AccountsError::SignupIncomplete => AuthFailureKind::SignupIncomplete,
-            AccountsError::Http(ente_core::http::Error::Network(_)) => AuthFailureKind::Network,
-            _ => AuthFailureKind::Other,
-        };
-        Self { kind }
+            | AccountsError::SessionInvalid => Self::SessionExpired,
+            AccountsError::NotRegistered => Self::NotRegistered,
+            AccountsError::SignupIncomplete => Self::SignupIncomplete,
+            AccountsError::Http(ente_core::http::Error::Network(_)) => Self::Network,
+            _ => Self::Other,
+        }
     }
 }
 
@@ -81,13 +59,13 @@ async fn execute_typed(client: &AccountsClient, session: FlowState, command: Aut
         }
         AuthCommand::Password(password) => Some(
             flow.as_mut()
-                .ok_or_else(|| Failure::other())?
+                .ok_or(AuthFailureKind::Other)?
                 .submit_password(client, &password)
                 .await?,
         ),
         AuthCommand::Code(code) => Some(
             flow.as_mut()
-                .ok_or_else(|| Failure::other())?
+                .ok_or(AuthFailureKind::Other)?
                 .submit_code(client, &code)
                 .await?,
         ),
@@ -95,15 +73,12 @@ async fn execute_typed(client: &AccountsClient, session: FlowState, command: Aut
             // Official web/packages/accounts/components/LoginComponents.tsx:119-134
             // (82415edd): manual check queries the active challenge; URL payloads are untrusted.
             flow.as_mut()
-                .ok_or_else(|| Failure::other())?
+                .ok_or(AuthFailureKind::Other)?
                 .poll_passkey(client)
                 .await?
         }
         AuthCommand::Resend => {
-            flow.as_ref()
-                .ok_or_else(|| Failure::other())?
-                .resend_code(client)
-                .await?;
+            flow.as_ref().ok_or(AuthFailureKind::Other)?.resend_code(client).await?;
             return Ok(Output::Answer(Answer::Resent));
         }
         AuthCommand::StartAccountRecovery
@@ -113,7 +88,7 @@ async fn execute_typed(client: &AccountsClient, session: FlowState, command: Aut
             return Ok(Output::Answer(Answer::Outcome(AuthOutcome::Unsupported)));
         }
     };
-    let flow = flow.ok_or_else(|| Failure::other())?;
+    let flow = flow.ok_or(AuthFailureKind::Other)?;
     let state = match result {
         None => return Ok(Output::Answer(Answer::Pending(flow))),
         Some(LoginStep::Complete(account)) => return Ok(Output::Commit(account)),

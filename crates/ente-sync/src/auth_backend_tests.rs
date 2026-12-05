@@ -58,7 +58,7 @@ fn backend_failure_labels_never_echo_input_or_urls() {
             path: "/users/srp/attributes?email=sentinel@example.com".into(),
         }),
     ] {
-        let failure = super::Failure::from(error);
+        let failure = crate::AuthFailureKind::from(error);
         for text in [format!("{failure:?}"), failure.to_string()] {
             assert!(!text.contains("sentinel"), "raw backend text leaked: {text}");
         }
@@ -85,8 +85,10 @@ async fn a_closed_loopback_port_is_a_network_failure() {
     let Err(error) = error else {
         panic!("a closed port must fail the login");
     };
-    let failure = error.downcast_ref::<super::Failure>().expect("typed backend failure");
-    assert_eq!(failure.kind, crate::AuthFailureKind::Network);
-    assert!(!failure.to_string().contains("sentinel"));
-    assert!(!format!("{failure:?}").contains("sentinel"));
+    let kind = *error
+        .downcast_ref::<crate::AuthFailureKind>()
+        .expect("typed backend failure");
+    assert_eq!(kind, crate::AuthFailureKind::Network);
+    assert!(!kind.to_string().contains("sentinel"));
+    assert!(!format!("{kind:?}").contains("sentinel"));
 }

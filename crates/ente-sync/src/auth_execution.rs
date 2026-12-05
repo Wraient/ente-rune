@@ -72,6 +72,13 @@ pub enum AuthFailureKind {
     Other,
 }
 
+impl std::fmt::Display for AuthFailureKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for AuthFailureKind {}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum AuthOutcome {
     Refused(AuthRefusal),

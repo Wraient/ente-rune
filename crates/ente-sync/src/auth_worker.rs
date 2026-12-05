@@ -119,8 +119,9 @@ pub(crate) async fn supervise(
             }
             Some(Err(error)) => {
                 let kind = error
-                    .downcast_ref::<auth_backend::Failure>()
-                    .map_or(crate::AuthFailureKind::Other, |f| f.kind);
+                    .downcast_ref::<crate::AuthFailureKind>()
+                    .copied()
+                    .unwrap_or(crate::AuthFailureKind::Other);
                 work_fence.complete(Answer::Outcome(AuthOutcome::Failed { kind }));
             }
         };

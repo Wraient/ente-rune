@@ -49,13 +49,13 @@ pub(crate) fn run_effects(view: &mut LoginView, pending: Vec<AuthEffect>, tx: &m
             }
             AuthEffect::SendResend { attempt } => queue(view, attempt, AuthCommand::Resend),
             AuthEffect::ArmResendCooldown { timer, secs } => {
-                view.queue_request(AuthRequest::ArmResendCooldown { timer, secs })
+                view.queue_request(AuthRequest::ArmResendCooldown { timer, secs });
             }
             AuthEffect::DisarmResendCooldown => view.queue_request(AuthRequest::DisarmResendCooldown),
             AuthEffect::RestartEngine => view.queue_request(AuthRequest::RestartEngine),
             // The reachable Forgot password action settles its attempt terminally.
             AuthEffect::SendStartAccountRecovery { attempt } => {
-                view.queue_request(AuthRequest::Unsupported { attempt })
+                view.queue_request(AuthRequest::Unsupported { attempt });
             }
             // reason: passkey/recovery/second-factor and sign-out effects have no reachable
             // control; retirement moves no form state; `Redraw` needs no effect.
