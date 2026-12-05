@@ -258,7 +258,7 @@ impl ImageConverter {
             path: self.converter.program().to_path_buf(),
             source: error,
         })?;
-        let outcome = self.wait_for_child(&mut child, cancel, attempt)?;
+        let outcome = self.wait_for_child(&mut child, cancel, attempt, &output_path)?;
         if !outcome.success {
             return Err(ConvertError::NonZeroExit { code: outcome.code });
         }
@@ -272,6 +272,7 @@ impl ImageConverter {
         child: &mut Child,
         cancel: &ConvertCancel,
         attempt: u64,
+        output_path: &Path,
     ) -> Result<ExitOutcome, ConvertError> {
         let mut state = ProcessState::NotStarted;
         let _ = step(&mut state, ProcessEvent::Spawn { attempt });
@@ -281,13 +282,21 @@ impl ImageConverter {
                 let effects = step(&mut state, ProcessEvent::Cancel { attempt });
                 let cause = stop_cause(&state);
                 reap(child, &mut state, effects, attempt, self.converter.program())?;
-                return Err(stop_error(cause, self.timeout));
+                return Err(stop_error(cause, self.timeout, self.max_output));
             }
             if Instant::now() >= deadline {
                 let effects = step(&mut state, ProcessEvent::Deadline { attempt });
                 let cause = stop_cause(&state);
                 reap(child, &mut state, effects, attempt, self.converter.program())?;
-                return Err(stop_error(cause, self.timeout));
+                return Err(stop_error(cause, self.timeout, self.max_output));
+            }
+            if let Ok(metadata) = fs::metadata(output_path)
+                && metadata.len() > self.max_output
+            {
+                let effects = step(&mut state, ProcessEvent::Oversize { attempt });
+                let cause = stop_cause(&state);
+                reap(child, &mut state, effects, attempt, self.converter.program())?;
+                return Err(stop_error(cause, self.timeout, self.max_output));
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -386,6 +395,7 @@ impl From<std::process::ExitStatus> for ExitOutcome {
 enum StopCause {
     Timeout,
     Cancel,
+    Oversize,
 }
 
 #[derive(Debug)]
@@ -402,6 +412,7 @@ enum ProcessEvent {
     Exit { attempt: u64 },
     Deadline { attempt: u64 },
     Cancel { attempt: u64 },
+    Oversize { attempt: u64 },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -420,7 +431,10 @@ fn step(state: &mut ProcessState, event: ProcessEvent) -> Vec<ProcessEffect> {
                 *state = ProcessState::Running { attempt };
                 vec![ProcessEffect::Wait]
             }
-            ProcessEvent::Exit { .. } | ProcessEvent::Deadline { .. } | ProcessEvent::Cancel { .. } => vec![],
+            ProcessEvent::Exit { .. }
+            | ProcessEvent::Deadline { .. }
+            | ProcessEvent::Cancel { .. }
+            | ProcessEvent::Oversize { .. } => vec![],
         },
         ProcessState::Running { attempt } => {
             let current = *attempt;
@@ -447,12 +461,23 @@ fn step(state: &mut ProcessState, event: ProcessEvent) -> Vec<ProcessEffect> {
                     vec![ProcessEffect::Kill, ProcessEffect::Reap]
                 }
                 ProcessEvent::Cancel { .. } => vec![],
+                ProcessEvent::Oversize { attempt } if attempt == current => {
+                    *state = ProcessState::Stopping {
+                        attempt,
+                        cause: StopCause::Oversize,
+                    };
+                    vec![ProcessEffect::Kill, ProcessEffect::Reap]
+                }
+                ProcessEvent::Oversize { .. } => vec![],
             }
         }
         ProcessState::Stopping { attempt, .. } => {
             let current = *attempt;
             match event {
-                ProcessEvent::Spawn { .. } | ProcessEvent::Deadline { .. } | ProcessEvent::Cancel { .. } => vec![],
+                ProcessEvent::Spawn { .. }
+                | ProcessEvent::Deadline { .. }
+                | ProcessEvent::Cancel { .. }
+                | ProcessEvent::Oversize { .. } => vec![],
                 ProcessEvent::Exit { attempt } if attempt == current => {
                     *state = ProcessState::Reaped;
                     vec![]
@@ -464,7 +489,8 @@ fn step(state: &mut ProcessState, event: ProcessEvent) -> Vec<ProcessEffect> {
             ProcessEvent::Spawn { .. }
             | ProcessEvent::Exit { .. }
             | ProcessEvent::Deadline { .. }
-            | ProcessEvent::Cancel { .. } => vec![],
+            | ProcessEvent::Cancel { .. }
+            | ProcessEvent::Oversize { .. } => vec![],
         },
     }
 }
@@ -476,10 +502,11 @@ fn stop_cause(state: &ProcessState) -> StopCause {
     }
 }
 
-fn stop_error(cause: StopCause, timeout: Duration) -> ConvertError {
+fn stop_error(cause: StopCause, timeout: Duration, limit: u64) -> ConvertError {
     match cause {
         StopCause::Timeout => ConvertError::Timeout { limit: timeout },
         StopCause::Cancel => ConvertError::Cancelled,
+        StopCause::Oversize => ConvertError::OversizeOutput { limit },
     }
 }
 

@@ -155,6 +155,25 @@ fn oversize_output_is_typed_and_bounded() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn oversize_is_stopped_while_the_helper_runs() {
+    let base = tempdir().expect("tempdir");
+    let converter = fake_converter(
+        base.path(),
+        "#!/bin/sh\ndd if=/dev/zero of=\"$3\" bs=1024 count=4 2>/dev/null\nexec sleep 5\n",
+    )
+    .with_output_limit(1024);
+    let _guard = lock_exec();
+    let started = Instant::now();
+    let error = converter.convert("psd", b"input").expect_err("oversize");
+    assert!(
+        matches!(error, ConvertError::OversizeOutput { limit: 1024 }),
+        "{error:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn output_is_private_inside_the_scratch_session() {
@@ -194,6 +213,12 @@ fn real_vips_path() -> Option<PathBuf> {
     }
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/vips/linux-x86_64/helpers/vips");
     path.is_file().then_some(path)
+}
+
+#[cfg(target_os = "linux")]
+#[expect(clippy::disallowed_methods)] // reason: CI sets this flag to require the HEIC fixture
+fn heic_required() -> bool {
+    std::env::var_os("ENTE_REQUIRE_HEIC_FIXTURE").is_some()
 }
 
 #[cfg(target_os = "linux")]
@@ -238,6 +263,7 @@ fn real_vips_converts_tiff_and_heic_to_jpeg() {
             .status()
     } {
         Ok(status) if status.success() => Some(heic),
+        _ if heic_required() => panic!("HEIC fixture generation failed; heif-enc with HEVC is required in CI"),
         _ => {
             eprintln!("skipping HEIC fixture: heif-enc with HEVC support is absent");
             None

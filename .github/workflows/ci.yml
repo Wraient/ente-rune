@@ -80,6 +80,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: scripts/clippy.sh
       - run: scripts/test.sh
+        env:
+          ENTE_REQUIRE_HEIC_FIXTURE: "1"
       - name: Build (release-quick, with Rune's headless tooling)
         run: cargo build --locked -p ente-desktop --profile release-quick --features tooling
       - name: Headless snapshots of the gallery
