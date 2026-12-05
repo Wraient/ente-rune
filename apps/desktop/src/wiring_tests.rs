@@ -30,6 +30,8 @@ fn config(dir: &std::path::Path, endpoint: impl Into<String>) -> Config {
 struct NoKeyring;
 struct BrokenCredential;
 
+static KEYRING_DELETES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn no_keyring() -> keyring::Error {
     keyring::Error::PlatformFailure("test: no OS keyring".into())
 }
@@ -56,6 +58,7 @@ impl keyring::credential::CredentialApi for BrokenCredential {
     fn delete_credential(&self) -> keyring::Result<()> {
         // This profile never saved a keyring credential, so a delete finds nothing. A
         // delete failure would make every logout retry fail at credential cleanup.
+        KEYRING_DELETES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Err(keyring::Error::NoEntry)
     }
 
@@ -635,14 +638,39 @@ fn logout_from_the_rail_clears_the_session_and_returns_to_login() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    let sessions = entries
+    let names: Vec<String> = entries
         .iter()
-        .filter(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            name.starts_with("session-") && name.ends_with(".json")
-        })
-        .count();
-    assert_eq!(sessions, 0, "a cleared session file survived logout");
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !names
+            .iter()
+            .any(|name| { name.starts_with("session-") && (name.ends_with(".json") || name.ends_with(".tmp")) }),
+        "a session or staging file survived logout: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name.starts_with("signed-out-")),
+        "the logout fence or its staging file survived: {names:?}"
+    );
+    assert!(
+        KEYRING_DELETES.load(std::sync::atomic::Ordering::Relaxed) > 0,
+        "logout did not ask the keyring to clear the io.ente.rune session"
+    );
+    let cache: Vec<String> = std::fs::read_dir(&probe.cache_dir)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(cache, ["engine.lock"], "logout left cache data behind: {cache:?}");
+    let replica = ente_store::Store::open(probe.data_dir.join("replica.sqlite3")).unwrap();
+    let counts = replica.counts().unwrap();
+    assert_eq!(
+        (counts.collections, counts.files, counts.trash),
+        (0, 0, 0),
+        "the replica survived logout"
+    );
     rt.state.shutdown_engine();
     drop(rt);
     api.finish().unwrap();

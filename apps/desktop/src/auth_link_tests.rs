@@ -293,6 +293,18 @@ fn a_closed_engine_still_answers_a_queued_request() {
         matches!(answers.as_slice(), [AuthEvent::EngineError { attempt: Some(9), error }] if error.kind() == AuthErrorKind::Transient),
         "{answers:?}"
     );
+    // A refused logout still settles: the UI must reach Try again, never stay in progress.
+    let logout = auth_link::send(&handle, AuthRequest::Logout);
+    assert!(
+        matches!(
+            logout.as_slice(),
+            [AuthEvent::EngineAuthChanged {
+                attempt: None,
+                state: ente_feature_auth::EngineAuthState::SignOutFailed
+            }]
+        ),
+        "{logout:?}"
+    );
 }
 
 #[test]

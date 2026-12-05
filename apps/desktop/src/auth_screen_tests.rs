@@ -176,6 +176,11 @@ fn a_two_factor_challenge_shows_user_copy_and_change_email_works() {
 fn sign_out_confirmation_cancels_and_confirms_through_the_dialog() {
     let mut rt = headless_scene_rt("auth-signout-confirm");
     assert!(rt.find("auth-signout-dialog").is_some());
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("auth-signout-confirm"),
+        "the official continue button takes the dialog's initial focus"
+    );
     let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
     assert!(
         texts.iter().any(|t| t == "Are you sure you want to logout?"),
@@ -213,9 +218,27 @@ fn logout_progress_and_failure_render_their_dialogs() {
     let progress = headless_scene_rt("auth-signing-out");
     assert!(progress.find("auth-signing-out").is_some());
     assert!(progress.find("auth-signout-confirm").is_none());
+    assert_eq!(
+        focused_key(&progress).as_deref(),
+        Some("auth-signing-out"),
+        "focus stays inside the non-cancelable progress dialog"
+    );
     let failed = headless_scene_rt("auth-signout-failed");
     assert!(failed.find("auth-signout-failed").is_some());
     assert!(failed.find("auth-signout-retry").is_some());
+    assert_eq!(
+        focused_key(&failed).as_deref(),
+        Some("auth-signout-retry"),
+        "Try again takes the failure dialog's focus"
+    );
+}
+
+fn focused_key(rt: &rune::Runtime<State>) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .filter(|element| !element.exiting)
+        .find(|element| element.focused)
+        .and_then(|element| element.key)
 }
 
 /// Rendered texts of every element, for asserting hints appear and clear.

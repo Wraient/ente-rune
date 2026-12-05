@@ -20,6 +20,7 @@ pub(crate) fn dialog<S: 'static>(
 ) -> Option<El> {
     let body = match v.auth() {
         AuthState::SigningOutConfirm(_) => col()
+            .on_mount(|_s: &mut S, tx: &mut Tx| tx.focus("auth-signout-confirm", true))
             .gap(16.0)
             .child(
                 row()
@@ -55,6 +56,9 @@ pub(crate) fn dialog<S: 'static>(
             ),
         AuthState::SigningOutInProgress => col()
             .key("auth-signing-out")
+            .role("status")
+            .focusable(true)
+            .on_mount(|_s: &mut S, tx: &mut Tx| tx.focus("auth-signing-out", true))
             .gap(16.0)
             .child(
                 row()
@@ -85,6 +89,7 @@ pub(crate) fn dialog<S: 'static>(
                     .color(ap.text_muted)
                     .wrap(),
             )
+            .on_mount(|_s: &mut S, tx: &mut Tx| tx.focus("auth-signout-retry", true))
             .child(primary_button(
                 ap,
                 "auth-signout-retry",
@@ -121,11 +126,12 @@ pub(crate) fn page(ap: &AuthPalette, body: El) -> El {
             col()
                 .key("auth-signout-dialog")
                 .w_full()
-                .max_w(456.0)
+                .max_w(440.0)
                 .gap(24.0)
                 .padding(32.0)
                 .radius(24.0)
                 .fill(ap.card)
+                .modal_trap()
                 .child(body),
         )
 }
