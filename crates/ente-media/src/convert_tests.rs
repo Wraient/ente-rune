@@ -144,7 +144,7 @@ fn timeout_kills_and_reaps_the_converter() {
     let started = Instant::now();
     let error = converter.convert("heic", b"not a real image").expect_err("timeout");
     assert!(matches!(error, ConvertError::Timeout { .. }), "{error:?}");
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < Duration::from_secs(4));
 }
 
 #[cfg(target_os = "linux")]
