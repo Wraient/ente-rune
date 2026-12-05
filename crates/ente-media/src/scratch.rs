@@ -6,7 +6,7 @@
 //! foreign-owned directory instead of chmodding it, creates sessions and 0600 files relative
 //! to opened handles with `O_EXCL | O_NOFOLLOW`, and sweeps at startup. It does not encrypt
 //! the disk backing; that and Windows ACL/owner checks remain slice-10 work. The base parent
-//! must not be writable by others; multi-instance sweeping is recorded in #62.
+//! must be private; multi-instance sweeping is recorded in #62.
 
 use std::env;
 use std::fs::{self, File};
@@ -25,8 +25,7 @@ pub struct ScratchRoot {
 
 impl ScratchRoot {
     /// Create or open the fixed leaf below `base`, verify it is 0700 and owned by this user,
-    /// and remove leftovers. Refuses a loose directory rather than chmodding it. Call once
-    /// at startup; a second call would sweep live sessions too.
+    /// and remove leftovers; refuse a loose directory. Call once at startup.
     pub fn prepare(base: &Path) -> Result<Self, ScratchError> {
         let root = normalize_root(base)?.join(scratch_directory_name());
         #[cfg(unix)]
@@ -38,11 +37,9 @@ impl ScratchRoot {
             prepare_windows(&root)
         }
     }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
-
     /// Create a fresh 0700 session; an existing label is an error, never a reused directory.
     pub fn session(&self, label: &str) -> Result<ScratchSession, ScratchError> {
         check_name(label)?;
@@ -58,20 +55,20 @@ impl ScratchRoot {
 }
 
 pub struct ScratchSession {
-    path: PathBuf,
+    path: Option<PathBuf>,
     #[cfg(unix)]
     dir: std::os::fd::OwnedFd,
 }
 
 impl ScratchSession {
+    #[expect(clippy::expect_used)] // reason: a live session always carries its path
     pub fn path(&self) -> &Path {
-        &self.path
+        self.path.as_deref().expect("a live scratch session has a path")
     }
-
     /// Create a 0600 file; an existing entry (including a symlink) is refused, never followed.
     pub fn create_file(&self, name: &str) -> Result<File, ScratchError> {
         check_name(name)?;
-        let path = self.path.join(name);
+        let path = self.path().join(name);
         #[cfg(unix)]
         {
             use rustix::fs::{Mode, OFlags, openat};
@@ -99,17 +96,22 @@ impl ScratchSession {
             })
         }
     }
-
-    /// Remove the session and report failure; an already absent session is success.
-    pub fn close(self) -> Result<(), ScratchError> {
-        remove_session(&self.path)
+    /// Remove the session and report failure; disarm the destructor so a later same-label
+    /// session is never removed by this one.
+    pub fn close(mut self) -> Result<(), ScratchError> {
+        match self.path.take() {
+            Some(path) => remove_session(&path),
+            None => Ok(()),
+        }
     }
 }
 
 impl Drop for ScratchSession {
     fn drop(&mut self) {
-        // Best effort; `close` reports. A second removal after `close` is a no-op.
-        let _ = remove_session(&self.path);
+        // Best effort for a session that was not explicitly closed.
+        if let Some(path) = self.path.take() {
+            let _ = remove_session(&path);
+        }
     }
 }
 
@@ -131,6 +133,9 @@ pub enum ScratchError {
     UnsafeName {
         name: String,
     },
+    UnsafePath {
+        path: PathBuf,
+    },
     Io {
         action: &'static str,
         path: PathBuf,
@@ -148,6 +153,7 @@ impl std::fmt::Display for ScratchError {
                 write!(formatter, "mode {mode:04o} is not private: {}", path.display())
             }
             Self::UnsafeName { name } => write!(formatter, "unsafe scratch name: {name:?}"),
+            Self::UnsafePath { path } => write!(formatter, "unsafe scratch path: {}", path.display()),
             Self::Io { action, path, source } => write!(formatter, "cannot {action} {}: {source}", path.display()),
         }
     }
@@ -174,17 +180,26 @@ fn scratch_directory_name() -> String {
 }
 
 fn normalize_root(path: &Path) -> Result<PathBuf, ScratchError> {
+    use std::path::Component;
     let normalized: PathBuf = path.components().collect();
-    if normalized.as_os_str().is_empty() || normalized.parent().is_none() {
-        return Err(ScratchError::NotDirectory { path: normalized });
+    if normalized.as_os_str().is_empty()
+        || normalized.parent().is_none()
+        || normalized.components().any(|part| part == Component::ParentDir)
+    {
+        return Err(ScratchError::UnsafePath { path: normalized });
     }
-    if normalized.is_absolute() {
-        return Ok(normalized);
+    let absolute = if normalized.is_absolute() {
+        normalized
+    } else {
+        env::current_dir()
+            .map_err(|error| io_error("resolve scratch root", path, error))?
+            .join(normalized)
+    };
+    if absolute.is_absolute() {
+        Ok(absolute)
+    } else {
+        Err(ScratchError::UnsafePath { path: absolute })
     }
-    let absolute = env::current_dir()
-        .map_err(|error| io_error("resolve scratch root", path, error))?
-        .join(normalized);
-    Ok(absolute)
 }
 
 fn check_name(name: &str) -> Result<(), ScratchError> {
@@ -280,7 +295,7 @@ fn session_unix(root: &ScratchRoot, label: &str) -> Result<ScratchSession, Scrat
     )
     .map_err(|error| open_directory_error(&path, error))?;
     validate_directory(&dir, &path, root.owner)?;
-    Ok(ScratchSession { path, dir })
+    Ok(ScratchSession { path: Some(path), dir })
 }
 
 #[cfg(unix)]
@@ -351,7 +366,7 @@ fn session_windows(root: &ScratchRoot, label: &str) -> Result<ScratchSession, Sc
     let path = root.path.join(label);
     fs::create_dir(&path).map_err(|error| io_error("create scratch session", &path, error))?;
     inspect_directory(&path)?;
-    Ok(ScratchSession { path })
+    Ok(ScratchSession { path: Some(path) })
 }
 
 #[cfg(not(unix))]
