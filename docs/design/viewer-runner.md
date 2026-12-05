@@ -43,8 +43,17 @@ refuses replacements immediately. A busy handoff waits under the original
 deadline. The process-wide lane survives engine restarts, so no second allocation
 appears beside a hung worker. A permanent codec hang disables full decoding in
 all engines in this process; thumbnails and dispatch stay independent. Process
-restart is the recovery. Pixel and codec limits remain those documented in
-[viewer.md](viewer.md); no new RSS guarantee is claimed.
+restart is the recovery. Pixel/codec limits remain the native-size ente-media caps, not the replacement display-resolution
+budgets in [viewer.md](viewer.md); no new RSS guarantee is claimed.
+
+## Migration status
+
+This document describes the landed legacy runner, including its plaintext staging and native
+caps. PR #68 specifies the [encrypted source migration](viewer.md#runner-spool-migration),
+not an implemented storage replacement. Keep the legacy `.viewer` startup sweep after migration;
+move registry reservations/orphan accounting to encrypted source bundles, preserve the removal
+of `sync_all`, and apply the expected-owner/no-symlink directory checks carried under #80.
+The 128/129 MiB encoded-input refusal and plaintext-at-rest path remain tracked gaps in #57.
 
 ## Plaintext lifetime and restart
 

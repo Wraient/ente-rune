@@ -29,6 +29,9 @@ first; don't work around them here.
 The official app ([ente/ente](https://github.com/ente/ente): `web/apps/photos`, `web/packages`,
 `desktop/`) is the reference for behaviour and look.
 
+- **Parity or better:** every user-visible domain must match Electron or improve on it. Resource
+  savings must never cost supported media or features. An intentional difference needs evidence
+  that it is no worse for the user; otherwise record a parity gap and track the work.
 - **Match it:** before changing what a user sees or does, read the official source, match it, and
   cite the file (`web/apps/photos/src/...`) in a comment at the site.
 - **Local source:** `scripts/ref-src.sh` prints this machine's clone of the official repo from any
@@ -36,8 +39,8 @@ The official app ([ente/ente](https://github.com/ente/ente): `web/apps/photos`, 
   never modify it. Behaviour claims cite `path:line` at a recorded rev, not second-hand notes.
 - **Ledger:** record each implemented area, or an intentional difference with its evidence, in
   [docs/parity/ledger.md](docs/parity/ledger.md).
-- **Don't copy bugs:** keep a difference only where the official behaviour is plainly a bug; say so
-  in a comment and in the ledger.
+- **Don't copy bugs:** when improving plainly buggy official behaviour, cite the evidence in a
+  comment and in the ledger.
 
 ## Explicit state machines
 
