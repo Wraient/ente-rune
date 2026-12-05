@@ -20,13 +20,18 @@ use ente_feature_auth::link::{self as auth_link, TimerEvent};
 /// fixture is ready once sampling ends instead of waiting out the settle limit.
 pub(crate) fn ready(s: &State) -> bool {
     // A fixture skeleton has no engine work to settle; waiting for `settled()` would time
-    // out the `gallery-loading` snapshot.
+    // out the `gallery-loading` snapshot. An open viewer screen (or the auth tree)
+    // builds no gallery layout, so those fixtures are ready once sampling ends.
     let fixture_loading = s.gallery.model.source() == ente_feature_gallery::machine::Source::Fixture
         && matches!(
             s.gallery.model.feed,
             ente_feature_gallery::machine::FeedState::Loading { .. }
         );
-    (fixture_loading || s.root() == Root::Auth || s.section != Section::Photos || s.gallery.settled())
+    (fixture_loading
+        || s.root() == Root::Viewer
+        || s.root() == Root::Auth
+        || s.section != Section::Photos
+        || s.gallery.settled())
         && !s.gallery.scroll.scene_settling()
         && !s.report.is_sampling()
 }
