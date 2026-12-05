@@ -264,7 +264,6 @@ fn released(b: &mut Budget, id: LeaseId) -> Vec<BrokerEffect> {
         Slot::Empty | Slot::Working(..) | Slot::Texture(..) => vec![],
     }
 }
-/// Effects execute outside this total transition. Release acknowledgements own physical lifetime.
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub fn broker_step(state: &mut BrokerState, event: BrokerEvent) -> Vec<BrokerEffect> {
     match (state, event) {

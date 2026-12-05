@@ -49,8 +49,7 @@ pub struct MediaRunner<E = fn(usize, BoundedPlan) -> Option<Bytes>> {
     notices: Receiver<Notice>,
 }
 impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
-    /// `estimate` must include the pinned codec's actual peak, input and upload staging,
-    /// not merely RGBA output. This boundary does not make the legacy decoder bounded.
+    /// estimate includes codec/input/staging peak; the legacy decoder remains unbounded.
     pub fn new(
         sources: [SourceLease; 4],
         current: usize,
