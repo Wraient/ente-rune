@@ -191,11 +191,26 @@ async fn viewer_engine_fetch_with(case: ViewerTransfer, blob_accept_timeout: Dur
     // leave this thread parked in accept() past the test's watchdogs.
     listener.set_nonblocking(true)?;
     let origin = format!("http://{}", listener.local_addr()?);
+    // A bound socket that never listens: the port stays reserved (no other
+    // process or parallel fixture can take it) while connections are refused,
+    // unlike a dropped listener whose port is immediately reusable. Held until
+    // the fetch answers; the mock server below still proves its own
+    // blob-accept timeout.
+    let reserved: Option<tokio::net::TcpSocket> = if missing_blob {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.bind("127.0.0.1:0".parse::<std::net::SocketAddr>()?)?;
+        Some(socket)
+    } else {
+        None
+    };
     let blob_url = if missing_blob {
-        let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let url = format!("http://{}/blob", closed.local_addr()?);
-        drop(closed);
-        url
+        format!(
+            "http://{}/blob",
+            reserved
+                .as_ref()
+                .expect("missing-blob reserves its port")
+                .local_addr()?
+        )
     } else {
         format!("{origin}/blob")
     };

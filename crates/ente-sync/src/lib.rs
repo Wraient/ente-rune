@@ -31,6 +31,8 @@ pub(crate) use profile::{
     claim_replica, clear_cache, clear_local, ensure_separate_dirs, enter_owner_cache, lock_dir, owner_cache,
     replica_owner,
 };
+#[cfg(test)]
+pub(crate) use profile::{clear_cache_with, remove_cache_entry};
 pub use removal::RemovedFiles;
 
 use anyhow::{Context, Result};

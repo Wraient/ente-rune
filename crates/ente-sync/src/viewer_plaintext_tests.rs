@@ -245,6 +245,50 @@ fn install_failure_charge_child() -> Result<()> {
 }
 
 #[test]
+fn install_failure_rollback_charges_the_orphan_until_the_sweep() {
+    let output = isolated_case("tests::viewer_plaintext::install_failure_rollback_child");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "isolated child invoked by install_failure_rollback_charges_the_orphan_until_the_sweep"]
+fn install_failure_rollback_child() -> Result<()> {
+    use crate::viewer_execution::{
+        FetchedFile, plaintext_files, reserve_plaintext, rollback_failed_install, start_cleanup,
+    };
+    start_cleanup()?;
+    let dir = tempfile::tempdir()?;
+    // A never-created file unlinks as NotFound: the production rollback
+    // releases its slot with no sweep.
+    let missing = dir.path().join("missing.viewer");
+    let slot = reserve_plaintext(4).expect("reserved below the bound");
+    let failed = FetchedFile::install(&missing, Some(slot)).expect_err("a missing path installed");
+    assert_eq!(plaintext_files(), 1);
+    rollback_failed_install(&missing, failed);
+    assert_eq!(plaintext_files(), 0, "NotFound rollback kept the slot charged");
+
+    // An unlink error other than NotFound keeps the orphan charged through the
+    // production rollback until the sweep reclaims it. A directory cannot be
+    // unlinked by remove_file on any platform.
+    let stuck = dir.path().join("stuck.viewer");
+    let slot = reserve_plaintext(4).expect("reserved below the bound");
+    let failed = FetchedFile::install(&stuck, Some(slot)).expect_err("a missing path installed");
+    std::fs::create_dir(&stuck)?;
+    rollback_failed_install(&stuck, failed);
+    assert!(stuck.exists());
+    assert_eq!(plaintext_files(), 1, "production rollback did not charge the orphan");
+    std::fs::remove_dir(&stuck)?;
+    crate::media::clear_full_staging(dir.path())?;
+    assert_eq!(plaintext_files(), 0, "sweep left the reclaimed path charged");
+    Ok(())
+}
+
+#[test]
 fn wiped_pending_viewer_charge_is_released() {
     let output = isolated_case("tests::viewer_plaintext::wiped_pending_charge_child");
     assert!(
@@ -297,5 +341,63 @@ fn wiped_pending_charge_child() -> Result<()> {
     std::fs::remove_file(&present)?;
     crate::viewer_execution::reconcile_absent(dir.path());
     assert_eq!(plaintext_files(), 0, "reconcile kept an absent path charged");
+    Ok(())
+}
+
+#[test]
+fn partial_cache_wipe_reconciles_removed_viewer_charges() {
+    let output = isolated_case("tests::viewer_plaintext::partial_wipe_reconciles_child");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "isolated child invoked by partial_cache_wipe_reconciles_removed_viewer_charges"]
+fn partial_wipe_reconciles_child() -> Result<()> {
+    use crate::viewer_execution::{charge_orphan, plaintext_files, reconcile_absent, reserve_plaintext, start_cleanup};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    start_cleanup()?;
+    let dir = tempfile::tempdir()?;
+    let mut viewers = Vec::new();
+    for i in 0..4 {
+        let path = dir.path().join(format!("{i}.viewer"));
+        std::fs::write(&path, b"fixture")?;
+        let slot = reserve_plaintext(8).expect("reserved below the bound");
+        charge_orphan(&path, Some(slot));
+        viewers.push(path);
+    }
+    // Fail the third removal with a real error kind while the first two
+    // removals really delete: deletion order no longer matters, exactly two
+    // viewers are gone when the wipe reports the injected error.
+    let calls = AtomicUsize::new(0);
+    let outcome = crate::clear_cache_with(dir.path(), &|path: &std::path::Path, is_dir: bool| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 2 {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected wipe failure").into());
+        }
+        crate::remove_cache_entry(path, is_dir)
+    });
+    assert!(
+        outcome.is_err_and(|error| error.to_string().contains("injected wipe failure")),
+        "the wipe did not return the original failure"
+    );
+    let removed: Vec<_> = viewers.iter().filter(|path| !path.exists()).collect();
+    assert_eq!(removed.len(), 2, "exactly two viewers precede the injected failure");
+    assert_eq!(
+        plaintext_files(),
+        viewers.len() - removed.len(),
+        "partial wipe left removed viewer paths charged"
+    );
+    // Files that survived the failed wipe stay charged: only
+    // confirmed-absent paths are released.
+    reconcile_absent(dir.path());
+    assert_eq!(
+        plaintext_files(),
+        viewers.len() - removed.len(),
+        "reconcile released a viewer file still on disk"
+    );
     Ok(())
 }

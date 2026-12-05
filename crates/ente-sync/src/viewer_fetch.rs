@@ -66,11 +66,7 @@ pub(crate) async fn fetch(
             // successful unlink proves the file gone; an unknown removal error
             // transfers it to the startup-sweep set.
             drop(output);
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => crate::viewer_execution::charge_orphan(&path, failed.reservation),
-            }
+            crate::viewer_execution::rollback_failed_install(&path, failed);
             return Err(ViewerFailure::Transient);
         }
     };
