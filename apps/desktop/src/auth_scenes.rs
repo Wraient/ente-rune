@@ -27,8 +27,7 @@ pub fn scenes() -> [Scene; 21] {
             s.auth.email_edit_mut().replace_text("user@example.com");
         }),
         ("auth-two-factor-unsupported", |s| {
-            // A correct password for a TOTP/passkey account settles here: the password
-            // form keeps its email, the secret is gone, and the 2FA copy is user-facing.
+            // A correct password for a TOTP/passkey account settles here with user copy.
             s.auth = LoginView::new(AuthState::Failed {
                 error: AuthError::new(AuthErrorKind::TwoFactorUnsupported),
                 return_to: Box::new(FormSnapshot::Password {

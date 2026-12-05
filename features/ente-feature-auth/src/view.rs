@@ -151,9 +151,7 @@ impl LoginView {
         std::mem::take(&mut self.requests)
     }
 
-    /// Queue one shell effect while its secret buffer is still populated. This is a
-    /// one-transition outbox, not a backlog: `step` emits at most one `Send*` per event and
-    /// the shell drains it every poll; the assertion makes a broken transition loud.
+    /// Queue one shell effect while its secret buffer is populated (one-transition outbox).
     pub fn queue_request(&mut self, request: AuthRequest) {
         debug_assert!(self.requests.len() < 4, "auth outbox exceeded its per-transition bound");
         self.requests.push(request);
@@ -172,9 +170,7 @@ impl LoginView {
         &self.auth
     }
 
-    /// Email and flow purpose of the form an engine answer belongs to. Used by the app's
-    /// answer mapping: a `Challenge` carries no email, so the shell rebuilds the
-    /// `EngineAuthState` from the form that is waiting for it.
+    /// Email/purpose of the form an engine `Challenge` answer belongs to.
     #[must_use]
     pub fn pending_context(&self) -> Option<(&str, FlowPurpose)> {
         let snapshot = match &self.auth {

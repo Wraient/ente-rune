@@ -1,5 +1,4 @@
-//! Engine adapter: tagged answers, challenge reconstruction, typed failure classification
-//! and the one-shot resend machine. Secrets stay inside the zeroizing `AuthCommand`.
+//! Engine adapter: tagged answers, typed failures and the one-shot resend machine.
 
 use crate::{Attempt, AuthError, AuthErrorKind, AuthEvent, AuthRequest, EngineAuthState, LoginView};
 use ente_sync::auth::AuthState as EngineAuth;

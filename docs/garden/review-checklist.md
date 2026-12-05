@@ -335,7 +335,8 @@ line in the same PR that fixes it: the list only grows from real escapes.
     Place counter observations at the intended CPU endpoints, reject late lifecycle probes and
     directories as binaries, and prove failure fixtures reached the mocked operation.
     *(#79 bench cross-model review)*
+89. **Every observer has an external deadline.** Bound every observer process, including endpoint probes; test a source that never reaches EOF and a process that ignores TERM. Reject reader failures rather than substituting a zero delta. *(#90 follow-up)*
 
-89. **Docs diff is owned by this PR.** `git diff origin/main -- docs/` shows only edits this PR
+90. **Docs diff is owned by this PR.** `git diff origin/main -- docs/` shows only edits this PR
     owns; no section of `decisions.md` or `ledger.md` is deleted or reverted by a stale copy.
     *(#88 stale decisions overwrite)*

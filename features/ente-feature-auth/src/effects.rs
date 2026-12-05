@@ -1,7 +1,4 @@
-//! Shell effects returned by the auth machine (`docs/design/auth.md` §3, §5).
-//!
-//! An interactive-login `Send*` moves its secret into a zeroizing `AuthCommand` here,
-//! before `ClearSecrets` wipes the buffer; engine requests are queued for the app shell.
+//! Shell effects: a login `Send*` moves its secret into a zeroizing `AuthCommand` here.
 
 use ente_sync::AuthCommand;
 use rune::Tx;
@@ -57,8 +54,7 @@ pub(crate) fn run_effects(view: &mut LoginView, pending: Vec<AuthEffect>, tx: &m
             AuthEffect::SendStartAccountRecovery { attempt } => {
                 view.queue_request(AuthRequest::Unsupported { attempt });
             }
-            // reason: passkey/recovery/second-factor and sign-out effects have no reachable
-            // control; retirement moves no form state; `Redraw` needs no effect.
+            // reason: no reachable control; retirement moves no form state; Rune redraws.
             AuthEffect::SendPollPasskey { .. }
             | AuthEffect::SendPasskeyDeepLink { .. }
             | AuthEffect::SendStartTwoFactorRecovery { .. }

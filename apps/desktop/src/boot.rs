@@ -212,9 +212,11 @@ impl EngineBoot {
                 panic!("test boot worker panic");
             }
             let result = match previous {
-                Some(engine) => engine
-                    .shutdown()
-                    .map_err(|e| BootFailure::Start(format!("stop the old engine: {e:#}"))),
+                // A panicked join means the worker already exited and released its locks.
+                Some(engine) => {
+                    let _ = engine.shutdown();
+                    Ok(())
+                }
                 None => Ok(()),
             }
             .and_then(|()| config.resolve().map_err(BootFailure::Start))

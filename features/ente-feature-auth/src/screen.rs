@@ -171,9 +171,7 @@ fn failed_screen<S: 'static>(
     }
 }
 
-/// Fatal engine failure: the worker that owned every attempt exited, so no Retry can run.
-/// The only action re-launches the engine through `RestartEngine` (`docs/design/auth.md`
-/// §3.4); the shell then replays resume into `Booting`.
+/// Fatal engine failure: only `RestartEngine` can replace the dead worker (`auth.md` §3.4).
 fn boot_failed_screen<S: 'static>(ap: &AuthPalette, lens_mut: fn(&mut S) -> &mut LoginView, error: &AuthError) -> El {
     col()
         .key("auth-boot-failed")

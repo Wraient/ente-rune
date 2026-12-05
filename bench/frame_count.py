@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Count completed native Rune submission records; missing/malformed is unknown, never zero."""
+"""Count completed native Rune submission records; missing/malformed is unknown, never zero.
+
+compare.sh bounds this app-owned trace reader externally in wall time, including
+blocked reads and TERM-resistant processes. This is a time-only guarantee, not a
+byte or allocation cap; the producer is Rune's own submission trace writer.
+"""
 import json
 import math
 from pathlib import Path
