@@ -33,14 +33,11 @@ SHA256 = re.compile(r"^[0-9a-f]{64}$")
 TARGET = re.compile(r"^[a-z0-9]+-[a-z0-9_]+$")
 FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
-
 class FetchError(Exception):
     """A manifest, download, verification or install failure. Always fatal."""
 
-
 def fail(message: str) -> None:
     raise FetchError(message)
-
 
 def load_manifest(path: Path) -> dict:
     try:
@@ -51,7 +48,6 @@ def load_manifest(path: Path) -> dict:
         fail(f"manifest {path} is not valid JSON: {error}")
     validate_manifest(data, path)
     return data
-
 
 def validate_manifest(data: object, path: Path) -> None:
     if not isinstance(data, dict) or data.get("schema") != 1:
@@ -91,14 +87,12 @@ def validate_manifest(data: object, path: Path) -> None:
         targets.add(asset["target"])
         names.add(asset["name"])
 
-
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as file:
         for chunk in iter(lambda: file.read(CHUNK), b""):
             digest.update(chunk)
     return digest.hexdigest()
-
 
 def file_matches(path: Path, asset: dict) -> bool:
     try:
@@ -109,7 +103,6 @@ def file_matches(path: Path, asset: dict) -> bool:
         return sha256_file(path) == asset["sha256"]
     except OSError:
         return False
-
 
 def download(asset: dict, base_url: str, cache: Path) -> Path:
     url = f"{base_url.rstrip('/')}/{urllib.parse.quote(asset['name'])}"
@@ -151,11 +144,9 @@ def download(asset: dict, base_url: str, cache: Path) -> Path:
         if temporary.exists():
             temporary.unlink()
 
-
 def ensure_asset(asset: dict, base_url: str, cache: Path) -> Path:
     cached = cache / asset["name"]
     return cached if file_matches(cached, asset) else download(asset, base_url, cache)
-
 
 def install(cached: Path, asset: dict, out: Path) -> Path:
     destination = out / asset["target"] / asset["install_name"]
@@ -174,7 +165,6 @@ def install(cached: Path, asset: dict, out: Path) -> Path:
         if temporary.exists():
             temporary.unlink()
 
-
 def selected_assets(manifest: dict, targets: list[str] | None) -> list[dict]:
     assets = manifest["assets"]
     if not targets:
@@ -186,7 +176,6 @@ def selected_assets(manifest: dict, targets: list[str] | None) -> list[dict]:
     wanted = set(targets)
     return [asset for asset in assets if asset["target"] in wanted]
 
-
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("command", choices=("fetch", "verify"))
@@ -196,7 +185,6 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--base-url", help="override the manifest download base (fixture tests only)")
     return parser.parse_args(argv)
-
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)

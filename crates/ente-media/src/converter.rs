@@ -2,11 +2,10 @@
 //!
 //! Matches official rev `82415edd33928745d9b0ac1b2eccbe6755d7ee7d`:
 //! `desktop/src/main/services/image.ts:33-61` runs `vips copy` on Linux/Windows and
-//! `sips -s format jpeg` on macOS, and `desktop/scripts/vips.js:6-28` pins libvips `8.18.7-1`.
-//! Resolution is the bundled helper next to the executable, then the [`DEV_OVERRIDE_ENV`]
-//! path; macOS always uses `/usr/bin/sips` (`vips.js:96-98`). This module never spawns a
-//! process: the slice-10 adapter owns bounded I/O and scratch. See
-//! `packaging/vips/manifest.json` for versions, sizes and hashes.
+//! `sips -s format jpeg` on macOS; `desktop/scripts/vips.js:6-28` pins libvips `8.18.7-1`.
+//! Resolution is the bundled helper next to the executable, then [`DEV_OVERRIDE_ENV`]; macOS
+//! always uses `/usr/bin/sips` (`vips.js:96-98`). This module never spawns a process; the
+//! slice-10 adapter owns bounded I/O and scratch (`packaging/vips/manifest.json`).
 
 use std::env;
 use std::fs;
@@ -14,8 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Explicit development override for the bundled helper. Production installs place the
-/// helper next to the executable and never need this.
+/// Explicit development override for the bundled helper; production installs never need it.
 pub const DEV_OVERRIDE_ENV: &str = "ENTE_VIPS_PATH";
 
 /// System converter path on macOS (`image.ts:38-47` invokes `sips` on `PATH`).
@@ -46,7 +44,6 @@ pub enum ConverterBackend {
 pub enum ProgramLocation {
     /// Shipped next to the executable by the installer.
     Bundled,
-    /// The explicit [`DEV_OVERRIDE_ENV`] development path.
     DevOverride,
     /// A program provided by the operating system (`/usr/bin/sips`).
     System,
@@ -74,8 +71,7 @@ impl Converter {
     }
 
     /// Slice-10 hook: the HEIC adapter builds its bounded subprocess from this exact argv
-    /// (`image.ts:33-61`): `sips -s format jpeg <input> --out <output>` on macOS,
-    /// `vips copy <input> <output>` elsewhere. No process is started or reaped here.
+    /// (`image.ts:33-61`). No process is started or reaped here.
     pub fn conversion_command(&self, input: &Path, output: &Path) -> Command {
         let mut command = Command::new(&self.program);
         match self.backend {
@@ -229,18 +225,23 @@ fn check_program(
     location: ProgramLocation,
     backend: ConverterBackend,
 ) -> Result<Converter, UnavailableReason> {
-    let metadata = match fs::metadata(path) {
+    let program = absolute_program_path(path).map_err(|error| UnavailableReason::UnreadableProgram {
+        location,
+        path: path.to_path_buf(),
+        error: error.kind(),
+    })?;
+    let metadata = match fs::metadata(&program) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Err(UnavailableReason::MissingProgram {
                 location,
-                path: path.to_path_buf(),
+                path: program,
             });
         }
         Err(error) => {
             return Err(UnavailableReason::UnreadableProgram {
                 location,
-                path: path.to_path_buf(),
+                path: program,
                 error: error.kind(),
             });
         }
@@ -248,7 +249,7 @@ fn check_program(
     if !metadata.is_file() {
         return Err(UnavailableReason::NotAFile {
             location,
-            path: path.to_path_buf(),
+            path: program,
         });
     }
     #[cfg(unix)]
@@ -257,15 +258,23 @@ fn check_program(
         if metadata.permissions().mode() & 0o111 == 0 {
             return Err(UnavailableReason::NotExecutable {
                 location,
-                path: path.to_path_buf(),
+                path: program,
             });
         }
     }
     Ok(Converter {
         backend,
-        program: path.to_path_buf(),
+        program,
         location,
     })
+}
+
+/// Resolve a relative program path so validation and `Command` use the same absolute file.
+fn absolute_program_path(path: &Path) -> io::Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    Ok(env::current_dir()?.join(path))
 }
 
 fn host_os() -> OperatingSystem {

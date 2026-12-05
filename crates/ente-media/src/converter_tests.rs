@@ -241,6 +241,13 @@ fn macos_without_sips_is_unavailable() {
 }
 
 #[test]
+fn relative_program_paths_are_made_absolute() {
+    let absolute = absolute_program_path(Path::new("vips")).expect("current directory");
+    assert!(absolute.is_absolute());
+    assert_eq!(absolute.file_name(), Some(OsStr::new("vips")));
+}
+
+#[test]
 fn slice_10_hook_builds_the_upstream_vips_command() {
     let directory = tempdir().expect("tempdir");
     let program = bundled_path(directory.path(), OperatingSystem::Linux);
