@@ -136,7 +136,7 @@ pub enum ScratchError {
     },
     InsecureMode {
         path: PathBuf,
-        mode: u32,
+        mode: u64,
     },
     UnsafeName {
         name: String,
@@ -321,7 +321,7 @@ fn validate_directory(dir: &std::os::fd::OwnedFd, path: &Path, owner: u32) -> Re
         if metadata.st_mode & 0o7777 != 0o700 {
             return Err(ScratchError::InsecureMode {
                 path: path.to_path_buf(),
-                mode: metadata.st_mode & 0o7777,
+                mode: u64::from(metadata.st_mode & 0o7777),
             });
         }
     }

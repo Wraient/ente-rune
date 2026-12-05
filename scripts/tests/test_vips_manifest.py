@@ -240,10 +240,14 @@ class FetchTests(unittest.TestCase):
             self.assertEqual(self.fetch(manifest, self.server).returncode, 0)
         cached = self.directory / "cache" / "vips-test"
         cached.write_bytes(b"x" * len(self.asset))
-        result = self.fetch(manifest)
+        with AssetServer({}) as server:
+            result = self.fetch(manifest, server)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("download failed", result.stderr)
         self.assertEqual((self.directory / "out" / "test-x86_64" / "vips").read_bytes(), self.asset)
+        with AssetServer({"vips-test": self.asset}) as server:
+            self.assertEqual(self.fetch(manifest, server).returncode, 0)
+        self.assertEqual(cached.read_bytes(), self.asset)
 
     def test_hash_mismatch_refuses_the_install_and_leaves_no_partial_file(self) -> None:
         manifest = fixture_manifest(self.directory, self.asset, sha256="0" * 64)
