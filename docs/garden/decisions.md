@@ -93,7 +93,9 @@ Owner-approved review-loop changes:
   2026-12-05 by the owner to about 8 concurrent agents/PRs, because agents sat idle waiting on
   reviews. Quality gates are unchanged. Concurrent PRs must own disjoint file areas named in their
   briefs. Build contention is managed by `build-slot` (2 slots) and a shared target by default, with
-  private targets only for API-changing branches and mutation runs.
+  private targets for branches that change vendored crates or a first-party crate's public API
+  and for every mutation run, exactly as the "Disk and machine etiquette" section of AGENTS.md
+  requires.
 - **Gate changes need cross-model review.** A PR that changes `scripts/guardrails.py` or the CI gate
   wiring is visible in its diff; the orchestrator's cross-model reviewer checks that the gate was not
   weakened for that PR before merge. No base-checkout machinery is added.
