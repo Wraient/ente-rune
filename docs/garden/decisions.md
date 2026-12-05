@@ -400,11 +400,13 @@ runs first. Degrading viewer work while serving everything else needs the sweep
 moved after resume and split per file class, which changes logout and
 multi-profile guarantees; that is new scope, not a review-round fix.
 
-Size budget 1692 vs 1000 (round 6 final; +1633/−59 counted lines): a
+Size budget 2050 vs 1000 (round 6 final; +1814/−236 counted lines): a
 fetch | decode+wake seam exists (about 900 / 400 lines), declined at round 5
 for review cost, the code being reviewed and stable. The round-6 reservation
-adds about 100 counted lines without a new capability seam. `guardrails.sh`
-passes with a warning; the number is also stated in the PR body.
+adds about 100 counted lines without a new capability seam. The main merges
+moved `impl Events` into `events.rs` to keep `lib.rs` under the 800-line file
+cap; the size metric counts both sides of a move. `guardrails.sh` passes with a
+warning; the number is also stated in the PR body.
 
 One-worker fetch-limit doc (local minor): already at
 `viewer-runner.md:137-143` ("One runner-owned fetch permit ... cannot grow
