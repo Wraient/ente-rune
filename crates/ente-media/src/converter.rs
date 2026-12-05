@@ -42,14 +42,11 @@ pub enum ConverterBackend {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProgramLocation {
-    /// Shipped next to the executable by the installer.
     Bundled,
     DevOverride,
-    /// A program provided by the operating system (`/usr/bin/sips`).
     System,
 }
 
-/// A resolved, validated converter program. Building this type does not run the program.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Converter {
     backend: ConverterBackend,
@@ -92,7 +89,6 @@ impl Converter {
     }
 }
 
-/// Why no converter is available. Each variant is a distinct remediation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UnavailableReason {
     UnsupportedPlatform {
@@ -269,7 +265,6 @@ fn check_program(
     })
 }
 
-/// Resolve a relative program path so validation and `Command` use the same absolute file.
 fn absolute_program_path(path: &Path) -> io::Result<PathBuf> {
     if path.is_absolute() {
         return Ok(path.to_path_buf());

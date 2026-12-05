@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sys
 import tempfile
 import urllib.error
@@ -38,6 +39,9 @@ class FetchError(Exception):
 
 def fail(message: str) -> None:
     raise FetchError(message)
+
+def _terminate(signum: int, _frame: object) -> None:
+    raise SystemExit(128 + signum)
 
 def load_manifest(path: Path) -> dict:
     try:
@@ -188,6 +192,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    try:
+        signal.signal(signal.SIGTERM, _terminate)
+    except (ValueError, OSError):
+        pass
     try:
         manifest = load_manifest(args.manifest)
         base_url = args.base_url or manifest["source"]

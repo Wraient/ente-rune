@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -68,13 +69,21 @@ def run(*args: str) -> subprocess.CompletedProcess[str]:
 class AssetServer:
     """Serve fixture bytes over loopback HTTP; no external network is used."""
 
-    def __init__(self, assets: dict[str, bytes], declare_length: bool = True):
+    def __init__(
+        self,
+        assets: dict[str, bytes],
+        declare_length: bool = True,
+        stall: threading.Event | None = None,
+    ):
         outer = self
         self.assets = assets
         self.declare_length = declare_length
+        self.stall = stall
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 - stdlib callback name
+                if outer.stall is not None:
+                    outer.stall.wait(timeout=30)
                 body = outer.assets.get(self.path.lstrip("/"))
                 if body is None:
                     self.send_error(404)
@@ -266,6 +275,39 @@ class FetchTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("exceeds pinned size", result.stderr)
         self.assertFalse((self.directory / "cache" / "vips-test").exists())
+
+    @unittest.skipUnless(os.name == "posix", "SIGTERM staging cleanup is POSIX-only")
+    def test_sigterm_removes_download_staging(self) -> None:
+        manifest = fixture_manifest(self.directory, self.asset)
+        release = threading.Event()
+        cache = self.directory / "cache"
+        with AssetServer({"vips-test": self.asset}, stall=release) as server:
+            process = subprocess.Popen(
+                [sys.executable, "-I", str(SCRIPT), "fetch", "--target", "test-x86_64",
+                 *common_args(self.directory, manifest, server)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            deadline = time.monotonic() + 10
+            staging = []
+            while time.monotonic() < deadline:
+                staging = list(cache.glob(".vips-test-*")) if cache.exists() else []
+                if staging:
+                    break
+                time.sleep(0.01)
+            if not staging:
+                process.kill()
+                process.wait(timeout=10)
+                self.fail("fetch never created a staging file")
+            process.terminate()
+            try:
+                code = process.wait(timeout=10)
+            finally:
+                release.set()
+        self.assertNotEqual(code, 0)
+        self.assertFalse(staging[0].exists())
+        self.assertFalse((self.directory / "out" / "test-x86_64" / "vips").exists())
 
     def test_unknown_target_is_refused(self) -> None:
         manifest = fixture_manifest(self.directory, self.asset)
