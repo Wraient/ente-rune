@@ -70,6 +70,22 @@ pub(crate) fn charge_orphan(path: &Path, reservation: Option<PlaintextReservatio
         reservation.disarm(&mut leases);
     }
 }
+/// Rollback for a fetch whose install failed: with no lease there is no drop
+/// path that owns the staging file, so the rollback removes it now. A removed
+/// or never-created file releases the reservation; an unlink error other than
+/// `NotFound` transfers it to the startup-sweep set so the orphan stays
+/// charged until reclaimed.
+pub(crate) fn rollback_failed_install(path: &Path, failed: InstallError) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            charge_orphan(path, failed.reservation);
+            return;
+        }
+    }
+    drop(failed);
+}
 /// The startup sweep removed (or found absent) this `.viewer` path: release its
 /// pending-deletion charge. Live leases are never swept.
 pub(crate) fn reclaimed(path: &Path) {
@@ -245,6 +261,28 @@ pub(crate) struct InstallError {
     #[cfg(test)]
     pub(crate) error: std::io::Error,
     pub(crate) reservation: Option<PlaintextReservation>,
+}
+/// Test-only switch forcing the next [`install_lease`] to fail as if the
+/// staging path vanished between creation and registration. Set immediately
+/// before the fetch under test and clear after: a fetch that errors before
+/// install leaves the flag set, so the test must assert it was consumed to
+/// prove the install step ran.
+#[cfg(test)]
+pub(crate) static FORCE_INSTALL_FAILURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The fetch's install step, wrapped so tests can force the rollback path.
+/// Production always registers the created file here.
+pub(crate) fn install_lease(
+    path: &Path,
+    reservation: Option<PlaintextReservation>,
+) -> std::result::Result<FetchedFile, InstallError> {
+    #[cfg(test)]
+    if FORCE_INSTALL_FAILURE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return Err(InstallError {
+            error: std::io::Error::new(std::io::ErrorKind::NotFound, "injected install failure"),
+            reservation,
+        });
+    }
+    FetchedFile::install(path, reservation)
 }
 impl FetchedFile {
     /// Registers an existing file as a live lease. An admitted fetch's

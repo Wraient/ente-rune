@@ -89,10 +89,13 @@ Owner-approved review-loop changes:
   pre-push guardrails stays warn-only. The only escape hatch is the `size-exception` label
   (`PR_SIZE_EXCEPTION=1`) **and** a change to this file in the same diff: CI rejects a label without
   a `docs/garden/decisions.md` change. `--no-renames` counts a pure move as a delete plus an add.
-- **WIP limit is orchestrator-enforced.** At most ~4 open feature PRs at once, prioritised along the
-  MVP path (login → gallery → viewer → wiring → logout); hardening that no user-visible flow needs
-  waits. A feature PR changes product behaviour (`feat`/`fix`/`perf`); docs, CI and bench PRs don't
-  count. Agents don't open a new PR while 4 are open unless the orchestrator says so.
+- **WIP limit is orchestrator-enforced.** Originally at most ~4 open feature PRs. Raised on
+  2026-12-05 by the owner to about 8 concurrent agents/PRs, because agents sat idle waiting on
+  reviews. Quality gates are unchanged. Concurrent PRs must own disjoint file areas named in their
+  briefs. Build contention is managed by `build-slot` (2 slots) and a shared target by default, with
+  private targets for branches that change vendored crates or a first-party crate's public API
+  and for every mutation run, exactly as the "Disk and machine etiquette" section of AGENTS.md
+  requires.
 - **Gate changes need cross-model review.** A PR that changes `scripts/guardrails.py` or the CI gate
   wiring is visible in its diff; the orchestrator's cross-model reviewer checks that the gate was not
   weakened for that PR before merge. No base-checkout machinery is added.
@@ -313,8 +316,14 @@ becomes an uncharged `Deferred`. This is a wording correction, not a behaviour c
 - **Visible thumbnails are always sharp.** The decoded-pixel target (48 MiB active, PLAN D6) bounds
   the prefetch ring, not the visible set: the visible set is bounded by window pixel area and an entry
   cap and may exceed 48 MiB on large, high-density windows. At rest, only visible tiles are held.
-  Not a defect. *(docs/design/thumbnails.md; #4)* Capping the visible set on 5K screens is tracked in
-  #10.
+  Not a defect. *(docs/design/thumbnails.md; #4)*
+- **The active cap scales to the visible set; it never downscales it (#10).** `target_px` is the
+  displayed device edge (rounded up to a 16 px resize step, capped at the official 720 px source);
+  the budget is `max(ACTIVE, visible_bytes)` with the ring taking only the remainder. On a full 5K
+  viewport the visible tiles need 53.7 MiB, so decoding 347 px to fit 48 MiB would be blurrier than
+  Electron's 720 px source and dropping tiles would make them vanish; the 48 MiB constant stays the
+  ring target, and the scaled cap is exactly the on-screen demand. A dense 5K grid at the top of the
+  timeline (91 tiles) fits 48 MiB plus one ring tile. *(docs/design/thumbnails.md; #10)*
 - **Idle is zero frames** and zero periodic work (AGENTS.md "Performance").
 
 ## Known follow-ups (tracked; out of scope for other PRs)

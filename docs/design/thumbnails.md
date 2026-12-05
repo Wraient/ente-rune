@@ -7,15 +7,33 @@ sets, soft budgets and global retry timer kept producing review findings (PR #4 
 
 ## Product rule
 
-- Visible tiles always decode at the sharp size (tile pt × scale, rounded up to 64 px). Their memory
-  is bounded by the window's pixel area, not by a constant.
+- Visible tiles always decode at the size the window displays. `budget::target_px` takes
+  `ceil(tile pt × scale)` (the smallest whole device pixel covering the display), rounds it up to a
+  16 px reuse step, and caps it at the official app's 720 px stored-thumbnail edge
+  (`web/packages/gallery/services/upload/thumbnail.ts:14`, `maxThumbnailDimension`). The official
+  tile draws that stored thumbnail at its CSS size with `object-fit: cover`
+  (`web/apps/photos/src/components/FileList.tsx:1289-1305`) and requests no DPR-scaled variant
+  (`web/packages/gallery/services/download-core.ts:129-172`).
 - `ACTIVE = 48 MiB` is the active budget when the visible tiles fit (`visible_bytes ≤ 48 MiB`): it
   covers visible + prefetch ring while scrolling. If visible tiles alone exceed `48 MiB`, the
-  budget grows to `visible_bytes` and no ring tiles are admitted (`ring = 0`). At rest the ring is
-  dropped and only visible tiles stay (`budget = visible_bytes`), whether that is below or above
-  `48 MiB` or `PLAN D6`'s initial `24 MiB` idle sketch (which this rule supersedes so visible tiles
-  never drop below sharp resolution). The Electron app keeps every thumbnail as a session-long
-  `blob:` URL; we keep only what is on screen.
+  budget scales to exactly `visible_bytes` and no ring tiles are admitted (`ring = 0`), so every
+  on-screen tile stays sharp and present. At rest the ring is dropped and only visible tiles stay
+  (`budget = visible_bytes`), whether that is below or above `48 MiB` or `PLAN D6`'s initial
+  `24 MiB` idle sketch (which this rule supersedes so visible tiles never drop below sharp
+  resolution). The Electron app keeps every thumbnail as a session-long `blob:` URL; we keep only
+  what is on screen.
+- **High-DPI and large windows (#10).** A full 5K (5120×2880 at 2×) viewport with the title and
+  date rows scrolled away shows 104 tiles; at the displayed 368 px edge they need 53.7 MiB. That
+  exceeds `ACTIVE` but is below one window framebuffer (56.25 MiB). Downscaling to 347 px to fit
+  48 MiB would be blurrier than Electron's 720 px source for the same tile, and dropping visible
+  tiles would make them vanish, so the visible set is the cap: the budget is `max(ACTIVE,
+  visible_bytes)` and the ring is the only prefetch. A dense 5K grid at the top of the timeline
+  (91 tiles, before the date rows scroll out) needs 47.0 MiB at 368 px and fits `ACTIVE` with one
+  ring tile. The 16 px step is the resize-reuse grain: Rune re-fires `on_layout_tx` on moves or
+  resizes past half a point (`crates/rune/src/el/layout_watch.rs:109` at rev `45e2375`), so an exact
+  per-pixel target would re-decode every visible tile on each such event; the step never decodes
+  below the displayed edge (up to the 720 px source cap) and never overshoots it by more than 15 px,
+  and the cap keeps a tile above the official source edge from decoding detail Electron cannot show.
 
 ## Model
 
@@ -26,12 +44,15 @@ pixel budgets: at most `TOMBSTONE_BUDGET = 4096` `Item`s (~96 KiB) per tile gene
 no pixels and admitting no tiles (`machine.rs`). They are cleared on `SyncDone`, a completed
 reload, a generation change or sign-out.
 
-Per layout, before any request:
+Per layout, before any request (`budget::ActiveBudget::plan` is the only arithmetic; the layout and
+tile machines call it rather than repeating the formula):
 
 - `cost = target_px² × 4` (decoder output is square at `target_px`, so exact at submit).
 - `V` = visible tiles, `visible_bytes = V × cost`.
-- `ring = min((ACTIVE − visible_bytes) / cost, ENTRY_BUDGET − V)` tiles (≥ 0), ordered by row
-  distance, scroll direction first. `Resting` ⇒ ring = 0.
+- `cap = max(ACTIVE, visible_bytes)` while `Active`, exactly `visible_bytes` while `Resting`.
+- `ring = min((cap − visible_bytes) / cost, ENTRY_BUDGET − V)` tiles (≥ 0), ordered by row
+  distance, scroll direction first. `Resting` ⇒ ring = 0. When `visible_bytes > ACTIVE`, the first
+  term is zero, so the ring closes and every visible tile fits the cap.
 - `window = visible ∪ ring`.
 
 Per-tile state (no entry = **Absent** = not requested in this window, nothing else):
@@ -179,7 +200,10 @@ space.
 carrying the deadline; none when no tile is in Backoff.
 
 **Decode pool** — shares `ACTIVE_BYTES` (48 MiB) with the gallery and enforces a result limit ≥
-`ACTIVE_BYTES` + headroom (`64 MiB`). `submit` reserves `target_px² × 4` result bytes; `drain`,
+`ACTIVE_BYTES` + headroom (`64 MiB`). This bounds queued/running/undrained work, not the painted
+set: a viewport whose visible bytes exceed it (a very large or high-DPI window, #10) stages its
+remaining decodes through `DecodeHeld` as results drain, so a visible tile is never dropped for
+pool capacity. `submit` reserves `target_px² × 4` result bytes; `drain`,
 dropping a stale generation, or `cancel((id, token))` for attempts whose tile left the window
 releases them. A decode already running when `cancel` lands is discarded at completion — keyed
 by its full `(id, generation, token)`, so a late decode can never paint a re-admitted tile

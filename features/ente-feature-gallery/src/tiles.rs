@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::budget::{ActiveBudget, ENTRY_BUDGET, pixel_cost};
 use ente_media::{DecodeError, Job, JobSource, MAX_ENCODED_BYTES, Rgba};
 use rune::Pixels;
 
@@ -13,10 +14,10 @@ pub use crate::tile_events::{TileEffect, TileEvent, TileToken};
 #[path = "tile_state.rs"]
 mod state;
 pub use state::{MAX_ATTEMPTS, MAX_BUDGET_DROPS, Tile, TileState};
-use state::{MAX_RETAINED_ENCODED_BYTES, backoff_defer, backoff_or_fail, ids_to_drop, pixel_cost};
+use state::{MAX_RETAINED_ENCODED_BYTES, backoff_defer, backoff_or_fail, ids_to_drop};
 
+pub use crate::budget::Activity;
 pub use ente_media::ACTIVE_BYTES;
-pub const ENTRY_BUDGET: usize = 4096;
 pub const MAX_PENDING: usize = 256;
 
 #[path = "tiles_hold.rs"]
@@ -31,12 +32,6 @@ pub enum Source {
     Fixture,
     /// The real library through `ente_sync::Engine`.
     Engine,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Activity {
-    Active,
-    Resting,
 }
 
 #[derive(Clone, Copy)]
@@ -179,10 +174,8 @@ impl Tiles {
         self.wake_armed = None;
     }
     fn budget(&self) -> usize {
-        match self.activity {
-            Activity::Active => ACTIVE_BYTES.max(self.visible_bytes),
-            Activity::Resting => self.visible_bytes,
-        }
+        let plan = ActiveBudget::plan(self.activity, self.visible_bytes, self.cost, self.visible_count);
+        plan.cap
     }
 
     // New State/Event variants must be answered here explicitly, never by a wildcard.
@@ -313,12 +306,7 @@ impl Tiles {
         let visible_count = new_window.len();
         let visible_set = seen.clone();
         let visible_bytes = visible_count.saturating_mul(cost);
-        let ring_cap = match self.activity {
-            Activity::Active => {
-                (ACTIVE_BYTES.saturating_sub(visible_bytes) / cost).min(ENTRY_BUDGET.saturating_sub(visible_count))
-            }
-            Activity::Resting => 0,
-        };
+        let ring_cap = ActiveBudget::plan(self.activity, visible_bytes, cost, visible_count).ring;
         let mut ring_added = 0;
         for id in ring {
             if ring_added >= ring_cap {

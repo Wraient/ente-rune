@@ -330,4 +330,11 @@ line in the same PR that fixes it: the list only grows from real escapes.
 
 87. **Diagnosis and publication are different epochs.** Only capacity diagnoses consume their own recorded epoch; decoder/content failures preserve refusal history. A released Complete payload cannot certify a retained provisional view. Keep every state-machine summary in sync with added recovery variants. *(#87 round 1)*
 
-89. **Broker cancellation is preemption, not failure.** Resize-cancelled current/prefetch work must resume without Retry UI. Full-plan complete output must settle at source coverage. Drop a GPU completion callback without invoking it: retain its charge until confirmed device teardown, and ensure a late old acknowledgement cannot refund a newer lease. Pin pure-release capacity wakes. *(viewer slice 3a review)*
+88. **Benchmark observers are exercised by dispatch.** Assert actual trace arguments and labelled
+    paths in fixture and paired modes, pin fixed window defaults, and test a positive frame delta.
+    Place counter observations at the intended CPU endpoints, reject late lifecycle probes and
+    directories as binaries, and prove failure fixtures reached the mocked operation.
+    *(#79 bench cross-model review)*
+89. **Every observer has an external deadline.** Bound every observer process, including endpoint probes; test a source that never reaches EOF and a process that ignores TERM. Reject reader failures rather than substituting a zero delta. *(#90 follow-up)*
+
+90. **Broker cancellation is preemption, not failure.** Resize-cancelled current/prefetch work must resume without Retry UI. Full-plan complete output must settle at source coverage. Drop a GPU completion callback without invoking it: retain its charge until confirmed device teardown, and ensure a late old acknowledgement cannot refund a newer lease. Pin pure-release capacity wakes. *(viewer slice 3a review)*
