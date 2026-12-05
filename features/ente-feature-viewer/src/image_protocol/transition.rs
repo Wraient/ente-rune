@@ -304,7 +304,7 @@ pub(crate) fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect
                     RetainedView::Mounted(old),
                     vec![ImageEffect::Release(Lease::Texture(incoming))],
                 ),
-                old => {
+                old @ (RetainedView::Empty | RetainedView::Mounted(..)) => {
                     let mut effects = match old {
                         RetainedView::Empty => vec![],
                         RetainedView::Mounted(old) => vec![ImageEffect::Release(Lease::Texture(old))],
@@ -324,7 +324,7 @@ pub(crate) fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect
                         view,
                     }
                 }
-                retained => S::Recoverable {
+                retained @ (RetainedView::Empty | RetainedView::Mounted(..)) => S::Recoverable {
                     work: Work { retained, ..work },
                     cause: RecoveryCause::RefinementPending,
                 },
