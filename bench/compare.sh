@@ -363,10 +363,19 @@ validate_window_end() {
     printf '%s\n' "$WINDOWS" | awk -v xid="$FIRST_XID" '$1 == xid {found=1} END {exit !found}'
 }
 
+# Exit codes from GNU timeout are distinct from malformed observer output.
+observer_failed() {
+    case "$1" in
+        124|137) log "$2 reader timed out — rejecting" >&2;;
+        *) log "$2 reader failed or malformed data — rejecting" >&2;;
+    esac
+    return "$1"
+}
+
 # Rune's native submission trace is an observer: no --frames flag (which would force frames).
 frame_count() {
     if [[ "$label" == electron-* ]]; then echo NA; return; fi
-    timeout --foreground --signal=TERM --kill-after=1s 1s python3 -I "$REPO/bench/frame_count.py" "$WORK/frames-$label-$run.jsonl"
+    timeout --foreground --signal=TERM --kill-after=1s 1s python3 -I "$REPO/bench/frame_count.py" "$WORK/frames-$label-$run.jsonl" || observer_failed "$?" native-frame
 }
 
 measure_steady() {
@@ -407,7 +416,7 @@ measure_steady() {
     fi
     on_bus systemctl --user is-active "$SCOPE_UNIT" >/dev/null || return 1
     python3 -I "$REPO/bench/process_guard.py" alive "$ROOT_PID" "$SDRUN_IDENTITY" || return 1
-    windows=$(timeout --foreground --signal=TERM --kill-after=1s 1s python3 -I "$REPO/bench/xprobe.py" 2>"$WORK/windows-steady-$label-$run.err") || return 1
+    windows=$(timeout --foreground --signal=TERM --kill-after=1s 1s python3 -I "$REPO/bench/xprobe.py" 2>"$WORK/windows-steady-$label-$run.err") || { observer_failed "$?" steady-window; return 1; }
     printf '%s\n' "$windows" | awk -v xid="$FIRST_XID" '$1 == xid {found=1} END {exit !found}' || { log "first window lost during steady-idle — rejecting"; return 1; }
     observed_ns=$(monotonic_ns) || return 1
     check_uint steady-observation-clock "$observed_ns" || return 1
@@ -599,8 +608,8 @@ measure() {
     RSS_MIB=$(awk "BEGIN {printf \"%.1f\", $RSS_KIB / 1024}")
     PSS_MIB=$(awk "BEGIN {printf \"%.1f\", $PSS_KIB / 1024}")
     MEMCG_MIB=$(awk "BEGIN {printf \"%.1f\", $MEMCG_KIB / 1024}")
-    if ! WINDOWS=$(python3 -I "$REPO/bench/xprobe.py" 2>"$WORK/windows-$label-$run.err"); then
-        log "run $run $label: window probe failed — rejecting"
+    if WINDOWS=$(timeout --foreground --signal=TERM --kill-after=1s 1s python3 -I "$REPO/bench/xprobe.py" 2>"$WORK/windows-$label-$run.err"); then :; else
+        observer_failed "$?" post-map-window || :
         cleanup_processes; return 1
     fi
     OBSERVED_NS=$(monotonic_ns)

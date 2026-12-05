@@ -115,7 +115,7 @@ observes frames without forcing continuous redraws. The baseline is read before 
 before the CPU endpoint, avoiding a frame interval shifted after the CPU window.
 The delta counts completed trace records at these endpoints; the asynchronous trace writer may
 lag a live submission. Electron has no equivalent counter in this harness and
-reports `NA`, never zero. Missing/malformed Rune counters reject the row. Each native trace reader and the steady-window X probe has a one-second
+reports `NA`, never zero. Missing/malformed Rune counters reject the row. Each native trace reader and both endpoint X probes have a one-second
 external deadline, followed by forced termination after one more second if needed; timeout
 rejects the row and enters normal scope cleanup rather than waiting indefinitely for EOF.
 Native trace instrumentation adds a writer thread/startup work; do not treat
@@ -139,3 +139,5 @@ rather than waiting for a quiet machine, so it is not paired performance
 evidence. A supplied binary is hashed but its source/profile provenance is not inferred
 from this checkout. All profile, scope, resource and process-lifetime guards
 still apply.
+
+Observer deadlines bound wall time, not bytes or allocation; the trace producer is Rune's own writer. Timeout exits (124/137) are logged separately from malformed data; either rejects the row.
