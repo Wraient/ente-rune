@@ -12,9 +12,11 @@ pub mod fixture;
 pub mod layout;
 pub mod machine;
 pub mod scrubber;
+pub mod scrubber_view;
 pub mod services;
 pub mod tile_events;
 pub mod tiles;
+pub mod timeline;
 pub mod view;
 
 use jiff::civil::Date;
@@ -55,18 +57,7 @@ pub enum Screen {
     Failed { message: String, retryable: bool },
 }
 
-/// Numbers for benches and real-data checks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Stats {
-    pub items: usize,
-    pub rows: usize,
-    pub tiles_ready: usize,
-    pub tiles_loading: usize,
-    pub cache_bytes: usize,
-    pub cache_peak_bytes: usize,
-    pub painted: u64,
-    pub generation: u64,
-}
+pub use machine::Stats;
 
 pub struct Gallery {
     pub model: Model,
@@ -128,16 +119,6 @@ impl Gallery {
         }
     }
 
-    /// Adopts the shell's engine for real-library commands.
-    pub fn link_engine(&mut self, engine: ente_sync::EngineHandle) {
-        self.services.link_engine(engine);
-    }
-
-    /// The linked engine, if the shell has started one.
-    pub fn engine(&self) -> Option<&ente_sync::EngineHandle> {
-        self.services.engine()
-    }
-
     /// Steps the model and runs the effects (and anything they bounce back). True when the view
     /// must run again.
     pub fn handle(&mut self, event: GalleryEvent, mut tx: Option<&mut Tx>) -> bool {
@@ -156,10 +137,16 @@ impl Gallery {
     }
 
     /// `AppSpec::poll`: applies background results. False when nothing visible changed (decoded
-    /// pixels reach their tiles without a view run).
+    /// pixels reach their tiles without a view run). Time-based live tweens (the scrubber's
+    /// 250 ms opacity fade) need no poll work; a pending scene focus is asked for here.
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         self.model.now = now;
-        let mut rebuild = false;
+        self.scroll.tick_scene();
+        let mut rebuild = self.scroll.take_pill_dirty();
+        if self.scroll.take_focus_request() {
+            tx.focus("scrubber-thumb", true);
+            rebuild = true;
+        }
         for event in self.services.drain() {
             rebuild |= self.handle(event, Some(tx));
         }
@@ -786,7 +773,13 @@ mod tests {
         assert_eq!(rt.state.services.decoding(), 0);
         assert!(!rt.state.settled(), "results still wait for poll()");
 
-        rt.frame(1.0 / 60.0);
+        // Decodes drain through poll; the time-based opacity tween needs no poll work.
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+            if rt.state.settled() {
+                break;
+            }
+        }
         assert!(rt.state.settled());
         assert_eq!(rt.state.stats().tiles_ready, 12);
         assert_eq!(rt.state.stats().painted, 12);
@@ -795,6 +788,10 @@ mod tests {
 
 #[cfg(test)]
 mod empty_tests;
+#[cfg(test)]
+mod scrubber_probe_tests;
+#[cfg(test)]
+mod scrubber_tests;
 
 #[cfg(test)]
 mod thumb_saturation_tests;

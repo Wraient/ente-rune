@@ -15,5 +15,8 @@ ente-ui.workspace = true
 jiff.workspace = true
 rune.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true

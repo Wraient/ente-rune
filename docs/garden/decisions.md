@@ -497,6 +497,25 @@ cancels are keyed by it, and a stale token's answer is a no-op. Settled alongsid
   while aborting frees the slot for other tiles. The watermark fix above removes the
   spurious-defer churn; genuine omission retries must re-request (no answer will ever come).
 
+## Scrubber accessibility value is inverted (#43)
+
+The official handle exposes `scrollOffset / max * 100` (0 at the newest, 100 at the oldest,
+DateScrubber.tsx:269), while ArrowUp/Left move newer and ArrowDown/Right older (DateScrubber.tsx:279-289), lowering that number. Pinned Rune maps
+AccessKit Increment and Up/Right to the same positive step, so the official value makes native
+Increment decrease the reading. This client keeps Electron's arrow directions and exposes
+`100 - scroll%` (newest = 100), so Increment raises the value and Decrement lowers it. The
+percentage is not shown to sighted users; the parity ledger records the deliberate a11y
+difference. Pinned by `accesskit_increment_steps_the_slider_one_month`.
+
+## Scrubber focus ownership and Back to top (#43)
+
+A year button focused by pointer is not `:focus-visible`, so it must not keep the rail active
+after the pointer leaves or keep Back to top hidden (FileList.tsx:931-934). The strip tracks
+which descendant owns focus and whether focus is visible separately: only the slider's own
+focus keeps the scroll preview, and only focus-visible (not pointer focus) keeps Back to top
+hidden. Pinned by `pointer_press_on_a_year_button_focuses_it_and_seeks` and
+`back_to_top_hides_while_the_scrubber_is_active_and_returns_after_leave`.
+
 ## RSS probe is diagnostic, not an allocation proof (#46)
 
 The ignored Linux WebP RSS probe allows twice the encoded file length for encoded
