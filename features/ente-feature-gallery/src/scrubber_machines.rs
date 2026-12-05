@@ -32,24 +32,34 @@ pub(crate) enum ThumbState {
     Visible(InteractionState),
 }
 
-/// Keyboard focus anywhere inside the strip (the thumb slider or a year button): the web
-/// shows ticks, handle and pill under `:has(:focus-visible)` (DateScrubber.tsx:182-186).
-/// Pointer presses never focus (`keyboard_focus_only`, upstream `preventDefault` on the
-/// handle), so focus means the keyboard is driving.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FocusState {
-    Blurred,
-    Focused,
+/// Focus inside the strip: none, the slider, or a year button. `visible` is Rune's
+/// `:focus-visible` modality (keyboard focus), never generic pointer focus. Only the
+/// slider keeps the scroll-position preview; a year keeps its own marker preview.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum StripFocus {
+    None,
+    Slider {
+        visible: bool,
+    },
+    Year {
+        visible: bool,
+        year: i32,
+        month: u8,
+        frac: f32,
+    },
 }
 
-/// Which control owns focus inside the strip. A focused year button previews its own
-/// month while hovered/focused, but only the slider keeps the scroll-position preview
-/// after a pointer leave (upstream `focused` is the handle's own focus, DateScrubber.tsx:312).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FocusOwner {
-    None,
-    Slider,
-    Year,
+impl StripFocus {
+    pub(crate) fn visible(self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Slider { visible } | Self::Year { visible, .. } => visible,
+        }
+    }
+
+    pub(crate) fn slider(self) -> bool {
+        matches!(self, Self::Slider { .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -60,10 +70,21 @@ pub(crate) enum ThumbEvent {
     Release,
 }
 
+/// A focus transfer. Each variant names the control that sent it, so a stale blur from
+/// the old control (Rune may focus the new one first) cannot clear the new focus.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FocusEvent {
-    Focus,
-    Blur,
+    Slider {
+        inside: bool,
+        visible: bool,
+    },
+    Year {
+        inside: bool,
+        visible: bool,
+        year: i32,
+        month: u8,
+        frac: f32,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -73,15 +94,18 @@ pub(crate) enum ThumbEffect {
 }
 
 impl ThumbState {
-    pub(crate) fn look(self, focus: FocusState) -> ThumbLook {
+    pub(crate) fn look(self, focus_visible: bool) -> ThumbLook {
         match self {
             Self::Hidden(InteractionState::Resting | InteractionState::Pointed | InteractionState::Dragging(_)) => {
                 ThumbLook::Hidden
             }
-            Self::Visible(InteractionState::Resting) => match focus {
-                FocusState::Blurred => ThumbLook::Resting,
-                FocusState::Focused => ThumbLook::Active,
-            },
+            Self::Visible(InteractionState::Resting) => {
+                if focus_visible {
+                    ThumbLook::Active
+                } else {
+                    ThumbLook::Resting
+                }
+            }
             Self::Visible(InteractionState::Pointed | InteractionState::Dragging(_)) => ThumbLook::Active,
         }
     }
@@ -104,15 +128,69 @@ pub(crate) fn interaction_step(state: InteractionState, event: ThumbEvent) -> In
     }
 }
 
+/// The total focus transition table. A blur for a control that no longer owns focus is
+/// stale and changes nothing; this is what makes the reversed focus/blur order safe.
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
-pub(crate) fn focus_step(state: &mut FocusState, thumb: ThumbState, event: FocusEvent) -> Vec<ThumbEffect> {
-    *state = match (*state, event) {
-        (FocusState::Blurred, FocusEvent::Blur) => FocusState::Blurred,
-        (FocusState::Blurred, FocusEvent::Focus) => FocusState::Focused,
-        (FocusState::Focused, FocusEvent::Blur) => FocusState::Blurred,
-        (FocusState::Focused, FocusEvent::Focus) => FocusState::Focused,
+pub(crate) fn focus_step(state: &mut StripFocus, thumb: ThumbState, event: FocusEvent) -> Vec<ThumbEffect> {
+    use StripFocus::{None, Slider, Year};
+    let next = match (*state, event) {
+        (None, FocusEvent::Slider { inside: true, visible }) => Slider { visible },
+        (None, FocusEvent::Slider { inside: false, .. }) => None,
+        (
+            None,
+            FocusEvent::Year {
+                inside: true,
+                visible,
+                year,
+                month,
+                frac,
+            },
+        ) => Year {
+            visible,
+            year,
+            month,
+            frac,
+        },
+        (None, FocusEvent::Year { inside: false, .. }) => None,
+        (Slider { .. }, FocusEvent::Slider { inside: true, visible }) => Slider { visible },
+        (Slider { .. }, FocusEvent::Slider { inside: false, .. }) => None,
+        (
+            Slider { .. },
+            FocusEvent::Year {
+                inside: true,
+                visible,
+                year,
+                month,
+                frac,
+            },
+        ) => Year {
+            visible,
+            year,
+            month,
+            frac,
+        },
+        (Slider { .. }, FocusEvent::Year { inside: false, .. }) => *state,
+        (Year { .. }, FocusEvent::Slider { inside: true, visible }) => Slider { visible },
+        (Year { .. }, FocusEvent::Slider { inside: false, .. }) => *state,
+        (
+            Year { .. },
+            FocusEvent::Year {
+                inside: true,
+                visible,
+                year,
+                month,
+                frac,
+            },
+        ) => Year {
+            visible,
+            year,
+            month,
+            frac,
+        },
+        (Year { .. }, FocusEvent::Year { inside: false, .. }) => None,
     };
-    let (thumb_opacity, ticks_opacity) = opacities(thumb.look(*state));
+    *state = next;
+    let (thumb_opacity, ticks_opacity) = opacities(thumb.look(next.visible()));
     vec![
         ThumbEffect::ThumbOpacity(thumb_opacity),
         ThumbEffect::TicksOpacity(ticks_opacity),
@@ -120,7 +198,7 @@ pub(crate) fn focus_step(state: &mut FocusState, thumb: ThumbState, event: Focus
 }
 
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
-pub(crate) fn thumb_step(state: &mut ThumbState, focus: FocusState, event: ThumbEvent) -> Vec<ThumbEffect> {
+pub(crate) fn thumb_step(state: &mut ThumbState, focus_visible: bool, event: ThumbEvent) -> Vec<ThumbEffect> {
     *state = match (*state, event) {
         (ThumbState::Hidden(i) | ThumbState::Visible(i), ThumbEvent::Overflow(false)) => ThumbState::Hidden(i),
         (ThumbState::Hidden(i) | ThumbState::Visible(i), ThumbEvent::Overflow(true)) => ThumbState::Visible(i),
@@ -131,7 +209,7 @@ pub(crate) fn thumb_step(state: &mut ThumbState, focus: FocusState, event: Thumb
             ThumbState::Visible(interaction_step(i, event))
         }
     };
-    let (thumb_opacity, ticks_opacity) = opacities(state.look(focus));
+    let (thumb_opacity, ticks_opacity) = opacities(state.look(focus_visible));
     vec![
         ThumbEffect::ThumbOpacity(thumb_opacity),
         ThumbEffect::TicksOpacity(ticks_opacity),

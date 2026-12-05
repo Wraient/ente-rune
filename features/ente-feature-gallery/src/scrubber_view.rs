@@ -14,9 +14,9 @@ use rune::{
 
 use crate::Gallery;
 use crate::scrubber::{
-    BACK_TO_TOP, BACK_TO_TOP_MARGIN, DOT, DOT_RIGHT, FocusEvent, FocusOwner, GRIP, INSET, Overlays, PILL_BORDER,
-    PILL_PAD, PILL_RADIUS, PILL_RIGHT, PointerState, ScrollLive, THUMB, THUMB_RIGHT, TRACK_WIDTH, ThumbEvent,
-    YEAR_BUTTON, YEAR_DASH, YEAR_LABEL_RIGHT,
+    BACK_TO_TOP, BACK_TO_TOP_MARGIN, DOT, DOT_RIGHT, FocusEvent, GRIP, INSET, Overlays, PILL_BORDER, PILL_PAD,
+    PILL_RADIUS, PILL_RIGHT, PointerState, ScrollLive, THUMB, THUMB_RIGHT, TRACK_WIDTH, ThumbEvent, YEAR_BUTTON,
+    YEAR_DASH, YEAR_LABEL_RIGHT,
 };
 use crate::timeline::Marker;
 use crate::view::VIEWPORT;
@@ -38,9 +38,7 @@ pub fn overlays<S: 'static>(g: &Gallery, p: &Palette, which: Overlays) -> Vec<El
 }
 
 fn scrubber<S: 'static>(live: &ScrollLive, p: &Palette) -> El {
-    let (hovered, moved, dragged, focused_owner, grip_focus, rail_focus, stepped, limited, keyed) = (
-        live.clone(),
-        live.clone(),
+    let (hovered, moved, dragged, grip_focus, stepped, limited, keyed) = (
         live.clone(),
         live.clone(),
         live.clone(),
@@ -90,10 +88,10 @@ fn scrubber<S: 'static>(live: &ScrollLive, p: &Palette) -> El {
             _ => false,
         })
         .on_step(move |_: &mut S, delta, tx| {
-            // Arrow keys keep Electron's direction (DateScrubber.tsx:279-289): Up/Right
-            // move newer, Down/Left older. Rune maps Up/Right and AccessKit Increment to
-            // +1, so the exposed value is inverted (newest = 100) to keep Increment raising
-            // the reading; the same delta then maps to Key::Up (newer).
+            // Arrow keys keep Electron's direction (DateScrubber.tsx:279-289): Left/Up
+            // newer, Right/Down older. Left/Right are consumed above; Rune maps Up and
+            // AccessKit Increment to +1, so the exposed value is inverted (newest = 100)
+            // to keep Increment raising the reading.
             let key = if delta < 0 { Key::Down } else { Key::Up };
             stepped.seek_key(&key, tx);
         })
@@ -102,13 +100,10 @@ fn scrubber<S: 'static>(live: &ScrollLive, p: &Palette) -> El {
             limited.seek_key(&key, tx);
         })
         .on_focus_change_any(move |inside, tx| {
-            focused_owner.set_focus_owner(if inside { FocusOwner::Slider } else { FocusOwner::None });
-            // Focus can transfer between the rail's descendants without the ancestor
-            // focus-within callback firing; update modality and opacity here too.
-            let visible = inside && tx.focus_visible();
-            grip_focus.set_focus_visible(visible);
-            grip_focus.focus_transition(if visible { FocusEvent::Focus } else { FocusEvent::Blur });
-            grip_focus.refresh();
+            grip_focus.focus_event(FocusEvent::Slider {
+                inside,
+                visible: inside && tx.focus_visible(),
+            });
         })
         .on_drag_any(move |d, tx| {
             match d.phase {
@@ -176,13 +171,8 @@ fn scrubber<S: 'static>(live: &ScrollLive, p: &Palette) -> El {
             if moved.pill_text_current() {
                 tx.live_only();
             }
-        })
-        .on_focus_within_change_any(move |within, tx| {
-            let visible = within && tx.focus_visible();
-            rail_focus.set_focus_visible(visible);
-            rail_focus.focus_transition(if visible { FocusEvent::Focus } else { FocusEvent::Blur });
-            rail_focus.refresh();
         });
+
     let mut dots = 0;
     let ticks: Vec<El> = live
         .ticks()
@@ -260,16 +250,13 @@ fn year_tick(live: &ScrollLive, p: &Palette, marker: &Marker, top: &Live<[f32; 2
             }
         })
         .on_focus_change_any(move |inside, tx| {
-            focused.set_focus_owner(if inside { FocusOwner::Year } else { FocusOwner::None });
-            let visible = inside && tx.focus_visible();
-            focused.set_focus_visible(visible);
-            focused.focus_transition(if visible { FocusEvent::Focus } else { FocusEvent::Blur });
-            if inside {
-                focused.set_hover_marker(year, month, frac);
-            } else {
-                focused.clear_hover();
-            }
-            focused.refresh();
+            focused.focus_event(FocusEvent::Year {
+                inside,
+                visible: inside && tx.focus_visible(),
+                year,
+                month,
+                frac,
+            });
         })
         .child(
             el().size(YEAR_DASH.0, YEAR_DASH.1)

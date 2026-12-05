@@ -273,3 +273,36 @@ fn right_and_left_follow_electron_directions() {
         "Left moves newer again"
     );
 }
+
+/// PageUp/PageDown reach on_step as ±10 and step one month; recorded as a ledger
+/// difference from the official handle, which only handles Home/End and arrows.
+#[test]
+fn page_keys_step_one_month() {
+    let mut rt = probe_harness();
+    rt.update(|_, tx| tx.focus("scrubber-thumb", true));
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    let start = rt.state.model.visible.as_ref().unwrap().start;
+    rt.key(KeyEvent {
+        key: Key::PageDown,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    let older = rt.state.model.visible.as_ref().unwrap().start;
+    assert!(older > start, "PageDown steps one month older: {older} vs {start}");
+    rt.key(KeyEvent {
+        key: Key::PageUp,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.model.visible.as_ref().unwrap().start,
+        start,
+        "PageUp steps one month newer"
+    );
+}

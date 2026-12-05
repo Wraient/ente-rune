@@ -95,9 +95,7 @@ pub struct ScrollLive {
     /// The viewport's height, for mapping a thumb drag back to a scroll offset.
     pub(crate) height: Live<f32>,
     thumb: Rc<Cell<ThumbState>>,
-    focus: Rc<Cell<FocusState>>,
-    focus_owner: Rc<Cell<FocusOwner>>,
-    focus_visible: Rc<Cell<bool>>,
+    strip_focus: Rc<Cell<StripFocus>>,
     /// A scroll changed the pill's month without a view run (the endpoint snap); the poll
     /// rebuilds the pill text on the next frame.
     pill_dirty: Rc<Cell<bool>>,
@@ -144,9 +142,7 @@ impl Default for ScrollLive {
             at: Live::new([0.0; 2]),
             height: Live::new(0.0),
             thumb: Rc::new(Cell::new(ThumbState::Hidden(InteractionState::Resting))),
-            focus: Rc::new(Cell::new(FocusState::Blurred)),
-            focus_owner: Rc::new(Cell::new(FocusOwner::None)),
-            focus_visible: Rc::new(Cell::new(false)),
+            strip_focus: Rc::new(Cell::new(StripFocus::None)),
             pill_dirty: Rc::new(Cell::new(false)),
             hover: Rc::new(Cell::new(Hover::None)),
             months: Rc::new(RefCell::new(Vec::new())),
@@ -203,17 +199,22 @@ impl ScrollLive {
 
     pub(crate) fn transition(&self, event: ThumbEvent) {
         let mut state = self.thumb.get();
-        let effects = thumb_step(&mut state, self.focus.get(), event);
+        let effects = thumb_step(&mut state, self.strip_focus.get().visible(), event);
         self.thumb.set(state);
         self.apply(effects);
         self.publish_back_to_top();
     }
 
-    pub(crate) fn focus_transition(&self, event: FocusEvent) {
-        let mut focus = self.focus.get();
+    pub(crate) fn focus_event(&self, event: FocusEvent) {
+        let mut focus = self.strip_focus.get();
         let effects = focus_step(&mut focus, self.thumb.get(), event);
-        self.focus.set(focus);
+        self.strip_focus.set(focus);
         self.apply(effects);
+        match focus {
+            StripFocus::Year { year, month, frac, .. } => self.hover.set(Hover::Year { year, month, frac }),
+            StripFocus::None | StripFocus::Slider { .. } => self.clear_hover(),
+        }
+        self.refresh();
         self.publish_back_to_top();
     }
 
@@ -221,7 +222,7 @@ impl ScrollLive {
     /// keyboard-focused), past its 500-point threshold (`FileList.tsx:931-934`).
     fn publish_back_to_top(&self) {
         let offset = self.at.get()[0];
-        let keyboard_active = self.focus_visible.get() && self.focus_owner.get() != FocusOwner::None;
+        let keyboard_active = self.strip_focus.get().visible();
         let shown = offset > BACK_TO_TOP_AFTER && !self.is_dragging() && !self.pointer_over() && !keyboard_active;
         self.back_to_top.set(if shown { 1.0 } else { 0.0 });
     }
@@ -321,17 +322,17 @@ impl ScrollLive {
         }
     }
 
-    pub(crate) fn set_focus_owner(&self, owner: FocusOwner) {
-        self.focus_owner.set(owner);
-    }
-
-    pub(crate) fn set_focus_visible(&self, visible: bool) {
-        self.focus_visible.set(visible);
+    #[cfg(test)]
+    pub(crate) fn focus_for_test(&self) -> StripFocus {
+        self.strip_focus.get()
     }
 
     /// Whether ticks and pill draw: the thumb is fully active and months are laid out.
     pub(crate) fn active(&self) -> bool {
-        matches!(self.thumb.get().look(self.focus.get()), ThumbLook::Active)
+        matches!(
+            self.thumb.get().look(self.strip_focus.get().visible()),
+            ThumbLook::Active
+        )
     }
 
     /// Whether the scroll is at the bottom. Upstream snaps `monthAt` to the oldest month
@@ -361,7 +362,7 @@ impl ScrollLive {
             match self.hover.get() {
                 Hover::Rail(frac) | Hover::Year { frac, .. } => return Some(frac),
                 Hover::None => {
-                    if self.focus_owner.get() != FocusOwner::Slider {
+                    if !self.strip_focus.get().slider() {
                         return None;
                     }
                 }
@@ -410,7 +411,7 @@ impl ScrollLive {
             let row = (frac * total).round() as usize;
             return month_for_row(&months, row.min(self.row_keys.borrow().len().saturating_sub(1))).cloned();
         }
-        if self.focus_owner.get() != FocusOwner::Slider {
+        if !self.strip_focus.get().slider() {
             // Bare Pointed strip or a focused year button with no hover sample: upstream
             // has no hoverOffset and only the slider's own focus keeps the pill.
             return None;

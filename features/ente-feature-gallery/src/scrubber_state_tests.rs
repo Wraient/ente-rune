@@ -35,12 +35,15 @@ fn back_to_top_shows_past_500_and_the_thumb_only_when_there_is_somewhere_to_scro
     assert_eq!(live.back_to_top.get(), 0.0, "hovering the strip hides back to top");
     live.transition(ThumbEvent::Pointer(PointerState::Outside));
     assert_eq!(live.back_to_top.get(), 1.0, "leaving restores it past the threshold");
-    live.set_focus_owner(crate::scrubber::FocusOwner::Slider);
-    live.set_focus_visible(true);
-    live.focus_transition(FocusEvent::Focus);
+    live.focus_event(FocusEvent::Slider {
+        inside: true,
+        visible: true,
+    });
     assert_eq!(live.back_to_top.get(), 0.0, "keyboard focus hides it");
-    live.set_focus_visible(false);
-    live.focus_transition(FocusEvent::Blur);
+    live.focus_event(FocusEvent::Slider {
+        inside: false,
+        visible: false,
+    });
     assert_eq!(live.back_to_top.get(), 1.0, "blur restores it");
     live.transition(ThumbEvent::Grab);
     assert_eq!(live.back_to_top.get(), 0.0, "dragging hides it");
@@ -84,14 +87,16 @@ fn keyboard_focus_activates_the_thumb_without_the_pointer() {
     live.follow(at(0.0, 9_000.0));
     assert_eq!(live.thumb_opacity.get(), REST);
     assert!(live.preview().is_none());
-    live.set_focus_owner(crate::scrubber::FocusOwner::Slider);
-    live.set_focus_visible(true);
-    live.focus_transition(FocusEvent::Focus);
+    live.focus_event(FocusEvent::Slider {
+        inside: true,
+        visible: true,
+    });
     assert_eq!(live.thumb_opacity.get(), ACTIVE);
     assert_eq!(live.preview(), Some(0.0));
-    live.focus_transition(FocusEvent::Blur);
-    live.set_focus_visible(false);
-    live.set_focus_owner(crate::scrubber::FocusOwner::None);
+    live.focus_event(FocusEvent::Slider {
+        inside: false,
+        visible: false,
+    });
     assert_eq!(live.thumb_opacity.get(), REST);
     assert!(live.preview().is_none());
 }
@@ -114,11 +119,17 @@ fn pointer_drag_without_keyboard_focus_returns_to_rest_after_release() {
     assert_eq!(live.thumb_opacity.get(), REST);
     assert!(live.preview().is_none());
     live.transition(ThumbEvent::Grab);
-    live.focus_transition(FocusEvent::Focus);
+    live.focus_event(FocusEvent::Slider {
+        inside: true,
+        visible: true,
+    });
     live.transition(ThumbEvent::Release);
     live.transition(ThumbEvent::Pointer(PointerState::Outside));
     assert_eq!(live.thumb_opacity.get(), ACTIVE);
-    live.focus_transition(FocusEvent::Blur);
+    live.focus_event(FocusEvent::Slider {
+        inside: false,
+        visible: false,
+    });
     assert_eq!(live.thumb_opacity.get(), REST);
 }
 
@@ -414,9 +425,10 @@ fn relayout_drops_a_stale_visible_row_and_set_visible_repositions() {
     live.follow(at);
     live.sync_months(&items_a, &layout_a, 300.0);
     live.set_visible(20..25);
-    live.set_focus_owner(crate::scrubber::FocusOwner::Slider);
-    live.set_focus_visible(true);
-    live.focus_transition(FocusEvent::Focus);
+    live.focus_event(FocusEvent::Slider {
+        inside: true,
+        visible: true,
+    });
     live.refresh();
 
     // The smaller layout is laid out while `visible` still starts at row 20.
@@ -482,9 +494,10 @@ fn height_only_resize_keeps_the_focused_pill_and_presented_row() {
     live.follow(at);
     live.sync_months(&items, &layout, 300.0);
     live.set_visible(1..4);
-    live.set_focus_owner(crate::scrubber::FocusOwner::Slider);
-    live.set_focus_visible(true);
-    live.focus_transition(FocusEvent::Focus);
+    live.focus_event(FocusEvent::Slider {
+        inside: true,
+        visible: true,
+    });
     live.refresh();
     let label = live.pill_label();
     assert_eq!(label.as_deref(), Some("November 2026"), "focused pill has its month");
@@ -636,8 +649,10 @@ fn oldest_month_snap_uses_the_live_endpoint_not_the_tail_row() {
     live.follow(at(max - 12.0));
     live.sync_months(&items, &layout, viewport);
     live.set_visible(6..7);
-    live.set_focus_owner(crate::scrubber::FocusOwner::Slider);
-    live.focus_transition(FocusEvent::Focus);
+    live.focus_event(FocusEvent::Slider {
+        inside: true,
+        visible: true,
+    });
     live.refresh();
     assert_eq!(
         live.pill_label().as_deref(),
@@ -651,4 +666,87 @@ fn oldest_month_snap_uses_the_live_endpoint_not_the_tail_row() {
         "the exact endpoint snaps to the oldest month"
     );
     assert!(live.take_pill_dirty(), "the endpoint label change requests a view run");
+}
+
+/// A new control can focus before the old one blurs (Rune does not guarantee the order);
+/// the stale blur must not clear the new focus.
+#[test]
+fn focus_transfer_survives_new_focus_before_old_blur() {
+    let live = ScrollLive::default();
+    let mut at = ScrollPos::default();
+    at.offset = [0.0, 0.0];
+    at.max = [0.0, 9_000.0];
+    at.viewport = [1063.0, 587.0];
+    live.follow(at);
+    live.focus_event(FocusEvent::Year {
+        inside: true,
+        visible: true,
+        year: 2026,
+        month: 5,
+        frac: 0.5,
+    });
+    live.focus_event(FocusEvent::Slider {
+        inside: true,
+        visible: true,
+    });
+    // The old year's blur arrives last and is stale.
+    live.focus_event(FocusEvent::Year {
+        inside: false,
+        visible: false,
+        year: 2026,
+        month: 5,
+        frac: 0.5,
+    });
+    assert_eq!(
+        live.focus_for_test(),
+        crate::scrubber::StripFocus::Slider { visible: true },
+        "a stale year blur must not clear slider focus"
+    );
+    assert_eq!(live.preview(), Some(0.0), "the slider keeps its scroll preview");
+}
+
+/// A focused year with no hover sample must not borrow the slider's scroll preview.
+#[test]
+fn focused_year_without_hover_has_no_pill() {
+    use crate::layout::Grid;
+    use crate::machine::{Layout, LayoutState};
+    use jiff::civil::date;
+    let item = crate::Item {
+        id: 1,
+        creation_time: 1,
+        day: date(2026, 5, 20),
+    };
+    let grid = Grid::for_width(1063.0);
+    let rows = crate::layout::rows(&[item.day], &grid);
+    let layout = LayoutState::Measured(Layout {
+        width: 1063.0,
+        scale: 1.0,
+        grid,
+        rows,
+        version: 1,
+        target_px: 200,
+    });
+    let live = ScrollLive::default();
+    live.sync_months(&[item], &layout, 587.0);
+    let mut at = ScrollPos::default();
+    at.offset = [0.0, 0.0];
+    at.max = [0.0, 9_000.0];
+    at.viewport = [1063.0, 587.0];
+    live.follow(at);
+    live.focus_event(FocusEvent::Year {
+        inside: true,
+        visible: true,
+        year: 2026,
+        month: 5,
+        frac: 0.5,
+    });
+    live.set_hover_frac(0.5);
+    live.refresh();
+    assert!(live.pill_label().is_some(), "the year's own marker previews");
+    live.clear_hover();
+    live.refresh();
+    assert!(
+        live.pill_label().is_none(),
+        "no hover sample and no slider focus means no pill"
+    );
 }
