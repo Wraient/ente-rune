@@ -19,6 +19,7 @@ mod input;
 pub mod keymap;
 pub mod machine;
 pub mod open;
+pub mod shortcuts;
 pub mod slots;
 pub mod view;
 pub mod viewport;

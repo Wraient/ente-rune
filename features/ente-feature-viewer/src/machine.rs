@@ -724,6 +724,10 @@ mod support;
 mod tests;
 
 #[cfg(test)]
+#[path = "overlay_tests.rs"]
+mod overlay_tests;
+
+#[cfg(test)]
 #[path = "controls_tests.rs"]
 mod controls_tests;
 

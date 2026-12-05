@@ -8,8 +8,8 @@ use rune::{El, Icon, KeyEvent, Pixels, Tx, el, icon, row, text};
 use crate::input::{PointerEffect, PointerState, drag_event, key_input, pointer_step};
 use crate::window_sync::{SyncEvent, WindowFullscreenSync, step_sync};
 use crate::{
-    FileKind, KeyAction, OpenViewer, SlotState, ViewerEffect, ViewerEvent, ViewerProgress, ViewerState, Viewport,
-    ZoomState,
+    FileKind, KeyAction, OpenViewer, OverlayState, SlotState, ViewerEffect, ViewerEvent, ViewerProgress, ViewerState,
+    Viewport, ZoomState,
 };
 
 #[derive(Default)]
@@ -62,13 +62,13 @@ impl ViewerView {
         let ViewerState::Open(open) = &self.state else {
             return false;
         };
-        // PR-3b renders the Info/Shortcuts panels; until then keep them inactive so
-        // I/? can never open an invisible overlay that swallows the other keys.
-        // Declined keys return before any reconcile: the machine is untouched,
-        // so there is no Rebuild to drop (a declined key after an OS
-        // transition converges on the next accepted input or layout instead).
+        // The Info panel lands in a later slice, so I stays inactive: it can never
+        // open an invisible overlay that swallows the other keys. Declined keys
+        // return before any reconcile: the machine is untouched, so there is no
+        // Rebuild to drop (a declined key after an OS transition converges on the
+        // next accepted input or layout instead).
         let action = match crate::map_key(open.overlay, input) {
-            None | Some(KeyAction::OpenInfo | KeyAction::OpenShortcuts) => return false,
+            None | Some(KeyAction::OpenInfo) => return false,
             Some(action) => action,
         };
         // Reconcile with the window BEFORE reading the chrome: Esc must see
@@ -95,7 +95,7 @@ impl ViewerView {
 
     /// Rune owns focus; its Tx queues focus after the current control activation.
     /// The host receives I/O effects separately through dispatch (PR-2 integration).
-    fn input(&mut self, event: ViewerEvent, tx: &mut Tx) {
+    pub(crate) fn input(&mut self, event: ViewerEvent, tx: &mut Tx) {
         // Converge with the window before acting: a divergence between the
         // machine and the last OS report becomes the machine state first.
         let pre = self.poll_window_transition(tx);
@@ -116,7 +116,6 @@ impl ViewerView {
             tx.live_only();
         }
         // Scenes deliberately do not execute fetch/decode/timer/fullscreen effects.
-        // PR-3b supplies overlay focus; until then keyboard ownership stays here.
         tx.focus(
             if self.state.is_open() {
                 "viewer"
@@ -228,7 +227,7 @@ fn fullscreen_request(effects: &[ViewerEffect]) -> Option<bool> {
     })
 }
 
-type Lens<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut ViewerView>;
+pub(crate) type Lens<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut ViewerView>;
 
 /// Entire viewer root is measured by Rune. No estimated layout coordinates enter input.
 pub fn view<S: 'static>(
@@ -444,6 +443,7 @@ pub fn view<S: 'static>(
         }
         bar = bar.child(el().grow(1.0));
         bar = bar
+            .child(crate::shortcuts::toolbar_button(lens.clone(), &p))
             .child(button(
                 "viewer-fullscreen",
                 if open.controls.is_fullscreen() {
@@ -502,10 +502,15 @@ pub fn view<S: 'static>(
             }
         }
     }
+    // The Shortcuts dialog floats over the slide (FileViewer.tsx:1956: the MUI
+    // Dialog over the PhotoSwipe slide), rendered exactly when the machine holds it.
+    if open.overlay == OverlayState::Shortcuts {
+        root = root.child(crate::shortcuts::overlay(lens.clone(), w, h, &p));
+    }
     bind(root, lens, touch)
 }
 
-fn button<S: 'static>(
+pub(crate) fn button<S: 'static>(
     key: &'static str,
     label: &str,
     glyph: Option<&'static Icon>,
@@ -628,7 +633,7 @@ const fn glyph(name: &'static str, body: &'static str) -> Icon {
     Icon { name, view: 24.0, body }
 }
 // PhotoSwipe default icons have a 32-unit viewBox.
-static CLOSE: Icon = Icon {
+pub(crate) static CLOSE: Icon = Icon {
     name: "viewer-close",
     view: 32.0,
     body: r#"<path d="M24 10l-2-2-6 6-6-6-2 2 6 6-6 6 2 2 6-6 6 6 2-2-6-6z" fill="currentColor"/>"#,
@@ -661,131 +666,5 @@ static FULLSCREEN_EXIT: Icon = glyph(
 );
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn close_and_replacement_release_painted_pixel_owners() {
-        for replace in [false, true] {
-            let mut v = crate::fixture::scene("viewer-ready-fit");
-            assert_eq!(v.painted.len(), 1);
-            let weak = Arc::downgrade(&v.painted[0].source);
-            let event = if replace {
-                ViewerEvent::Open {
-                    source: crate::Source::Engine,
-                    items: vec![],
-                    index: 0,
-                    viewport: Viewport::new(1170.0, 710.0),
-                    fullscreen: false,
-                }
-            } else {
-                ViewerEvent::Close
-            };
-            v.dispatch(0.0, event);
-            assert!(v.painted.is_empty());
-            assert!(weak.upgrade().is_none(), "a retired pixel source is still retained");
-        }
-        let mut v = crate::fixture::scene("viewer-ready-fit");
-        let previous_tree_handle = v.painted[0].clone();
-        v.dispatch(0.0, ViewerEvent::Close);
-        assert_eq!(
-            previous_tree_handle.size(),
-            (0, 0),
-            "retired bytes must not wait for Rune's next commit"
-        );
-        let mut v = crate::fixture::scene("viewer-ready-fit");
-        let weak = Arc::downgrade(&v.painted[0].source);
-        v.dispatch(
-            0.0,
-            ViewerEvent::TimelineUpdated {
-                items: vec![crate::ViewerItem {
-                    id: 42,
-                    title: "Replacement".into(),
-                    creation_time: 0,
-                    kind: crate::FileKind::Image,
-                    width: Some(1600),
-                    height: Some(1000),
-                    size_bytes: None,
-                    thumb: None,
-                }],
-                clear_failed: false,
-            },
-        );
-        assert!(v.state.is_open());
-        assert!(v.painted.is_empty());
-        assert!(weak.upgrade().is_none(), "timeline retirement kept pixels");
-    }
-}
-
-#[cfg(test)]
-mod forward_tests {
-    use super::*;
-
-    fn set(fullscreen: bool) -> ViewerEffect {
-        ViewerEffect::SetFullscreen(fullscreen)
-    }
-
-    #[test]
-    fn fullscreen_request_takes_the_last_window_word() {
-        assert_eq!(fullscreen_request(&[]), None);
-        assert_eq!(fullscreen_request(&[set(true)]), Some(true));
-        assert_eq!(
-            fullscreen_request(&[set(true), ViewerEffect::Rebuild, set(false)]),
-            Some(false)
-        );
-        assert_eq!(fullscreen_request(&[ViewerEffect::Rebuild]), None);
-    }
-}
-
-#[cfg(test)]
-mod zoom_gate_tests {
-    use super::*;
-    use crate::slots::SlotState;
-
-    /// M11: removing the over-limit conjunct must fail this test. The
-    /// call-site deletion (always show the button) is headless-unobservable:
-    /// no public path constructs an over-limit Ready slide, so only the
-    /// predicate itself is pinned here.
-    #[test]
-    fn zoom_button_hides_on_unpaintable_slides() {
-        let mut v = crate::fixture::scene("viewer-ready-fit");
-        let ViewerState::Open(ref mut open) = v.state else {
-            panic!("fixture must open");
-        };
-        // Paintable and zoomable: the button shows.
-        assert!(zoom_button_visible(open, 8192));
-        // Same slide past the texture limit: the view shows only the
-        // thumbnail placeholder, so the button hides.
-        let id = open.current_item().id;
-        let Some(slot) = open.slots.iter_mut().find(|s| s.file_id == id) else {
-            panic!("no slot for the current file");
-        };
-        slot.state = SlotState::Ready {
-            width: 9000,
-            height: 100,
-            bytes: 9000 * 100 * 4,
-            exif: None,
-        };
-        assert!(!zoom_button_visible(&*open, 8192));
-        // At exactly the limit the slide is paintable again.
-        let Some(slot) = open.slots.iter_mut().find(|s| s.file_id == id) else {
-            panic!("no slot for the current file");
-        };
-        slot.state = SlotState::Ready {
-            width: 8192,
-            height: 100,
-            bytes: 8192 * 100 * 4,
-            exif: None,
-        };
-        assert!(zoom_button_visible(&*open, 8192));
-    }
-
-    #[test]
-    fn dims_over_limit_checks_both_axes() {
-        assert!(!dims_over_limit(Some((8192, 100)), 8192));
-        assert!(!dims_over_limit(Some((100, 8192)), 8192));
-        assert!(dims_over_limit(Some((8193, 100)), 8192));
-        assert!(dims_over_limit(Some((100, 8193)), 8192));
-        assert!(!dims_over_limit(None, 8192));
-    }
-}
+#[path = "view_tests.rs"]
+mod view_tests;

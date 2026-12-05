@@ -277,6 +277,28 @@ state changes only. The progress island matches the official composition
 (`photoswipe-core.ts:1097-1156`): status words and percentage are separate
 elements, the `·` separator shows on failure, and viewports below 450 px show
 only the percentage.
+
+### Viewer shortcuts overlay (PR-3b)
+
+`features/ente-feature-viewer/src/shortcuts.rs` renders the keyboard Shortcuts
+dialog: S4 photo-only subset of the official `Shortcuts` modal rows
+(`FileViewer.tsx:1985-2043`, titles/order/grouping from
+`web/packages/base/locales/en-US/translation.json`), title plus close button,
+blurred dim backdrop (`backdropFilter: blur(30px)` at `FileViewer.tsx:1978`).
+`?` (plain or Shift-held, `photoswipe-core.ts:1710-1711,1774-1775`) and the toolbar
+`?` entry — the native stand-in for the official `⋯` menu row
+(`FileViewer.tsx:1920-1923`), since this client has no more-menu — open the real
+overlay. Focus moves into the dialog's close button (Rune modal: background inert,
+Esc/outside-click dismissal) and returns to the viewer on Esc/close/backdrop;
+keys reach only the overlay while it is open and the viewer underneath does not
+react. Dropped official rows need keys S4 never maps (video seek/play/volume/mute,
+favourite/download/delete/archive/copy, toggle-live). Two deliberate differences:
+the Pan row also lists `↑`/`↓` (stills Up/Down pan — upstream PhotoSwipe 5.4.4's
+own `src/js/keyboard.js` handler; the official `Audio` row owns them for video
+volume, which has no player here), and `View info` is omitted while `I` stays
+inert — listing it would promise a dead shortcut; it lands with the Info panel
+slice. Scenes: `viewer-shortcuts` (light/dark).
+
 ### S4 engine viewer runner
 
 - Implemented tagged full-file fetch/progress, native full decode handoff,
