@@ -308,9 +308,16 @@ fn pure_release_publishes_a_new_epoch_for_an_image_that_observed_the_old_one() {
     let observed = b.epoch();
     let mut image = ImageState::Recoverable {
         work: Work {
-            source: SourceLease { generation: 2, next_attempt: 1, format: MediaFormat::Other },
+            source: SourceLease {
+                generation: 2,
+                next_attempt: 1,
+                format: MediaFormat::Other,
+            },
             request: Request::Fit(extent(100)),
-            plan: BoundedPlan { backend: Backend::Native, extent: extent(1) },
+            plan: BoundedPlan {
+                backend: Backend::Native,
+                extent: extent(1),
+            },
             fallback: FallbackState::Primary,
             retained: RetainedView::Empty,
             capacity: CapacityEpoch::Observed(observed),
@@ -319,11 +326,17 @@ fn pure_release_publishes_a_new_epoch_for_an_image_that_observed_the_old_one() {
     };
     broker_step(&mut b, BrokerEvent::Retire(id));
     let effects = broker_step(&mut b, BrokerEvent::Released(id));
-    let epoch = effects.into_iter().find_map(|effect| match effect {
-        BrokerEffect::Capacity(epoch) => Some(epoch),
-        _ => None,
-    }).unwrap();
+    let epoch = effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            BrokerEffect::Capacity(epoch) => Some(epoch),
+            _ => None,
+        })
+        .unwrap();
     assert!(epoch > observed);
-    assert!(deliver(&mut image, ImageEvent::CapacityAvailable(epoch), epoch).iter().any(|e|
-        matches!(e, ImageEffect::Reserve { plan, .. } if plan.extent == extent(100))));
+    assert!(
+        deliver(&mut image, ImageEvent::CapacityAvailable(epoch), epoch)
+            .iter()
+            .any(|e| matches!(e, ImageEffect::Reserve { plan, .. } if plan.extent == extent(100)))
+    );
 }

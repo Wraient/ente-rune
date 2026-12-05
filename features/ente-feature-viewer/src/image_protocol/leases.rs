@@ -131,8 +131,7 @@ impl<T> WorkResource<T> {
         }
     }
 }
-/// Contains only the GPU object. Dropping this without `retire().complete()` intentionally
-/// keeps the broker charged: handle drop alone does not prove the GPU stopped using it.
+/// GPU-only owner; dropping it without retirement confirmation keeps its charge.
 pub struct GpuResource<T> {
     value: T,
     id: LeaseId,

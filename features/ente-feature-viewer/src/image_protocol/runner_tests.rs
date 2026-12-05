@@ -379,17 +379,30 @@ fn resize_cancelled_prefetch_waits_for_capacity_then_decodes_after_current_mount
     let mut r = runner();
     let (old, p) = permit(r.demand(1, Request::Fit(extent())).unwrap());
     let effects = r.resize(0, extent(), Preview::Empty, Request::Fit(extent())).unwrap();
-    assert!(effects.iter().any(|e| matches!(e, HostEffect::RetireWork(t, _) if *t == old)));
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::RetireWork(t, _) if *t == old))
+    );
     drop(p);
     let (current, p) = permit(r.poll());
     assert_eq!(current.generation, 1);
-    assert!(matches!(r.image(1), Some(ImageState::Recoverable { cause: RecoveryCause::Capacity, .. })));
+    assert!(matches!(
+        r.image(1),
+        Some(ImageState::Recoverable {
+            cause: RecoveryCause::Capacity,
+            ..
+        })
+    ));
     r.decoded(current);
     let gpu = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
     let (neighbour, p) = permit(r.poll());
     assert_eq!(neighbour.generation, 2);
     assert!(matches!(r.image(1), Some(ImageState::Decoding { .. })));
-    r.close(); drop(p); gpu.retire().complete(); r.poll();
+    r.close();
+    drop(p);
+    gpu.retire().complete();
+    r.poll();
 }
 #[test]
 fn same_request_resize_mid_decode_restarts_without_recovery_ui() {
@@ -398,11 +411,19 @@ fn same_request_resize_mid_decode_restarts_without_recovery_ui() {
     r.resize(0, extent(), Preview::Empty, Request::Fit(extent())).unwrap();
     drop(p);
     let effects = r.poll();
-    assert!(!effects.iter().any(|e| matches!(e, HostEffect::Recovery { cause: RecoveryCause::Infrastructure, .. })));
+    assert!(!effects.iter().any(|e| matches!(
+        e,
+        HostEffect::Recovery {
+            cause: RecoveryCause::Infrastructure,
+            ..
+        }
+    )));
     let (next, p) = permit(effects);
     assert_ne!(old, next);
     assert!(matches!(r.image(0), Some(ImageState::Decoding { work, .. }) if work.plan.extent == extent()));
-    r.close(); drop(p); r.poll();
+    r.close();
+    drop(p);
+    r.poll();
 }
 #[test]
 fn complete_source_smaller_than_full_plan_settles_without_redecoding() {
@@ -419,7 +440,9 @@ fn complete_source_smaller_than_full_plan_settles_without_redecoding() {
         assert!(r.demand(0, request).unwrap().is_empty());
         assert!(r.poll().is_empty());
     }
-    r.close(); gpu.retire().complete(); r.poll();
+    r.close();
+    gpu.retire().complete();
+    r.poll();
 }
 #[test]
 fn dropped_gpu_callback_stays_charged_until_device_teardown_without_refunding_a_new_lease() {
@@ -427,21 +450,40 @@ fn dropped_gpu_callback_stays_charged_until_device_teardown_without_refunding_a_
     let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
     r.decoded(ticket);
     let drops = Arc::new(AtomicUsize::new(0));
-    let gpu = p.own(()).uploaded(Probe { value: (), drops: drops.clone() }, Request::Fit(extent()), Quality::Complete);
+    let gpu = p.own(()).uploaded(
+        Probe {
+            value: (),
+            drops: drops.clone(),
+        },
+        Request::Fit(extent()),
+        Quality::Complete,
+    );
     r.poll();
     let id = gpu.id();
     r.retire(0).unwrap();
     drop(gpu.retire()); // Simulate wgpu discarding the completion closure on device loss.
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     let effects = r.poll();
-    assert!(effects.iter().any(|e| matches!(e, HostEffect::AbandonedTexture(old) if *old == id)));
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::AbandonedTexture(old) if *old == id))
+    );
     assert_eq!(r.broker().used(), Bytes { cpu: 0, gpu: 2048 });
-    for _ in 0..1000 { assert!(r.poll().is_empty()); }
+    for _ in 0..1000 {
+        assert!(r.poll().is_empty());
+    }
     r.release_gpu(id); // The adapter has now torn down that device generation.
     assert_eq!(r.broker().used(), Bytes::default());
-    let (_, p) = permit(r.demand(1, Request::Fit(extent())).unwrap());
+    let (ticket, p) = permit(r.demand(1, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let new_gpu = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
+    r.poll();
+    r.retire(1).unwrap();
     let charged = r.broker().used();
     assert!(r.release_gpu(id).is_empty());
     assert_eq!(r.broker().used(), charged, "old callback must not refund a new lease");
-    r.close(); drop(p); r.poll();
+    r.close();
+    new_gpu.retire().complete();
+    r.poll();
 }

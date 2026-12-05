@@ -94,7 +94,6 @@ pub enum BrokerEvent {
     },
     /// CPU payload and staging have actually dropped; GPU bytes remain charged.
     Uploaded(LeaseId),
-    /// The image protocol selected this texture for presentation.
     Mounted(LeaseId),
     Retire(LeaseId),
     /// Actual worker exit or GPU completion/drop, never logical cancellation.

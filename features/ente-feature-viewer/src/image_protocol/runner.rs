@@ -203,8 +203,7 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                     );
                 }
                 notice @ (Notice::Released(id) | Notice::Abandoned(id)) => {
-                    // DeviceLost is a lease-tagged invalidation, also for ordinary retirement:
-                    // only a still-mounted matching texture is cleared; stale views are untouched.
+                    // DeviceLost also invalidates a normally retired matching lease; stale IDs do nothing.
                     if let Some(ticket) = self.state.broker.by_id(id).and_then(Slot::ticket) {
                         self.answer(
                             &mut queue,
@@ -229,7 +228,6 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
     }
     fn run(&mut self, mut queue: VecDeque<Pending>) -> Vec<HostEffect> {
         let mut output = vec![];
-        // Pure estimator; each refusal reduces its plan or enters recovery (at most 32 halvings).
         while let Some(pending) = queue.pop_front() {
             match pending {
                 Pending::Image(image, event) => {
@@ -291,7 +289,7 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                                 }
                             }
                             ImageEffect::Release(Lease::Source(source)) => {
-                                output.push(HostEffect::ReleaseSource(source));
+                                output.push(HostEffect::ReleaseSource(source))
                             }
                             ImageEffect::Release(
                                 Lease::Media(MediaLease(id))
@@ -354,7 +352,8 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                             }
                             BrokerEffect::RetireWork(ticket, id) => {
                                 if let Some(image) = self.image_for(ticket)
-                                    && let Some(ImageState::Decoding { work, .. } | ImageState::Uploading { work, .. }) = self.image(image)
+                                    && let Some(ImageState::Decoding { work, .. } | ImageState::Uploading { work, .. }) =
+                                        self.image(image)
                                 {
                                     queue.push_front(Pending::Image(image, ImageEvent::Demand(work.request)));
                                     queue.push_front(Pending::Image(image, ImageEvent::Yield));
