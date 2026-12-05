@@ -140,6 +140,7 @@ fn controls_activate_by_mouse_enter_and_touch_and_return_focus() {
             ("viewer-next", "viewer-ready-fit"),
             ("viewer-prev", "viewer-ready-fit"),
             ("viewer-zoom", "viewer-ready-fit"),
+            ("viewer-fullscreen", "viewer-ready-fit"),
             ("viewer-retry", "viewer-failed-retry"),
             ("viewer-close", "viewer-ready-fit"),
         ] {
@@ -156,6 +157,7 @@ fn controls_activate_by_mouse_enter_and_touch_and_return_focus() {
                 "viewer-next" => assert_eq!(open.current_item().id, 2),
                 "viewer-prev" => assert_eq!(open.current_item().id, 3),
                 "viewer-zoom" => assert!(matches!(open_zoom(&rt), ZoomState::Zoomed { .. })),
+                "viewer-fullscreen" => assert!(controls(&rt).is_fullscreen()),
                 "viewer-retry" => assert!(matches!(
                     open.current_slot().map(|s| &s.state),
                     Some(SlotState::Fetching { .. })
@@ -569,24 +571,60 @@ fn settled_viewer_requests_no_frames_or_periodic_wakes() {
 }
 
 #[test]
-fn fullscreen_stays_unexposed_until_the_host_path_lands() {
-    // Major r4810264487: the toolbar button and F key showed fullscreen chrome
-    // while the window stayed windowed — Rune exposes no window-fullscreen
-    // request at this rev, so `SetFullscreen` has no host path yet (PR-2). The
-    // control is gated: no button renders, and F is inert. The machine keeps
-    // the transition (controls_tests pins ToggleFullscreen→SetFullscreen) and
-    // the fixture `viewer-fullscreen` scene still renders the chrome.
-    for scene in ["viewer-ready-fit", "viewer-fullscreen"] {
-        let rt = scene_rt(scene, true, space::WINDOW);
-        assert!(rt.find("viewer-fullscreen").is_none(), "{scene}");
-    }
+fn fullscreen_button_and_key_request_the_window() {
+    // The toolbar button and F send ToggleFullscreen; the machine flips
+    // chrome optimistically and emits SetFullscreen, which `input` forwards
+    // to the window via `tx.set_full_screen` (Major r4810264487: chrome must
+    // track a real window request, not just machine state).
+    let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
+    assert!(rt.find("viewer-fullscreen").is_some());
+    press(&mut rt, "viewer-fullscreen", 0);
+    assert!(controls(&rt).is_fullscreen());
     let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
     rt.key(KeyEvent::from(Key::Text("f".into())));
     rt.frame(0.0);
+    assert!(controls(&rt).is_fullscreen());
+    focus(&rt);
+}
+
+#[test]
+fn os_confirmed_fullscreen_updates_the_chrome() {
+    // `Runtime::set_full_screen` simulates the OS verdict. A confirmed enter
+    // flips windowed chrome to fullscreen; a confirmed exit flips it back —
+    // the machine follows the window instead of assuming its request.
+    let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
+    rt.set_full_screen(true);
+    rt.frame(0.0);
+    // Pump an input through the view: Up is a no-op at Fit, but `input`
+    // consumes the armed OS transition first.
+    rt.key(KeyEvent::from(Key::Up));
+    rt.frame(0.0);
+    assert!(controls(&rt).is_fullscreen());
+    rt.set_full_screen(false);
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::Up));
+    rt.frame(0.0);
     assert_eq!(controls(&rt), ControlsState::WindowedVisible);
-    assert!(!open(&rt).controls().is_fullscreen());
-    // Fully inert: no input runs, so focus is untouched (stays unset).
-    assert_eq!(rt.presented_focus_key(), None);
+    focus(&rt);
+}
+
+#[test]
+fn os_initiated_exit_is_reflected() {
+    // The window leaves fullscreen behind the viewer's back (WM/Esc): the
+    // next reconciliation follows the OS report instead of keeping the
+    // machine's stale fullscreen state.
+    let mut rt = scene_rt("viewer-fullscreen", true, space::WINDOW);
+    assert!(controls(&rt).is_fullscreen());
+    rt.set_full_screen(true);
+    rt.frame(0.0);
+    rt.set_full_screen(false);
+    rt.frame(0.0);
+    // Pump an input through the view: Up is a no-op at Fit, but `input`
+    // consumes the armed OS transition first.
+    rt.key(KeyEvent::from(Key::Up));
+    rt.frame(0.0);
+    assert_eq!(controls(&rt), ControlsState::WindowedVisible);
+    focus(&rt);
 }
 
 #[test]

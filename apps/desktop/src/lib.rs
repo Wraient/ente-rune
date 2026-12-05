@@ -392,7 +392,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let p = Palette::for_dark(dark);
     cx.help_look(chrome::help_look(dark, &p));
     if s.root() == Root::Viewer {
-        return ente_feature_viewer::view::view(&s.viewer, |s: &mut State| &mut s.viewer, cx.touch_controls());
+        return ente_feature_viewer::view::view(
+            &s.viewer,
+            |s: &mut State| &mut s.viewer,
+            cx.touch_controls(),
+            cx.is_full_screen(),
+        );
     }
     if s.root() == Root::Auth {
         // The auth tree's own root carries the width; the main shell's `root` key

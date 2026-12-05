@@ -835,23 +835,30 @@ deliberately keeps thumbnails flowing in through timeline updates, which is
 also what trims them back into the window). Deferred to the gallery wiring
 follow-up; the placeholder path itself stays covered by the grid-thumb scenes.
 
-## Viewer fullscreen control gated until the host path exists (S4 PR-3a merge round)
+## Viewer fullscreen is wired to the window (S4 PR-3a merge round)
 
 CodeRabbit Major r4810264487: the toolbar Fullscreen button and the F key
-showed fullscreen chrome while the window stayed windowed. `ViewerView::input`
-drops every non-`Rebuild` effect by scene design, so the machine's
-`SetFullscreen` never reaches a window — and no window-fullscreen request
-exists at Rune rev `45e2375` (`AppHandle` offers show/hide/minimize/close but
-no fullscreen; `Tx` likewise), so a host path cannot be added in this repo
-without a Rune framework change first (repo rule: framework fixes land in
-Rune). The control is therefore ungated-exposure in reverse: the toolbar
-button is removed and F is held inactive in `key` (same pattern as I/?
-until PR-3b), until PR-2 wires the host path. The machine keeps the
-`ToggleFullscreen`→`SetFullscreen` transition (pinned by controls_tests), the
-fixture `viewer-fullscreen` scene still renders the chrome, and
-`fullscreen_stays_unexposed_until_the_host_path_lands` pins the gate
-(button absent in windowed and fullscreen scenes; F leaves controls
-windowed). Toolbar baselines were regenerated for the removed button.
+showed fullscreen chrome while the window stayed windowed. The first fix
+gated the control on a false premise ("no window-fullscreen request at this
+rev") — Rune rev `45e2375` does expose one: `Tx::set_full_screen` /
+`Tx::toggle_full_screen` (`crates/rune/src/el/tx/window.rs`), OS-confirmed
+via `Cx::is_full_screen` (`runtime/cx.rs:456`; `Runtime::set_full_screen`
+for headless). The gate is reverted; the control is wired instead:
+`ViewerView::input` forwards the machine's `SetFullscreen` to the window,
+and the view records `Cx::is_full_screen()` at build time, edge-triggering a
+`WindowFullscreenChanged` dispatch (consumed at the head of `input` and
+layout) so the chrome reconciles when the OS enters/exits behind us. The
+machine keeps its optimistic toggle and never assumes the request: denial
+leaves the chrome optimistic until the next toggle (documented residual).
+First sighting only baselines, so fixture scenes stay stable; a same-size
+transition without input or layout converges on the next of either.
+`fullscreen_button_and_key_request_the_window`,
+`os_confirmed_fullscreen_updates_the_chrome` and `os_initiated_exit_is_reflected`
+pin exposure and both OS directions (gate-removal, feedback-removal and
+record-removal mutations each fail their test). The one-line `tx.set_full_screen`
+forward is headless-unobservable (headless drops window requests by design)
+and stands review-verified against Rune's documented example. Toolbar
+baselines regenerated for the restored button.
 
 ## 2026-12-05 — A dropped upload cannot certify a retained preview (#87)
 

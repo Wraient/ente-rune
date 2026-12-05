@@ -15,6 +15,14 @@ pub struct ViewerView {
     state: ViewerState,
     painted: Vec<Pixels>,
     pointer: PointerState,
+    /// Fullscreen state the OS last reported at view-build time
+    /// (`Cx::is_full_screen`). `view` records it; only a *change* arms the
+    /// machine follow-up below, so the first sighting just baselines and
+    /// fixture scenes stay stable. Plain observation cache like `painted`.
+    last_seen_fullscreen: std::cell::Cell<Option<bool>>,
+    /// An OS fullscreen transition arrived since the last reconciliation.
+    /// Consumed by the next `input` or layout, whichever runs first.
+    window_transition_pending: std::cell::Cell<bool>,
 }
 
 impl ViewerView {
@@ -59,12 +67,8 @@ impl ViewerView {
         };
         // PR-3b renders the Info/Shortcuts panels; until then keep them inactive so
         // I/? can never open an invisible overlay that swallows the other keys.
-        // F stays inactive until PR-2 wires a host path for SetFullscreen
-        // (no window-fullscreen request exists at this Rune rev): toggling
-        // would show fullscreen chrome while the window stays windowed.
         match crate::map_key(open.overlay, input) {
             None | Some(KeyAction::OpenInfo | KeyAction::OpenShortcuts) => return false,
-            Some(KeyAction::ToggleFullscreen) => return false,
             Some(_) => (),
         }
         self.input(ViewerEvent::KeyPressed(input), tx);
@@ -74,10 +78,19 @@ impl ViewerView {
     /// Rune owns focus; its Tx queues focus after the current control activation.
     /// The host receives I/O effects separately through dispatch (PR-2 integration).
     fn input(&mut self, event: ViewerEvent, tx: &mut Tx) {
-        // Zoom and pan funnel through the machine, which owns their geometry;
-        // the resample protocol keeps over-limit pixels out of Ready, so there
-        // is no unpaintable state for inputs to guard against here.
-        let effects = self.dispatch(tx.clock(), event);
+        // Converge with the window before acting: an OS transition observed
+        // since the last reconciliation becomes the machine state first.
+        let mut effects = self.poll_window_transition(tx);
+        effects.extend(self.dispatch(tx.clock(), event));
+        // The window owns fullscreen: forward the machine's request. The
+        // machine already shows its intent optimistically; if the OS refuses,
+        // the next observed transition reconciles back (residual documented
+        // in decisions.md).
+        for effect in &effects {
+            if let ViewerEffect::SetFullscreen(fullscreen) = effect {
+                tx.set_full_screen(*fullscreen);
+            }
+        }
         if !effects.iter().any(|e| matches!(e, ViewerEffect::Rebuild)) {
             tx.live_only();
         }
@@ -99,6 +112,42 @@ impl ViewerView {
         };
         let limit = rune::image::pixels::max_side();
         open.current_image_dims().is_some_and(|(w, h)| w > limit || h > limit)
+    }
+
+    /// Record the OS-reported window fullscreen state (`Cx::is_full_screen`),
+    /// read at view-build time. Only a change since the last sighting arms a
+    /// machine follow-up; the first sighting just baselines.
+    fn note_window_fullscreen(&self, fullscreen: bool) {
+        match self.last_seen_fullscreen.get() {
+            None => self.last_seen_fullscreen.set(Some(fullscreen)),
+            Some(prev) if prev != fullscreen => {
+                self.last_seen_fullscreen.set(Some(fullscreen));
+                self.window_transition_pending.set(true);
+            }
+            _ => {}
+        }
+    }
+
+    /// Reconcile the machine against a reported OS fullscreen transition, if
+    /// one is armed. Runs at the head of `input` and layout so the machine
+    /// converges with the window before acting or measuring. Closed machines
+    /// and unconverged states are a silent no-op (the machine ignores the
+    /// event when already matching).
+    fn poll_window_transition(&mut self, tx: &mut Tx) -> Vec<ViewerEffect> {
+        if !self.window_transition_pending.get() {
+            return Vec::new();
+        }
+        self.window_transition_pending.set(false);
+        let ViewerState::Open(_) = &self.state else {
+            return Vec::new();
+        };
+        let Some(confirmed) = self.last_seen_fullscreen.get() else {
+            return Vec::new();
+        };
+        self.dispatch(
+            tx.clock(),
+            ViewerEvent::WindowFullscreenChanged { fullscreen: confirmed },
+        )
     }
 
     fn image_rect(&self) -> Option<[f32; 4]> {
@@ -149,7 +198,12 @@ pub fn view<S: 'static>(
     v: &ViewerView,
     lens: impl for<'a> Fn(&'a mut S) -> &'a mut ViewerView + 'static,
     touch: bool,
+    window_fullscreen: bool,
 ) -> El {
+    // The OS owns fullscreen: record its reported state for the machine
+    // follow-up in `input`/layout. Edge-triggered (see `note_window_fullscreen`),
+    // so fixture scenes without a window stay stable.
+    v.note_window_fullscreen(window_fullscreen);
     let lens: Lens<S> = Rc::new(lens);
     let p = ente_ui::tokens::viewer_palette(); // Official island colour-scheme: dark in both themes (photoswipe.css:803-828).
     let ViewerState::Open(open) = &v.state else {
@@ -352,20 +406,31 @@ pub fn view<S: 'static>(
             ));
         }
         bar = bar.child(el().grow(1.0));
-        // No Fullscreen button until PR-2 wires a host path for
-        // `ViewerEffect::SetFullscreen`: Rune exposes no window-fullscreen
-        // request at this rev, so toggling would show fullscreen chrome while
-        // the window stays windowed. The machine keeps the transition (the
-        // fixture `viewer-fullscreen` scene still renders the chrome); only
-        // the input exposure is gated. F is gated the same way in `key`.
-        bar = bar.child(button(
-            "viewer-close",
-            "Close",
-            Some(&CLOSE),
-            || ViewerEvent::Close,
-            lens.clone(),
-            &p,
-        ));
+        bar = bar
+            .child(button(
+                "viewer-fullscreen",
+                if open.controls.is_fullscreen() {
+                    "Exit fullscreen"
+                } else {
+                    "Fullscreen"
+                },
+                Some(if open.controls.is_fullscreen() {
+                    &FULLSCREEN_EXIT
+                } else {
+                    &FULLSCREEN
+                }),
+                || ViewerEvent::ToggleFullscreen,
+                lens.clone(),
+                &p,
+            ))
+            .child(button(
+                "viewer-close",
+                "Close",
+                Some(&CLOSE),
+                || ViewerEvent::Close,
+                lens.clone(),
+                &p,
+            ));
         root = root.child(bar);
         if open.items.len() > 1 {
             if open.items.len() >= 3 || open.index > 0 {
@@ -441,12 +506,16 @@ fn bind<S: 'static>(root: El, lens: Lens<S>, touch: bool) -> El {
         lens,
     );
     root.on_layout_tx(move |s: &mut S, r, tx| {
-        let fx = layout(s).dispatch(
+        // Converge with the window before measuring: a real fullscreen
+        // transition resizes the window, so layout observes it even when no
+        // input arrives.
+        let mut fx = layout(s).poll_window_transition(tx);
+        fx.extend(layout(s).dispatch(
             tx.clock(),
             ViewerEvent::Resized {
                 viewport: Viewport::new(r[2], r[3]),
             },
-        );
+        ));
         if !fx.iter().any(|e| matches!(e, ViewerEffect::Rebuild)) {
             tx.live_only();
         }
@@ -545,7 +614,14 @@ static NEXT: Icon = glyph(
     "viewer-next",
     r#"<path d="M9 6C9 6 15 10.4189 15 12C15 13.5812 9 18 9 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 );
-// Fullscreen icons return with the button in PR-2.
+static FULLSCREEN: Icon = glyph(
+    "viewer-fullscreen",
+    r#"<path d="M7 14H5v5h5v-2H7zm-2-4h2V7h3V5H5zm12 7h-3v2h5v-5h-2zM14 5v2h3v3h2V5z" fill="currentColor"/>"#,
+);
+static FULLSCREEN_EXIT: Icon = glyph(
+    "viewer-fullscreen-exit",
+    r#"<path d="M5 16h3v3h2v-5H5zm3-8H5v2h5V5H8zm6 11h2v-3h3v-2h-5zm2-11V5h-2v5h5V8z" fill="currentColor"/>"#,
+);
 
 #[cfg(test)]
 mod tests {
