@@ -11,8 +11,29 @@ use ente_sync::{Event as EngineEvent, Operation};
 use rune::Tx;
 
 use crate::boot::{self, BootEvent, BootState};
-use crate::{State, refresh_calendar};
+use crate::{Root, Section, State, refresh_calendar};
 use ente_feature_auth::screen::run_effects;
+
+/// Snapshot/bench readiness: the gallery must be laid out and settled while it
+/// shows, but the auth tree builds no gallery, so an auth scene with a nonempty
+/// fixture is ready once sampling ends instead of waiting out the settle limit.
+pub(crate) fn ready(s: &State) -> bool {
+    // A fixture skeleton has no engine work to settle; waiting for `settled()` would time
+    // out the `gallery-loading` snapshot. An open viewer screen (or the auth tree)
+    // builds no gallery layout, so those fixtures are ready once sampling ends.
+    let fixture_loading = s.gallery.model.source() == ente_feature_gallery::machine::Source::Fixture
+        && matches!(
+            s.gallery.model.feed,
+            ente_feature_gallery::machine::FeedState::Loading { .. }
+        );
+    (fixture_loading
+        || s.root() == Root::Viewer
+        || s.root() == Root::Auth
+        || s.section != Section::Photos
+        || s.gallery.settled())
+        && !s.gallery.scroll.scene_settling()
+        && !s.report.is_sampling()
+}
 
 /// `AppSpec::poll` entry point.
 pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {

@@ -21,6 +21,8 @@ mod chrome;
 pub mod options;
 mod report;
 #[cfg(test)]
+mod scrubber_scene_tests;
+#[cfg(test)]
 mod shell_tests;
 mod startup;
 mod viewer_scenes;
@@ -52,7 +54,7 @@ use options::Options;
 use rune::{App, AppSpec, Cx, El, KeyEvent, PowerEvent, Tx, Waker, col, row, text};
 
 use report::Report;
-use wiring::app_poll;
+use wiring::{app_poll, ready};
 
 /// A top-level destination on the navigation rail. Only Photos (Home), Albums and Settings have
 /// screens yet; the rest open the placeholder.
@@ -260,6 +262,25 @@ pub fn spec() -> AppSpec<State> {
             s.section = Section::Photos;
             s.gallery.jump_to(0.42);
         }),
+        ("gallery-scrubber-hover", |s| {
+            s.section = Section::Photos;
+            // Scenes run on fixture(0) without --fixture; seed a multi-year library like
+            // gallery-degraded does, or they render the empty welcome screen. Snapshots
+            // pass --fixture 10000, so this only affects bare scene runs.
+            if s.gallery.model.items.is_empty() {
+                s.gallery = Gallery::fixture(600);
+            }
+            s.gallery.jump_to(0.5);
+            s.gallery.scroll.arm_hover_preview(0.5);
+        }),
+        ("gallery-scrubber-focus", |s| {
+            s.section = Section::Photos;
+            if s.gallery.model.items.is_empty() {
+                s.gallery = Gallery::fixture(600);
+            }
+            s.gallery.jump_to(0.5);
+            s.gallery.scroll.arm_focus_preview();
+        }),
         ("gallery-degraded", |s| {
             s.section = Section::Photos;
             if s.gallery.model.items.is_empty() {
@@ -348,25 +369,6 @@ pub(crate) fn configure_app(app: App<State>, settle: Duration) -> App<State> {
         false
     })
     .settle_ready(settle, ready)
-}
-
-/// Snapshot/bench readiness: the gallery must be laid out and settled while it
-/// shows; an open viewer or the auth tree builds no gallery layout, so those
-/// fixtures are ready once sampling ends instead of waiting out the settle limit.
-pub(crate) fn ready(s: &State) -> bool {
-    // A fixture skeleton has no engine work to settle; waiting for `settled()` would time
-    // out the `gallery-loading` snapshot.
-    let fixture_loading = s.gallery.model.source() == ente_feature_gallery::machine::Source::Fixture
-        && matches!(
-            s.gallery.model.feed,
-            ente_feature_gallery::machine::FeedState::Loading { .. }
-        );
-    (fixture_loading
-        || s.root() == Root::Viewer
-        || s.root() == Root::Auth
-        || s.section != Section::Photos
-        || s.gallery.settled())
-        && !s.report.is_sampling()
 }
 
 pub fn run() {

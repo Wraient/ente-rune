@@ -25,6 +25,20 @@ use crate::Item;
 use crate::dates::Calendar;
 use crate::layout::{self, Grid, Row, ScrollDir};
 pub use crate::tiles::{Activity, Source, Tile, TileState, Tiles};
+
+/// Numbers for benches and real-data checks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub items: usize,
+    pub rows: usize,
+    pub tiles_ready: usize,
+    pub tiles_loading: usize,
+    pub cache_bytes: usize,
+    pub cache_peak_bytes: usize,
+    pub painted: u64,
+    pub generation: u64,
+}
+
 use crate::tiles::{TileEffect, TileEvent, TileToken};
 
 /// Timeline rows per `LoadTimeline` (the engine's maximum).

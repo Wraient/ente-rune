@@ -70,6 +70,9 @@ pub struct Palette {
     /// `fill.faint`: resting fill of quiet controls; `fill.faint_hover` under the pointer.
     pub fill_faint: Color,
     pub fill_faint_hover: Color,
+    /// `background.elevatedPaper`: floating surfaces (the scrubber's month/year pills).
+    /// Dark it is `background.paper`, light `background.paper2` (theme.ts).
+    pub elevated: Color,
     /// `stroke.faint`: dividers.
     pub divider: Color,
     /// `accent.main` (Photos green) and the text drawn on it (`accent.contrastText`).
@@ -110,6 +113,10 @@ impl Palette {
             text_faint: white.alpha(0.50),
             fill_faint: white.alpha(0.12),
             fill_faint_hover: white.alpha(0.16),
+            // Photos dark `background.elevatedPaper` resolves to `colors.dark.background.paper`,
+            // #1b1b1b (theme.ts:259,358). (#212121 at :151 is the darkShare palette.)
+            // Used by the scrubber's month pill and year labels.
+            elevated: srgb(0x1b1b1b),
             divider: white.alpha(0.16),
             accent: srgb(0x1db954),
             on_accent: white,
@@ -135,6 +142,7 @@ impl Palette {
             text_faint: black.alpha(0.50),
             fill_faint: black.alpha(0.04),
             fill_faint_hover: black.alpha(0.08),
+            elevated: srgb(0xfbfbfb),
             divider: black.alpha(0.12),
             accent: srgb(0x1db954),
             on_accent: srgb(0xffffff),

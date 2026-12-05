@@ -314,3 +314,10 @@ line in the same PR that fixes it: the list only grows from real escapes.
 82. **Device loss invalidates every retained owner.** Test all working, retiring, recoverable and
     diagnosed states, not only Visible. Pin checkpoint generation guards and upload-stage error
     classification with mutations. *(#68 final verification)*
+
+83. **Scrubber geometry survives phase changes.** Probe the rendered centres at End
+    before Down, during Move and after Up; test pill/thumbnail positions and focus,
+    not only mounted presence. Named focus scenes must exercise their own focus request.
+    Keep marker, pointer and focused previews in one coordinate space. Read the pill's
+    own text against fixture-derived row/month expectations; exercise inactive presses
+    while ticks fade, rather than checking only absent markers. *(#43)*

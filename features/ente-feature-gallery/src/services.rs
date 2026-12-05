@@ -7,6 +7,18 @@ use rune::{Tx, Waker};
 
 use crate::machine::{GalleryEffect, GalleryEvent, PAGE};
 
+impl crate::Gallery {
+    /// Adopts the shell's engine for real-library commands.
+    pub fn link_engine(&mut self, engine: EngineHandle) {
+        self.services.link_engine(engine);
+    }
+
+    /// The linked engine, if the shell has started one.
+    pub fn engine(&self) -> Option<&EngineHandle> {
+        self.services.engine()
+    }
+}
+
 /// Decode threads: thumbnails are small, and the UI and sync threads need cores too.
 const DECODE_WORKERS: usize = 2;
 /// Queued decode jobs; well above the most a single engine batch can hold (`tiles::MAX_PENDING`).
