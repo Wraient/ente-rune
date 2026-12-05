@@ -254,10 +254,17 @@ pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthSt
         Engine::Password { .. } => {
             return failed_transient(from);
         }
-        Engine::SecondFactor(_) => AuthState::Failed {
-            error: AuthError::new(AuthErrorKind::TwoFactorUnsupported),
-            return_to: Box::new(from.clone()),
-        },
+        Engine::SecondFactor(_) => {
+            // Arrival disarms an email-code cooldown; drop it from the restored snapshot too.
+            let mut return_to = from.clone();
+            if let FormSnapshot::EmailCode { resend, .. } = &mut return_to {
+                *resend = IdleResend::Ready;
+            }
+            AuthState::Failed {
+                error: AuthError::new(AuthErrorKind::TwoFactorUnsupported),
+                return_to: Box::new(return_to),
+            }
+        }
         // Official web/packages/accounts/pages/recover.tsx:37-59 also admits direct recovery via OTT verification.
         Engine::AccountRecoveryReady { email } => {
             fx.push(AuthEffect::Focus(Field::RecoveryKey));

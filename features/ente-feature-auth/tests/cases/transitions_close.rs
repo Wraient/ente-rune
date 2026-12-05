@@ -38,7 +38,16 @@ fn busy_routes_engine_answers() {
         ),
         (
             EngineAuthState::SecondFactor(totp_opts()),
-            Box::new(|s| assert!(matches!(s, AuthState::SecondFactor(_)), "{s:?}")),
+            Box::new(|s| {
+                assert!(
+                    matches!(
+                        s,
+                        AuthState::Failed { error, .. }
+                        if error.kind() == AuthErrorKind::TwoFactorUnsupported
+                    ),
+                    "{s:?}"
+                );
+            }),
         ),
         (
             EngineAuthState::SecondFactor(common::passkey_only_opts()),
@@ -46,10 +55,8 @@ fn busy_routes_engine_answers() {
                 assert!(
                     matches!(
                         s,
-                        AuthState::PasskeyWaiting {
-                            phase: PasskeyPhase::Waiting,
-                            ..
-                        }
+                        AuthState::Failed { error, .. }
+                        if error.kind() == AuthErrorKind::TwoFactorUnsupported
                     ),
                     "{s:?}"
                 );
@@ -95,7 +102,7 @@ fn busy_routes_engine_answers() {
 }
 
 #[test]
-fn busy_passkey_only_auto_enter_opens_browser() {
+fn busy_passkey_only_settles_unsupported_without_a_browser() {
     let attempt = ente_feature_auth::next_attempt();
     let (next, fx) = run(
         busy(email_snapshot(), attempt),
@@ -104,18 +111,20 @@ fn busy_passkey_only_auto_enter_opens_browser() {
             state: EngineAuthState::SecondFactor(common::passkey_only_opts()),
         },
     );
-    assert!(matches!(
-        next,
-        AuthState::PasskeyWaiting {
-            phase: PasskeyPhase::Waiting,
-            ..
+    match next {
+        AuthState::Failed { error, return_to } => {
+            assert_eq!(error.kind(), AuthErrorKind::TwoFactorUnsupported);
+            assert!(matches!(
+                return_to.as_ref(),
+                FormSnapshot::Email(EmailField { text, .. }) if text == "user@example.com"
+            ));
         }
-    ));
-    assert!(fx.iter().any(|e| matches!(
-        e,
-        AuthEffect::OpenBrowser { url }
-        if &**url == "https://accounts.ente.io/passkeys/verify?s=y"
-    )));
+        other => panic!("2FA must settle unsupported, got {other:?}"),
+    }
+    assert!(
+        !fx.iter().any(|e| matches!(e, AuthEffect::OpenBrowser { .. })),
+        "no browser handoff without a 2FA screen"
+    );
 }
 
 #[test]

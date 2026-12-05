@@ -653,7 +653,7 @@ fn oracle_rejects_lost_form_after_expired_cooldown_and_failure() {
 }
 
 #[test]
-fn matching_new_passkey_challenge_ends_old_poll_before_opening_browser() {
+fn matching_new_passkey_challenge_settles_unsupported_without_opening_browser() {
     let (mut state, issued, _) = drive_to_checking_queued();
     let AuthState::PasskeyWaiting {
         phase: PasskeyPhase::Checking { attempt, .. },
@@ -676,23 +676,19 @@ fn matching_new_passkey_challenge_ends_old_poll_before_opening_browser() {
     let pre = state.clone();
     let fx = step(&mut state, event.clone());
     check_invariants(&pre, &event, &state, &fx, &issued);
-    assert_eq!(
-        state,
-        AuthState::PasskeyWaiting {
-            prior: options,
-            phase: PasskeyPhase::Waiting
+    match &state {
+        AuthState::Failed { error, .. } => {
+            assert_eq!(error.kind(), ente_feature_auth::AuthErrorKind::TwoFactorUnsupported);
         }
+        other => panic!("2FA must settle unsupported, got {other:?}"),
+    }
+    assert!(
+        !fx.iter().any(|effect| matches!(effect, AuthEffect::OpenBrowser { .. })),
+        "no browser handoff without a 2FA screen"
     );
-    assert_eq!(
-        fx,
-        [
-            AuthEffect::RetirePasskeyPoll { attempt },
-            AuthEffect::ClearSecrets,
-            AuthEffect::OpenBrowser {
-                url: fixture_passkey("https://accounts.ente.io/passkeys/verify?s=fresh")
-            },
-            AuthEffect::Redraw
-        ]
+    assert!(
+        options.factors.passkey_target().is_some(),
+        "fixture still had a passkey target"
     );
 }
 

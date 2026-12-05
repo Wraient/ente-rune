@@ -491,7 +491,10 @@ fn a_stored_session_boots_straight_to_the_gallery() {
     wait_for_signal(&mut second, &second_wake, "resumed gallery", |s| {
         matches!(
             s.auth.auth(),
-            AuthState::SignedIn(session) if session.resumed && session.user_id == 77
+            AuthState::SignedIn(session)
+                if session.resumed
+                    && session.user_id == 77
+                    && session.storage == Some(ente_sync::CredentialStorage::PlaintextFile)
         )
     });
     assert_eq!(second.state.root(), Root::Main);
@@ -499,10 +502,6 @@ fn a_stored_session_boots_straight_to_the_gallery() {
         second.find("auth-card").is_none(),
         "resume must not flash the login card"
     );
-    assert!(matches!(
-        second.state.auth.auth(),
-        AuthState::SignedIn(session) if session.storage == Some(ente_sync::CredentialStorage::PlaintextFile)
-    ));
     second.state.shutdown_engine();
     drop(second);
     api.finish().unwrap();

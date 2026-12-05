@@ -44,7 +44,6 @@ pub enum AuthErrorKind {
     /// (recovery, 2FA recovery and the tagged passkey commands, `AuthOutcome::Unsupported`).
     /// Terminal for the attempt: the machine leaves `Busy`/resend `Sending` visibly.
     Unsupported,
-    /// The engine offered a second factor (TOTP or passkey); this build has no 2FA screen.
     TwoFactorUnsupported,
     /// Another engine owns this profile (`ente_sync::AlreadyRunning`). Main showed
     /// "another Ente Photos instance is already running"; the official desktop focuses the
