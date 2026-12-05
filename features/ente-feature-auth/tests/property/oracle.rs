@@ -467,7 +467,8 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
         };
         assert!(
             known.contains(url),
-            "OpenBrowser for unknown url {url} from {pre:?} + {event:?}"
+            "OpenBrowser for unknown url {} from {pre:?} + {event:?}",
+            &**url
         );
     }
     // (g) single active passkey check: while `Checking`, no second poll, browser open,

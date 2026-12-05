@@ -44,7 +44,9 @@ pub(super) fn busy(attempt: Attempt, return_to: &FormSnapshot, event: AuthEvent)
             attempt: Some(a),
             error,
         } if a == attempt => {
-            if error.retryable() {
+            // Unsupported (Forgot password) returns to its form with the fixed message;
+            // other restart-only errors keep the empty-email reset.
+            if error.kind().restores_form() {
                 let mut snapshot = return_to.clone();
                 if let FormSnapshot::EmailCode { wrong, .. } = &mut snapshot
                     && bumps_wrong(error.kind())
@@ -123,7 +125,7 @@ pub(super) fn failed(error: &AuthError, return_to: &FormSnapshot, event: &AuthEv
     };
     match event {
         AuthEvent::EngineError { error, .. } if error.kind().is_boot_fatal() => crate::step::engine_dead(error),
-        AuthEvent::Retry | AuthEvent::Back if error.retryable() => {
+        AuthEvent::Retry | AuthEvent::Back if error.kind().restores_form() => {
             let (next, focus) = restore(return_to);
             let mut fx = vec![AuthEffect::Redraw];
             if let Some(field) = focus {

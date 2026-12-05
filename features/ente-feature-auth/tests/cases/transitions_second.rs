@@ -5,6 +5,13 @@
 
 use crate::common;
 
+fn fixture_passkey(url: &str) -> ente_sync::auth::PasskeyUrl {
+    match ente_sync::auth::PasskeyUrl::parse(url.into()) {
+        Some(url) => url,
+        None => panic!("fixture passkey url"),
+    }
+}
+
 use common::{both_opts, has, has_send, passkey_only_opts, run, totp_opts};
 use ente_feature_auth::{
     AuthEffect, AuthError, AuthErrorKind, AuthEvent, AuthState, EmailField, EngineAuthState, Field, FormSnapshot,
@@ -67,7 +74,7 @@ fn open_passkey_enters_waiting_with_browser() {
         fx,
         [
             AuthEffect::OpenBrowser {
-                url: "https://accounts.ente.io/passkeys/verify?s=x".into()
+                url: fixture_passkey("https://accounts.ente.io/passkeys/verify?s=x")
             },
             AuthEffect::ClearSecrets,
             AuthEffect::Redraw
@@ -439,7 +446,7 @@ fn recovery_back_restores_each_origin() {
         email: "user@example.com".into(),
         purpose: ente_feature_auth::FlowPurpose::Login,
         factors: SecondFactorMethods::PasskeyOnly {
-            url: "https://accounts.ente.io/passkeys/verify?s=y".into(),
+            url: fixture_passkey("https://accounts.ente.io/passkeys/verify?s=y"),
         },
     };
     // reason: each row pins the exact restored screen — including the prior challenge
@@ -712,3 +719,39 @@ fn poll_expiry_consumes_queued_deep_link_after_retiring_poll() {
 }
 
 // Controlled-clock/commit-barrier coverage now lives in ente-sync::runner::auth_tests.
+
+#[test]
+fn second_factor_challenge_settles_unsupported_on_the_originating_form() {
+    let email = "user@example.com";
+    let (next, fx) = run(
+        AuthState::Busy {
+            attempt: 7,
+            return_to: Box::new(FormSnapshot::Password { email: email.into() }),
+        },
+        AuthEvent::EngineAuthChanged {
+            attempt: Some(7),
+            state: EngineAuthState::SecondFactor(totp_opts()),
+        },
+    );
+    match &next {
+        AuthState::Failed { error, return_to } => {
+            assert_eq!(error.kind(), AuthErrorKind::TwoFactorUnsupported);
+            assert!(!error.retryable());
+            assert!(error.kind().restores_form());
+            assert!(matches!(
+                return_to.as_ref(),
+                FormSnapshot::Password { email: e } if e == email
+            ));
+        }
+        other => panic!("expected the 2FA-unsupported failure, got {other:?}"),
+    }
+    assert!(
+        !fx.iter().any(|effect| matches!(effect, AuthEffect::OpenBrowser { .. })),
+        "no browser handoff without a 2FA screen"
+    );
+    assert!(has(&fx, &AuthEffect::Redraw));
+    let (form, _) = run(next, AuthEvent::Retry);
+    assert!(matches!(&form, AuthState::Password { email: e } if e == email));
+    let (email_entry, _) = run(form, AuthEvent::Back);
+    assert!(matches!(email_entry, AuthState::Email(_)));
+}

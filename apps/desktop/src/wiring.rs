@@ -1,10 +1,11 @@
-//! App frame pump for the boot/resume slice: boot answers, engine lifecycle answers and
-//! gallery work. Interactive auth effects arrive in the next slice.
+//! App frame pump: boot answers, engine answers, the one-shot resend timer, queued auth
+//! requests and gallery work (`docs/design/auth.md` §2, §3).
 //!
 //! Everything here is nonblocking: the engine and its start run on their own threads and
 //! wake the window. One engine event stream feeds both machines, so auth and gallery see
 //! the same order.
 
+use ente_feature_auth::effects::dispatch_and_run;
 use ente_feature_auth::{AuthError, AuthErrorKind, AuthEvent};
 use ente_feature_gallery::machine::GalleryEvent;
 use ente_sync::{Event as EngineEvent, Operation};
@@ -12,7 +13,7 @@ use rune::Tx;
 
 use crate::boot::{self, BootEvent, BootState};
 use crate::{Root, Section, State, refresh_calendar};
-use ente_feature_auth::screen::run_effects;
+use ente_feature_auth::link::{self as auth_link, TimerEvent};
 
 /// Snapshot/bench readiness: the gallery must be laid out and settled while it
 /// shows, but the auth tree builds no gallery, so an auth scene with a nonempty
@@ -67,15 +68,23 @@ pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             });
         }
     }
+    // An engine answer handled below must see this poll's clock, not the previous poll's:
+    // a retry due between the two would otherwise already look expired to the next drain.
+    s.gallery.model.now = now;
     if let Some(engine) = s.engine() {
         for event in engine.drain_events() {
-            changed |= engine_event(s, event, tx);
+            changed |= engine_event(s, event, now, tx);
         }
     }
     #[cfg(test)]
     if let Some(event) = s.test_event.take() {
-        changed |= engine_event(s, event, tx);
+        changed |= engine_event(s, event, now, tx);
     }
+    if let Some(event) = auth_link::timer_step(&mut s.resend, TimerEvent::Poll, now) {
+        dispatch_and_run(&mut s.auth, vec![event], tx);
+        changed = true;
+    }
+    changed |= drain_auth_requests(s, now, tx);
     changed |= s.gallery.poll(now, tx);
     changed |= refresh_calendar(
         s,
@@ -83,6 +92,9 @@ pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx,
     );
     s.report.observe(&s.gallery);
+    if let Some(due) = auth_link::timer_due(&s.resend) {
+        tx.wake_after(std::time::Duration::from_secs_f64((due - now).max(0.0)));
+    }
     changed
 }
 
@@ -99,7 +111,6 @@ fn run_boot(s: &mut State, event: BootEvent, tx: &mut Tx) -> bool {
         match effect {
             boot::BootEffect::StartEngine { previous } => {
                 let Some(waker) = s.waker.clone() else {
-                    // Never leave `Launching` without a worker; settle the boot visibly.
                     log::warn!("engine launch requested before setup");
                     let _ = boot::step(
                         &mut s.boot,
@@ -130,15 +141,19 @@ fn run_boot(s: &mut State, event: BootEvent, tx: &mut Tx) -> bool {
     changed
 }
 
+/// The engine never opened: the auth machine shows its terminal boot screen.
 fn boot_error(s: &mut State, kind: AuthErrorKind, tx: &mut Tx) {
-    let pending = s.auth.dispatch_all(vec![AuthEvent::EngineError {
-        attempt: None,
-        error: AuthError::new(kind),
-    }]);
-    run_effects(&mut s.auth, pending, tx);
+    dispatch_and_run(
+        &mut s.auth,
+        vec![AuthEvent::EngineError {
+            attempt: None,
+            error: AuthError::new(kind),
+        }],
+        tx,
+    );
 }
 
-fn engine_event(s: &mut State, event: EngineEvent, tx: &mut Tx) -> bool {
+fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     let boot_event = match &event {
         EngineEvent::AuthChanged(_) => Some(BootEvent::Resumed),
@@ -151,14 +166,77 @@ fn engine_event(s: &mut State, event: EngineEvent, tx: &mut Tx) -> bool {
     if let Some(event) = boot_event {
         changed |= run_boot(s, event, tx);
     }
-    let answers = ente_feature_auth::link::engine_events(&event);
+    let answers = auth_link::events(&s.auth, &event);
     if !answers.is_empty() {
-        let pending = s.auth.dispatch_all(answers);
-        run_effects(&mut s.auth, pending, tx);
+        dispatch_and_run(&mut s.auth, answers, tx);
         changed = true;
     }
     // The gallery consumes the same stream (timeline, sync, thumbnails); it ignores auth
     // answers. One pump keeps ordering identical for both machines.
     changed |= s.gallery.handle(GalleryEvent::Engine(event), Some(tx));
+    changed |= drain_auth_requests(s, now, tx);
     changed
+}
+
+/// Send every request the view queued. A request the engine refuses becomes the attempt's
+/// terminal error, so `Busy`/resend `Sending` never waits forever.
+fn drain_auth_requests(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    loop {
+        let requests = s.auth.take_requests();
+        if requests.is_empty() {
+            return changed;
+        }
+        changed = true;
+        for request in requests {
+            match request {
+                ente_feature_auth::AuthRequest::ArmResendCooldown { timer, secs } => {
+                    let _ = auth_link::timer_step(&mut s.resend, TimerEvent::Arm { timer, secs }, now);
+                }
+                ente_feature_auth::AuthRequest::DisarmResendCooldown => {
+                    let _ = auth_link::timer_step(&mut s.resend, TimerEvent::Disarm, now);
+                }
+                ente_feature_auth::AuthRequest::RestartEngine => {
+                    changed |= run_boot(s, BootEvent::Restart, tx);
+                }
+                ente_feature_auth::AuthRequest::Unsupported { attempt } => {
+                    dispatch_and_run(
+                        &mut s.auth,
+                        vec![AuthEvent::EngineError {
+                            attempt: Some(attempt),
+                            error: AuthError::new(AuthErrorKind::Unsupported),
+                        }],
+                        tx,
+                    );
+                    changed = true;
+                }
+                request => {
+                    let answers = match s.engine() {
+                        Some(engine) => auth_link::send(engine, request),
+                        None => no_engine_answer(&request),
+                    };
+                    if !answers.is_empty() {
+                        dispatch_and_run(&mut s.auth, answers, tx);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Scenes and headless runs have no engine: a submitted attempt still gets one terminal
+/// answer instead of staying Busy.
+fn no_engine_answer(request: &ente_feature_auth::AuthRequest) -> Vec<AuthEvent> {
+    use ente_feature_auth::AuthRequest;
+    match request {
+        AuthRequest::Auth { attempt, .. } => vec![AuthEvent::EngineError {
+            attempt: Some(*attempt),
+            error: AuthError::new(AuthErrorKind::Transient),
+        }],
+        // reason: the resend timer, engine restart and unsupported settlement are shell-owned.
+        AuthRequest::ArmResendCooldown { .. }
+        | AuthRequest::DisarmResendCooldown
+        | AuthRequest::RestartEngine
+        | AuthRequest::Unsupported { .. } => Vec::new(),
+    }
 }

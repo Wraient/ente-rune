@@ -1376,6 +1376,7 @@ dependencies = [
 name = "ente-desktop"
 version = "0.1.0"
 dependencies = [
+ "ente-accounts",
  "ente-core",
  "ente-feature-auth",
  "ente-feature-gallery",
@@ -1389,6 +1390,7 @@ dependencies = [
  "rune",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -1409,6 +1411,7 @@ dependencies = [
  "ente-ui",
  "log",
  "rune",
+ "tokio",
  "zeroize",
 ]
 
@@ -1448,6 +1451,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "image-webp",
+ "rustix 1.1.6",
  "tempfile",
 ]
 

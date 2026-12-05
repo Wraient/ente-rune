@@ -21,7 +21,7 @@ fn engine(dir: &std::path::Path) -> Engine {
 }
 
 #[test]
-fn a_presented_frame_is_the_only_launch_gate() {
+fn frame_pacing_starts_the_engine_only_after_one_drawn_frame() {
     let mut state = BootState::Starting;
     let effects = step(&mut state, BootEvent::FrameDrawn);
     assert!(matches!(
@@ -29,7 +29,7 @@ fn a_presented_frame_is_the_only_launch_gate() {
         [BootEffect::StartEngine { previous: None }]
     ));
     assert!(matches!(state, BootState::Launching));
-    // Further presented frames while launching change nothing (the answer is owed).
+    // Further frames while launching change nothing (the answer is owed).
     assert!(step(&mut state, BootEvent::FrameDrawn).is_empty());
     assert!(matches!(state, BootState::Launching));
 }
@@ -46,6 +46,21 @@ fn a_started_engine_is_linked_then_resume_answers() {
 }
 
 #[test]
+fn worker_loss_keeps_the_dead_engine_for_a_joined_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = BootState::Resuming(engine(dir.path()));
+    assert!(step(&mut state, BootEvent::Resumed).is_empty());
+    assert!(step(&mut state, BootEvent::WorkerLost).is_empty());
+    assert!(matches!(state, BootState::Failed(_)));
+    let effects = step(&mut state, BootEvent::Restart);
+    assert!(matches!(
+        effects.as_slice(),
+        [BootEffect::StartEngine { previous: Some(_) }]
+    ));
+    assert!(matches!(state, BootState::Launching));
+}
+
+#[test]
 fn a_late_start_answer_is_not_admitted_and_is_disposed() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = BootState::Ready(engine(&dir.path().join("ready")));
@@ -55,11 +70,22 @@ fn a_late_start_answer_is_not_admitted_and_is_disposed() {
 }
 
 #[test]
+fn an_unavailable_engine_restarts_without_a_previous_handle() {
+    let mut state = BootState::Unavailable;
+    let effects = step(&mut state, BootEvent::Restart);
+    assert!(matches!(
+        effects.as_slice(),
+        [BootEffect::StartEngine { previous: None }]
+    ));
+    assert!(matches!(state, BootState::Launching));
+}
+
+#[test]
 fn fixture_mode_never_starts_an_engine() {
     let mut state = BootState::Fixture;
     assert!(step(&mut state, BootEvent::FrameDrawn).is_empty());
     assert!(step(&mut state, BootEvent::FrameDrawn).is_empty());
-
+    assert!(step(&mut state, BootEvent::Restart).is_empty());
     assert!(matches!(state, BootState::Fixture));
 }
 

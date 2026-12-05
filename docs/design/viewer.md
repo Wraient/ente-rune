@@ -347,10 +347,56 @@ claim that the existing wrappers implement dimension-independent decoding.
 
 Owner sign-off (2026-12-05): **bundle vips on Linux/Windows; use built-in sips on macOS** for
 HEIC/RAW/TIFF/PSD/JP2. Official `desktop/src/main/services/image.ts:33-61` chooses those programs;
-`desktop/scripts/vips.js:6-28` packages vips `8.18.7-1` (libvips 8.18.7). Approximate helper
-payloads there are 19.51 MB Linux x64, 18.72 MB Linux arm64, 31.22 MB Windows x64 and 21.21 MB
-Windows arm64, before our installer/package overhead. macOS has no bundled vips baseline. Verify
-supported architectures, licenses, hashes, updates and installed size in the packaging slice.
+`desktop/scripts/vips.js:6-28` packages vips `8.18.7-1` (libvips 8.18.7), `:37-94` re-hashes an
+existing file, streams into a private temporary file, refuses an oversized download, verifies the
+SHA-256 and publishes atomically with mode 0744, and `:96-109` selects the platform asset.
+`desktop/scripts/postinstall.mjs:15` and `desktop/scripts/beforePack.js:6-10` fetch it before dev
+and packaged runs. macOS has no bundled vips baseline.
+
+**Slice 9 status: packaging, locator and scratch validation are implemented; conversion is not.**
+The helper is pinned in [`packaging/vips/manifest.json`](../../packaging/vips/manifest.json) and
+`scripts/fetch-vips.py` is the fetch/verify step. The manifest also records licence, source and
+notices; the packaged libvips is LGPL-3.0-or-later (upstream libvips is LGPL-2.1-or-later, and the
+packaged GLib-family dependencies are LGPLv3 via the "any later version" clause; libraw is
+LGPLv2.1). The release's dependency notices are at
+<https://github.com/ente/libvips-packaging/blob/main/THIRD-PARTY-NOTICES.md>.
+
+| Target | Asset | SHA-256 | Size |
+|---|---|---|---|
+| `linux-x86_64` | `vips-x64` | `23080fc90f113d3689d6c50e6e8c1f3f080813242c109d2b720fee002153f034` | 19,507,632 B (19.51 MB) |
+| `linux-aarch64` | `vips-arm64` | `6c8f9c7d33a3995acda6d63e3aed1ddd4fb353217b63a7b17fa73debb0a6b111` | 18,719,728 B (18.72 MB) |
+| `windows-x86_64` | `vips-x86_64.exe` | `91f5b1299b59452cff1762e7f4b1700fc4fd096306af76af1df394238265ff0b` | 31,219,200 B (31.22 MB) |
+
+The manifest's `installed_size` equals the asset size: each helper is a single executable. `fetch`
+stages it at `<out>/<target>/helpers/<install_name>`; the installer copies that `helpers/`
+directory next to the executable, so the locator sees `<exe dir>/helpers/vips` (`helpers/vips.exe`
+on Windows), never `<exe dir>/vips`, and a distribution's `/usr/bin/vips` is not mistaken for our
+bundled helper. Upstream also
+publishes a Windows arm64 helper (`vips.js:24-28`), but this client has no Windows arm64 target; the
+locator reports `UnsupportedPlatform` there instead of guessing. The `packaging` CI job runs the
+manifest fixture and `python3 -I scripts/fetch-vips.py verify` with `target/vips-cache` cached on the
+manifest hash, so an unchanged pin is re-hashed rather than downloaded again. To update, change
+every field from the official `vips.js` pin and rerun both commands; a mismatched size or digest
+fails before anything is published.
+
+[`crates/ente-media/src/converter.rs`](../../crates/ente-media/src/converter.rs) resolves
+`<exe dir>/helpers/vips`, then the debug-build-only, absolute `ENTE_VIPS_PATH` override, and uses
+`/usr/bin/sips` on macOS. Release builds ignore the override, matching the official app, which has
+none (`image.ts`: `isDev ? "build" : process.resourcesPath`). It returns a typed
+available/unavailable result (unsupported platform, relative override, missing/non-file/
+non-executable/unreadable program) and exposes the exact official argv as the slice-10 hook; it
+never spawns a process. [`crates/ente-media/src/scratch.rs`](../../crates/ente-media/src/scratch.rs)
+owns a fixed `ente-<uid>-converter` leaf below the caller's base directory: it creates it 0700,
+refuses an existing non-0700 or foreign-owned directory instead of chmodding it, creates sessions
+and 0600 files relative to opened `O_DIRECTORY | O_NOFOLLOW` handles with `O_EXCL | O_NOFOLLOW`,
+and cleans on drop plus a fail-closed startup sweep. The official `temp.ts:10-24` checks owner and
+0700 mode; this is the same contract with handle-relative creation and no-follow cleanup. The base
+parent must not be writable by another user; descriptor-relative recursive removal and
+multi-instance sweeps remain slice-10 hardening. Windows rejects symlinks and reparse points but
+cannot verify the profile ACL through `std`, so owner/ACL and by-handle verification remain
+slice-10 per-OS acceptance work. Installer acceptance (#62) also ships `THIRD-PARTY-NOTICES` and the
+LGPL texts next to the helper with a written source offer, and records the Windows reparse-placeholder
+sweep.
 
 Use `vips thumbnail` for Fit (official thumbnail invocation `image.ts:138-148`), and demand-driven
 region extraction for detail. For sips, use bounded thumbnail output and investigate its region
@@ -358,14 +404,18 @@ and memory behavior; if it cannot produce bounded full-detail regions, that rema
 not a reason to claim zoom parity. A subprocess avoids Rust FFI and isolates crashes, but does
 **not** by itself prove bounded decoder RSS: audit loader/reference-plane peaks, native caches and
 materialization for each format. Do not implement full-resolution JPEG conversion followed by
-resize and call that bounded Fit.
+resize and call that bounded Fit. Slice 10 owns the actual HEIC/RAW/TIFF/PSD/JP2 adapters and still
+needs per-OS loader/region/crash evidence.
 
 The stock converter needs plaintext input/output paths. A private 0600 temp file alone is not
 crash-safe privacy. The adapter must supply a streaming/anonymous non-persistent source and output
 or a verified ephemeral encrypted scratch filesystem/container, so the disk backing is encrypted
-and its key exists only in memory. Validate this on each OS before enabling that path. If sips/vips
-cannot satisfy that interface for a loader, packaging approval does not waive privacy or memory
-bounds; track the adapter blocker in #62. No first-party unsafe/FFI is introduced by this design.
+and its key exists only in memory. The slice-9 scratch module validates the private-directory
+contract but deliberately does not claim encryption or crash-safe non-persistence; the disk
+backing and actual converter I/O remain slice-10 acceptance work. Validate this on each OS before
+enabling that path. If sips/vips cannot satisfy that interface for a loader, packaging approval
+does not waive privacy or memory bounds; track the adapter blocker in #62. No first-party
+unsafe/FFI is introduced by this design.
 
 ## Memory budget and PhotoSwipe prefetch
 
@@ -655,6 +705,14 @@ Rows are in MVP landing order (stable slice IDs). Normal photos and HEIC come be
 | 11 | WebP dimension fix and bounded lossy/lossless/alpha adapters, then animation/disposal; separate RGBA16/HDR preservation and byte accounting | #57, #62 |
 | 13 | Video/demux/seek, HLS, conversion and live-photo composition, separate slices with three-platform fixtures | #62 |
 | Parallel | File zune asks: bounded lockstep progressive, DC extraction, scaled scanlines, supported public SIMD IDCT; PNG chunked unfiltering. Integrate only after measured benefit | #57 |
+
+Slice 9's packaging, locator and scratch validation are implemented: the pin lives in
+`packaging/vips/manifest.json`, fetching/verification in `scripts/fetch-vips.py` plus the
+`packaging` CI job, resolution in `crates/ente-media/src/converter.rs`, and the private scratch
+contract in `crates/ente-media/src/scratch.rs` (see
+[Converter baseline and packaging](#converter-baseline-and-packaging)). No conversion adapter
+exists yet; row 10 owns HEIC/RAW/TIFF/PSD/JP2, and per-OS loader/region/RSS plus the
+non-persistent/encrypted scratch backing remain #62 acceptance work.
 
 Auth submit intent (#59), art (#60), slow-success reconciliation (#61), code correction (#65),
 sub-fit presets (#66), scrubber layout (#67) and password correction (#71) are independent branches
