@@ -206,7 +206,7 @@ monotonic_ns() {
     [ ! -f "$WORK/clock" ] || n=$(cat "$WORK/clock")
     echo $((n+1)) > "$WORK/clock"
     case "$n" in
-        8) if [ "$MODE" = steady-observation-late ]; then echo 227000000000; else echo 225100000000; fi;;
+        8) if [ "$MODE" = steady-observation-late ]; then echo 227000000000; elif [ "$MODE" = warmup-late ]; then echo 227100000000; else echo 225100000000; fi;;
         4) echo 160500000000;;
         5) if [ "$MODE" = steady-clock-read-error ]; then echo 165000000000; return 1; elif [ "$MODE" = steady-clock-bad ]; then echo bad; elif [ "$MODE" = warmup-late ]; then echo 167000000000; else echo 165000000000; fi;;
         6) echo 165250000000;;
