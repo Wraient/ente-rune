@@ -223,11 +223,8 @@ fn vips_output_is_a_0600_file_backed_result() {
 fn output_is_0600_before_the_helper_writes() {
     let base = tempdir().expect("tempdir");
     let marker = base.path().join("mode.txt");
-    let body = format!(
-        "#!/bin/sh\nstat -c %a \"$3\" > \"{}\"\nprintf x > \"$3\"\n",
-        marker.display()
-    );
-    let converter = fake_converter(base.path(), &body);
+    let body = "#!/bin/sh\nstat -c %a \"$3\" > \"$(dirname \"$0\")/mode.txt\"\nprintf x > \"$3\"\n";
+    let converter = fake_converter(base.path(), body);
     let _guard = lock_exec();
     let converted = converter.convert("jp2", b"input").expect("conversion");
     assert_eq!(fs::read_to_string(marker).expect("mode"), "600\n");
