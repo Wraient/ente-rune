@@ -178,9 +178,9 @@ fn equal_density_replaces_old() {
         ]
     );
 }
-// a full-plan Complete whose actual coverage is short must not become Visible.
+// Complete at the full plan can be source-limited; it must settle instead of replaying forever.
 #[test]
-fn complete_with_short_actual_coverage_is_pending() {
+fn complete_at_full_plan_settles_at_actual_source_coverage() {
     let (mut state, ticket) = decoding();
     step(
         &mut state,
@@ -199,10 +199,7 @@ fn complete_with_short_actual_coverage_is_pending() {
     assert!(
         matches!(
             &state,
-            ImageState::Recoverable {
-                cause: RecoveryCause::RefinementPending,
-                ..
-            }
+            ImageState::Visible { view, .. } if view.1 == tex(100, 1000, 500).1
         ),
         "{state:?}"
     );

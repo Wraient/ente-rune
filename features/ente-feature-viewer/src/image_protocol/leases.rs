@@ -22,6 +22,7 @@ pub(crate) enum Notice {
         quality: Quality,
     },
     Released(LeaseId),
+    Abandoned(LeaseId),
     Failed {
         id: LeaseId,
         ticket: Ticket,
@@ -29,10 +30,7 @@ pub(crate) enum Notice {
     },
 }
 fn publish(port: &Port, notice: Notice) {
-    // At most two notices per each of four live leases; inbox capacity is eight.
-    // A closed receiver means its entire runner is gone. Unexpected overflow fails closed:
-    // no budget is refunded without the notice, so it cannot admit uncharged allocations.
-    // Isolate both the foreign waker and a panicking panic-payload destructor.
+    // Eight notices maximum; overflow fails closed. Isolate foreign waker/destructor panics.
     if port.sender.try_send(notice).is_ok()
         && let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (port.wake)()))
         && let Err(nested) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
@@ -149,15 +147,24 @@ impl<T> GpuResource<T> {
     }
     /// Remove from every draw first, then carry this owner in an encoder-completion callback.
     pub fn retire(self) -> GpuRetirement<T> {
-        GpuRetirement(self)
+        GpuRetirement(Some(self))
     }
 }
-pub struct GpuRetirement<T>(GpuResource<T>);
+pub struct GpuRetirement<T>(Option<GpuResource<T>>);
 impl<T> GpuRetirement<T> {
     /// Called by GPU completion (or confirmed device teardown), never logical cancellation.
-    pub fn complete(self) {
-        let GpuResource { value, id, sender } = self.0;
-        drop(value);
-        publish(&sender, Notice::Released(id));
+    pub fn complete(mut self) {
+        self.finish(Notice::Released);
+    }
+    fn finish(&mut self, notice: fn(LeaseId) -> Notice) {
+        if let Some(GpuResource { value, id, sender }) = self.0.take() {
+            drop(value);
+            publish(&sender, notice(id));
+        }
+    }
+}
+impl<T> Drop for GpuRetirement<T> {
+    fn drop(&mut self) {
+        self.finish(Notice::Abandoned);
     }
 }

@@ -18,7 +18,7 @@ remain their separately numbered slices in [viewer.md](viewer.md).
 Working, Texture, RetiringWork, RetiringTexture and Empty. One working/retiring worker at a
 time; up to four live/retiring Fit allocations. Duplicate live tickets never receive a second
 terminal answer. Invalid, exhausted, closed and capacity refusals are distinct. CPU admission
-includes the caller's audited codec/input/staging peak, not just decoded output. The broker
+includes the caller's audited codec/input/staging peak, not just decoded output. A single plan may use up to four viewport RGBA8 envelopes (the whole GPU pool); the broker
 checks additions before allocation. This is not a new claim about zune's scratch allocations:
 the eventual decoder adapter must supply that audit; it cannot pass RGBA bytes as its estimate.
 
@@ -32,9 +32,9 @@ Upload acknowledgement refunds CPU after the payload and staging dropped, retain
 Resize retires neighbours and any previous in-flight replacement, preserving the selected old
 preview. Prefetch waits until a replacement is mounted. After mount, the four-entry bound allows
 only three new Fits while the old preview still owns a GPU slot; the fourth waits for its actual
-retirement acknowledgement. Cancelling an old worker does not allow another worker alongside it.
+retirement acknowledgement. Cancelling an old worker yields and re-demands its existing intent without infrastructure recovery UI; a prefetch waits on capacity until the replacement mounts. A same-request resize also resumes after actual worker exit. Cancelling does not allow another worker alongside it.
 The smaller steady ceiling applies only after the larger live viewport leases disappear.
-Opening the gate publishes capacity even if an already-sharp retained preview needed no new
+The gate has only Steady/Replacing states; old-preview retirement is enforced by the slot count, not a redundant gate phase. Opening the gate publishes capacity even if an already-sharp retained preview needed no new
 upload. Capacity wakeups consider the current image before speculative images.
 
 ## Ownership and publication
@@ -44,9 +44,14 @@ its payload before publishing worker release. After upload/staging completion, `
 drops CPU storage and returns `GpuResource<T>`, which holds only the GPU object. Remove it from
 all draws, move it into an encoder-completion callback via `retire()`, then call `complete()`.
 Dropping a GPU handle without completion deliberately does not refund its charge: handle drop
-alone cannot prove that in-flight commands stopped referencing it. The adapter must also complete
-retirement after confirmed device teardown. An abandoned charge fails closed rather than
-admitting memory whose prior lifetime is unknown.
+alone cannot prove that in-flight commands stopped referencing it. A dropped retirement callback
+publishes a distinct Abandoned notice, as Rune's `rune-staging/src/lib.rs:166-183` LostGuard does.
+The runner reports AbandonedTexture(id) and keeps the slot charged and retiring. Slice 3b must
+record lease IDs by device generation, tear that generation down via compositor `release_gpu`,
+then call runner `release_gpu(id)` for its abandoned leases. Never refund at callback drop alone.
+Lease IDs are monotonic and never reused; a late old-generation acknowledgement cannot refund
+a newer texture. The normal callback calls complete(); dropping it without invocation takes
+only the abandoned path. The adapter owns the device-generation registry, not the decoder.
 
 There are at most two ownership notices per each of four admitted leases, so the inbox has eight
 entries. Notifications wake the host; no idle timer drives polling. Waker panics are isolated.
@@ -56,7 +61,10 @@ four images. Diagnosis epochs remain separate from publication epochs. Only pre-
 report capacity: a worker already owns its reservation. A worker's capacity error is classified
 as recoverable infrastructure, so releasing its own reservation cannot retrigger it forever.
 Fixed codec/texture constraints must change the adapter's plan/capabilities, not masquerade as
-new broker capacity; typed placement/refinement policy remains 3b work. A pending Reserve that
+new broker capacity. A Complete upload attempted at the full requested plan is final at its
+actual coverage (for example a source smaller than the Fit box); it does not refine forever on
+its own release epochs. Provisional or reduced-plan output still waits for new capacity.
+Typed placement/refusal policy remains 3b work. A pending Reserve that
 never acquired a lease still receives a correlated Released when superseded.
 
 The app must own one MediaRunner across engine/session generations, retain its Closing state

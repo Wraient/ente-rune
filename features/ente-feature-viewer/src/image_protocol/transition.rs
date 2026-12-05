@@ -316,7 +316,7 @@ pub(crate) fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect
             };
             let next = match retained {
                 RetainedView::Mounted(view)
-                    if complete && work.plan.extent == work.request.extent() && view.1.covers(work.request) =>
+                    if complete && work.plan.extent == work.request.extent() =>
                 {
                     S::Visible {
                         source: work.source,

@@ -23,7 +23,6 @@ pub enum Preview {
 pub enum ViewportState {
     Steady(Extent),
     Replacing { extent: Extent, preview: Preview },
-    RetiringPreview { extent: Extent, preview: LeaseId },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Owner {
@@ -167,9 +166,7 @@ fn rgba(extent: Extent) -> Option<u64> {
 }
 fn extent(viewport: ViewportState) -> Extent {
     match viewport {
-        ViewportState::Steady(e)
-        | ViewportState::Replacing { extent: e, .. }
-        | ViewportState::RetiringPreview { extent: e, .. } => e,
+        ViewportState::Steady(e) | ViewportState::Replacing { extent: e, .. } => e,
     }
 }
 fn refuse(ticket: Ticket, reason: Refusal, epoch: u64) -> Vec<BrokerEffect> {
@@ -211,10 +208,11 @@ fn reserve(b: &mut Budget, ticket: Ticket, plan: BoundedPlan, bytes: Bytes, role
         .iter()
         .any(|s| matches!(s, Slot::Working(..) | Slot::RetiringWork(..)));
     let speculative = role == Role::Prefetch && matches!(b.viewport, ViewportState::Replacing { .. });
-    let free = b.slots.iter().position(|s| matches!(s, Slot::Empty));
+    let Some(index) = b.slots.iter().position(|s| matches!(s, Slot::Empty)) else {
+        return refuse(ticket, Refusal::Capacity, b.epoch);
+    };
     if busy
         || speculative
-        || free.is_none()
         || bytes.cpu > cpu_limit.saturating_sub(used.cpu)
         || bytes.gpu > gpu_limit.saturating_sub(used.gpu)
     {
@@ -223,14 +221,10 @@ fn reserve(b: &mut Budget, ticket: Ticket, plan: BoundedPlan, bytes: Bytes, role
     let Some(next) = b.next.checked_add(1) else {
         return refuse(ticket, Refusal::Exhausted, b.epoch);
     };
-    if let Some(index) = free {
-        let id = LeaseId(b.next);
-        b.next = next;
-        b.slots[index] = Slot::Working(Owner { id, ticket, viewport }, bytes, role);
-        vec![BrokerEffect::Granted(ticket, id)]
-    } else {
-        vec![]
-    }
+    let id = LeaseId(b.next);
+    b.next = next;
+    b.slots[index] = Slot::Working(Owner { id, ticket, viewport }, bytes, role);
+    vec![BrokerEffect::Granted(ticket, id)]
 }
 fn retire(slot: &mut Slot) -> Vec<BrokerEffect> {
     match *slot {
@@ -264,11 +258,7 @@ fn released(b: &mut Budget, id: LeaseId) -> Vec<BrokerEffect> {
                         preview: Preview::Empty,
                     }
                 }
-                ViewportState::RetiringPreview { extent, preview } if preview == id => {
-                    b.viewport = ViewportState::Steady(extent);
-                }
-                ViewportState::Steady(..) | ViewportState::Replacing { .. } | ViewportState::RetiringPreview { .. } => {
-                }
+                ViewportState::Steady(..) | ViewportState::Replacing { .. } => {}
             }
             vec![BrokerEffect::Released(ticket), BrokerEffect::Capacity(b.epoch)]
         }
@@ -317,12 +307,8 @@ pub fn broker_step(state: &mut BrokerState, event: BrokerEvent) -> Vec<BrokerEff
                 return vec![];
             }
             b.viewport = match b.viewport {
-                ViewportState::Replacing {
-                    extent,
-                    preview: Preview::Retained(old),
-                } if old != id => ViewportState::RetiringPreview { extent, preview: old },
                 ViewportState::Replacing { extent, .. } => ViewportState::Steady(extent),
-                ViewportState::Steady(..) | ViewportState::RetiringPreview { .. } => return vec![],
+                ViewportState::Steady(..) => return vec![],
             };
             b.epoch = b.epoch.saturating_add(1);
             vec![BrokerEffect::Capacity(b.epoch)]

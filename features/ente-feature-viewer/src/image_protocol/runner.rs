@@ -23,6 +23,7 @@ pub enum HostEffect {
     },
     RetireWork(Ticket, LeaseId),
     RetireTexture(LeaseId),
+    AbandonedTexture(LeaseId),
     ReleaseSource(SourceLease),
     Rebuild(usize),
     Recovery {
@@ -161,10 +162,15 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
         queue.push_back(Pending::Broker(BrokerEvent::Close));
         self.run(queue)
     }
+    /// Acknowledge only after release_gpu tears down the abandoned lease's device generation.
+    pub fn release_gpu(&mut self, id: LeaseId) -> Vec<HostEffect> {
+        self.run(VecDeque::from([Pending::Broker(BrokerEvent::Released(id))]))
+    }
     /// Woken by ownership transfer/drop, never polled by an idle timer.
     pub fn poll(&mut self) -> Vec<HostEffect> {
         let notices: Vec<_> = self.notices.try_iter().take(8).collect();
         let mut queue = VecDeque::new();
+        let mut effects = vec![];
         for notice in notices {
             match notice {
                 Notice::Uploaded {
@@ -196,7 +202,9 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                         },
                     );
                 }
-                Notice::Released(id) => {
+                notice @ (Notice::Released(id) | Notice::Abandoned(id)) => {
+                    // DeviceLost is a lease-tagged invalidation, also for ordinary retirement:
+                    // only a still-mounted matching texture is cleared; stale views are untouched.
                     if let Some(ticket) = self.state.broker.by_id(id).and_then(Slot::ticket) {
                         self.answer(
                             &mut queue,
@@ -207,18 +215,21 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                             },
                         );
                     }
-                    // The owner already dropped. Retire it without requesting cancellation again.
                     let _ = broker_step(&mut self.state.broker, BrokerEvent::Retire(id));
-                    queue.push_back(Pending::Broker(BrokerEvent::Released(id)));
+                    match notice {
+                        Notice::Released(..) => queue.push_back(Pending::Broker(BrokerEvent::Released(id))),
+                        Notice::Abandoned(..) => effects.push(HostEffect::AbandonedTexture(id)),
+                        Notice::Uploaded { .. } | Notice::Failed { .. } => unreachable!("retirement notice"),
+                    }
                 }
             }
         }
-        self.run(queue)
+        effects.extend(self.run(queue));
+        effects
     }
     fn run(&mut self, mut queue: VecDeque<Pending>) -> Vec<HostEffect> {
         let mut output = vec![];
-        // Four images, at most 32 extent halvings per refusal chain. The estimator is pure;
-        // each refusal strictly reduces its plan or enters recovery. No I/O runs here.
+        // Pure estimator; each refusal reduces its plan or enters recovery (at most 32 halvings).
         while let Some(pending) = queue.pop_front() {
             match pending {
                 Pending::Image(image, event) => {
@@ -291,7 +302,6 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                             ImageEffect::ShowRecovery(cause) => output.push(HostEffect::Recovery { image, cause }),
                         }
                     }
-                    // Only a selected, still-mounted texture enables replacement prefetch.
                     let mounted = match &self.state.images[image] {
                         ImageState::Visible { view, .. } => Some(LeaseId(view.0)),
                         ImageState::Recoverable {
@@ -343,6 +353,12 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                                 self.answer(&mut queue, ticket, event);
                             }
                             BrokerEffect::RetireWork(ticket, id) => {
+                                if let Some(image) = self.image_for(ticket)
+                                    && let Some(ImageState::Decoding { work, .. } | ImageState::Uploading { work, .. }) = self.image(image)
+                                {
+                                    queue.push_front(Pending::Image(image, ImageEvent::Demand(work.request)));
+                                    queue.push_front(Pending::Image(image, ImageEvent::Yield));
+                                }
                                 output.push(HostEffect::RetireWork(ticket, id));
                             }
                             BrokerEffect::RetireTexture(id) => output.push(HostEffect::RetireTexture(id)),

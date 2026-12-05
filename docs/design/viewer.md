@@ -403,11 +403,11 @@ may allocate, dispose a lease or edit shared capacity from inside image step.
 On matching `Uploaded`, the runner has dropped CPU decoded storage and transfers its GPU
 `TextureLease` into the `Visible` state (or the affected tile). That view is the sole texture owner until
 replacement/eviction/close emits Release; the broker counts it until GPU retirement is acknowledged.
-If that upload is provisional or leaves requested regions uncovered, compute the next bounded
+If that upload is provisional or its plan is reduced below requested output, compute the next bounded
 source-region plan immediately, keep the newly mounted texture as retained, and enter Reserving
 with Reserve. If capacity is unavailable or the floor is reached, enter Recoverable with that
 retained view and a capacity cause. Do not enter Visible until the requested density/coverage is
-complete. The executable Complete path now mounts the new TextureLease, releases the old view
+complete, up to the source’s available detail. Complete means the full available source was decoded for the plan; a texture-cap-limited output must be Provisional, not Complete. A full-plan Complete settles at its actual source coverage (a 32×16 original in a 64×32 Fit box is final), preventing self-refund epochs from re-decoding it forever. The executable Complete path now mounts the new TextureLease, releases the old view
 then emits Rebuild. It also verifies that plan extent equals requested output extent. Provisional
 (or smaller-plan Complete) currently retains the new texture in Recoverable(RefinementPending),
 releases the replaced texture and emits Rebuild. If the retained bundle strictly covers a reduced incoming bundle, release only the incoming texture and keep the sharper preview mounted; equal-density or improved results may replace it. Different source regions are different coverage, not a density downgrade. A newer CapacityAvailable epoch now re-plans

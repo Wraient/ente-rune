@@ -301,3 +301,29 @@ fn mounting_retained_preview_publishes_gate_capacity_once() {
     assert!(broker_step(&mut b, BrokerEvent::Mounted(id)).is_empty());
     reserve(&mut b, 2, 100, Role::Prefetch);
 }
+#[test]
+fn pure_release_publishes_a_new_epoch_for_an_image_that_observed_the_old_one() {
+    let mut b = BrokerState::new(extent(100), 0);
+    let id = uploaded(&mut b, 1, 100, Role::Current);
+    let observed = b.epoch();
+    let mut image = ImageState::Recoverable {
+        work: Work {
+            source: SourceLease { generation: 2, next_attempt: 1, format: MediaFormat::Other },
+            request: Request::Fit(extent(100)),
+            plan: BoundedPlan { backend: Backend::Native, extent: extent(1) },
+            fallback: FallbackState::Primary,
+            retained: RetainedView::Empty,
+            capacity: CapacityEpoch::Observed(observed),
+        },
+        cause: RecoveryCause::Capacity,
+    };
+    broker_step(&mut b, BrokerEvent::Retire(id));
+    let effects = broker_step(&mut b, BrokerEvent::Released(id));
+    let epoch = effects.into_iter().find_map(|effect| match effect {
+        BrokerEffect::Capacity(epoch) => Some(epoch),
+        _ => None,
+    }).unwrap();
+    assert!(epoch > observed);
+    assert!(deliver(&mut image, ImageEvent::CapacityAvailable(epoch), epoch).iter().any(|e|
+        matches!(e, ImageEffect::Reserve { plan, .. } if plan.extent == extent(100))));
+}

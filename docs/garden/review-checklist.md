@@ -329,3 +329,5 @@ line in the same PR that fixes it: the list only grows from real escapes.
 86. **Recovery rejects late success from a failed index attempt.** Failed then Indexed must release the payload and stay Recoverable; retry requires a fresh attempt in the same source generation. Pin actual uploaded coverage independently of the requested plan. *(#82 independent verification)*
 
 87. **Diagnosis and publication are different epochs.** Only capacity diagnoses consume their own recorded epoch; decoder/content failures preserve refusal history. A released Complete payload cannot certify a retained provisional view. Keep every state-machine summary in sync with added recovery variants. *(#87 round 1)*
+
+89. **Broker cancellation is preemption, not failure.** Resize-cancelled current/prefetch work must resume without Retry UI. Full-plan complete output must settle at source coverage. Drop a GPU completion callback without invoking it: retain its charge until confirmed device teardown, and ensure a late old acknowledgement cannot refund a newer lease. Pin pure-release capacity wakes. *(viewer slice 3a review)*
