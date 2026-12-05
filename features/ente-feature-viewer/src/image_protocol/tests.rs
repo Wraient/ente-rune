@@ -12,6 +12,7 @@ fn visible() -> ImageState {
         source: SourceLease {
             generation: 71,
             next_attempt: 1,
+            format: MediaFormat::Other,
         },
         request: Request::Fit(Extent {
             width: 800,
@@ -151,7 +152,8 @@ fn superseding_retire_releases_preview_without_waiting_for_worker() {
             ImageEffect::Rebuild,
             ImageEffect::Release(Lease::Source(SourceLease {
                 generation: 71,
-                next_attempt: 2
+                next_attempt: 2,
+                format: MediaFormat::Other,
             })),
         ]
     );
@@ -364,6 +366,7 @@ fn yield_unsupported_releases_preview_and_preserves_diagnosis() {
         source: SourceLease {
             generation: 71,
             next_attempt: 3,
+            format: MediaFormat::Other,
         },
         retained: RetainedView::Mounted(TextureLease(99)),
         format: MediaFormat::Heif,
@@ -386,29 +389,20 @@ fn yield_unsupported_releases_preview_and_preserves_diagnosis() {
     assert!(step(&mut state, ImageEvent::Retry).is_empty());
 }
 #[test]
-fn changed_demand_replans_after_refinement_and_floor() {
-    for fallback in [
-        FallbackState::Refining {
-            backend: Backend::Converter,
-            extent: Extent { width: 10, height: 5 },
-            remaining: BackendChoices::Exhausted,
-        },
-        FallbackState::AtFloor {
-            backend: Backend::Converter,
-            epoch: 3,
-            remaining: BackendChoices::Exhausted,
-        },
-    ] {
-        let mut state = visible();
-        let ImageState::Visible { fallback: slot, .. } = &mut state else {
-            panic!("fixture")
-        };
-        *slot = fallback;
-        let effects = step(&mut state, ImageEvent::Demand(Request::Fit(extent())));
-        assert!(matches!(effects.as_slice(), [ImageEffect::Reserve { plan, .. }]
+fn changed_demand_preserves_backend_history() {
+    let fallback = FallbackState::Refining {
+        backend: Backend::Converter,
+        remaining: BackendChoices::Exhausted,
+    };
+    let mut state = visible();
+    let ImageState::Visible { fallback: slot, .. } = &mut state else {
+        panic!("fixture")
+    };
+    *slot = fallback;
+    let effects = step(&mut state, ImageEvent::Demand(Request::Fit(extent())));
+    assert!(matches!(effects.as_slice(), [ImageEffect::Reserve { plan, .. }]
             if plan.extent == extent() && plan.backend == Backend::Converter));
-        assert!(matches!(&state, ImageState::Reserving { work, .. } if work.fallback == fallback));
-    }
+    assert!(matches!(&state, ImageState::Reserving { work, .. } if work.fallback == fallback));
 }
 #[test]
 fn shrinking_demand_keeps_sufficient_visible_texture() {
@@ -566,13 +560,22 @@ fn checkpoint_parent_holds_pending_tiles_and_invalidates_retained_device_leases(
 fn changed_demand_after_actual_refusal_and_floor_uses_new_extent() {
     for at_floor in [false, true] {
         let (mut state, mut ticket) = decoding();
-        loop {
+        for _ in 0..11 {
             step(&mut state, ImageEvent::ResourceLimited { ticket, epoch: 3 });
             match &state {
                 ImageState::Reserving { ticket: next, .. } if at_floor => ticket = *next,
                 ImageState::Reserving { .. } | ImageState::Recoverable { .. } => break,
                 _ => panic!("unexpected refusal result"),
             }
+        }
+        if at_floor {
+            assert!(
+                matches!(&state, ImageState::Recoverable { work, cause: RecoveryCause::Capacity(3) }
+                if work.plan.extent == Extent { width: 1, height: 1 })
+            );
+        } else {
+            assert!(matches!(&state, ImageState::Reserving { work, .. }
+                if work.plan.extent == Extent { width: 512, height: 256 }));
         }
         let request = Request::Fit(Extent {
             width: 200,
@@ -592,3 +595,6 @@ fn changed_demand_after_actual_refusal_and_floor_uses_new_extent() {
         }
     }
 }
+
+#[path = "completion_tests.rs"]
+mod completion;

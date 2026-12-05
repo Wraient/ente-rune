@@ -29,7 +29,8 @@ impl Request {
             Self::Fit(extent) | Self::Region { extent, .. } => extent,
         }
     }
-    /// Regions use source-level [x, y, width, height]; extent is output density.
+    /// Regions use oriented-source [x, y, width, height]; extent is output pixels.
+    /// level selects reduced IDCT, not the displayed scale.
     pub fn covers(self, requested: Self) -> bool {
         match (self, requested) {
             (Self::Fit(have), Self::Fit(need)) => have.width >= need.width && have.height >= need.height,
@@ -53,23 +54,19 @@ impl Request {
 pub enum Backend {
     Native,
     Converter,
+    Heif,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendChoices {
     Exhausted,
     Next(Backend),
+    Then(Backend, Backend),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FallbackState {
     Primary,
     Refining {
         backend: Backend,
-        extent: Extent,
-        remaining: BackendChoices,
-    },
-    AtFloor {
-        backend: Backend,
-        epoch: u64,
         remaining: BackendChoices,
     },
 }
@@ -82,6 +79,7 @@ pub struct BoundedPlan {
 pub struct SourceLease {
     pub generation: u64,
     pub next_attempt: u64,
+    pub format: MediaFormat,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct MediaLease(u64);
@@ -108,6 +106,7 @@ pub enum RecoveryCause {
     Infrastructure,
     Renderer,
     AttemptExhausted,
+    RefinementPending,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaFormat {

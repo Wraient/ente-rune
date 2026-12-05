@@ -6,7 +6,7 @@ fn work(source: SourceLease, request: Request, fallback: FallbackState, retained
             backend: Backend::Native,
             extent: request.extent(),
         },
-        FallbackState::Refining { backend, .. } | FallbackState::AtFloor { backend, .. } => BoundedPlan {
+        FallbackState::Refining { backend, .. } => BoundedPlan {
             backend,
             extent: request.extent(),
         },
@@ -45,21 +45,26 @@ fn release(view: RetainedView) -> Vec<ImageEffect> {
         RetainedView::Mounted(texture) => vec![ImageEffect::Release(Lease::Texture(texture)), ImageEffect::Rebuild],
     }
 }
-fn choices(fallback: FallbackState) -> BackendChoices {
+// Electron 82415ed: web/packages/gallery/services/convert-core.ts:29-51
+// continues from desktop conversion failure to native HEIC or heicToJPEG.
+fn choices(fallback: FallbackState, format: MediaFormat) -> BackendChoices {
     match fallback {
-        FallbackState::Primary => BackendChoices::Next(Backend::Converter),
-        FallbackState::Refining { remaining, .. } | FallbackState::AtFloor { remaining, .. } => remaining,
+        FallbackState::Primary => match format {
+            MediaFormat::Heif => BackendChoices::Then(Backend::Converter, Backend::Heif),
+            MediaFormat::Raw | MediaFormat::Avif | MediaFormat::Other => BackendChoices::Next(Backend::Converter),
+        },
+        FallbackState::Refining { remaining, .. } => remaining,
     }
 }
 fn unsupported(mut work: Work, format: MediaFormat) -> (ImageState, Vec<ImageEffect>) {
-    match choices(work.fallback) {
-        BackendChoices::Next(backend) => {
-            work.plan.backend = backend;
-            work.fallback = FallbackState::Refining {
-                backend,
-                extent: work.plan.extent,
-                remaining: BackendChoices::Exhausted,
+    match choices(work.fallback, work.source.format) {
+        BackendChoices::Next(backend) | BackendChoices::Then(backend, ..) => {
+            let remaining = match choices(work.fallback, work.source.format) {
+                BackendChoices::Then(.., last) => BackendChoices::Next(last),
+                BackendChoices::Next(..) | BackendChoices::Exhausted => BackendChoices::Exhausted,
             };
+            work.plan.backend = backend;
+            work.fallback = FallbackState::Refining { backend, remaining };
             reserve(work)
         }
         BackendChoices::Exhausted => (
@@ -75,10 +80,9 @@ fn unsupported(mut work: Work, format: MediaFormat) -> (ImageState, Vec<ImageEff
 fn limited(mut work: Work, epoch: u64) -> (ImageState, Vec<ImageEffect>) {
     let Extent { width, height } = work.plan.extent;
     if width <= 1 && height <= 1 {
-        work.fallback = FallbackState::AtFloor {
+        work.fallback = FallbackState::Refining {
             backend: work.plan.backend,
-            epoch,
-            remaining: choices(work.fallback),
+            remaining: choices(work.fallback, work.source.format),
         };
         let cause = RecoveryCause::Capacity(epoch);
         return (
@@ -92,16 +96,15 @@ fn limited(mut work: Work, epoch: u64) -> (ImageState, Vec<ImageEffect>) {
     };
     work.fallback = FallbackState::Refining {
         backend: work.plan.backend,
-        extent: work.plan.extent,
-        remaining: choices(work.fallback),
+        remaining: choices(work.fallback, work.source.format),
     };
     reserve(work)
 }
 fn failed(work: Work, failure: ImageFailure) -> (ImageState, Vec<ImageEffect>) {
     match failure {
         ImageFailure::Unsupported(format) => unsupported(work, format),
-        ImageFailure::Undecodable => match choices(work.fallback) {
-            BackendChoices::Next(..) => unsupported(work, MediaFormat::Other),
+        ImageFailure::Undecodable => match choices(work.fallback, work.source.format) {
+            BackendChoices::Next(..) | BackendChoices::Then(..) => unsupported(work, MediaFormat::Other),
             BackendChoices::Exhausted => (ImageState::Undecodable { source: work.source }, release(work.retained)),
         },
         ImageFailure::Recoverable(cause) => (
@@ -247,6 +250,29 @@ pub fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
             | S::Retired),
             E::Decoded { decoded, .. },
         ) => (s, vec![ImageEffect::Release(Lease::Decoded(decoded))]),
+        (S::Uploading { ticket: live, work }, E::Uploaded { ticket, result }) if live == ticket => {
+            let mut effects = match work.retained {
+                RetainedView::Empty => vec![],
+                RetainedView::Mounted(old) => vec![ImageEffect::Release(Lease::Texture(old))],
+            };
+            effects.push(ImageEffect::Rebuild);
+            let next = match result {
+                UploadState::Complete(view) if work.plan.extent == work.request.extent() => S::Visible {
+                    source: work.source,
+                    request: work.request,
+                    fallback: work.fallback,
+                    view,
+                },
+                UploadState::Complete(view) | UploadState::Provisional(view) => S::Recoverable {
+                    work: Work {
+                        retained: RetainedView::Mounted(view),
+                        ..work
+                    },
+                    cause: RecoveryCause::RefinementPending,
+                },
+            };
+            (next, effects)
+        }
         (
             s @ (S::Dormant { .. }
             | S::Reserving { .. }
@@ -307,7 +333,16 @@ pub fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
                 cause: RecoveryCause::Capacity(old),
             },
             E::CapacityAvailable(epoch),
-        ) if epoch > old => reserve(work),
+        ) if epoch > old => {
+            let Work {
+                source,
+                request,
+                fallback,
+                retained,
+                ..
+            } = work;
+            reserve(self::work(source, request, fallback, retained))
+        }
         (S::Reserving { ticket, work } | S::Decoding { ticket, work } | S::Uploading { ticket, work }, E::Yield) => (
             S::Yielding { retiring: ticket, work },
             vec![ImageEffect::Retire(ticket)],

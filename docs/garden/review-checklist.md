@@ -291,3 +291,10 @@ line in the same PR that fixes it: the list only grows from real escapes.
 75. **Resize admission counts the retiring preview.** Four new Fits plus one retained old Fit is
     five. Gate the fourth on actual retirement or reserve five; state bytes/pixel and HDR separately.
     Progressive region decoding must preserve refinement history, not merely crop output. *(#68 review)*
+
+76. **Executable designs reach success.** Drive the new machine from its initial state through
+    real success to its presented state. Assert old/new lease ownership and density; a live upload
+    cannot be handled by stale-payload disposal. *(#68 Opus verification)*
+77. **Floor recovery changes the plan.** A newer capacity epoch must replan the requested extent,
+    not reserve the exhausted one-pixel plan. Bound refusal probes and mutation-check release
+    identity guards. Keep extent/epoch facts in one owner. *(#68 Opus verification)*
