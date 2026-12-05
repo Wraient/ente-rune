@@ -623,6 +623,10 @@ impl ScrollLive {
             // when the range changes).
             self.visible_version
                 .set(if rows_unchanged { version } else { u64::MAX });
+            if !rows_unchanged {
+                // Row indices now point at different keys; a held drag must re-seek.
+                self.drag_target.set(None);
+            }
         }
         if layout_changed || height_changed {
             // Timeline or height changed: the hovered point no longer maps to the same month.

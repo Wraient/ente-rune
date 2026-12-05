@@ -192,53 +192,67 @@ fn wheel_scroll_while_focused_updates_the_pill_text() {
     rt.update(|_, tx| tx.focus("scrubber-thumb", true));
     rt.frame(1.0 / 60.0);
     assert!(rt.find("scrubber-pill").is_some(), "focus shows the pill");
+    let month_label = |view: &rune::Runtime<crate::Gallery>| -> Option<String> {
+        let [offset, max] = view.state.scroll.scroll_at();
+        let start = view.state.model.visible.as_ref()?.start;
+        let crate::machine::LayoutState::Measured(layout) = &view.state.model.layout else {
+            return None;
+        };
+        let names = [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ];
+        let label = |row: &crate::layout::Row| {
+            let crate::layout::Row::Dates(cells) = row else {
+                return None;
+            };
+            view.state
+                .model
+                .items
+                .get(cells.first()?.first)
+                .map(|item| format!("{} {}", names[item.day.month() as usize - 1], item.day.year()))
+        };
+        if max > 0.0 && (offset - max).abs() < 1.0 {
+            layout.rows.iter().rev().find_map(label)
+        } else {
+            layout.rows.iter().take(start + 1).rev().find_map(label)
+        }
+    };
+    let before = pill_own_text(&rt).expect("focused pill before the wheel");
     for _ in 0..4 {
         rt.wheel(500.0, 300.0, -300.0);
         rt.frame(1.0 / 60.0);
     }
     settle(&mut rt);
-    let [offset, max] = rt.state.scroll.scroll_at();
+    let [offset, _max] = rt.state.scroll.scroll_at();
     assert!(offset > 500.0, "the wheel scrolled the list: {offset}");
-    let start = rt.state.model.visible.as_ref().expect("visible rows").start;
-    let crate::machine::LayoutState::Measured(layout) = &rt.state.model.layout else {
-        panic!("measured")
-    };
-    let names = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    let label = |row: &crate::layout::Row| {
-        let crate::layout::Row::Dates(cells) = row else {
-            return None;
-        };
-        rt.state
-            .model
-            .items
-            .get(cells.first()?.first)
-            .map(|item| format!("{} {}", names[item.day.month() as usize - 1], item.day.year()))
-    };
-    let expected = if max > 0.0 && (offset - max).abs() < 1.0 {
-        layout.rows.iter().rev().find_map(label)
-    } else {
-        layout.rows.iter().take(start + 1).rev().find_map(label)
-    };
+    // Cross a month boundary: a stale pill would still show `before`, so requiring the
+    // new month is what fails when the text does not rebuild.
+    let mut guard = 0;
+    while month_label(&rt).as_ref() == Some(&before) && guard < 200 {
+        rt.wheel(500.0, 300.0, -300.0);
+        rt.frame(1.0 / 60.0);
+        guard += 1;
+    }
+    settle(&mut rt);
+    let expected = month_label(&rt).expect("month after the wheel");
+    assert_ne!(expected, before, "the wheel crossed a month");
     assert_eq!(
         pill_own_text(&rt),
-        expected,
+        Some(expected),
         "the focused pill text follows a wheel scroll"
     );
 }
-
 /// Electron's handle maps Right/Down to older and Left/Up to newer
 /// (DateScrubber.tsx:279-289); Rune sends +1 for both Up and Right, so the
 /// horizontal keys are consumed before on_step.
@@ -288,19 +302,20 @@ fn page_keys_step_one_month() {
     });
     settle(&mut rt);
     let start = rt.state.model.visible.as_ref().unwrap().start;
-    // The next seek stop is the next date-header row; requiring exactly that row (not
-    // merely an older date) fails a handler that skips a month.
+    // The next seek stop is the next month mark on a different row, the same rule
+    // `seek_key` uses; requiring exactly that row fails a handler that skips a month.
     let next_row = {
-        let crate::machine::LayoutState::Measured(layout) = &rt.state.model.layout else {
-            panic!("measured");
-        };
-        assert!(
-            matches!(layout.rows[start], crate::layout::Row::Dates(_)),
-            "Down lands on a month header"
-        );
-        (start + 1..layout.rows.len())
-            .find(|&i| matches!(layout.rows[i], crate::layout::Row::Dates(_)))
-            .expect("another month header")
+        let months = rt.state.scroll.months_for_test();
+        let current = months
+            .iter()
+            .position(|m| m.row == start)
+            .expect("Down lands on a month row");
+        months
+            .iter()
+            .skip(current + 1)
+            .find(|m| m.row != start)
+            .map(|m| m.row)
+            .expect("another month row")
     };
     rt.key(KeyEvent {
         key: Key::PageDown,

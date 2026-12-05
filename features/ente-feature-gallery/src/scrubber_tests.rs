@@ -7,6 +7,9 @@
 #[path = "scrubber_key_tests.rs"]
 mod key_tests;
 
+#[path = "scrubber_drag_tests.rs"]
+mod drag_tests;
+
 use crate::scrubber::{BACK_TO_TOP_AFTER, INSET, Overlays};
 use ente_ui::tokens::{Palette, Width};
 use rune::{App, AppSpec, Cx, Env, Key, KeyEvent, Mods};
@@ -651,46 +654,6 @@ fn scrubber_press_during_overscroll_moves_on_the_first_point() {
         "thumb did not move on the first point after an overscrolled press: {after} (max={max}, track={track})"
     );
     rt.pointer_up(sx, sy + 1.0);
-}
-
-/// Two drag moves handled before the presented range catches up must still honour the
-/// second (reversal) row: the presented start can lag the row the drag just issued.
-#[test]
-fn scrubber_drag_reversal_seeks_the_pointer_row_before_the_range_catches_up() {
-    let mut rt = probe_harness();
-    // Establish a non-zero presented row so the reversal targets the stale row.
-    rt.update(|_, tx| tx.focus("scrubber-thumb", true));
-    rt.frame(1.0 / 60.0);
-    rt.key(KeyEvent {
-        key: Key::Down,
-        mods: Mods::default(),
-    });
-    settle(&mut rt);
-    let start = rt.state.model.visible.as_ref().unwrap().start;
-    assert!(start > 0);
-    let height = rt.state.scroll.viewport_h();
-    let track = (height - 2.0 * INSET).max(1.0);
-    let crate::machine::LayoutState::Measured(layout) = &rt.state.model.layout else {
-        panic!("measured");
-    };
-    let rows = end_row(layout, height);
-    assert!(rows > start + 1);
-    let y = |row: usize| INSET + row as f32 / rows as f32 * track;
-    let (sx, sy) = rt.find("scrubber-thumb").expect("scrubber-thumb mounted");
-    rt.pointer_move(sx, sy);
-    rt.pointer_down(sx, sy);
-    rt.frame(1.0 / 60.0);
-    // Both moves in one frame: seek one row down, then back before the visible range
-    // publishes either request.
-    rt.pointer_move(sx, y(start + 1));
-    rt.pointer_move(sx, y(start));
-    rt.frame(1.0 / 60.0);
-    settle(&mut rt);
-    assert_eq!(
-        rt.state.model.visible.as_ref().unwrap().start,
-        start,
-        "the reversal back to the press row must move the viewport"
-    );
 }
 
 /// A drag past the top replaces the row record with the top, so returning to the row it
