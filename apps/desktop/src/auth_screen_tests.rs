@@ -181,15 +181,16 @@ fn sign_out_confirmation_cancels_and_confirms_through_the_dialog() {
         texts.iter().any(|t| t == "Are you sure you want to logout?"),
         "{texts:?}"
     );
+    let expected = match rt.state.auth.auth() {
+        ente_feature_auth::AuthState::SigningOutConfirm(session) => *session,
+        other => panic!("expected the confirmation state, got {other:?}"),
+    };
     // Cancel restores the exact signed-in session (lossless snapshot).
     let (x, y) = rt.find("auth-signout-cancel").expect("cancel button");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(2.0 / 60.0);
-    assert!(matches!(
-        rt.state.auth.auth(),
-        ente_feature_auth::AuthState::SignedIn(_)
-    ));
+    assert_eq!(rt.state.auth.auth(), &ente_feature_auth::AuthState::SignedIn(expected));
     assert_eq!(rt.state.root(), Root::Main);
 
     // Confirm queues the logout; the fixture has no engine, so the shell answers it
