@@ -631,9 +631,12 @@ fn logout_from_the_rail_clears_the_session_and_returns_to_login() {
     });
     assert!(rt.find("auth-email-screen").is_some());
     assert_eq!(rt.state.root(), Root::Auth);
-    let sessions = std::fs::read_dir(&probe.data_dir)
+    let entries: Vec<_> = std::fs::read_dir(&probe.data_dir)
         .unwrap()
-        .filter_map(Result::ok)
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let sessions = entries
+        .iter()
         .filter(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             name.starts_with("session-") && name.ends_with(".json")
@@ -666,10 +669,8 @@ fn a_stuck_boot_logout_fence_reaches_the_failure_dialog_and_retries() {
     rt.state.shutdown_engine();
 }
 
-#[cfg(unix)]
 #[test]
 fn a_partial_cache_wipe_shows_the_failure_dialog_and_retries() {
-    use std::os::unix::fs::PermissionsExt;
     once_mock_keyring();
     let dir = tempfile::tempdir().unwrap();
     let mut api = mock_accounts_tests::MockAccounts::start(PASSWORD).unwrap();
@@ -680,20 +681,22 @@ fn a_partial_cache_wipe_shows_the_failure_dialog_and_retries() {
     let owner = probe.cache_dir.join("owner-stuck");
     std::fs::create_dir(&owner).unwrap();
     std::fs::write(owner.join("33.jpg"), b"jpeg").unwrap();
-    std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o500)).unwrap();
-    if std::fs::write(owner.join("probe"), b"").is_ok() {
-        return; // Permissions are not enforced (running as root).
-    }
+    // Replace the cache root with a file: `clear_cache` fails at `private_dir` regardless
+    // of the runner's effective UID. Restore it to let the retry finish.
+    let kept = probe.cache_dir.with_extension("kept");
+    std::fs::rename(&probe.cache_dir, &kept).unwrap();
+    std::fs::write(&probe.cache_dir, b"blocked").unwrap();
     click(&mut rt, "account-sign-out");
     frame_until(&mut rt, "logout confirmation", |s| {
         matches!(s.auth.auth(), AuthState::SigningOutConfirm(_))
     });
     click(&mut rt, "auth-signout-confirm");
-    wait_for_signal(&mut rt, &wake, "partial-wipe failure", |s| {
+    wait_for_signal(&mut rt, &wake, "cache-wipe failure", |s| {
         matches!(s.auth.auth(), AuthState::SignOutFailed)
     });
     assert!(rt.find("auth-signout-failed").is_some());
-    std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_file(&probe.cache_dir).unwrap();
+    std::fs::rename(&kept, &probe.cache_dir).unwrap();
     click(&mut rt, "auth-signout-retry");
     wait_for_signal(&mut rt, &wake, "signed out after retry", |s| {
         matches!(s.auth.auth(), AuthState::Email(_))
