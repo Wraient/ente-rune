@@ -59,8 +59,8 @@ def validate_manifest(data: object, path: Path) -> None:
     for key in ("package", "version", "release", "license", "source", "upstream_reference"):
         if not isinstance(data.get(key), str) or not data[key]:
             fail(f"manifest {path}: `{key}` must be a non-empty string")
-    if not data["source"].startswith(("https://", "http://")):
-        fail(f"manifest {path}: `source` must be an HTTP(S) URL")
+    if not data["source"].startswith("https://"):
+        fail(f"manifest {path}: `source` must be an HTTPS URL")
     assets = data.get("assets")
     if not isinstance(assets, list) or not assets:
         fail(f"manifest {path}: `assets` must be a non-empty list")

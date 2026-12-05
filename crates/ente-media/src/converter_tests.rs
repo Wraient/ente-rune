@@ -7,12 +7,14 @@ use tempfile::tempdir;
 #[cfg(unix)]
 fn make_executable(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path.parent().expect("program parent")).expect("mkdir helpers");
     fs::write(path, b"#!/bin/sh\nexit 0\n").expect("write executable");
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
 }
 
 #[cfg(not(unix))]
 fn make_executable(path: &Path) {
+    fs::create_dir_all(path.parent().expect("program parent")).expect("mkdir helpers");
     fs::write(path, b"converter").expect("write executable");
 }
 
@@ -31,7 +33,7 @@ fn bundled_path(directory: &Path, os: OperatingSystem) -> PathBuf {
     } else {
         "vips"
     };
-    directory.join(name)
+    directory.join("helpers").join(name)
 }
 
 fn available(availability: ConverterAvailability) -> Converter {
@@ -128,6 +130,7 @@ fn non_executable_bundled_helper_is_unavailable() {
     use std::os::unix::fs::PermissionsExt;
     let directory = tempdir().expect("tempdir");
     let program = bundled_path(directory.path(), OperatingSystem::Linux);
+    fs::create_dir_all(program.parent().expect("program parent")).expect("mkdir helpers");
     fs::write(&program, b"not executable").expect("write file");
     fs::set_permissions(&program, fs::Permissions::from_mode(0o644)).expect("chmod");
     let reason = unavailable(locate(&host(
@@ -167,7 +170,9 @@ fn non_executable_override_reports_the_override() {
 #[test]
 fn directory_at_the_helper_path_is_not_a_program() {
     let directory = tempdir().expect("tempdir");
-    fs::create_dir(bundled_path(directory.path(), OperatingSystem::Linux)).expect("mkdir vips");
+    let program = bundled_path(directory.path(), OperatingSystem::Linux);
+    fs::create_dir_all(program.parent().expect("program parent")).expect("mkdir helpers");
+    fs::create_dir(&program).expect("mkdir vips");
     let reason = unavailable(locate(&host(
         directory.path(),
         OperatingSystem::Linux,
@@ -241,10 +246,17 @@ fn macos_without_sips_is_unavailable() {
 }
 
 #[test]
-fn relative_program_paths_are_made_absolute() {
-    let absolute = absolute_program_path(Path::new("vips")).expect("current directory");
-    assert!(absolute.is_absolute());
-    assert_eq!(absolute.file_name(), Some(OsStr::new("vips")));
+fn relative_override_is_refused() {
+    let directory = tempdir().expect("tempdir");
+    let mut host = host(directory.path(), OperatingSystem::Linux, Architecture::X86_64);
+    host.dev_override = Some(PathBuf::from("vips"));
+    let reason = unavailable(locate(&host));
+    assert_eq!(
+        reason,
+        UnavailableReason::RelativeOverride {
+            path: PathBuf::from("vips")
+        }
+    );
 }
 
 #[test]

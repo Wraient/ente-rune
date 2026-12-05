@@ -281,8 +281,9 @@ LGPLv2.1). The release's dependency notices are at
 | `windows-x86_64` | `vips-x86_64.exe` | `91f5b1299b59452cff1762e7f4b1700fc4fd096306af76af1df394238265ff0b` | 31,219,200 B (31.22 MB) |
 
 The manifest's `installed_size` equals the asset size: each helper is a single executable. `fetch`
-stages it at `<out>/<target>/<install_name>` for the installer to copy next to the application
-executable as `vips` (Linux) or `vips.exe` (Windows). Upstream also
+stages it at `<out>/<target>/<install_name>`; the installer copies it to `<exe dir>/helpers/vips`
+(`vips.exe` on Windows), never `<exe dir>/vips`, so a distribution's `/usr/bin/vips` is not mistaken
+for our bundled helper. Upstream also
 publishes a Windows arm64 helper (`vips.js:24-28`), but this client has no Windows arm64 target; the
 locator reports `UnsupportedPlatform` there instead of guessing. The `packaging` CI job runs the
 manifest fixture and `python3 -I scripts/fetch-vips.py verify` with `target/vips-cache` cached on the
@@ -290,20 +291,24 @@ manifest hash, so an unchanged pin is re-hashed rather than downloaded again. To
 every field from the official `vips.js` pin and rerun both commands; a mismatched size or digest
 fails before anything is published.
 
-[`crates/ente-media/src/converter.rs`](../../crates/ente-media/src/converter.rs) resolves the
-helper next to the executable, then the explicit `ENTE_VIPS_PATH` development override, and uses
-`/usr/bin/sips` on macOS. It returns a typed available/unavailable result (unsupported platform,
-missing/non-file/non-executable/unreadable program) and exposes the exact official argv as the
-slice-10 hook; it never spawns a process. [`crates/ente-media/src/scratch.rs`](../../crates/ente-media/src/scratch.rs)
-validates the helper's scratch contract: a 0700 root opened with `O_DIRECTORY | O_NOFOLLOW`,
-`fstat` owner/mode verification before any chmod, sessions and 0600 files created relative to the
-opened handles with `O_EXCL | O_NOFOLLOW`, and cleanup on drop plus a fail-closed startup sweep.
-The root's parent must not be writable by another user; the sweep follows the path after the
-descriptor check, so descriptor-relative recursive removal remains slice-10 adapter hardening.
-The official `desktop/src/main/utils/temp.ts:10-24` checks the temp directory's owner and 0700 mode;
-this is the same contract hardened with handle-relative creation and no-follow cleanup. Windows
-rejects symlinks and reparse points but cannot verify the profile ACL through `std`, so owner/ACL
-verification there remains slice-10 per-OS acceptance work.
+[`crates/ente-media/src/converter.rs`](../../crates/ente-media/src/converter.rs) resolves
+`<exe dir>/helpers/vips`, then the debug-build-only, absolute `ENTE_VIPS_PATH` override, and uses
+`/usr/bin/sips` on macOS. Release builds ignore the override, matching the official app, which has
+none (`image.ts`: `isDev ? "build" : process.resourcesPath`). It returns a typed
+available/unavailable result (unsupported platform, relative override, missing/non-file/
+non-executable/unreadable program) and exposes the exact official argv as the slice-10 hook; it
+never spawns a process. [`crates/ente-media/src/scratch.rs`](../../crates/ente-media/src/scratch.rs)
+owns a fixed `ente-<uid>-converter` leaf below the caller's base directory: it creates it 0700,
+refuses an existing non-0700 or foreign-owned directory instead of chmodding it, creates sessions
+and 0600 files relative to opened `O_DIRECTORY | O_NOFOLLOW` handles with `O_EXCL | O_NOFOLLOW`,
+and cleans on drop plus a fail-closed startup sweep. The official `temp.ts:10-24` checks owner and
+0700 mode; this is the same contract with handle-relative creation and no-follow cleanup. The base
+parent must not be writable by another user; descriptor-relative recursive removal and
+multi-instance sweeps remain slice-10 hardening. Windows rejects symlinks and reparse points but
+cannot verify the profile ACL through `std`, so owner/ACL and by-handle verification remain
+slice-10 per-OS acceptance work. Installer acceptance (#62) also ships `THIRD-PARTY-NOTICES` and the
+LGPL texts next to the helper with a written source offer, and records the Windows reparse-placeholder
+sweep.
 
 Use `vips thumbnail` for Fit (official thumbnail invocation `image.ts:138-148`), and demand-driven
 region extraction for detail. For sips, use bounded thumbnail output and investigate its region

@@ -120,16 +120,18 @@ desktop binary even though standalone ente-media only requests JPEG/PNG/WebP.
 
 Owner sign-off 2026-12-05: baseline C-family conversion uses libvips 8.18.7 helpers on
 Linux/Windows and built-in sips on macOS; see [decision](../garden/decisions.md#baseline-image-converters-owner-sign-off-2026-12-05).
-Slice 9 (packaging, locator, scratch validation) is implemented: `packaging/vips/manifest.json`
+Slice 9 pins/verifies the helper, locates it, and validates scratch (installer wiring and
+conversion remain open): `packaging/vips/manifest.json`
 pins release `8.18.7-1` for `linux-x86_64`, `linux-aarch64` and `windows-x86_64` with asset name,
 install name, SHA-256, size, LGPL licence, source and notices; `scripts/fetch-vips.py` verifies
 size/digest and publishes mode 0744, and the `packaging` CI job re-hashes the cached assets.
-`crates/ente-media/src/converter.rs` resolves the bundled helper next to the executable, the
-`ENTE_VIPS_PATH` dev override, or macOS `/usr/bin/sips`, returning a typed availability result and
-the exact official argv for the slice-10 hook. On Unix, `crates/ente-media/src/scratch.rs`
-requires a 0700 owner-verified, non-symlink scratch root and creates 0600 files relative to
-opened handles with `O_EXCL | O_NOFOLLOW`; Windows rejects symlinks/reparse points but its
-owner/ACL verification remains slice-10 work. Both clean on drop and at startup. No conversion
+`crates/ente-media/src/converter.rs` resolves `<exe dir>/helpers/vips`, the debug-only absolute
+`ENTE_VIPS_PATH` override, or macOS `/usr/bin/sips`, returning a typed availability result and
+the exact official argv for the slice-10 hook. On Unix, `crates/ente-media/src/scratch.rs` owns a
+fixed `ente-<uid>-converter` leaf, creates it 0700, refuses an existing non-0700/foreign directory
+instead of chmodding it, and creates 0600 files relative to opened handles with
+`O_EXCL | O_NOFOLLOW`; Windows rejects symlinks/reparse points but its owner/ACL/by-handle
+verification remains slice-10 work. Both clean on drop and at startup. No conversion
 adapter or format decode is implemented here; HEIC/RAW/TIFF/PSD/JP2 conversion is slice 10. Loader coverage, bounded
 region output, RSS and the non-persistent/encrypted scratch backing remain acceptance work under
 #62. The manifest also records the upstream references (`desktop/scripts/vips.js:6-28,37-94,96-109`,
@@ -152,22 +154,22 @@ plans per family are in [viewer.md](../design/viewer.md#locked-decoder-audit-202
 | GIF, static/animated | I; known GIF MIME in `web/packages/media/file-type.ts:19` | Not explicitly enabled by media lane | Gap #62 |
 | APNG | I: PNG passthrough preserves source; playback depends on browser | No animation playback | Gap #62 (fixture confirmation required) |
 | AVIF, still/animation | I: no forced JPEG conversion; browser capability decides each profile/animation | Not enabled | Gap #62; animation/profile matrix required |
-| HEIC/HEIF | C: detector extension `heic` enters native JPEG conversion, then HEIC probe/Wasm fallback (I). `isHEICExtension` accepts heif, but `needsJPEGConversion` lists heic only: a literal heif detection would bypass conversion. Do not assume both always convert. | Packaged helper located; conversion adapter pending slice 10 | Gap #62; validate detector normalization and OS capabilities |
-| ARW | C: requested native JPEG conversion, success depends on packaged loader/OS | Packaged helper located; conversion adapter pending slice 10 | Gap #62 |
-| CR2 | C: native JPEG conversion | Packaged helper located; conversion adapter pending slice 10 | Gap #62 |
-| CR3 | C: native JPEG conversion | Packaged helper located; conversion adapter pending slice 10 | Gap #62 |
-| DNG | C: native JPEG conversion | Packaged helper located; conversion adapter pending slice 10 | Gap #62 |
-| NEF | C: native JPEG conversion | Packaged helper located; conversion adapter pending slice 10 | Gap #62 |
-| NRW | C: native JPEG conversion; MIME fallback `file-type.ts:39-42` | Packaged helper located; conversion adapter pending slice 10 | Gap #62 |
-| ORF | C: native JPEG conversion; MIME fallback `file-type.ts:29-32` | Packaged helper located; conversion adapter pending slice 10 | Gap #62 |
-| PEF | C: native JPEG conversion; MIME fallback `file-type.ts:44-47` | Packaged helper located; conversion adapter pending slice 10 | Gap #62 |
-| RAF | C: native JPEG conversion; MIME fallback `file-type.ts:24-27` | Packaged helper located; conversion adapter pending slice 10 | Gap #62 |
-| RW2 | C: native JPEG conversion | Packaged helper located; conversion adapter pending slice 10 | Gap #62 |
-| SRW | C: native JPEG conversion; MIME fallback `file-type.ts:49-52` | Packaged helper located; conversion adapter pending slice 10 | Gap #62 |
+| HEIC/HEIF | C: detector extension `heic` enters native JPEG conversion, then HEIC probe/Wasm fallback (I). `isHEICExtension` accepts heif, but `needsJPEGConversion` lists heic only: a literal heif detection would bypass conversion. Do not assume both always convert. | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62; validate detector normalization and OS capabilities |
+| ARW | C: requested native JPEG conversion, success depends on packaged loader/OS | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
+| CR2 | C: native JPEG conversion | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
+| CR3 | C: native JPEG conversion | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
+| DNG | C: native JPEG conversion | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
+| NEF | C: native JPEG conversion | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
+| NRW | C: native JPEG conversion; MIME fallback `file-type.ts:39-42` | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
+| ORF | C: native JPEG conversion; MIME fallback `file-type.ts:29-32` | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
+| PEF | C: native JPEG conversion; MIME fallback `file-type.ts:44-47` | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
+| RAF | C: native JPEG conversion; MIME fallback `file-type.ts:24-27` | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
+| RW2 | C: native JPEG conversion | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
+| SRW | C: native JPEG conversion; MIME fallback `file-type.ts:49-52` | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
 | CRW | Detected fallback `file-type.ts:34-37`, but absent from C conversion list; I passes through | None | Capability unproven — investigate #62, not a claimed Electron decode |
-| TIFF/TIF | C: native JPEG conversion, browser fallback if conversion fails | Packaged helper located; conversion adapter pending slice 10 | Gap #62 |
-| JPEG 2000 / JP2 | C: native JPEG conversion, platform loader dependent | Packaged helper located; conversion adapter pending slice 10 | Gap #62 |
-| PSD | C: native JPEG conversion, platform loader dependent | Packaged helper located; conversion adapter pending slice 10 | Gap #62 |
+| TIFF/TIF | C: native JPEG conversion, browser fallback if conversion fails | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
+| JPEG 2000 / JP2 | C: native JPEG conversion, platform loader dependent | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
+| PSD | C: native JPEG conversion, platform loader dependent | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
 | BMP | I: browser image; L includes BMP pairing | Not explicitly enabled by media lane | Gap #62 |
 | JPEG XL / JXL | I generic detection/passthrough only; absent from C conversion list, no explicit JXL viewer decoder | None | Capability unproven — #62 fixtures; do not promise Chromium JXL support |
 | SVG | No known-extension fallback; text SVG can fail binary type detection (`detect-type.ts:19-49,65-69`). I returns original on error, so a stored image may render in browser; no dedicated SVG converter | None | Capability unproven — #62 stored-file and import fixtures; no active SVG execution proposed |

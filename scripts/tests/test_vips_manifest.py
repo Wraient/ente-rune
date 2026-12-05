@@ -197,6 +197,16 @@ class ManifestTests(unittest.TestCase):
             with self.assertRaises(module.FetchError):
                 module.load_manifest(path)
 
+    def test_script_requires_an_https_source(self) -> None:
+        module = load_script()
+        data = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        data["source"] = data["source"].replace("https://", "http://")
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "manifest.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaises(module.FetchError):
+                module.load_manifest(path)
+
 
 class FetchTests(unittest.TestCase):
     def setUp(self) -> None:
