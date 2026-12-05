@@ -10,6 +10,11 @@ use ente_core::b64;
 use std::io::{BufRead, Read, Write};
 use std::sync::{Arc, Mutex};
 
+/// The fixture is for a handful of login requests; a regression that loops requests must
+/// fail loudly instead of retaining an unbounded history.
+const MAX_REQUESTS: usize = 256;
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
+
 pub struct MockAccounts {
     pub address: std::net::SocketAddr,
     pub requests: Arc<Mutex<Vec<String>>>,
@@ -47,9 +52,16 @@ impl MockAccounts {
                     return;
                 }
                 let mut length = 0;
+                let mut header_bytes = 0;
                 loop {
                     let mut header = String::new();
                     if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    header_bytes += header.len();
+                    if header_bytes + request.len() > MAX_REQUEST_BYTES {
+                        record_overflow(&seen, "request-byte");
+                        let _ = stream.write_all(b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n");
                         break;
                     }
                     if header == "\r\n" {
@@ -59,10 +71,14 @@ impl MockAccounts {
                         length = value.trim().parse().unwrap_or(0);
                     }
                 }
+                if header_bytes + request.len() > MAX_REQUEST_BYTES || length > MAX_REQUEST_BYTES {
+                    record_overflow(&seen, "request-byte");
+                    continue;
+                }
                 let mut payload = vec![0; length];
                 let _ = reader.read_exact(&mut payload);
                 let payload = String::from_utf8_lossy(&payload);
-                seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(request.clone());
+                record_request(&seen, &request);
                 let (status, response) = route(&request, &payload, &body);
                 let _ = write!(
                     stream,
@@ -92,6 +108,23 @@ impl MockAccounts {
                 .map_err(|_| std::io::Error::other("mock accounts thread panicked"))?;
         }
         Ok(())
+    }
+}
+
+/// Bound the retained history; a regression fails the order assertions through the marker.
+fn record_request(seen: &Mutex<Vec<String>>, request: &str) {
+    let mut seen = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen.len() < MAX_REQUESTS {
+        seen.push(request.to_string());
+    } else if seen.len() == MAX_REQUESTS {
+        seen.push(format!("OVERFLOW requests > {MAX_REQUESTS}"));
+    }
+}
+
+fn record_overflow(seen: &Mutex<Vec<String>>, what: &str) {
+    let mut seen = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen.len() <= MAX_REQUESTS {
+        seen.push(format!("OVERFLOW {what}"));
     }
 }
 
