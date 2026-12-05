@@ -117,9 +117,13 @@ pub(crate) async fn supervise(
                 work_fence.commit(|| env.save(&account));
                 handle.block_on(env.barrier.after());
             }
-            Some(Err(_)) => work_fence.complete(Answer::Outcome(AuthOutcome::Retryable {
-                message: "auth request failed".into(),
-            })),
+            Some(Err(error)) => {
+                let kind = error
+                    .downcast_ref::<crate::AuthFailureKind>()
+                    .copied()
+                    .unwrap_or(crate::AuthFailureKind::Other);
+                work_fence.complete(Answer::Outcome(AuthOutcome::Failed { kind }));
+            }
         };
         drop(permit);
         handle.block_on(env.barrier.finished());

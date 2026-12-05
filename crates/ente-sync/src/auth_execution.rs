@@ -54,6 +54,31 @@ pub enum AuthRefusal {
     Superseded,
 }
 
+/// Typed, display-safe backend failure classes; the feature maps these to its own kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthFailureKind {
+    IncorrectPassword,
+    IncorrectEmailCode,
+    EmailCodeExpired,
+    EmailRateLimited,
+    IncorrectTotp,
+    TotpRateLimited,
+    SessionExpired,
+    NotRegistered,
+    SignupIncomplete,
+    Network,
+    /// Valid credentials, but `Fence::commit` could not store the session (restart-only).
+    SaveFailed,
+    Other,
+}
+
+impl std::fmt::Display for AuthFailureKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for AuthFailureKind {}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum AuthOutcome {
     Refused(AuthRefusal),
@@ -62,7 +87,7 @@ pub enum AuthOutcome {
     ResendSent,
     PasskeyPending,
     PasskeyPollExpired,
-    Retryable { message: String },
+    Failed { kind: AuthFailureKind },
     Unsupported,
 }
 
@@ -86,6 +111,7 @@ pub(crate) enum FlowState {
     Ready(Box<LoginFlow>),
 }
 impl FlowState {
+    /// The worker gets a copy; the runner keeps the challenge for Retry after a failure.
     pub fn snapshot(&self) -> Self {
         match self {
             Self::Empty => Self::Empty,
@@ -112,7 +138,7 @@ pub(crate) enum ExecutionEvent {
     BeginCommit,
     Complete(Answer),
     Commit(Answer),
-    Fail,
+    Fail(AuthFailureKind),
     Deadline,
     Retire,
     Deliver,
@@ -135,18 +161,13 @@ fn step(state: &mut ExecutionState, event: ExecutionEvent, poll: bool) -> Vec<Ex
         (Running, BeginCommit) => (Committing, vec![ExecutionEffect::BeginCommit]),
         (Running, Complete(answer)) => (Finished(answer), vec![]),
         (Committing, Commit(answer)) => (Committed(answer), vec![Settled]),
-        (Running | Committing, Fail) => (
-            Finished(Answer::Outcome(AuthOutcome::Retryable {
-                message: "auth worker failed".into(),
-            })),
-            vec![Settled],
-        ),
+        (Running | Committing, Fail(kind)) => (Finished(Answer::Outcome(AuthOutcome::Failed { kind })), vec![Settled]),
         (Running, Deadline) => {
             let outcome = if poll {
                 AuthOutcome::PasskeyPollExpired
             } else {
-                AuthOutcome::Retryable {
-                    message: "auth request timed out".into(),
+                AuthOutcome::Failed {
+                    kind: AuthFailureKind::Other,
                 }
             };
             (Finished(Answer::Outcome(outcome)), vec![Cancel])
@@ -156,11 +177,11 @@ fn step(state: &mut ExecutionState, event: ExecutionEvent, poll: bool) -> Vec<Ex
         (Committed(answer) | Finished(answer), Deliver) => (Published, vec![Publish(answer)]),
         (current @ Running, Commit(_) | Deliver)
         | (current @ Committing, BeginCommit | Complete(_) | Deliver)
-        | (current @ Committed(_), BeginCommit | Complete(_) | Commit(_) | Fail)
-        | (current @ Finished(_), BeginCommit | Complete(_) | Commit(_) | Fail | Deadline)
+        | (current @ Committed(_), BeginCommit | Complete(_) | Commit(_) | Fail(_))
+        | (current @ Finished(_), BeginCommit | Complete(_) | Commit(_) | Fail(_) | Deadline)
         | (
             current @ (Published | Retired),
-            BeginCommit | Complete(_) | Commit(_) | Fail | Deadline | Retire | Deliver,
+            BeginCommit | Complete(_) | Commit(_) | Fail(_) | Deadline | Retire | Deliver,
         ) => (current, vec![]),
     };
     *state = next;
@@ -218,7 +239,8 @@ impl Fence {
             return;
         }
         let Ok(answer) = save() else {
-            self.perform(step(&mut self.state.blocking_lock(), ExecutionEvent::Fail, self.poll));
+            let event = ExecutionEvent::Fail(AuthFailureKind::SaveFailed);
+            self.perform(step(&mut self.state.blocking_lock(), event, self.poll));
             return;
         };
         self.perform(step(
@@ -244,7 +266,8 @@ impl Fence {
         ));
     }
     pub async fn fail(&self) {
-        self.perform(step(&mut *self.state.lock().await, ExecutionEvent::Fail, self.poll));
+        let event = ExecutionEvent::Fail(AuthFailureKind::Other);
+        self.perform(step(&mut *self.state.lock().await, event, self.poll));
     }
     pub async fn expire(&self) -> bool {
         self.perform(step(&mut *self.state.lock().await, ExecutionEvent::Deadline, self.poll))

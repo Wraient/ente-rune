@@ -337,6 +337,10 @@ line in the same PR that fixes it: the list only grows from real escapes.
     *(#79 bench cross-model review)*
 89. **Every observer has an external deadline.** Bound every observer process, including endpoint probes; test a source that never reaches EOF and a process that ignores TERM. Reject reader failures rather than substituting a zero delta. *(#90 follow-up)*
 
-90. **Broker cancellation is preemption, not failure.** Resize-cancelled current/prefetch work must resume without Retry UI. Full-plan complete output must settle at source coverage. Drop a GPU completion callback without invoking it: retain its charge until confirmed device teardown, and ensure a late old acknowledgement cannot refund a newer lease. Pin pure-release capacity wakes. *(viewer slice 3a review)*
+90. **Docs diff is owned by this PR.** `git diff origin/main -- docs/` shows only edits this PR
+    owns; no section of `decisions.md` or `ledger.md` is deleted or reverted by a stale copy.
+    *(#88 stale decisions overwrite)*
 
-91. **A publisher must not wake itself forever.** A provisional upload and its own retirement/mount epochs cannot restart the same image without an earlier external change. Preserve external wakes. After shrinking, old preview bytes must not lend their envelope to new Fit allocations. Reconcile queued physical completion before returning retirement effects, and validate resize identities after polling without losing prior effects. *(viewer broker local review)*
+91. **Broker cancellation is preemption, not failure.** Resize-cancelled current/prefetch work must resume without Retry UI. Full-plan complete output must settle at source coverage. Drop a GPU completion callback without invoking it: retain its charge until confirmed device teardown, and ensure a late old acknowledgement cannot refund a newer lease. Pin pure-release capacity wakes. *(viewer slice 3a review)*
+
+92. **A publisher must not wake itself forever.** A provisional upload and its own retirement/mount epochs cannot restart the same image without an earlier external change. Preserve external wakes. After shrinking, old preview bytes must not lend their envelope to new Fit allocations. Reconcile queued physical completion before returning retirement effects, and validate resize identities after polling without losing prior effects. *(viewer broker local review)*

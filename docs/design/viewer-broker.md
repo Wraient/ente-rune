@@ -8,8 +8,7 @@ JPEG fixture uses the existing zune path; its upload/retirement acknowledgements
 The dependency graph is `broker + ownership -> runner publisher -> compositor adapter -> view
 and desktop wiring`. Land 3a (this boundary), 3b (the compositor's tile upload/draw/refusal and GPU
 fixtures), then 3c (view/desktop integration and named real fixture journeys), each from main
-and below 1,000 counted lines. #56 owns the current view, reconciliation and desktop viewer
-files; 3a does not edit them. Encryption/spool, streaming large codecs and directional prefetch
+and below 1,000 counted lines. #56 supplied the view, reconciliation and desktop viewer files and is now merged; 3a keeps the publisher boundary separate and does not edit them. Encryption/spool, streaming large codecs and directional prefetch
 remain their separately numbered slices in [viewer.md](viewer.md).
 
 ## Broker contract

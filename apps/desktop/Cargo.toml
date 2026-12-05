@@ -21,14 +21,18 @@ tooling = ["rune/tooling"]
 
 [dependencies]
 ente-feature-auth = { path = "../../features/ente-feature-auth" }
+ente-feature-viewer = { path = "../../features/ente-feature-viewer" }
 ente-feature-gallery = { path = "../../features/ente-feature-gallery" }
+ente-media.workspace = true
 ente-sync.workspace = true
 ente-ui.workspace = true
 jiff.workspace = true
 log.workspace = true
 rune.workspace = true
+tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
+ente-accounts.workspace = true
 ente-core.workspace = true
 keyring.workspace = true
 serde_json.workspace = true

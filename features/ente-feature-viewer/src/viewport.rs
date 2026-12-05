@@ -48,6 +48,7 @@ pub enum ZoomState {
 #[derive(Clone, Copy)]
 pub(crate) enum ControlsCommand {
     Toggle,
+    Tap,
     ToggleFullscreen,
     PointerMoved,
     Wake,
@@ -141,8 +142,19 @@ pub fn clamp_pan(img_w: u32, img_h: u32, scale: f32, pan_w: f32, pan_h: f32, pan
 pub(crate) fn step_controls(controls: &mut ControlsState, now: f64, cmd: ControlsCommand) -> ControlsOutcome {
     let mut fullscreen_changed_to = None;
     let next = match (*controls, cmd) {
-        (ControlsState::WindowedVisible, ControlsCommand::Toggle) => ControlsState::WindowedHidden,
-        (ControlsState::WindowedHidden, ControlsCommand::Toggle) => ControlsState::WindowedVisible,
+        (ControlsState::WindowedVisible, ControlsCommand::Toggle | ControlsCommand::Tap) => {
+            ControlsState::WindowedHidden
+        }
+        (ControlsState::WindowedHidden, ControlsCommand::Toggle | ControlsCommand::Tap) => {
+            ControlsState::WindowedVisible
+        }
+        // Official 82415ed photoswipe-core.ts:151,618-690: taps never set the H lock.
+        (ControlsState::FullscreenVisible { .. }, ControlsCommand::Tap) => ControlsState::FullscreenAutoHidden,
+        (ControlsState::FullscreenAutoHidden | ControlsState::FullscreenLockedHidden, ControlsCommand::Tap) => {
+            ControlsState::FullscreenVisible {
+                hide_at: now + FULLSCREEN_AUTO_HIDE_SECS,
+            }
+        }
         (ControlsState::FullscreenVisible { .. }, ControlsCommand::Toggle) => ControlsState::FullscreenLockedHidden,
         (ControlsState::FullscreenAutoHidden | ControlsState::FullscreenLockedHidden, ControlsCommand::Toggle) => {
             ControlsState::FullscreenVisible {

@@ -73,6 +73,84 @@ failure is recoverable, never a content diagnosis; crypto-inclusive latency rema
   and does not change legacy logout.
 
 
+## Login wiring slice B1 (S3, part of #28)
+
+- **Interactive login is wired end to end.** `features/ente-feature-auth/src/effects.rs`
+  moves each consumed secret out of its zeroizing buffer into the engine `AuthCommand` at
+  queue time; the app drains `request.rs` on each poll and sends a tagged `Command::Auth`
+  with the worker generation and an absolute 45 s deadline. `link.rs` maps tagged
+  `AuthResult`/`AuthChanged`/`SessionStorage`/`Error` answers back onto the machine,
+  rebuilding a `Challenge`'s email/purpose from the waiting form. The 3 s resend cooldown
+  is one one-shot shell wake correlated by its arming attempt.
+- **A refused request is a terminal answer.** A full command queue or a stale/busy
+  admission settles the attempt as `EngineError` (`Transient`/`SessionExpired`), never by
+  leaving `Busy` or resend `Sending` pending. Typed backend failures keep their class;
+  `TotpRateLimited` is restart-only, and dead-worker/panic failures stay `Other` →
+  retryable `Transient`.
+- **Session-save failures are `SaveFailed`.** `Fence::commit` reports a failed save after
+  valid credentials as `AuthFailureKind::SaveFailed`, which the feature maps to its
+  non-retryable `SaveFailed` copy. Users are not invited to retry a password the server
+  already accepted; the tagged outcome settles the attempt only.
+- **The auth outbox is transition-bounded, not backlog-bounded.** A CodeRabbit minor asked
+  for an entry/byte cap on `LoginView::requests`. It is a one-transition outbox: `step`
+  emits at most one `Send*` per event, the primary chain adds at most `Retry` + one submit,
+  and the shell drains it in a loop on every poll and after every answer. A hard cap would
+  have to drop a command whose attempt is owed a terminal answer, which is the stuck-Busy
+  bug this slice fixes. The bound is structural: only `run_effects` can enqueue, and it
+  drains in the same poll; a refused-enqueue path would need a second terminal-answer
+  channel for an attempt that is already owed one. `queue_request` carries a debug assertion
+  and `a_primary_chain_never_emits_more_than_one_submit` pins the transition bound; no cap
+  added. Release builds rely on the structural invariant, not a runtime `assert!`.
+- **Fixture-mode submits also settle.** Scene/headless apps have no engine, so a submit in
+  that mode receives one terminal `Transient` refusal; the affected screen tests assert
+  `Failed` instead of a forever-`Busy`.
+- **Secrets move at queue time.** The view owns the buffers; `run_effects` moves a password
+  out of the secure `TextEdit` or a code out of `Secret` into the zeroizing `AuthCommand`,
+  then `ClearSecrets` wipes the empty buffer. No secret enters `AuthEvent`, `AuthState`,
+  `AuthEffect` or Debug output.
+- **Passkey targets stay in `PasskeyUrl` end to end.** A CodeRabbit major on the wiring
+  review showed that converting the engine's `PasskeyUrl` to `String` put a live challenge
+  URL into `SecondFactorMethods`/`SecondFactorOptions`/`AuthEffect::OpenBrowser`, whose
+  derived Debug printed it and whose `String` did not zeroize. The feature carries
+  `ente_sync::auth::PasskeyUrl` in those types, and that wrapper implements a redacting
+  Debug over its zeroizing buffer.
+- **Backend error text never leaves the backend.** `AuthOutcome::Failed` carries only the
+  fixed `AuthFailureKind`; `auth_backend::Failure` keeps no raw `to_string()` (reqwest
+  errors include the request URL/email, serde errors echo input). Logs use the kind only.
+- **A second factor settles unsupported.** A `SecondFactor` challenge maps to the tagged
+  `TwoFactorUnsupported` error, which `restores_form()` returns to the password/code form
+  with the user-facing copy; no `OpenBrowser` is emitted because no 2FA screen exists yet.
+  Pinned by the transition and screen tests.
+- **Forgot password is reachable but unsupported.** The password screen emits
+  `RecoverAccount`; `effects.rs` queues `AuthRequest::Unsupported { attempt }`, and the
+  shell answers the attempt with the terminal `Unsupported` error. The `Busy` transition
+  keeps the originating form, so the user lands back on the password screen (email kept,
+  password cleared) with the fixed message, not an empty email screen. Recovery itself is
+  a tracked ledger gap, not claimed.
+- **The wiring mock's sync 404 is not a parity claim.** End-to-end tests serve only the
+  accounts routes; the first sync fails visibly. Sync itself is covered by its own
+  fixtures, and the orchestrator's real-account smoke run is the live check.
+- **A boot fence failure is slice B2.** Startup resume maps a pending `Logout` fence that
+  still cannot clean up to `AuthChanged(SignOutFailed)`. This slice keeps the later-PR
+  placeholder because logout is unwired; B2 (after B1 merges) renders the dedicated
+  failure screen, wires `SendLogout` so **Try again** retries the legacy untagged
+  `Command::Logout`, and adds the non-cancelable progress screen plus the boot-fence e2e.
+  Deferred for the hard 1,000-line PR budget, not for design reasons.
+- **Tagged logout and tombstone-side reporting remain #28.** Slice B1 sends no logout
+  command: `SendLogout` is an explicit no-op until B2 wires the legacy untagged
+  `Command::Logout`. The shell sign-out trigger and confirmation dialog remain issue #11.
+
+## Slice B is split by capability for the hard size gate (2026-12-05)
+
+The full interactive-login+logout checkpoint measures 1,364 counted non-test lines against
+the 1,000 budget (`BASE=d9bb3a9 scripts/guardrails.sh`). It splits cleanly on the user
+capability: B1 (this PR) wires email → code → password → signed in, the resend timer, typed
+failures, the effect outbox and the `BootFailed` restart. B2 (follow-up, branch
+`wip/slice-b-full` locally) adds logout: `SendLogout`/`Command::Logout`, the boot fence's
+real `SignOutFailed` screen and retry, the non-cancelable progress screen, passkey/recovery
+command queueing and their scenes/parity rows. B2 is not stacked on B1; it starts from the
+B1 merge base after this PR lands. No `size-exception` label is used.
+
 ## Loop v2: bounded review rounds, hard PR size gate, WIP limit (2026-12-05)
 
 Owner-approved review-loop changes:
@@ -758,7 +836,6 @@ after 48.3 ms and 65,537 ids (enumeration stops at the cap, probes skipped, call
 `Overflowed`). Same ignored `issue16_benchmark` fixture, one run each, not an I/O or UI
 latency benchmark. The remaining 48 ms is dominated by enumerating 65,537 rows and the
 transaction itself, still on the engine runtime and still bounded by the notification cap.
-
 - Benchmark scope-stop failure remains terminal (#53 local review, 2026-12-04).
   Do not retry probes, samples or manager stop requests automatically: the
   comparison brief requires fail-closed operation with no retries.
@@ -767,6 +844,61 @@ transaction itself, still on the engine runtime and still bounded by the notific
   fixture proves rejection and helper retirement, not descendant containment.
   An unacknowledged stop requires operator investigation of the logged unit;
   neither a failed row nor helper termination proves the scope is gone.
+
+## Viewer zoom remains owned by the viewer machine (S4 PR-3a)
+
+Pinned Rune `45e2375` supplies `ImageZoom`/`ZoomPan` widgets, but they own and mutate
+independent zoom state (`crates/rune-kit/src/image_zoom/mod.rs:135-141`,
+`crates/rune-kit/src/zoom_pan/canvas.rs:148-160`). Binding them would bypass
+`ViewerState::step` and its padding, zoom limits and navigation reset. The viewer
+therefore uses Rune's existing `El::on_drag`, `on_wheel`, `on_magnify`, press and
+key primitives, emitting viewer events. Rune still owns pointer capture, click
+slop, cancellation and focus. A small explicit pointer machine only translates
+cumulative gesture positions into incremental pan events; it never owns zoom.
+
+## Viewer PR-3a leftovers answered without code change (CodeRabbit round 2)
+
+Round 2 (after the I/? and touch-cancel fixes) returned four minors, gate
+`major` passed with 0 blocking. Each is answered here with evidence so the next
+push does not get the same finding again.
+
+- **Tab does not reveal hidden controls (rebutted).** Tab is outside the S4 key
+  subset (`docs/design/viewer.md` "Keys": Esc, arrows, WASD/Up/Down, Z, H, I,
+  F, ? — no Tab), and H is the documented keyboard reveal path. Which element
+  takes Tab focus when the chrome is absent is focus-traversal parity that
+  belongs to PR-3b's overlay-focus work, not this slice. No change made.
+- **A tap reveal clears the fullscreen H lock (deliberate difference).**
+  Correction to the earlier rebuttal: the official tap path only toggles the
+  `pswp--ui-visible` class (PhotoSwipe `tap-handler.js:110-117`) and keeps the
+  `areFullscreenUIControlsHiddenByShortcut` H lock; only H
+  (`photoswipe-core.ts:1647-1658`, `:1784`) touches the flag and the auto-hide
+  timer. Ours deliberately differs: `TapBackground` toggles visibility *and*
+  (re)arms the standard three-second auto-hide (`docs/design/viewer.md`), so a
+  tap always reaches the same transient-visible state instead of a second,
+  sticky visible-but-locked state. Rationale: one tap semantic for all
+  modalities (touch users get a transient reveal they can re-trigger; no
+  hidden sixth control state), at the cost that an H-locked session resumes
+  auto-hiding after any tap. Recorded in the ledger; revisit if upstream
+  evidence shows taps must preserve the lock.
+- **Both taps of a double-tap toggle controls (deferred).** The end state is
+  correct — controls end visible and the image ends zoomed — pinned by
+  `touch_double_tap_zooms_and_cancelled_drag_never_clicks` plus the new
+  `mouse_double_click_toggles_twice_without_a_third_retoggle`. Suppressing the
+  intermediate toggle would need a tap-delay timer (a new async gesture path
+  holding the first tap past the double-tap window): follow-up scope, not PR-3a.
+- **A stationary touch tap leaves auto-hidden fullscreen controls hidden
+  (CONFIRMED, deferred).** Headless probe (touch Started/Ended on
+  `viewer-auto-hidden`): ends `FullscreenAutoHidden` instead of revealing —
+  Rune's touch-down synthetic move dispatches `PointerMoved` (reveal), then
+  the release tap toggles back to hidden. The machine is correct (`Tap` on
+  `AutoHidden` → `Visible`, pinned by
+  `background_tap_never_creates_the_fullscreen_visibility_lock`); the
+  composition breaks because the view cannot tell a touch-down move from a
+  mouse hover — `Tx::touch_tap` is press-scoped, `PointerEvent` carries only
+  `pressing`, touch sets no button state — so filtering the down-move needs
+  Rune touch modality on move events or implicit view-side touch tracking
+  (forbidden by the explicit-state-machine rule). Needs Rune support; listed
+  in the PR body.
 
 ## Comparison idle interval ends at the launch deadline (#53)
 
@@ -778,6 +910,56 @@ we reject baselines later than deadline minus one second and idle intervals belo
 one second, and report CPU duration and observation completion separately.
 The near-deadline and distinct-observation fixtures pin rejection/reporting.
 No sample retries are added, and runtime results remain unmeasured.
+
+## Viewer review deferral: thumbnail restore on window entry (S4 PR-3a round 3)
+
+A local CodeRabbit review noted that `trim_thumbs_to_window` discards an
+out-of-window slide's thumbnail at open, and navigation to that slide before
+its full image is ready shows no placeholder until a timeline sync resupplies
+thumbs. Restoring it on entry would need a gallery/engine fetch-by-id effect —
+a new async path owned by PR-2's gallery wiring, not this slice (the design
+deliberately keeps thumbnails flowing in through timeline updates, which is
+also what trims them back into the window). Deferred to the gallery wiring
+follow-up; the placeholder path itself stays covered by the grid-thumb scenes.
+
+## Viewer fullscreen is wired to the window (S4 PR-3a merge round)
+
+CodeRabbit Major r4810264487: the toolbar Fullscreen button and the F key
+showed fullscreen chrome while the window stayed windowed. The first fix
+gated the control on a false premise ("no window-fullscreen request at this
+rev") — Rune rev `45e2375` does expose one: `Tx::set_full_screen` /
+`Tx::toggle_full_screen` (`crates/rune/src/el/tx/window.rs`), OS-confirmed
+via `Cx::is_full_screen` (`runtime/cx.rs:456`; `Runtime::set_full_screen`
+for headless). The gate is reverted; the control is wired instead:
+`ViewerView::input` forwards the machine's `SetFullscreen` to the window,
+and a `WindowFullscreenSync` machine (`Unseen`/`Assumed`/`Synced`, total
+`step_sync`, no wildcards) folds every OS report into polled reconciliation
+at the head of `input`/layout. Opus's review asked for an explicit machine
+rather than the two-`Cell` encoding; the `Requested` example variant was
+deliberately omitted — a denied request has no verdict signal at this rev,
+so suppressing the follow-up while "in flight" would leave refused chrome
+stale indefinitely, and the level-triggered poll converges both confirmation
+and refusal (same-turn flicker is bounded by the frame rate and self-corrects).
+`Assumed` holds fixture chrome without a window: unconfirmed reports never
+dislodge it, so interactive fixture tests stay stable. `app_poll`/desktop
+`view` cannot host the converge point (no `Cx`/no `&mut`+`tx` there), so
+`input`/layout own it; the idle test still passes (no transitions, no
+Rebuild churn). `key` reconciles before reading the chrome, so Esc after an
+unconfirmed request (or a lapsed OS exit) closes instead of re-requesting
+fullscreen. Esc in fullscreen exits first per
+`FileViewer.tsx:1219-1225` (second Esc closes). Pinned by
+`step_sync` unit tests (every state × event pair),
+`zoom_button_visible`/`dims_over_limit` unit tests (M11),
+`fullscreen_request` unit tests, plus desktop
+`fullscreen_button_and_key_request_the_window`,
+`os_confirmed_fullscreen_updates_the_chrome`,
+`os_initiated_exit_is_reflected`, `opening_into_fullscreen_converges`,
+`refused_fullscreen_request_reverts`, `escape_exits_fullscreen_before_closing`
+and `escape_after_unconfirmed_fullscreen_closes`.
+The one-line `tx.set_full_screen`
+forward is headless-unobservable (headless drops window requests by design)
+and stands review-verified against Rune's documented example. Toolbar
+baselines regenerated for the restored button.
 
 ## 2026-12-05 — A dropped upload cannot certify a retained preview (#87)
 

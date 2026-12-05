@@ -21,6 +21,8 @@ for theme in dark light; do
   snap "auth-shell-$theme" --scene auth-shell --theme "$theme"
   snap "auth-shell-narrow-$theme" --scene auth-shell --size 800x700 --theme "$theme"
   snap "auth-boot-failed-$theme" --scene auth-boot-failed --theme "$theme"
+  snap "auth-unsupported-$theme" --scene auth-unsupported --theme "$theme"
+  snap "auth-two-factor-unsupported-$theme" --scene auth-two-factor-unsupported --theme "$theme"
   snap "auth-email-$theme" --scene auth-email --theme "$theme"
   snap "auth-email-busy-$theme" --scene auth-email-busy --theme "$theme"
   snap "auth-email-error-$theme" --scene auth-email-error --theme "$theme"
@@ -40,6 +42,10 @@ for theme in dark light; do
   snap "auth-password-busy-$theme" --scene auth-password-busy --theme "$theme"
   snap "auth-password-error-$theme" --scene auth-password-error --theme "$theme"
   snap "auth-password-empty-$theme" --scene auth-password-empty --theme "$theme"
+  for scene in loading progress progress-unknown decoding ready-fit ready-zoomed controls-hidden fullscreen auto-hidden failed-retry failed-permanent unsupported; do
+    snap "viewer-$scene-$theme" --scene "viewer-$scene" --theme "$theme"
+  done
+  snap "viewer-narrow-$theme" --scene viewer-narrow --size 390x710 --theme "$theme"
 done
 snap gallery-1920x1080 --scene gallery --size 1920x1080
 snap gallery-600x710 --scene gallery --size 600x710

@@ -254,18 +254,15 @@ pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthSt
         Engine::Password { .. } => {
             return failed_transient(from);
         }
-        Engine::SecondFactor(opts) => {
-            if let Some(url) = opts.factors.passkey_url()
-                && matches!(opts.factors, crate::machine::SecondFactorMethods::PasskeyOnly { .. })
-            {
-                fx.push(AuthEffect::OpenBrowser { url: url.into() });
-                AuthState::PasskeyWaiting {
-                    prior: opts.clone(),
-                    phase: crate::machine::PasskeyPhase::Waiting,
-                }
-            } else {
-                fx.push(AuthEffect::Focus(Field::Code));
-                AuthState::SecondFactor(opts.clone())
+        Engine::SecondFactor(_) => {
+            // Arrival disarms an email-code cooldown; drop it from the restored snapshot too.
+            let mut return_to = from.clone();
+            if let FormSnapshot::EmailCode { resend, .. } = &mut return_to {
+                *resend = IdleResend::Ready;
+            }
+            AuthState::Failed {
+                error: AuthError::new(AuthErrorKind::TwoFactorUnsupported),
+                return_to: Box::new(return_to),
             }
         }
         // Official web/packages/accounts/pages/recover.tsx:37-59 also admits direct recovery via OTT verification.
@@ -372,6 +369,6 @@ fn failed_transient(from: &FormSnapshot) -> (AuthState, Vec<AuthEffect>) {
     )
 }
 
-pub(super) fn passkey_browser_url(prior: &SecondFactorOptions) -> Option<String> {
-    prior.factors.passkey_url().map(str::to_string)
+pub(super) fn passkey_browser_url(prior: &SecondFactorOptions) -> Option<ente_sync::auth::PasskeyUrl> {
+    prior.factors.passkey_target().cloned()
 }
