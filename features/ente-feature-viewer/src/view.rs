@@ -59,11 +59,18 @@ impl ViewerView {
 
     pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let input = key_input(ev);
-        let ViewerState::Open(_) = &self.state else {
+        let ViewerState::Open(open) = &self.state else {
             return false;
         };
         // PR-3b renders the Info/Shortcuts panels; until then keep them inactive so
         // I/? can never open an invisible overlay that swallows the other keys.
+        // Declined keys return before any reconcile: the machine is untouched,
+        // so there is no Rebuild to drop (a declined key after an OS
+        // transition converges on the next accepted input or layout instead).
+        let action = match crate::map_key(open.overlay, input) {
+            None | Some(KeyAction::OpenInfo | KeyAction::OpenShortcuts) => return false,
+            Some(action) => action,
+        };
         // Reconcile with the window BEFORE reading the chrome: Esc must see
         // the reconciled state, or it re-requests fullscreen while its own
         // earlier request is still unconfirmed (and an OS-initiated exit that
@@ -71,10 +78,6 @@ impl ViewerView {
         let pre = self.poll_window_transition(tx);
         let ViewerState::Open(open) = &self.state else {
             return false;
-        };
-        let action = match crate::map_key(open.overlay, input) {
-            None | Some(KeyAction::OpenInfo | KeyAction::OpenShortcuts) => return false,
-            Some(action) => action,
         };
         // Official 82415ed web/packages/gallery/components/viewer/FileViewer.tsx:1219-1225:
         // Chromium consumes the first Esc to exit HTML fullscreen while the

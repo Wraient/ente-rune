@@ -722,6 +722,24 @@ fn escape_after_unconfirmed_fullscreen_closes() {
 }
 
 #[test]
+fn declined_key_leaves_unreconciled_state_alone() {
+    // I/? and unmapped keys return before any reconcile, so an OS transition
+    // they cannot act on neither flips the chrome nor drops a Rebuild: the
+    // machine stays exactly as the last accepted input left it, and the next
+    // accepted input converges it.
+    let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
+    rt.set_full_screen(true);
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::Text("i".into())));
+    rt.frame(0.0);
+    assert_eq!(controls(&rt), ControlsState::WindowedVisible);
+    rt.key(KeyEvent::from(Key::Up));
+    rt.frame(0.0);
+    assert!(controls(&rt).is_fullscreen());
+    focus(&rt);
+}
+
+#[test]
 fn off_centre_click_pans_about_the_focal_point() {
     // view.rs click(): focal = click - viewport centre; TogglePreset pans by
     // focal * (1 - ratio). viewer-ready-fit is a 1600x1000 image fitted at
