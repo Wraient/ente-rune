@@ -834,3 +834,21 @@ a new async path owned by PR-2's gallery wiring, not this slice (the design
 deliberately keeps thumbnails flowing in through timeline updates, which is
 also what trims them back into the window). Deferred to the gallery wiring
 follow-up; the placeholder path itself stays covered by the grid-thumb scenes.
+
+## Viewer fullscreen control gated until the host path exists (S4 PR-3a merge round)
+
+CodeRabbit Major r4810264487: the toolbar Fullscreen button and the F key
+showed fullscreen chrome while the window stayed windowed. `ViewerView::input`
+drops every non-`Rebuild` effect by scene design, so the machine's
+`SetFullscreen` never reaches a window — and no window-fullscreen request
+exists at Rune rev `45e2375` (`AppHandle` offers show/hide/minimize/close but
+no fullscreen; `Tx` likewise), so a host path cannot be added in this repo
+without a Rune framework change first (repo rule: framework fixes land in
+Rune). The control is therefore ungated-exposure in reverse: the toolbar
+button is removed and F is held inactive in `key` (same pattern as I/?
+until PR-3b), until PR-2 wires the host path. The machine keeps the
+`ToggleFullscreen`→`SetFullscreen` transition (pinned by controls_tests), the
+fixture `viewer-fullscreen` scene still renders the chrome, and
+`fullscreen_stays_unexposed_until_the_host_path_lands` pins the gate
+(button absent in windowed and fullscreen scenes; F leaves controls
+windowed). Toolbar baselines were regenerated for the removed button.

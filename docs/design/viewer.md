@@ -287,6 +287,11 @@ Reduced-cap failures share the retryable presentation. Tests retain separate
 machine/input probes where the behaviours differ.
 I/? keep their machine mappings but the view holds them inactive until PR-3b
 renders the panels, so they can never open an invisible overlay that swallows keys.
+F and the toolbar Fullscreen button stay unexposed until PR-2 wires a host path
+for `SetFullscreen` (Rune exposes no window-fullscreen request at this rev):
+toggling would show fullscreen chrome while the window stays windowed. The
+machine keeps the `ToggleFullscreen`→`SetFullscreen` transition, and the
+fixture `viewer-fullscreen` scene still renders the chrome.
 
 Ready pixels fit the texture limit by contract; oversize is the decode lane's
 job (display-resolution decode for Fit, higher-res/region decode for zoom —
@@ -619,6 +624,7 @@ retirement. They are lint-compatible explicit panics with slice reasons, not run
 
 Keep keyboard parity already specified by official `FileViewer.tsx:1968-2047` and
 `photoswipe-core.ts:1688-1810`: Esc, arrows/Alt+arrows, WASD 80 pt, Z, H, I, F, ?;
+F stays gated until the PR-2 `SetFullscreen` host path lands;
 video/mutation keys remain tracked work. Add a separate single-tap controls transition (H locks
 hidden and image click zooms). Preserve independent Info/Shortcuts gates, five fullscreen/control
 states and attempt-tagged retry/control timers. Zero-area resize retains geometry without decode.

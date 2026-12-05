@@ -140,7 +140,6 @@ fn controls_activate_by_mouse_enter_and_touch_and_return_focus() {
             ("viewer-next", "viewer-ready-fit"),
             ("viewer-prev", "viewer-ready-fit"),
             ("viewer-zoom", "viewer-ready-fit"),
-            ("viewer-fullscreen", "viewer-ready-fit"),
             ("viewer-retry", "viewer-failed-retry"),
             ("viewer-close", "viewer-ready-fit"),
         ] {
@@ -157,7 +156,6 @@ fn controls_activate_by_mouse_enter_and_touch_and_return_focus() {
                 "viewer-next" => assert_eq!(open.current_item().id, 2),
                 "viewer-prev" => assert_eq!(open.current_item().id, 3),
                 "viewer-zoom" => assert!(matches!(open_zoom(&rt), ZoomState::Zoomed { .. })),
-                "viewer-fullscreen" => assert!(controls(&rt).is_fullscreen()),
                 "viewer-retry" => assert!(matches!(
                     open.current_slot().map(|s| &s.state),
                     Some(SlotState::Fetching { .. })
@@ -568,6 +566,27 @@ fn settled_viewer_requests_no_frames_or_periodic_wakes() {
             assert_eq!(rt.wake_deadline(), None, "{scene} armed a runtime wake");
         }
     }
+}
+
+#[test]
+fn fullscreen_stays_unexposed_until_the_host_path_lands() {
+    // Major r4810264487: the toolbar button and F key showed fullscreen chrome
+    // while the window stayed windowed — Rune exposes no window-fullscreen
+    // request at this rev, so `SetFullscreen` has no host path yet (PR-2). The
+    // control is gated: no button renders, and F is inert. The machine keeps
+    // the transition (controls_tests pins ToggleFullscreen→SetFullscreen) and
+    // the fixture `viewer-fullscreen` scene still renders the chrome.
+    for scene in ["viewer-ready-fit", "viewer-fullscreen"] {
+        let rt = scene_rt(scene, true, space::WINDOW);
+        assert!(rt.find("viewer-fullscreen").is_none(), "{scene}");
+    }
+    let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
+    rt.key(KeyEvent::from(Key::Text("f".into())));
+    rt.frame(0.0);
+    assert_eq!(controls(&rt), ControlsState::WindowedVisible);
+    assert!(!open(&rt).controls().is_fullscreen());
+    // Fully inert: no input runs, so focus is untouched (stays unset).
+    assert_eq!(rt.presented_focus_key(), None);
 }
 
 #[test]

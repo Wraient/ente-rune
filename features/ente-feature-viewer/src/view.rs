@@ -59,13 +59,12 @@ impl ViewerView {
         };
         // PR-3b renders the Info/Shortcuts panels; until then keep them inactive so
         // I/? can never open an invisible overlay that swallows the other keys.
-        // No zoom/pan gate here: the resample protocol (issue #57) guarantees
-        // Ready pixels fit the texture limit, so an over-limit Ready slide no
-        // longer exists to guard; the paint path still falls back to the
-        // thumbnail placeholder if the per-GPU limit ever drops below an
-        // admitted image.
+        // F stays inactive until PR-2 wires a host path for SetFullscreen
+        // (no window-fullscreen request exists at this Rune rev): toggling
+        // would show fullscreen chrome while the window stays windowed.
         match crate::map_key(open.overlay, input) {
             None | Some(KeyAction::OpenInfo | KeyAction::OpenShortcuts) => return false,
+            Some(KeyAction::ToggleFullscreen) => return false,
             Some(_) => (),
         }
         self.input(ViewerEvent::KeyPressed(input), tx);
@@ -353,31 +352,20 @@ pub fn view<S: 'static>(
             ));
         }
         bar = bar.child(el().grow(1.0));
-        bar = bar
-            .child(button(
-                "viewer-fullscreen",
-                if open.controls.is_fullscreen() {
-                    "Exit fullscreen"
-                } else {
-                    "Fullscreen"
-                },
-                Some(if open.controls.is_fullscreen() {
-                    &FULLSCREEN_EXIT
-                } else {
-                    &FULLSCREEN
-                }),
-                || ViewerEvent::ToggleFullscreen,
-                lens.clone(),
-                &p,
-            ))
-            .child(button(
-                "viewer-close",
-                "Close",
-                Some(&CLOSE),
-                || ViewerEvent::Close,
-                lens.clone(),
-                &p,
-            ));
+        // No Fullscreen button until PR-2 wires a host path for
+        // `ViewerEffect::SetFullscreen`: Rune exposes no window-fullscreen
+        // request at this rev, so toggling would show fullscreen chrome while
+        // the window stays windowed. The machine keeps the transition (the
+        // fixture `viewer-fullscreen` scene still renders the chrome); only
+        // the input exposure is gated. F is gated the same way in `key`.
+        bar = bar.child(button(
+            "viewer-close",
+            "Close",
+            Some(&CLOSE),
+            || ViewerEvent::Close,
+            lens.clone(),
+            &p,
+        ));
         root = root.child(bar);
         if open.items.len() > 1 {
             if open.items.len() >= 3 || open.index > 0 {
@@ -557,14 +545,7 @@ static NEXT: Icon = glyph(
     "viewer-next",
     r#"<path d="M9 6C9 6 15 10.4189 15 12C15 13.5812 9 18 9 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 );
-static FULLSCREEN: Icon = glyph(
-    "viewer-fullscreen",
-    r#"<path d="M7 14H5v5h5v-2H7zm-2-4h2V7h3V5H5zm12 7h-3v2h5v-5h-2zM14 5v2h3v3h2V5z" fill="currentColor"/>"#,
-);
-static FULLSCREEN_EXIT: Icon = glyph(
-    "viewer-fullscreen-exit",
-    r#"<path d="M5 16h3v3h2v-5H5zm3-8H5v2h5V5H8zm6 11h2v-3h3v-2h-5zm2-11V5h-2v5h5V8z" fill="currentColor"/>"#,
-);
+// Fullscreen icons return with the button in PR-2.
 
 #[cfg(test)]
 mod tests {
