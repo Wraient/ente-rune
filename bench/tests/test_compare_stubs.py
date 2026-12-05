@@ -112,10 +112,10 @@ check_app_env
 
     def measure(self, mode):
         with tempfile.TemporaryDirectory(prefix="literal-${USER}-") as directory:
-            funcs = ''.join(function(n) for n in ('check_uint', 'check_app_env', 'check_listeners', 'validate_window_end', 'measure'))
+            funcs = ''.join(function(n) for n in ('check_uint', 'check_app_env', 'check_listeners', 'validate_window_end', 'frame_count', 'measure_steady', 'measure'))
             script = 'REPO="$1"; WORK="$2"; MODE="$3"\n' + funcs + r'''
 RUNS_TSV="$WORK/rows"; : > "$RUNS_TSV"
-IDLE_S=60; KEEP=0; PATH="$WORK/bin:/usr/bin:/bin"; LANG=C
+IDLE_S=60; WARMUP_S=60; STEADY_S=60; FIXTURE_ONLY=; KEEP=0; PATH="$WORK/bin:/usr/bin:/bin"; LANG=C
 ORIG_DBUS=fixture; ORIG_XDGR=/fixture/runtime
 mkdir "$WORK/bin"
 cat > "$WORK/bin/systemd-run" <<'LAUNCH'
@@ -191,7 +191,14 @@ cgroup_procs() { read -r -t 2 _ <> "$WORK/app-checkpoint" || return 1; printf '9
 read_app_env() {
     cat "$HOME/env"
 }
-cpu_usage_usec() { if [ -f "$WORK/cpu-read" ]; then echo 1040000; else touch "$WORK/cpu-read"; echo 1000000; fi; }
+cpu_usage_usec() {
+    local n=0; [ ! -f "$WORK/cpu-read" ] || n=$(cat "$WORK/cpu-read")
+    echo $((n+1)) > "$WORK/cpu-read"
+    case "$n" in
+        0) echo 1000000;; 1) if [ "$MODE" = post-counter-decreases ]; then echo 999999; else echo 1040000; fi;; 2) echo 2000000;;
+        *) case "$MODE" in steady-counter-bad) echo bad;; steady-counter-decreases) echo 1999000;; *) echo 2002000;; esac;;
+    esac
+}
 date() { echo wall-clock-must-not-be-used >&2; return 1; }
 monotonic_ns() {
     if [ -f "$WORK/shot-delay" ]; then echo 164000000000; return; fi
@@ -199,6 +206,10 @@ monotonic_ns() {
     [ ! -f "$WORK/clock" ] || n=$(cat "$WORK/clock")
     echo $((n+1)) > "$WORK/clock"
     case "$n" in
+        4) echo 160500000000;;
+        5) if [ "$MODE" = warmup-late ]; then echo 167000000000; else echo 165000000000; fi;;
+        6) echo 165250000000;;
+        7) if [ "$MODE" = steady-short ]; then echo 224000000000; elif [ "$MODE" = steady-long ]; then echo 227000000000; else echo 225000000000; fi;;
         3) if [ "$MODE" = late-probes ]; then echo 164000000000; elif [ "$MODE" = late-baseline ]; then echo 160300000000; elif [ "$MODE" = distinct-observation ]; then echo 160500000000; else echo 160000000000; fi;;
         0) [ -f "$WORK/probe-ready-$label-$run" ] || return 1; echo 100000000000;;
         1) if [ "$MODE" = late-baseline ]; then echo 160100000000; elif [ "$MODE" = near-deadline ]; then echo 159500000000; else echo 105000000000; fi;;
@@ -213,10 +224,18 @@ python3() {
                 echo ready > "$WORK/probe-checkpoint"
                 if [ "$MODE" = late-map ]; then echo '161000000000 42 fixture'; else echo '100100000000 42 fixture'; fi
             else
+                if [ -f "$WORK/window-read" ] && [ "$MODE" = steady-window-lost ]; then echo '43 helper'; return; fi
+                touch "$WORK/window-read"
                 case "$MODE" in no-windows) :;; replaced-window) echo '43 helper';; *) echo '42 fixture';; esac
             fi;;
         */process_guard.py)
+            if [ -f "$WORK/alive-read" ] && [ "$MODE" = steady-main-lost ]; then return 1; fi
+            touch "$WORK/alive-read"
             [ "$MODE" != main-died-at-20 ];;
+        */frame_count.py)
+            [ "$MODE" != frame-read-fails ] || return 2
+            if [ -f "$WORK/frame-read" ] && [ "$MODE" = frame-decreases ]; then echo 6; else echo 7; fi
+            touch "$WORK/frame-read";;
         */proctree.py) echo 'TOTAL 1024 512 2';;
         */profile_guard.py)
             [[ "$*" == *"$REAL_XDG_STATE_HOME"* && "$*" == *"$REAL_XDG_CACHE_HOME"* ]] || return 1
@@ -239,19 +258,71 @@ cat "$RUNS_TSV"
             return shell(script, str(BENCH.parent), directory, mode)
 
     def test_measure_end_validity_and_timing(self):
-        for mode in ('ok', 'main-died-at-20', 'late-map', 'late-elapsed', 'no-windows', 'replaced-window', 'resources-low', 'late-probes', 'late-baseline', 'near-deadline', 'distinct-observation'):
+        for mode in ('ok', 'main-died-at-20', 'late-map', 'late-elapsed', 'no-windows', 'replaced-window', 'resources-low', 'late-probes', 'late-baseline', 'near-deadline', 'distinct-observation', 'warmup-late', 'steady-short', 'steady-long', 'steady-counter-bad', 'steady-counter-decreases', 'steady-window-lost', 'steady-main-lost', 'frame-read-fails', 'frame-decreases', 'post-counter-decreases'):
             result = self.measure(mode)
             self.assertEqual(result.returncode == 0, mode in ('ok', 'distinct-observation'), (mode, result.stdout, result.stderr))
             if mode in ('ok', 'distinct-observation'):
                 # Probe mapped at 100.1, discovery/baseline clock is 105.0.
                 self.assertIn('map_s=0.100000000', result.stdout)
-                self.assertIn('idle_interval_s=55.000000000', result.stdout)
+                self.assertIn('post_map_interval_s=55.000000000', result.stdout)
                 self.assertIn('windows=1', result.stdout)
-                self.assertIn('cpu_idle_s=0.040000', result.stdout)
+                self.assertIn('cpu_post_map_s=0.040000', result.stdout)
                 self.assertIn('elapsed_s=60.000000000', result.stdout)
+                self.assertIn('cpu_steady_s=0.002000', result.stdout)
+                self.assertIn('steady_interval_s=60.000000000', result.stdout)
+                self.assertIn('warmup_elapsed_s=60.000000000', result.stdout)
+                self.assertIn('steady_frames=0', result.stdout)
                 self.assertIn('observed_s=' + ('60.500000000' if mode == 'distinct-observation' else '60.000000000'), result.stdout)
             else:
                 self.assertNotIn('rss_mib=', result.stdout)
+
+    def test_native_frame_counter_distinguishes_zero_missing_and_torn_records(self):
+        counter = load('frame_count')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, 'frames.jsonl')
+            header = '{"type":"header","clock":"wall"}\n'
+            path.write_text(header)
+            self.assertEqual(counter.count_frames(path), 0)
+            path.write_text(header + '{"t":0,"n":1}\n{"t":2,"n":2}\n{"t":3')
+            self.assertEqual(counter.count_frames(path), 3)
+            for bad in ['', '{"type":"header","clock":"virtual"}\n',
+                        header + 'broken\n', header + '{"t":0,"n":true}\n',
+                        header + '{"t":NaN,"n":1}\n', header + '{"n":1}\n']:
+                path.write_text(bad)
+                with self.assertRaises(ValueError):
+                    counter.count_frames(path)
+            path.unlink()
+            result = subprocess.run(['python3', '-I', str(BENCH / 'frame_count.py'), str(path)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, '')
+            self.assertNotIn(directory, result.stderr)
+
+    def test_electron_frames_are_unavailable_not_zero(self):
+        result = shell(function('frame_count') +
+                       'label=electron-signed-out; python3() { echo should-not-run; return 2; }; frame_count')
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, 'NA\n')
+
+    def test_fixture_mode_does_not_prepare_or_launch_electron(self):
+        source = (BENCH / 'compare.sh').read_text()
+        setup = source.split('if [ -z "$FIXTURE_ONLY" ]; then prepare_electron; fi', 1)[1]
+        self.assertTrue(setup.startswith('\nprepare_rune\n'))
+        setup = 'if [ -z "$FIXTURE_ONLY" ]; then prepare_electron; fi\nprepare_rune\n'
+        dispatch = 'LABELS=()\n' + source.split('LABELS=()\n', 1)[1].split('log "=== summary', 1)[0]
+        for fixture, labels in [('0', ['rune-fixture-0']), ('', ['electron-signed-out', 'rune-signed-out'])]:
+            script = ('FIXTURE_ONLY="$1"; RUNS=1; WORK=/samples; RQ_BIN=/rune; APPIMAGE=/electron\n'
+                      'prepare_electron() { echo prepare-electron; }; prepare_rune() { echo prepare-rune; }\n'
+                      'measure() { echo "$1"; shift 2; printf "arg=%s\\n" "$@"; }\n' + setup + dispatch)
+            result = shell(script, fixture)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for label in labels:
+                self.assertIn(label, result.stdout)
+            if fixture:
+                self.assertNotIn('electron', result.stdout)
+                self.assertIn('arg=--fixture\narg=0', result.stdout)
+                self.assertIn('arg=--native', result.stdout)
+                self.assertNotIn('arg=--frames', result.stdout)
 
     def test_status_preview_drains_and_cleanup_skips_unconfirmed_wait(self):
         source = (BENCH / 'compare.sh').read_text()
@@ -272,23 +343,23 @@ cleanup_processes
         prefix = (BENCH / 'compare.sh').read_text().split('REPO=', 1)[0]
         for args, valid in [(['--runs', '0'], False), (['--runs', '-1'], False),
                             (['--idle', '0'], False), (['--runs', '2', '--idle', '0.5'], False),
-                            (['--idle', '1'], True), (['--idle', '1.5'], True)]:
+                            (['--fixture-only', '0'], True), (['--fixture-only', ''], False), (['--fixture-only', '-1'], False), (['--fixture-only', '10000001'], False), (['--rune-bin', 'file'], False), (['--fixture-only', '3', '--rune-bin', 'file'], True), (['--warmup', '59'], False), (['--warmup', ''], False), (['--idle', '120'], True), (['--idle', '2', '--warmup', '2'], True), (['--idle', '1'], True), (['--idle', '1.5'], True)]:
             result = shell(prefix + '\necho accepted', *args)
             self.assertEqual(result.returncode == 0, valid, result.stderr)
 
     def test_download_verified_before_cache_publication(self):
         source = (BENCH / 'compare.sh').read_text()
-        block = source.split('mkdir -p "$CACHE_DIR"', 1)[1].split('# --- ente-desktop builds', 1)[0]
+        block = function('verify_appimage') + function('prepare_electron') + '\nprepare_electron\n'
         digest = base64.b64encode(hashlib.sha512(b'ok').digest()).decode()
         for mode, valid in [('bad-download', False), ('ok', True), ('bad-copy', False)]:
             with tempfile.TemporaryDirectory() as directory:
                 script = r'''
 WORK="$1"; CACHE_DIR="$WORK/cache"; mkdir "$CACHE_DIR"
 APPIMAGE="$CACHE_DIR/app"; APP_SIZE=2; APP_SHA512_B64="$2"; MODE="$3"; APP_URL=fixture
-log() { :; }
+log() { :; }; need() { :; }
 curl() { if [ "$MODE" = bad-download ]; then printf bad > "$3"; else printf ok > "$3"; fi; }
 cp() { if [ "$MODE" = bad-copy ]; then printf bad > "$2"; else command cp "$@"; fi; }
-''' + 'mkdir -p "$CACHE_DIR"' + block
+''' + block
                 result = shell(script, directory, digest, mode)
                 self.assertEqual(result.returncode == 0, valid, result.stderr)
                 cached = Path(directory, 'cache', 'app')
@@ -299,7 +370,7 @@ cp() { if [ "$MODE" = bad-copy ]; then printf bad > "$2"; else command cp "$@"; 
 
     def test_failed_and_interrupted_transfer_removes_staged_file(self):
         source = (BENCH / 'compare.sh').read_text()
-        block = source.split('mkdir -p "$CACHE_DIR"', 1)[1].split('# --- ente-desktop builds', 1)[0]
+        block = function('verify_appimage') + function('prepare_electron') + '\nprepare_electron\n'
         digest = base64.b64encode(hashlib.sha512(b'ok').digest()).decode()
         for mode in ('failure', 'interrupt'):
             with tempfile.TemporaryDirectory() as directory:
@@ -314,7 +385,7 @@ curl() {
     printf partial > "$3"
     if [ "$MODE" = interrupt ]; then kill -TERM $$; else return 1; fi
 }
-''' + 'mkdir -p "$CACHE_DIR"' + block
+''' + block
                 result = shell(script, directory, digest, mode)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(list(Path(directory, 'cache').iterdir()), [])

@@ -5,8 +5,8 @@
 # What it measures, per app, at the unauthenticated first screen on one machine:
 #   start to first window (s, existing page cache), RSS/PSS summed over the whole cgroup at the end of the requested --idle
 #   window (60 s by default, MiB), cumulative CPU since process start (s, cgroup cpu.stat
-#   lifetime counter, includes startup) AND idle CPU after the first window
-#   (s), on-disk/installer size (MiB). 3 warm runs each; median and range.
+#   lifetime counter, includes startup), post-map CPU (including startup tail), and
+#   a separate 60 s steady-idle interval after a deterministic post-map warmup; on-disk/installer size (MiB). 3 warm runs each; median and range.
 #
 # CPU comes ONLY from the scope's cpu.stat. There is no per-process CPU
 # summation and no snapshot fallback: if scope creation or any cpu.stat
@@ -29,7 +29,7 @@
 # card, ente-rune boots into the signed-out gallery shell): see
 # bench/COMPARISON.md. Quote the numbers only with that caveat.
 #
-# Usage: bench/compare.sh [--runs N] [--idle S] [--keep]
+# Usage: bench/compare.sh [--runs N] [--idle S] [--warmup S] [--fixture-only N] [--rune-bin PATH] [--keep]
 # Output: human-readable log on stdout; raw per-run numbers inline.
 # The AppImage is cached under ${XDG_CACHE_HOME:-~/.cache}/ente-bench and
 # re-verified (size + SHA-512) on reuse. On success the per-run work dir is
@@ -40,18 +40,33 @@ set -euo pipefail
 
 RUNS=3
 IDLE_S=60
+WARMUP_S=
+STEADY_S=60
+FIXTURE_ONLY=
+RUNE_BIN=
 KEEP=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --runs) RUNS="$2"; shift 2 ;;
         --idle) IDLE_S="$2"; shift 2 ;;
+        --warmup) [ -n "${2:-}" ] || { echo "--warmup needs seconds" >&2; exit 2; }; WARMUP_S="$2"; shift 2 ;;
+        --fixture-only) [[ "${2:-}" =~ ^[0-9]+$ ]] || { echo "--fixture-only needs an item count" >&2; exit 2; }; FIXTURE_ONLY="$2"; shift 2 ;;
+        --rune-bin) [ -n "${2:-}" ] || { echo "--rune-bin needs a path" >&2; exit 2; }; RUNE_BIN="$2"; shift 2 ;;
         --keep) KEEP=1; shift ;;
-        *) echo "usage: bench/compare.sh [--runs N] [--idle S] [--keep]" >&2; exit 2 ;;
+        *) echo "usage: bench/compare.sh [--runs N] [--idle S] [--warmup S] [--fixture-only N] [--rune-bin PATH] [--keep]" >&2; exit 2 ;;
     esac
 done
 
 [[ "$RUNS" =~ ^[1-9][0-9]*$ ]] || { echo "--runs requires a positive integer" >&2; exit 2; }
 [[ "$IDLE_S" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v idle="$IDLE_S" 'BEGIN {exit !(idle >= 1)}' || { echo "--idle requires at least one second" >&2; exit 2; }
+
+WARMUP_S="${WARMUP_S:-$IDLE_S}"
+[[ "$WARMUP_S" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v warmup="$WARMUP_S" -v post="$IDLE_S" 'BEGIN {exit !(warmup >= post)}' || { echo "--warmup must be at least --idle seconds" >&2; exit 2; }
+if [ -n "$FIXTURE_ONLY" ]; then
+    [[ "$FIXTURE_ONLY" =~ ^[0-9]+$ ]] && awk -v n="$FIXTURE_ONLY" 'BEGIN {exit !(n <= 10000000)}' || { echo "--fixture-only requires 0..10000000 items" >&2; exit 2; }
+elif [ -n "$RUNE_BIN" ]; then
+    echo "--rune-bin requires --fixture-only (sanity mode)" >&2; exit 2
+fi
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 python3 -I "$REPO/bench/process_guard.py" check
@@ -139,7 +154,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/ente-compare.XXXXXX")"
 chmod 700 "$WORK"
 RUNS_TSV="$WORK/runs.tsv"
 : > "$RUNS_TSV"
-for c in Xvnc xdpyinfo python3 curl sha512sum stat awk sort import xauth mcookie ss systemctl systemd-run; do need "$c"; done
+for c in Xvnc xdpyinfo python3 stat awk sort import xauth mcookie ss systemctl systemd-run; do need "$c"; done
 
 CPU_MODEL=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)
 MEM_KB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
@@ -166,31 +181,36 @@ log "repo HEAD: $HEAD_REV"
 if [ -z "$DIRTY" ]; then log "repo dirty: no"; else log "repo dirty: yes:"; log "$DIRTY"; fi
 
 # --- official AppImage (stable cache, re-verified on reuse) -------------------
-mkdir -p "$CACHE_DIR"
-chmod 700 "$CACHE_DIR"
-echo "$APP_SHA512_B64" | base64 -d > "$WORK/expected.sha512raw"
-EXPECTED=$(od -A n -t x1 "$WORK/expected.sha512raw" | tr -d ' \n')
 verify_appimage() {
     [ -f "$1" ] || return 1
     [ "$(stat -c%s "$1")" = "$APP_SIZE" ] || return 1
     [ "$(sha512sum "$1" | awk '{print $1}')" = "$EXPECTED" ] || return 1
 }
-if verify_appimage "$APPIMAGE"; then
-    log "electron: cached $APPIMAGE (size + sha512 re-verified, no download)"
-else
-    log "downloading $APP_URL"
-    DL=$(mktemp "$CACHE_DIR/.download.XXXXXX")
-    curl -fL -o "$DL" "$APP_URL"
-    verify_appimage "$DL" || { rm -f "$DL"; echo "downloaded AppImage failed verification" >&2; exit 1; }
-    mv "$DL" "$APPIMAGE"
-    DL=""
-fi
-cp "$APPIMAGE" "$WORK/official.AppImage"
-APPIMAGE="$WORK/official.AppImage"
-verify_appimage "$APPIMAGE" || { echo "private AppImage failed verification" >&2; exit 1; }
-chmod +x "$APPIMAGE"
-log "electron: $APP_URL"
-log "electron: size_bytes=$APP_SIZE sha512=$(sha512sum "$APPIMAGE" | awk '{print $1}')"
+
+prepare_electron() {
+        need curl; need sha512sum
+    mkdir -p "$CACHE_DIR"
+    chmod 700 "$CACHE_DIR"
+    echo "$APP_SHA512_B64" | base64 -d > "$WORK/expected.sha512raw"
+    EXPECTED=$(od -A n -t x1 "$WORK/expected.sha512raw" | tr -d ' \n')
+
+    if verify_appimage "$APPIMAGE"; then
+        log "electron: cached $APPIMAGE (size + sha512 re-verified, no download)"
+    else
+        log "downloading $APP_URL"
+        DL=$(mktemp "$CACHE_DIR/.download.XXXXXX")
+        curl -fL -o "$DL" "$APP_URL"
+        verify_appimage "$DL" || { rm -f "$DL"; echo "downloaded AppImage failed verification" >&2; exit 1; }
+        mv "$DL" "$APPIMAGE"
+        DL=""
+    fi
+    cp "$APPIMAGE" "$WORK/official.AppImage"
+    APPIMAGE="$WORK/official.AppImage"
+    verify_appimage "$APPIMAGE" || { echo "private AppImage failed verification" >&2; exit 1; }
+    chmod +x "$APPIMAGE"
+    log "electron: $APP_URL"
+    log "electron: size_bytes=$APP_SIZE sha512=$(sha512sum "$APPIMAGE" | awk '{print $1}')"
+}
 
 # --- ente-desktop builds ------------------------------------------------------
 contention() {
@@ -222,36 +242,47 @@ require_resources() {
         return 1
     fi
 }
-require_resources
-
-# build-slot is optional: use it only when present, else plain cargo.
-if command -v build-slot >/dev/null 2>&1; then BUILD_RUN="build-slot"; else BUILD_RUN=""; fi
-# Per-worktree target dir: never the shared Rune target from .cargo/local.toml.
-export CARGO_TARGET_DIR="$REPO/target"
-log "builder: ${BUILD_RUN:-plain cargo} | CARGO_TARGET_DIR=$CARGO_TARGET_DIR"
-if [ -n "$BUILD_RUN" ]; then
-    $BUILD_RUN cargo build --manifest-path "$REPO/Cargo.toml" --locked -p ente-desktop --profile release-quick
-else
-    cargo build --manifest-path "$REPO/Cargo.toml" --locked -p ente-desktop --profile release-quick
-fi
-RQ_BIN="$CARGO_TARGET_DIR/release-quick/ente-desktop"
-[ -x "$RQ_BIN" ] || { echo "no binary at $RQ_BIN" >&2; exit 1; }
-log "ente-rune release-quick: $(stat -c%s "$RQ_BIN") bytes sha256=$(sha256sum "$RQ_BIN" | awk '{print $1}')"
-
-RELEASE_BIN=""
-DISK_KIB=$(disk_available_kib "$REPO")
-if [ "$DISK_KIB" -ge 10485760 ]; then
-    log "disk >= 10 GiB free: also building fat-LTO release (size only)"
-    if [ -n "$BUILD_RUN" ]; then
-        $BUILD_RUN cargo build --manifest-path "$REPO/Cargo.toml" --locked -p ente-desktop --profile release
-    else
-        cargo build --manifest-path "$REPO/Cargo.toml" --locked -p ente-desktop --profile release
+prepare_rune() {
+    RELEASE_BIN=""
+    if [ -n "$RUNE_BIN" ]; then
+        RQ_BIN=$(python3 -I -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$RUNE_BIN")
+        [ -x "$RQ_BIN" ] || { log "supplied binary is not executable" >&2; return 1; }
+        log "supplied Rune binary: source revision not inferred from this checkout; sha256=$(sha256sum "$RQ_BIN" | awk '{print $1}')"
+        return
     fi
-    RELEASE_BIN="$CARGO_TARGET_DIR/release/ente-desktop"
-    log "ente-rune release (fat-LTO): $(stat -c%s "$RELEASE_BIN") bytes sha256=$(sha256sum "$RELEASE_BIN" | awk '{print $1}')"
-else
-    log "disk < 10 GiB free: skipping fat-LTO release build (saying so; no shipping-profile size)"
-fi
+    require_resources
+
+    # build-slot is optional: use it only when present, else plain cargo.
+    if command -v build-slot >/dev/null 2>&1; then BUILD_RUN="build-slot"; else BUILD_RUN=""; fi
+    # Per-worktree target dir: never the shared Rune target from .cargo/local.toml.
+    export CARGO_TARGET_DIR="$REPO/target"
+    log "builder: ${BUILD_RUN:-plain cargo} | CARGO_TARGET_DIR=$CARGO_TARGET_DIR"
+    if [ -n "$BUILD_RUN" ]; then
+        $BUILD_RUN cargo build --manifest-path "$REPO/Cargo.toml" --locked -p ente-desktop --profile release-quick
+    else
+        cargo build --manifest-path "$REPO/Cargo.toml" --locked -p ente-desktop --profile release-quick
+    fi
+    RQ_BIN="$CARGO_TARGET_DIR/release-quick/ente-desktop"
+    [ -x "$RQ_BIN" ] || { echo "no binary at $RQ_BIN" >&2; exit 1; }
+    log "ente-rune release-quick: $(stat -c%s "$RQ_BIN") bytes sha256=$(sha256sum "$RQ_BIN" | awk '{print $1}')"
+
+    RELEASE_BIN=""
+    DISK_KIB=$(disk_available_kib "$REPO")
+    if [ -z "$FIXTURE_ONLY" ] && [ "$DISK_KIB" -ge 10485760 ]; then
+        log "disk >= 10 GiB free: also building fat-LTO release (size only)"
+        if [ -n "$BUILD_RUN" ]; then
+            $BUILD_RUN cargo build --manifest-path "$REPO/Cargo.toml" --locked -p ente-desktop --profile release
+        else
+            cargo build --manifest-path "$REPO/Cargo.toml" --locked -p ente-desktop --profile release
+        fi
+        RELEASE_BIN="$CARGO_TARGET_DIR/release/ente-desktop"
+        log "ente-rune release (fat-LTO): $(stat -c%s "$RELEASE_BIN") bytes sha256=$(sha256sum "$RELEASE_BIN" | awk '{print $1}')"
+    else
+        log "fixture-only or disk < 10 GiB: skipping fat-LTO size build"
+    fi
+}
+if [ -z "$FIXTURE_ONLY" ]; then prepare_electron; fi
+prepare_rune
 
 # --- helpers -----------------------------------------------------------------
 free_display() {
@@ -323,20 +354,65 @@ check_listeners() {
 # A completed scope alone is insufficient: helpers can outlive the main app.
 validate_window_end() {
     python3 -I "$REPO/bench/process_guard.py" alive "$ROOT_PID" "$SDRUN_IDENTITY" || return 1
-    awk -v baseline="$ELAPSED" -v map="$MAP_S" -v elapsed="$OBSERVED_S" -v cpu_elapsed="$ELAPSED_S" -v idle="$IDLE_S" -v interval="$IDLE_INTERVAL_S" \
+    awk -v baseline="$ELAPSED" -v map="$MAP_S" -v elapsed="$OBSERVED_S" -v cpu_elapsed="$ELAPSED_S" -v idle="$IDLE_S" -v interval="$POST_MAP_INTERVAL_S" \
         'BEGIN {exit !(map >= 0 && map < idle && baseline <= idle-1 && interval >= 1 && elapsed >= idle-1 && elapsed <= idle+1 && cpu_elapsed >= idle-1 && cpu_elapsed <= idle+1)}' || return 1
     [ -n "$WINDOWS" ] || return 1
     printf '%s\n' "$WINDOWS" | awk -v xid="$FIRST_XID" '$1 == xid {found=1} END {exit !found}'
 }
 
+# Rune's native submission trace is an observer: no --frames flag (which would force frames).
+frame_count() {
+    if [[ "$label" == electron-* ]]; then echo NA; return; fi
+    python3 -I "$REPO/bench/frame_count.py" "$WORK/frames-$label-$run.jsonl"
+}
+
+measure_steady() {
+    local planned remaining warm_ns start_ns end_ns before after frames_before frames_after windows
+    planned=$(awk -v base="$BASELINE_NS" -v warmup="$WARMUP_S" 'BEGIN {printf "%.0f", base + warmup * 1000000000}')
+    warm_ns=$(monotonic_ns)
+    remaining=$(awk -v target="$planned" -v now="$warm_ns" 'BEGIN {printf "%.9f", (target > now ? target-now : 0) / 1000000000}')
+    sleep "$remaining"
+    before=$(cpu_usage_usec "$CGPATH"); check_uint steady-cpu-baseline "$before" || return 1
+    start_ns=$(monotonic_ns)
+    WARMUP_ELAPSED_S=$(awk -v now="$start_ns" -v base="$BASELINE_NS" 'BEGIN {printf "%.9f", (now-base)/1000000000}')
+    awk -v actual="$WARMUP_ELAPSED_S" -v wanted="$WARMUP_S" 'BEGIN {exit !(actual >= wanted-0.01 && actual <= wanted+1)}' || { log "warmup deadline missed — rejecting"; return 1; }
+    frames_before=$(frame_count) || return 1
+    # Count reader time inside this fixed wall window, not as an extra sleep.
+    planned=$(awk -v start="$start_ns" -v duration="$STEADY_S" 'BEGIN {printf "%.0f", start + duration*1000000000}')
+    remaining=$(awk -v target="$planned" -v now="$(monotonic_ns)" 'BEGIN {printf "%.9f", (target > now ? target-now : 0)/1000000000}')
+    sleep "$remaining"
+    after=$(cpu_usage_usec "$CGPATH"); check_uint steady-cpu-final "$after" || return 1
+    end_ns=$(monotonic_ns)
+    STEADY_INTERVAL_S=$(awk -v end="$end_ns" -v start="$start_ns" 'BEGIN {printf "%.9f", (end-start)/1000000000}')
+    awk -v actual="$STEADY_INTERVAL_S" -v wanted="$STEADY_S" -v before="$before" -v after="$after" 'BEGIN {exit !(actual >= wanted-0.01 && actual <= wanted+1 && after >= before)}' || { log "invalid steady-idle interval/counter — rejecting"; return 1; }
+    frames_after=$(frame_count) || return 1
+    if [ "$frames_before" = NA ] && [ "$frames_after" = NA ]; then
+        STEADY_FRAMES=NA
+    else
+        check_uint steady-frame-baseline "$frames_before" || return 1
+        check_uint steady-frame-final "$frames_after" || return 1
+        [ "$frames_after" -ge "$frames_before" ] || { log "frame counter decreased — rejecting"; return 1; }
+        STEADY_FRAMES=$((frames_after - frames_before))
+    fi
+    on_bus systemctl --user is-active "$SCOPE_UNIT" >/dev/null || return 1
+    python3 -I "$REPO/bench/process_guard.py" alive "$ROOT_PID" "$SDRUN_IDENTITY" || return 1
+    windows=$(python3 -I "$REPO/bench/xprobe.py" 2>"$WORK/windows-steady-$label-$run.err") || return 1
+    printf '%s\n' "$windows" | awk -v xid="$FIRST_XID" '$1 == xid {found=1} END {exit !found}' || { log "first window lost during steady-idle — rejecting"; return 1; }
+    CPU_STEADY_S=$(awk -v after="$after" -v before="$before" 'BEGIN {printf "%.6f", (after-before)/1000000}')
+    STEADY_START_S=$(awk -v start="$start_ns" -v launch="$START_NS" 'BEGIN {printf "%.9f", (start-launch)/1000000000}')
+}
+
 # measure LABEL RUN CMD... — one start + IDLE_S window; appends to $RUNS_TSV:
 # elapsed_s: launch to CPU endpoint; cpu_total_s: scope lifetime through it.
-# cpu_idle_s: baseline-to-end delta over idle_interval_s; observed_s: launch
+# cpu_post_map_s: baseline-to-end startup-tail delta over post_map_interval_s; observed_s: launch
 # to completion of memory/window probes (separate from the CPU endpoint).
-# label run map_s elapsed_s rss_mib pss_mib cpu_total_s cpu_idle_s procs windows memcg_mib idle_interval_s observed_s
+# TSV columns: label run map_s elapsed_s rss_mib pss_mib cpu_total_s cpu_post_map_s
+# procs windows memcg_mib post_map_interval_s observed_s cpu_steady_s steady_interval_s
+# steady_start_s steady_frames warmup_elapsed_s. First 13 retain historical ordering.
 measure() {
     label="$1"; run="$2"; shift 2
-    wait_for_quiet
+    if [ -z "$FIXTURE_ONLY" ]; then wait_for_quiet
+    else log "fixture-only sanity: compiler contention is recorded, not waited out"; fi
     require_resources
     log "--- run $run: $label ---"
     log "contention:"; contention
@@ -473,12 +549,13 @@ measure() {
     sleep "$REM"
     # The CPU interval ends here: read the lifetime counter before any
     # diagnostic work (screenshot, memory scan), whose own CPU must not
-    # leak into cpu_total_s / cpu_idle_s.
+    # leak into cpu_total_s / cpu_post_map_s.
     UE=$(cpu_usage_usec "$CGPATH")
     check_uint "cpu-final" "$UE" || return 1
+    awk -v before="$UW" -v after="$UE" 'BEGIN {exit !(after >= before)}' || { log "post-map CPU counter decreased — rejecting"; cleanup_processes; return 1; }
     END_NS=$(monotonic_ns)
     ELAPSED_S=$(awk "BEGIN {printf \"%.9f\", ($END_NS - $START_NS) / 1000000000}")
-    IDLE_INTERVAL_S=$(awk "BEGIN {printf \"%.9f\", ($END_NS - $BASELINE_NS) / 1000000000}")
+    POST_MAP_INTERVAL_S=$(awk "BEGIN {printf \"%.9f\", ($END_NS - $BASELINE_NS) / 1000000000}")
     if ! on_bus systemctl --user is-active "$SCOPE_UNIT" >/dev/null 2>&1; then
         log "run $run $label: app scope exited during the window — rejecting zero sample"
         cleanup_processes; return 1
@@ -492,7 +569,7 @@ measure() {
     check_uint "memory.current" "$MEMCG_BYTES" || return 1
     MEMCG_KIB=$(awk "BEGIN {printf \"%d\", $MEMCG_BYTES / 1024}")
     CPU_TOTAL_S=$(awk "BEGIN {printf \"%.6f\", $UE / 1000000}")
-    CPU_IDLE_S=$(awk "BEGIN {printf \"%.6f\", ($UE - $UW) / 1000000}")
+    CPU_POST_MAP_S=$(awk "BEGIN {printf \"%.6f\", ($UE - $UW) / 1000000}")
     echo "$SNAP" > "$WORK/tree-$label-$run.txt"
     TOTAL=$(echo "$SNAP" | awk '$1 == "TOTAL"')
     RSS_KIB=$(echo "$TOTAL" | awk '{print $2}')
@@ -515,6 +592,7 @@ measure() {
     OBSERVED_NS=$(monotonic_ns)
     OBSERVED_S=$(awk "BEGIN {printf \"%.9f\", ($OBSERVED_NS - $START_NS) / 1000000000}")
     validate_window_end || { log "invalid end-of-window sample — rejecting"; cleanup_processes; return 1; }
+    measure_steady || { log "invalid steady-idle sample — rejecting"; cleanup_processes; return 1; }
     import -window root "$WORK/shot-$label-$run.png" 2>/dev/null || true
     # Stop the scope before inspecting profiles, so shutdown writes are covered.
     cleanup_processes
@@ -525,9 +603,9 @@ measure() {
         return 1
     fi
     NWINDOWS=$(printf '%s\n' "$WINDOWS" | grep -c . || true)
-    log "run $run $label: map_s=$MAP_S elapsed_s=$ELAPSED_S observed_s=$OBSERVED_S rss_mib=$RSS_MIB pss_mib=$PSS_MIB cpu_total_s=$CPU_TOTAL_S cpu_idle_s=$CPU_IDLE_S idle_interval_s=$IDLE_INTERVAL_S procs=$PROCS windows=$NWINDOWS memcg_mib=$MEMCG_MIB first='$FIRST'"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$label" "$run" "$MAP_S" "$ELAPSED_S" "$RSS_MIB" "$PSS_MIB" "$CPU_TOTAL_S" "$CPU_IDLE_S" "$PROCS" "$NWINDOWS" "$MEMCG_MIB" "$IDLE_INTERVAL_S" "$OBSERVED_S" >> "$RUNS_TSV"
+    log "run $run $label: map_s=$MAP_S elapsed_s=$ELAPSED_S observed_s=$OBSERVED_S rss_mib=$RSS_MIB pss_mib=$PSS_MIB cpu_total_s=$CPU_TOTAL_S cpu_post_map_s=$CPU_POST_MAP_S post_map_interval_s=$POST_MAP_INTERVAL_S procs=$PROCS windows=$NWINDOWS memcg_mib=$MEMCG_MIB cpu_steady_s=$CPU_STEADY_S steady_interval_s=$STEADY_INTERVAL_S steady_start_s=$STEADY_START_S warmup_elapsed_s=$WARMUP_ELAPSED_S steady_frames=$STEADY_FRAMES first='$FIRST'"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$label" "$run" "$MAP_S" "$ELAPSED_S" "$RSS_MIB" "$PSS_MIB" "$CPU_TOTAL_S" "$CPU_POST_MAP_S" "$PROCS" "$NWINDOWS" "$MEMCG_MIB" "$POST_MAP_INTERVAL_S" "$OBSERVED_S" "$CPU_STEADY_S" "$STEADY_INTERVAL_S" "$STEADY_START_S" "$STEADY_FRAMES" "$WARMUP_ELAPSED_S" >> "$RUNS_TSV"
     if [ "$KEEP" -eq 1 ]; then
         log "run $run $label home contents (isolation evidence):"
         find "$HOME" -maxdepth 3 > "$WORK/home-$label-$run.txt"
@@ -549,20 +627,37 @@ summary() {
 
 # One attempt per sample: any failure aborts that app's row with a clear
 # message and a non-zero exit. No retries, no partial tables.
-i=1
-while [ "$i" -le "$RUNS" ]; do measure electron "$i" "$APPIMAGE"; i=$((i + 1)); done
-i=1
-while [ "$i" -le "$RUNS" ]; do measure rune "$i" "$RQ_BIN"; i=$((i + 1)); done
+LABELS=()
+if [ -z "$FIXTURE_ONLY" ]; then
+    LABELS=(electron-signed-out rune-signed-out)
+    i=1
+    while [ "$i" -le "$RUNS" ]; do measure electron-signed-out "$i" "$APPIMAGE"; i=$((i + 1)); done
+    i=1
+    while [ "$i" -le "$RUNS" ]; do
+        measure rune-signed-out "$i" "$RQ_BIN" --native --trace "$WORK/frames-rune-signed-out-$i.jsonl"
+        i=$((i + 1))
+    done
+else
+    LABELS=("rune-fixture-$FIXTURE_ONLY")
+    i=1
+    while [ "$i" -le "$RUNS" ]; do
+        measure "${LABELS[0]}" "$i" "$RQ_BIN" --fixture "$FIXTURE_ONLY" --native --trace "$WORK/frames-${LABELS[0]}-$i.jsonl"
+        i=$((i + 1))
+    done
+fi
 
 log "=== summary (median, range) ==="
-for m in electron rune; do
-    log "[$m] map_s: $(summary "$m" 3) | elapsed_s: $(summary "$m" 4) | rss_mib: $(summary "$m" 5) | pss_mib: $(summary "$m" 6) | cpu_total_s: $(summary "$m" 7) | cpu_idle_s: $(summary "$m" 8) | procs: $(summary "$m" 9) | windows: $(summary "$m" 10) | memcg_mib: $(summary "$m" 11) | idle_interval_s: $(summary "$m" 12) | observed_s: $(summary "$m" 13)"
+for m in "${LABELS[@]}"; do
+    if [[ "$m" == electron-* ]]; then frames_summary="NA (not instrumented)"
+    else frames_summary=$(summary "$m" 17); fi
+    log "[$m] map_s: $(summary "$m" 3) | elapsed_s: $(summary "$m" 4) | rss_mib: $(summary "$m" 5) | pss_mib: $(summary "$m" 6) | cpu_total_s: $(summary "$m" 7) | cpu_post_map_s: $(summary "$m" 8) | procs: $(summary "$m" 9) | windows: $(summary "$m" 10) | memcg_mib: $(summary "$m" 11) | post_map_interval_s: $(summary "$m" 12) | observed_s: $(summary "$m" 13) | cpu_steady_s: $(summary "$m" 14) | steady_interval_s: $(summary "$m" 15) | steady_start_s: $(summary "$m" 16) | steady_frames: $frames_summary | warmup_elapsed_s: $(summary "$m" 18)"
 done
-log "sizes_mib: electron_installer=$(awk "BEGIN {printf \"%.1f\", $APP_SIZE / 1048576}") rune_release_quick=$(awk "BEGIN {printf \"%.1f\", $(stat -c%s "$RQ_BIN") / 1048576}")"
+[ -n "$FIXTURE_ONLY" ] || log "sizes_mib: electron_installer=$(awk "BEGIN {printf \"%.1f\", $APP_SIZE / 1048576}") rune_release_quick=$(awk "BEGIN {printf \"%.1f\", $(stat -c%s "$RQ_BIN") / 1048576}")"
+log "rune_release_quick_mib=$(awk "BEGIN {printf \"%.1f\", $(stat -c%s "$RQ_BIN") / 1048576}")"
 [ -n "$RELEASE_BIN" ] && log "sizes_mib: rune_release_fatlto=$(awk "BEGIN {printf \"%.1f\", $(stat -c%s "$RELEASE_BIN") / 1048576}")" || true
 [ "$KEEP" -eq 0 ] || log "per-process breakdowns: $WORK/tree-<label>-<run>.txt; screenshots: $WORK/shot-<label>-<run>.png"
 log "raw runs table:"; cat "$RUNS_TSV"
-for m in electron rune; do
+for m in "${LABELS[@]}"; do
     n=$(awk -F '\t' -v label="$m" '$1 == label' "$RUNS_TSV" | wc -l)
     [ "$n" -eq "$RUNS" ] || { log "expected $RUNS rows for $m, got $n"; exit 1; }
 done

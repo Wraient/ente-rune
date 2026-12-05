@@ -32,7 +32,7 @@ added it for the runs.
 
 ## Linux app comparison
 
-Run `bench/compare.sh --runs 3 --idle 60 --keep` for official Ente Photos
+Run `bench/compare.sh --runs 3 --idle 60 --warmup 60 --keep` for official Ente Photos
 Desktop v2.0.0 versus `ente-desktop --profile release-quick`. The AppImage
 is reused from `${XDG_CACHE_HOME:-$HOME/.cache}/ente-bench` after size and
 SHA-512 verification; a missing or invalid cache triggers a download from
@@ -41,18 +41,39 @@ cgroup v2 (unified), and a working systemd user manager whose systemd-run suppor
 `--expand-environment=no` (otherwise setup fails closed). `build-slot` is used from PATH when
 available; otherwise Cargo runs directly. Each worktree uses its own target.
 
-CPU is exclusively the scope's `cpu.stat`: lifetime CPU includes startup;
-the second metric subtracts the baseline after the first-window observation.
-The requested endpoint is `--idle` seconds after launch (default 60), rather
-than after mapping. `elapsed_s` records launch to the CPU endpoint;
-`cpu_total_s` is the scope lifetime counter at that endpoint, including startup.
-`cpu_idle_s` is its delta from the post-map baseline, over `idle_interval_s`.
-At least one second of idle sampling is required; a baseline later than
-`--idle` minus one second rejects the row. `observed_s` separately records
-completion of memory/window observations. All intervals and the window timestamp
-use CLOCK_MONOTONIC, so wall-clock adjustments cannot shorten them.
-The main PID and the first XID must survive through the end; a missing window,
-map at/after the deadline, or elapsed time outside ±1 second rejects the row.
+CPU is exclusively the scope's `cpu.stat`. `cpu_total_s` is lifetime CPU
+through launch + `--idle` seconds (default 60), including startup.
+`cpu_post_map_s` subtracts the baseline after first-window validation and
+reports its actual `post_map_interval_s`; this includes startup tail, not just
+steady idle. Memory, process count and `observed_s` retain this first endpoint.
+At least one second of post-map sampling is required; a late baseline rejects
+the row. The persistent window probe opens before launch and records its own
+mapping timestamp independently of scope discovery.
+
+A separate warmup ends `--warmup` seconds after that same post-map baseline
+(defaults to `--idle`, normally 60). It is deterministic, not selected by low CPU.
+The next **60 seconds** produce `cpu_steady_s`, `steady_interval_s`, and
+launch-relative `steady_start_s`. `warmup_elapsed_s` records actual warmup.
+All clocks are monotonic and intervals outside the deadline tolerance reject
+the row. Both the first process and XID must survive both windows. Rune's native
+trace (no `--frames`) provides `steady_frames`; Electron reports `NA` because
+it is not instrumented. Missing or invalid Rune trace data rejects the row.
+The count is of completed asynchronous native submission records, not proof
+of compositor presentation. Trace instrumentation changes Rune's startup cost.
+The first 13 TSV columns retain their order; five steady/warmup fields follow.
+
+Use `--fixture-only N --runs 1 --idle 3 --warmup 3` for an unpaired sanity run:
+it builds only release-quick, skips Electron and the fat-LTO size build, and
+labels the case `rune-fixture-N` (synthetic signed-in). Optional `--rune-bin PATH`
+reuses an executable only in this sanity mode, logging its hash without
+claiming its source revision. It records build contention instead of waiting
+for quiet; other resource/isolation guards still apply. The steady interval is
+always 60 s. Normal paired cases are labelled `electron-signed-out` and
+`rune-signed-out`. Historical measurements are preserved in COMPARISON.md as
+post-map CPU; no paired steady-idle values are invented for that run.
+
+The main PID and the first XID must survive through both windows; a missing window,
+map at/after the first deadline, or elapsed time outside the tolerance rejects the row.
 The persistent window probe opens before the launch clock starts and records
 its own timestamp concurrently with scope discovery.
 Any failed probe/read rejects the row and exits nonzero; unavailable memory

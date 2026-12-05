@@ -21,8 +21,8 @@ load-sensitive rows; treat their ranges as noise.
 | PSS at 60 s (whole scope) | 347.8 MiB [346.8–353.9] | 65.4 MiB [32.1–67.0] | 5.3× |
 | Scope memory cgroup at 60 s | 388.8 MiB [379.7–393.7] | 68.1 MiB [28.9–74.4] | 5.7× |
 | Scope CPU since launch | 5.11 s [5.01–5.17] | 0.35 s [0.33–0.49] | 14.4× |
-| Scope CPU after first map (≈58–60 s idle) | 3.50 s [3.49–3.58] | 0.28 s [0.24–0.43] | 12.6× |
-| Processes at idle | 8 | 1 | 8× |
+| Post-map scope CPU (≈58–60 s; includes startup tail) | 3.50 s [3.49–3.58] | 0.28 s [0.24–0.43] | 12.6× |
+| Processes at 60 s | 8 | 1 | 8× |
 | AppImage (compressed) vs release-quick binary | 176.8 MiB | 45.3 MiB | 3.9× |
 | AppImage (compressed) vs fat-LTO release binary | 176.8 MiB | 36.8 MiB | 4.8× |
 
@@ -37,16 +37,23 @@ Fat-LTO release binary: 38631240 bytes, SHA-256
 caret, illustration); ente-rune shows its signed-out gallery shell ("Sign in to
 see your photos"). Quote these numbers only with that caveat.
 
-**Open lead:** ente-rune's idle scope CPU is 0.24–0.43 s per minute, not zero.
-The repo rule is "idle is zero frames"; where that CPU goes (frames, X11 event
-handling, timers or the GPU driver) is not yet measured.
+**Interpretation corrected; original measurements retained.** The 0.24–0.43 s
+is CPU after mapping, including asynchronous startup work, not a steady-idle
+measurement. The [#79 investigation](https://github.com/Wraient/ente-rune/issues/79#issuecomment-7434821390)
+found GPU warmup dominating an empty fixture's post-map CPU; its subsequent
+60 s window had zero native submissions and about 0.0022 s CPU in a transitive
+blocking-pool worker. The upstream follow-up is
+[anomalyco/rune#3829](https://github.com/anomalyco/rune/issues/3829).
+Those unpaired fixture diagnostics do not replace any number in the table.
+No historical steady-idle CPU or frame delta was recorded, so both remain
+**unavailable** for this paired run.
 
 The earlier 2026-12-04 attempt at `bff1eb7` recorded no valid rows (disk fell
 below the 5 GiB floor mid-run); its numbers stay withdrawn.
 
 ## Reproduction and limits
 
-`bench/compare.sh --runs 3 --idle 60 --keep` after restoring disk headroom
+The original run used `bench/compare.sh --runs 3 --idle 60 --keep` after restoring disk headroom
 and stopping competing builds. See [README.md](README.md#linux-app-comparison)
 for prerequisites and the complete current method. No account, login or
 credentials were used in this attempt.
@@ -56,7 +63,7 @@ mapping is detected every 0.02 s on a persistent X connection, with the
 detection timestamp retained independently of scope discovery. Mapping is
 neither first paint nor cold start. The post-map CPU baseline follows scope
 validation; its interval ends 60 seconds after launch, not after mapping, and its actual
-duration is reported as idle_interval_s. The probe opens before launch timing;
+duration was reported as `idle_interval_s` (now named `post_map_interval_s`). The probe opens before launch timing;
 the main PID and first window must survive to the end, with elapsed time
 within ±1 second and first map strictly before the deadline.
 Failed reads/probes reject the row. The real-profile guard runs only after
@@ -76,3 +83,53 @@ work, real compositor/GPU presentation and shipping packaging (an installer or A
 The AppImage (compressed) and release-quick binary are different
 packaging stages. Their first screens also differ (Electron login card versus
 Rune signed-out gallery shell), so future measurements must retain that caveat.
+
+## Next run: separate startup tail and steady idle
+
+```sh
+bench/compare.sh --runs 3 --idle 60 --warmup 60 --keep
+```
+
+This runs labelled `electron-signed-out` (login card) and `rune-signed-out`
+cases. The two screens remain different. It does not authenticate or use real
+library data. No new paired Electron run was made for this harness change.
+
+| Window | Start / end | Output |
+|---|---|---|
+| Post-map / startup tail | CPU baseline after map validation → launch + `--idle` (default 60 s), preserving the original endpoint | `cpu_post_map_s`, `post_map_interval_s`; lifetime `cpu_total_s`, RSS/PSS/processes/memcg at this endpoint |
+| Deterministic warmup | Same post-map baseline → baseline + `--warmup` (defaults to `--idle`, normally 60 s) | `warmup_elapsed_s`; independent of measured CPU, no waiting for a “quiet” counter |
+| Steady idle | After warmup → 60 s later | `cpu_steady_s`, `steady_interval_s`, launch-relative `steady_start_s`, `steady_frames` |
+
+Deadlines use CLOCK_MONOTONIC. Actual intervals are retained; a missed deadline
+or invalid counter rejects the entire row. The first XID and main process must
+survive both windows. Memory retains its historical post-map endpoint; it is
+not relabelled as memory at the end of the steady interval. The raw TSV keeps
+the first 13 columns in their original order with truthful post-map field names,
+then appends the five steady/warmup fields shown in `bench/compare.sh`.
+
+Rune uses `--native --trace` without `--frames`: its native submission trace
+observes frames without forcing continuous redraws. The delta counts completed
+trace records at the two steady endpoints; the asynchronous trace writer may
+lag a live submission. Electron has no equivalent counter in this harness and
+reports `NA`, never zero. Missing/malformed Rune counters reject the row.
+Native trace instrumentation adds a writer thread/startup work; do not treat
+new post-map results as an exact repeat of the uninstrumented historical run.
+Neither mapping nor this trace proves panel presentation under a real compositor.
+A deterministic warmup is a measurement contract, not proof that an arbitrary
+account has completed loading; fixture and signed-out cases must stay labelled.
+
+For a fixture-only sanity check (no Electron download/run or fat-LTO build):
+
+```sh
+bench/compare.sh --fixture-only 300 --runs 1 --idle 3 --warmup 3 --keep
+# To reuse an already-built binary for the sanity check:
+bench/compare.sh --fixture-only 300 --rune-bin target/release-quick/ente-desktop \
+  --runs 1 --idle 3 --warmup 3 --keep
+```
+
+The steady interval is still 60 s. `rune-fixture-300` is a synthetic signed-in
+gallery, not the signed-out case. Sanity mode records compiler contention
+rather than waiting for a quiet machine, so it is not paired performance
+evidence. A supplied binary is hashed but its source revision is not inferred
+from this checkout. All profile, scope, resource and process-lifetime guards
+still apply.
