@@ -58,7 +58,7 @@ pub(crate) async fn fetch(
     // Admission's reserved slot becomes the live lease in one registry step. A
     // failed install returns the reservation so the rollback below can keep the
     // staging file charged until its removal is confirmed.
-    lease = match FetchedFile::install(&path, reservation) {
+    lease = match crate::viewer_execution::install_lease(&path, reservation) {
         Ok(lease) => lease,
         Err(failed) => {
             // With no lease there is no drop path that owns this file: remove
