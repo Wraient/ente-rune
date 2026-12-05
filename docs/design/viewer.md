@@ -121,7 +121,10 @@ real resync (as the gallery does with `Purpose::Synced`), never on routine
 timeline updates — every `true` drops all restored `Failed` slots back to
 attempt 0, restarting the full 5 attempts for permanently dead files.
 
-## Engine extension needed (specified, not implemented)
+## Engine extension contract
+
+Implemented by the [S4 PR-2b engine runner](viewer-runner.md). The feature
+adapter and Rune view remain follow-up slices; the legacy API below is retained.
 
 Today `Command::RequestFullFile { id }` carries no attempt/generation, emits no
 progress, has no cancel, and answers `FullFileReady { id, path }` with no attempt;
@@ -157,17 +160,24 @@ attempt. These events use the existing bounded retry path. PR-2 queues behind it
 reports expiry as `Rejected`, which counts toward the retry cap like any other
 decode failure; there is no retry-free saturation input. Keeping fetched
 payloads across saturation instead of re-fetching is the existing #17
-limitation. Runner deadline timers
-are separate from the machine's single retry/control `WakeAt` timer.
+limitation. Queueing behind the permit applies to `FullBusy::Busy` only: when
+a timed-out worker is still running, the lane reports `FullBusy::Wedged` and
+the runner publishes the decoder failure immediately instead of waiting, so
+the adapter must not expect the same wait in both cases. A supervisor already
+parked in `Busy`, however, still answers its own deadline: expiry publishes
+`Deadline`, not `Decoder(Wedged)`, even if the lane has since become wedged.
+Runner deadline timers are separate from the machine's single retry/control
+`WakeAt` timer.
 
 Cancelling or timing out a non-cancelable decode must not release its permit while
 its buffer is still live: the worker retains ownership until it exits and drops
 the buffer. A queued replacement has its own deadline and can fail without ever
 allocating. A timed-out result awaiting UI hand-off is dropped under the same
 terminal-outcome arbitration, releasing only its own permit. A late answer never
-releases a newer attempt's permit. PR-2 must test hung fetches, queued and running
-decode expiry, completion/expiry races, and close/reopen before late completion;
-this pure-machine PR does not claim those runner guarantees are implemented.
+releases a newer attempt's permit. The engine runner tests hung fetches, queued and running
+decode expiry, completion/expiry races, and close/reopen before late completion.
+See [the runner contract](viewer-runner.md) for verified scope and caveats;
+feature/UI wiring remains separate.
 
 ### Wiring and views
 

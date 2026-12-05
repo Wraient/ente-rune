@@ -229,6 +229,13 @@ fn discard_answer(answer: Answer, shared: &Shared, ticket: FullTicket) {
     let _ = isolate(|| drop(answer));
     shared.release(ticket);
 }
+/// Unused callback ownership on refusal. The caller chooses where to dispose
+/// captures; the lane never runs or drops them on this submission path.
+pub struct FullRefused {
+    pub reason: FullBusy,
+    pub answer: Answer,
+    pub allowed: Box<dyn FnOnce() -> bool + Send>,
+}
 struct Work {
     ticket: FullTicket,
     source: FullSource,
@@ -316,14 +323,33 @@ impl FullDecodeLane {
         answer: Answer,
         allowed: Box<dyn FnOnce() -> bool + Send>,
     ) -> Result<(), FullBusy> {
+        self.submit_returning(ticket, source, bytes, answer, allowed)
+            .map_err(|refused| {
+                let reason = refused.reason;
+                let _ = isolate(|| drop(refused.answer));
+                let _ = isolate(|| drop(refused.allowed));
+                reason
+            })
+    }
+    /// Like `submit`, returning unused captures on refusal without dropping them.
+    pub fn submit_returning(
+        &self,
+        ticket: FullTicket,
+        source: FullSource,
+        bytes: usize,
+        answer: Answer,
+        allowed: Box<dyn FnOnce() -> bool + Send>,
+    ) -> Result<(), FullRefused> {
         let effects = self.shared.transition(LaneEvent::Submit {
             ticket,
             bytes: bytes.min(MAX_FULL_BYTES),
         });
         if let Some(LaneEffect::Refuse(why)) = effects.first() {
-            let _ = isolate(|| drop(answer));
-            let _ = isolate(|| drop(allowed));
-            return Err(*why);
+            return Err(FullRefused {
+                reason: *why,
+                answer,
+                allowed,
+            });
         }
         if let Err(refused) = self.sender.try_send(Work {
             ticket,
@@ -335,11 +361,13 @@ impl FullDecodeLane {
             let job = match refused {
                 mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job) => job,
             };
-            let _ = isolate(|| drop(job.answer));
-            let _ = isolate(|| drop(job.allowed));
             self.shared.transition(LaneEvent::Close);
             self.shared.release(ticket);
-            return Err(FullBusy::Closed);
+            return Err(FullRefused {
+                reason: FullBusy::Closed,
+                answer: job.answer,
+                allowed: job.allowed,
+            });
         }
         Ok(())
     }
