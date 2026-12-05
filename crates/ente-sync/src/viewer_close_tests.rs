@@ -183,6 +183,7 @@ struct GatedBlockingFetch {
     began: tokio::sync::mpsc::UnboundedSender<()>,
     release: Mutex<std::sync::mpsc::Receiver<()>>,
     done: tokio::sync::mpsc::UnboundedSender<()>,
+    timeout: Duration,
 }
 impl FetchBackend for Arc<GatedBlockingFetch> {
     fn fetch(
@@ -196,7 +197,15 @@ impl FetchBackend for Arc<GatedBlockingFetch> {
             tokio::task::spawn_blocking(move || {
                 let _ = this.began.send(());
                 let release = this.release.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let _ = release.recv_timeout(Duration::from_secs(10));
+                // The watchdog is not a release: without the test's signal the
+                // closure must not create the file, so a stalled test thread
+                // cannot unblock it past the timeout.
+                if release.recv_timeout(this.timeout).is_err() {
+                    drop(release);
+                    drop(reservation);
+                    let _ = this.done.send(());
+                    return Err(ViewerFailure::Transient);
+                }
                 drop(release);
                 let path = this.dir.join(this.name);
                 let result = if this.create {
@@ -307,6 +316,7 @@ async fn retired_fetch_past_begin_child() -> anyhow::Result<()> {
         began,
         release: Mutex::new(release_rx),
         done,
+        timeout: Duration::from_secs(10),
     });
     engine.send(bound_fetch(1, h.deadline()))?;
     dispatch_fetch(&mut h.runner, receiver.try_recv()?, first);
@@ -333,6 +343,7 @@ async fn retired_fetch_past_begin_child() -> anyhow::Result<()> {
         began: replacement_began,
         release: Mutex::new(replacement_release_rx),
         done: replacement_done,
+        timeout: Duration::from_secs(10),
     });
     let mut admitted = None;
     match engine.send(bound_fetch(2, h.deadline())) {
@@ -390,6 +401,7 @@ async fn retired_fetch_releases_its_slot_child() -> anyhow::Result<()> {
         began,
         release: Mutex::new(release_rx),
         done,
+        timeout: Duration::from_secs(10),
     });
     engine.send(bound_fetch(1, h.deadline()))?;
     dispatch_fetch(&mut h.runner, receiver.try_recv()?, backend);
@@ -407,6 +419,109 @@ async fn retired_fetch_releases_its_slot_child() -> anyhow::Result<()> {
         .send(bound_fetch(2, h.deadline()))
         .expect("retired fetch retained its plaintext slot");
     Ok(())
+}
+
+#[test]
+fn watchdog_timeout_does_not_release_the_fetch_fixture() {
+    let output = crate::tests::isolated_case("viewer::tests::close::watchdog_timeout_child");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "isolated child invoked by watchdog_timeout_does_not_release_the_fetch_fixture"]
+async fn watchdog_timeout_child() -> anyhow::Result<()> {
+    // No release is ever sent: when the watchdog fires, the closure must exit
+    // without creating its file instead of continuing past the gate.
+    let dir = tempfile::tempdir()?;
+    let (began, mut began_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_release, release_rx) = std::sync::mpsc::channel::<()>();
+    let (done, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let backend = Arc::new(GatedBlockingFetch {
+        dir: dir.path().to_owned(),
+        name: "watchdog.viewer",
+        create: true,
+        began,
+        release: Mutex::new(release_rx),
+        done,
+        timeout: Duration::from_millis(100),
+    });
+    let clock = FakeClock::new();
+    let fence = Fence::new(
+        ViewerTicket {
+            generation: 1,
+            attempt: 1,
+            file_id: 9,
+        },
+        clock.now() + Duration::from_secs(60),
+        clock,
+        Arc::new(|_| {}),
+    );
+    let (progress, _) = watch::channel(FetchProgress::Preparing);
+    let pending = tokio::spawn(backend.fetch(fence, progress, None));
+    began_rx.recv().await.expect("fetch closure did not begin");
+    let result = tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .expect("watchdog fetch never answered")
+        .expect("fetch task panicked");
+    assert!(
+        matches!(result, Err(ViewerFailure::Transient)),
+        "watchdog timeout must fail the fetch, not create the file"
+    );
+    done_rx.recv().await.expect("fetch closure did not finish");
+    assert!(
+        !dir.path().join("watchdog.viewer").exists(),
+        "watchdog timeout released the fetch fixture and created the file"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn replaced_and_cancelled_timer_tasks_exit() {
+    async fn exited(handle: tokio::task::AbortHandle) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("obsolete timer task did not exit");
+    }
+    let mut h = Harness::new();
+    // Re-arm while the first arm is still pending: the obsolete task must exit,
+    // not linger until the (fake) deadline. Without the abort the old task
+    // stays parked in `sleep_until` and this handle never finishes.
+    h.command(ViewerCommand::WakeAt {
+        deadline: h.deadline(),
+        timer: 1,
+    });
+    let obsolete = h.runner.timer_task.as_ref().unwrap().abort_handle();
+    assert!(!obsolete.is_finished(), "re-armed task already exited");
+    h.command(ViewerCommand::WakeAt {
+        deadline: h.deadline(),
+        timer: 1,
+    });
+    exited(obsolete).await;
+    // Cancelling a pending timer exits its task without queueing a wake.
+    let pending = h.runner.timer_task.as_ref().unwrap().abort_handle();
+    h.command(ViewerCommand::CancelWake { timer: 1 });
+    exited(pending).await;
+    assert!(lock(&h.runner.events.queue).is_empty());
+    assert!(matches!(*lock(&h.runner.timer), TimerState::Idle));
+    // Closing with a pending timer exits its task and drops queued wakes.
+    h.command(ViewerCommand::WakeAt {
+        deadline: h.deadline(),
+        timer: 2,
+    });
+    let closing = h.runner.timer_task.as_ref().unwrap().abort_handle();
+    h.command(ViewerCommand::Close);
+    exited(closing).await;
+    assert!(matches!(*lock(&h.runner.timer), TimerState::Idle));
+    assert!(lock(&h.runner.events.queue).is_empty());
 }
 
 #[tokio::test]

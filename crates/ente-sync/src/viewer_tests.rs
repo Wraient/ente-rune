@@ -299,6 +299,18 @@ async fn undrained_decode_expires_and_releases_only_its_own_handoff() {
     let reply = h.reply().await;
     assert!(matches!(h.runner.lane().state(), LaneState::Handoff { bytes: 16, .. }));
     h.clock.advance();
+    // The supervisor must observe the expired deadline and release the handoff
+    // on its own: `reply.take()` also checks the clock, so taking first would
+    // pass even if the supervisor never exits.
+    let decode_task = h.runner.decode.as_ref().unwrap().task.abort_handle();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !decode_task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("expired decode supervisor did not exit before its reply was taken");
+    assert_eq!(h.runner.lane().state(), LaneState::Ready);
     assert!(matches!(
         reply.take(),
         Some(ViewerAnswer::Failed(ViewerFailure::Deadline))
