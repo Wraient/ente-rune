@@ -386,7 +386,7 @@ async fn every_auth_command_has_an_absolute_tagged_queued_deadline() -> Result<(
         finish(&mut runner).await;
         let events = drain(&runner);
         assert!(
-            matches!(events.as_slice(), [Event::AuthResult {ticket:t,outcome}] if *t==ticket && if index==4 { *outcome==AuthOutcome::PasskeyPollExpired } else { matches!(outcome,AuthOutcome::Failed { kind } if *kind==crate::AuthFailureKind::Network) })
+            matches!(events.as_slice(), [Event::AuthResult {ticket:t,outcome}] if *t==ticket && if index==4 { *outcome==AuthOutcome::PasskeyPollExpired } else { matches!(outcome,AuthOutcome::Failed { kind } if *kind==crate::AuthFailureKind::Other) })
         );
     }
     assert!(runner.vault.load()?.is_none());

@@ -71,9 +71,12 @@ async fn a_closed_loopback_port_is_a_network_failure() {
     let address = listener.local_addr().unwrap();
     // Keep the port owned by this test; accept once and close at the transport layer so
     // another process can never take the port and answer with HTTP.
-    std::thread::spawn(move || {
-        let _ = listener.accept();
-    });
+    std::thread::Builder::new()
+        .name("closed-port".into())
+        .spawn(move || {
+            let _ = listener.accept();
+        })
+        .unwrap();
     let client = ente_accounts::AccountsClient::new(
         ente_accounts::AccountsClientConfig::new("io.ente.rune").with_origin(format!("http://{address}")),
     )
