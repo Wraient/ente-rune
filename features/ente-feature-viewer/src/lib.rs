@@ -22,6 +22,7 @@ pub mod open;
 pub mod slots;
 pub mod view;
 pub mod viewport;
+pub(crate) mod window_sync;
 
 mod reconcile;
 
