@@ -3,7 +3,6 @@ use ente_sync::Operation;
 use super::*;
 use crate::fixture;
 use crate::tiles::TileState;
-
 fn fixture_model(n: usize) -> Model {
     let calendar = fixture::calendar();
     let items = fixture::library(n, &calendar);
@@ -39,8 +38,8 @@ fn shown(n: usize) -> (Model, Vec<GalleryEffect>) {
     (m, fx)
 }
 
-fn file(id: i64, micros: i64) -> File {
-    File {
+pub(super) fn file(id: i64, micros: i64) -> ente_store::File {
+    ente_store::File {
         id,
         title: format!("{id}.jpg"),
         creation_time: micros,
@@ -51,11 +50,11 @@ fn file(id: i64, micros: i64) -> File {
     }
 }
 
-fn engine_model() -> Model {
+pub(super) fn engine_model() -> Model {
     Model::new(Source::Engine, fixture::calendar(), Vec::new())
 }
 
-fn signed_in() -> GalleryEvent {
+pub(super) fn signed_in() -> GalleryEvent {
     GalleryEvent::Engine(EngineEvent::AuthChanged(AuthState::SignedIn {
         user_id: 1,
         resumed: true,
@@ -72,7 +71,7 @@ fn fetch_requests(fx: &[GalleryEffect]) -> Vec<i64> {
 }
 
 fn token_of(m: &Model, id: i64) -> u64 {
-    match m.tiles.get(&id).map(|t| t.state) {
+    match m.tiles.get(&id).map(|t| t.state.clone()) {
         Some(TileState::Requested { token, .. } | TileState::Decoding { token, .. }) => token,
         other => panic!("tile {id} has no in-flight token: {other:?}"),
     }
@@ -145,7 +144,7 @@ fn engine_feed_shows_cache_then_syncs_then_reloads() {
     assert_eq!(m.feed, FeedState::Connecting);
     let fx = step(&mut m, signed_in());
     assert!(matches!(fx[0], GalleryEffect::LoadTimeline { offset: 0 }));
-    let page: Vec<File> = (0..PAGE as i64)
+    let page: Vec<ente_store::File> = (0..PAGE as i64)
         .map(|i| file(5000 - i, 1_700_000_000_000_000 - i * 1_000_000))
         .collect();
     let fx = step(&mut m, GalleryEvent::Engine(EngineEvent::Timeline(page)));
@@ -335,7 +334,7 @@ fn thumbnail_failed_marks_tile_failed_and_retries_after_sync() {
     );
     step(&mut m, GalleryEvent::VisibleRows(0..3));
     assert!(matches!(
-        m.tiles.get(&7).map(|t| t.state),
+        m.tiles.get(&7).map(|t| t.state.clone()),
         Some(TileState::Requested { generation: 0, .. })
     ));
 
@@ -350,7 +349,7 @@ fn thumbnail_failed_marks_tile_failed_and_retries_after_sync() {
         }),
     );
     assert!(matches!(
-        m.tiles.get(&7).map(|t| t.state),
+        m.tiles.get(&7).map(|t| t.state.clone()),
         Some(TileState::Requested { generation: 0, .. })
     ));
 
@@ -363,7 +362,7 @@ fn thumbnail_failed_marks_tile_failed_and_retries_after_sync() {
             message: "network".into(),
         }),
     );
-    assert_eq!(m.tiles.get(&7).map(|t| t.state), Some(TileState::Failed));
+    assert_eq!(m.tiles.get(&7).map(|t| t.state.clone()), Some(TileState::Failed));
     assert!(fetch_requests(&step(&mut m, GalleryEvent::VisibleRows(0..3))).is_empty());
 
     step(
@@ -504,11 +503,11 @@ fn timeline_prune_cancels_removed_decode_by_id_without_generation_churn() {
     m.now = m.tiles.next_wake().expect("tile 6 backoff");
     step(&mut m, GalleryEvent::Wake);
     assert!(matches!(
-        m.tiles.get(&7).map(|t| t.state),
+        m.tiles.get(&7).map(|t| t.state.clone()),
         Some(TileState::Decoding { generation: 0, .. })
     ));
     assert!(matches!(
-        m.tiles.get(&6).map(|t| t.state),
+        m.tiles.get(&6).map(|t| t.state.clone()),
         Some(TileState::Requested {
             generation: 0,
             attempt: 1,
@@ -554,7 +553,7 @@ fn timeline_prune_cancels_removed_decode_by_id_without_generation_churn() {
         "pruning a Decoding tile must not cancel upstream fetches or bump the generation: {fx:?}"
     );
     assert!(matches!(
-        m.tiles.get(&6).map(|t| t.state),
+        m.tiles.get(&6).map(|t| t.state.clone()),
         Some(TileState::Requested {
             generation: 0,
             attempt: 1,
@@ -637,8 +636,8 @@ fn synced_reload_does_not_request_failed_tile_that_moved_out_of_window_or_churn_
             message: "transient".into(),
         }),
     );
-    assert_eq!(m.tiles.get(&3).map(|t| t.state), Some(TileState::Failed));
-    assert_eq!(m.tiles.get(&4).map(|t| t.state), Some(TileState::Failed));
+    assert_eq!(m.tiles.get(&3).map(|t| t.state.clone()), Some(TileState::Failed));
+    assert_eq!(m.tiles.get(&4).map(|t| t.state.clone()), Some(TileState::Failed));
 
     // Sync completes and prepends one newer item (13), pushing failed item 3 out of the 10-tile window
     // while failed item 4 remains visible inside the new window.
@@ -677,7 +676,7 @@ fn synced_reload_does_not_request_failed_tile_that_moved_out_of_window_or_churn_
     assert_eq!(m.tiles.generation(), 0);
     assert!(m.tiles.get(&3).is_none());
     assert!(matches!(
-        m.tiles.get(&12).map(|t| t.state),
+        m.tiles.get(&12).map(|t| t.state.clone()),
         Some(TileState::Requested {
             generation: 0,
             attempt: 0,
@@ -743,7 +742,7 @@ fn reloading_timeline_at_rest_does_not_restart_ring_prefetch() {
             }),
         );
         assert!(
-            matches!(m.tiles.get(&id).map(|t| t.state), Some(TileState::Ready { .. })),
+            matches!(m.tiles.get(&id).map(|t| t.state.clone()), Some(TileState::Ready { .. })),
             "tile {id} must finish decoding before the reload"
         );
     }

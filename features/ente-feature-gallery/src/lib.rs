@@ -29,10 +29,12 @@ use machine::{FailedPhase, FeedState, GalleryEvent, JumpState, Model, Source, st
 use scrubber::ScrollLive;
 use services::Services;
 
-/// One timeline entry: a file id and the local day it was taken.
+/// One timeline entry: a file id, its timeline sort key and the local day it was taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Item {
     pub id: i64,
+    /// Epoch microseconds; the timeline orders newest first, then id descending.
+    pub creation_time: i64,
     pub day: Date,
 }
 
@@ -556,30 +558,32 @@ mod tests {
                 }
             }
 
-            let saw_backoff = model
+            let saw_backpressure = model
                 .tiles
                 .iter()
-                .any(|(_, t)| matches!(t.state, TileState::Backoff { .. }));
+                .any(|(_, t)| matches!(t.state, TileState::Backoff { .. } | TileState::DecodeHeld { .. }));
             if !expect_full {
                 assert!(
-                    !saw_backoff,
+                    !saw_backpressure,
                     "192px burst of 300 (~42 MiB) should fit in pool without backpressure"
                 );
             } else {
                 assert!(
-                    saw_backoff,
+                    saw_backpressure,
                     "256px burst of 300 (75 MiB) should trigger DecodePool::Full"
                 );
             }
 
             for _ in 0..20 {
                 for (_, tile) in model.tiles.iter() {
-                    match tile.state {
+                    match &tile.state {
                         TileState::Failed => panic!("visible tile failed after burst"),
                         TileState::Requested { attempt, .. }
+                        | TileState::DecodeHeld { attempt, .. }
                         | TileState::Decoding { attempt, .. }
+                        | TileState::Deferred { attempt }
                         | TileState::Backoff { attempt, .. } => {
-                            assert_eq!(attempt, 0, "pool backpressure incremented attempt: {:?}", tile.state);
+                            assert_eq!(*attempt, 0, "pool backpressure incremented attempt: {:?}", tile.state);
                         }
                         TileState::Ready { .. } => {}
                     }
@@ -797,3 +801,6 @@ mod empty_tests;
 mod scrubber_probe_tests;
 #[cfg(test)]
 mod scrubber_tests;
+
+#[cfg(test)]
+mod thumb_saturation_tests;

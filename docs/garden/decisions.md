@@ -5,6 +5,147 @@ evidence on a PR; don't re-raise it as a finding. To challenge one, show new evi
 finding that repeats an entry here is answered with a link to it. Authors add an entry whenever they
 rebut a finding with evidence, so the next push doesn't get the same finding again.
 
+## Loop v2: bounded review rounds, hard PR size gate, WIP limit (2026-12-05)
+
+Owner-approved review-loop changes:
+
+- **Bounded review rounds.** Rounds 1–2 (local or hosted) fix or rebut every CodeRabbit, Greptile and
+  Codex-bot finding, minor included, and resolve its thread. After two hosted CodeRabbit review rounds
+  on a PR, Critical and Major findings still block until fixed or rebutted with evidence; every new
+  finding below Major from any of those bots (Minor, Trivial/nitpick, "architecture" note) is not
+  fixed in that PR — it goes into one follow-up issue per PR titled
+  "Follow-ups from PR #N review", labelled `review-followup`, with a checklist of thread links; each
+  thread gets a reply citing the issue, then is resolved.
+- **The 1,000-changed-line PR size budget is a hard gate at open.** CI fails a pull request over
+  budget (`PR_SIZE_STRICT=1`) and fails closed when it cannot resolve the base or diff; local
+  pre-push guardrails stays warn-only. The only escape hatch is the `size-exception` label
+  (`PR_SIZE_EXCEPTION=1`) **and** a change to this file in the same diff: CI rejects a label without
+  a `docs/garden/decisions.md` change. `--no-renames` counts a pure move as a delete plus an add.
+- **WIP limit is orchestrator-enforced.** At most ~4 open feature PRs at once, prioritised along the
+  MVP path (login → gallery → viewer → wiring → logout); hardening that no user-visible flow needs
+  waits. A feature PR changes product behaviour (`feat`/`fix`/`perf`); docs, CI and bench PRs don't
+  count. Agents don't open a new PR while 4 are open unless the orchestrator says so.
+- **Gate changes need cross-model review.** A PR that changes `scripts/guardrails.py` or the CI gate
+  wiring is visible in its diff; the orchestrator's cross-model reviewer checks that the gate was not
+  weakened for that PR before merge. No base-checkout machinery is added.
+- **Grandfathered over-budget PRs** (opened before the gate): #43, #46, #51, #54, #55 and #56. They
+  carry the `size-exception` label and need no separate entries; CI passes the PR number and
+  guardrails exempts this set from the decisions-diff check. New exceptions do need an entry. Over
+  budget means counted lines after the documented exclusions, not GitHub's raw additions; #52 and #68
+  pass on counted lines.
+
+## A save is fenced before writing credentials (#38)
+
+`Vault::store` durably creates the existing per-endpoint sign-out record before
+writing either backend. It removes the fence only after a persistent save's
+cleanup succeeds, as the last fallible operation. Every save-path rename and
+unlink is followed by a parent-directory fsync on Unix (`durable_write` /
+`durable_unlink`), so an acknowledged save or fence removal survives a power
+loss; a missing file is success for the unlink. Windows has no directory fsync:
+metadata stays consistent, but an acknowledged rename/unlink is not guaranteed
+durable across power loss. A lost fence write can leave the later credential
+durable without a fence, so a restart can resume an unconfirmed save; a lost
+unlink re-blocks a committed save until the next cleanup. The Unix post-unlink
+restore below cannot observe a sync error on Windows because there is no
+directory fsync to fail. Memory-only saves retain the fence. `save` constructs
+the client before calling `store`, so a client-construction error cannot follow
+this commit point. No credential format, keyring service, generation, or epoch
+migration is needed. Failure also fences any previous session for this endpoint;
+the next successful login clears it. Other endpoints are unaffected.
+
+The fence's content is its durable reason. A save writes the fixed marker
+`save` (`FenceReason::UnconfirmedSave`); a logout writes empty content
+(`FenceReason::Logout`). Empty, unknown or unreadable content reads as
+`Logout`, the pre-reason format and the fail-safe: a fence that cannot be
+classified keeps the logout retry instead of admitting a login as a failed
+save. A logout started over an unconfirmed save's fence rewrites it as
+`Logout`. `store` never downgrades a logout fence: when one exists it keeps
+that reason (and its cleanup requirement) through the save, still runs
+`clear_files`, and removes the fence only after a durable successful save. A
+save on an unfenced profile writes `UnconfirmedSave`. `store` on a profile
+that was already fenced also finishes the file half of the old cleanup
+(`clear_files`: the plaintext fallback and every `session-*.tmp` /
+`signed-out-*.tmp` staging file) before writing a credential, and returns
+before writing if that fails. The staging sweep always ends with a
+parent-directory sync, even when it removed nothing, so a retry after an
+unlink whose sync failed still makes the directory durable. It deliberately
+does not retry the keyring delete: `set_password` overwrites this endpoint's
+one entry, and a delete failure must not block every login on a fenced profile.
+
+**Windows in-place fence replacement (residual).** A logout rewrites the save fence
+in place. If its acknowledgement survives but the rename-replace is lost (NTFS has
+no directory fsync), the older `save` marker can survive; the next start's cleanup
+failure then publishes `SignedOut` (login admitted) instead of `SignOutFailed`. No
+record resumes while any fence exists, so only the admission restriction is lost.
+A separate logout marker with logout-wins precedence was evaluated but not adopted:
+it adds a second durable marker and two-marker removal/restore logic (about 30
+non-test lines plus tests) to a file already at the 800-line guardrail, and its
+creation is itself not directory-durable on Windows, so a power loss can still lose
+it. This is the documented Windows double-fault limitation: power loss during a
+logout and a cleanup failure on the next start. (CodeRabbit review 6190235109.)
+
+A fenced save that takes the plaintext fallback first deletes the prior keyring
+entry. The failed keyring write cannot have replaced it, so committing the
+fallback and clearing the fence would otherwise retain credential material with
+no remaining cleanup obligation. If that delete fails (other than `NoEntry`), the
+save returns before writing the fallback and the fence keeps its reason. This is
+deliberately stricter than the general rule that a delete failure must not block
+a login: a fallback commit would clear the only cleanup marker while retaining
+the credential, so this branch fails instead.
+
+The synchronous storage path adds no async operation, lock, timer or retry.
+External auth inputs and completions still pass through `auth_execution::step`;
+`Fence::commit` releases its state lock before invoking storage. The cases are:
+
+| Exit / interruption | Restart outcome |
+|---|---|
+| Generation reservation fails | No new backend record; a previous session may still resume if the counter did not advance |
+| Serialization, recovery-key or client construction fails after reservation | No new backend record; the advanced counter or fresh epoch already supersedes the previous record |
+| Initial fence write fails | No credential was written; the advanced counter or fresh epoch already supersedes the previous record |
+| Keyring write fails fatally | No credential was written and the fence stays; no resume |
+| Keyring unavailable; opted-in fallback succeeds | Fence clears last; new fallback resumes |
+| Keyring unavailable; fallback write/cleanup fails | Fence stays; no resume |
+| Keyring unavailable; memory-only succeeds | Fence stays; no resume, current login stays in memory |
+| Keyring succeeds; fallback cleanup succeeds | Fence clears last; new keyring record resumes |
+| Fallback cleanup fails; rollback succeeds | Fence stays; no resume |
+| Fallback cleanup and rollback both fail | Fence stays; no resume |
+| Final fence removal fails before the unlink | Fence remains (including a directory at its path); error and no resume |
+| Panic or process death before any new credential write | No new session to resume; old successful session or signed out, depending on durable progress |
+| Panic or process death after credential write, before fence removal | Durable fence blocks every surviving record |
+| Process death/panic during or after successful fence removal, before success delivery | Commit may have happened; restart may resume although the UI never confirmed login |
+
+A failure once the fence is written leaves it; an earlier failure writes no
+credential and may leave the previous session resumable or already supersede
+it, depending on whether the counter advanced. The final row is the unavoidable
+commit/acknowledgment window, not a returned storage error. A user can see an
+interrupted login and then be signed in on the next start. The fence removal is
+followed by a parent-directory fsync. If the unlink lands but that fsync fails,
+`unmark_signed_out` rewrites the same reason durably before returning the error,
+so a delivered failure still cannot resume; only if that rewrite also fails can
+the fence be gone while the credential is durable, the documented double-fault
+residual. The OS keyring's own persistence is the keyring service's contract.
+Hardware or storage that violates acknowledged fsync durability is outside the
+contract; no new platform durability guarantees are claimed.
+
+A fence found at startup with local cleanup still failing reports its reason:
+`Logout` becomes `SignOutFailed` (the UI retries `Logout`), while
+`UnconfirmedSave` becomes `SignedOut` (a login is admitted). No credential can
+resume while the fence exists. A new login's save wipes the local replica and
+cache, then `store` finishes the fenced file cleanup before writing credentials
+(and fails before writing if either step fails); an explicit logout is still
+retried at every start. This keeps a failed save's fence from making an ordinary
+login retry depend on finishing logout storage (CodeRabbit review 6185893793)
+without presenting an unfinished explicit logout as a plain sign-in (CodeRabbit
+review 6187962933).
+
+The existing execution machine owns exactly-once answers: success/error settle
+`Commit`/`Fail`; a worker panic settles `Fail`. Deadline or retirement before
+commit prevents storage; during commit it owes the single winning answer.
+Logout waits for the entered save and then fences/clears it. Shutdown retires the
+consumer and joins the worker; it can discard the old reply, with restart
+reconciliation as documented below (#32). Process death has no live consumer to
+answer. None of these exits adds a second answer or bypasses the machine.
+
 ## The publish point is the only replica-owner writer (#47)
 
 CodeRabbit review 6166169048 flagged that every login ran a second owner/cache pass and waited for
@@ -42,6 +183,62 @@ through `EditEmail`, so machine-held email text always originates from the edito
 never stale-empty on a populated form. Every code-scene fixture seeds the editor (`auth_scenes.rs`,
 pinned by `back_from_code_scene_keeps_the_typed_email_visible`); the `code_view` helper the finding
 cited is test-only. No change made.
+
+## Token-scoped decode outcomes, not anonymous capacity (#55)
+
+An executor must report every accepted job that ends without a `Decoded` answer as a
+`Dropped { id, generation, token, reason }`; `DecodeExecutor::take_dropped` is required and
+`take_freed` was removed (review 6192513827). Anonymous capacity could retry a different held
+tile while the tile whose job was silently dropped stayed `Decoding` with its bytes and
+reservation, closing the fetch gate while the executor was idle. The gallery retires only the
+matching attempt: it releases the payload and reservation into `Deferred` (uncharged); stale
+or superseded tokens change no tile; each outcome may retry one held payload. `DecodePool`,
+`ManualDecodePool` and the test fakes report queued cancellations and undelivered results too,
+so capacity always follows an outcome. Pinned by
+`a_dropped_current_attempt_releases_bytes_and_recovers`,
+`a_dropped_cancelled_or_superseded_token_changes_nothing`, and
+`a_silently_cancelled_executor_job_reports_its_token`; removing the `Dropped` transition makes
+the first test fail.
+
+## Decode admission counts pending terminal outcomes (#55)
+
+CodeRabbit discussion r4804465101: with capacity 1, repeated submit/cancel cycles each appended
+a `Dropped` without draining, so `dropped` grew without bound. `Shared` now tracks `accepted`,
+the jobs whose terminal outcome the consumer has not taken (queued, running, undelivered
+results and drops). `submit` refuses at `capacity`; `drain`/`take_dropped` release one slot
+per taken outcome, and a generation bump releases the slots it supersedes. Outcomes are never
+discarded to make room. Pinned by
+`undelivered_dropped_outcomes_hold_admission_capacity_until_taken` and
+`undrained_results_hold_admission_capacity_until_drained`; counting only `queue.len()` makes
+the first fail.
+
+## Repeated budget drops are bounded per tile (#55)
+
+CodeRabbit review 6194953407: a token-scoped `Budget` drop leaves the tile `Deferred` for an
+uncharged refetch, so an executor that always drops drives an endless fetch/decode loop.
+`Tile::budget_drops` now counts `Budget` outcomes since the last successful decode; at
+`MAX_BUDGET_DROPS` (3) the tile goes `Failed`. The count resets on `Ready` and a re-mounted tile
+starts at zero; other drop reasons still retire the attempt without charging it. Pinned by
+`a_persistently_budget_dropping_executor_bounds_refetches_and_fails_the_tile`; removing the
+bound makes the tile keep refetching instead of quiescing.
+
+## Direct pool callers must consume both outcome streams (#55)
+
+CodeRabbit review 6196095355 flagged that a direct `DecodePool`/`ManualDecodePool` caller can
+`drain()` while ignoring `take_dropped`, leaving cancelled/dropped outcomes holding admission
+slots. The requirement is now documented on `drain`/`cancel` and in `docs/design/thumbnails.md`;
+`Services` is the only in-tree caller and already drains both. No behavioural change: silently
+discarding the drops to free slots would reintroduce the token-outcome loss the new admission
+slots exist to prevent.
+
+## Admission headroom is checked once per pass (#55)
+
+The final review noted the admission gate is checked once per pass, so several fetches can start
+on one worst-case payload of headroom. Making it per-fetch with the 4 MiB worst case would cap a
+pass at eight fetches and serialize the 5K/`MAX_PENDING` admission that the gallery's bounded
+batches rely on, so the documented claim is now pass-wide: the pass starts no gated fetch when
+`retained_encoded + 4 MiB` exceeds the budget, and a returned payload that still overflows
+becomes an uncharged `Deferred`. This is a wording correction, not a behaviour change.
 
 ## Product rules
 
@@ -251,6 +448,90 @@ which descendant owns focus and whether focus is visible separately: only the sl
 focus keeps the scroll preview, and only focus-visible (not pointer focus) keeps Back to top
 hidden. Pinned by `pointer_press_on_a_year_button_focuses_it_and_seeks` and
 `back_to_top_hides_while_the_scrubber_is_active_and_returns_after_leave`.
+
+## Incremental eligibility diffs retain the existing commit thread (#16)
+
+The first local review requested moving `apply_collections` into `spawn_blocking`
+because name-only updates scanned every membership. Fixed the scan instead:
+readable visible collection updates do not inspect memberships; only deleted,
+hidden or skipped collections enumerate the memberships whose eligibility can
+change. File and trash pages probe only their changed ids through indexed lookups.
+The before/after predicates run in the same transaction and return ids only after
+commit. No query scans unrelated collections or the whole file library.
+
+The existing inline SQLite commit model is retained. Moving it to a detached
+blocking task requires a separate cancellation/logout ownership design; aborting
+its async waiter alone could allow a commit after sign-out cleanup. That widening
+is outside this issue (orchestrator scope decision).
+
+Paired in-memory SQLite fixture on 2026-12-03, 100,000 files/memberships in one
+collection, debug test profile: main's 100 name-only updates took 1.782 ms and
+this change took 8.497 ms (about 0.067 ms added per update); a single file hide
+took 75.766 µs versus 198.250 µs. These are one paired headless run, not an I/O or
+UI latency benchmark. Large collection removals still visit their affected
+memberships, as deletion already does; worst-case disk/large-deletion latency is
+unmeasured and remains part of the existing synchronous commit model.
+
+## Removal FIFO, restores and the large-collection cap (#16 review)
+
+A committed removal may only coalesce into the event queue's tail when that tail is a
+`FilesRemoved` of the same generation. A queued timeline page or `FilesRestored` is an
+ordering fence: the old "find the first removal anywhere" merge could deliver a later
+removal before a page read earlier, and the page would then resurrect the file. The
+merge itself is one linear pass for batches over 64 ids (the reviewer's 32k + 32k case
+no longer performs a billion element moves under the queue lock); small ascending pages
+use binary-search insertion, which appends. Dedup is preserved and `Overflowed` is
+emitted only when the unique union exceeds 65,536 ids.
+
+The restoration path keeps a per-generation ledger of reported-removed ids in the
+engine (same 65,536 cap; exceeding it emits `Overflowed` and stops restore tracking).
+After each committed stage one batched visibility probe (`Store::visible_among`, a
+temp-table join over the same `VISIBLE_FILE` predicate) finds the ids a restore or move
+made visible again; they leave the ledger and publish `FilesRestored`. The gallery keeps
+at most 4096 metadata-only tombstones per generation and re-inserts them by
+`(creation_time, id)` order; a failed reload can no longer leave a restored file missing.
+Tombstones clear on `SyncDone`, a completed reload, a generation change or sign-out. No
+commit moved off the engine runtime; the added work is bounded by the same caps and runs
+in the existing synchronous stage.
+
+`apply_collections` stops enumerating a losing collection's memberships as soon as the
+unique affected set passes 65,536 and returns the over-cap set without probing; the
+caller degrades to `Overflowed` exactly as before, but no longer walks a large collection
+that cannot be reported id by id. The before/after probes are now one temp-table join per
+commit instead of one prepared lookup per id.
+
+A restore is merged into the timeline in one linear pass (existing entries win on a duplicate
+id), never by scanning every survivor and inserting: 100,000 entries plus 4096 tombstones is
+O(n + m), not the ~410 million comparisons the first draft performed in the event handler.
+Buffered `Loading` pages hold `Item`s, so a file pruned while a retry's page load is still in
+flight is tombstoned and restored into the shown list immediately, and into the buffered pages only when the
+item sorts inside the already-read prefix, so the buffer stays ordered and unread suffix
+entries are left to pagination. Undrained removal/restore events are bounded at 32 entries
+(32 x 512 KiB payload): alternating removals and restores cannot merge without changing
+their order, so an over-long run collapses to one explicit `Overflowed` marker at its oldest
+position instead of growing the queue; pages keep their relative order and the gallery
+reloads, so nothing is dropped silently. Only one undrained `Timeline` answer is kept:
+a newer `LoadTimeline` replaces the queued page in place (the newest request wins), so
+a client submitting many undrained timeline requests cannot grow the protected set.
+`SyncDone` coalesces the same way: one undrained completion is kept, a newer one replaces
+it with the latest `Counts`, and failures remain separate `Error { operation: Sync |
+SyncWorker }` events, so a later success cannot mask an earlier error. Together these keep
+the protected set constant and let media admission reopen once the queue drains.
+
+Sign-out resets the removal ledger at the same point it clears the replica: a bounded
+overflow from the previous session must not make the next session's first sync keep
+ineligible tiles. `SyncDone` is published only after the store counts read succeeds; a
+failed count read after committed stages leaves the ledger in place, so a same-generation
+retry still probes its ids and can publish the restores, while the gallery receives the
+sync error and retries.
+
+Paired in-memory SQLite fixture on 2026-12-04, debug test profile, one collection with
+100,000 memberships, archiving it in one stage: before this round 491.6 ms and 99,999
+reported ids (every membership enumerated, then 100k per-id probes before and after);
+after 48.3 ms and 65,537 ids (enumeration stops at the cap, probes skipped, caller reports
+`Overflowed`). Same ignored `issue16_benchmark` fixture, one run each, not an I/O or UI
+latency benchmark. The remaining 48 ms is dominated by enumerating 65,537 rows and the
+transaction itself, still on the engine runtime and still bounded by the notification cap.
 
 - Benchmark scope-stop failure remains terminal (#53 local review, 2026-12-04).
   Do not retry probes, samples or manager stop requests automatically: the

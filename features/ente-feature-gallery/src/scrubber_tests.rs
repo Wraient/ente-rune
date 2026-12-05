@@ -378,7 +378,7 @@ fn dragging_scrubber_scrolls_and_loads_tiles_then_back_to_top_returns_home() {
                     let id = rt.state.model.items[index].id;
                     assert!(
                         matches!(
-                            rt.state.model.tiles.get(&id).map(|t| t.state),
+                            rt.state.model.tiles.get(&id).map(|t| t.state.clone()),
                             Some(crate::machine::TileState::Ready { .. })
                         ),
                         "scrolled tile {id} did not load"

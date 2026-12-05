@@ -34,7 +34,7 @@ pub(crate) fn rgba(target_px: u32) -> Rgba {
 }
 
 pub(crate) fn token_of(tiles: &Tiles, id: i64) -> Option<u64> {
-    match tiles.get(&id).map(|t| t.state) {
+    match tiles.get(&id).map(|t| t.state.clone()) {
         Some(TileState::Requested { token, .. } | TileState::Decoding { token, .. }) => Some(token),
         _ => None,
     }
@@ -85,13 +85,31 @@ fn assert_common_invariants(tiles: &Tiles, oracle: &TestOracle) {
             requested += 1;
         }
         if let TileState::Requested { attempt, .. }
+        | TileState::DecodeHeld { attempt, .. }
         | TileState::Decoding { attempt, .. }
-        | TileState::Backoff { attempt, .. } = tile.state
+        | TileState::Deferred { attempt }
+        | TileState::Backoff { attempt, .. } = &tile.state
         {
-            assert!(attempt <= MAX_ATTEMPTS, "tile {id} attempt {attempt} > {MAX_ATTEMPTS}");
+            assert!(*attempt <= MAX_ATTEMPTS, "tile {id} attempt {attempt} > {MAX_ATTEMPTS}");
         }
     }
     assert_eq!(tiles.reserved(), actual_sum, "reserved accounting drifted");
+    let independently_retained: usize = tiles
+        .iter()
+        .map(|(_, tile)| match &tile.state {
+            TileState::Decoding { source, .. } | TileState::DecodeHeld { source, .. } => source.encoded_bytes(),
+            TileState::Requested { .. }
+            | TileState::Deferred { .. }
+            | TileState::Backoff { .. }
+            | TileState::Ready { .. }
+            | TileState::Failed => 0,
+        })
+        .sum();
+    assert_eq!(
+        tiles.retained_encoded_bytes(),
+        independently_retained,
+        "retained encoded accounting drifted from the per-tile sources"
+    );
     let expected_vis_bytes = oracle.expected_visible_bytes();
     assert!(
         tiles.reserved() <= ACTIVE_LIMIT.max(expected_vis_bytes),
@@ -107,6 +125,11 @@ fn assert_common_invariants(tiles: &Tiles, oracle: &TestOracle) {
         );
     }
     assert!(requested <= MAX_PENDING, "requested {requested} > {MAX_PENDING}");
+    assert!(
+        tiles.retained_encoded_bytes() <= 32 * 1024 * 1024,
+        "held encoded bytes {} exceed the 32 MiB cap",
+        tiles.retained_encoded_bytes()
+    );
 
     // 5. At most MAX_ATTEMPTS failure retries (plus 1 initial request + scroll-cancel / backpressure re-requests) per stay.
     for (&id, &count) in &oracle.stays {
@@ -129,8 +152,13 @@ pub(crate) fn drive_and_check(
     let pre_px = oracle.target_px;
     let pre_in_flight: HashMap<i64, TileState> = tiles
         .iter()
-        .filter(|(_, t)| matches!(t.state, TileState::Requested { .. } | TileState::Decoding { .. }))
-        .map(|(&id, t)| (id, t.state))
+        .filter(|(_, t)| {
+            matches!(
+                t.state,
+                TileState::Requested { .. } | TileState::DecodeHeld { .. } | TileState::Decoding { .. }
+            )
+        })
+        .map(|(&id, t)| (id, t.state.clone()))
         .collect();
     let mut was_thumb_ready = None;
     if let TileEvent::ThumbReady {
@@ -217,7 +245,7 @@ pub(crate) fn drive_and_check(
         for id in pre_ring_failed {
             if tiles.window.contains(&id) {
                 assert_eq!(
-                    tiles.get(&id).map(|t| t.state),
+                    tiles.get(&id).map(|t| t.state.clone()),
                     Some(TileState::Failed),
                     "ring Failed tile {id} must stay Failed across reload/retain"
                 );
@@ -231,7 +259,10 @@ pub(crate) fn drive_and_check(
     }
     for id in decode_full_ids {
         if matches!(pre_in_flight.get(&id), Some(TileState::Decoding { .. }))
-            && matches!(tiles.get(&id).map(|t| t.state), Some(TileState::Backoff { .. }))
+            && matches!(
+                tiles.get(&id).map(|t| t.state.clone()),
+                Some(TileState::DecodeHeld { .. } | TileState::Backoff { .. })
+            )
         {
             *oracle.defers.entry(id).or_insert(0) += 1;
         }
@@ -283,7 +314,15 @@ pub(crate) fn drive_and_check(
                         Some(TileState::Requested { generation, token, .. })
                             if *generation == job.generation && *token == job.token
                     );
-                if !bumped && !ready_for_requested && !res_changed {
+                // A token-scoped dropped outcome retries a held payload with its original
+                // token; that is the one allowed Decode for a pre-step in-flight tile without a
+                // generation bump.
+                let retried_held = matches!(
+                    pre_in_flight.get(&job.id),
+                    Some(TileState::DecodeHeld { generation, token, .. })
+                        if *generation == job.generation && *token == job.token
+                );
+                if !bumped && !ready_for_requested && !retried_held && !res_changed {
                     assert!(
                         !pre_in_flight.contains_key(&job.id),
                         "invariant 4: re-decoded in-flight tile {} without generation bump",
@@ -303,7 +342,7 @@ pub(crate) fn drive_and_check(
         // decodes/pixels come back with fresh tokens. Every pre-resize Requested tile still
         // in the window must remain Requested with its generation, token and attempt: a
         // silently dropped entry (or a phase change) would lose the fetch with no cancel.
-        for (&id, &old_state) in &pre_in_flight {
+        for (&id, old_state) in &pre_in_flight {
             let TileState::Requested {
                 generation,
                 token,
@@ -316,7 +355,7 @@ pub(crate) fn drive_and_check(
             if !win_set.contains(&id) {
                 continue;
             }
-            match tiles.get(&id).map(|t| t.state) {
+            match tiles.get(&id).map(|t| t.state.clone()) {
                 Some(TileState::Requested {
                     generation: kept,
                     token: kept_token,
@@ -324,12 +363,12 @@ pub(crate) fn drive_and_check(
                     ..
                 }) => {
                     assert_eq!(
-                        kept, generation,
+                        kept, *generation,
                         "resize must keep retained fetch {id} on its generation"
                     );
-                    assert_eq!(kept_token, token, "resize must keep retained fetch {id} on its token");
+                    assert_eq!(kept_token, *token, "resize must keep retained fetch {id} on its token");
                     assert_eq!(
-                        kept_attempt, attempt,
+                        kept_attempt, *attempt,
                         "resize must keep retained fetch {id} at its attempt"
                     );
                 }
@@ -338,12 +377,15 @@ pub(crate) fn drive_and_check(
         }
     }
     if bumped && !res_changed {
-        for (&id, &old_state) in &pre_in_flight {
+        for (&id, old_state) in &pre_in_flight {
             if !win_set.contains(&id) {
                 continue;
             }
             *oracle.cancels.entry(id).or_insert(0) += 1;
             let (TileState::Requested {
+                attempt: old_attempt, ..
+            }
+            | TileState::DecodeHeld {
                 attempt: old_attempt, ..
             }
             | TileState::Decoding {
@@ -356,12 +398,14 @@ pub(crate) fn drive_and_check(
                 .get(&id)
                 .unwrap_or_else(|| panic!("retained in-flight tile {id} dropped from entries on cancel"));
             assert!(
-                !matches!(tile.state, TileState::Failed),
+                !matches!(&tile.state, TileState::Failed),
                 "window cancel must not mark retained tile {id} Failed"
             );
-            match tile.state {
+            match &tile.state {
                 TileState::Requested { attempt, .. }
+                | TileState::DecodeHeld { attempt, .. }
                 | TileState::Decoding { attempt, .. }
+                | TileState::Deferred { attempt }
                 | TileState::Backoff { attempt, .. } => {
                     assert_eq!(
                         attempt, old_attempt,
@@ -380,16 +424,18 @@ pub(crate) fn drive_and_check(
     oracle.attempts.retain(|id, _| win_set.contains(id));
     for (&id, tile) in tiles.iter() {
         if let TileState::Requested { attempt, .. }
+        | TileState::DecodeHeld { attempt, .. }
         | TileState::Decoding { attempt, .. }
-        | TileState::Backoff { attempt, .. } = tile.state
+        | TileState::Deferred { attempt }
+        | TileState::Backoff { attempt, .. } = &tile.state
         {
             if let Some(&prev) = oracle.attempts.get(&id) {
                 assert!(
-                    attempt >= prev,
+                    *attempt >= prev,
                     "tile {id} attempt decreased from {prev} to {attempt} while staying in window"
                 );
             }
-            oracle.attempts.insert(id, attempt);
+            oracle.attempts.insert(id, *attempt);
         }
     }
 

@@ -1,7 +1,18 @@
 use super::*;
 
+fn token_of_opt(tiles: &Tiles, id: i64) -> Option<u64> {
+    match tiles.get(&id).map(|t| &t.state) {
+        Some(
+            TileState::Requested { token, .. }
+            | TileState::DecodeHeld { token, .. }
+            | TileState::Decoding { token, .. },
+        ) => Some(*token),
+        _ => None,
+    }
+}
+
 fn token_of(tiles: &Tiles, id: i64) -> u64 {
-    match tiles.get(&id).map(|t| t.state) {
+    match tiles.get(&id).map(|t| t.state.clone()) {
         Some(TileState::Requested { token, .. } | TileState::Decoding { token, .. }) => token,
         other => panic!("tile {id} has no in-flight token: {other:?}"),
     }
@@ -53,20 +64,20 @@ fn overflowed_overload_defers_unlisted_attempts_without_charging_them() {
     );
     assert!(
         matches!(
-            tiles.get(&1).map(|t| t.state),
+            tiles.get(&1).map(|t| t.state.clone()),
             Some(TileState::Backoff { attempt: 0, .. })
         ),
         "unlisted tile 1 must defer without consuming a retry: {:?}",
-        tiles.get(&1).map(|t| t.state)
+        tiles.get(&1).map(|t| t.state.clone())
     );
     for id in [2, 3] {
         assert!(
             matches!(
-                tiles.get(&id).map(|t| t.state),
+                tiles.get(&id).map(|t| t.state.clone()),
                 Some(TileState::Backoff { attempt: 1, .. })
             ),
             "listed tile {id} must be charged: {:?}",
-            tiles.get(&id).map(|t| t.state)
+            tiles.get(&id).map(|t| t.state.clone())
         );
     }
     // All three still retry from the same Backoff: nothing is stuck and nothing was failed.
@@ -139,9 +150,9 @@ fn stale_fetch_failure_after_readmit_does_not_fail_new_request() {
             .is_empty()
     );
     assert!(
-        matches!(tiles.get(&1).map(|t| t.state), Some(TileState::Requested { token, .. }) if token == new_token),
+        matches!(tiles.get(&1).map(|t| t.state.clone()), Some(TileState::Requested { token, .. }) if token == new_token),
         "the old failure must not disturb the new attempt: {:?}",
-        tiles.get(&1).map(|t| t.state)
+        tiles.get(&1).map(|t| t.state.clone())
     );
     assert_eq!(tiles.reserved(), reserved);
     // The new fetch failing does fail the tile.
@@ -153,7 +164,7 @@ fn stale_fetch_failure_after_readmit_does_not_fail_new_request() {
             token: new_token,
         },
     );
-    assert_eq!(tiles.get(&1).map(|t| t.state), Some(TileState::Failed));
+    assert_eq!(tiles.get(&1).map(|t| t.state.clone()), Some(TileState::Failed));
 }
 
 #[test]
@@ -237,9 +248,9 @@ fn stale_decode_result_after_readmit_is_ignored_and_newer_delivers() {
             .is_empty()
     );
     assert!(
-        matches!(tiles.get(&1).map(|t| t.state), Some(TileState::Decoding { token, .. }) if token == new_token),
+        matches!(tiles.get(&1).map(|t| t.state.clone()), Some(TileState::Decoding { token, .. }) if token == new_token),
         "the old decode result must not disturb the new attempt: {:?}",
-        tiles.get(&1).map(|t| t.state)
+        tiles.get(&1).map(|t| t.state.clone())
     );
     assert_eq!(tiles.reserved(), reserved);
     // The new decode succeeds: Ready + Paint.
@@ -252,7 +263,10 @@ fn stale_decode_result_after_readmit_is_ignored_and_newer_delivers() {
             result: Ok(rgba(64)),
         },
     );
-    assert!(matches!(tiles.get(&1).map(|t| t.state), Some(TileState::Ready { .. })));
+    assert!(matches!(
+        tiles.get(&1).map(|t| t.state.clone()),
+        Some(TileState::Ready { .. })
+    ));
     assert!(fx.iter().any(|e| matches!(e, TileEffect::Paint { .. })));
 }
 
@@ -397,7 +411,9 @@ fn resize_keeps_in_flight_fetches_and_redoes_only_decodes() {
         },
     );
     assert!(old_decode.is_empty(), "stale decode must be ignored: {old_decode:?}");
-    assert!(matches!(tiles.get(&3).map(|t| t.state), Some(TileState::Decoding { token, .. }) if token == new_token));
+    assert!(
+        matches!(tiles.get(&3).map(|t| t.state.clone()), Some(TileState::Decoding { token, .. }) if token == new_token)
+    );
     tiles.step(
         5.0,
         TileEvent::Decoded {
@@ -407,7 +423,10 @@ fn resize_keeps_in_flight_fetches_and_redoes_only_decodes() {
             result: Ok(rgba(128)),
         },
     );
-    assert!(matches!(tiles.get(&3).map(|t| t.state), Some(TileState::Ready { .. })));
+    assert!(matches!(
+        tiles.get(&3).map(|t| t.state.clone()),
+        Some(TileState::Ready { .. })
+    ));
 }
 
 #[test]
@@ -479,7 +498,7 @@ fn rest_dropping_decoding_tile_cancels_decode_by_token() {
         "the old decode result must never deliver to the re-admitted tile"
     );
     assert!(matches!(
-        tiles.get(&2).map(|t| t.state),
+        tiles.get(&2).map(|t| t.state.clone()),
         Some(TileState::Decoding { token, .. }) if token == new_token
     ));
     tiles.step(
@@ -491,7 +510,10 @@ fn rest_dropping_decoding_tile_cancels_decode_by_token() {
             result: Ok(rgba(64)),
         },
     );
-    assert!(matches!(tiles.get(&2).map(|t| t.state), Some(TileState::Ready { .. })));
+    assert!(matches!(
+        tiles.get(&2).map(|t| t.state.clone()),
+        Some(TileState::Ready { .. })
+    ));
 }
 
 #[test]
@@ -517,8 +539,8 @@ fn resize_with_clear_failed_retries_visible_failed_tiles() {
             },
         );
     }
-    assert_eq!(tiles.get(&1).map(|t| t.state), Some(TileState::Failed));
-    assert_eq!(tiles.get(&2).map(|t| t.state), Some(TileState::Failed));
+    assert_eq!(tiles.get(&1).map(|t| t.state.clone()), Some(TileState::Failed));
+    assert_eq!(tiles.get(&2).map(|t| t.state.clone()), Some(TileState::Failed));
     let fx = tiles.step(
         0.2,
         TileEvent::TimelineViewport {
@@ -547,12 +569,12 @@ fn resize_with_clear_failed_retries_visible_failed_tiles() {
     );
     assert!(
         matches!(
-            tiles.get(&1).map(|t| t.state),
+            tiles.get(&1).map(|t| t.state.clone()),
             Some(TileState::Requested { attempt: 0, .. })
         ),
         "visible Failed tile restarts at attempt 0"
     );
-    assert_eq!(tiles.get(&2).map(|t| t.state), Some(TileState::Failed));
+    assert_eq!(tiles.get(&2).map(|t| t.state.clone()), Some(TileState::Failed));
     assert!(
         !fx.iter().any(|e| matches!(
             e,
@@ -656,7 +678,7 @@ fn answers_require_current_generation_and_token() {
             .is_empty()
     );
     assert!(matches!(
-        tiles.get(&1).map(|t| t.state),
+        tiles.get(&1).map(|t| t.state.clone()),
         Some(TileState::Requested { token: t, .. }) if t == token
     ));
     assert_eq!(tiles.reserved(), reserved);
@@ -672,7 +694,7 @@ fn answers_require_current_generation_and_token() {
         },
     );
     assert!(matches!(
-        tiles.get(&1).map(|t| t.state),
+        tiles.get(&1).map(|t| t.state.clone()),
         Some(TileState::Decoding { token: t, .. }) if t == token
     ));
     // A decode with the live token but a wrong generation is ignored in Decoding too.
@@ -687,7 +709,7 @@ fn answers_require_current_generation_and_token() {
     );
     assert!(wrong_gen.is_empty(), "wrong-generation decode must emit nothing");
     assert!(matches!(
-        tiles.get(&1).map(|t| t.state),
+        tiles.get(&1).map(|t| t.state.clone()),
         Some(TileState::Decoding { token: t, .. }) if t == token
     ));
     let fx = tiles.step(
@@ -699,99 +721,9 @@ fn answers_require_current_generation_and_token() {
             result: Ok(rgba(64)),
         },
     );
-    assert!(matches!(tiles.get(&1).map(|t| t.state), Some(TileState::Ready { .. })));
+    assert!(matches!(
+        tiles.get(&1).map(|t| t.state.clone()),
+        Some(TileState::Ready { .. })
+    ));
     assert!(fx.iter().any(|e| matches!(e, TileEffect::Paint { .. })));
-}
-
-fn token_of_opt(tiles: &Tiles, id: i64) -> Option<u64> {
-    match tiles.get(&id).map(|t| t.state) {
-        Some(TileState::Requested { token, .. } | TileState::Decoding { token, .. }) => Some(token),
-        _ => None,
-    }
-}
-
-#[test]
-fn stale_truncated_overload_does_not_defer_the_replacement_attempt() {
-    // A stale truncated notice names only the old token; the replacement postdates the
-    // covered range, so it must stay Requested instead of deferring the old batch.
-    let mut tiles = Tiles::new(Source::Engine);
-    tiles.step(
-        0.0,
-        TileEvent::Viewport {
-            visible: vec![7],
-            ring: Vec::new(),
-            target_px: 64,
-        },
-    );
-    let old_token = token_of(&tiles, 7);
-    tiles.step(
-        1.0,
-        TileEvent::Viewport {
-            visible: vec![8],
-            ring: Vec::new(),
-            target_px: 64,
-        },
-    );
-    tiles.step(
-        2.0,
-        TileEvent::Viewport {
-            visible: vec![7],
-            ring: Vec::new(),
-            target_px: 64,
-        },
-    );
-    let new_token = token_of(&tiles, 7);
-    assert_ne!(old_token, new_token, "re-admission must mint a fresh token");
-    let fx = tiles.step(
-        3.0,
-        TileEvent::Overloaded {
-            generation: 0,
-            requests: vec![TileToken {
-                id: 7,
-                token: old_token,
-            }],
-            overflowed: true,
-            watermark: old_token,
-        },
-    );
-    assert!(
-        matches!(tiles.get(&7).map(|t| t.state), Some(TileState::Requested { token, .. }) if token == new_token),
-        "a stale truncated notice must not defer the replacement attempt: {:?}",
-        tiles.get(&7).map(|t| t.state)
-    );
-    assert!(fx.is_empty(), "a stale notice must defer nothing: {fx:?}");
-    // A thousand more stale notices stay quiet instead of marching it toward Failed.
-    for _ in 0..1000 {
-        let again = tiles.step(
-            3.0,
-            TileEvent::Overloaded {
-                generation: 0,
-                requests: vec![TileToken {
-                    id: 7,
-                    token: old_token,
-                }],
-                overflowed: true,
-                watermark: old_token,
-            },
-        );
-        assert!(
-            matches!(tiles.get(&7).map(|t| t.state), Some(TileState::Requested { token, .. }) if token == new_token)
-        );
-        assert!(again.is_empty(), "a stale notice must emit nothing: {again:?}");
-    }
-    assert!(tiles.next_wake().is_none());
-    let fx = tiles.step(
-        4.0,
-        TileEvent::ThumbReady {
-            id: 7,
-            generation: 0,
-            token: new_token,
-            jpeg: vec![1],
-        },
-    );
-    assert!(
-        fx.iter()
-            .any(|e| matches!(e, TileEffect::Decode(job) if job.id == 7 && job.token == new_token)),
-        "the replacement's healthy fetch must still decode: {fx:?}"
-    );
 }

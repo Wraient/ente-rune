@@ -89,7 +89,7 @@ fn manual_executor_reports_malformed_input_without_stopping_queue() {
         generation: 0,
         token: 0,
         target_px: 16,
-        source: JobSource::Encoded(b"not-an-image".to_vec()),
+        source: JobSource::from(b"not-an-image".to_vec()),
     })
     .unwrap();
     pool.submit(job(2, 0)).unwrap();

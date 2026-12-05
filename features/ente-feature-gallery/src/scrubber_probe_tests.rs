@@ -479,10 +479,12 @@ fn year_preview_clears_when_the_pointer_returns_to_the_rail() {
     let items = vec![
         crate::Item {
             id: 2,
+            creation_time: 2,
             day: date(2026, 1, 15),
         },
         crate::Item {
             id: 1,
+            creation_time: 1,
             day: date(2025, 12, 20),
         },
     ];

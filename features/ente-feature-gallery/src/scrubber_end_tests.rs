@@ -228,14 +228,17 @@ fn hovered_pill_tracks_the_pointer_not_the_month_start() {
     let items = vec![
         crate::Item {
             id: 3,
+            creation_time: 3,
             day: date(2026, 5, 20),
         },
         crate::Item {
             id: 2,
+            creation_time: 2,
             day: date(2026, 5, 20),
         },
         crate::Item {
             id: 1,
+            creation_time: 1,
             day: date(2026, 5, 20),
         },
     ];
@@ -318,6 +321,7 @@ fn up_from_end_reaches_the_last_month_start_before_the_maximum() {
     for _ in 0..15 {
         items.push(crate::Item {
             id,
+            creation_time: id,
             day: date(2026, 11, 1),
         });
         id -= 1;
@@ -325,12 +329,14 @@ fn up_from_end_reaches_the_last_month_start_before_the_maximum() {
     for _ in 0..10 {
         items.push(crate::Item {
             id,
+            creation_time: id,
             day: date(2026, 10, 1),
         });
         id -= 1;
     }
     items.push(crate::Item {
         id,
+        creation_time: id,
         day: date(2026, 9, 1),
     });
     let mut rt = super::probe_harness_items("scrubber-end-months", (1063.0, 623.0), items);

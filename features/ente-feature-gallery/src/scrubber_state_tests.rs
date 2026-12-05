@@ -375,12 +375,14 @@ fn relayout_drops_a_stale_visible_row_and_set_visible_repositions() {
     let items_a: Vec<crate::Item> = (0..30)
         .map(|i| crate::Item {
             id: 30 - i as i64,
+            creation_time: 30 - i as i64,
             day: date(2026, 11, 1).checked_sub(jiff::Span::new().days(i as i64)).unwrap(),
         })
         .collect();
     let items_b: Vec<crate::Item> = (0..10)
         .map(|i| crate::Item {
             id: 10 - i as i64,
+            creation_time: 10 - i as i64,
             day: if i < 5 { date(2026, 11, 20) } else { date(2026, 11, 19) },
         })
         .collect();
@@ -442,6 +444,7 @@ fn height_only_resize_keeps_the_focused_pill_and_presented_row() {
     let items: Vec<crate::Item> = (0..10)
         .map(|i| crate::Item {
             id: 10 - i as i64,
+            creation_time: 10 - i as i64,
             day: if i < 5 { date(2026, 11, 20) } else { date(2026, 11, 19) },
         })
         .collect();
@@ -573,6 +576,7 @@ fn oldest_month_snap_uses_the_live_endpoint_not_the_tail_row() {
     for _ in 0..15 {
         items.push(crate::Item {
             id,
+            creation_time: id,
             day: date(2026, 11, 1),
         });
         id -= 1;
@@ -580,12 +584,14 @@ fn oldest_month_snap_uses_the_live_endpoint_not_the_tail_row() {
     for _ in 0..10 {
         items.push(crate::Item {
             id,
+            creation_time: id,
             day: date(2026, 10, 1),
         });
         id -= 1;
     }
     items.push(crate::Item {
         id,
+        creation_time: id,
         day: date(2026, 9, 1),
     });
     let grid = Grid::for_width(1063.0);

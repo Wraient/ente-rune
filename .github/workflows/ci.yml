@@ -2,6 +2,8 @@ name: ci
 
 on:
   pull_request:
+    # A size-exception label change must rerun the gate with the current labels.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main]
 
@@ -25,7 +27,12 @@ jobs:
         with:
           fetch-depth: 0 # the file-size ratchet compares against origin/main
       - run: rustup toolchain install
-      - run: scripts/guardrails.sh
+      - name: Guardrails (PR size gate on pull requests)
+        run: scripts/guardrails.sh
+        env:
+          PR_SIZE_STRICT: ${{ github.event_name == 'pull_request' && '1' || '' }}
+          PR_SIZE_EXCEPTION: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'size-exception') && '1' || '' }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
       - run: python3 -I scripts/tests/test_mechanical.py
       - run: python3 -I scripts/tests/test_visual_compare.py
 
