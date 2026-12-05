@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 ente-sync.workspace = true
+tokio = { workspace = true, features = ["time"] }
 ente-ui.workspace = true
 log.workspace = true
 rune.workspace = true

@@ -16,8 +16,8 @@ so an old clock cannot answer a later request or worker generation.
 
 | State | `BeginCommit` | `Complete(answer)` | `Commit(answer)` | `Fail` | `Deadline` | `Retire` | `Deliver` |
 |---|---|---|---|---|---|---|---|
-| `Running` | `Committing` + `BeginCommit` | `Finished(answer)` | `Running` (ignored) | `Finished(Retryable "auth worker failed")` + `Settled` | `Finished(PasskeyPollExpired)` if poll else `Finished(Retryable "auth request timed out")` + `Cancel` | `Retired` + `Cancel` | `Running` (ignored) |
-| `Committing` | `Committing` (ignored) | `Committing` (ignored) | `Committed(answer)` + `Settled` | `Finished(Retryable "auth worker failed")` + `Settled` | `Committing` + `Owed` | `Committing` + `Owed` | `Committing` (ignored) |
+| `Running` | `Committing` + `BeginCommit` | `Finished(answer)` | `Running` (ignored) | `Fail(kind)` → `Finished(Failed { kind })` + `Settled` | `Finished(PasskeyPollExpired)` if poll else `Finished(Failed { kind })` + `Cancel` | `Retired` + `Cancel` | `Running` (ignored) |
+| `Committing` | `Committing` (ignored) | `Committing` (ignored) | `Committed(answer)` + `Settled` | `Fail(kind)` → `Finished(Failed { kind })` + `Settled` | `Committing` + `Owed` | `Committing` + `Owed` | `Committing` (ignored) |
 | `Committed(answer)` | `Committed` (ignored) | `Committed` (ignored) | `Committed` (ignored) | `Committed` (ignored) | `Committed` + `Owed` | `Committed` + `Owed` | `Published` + `Publish(answer)` |
 | `Finished(answer)` | `Finished` (ignored) | `Finished` (ignored) | `Finished` (ignored) | `Finished` (ignored) | `Finished` (ignored) | `Retired` + `Cancel` | `Published` + `Publish(answer)` |
 | `Published` | `Published` (ignored) | `Published` (ignored) | `Published` (ignored) | `Published` (ignored) | `Published` (ignored) | `Published` (ignored) | `Published` (ignored) |
@@ -106,11 +106,17 @@ a second implementation of Ente's login protocol.
 Deferred: tagged logout/tombstone-side reporting and feature logout-attempt changes
 need the next independent PR; legacy `Command::Logout` remains. Recovery and tagged
 logout variants currently return typed `Unsupported` under the same request bound.
-Structured backend error classification belongs to the interactive login slice; that
-slice maps `Retryable`/deadline expiry to the retryable `Transient` and `Unsupported` to
-its own terminal kind, and stores no raw message in the UI (`docs/design/auth.md` §2.2,
-§3.4). The boot/resume slice only answers fresh-login effects as terminal `Unsupported`.
-This slice uses redacted retryable errors and does not claim recovery protocol parity.
+Backend failures now carry `AuthOutcome::Failed { kind: AuthFailureKind }`:
+accounts errors (`IncorrectPassword`, `IncorrectEmailCode`, `EmailCodeExpired`,
+`EmailRateLimited`, `IncorrectTotp`, `SessionExpired`, `NotRegistered`,
+`SignupIncomplete`, network) keep their class, `Fence::commit` save failures are
+`SaveFailed`, and everything else (including worker panic and deadline expiry) is
+`Other`. The feature maps the class to its fixed-copy `AuthErrorKind`; `Other` is the
+retryable `Transient`, `SaveFailed` is restart-only, and the raw backend text is never
+carried or logged (reqwest errors include request URLs/emails; serde errors echo input).
+`Unsupported` stays a separate terminal kind (`docs/design/auth.md` §2.2, §3.4).
+Recovery-specific protocol classification remains in the recovery slice; this slice
+does not claim recovery protocol parity.
 
 Browser targets are parsed as absolute HTTP(S) URLs before being exposed. Their
 session-bearing values live in a zeroizing, Debug-redacted `PasskeyUrl` wrapper.

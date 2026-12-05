@@ -10,6 +10,8 @@
 
 #[cfg(test)]
 mod auth_esc_tests;
+#[cfg(test)]
+mod auth_link_tests;
 mod auth_scenes;
 #[cfg(test)]
 mod auth_screen_tests;
@@ -18,6 +20,8 @@ mod boot;
 #[cfg(test)]
 mod boot_tests;
 mod chrome;
+#[cfg(test)]
+mod mock_accounts_tests;
 pub mod options;
 mod report;
 #[cfg(test)]
@@ -33,6 +37,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use boot::{BootState, EngineBoot, EngineConfig};
+use ente_feature_auth::link::ResendTimer;
 use ente_feature_auth::{AuthState, EmailField, LoginView, SignedInSession};
 use ente_feature_gallery::Gallery;
 use ente_feature_gallery::calendar_clock::{self, MidnightEffect, MidnightEvent, MidnightState};
@@ -51,8 +56,7 @@ use rune::{App, AppSpec, Cx, El, KeyEvent, PowerEvent, Tx, Waker, col, row, text
 use report::Report;
 use wiring::{app_poll, ready};
 
-/// A top-level destination on the navigation rail. Only Photos (Home), Albums and Settings have
-/// screens yet; the rest open the placeholder.
+/// A top-level destination on the navigation rail; unsupported sections open the placeholder.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Section {
     #[default]
@@ -100,18 +104,14 @@ impl Section {
         }
     }
 }
-
 type Now = Arc<dyn Fn() -> jiff::Timestamp + Send + Sync>;
-
-/// Which top-level UI fills the window: the gallery shell or the auth card. Derived from the
-/// auth machine (`SignedIn` -> gallery), never stored as a second mode.
+/// The window tree: gallery when `AuthState::SignedIn`, otherwise the auth card.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Root {
     #[default]
     Main,
     Auth,
 }
-
 pub struct State {
     pub section: Section,
     pub gallery: Gallery,
@@ -122,10 +122,11 @@ pub struct State {
     boot: BootState,
     engine_boot: EngineBoot,
     engine_config: EngineConfig,
+    resend: ResendTimer,
     /// Set by `AppSpec::setup`; the boot worker receives it to wake the window.
     waker: Option<Waker>,
-    /// Test-only notification sink wrapped around Rune's waker so integration tests can wait
-    /// for the engine's first event without polling host threads.
+    /// Test-only waker sink: integration tests wait on an engine event, never a host thread.
+    #[cfg(test)]
     wake_signal: Option<std::sync::mpsc::Sender<()>>,
     #[cfg(test)]
     test_event: Option<ente_sync::Event>,
@@ -154,7 +155,9 @@ impl State {
             boot,
             engine_boot: EngineBoot::default(),
             engine_config,
+            resend: ResendTimer::Idle,
             waker: None,
+            #[cfg(test)]
             wake_signal: None,
             #[cfg(test)]
             test_event: None,
@@ -297,6 +300,7 @@ pub fn spec() -> AppSpec<State> {
     AppSpec {
         scenes: Box::leak(scenes.into_boxed_slice()),
         setup: Some(|s, waker| {
+            #[cfg(test)]
             let effective: rune::Waker = if let Some(signal) = s.wake_signal.clone() {
                 let rune_waker = waker.clone();
                 std::sync::Arc::new(move || {
@@ -306,6 +310,8 @@ pub fn spec() -> AppSpec<State> {
             } else {
                 waker.clone()
             };
+            #[cfg(not(test))]
+            let effective: rune::Waker = waker.clone();
             s.waker = Some(effective.clone());
             s.gallery.start(&effective);
             s.report.set_waker(&effective);
