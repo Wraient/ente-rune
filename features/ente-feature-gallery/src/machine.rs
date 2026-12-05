@@ -207,6 +207,13 @@ pub enum GalleryEvent {
         requests: Vec<TileToken>,
         generation: u64,
     },
+    /// An accepted decode job that ended without a `Decoded` answer, keyed by its attempt.
+    Dropped {
+        id: i64,
+        generation: u64,
+        token: u64,
+        reason: ente_media::DropReason,
+    },
     /// Backoff timer became due for retryable tiles.
     Wake,
     /// User asked to retry a failed sync or post-sync timeline load from the degraded banner.
@@ -362,6 +369,23 @@ pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
         }
         GalleryEvent::DecodeFull { requests, generation } => {
             step_tiles(m, TileEvent::DecodeFull { generation, requests }, &mut fx);
+        }
+        GalleryEvent::Dropped {
+            id,
+            generation,
+            token,
+            reason,
+        } => {
+            step_tiles(
+                m,
+                TileEvent::Dropped {
+                    id,
+                    generation,
+                    token,
+                    reason,
+                },
+                &mut fx,
+            );
         }
         GalleryEvent::Wake => step_tiles(m, TileEvent::Wake, &mut fx),
         GalleryEvent::RetrySync => match m.feed {
