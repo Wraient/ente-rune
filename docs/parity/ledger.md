@@ -21,7 +21,7 @@ This ledger records implemented behavior; an empty shell is not library parity.
 | Viewer zoom presets | Gap — tracked [#66](https://github.com/Wraient/ente-rune/issues/66) | Keyboard `Z` and the double-tap gesture toggle a `min(1, 3x)`-fit preset capped at 4000 px wide (PhotoSwipe 5.4.4 `ZoomLevel._getSecondary`; uncapped case measures exactly `3x` fit in `docs/reference/web-ui/README.md:52`; single tap toggles controls per the `tapAction` default, bound in PR-3); gestures clamp to `max(1, 4x)` fit (e.g. fit `0.125` → ceiling `1.0`; PhotoSwipe `maxZoomLevel` default, `1` = original size); `fit` never upscales past `1.0`, matching `initialZoomLevel` in `photoswipe-core.ts:157-172`. Resizes keep the active zoom and correct pan (official `slide.js` behaviour); a resize landing exactly on fit normalizes to `Fit`. Gap (no no-worse evidence): a sub-fit preset (e.g. `0.8` on a 5000 px wide image in a 6000 pt area) is a no-op instead of zooming the fitted image smaller, which would only shrink what `fit` already shows whole |
 | Viewer decoded memory | Gap — tracked [#57](https://github.com/Wraient/ente-rune/issues/57) | Current native-size lane refuses valid images above pixel/encoded caps and conservatively over-reserves WebP; simple VP8L 16,384-axis files hit a codec bug. The old terminal-cap policy is withdrawn. Electron passes original/converted image URLs to the browser (`web/packages/gallery/services/download-core.ts:537-562`, `web/packages/gallery/components/viewer/data-source-core.ts:278-284,319-331`, at the recorded revision below). Target: display-resolution Fit, original-source detail tiles and bounded codec/encoded scratch; a resource/atlas refusal replans, never diagnoses corrupt media. [Design and honest backend blockers](../design/viewer.md). |
 | Viewer keyboard map | Implemented, partial (S4 subset) | Esc, Left/Right (plain or Alt) nav, Z preset, H controls, WASD pan (`W` = up, `S` = down, 80 pt), I info, F fullscreen, ? shortcuts match the `Shortcuts` rows (`FileViewer.tsx:1968-2047`) and ente's key dispatch (`photoswipe-core.ts:1688-1810`, `pswp.on("keydown", ...)`). Stills pan with WASD and plain Up/Down (80 pt, zoomed stills only, no-op at Fit — upstream PhotoSwipe 5.4.4's own handler, `src/js/keyboard.js`, which pans ±80 past fit; ente's handler only consumes Up/Down for video volume, `photoswipe-core.ts:1735-1759`). During video Up/Down adjust volume and Left/Right seek — deferred with the rest of video. Deferred: video/audio keys (`Space`, `M`, volume, seek), mutations/copy (`L`, `K`, `Delete`, `X`, `Ctrl/C`), focus-visible blur and text-input gating (no editable fields until PR-3). Single tap is unmapped: official single tap toggles control visibility without H's persistent lock, while our `ToggleControls` locks hidden (H) and `TapImage` zooms — PR-3 needs a separate single-tap transition, not either |
-| Full-file fetch progress/cancel | Pending engine extension | `Command::RequestFullFile { id }` has no attempt/progress/cancel and `FullFileReady` carries no attempt; specified (not implemented) in `docs/design/viewer.md` for PR-2 |
+| Full-file fetch progress/cancel | Headless runner implemented; UI adapter pending | `Command::Viewer` provides tagged progress, cancel, deadlines and full-decode handoff (`docs/design/viewer-runner.md`). Legacy `RequestFullFile` / `FullFileReady` remain unchanged; feature wiring follows separately |
 | Undecryptable sync items | Differs — no worse (official failure isolation bug) | web/packages/new/photos/services/collection.ts `getCollections`/`pullCollectionFiles` rethrow `collectionDecryptionError`, so one bad collection or file stops the pull before its cursor saves and blocks every later item and the trash. `crates/ente-sync/src/replica.rs` skips the item, commits the page, reports the ids and records them in the replica; a recorded file, or every membership in a recorded album, is not visible (fail closed: the unread update may have hidden or deleted it) until a readable update or a full resync  Rechecked at `82415edd33928745d9b0ac1b2eccbe6755d7ee7d`: `collection.ts:118-125,219-235,278-300` aborts collection decryption/pull before page cursor save. Isolating unreadable records preserves readable items and avoids publishing stale unread updates; it does not claim to recover unreadable content. Caller order is `web/apps/photos/src/services/pull.ts:38-44`: failed collections prevent file/trash pull. |
 | Session storage without a keyring | Matches | web/packages/base/session-storage.ts `saveMasterKeyInSessionAndSafeStore` catches a failed `saveMasterKeyInSafeStorage` (desktop/src/main/services/store.ts `safeStorage.encryptString`) and keeps the key only in session storage. `crates/ente-sync` keeps the session in memory (`CredentialStorage::MemoryOnly`) unless `Config::plaintext_session_fallback` opts in to a per-endpoint plaintext file |
 | Failed session save | Native durability rule | Before writing credentials, `Vault::store` persists a sign-out fence and clears it only after successful persistent storage; on Unix every save-path rename and unlink is parent-fsynced. Windows has no directory fsync, so an acknowledged fence write can be lost on power failure. A returned save error never exposes the new session to resume, including failed cleanup + rollback (#38), except two documented cases: the double fault where the fence unlink lands, its parent sync fails and the fence restore also fails, leaving the credential without a fence; and Windows power loss losing an acknowledged fence write, which can leave an unconfirmed credential resumable. See decisions.md. Official rev `82415edd33928745d9b0ac1b2eccbe6755d7ee7d`, `web/packages/base/session-storage.ts:70-77` catches safe-storage failure and retains session memory; `desktop/src/main/services/store.ts:16-20` encrypts then stores, without this native two-backend fence. Crash after local commit but before success delivery may resume an unconfirmed login; see `docs/garden/decisions.md` |
@@ -178,6 +178,32 @@ full-detail zoom, video seeking/volume and conversion failures are cross-format 
 not satisfied by producing a thumbnail. Every successfully displayed Electron fixture must open
 here; a codec's own limitation cannot be recorded as a no-worse exception.
 
+### S4 engine viewer runner
+
+- Implemented tagged full-file fetch/progress, native full decode handoff,
+  absolute engine-clock deadlines, silent cancellation and WakeAt timers.
+  Reference rev `82415edd33928745d9b0ac1b2eccbe6755d7ee7d`:
+  `web/packages/gallery/components/viewer/download-progress.ts:4-52`,
+  `data-source-core.ts:278-284`. Intentional difference: streaming decryption
+  overlaps download, with final verification reported as Decrypting; no whole
+  plaintext byte buffer. Feature/view adapter remains subsequent work.
+- Gap — tracked #57: up to 4 decrypted originals currently live on disk as
+  0600 files in a 0700 cache dir, deleted when their last holder drops, swept
+  at startup and wiped at logout (best effort). Electron keeps originals in
+  memory as object URLs (`web/packages/gallery/services/download-core.ts:61-62,311-316`)
+  and writes plaintext only for conversions (`desktop/src/main/utils/temp.ts:10-24`).
+  #68 specifies the replacement; it does not implement encrypted storage. The
+  [migration contract](../design/viewer.md#runner-spool-migration) keeps the legacy `.viewer`
+  startup sweep, retargets lease accounting to encrypted source bundles and carries #80
+  owner/symlink hardening. The fixed encoded-input cap remains #57 work.
+- Ownership, restart cleanup and Windows logout caveats:
+  [viewer-runner.md](../design/viewer-runner.md). Offline loopback integration,
+  not real-service or Windows validation.
+
+The ignored RSS cross-check is diagnostic: its encoded allowance covers Vec
+capacity, and allocator slack can hide a green/chroma plane. Exact codec admission
+pins remain authoritative; see the RSS decision in `docs/garden/decisions.md`.
+
 ## Committed gallery removals (#16)
 
 At official rev `82415edd33928745d9b0ac1b2eccbe6755d7ee7d`,
@@ -215,4 +241,3 @@ which still reports restores. Beyond that,
 timeline reload to prune, matching the previous behavior for this exceptional case. Publication never waits
 for a UI consumer. A partial sync failure or failed timeline reload after overflow
 can retain stale tiles until Retry succeeds; ordinary batches prune immediately.
-

@@ -1478,6 +1478,7 @@ dependencies = [
  "ente-accounts",
  "ente-collections",
  "ente-core",
+ "ente-media",
  "ente-photos",
  "ente-store",
  "futures-util",

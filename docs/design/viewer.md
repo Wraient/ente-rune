@@ -47,8 +47,8 @@ This avoids cloning/exporting cryptographic internals; the new headless spool ad
 implementation work, not an API the current decryptor already exposes. First-open decrypt/spool
 latency and encrypted disk I/O are **not included** in the codec spike timings below.
 
-Use private directories/0600 files, erase the session key on close/logout, and sweep stale encrypted
-spools/tiles at startup before admission. Persist no plaintext media or key; a crash leaves only
+Use private directories/0600 files; retire work on close/logout and erase the session key at last
+reader release. Sweep stale encrypted spools/tiles at startup before admission. Persist no plaintext media or key; a crash leaves only
 ciphertext. This encoded-source spool is not coefficient paging: **no coefficient paging fallback**
 is planned. Encrypt any persisted tile/index too, or keep the bounded index only in memory.
 Electron keeps originals in blobs and scopes conversion temp files with `finally`
@@ -73,6 +73,86 @@ renderer error. This is never a terminal file error. A renderer defect is fixed 
 “Could not be previewed” is reserved for content genuinely undecodable after applicable format
 fallbacks; unsupported-by-our-current-backend is a tracked gap, not evidence of corruption.
 Network, storage, worker expiry and resource pressure have distinct recoverable presentations.
+
+## Landed engine extension contract (#46)
+
+Implemented by the [S4 PR-2b engine runner](viewer-runner.md). The feature
+adapter and Rune view remain follow-up slices; the legacy API below is retained.
+
+Every `FetchFullFile` and `DecodeFull` must receive an absolute, attempt-tagged
+deadline when the runner accepts the effect. The decode deadline includes waiting
+for the permit and hand-off; progress must not extend either deadline. The runner
+atomically selects exactly one terminal outcome (completion or expiry), retires
+the issued attempt before publishing it, and fences late workers before publishing
+or starting follow-up work. Expiry emits `FetchFailed` with `FetchFailure::Transient`
+or `Decoded` with `DecodeFailure::Rejected`, carrying the original file id and
+attempt. These events use the existing bounded retry path. PR-2 queues behind its single decode permit until the absolute deadline and
+reports expiry as `Rejected`, which counts toward the retry cap like any other
+decode failure; there is no retry-free saturation input. Keeping fetched
+payloads across saturation instead of re-fetching is the existing #17
+limitation. Queueing behind the permit applies to `FullBusy::Busy` only: when
+a timed-out worker is still running, the lane reports `FullBusy::Wedged` and
+the runner publishes the decoder failure immediately instead of waiting, so
+the adapter must not expect the same wait in both cases. A supervisor already
+parked in `Busy`, however, still answers its own deadline: expiry publishes
+`Deadline`, not `Decoder(Wedged)`, even if the lane has since become wedged.
+Runner deadline timers are separate from the machine's single retry/control
+`WakeAt` timer.
+
+Cancelling or timing out a non-cancelable decode must not release its permit while
+its buffer is still live: the worker retains ownership until it exits and drops
+the buffer. A queued replacement has its own deadline and can fail without ever
+allocating. A timed-out result awaiting UI hand-off is dropped under the same
+terminal-outcome arbitration, releasing only its own permit. A late answer never
+releases a newer attempt's permit. The engine runner tests hung fetches, queued and running
+decode expiry, completion/expiry races, and close/reopen before late completion.
+See [the runner contract](viewer-runner.md) for verified scope and caveats;
+feature/UI wiring remains separate.
+
+This is the existing transport/deadline contract. Its plaintext staging and fixed input caps
+remain legacy gaps; apply the migration below when wiring the replacement reader.
+
+### Runner spool migration
+
+The landed #46 runner is a **legacy implementation**, not the encrypted-spool design above.
+At main `c873333`, `crates/ente-sync/src/viewer_fetch.rs:20-23,42-56` still creates plaintext
+`.viewer` files under a 129 MiB fetch bound, and `docs/design/viewer-runner.md` describes its
+four-slot process-wide registry. These are tracked gaps under #57, not privacy/format exceptions
+or a claim that this design PR already replaces the storage implementation.
+
+The implementation slice must retarget the existing reservation/install/live/pending-deletion
+registry to the **encrypted source bundle**: original ciphertext plus any encrypted seekable
+spool. Keep the four-source entry bound and count admitted writers, live/retired readers and
+pending/orphaned paths across engine generations. Both files' disk bytes are charged to their
+source bundle; encryption must not create an uncounted parallel cache. Keys and reader leases
+survive until actual worker exit, with zeroization at last release. Failed unlink or uncertain
+metadata keeps a charge until removal/absence is confirmed; logout and partial wipes reconcile
+confirmed removals too (#80).
+
+Remove the legacy 128/129 MiB per-file/transfer rejection when this reader lands. Entry admission
+and speculative disk quotas cause eviction, waiting or recoverable storage pressure, never a
+permanent content error. Admit a current source larger than the speculative byte quota with its
+own finite actual-size lease after evicting speculation, or report insufficient physical storage
+recoverably. RAM remains limited by the window/codec leases, independent of encoded file length.
+
+Keep the startup sweep for **legacy plaintext `.viewer` files** after changing to a distinct,
+versioned encrypted suffix (for example `.viewer.enc`). Sweep stale encrypted spools too, before
+new admission, while preserving registry-protected live/retired readers and their identities.
+Never treat a cleanup queue failure as completed deletion. Upgrade cleanup is best-effort unlink,
+not secure erasure of old plaintext blocks. Preserve the documented Windows/open-handle and
+cross-process profile-lock caveats; the process-local registry does not solve #49 by itself.
+
+Carry the directory hardening tracked with #80 into both paths: validate cache/spool directories
+are owned by the expected user and are not symlinks/reparse points **before** permission changes.
+Use safe handle-relative/no-follow creation and verify directory identity/ownership on the opened
+handle, rather than a check-then-open race. The current `session::private_dir` create/chmod helper
+is not proof of that contract. Test foreign-owned directories, symlink substitution, mode/ACL
+failures and cleanup containment on each OS; never chmod an untrusted symlink target.
+
+Keep #46's removal of `sync_all` (`viewer_fetch.rs:151-153`). Authenticate final tags and drain
+user-space write buffers before publishing Ready; these disposable files need no forced durable
+flush. Cache/vault durability rules are separate. Crash remnants must be encrypted and reclaimed
+at startup, not made durable plaintext by an added fsync.
 
 ## Locked decoder audit (2026-12-05)
 
@@ -466,7 +546,7 @@ Rows are in MVP landing order (stable slice IDs). Normal photos and HEIC come be
 | 9 | Package owner-approved vips 8.18.7 per Linux/Windows architecture, sips macOS; licenses/hashes/updates/size and non-persistent plaintext I/O validation | #62 |
 | 10 | One converter family per PR: HEIC, RAW, TIFF, PSD, JP2 with bounded thumbnail/region/privacy tests; AVIF headless adapter independently | #62 |
 | 12 | Directional [1,2] mixed-media prefetch; paired swipe/memory evidence | #58 |
-| 2 | Ciphertext fetch/decrypt and authenticated seekable encoded spool, per-page AEAD/session-key lifecycle, disk-full/crash/startup-sweep tests; no encoded size cap | #57, #31, #17 |
+| 2 | Ciphertext fetch/decrypt and authenticated seekable encoded spool, per-page AEAD/session-key lifecycle, disk-full/crash/startup-sweep tests; no encoded size cap | #57, #31, #17, #49, #80 |
 | 4 | PNG row/pass Fit accumulation, region replay and wide-row bound; measured peaks/original crops | #57 |
 | 5 | Dependency/API audit: retain zune 0.5.15 normal path; safe optimized separable integer AAN/LLM IDCT plus 4×4/2×2/1×1 variants, reference-crop tests; no cfg(fuzzing) workaround or rc4 upgrade | #57 |
 | 6 | Harden lockstep baseline/progressive DC Fit parser and row decoder in ente-media (split parser/row engine if >1,000 lines); compare 600 MP timings/precision to spike | #57 |
