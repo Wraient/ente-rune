@@ -7,7 +7,7 @@ pub use self::model::{armed, issued_in};
 use super::model;
 
 use ente_feature_auth::{
-    Attempt, AuthEffect, AuthErrorKind, AuthEvent, AuthState, EngineAuthState, FormSnapshot, PasskeyPhase, ResendPhase,
+    Attempt, AuthEffect, AuthEvent, AuthState, EngineAuthState, FormSnapshot, PasskeyPhase, ResendPhase,
 };
 
 pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx: &[AuthEffect], issued: &[Attempt]) {
