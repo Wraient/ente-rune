@@ -350,11 +350,15 @@ fn pill_clears_on_leave_but_survives_drag_and_focus() {
         if top_row >= bottom {
             probe.last().map(|(_, label)| label.clone())
         } else {
-            probe
+            // Keep the first month of an offset group: packed months share a row and the
+            // row preview names the first one (the oldest-month snap is the End branch).
+            let idx = probe
                 .iter()
-                .rev()
-                .find(|(offset, _)| *offset <= top_row + 1.0)
-                .map(|(_, label)| label.clone())
+                .rposition(|(offset, _)| *offset <= top_row + 1.0)
+                .unwrap_or(0);
+            let group = probe[idx].0;
+            let first = probe.iter().position(|(offset, _)| *offset == group).unwrap_or(idx);
+            Some(probe[first].1.clone())
         }
     };
     assert_eq!(

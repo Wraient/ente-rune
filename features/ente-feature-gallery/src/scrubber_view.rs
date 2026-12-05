@@ -108,6 +108,7 @@ fn scrubber<S: 'static>(live: &ScrollLive, p: &Palette) -> El {
             let visible = inside && tx.focus_visible();
             grip_focus.set_focus_visible(visible);
             grip_focus.focus_transition(if visible { FocusEvent::Focus } else { FocusEvent::Blur });
+            grip_focus.refresh();
         })
         .on_drag_any(move |d, tx| {
             match d.phase {

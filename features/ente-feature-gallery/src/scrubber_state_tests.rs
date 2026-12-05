@@ -312,8 +312,16 @@ fn back_to_top_hides_while_the_scrubber_is_active_and_returns_after_leave() {
     rt.pointer_move(x, y);
     rt.frame(1.0 / 60.0);
     assert_eq!(opacity(&rt), Some(0.0), "hovering the scrubber hides back to top");
-    // A retained AccessKit node can still deliver Click while the button is hidden;
-    // it must neither scroll nor blur.
+    // Give the hidden Click a focus to preserve: the slider stays focused and the
+    // button remains hidden.
+    rt.update(|_, tx| tx.focus("scrubber-thumb", true));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(opacity(&rt), Some(0.0), "keyboard focus also hides back to top");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("scrubber-thumb") && e.focused)
+    );
     assert!(
         rt.accessibility_action("back-to-top", rune::accesskit::Action::Click, None),
         "the retained AccessKit node still accepts Click"
@@ -324,8 +332,10 @@ fn back_to_top_hides_while_the_scrubber_is_active_and_returns_after_leave() {
         "a hidden back-to-top ignores a retained AccessKit Click"
     );
     assert!(
-        rt.elements().iter().all(|e| !e.focused),
-        "the hidden Click must not move focus either"
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("scrubber-thumb") && e.focused),
+        "the hidden Click must not blur the slider"
     );
     // Leaving the strip restores it.
     rt.pointer_move(x - 200.0, y);
