@@ -4,8 +4,8 @@
 //! `desktop/src/main/services/image.ts:33-61` runs `vips copy` on Linux/Windows and
 //! `sips -s format jpeg` on macOS; `desktop/scripts/vips.js:6-28` pins libvips `8.18.7-1`.
 //! Resolution is the bundled helper next to the executable, then [`DEV_OVERRIDE_ENV`]; macOS
-//! always uses `/usr/bin/sips` (`vips.js:96-98`). This module never spawns a process; the
-//! slice-10 adapter owns bounded I/O and scratch (`packaging/vips/manifest.json`).
+//! always uses `/usr/bin/sips` (`vips.js:96-98`). This module never spawns a process;
+//! slice 10 owns bounded I/O and scratch (`packaging/vips/manifest.json`).
 
 use std::env;
 use std::fs;
@@ -65,8 +65,7 @@ impl Converter {
         self.location
     }
 
-    /// Slice-10 hook: the HEIC adapter builds its bounded subprocess from this exact argv
-    /// (`image.ts:33-61`). No process is started or reaped here.
+    /// Slice-10 hook: the HEIC adapter spawns this exact argv (`image.ts:33-61`).
     pub fn conversion_command(&self, input: &Path, output: &Path) -> Command {
         let mut command = Command::new(&self.program);
         match self.backend {

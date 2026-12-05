@@ -298,6 +298,8 @@ slice-10 hook; it never spawns a process. [`crates/ente-media/src/scratch.rs`](.
 validates the helper's scratch contract: a 0700 root opened with `O_DIRECTORY | O_NOFOLLOW`,
 `fstat` owner/mode verification before any chmod, sessions and 0600 files created relative to the
 opened handles with `O_EXCL | O_NOFOLLOW`, and cleanup on drop plus a fail-closed startup sweep.
+The root's parent must not be writable by another user; the sweep follows the path after the
+descriptor check, so descriptor-relative recursive removal remains slice-10 adapter hardening.
 The official `desktop/src/main/utils/temp.ts:10-24` checks the temp directory's owner and 0700 mode;
 this is the same contract hardened with handle-relative creation and no-follow cleanup. Windows
 rejects symlinks and reparse points but cannot verify the profile ACL through `std`, so owner/ACL

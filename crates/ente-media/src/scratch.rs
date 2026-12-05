@@ -1,20 +1,21 @@
 //! Validated private scratch space for the converter helper.
 //!
 //! The vips/sips adapter writes plaintext paths (`image.ts:18-30`); the official app uses
-//! private 0600 files deleted in `finally`. This module supplies the viewer-design contract:
-//! a 0700 owner-verified, non-symlink root; sessions and 0600 files created relative to
-//! opened handles with `O_EXCL | O_NOFOLLOW`; cleanup on drop and at startup. It does not
-//! encrypt the disk backing; that and Windows ACL/owner checks remain slice-10 work.
+//! private 0600 files deleted in `finally`. This module supplies a 0700 owner-verified,
+//! non-symlink root; sessions and 0600 files created relative to opened handles with
+//! `O_EXCL | O_NOFOLLOW`; and cleanup on drop and at startup. It does not encrypt the disk
+//! backing; that and Windows ACL/owner checks remain slice-10 work.
 //!
-//! Threat model: another local user or a stale/corrupt cache, not a same-user process.
+//! The parent must not be writable by other users: the sweep follows the path after
+//! descriptor validation. Descriptor-relative recursive removal is slice-10 hardening.
 
+use std::env;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
 const MAX_NAME_LEN: usize = 128;
 
-/// A validated private directory that owns converter scratch sessions.
 pub struct ScratchRoot {
     path: PathBuf,
     #[cfg(unix)]
@@ -24,9 +25,8 @@ pub struct ScratchRoot {
 }
 
 impl ScratchRoot {
-    /// Create the root if needed, verify it is a private directory owned by this user, and
-    /// remove every leftover entry from an interrupted run. Call once at startup: the parent
-    /// must exist and a second call would sweep live sessions too.
+    /// Create the root if needed, verify it is private and owned by this user, and remove
+    /// leftovers. Call once at startup; a second call would sweep live sessions too.
     pub fn prepare(path: &Path) -> Result<Self, ScratchError> {
         let path = normalize_root(path)?;
         #[cfg(unix)]
@@ -57,7 +57,6 @@ impl ScratchRoot {
     }
 }
 
-/// One conversion's private directory; [`ScratchSession::close`] reports cleanup failure.
 pub struct ScratchSession {
     path: PathBuf,
     closed: bool,
@@ -170,13 +169,18 @@ impl std::error::Error for ScratchError {
     }
 }
 
-/// Drop trailing separators so `lstat`/`O_NOFOLLOW` inspect the named entry; refuse roots.
 fn normalize_root(path: &Path) -> Result<PathBuf, ScratchError> {
     let normalized: PathBuf = path.components().collect();
     if normalized.as_os_str().is_empty() || normalized.parent().is_none() {
         return Err(ScratchError::NotDirectory { path: normalized });
     }
-    Ok(normalized)
+    if normalized.is_absolute() {
+        return Ok(normalized);
+    }
+    let absolute = env::current_dir()
+        .map_err(|error| io_error("resolve scratch root", path, error))?
+        .join(normalized);
+    Ok(absolute)
 }
 
 fn check_name(name: &str) -> Result<(), ScratchError> {
@@ -195,7 +199,6 @@ fn check_name(name: &str) -> Result<(), ScratchError> {
     }
 }
 
-/// Windows reserved device names are rejected on every platform so sessions behave alike.
 fn is_reserved_windows_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
@@ -373,7 +376,6 @@ fn inspect_directory(path: &Path) -> Result<(), ScratchError> {
     Ok(())
 }
 
-/// Remove every entry from the validated root; an unremovable entry aborts startup.
 fn sweep_entries(path: &Path) -> Result<(), ScratchError> {
     let entries = fs::read_dir(path).map_err(|error| io_error("read scratch root", path, error))?;
     for entry in entries {
@@ -397,7 +399,6 @@ fn sweep_entries(path: &Path) -> Result<(), ScratchError> {
     Ok(())
 }
 
-/// Windows directory links use `remove_dir`; Unix symlinks are never directory entries.
 fn is_directory_link(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -411,7 +412,6 @@ fn is_directory_link(metadata: &fs::Metadata) -> bool {
     }
 }
 
-/// Windows junctions are not always reported as symlinks; reject the reparse attribute.
 fn is_reparse_point(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
