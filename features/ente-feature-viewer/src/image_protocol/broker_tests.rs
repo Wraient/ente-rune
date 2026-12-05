@@ -340,3 +340,71 @@ fn pure_release_publishes_a_new_epoch_for_an_image_that_observed_the_old_one() {
             .any(|e| matches!(e, ImageEffect::Reserve { plan, .. } if plan.extent == extent(100)))
     );
 }
+#[test]
+fn shrinking_viewport_never_lends_old_envelope_to_new_fit_plans() {
+    let mut b = BrokerState::new(extent(200), 0);
+    let old = uploaded(&mut b, 1, 200, Role::Current);
+    broker_step(
+        &mut b,
+        BrokerEvent::Resize {
+            extent: extent(100),
+            preview: Preview::Retained(old),
+        },
+    );
+    let plan = BoundedPlan {
+        backend: Backend::Native,
+        extent: extent(200),
+    };
+    let effects = broker_step(
+        &mut b,
+        BrokerEvent::Reserve {
+            ticket: ticket(2),
+            plan,
+            bytes: Bytes {
+                cpu: 160000,
+                gpu: 160000,
+            },
+            role: Role::Current,
+        },
+    );
+    assert!(matches!(
+        effects[..],
+        [BrokerEffect::Refused {
+            reason: Refusal::Capacity,
+            ..
+        }]
+    ));
+    let cpu = broker_step(
+        &mut b,
+        BrokerEvent::Reserve {
+            ticket: ticket(20),
+            plan: BoundedPlan {
+                backend: Backend::Native,
+                extent: extent(100),
+            },
+            bytes: Bytes {
+                cpu: 160001,
+                gpu: 40000,
+            },
+            role: Role::Current,
+        },
+    );
+    assert!(
+        matches!(
+            cpu[..],
+            [BrokerEffect::Refused {
+                reason: Refusal::Capacity,
+                ..
+            }]
+        ),
+        "old GPU envelope must not lend codec CPU headroom either"
+    );
+    let new = uploaded(&mut b, 3, 100, Role::Current);
+    broker_step(&mut b, BrokerEvent::Mounted(new));
+    uploaded(&mut b, 4, 100, Role::Prefetch);
+    uploaded(&mut b, 5, 100, Role::Prefetch);
+    broker_step(&mut b, BrokerEvent::Retire(old));
+    broker_step(&mut b, BrokerEvent::Released(old));
+    uploaded(&mut b, 6, 100, Role::Prefetch);
+    assert_eq!(b.used().gpu, 160000, "steady pool is four current viewport Fits");
+}

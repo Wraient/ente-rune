@@ -487,3 +487,146 @@ fn dropped_gpu_callback_stays_charged_until_device_teardown_without_refunding_a_
     new_gpu.retire().complete();
     r.poll();
 }
+#[test]
+fn provisional_upload_and_own_retirement_cannot_wake_refinement_but_other_images_can() {
+    let mut r = runner();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let first = p.own(()).uploaded((), Request::Fit(extent()), Quality::Provisional);
+    let effects = r.poll();
+    assert!(!effects.iter().any(|e| matches!(e, HostEffect::Decode { .. })));
+    assert!(matches!(
+        r.image(0),
+        Some(ImageState::Recoverable {
+            cause: RecoveryCause::RefinementPending,
+            ..
+        })
+    ));
+    for _ in 0..1000 {
+        assert!(r.poll().is_empty());
+    }
+    let (ticket, p) = permit(r.demand(1, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let other = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
+    let (current, p) = permit(r.poll());
+    assert_eq!(current.generation, 1, "another image's released CPU is a genuine wake");
+    r.decoded(current);
+    let second = p.own(()).uploaded((), Request::Fit(extent()), Quality::Provisional);
+    let effects = r.poll();
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::RetireTexture(id) if *id == first.id()))
+    );
+    assert!(!effects.iter().any(|e| matches!(e, HostEffect::Decode { .. })));
+    first.retire().complete();
+    assert!(
+        !r.poll().iter().any(|e| matches!(e, HostEffect::Decode { .. })),
+        "its own older texture must not start the cycle again"
+    );
+    for _ in 0..1000 {
+        assert!(r.poll().is_empty());
+    }
+    r.close();
+    other.retire().complete();
+    second.retire().complete();
+    r.poll();
+}
+#[test]
+fn uploaded_and_released_in_one_poll_never_return_retirement_for_a_dead_owner() {
+    let mut r = runner();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let gpu = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
+    r.close();
+    gpu.retire().complete();
+    let effects = r.poll();
+    assert!(!effects.iter().any(|e| matches!(e, HostEffect::RetireTexture(_))));
+    assert!(matches!(r.broker(), BrokerState::Closed));
+}
+#[test]
+fn resize_rejects_preview_retired_by_poll_and_preserves_already_produced_effects() {
+    let mut r = runner();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let old = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
+    r.poll();
+    let large = Extent { width: 64, height: 32 };
+    let (ticket, p) = permit(
+        r.resize(0, large, Preview::Retained(old.id()), Request::Fit(large))
+            .unwrap(),
+    );
+    r.decoded(ticket);
+    let new = p.own(()).uploaded((), Request::Fit(large), Quality::Complete);
+    let small = Extent { width: 16, height: 8 };
+    let effects = r
+        .resize(0, small, Preview::Retained(old.id()), Request::Fit(small))
+        .unwrap();
+    assert!(effects.iter().any(|e| matches!(e, HostEffect::ResizeRefused)));
+    assert!(effects.iter().any(|e| matches!(e, HostEffect::Rebuild(0))));
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::RetireTexture(id) if *id == old.id()))
+    );
+    assert!(!effects.iter().any(|e| matches!(e, HostEffect::Decode { .. })));
+    assert!(matches!(r.image(0), Some(ImageState::Visible { request, .. }) if *request == Request::Fit(large)));
+    r.close();
+    old.retire().complete();
+    new.retire().complete();
+    r.poll();
+}
+#[test]
+fn own_texture_retirement_during_decode_is_not_an_external_refinement_wake() {
+    let mut r = runner();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let first = p.own(()).uploaded((), Request::Fit(extent()), Quality::Provisional);
+    assert!(!r.poll().iter().any(|e| matches!(e, HostEffect::Decode { .. })));
+    let (next, p) = permit(r.retry(0).unwrap());
+    first.retire().complete();
+    r.poll();
+    r.decoded(next);
+    let second = p.own(()).uploaded((), Request::Fit(extent()), Quality::Provisional);
+    assert!(!r.poll().iter().any(|e| matches!(e, HostEffect::Decode { .. })));
+    r.close();
+    second.retire().complete();
+    r.poll();
+}
+#[test]
+fn external_retirement_during_decode_is_replayed_after_own_upload() {
+    let mut r = runner();
+    let (ticket, p) = permit(r.demand(1, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let other = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
+    r.poll();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    r.retire(1).unwrap();
+    other.retire().complete();
+    r.poll();
+    let current = p.own(()).uploaded((), Request::Fit(extent()), Quality::Provisional);
+    let (next, p) = permit(r.poll());
+    assert_eq!(next.generation, ticket.generation);
+    assert_ne!(
+        next, ticket,
+        "the earlier external capacity increase must survive own publication"
+    );
+    r.close();
+    drop(p);
+    current.retire().complete();
+    r.poll();
+}
+#[test]
+fn provisional_resize_mount_epoch_cannot_restart_its_own_refinement() {
+    let mut r = runner();
+    let (ticket, p) = permit(r.resize(0, extent(), Preview::Empty, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let gpu = p.own(()).uploaded((), Request::Fit(extent()), Quality::Provisional);
+    assert!(!r.poll().iter().any(|e| matches!(e, HostEffect::Decode { .. })));
+    let (_, p) = permit(r.demand(1, Request::Fit(extent())).unwrap());
+    r.close();
+    drop(p);
+    gpu.retire().complete();
+    r.poll();
+}

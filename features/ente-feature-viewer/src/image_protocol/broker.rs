@@ -145,6 +145,12 @@ impl BrokerState {
             Self::Closed => u64::MAX,
         }
     }
+    pub(crate) fn accepts_resize(&self, extent: Extent, preview: Preview) -> bool {
+        match self {
+            Self::Open(b) => valid_resize(b, extent, preview),
+            Self::Closing(..) | Self::Closed => false,
+        }
+    }
     pub fn used(&self) -> Bytes {
         self.slots().iter().fold(Bytes::default(), |total, slot| {
             let n = slot.bytes();
@@ -180,7 +186,10 @@ fn reserve(b: &mut Budget, ticket: Ticket, plan: BoundedPlan, bytes: Bytes, role
     let Some(output) = rgba(plan.extent) else {
         return refuse(ticket, Refusal::Invalid, b.epoch);
     };
-    if bytes.gpu != output || bytes.cpu < output || rgba(viewport).is_none() {
+    let Some(viewport_bytes) = rgba(viewport) else {
+        return refuse(ticket, Refusal::Invalid, b.epoch);
+    };
+    if bytes.gpu != output || bytes.cpu < output {
         return refuse(ticket, Refusal::Invalid, b.epoch);
     }
     let largest = b
@@ -188,11 +197,11 @@ fn reserve(b: &mut Budget, ticket: Ticket, plan: BoundedPlan, bytes: Bytes, role
         .iter()
         .filter_map(|s| s.owner().map(|o| o.viewport))
         .filter_map(rgba)
-        .fold(rgba(viewport).unwrap_or(0), u64::max);
+        .fold(viewport_bytes, u64::max);
     let Some(gpu_limit) = largest.checked_mul(4) else {
         return refuse(ticket, Refusal::Invalid, b.epoch);
     };
-    let Some(cpu_limit) = gpu_limit.checked_add(b.workspace) else {
+    let Some(cpu_limit) = viewport_bytes.checked_mul(4).and_then(|n| n.checked_add(b.workspace)) else {
         return refuse(ticket, Refusal::Invalid, b.epoch);
     };
     let used = b.slots.iter().fold(Bytes::default(), |n, s| {
@@ -211,6 +220,7 @@ fn reserve(b: &mut Budget, ticket: Ticket, plan: BoundedPlan, bytes: Bytes, role
         return refuse(ticket, Refusal::Capacity, b.epoch);
     };
     if busy
+        || output > viewport_bytes
         || speculative
         || bytes.cpu > cpu_limit.saturating_sub(used.cpu)
         || bytes.gpu > gpu_limit.saturating_sub(used.gpu)
@@ -224,6 +234,16 @@ fn reserve(b: &mut Budget, ticket: Ticket, plan: BoundedPlan, bytes: Bytes, role
     b.next = next;
     b.slots[index] = Slot::Working(Owner { id, ticket, viewport }, bytes, role);
     vec![BrokerEffect::Granted(ticket, id)]
+}
+fn valid_resize(b: &Budget, extent: Extent, preview: Preview) -> bool {
+    rgba(extent).and_then(|n| n.checked_mul(4)).is_some()
+        && match preview {
+            Preview::Empty => true,
+            Preview::Retained(id) => b
+                .slots
+                .iter()
+                .any(|s| matches!(s, Slot::Texture(owner, ..) if owner.id == id)),
+        }
 }
 fn retire(slot: &mut Slot) -> Vec<BrokerEffect> {
     match *slot {
@@ -318,19 +338,8 @@ pub fn broker_step(state: &mut BrokerState, event: BrokerEvent) -> Vec<BrokerEff
             }
         }
         (BrokerState::Open(b), BrokerEvent::Resize { extent, preview }) => {
-            if rgba(extent).and_then(|n| n.checked_mul(4)).is_none() {
+            if !valid_resize(b, extent, preview) {
                 return vec![];
-            }
-            match preview {
-                Preview::Retained(id)
-                    if !b
-                        .slots
-                        .iter()
-                        .any(|s| matches!(s,Slot::Texture(owner,..) if owner.id==id)) =>
-                {
-                    return vec![];
-                }
-                Preview::Empty | Preview::Retained(..) => {}
             }
             b.viewport = ViewportState::Replacing { extent, preview };
             b.slots

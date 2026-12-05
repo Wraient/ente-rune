@@ -24,6 +24,7 @@ pub enum HostEffect {
     RetireWork(Ticket, LeaseId),
     RetireTexture(LeaseId),
     AbandonedTexture(LeaseId),
+    ResizeRefused,
     ReleaseSource(SourceLease),
     Rebuild(usize),
     Recovery {
@@ -127,8 +128,12 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
         if current >= 4 {
             return Err(RunnerError::InvalidImage);
         }
-        self.current = current;
         let mut effects = self.poll();
+        if !self.state.broker.accepts_resize(extent, preview) {
+            effects.push(HostEffect::ResizeRefused);
+            return Ok(effects);
+        }
+        self.current = current;
         effects.extend(self.run(VecDeque::from([
             Pending::Broker(BrokerEvent::Resize { extent, preview }),
             Pending::Image(current, ImageEvent::Demand(request)),
@@ -168,6 +173,13 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
     /// Woken by ownership transfer/drop, never polled by an idle timer.
     pub fn poll(&mut self) -> Vec<HostEffect> {
         let notices: Vec<_> = self.notices.try_iter().take(8).collect();
+        let completed: Vec<_> = notices
+            .iter()
+            .filter_map(|n| match n {
+                Notice::Released(id) | Notice::Abandoned(id) => Some(*id),
+                Notice::Uploaded { .. } | Notice::Failed { .. } => None,
+            })
+            .collect();
         let mut queue = VecDeque::new();
         let mut effects = vec![];
         for notice in notices {
@@ -223,7 +235,34 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
             }
         }
         effects.extend(self.run(queue));
+        effects.retain(|e| !matches!(e, HostEffect::RetireTexture(id) if completed.contains(id)));
         effects
+    }
+    fn observe_own_publication(&mut self, origin: Ticket, before: u64) {
+        let Some(image) = self.image_for(origin) else { return };
+        let work = match &mut self.state.images[image] {
+            ImageState::Reserving { work, .. }
+            | ImageState::Decoding { work, .. }
+            | ImageState::Uploading { work, .. }
+            | ImageState::Superseding { work, .. }
+            | ImageState::Yielding { work, .. } => Some(work),
+            ImageState::Recoverable {
+                work,
+                cause: RecoveryCause::RefinementPending,
+            } => Some(work),
+            ImageState::Dormant { .. }
+            | ImageState::Visible { .. }
+            | ImageState::Recoverable { .. }
+            | ImageState::Unsupported { .. }
+            | ImageState::Undecodable { .. }
+            | ImageState::Exhausted { .. }
+            | ImageState::Retired => None,
+        };
+        if let Some(work) = work
+            && !work.capacity.accepts(before)
+        {
+            work.capacity.observe(self.state.broker.epoch());
+        }
     }
     fn run(&mut self, mut queue: VecDeque<Pending>) -> Vec<HostEffect> {
         let mut output = vec![];
@@ -328,7 +367,23 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                     }
                 }
                 Pending::Broker(event) => {
-                    for effect in broker_step(&mut self.state.broker, event) {
+                    let origin = match event {
+                        BrokerEvent::Uploaded(id) | BrokerEvent::Mounted(id) | BrokerEvent::Released(id) => {
+                            self.state.broker.by_id(id).and_then(Slot::ticket)
+                        }
+                        BrokerEvent::Reserve { .. }
+                        | BrokerEvent::Retire(..)
+                        | BrokerEvent::Resize { .. }
+                        | BrokerEvent::Close => None,
+                    };
+                    let before = self.state.broker.epoch();
+                    let effects = broker_step(&mut self.state.broker, event);
+                    if let Some(origin) = origin
+                        && before != self.state.broker.epoch()
+                    {
+                        self.observe_own_publication(origin, before);
+                    }
+                    for effect in effects {
                         match effect {
                             BrokerEffect::Granted(ticket, id) => self.answer(
                                 &mut queue,

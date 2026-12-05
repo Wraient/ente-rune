@@ -18,11 +18,11 @@ remain their separately numbered slices in [viewer.md](viewer.md).
 Working, Texture, RetiringWork, RetiringTexture and Empty. One working/retiring worker at a
 time; up to four live/retiring Fit allocations. Duplicate live tickets never receive a second
 terminal answer. Invalid, exhausted, closed and capacity refusals are distinct. CPU admission
-includes the caller's audited codec/input/staging peak, not just decoded output. A single plan may use up to four viewport RGBA8 envelopes (the whole GPU pool); the broker
+includes the caller's audited codec/input/staging peak, not just decoded output. Each new Fit output is at most one current viewport RGBA8 envelope; codec CPU admission uses four current envelopes plus workspace, even while a larger old preview survives. The broker
 checks additions before allocation. This is not a new claim about zune's scratch allocations:
 the eventual decoder adapter must supply that audit; it cannot pass RGBA bytes as its estimate.
 
-For this Fit-only boundary, GPU is bounded by four times the largest still-live physical
+For this Fit-only boundary, transition GPU is bounded by four times the largest still-live physical
 viewport RGBA8 envelope; CPU has that envelope plus the configured decoder workspace. Detail
 and HDR pools are not implemented here. Every slot retains its admitting viewport through
 retirement, so repeated shrink cannot lower the ceiling beneath live allocations or accumulate
@@ -34,7 +34,7 @@ preview. Prefetch waits until a replacement is mounted. After mount, the four-en
 only three new Fits while the old preview still owns a GPU slot; the fourth waits for its actual
 retirement acknowledgement. Cancelling an old worker yields and re-demands its existing intent without infrastructure recovery UI; a prefetch waits on capacity until the replacement mounts. A same-request resize also resumes after actual worker exit. Cancelling does not allow another worker alongside it.
 The smaller steady ceiling applies only after the larger live viewport leases disappear.
-The gate has only Steady/Replacing states; old-preview retirement is enforced by the slot count, not a redundant gate phase. Opening the gate publishes capacity even if an already-sharp retained preview needed no new
+The gate has only Steady/Replacing states; old-preview retirement is enforced by the slot count, not a redundant gate phase. An image never treats its own upload, mount or older-texture retirement epoch as a new refinement wake when it had no earlier external wake pending. A Capacity wait still receives genuine release wakes, including its own retired resources; only active work and RefinementPending consume their own publications. External changes still replay after upload. Opening the gate publishes capacity even if an already-sharp retained preview needed no new
 upload. Capacity wakeups consider the current image before speculative images.
 
 ## Ownership and publication
@@ -112,3 +112,5 @@ re-decodes from the source. Smaller tiles or provisional output are planning res
 terminal content diagnoses. No periodic polling, cloned hidden CPU copy, or same-placement retry
 loop is acceptable. This custom renderer needs three-platform GPU evidence; source/API
 availability is not a claim that those journeys were already tested.
+
+Resize validates the viewport and retained preview again after draining ownership notices. A stale preview or invalid/closed broker returns an explicit `ResizeRefused` host effect alongside the already-produced poll effects; it does not change the current image or admit a demand under the old viewport. The host refreshes its lease identity before trying again. Ownership notices completed in the same poll suppress redundant RetireTexture effects for those IDs.

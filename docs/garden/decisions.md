@@ -798,3 +798,13 @@ its documented Compositor/effect-slot/encoder-completion APIs allow an app-owned
 renderer with GPU-only retention and retirement acknowledgements. Use that supported extension;
 no upstream missing-contract issue is required for this route. Do not claim actual GPU parity
 until its adapter, resource peaks, device-loss and cross-platform fixture journeys are verified.
+
+## #100 viewer upload broker: size exception (2026-12-05)
+
+Owner-authorised exception for this one reservation/ownership/publisher capability: 1,061
+counted changed lines (tests, fixture and docs excluded). Keep the broker, move-only leases,
+resize gate and ordered runner publication together. Separating the review fixes from this
+boundary would land a broker with known Major accounting and self-wakeup bugs; stacking is
+forbidden. The dependency graph and smaller next capabilities (compositor, then desktop wiring)
+remain in [viewer-broker.md](../design/viewer-broker.md). The exception is capped around 1,100
+lines and does not extend to those later slices. Add the `size-exception` PR label.
