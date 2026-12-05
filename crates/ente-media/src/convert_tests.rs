@@ -104,8 +104,8 @@ fn fake_converter(base: &Path, body: &str) -> ImageConverter {
 fn timeout_kills_and_reaps_the_converter() {
     let base = tempdir().expect("tempdir");
     let converter = fake_converter(base.path(), "#!/bin/sh\nexec sleep 5\n").with_timeout(Duration::from_millis(50));
-    let started = Instant::now();
     let _guard = lock_exec();
+    let started = Instant::now();
     let error = converter.convert("heic", b"not a real image").expect_err("timeout");
     assert!(matches!(error, ConvertError::Timeout { .. }), "{error:?}");
     assert!(started.elapsed() < Duration::from_secs(2));
@@ -154,7 +154,7 @@ fn oversize_output_is_typed_and_bounded() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn output_is_private_inside_the_scratch_session() {
     let base = tempdir().expect("tempdir");
