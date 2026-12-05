@@ -22,6 +22,7 @@ pub struct ScratchRoot {
 
 impl ScratchRoot {
     /// Create/open the fixed leaf below `base`, verify 0700 ownership, and remove leftovers.
+    /// The base must not be writable by other users; descriptor-relative removal is #62 work.
     pub fn prepare(base: &Path) -> Result<Self, ScratchError> {
         let root = normalize_root(base)?.join(scratch_directory_name());
         #[cfg(unix)]
