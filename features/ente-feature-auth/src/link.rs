@@ -98,9 +98,10 @@ fn answer(view: &LoginView, attempt: Attempt, outcome: &AuthOutcome) -> Vec<Auth
         AuthOutcome::ResendSent => vec![AuthEvent::EngineResendSent { attempt }],
         AuthOutcome::PasskeyPending => vec![AuthEvent::EnginePasskeyPending { attempt }],
         AuthOutcome::PasskeyPollExpired => vec![AuthEvent::PasskeyPollExpired { attempt }],
-        // Typed backend classes are preserved end to end; the raw message is logged only.
-        AuthOutcome::Failed { kind, message } => {
-            log::warn!("auth request failed ({kind:?}): {message}");
+        // Typed backend classes are preserved end to end; only the fixed kind is logged
+        // (backend errors can echo URLs, serde input or response values).
+        AuthOutcome::Failed { kind } => {
+            log::warn!("auth request failed ({kind:?})");
             error(classify(*kind))
         }
         // Terminal for this attempt: recovery, 2FA recovery and tagged passkey commands
@@ -174,6 +175,7 @@ fn classify(kind: AuthFailureKind) -> AuthErrorKind {
         AuthFailureKind::NotRegistered => AuthErrorKind::NotRegistered,
         AuthFailureKind::SignupIncomplete => AuthErrorKind::SignupIncomplete,
         AuthFailureKind::Network => AuthErrorKind::NetworkUnavailable,
+        AuthFailureKind::SaveFailed => AuthErrorKind::SaveFailed,
         AuthFailureKind::Other => AuthErrorKind::Transient,
     }
 }
@@ -278,7 +280,8 @@ pub fn timer_step(state: &mut ResendTimer, event: TimerEvent, now: f64) -> Optio
     }
 }
 
-/// Seconds until the armed cooldown fires, for the host's one-shot wake.
+/// The armed cooldown's absolute deadline on the same clock as `now`, for the host's
+/// one-shot wake; subtract the current time for a delay.
 pub fn timer_due(state: &ResendTimer) -> Option<f64> {
     match state {
         ResendTimer::Armed { due, .. } => Some(*due),

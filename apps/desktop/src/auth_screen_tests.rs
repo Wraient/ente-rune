@@ -112,9 +112,10 @@ fn cooldown_resend_press_does_nothing() {
 }
 
 #[test]
-fn forgot_password_settles_as_unsupported_instead_of_busy() {
-    // The recovery sender is not wired in this slice; the shell must still answer the
-    // Busy attempt terminally, never leave the password form spinning.
+fn forgot_password_returns_to_the_password_form_not_an_empty_email() {
+    // Recovery is not implemented yet; the reachable Forgot password control must still
+    // settle terminally and return to the form it came from (email kept), not restart the
+    // whole login at `Email("")` and throw the progress away.
     let mut rt = headless_scene_rt("auth-password");
     let (x, y) = rt.find("auth-recover").expect("forgot-password link");
     rt.pointer_down(x, y);
@@ -122,12 +123,24 @@ fn forgot_password_settles_as_unsupported_instead_of_busy() {
     rt.frame(2.0 / 60.0);
     rt.frame(3.0 / 60.0);
     match rt.state.auth.auth() {
-        ente_feature_auth::AuthState::Failed { error, .. } => {
+        ente_feature_auth::AuthState::Failed { error, return_to } => {
             assert_eq!(error.kind(), ente_feature_auth::AuthErrorKind::Unsupported);
             assert!(!error.retryable());
+            assert!(matches!(
+                return_to.as_ref(),
+                ente_feature_auth::FormSnapshot::Password { email }
+                    if email == "user@example.com"
+            ));
         }
         other => panic!("forgot password must settle as Unsupported, got {other:?}"),
     }
+    assert!(rt.find("auth-password-screen").is_some(), "the password form must stay");
+    assert!(rt.find("auth-email-screen").is_none(), "the email must not reset");
+    let shown: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        shown.iter().any(|t| t.contains("isn't available")),
+        "the unsupported message must be visible: {shown:?}"
+    );
 }
 
 /// Rendered texts of every element, for asserting hints appear and clear.

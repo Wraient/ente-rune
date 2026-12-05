@@ -44,7 +44,10 @@ pub(super) fn busy(attempt: Attempt, return_to: &FormSnapshot, event: AuthEvent)
             attempt: Some(a),
             error,
         } if a == attempt => {
-            if error.retryable() {
+            // An unsupported action (Forgot password) returns to the form it came from with
+            // the fixed message; clearing to an empty email would discard the email/code
+            // progress and strand the user. Other restart-only errors keep the email reset.
+            if error.retryable() || error.kind() == crate::error::AuthErrorKind::Unsupported {
                 let mut snapshot = return_to.clone();
                 if let FormSnapshot::EmailCode { wrong, .. } = &mut snapshot
                     && bumps_wrong(error.kind())

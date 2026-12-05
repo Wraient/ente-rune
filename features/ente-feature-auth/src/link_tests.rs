@@ -17,6 +17,7 @@ fn typed_engine_failures_keep_the_upstream_error_copy() {
         (AuthFailureKind::NotRegistered, AuthErrorKind::NotRegistered),
         (AuthFailureKind::SignupIncomplete, AuthErrorKind::SignupIncomplete),
         (AuthFailureKind::Network, AuthErrorKind::NetworkUnavailable),
+        (AuthFailureKind::SaveFailed, AuthErrorKind::SaveFailed),
         (AuthFailureKind::Other, AuthErrorKind::Transient),
     ] {
         assert_eq!(classify(kind), expected);
@@ -24,6 +25,7 @@ fn typed_engine_failures_keep_the_upstream_error_copy() {
     assert!(AuthErrorKind::EmailCodeExpired.is_retryable());
     assert!(!AuthErrorKind::SessionExpired.is_retryable());
     assert!(!AuthErrorKind::TotpRateLimited.is_retryable());
+    assert!(!AuthErrorKind::SaveFailed.is_retryable());
 }
 
 #[test]

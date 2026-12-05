@@ -85,7 +85,6 @@ fn deadline_expiry_is_a_retryable_terminal_error() {
             5,
             AuthOutcome::Failed {
                 kind: ente_sync::AuthFailureKind::Other,
-                message: "auth request timed out".into(),
             },
         ),
     );
@@ -167,7 +166,6 @@ fn resend_sending_gets_one_terminal_answer() {
             3,
             AuthOutcome::Failed {
                 kind: ente_sync::AuthFailureKind::Other,
-                message: "timed out".into(),
             },
         ),
     );

@@ -118,11 +118,10 @@ pub(crate) async fn supervise(
                 handle.block_on(env.barrier.after());
             }
             Some(Err(error)) => {
-                let (kind, message) = error.downcast_ref::<auth_backend::Failure>().map_or(
-                    (crate::AuthFailureKind::Other, "auth request failed".to_string()),
-                    |f| (f.kind, f.message.clone()),
-                );
-                work_fence.complete(Answer::Outcome(AuthOutcome::Failed { kind, message }));
+                let kind = error
+                    .downcast_ref::<auth_backend::Failure>()
+                    .map_or(crate::AuthFailureKind::Other, |f| f.kind);
+                work_fence.complete(Answer::Outcome(AuthOutcome::Failed { kind }));
             }
         };
         drop(permit);

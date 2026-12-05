@@ -16,6 +16,8 @@ pub fn scenes() -> [Scene; 20] {
             });
         }),
         ("auth-unsupported", |s| {
+            // The state the app reaches after Forgot password on the password screen:
+            // email progress kept, the secret cleared, the fixed Unsupported message.
             s.auth = LoginView::new(AuthState::Failed {
                 error: AuthError::new(AuthErrorKind::Unsupported),
                 return_to: Box::new(FormSnapshot::Password {
@@ -23,7 +25,6 @@ pub fn scenes() -> [Scene; 20] {
                 }),
             });
             s.auth.email_edit_mut().replace_text("user@example.com");
-            s.auth.set_password("hunter2-hunter2");
         }),
         ("auth-email", |s| {
             s.auth = LoginView::email("");

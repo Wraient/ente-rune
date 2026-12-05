@@ -447,8 +447,7 @@ fn blocking_queue_expiry_never_starts_resend_side_effect() -> Result<()> {
             assert!(!observed.load(Ordering::SeqCst));
             assert!(matches!(
                 done.fence.take().await,
-                Some(Answer::Outcome(AuthOutcome::Failed { kind, message }))
-                    if kind == AuthFailureKind::Other && message == "auth request timed out"
+                Some(Answer::Outcome(AuthOutcome::Failed { kind })) if kind == AuthFailureKind::Other
             ));
             Ok(())
         })

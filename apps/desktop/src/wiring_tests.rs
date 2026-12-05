@@ -552,6 +552,13 @@ fn a_wrong_code_is_a_typed_incorrect_code_error() {
         }
         other => panic!("expected typed code failure, got {other:?}"),
     }
+    // Codex P2: a wrong code must not discard the login challenge; Retry + a correct
+    // code has to reach the password screen without starting over.
+    rt.state.auth.set_code(CODE);
+    click(&mut rt, "auth-primary");
+    wait_for_signal(&mut rt, &wake, "password after retry", |s| {
+        matches!(s.auth.auth(), AuthState::Password { .. })
+    });
     rt.state.shutdown_engine();
     drop(rt);
     api.finish().unwrap();

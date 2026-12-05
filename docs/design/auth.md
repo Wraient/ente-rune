@@ -247,15 +247,18 @@ recovery, passkey UI and tagged logout remain later slices.
 - **Timer and idle.** The 3-second resend cooldown is one one-shot wake correlated by
   its arming attempt; it disarms on every exit. After sign-in and a quiet sync the app
   requests no frames; the only remaining wake is the calendar's next local midnight.
-- **Out of scope here (no reachable control).** Passkey polling/retirement, deep links,
-  account/2FA recovery and sign-out are not queued in slice B1. Their screens are
-  placeholders with no control that emits those effects, so the effects are explicit
-  no-ops in `effects.rs`. Tagged `PollPasskey`/`PasskeyDeepLink` already execute the
-  vendored `LoginFlow` poll in the worker, but B1's UI cannot reach them; the tagged
-  recovery commands and tagged logout still answer `Unsupported`. Logout (`SendLogout`
-  and the boot fence's `SignOutFailed` screen) is the follow-up slice B2; tagged logout
-  and tombstone-side reporting remain under #28, and the shell sign-out trigger/dialog
-  under #11.
+- **Out of scope here (reachable but unsupported).** Passkey polling/retirement, deep
+  links, account/2FA recovery and sign-out are not implemented as engine sends in slice
+  B1. Passkey/recovery screens are placeholders with no control that emits their effects,
+  so those effects are explicit no-ops in `effects.rs` — except the password screen's
+  **Forgot password**, which is reachable: it emits `RecoverAccount`, `effects.rs` queues
+  `AuthRequest::Unsupported { attempt }`, and the shell answers that attempt with the
+  terminal `Unsupported` error instead of leaving the form `Busy`. Tagged
+  `PollPasskey`/`PasskeyDeepLink` already execute the vendored `LoginFlow` poll in the
+  worker, but B1's UI cannot reach them; tagged recovery commands and tagged logout still
+  answer `Unsupported`. Logout (`SendLogout` and the boot fence's `SignOutFailed` screen)
+  is the follow-up slice B2; tagged logout and tombstone-side reporting remain under #28,
+  and the shell sign-out trigger/dialog under #11.
 
 ## 3. UI state machine (normative)
 
