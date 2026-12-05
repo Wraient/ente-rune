@@ -13,6 +13,7 @@ directories.workspace = true
 ente-accounts.workspace = true
 ente-collections.workspace = true
 ente-core.workspace = true
+ente-media.workspace = true
 ente-photos.workspace = true
 ente-store.workspace = true
 futures-util.workspace = true

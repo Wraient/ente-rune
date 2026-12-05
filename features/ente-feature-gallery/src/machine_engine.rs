@@ -192,7 +192,10 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
                 fx,
             );
         }
-        EngineEvent::FullFileReady { .. } => {}
+        EngineEvent::FullFileReady { .. }
+        | EngineEvent::Viewer(_)
+        | EngineEvent::ViewerProgress { .. }
+        | EngineEvent::ViewerWake { .. } => {}
         EngineEvent::Error { operation, message } => {
             let phase = match (&m.feed, operation) {
                 (

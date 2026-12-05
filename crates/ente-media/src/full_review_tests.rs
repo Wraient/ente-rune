@@ -406,3 +406,31 @@ fn retired_result_and_callback_drop_panics_are_isolated_independently() {
     ));
     assert_eq!(lane.state(), LaneState::Ready);
 }
+
+#[test]
+fn refusal_returns_unused_captures_without_destroying_them() {
+    struct Capture(Arc<AtomicUsize>);
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let lane = FullDecodeLane::new(Arc::new(|| {})).unwrap();
+    lane.shared.transition(LaneEvent::Close);
+    let drops = Arc::new(AtomicUsize::new(0));
+    let capture = Capture(drops.clone());
+    let refusal = match lane.submit_returning(
+        ticket(1),
+        FullSource::Synthetic { seed: 1 },
+        4,
+        Box::new(move |_| drop(capture)),
+        Box::new(|| true),
+    ) {
+        Ok(()) => panic!("closed lane admitted"),
+        Err(refusal) => refusal,
+    };
+    assert_eq!(refusal.reason, FullBusy::Closed);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(refusal);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}

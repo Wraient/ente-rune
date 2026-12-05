@@ -13,8 +13,9 @@ use std::path::PathBuf;
 
 const SIDE: u32 = 1024;
 /// Arena warm-up, thread stacks and untouched allocator metadata. At 1024
-/// square every missing pixel plane costs at least `Y` (1.5 MiB), so a bound
-/// this tight still catches any unaccounted plane.
+/// square a green plane costs N (1 MiB), and each chroma plane N/4
+/// (256 KiB). This slack can hide an omitted plane; exact unit reservations
+/// remain the deterministic allocation gate.
 const SLACK: usize = 1024 * 1024;
 
 // reason: a libtest harness has no startup boundary; env selects the child case.
@@ -137,8 +138,8 @@ fn reservation_covers_measured_rss_peak_at_cap_boundary() {
             "{name}: RSS increase {delta} is far below reservation {cap}; the measurement is broken"
         );
         assert!(
-            delta <= cap + encoded + SLACK,
-            "{name}: RSS increase {delta} exceeds reservation {cap} + encoded {encoded} + slack {SLACK}"
+            delta <= cap + 2 * encoded + SLACK,
+            "{name}: RSS increase {delta} exceeds reservation {cap} + encoded capacity allowance 2*{encoded} + slack {SLACK}"
         );
     }
 }

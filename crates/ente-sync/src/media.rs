@@ -234,16 +234,53 @@ pub fn remove_full_except(cache: &Path, keep: &Path) -> Result<()> {
 /// Full-size plaintext is transient; thumbnails alone survive engine restarts. Sweeps the
 /// cache root and each owner's subdirectory.
 pub fn clear_full_staging(cache: &Path) -> Result<()> {
+    clear_full_staging_with(cache, &|_| {})
+}
+
+pub(crate) fn clear_full_staging_with(cache: &Path, before_remove: &impl Fn(&Path)) -> Result<()> {
+    clear_full_staging_in(cache, before_remove)?;
+    // A pending viewer deletion whose file a wipe or an external delete already
+    // removed has no walk entry to visit; reconcile it here.
+    crate::viewer_execution::reconcile_absent(cache);
+    Ok(())
+}
+
+fn clear_full_staging_in(cache: &Path, before_remove: &impl Fn(&Path)) -> Result<()> {
     for entry in std::fs::read_dir(cache)? {
         let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            clear_full_staging(&entry.path())?;
-        } else if entry
-            .path()
-            .extension()
-            .is_some_and(|ext| ext == "full" || ext == "part" || ext == "tmp")
-        {
-            std::fs::remove_file(entry.path())?;
+        // The cleanup worker can unlink an entry after read_dir yields it; a
+        // missing entry reports NotFound from type lookup just like from
+        // removal below. Skip it, keep propagating other errors.
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if file_type.is_dir() {
+            clear_full_staging_in(&entry.path(), before_remove)?;
+        } else if entry.path().extension().is_some_and(|ext| {
+            ext == "full"
+                || ext == "part"
+                || ext == "tmp"
+                || (ext == "viewer" && !crate::viewer_execution::leased(&entry.path()))
+        }) {
+            let path = entry.path();
+            let viewer = path.extension().is_some_and(|ext| ext == "viewer");
+            let identity = if viewer { path.canonicalize().ok() } else { None };
+            before_remove(&path);
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            if viewer {
+                // The sweep may have reclaimed a failed or queued cleanup job;
+                // either way the file is gone, so its pending charge is released.
+                if let Some(identity) = identity {
+                    crate::viewer_execution::reclaimed(&identity);
+                }
+                crate::viewer_execution::reclaimed(&path);
+            }
         }
     }
     Ok(())

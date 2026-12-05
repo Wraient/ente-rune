@@ -116,6 +116,7 @@ fn newer_generation_cancel_still_fences_stale_answers_when_queue_is_full() {
         worker_generation: 1,
         stop: None,
         thread: None,
+        viewer_plaintext_bound: usize::MAX,
     };
     engine
         .send(Command::Sync)
@@ -156,6 +157,7 @@ fn failed_same_generation_cancel_preserves_current_generation() {
         worker_generation: 1,
         stop: None,
         thread: None,
+        viewer_plaintext_bound: usize::MAX,
     };
     engine
         .send(Command::Sync)
@@ -201,6 +203,7 @@ fn drain_events_reads_generation_while_holding_event_queue_lock() {
         worker_generation: 1,
         stop: None,
         thread: None,
+        viewer_plaintext_bound: usize::MAX,
     };
     let drained = engine.drain_events_with(|| {
         // Concurrent publish of generation 2 right as drain_events acquires the queue lock.
@@ -242,6 +245,7 @@ fn failed_request_thumbnails_send_preserves_current_generation() {
         worker_generation: 1,
         stop: None,
         thread: None,
+        viewer_plaintext_bound: usize::MAX,
     };
     engine
         .send(Command::Sync)
@@ -286,6 +290,7 @@ fn auth_answers_are_protected_bounded_and_filtered_by_worker_generation() {
         worker_generation: 7,
         stop: None,
         thread: None,
+        viewer_plaintext_bound: usize::MAX,
     };
     for attempt in 1..=16 {
         events.push(Event::AuthResult {
@@ -352,6 +357,7 @@ fn oversized_auth_allocations_are_rejected_before_enqueue() {
         worker_generation: 1,
         stop: None,
         thread: None,
+        viewer_plaintext_bound: usize::MAX,
     };
     let large = || zeroize::Zeroizing::new("x".repeat(MAX_AUTH_PAYLOAD_BYTES + 1));
     for command in [

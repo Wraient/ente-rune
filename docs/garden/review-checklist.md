@@ -270,7 +270,16 @@ line in the same PR that fixes it: the list only grows from real escapes.
     and observation endpoints separately, require a minimum idle interval, and count
     only positive-size windows with one output record per XID. *(#53 polish review)*
 
-70. **Scrubber geometry survives phase changes.** Probe the rendered centres at End
+70. **Cancellation bounds queued blocking captures.** Acquire the runner's permit
+    before spawn_blocking and retain it inside the closure. Saturate workers, cancel
+    and refetch repeatedly, then measure retained captures, not only running tasks.
+71. **Refusal cannot poison a live identity.** Duplicate live commands must not emit
+    a terminal failure under the ticket whose original operation still owns an answer.
+72. **Pin shared lifecycle ownership through constructors.** A per-runner override
+    does not prove process-wide reuse. Replace an engine with a wedged shared lane,
+    preserve its file lease through startup sweep, and test unavailable initialization.
+
+73. **Scrubber geometry survives phase changes.** Probe the rendered centres at End
     before Down, during Move and after Up; test pill/thumbnail positions and focus,
     not only mounted presence. Named focus scenes must exercise their own focus request.
     Keep marker, pointer and focused previews in one coordinate space. Read the pill's
