@@ -40,6 +40,7 @@ fn downscale_to_limit_lays_out_exact_pixels() {
     let image = patterned(18, 10);
     let out = downscale_to_limit(image.rgba, 8);
     assert_eq!((out.width, out.height), (8, 4));
+    assert_eq!(out.pixels.capacity(), out.pixels.len(), "no retained slack");
     for (dx, dy) in [(0, 0), (7, 3), (4, 2)] {
         let sx = dx as usize * 18 / 8;
         let sy = dy as usize * 10 / 4;
@@ -77,10 +78,14 @@ fn over_limit_decode_resamples_to_fit_instead_of_blanking() {
             result: Ok(patterned(9000, 1000)),
         },
     );
-    let SlotState::Ready { width, height, .. } = slot_state(&state, 0) else {
+    let SlotState::Ready {
+        width, height, bytes, ..
+    } = slot_state(&state, 0)
+    else {
         panic!("expected a resampled Ready slide");
     };
     assert_eq!((width, height), (8192, 910));
+    assert_eq!(bytes, 8192 * 910 * 4, "accounted bytes match held pixels");
     assert!((width as f32 / height as f32 - 9.0).abs() < 0.01, "aspect kept");
     let mut painted = None;
     for e in &fx {

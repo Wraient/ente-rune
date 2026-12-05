@@ -159,6 +159,10 @@ pub(crate) fn downscale_to_limit(mut image: ente_media::Rgba, limit: u32) -> ent
         }
     }
     image.pixels.truncate(nw as usize * nh as usize * 4);
+    // Shrink to the recorded length: truncate keeps the original allocation,
+    // so the budget would undercount the held bytes (decoder convention at
+    // full_decode.rs: `into_boxed_slice().into_vec()`).
+    image.pixels = image.pixels.into_boxed_slice().into_vec();
     image.width = nw;
     image.height = nh;
     image
