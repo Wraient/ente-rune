@@ -29,6 +29,8 @@ type Effect = EngineEffect<Arc<Client>>;
 
 #[path = "runner_types.rs"]
 mod types;
+#[path = "runner_viewer.rs"]
+mod viewer_plumbing;
 use types::{AuthJob, Completed, Payload, Task};
 
 enum Wake {
@@ -67,6 +69,7 @@ pub(crate) struct Runner {
     /// A publish-before-owner reorder has no external symptom yet, so tests probe here.
     #[cfg(test)]
     owner_probe: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
+    viewer: crate::viewer::ViewerRunner,
 }
 pub(crate) async fn run(
     config: Config,
@@ -146,39 +149,15 @@ impl Runner {
         generation: Arc<AtomicU64>,
         worker_generation: u64,
     ) -> Result<Self> {
-        // Photos are scoped to a single account. Logout clears this replica before switching.
-        let store = Arc::new(Mutex::new(Store::open(config.data_dir.join("replica.sqlite3"))?));
-        let client = Arc::new(AccountsClient::new(
-            AccountsClientConfig::new("io.ente.rune").with_origin(&config.endpoint),
-        )?);
-        Ok(Self {
+        Self::new_with_viewer(
             config,
-            store,
             vault,
             events,
             generation,
-            client,
-            auth: AuthState::SignedOut,
-            flow: FlowState::Empty,
             worker_generation,
-            auth_tasks: JoinSet::new(),
-            clock: Arc::new(TokioClock),
-            auth_job: None,
-            barrier: Arc::new(NoBarrier),
-            admission: AdmissionState::Initial,
-            auth_blocking: Arc::new(tokio::sync::Semaphore::new(1)),
-            scheduler: Scheduler::new(None),
-            media: JoinSet::new(),
-            tasks: HashMap::new(),
-            sync: JoinSet::new(),
-            sync_attempts: HashMap::new(),
-            removal_ledger: Arc::new(Mutex::new(replica::RemovalLedger::default())),
-            gate: media::CacheGate::default(),
-            #[cfg(test)]
-            owner_probe: None,
-        })
+            crate::viewer::ViewerRunner::new,
+        )
     }
-
     /// This account's directory in the cache root (see `owner_cache`).
     fn cache_of(&self, user_id: i64) -> Result<PathBuf> {
         owner_cache(&self.config.cache_dir, &replica_owner(&self.config.endpoint, user_id))
@@ -256,6 +235,7 @@ impl Runner {
     async fn command(&mut self, command: Command) -> Result<()> {
         let current = self.generation.load(Ordering::Acquire);
         match command {
+            Command::Viewer(command) => self.viewer_command(command),
             Command::Auth {
                 ticket,
                 deadline,
@@ -669,6 +649,7 @@ impl Runner {
 
     /// All work has stopped. The durable record written first lets startup finish the logout.
     async fn sign_out(&mut self, mut session: Option<Arc<Client>>) {
+        self.viewer.close();
         let displaced = self.auth_job.as_ref().map(|job| job.fence.ticket);
         if !self.retire_auth().await
             && let Some(job) = self.auth_job.take()
@@ -768,6 +749,7 @@ impl Runner {
     }
 
     async fn teardown(&mut self) {
+        self.viewer.close();
         // Stop ends the consumer's generation, unlike logout. Drop its replies;
         // Engine's runtime drop awaits entered saves before releasing profile locks.
         // A replacement consumer reconciles their durable state through resume.

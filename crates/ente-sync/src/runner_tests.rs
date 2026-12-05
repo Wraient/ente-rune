@@ -518,3 +518,110 @@ fn login_reports_storage_after_sign_in_without_network() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn viewer_init_failure_preserves_pending_sign_out_resume() {
+    let output = crate::tests::isolated_case("runner::tests::viewer_initialization_failure_child");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+#[tokio::test]
+#[ignore = "isolated child invoked by viewer_init_failure_preserves_pending_sign_out_resume"]
+async fn viewer_initialization_failure_child() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config {
+        endpoint: ORIGIN.into(),
+        data_dir: dir.path().join("data"),
+        cache_dir: dir.path().join("cache"),
+        thumbnail_cache_bytes: 1 << 20,
+        plaintext_session_fallback: true,
+    };
+    crate::session::private_dir(&config.data_dir)?;
+    crate::session::private_dir(&config.cache_dir)?;
+    let cached = config.cache_dir.join("old.jpg");
+    std::fs::write(&cached, b"fixture")?;
+    let vault = Arc::new(test_vault_with_session(&config.data_dir, ORIGIN, 7)?);
+    vault.mark_signed_out(FenceReason::Logout)?;
+    // `load()` returns None from the sign-out marker alone, so pin the durable
+    // side effect directly: exactly one plaintext fallback exists now.
+    let data_dir = config.data_dir.clone();
+    let fallbacks = move || -> Result<Vec<std::path::PathBuf>> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&data_dir)? {
+            let path = entry?.path();
+            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+            if name.starts_with("session-") && path.extension().and_then(|extension| extension.to_str()) == Some("json")
+            {
+                found.push(path);
+            }
+        }
+        Ok(found)
+    };
+    assert_eq!(fallbacks()?.len(), 1, "fixture did not write its fallback session");
+    let events = Events {
+        queue: Arc::new(Mutex::new(VecDeque::new())),
+        waker: Arc::new(|| {}),
+        drained: Arc::new(tokio::sync::Notify::new()),
+    };
+    let mut runner = Runner::new_with_viewer(
+        config,
+        vault.clone(),
+        events,
+        Arc::new(AtomicU64::new(0)),
+        1,
+        |events, clock| {
+            crate::viewer::ViewerRunner::with_lane(events, clock, |_| {
+                Err(std::io::Error::other("fixture worker initialization failure"))
+            })
+        },
+    )?;
+    runner.store = Arc::new(Mutex::new(replica_with_file(33)?));
+    runner.resume().await?;
+    assert_eq!(runner.auth, AuthState::SignedOut);
+    assert_eq!(lock(&runner.store).counts()?.files, 0);
+    assert!(!cached.exists());
+    assert!(vault.load()?.is_none());
+    assert!(
+        fallbacks()?.is_empty(),
+        "sign-out cleanup reported success without removing its fallback file"
+    );
+    runner.scheduler = Scheduler::new(Some(client(7)?));
+    runner.auth = AuthState::SignedIn {
+        user_id: 7,
+        resumed: false,
+    };
+    runner.command(Command::LoadTimeline { limit: 1, offset: 0 }).await?;
+    assert!(
+        drain(&runner)
+            .iter()
+            .any(|e| matches!(e, Event::Timeline(files) if files.is_empty()))
+    );
+    runner
+        .command(Command::Viewer(crate::viewer::ViewerCommand::Decode {
+            ticket: crate::ViewerTicket {
+                generation: 1,
+                attempt: 1,
+                file_id: 33,
+            },
+            deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+            max_bytes: 4,
+            source: crate::viewer::DecodeSource::Synthetic { seed: 1 },
+        }))
+        .await?;
+    assert!(drain(&runner).into_iter().any(|e| match e {
+        Event::Viewer(reply) => matches!(
+            reply.take(),
+            Some(crate::ViewerAnswer::Failed(crate::ViewerFailure::Unavailable))
+        ),
+        _ => false,
+    }));
+    runner.teardown().await;
+    Ok(())
+}
+
+#[path = "runner_viewer_tests.rs"]
+mod viewer;
