@@ -25,20 +25,11 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::{self, JoinError, JoinSet},
 };
-
 type Effect = EngineEffect<Arc<Client>>;
 
 #[path = "runner_types.rs"]
 mod types;
-use types::{AuthJob, Completed, Payload};
-
-/// A running media job. Full downloads run on a blocking worker that `abort` cannot stop;
-/// dropping `cancel` signals them instead, and they are always awaited.
-struct Task {
-    ticket: Ticket,
-    abort: task::AbortHandle,
-    cancel: Option<oneshot::Sender<()>>,
-}
+use types::{AuthJob, Completed, Payload, Task};
 
 enum Wake {
     Stop,
@@ -48,7 +39,6 @@ enum Wake {
     Command(Option<Command>),
     Auth(std::result::Result<AuthDone, JoinError>),
 }
-
 pub(crate) struct Runner {
     config: Config,
     store: Arc<Mutex<Store>>,
@@ -71,12 +61,13 @@ pub(crate) struct Runner {
     tasks: HashMap<task::Id, Task>,
     sync: JoinSet<()>,
     sync_attempts: HashMap<task::Id, u64>,
+    /// Reported removals for the current gallery generation, kept across sync retries.
+    removal_ledger: Arc<Mutex<replica::RemovalLedger>>,
     gate: media::CacheGate,
     /// A publish-before-owner reorder has no external symptom yet, so tests probe here.
     #[cfg(test)]
     owner_probe: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
 }
-
 pub(crate) async fn run(
     config: Config,
     mut commands: mpsc::Receiver<Command>,
@@ -181,6 +172,7 @@ impl Runner {
             tasks: HashMap::new(),
             sync: JoinSet::new(),
             sync_attempts: HashMap::new(),
+            removal_ledger: Arc::new(Mutex::new(replica::RemovalLedger::default())),
             gate: media::CacheGate::default(),
             #[cfg(test)]
             owner_probe: None,
@@ -522,10 +514,10 @@ impl Runner {
                     if let Some(probe) = &self.owner_probe {
                         probe("start-sync");
                     }
-                    let store = self.store.clone();
-                    let events = self.events.clone();
+                    let (store, events) = (self.store.clone(), self.events.clone());
+                    let (generation, ledger) = (self.generation.clone(), self.removal_ledger.clone());
                     let handle = self.sync.spawn(async move {
-                        if let Err(e) = replica::sync(session, store, &events).await {
+                        if let Err(e) = replica::sync(session, store, &events, generation, ledger).await {
                             events.error(Operation::Sync, e);
                         }
                     });
@@ -739,6 +731,7 @@ impl Runner {
     /// Clears the replica, cache and credentials. Errs while credentials remain; the record is
     /// removed only once everything is gone, so a start retries whatever is left.
     async fn finish_sign_out(&self, reason: FenceReason) -> Result<()> {
+        lock(&self.removal_ledger).reset();
         let mut complete = true;
         if let Err(e) = lock(&self.store).clear() {
             self.events.error(Operation::LogoutReplica, e);

@@ -21,6 +21,11 @@ sets, soft budgets and global retry timer kept producing review findings (PR #4 
 
 `enum Activity { Active, Resting }` — explicit; never inferred from the cache budget.
 
+Timeline tombstones (removed entries kept for a `FilesRestored`) are metadata outside these
+pixel budgets: at most `TOMBSTONE_BUDGET = 4096` `Item`s (~96 KiB) per tile generation, reserving
+no pixels and admitting no tiles (`machine.rs`). They are cleared on `SyncDone`, a completed
+reload, a generation change or sign-out.
+
 Per layout, before any request:
 
 - `cost = target_px² × 4` (decoder output is square at `target_px`, so exact at submit).

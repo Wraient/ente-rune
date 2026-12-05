@@ -103,6 +103,23 @@ async fn sign_out_that_cannot_be_recorded_changes_nothing_and_can_be_retried() -
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn sign_out_resets_the_removal_ledger() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = signed_in_runner(dir.path())?;
+    lock(&runner.removal_ledger).record(0, (0..crate::removal::MAX_REMOVAL_IDS as i64 + 1).collect());
+    assert!(lock(&runner.removal_ledger).overflowed(), "fixture must overflow");
+    tokio::time::timeout(Duration::from_secs(5), runner.sign_out(None))
+        .await
+        .expect("sign-out finished");
+    assert!(
+        !lock(&runner.removal_ledger).overflowed(),
+        "ledger overflow survived sign-out"
+    );
+    assert!(lock(&runner.removal_ledger).tracked().is_empty());
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn sign_out_stays_retryable_until_decrypted_cache_is_removed() -> Result<()> {
