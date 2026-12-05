@@ -342,6 +342,9 @@ fn run_vips(vips: &Path, args: &[&str]) {
 #[test]
 fn real_vips_converts_tiff_and_heic_to_jpeg() {
     let Some(vips) = real_vips_path() else {
+        if heic_required() {
+            panic!("real vips helper is required in CI; stage it with scripts/fetch-vips.py");
+        }
         eprintln!(
             "skipping real vips conversion test: helper absent; run `python3 -I scripts/fetch-vips.py fetch --target linux-x86_64`"
         );
