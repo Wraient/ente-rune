@@ -63,7 +63,7 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
                     attempt: None,
                     state: EngineAuthState::SignedOut | EngineAuthState::SignOutFailed
                 }
-            ) || matches!(event, AuthEvent::EngineError { error, .. } if error.kind() == AuthErrorKind::EngineFatal),
+            ) || matches!(event, AuthEvent::EngineError { error, .. } if boot_fatal(error.kind())),
             "logout progress requires engine completion"
         );
     }
@@ -157,11 +157,12 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
         );
     }
     // A dead engine worker ends every flow the same way, whatever the attempt: the
-    // `EngineFatal` answer moves any state to the terminal `BootFailed` (whose only
+    // boot-fatal answer (`EngineFatal`/`AlreadyRunning`) moves any state to the terminal
+    // `BootFailed` (whose only
     // action restarts the engine), because no awaited answer can ever arrive and
     // `Retry` would submit to a closed channel (`docs/design/auth.md` §3.1).
     if let AuthEvent::EngineError { error, .. } = event
-        && error.kind() == AuthErrorKind::EngineFatal
+        && boot_fatal(error.kind())
         && !matches!(pre, AuthState::BootFailed { .. })
     {
         assert_eq!(
@@ -329,7 +330,7 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
         && live_command_attempt(pre) != Some(a)
         && !matches!(
             event,
-            AuthEvent::EngineError { error, .. } if error.kind() == AuthErrorKind::EngineFatal
+            AuthEvent::EngineError { error, .. } if boot_fatal(error.kind())
         )
     {
         assert!(
@@ -355,7 +356,7 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
     if fx.contains(&AuthEffect::DisarmResendCooldown) {
         let fatal = matches!(
             event,
-            AuthEvent::EngineError { error, .. } if error.kind() == AuthErrorKind::EngineFatal
+            AuthEvent::EngineError { error, .. } if boot_fatal(error.kind())
         );
         assert!(
             is_email_family(pre) || fatal,
@@ -491,7 +492,7 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
                 || matches!(
                     event,
                     AuthEvent::EngineError { attempt: Some(a), error }
-                    if *a == poll && retryable(error.kind()) && error.kind() != AuthErrorKind::EngineFatal
+                    if *a == poll && retryable(error.kind()) && !boot_fatal(error.kind())
                 ));
         if dequeues {
             match post {

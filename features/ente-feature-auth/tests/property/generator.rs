@@ -83,7 +83,7 @@ pub fn engine_state(rng: &mut Rng, email: &str) -> EngineAuthState {
 }
 
 pub fn error_kind(rng: &mut Rng) -> AuthErrorKind {
-    match rng.below(17) {
+    match rng.below(18) {
         0 => AuthErrorKind::IncorrectEmailCode,
         1 => AuthErrorKind::IncorrectTotp,
         2 => AuthErrorKind::IncorrectPassword,
@@ -100,6 +100,7 @@ pub fn error_kind(rng: &mut Rng) -> AuthErrorKind {
         13 => AuthErrorKind::NotRegistered,
         14 => AuthErrorKind::SignupIncomplete,
         15 => AuthErrorKind::Unsupported,
+        16 => AuthErrorKind::AlreadyRunning,
         _ => AuthErrorKind::KeyDerivationFailed,
     }
 }

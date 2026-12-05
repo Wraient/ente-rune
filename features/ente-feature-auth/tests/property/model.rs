@@ -27,8 +27,16 @@ pub fn retryable(kind: AuthErrorKind) -> bool {
         | AuthErrorKind::SessionExpired
         | AuthErrorKind::Unsupported
         | AuthErrorKind::SaveFailed
-        | AuthErrorKind::EngineFatal => false,
+        | AuthErrorKind::EngineFatal
+        | AuthErrorKind::AlreadyRunning => false,
     }
+}
+
+/// Test-owned boot-fatal policy from the S3 error table; never consult the reducer's
+/// helper. A dead worker and a second instance own the profile, so neither can be retried
+/// in-flow.
+pub fn boot_fatal(kind: AuthErrorKind) -> bool {
+    matches!(kind, AuthErrorKind::EngineFatal | AuthErrorKind::AlreadyRunning)
 }
 
 /// Restore the public snapshot fields according to the design table, independently
@@ -367,9 +375,7 @@ pub fn expected_command(pre: &AuthState, event: &AuthEvent) -> Option<&'static s
                 attempt: Some(a),
                 error,
             },
-        ) if a == expected && retryable(error.kind()) && error.kind() != AuthErrorKind::EngineFatal => {
-            Some("SendPasskeyDeepLink")
-        }
+        ) if a == expected && retryable(error.kind()) && !boot_fatal(error.kind()) => Some("SendPasskeyDeepLink"),
         (AuthState::Recovery { .. }, AuthEvent::SubmitRecovery { non_empty: true }) => Some("SendRecovery"),
         (
             AuthState::PasskeyWaiting {
