@@ -31,8 +31,8 @@ pub use error::{AuthError, AuthErrorKind};
 pub use machine::{
     Attempt, AuthEffect, AuthEvent, AuthState, EmailField, EmailValidity, EngineAuthState, Field, FlowPurpose,
     FormSnapshot, IdleResend, PASSKEY_POLL_DEADLINE_SECS, PasskeyIdlePhase, PasskeyPhase, RecoveryKind, RecoveryOrigin,
-    ResendPhase, SecondFactorMethods, SecondFactorOptions, SignedInSession, TwoFactorKind, email_validity,
-    next_attempt,
+    ResendPhase, SecondFactorMethods, SecondFactorOptions, SignOutStart, SignedInSession, TwoFactorKind,
+    email_validity, next_attempt,
 };
 pub use password::{
     PasswordShown, PasswordShownEffect, PasswordShownEvent, PasswordValidity, PasswordValidityEvent,

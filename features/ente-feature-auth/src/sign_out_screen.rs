@@ -1,4 +1,4 @@
-//! Sign-out confirmation, progress and failure dialogs (`docs/design/auth.md` §3.5, §4).
+//! Sign-out confirmation, progress, refusal and failure dialogs (`docs/design/auth.md` §3.5, §4).
 //! Official: `web/apps/photos/src/components/sidebar/Sidebar.tsx:193-206,858-868` and
 //! `web/packages/base/components/MiniDialog.tsx:184-210` at rev `82415edd`.
 
@@ -12,7 +12,7 @@ use crate::view::LoginView;
 use crate::widgets::{primary_button, spinner};
 
 /// Sign-out dialog phases (`docs/design/auth.md` §3.5, §4; official `Sidebar.tsx:193-206`,
-/// `MiniDialog.tsx:184-210`). Rendered as the official 456 px centered dialog.
+/// `MiniDialog.tsx:184-210`). Rendered as the official 440 px centered dialog.
 pub(crate) fn dialog<S: 'static>(
     v: &LoginView,
     ap: &AuthPalette,
@@ -54,7 +54,7 @@ pub(crate) fn dialog<S: 'static>(
                         move |s: &mut S, tx: &mut Tx| run(s, lens_mut, vec![AuthEvent::ConfirmSignOut], tx),
                     )),
             ),
-        AuthState::SigningOutInProgress => col()
+        AuthState::SigningOutInProgress(_) => col()
             .key("auth-signing-out")
             .role("status")
             .focusable(true)
@@ -72,6 +72,42 @@ pub(crate) fn dialog<S: 'static>(
                     .font(atype::SUBTITLE)
                     .color(ap.text_muted)
                     .wrap(),
+            ),
+        AuthState::SignOutNotAdmitted(_) => col()
+            .key("auth-signout-not-admitted")
+            .on_mount(|_s: &mut S, tx: &mut Tx| tx.focus("auth-signout-keep-signed-in", true))
+            .gap(16.0)
+            .child(
+                row()
+                    .gap(12.0)
+                    .items_center()
+                    .child(icon(&icons::ALERT_CIRCLE, 28.0).color(ap.caution))
+                    .child(text("Logout didn't start").font(atype::TITLE).color(ap.text)),
+            )
+            .child(
+                text("Ente couldn't start logging out. Your session is still active.")
+                    .font(atype::SUBTITLE)
+                    .color(ap.text_muted)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .gap(12.0)
+                    .justify_end()
+                    .child(dialog_button(
+                        ap,
+                        "auth-signout-keep-signed-in",
+                        "Keep signed in",
+                        false,
+                        move |s: &mut S, tx: &mut Tx| run(s, lens_mut, vec![AuthEvent::CancelSignOut], tx),
+                    ))
+                    .child(dialog_button(
+                        ap,
+                        "auth-signout-not-admitted-retry",
+                        "Try again",
+                        false,
+                        move |s: &mut S, tx: &mut Tx| run(s, lens_mut, vec![AuthEvent::Retry], tx),
+                    )),
             ),
         AuthState::SignOutFailed => col()
             .key("auth-signout-failed")
@@ -114,7 +150,7 @@ pub(crate) fn dialog<S: 'static>(
     Some(body)
 }
 
-pub(crate) fn page(ap: &AuthPalette, body: El) -> El {
+pub(crate) fn page<S: 'static>(ap: &AuthPalette, body: El, lens_mut: fn(&mut S) -> &mut LoginView) -> El {
     col()
         .key("auth-signout-page")
         .w_full()
@@ -132,6 +168,9 @@ pub(crate) fn page(ap: &AuthPalette, body: El) -> El {
                 .radius(24.0)
                 .fill(ap.card)
                 .modal_trap()
+                // The modal scope stops key previews above this card, so Escape is heard
+                // here: Back cancels confirmation/refusal and is inert while cleanup runs.
+                .on_key_preview(crate::screen::esc_to_back(lens_mut))
                 .child(body),
         )
 }
@@ -161,5 +200,6 @@ fn dialog_button<S: 'static>(
                 .font(atype::BODY)
                 .color(if danger { Color::WHITE } else { ap.text }),
         )
+        .press_on_return()
         .on_press_tx(on_press)
 }

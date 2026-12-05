@@ -24,6 +24,7 @@ for theme in dark light; do
   snap "auth-unsupported-$theme" --scene auth-unsupported --theme "$theme"
   snap "auth-two-factor-unsupported-$theme" --scene auth-two-factor-unsupported --theme "$theme"
   snap "auth-signout-confirm-$theme" --scene auth-signout-confirm --theme "$theme"
+  snap "auth-signout-not-admitted-$theme" --scene auth-signout-not-admitted --theme "$theme"
   snap "auth-signing-out-$theme" --scene auth-signing-out --theme "$theme"
   snap "auth-signout-failed-$theme" --scene auth-signout-failed --theme "$theme"
   snap "auth-email-$theme" --scene auth-email --theme "$theme"

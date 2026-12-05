@@ -109,7 +109,8 @@ pub(super) fn second_factor(opts: &SecondFactorOptions, event: &AuthEvent) -> (A
         | AuthEvent::Retry
         | AuthEvent::RequestSignOut
         | AuthEvent::ConfirmSignOut
-        | AuthEvent::CancelSignOut => (here(), vec![]),
+        | AuthEvent::CancelSignOut
+        | AuthEvent::LogoutNotAdmitted => (here(), vec![]),
     }
 }
 
@@ -366,7 +367,8 @@ pub(super) fn passkey_waiting(
         | AuthEvent::Retry
         | AuthEvent::RequestSignOut
         | AuthEvent::ConfirmSignOut
-        | AuthEvent::CancelSignOut => (here(), vec![]),
+        | AuthEvent::CancelSignOut
+        | AuthEvent::LogoutNotAdmitted => (here(), vec![]),
     }
 }
 
@@ -478,7 +480,8 @@ pub(super) fn recovery(
         | AuthEvent::Retry
         | AuthEvent::RequestSignOut
         | AuthEvent::ConfirmSignOut
-        | AuthEvent::CancelSignOut => (here(), vec![]),
+        | AuthEvent::CancelSignOut
+        | AuthEvent::LogoutNotAdmitted => (here(), vec![]),
     }
 }
 
@@ -533,7 +536,8 @@ pub(super) fn recovery_help(
         | AuthEvent::Retry
         | AuthEvent::RequestSignOut
         | AuthEvent::ConfirmSignOut
-        | AuthEvent::CancelSignOut => (
+        | AuthEvent::CancelSignOut
+        | AuthEvent::LogoutNotAdmitted => (
             AuthState::RecoveryHelp {
                 kind,
                 return_to: Box::new(return_to.clone()),

@@ -198,12 +198,10 @@ pub fn send(engine: &EngineHandle, request: AuthRequest) -> Vec<AuthEvent> {
         }
         AuthRequest::Logout => match engine.send(Command::Logout) {
             Ok(()) => Vec::new(),
+            // Not admitted: no cleanup ran, so the machine can still return to the session.
             Err(e) => {
                 log::warn!("logout was not admitted: {e:#}");
-                vec![AuthEvent::EngineAuthChanged {
-                    attempt: None,
-                    state: EngineAuthState::SignOutFailed,
-                }]
+                vec![AuthEvent::LogoutNotAdmitted]
             }
         },
         // reason: the app shell runs the resend timer, engine restart and unsupported

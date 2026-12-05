@@ -103,7 +103,9 @@ failure is recoverable, never a content diagnosis; crypto-inclusive latency rema
   added. Release builds rely on the structural invariant, not a runtime `assert!`.
 - **Fixture-mode submits also settle.** Scene/headless apps have no engine, so a submit in
   that mode receives one terminal `Transient` refusal; the affected screen tests assert
-  `Failed` instead of a forever-`Busy`.
+  `Failed` instead of a forever-`Busy`. A logout request is reported as
+  `LogoutNotAdmitted`, so scene runs land on the session-return dialog, not a failure
+  claiming cleanup ran.
 - **Secrets move at queue time.** The view owns the buffers; `run_effects` moves a password
   out of the secure `TextEdit` or a code out of `Secret` into the zeroizing `AuthCommand`,
   then `ClearSecrets` wipes the empty buffer. No secret enters `AuthEvent`, `AuthState`,
@@ -147,15 +149,31 @@ failure is recoverable, never a content diagnosis; crypto-inclusive latency rema
 - **The engine owns durability and cleanup on its thread.** The existing runner writes the
   #38 logout fence before revoking, then clears replica and cache through
   `profile::clear_cache` (partial-wipe failures keep the fence and report
-  `SignOutFailed`) and clears the keyring session; no UI-thread I/O is added. Only the
-  engine's `AuthChanged(SignedOut)` moves the UI to `Email`.
+  `SignOutFailed`) and asks the OS keyring to delete this profile's `io.ente.rune`
+  session; no UI-thread I/O is added. Only the engine's `AuthChanged(SignedOut)` moves the
+  UI to `Email`.
+- **A keyring that cannot be opened is the one cleanup exception.** `Vault::new` treats
+  `keyring::Entry::new` returning `NoStorageAccess`/`PlatformFailure` as "no keyring"
+  (`crates/ente-sync/src/session.rs:130-136`); `Vault::clear` then has no entry to delete
+  and still succeeds (`session.rs:596-613`). Logout therefore completes, and the fence it
+  wrote makes any existing keyring credential unresumable, but that credential is not
+  deleted. A delete failure after the entry opens is different: `clear` clears files, then
+  errs, and logout reports `SignOutFailed` so the user can retry.
 - **Failure is retryable, never "nothing was removed".** `SignOutFailed` shows the
   dialog copy and **Try again** re-sends `Command::Logout`; a boot fence failure reaches
   the same dialog. This does not claim the server was not revoked or that no local data
   was removed (the failure can follow either).
+- **A refused enqueue is a separate, cancelable outcome.** `EngineHandle::send(Command::Logout)`
+  can fail before the engine admits anything. The adapter reports `LogoutNotAdmitted`; the
+  machine moves to `SignOutNotAdmitted`, keeps the exact session snapshot, and offers
+  **Keep signed in** or **Try again**. A refused *retry* from `SignOutFailed` returns to
+  `SignOutFailed` instead, because an earlier admitted attempt may already have revoked or
+  cleared; Cancel is never offered once cleanup may have begun. Both confirmation buttons
+  also use `press_on_return`, so Enter presses the focused button as a native dialog and
+  the auto-focused MUI continue button do.
 - **Dialog over content is replaced by a modal auth page.** The official confirmation and
   loading dialogs overlay the gallery; this build keeps the gallery out of the tree once
-  the auth machine leaves `SignedIn`, so the 456 px dialog is the whole page. Both are
+  the auth machine leaves `SignedIn`, so the 440 px dialog is the whole page. Both are
   modal and block interaction until the engine answers; no functional loss is claimed
   beyond the visible backdrop (`docs/parity/ledger.md`).
 - **The entry point is in the shell chrome, not the gallery.** `chrome::sign_out` adds the

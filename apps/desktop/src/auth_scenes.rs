@@ -3,13 +3,13 @@
 
 use ente_feature_auth::{
     AuthError, AuthErrorKind, AuthState, EmailField, FlowPurpose, FormSnapshot, IdleResend, LoginView, ResendPhase,
-    SignedInSession,
+    SignOutStart, SignedInSession,
 };
 
 use super::Scene;
 
 /// The auth scenes, appended to the gallery ones in [`super::spec`].
-pub fn scenes() -> [Scene; 24] {
+pub fn scenes() -> [Scene; 25] {
     [
         ("auth-boot-failed", |s| {
             s.auth = LoginView::new(AuthState::BootFailed {
@@ -44,8 +44,19 @@ pub fn scenes() -> [Scene; 24] {
                 storage: None,
             }));
         }),
+        ("auth-signout-not-admitted", |s| {
+            s.auth = LoginView::new(AuthState::SignOutNotAdmitted(SignedInSession {
+                user_id: 7,
+                resumed: true,
+                storage: None,
+            }));
+        }),
         ("auth-signing-out", |s| {
-            s.auth = LoginView::new(AuthState::SigningOutInProgress);
+            s.auth = LoginView::new(AuthState::SigningOutInProgress(SignOutStart::First(SignedInSession {
+                user_id: 7,
+                resumed: true,
+                storage: None,
+            })));
         }),
         ("auth-signout-failed", |s| {
             s.auth = LoginView::new(AuthState::SignOutFailed);

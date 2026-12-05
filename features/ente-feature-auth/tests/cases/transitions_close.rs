@@ -7,7 +7,7 @@ use crate::common;
 use common::{both_opts, email_snapshot, has, run, signed_in_session, totp_opts};
 use ente_feature_auth::{
     AuthEffect, AuthError, AuthErrorKind, AuthEvent, AuthState, EmailField, EngineAuthState, Field, FlowPurpose,
-    FormSnapshot, IdleResend, PasskeyPhase, RecoveryKind, RecoveryOrigin, TwoFactorKind,
+    FormSnapshot, IdleResend, PasskeyPhase, RecoveryKind, RecoveryOrigin, SignOutStart, TwoFactorKind,
 };
 
 fn busy(return_to: FormSnapshot, attempt: u64) -> AuthState {
@@ -519,7 +519,10 @@ fn confirm_sign_out_sends_logout_once() {
         AuthState::SigningOutConfirm(signed_in_session()),
         AuthEvent::ConfirmSignOut,
     );
-    assert_eq!(next, AuthState::SigningOutInProgress);
+    assert_eq!(
+        next,
+        AuthState::SigningOutInProgress(SignOutStart::First(signed_in_session()))
+    );
     assert_eq!(fx, vec![AuthEffect::SendLogout, AuthEffect::Redraw]);
 }
 
@@ -547,7 +550,7 @@ fn session_storage_fills_in_after_login() {
 #[test]
 fn sign_out_completes_only_on_engine_signed_out() {
     let (next, fx) = run(
-        AuthState::SigningOutInProgress,
+        AuthState::SigningOutInProgress(SignOutStart::First(signed_in_session())),
         AuthEvent::EngineAuthChanged {
             attempt: None,
             state: EngineAuthState::SignedOut,
@@ -561,21 +564,22 @@ fn sign_out_completes_only_on_engine_signed_out() {
 fn signing_out_ignores_nonfatal_engine_errors() {
     // reason: a failed `POST /users/logout` (`runner.rs:545`) must not fail logout;
     // local cleanup still finishes and reports `SignedOut`.
+    let start = SignOutStart::First(signed_in_session());
     let (next, fx) = run(
-        AuthState::SigningOutInProgress,
+        AuthState::SigningOutInProgress(start),
         AuthEvent::EngineError {
             attempt: None,
             error: AuthError::new(AuthErrorKind::NetworkUnavailable),
         },
     );
-    assert_eq!(next, AuthState::SigningOutInProgress);
+    assert_eq!(next, AuthState::SigningOutInProgress(start));
     assert!(fx.is_empty());
 }
 
 #[test]
 fn sign_out_failed_retries_logout_and_ignores_restart() {
     let (failed, fx) = run(
-        AuthState::SigningOutInProgress,
+        AuthState::SigningOutInProgress(SignOutStart::First(signed_in_session())),
         AuthEvent::EngineAuthChanged {
             attempt: None,
             state: EngineAuthState::SignOutFailed,
@@ -584,11 +588,68 @@ fn sign_out_failed_retries_logout_and_ignores_restart() {
     assert_eq!(failed, AuthState::SignOutFailed);
     assert_eq!(fx, [AuthEffect::Redraw]);
     let (next, fx) = run(failed.clone(), AuthEvent::Retry);
-    assert_eq!(next, AuthState::SigningOutInProgress);
+    assert_eq!(next, AuthState::SigningOutInProgress(SignOutStart::Retry));
     assert!(has(&fx, &AuthEffect::SendLogout));
     let (same, no_fx) = run(failed, AuthEvent::Restart);
     assert_eq!(same, AuthState::SignOutFailed);
     assert!(no_fx.is_empty());
+}
+
+#[test]
+fn refused_first_logout_returns_to_the_still_valid_session() {
+    let session = common::signed_in_session_with_storage();
+    let start = AuthState::SigningOutInProgress(SignOutStart::First(session));
+    let (not_admitted, fx) = run(start, AuthEvent::LogoutNotAdmitted);
+    assert_eq!(not_admitted, AuthState::SignOutNotAdmitted(session));
+    assert_eq!(fx, [AuthEffect::Redraw]);
+    // Nothing ran, so Keep signed in and Escape restore the exact session silently.
+    for event in [AuthEvent::CancelSignOut, AuthEvent::Back] {
+        let (back, fx) = run(not_admitted.clone(), event);
+        assert_eq!(back, AuthState::SignedIn(session));
+        assert_eq!(fx, [AuthEffect::Redraw]);
+    }
+    // Try again resubmits while the engine still holds a returnable session.
+    let (retry, fx) = run(not_admitted, AuthEvent::Retry);
+    assert_eq!(retry, AuthState::SigningOutInProgress(SignOutStart::First(session)));
+    assert!(has(&fx, &AuthEffect::SendLogout));
+}
+
+#[test]
+fn refused_retry_after_failure_stays_failed_without_cancel() {
+    // reason: an earlier admitted logout may already have revoked or cleared, so a
+    // refused retry must never offer a path back to the signed-in screen.
+    let (failed, fx) = run(
+        AuthState::SigningOutInProgress(SignOutStart::Retry),
+        AuthEvent::LogoutNotAdmitted,
+    );
+    assert_eq!(failed, AuthState::SignOutFailed);
+    assert_eq!(fx, [AuthEffect::Redraw]);
+    let (same, no_fx) = run(failed, AuthEvent::CancelSignOut);
+    assert_eq!(same, AuthState::SignOutFailed);
+    assert!(no_fx.is_empty());
+}
+
+#[test]
+fn not_admitted_yields_to_authoritative_engine_answers() {
+    let session = common::signed_in_session_with_storage();
+    let (failed, fx) = run(
+        AuthState::SignOutNotAdmitted(session),
+        AuthEvent::EngineAuthChanged {
+            attempt: None,
+            state: EngineAuthState::SignOutFailed,
+        },
+    );
+    assert_eq!(failed, AuthState::SignOutFailed);
+    assert_eq!(fx, [AuthEffect::Redraw]);
+    let (signed_out, fx) = run(
+        AuthState::SignOutNotAdmitted(session),
+        AuthEvent::EngineAuthChanged {
+            attempt: None,
+            state: EngineAuthState::SignedOut,
+        },
+    );
+    assert_eq!(signed_out, AuthState::Email(EmailField::empty()));
+    assert!(has(&fx, &AuthEffect::ClearSecrets));
 }
 
 #[test]
@@ -638,7 +699,8 @@ fn engine_fatal_from_any_state_is_terminal() {
         },
         AuthState::SignedIn(common::signed_in_session_with_storage()),
         AuthState::SigningOutConfirm(signed_in_session()),
-        AuthState::SigningOutInProgress,
+        AuthState::SigningOutInProgress(SignOutStart::First(signed_in_session())),
+        AuthState::SignOutNotAdmitted(signed_in_session()),
         AuthState::SignOutFailed,
     ];
     for state in states {
@@ -711,8 +773,10 @@ fn boot_failed_ignores_late_resumed_sign_in() {
 
 #[test]
 fn a_second_logout_confirm_while_in_progress_is_ignored() {
-    let (next, fx) = run(AuthState::SigningOutInProgress, AuthEvent::ConfirmSignOut);
-    assert_eq!(next, AuthState::SigningOutInProgress);
+    let session = common::signed_in_session_with_storage();
+    let start = AuthState::SigningOutInProgress(SignOutStart::First(session));
+    let (next, fx) = run(start.clone(), AuthEvent::ConfirmSignOut);
+    assert_eq!(next, start);
     assert!(fx.is_empty(), "a second click must not send a second logout");
 }
 
