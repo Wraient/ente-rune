@@ -96,11 +96,6 @@ pub struct Tile {
     pub budget_drops: u8,
 }
 
-pub(super) fn pixel_cost(target_px: u32) -> usize {
-    let side = target_px.max(1) as usize;
-    side.saturating_mul(side).saturating_mul(4).max(1)
-}
-
 /// Ids that leave the window: outside `keep`, or still-visible `Failed` tiles cleared by a
 /// synced reload. Pure: the removal and its cancels happen in `Tiles::remove_dropped`.
 pub(super) fn ids_to_drop(
