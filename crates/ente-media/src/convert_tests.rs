@@ -1,5 +1,7 @@
 use super::*;
-use crate::converter::{Architecture, ConverterAvailability, HostEnvironment, OperatingSystem, locate};
+use crate::converter::{
+    Architecture, ConverterAvailability, HostEnvironment, OperatingSystem, locate, locate_with_sips,
+};
 use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -25,7 +27,6 @@ fn format_list_matches_the_official_conversion_extensions() {
     }
     assert!(ConversionFormat::from_extension("BMP").is_none());
     assert!(ConversionFormat::from_extension("crw").is_none());
-    assert!(ConversionFormat::from_extension("heif").is_some());
 }
 
 #[test]
@@ -82,6 +83,13 @@ fn make_executable(path: &Path, body: &str) {
 }
 
 #[cfg(unix)]
+fn scratch(base: &Path) -> ScratchRoot {
+    let scratch_base = base.join("scratch");
+    fs::create_dir(&scratch_base).expect("mkdir scratch base");
+    ScratchRoot::open(&scratch_base).expect("scratch")
+}
+
+#[cfg(unix)]
 fn fake_converter(base: &Path, body: &str) -> ImageConverter {
     let program = base.join("fake-vips");
     make_executable(&program, body);
@@ -94,9 +102,37 @@ fn fake_converter(base: &Path, body: &str) -> ImageConverter {
     let ConverterAvailability::Available(converter) = locate(&host) else {
         panic!("fake converter must be available");
     };
-    let scratch_base = base.join("scratch");
-    fs::create_dir(&scratch_base).expect("mkdir scratch base");
-    ImageConverter::new(converter, ScratchRoot::prepare(&scratch_base).expect("scratch"))
+    ImageConverter::new(converter, scratch(base))
+}
+
+#[cfg(unix)]
+fn sips_converter(base: &Path) -> ImageConverter {
+    let program = base.join("fake-sips");
+    make_executable(
+        &program,
+        "#!/bin/sh\nout=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"--out\" ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nprintf x > \"$out\"\n",
+    );
+    let host = HostEnvironment {
+        executable: std::env::current_exe().expect("current exe"),
+        dev_override: None,
+        os: OperatingSystem::MacOs,
+        arch: Architecture::X86_64,
+    };
+    let ConverterAvailability::Available(converter) = locate_with_sips(&host, &program) else {
+        panic!("fake sips must be available");
+    };
+    ImageConverter::new(converter, scratch(base))
+}
+
+#[cfg(unix)]
+#[test]
+fn default_conversion_has_no_deadline() {
+    let base = tempdir().expect("tempdir");
+    let converter = fake_converter(base.path(), "#!/bin/sh\nexit 0\n");
+    assert!(
+        converter.timeout.is_none(),
+        "the default must match Electron's no-timeout behavior"
+    );
 }
 
 #[cfg(unix)]
@@ -109,6 +145,37 @@ fn timeout_kills_and_reaps_the_converter() {
     let error = converter.convert("heic", b"not a real image").expect_err("timeout");
     assert!(matches!(error, ConvertError::Timeout { .. }), "{error:?}");
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[cfg(target_os = "linux")]
+fn process_alive(pid: &str) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| stat.split_whitespace().nth(2).map(|state| state != "Z"))
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn timeout_kills_the_helpers_process_group() {
+    let base = tempdir().expect("tempdir");
+    let marker = base.path().join("grandchild.pid");
+    let body = format!(
+        "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nexec sleep 30\n",
+        marker.display()
+    );
+    let converter = fake_converter(base.path(), &body).with_timeout(Duration::from_millis(500));
+    let _guard = lock_exec();
+    let error = converter.convert("tiff", b"input").expect_err("timeout");
+    assert!(matches!(error, ConvertError::Timeout { .. }), "{error:?}");
+    let pid = fs::read_to_string(marker).expect("grandchild pid");
+    for _ in 0..50 {
+        if !process_alive(pid.trim()) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("grandchild survived the group kill");
 }
 
 #[cfg(unix)]
@@ -140,54 +207,90 @@ fn nonzero_exit_is_typed() {
 
 #[cfg(unix)]
 #[test]
-fn oversize_output_is_typed_and_bounded() {
+fn vips_output_is_a_0600_file_backed_result() {
+    use std::os::unix::fs::PermissionsExt;
     let base = tempdir().expect("tempdir");
-    let converter = fake_converter(
-        base.path(),
-        "#!/bin/sh\ndd if=/dev/zero of=\"$3\" bs=1024 count=4 2>/dev/null\n",
-    )
-    .with_output_limit(1024);
+    let converter = fake_converter(base.path(), "#!/bin/sh\nprintf x > \"$3\"\n");
     let _guard = lock_exec();
-    let error = converter.convert("psd", b"input").expect_err("oversize");
-    assert!(
-        matches!(error, ConvertError::OversizeOutput { limit: 1024 }),
-        "{error:?}"
+    let converted = converter.convert("jp2", b"input").expect("conversion");
+    assert_eq!(converted.len(), 1);
+    assert_eq!(
+        fs::metadata(converted.path()).expect("metadata").permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(converted.read_all().expect("read"), b"x");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn output_is_0600_before_the_helper_writes() {
+    let base = tempdir().expect("tempdir");
+    let marker = base.path().join("mode.txt");
+    let body = format!(
+        "#!/bin/sh\nstat -c %a \"$3\" > \"{}\"\nprintf x > \"$3\"\n",
+        marker.display()
+    );
+    let converter = fake_converter(base.path(), &body);
+    let _guard = lock_exec();
+    let converted = converter.convert("jp2", b"input").expect("conversion");
+    assert_eq!(fs::read_to_string(marker).expect("mode"), "600\n");
+    assert_eq!(converted.read_all().expect("read"), b"x");
+}
+
+#[cfg(unix)]
+#[test]
+fn sips_out_path_is_a_0600_file_backed_result() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = tempdir().expect("tempdir");
+    let converter = sips_converter(base.path());
+    let _guard = lock_exec();
+    let converted = converter.convert("heic", b"input").expect("conversion");
+    assert_eq!(converted.read_all().expect("read"), b"x");
+    assert_eq!(
+        fs::metadata(converted.path()).expect("metadata").permissions().mode() & 0o777,
+        0o600
     );
 }
 
 #[cfg(unix)]
 #[test]
-fn oversize_is_stopped_while_the_helper_runs() {
+fn symlinked_output_is_refused() {
+    let base = tempdir().expect("tempdir");
+    let converter = fake_converter(base.path(), "#!/bin/sh\nrm \"$3\"\nln -s /etc/passwd \"$3\"\n");
+    let _guard = lock_exec();
+    let error = converter.convert("psd", b"input").expect_err("symlink output");
+    assert!(matches!(error, ConvertError::UnsafeOutput { .. }), "{error:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_output_is_refused() {
+    let base = tempdir().expect("tempdir");
+    let converter = fake_converter(base.path(), "#!/bin/sh\nrm \"$3\"\nmkdir \"$3\"\n");
+    let _guard = lock_exec();
+    let error = converter.convert("psd", b"input").expect_err("directory output");
+    assert!(matches!(error, ConvertError::UnsafeOutput { .. }), "{error:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_failure_does_not_discard_a_good_conversion() {
+    use std::os::unix::fs::PermissionsExt;
     let base = tempdir().expect("tempdir");
     let converter = fake_converter(
         base.path(),
-        "#!/bin/sh\ndd if=/dev/zero of=\"$3\" bs=1024 count=4 2>/dev/null\nexec sleep 5\n",
-    )
-    .with_output_limit(1024);
-    let _guard = lock_exec();
-    let started = Instant::now();
-    let error = converter.convert("psd", b"input").expect_err("oversize");
-    assert!(
-        matches!(error, ConvertError::OversizeOutput { limit: 1024 }),
-        "{error:?}"
+        "#!/bin/sh\nprintf x > \"$3\"\nchmod 500 \"$(dirname \"$3\")\"\n",
     );
-    assert!(started.elapsed() < Duration::from_secs(2));
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn output_is_private_inside_the_scratch_session() {
-    let base = tempdir().expect("tempdir");
-    let marker = base.path().join("mode.txt");
-    let body = format!(
-        "#!/bin/sh\nprintf x > \"$3\"\nstat -c %a \"$3\" > \"{}\"\n",
-        marker.display()
-    );
-    let converter = fake_converter(base.path(), &body);
     let _guard = lock_exec();
-    let bytes = converter.convert("jp2", b"input").expect("conversion");
-    assert_eq!(bytes, b"x");
-    assert_eq!(fs::read_to_string(marker).expect("mode"), "600\n");
+    let converted = converter.convert("tiff", b"input").expect("conversion");
+    let session = converted.path().parent().expect("session parent").to_path_buf();
+    assert_eq!(converted.read_all().expect("read"), b"x");
+    drop(converted);
+    assert!(session.exists(), "the failed removal is left for the startup sweep");
+    drop(converter);
+    fs::set_permissions(&session, fs::Permissions::from_mode(0o700)).expect("restore session");
+    let _ = ScratchRoot::prepare(&base.path().join("scratch"));
+    assert!(!session.exists(), "startup sweep reclaims the session");
 }
 
 #[cfg(unix)]
@@ -286,16 +389,19 @@ fn real_vips_converts_tiff_and_heic_to_jpeg() {
     };
     let scratch_base = fixtures.path().join("scratch");
     fs::create_dir(&scratch_base).expect("mkdir scratch");
-    let converter = ImageConverter::new(converter, ScratchRoot::prepare(&scratch_base).expect("scratch"));
+    let converter = ImageConverter::new(converter, ScratchRoot::open(&scratch_base).expect("scratch"));
     let mut fixtures = vec![("tiff", tiff)];
     fixtures.extend(heic.map(|path| ("heic", path)));
     for (extension, path) in fixtures {
         let input = fs::read(path).expect("read fixture");
         let _guard = lock_exec();
-        let jpeg = converter.convert(extension, &input).expect("convert");
+        let converted = converter.convert(extension, &input).expect("convert");
+        assert!(!converted.is_empty());
         assert!(
-            jpeg.starts_with(&[0xff, 0xd8, 0xff]),
-            "{extension} did not produce JPEG"
+            converted
+                .read_all()
+                .expect("read jpeg")
+                .starts_with(&[0xff, 0xd8, 0xff])
         );
     }
 }

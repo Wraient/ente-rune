@@ -2,20 +2,20 @@
 //!
 //! Official rev `82415edd33928745d9b0ac1b2eccbe6755d7ee7d`:
 //! - `web/packages/media/formats.ts:4-21` lists the conversion extensions; `:26-29` also
-//!   treats `heif` as HEIC.
+//!   treats `heif` as HEIC (the official gate misses that one).
 //! - `desktop/src/main/services/image.ts:12-31,33-61` writes a 0600 input, runs
 //!   `vips copy <in> <out>` (Linux/Windows) or `sips -s format jpeg <in> --out <out>`
-//!   (macOS), and deletes both files in `finally`.
+//!   (macOS), and deletes both files in `finally`. Electron applies no size cap and no
+//!   timeout (`electron.ts:36`, `execAsync`).
 //! - `desktop/src/main/utils/temp.ts:10-24` validates the private 0700 temp directory.
+//! - `web/packages/gallery/services/convert-core.ts:29-56` falls back to the original blob
+//!   on conversion failure. Our native backend does not decode these formats, so this module
+//!   never refuses on output size; the caller owns cancellation and memory budgeting.
 //!
-//! This module runs on the caller's worker thread and blocks until the helper exits,
-//! times out, or is cancelled. Never call it from the UI thread. Every attempt uses a fresh
+//! This module runs on the caller's worker thread and blocks until the helper exits or is
+//! cancelled. Never call it from the UI thread. Every attempt uses a fresh
 //! [`crate::scratch::ScratchSession`], so input and output are 0600 files deleted on drop;
-//! [`crate::scratch::ScratchRoot::prepare`] sweeps leftovers at startup.
-//!
-//! The output bound ([`MAX_OUTPUT_BYTES`]) and deadline ([`DEFAULT_TIMEOUT`]) are deliberate
-//! resource bounds, not Electron parity: a conversion that exceeds them returns a typed
-//! error and leaves the native backend to handle the image.
+//! [`ScratchRoot::prepare`] sweeps leftovers at startup.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -28,15 +28,11 @@ use std::time::{Duration, Instant};
 use crate::converter::{Converter, ConverterAvailability, UnavailableReason, locate_current};
 use crate::scratch::{ScratchError, ScratchRoot, ScratchSession};
 
-/// Default conversion deadline. Long enough for a large RAW, short enough to reap a stuck
-/// loader; the caller can override it with [`ImageConverter::with_timeout`].
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
-/// Default output cap. A JPEG larger than this is refused with [`ConvertError::OversizeOutput`].
-pub const MAX_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
 const WAIT_SLICE: Duration = Duration::from_millis(10);
 static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
 
-/// Every extension in the official conversion list, plus `heif` from `isHEICExtension`.
+/// Every extension in the official conversion list (`formats.ts:4-21`), plus `heif`, which
+/// Electron's `needsJPEGConversion` gate misses but `isHEICExtension` accepts (`:26-29`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConversionFormat {
     Heic,
@@ -126,6 +122,63 @@ impl ConvertCancel {
     }
 }
 
+/// A converted JPEG backed by a 0600 file inside its own scratch session.
+///
+/// The caller must charge [`Self::len`] against its memory budget before [`Self::read_all`];
+/// the future viewer should stream [`Self::open`] instead. Dropping this value removes the
+/// session best-effort; the startup sweep reclaims a failed removal.
+pub struct ConvertedJpeg {
+    _session: ScratchSession,
+    path: PathBuf,
+    len: u64,
+}
+
+impl ConvertedJpeg {
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn open(&self) -> Result<File, ConvertError> {
+        File::open(&self.path).map_err(|error| ConvertError::Io {
+            action: "open converted jpeg",
+            path: self.path.clone(),
+            source: error,
+        })
+    }
+
+    /// Convenience for tests and small callers; charge `len()` first.
+    pub fn read_all(&self) -> Result<Vec<u8>, ConvertError> {
+        let mut bytes = Vec::new();
+        self.open()?
+            .take(self.len)
+            .read_to_end(&mut bytes)
+            .map_err(|error| ConvertError::Io {
+                action: "read converted jpeg",
+                path: self.path.clone(),
+                source: error,
+            })?;
+        Ok(bytes)
+    }
+}
+
+impl std::fmt::Debug for ConvertedJpeg {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ConvertedJpeg")
+            .field("path", &self.path)
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 pub enum ConvertError {
     Unavailable(UnavailableReason),
@@ -145,8 +198,8 @@ pub enum ConvertError {
     NonZeroExit {
         code: Option<i32>,
     },
-    OversizeOutput {
-        limit: u64,
+    UnsafeOutput {
+        path: PathBuf,
     },
 }
 
@@ -160,7 +213,9 @@ impl std::fmt::Display for ConvertError {
             Self::Timeout { limit } => write!(formatter, "converter timed out after {limit:?}"),
             Self::Cancelled => formatter.write_str("converter cancelled"),
             Self::NonZeroExit { code } => write!(formatter, "converter exited with {code:?}"),
-            Self::OversizeOutput { limit } => write!(formatter, "converter output exceeds {limit} bytes"),
+            Self::UnsafeOutput { path } => {
+                write!(formatter, "converter output is not a regular file: {}", path.display())
+            }
         }
     }
 }
@@ -175,7 +230,7 @@ impl std::error::Error for ConvertError {
             | Self::Timeout { .. }
             | Self::Cancelled
             | Self::NonZeroExit { .. }
-            | Self::OversizeOutput { .. } => None,
+            | Self::UnsafeOutput { .. } => None,
         }
     }
 }
@@ -191,24 +246,22 @@ impl From<ScratchError> for ConvertError {
 pub struct ImageConverter {
     converter: Converter,
     scratch: ScratchRoot,
-    timeout: Duration,
-    max_output: u64,
+    timeout: Option<Duration>,
 }
 
 impl ImageConverter {
-    /// Resolve the helper and prepare/sweep the scratch root. This is the production
-    /// constructor used at viewer startup; [`Self::new`] takes already prepared parts.
+    /// Open the scratch leaf (no sweep) and resolve the helper. The startup sweep belongs to
+    /// `ente-sync`'s `Engine::start`; a second `locate` must not delete a live attempt.
     pub fn locate(base: &Path) -> Result<Self, ConvertError> {
         let converter = match locate_current() {
             ConverterAvailability::Available(converter) => converter,
             ConverterAvailability::Unavailable(reason) => return Err(ConvertError::Unavailable(reason)),
         };
-        let scratch = ScratchRoot::prepare(base)?;
+        let scratch = ScratchRoot::open(base)?;
         Ok(Self {
             converter,
             scratch,
-            timeout: DEFAULT_TIMEOUT,
-            max_output: MAX_OUTPUT_BYTES,
+            timeout: None,
         })
     }
 
@@ -216,28 +269,30 @@ impl ImageConverter {
         Self {
             converter,
             scratch,
-            timeout: DEFAULT_TIMEOUT,
-            max_output: MAX_OUTPUT_BYTES,
+            timeout: None,
         }
     }
 
+    /// Optional explicit deadline. The default is no deadline, matching Electron; callers
+    /// should normally rely on [`ConvertCancel`] on supersede/close (see #31).
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.timeout = Some(timeout);
         self
     }
 
-    pub fn with_output_limit(mut self, max_output: u64) -> Self {
-        self.max_output = max_output;
-        self
-    }
-
-    pub fn convert(&self, extension: &str, input: &[u8]) -> Result<Vec<u8>, ConvertError> {
+    pub fn convert(&self, extension: &str, input: &[u8]) -> Result<ConvertedJpeg, ConvertError> {
         self.convert_with(&ConvertCancel::new(), extension, input)
     }
 
-    /// Convert `input` with the official extension. On success the returned bytes are the
-    /// JPEG output; the scratch session is removed before returning.
-    pub fn convert_with(&self, cancel: &ConvertCancel, extension: &str, input: &[u8]) -> Result<Vec<u8>, ConvertError> {
+    /// Convert `input` with the official extension. The returned JPEG owns the scratch
+    /// session; charge its `len()` against your memory budget before reading it. The caller
+    /// owns cancellation: cancel on supersede, viewer close or engine shutdown (#31).
+    pub fn convert_with(
+        &self,
+        cancel: &ConvertCancel,
+        extension: &str,
+        input: &[u8],
+    ) -> Result<ConvertedJpeg, ConvertError> {
         let format = ConversionFormat::from_extension(extension).ok_or_else(|| ConvertError::UnsupportedFormat {
             extension: extension.to_owned(),
         })?;
@@ -253,18 +308,21 @@ impl ImageConverter {
         let output_path = session.path().join(output_name);
         let mut command = self.converter.conversion_command(&input_path, &output_path);
         command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
         let mut child = command.spawn().map_err(|error| ConvertError::Io {
             action: "spawn converter",
             path: self.converter.program().to_path_buf(),
             source: error,
         })?;
-        let outcome = self.wait_for_child(&mut child, cancel, attempt, &output_path)?;
+        let outcome = self.wait_for_child(&mut child, cancel, attempt)?;
         if !outcome.success {
             return Err(ConvertError::NonZeroExit { code: outcome.code });
         }
-        let bytes = read_output(&output_path, self.max_output)?;
-        session.close()?;
-        Ok(bytes)
+        finish_output(session, output_path)
     }
 
     fn wait_for_child(
@@ -272,31 +330,24 @@ impl ImageConverter {
         child: &mut Child,
         cancel: &ConvertCancel,
         attempt: u64,
-        output_path: &Path,
     ) -> Result<ExitOutcome, ConvertError> {
         let mut state = ProcessState::NotStarted;
         let _ = step(&mut state, ProcessEvent::Spawn { attempt });
-        let deadline = Instant::now() + self.timeout;
+        let deadline = self.timeout.map(|timeout| Instant::now() + timeout);
         loop {
             if cancel.is_cancelled() {
                 let effects = step(&mut state, ProcessEvent::Cancel { attempt });
                 let cause = stop_cause(&state);
                 reap(child, &mut state, effects, attempt, self.converter.program())?;
-                return Err(stop_error(cause, self.timeout, self.max_output));
+                return Err(stop_error(cause, self.timeout));
             }
-            if Instant::now() >= deadline {
+            if let Some(deadline) = deadline
+                && Instant::now() >= deadline
+            {
                 let effects = step(&mut state, ProcessEvent::Deadline { attempt });
                 let cause = stop_cause(&state);
                 reap(child, &mut state, effects, attempt, self.converter.program())?;
-                return Err(stop_error(cause, self.timeout, self.max_output));
-            }
-            if let Ok(metadata) = fs::metadata(output_path)
-                && metadata.len() > self.max_output
-            {
-                let effects = step(&mut state, ProcessEvent::Oversize { attempt });
-                let cause = stop_cause(&state);
-                reap(child, &mut state, effects, attempt, self.converter.program())?;
-                return Err(stop_error(cause, self.timeout, self.max_output));
+                return Err(stop_error(cause, self.timeout));
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -305,7 +356,7 @@ impl ImageConverter {
                 }
                 Ok(None) => std::thread::sleep(WAIT_SLICE),
                 Err(error) => {
-                    let _ = child.kill();
+                    kill_child(child);
                     let _ = child.wait();
                     return Err(ConvertError::Io {
                         action: "wait for converter",
@@ -332,48 +383,29 @@ fn write_input(session: &ScratchSession, name: &str, input: &[u8]) -> Result<(),
     })
 }
 
-fn read_output(path: &Path, limit: u64) -> Result<Vec<u8>, ConvertError> {
-    let metadata = fs::symlink_metadata(path).map_err(|error| ConvertError::Io {
+fn finish_output(session: ScratchSession, path: PathBuf) -> Result<ConvertedJpeg, ConvertError> {
+    let metadata = fs::symlink_metadata(&path).map_err(|error| ConvertError::Io {
         action: "inspect converter output",
-        path: path.to_path_buf(),
+        path: path.clone(),
         source: error,
     })?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(ConvertError::Io {
-            action: "inspect converter output",
-            path: path.to_path_buf(),
-            source: io::Error::from(io::ErrorKind::InvalidData),
-        });
-    }
-    if metadata.len() > limit {
-        return Err(ConvertError::OversizeOutput { limit });
+        return Err(ConvertError::UnsafeOutput { path });
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| ConvertError::Io {
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|error| ConvertError::Io {
             action: "privatise converter output",
-            path: path.to_path_buf(),
+            path: path.clone(),
             source: error,
         })?;
     }
-    let file = File::open(path).map_err(|error| ConvertError::Io {
-        action: "open converter output",
-        path: path.to_path_buf(),
-        source: error,
-    })?;
-    let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| ConvertError::Io {
-            action: "read converter output",
-            path: path.to_path_buf(),
-            source: error,
-        })?;
-    if bytes.len() as u64 > limit {
-        return Err(ConvertError::OversizeOutput { limit });
-    }
-    Ok(bytes)
+    Ok(ConvertedJpeg {
+        _session: session,
+        path,
+        len: metadata.len(),
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -395,7 +427,6 @@ impl From<std::process::ExitStatus> for ExitOutcome {
 enum StopCause {
     Timeout,
     Cancel,
-    Oversize,
 }
 
 #[derive(Debug)]
@@ -412,7 +443,6 @@ enum ProcessEvent {
     Exit { attempt: u64 },
     Deadline { attempt: u64 },
     Cancel { attempt: u64 },
-    Oversize { attempt: u64 },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -431,10 +461,7 @@ fn step(state: &mut ProcessState, event: ProcessEvent) -> Vec<ProcessEffect> {
                 *state = ProcessState::Running { attempt };
                 vec![ProcessEffect::Wait]
             }
-            ProcessEvent::Exit { .. }
-            | ProcessEvent::Deadline { .. }
-            | ProcessEvent::Cancel { .. }
-            | ProcessEvent::Oversize { .. } => vec![],
+            ProcessEvent::Exit { .. } | ProcessEvent::Deadline { .. } | ProcessEvent::Cancel { .. } => vec![],
         },
         ProcessState::Running { attempt } => {
             let current = *attempt;
@@ -461,23 +488,12 @@ fn step(state: &mut ProcessState, event: ProcessEvent) -> Vec<ProcessEffect> {
                     vec![ProcessEffect::Kill, ProcessEffect::Reap]
                 }
                 ProcessEvent::Cancel { .. } => vec![],
-                ProcessEvent::Oversize { attempt } if attempt == current => {
-                    *state = ProcessState::Stopping {
-                        attempt,
-                        cause: StopCause::Oversize,
-                    };
-                    vec![ProcessEffect::Kill, ProcessEffect::Reap]
-                }
-                ProcessEvent::Oversize { .. } => vec![],
             }
         }
         ProcessState::Stopping { attempt, .. } => {
             let current = *attempt;
             match event {
-                ProcessEvent::Spawn { .. }
-                | ProcessEvent::Deadline { .. }
-                | ProcessEvent::Cancel { .. }
-                | ProcessEvent::Oversize { .. } => vec![],
+                ProcessEvent::Spawn { .. } | ProcessEvent::Deadline { .. } | ProcessEvent::Cancel { .. } => vec![],
                 ProcessEvent::Exit { attempt } if attempt == current => {
                     *state = ProcessState::Reaped;
                     vec![]
@@ -489,8 +505,7 @@ fn step(state: &mut ProcessState, event: ProcessEvent) -> Vec<ProcessEffect> {
             ProcessEvent::Spawn { .. }
             | ProcessEvent::Exit { .. }
             | ProcessEvent::Deadline { .. }
-            | ProcessEvent::Cancel { .. }
-            | ProcessEvent::Oversize { .. } => vec![],
+            | ProcessEvent::Cancel { .. } => vec![],
         },
     }
 }
@@ -502,12 +517,26 @@ fn stop_cause(state: &ProcessState) -> StopCause {
     }
 }
 
-fn stop_error(cause: StopCause, timeout: Duration, limit: u64) -> ConvertError {
+fn stop_error(cause: StopCause, timeout: Option<Duration>) -> ConvertError {
     match cause {
-        StopCause::Timeout => ConvertError::Timeout { limit: timeout },
+        StopCause::Timeout => ConvertError::Timeout {
+            limit: timeout.unwrap_or_default(),
+        },
         StopCause::Cancel => ConvertError::Cancelled,
-        StopCause::Oversize => ConvertError::OversizeOutput { limit },
     }
+}
+
+fn kill_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        if let Ok(raw) = i32::try_from(child.id())
+            && let Some(pid) = Pid::from_raw(raw)
+        {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
+    }
+    let _ = child.kill();
 }
 
 fn reap(
@@ -520,9 +549,7 @@ fn reap(
     for effect in effects {
         match effect {
             ProcessEffect::Wait => {}
-            ProcessEffect::Kill => {
-                let _ = child.kill();
-            }
+            ProcessEffect::Kill => kill_child(child),
             ProcessEffect::Reap => {
                 child.wait().map_err(|error| ConvertError::Io {
                     action: "reap converter",

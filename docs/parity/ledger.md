@@ -152,11 +152,13 @@ non-persistent/encrypted scratch backing remain acceptance work under #62. The m
 `desktop/src/main/services/image.ts:33-61`); upstream also publishes a Windows arm64 helper that
 this client does not build. Slice 10 adds the headless adapter in `crates/ente-media/src/convert.rs`
 for `web/packages/media/formats.ts:4-21` plus `heif` (`:26-29`): 0600 scratch input/output,
-`vips copy`/`sips -s format jpeg` (`image.ts:33-61`), a 120 s deadline, a 64 MiB output cap, typed
-timeout/cancel/nonzero/oversize errors and a kill/reap process machine. Linux tests convert a
-generated 32×32 TIFF and HEIC through libvips 8.18.7; a 4000×3000 TIFF → JPEG measured 0.106 s
-wall and 47.7 MiB peak child RSS (helper only, warm cache). Viewer wiring, thumbnail/region
-output and per-OS loader evidence remain #62. Rune `crates/rune-image/Cargo.toml:19-24,32-35` (at the pin above) offers the AVIF candidate
+`vips copy`/`sips -s format jpeg` (`image.ts:33-61`), a file-backed `ConvertedJpeg`, caller-owned
+cancellation and memory (`len()`), no output-size refusal and no default deadline (matching
+Electron; `convert-core.ts:29-56` falls back to the original blob), typed timeout/cancel/nonzero/
+unsafe-output errors and a kill/reap process machine. Linux tests convert a generated 32×32 TIFF
+and HEIC through libvips 8.18.7; a 4000×3000 TIFF → JPEG measured 0.106 s wall and 47.7 MiB peak
+child RSS (helper only, warm cache). Viewer wiring, thumbnail/region output and per-OS loader
+evidence remain #62. Rune `crates/rune-image/Cargo.toml:19-24,32-35` (at the pin above) offers the AVIF candidate
 (avif-parse + rav1d + yuv), and its default `svg` feature uses resvg; headless media reuse must
 respect the no-Rune dependency boundary.
 

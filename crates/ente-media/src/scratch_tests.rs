@@ -78,6 +78,24 @@ fn prepare_refuses_a_loose_root_instead_of_chmodding_it() {
     );
 }
 
+#[test]
+fn open_does_not_sweep_a_live_session() {
+    let directory = tempdir().expect("tempdir");
+    let root = ScratchRoot::open(directory.path()).expect("open");
+    let session = root.session("live").expect("session");
+    let session_path = session.path().to_path_buf();
+    let mut file = session.create_file("input.heic").expect("create file");
+    std::io::Write::write_all(&mut file, b"plaintext").expect("write");
+    drop(file);
+    drop(root);
+    let root = ScratchRoot::open(directory.path()).expect("open again");
+    assert!(session_path.exists(), "open must not sweep a live session");
+    drop(session);
+    drop(root);
+    let _ = ScratchRoot::prepare(directory.path()).expect("sweep");
+    assert!(!session_path.exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn prepare_rejects_a_symlinked_root_without_touching_its_target() {

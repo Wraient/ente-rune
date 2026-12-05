@@ -406,28 +406,34 @@ official list: `arw`, `cr2`, `cr3`, `dng`, `heic`, `jp2`, `nef`, `nrw`, `orf`, `
 writes the input as a 0600 file, pre-creates the JPEG output 0600, and runs the existing
 `Converter::conversion_command` argv (`desktop/src/main/services/image.ts:33-61`). A fresh
 `ente-<uid>-converter` session per attempt keeps both files private and deletes them on drop;
-`ente-sync`'s `Engine::start` calls `ScratchRoot::prepare` on the cache root so the startup sweep
-runs even before the viewer exists. `ImageConverter::locate(cache_dir)` is the production
-constructor; `convert`/`convert_with(&ConvertCancel, extension, &bytes)` are the clean headless
-API. The viewer decode runner should call it from its existing worker before native decode; no
-viewer wiring is part of this slice.
+`ente-sync`'s `Engine::start` calls `ScratchRoot::prepare` under the cache lock so the startup
+sweep runs before the viewer exists. `ImageConverter::locate(cache_dir)` uses `ScratchRoot::open`,
+which never sweeps a live session; `convert`/`convert_with(&ConvertCancel, extension, &bytes)`
+return a `ConvertedJpeg` that owns the session and exposes `len()`, `open()` and `read_all()`. The
+viewer decode runner should call it from its existing worker before native decode; no viewer
+wiring is part of this slice. The caller charges `len()` against its memory budget before reading
+and owns cancellation: cancel on supersede, viewer close or engine shutdown (#31).
 
-The process lifecycle is an explicit `ProcessState`/`ProcessEvent`/`ProcessEffect` machine with
-attempt-tagged events: spawn → wait → exit, or deadline/cancel → kill → reap. The wait is a 10 ms
-slice loop only while a conversion runs. Defaults are a 120 s deadline and a 64 MiB output cap;
-both are deliberate safety bounds, not claimed Electron parity. Errors are typed: unavailable
-converter, unsupported input, scratch/I/O, timeout, cancellation, nonzero exit and oversize
-output. Output is re-checked as a regular file and reset to 0600 after the helper exits.
+There is **no output-size refusal and no default deadline**, matching Electron's `convertToJPEG`
+(`image.ts:12-31`) and its fallback to the original blob (`convert-core.ts:29-56`). A caller may
+opt into a deadline with `with_timeout`; `ConvertCancel` is the normal termination path. Errors
+are typed: unavailable converter, unsupported input, scratch/I/O, timeout, cancellation, nonzero
+exit and unsafe output (symlink/non-regular file). Output is checked as a regular file and reset
+to 0600 after the helper exits. The process lifecycle remains an explicit
+`ProcessState`/`ProcessEvent`/`ProcessEffect` machine with attempt-tagged events: spawn → wait →
+exit, or deadline/cancel → kill → reap. On Unix the helper runs in its own process group, so a
+timeout or cancellation kills the whole converter tree; the wait is a 10 ms slice loop only while
+a conversion runs.
 
 Linux tests generate a 32×32 TIFF and HEIC fixture (HEIC via `heif-enc`; no committed binaries),
 assert both are ≤50 KiB with a synthetic-image licence note, convert both through the real fetched
 libvips 8.18.7, and skip with an explicit message when the helper is absent. Fake shell helpers
-cover timeout, cancellation, nonzero exit, oversize output and the 0600 output mode. CI's `linux`
-job stages the pinned vips helper before `scripts/test.sh`. A measured 4000×3000 TIFF → JPEG
-conversion with libvips 8.18.7 took **0.106 s** wall and **47.7 MiB** peak child RSS on this
-Linux x86_64 machine (warm cache; helper process only). Thumbnail/region output, actual loader
-RSS per format, the non-persistent/encrypted scratch backing and the viewer call site remain #62
-work.
+cover timeout, cancellation, nonzero exit, symlink/directory output, vips-and-sips 0600 output
+mode and a cleanup failure that must not discard good bytes. CI's `linux` job stages the pinned
+vips helper and requires the HEIC fixture. A measured 4000×3000 TIFF → JPEG conversion with
+libvips 8.18.7 took **0.106 s** wall and **47.7 MiB** peak child RSS on this Linux x86_64 machine
+(warm cache; helper process only). Thumbnail/region output, actual loader RSS per format, the
+non-persistent/encrypted scratch backing and the viewer call site remain #62 work.
 
 Use `vips thumbnail` for Fit (official thumbnail invocation `image.ts:138-148`), and demand-driven
 region extraction for detail. For sips, use bounded thumbnail output and investigate its region
