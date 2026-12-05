@@ -250,7 +250,7 @@ fn oversized_or_invalid_reservations_fail_before_admission() {
 }
 
 #[test]
-fn gpu_peak_is_checked_independently_of_cpu_headroom() {
+fn per_output_gpu_envelope_cannot_borrow_codec_cpu_headroom() {
     let mut b = BrokerState::new(extent(100), 1000000);
     let effects = broker_step(
         &mut b,
@@ -407,4 +407,13 @@ fn shrinking_viewport_never_lends_old_envelope_to_new_fit_plans() {
     broker_step(&mut b, BrokerEvent::Released(old));
     uploaded(&mut b, 6, 100, Role::Prefetch);
     assert_eq!(b.used().gpu, 160000, "steady pool is four current viewport Fits");
+}
+
+#[test]
+fn closing_ignores_owned_duplicate_tickets_but_refuses_new_ones() {
+    let mut b = BrokerState::new(extent(100), 0);
+    reserve(&mut b, 1, 100, Role::Current);
+    broker_step(&mut b, BrokerEvent::Close);
+    assert!(demand(&mut b, 1, Role::Current).is_empty());
+    assert!(matches!(demand(&mut b, 2, Role::Current)[..], [BrokerEffect::Refused { reason: Refusal::Closed, .. }]));
 }

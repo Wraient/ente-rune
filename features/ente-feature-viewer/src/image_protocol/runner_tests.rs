@@ -104,6 +104,8 @@ fn superseding_waits_for_actual_worker_drop_and_stale_upload_retires_its_own_gpu
     let mut r = runner();
     let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
     let old = p.own(vec![0u8; 2048]);
+    assert!(matches!(r.decoded(ticket)[..], [HostEffect::Upload { ticket: live, .. }] if live == ticket));
+    assert!(matches!(r.image(0), Some(ImageState::Uploading { .. })));
     let next = Request::Fit(Extent { width: 16, height: 8 });
     let effects = r.demand(0, next).unwrap();
     assert!(
@@ -276,10 +278,14 @@ fn payload_drop_precedes_every_wake_and_gpu_refund_waits_for_completion() {
     assert_eq!(r.broker().used(), Bytes::default());
 }
 #[test]
-fn panicking_waker_cannot_lose_the_release_notice_or_kill_the_worker() {
-    let mut r = runner_with_wake(Arc::new(|| panic!("fixture waker panic")));
+fn scheduled_poll_survives_a_panicking_post_schedule_observer() {
+    let (send, scheduled) = std::sync::mpsc::channel();
+    let schedule: ente_media::Wake = Arc::new(move || { let _ = send.send(()); });
+    let observer: ente_media::Wake = Arc::new(|| panic!("fixture observer panic"));
+    let mut r = runner_with_wake(wake_after_schedule(schedule, observer));
     let (_, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
     drop(p);
+    assert_eq!(scheduled.try_recv(), Ok(()), "poll must be scheduled without another input");
     r.poll();
     assert_eq!(r.broker().used(), Bytes::default());
     assert!(matches!(r.image(0), Some(ImageState::Recoverable { .. })));
@@ -747,3 +753,6 @@ fn source_limited_visible_preview_can_be_reused_after_a_sufficient_shrink() {
     gpu.retire().complete();
     r.poll();
 }
+
+#[path = "feedback_tests.rs"]
+mod feedback;

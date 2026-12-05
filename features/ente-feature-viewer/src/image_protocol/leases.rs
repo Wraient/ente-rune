@@ -29,6 +29,14 @@ pub(crate) enum Notice {
         failure: ImageFailure,
     },
 }
+/// Compose the queue-only Rune scheduler with a fallible observer.
+/// `schedule` must only enqueue a poll; application hooks belong in `observer`.
+pub fn wake_after_schedule(schedule: ente_media::Wake, observer: ente_media::Wake) -> ente_media::Wake {
+    std::sync::Arc::new(move || {
+        observer();
+        schedule();
+    })
+}
 fn publish(port: &Port, notice: Notice) {
     // Eight notices maximum; overflow fails closed. Isolate foreign waker/destructor panics.
     if port.sender.try_send(notice).is_ok()
