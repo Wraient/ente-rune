@@ -58,21 +58,39 @@ pub(crate) fn clear_local(store: &Mutex<Store>, cache: &Path) -> Result<()> {
 }
 
 /// Empties the cache but keeps its lock file: removing a locked file would let a second
-/// engine lock a new one.
+/// engine lock a new one. A partial wipe still reconciles viewer charges for
+/// the files it did remove before returning the wipe error; without this the
+/// registry keeps charging deleted paths until another reconciliation runs.
 pub(crate) fn clear_cache(cache: &Path) -> Result<()> {
+    clear_cache_with(cache, &remove_cache_entry)
+}
+
+pub(crate) fn clear_cache_with(cache: &Path, remove: &impl Fn(&Path, bool) -> Result<()>) -> Result<()> {
     session::private_dir(cache)?;
+    let wiped = clear_cache_entries(cache, remove);
+    crate::viewer_execution::reconcile_absent(cache);
+    wiped
+}
+
+/// The production remover for [`clear_cache_with`]: tests inject a failure
+/// after real removals to pin reconciliation of a partial wipe.
+pub(crate) fn remove_cache_entry(path: &Path, is_dir: bool) -> Result<()> {
+    if is_dir {
+        std::fs::remove_dir_all(path)?;
+    } else {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+fn clear_cache_entries(cache: &Path, remove: &impl Fn(&Path, bool) -> Result<()>) -> Result<()> {
     for entry in std::fs::read_dir(cache)? {
         let entry = entry?;
         if entry.file_name() == LOCK_FILE {
             continue;
         }
-        if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(entry.path())?;
-        } else {
-            std::fs::remove_file(entry.path())?;
-        }
+        remove(&entry.path(), entry.file_type()?.is_dir())?;
     }
-    crate::viewer_execution::reconcile_absent(cache); // a wiped pending charge has no walk entry
     Ok(())
 }
 

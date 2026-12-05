@@ -191,11 +191,22 @@ async fn viewer_engine_fetch_with(case: ViewerTransfer, blob_accept_timeout: Dur
     // leave this thread parked in accept() past the test's watchdogs.
     listener.set_nonblocking(true)?;
     let origin = format!("http://{}", listener.local_addr()?);
+    // A bound socket that never listens: the port stays reserved (no other
+    // process or parallel fixture can take it) while connections are refused,
+    // unlike a dropped listener whose port is immediately reusable. Held until
+    // the fetch answers; the mock server below still proves its own
+    // blob-accept timeout. tokio's socket sets no SO_REUSEADDR, so a second
+    // bind without it fails deterministically while the reservation is held.
+    let reserved: Option<tokio::net::TcpSocket> = if missing_blob {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.bind("127.0.0.1:0".parse::<std::net::SocketAddr>()?)?;
+        Some(socket)
+    } else {
+        None
+    };
+    let reserved_addr = reserved.as_ref().map(tokio::net::TcpSocket::local_addr).transpose()?;
     let blob_url = if missing_blob {
-        let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let url = format!("http://{}/blob", closed.local_addr()?);
-        drop(closed);
-        url
+        format!("http://{}/blob", reserved_addr.expect("missing-blob reserves its port"))
     } else {
         format!("{origin}/blob")
     };
@@ -579,6 +590,14 @@ async fn viewer_engine_fetch_with(case: ViewerTransfer, blob_accept_timeout: Dur
             assert!(
                 matches!(answer, ViewerAnswer::Failed(crate::ViewerFailure::Transient)),
                 "a failed blob connection must stay retryable: {answer:?}"
+            );
+            // The reservation is still held here: a second bind without
+            // SO_REUSEADDR fails, which a dropped (reusable) port would not.
+            let addr = reserved_addr.expect("missing-blob reserves its port");
+            let probe = tokio::net::TcpSocket::new_v4()?;
+            assert!(
+                matches!(probe.bind(addr), Err(error) if error.kind() == std::io::ErrorKind::AddrInUse),
+                "missing-blob port was not reserved until the fetch answered"
             );
             return Ok(());
         }

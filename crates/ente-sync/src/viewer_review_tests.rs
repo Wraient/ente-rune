@@ -538,21 +538,46 @@ async fn progress_is_coalesced_per_ticket_and_reply_cap_refuses_only_new_work() 
         1,
         usize::MAX,
     );
-    for attempt in 1..=4 {
+    for attempt in 1..=3 {
         h.runner
             .fence(h.ticket(attempt), h.deadline())
             .complete(ViewerAnswer::Failed(ViewerFailure::Permanent));
     }
-    assert!(
+    // Three undrained replies still admit new work: a gate that refuses at one
+    // queued reply would fail here.
+    engine
+        .send(crate::Command::Viewer(ViewerCommand::Fetch {
+            ticket: h.ticket(5),
+            deadline: h.deadline(),
+            reservation: None,
+        }))
+        .expect("fetch refused with only three undrained replies");
+    assert!(receiver.try_recv().is_ok());
+    engine
+        .send(crate::Command::Viewer(ViewerCommand::Decode {
+            ticket: h.ticket(6),
+            deadline: h.deadline(),
+            max_bytes: 4,
+            source: DecodeSource::Synthetic { seed: 1 },
+        }))
+        .expect("decode refused with only three undrained replies");
+    assert!(receiver.try_recv().is_ok());
+    h.runner
+        .fence(h.ticket(4), h.deadline())
+        .complete(ViewerAnswer::Failed(ViewerFailure::Permanent));
+    // The fourth undrained reply closes the gate for new work only.
+    assert_eq!(
         engine
             .send(crate::Command::Viewer(ViewerCommand::Fetch {
                 ticket: h.ticket(5),
                 deadline: h.deadline(),
                 reservation: None,
             }))
-            .is_err()
+            .unwrap_err()
+            .reason,
+        crate::SendRefusal::ViewerRepliesUndrained
     );
-    assert!(
+    assert_eq!(
         engine
             .send(crate::Command::Viewer(ViewerCommand::Decode {
                 ticket: h.ticket(5),
@@ -560,7 +585,9 @@ async fn progress_is_coalesced_per_ticket_and_reply_cap_refuses_only_new_work() 
                 max_bytes: 4,
                 source: DecodeSource::Synthetic { seed: 1 }
             }))
-            .is_err()
+            .unwrap_err()
+            .reason,
+        crate::SendRefusal::ViewerRepliesUndrained
     );
     assert!(
         engine

@@ -245,6 +245,193 @@ fn install_failure_charge_child() -> Result<()> {
 }
 
 #[test]
+fn install_failure_rollback_charges_the_orphan_until_the_sweep() {
+    let output = isolated_case("tests::viewer_plaintext::install_failure_rollback_child");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "isolated child invoked by install_failure_rollback_charges_the_orphan_until_the_sweep"]
+fn install_failure_rollback_child() -> Result<()> {
+    use crate::viewer_execution::{
+        FetchedFile, plaintext_files, reserve_plaintext, rollback_failed_install, start_cleanup,
+    };
+    start_cleanup()?;
+    let dir = tempfile::tempdir()?;
+    // A never-created file unlinks as NotFound: the production rollback
+    // releases its slot with no sweep.
+    let missing = dir.path().join("missing.viewer");
+    let slot = reserve_plaintext(4).expect("reserved below the bound");
+    let failed = FetchedFile::install(&missing, Some(slot)).expect_err("a missing path installed");
+    assert_eq!(plaintext_files(), 1);
+    rollback_failed_install(&missing, failed);
+    assert_eq!(plaintext_files(), 0, "NotFound rollback kept the slot charged");
+
+    // A created file unlinks cleanly: the rollback removes it and releases the
+    // slot with no charge. A mutant that charges the orphan on success fails
+    // the count below.
+    let real = dir.path().join("real.viewer");
+    let slot = reserve_plaintext(4).expect("reserved below the bound");
+    let failed = FetchedFile::install(&real, Some(slot)).expect_err("a missing path installed");
+    std::fs::write(&real, b"fixture")?;
+    rollback_failed_install(&real, failed);
+    assert!(!real.exists(), "successful unlink left the staging file behind");
+    assert_eq!(plaintext_files(), 0, "successful unlink kept the slot charged");
+
+    // An unlink error other than NotFound keeps the orphan charged through the
+    // production rollback until the sweep reclaims it. A directory cannot be
+    // unlinked by remove_file on any platform.
+    let stuck = dir.path().join("stuck.viewer");
+    let slot = reserve_plaintext(4).expect("reserved below the bound");
+    let failed = FetchedFile::install(&stuck, Some(slot)).expect_err("a missing path installed");
+    std::fs::create_dir(&stuck)?;
+    rollback_failed_install(&stuck, failed);
+    assert!(stuck.exists());
+    assert_eq!(plaintext_files(), 1, "production rollback did not charge the orphan");
+    std::fs::remove_dir(&stuck)?;
+    crate::media::clear_full_staging(dir.path())?;
+    assert_eq!(plaintext_files(), 0, "sweep left the reclaimed path charged");
+    Ok(())
+}
+
+#[test]
+fn install_failure_through_fetch_removes_the_staging_file() {
+    let output = isolated_case("tests::viewer_plaintext::install_failure_through_fetch_child");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "isolated child invoked by install_failure_through_fetch_removes_the_staging_file"]
+async fn install_failure_through_fetch_child() -> Result<()> {
+    use crate::viewer_execution::{FORCE_INSTALL_FAILURE, plaintext_files, reserve_plaintext, start_cleanup};
+    use ente_core::{
+        b64,
+        crypto::{Key, SecretKey, blob, secretbox},
+        http::{Api, ApiConfig, Http},
+    };
+    use std::sync::atomic::Ordering;
+    start_cleanup()?;
+    let dir = tempfile::tempdir()?;
+    let cache = dir.path().join("cache");
+    std::fs::create_dir(&cache)?;
+    // A minimal valid envelope so the real fetch passes visibility and the
+    // key opening before its install step. No network runs: the injected
+    // install failure precedes the lookup request.
+    let master = Key::generate();
+    let collection_key = Key::generate();
+    let file_key = Key::generate();
+    let ck = secretbox::encrypt(collection_key.as_bytes(), &master);
+    let fk = secretbox::encrypt(file_key.as_bytes(), &collection_key);
+    let encrypted = blob::encrypt(b"fixture-plaintext", &file_key)?;
+    let collection_json = serde_json::json!({
+        "id": 1, "owner": {"id": 7},
+        "encryptedKey": b64::encode(&ck.encrypted_data),
+        "keyDecryptionNonce": b64::encode(ck.nonce.as_bytes()),
+        "name": "Album", "type": "album", "updationTime": 1,
+    })
+    .to_string();
+    let remote_json = serde_json::json!({
+        "id": 9, "ownerID": 7, "collectionID": 1,
+        "encryptedKey": b64::encode(&fk.encrypted_data),
+        "keyDecryptionNonce": b64::encode(fk.nonce.as_bytes()),
+        "file": {
+            "decryptionHeader": b64::encode(encrypted.decryption_header.as_bytes()),
+            "objectKey": "full",
+        },
+        "metadata": {"decryptionHeader": "", "encryptedData": ""},
+        "isDeleted": false, "updationTime": 1,
+    })
+    .to_string();
+    let mut store = ente_store::Store::open(dir.path().join("replica.sqlite3"))?;
+    store.apply_collections(
+        &[(
+            1,
+            Some(ente_store::Collection {
+                id: 1,
+                name: "Album".into(),
+                kind: "album".into(),
+                visibility: "visible".into(),
+                remote_json: collection_json,
+            }),
+        )],
+        &[],
+        1,
+    )?;
+    store.apply_files(
+        1,
+        &[ente_store::FileChange {
+            id: 9,
+            file: Some(ente_store::File {
+                id: 9,
+                title: "fixture".into(),
+                creation_time: 1,
+                kind: "image".into(),
+                width: None,
+                height: None,
+                visibility: "visible".into(),
+            }),
+            remote_json,
+        }],
+        &[],
+        2,
+    )?;
+    assert!(store.is_visible(9)?, "fixture file is not visible");
+    let client = std::sync::Arc::new(crate::session::Client {
+        session: ente_core::Session::new(
+            ApiConfig::new("https://test.invalid".into()),
+            7,
+            master,
+            Key::generate(),
+            SecretKey::try_from_slice(&[4; 32])?,
+        )?,
+        thumbnails: Api::new(Http::new()?, ApiConfig::new("https://test.invalid".into())),
+        production: false,
+    });
+    let (progress, _) = tokio::sync::watch::channel(crate::FetchProgress::Preparing);
+    FORCE_INSTALL_FAILURE.store(true, Ordering::SeqCst);
+    let result = crate::viewer_fetch::fetch(
+        client,
+        std::sync::Arc::new(std::sync::Mutex::new(store)),
+        cache.clone(),
+        crate::ViewerTicket {
+            generation: 1,
+            attempt: 1,
+            file_id: 9,
+        },
+        progress,
+        crate::viewer_fetch::MAX_FETCH_BYTES,
+        Some(reserve_plaintext(8).expect("reserved below the bound")),
+    )
+    .await;
+    // The fetch must have reached the install step: it consumes the flag, so a
+    // fixture that errors earlier cannot pass vacuously.
+    assert!(
+        !FORCE_INSTALL_FAILURE.load(Ordering::SeqCst),
+        "fetch never reached install; the envelope fixture is invalid"
+    );
+    assert!(
+        matches!(result, Err(crate::ViewerFailure::Transient)),
+        "injected install failure was not transient: {result:?}"
+    );
+    // The rollback removed the staging file instead of dropping the
+    // reservation beside it: deleting the rollback call leaves the file here.
+    let staged = cache.join("1-1-9.viewer");
+    assert!(!staged.exists(), "fetch rollback left its staging file behind");
+    assert_eq!(plaintext_files(), 0, "fetch rollback kept the slot charged");
+    Ok(())
+}
+
+#[test]
 fn wiped_pending_viewer_charge_is_released() {
     let output = isolated_case("tests::viewer_plaintext::wiped_pending_charge_child");
     assert!(
@@ -297,5 +484,63 @@ fn wiped_pending_charge_child() -> Result<()> {
     std::fs::remove_file(&present)?;
     crate::viewer_execution::reconcile_absent(dir.path());
     assert_eq!(plaintext_files(), 0, "reconcile kept an absent path charged");
+    Ok(())
+}
+
+#[test]
+fn partial_cache_wipe_reconciles_removed_viewer_charges() {
+    let output = isolated_case("tests::viewer_plaintext::partial_wipe_reconciles_child");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "isolated child invoked by partial_cache_wipe_reconciles_removed_viewer_charges"]
+fn partial_wipe_reconciles_child() -> Result<()> {
+    use crate::viewer_execution::{charge_orphan, plaintext_files, reconcile_absent, reserve_plaintext, start_cleanup};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    start_cleanup()?;
+    let dir = tempfile::tempdir()?;
+    let mut viewers = Vec::new();
+    for i in 0..4 {
+        let path = dir.path().join(format!("{i}.viewer"));
+        std::fs::write(&path, b"fixture")?;
+        let slot = reserve_plaintext(8).expect("reserved below the bound");
+        charge_orphan(&path, Some(slot));
+        viewers.push(path);
+    }
+    // Fail the third removal with a real error kind while the first two
+    // removals really delete: deletion order no longer matters, exactly two
+    // viewers are gone when the wipe reports the injected error.
+    let calls = AtomicUsize::new(0);
+    let outcome = crate::profile::clear_cache_with(dir.path(), &|path: &std::path::Path, is_dir: bool| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 2 {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected wipe failure").into());
+        }
+        crate::profile::remove_cache_entry(path, is_dir)
+    });
+    assert!(
+        outcome.is_err_and(|error| error.to_string().contains("injected wipe failure")),
+        "the wipe did not return the original failure"
+    );
+    let removed: Vec<_> = viewers.iter().filter(|path| !path.exists()).collect();
+    assert_eq!(removed.len(), 2, "exactly two viewers precede the injected failure");
+    assert_eq!(
+        plaintext_files(),
+        viewers.len() - removed.len(),
+        "partial wipe left removed viewer paths charged"
+    );
+    // Files that survived the failed wipe stay charged: only
+    // confirmed-absent paths are released.
+    reconcile_absent(dir.path());
+    assert_eq!(
+        plaintext_files(),
+        viewers.len() - removed.len(),
+        "reconcile released a viewer file still on disk"
+    );
     Ok(())
 }
