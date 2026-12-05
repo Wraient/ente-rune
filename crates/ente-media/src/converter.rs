@@ -1,11 +1,7 @@
-//! Locate the owner-approved image converter helper.
-//!
-//! Matches official rev `82415edd33928745d9b0ac1b2eccbe6755d7ee7d`:
-//! `desktop/src/main/services/image.ts:33-61` runs `vips copy` on Linux/Windows and
-//! `sips -s format jpeg` on macOS; `desktop/scripts/vips.js:6-28` pins libvips `8.18.7-1`.
-//! Resolution is `<exe dir>/helpers/vips`, then a debug-only absolute [`DEV_OVERRIDE_ENV`];
-//! macOS always uses `/usr/bin/sips` (`vips.js:96-98`). This module never spawns a process;
-//! slice 10 owns bounded I/O and scratch (`packaging/vips/manifest.json`).
+//! Locate the owner-approved converter helper: `<exe dir>/helpers/vips`, a debug-only
+//! absolute [`DEV_OVERRIDE_ENV`], or `/usr/bin/sips` on macOS. Matches official rev
+//! `82415edd33928745d9b0ac1b2eccbe6755d7ee7d` (`image.ts:33-61`, `vips.js:6-28,96-98`);
+//! never spawns a process. See `packaging/vips/manifest.json`.
 
 use std::env;
 use std::fs;
@@ -147,7 +143,6 @@ impl HostEnvironment {
     }
 }
 
-/// Resolve the converter for this process; a missing executable path is a typed reason.
 pub fn locate_current() -> ConverterAvailability {
     match HostEnvironment::current() {
         Ok(host) => locate(&host),
@@ -159,7 +154,6 @@ pub fn locate(host: &HostEnvironment) -> ConverterAvailability {
     locate_with_sips(host, Path::new(SYSTEM_SIPS))
 }
 
-/// `sips` is a parameter so tests can exercise macOS without a macOS host.
 fn locate_with_sips(host: &HostEnvironment, sips: &Path) -> ConverterAvailability {
     match host.os {
         OperatingSystem::MacOs => availability(check_program(sips, ProgramLocation::System, ConverterBackend::Sips)),
@@ -170,7 +164,11 @@ fn locate_with_sips(host: &HostEnvironment, sips: &Path) -> ConverterAvailabilit
                     arch: host.arch,
                 });
             }
-            let bundled = bundled_program(host);
+            let Ok(bundled) = bundled_program(host) else {
+                return ConverterAvailability::Unavailable(UnavailableReason::UnknownExecutable {
+                    error: io::ErrorKind::InvalidInput,
+                });
+            };
             match check_program(&bundled, ProgramLocation::Bundled, ConverterBackend::Vips) {
                 Ok(converter) => ConverterAvailability::Available(converter),
                 Err(bundled_reason) => match host.dev_override.as_deref() {
@@ -202,7 +200,6 @@ fn availability(result: Result<Converter, UnavailableReason>) -> ConverterAvaila
     }
 }
 
-/// The manifest pins exactly these targets; other architectures get a typed refusal.
 fn supports(os: OperatingSystem, arch: Architecture) -> bool {
     matches!(
         (os, arch),
@@ -211,15 +208,18 @@ fn supports(os: OperatingSystem, arch: Architecture) -> bool {
     )
 }
 
-fn bundled_program(host: &HostEnvironment) -> PathBuf {
+fn bundled_program(host: &HostEnvironment) -> Result<PathBuf, UnavailableReason> {
     let name = match host.os {
         OperatingSystem::Windows => "vips.exe",
         _ => "vips",
     };
-    match host.executable.parent() {
-        Some(directory) => directory.join("helpers").join(name),
-        None => PathBuf::from("helpers").join(name),
-    }
+    host.executable
+        .parent()
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join("helpers").join(name))
+        .ok_or(UnavailableReason::UnknownExecutable {
+            error: io::ErrorKind::InvalidInput,
+        })
 }
 
 fn check_program(

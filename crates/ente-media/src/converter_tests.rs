@@ -246,6 +246,19 @@ fn macos_without_sips_is_unavailable() {
 }
 
 #[test]
+fn relative_executable_is_refused() {
+    let mut host = host(Path::new(""), OperatingSystem::Linux, Architecture::X86_64);
+    host.executable = PathBuf::from("ente-desktop");
+    let reason = unavailable(locate(&host));
+    assert_eq!(
+        reason,
+        UnavailableReason::UnknownExecutable {
+            error: std::io::ErrorKind::InvalidInput,
+        }
+    );
+}
+
+#[test]
 fn bundled_helper_wins_over_a_relative_override() {
     let directory = tempdir().expect("tempdir");
     let bundled = bundled_path(directory.path(), OperatingSystem::Linux);
