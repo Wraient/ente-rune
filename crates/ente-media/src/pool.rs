@@ -57,7 +57,10 @@ pub const MAX_ENCODED_BYTES: usize = 4 * 1024 * 1024;
 /// combined encoded memory is at most 64 MiB.
 pub const MAX_QUEUED_ENCODED_BYTES: usize = 32 * 1024 * 1024;
 /// Undrained decoded result limit: exceeds [`ACTIVE_BYTES`] with headroom so a full active burst
-/// plus cancelled in-flight jobs does not trigger `SubmitError::Full`.
+/// plus cancelled in-flight jobs does not trigger `SubmitError::Full`. This bounds in-flight
+/// work, not the painted set: a viewport whose visible tiles exceed this total (a very large or
+/// high-DPI window, issue #10) stages its remaining decodes through the gallery's `DecodeHeld`
+/// retry as results drain, so admission never drops a visible tile.
 pub const MAX_RESULT_BYTES: usize = ACTIVE_BYTES + 16 * 1024 * 1024;
 
 fn result_bytes(decoded: &Decoded) -> usize {
