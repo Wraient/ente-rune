@@ -18,7 +18,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 
@@ -79,9 +78,11 @@ class AssetServer:
         self.assets = assets
         self.declare_length = declare_length
         self.stall = stall
+        self.requested = threading.Event()
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 - stdlib callback name
+                outer.requested.set()
                 if outer.stall is not None:
                     outer.stall.wait(timeout=30)
                 body = outer.assets.get(self.path.lstrip("/"))
@@ -289,17 +290,12 @@ class FetchTests(unittest.TestCase):
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            deadline = time.monotonic() + 10
-            staging = []
-            while time.monotonic() < deadline:
-                staging = list(cache.glob(".vips-test-*")) if cache.exists() else []
-                if staging:
-                    break
-                time.sleep(0.01)
-            if not staging:
+            if not server.requested.wait(timeout=10):
                 process.kill()
                 process.wait(timeout=10)
-                self.fail("fetch never created a staging file")
+                self.fail("fetch never requested the fixture")
+            staging = list(cache.glob(".vips-test-*"))
+            self.assertEqual(len(staging), 1, "the request must follow staging creation")
             process.terminate()
             try:
                 code = process.wait(timeout=10)

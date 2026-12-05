@@ -13,10 +13,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Explicit development override for the bundled helper; production installs never need it.
 pub const DEV_OVERRIDE_ENV: &str = "ENTE_VIPS_PATH";
 
-/// System converter path on macOS (`image.ts:38-47` invokes `sips` on `PATH`).
 pub const SYSTEM_SIPS: &str = "/usr/bin/sips";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
