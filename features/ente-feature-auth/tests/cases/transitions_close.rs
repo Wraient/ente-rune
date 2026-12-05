@@ -708,3 +708,24 @@ fn boot_failed_ignores_late_resumed_sign_in() {
     assert_eq!(next, failed);
     assert!(fx.is_empty());
 }
+
+#[test]
+fn a_second_logout_confirm_while_in_progress_is_ignored() {
+    let (next, fx) = run(AuthState::SigningOutInProgress, AuthEvent::ConfirmSignOut);
+    assert_eq!(next, AuthState::SigningOutInProgress);
+    assert!(fx.is_empty(), "a second click must not send a second logout");
+}
+
+#[test]
+fn a_stale_logout_failure_after_signing_out_is_ignored() {
+    let email = AuthState::Email(EmailField::empty());
+    let (next, fx) = run(
+        email.clone(),
+        AuthEvent::EngineAuthChanged {
+            attempt: None,
+            state: EngineAuthState::SignOutFailed,
+        },
+    );
+    assert_eq!(next, email, "a late failure must not reopen the login flow");
+    assert!(fx.is_empty());
+}

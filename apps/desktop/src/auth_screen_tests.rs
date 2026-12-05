@@ -172,6 +172,51 @@ fn a_two_factor_challenge_shows_user_copy_and_change_email_works() {
     assert!(matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::Email(_)));
 }
 
+#[test]
+fn sign_out_confirmation_cancels_and_confirms_through_the_dialog() {
+    let mut rt = headless_scene_rt("auth-signout-confirm");
+    assert!(rt.find("auth-signout-dialog").is_some());
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        texts.iter().any(|t| t == "Are you sure you want to logout?"),
+        "{texts:?}"
+    );
+    // Cancel restores the exact signed-in session (lossless snapshot).
+    let (x, y) = rt.find("auth-signout-cancel").expect("cancel button");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    assert!(matches!(
+        rt.state.auth.auth(),
+        ente_feature_auth::AuthState::SignedIn(_)
+    ));
+    assert_eq!(rt.state.root(), Root::Main);
+
+    // Confirm queues the logout; the fixture has no engine, so the shell answers it
+    // with the terminal failure dialog instead of a forever-progress state.
+    let mut rt = headless_scene_rt("auth-signout-confirm");
+    let (x, y) = rt.find("auth-signout-confirm").expect("logout button");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    rt.frame(3.0 / 60.0);
+    assert!(matches!(
+        rt.state.auth.auth(),
+        ente_feature_auth::AuthState::SignOutFailed
+    ));
+    assert!(rt.find("auth-signout-failed").is_some());
+}
+
+#[test]
+fn logout_progress_and_failure_render_their_dialogs() {
+    let progress = headless_scene_rt("auth-signing-out");
+    assert!(progress.find("auth-signing-out").is_some());
+    assert!(progress.find("auth-signout-confirm").is_none());
+    let failed = headless_scene_rt("auth-signout-failed");
+    assert!(failed.find("auth-signout-failed").is_some());
+    assert!(failed.find("auth-signout-retry").is_some());
+}
+
 /// Rendered texts of every element, for asserting hints appear and clear.
 /// Elements playing their exit transition are gone for lookups (`find`
 /// treats them as gone), so they are excluded too.

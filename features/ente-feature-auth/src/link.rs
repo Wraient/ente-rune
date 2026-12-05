@@ -196,6 +196,16 @@ pub fn send(engine: &EngineHandle, request: AuthRequest) -> Vec<AuthEvent> {
                 }
             }
         }
+        AuthRequest::Logout => match engine.send(Command::Logout) {
+            Ok(()) => Vec::new(),
+            Err(e) => {
+                log::warn!("logout was not admitted: {e:#}");
+                vec![AuthEvent::EngineAuthChanged {
+                    attempt: None,
+                    state: EngineAuthState::SignOutFailed,
+                }]
+            }
+        },
         // reason: the app shell runs the resend timer, engine restart and unsupported
         // settlement itself.
         AuthRequest::ArmResendCooldown { .. }

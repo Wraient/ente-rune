@@ -258,10 +258,18 @@ recovery, passkey UI and tagged logout remain later slices.
   worker, but B1's UI cannot reach them; tagged recovery commands and tagged logout still
   answer `Unsupported`. A `SecondFactor` challenge (TOTP or passkey) settles on the
   originating form with "Two-factor sign-in isn't available in this version yet."; no
-  browser handoff is emitted and Change email/back still works. Logout (`SendLogout` and
-  the boot fence's `SignOutFailed` screen)
-  is the follow-up slice B2; tagged logout and tombstone-side reporting remain under #28,
-  and the shell sign-out trigger/dialog under #11.
+  browser handoff is emitted and Change email/back still works.
+- **Logout (slice B2).** The signed-in navigation rail exposes the official red **Logout**
+  row; it opens a centered confirmation dialog (`"Are you sure you want to logout?"`,
+  Cancel / Logout). Confirming enters a non-cancelable `"Logging out…"` dialog and sends
+  the legacy untagged `Command::Logout` to the engine thread. The engine writes the
+  durable fence first, revokes best-effort, then clears replica, cache (including viewer
+  plaintext) and the keyring session; only `AuthChanged(SignedOut)` returns the app to
+  the login screen. A partial wipe or failed fence lands on a retryable failure dialog;
+  the boot fence's `SignOutFailed` reaches the same dialog. Tagged logout and
+  tombstone-side reporting remain under #28. The dialog replaces the gallery rather than
+  overlaying it; both are modal and block interaction until the engine answers
+  (`docs/parity/ledger.md`).
 
 ## 3. UI state machine (normative)
 
@@ -726,9 +734,9 @@ Brand panel uses a stand-in glyph for `ente-login-ducky.riv` until an asset land
 | `RecoveryHelp` | Modal over `Recovery`: `"Sorry"` (account) or `"Contact support"` (`support@ente.com`, 2FA) | `RecoveryForm.tsx:36-60`, `two-factor/recover.tsx:45-58` | `auth-recover-help` |
 | `Busy` | Same screen as `return_to`, inputs/links inert, button spinner | `disabled={formik.isSubmitting}` in official forms | covered by scene `busy` variants |
 | `Failed` | Same screen + inline field error (`#f63a3a`) or banner; restart-only shows `"Start over"` only | Official inline errors (`VerifyEmailForm`, `TwoFactorForm`, `CredentialsForm`) | `auth-error` + field-error variants |
-| `SigningOutConfirm` | Centered dialog over content: `"Are you sure you want to sign out? Downloaded and cached photos on this device will be removed."`, `[Cancel]` `[Sign out]` (danger) | `Sidebar.tsx:193-206`, `MiniDialog.tsx:184-210` | `signout-confirm` |
-| `SigningOutInProgress` | Non-cancelable modal over content: spinner + `"Signing out…"` | `MiniDialog.tsx:66-103` (`phase == "loading"`) | `auth-signing-out` |
-| `SignOutFailed` | Modal/screen: `"Sign-out didn't finish. Some local data or your session may not have been removed yet."` + `[Try again]` | New (required by review-checklist 3) | `auth-signout-failed` |
+| `SigningOutConfirm` | Centered 456 px dialog: `"Logout"`, `"Are you sure you want to logout?"`, `[Cancel]` `[Logout]` (critical) | `Sidebar.tsx:193-206,858-868`, `MiniDialog.tsx:184-210` | `auth-signout-confirm` |
+| `SigningOutInProgress` | Non-cancelable dialog: spinner + `"Logging out…"` | `MiniDialog.tsx:66-103` (`phase == "loading"`) | `auth-signing-out` |
+| `SignOutFailed` | Dialog: `"Logout didn't finish. Some local data or your session may not have been removed yet."` + `[Try again]` | New (required by review-checklist 3) | `auth-signout-failed` |
 
 Keyboard: `Enter` submits (including `RecoveryForm` textarea without Shift,
 `RecoveryForm.tsx:112-123`); `Esc` triggers `Back` (or `CancelSignOut` / `DismissHelp`;

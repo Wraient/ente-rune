@@ -585,6 +585,126 @@ fn boot_requests_the_next_frame_before_the_splash_is_presented() {
     );
 }
 
+/// UI-only transitions do not wake the engine; drive a bounded number of frames.
+fn frame_until(rt: &mut Runtime<State>, what: &str, ready: impl Fn(&State) -> bool) {
+    for _ in 0..120 {
+        rt.frame(1.0 / 60.0);
+        if ready(&rt.state) {
+            return;
+        }
+    }
+    panic!("timed out waiting for {what}; auth={:?}", rt.state.auth.auth());
+}
+
+/// A durable `Logout` fence plus an unremovable session path, so startup cleanup fails.
+fn write_stuck_logout_fence(config: &Config) -> std::path::PathBuf {
+    std::fs::create_dir_all(&config.data_dir).unwrap();
+    let stem = config.data_dir.join(format!("session-{}", hex(&config.endpoint)));
+    let blocker = stem.with_extension("json");
+    std::fs::create_dir_all(&blocker).unwrap();
+    std::fs::write(
+        config.data_dir.join(format!("signed-out-{}", hex(&config.endpoint))),
+        b"",
+    )
+    .unwrap();
+    blocker
+}
+
+#[test]
+fn logout_from_the_rail_clears_the_session_and_returns_to_login() {
+    once_mock_keyring();
+    let dir = tempfile::tempdir().unwrap();
+    let mut api = mock_accounts_tests::MockAccounts::start(PASSWORD).unwrap();
+    let config = config(dir.path(), api.endpoint());
+    let probe = config.clone();
+    let (mut rt, wake) = signal_runtime(config);
+    sign_in(&mut rt, &wake);
+    assert_eq!(rt.state.root(), Root::Main);
+    click(&mut rt, "account-sign-out");
+    frame_until(&mut rt, "logout confirmation", |s| {
+        matches!(s.auth.auth(), AuthState::SigningOutConfirm(_))
+    });
+    assert!(rt.find("auth-signout-dialog").is_some());
+    click(&mut rt, "auth-signout-confirm");
+    wait_for_signal(&mut rt, &wake, "signed out", |s| {
+        matches!(s.auth.auth(), AuthState::Email(_))
+    });
+    assert!(rt.find("auth-email-screen").is_some());
+    assert_eq!(rt.state.root(), Root::Auth);
+    let sessions = std::fs::read_dir(&probe.data_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with("session-") && name.ends_with(".json")
+        })
+        .count();
+    assert_eq!(sessions, 0, "a cleared session file survived logout");
+    rt.state.shutdown_engine();
+    drop(rt);
+    api.finish().unwrap();
+}
+
+#[test]
+fn a_stuck_boot_logout_fence_reaches_the_failure_dialog_and_retries() {
+    once_mock_keyring();
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), "https://test.invalid");
+    let blocker = write_stuck_logout_fence(&config);
+    let (mut rt, wake) = signal_runtime(config);
+    wait_for_signal(&mut rt, &wake, "boot sign-out failure", |s| {
+        matches!(s.auth.auth(), AuthState::SignOutFailed)
+    });
+    assert!(matches!(rt.state.boot, BootState::Ready(_)));
+    assert!(rt.find("auth-signout-failed").is_some());
+    std::fs::remove_dir(&blocker).unwrap();
+    click(&mut rt, "auth-signout-retry");
+    wait_for_signal(&mut rt, &wake, "signed out after retry", |s| {
+        matches!(s.auth.auth(), AuthState::Email(_))
+    });
+    assert!(rt.find("auth-email-screen").is_some());
+    rt.state.shutdown_engine();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_partial_cache_wipe_shows_the_failure_dialog_and_retries() {
+    use std::os::unix::fs::PermissionsExt;
+    once_mock_keyring();
+    let dir = tempfile::tempdir().unwrap();
+    let mut api = mock_accounts_tests::MockAccounts::start(PASSWORD).unwrap();
+    let config = config(dir.path(), api.endpoint());
+    let probe = config.clone();
+    let (mut rt, wake) = signal_runtime(config);
+    sign_in(&mut rt, &wake);
+    let owner = probe.cache_dir.join("owner-stuck");
+    std::fs::create_dir(&owner).unwrap();
+    std::fs::write(owner.join("33.jpg"), b"jpeg").unwrap();
+    std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if std::fs::write(owner.join("probe"), b"").is_ok() {
+        return; // Permissions are not enforced (running as root).
+    }
+    click(&mut rt, "account-sign-out");
+    frame_until(&mut rt, "logout confirmation", |s| {
+        matches!(s.auth.auth(), AuthState::SigningOutConfirm(_))
+    });
+    click(&mut rt, "auth-signout-confirm");
+    wait_for_signal(&mut rt, &wake, "partial-wipe failure", |s| {
+        matches!(s.auth.auth(), AuthState::SignOutFailed)
+    });
+    assert!(rt.find("auth-signout-failed").is_some());
+    std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o700)).unwrap();
+    click(&mut rt, "auth-signout-retry");
+    wait_for_signal(&mut rt, &wake, "signed out after retry", |s| {
+        matches!(s.auth.auth(), AuthState::Email(_))
+    });
+    assert!(!owner.exists(), "retry did not finish the cache wipe");
+    assert!(rt.find("auth-email-screen").is_some());
+    rt.state.shutdown_engine();
+    drop(rt);
+    api.finish().unwrap();
+}
+
 #[test]
 fn gallery_loading_scene_is_snapshot_ready_without_an_engine() {
     // The scene is a deterministic fixture skeleton: the shell owns the engine, so the old

@@ -228,6 +228,11 @@ fn no_engine_answer(request: &ente_feature_auth::AuthRequest) -> Vec<AuthEvent> 
             attempt: Some(*attempt),
             error: AuthError::new(AuthErrorKind::Transient),
         }],
+        // Fixture mode cannot log out; show the failure screen with a retry.
+        AuthRequest::Logout => vec![AuthEvent::EngineAuthChanged {
+            attempt: None,
+            state: ente_feature_auth::EngineAuthState::SignOutFailed,
+        }],
         // reason: the resend timer, engine restart and unsupported settlement are shell-owned.
         AuthRequest::ArmResendCooldown { .. }
         | AuthRequest::DisarmResendCooldown

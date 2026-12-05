@@ -50,6 +50,9 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
             .child(splash(ap))
             .on_key_preview(esc_to_back(lens_mut));
     }
+    if let Some(dialog) = sign_out_dialog(v, ap, lens_mut) {
+        return dialog_page(ap, dialog).on_key_preview(esc_to_back(lens_mut));
+    }
     let body: El = match v.auth() {
         AuthState::Email(_) => email_screen(v, ap, lens_mut, v.email_validity(), FormMode::Live),
         AuthState::EmailCode { email, resend, .. } => code_screen(v, ap, lens_mut, email, *resend, FormMode::Live),
@@ -347,6 +350,148 @@ fn splash(ap: &AuthPalette) -> El {
 }
 
 /// Placeholder for states whose screens land in later PRs.
+/// Sign-out dialog phases (`docs/design/auth.md` §3.5, §4; official `Sidebar.tsx:193-206`,
+/// `MiniDialog.tsx:184-210`). Rendered as the official 456 px centered dialog.
+fn sign_out_dialog<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) -> &mut LoginView) -> Option<El> {
+    let body = match v.auth() {
+        AuthState::SigningOutConfirm(_) => col()
+            .gap(16.0)
+            .child(
+                row()
+                    .gap(12.0)
+                    .items_center()
+                    .child(icon(&icons::ALERT_CIRCLE, 28.0).color(ap.caution))
+                    .child(text("Logout").font(atype::TITLE).color(ap.text)),
+            )
+            .child(
+                text("Are you sure you want to logout?")
+                    .font(atype::SUBTITLE)
+                    .color(ap.text_muted)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .gap(12.0)
+                    .justify_end()
+                    .child(dialog_button(
+                        ap,
+                        "auth-signout-cancel",
+                        "Cancel",
+                        false,
+                        move |s: &mut S, tx: &mut Tx| run(s, lens_mut, vec![AuthEvent::CancelSignOut], tx),
+                    ))
+                    .child(dialog_button(
+                        ap,
+                        "auth-signout-confirm",
+                        "Logout",
+                        true,
+                        move |s: &mut S, tx: &mut Tx| run(s, lens_mut, vec![AuthEvent::ConfirmSignOut], tx),
+                    )),
+            ),
+        AuthState::SigningOutInProgress => col()
+            .key("auth-signing-out")
+            .gap(16.0)
+            .child(
+                row()
+                    .gap(12.0)
+                    .items_center()
+                    .child(spinner(ap.primary))
+                    .child(text("Logging out…").font(atype::TITLE).color(ap.text)),
+            )
+            .child(
+                text("Removing this device's saved photos and session.")
+                    .font(atype::SUBTITLE)
+                    .color(ap.text_muted)
+                    .wrap(),
+            ),
+        AuthState::SignOutFailed => col()
+            .key("auth-signout-failed")
+            .gap(16.0)
+            .child(
+                row()
+                    .gap(12.0)
+                    .items_center()
+                    .child(icon(&icons::ALERT_CIRCLE, 28.0).color(ap.warning))
+                    .child(text("Logout didn't finish").font(atype::TITLE).color(ap.text)),
+            )
+            .child(
+                text("Some local data or your session may not have been removed yet.")
+                    .font(atype::SUBTITLE)
+                    .color(ap.text_muted)
+                    .wrap(),
+            )
+            .child(dialog_button(
+                ap,
+                "auth-signout-retry",
+                "Try again",
+                false,
+                move |s: &mut S, tx: &mut Tx| run(s, lens_mut, vec![AuthEvent::Retry], tx),
+            )),
+        AuthState::Booting
+        | AuthState::Email(_)
+        | AuthState::EmailCode { .. }
+        | AuthState::Password { .. }
+        | AuthState::SecondFactor(_)
+        | AuthState::PasskeyWaiting { .. }
+        | AuthState::Recovery { .. }
+        | AuthState::RecoveryHelp { .. }
+        | AuthState::Busy { .. }
+        | AuthState::Failed { .. }
+        | AuthState::SignedIn(_)
+        | AuthState::BootFailed { .. } => return None,
+    };
+    Some(body)
+}
+
+fn dialog_page(ap: &AuthPalette, body: El) -> El {
+    col()
+        .key("auth-signout-page")
+        .w_full()
+        .h_full()
+        .fill(ap.root)
+        .center()
+        .padding(40.0)
+        .child(
+            col()
+                .key("auth-signout-dialog")
+                .w_full()
+                .max_w(456.0)
+                .gap(24.0)
+                .padding(32.0)
+                .radius(24.0)
+                .fill(ap.card)
+                .child(body),
+        )
+}
+
+fn dialog_button<S: 'static>(
+    ap: &AuthPalette,
+    key: &'static str,
+    label: &'static str,
+    danger: bool,
+    on_press: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .min_w(104.0)
+        .h(44.0)
+        .px(20.0)
+        .radius(20.0)
+        .center()
+        .fill(if danger { ap.warning } else { ap.field })
+        .border(1.0, if danger { ap.warning } else { ap.stroke })
+        .hover_fill(if danger { ap.warning } else { ap.field_disabled })
+        .focus_ring(1.0, 2.0, ap.primary)
+        .child(
+            text(label)
+                .font(atype::BODY)
+                .color(if danger { Color::WHITE } else { ap.text }),
+        )
+        .on_press_tx(on_press)
+}
+
 fn placeholder(ap: &AuthPalette, auth: &AuthState) -> El {
     let name = match auth {
         AuthState::SecondFactor(_) => "two-factor",
