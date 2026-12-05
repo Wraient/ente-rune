@@ -104,9 +104,11 @@ file/format is truly undecodable, as in Electron. Ready pixels fit the texture
 limit by contract; display-resolution decode for Fit and higher-res/region
 decode for zoom (plus routing a paint-time placement refusal back for a
 smaller decode) is the decode lane's job — see issue #57. Until that lane
-lands, an over-limit Ready is resampled to fit (aspect preserved) so the slide
-paints; if the per-GPU texture limit ever drops below an admitted image, the
-view falls back to the thumbnail placeholder instead of a terminal error —
+lands, an over-limit decode emits a Resample effect instead of painting: the
+slot stays Decoding, the host downscales on a blocking worker (aspect
+preserved) and answers through the normal Decoded path, and a stale answer
+dies silent. If the per-GPU texture limit ever drops below an admitted image,
+the view falls back to the thumbnail placeholder instead of a terminal error —
 and renders blank (dark ground) without a supplied thumbnail, still
 non-terminal: no message, no retry — the placeholder needs an item thumb
 to draw).

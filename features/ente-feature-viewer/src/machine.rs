@@ -179,6 +179,20 @@ pub enum ViewerEffect {
         pixels: Pixels,
         image: ente_media::Rgba,
     },
+    /// Downscale an over-limit decode on a blocking worker and answer through
+    /// the normal `Decoded` path with fittable pixels (issue #57 stopgap: the
+    /// decode lane will deliver fittable pixels itself). The slot stays
+    /// `Decoding` under its live attempt — no Ready is published, no PaintFull
+    /// emitted — so a stale answer (superseded attempt, retired slot) dies in
+    /// the usual silence. `max_side` is read on the UI thread when the effect
+    /// is issued: one atomic load, no pixel work there. The host keeps `exif`
+    /// on the answer.
+    Resample {
+        file_id: i64,
+        attempt: u64,
+        decoded: DecodedImage,
+        max_side: u32,
+    },
     /// Arm the single pending timer. `Wake` runs on the same clock as the
     /// machine's deadlines, and the runner delivers it with `now >= deadline`.
     WakeAt {

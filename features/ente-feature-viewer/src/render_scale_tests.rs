@@ -1,26 +1,12 @@
 //! Render-scale tests: a decode that fits the byte budget but exceeds the
-//! atlas side limit is resampled to fit before Ready, preserving aspect, so
-//! the slide paints instead of blanking (stopgap for issue #57; the decode
-//! lane will deliver fittable pixels itself).
+//! atlas side limit is resampled to fit (box filter, aspect preserved) before
+//! Ready, so the slide paints instead of blanking (stopgap for issue #57; the
+//! decode lane will deliver fittable pixels itself).
 
 use super::support::*;
 use super::*;
 use crate::reconcile::downscale_to_limit;
 use crate::slots::SlotState;
-
-fn patterned(width: u32, height: u32) -> DecodedImage {
-    let rgba = (0..height)
-        .flat_map(|y| (0..width).flat_map(move |x| [(x % 251) as u8, (y % 251) as u8, 125, 255]))
-        .collect();
-    DecodedImage {
-        rgba: ente_media::Rgba {
-            width,
-            height,
-            pixels: rgba,
-        },
-        exif: None,
-    }
-}
 
 #[test]
 fn downscale_to_limit_keeps_small_images_untouched() {
@@ -32,31 +18,60 @@ fn downscale_to_limit_keeps_small_images_untouched() {
     let out = downscale_to_limit(rgba, 8192);
     assert_eq!((out.width, out.height), (64, 64));
     assert_eq!(out.pixels.len(), 64 * 64 * 4);
-}
-
-#[test]
-fn downscale_to_limit_lays_out_exact_pixels() {
-    // 18x10 at limit 8 scales by 8/18: 8x4, nearest-mapped.
-    let image = patterned(18, 10);
-    let out = downscale_to_limit(image.rgba, 8);
-    assert_eq!((out.width, out.height), (8, 4));
     assert_eq!(out.pixels.capacity(), out.pixels.len(), "no retained slack");
-    for (dx, dy) in [(0, 0), (7, 3), (4, 2)] {
-        let sx = dx as usize * 18 / 8;
-        let sy = dy as usize * 10 / 4;
-        assert_eq!(
-            &out.pixels[(dy * 8 + dx) as usize * 4..][..4],
-            &[(sx % 251) as u8, (sy % 251) as u8, 125, 255],
-            "pixel ({dx}, {dy})"
-        );
-    }
 }
 
 #[test]
-fn over_limit_decode_resamples_to_fit_instead_of_blanking() {
+fn downscale_averages_covered_rects_exactly() {
+    let rgba: Vec<u8> = (0..16u8).flat_map(|v| [v, v, v, 255]).collect();
+    let image = ente_media::Rgba {
+        width: 4,
+        height: 4,
+        pixels: rgba,
+    };
+    let out = downscale_to_limit(image, 2);
+    assert_eq!((out.width, out.height), (2, 2));
+    assert_eq!(out.pixels.capacity(), out.pixels.len(), "no retained slack");
+    let at = |x: usize, y: usize| out.pixels[(y * 2 + x) * 4];
+    assert_eq!((at(0, 0), at(1, 0), at(0, 1), at(1, 1)), (2, 4, 10, 12));
+    assert!(out.pixels.chunks_exact(4).all(|p| p[3] == 255));
+}
+
+/// Alternating single-pixel stripes must average out, never survive as pure
+/// black/white: 18-wide stripes down to 8 cover 2-3 source pixels each, so
+/// every output pixel lands on 85, 127 or 170 — never 0 or 255.
+#[test]
+fn downscale_blurs_away_subpixel_stripes() {
+    let rgba: Vec<u8> = (0..10u32)
+        .flat_map(|_| {
+            (0..18u32).flat_map(|x| {
+                let v = if x % 2 == 0 { 0 } else { 255 };
+                [v, v, v, 255]
+            })
+        })
+        .collect();
+    let image = ente_media::Rgba {
+        width: 18,
+        height: 10,
+        pixels: rgba,
+    };
+    let out = downscale_to_limit(image, 8);
+    assert_eq!((out.width, out.height), (8, 4));
+    let reds: Vec<u8> = out.pixels.chunks_exact(4).map(|p| p[0]).collect();
+    assert!(
+        reds.iter().all(|&v| v == 85 || v == 127 || v == 170),
+        "stripes must average, not survive: {reds:?}"
+    );
+    assert!(reds.contains(&85) && reds.contains(&170));
+}
+
+#[test]
+fn over_limit_decode_emits_resample_instead_of_ready() {
     // A 9000x1000 image (36 MiB, inside the byte budget) is unpaintable at
-    // native size, so it reaches Ready resampled to 8192x910: PaintFull
-    // carries fittable pixels, aspect preserved, never terminal.
+    // native size, so the machine emits a Resample effect instead of Ready:
+    // the slot stays Decoding, nothing paints. The host answers with
+    // fittable pixels through the normal Decoded path; a stale answer dies
+    // silent like any other superseded completion.
     let (mut state, fx) = open_of(vec![item_with_thumb(0, 192, 120)], 0);
     let a0 = fetch_attempt(&fx, 0);
     let fx = step(
@@ -75,41 +90,64 @@ fn over_limit_decode_resamples_to_fit_instead_of_blanking() {
         ViewerEvent::Decoded {
             file_id: 0,
             attempt: decode,
-            result: Ok(patterned(9000, 1000)),
+            result: Ok(fixture_image(9000, 1000)),
         },
     );
-    let SlotState::Ready {
-        width, height, bytes, ..
-    } = slot_state(&state, 0)
-    else {
-        panic!("expected a resampled Ready slide");
-    };
-    assert_eq!((width, height), (8192, 910));
-    assert_eq!(bytes, 8192 * 910 * 4, "accounted bytes match held pixels");
-    assert!((width as f32 / height as f32 - 9.0).abs() < 0.01, "aspect kept");
-    let mut painted = None;
+    let mut resampled = None;
     for e in &fx {
-        if let ViewerEffect::PaintFull { image, .. } = e {
-            painted = Some((image.width, image.height, &image.pixels));
+        if let ViewerEffect::Resample {
+            file_id,
+            attempt,
+            decoded: image,
+            max_side,
+        } = e
+        {
+            resampled = Some((*file_id, *attempt, image.rgba.width, image.rgba.height, *max_side));
         }
     }
-    let Some((pw, ph, pixels)) = painted else {
-        panic!("resampled pixels must paint: {fx:?}");
+    let Some((file_id, attempt, w, h, limit)) = resampled else {
+        panic!("expected a Resample effect, got: {fx:?}");
     };
-    assert_eq!((pw, ph), (8192, 910));
-    for (dx, dy) in [(0u32, 0u32), (8191, 909), (4096, 455)] {
-        let sx = dx as usize * 9000 / 8192;
-        let sy = dy as usize * 1000 / 910;
-        assert_eq!(
-            &pixels[(dy as usize * pw as usize + dx as usize) * 4..][..4],
-            &[((sx % 251) as u8), ((sy % 251) as u8), 125, 255],
-            "pixel ({dx}, {dy})"
-        );
-    }
-    assert!(fx.iter().any(|e| matches!(e, ViewerEffect::Rebuild)));
-    let _ = step(&mut state, 0.0, ViewerEvent::Retry);
+    assert_eq!((file_id, attempt), (0, decode));
+    assert_eq!((w, h), (9000, 1000), "host receives the native pixels");
+    assert_eq!(limit, rune::image::pixels::max_side());
     assert!(
-        matches!(slot_state(&state, 0), SlotState::Ready { .. }),
-        "Ready ignores retry and stays Ready"
+        fx.iter().all(|e| !matches!(e, ViewerEffect::PaintFull { .. })),
+        "nothing paints before the host answers: {fx:?}"
     );
+    assert!(
+        matches!(slot_state(&state, 0), SlotState::Decoding { .. }),
+        "slot stays Decoding under its live attempt"
+    );
+    // A stale answer for a retired attempt changes nothing.
+    let fx = step(
+        &mut state,
+        1.0,
+        ViewerEvent::Decoded {
+            file_id: 0,
+            attempt: decode + 1,
+            result: Ok(fixture_image(9000, 1000)),
+        },
+    );
+    assert!(
+        fx.iter()
+            .all(|e| !matches!(e, ViewerEffect::PaintFull { .. } | ViewerEffect::Resample { .. })),
+        "stale answer must stay silent: {fx:?}"
+    );
+    // The host answers with fittable pixels through the normal path.
+    let fx = step(
+        &mut state,
+        2.0,
+        ViewerEvent::Decoded {
+            file_id: 0,
+            attempt: decode,
+            result: Ok(fixture_image(8192, 910)),
+        },
+    );
+    let SlotState::Ready { width, height, .. } = slot_state(&state, 0) else {
+        panic!("expected a Ready slide after the resampled answer");
+    };
+    assert_eq!((width, height), (8192, 910));
+    assert!(fx.iter().any(|e| matches!(e, ViewerEffect::PaintFull { .. })));
+    assert!(fx.iter().any(|e| matches!(e, ViewerEffect::Rebuild)));
 }

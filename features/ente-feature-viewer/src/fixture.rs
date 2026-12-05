@@ -148,7 +148,7 @@ pub fn scene(name: &str) -> ViewerView {
             })
         })
         .collect();
-    v.dispatch(
+    let fx = v.dispatch(
         0.0,
         ViewerEvent::Decoded {
             file_id: 1,
@@ -163,6 +163,32 @@ pub fn scene(name: &str) -> ViewerView {
             }),
         },
     );
+    // Stand-in host for the Resample effect: the real host runs the downscale
+    // on a blocking worker; fixtures answer synchronously. Fixture images are
+    // always fittable, so this never fires today — it keeps the protocol
+    // honest if one grows.
+    for effect in fx {
+        if let ViewerEffect::Resample {
+            file_id,
+            attempt,
+            decoded,
+            max_side,
+        } = effect
+        {
+            let rgba = crate::reconcile::downscale_to_limit(decoded.rgba, max_side);
+            v.dispatch(
+                0.0,
+                ViewerEvent::Decoded {
+                    file_id,
+                    attempt,
+                    result: Ok(DecodedImage {
+                        rgba,
+                        exif: decoded.exif,
+                    }),
+                },
+            );
+        }
+    }
     match name {
         "viewer-ready-zoomed" => {
             v.dispatch(0.0, ViewerEvent::ToggleZoom);

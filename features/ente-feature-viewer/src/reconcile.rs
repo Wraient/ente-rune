@@ -36,7 +36,30 @@ pub(crate) fn handle_slot_event(
     let Some(pos) = open.slots.iter().position(|s| s.file_id == file_id) else {
         return;
     };
-    let outcome = step_slot(&mut open.slots[pos], now, &mut open.next_attempt, event);
+    // Paint-boundary resample (issue #57 stopgap): an over-limit decode never
+    // enters step — the slot stays Decoding under its live attempt and the
+    // host runs the downscale on a blocking worker, answering through the
+    // normal Decoded path with fittable pixels. A stale answer (retired
+    // attempt, replaced slot) falls through to step's silence below. The
+    // limit read is one atomic load; the pixels never move on this thread.
+    let limit = rune::image::pixels::max_side();
+    let outcome = match event {
+        SlotEvent::Decoded {
+            attempt,
+            result: Ok(image),
+        } if (image.rgba.width > limit || image.rgba.height > limit)
+            && matches!(&open.slots[pos].state, SlotState::Decoding { attempt: live, .. } if live == &attempt) =>
+        {
+            fx.push(ViewerEffect::Resample {
+                file_id,
+                attempt,
+                decoded: image,
+                max_side: limit,
+            });
+            SlotStep::NoChange
+        }
+        event => step_slot(&mut open.slots[pos], now, &mut open.next_attempt, event),
+    };
     match outcome {
         SlotStep::NoChange => {}
         SlotStep::Rebuild => {
@@ -91,30 +114,6 @@ pub(crate) fn handle_slot_event(
             }
         }
         SlotStep::DecodedReady { image } => {
-            // Contract (issue #57): Ready pixels fit the texture limit by the
-            // time they arrive — oversize is the decode lane's job, which
-            // delivers display-resolution pixels for Fit and higher-res/region
-            // pixels for zoom. A placement refusal must route back for a
-            // smaller decode, never terminally fail the slide. Until that lane
-            // lands, downscale here so the slide paints instead of blanking.
-            // step_slot already recorded Ready with the decoded dims; the
-            // paint boundary clamps them (and the accounted bytes) to what the
-            // atlas can place.
-            let limit = rune::image::pixels::max_side();
-            let image = if image.width > limit || image.height > limit {
-                downscale_to_limit(image, limit)
-            } else {
-                image
-            };
-            if let Some(slot) = open.slots.iter_mut().find(|s| s.file_id == file_id)
-                && let SlotState::Ready {
-                    width, height, bytes, ..
-                } = &mut slot.state
-            {
-                *width = image.width;
-                *height = image.height;
-                *bytes = image.pixels.len();
-            }
             settle_ready(open, file_id, image, fx);
             reconcile_and_admit(open, now, fx);
             if file_id == open.current_item().id {
@@ -130,12 +129,12 @@ pub(crate) fn handle_slot_event(
 }
 
 /// Downscales decoded pixels to fit the atlas side limit, preserving aspect.
-/// Nearest-neighbour stopgap until the decode lane delivers fittable pixels
-/// itself (issue #57); a 9000x1000 still decodes to 8192x910, never blank.
-/// Resamples in place with no additional allocation, so the decode's existing
-/// reservation already covers the peak: output rows overwrite input rows from
-/// the top while every read stays ahead of its write (`sy >= y`, and each
-/// element is read before it is written).
+/// Box filter stopgap until the decode lane delivers fittable pixels itself
+/// (issue #57); a 9000x1000 still decodes to 8192x910, never blank. In place
+/// with no additional allocation, so the decode's existing reservation already
+/// covers the peak: every covered input row stays at or below the output row
+/// being written, and each output element is fully accumulated before its
+/// write, so no read ever follows its write.
 pub(crate) fn downscale_to_limit(mut image: ente_media::Rgba, limit: u32) -> ente_media::Rgba {
     let (w, h) = (image.width, image.height);
     if w <= limit && h <= limit || w == 0 || h == 0 {
@@ -146,15 +145,27 @@ pub(crate) fn downscale_to_limit(mut image: ente_media::Rgba, limit: u32) -> ent
         ((w as f32 * scale).round() as u32).min(limit).max(1),
         ((h as f32 * scale).round() as u32).min(limit).max(1),
     );
-    // Nearest-neighbour, in place: output row y reads input row sy >= y, so no
-    // read ever follows its write, and each element is read before it is
-    // written — safe under overlap without a second buffer.
     for y in 0..nh {
-        let sy = (y as u64 * h as u64 / nh as u64) as usize;
+        let y0 = (y as u64 * h as u64 / nh as u64) as usize;
+        let y1 = ((y as u64 + 1) * h as u64 / nh as u64) as usize;
         for x in 0..nw {
-            let sx = (x as u64 * w as u64 / nw as u64) as usize;
+            let x0 = (x as u64 * w as u64 / nw as u64) as usize;
+            let x1 = ((x as u64 + 1) * w as u64 / nw as u64) as usize;
+            let mut sum = [0u64; 4];
+            let mut n = 0u64;
+            for sy in y0..y1.max(y0 + 1) {
+                for sx in x0..x1.max(x0 + 1) {
+                    let pixel = &image.pixels[(sy * w as usize + sx) * 4..][..4];
+                    for (acc, byte) in sum.iter_mut().zip(pixel.iter()) {
+                        *acc += u64::from(*byte);
+                    }
+                    n += 1;
+                }
+            }
             let mut pixel = [0u8; 4];
-            pixel.copy_from_slice(&image.pixels[(sy * w as usize + sx) * 4..][..4]);
+            for (slot, total) in pixel.iter_mut().zip(sum.iter()) {
+                *slot = (total / n.max(1)) as u8;
+            }
             image.pixels[(y as usize * nw as usize + x as usize) * 4..][..4].copy_from_slice(&pixel);
         }
     }

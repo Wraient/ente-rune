@@ -264,9 +264,10 @@ fn image_click_background_tap_and_pointer_move_have_distinct_behaviour() {
 }
 
 #[test]
-fn over_limit_ready_paints_resampled_instead_of_blank() {
-    // Stopgap for issue #57: an over-limit Ready is resampled to fit, so the
-    // slide paints at capped dims — image shown, never an error.
+fn over_limit_decode_paints_after_host_resample() {
+    // Resample protocol (issue #57): an over-limit decode emits Resample
+    // instead of painting; the thumbnail shows while the host downscales, and
+    // the answer paints through the normal path — never an error, never blank.
     let mut rt = scene_rt("viewer-loading", true, space::WINDOW);
     let ViewerState::Open(open) = rt.state.viewer.state() else {
         panic!("viewer closed");
@@ -290,7 +291,7 @@ fn over_limit_ready_paints_resampled_instead_of_blank() {
             _ => None,
         })
         .expect("decode issued");
-    rt.state.viewer.dispatch(
+    let fx = rt.state.viewer.dispatch(
         0.0,
         ViewerEvent::Decoded {
             file_id: 1,
@@ -305,9 +306,33 @@ fn over_limit_ready_paints_resampled_instead_of_blank() {
             }),
         },
     );
+    assert!(
+        fx.iter().any(|e| matches!(e, ViewerEffect::Resample { .. })),
+        "over-limit decode asks the host to resample: {fx:?}"
+    );
     rt.invalidate();
     rt.frame(0.0);
-    // 9000x1000 resamples to 8192x910 and paints; nothing is terminal.
+    assert!(rt.find("viewer-thumb").is_some(), "placeholder while resampling");
+    assert!(rt.find("viewer-image").is_none(), "nothing paints before the answer");
+    assert!(rt.find("viewer-error").is_none(), "never terminal");
+    // The host answers with fittable pixels (8192x910 for a 9000x1000 still).
+    rt.state.viewer.dispatch(
+        1.0,
+        ViewerEvent::Decoded {
+            file_id: 1,
+            attempt: decode,
+            result: Ok(DecodedImage {
+                rgba: ente_media::Rgba {
+                    width: 8192,
+                    height: 910,
+                    pixels: vec![0xAA; 8192 * 910 * 4],
+                },
+                exif: None,
+            }),
+        },
+    );
+    rt.invalidate();
+    rt.frame(0.0);
     assert!(rt.find("viewer-image").is_some(), "resampled image paints");
     assert!(rt.find("viewer-thumb").is_none(), "thumbnail yields to paint");
     assert!(rt.find("viewer-error").is_none(), "never terminal");
