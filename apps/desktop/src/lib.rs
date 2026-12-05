@@ -106,13 +106,17 @@ impl Section {
 
 type Now = Arc<dyn Fn() -> jiff::Timestamp + Send + Sync>;
 
-/// Which top-level UI fills the window: the gallery shell or the auth card. Derived from the
-/// auth machine (`SignedIn` -> gallery), never stored as a second mode.
+/// Which top-level UI fills the window: the viewer screen once opened (sticky:
+/// closing the viewer shows the closed placeholder, never the gallery), else
+/// the gallery shell or the auth card derived from the auth machine
+/// (`SignedIn` -> gallery). Scenes open the viewer; the gallery→viewer wiring
+/// lands in PR-2.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Root {
     #[default]
     Main,
     Auth,
+    Viewer,
 }
 
 pub struct State {
@@ -121,9 +125,10 @@ pub struct State {
     pub auth: LoginView,
     pub viewer: ente_feature_viewer::view::ViewerView,
     /// The viewer screen stays mounted once opened (scenes open it; the
-    /// gallery→viewer wiring lands in PR-2). Closing the viewer machine shows
-    /// the closed placeholder, never the gallery — mirroring the pre-merge
-    /// `Root::Viewer` stickiness the scene probes pin.
+    /// gallery→viewer wiring lands in PR-2). `root()` exposes it as
+    /// `Root::Viewer`, so the screen — including the closed placeholder and
+    /// its focus — survives the viewer machine closing, mirroring the
+    /// pre-merge semantics the scene probes pin.
     pub viewer_open: bool,
     report: Report,
     midnight: MidnightState,
@@ -174,9 +179,12 @@ impl State {
 
     /// The auth machine is the single owner of signed-in state: the gallery shows exactly
     /// while it is `SignedIn` (sign-out dialogs render over the auth tree in this slice).
+    /// An opened viewer takes precedence and stays mounted (see `viewer_open`).
     #[must_use]
     pub fn root(&self) -> Root {
-        if matches!(self.auth.auth(), AuthState::SignedIn(_)) {
+        if self.viewer_open {
+            Root::Viewer
+        } else if matches!(self.auth.auth(), AuthState::SignedIn(_)) {
             Root::Main
         } else {
             Root::Auth
@@ -223,7 +231,7 @@ impl Default for State {
 /// so this never double-fires with the preview. An open viewer gets keys first
 /// through the same unfocused fallback; the feature owns their mapping.
 pub(crate) fn auth_esc(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.viewer_open {
+    if s.root() == Root::Viewer {
         return s.viewer.key(ev, tx);
     }
     if s.root() == Root::Auth {
@@ -353,7 +361,11 @@ pub(crate) fn ready(s: &State) -> bool {
             s.gallery.model.feed,
             ente_feature_gallery::machine::FeedState::Loading { .. }
         );
-    (fixture_loading || s.viewer_open || s.root() == Root::Auth || s.section != Section::Photos || s.gallery.settled())
+    (fixture_loading
+        || s.root() == Root::Viewer
+        || s.root() == Root::Auth
+        || s.section != Section::Photos
+        || s.gallery.settled())
         && !s.report.is_sampling()
 }
 
@@ -377,7 +389,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
     let p = Palette::for_dark(dark);
     cx.help_look(chrome::help_look(dark, &p));
-    if s.viewer_open {
+    if s.root() == Root::Viewer {
         return ente_feature_viewer::view::view(&s.viewer, |s: &mut State| &mut s.viewer, cx.touch_controls());
     }
     if s.root() == Root::Auth {
