@@ -3,10 +3,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod converter;
 mod decode;
 pub mod full;
 mod manual;
 mod pool;
+pub mod scratch;
 pub mod synthetic;
 
 pub use decode::{DecodeError, Rgba, decode_cover};
