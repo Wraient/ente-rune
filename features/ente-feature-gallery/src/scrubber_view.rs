@@ -16,7 +16,7 @@ use crate::Gallery;
 use crate::scrubber::{
     BACK_TO_TOP, BACK_TO_TOP_MARGIN, DOT, DOT_RIGHT, FocusEvent, GRIP, INSET, Overlays, PILL_BORDER, PILL_PAD,
     PILL_RADIUS, PILL_RIGHT, PointerState, ScrollLive, THUMB, THUMB_RIGHT, TRACK_WIDTH, ThumbEvent, YEAR_BUTTON,
-    YEAR_DASH, YEAR_LABEL_RIGHT,
+    YEAR_DASH, YEAR_LABEL_RIGHT, drag_grab, drag_track,
 };
 use crate::timeline::Marker;
 use crate::view::VIEWPORT;
@@ -28,8 +28,20 @@ pub fn overlays<S: 'static>(g: &Gallery, p: &Palette, which: Overlays) -> Vec<El
     let mut out = Vec::new();
     if which.scrubber {
         let viewport_h = rune::memo::layout_size(VIEWPORT).map_or_else(|| g.scroll.viewport_h(), |size| size[1]);
+        // The rail's committed window top, like the web's `railRef.current` rect measured
+        // on every move: a degraded-sync banner above the grid moves it mid-drag. The
+        // committed rect is one build behind a layout change, so a Move that arrives before
+        // the rebuild uses the previous top (the one the hit test used); the next Move picks
+        // up the new one, and the banner journey covers that frame. `_with` re-runs the view
+        // only when the top changes, not when the rail only resizes.
+        let rail_top = rune::memo::window_layout_with("scrubber", |rect| rect[1]).unwrap_or(0.0);
+        g.scroll.set_rail_top(rail_top);
         g.scroll.sync_months(&g.model.items, &g.model.layout, viewport_h);
-        out.push(scrubber::<S>(&g.scroll, p));
+        if g.scroll.shows() {
+            out.push(scrubber::<S>(&g.scroll, p));
+        }
+    } else {
+        g.scroll.rail_suppressed();
     }
     if which.back_to_top {
         out.push(back_to_top(&g.scroll, p));
@@ -110,19 +122,19 @@ fn scrubber<S: 'static>(live: &ScrollLive, p: &Palette) -> El {
                 // Press-anchored drag, matching the official scrubber: the web stores a
                 // grab offset at Down and seeks `offsetAtPointer(clientY - grabOffset)`
                 // every move (DateScrubber.tsx:69-75, :126-134, :147). The grab offset
-                // cancels out, leaving `press fraction * track + total travel`, which is
-                // what `d.data + d.dy` carries here (`dy` is total travel since the
-                // press, in window points). The rail is pinned to the list column
-                // (`view.rs grid`), so its top stays fixed and window-point travel maps
-                // directly; row count/height are re-read each Move for mid-drag resizes.
+                // subtracts the rail's live top, so a banner inserted above the grid or a
+                // resize mid-drag rebases the anchor with the pointer instead of leaving
+                // it on the old rail. `dy` would ignore that shift.
                 Phase::Down => {
                     // Capture the pre-press drawn centre; all phases retain row space.
-                    d.data = dragged.thumb_y.get()[1] + GRIP.1 + THUMB.1 / 2.0 - INSET;
+                    let track_position = dragged.thumb_y.get()[1] + GRIP.1 + THUMB.1 / 2.0 - INSET;
+                    d.data = drag_grab(d.window_point()[1], dragged.rail_top(), track_position);
                     dragged.transition(ThumbEvent::Grab);
                     dragged.refresh();
                 }
                 Phase::Move => {
-                    dragged.seek_track(d.data + d.dy, tx);
+                    let position = drag_track(d.window_point()[1], dragged.rail_top(), d.data);
+                    dragged.seek_track(position, tx);
                     dragged.refresh();
                     // The pill tracks the scroll through lives; only a new month
                     // rebuilds its text.

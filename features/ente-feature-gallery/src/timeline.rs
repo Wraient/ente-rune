@@ -3,12 +3,13 @@
 //! Source: web/apps/photos/src/components/date-scrubber/timeline.ts at ente 82415ed
 //! (`createTimeline`, `indexAtOffset`, `adjacentMonthOffset`, `timelineMarkers`) and
 //! web/apps/photos/src/components/date-scrubber/DateScrubber.tsx (`monthAt`, `seek`).
-//! Offsets are exact content points used for overflow and month grouping. Ticks use
-//! row-index fractions (`min(row / last_reachable_row, 1)`) in the track's space so every scrubber
-//! computation shares one space with the thumb: Rune 45e2375 has no exact per-row-height
-//! API (`virtual_rows` estimates every unmeasured row with one height), so offset-based
-//! ticks drift from the viewport's scroll maximum. Seeks go by row key
-//! (`Tx::scroll_key_to`) and the pill reads the viewport's presented first row, which
+//! Offsets are exact content points used for overflow and month grouping. With a distinct
+//! tail row, ticks use row-index fractions (`min(row / last_reachable_row, 1)`) in the track's
+//! space so every scrubber computation shares one space with the thumb; with zero or one
+//! reachable tail row they use Electron's clamped offset fraction instead. Rune 45e2375 has
+//! no exact per-row-height API (`virtual_rows` estimates every unmeasured row with one
+//! height), so offset-based ticks drift from the viewport's scroll maximum; seeks go by row
+//! key (`Tx::scroll_key_to`) and the pill reads the viewport's presented first row, which
 //! provably lands on the right year even as estimates shift.
 
 #![forbid(unsafe_code)]
@@ -44,7 +45,8 @@ pub struct MonthMark {
 pub struct Marker {
     /// `min(row / last_reachable_row, 1)`: the tick's place along the track, so a resize only
     /// re-multiplies instead of recomputing months. Row fractions share the thumb's
-    /// track space without needing Rune's exact per-row heights.
+    /// track space without needing Rune's exact per-row heights; with zero or one reachable
+    /// tail row the tick uses `min(offset, max) / max`, the thumb's offset space there.
     pub frac: f32,
     /// Index into `Layout::rows` of the month's introducing row, for row-key seeks.
     pub row: usize,
@@ -173,6 +175,23 @@ pub fn timeline_markers(months: &[MonthMark], last_reachable_row: usize, track: 
         return Vec::new();
     }
     let total = last_reachable_row as f32;
+    place_markers(months, track, |mark| mark.row as f32 / total * track)
+}
+
+/// Electron's own `timelineMarkers` space (`position = min(offset, max) / max * track`,
+/// timeline.ts:96-124), used when the rows have no distinct tail endpoint: with zero or one
+/// reachable tail row the row fractions have only one or two stops, so the thumb, pill and
+/// ticks share the clamped offset fraction instead (DateScrubber.tsx:46-48).
+pub fn timeline_markers_by_offset(months: &[MonthMark], track: f32, max_offset: f32) -> Vec<Marker> {
+    if track <= 0.0 || max_offset <= 0.0 {
+        return Vec::new();
+    }
+    place_markers(months, track, |mark| mark.offset.min(max_offset) / max_offset * track)
+}
+
+/// The shared year-first ordering and 48/24/12 point gap suppression. `position` maps a
+/// month to its track point; the marker keeps the month's introducing row for row-key seeks.
+fn place_markers(months: &[MonthMark], track: f32, position: impl Fn(&MonthMark) -> f32) -> Vec<Marker> {
     let mut placed: Vec<(f32, bool)> = Vec::new();
     let mut out = Vec::new();
     for mark in months
@@ -180,7 +199,7 @@ pub fn timeline_markers(months: &[MonthMark], last_reachable_row: usize, track: 
         .filter(|m| m.year_start)
         .chain(months.iter().filter(|m| !m.year_start))
     {
-        let position = (mark.row as f32 / total * track).min(track);
+        let at = position(mark).clamp(0.0, track);
         let gap = |other_year_start: bool| {
             if mark.year_start && other_year_start {
                 48.0
@@ -192,13 +211,13 @@ pub fn timeline_markers(months: &[MonthMark], last_reachable_row: usize, track: 
         };
         if placed
             .iter()
-            .any(|(at, year_start)| (at - position).abs() < gap(*year_start))
+            .any(|(other, year_start)| (other - at).abs() < gap(*year_start))
         {
             continue;
         }
-        placed.push((position, mark.year_start));
+        placed.push((at, mark.year_start));
         out.push(Marker {
-            frac: if track > 0.0 { position / track } else { 0.0 },
+            frac: at / track,
             row: mark.row,
             year: mark.year,
             month: mark.month,
@@ -207,6 +226,31 @@ pub fn timeline_markers(months: &[MonthMark], last_reachable_row: usize, track: 
         });
     }
     out
+}
+
+/// The month at a live clamped offset, matching `monthAt` (DateScrubber.tsx:60-64): at or
+/// past the floored maximum everything is the oldest month; otherwise the first month whose
+/// introducing row starts at the highest offset at or before `offset + 1` (the rounding
+/// already sits inside the next month's row, and equal packed-row offsets keep the first
+/// month, like `month_at`).
+pub fn month_at_offset(months: &[MonthMark], offset: f32, max_offset: f32) -> Option<MonthMark> {
+    if months.is_empty() {
+        return Option::None;
+    }
+    if offset > 0.0 && offset >= max_offset.floor() {
+        return months.last().cloned();
+    }
+    let probe = offset + 1.0;
+    let mut at = 0;
+    for (i, month) in months.iter().enumerate() {
+        if month.offset > probe {
+            break;
+        }
+        if month.offset > months[at].offset {
+            at = i;
+        }
+    }
+    months.get(at).cloned()
 }
 
 /// The month holding layout row `row`: the last month whose introducing row sits strictly
