@@ -43,6 +43,10 @@ pub enum AuthErrorKind {
     /// The interactive login slice has not landed; a submit is answered immediately as this
     /// terminal kind instead of leaving `Busy`/resend `Sending` pending.
     Unsupported,
+    /// Another engine owns this profile (`ente_sync::AlreadyRunning`). Main showed
+    /// "another Ente Photos instance is already running"; the official desktop focuses the
+    /// first instance (`desktop/src/main.ts:42-46,62-66` @82415edd).
+    AlreadyRunning,
     /// Saving the signed-in session failed (`runner.rs:341-344`): nothing was resumed,
     /// restart-only.
     SaveFailed,
@@ -81,9 +85,19 @@ impl AuthErrorKind {
             // Official web/packages/base/locales/en-US/translation.json:33 (generic_error_retry).
             Self::Transient => "Something went wrong, please try again",
             Self::Unsupported => "Sign-in is not available in this build yet. Try again in a later update.",
+            Self::AlreadyRunning => "Another Ente Photos instance is already running.",
             Self::SaveFailed => "Could not save the session. Nothing was kept; please try again.",
             Self::EngineFatal => "The background engine isn't running. Restart the app to try again.",
         }
+    }
+
+    /// Whether this failure is terminal at boot: no in-flow action can recover, so the
+    /// machine moves to `BootFailed` from any state. `AlreadyRunning` means another
+    /// instance owns the profile; the official desktop focuses that first instance
+    /// (`desktop/src/main.ts:42-46,62-66` @82415edd).
+    #[must_use]
+    pub const fn is_boot_fatal(self) -> bool {
+        matches!(self, Self::EngineFatal | Self::AlreadyRunning)
     }
 
     /// Rate-limit/session/save/boot failures end the flow server-side (or engine-side),
@@ -92,7 +106,12 @@ impl AuthErrorKind {
     pub const fn is_retryable(self) -> bool {
         !matches!(
             self,
-            Self::TotpRateLimited | Self::SessionExpired | Self::Unsupported | Self::SaveFailed | Self::EngineFatal
+            Self::TotpRateLimited
+                | Self::SessionExpired
+                | Self::Unsupported
+                | Self::AlreadyRunning
+                | Self::SaveFailed
+                | Self::EngineFatal
         )
     }
 }
@@ -158,11 +177,16 @@ mod tests {
         for kind in [
             AuthErrorKind::TotpRateLimited,
             AuthErrorKind::SessionExpired,
+            AuthErrorKind::Unsupported,
+            AuthErrorKind::AlreadyRunning,
             AuthErrorKind::SaveFailed,
             AuthErrorKind::EngineFatal,
         ] {
             assert!(!kind.is_retryable(), "{kind:?} must be restart-only");
         }
+        assert!(AuthErrorKind::EngineFatal.is_boot_fatal());
+        assert!(AuthErrorKind::AlreadyRunning.is_boot_fatal());
+        assert!(!AuthErrorKind::Transient.is_boot_fatal());
         let error = AuthError::new(AuthErrorKind::IncorrectTotp);
         assert_eq!(error.message(), "Incorrect code");
         // reason: the fatal copy must read correctly whether the worker died at boot

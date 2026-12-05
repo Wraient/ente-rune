@@ -46,16 +46,28 @@ pub enum BootState {
     /// Start (or restart) requested; the worker's answer is owed.
     Launching,
     /// Engine running, waiting for the startup resume answer (`AuthChanged`).
+    /// Slice-A hook: the settled `Ready` state is what slice B's restart and retry flows
+    /// branch on; nothing in slice A reads the distinction.
     Resuming(Engine),
     /// Engine running; startup answered.
     Ready(Engine),
     /// The engine worker reported a fatal error. The dead handle is kept so a restart can
-    /// join it before a replacement takes the profile lock.
+    /// join it before a replacement takes the profile lock. Slice-B hook: slice A has no
+    /// restart action and only the tests join it (on drop, the worker is signalled).
     Failed(Engine),
     /// `Engine::start` failed; there is no engine to join.
     Unavailable,
     /// Scene/headless run: no engine and never one.
     Fixture,
+}
+
+/// Why the boot worker could not open the engine. `AlreadyRunning` keeps main's distinct
+/// "another Ente Photos instance" text; the official desktop focuses the first instance
+/// instead (`desktop/src/main.ts:42-46,62-66` @82415edd).
+#[derive(Clone, Debug)]
+pub enum BootFailure {
+    AlreadyRunning,
+    Start(String),
 }
 
 pub enum BootEvent {
@@ -64,7 +76,7 @@ pub enum BootEvent {
     /// The boot worker successfully opened the engine.
     Started(Engine),
     /// The boot worker could not open the engine; the text is for logs only.
-    StartFailed(String),
+    StartFailed(BootFailure),
     /// The worker's startup sequence answered (resume succeeded or signed out).
     Resumed,
     /// `Event::Error { operation: Engine }`: the worker exited fatally.
@@ -72,7 +84,8 @@ pub enum BootEvent {
 }
 
 pub enum BootEffect {
-    /// Spawn the boot worker. `previous` is joined there before a replacement starts.
+    /// Spawn the boot worker. `previous` is joined there before a replacement starts; slice A
+    /// always passes `None`, and slice B's restart supplies the dead handle.
     StartEngine { previous: Option<Engine> },
     /// Hand the running engine's command/event handle to the gallery.
     LinkGallery(EngineHandle),
@@ -103,7 +116,7 @@ pub fn step(state: &mut BootState, event: BootEvent) -> Vec<BootEffect> {
                 (Resuming(engine), vec![LinkGallery(handle)])
             }
             StartFailed(message) => {
-                log::warn!("engine start failed: {message}");
+                log::warn!("engine start failed: {message:?}");
                 (Unavailable, vec![])
             }
             FrameDrawn | Resumed | WorkerLost => (Launching, vec![]),
@@ -157,7 +170,7 @@ pub fn step(state: &mut BootState, event: BootEvent) -> Vec<BootEffect> {
 pub enum EngineBoot {
     #[default]
     Idle,
-    Waiting(Receiver<Result<Engine, String>>),
+    Waiting(Receiver<Result<Engine, BootFailure>>),
 }
 
 impl EngineBoot {
@@ -168,11 +181,21 @@ impl EngineBoot {
         let failure_waker = thread_waker.clone();
         let spawned = std::thread::Builder::new().name("ente-boot".into()).spawn(move || {
             let result = match previous {
-                Some(engine) => engine.shutdown().map_err(|e| format!("stop the old engine: {e:#}")),
+                Some(engine) => engine
+                    .shutdown()
+                    .map_err(|e| BootFailure::Start(format!("stop the old engine: {e:#}"))),
                 None => Ok(()),
             }
-            .and_then(|()| config.resolve())
-            .and_then(|config| Engine::start(config, waker).map_err(|e| format!("{e:#}")));
+            .and_then(|()| config.resolve().map_err(BootFailure::Start))
+            .and_then(|config| {
+                Engine::start(config, waker).map_err(|e| {
+                    if e.downcast_ref::<ente_sync::AlreadyRunning>().is_some() {
+                        BootFailure::AlreadyRunning
+                    } else {
+                        BootFailure::Start(format!("{e:#}"))
+                    }
+                })
+            });
             let _ = sender.send(result);
             // A failed start produces no engine event, so wake the shell explicitly.
             thread_waker();
@@ -181,7 +204,7 @@ impl EngineBoot {
             Ok(_) => Self::Waiting(receiver),
             Err(e) => {
                 let (sender, receiver) = std::sync::mpsc::channel();
-                let _ = sender.send(Err(format!("spawn the engine worker: {e}")));
+                let _ = sender.send(Err(BootFailure::Start(format!("spawn the engine worker: {e}"))));
                 // No engine can produce a start event, so wake the shell directly.
                 failure_waker();
                 Self::Waiting(receiver)
@@ -190,7 +213,7 @@ impl EngineBoot {
     }
 
     /// Nonblocking answer poll. A disconnected worker is reported as a failed start.
-    pub fn poll(&mut self) -> Option<Result<Engine, String>> {
+    pub fn poll(&mut self) -> Option<Result<Engine, BootFailure>> {
         let Self::Waiting(receiver) = self else {
             return None;
         };
@@ -202,7 +225,9 @@ impl EngineBoot {
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
                 *self = Self::Idle;
-                Some(Err("the engine boot worker stopped without an answer".into()))
+                Some(Err(BootFailure::Start(
+                    "the engine boot worker stopped without an answer".into(),
+                )))
             }
         }
     }

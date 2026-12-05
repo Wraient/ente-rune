@@ -5,7 +5,6 @@
 //! `VerifyEmailForm.tsx:17-127`), SRP password (`credentials.tsx:79-380`,
 //! `CredentialsForm.tsx:15-91`), account-recovery start (`recover.tsx:25-85`).
 
-use crate::error::AuthErrorKind;
 use crate::machine::{
     AuthEffect, AuthEvent, AuthState, EmailField, EmailValidity, EngineAuthState, Field, FormSnapshot, IdleResend,
     ResendPhase, SignedInSession, email_validity, next_attempt,
@@ -37,9 +36,10 @@ pub(super) fn booting(event: AuthEvent) -> (AuthState, Vec<AuthEffect>) {
             attempt: None,
             state: EngineAuthState::SignOutFailed,
         } => (AuthState::SignOutFailed, vec![AuthEffect::Redraw]),
-        AuthEvent::EngineError { error, .. } if error.kind() == AuthErrorKind::EngineFatal => {
-            crate::step::engine_dead(&error)
-        }
+        // A second instance owns the profile (`AlreadyRunning`): terminal like a dead
+        // worker, but with its own copy (`is_boot_fatal`). The official desktop focuses the
+        // first instance instead (`desktop/src/main.ts:42-46,62-66` @82415edd).
+        AuthEvent::EngineError { error, .. } if error.kind().is_boot_fatal() => crate::step::engine_dead(&error),
         AuthEvent::EngineError { attempt: None, error } => (
             AuthState::Failed {
                 error,
@@ -80,9 +80,7 @@ pub(super) fn booting(event: AuthEvent) -> (AuthState, Vec<AuthEffect>) {
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub(super) fn email(field: &EmailField, event: AuthEvent) -> (AuthState, Vec<AuthEffect>) {
     match event {
-        AuthEvent::EngineError { error, .. } if error.kind() == AuthErrorKind::EngineFatal => {
-            crate::step::engine_dead(&error)
-        }
+        AuthEvent::EngineError { error, .. } if error.kind().is_boot_fatal() => crate::step::engine_dead(&error),
         AuthEvent::EditEmail(text) => (AuthState::Email(EmailField::unchecked(text)), vec![AuthEffect::Redraw]),
         AuthEvent::SubmitEmail if !field.text.is_empty() && email_validity(&field.text) == EmailValidity::Unchecked => {
             let attempt = next_attempt();
@@ -162,9 +160,7 @@ pub(super) fn email_code(
         wrong,
     };
     match event {
-        AuthEvent::EngineError { error, .. } if error.kind() == AuthErrorKind::EngineFatal => {
-            crate::step::engine_dead(&error)
-        }
+        AuthEvent::EngineError { error, .. } if error.kind().is_boot_fatal() => crate::step::engine_dead(&error),
         AuthEvent::SubmitCode { is_six_digits: true } if IdleResend::from_phase(resend).is_some() => {
             let attempt = next_attempt();
             // reason: the guard proves `from_phase` is `Some`; `Sending` can never be
@@ -319,9 +315,7 @@ pub(super) fn email_code(
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub(super) fn password(email: &str, event: &AuthEvent) -> (AuthState, Vec<AuthEffect>) {
     match event {
-        AuthEvent::EngineError { error, .. } if error.kind() == AuthErrorKind::EngineFatal => {
-            crate::step::engine_dead(error)
-        }
+        AuthEvent::EngineError { error, .. } if error.kind().is_boot_fatal() => crate::step::engine_dead(error),
         AuthEvent::SubmitPassword { non_empty: true } => {
             let attempt = next_attempt();
             (

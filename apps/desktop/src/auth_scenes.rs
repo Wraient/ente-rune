@@ -8,8 +8,13 @@ use ente_feature_auth::{
 use super::Scene;
 
 /// The auth scenes, appended to the gallery ones in [`super::spec`].
-pub fn scenes() -> [Scene; 18] {
+pub fn scenes() -> [Scene; 19] {
     [
+        ("auth-boot-failed", |s| {
+            s.auth = LoginView::new(AuthState::BootFailed {
+                error: AuthError::new(AuthErrorKind::EngineFatal),
+            });
+        }),
         ("auth-email", |s| {
             s.auth = LoginView::email("");
         }),

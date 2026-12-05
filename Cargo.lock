@@ -1405,6 +1405,7 @@ version = "0.1.0"
 dependencies = [
  "ente-sync",
  "ente-ui",
+ "log",
  "rune",
  "zeroize",
 ]

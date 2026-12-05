@@ -16,6 +16,7 @@ fn config(dir: &std::path::Path) -> Config {
 }
 
 fn engine(dir: &std::path::Path) -> Engine {
+    crate::wiring_tests::once_mock_keyring();
     Engine::start(config(dir), Arc::new(|| {})).expect("fixture engine")
 }
 

@@ -120,28 +120,20 @@ pub struct State {
     boot: BootState,
     engine_boot: EngineBoot,
     engine_config: EngineConfig,
-    /// Set by Rune's presented-frame read after a frame is presented; the boot machine
-    /// launches only on this signal, never on a poll alone.
-    painted: Arc<std::sync::atomic::AtomicBool>,
     /// Set by `AppSpec::setup`; the boot worker receives it to wake the window.
     waker: Option<Waker>,
     /// Test-only notification sink wrapped around Rune's waker so integration tests can wait
     /// for the engine's first event without polling host threads.
     wake_signal: Option<std::sync::mpsc::Sender<()>>,
+    #[cfg(test)]
+    test_event: Option<ente_sync::Event>,
 }
 
 /// A named headless snapshot scene: modifies the initial state for `--snap`.
 pub type Scene = (&'static str, fn(&mut State));
 
 impl State {
-    fn new(
-        gallery: Gallery,
-        report: Report,
-        midnight: MidnightState,
-        now: Now,
-        engine_config: EngineConfig,
-        painted: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Self {
+    fn new(gallery: Gallery, report: Report, midnight: MidnightState, now: Now, engine_config: EngineConfig) -> Self {
         let boot = match engine_config {
             EngineConfig::Fixture => BootState::Fixture,
             EngineConfig::Standard => BootState::Starting,
@@ -158,9 +150,10 @@ impl State {
             boot,
             engine_boot: EngineBoot::default(),
             engine_config,
-            painted,
             waker: None,
             wake_signal: None,
+            #[cfg(test)]
+            test_event: None,
         }
     }
 
@@ -201,7 +194,6 @@ impl Default for State {
             MidnightState::Fixed,
             Arc::new(|| jiff::Timestamp::UNIX_EPOCH),
             EngineConfig::Fixture,
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
         state.auth = fixture_login();
         state
@@ -450,7 +442,6 @@ mod tests {
                     MidnightState::Fixed,
                     Arc::new(|| jiff::Timestamp::UNIX_EPOCH),
                     EngineConfig::Fixture,
-                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 );
                 state.auth = LoginView::new(AuthState::SignedIn(SignedInSession {
                     user_id: 7,
@@ -727,14 +718,7 @@ mod tests {
                         day: date(2026, 11, 30),
                     },
                 ];
-                let mut state = State::new(
-                    gallery,
-                    Report::Off,
-                    MidnightState::Unarmed,
-                    now,
-                    EngineConfig::Fixture,
-                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                );
+                let mut state = State::new(gallery, Report::Off, MidnightState::Unarmed, now, EngineConfig::Fixture);
                 state.auth = LoginView::new(AuthState::SignedIn(SignedInSession {
                     user_id: 7,
                     resumed: true,

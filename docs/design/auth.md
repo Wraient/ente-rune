@@ -204,12 +204,16 @@ Landed in `apps/desktop`; interactive login effects and answers are slice B.
   Resuming(Engine), Ready(Engine), Failed(Engine), Unavailable, Fixture}` and a total
   `step(&mut BootState, BootEvent) -> Vec<BootEffect>`. `Starting` waits for Rune's
   presented-frame read (`Tx::read_presented("auth-splash")`), not a poll count: Rune can
-  run a same-frame `request_poll` before anything is presented. The launch itself runs on
-  a named worker (`EngineConfig::resolve` + `Engine::start`), never in `init`, `setup` or
-  a view/input/frame callback. A failed start is terminal in the auth machine
-  (`BootFailed`); `RestartEngine` joins the dead handle before a replacement takes the
-  profile lock. `SignedOut`/`SignedIn` are not duplicated: the auth machine owns them and
-  `State::root()` derives gallery-vs-auth from `AuthState::SignedIn`.
+  run a same-frame `request_poll` before anything is presented. A hidden window never
+  presents a frame, so it launches on its first poll instead (Electron keeps syncing while
+  hidden, `desktop/src/main.ts:178-186` @82415edd). The launch itself runs on a named
+  worker (`EngineConfig::resolve` + `Engine::start`), never in `init`, `setup` or a
+  view/input/frame callback. A failed start is terminal in the auth machine
+  (`BootFailed`) and renders a real error screen; a second instance keeps the distinct
+  `AlreadyRunning` copy (the official desktop focuses the first instance instead,
+  `desktop/src/main.ts:42-46,62-66`). `RestartEngine` joins the dead handle before a
+  replacement takes the profile lock. `SignedOut`/`SignedIn` are not duplicated: the auth
+  machine owns them and `State::root()` derives gallery-vs-auth from `AuthState::SignedIn`.
 - **One engine, split handle (`crates/ente-sync`).** `Engine` owns the worker; the
   cloneable `EngineHandle` exposes `send`, `drain_events` and `worker_generation`. The
   shell owns the engine and links its handle into the gallery once, so auth and media
@@ -217,16 +221,17 @@ Landed in `apps/desktop`; interactive login effects and answers are slice B.
   `EngineState::Off` and never open a profile.
 - **Resume.** The engine's startup `AuthChanged(SignedIn { resumed: true })` maps to the
   feature's untagged `EngineAuthChanged`; `SessionStorage` follows (PR #27). A resume error
-  fails closed into `Failed(Transient)`, and a dead worker into `BootFailed`.
+  only logs and lands on a clean login (official `web/packages/base/session-storage.ts:84-88`
+  shows no failure UI either), and a dead worker into `BootFailed`.
 - **Interactive login is slice B.** Until it lands, every `AuthEffect::Send*` is answered
   immediately as the terminal, non-retryable `AuthErrorKind::Unsupported`, so a
   fresh-login submit leaves `Busy`/resend `Sending` visibly instead of waiting for a
   producer that does not exist. No auth command is sent in this slice; `RestartEngine` is
   the only app-bound request. Slice B adds the zeroizing command outbox, attempt-tagged
   `Command::Auth`/`AuthResult` mapping, the resend timer and the real login e2e.
-- **Screens.** `BootFailed` keeps the existing terminal engine-error presentation; the
-  **Try again** restart action arrives with slice B. Recovery/2FA/passkey placeholders keep
-  a **Go back** action.
+- **Screens.** `BootFailed` renders `Ente couldn't start` with the fixed error copy, never
+  the later-PR placeholder; the **Try again** restart action arrives with slice B.
+  Recovery/2FA/passkey placeholders keep a **Go back** action.
 
 ## 3. UI state machine (normative)
 
@@ -452,8 +457,9 @@ submitting a 6-digit code and retrying a retryable code error preserve live `Res
 `Focus(...)` targets the destination form's primary field (`EmailCode`/`SecondFactor` →
 `Code`, `Password` → `Password`, `Recovery` → `RecoveryKey`, `Email` → `Email`); arrivals
 on `SignedIn` and the auto-entered `PasskeyWaiting` screen carry no `Focus`.
-An `EngineError` whose kind is `EngineFatal` moves every state except `BootFailed` to
-`BootFailed` whatever its attempt (first row below); all other rows spell out the
+An `EngineError` whose kind is boot-fatal (`EngineFatal`, or `AlreadyRunning` when another
+instance owns the profile) moves every state except `BootFailed` to `BootFailed` whatever its
+attempt (first row below); all other rows spell out the
 non-fatal behavior.
 `PasskeyDeepLinkArrived` deliberately carries no attempt: it is an OS browser handoff,
 not an answer to a machine command, and the engine verifies the passkey challenge
@@ -470,7 +476,7 @@ Retirement runs before secret clearing, new commands or browser navigation (exec
 | `Booting` | `EngineAuthChanged { attempt: None, state: SignedIn { user_id, resumed: true } }` | `SignedIn(SignedInSession { user_id, resumed: true, storage: None })` | `Redraw` |
 | `Booting` | `EngineAuthChanged { attempt: None, state: SignedOut }` | `Email(empty)` | `Redraw`, `Focus(Email)` |
 | `Booting` | `EngineAuthChanged { attempt: None, state: SignOutFailed }` | `SignOutFailed` | `Redraw` |
-| any state except `BootFailed` | `EngineError { error: EngineFatal }` (any `attempt`) | `BootFailed { error }` | `DisarmResendCooldown`, `ClearSecrets`, `Redraw` |
+| any state except `BootFailed` | `EngineError { error }` where `error.is_boot_fatal()` (`EngineFatal` or `AlreadyRunning`, any `attempt`) | `BootFailed { error }` | `DisarmResendCooldown`, `ClearSecrets`, `Redraw` |
 | `Booting` | `EngineError { attempt: None, error }` (any other kind) | `Failed { error, return_to: Email(empty) }` | `Redraw` |
 | `Email(f)` | `EditEmail(t)` | `Email(EmailField { text: t, validity: Unchecked })` | `Redraw` |
 | `Email(f)` | `SubmitEmail` (`f.text` valid) | `Busy { attempt: a, return_to: Email(valid) }` | `SendLoginStart { attempt: a, email }`, `ClearSecrets`, `Redraw` |
@@ -805,8 +811,9 @@ low-end hardware; pixel equality with official card (eyeball `--snap` PNGs again
 state × event pair written out, unhandled ones explicit no-ops), attempt ids on every async
 answer and timer, and the redacting + zeroizing `Secret` buffer type — plus three deliberate
 additions over the merged design, all recorded normatively above:
-`BootFailed` + `AuthErrorKind::EngineFatal` + `AuthEffect::RestartEngine` (a dead engine
-worker goes terminal from any state — boot or post-boot — never `Retry`; §3, §3.1, §3.4),
+`BootFailed` + boot-fatal `AuthErrorKind::{EngineFatal, AlreadyRunning}` +
+`AuthEffect::RestartEngine` (a dead engine worker or a second instance goes terminal from any
+state — boot or post-boot — never `Retry`; §3, §3.1, §3.4),
 `DisarmResendCooldown` on the
 `Busy + EngineTwoFactorRecoveryReady` path (the old row omitted it; §3.2 already required it),
 and `Disarm` whenever an answer drops an armed cooldown even onto another email-code screen.

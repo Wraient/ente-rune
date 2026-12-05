@@ -7,6 +7,7 @@ use super::*;
 use crate::startup::app_with_engine_wake;
 use ente_core::b64;
 use ente_feature_auth::{AuthErrorKind, AuthState};
+use ente_sync::{Engine, Event as EngineEvent, Operation};
 use rune::{Env, Runtime};
 
 fn config(dir: &std::path::Path, endpoint: &str) -> Config {
@@ -56,7 +57,7 @@ impl keyring::credential::CredentialApi for BrokenCredential {
     }
 }
 
-fn once_mock_keyring() {
+pub(crate) fn once_mock_keyring() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         keyring::set_default_credential_builder(Box::new(NoKeyring));
@@ -106,21 +107,28 @@ fn signal_runtime(config: Config) -> (Runtime<State>, std::sync::mpsc::Receiver<
 }
 
 /// Wait on the engine's own waker notification: each signal means an event was queued or the
-/// boot worker answered, so one frame drains it. `recv_timeout` is a watchdog for a stalled
-/// worker, never the synchronization itself.
+/// boot worker answered, so one frame drains it. The 60 s absolute deadline (never reset by a
+/// wake) is a watchdog for a stalled worker, never the synchronization itself.
 fn wait_for_signal(
     rt: &mut Runtime<State>,
     wake: &std::sync::mpsc::Receiver<()>,
     what: &str,
     ready: impl Fn(&State) -> bool,
 ) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         rt.frame(1.0 / 60.0);
         if ready(&rt.state) {
             return;
         }
-        wake.recv_timeout(std::time::Duration::from_secs(30))
-            .unwrap_or_else(|_| panic!("timed out waiting for {what}; auth={:?}", rt.state.auth.auth()));
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            panic!("timed out waiting for {what}; auth={:?}", rt.state.auth.auth());
+        }
+        // A continuous stream of wakes must not extend the absolute watchdog.
+        if wake.recv_timeout(remaining).is_err() {
+            panic!("timed out waiting for {what}; auth={:?}", rt.state.auth.auth());
+        }
     }
 }
 
@@ -147,6 +155,132 @@ fn the_engine_launches_only_after_a_drawn_frame() {
         "the poll after a presented frame must launch the engine"
     );
     wait_for_signal(&mut rt, &wake, "resume answer", |s| {
+        matches!(s.boot, BootState::Ready(_))
+    });
+    rt.state.shutdown_engine();
+}
+
+#[test]
+fn a_start_failure_shows_the_boot_failed_screen() {
+    once_mock_keyring();
+    let dir = tempfile::tempdir().unwrap();
+    // A file where the profile directory must be: `Engine::start` fails before any engine
+    // exists. The failure path must leave the boot splash, not hang in `Launching`.
+    std::fs::write(dir.path().join("data"), b"not a directory").unwrap();
+    let (mut rt, wake) = signal_runtime(config(dir.path(), "https://test.invalid"));
+    wait_for_signal(&mut rt, &wake, "boot failure", |s| {
+        matches!(s.auth.auth(), AuthState::BootFailed { .. })
+    });
+    match rt.state.auth.auth() {
+        AuthState::BootFailed { error } => assert_eq!(error.kind(), AuthErrorKind::EngineFatal),
+        other => panic!("expected the boot failure screen, got {other:?}"),
+    }
+    assert!(matches!(rt.state.boot, BootState::Unavailable));
+    assert!(
+        rt.find("auth-boot-failed").is_some(),
+        "BootFailed must render real error copy, not the later-PR placeholder"
+    );
+    rt.state.shutdown_engine();
+}
+
+#[test]
+fn a_second_instance_shows_its_own_boot_failure_copy() {
+    once_mock_keyring();
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), "https://test.invalid");
+    // Hold the profile lock the way a first app instance would.
+    let first = Engine::start(config.clone(), std::sync::Arc::new(|| {})).expect("first engine");
+    let (mut rt, wake) = signal_runtime(config);
+    wait_for_signal(&mut rt, &wake, "second-instance boot failure", |s| {
+        matches!(s.auth.auth(), AuthState::BootFailed { .. })
+    });
+    match rt.state.auth.auth() {
+        AuthState::BootFailed { error } => assert_eq!(error.kind(), AuthErrorKind::AlreadyRunning),
+        other => panic!("expected the second-instance boot failure, got {other:?}"),
+    }
+    assert!(rt.find("auth-boot-failed").is_some());
+    rt.state.shutdown_engine();
+    first.shutdown().expect("first engine stop");
+}
+
+#[test]
+fn a_worker_lost_after_boot_is_a_terminal_boot_failure() {
+    once_mock_keyring();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, wake) = signal_runtime(config(dir.path(), "https://test.invalid"));
+    wait_for_signal(&mut rt, &wake, "email screen", |s| {
+        matches!(s.auth.auth(), AuthState::Email(_))
+    });
+    assert!(matches!(rt.state.boot, BootState::Ready(_)));
+    rt.state.test_event = Some(EngineEvent::Error {
+        operation: Operation::Engine,
+        message: "worker exited".into(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        matches!(rt.state.boot, BootState::Failed(_)),
+        "the boot machine must keep the dead handle for a later restart"
+    );
+    match rt.state.auth.auth() {
+        AuthState::BootFailed { error } => assert_eq!(error.kind(), AuthErrorKind::EngineFatal),
+        other => panic!("expected the terminal boot failure, got {other:?}"),
+    }
+    assert!(rt.find("auth-boot-failed").is_some());
+    rt.state.shutdown_engine();
+}
+
+#[test]
+fn a_corrupt_session_resumes_to_a_clean_login() {
+    once_mock_keyring();
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), "https://test.invalid");
+    write_fixture_session(&config);
+    // A present-but-corrupt counter makes the real engine's resume fail loudly
+    // (`Operation::Resume`, then `AuthChanged(SignedOut)`). Official
+    // `web/packages/base/session-storage.ts:84-88` only warns in this case; the user gets
+    // the ordinary login, never a generic failure screen.
+    let stem = config.data_dir.join(format!("session-{}", hex(&config.endpoint)));
+    std::fs::write(stem.with_extension("generation"), b"{").unwrap();
+    let (mut rt, wake) = signal_runtime(config);
+    wait_for_signal(&mut rt, &wake, "clean login after resume error", |s| {
+        matches!(s.auth.auth(), AuthState::Email(_))
+    });
+    assert!(
+        matches!(rt.state.boot, BootState::Ready(_)),
+        "the SignedOut answer after a resume error must settle the boot machine"
+    );
+    assert!(rt.find("auth-email-screen").is_some());
+    let tree = format!("{:?}", rt.accessibility_json());
+    assert!(
+        !tree.contains("Something went wrong"),
+        "a resume error must not show the generic failure copy: {tree}"
+    );
+    rt.state.shutdown_engine();
+}
+
+#[test]
+fn a_hidden_window_starts_the_engine_without_a_presented_frame() {
+    once_mock_keyring();
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut rt = app_with_engine_wake(&Options::default(), config(dir.path(), "https://test.invalid"), tx)
+        .headless_runtime(
+            space::WINDOW,
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+    // Electron syncs while hidden (`desktop/src/main.ts:178-186` @82415edd); a hidden window
+    // never presents a frame, so boot must not wait for one.
+    rt.set_live_visible(false);
+    rt.frame(0.0);
+    assert!(
+        matches!(rt.state.boot, BootState::Launching),
+        "a hidden window must launch the engine from its first poll"
+    );
+    rt.set_live_visible(true);
+    wait_for_signal(&mut rt, &rx, "hidden-window resume answer", |s| {
         matches!(s.boot, BootState::Ready(_))
     });
     rt.state.shutdown_engine();

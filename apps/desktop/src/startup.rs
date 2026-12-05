@@ -61,8 +61,6 @@ fn build(
     });
     ente_ui::fonts::register();
     let now: crate::Now = Arc::new(wall_now);
-    let painted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let state_painted = painted.clone();
     configure_app(
         App::new(spec()).init(move || {
             let fixture = matches!(source, StartupSource::Fixture(_));
@@ -70,7 +68,7 @@ fn build(
                 StartupSource::Fixture(n) => (Gallery::fixture(n), MidnightState::Fixed),
                 StartupSource::Engine(calendar) => (Gallery::library(calendar), MidnightState::Unarmed),
             };
-            let mut state = State::new(gallery, report, midnight, now, engine_config, state_painted);
+            let mut state = State::new(gallery, report, midnight, now, engine_config);
             // A fixture library *is* the signed-in account for scenes and headless runs; the
             // auth screens set their own state and the production path starts `Booting`.
             if fixture {

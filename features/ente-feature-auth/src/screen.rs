@@ -56,6 +56,7 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
         AuthState::Password { email } => password_screen(v, ap, lens_mut, email, FormMode::Live),
         AuthState::Busy { return_to, .. } => busy_screen(v, ap, lens_mut, return_to),
         AuthState::Failed { error, return_to } => failed_screen(v, ap, lens_mut, error, return_to),
+        AuthState::BootFailed { error } => boot_failed_screen(ap, error),
         // reason: second-factor, passkey, recovery, help, sign-out and fatal states
         // render here only as placeholders until their PRs land.
         AuthState::Booting
@@ -66,8 +67,7 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
         | AuthState::SignedIn(_)
         | AuthState::SigningOutConfirm(_)
         | AuthState::SigningOutInProgress
-        | AuthState::SignOutFailed
-        | AuthState::BootFailed { .. } => placeholder(ap, v.auth()),
+        | AuthState::SignOutFailed => placeholder(ap, v.auth()),
     };
     // `Esc` triggers `Back` from anywhere on the card, even inside the email field
     // (`docs/design/auth.md` §4). The preview runs before text editing; repeats are
@@ -231,6 +231,16 @@ fn failed_screen<S: 'static>(
             placeholder(ap, v.auth())
         }
     }
+}
+
+/// Fatal engine failure: a real screen, never the "later PR" placeholder. Slice B adds the
+/// in-app restart action; this slice says to restart the app.
+fn boot_failed_screen(ap: &AuthPalette, error: &AuthError) -> El {
+    col().key("auth-boot-failed").gap(aspace::FORM_GAP).child(header(
+        ap,
+        "Ente couldn't start",
+        text(error.message()).font(atype::SUBTITLE).color(ap.text_muted),
+    ))
 }
 
 /// The page around the card (`AuthPageShell.tsx:204-262`): 40 px page padding below

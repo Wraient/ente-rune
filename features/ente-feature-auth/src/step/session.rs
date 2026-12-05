@@ -4,15 +4,12 @@
 //! `MiniDialog.tsx:184-210`), durable-tombstone-first logout
 //! (`services/logout.ts:23-160`, `desktop/src/main/services/logout.ts:10-39`).
 
-use crate::error::AuthErrorKind;
 use crate::machine::{AuthEffect, AuthEvent, AuthState, EmailField, EngineAuthState, Field, SignedInSession};
 
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub(super) fn signed_in(session: SignedInSession, event: &AuthEvent) -> (AuthState, Vec<AuthEffect>) {
     match event {
-        AuthEvent::EngineError { error, .. } if error.kind() == AuthErrorKind::EngineFatal => {
-            crate::step::engine_dead(error)
-        }
+        AuthEvent::EngineError { error, .. } if error.kind().is_boot_fatal() => crate::step::engine_dead(error),
         AuthEvent::RequestSignOut => (AuthState::SigningOutConfirm(session), vec![AuthEffect::Redraw]),
         AuthEvent::SessionStorage(storage) if session.storage.is_none() => (
             AuthState::SignedIn(SignedInSession {
@@ -64,9 +61,7 @@ pub(super) fn signed_in(session: SignedInSession, event: &AuthEvent) -> (AuthSta
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub(super) fn signing_out_confirm(session: SignedInSession, event: &AuthEvent) -> (AuthState, Vec<AuthEffect>) {
     match event {
-        AuthEvent::EngineError { error, .. } if error.kind() == AuthErrorKind::EngineFatal => {
-            crate::step::engine_dead(error)
-        }
+        AuthEvent::EngineError { error, .. } if error.kind().is_boot_fatal() => crate::step::engine_dead(error),
         AuthEvent::ConfirmSignOut => (
             AuthState::SigningOutInProgress,
             vec![AuthEffect::SendLogout, AuthEffect::Redraw],
@@ -120,9 +115,7 @@ pub(super) fn signing_out_confirm(session: SignedInSession, event: &AuthEvent) -
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub(super) fn signing_out_in_progress(event: &AuthEvent) -> (AuthState, Vec<AuthEffect>) {
     match event {
-        AuthEvent::EngineError { error, .. } if error.kind() == AuthErrorKind::EngineFatal => {
-            crate::step::engine_dead(error)
-        }
+        AuthEvent::EngineError { error, .. } if error.kind().is_boot_fatal() => crate::step::engine_dead(error),
         AuthEvent::EngineAuthChanged {
             attempt: None,
             state: EngineAuthState::SignedOut,
@@ -171,9 +164,7 @@ pub(super) fn signing_out_in_progress(event: &AuthEvent) -> (AuthState, Vec<Auth
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub(super) fn sign_out_failed(event: &AuthEvent) -> (AuthState, Vec<AuthEffect>) {
     match event {
-        AuthEvent::EngineError { error, .. } if error.kind() == AuthErrorKind::EngineFatal => {
-            crate::step::engine_dead(error)
-        }
+        AuthEvent::EngineError { error, .. } if error.kind().is_boot_fatal() => crate::step::engine_dead(error),
         AuthEvent::ConfirmSignOut | AuthEvent::Retry => (
             AuthState::SigningOutInProgress,
             vec![AuthEffect::SendLogout, AuthEffect::Redraw],
