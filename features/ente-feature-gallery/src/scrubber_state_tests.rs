@@ -236,6 +236,10 @@ fn inactive_year_press_seeks_nothing_and_key_seek_clears_hover() {
     );
     // Key seeks clear the hover through the runtime, so the pill follows the scroll.
     let mut rt = probe_harness();
+    // Focus first: `focus_event` clears any earlier hover sample, so the pointer must
+    // establish one afterwards or the assertion would pass without `seek_key` clearing it.
+    rt.update(|_, tx| tx.focus("scrubber-thumb", true));
+    rt.frame(1.0 / 60.0);
     let (x, y) = rt.find("scrubber").expect("scrubber mounted");
     rt.pointer_move(x, y);
     rt.frame(1.0 / 60.0);
@@ -244,8 +248,6 @@ fn inactive_year_press_seeks_nothing_and_key_seek_clears_hover() {
         rt.state.scroll.hover_for_test().is_some(),
         "hover armed through the runtime"
     );
-    rt.update(|_, tx| tx.focus("scrubber-thumb", true));
-    rt.frame(1.0 / 60.0);
     rt.key(KeyEvent {
         key: Key::Down,
         mods: Mods::default(),
@@ -703,6 +705,45 @@ fn focus_transfer_survives_new_focus_before_old_blur() {
         "a stale year blur must not clear slider focus"
     );
     assert_eq!(live.preview(), Some(0.0), "the slider keeps its scroll preview");
+}
+
+/// The same reversed order between two year buttons: the old year's blur must not clear
+/// the year that focused first.
+#[test]
+fn year_to_year_focus_transfer_survives_reversed_order() {
+    let live = ScrollLive::default();
+    live.focus_event(FocusEvent::Year {
+        inside: true,
+        visible: true,
+        year: 2026,
+        month: 5,
+        frac: 0.5,
+    });
+    live.focus_event(FocusEvent::Year {
+        inside: true,
+        visible: true,
+        year: 2026,
+        month: 6,
+        frac: 0.6,
+    });
+    // The old year's blur arrives last and is stale.
+    live.focus_event(FocusEvent::Year {
+        inside: false,
+        visible: false,
+        year: 2026,
+        month: 5,
+        frac: 0.5,
+    });
+    assert_eq!(
+        live.focus_for_test(),
+        crate::scrubber::StripFocus::Year {
+            visible: true,
+            year: 2026,
+            month: 6,
+            frac: 0.6,
+        },
+        "a stale year blur must not clear the new year's focus"
+    );
 }
 
 /// A focused year with no hover sample must not borrow the slider's scroll preview.

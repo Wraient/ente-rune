@@ -187,7 +187,22 @@ pub(crate) fn focus_step(state: &mut StripFocus, thumb: ThumbState, event: Focus
             month,
             frac,
         },
-        (Year { .. }, FocusEvent::Year { inside: false, .. }) => None,
+        (
+            Year {
+                year: own_year,
+                month: own_month,
+                ..
+            },
+            FocusEvent::Year {
+                inside: false,
+                year,
+                month,
+                ..
+            },
+        ) if (own_year, own_month) == (year, month) => None,
+        // A blur for a year that no longer owns focus is stale (Rune may focus the new
+        // year before blurring the old one).
+        (Year { .. }, FocusEvent::Year { inside: false, .. }) => *state,
     };
     *state = next;
     let (thumb_opacity, ticks_opacity) = opacities(thumb.look(next.visible()));

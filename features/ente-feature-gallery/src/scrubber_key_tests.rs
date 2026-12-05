@@ -288,13 +288,30 @@ fn page_keys_step_one_month() {
     });
     settle(&mut rt);
     let start = rt.state.model.visible.as_ref().unwrap().start;
+    // The next seek stop is the next date-header row; requiring exactly that row (not
+    // merely an older date) fails a handler that skips a month.
+    let next_row = {
+        let crate::machine::LayoutState::Measured(layout) = &rt.state.model.layout else {
+            panic!("measured");
+        };
+        assert!(
+            matches!(layout.rows[start], crate::layout::Row::Dates(_)),
+            "Down lands on a month header"
+        );
+        (start + 1..layout.rows.len())
+            .find(|&i| matches!(layout.rows[i], crate::layout::Row::Dates(_)))
+            .expect("another month header")
+    };
     rt.key(KeyEvent {
         key: Key::PageDown,
         mods: Mods::default(),
     });
     settle(&mut rt);
-    let older = rt.state.model.visible.as_ref().unwrap().start;
-    assert!(older > start, "PageDown steps one month older: {older} vs {start}");
+    assert_eq!(
+        rt.state.model.visible.as_ref().unwrap().start,
+        next_row,
+        "PageDown steps exactly one month"
+    );
     rt.key(KeyEvent {
         key: Key::PageUp,
         mods: Mods::default(),

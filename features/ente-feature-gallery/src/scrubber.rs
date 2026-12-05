@@ -106,6 +106,9 @@ pub struct ScrollLive {
     /// `virtual_rows` keys for every laid-out row, for row-key seeks.
     row_keys: Rc<RefCell<Vec<String>>>,
     track_rows: Rc<Cell<usize>>,
+    /// The row the current drag last issued, so a reversal before the presented range
+    /// catches up still moves (the visible range can lag a coalesced move).
+    drag_target: Rc<Cell<Option<usize>>>,
     /// The viewport's presented first-row range (`on_visible_rows`).
     visible: Rc<RefCell<Option<Range<usize>>>>,
     /// The layout version `visible` came from: a range from an older layout must never be
@@ -149,6 +152,7 @@ impl Default for ScrollLive {
             markers: Rc::new(RefCell::new(Vec::new())),
             row_keys: Rc::new(RefCell::new(Vec::new())),
             track_rows: Rc::new(Cell::new(0)),
+            drag_target: Rc::new(Cell::new(None)),
             visible: Rc::new(RefCell::new(None)),
             visible_version: Rc::new(Cell::new(u64::MAX)),
             tick_tops: Rc::new(RefCell::new(Vec::new())),
@@ -198,6 +202,9 @@ impl ScrollLive {
     }
 
     pub(crate) fn transition(&self, event: ThumbEvent) {
+        if matches!(event, ThumbEvent::Grab) {
+            self.drag_target.set(None);
+        }
         let mut state = self.thumb.get();
         let effects = thumb_step(&mut state, self.strip_focus.get().visible(), event);
         self.thumb.set(state);
@@ -519,13 +526,18 @@ impl ScrollLive {
         } else {
             row
         };
-        let current = self
-            .visible_start()
-            .unwrap_or(0)
-            .min(self.track_rows.get().saturating_sub(1));
-        if target == current {
+        let current = self.visible_start();
+        // The presented range can lag a coalesced move, so compare with the row this drag
+        // last issued once it has one; the first move still compares with what is on
+        // screen so a press on the current row preserves a partially scrolled offset.
+        let already_there = match self.drag_target.get() {
+            Some(last) => last == target,
+            None => current == Some(target),
+        };
+        if already_there {
             return;
         }
+        self.drag_target.set(Some(target));
         tx.scroll_key_to(keys[target.min(keys.len() - 1)].clone(), 0.0);
     }
 

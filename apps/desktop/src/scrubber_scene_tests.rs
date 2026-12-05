@@ -5,15 +5,19 @@ use rune::Env;
 #[test]
 fn scrubber_focus_scene_focuses_the_mounted_slider_without_hover() {
     for dark in [false, true] {
-        let mut rt = app(&Options {
-            rune: vec![
-                "--scene".into(),
-                "gallery-scrubber-focus".into(),
-                "--snap".into(),
-                "out.png".into(),
-            ],
-            ..Options::default()
-        })
+        // A manual decoder keeps the settle deterministic: the scene must never wait on
+        // background decode threads (no settled waits on real threads in tests).
+        let mut rt = configure_app(
+            App::new(spec()).init(|| {
+                State::new(
+                    Gallery::fixture(300).with_manual_decoder(),
+                    Report::Off,
+                    MidnightState::Fixed,
+                    Arc::new(|| jiff::Timestamp::UNIX_EPOCH),
+                )
+            }),
+            Duration::from_secs(30),
+        )
         .headless_runtime(space::WINDOW, Env::new(dark, 1.0));
         let (_, apply) = spec()
             .scenes
@@ -23,6 +27,9 @@ fn scrubber_focus_scene_focuses_the_mounted_slider_without_hover() {
         apply(&mut rt.state);
         for _ in 0..1000 {
             rt.frame(1.0 / 60.0);
+            if rt.state.gallery.drive_decodes() > 0 {
+                continue;
+            }
             if rt.state.gallery.settled() && !rt.animating && !rt.state.gallery.scroll.scene_settling() {
                 break;
             }
