@@ -10,7 +10,7 @@ use tempfile::tempdir;
 static EXEC_LOCK: Mutex<()> = Mutex::new(());
 
 fn lock_exec() -> MutexGuard<'static, ()> {
-    EXEC_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    EXEC_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[test]
@@ -256,12 +256,13 @@ fn real_vips_converts_tiff_and_heic_to_jpeg() {
     run_vips(&vips, &["black", base_str, "32", "32"]);
     run_vips(&vips, &["copy", base_str, tiff_str]);
     run_vips(&vips, &["copy", base_str, png_str]);
-    let heic = match {
+    let encoded = {
         let _guard = lock_exec();
         std::process::Command::new("heif-enc")
             .args(["-o", heic.to_str().expect("heic path"), png_str])
             .status()
-    } {
+    };
+    let heic = match encoded {
         Ok(status) if status.success() => Some(heic),
         _ if heic_required() => panic!("HEIC fixture generation failed; heif-enc with HEVC is required in CI"),
         _ => {
