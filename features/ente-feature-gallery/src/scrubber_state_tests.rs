@@ -337,6 +337,9 @@ fn back_to_top_hides_while_the_scrubber_is_active_and_returns_after_leave() {
             .any(|e| e.key.as_deref() == Some("scrubber-thumb") && e.focused),
         "the hidden Click must not blur the slider"
     );
+    // Blur first: keyboard focus-visible keeps the button hidden on its own.
+    rt.update(|_, tx| tx.blur());
+    rt.frame(1.0 / 60.0);
     // Leaving the strip restores it.
     rt.pointer_move(x - 200.0, y);
     rt.frame(1.0 / 60.0);
