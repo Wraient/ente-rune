@@ -6,7 +6,7 @@
 use super::support::*;
 use super::*;
 use crate::reconcile::downscale_to_limit;
-use crate::slots::SlotState;
+use crate::slots::{FailureDisposition, SlotState};
 
 #[test]
 fn downscale_to_limit_keeps_small_images_untouched() {
@@ -149,5 +149,51 @@ fn over_limit_decode_emits_resample_instead_of_ready() {
     };
     assert_eq!((width, height), (8192, 910));
     assert!(fx.iter().any(|e| matches!(e, ViewerEffect::PaintFull { .. })));
+    assert!(fx.iter().any(|e| matches!(e, ViewerEffect::Rebuild)));
+}
+
+#[test]
+fn malformed_over_limit_decode_fails_instead_of_resampling() {
+    // The resample guard must not bypass `step_slot`'s buffer shape check:
+    // a result whose pixels do not match its dims would panic the host
+    // downscale (which indexes the buffer directly). Malformed input falls
+    // through to the permanent-failure path, emitting no Resample.
+    let (mut state, fx) = open_of(vec![item_with_thumb(0, 192, 120)], 0);
+    let a0 = fetch_attempt(&fx, 0);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchReady {
+            file_id: 0,
+            attempt: a0,
+            source: ready_source(0),
+        },
+    );
+    let decode = decode_attempt(&fx, 0);
+    let malformed = DecodedImage {
+        rgba: ente_media::Rgba {
+            width: 9000,
+            height: 1000,
+            pixels: vec![0xAA; 4],
+        },
+        exif: None,
+    };
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::Decoded {
+            file_id: 0,
+            attempt: decode,
+            result: Ok(malformed),
+        },
+    );
+    assert!(
+        fx.iter().all(|e| !matches!(e, ViewerEffect::Resample { .. })),
+        "malformed pixels must never reach the host downscale: {fx:?}"
+    );
+    let SlotState::Failed { disposition, .. } = slot_state(&state, 0) else {
+        panic!("malformed decode must fail permanently");
+    };
+    assert_eq!(disposition, FailureDisposition::Permanent);
     assert!(fx.iter().any(|e| matches!(e, ViewerEffect::Rebuild)));
 }

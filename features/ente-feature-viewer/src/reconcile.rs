@@ -48,6 +48,7 @@ pub(crate) fn handle_slot_event(
             attempt,
             result: Ok(image),
         } if (image.rgba.width > limit || image.rgba.height > limit)
+            && well_formed(&image.rgba)
             && matches!(&open.slots[pos].state, SlotState::Decoding { attempt: live, .. } if live == &attempt) =>
         {
             fx.push(ViewerEffect::Resample {
@@ -135,6 +136,16 @@ pub(crate) fn handle_slot_event(
 /// covers the peak: every covered input row stays at or below the output row
 /// being written, and each output element is fully accumulated before its
 /// write, so no read ever follows its write.
+/// Shape check for the resample guard: the host downscale indexes
+/// `pixels` directly, so a result whose buffer does not match its dims must
+/// fall through to `step_slot`, which fails it permanently — never Resample.
+fn well_formed(rgba: &ente_media::Rgba) -> bool {
+    let expected = (rgba.width as usize)
+        .saturating_mul(rgba.height as usize)
+        .saturating_mul(4);
+    rgba.width != 0 && rgba.height != 0 && rgba.pixels.len() == expected
+}
+
 pub(crate) fn downscale_to_limit(mut image: ente_media::Rgba, limit: u32) -> ente_media::Rgba {
     let (w, h) = (image.width, image.height);
     if w <= limit && h <= limit || w == 0 || h == 0 {
