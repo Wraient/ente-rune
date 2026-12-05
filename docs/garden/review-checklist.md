@@ -315,10 +315,17 @@ line in the same PR that fixes it: the list only grows from real escapes.
     diagnosed states, not only Visible. Pin checkpoint generation guards and upload-stage error
     classification with mutations. *(#68 final verification)*
 
-83. **Refinement never downgrades a sharper preview.** Texture leases carry actual coverage; a reduced upload releases itself when an existing preview is sharper. Pin full-size recovery, capacity epochs at admission and wake, and stale index failure/retry identities. Public delivery must enforce broker ordering. *(#82 wiring prerequisites)*
+83. **Scrubber geometry survives phase changes.** Probe the rendered centres at End
+    before Down, during Move and after Up; test pill/thumbnail positions and focus,
+    not only mounted presence. Named focus scenes must exercise their own focus request.
+    Keep marker, pointer and focused previews in one coordinate space. Read the pill's
+    own text against fixture-derived row/month expectations; exercise inactive presses
+    while ticks fade, rather than checking only absent markers. *(#43)*
 
-84. **Epoch stamping answers the live phase.** Decode progress must not consume a capacity increase before upload replay. Only a matching diagnosis stamps failure capacity; stale replies release payloads and still replay capacity to wake recovery. *(#82 follow-up local review)*
+84. **Refinement never downgrades a sharper preview.** Texture leases carry actual coverage; a reduced upload releases itself when an existing preview is sharper. Pin full-size recovery, capacity epochs at admission and wake, and stale index failure/retry identities. Public delivery must enforce broker ordering. *(#82 wiring prerequisites)*
 
-85. **Recovery rejects late success from a failed index attempt.** Failed then Indexed must release the payload and stay Recoverable; retry requires a fresh attempt in the same source generation. Pin actual uploaded coverage independently of the requested plan. *(#82 independent verification)*
+85. **Epoch stamping answers the live phase.** Decode progress must not consume a capacity increase before upload replay. Only a matching capacity diagnosis stamps its evaluated epoch; stale replies release payloads and still replay capacity to wake recovery. *(#82 follow-up local review)*
 
-86. **Diagnosis and publication are different epochs.** Only capacity diagnoses consume their own recorded epoch; decoder/content failures preserve refusal history. A released Complete payload cannot certify a retained provisional view. Keep every state-machine summary in sync with added recovery variants. *(#87 round 1)*
+86. **Recovery rejects late success from a failed index attempt.** Failed then Indexed must release the payload and stay Recoverable; retry requires a fresh attempt in the same source generation. Pin actual uploaded coverage independently of the requested plan. *(#82 independent verification)*
+
+87. **Diagnosis and publication are different epochs.** Only capacity diagnoses consume their own recorded epoch; decoder/content failures preserve refusal history. A released Complete payload cannot certify a retained provisional view. Keep every state-machine summary in sync with added recovery variants. *(#87 round 1)*
