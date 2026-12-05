@@ -288,7 +288,7 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                                 }
                             }
                             ImageEffect::Release(Lease::Source(source)) => {
-                                output.push(HostEffect::ReleaseSource(source))
+                                output.push(HostEffect::ReleaseSource(source));
                             }
                             ImageEffect::Release(
                                 Lease::Media(MediaLease(id))
