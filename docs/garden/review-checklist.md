@@ -324,5 +324,6 @@ line in the same PR that fixes it: the list only grows from real escapes.
 
 84. **Benchmark observers are exercised by dispatch.** Assert actual trace arguments and labelled
     paths in fixture and paired modes, pin fixed window defaults, and test a positive frame delta.
-    Place counter observations at the intended CPU endpoints and reject directories as binaries.
+    Place counter observations at the intended CPU endpoints, reject late lifecycle probes and
+    directories as binaries, and prove failure fixtures reached the mocked operation.
     *(#79 bench cross-model review)*

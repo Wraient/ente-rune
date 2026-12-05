@@ -370,7 +370,7 @@ frame_count() {
 }
 
 measure_steady() {
-    local planned remaining warm_ns start_ns end_ns before after frames_before frames_after windows now_ns
+    local planned remaining warm_ns start_ns end_ns before after frames_before frames_after windows now_ns observed_ns
     planned=$(awk -v base="$BASELINE_NS" -v warmup="$WARMUP_S" 'BEGIN {printf "%.0f", base + warmup * 1000000000}') || return 1
     check_uint planned-deadline "$planned" || return 1
     warm_ns=$(monotonic_ns) || return 1
@@ -409,6 +409,9 @@ measure_steady() {
     python3 -I "$REPO/bench/process_guard.py" alive "$ROOT_PID" "$SDRUN_IDENTITY" || return 1
     windows=$(python3 -I "$REPO/bench/xprobe.py" 2>"$WORK/windows-steady-$label-$run.err") || return 1
     printf '%s\n' "$windows" | awk -v xid="$FIRST_XID" '$1 == xid {found=1} END {exit !found}' || { log "first window lost during steady-idle — rejecting"; return 1; }
+    observed_ns=$(monotonic_ns) || return 1
+    check_uint steady-observation-clock "$observed_ns" || return 1
+    awk -v observed="$observed_ns" -v end="$end_ns" -v deadline="$planned" 'BEGIN {exit !(observed >= end && observed <= deadline+1000000000)}' || { log "steady observation deadline missed — rejecting"; return 1; }
     CPU_STEADY_S=$(awk -v after="$after" -v before="$before" 'BEGIN {printf "%.6f", (after-before)/1000000}') || return 1
     STEADY_START_S=$(awk -v start="$start_ns" -v launch="$START_NS" 'BEGIN {printf "%.9f", (start-launch)/1000000000}') || return 1
 }
@@ -643,10 +646,12 @@ run_cases() {
     if [ -z "$FIXTURE_ONLY" ]; then
         LABELS=(electron-signed-out rune-signed-out)
         i=1
-        while [ "$i" -le "$RUNS" ]; do measure electron-signed-out "$i" "$APPIMAGE"; i=$((i + 1)); done
-        i=1
         while [ "$i" -le "$RUNS" ]; do
+            # Interleave pairs and reverse the first application on even repetitions.
+            # TSV row order records the actual execution order.
+            if [ $((i % 2)) -eq 1 ]; then measure electron-signed-out "$i" "$APPIMAGE"; fi
             measure rune-signed-out "$i" "$RQ_BIN" --native --trace "$WORK/frames-rune-signed-out-$i.jsonl"
+            if [ $((i % 2)) -eq 0 ]; then measure electron-signed-out "$i" "$APPIMAGE"; fi
             i=$((i + 1))
         done
     else

@@ -91,7 +91,8 @@ bench/compare.sh --runs 3 --idle 60 --warmup 60 --keep
 ```
 
 This runs labelled `electron-signed-out` (login card) and `rune-signed-out`
-cases. Inspect the next run's screenshots before claiming equivalent screens;
+cases. Each repetition runs both, reversing their order on even repetitions;
+raw TSV row order records execution order. Inspect the next run's screenshots before claiming equivalent screens;
 the historical UI has since changed. It does not authenticate or use real
 library data. No new paired Electron run was made for this harness change.
 
@@ -103,7 +104,8 @@ library data. No new paired Electron run was made for this harness change.
 
 Deadlines use CLOCK_MONOTONIC. Actual intervals are retained; a missed deadline
 or invalid counter rejects the entire row. The first XID and main process must
-survive both windows. Memory retains its historical post-map endpoint; it is
+survive both windows, and final lifecycle probes must complete within the
+steady deadline tolerance independently of the CPU endpoint. Memory retains its historical post-map endpoint; it is
 not relabelled as memory at the end of the steady interval. The raw TSV keeps
 the first 13 columns in their original order with truthful post-map field names,
 then appends the five steady/warmup fields shown in `bench/compare.sh`.

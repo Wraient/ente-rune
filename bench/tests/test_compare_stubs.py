@@ -206,6 +206,7 @@ monotonic_ns() {
     [ ! -f "$WORK/clock" ] || n=$(cat "$WORK/clock")
     echo $((n+1)) > "$WORK/clock"
     case "$n" in
+        8) if [ "$MODE" = steady-observation-late ]; then echo 227000000000; else echo 225100000000; fi;;
         4) echo 160500000000;;
         5) if [ "$MODE" = steady-clock-read-error ]; then echo 165000000000; return 1; elif [ "$MODE" = steady-clock-bad ]; then echo bad; elif [ "$MODE" = warmup-late ]; then echo 167000000000; else echo 165000000000; fi;;
         6) echo 165250000000;;
@@ -267,7 +268,7 @@ cat "$RUNS_TSV"
             return shell(script, str(BENCH.parent), directory, mode)
 
     def test_measure_end_validity_and_timing(self):
-        for mode in ('ok', 'main-died-at-20', 'late-map', 'late-elapsed', 'no-windows', 'replaced-window', 'resources-low', 'late-probes', 'late-baseline', 'near-deadline', 'distinct-observation', 'warmup-late', 'steady-short', 'steady-long', 'steady-counter-bad', 'steady-counter-decreases', 'steady-window-lost', 'steady-main-lost', 'frame-read-fails', 'frame-decreases', 'post-counter-decreases', 'steady-cpu-read-error', 'steady-clock-read-error', 'steady-clock-bad'):
+        for mode in ('ok', 'main-died-at-20', 'late-map', 'late-elapsed', 'no-windows', 'replaced-window', 'resources-low', 'late-probes', 'late-baseline', 'near-deadline', 'distinct-observation', 'warmup-late', 'steady-short', 'steady-long', 'steady-counter-bad', 'steady-counter-decreases', 'steady-window-lost', 'steady-main-lost', 'frame-read-fails', 'frame-decreases', 'post-counter-decreases', 'steady-cpu-read-error', 'steady-clock-read-error', 'steady-clock-bad', 'steady-observation-late'):
             result = self.measure(mode)
             self.assertEqual(result.returncode == 0, mode in ('ok', 'distinct-observation'), (mode, result.stdout, result.stderr))
             if mode in ('ok', 'distinct-observation'):
@@ -322,15 +323,17 @@ cat "$RUNS_TSV"
         setup = function('prepare_apps') + '\nprepare_apps\n'
         dispatch = function('run_cases') + '\nrun_cases\n'
         for fixture, labels in [('0', ['rune-fixture-0']), ('', ['electron-signed-out', 'rune-signed-out'])]:
-            script = ('FIXTURE_ONLY="$1"; RUNS=1; WORK=/samples; RQ_BIN=/rune; APPIMAGE=/electron\n'
+            script = ('FIXTURE_ONLY="$1"; RUNS=2; WORK=/samples; RQ_BIN=/rune; APPIMAGE=/electron\n'
                       'prepare_electron() { echo prepare-electron; }; prepare_rune() { echo prepare-rune; }\n'
-                      'measure() { echo "$1"; shift 2; printf "arg=%s\\n" "$@"; }\n' + setup + dispatch +
+                      'measure() { echo "$1:$2"; shift 2; printf "arg=%s\\n" "$@"; }\n' + setup + dispatch +
                       'printf "label=%s\\n" "${LABELS[@]}"\n')
             result = shell(script, fixture)
             self.assertEqual(result.returncode, 0, result.stderr)
             expected = ['prepare-rune'] if fixture else ['prepare-electron', 'prepare-rune']
-            for label in labels:
-                expected.append(label)
+            order = [(label, run) for run in (1, 2)
+                     for label in (labels if run == 1 else list(reversed(labels)))]
+            for label, run in order:
+                expected.append(f'{label}:{run}')
                 if label.startswith('electron-'):
                     expected.append('arg=/electron')
                 else:
@@ -338,7 +341,7 @@ cat "$RUNS_TSV"
                     if fixture:
                         expected.extend(['arg=--fixture', 'arg=0'])
                     expected.extend(['arg=--native', 'arg=--trace',
-                                     f'arg=/samples/frames-{label}-1.jsonl'])
+                                     f'arg=/samples/frames-{label}-{run}.jsonl'])
             expected.extend('label=' + label for label in labels)
             self.assertEqual(result.stdout.splitlines(), expected)
 
@@ -412,10 +415,11 @@ cp() { if [ "$MODE" = bad-copy ]; then printf bad > "$2"; else command cp "$@"; 
 WORK="$1/work"; CACHE_DIR="$1/cache"; mkdir "$WORK" "$CACHE_DIR"
 APPIMAGE="$CACHE_DIR/app"; APP_SIZE=2; APP_SHA512_B64="$2"; MODE="$3"; APP_URL=fixture
 KEEP=0; DL=
-cleanup_processes() { :; }; log() { :; }
+cleanup_processes() { :; }; log() { :; }; need() { :; }
 trap on_exit EXIT
 trap 'exit 143' TERM
 curl() {
+    touch "$WORK/../curl-entered"
     printf partial > "$3"
     if [ "$MODE" = interrupt ]; then kill -TERM $$; else return 1; fi
 }
@@ -423,6 +427,7 @@ curl() {
                 result = shell(script, directory, digest, mode)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(list(Path(directory, 'cache').iterdir()), [])
+                self.assertTrue(Path(directory, 'curl-entered').exists())
 
     def test_pidfd_prerequisite_and_bounded_stop(self):
         guard = load('process_guard')
