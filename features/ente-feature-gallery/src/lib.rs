@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod budget;
 pub mod calendar_clock;
 pub mod dates;
 pub mod fixture;
@@ -491,7 +492,9 @@ mod tests {
             }
         }
 
-        for (scale, expect_full) in [(0.75f32, false), (1.0f32, true)] {
+        // Listed edges are 160 px at 0.75x and 256 px at 1.25x under the 16 px
+        // budget step; only the latter's 300 x 256 px burst exceeds the pool.
+        for (scale, expect_full) in [(0.75f32, false), (1.25f32, true)] {
             let waker: Waker = Arc::new(|| {});
             let mut model = Model::new(Source::Engine, fixture::calendar(), Vec::new());
             let mut services = Services::new();
@@ -556,7 +559,7 @@ mod tests {
             if !expect_full {
                 assert!(
                     !saw_backpressure,
-                    "192px burst of 300 (~42 MiB) should fit in pool without backpressure"
+                    "160px burst of 300 (~29 MiB) should fit in pool without backpressure"
                 );
             } else {
                 assert!(
