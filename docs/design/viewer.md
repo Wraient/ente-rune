@@ -375,7 +375,7 @@ FallbackState retains backend history without duplicate extent/epoch fields; the
 `Ticket { generation, attempt }` binds a source's immutable session/file/content revision through
 a caller-minted unique generation; each intent/attempt receives a fresh attempt. The opaque
 lease tokens identify runner-owned resources rather than allocating storage in step. A
-`TextureLease` represents a whole mounted preview/tile bundle, so its release is a single explicit
+`TextureLease` carries the bundle's actual `Request` coverage alongside its opaque ID (no pixels). The runner must report actual output density, including provisional uploads. It represents a whole mounted preview/tile bundle, so its release is a single explicit
 effect; it never contains a CPU pixel clone. `Request` contains intent only. Applicable remaining
 backends are a bounded `BackendChoices` enum; the policy is a bounded per-format list: Native → Converter for other formats,
 Native → Converter → Heif for HEIC/HEIF. SourceLease records the detected format; BackendChoices
@@ -403,7 +403,7 @@ retained view and a capacity cause. Do not enter Visible until the requested den
 complete. The executable Complete path now mounts the new TextureLease, releases the old view
 then emits Rebuild. It also verifies that plan extent equals requested output extent. Provisional
 (or smaller-plan Complete) currently retains the new texture in Recoverable(RefinementPending),
-releases the replaced texture and emits Rebuild. A newer CapacityAvailable epoch now re-plans
+releases the replaced texture and emits Rebuild. If the retained bundle strictly covers a reduced incoming bundle, release only the incoming texture and keep the sharper preview mounted; equal-density or improved results may replace it. Different source regions are different coverage, not a density downgrade. A newer CapacityAvailable epoch now re-plans
 the full request on the selected backend, retaining the preview until replacement completes.
 Actual allocation/renderer integration remains an ignored runner acceptance test. It never releases the new live upload as a stale payload. In the target runner an idle user still receives refinement; no repeated pointer/Demand event
 is required. Each successful refinement covers new requested samples, or waits for a genuinely
@@ -452,7 +452,7 @@ A ResourceLimited/Failed answer ends its operation's lease first (or the broker 
 until its actual release); it cannot overlap fallback allocations with the retired operation.
 
 **Ordered broker delivery is mandatory.** All refusals, grants, decode and upload completions
-must go through `deliver(state, answer, current_capacity_epoch)`, not bare step, in the parent
+must go through `deliver(state, answer, current_capacity_epoch)` in the parent; raw image `step` is crate-private, with a compile-fail API test. Standalone capacity notifications use `notify_capacity(state, epoch)`. Admission and non-upload diagnoses record the current snapshot before recovery, avoiding a redundant retry at Unseen; older refusals cannot roll back a recorded epoch. This is enforced at the public API boundary in the parent
 adapter. The single broker publisher snapshots its current epoch when publishing, serializes
 answer then capacity snapshot as one indivisible batch, and never coalesces away that snapshot.
 A capacity notification may have arrived while an image was Reserving/Decoding and been ignored;
@@ -572,3 +572,14 @@ Auth submit intent (#59), art (#60), slow-success reconciliation (#61), code cor
 sub-fit presets (#66), scrubber layout (#67) and password correction (#71) are independent branches
 from main. The ledger links each issue. This roadmap does not claim those implementation slices
 or full end-to-end decoder parity are already complete.
+
+### Checkpoint build recovery
+
+`IndexEvent::Failed { ticket, cause }` from the matching Building attempt enters
+`IndexState::Recoverable { ticket, cause }` and emits `ShowRecovery(cause)` exactly once.
+The parent retains pending tile demands and exposes recovery rather than spinning or claiming
+full-resolution detail is available. An explicit `Retry { ticket }` must use the same source
+generation and a strictly newer attempt; it returns to Building and emits BuildIndex. A stale
+failure cannot stop that retry, and a stale successful index is released. On success, the parent
+replays its pending demands against Ready. Retire from recovery drops that intent without I/O.
+No automatic retry timer is armed; repeated FitPresented/old Retry events are silent.

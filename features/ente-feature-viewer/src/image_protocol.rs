@@ -6,7 +6,7 @@
 
 #[path = "image_protocol/transition.rs"]
 mod transition;
-pub use transition::step;
+pub(crate) use transition::step;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ticket {
@@ -87,7 +87,7 @@ pub struct MediaLease(u64);
 pub struct DecodedLease(u64);
 /// A bundle of mounted textures; the runner owns retirement, never a pixel clone.
 #[derive(Debug, PartialEq, Eq)]
-pub struct TextureLease(u64);
+pub struct TextureLease(u64, Request);
 #[derive(Debug, PartialEq, Eq)]
 pub enum RetainedView {
     Empty,
@@ -133,6 +133,12 @@ pub enum CapacityEpoch {
     Observed(u64),
 }
 impl CapacityEpoch {
+    fn observe(&mut self, epoch: u64) {
+        *self = Self::Observed(match *self {
+            Self::Unseen => epoch,
+            Self::Observed(old) => old.max(epoch),
+        });
+    }
     fn accepts(self, epoch: u64) -> bool {
         match self {
             Self::Unseen => true,
@@ -285,10 +291,48 @@ pub mod index;
 /// Required broker delivery boundary: serialize each answer with its current capacity snapshot.
 /// Publish this entire batch before processing another answer; never coalesce away its snapshot.
 /// Upload completion snapshots replay capacity changes that arrived while decode was active.
+/// The raw transition is inaccessible to external callers:
+/// ```compile_fail
+/// use ente_feature_viewer::image_protocol::{step, ImageEvent, ImageState};
+/// fn bypass(state: &mut ImageState) { step(state, ImageEvent::CapacityAvailable(1)); }
+/// ```
 pub fn deliver(state: &mut ImageState, answer: ImageEvent, capacity_epoch: u64) -> Vec<ImageEffect> {
+    // Stamp admission/current work before a diagnosis can enter recovery.
+    // Keep the previous epoch for refusals/uploads so a newer snapshot can wake them.
+    let admission = !matches!(
+        answer,
+        ImageEvent::ResourceLimited { .. } | ImageEvent::Uploaded { .. } | ImageEvent::CapacityAvailable(..)
+    );
+    if admission {
+        observe_capacity(state, capacity_epoch);
+    }
     let mut effects = step(state, answer);
-    effects.extend(step(state, ImageEvent::CapacityAvailable(capacity_epoch)));
+    if admission {
+        observe_capacity(state, capacity_epoch);
+    }
+    effects.extend(notify_capacity(state, capacity_epoch));
     effects
+}
+
+/// Publish a broker capacity change through the same serialized parent lane as `deliver`.
+pub fn notify_capacity(state: &mut ImageState, epoch: u64) -> Vec<ImageEffect> {
+    step(state, ImageEvent::CapacityAvailable(epoch))
+}
+fn observe_capacity(state: &mut ImageState, epoch: u64) {
+    match state {
+        ImageState::Reserving { work, .. }
+        | ImageState::Decoding { work, .. }
+        | ImageState::Uploading { work, .. }
+        | ImageState::Superseding { work, .. }
+        | ImageState::Yielding { work, .. }
+        | ImageState::Recoverable { work, .. }
+        | ImageState::Exhausted { work } => work.capacity.observe(epoch),
+        ImageState::Dormant { .. }
+        | ImageState::Visible { .. }
+        | ImageState::Unsupported { .. }
+        | ImageState::Undecodable { .. }
+        | ImageState::Retired => {}
+    }
 }
 
 #[cfg(test)]

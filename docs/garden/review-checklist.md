@@ -314,3 +314,5 @@ line in the same PR that fixes it: the list only grows from real escapes.
 82. **Device loss invalidates every retained owner.** Test all working, retiring, recoverable and
     diagnosed states, not only Visible. Pin checkpoint generation guards and upload-stage error
     classification with mutations. *(#68 final verification)*
+
+83. **Refinement never downgrades a sharper preview.** Texture leases carry actual coverage; a reduced upload releases itself when an existing preview is sharper. Pin full-size recovery, capacity epochs at admission and wake, and stale index failure/retry identities. Public delivery must enforce broker ordering. *(#82 wiring prerequisites)*

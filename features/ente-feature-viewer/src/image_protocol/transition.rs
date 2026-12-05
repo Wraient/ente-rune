@@ -105,7 +105,7 @@ fn unsupported(mut work: Work, format: MediaFormat) -> (ImageState, Vec<ImageEff
     }
 }
 fn limited(mut work: Work, epoch: u64) -> (ImageState, Vec<ImageEffect>) {
-    work.capacity = CapacityEpoch::Observed(epoch);
+    work.capacity.observe(epoch);
     let Extent { width, height } = work.plan.extent;
     if width <= 1 && height <= 1 {
         let cause = RecoveryCause::Capacity;
@@ -156,7 +156,7 @@ fn retire(state: ImageState) -> Vec<ImageEffect> {
 /// Pure protocol transitions. Unhandled pairs are deliberate skeleton no-ops; ignored
 /// acceptance tests name work requiring the future planner/broker/renderer.
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
-pub fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
+pub(crate) fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
     use ImageEvent as E;
     use ImageState as S;
     let current = std::mem::replace(state, S::Retired);
@@ -293,23 +293,39 @@ pub fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
             E::Decoded { decoded, .. },
         ) => (s, vec![ImageEffect::Release(Lease::Decoded(decoded))]),
         (S::Uploading { ticket: live, work }, E::Uploaded { ticket, result }) if live == ticket => {
-            let mut effects = match work.retained {
-                RetainedView::Empty => vec![],
-                RetainedView::Mounted(old) => vec![ImageEffect::Release(Lease::Texture(old))],
+            let complete = matches!(result, UploadState::Complete(..));
+            let incoming = match result {
+                UploadState::Complete(view) | UploadState::Provisional(view) => view,
             };
-            effects.push(ImageEffect::Rebuild);
-            let next = match result {
-                UploadState::Complete(view) if work.plan.extent == work.request.extent() => S::Visible {
-                    source: work.source,
-                    request: work.request,
-                    fallback: work.fallback,
-                    view,
-                },
-                UploadState::Complete(view) | UploadState::Provisional(view) => S::Recoverable {
-                    work: Work {
-                        retained: RetainedView::Mounted(view),
-                        ..work
-                    },
+            // Coverage belongs to the uploaded bundle, not the requested decode plan.
+            // Do not publish a reduced result over a sharper retained preview.
+            let (retained, effects) = match work.retained {
+                RetainedView::Mounted(old) if old.1.covers(incoming.1) && !incoming.1.covers(old.1) => (
+                    RetainedView::Mounted(old),
+                    vec![ImageEffect::Release(Lease::Texture(incoming))],
+                ),
+                old => {
+                    let mut effects = match old {
+                        RetainedView::Empty => vec![],
+                        RetainedView::Mounted(old) => vec![ImageEffect::Release(Lease::Texture(old))],
+                    };
+                    effects.push(ImageEffect::Rebuild);
+                    (RetainedView::Mounted(incoming), effects)
+                }
+            };
+            let next = match retained {
+                RetainedView::Mounted(view)
+                    if complete && work.plan.extent == work.request.extent() && view.1.covers(work.request) =>
+                {
+                    S::Visible {
+                        source: work.source,
+                        request: work.request,
+                        fallback: work.fallback,
+                        view,
+                    }
+                }
+                retained => S::Recoverable {
+                    work: Work { retained, ..work },
                     cause: RecoveryCause::RefinementPending,
                 },
             };
@@ -376,7 +392,7 @@ pub fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
             },
             E::CapacityAvailable(epoch),
         ) if work.capacity.accepts(epoch) => {
-            work.capacity = CapacityEpoch::Observed(epoch);
+            work.capacity.observe(epoch);
             reserve(replan(work))
         }
         (S::Reserving { ticket, work } | S::Decoding { ticket, work } | S::Uploading { ticket, work }, E::Yield) => (

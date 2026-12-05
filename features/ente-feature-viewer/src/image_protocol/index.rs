@@ -1,5 +1,5 @@
 //! Unwired source-scoped row-checkpoint protocol. The runner owns encrypted index bytes.
-use super::{Request, Ticket};
+use super::{RecoveryCause, Request, Ticket};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct IndexLease(pub u64);
@@ -7,12 +7,15 @@ pub struct IndexLease(pub u64);
 pub enum IndexState {
     Empty { ticket: Ticket },
     Building { ticket: Ticket },
+    Recoverable { ticket: Ticket, cause: RecoveryCause },
     Ready { ticket: Ticket, index: IndexLease },
     Retired,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum IndexEvent {
     FitPresented,
+    Failed { ticket: Ticket, cause: RecoveryCause },
+    Retry { ticket: Ticket },
     Indexed { ticket: Ticket, index: IndexLease },
     TileDemand { ticket: Ticket, request: Request },
     Retire,
@@ -20,6 +23,7 @@ pub enum IndexEvent {
 #[derive(Debug, PartialEq, Eq)]
 pub enum IndexEffect {
     BuildIndex(Ticket),
+    ShowRecovery(RecoveryCause),
     DecodeFromCheckpoint {
         ticket: Ticket,
         request: Request,
@@ -37,12 +41,21 @@ pub fn step(state: &mut IndexState, event: IndexEvent) -> Vec<IndexEffect> {
     let current = std::mem::replace(state, S::Retired);
     let (next, effects) = match (current, event) {
         (S::Empty { ticket }, E::FitPresented) => (S::Building { ticket }, vec![IndexEffect::BuildIndex(ticket)]),
+        (S::Building { ticket: live }, E::Failed { ticket, cause }) if live == ticket => {
+            (S::Recoverable { ticket, cause }, vec![IndexEffect::ShowRecovery(cause)])
+        }
+        (S::Recoverable { ticket: old, .. }, E::Retry { ticket })
+            if old.generation == ticket.generation && ticket.attempt > old.attempt =>
+        {
+            (S::Building { ticket }, vec![IndexEffect::BuildIndex(ticket)])
+        }
         (S::Building { ticket: live }, E::Indexed { ticket, index }) if live == ticket => {
             (S::Ready { ticket, index }, vec![])
         }
-        (s @ (S::Empty { .. } | S::Building { .. } | S::Ready { .. } | S::Retired), E::Indexed { index, .. }) => {
-            (s, vec![IndexEffect::Release(index)])
-        }
+        (
+            s @ (S::Empty { .. } | S::Building { .. } | S::Ready { .. } | S::Recoverable { .. } | S::Retired),
+            E::Indexed { index, .. },
+        ) => (s, vec![IndexEffect::Release(index)]),
         (
             S::Ready { ticket: live, index },
             E::TileDemand {
@@ -59,10 +72,10 @@ pub fn step(state: &mut IndexState, event: IndexEvent) -> Vec<IndexEffect> {
         }
         (S::Ready { index, .. }, E::Retire) => (S::Retired, vec![IndexEffect::Release(index)]),
         (S::Building { ticket }, E::Retire) => (S::Retired, vec![IndexEffect::Cancel(ticket)]),
-        (S::Empty { .. } | S::Retired, E::Retire) => (S::Retired, vec![]),
+        (S::Empty { .. } | S::Recoverable { .. } | S::Retired, E::Retire) => (S::Retired, vec![]),
         (
-            s @ (S::Empty { .. } | S::Building { .. } | S::Ready { .. } | S::Retired),
-            E::FitPresented | E::TileDemand { .. },
+            s @ (S::Empty { .. } | S::Building { .. } | S::Ready { .. } | S::Recoverable { .. } | S::Retired),
+            E::FitPresented | E::TileDemand { .. } | E::Failed { .. } | E::Retry { .. },
         ) => (s, vec![]),
     };
     *state = next;
