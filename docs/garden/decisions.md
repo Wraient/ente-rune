@@ -45,7 +45,7 @@ zeroizing memory and stale files are swept on startup. Sequential original authe
 finish before random decode. This is encoded-byte storage, not coefficient paging. Storage
 failure is recoverable, never a content diagnosis; crypto-inclusive latency remains unmeasured.
 
-## Login wiring slice B1 (S3, part of #28)
+## Boot/resume wiring (S3 slice A, part of #28)
 
 - **A presented frame, not a poll, launches the engine.** A Sol review caught that
   `Tx::request_poll` can run a same-frame follow-up poll before Rune paints anything.
@@ -54,66 +54,89 @@ failure is recoverable, never a content diagnosis; crypto-inclusive latency rema
   The runtime test drives Rune's real headless runtime and asserts the first poll leaves
   `Starting`; launching on the first poll fails it. `on_frame_presented` is desktop-only,
   so the presented-frame read is the boundary every runtime has at the pinned rev.
-- **Boot owns only the engine lifetime.** `BootState` is `Starting/Launching/Resuming/
-  Ready/Failed/Unavailable/Fixture`; `SignedOut`/`SignedIn` stay in the auth machine, and
+- **Boot owns only engine lifetime.** `SignedOut`/`SignedIn` stay in the auth machine;
   the root tree is derived from `AuthState::SignedIn`. A second signed-in flag in the
-  shell would be the duplicate-state bug the design forbids (`docs/design/auth.md` §2.2).
-- **One engine, split handle.** `Engine` keeps the worker; `EngineHandle` is the
-  cloneable command/event side. The shell owns the engine so boot can precede the
-  gallery; the gallery no longer creates a profile in `setup`, so scene/headless runs
-  and `--fixture` never touch one. `apps/desktop` keeps its private test target.
+  shell would be the duplicate-state bug the design forbids.
+- **One engine, split handle.** `Engine` keeps the worker/profile lock;
+  `EngineHandle` is the cloneable command/event side. The shell owns the engine so boot
+  can precede the gallery; the gallery no longer creates a profile in `setup`, so
+  scene/headless/`--fixture` runs never touch one.
+- **Interactive login is slice B.** Slice A sends no auth commands. Every `Send*` effect
+  is answered immediately as the terminal, non-retryable `Unsupported`, so a fresh-login
+  submit never stays `Busy`/`Sending`; a test pins this. Slice B adds the zeroizing
+  outbox, real `Command::Auth`/`AuthResult` mapping, typed errors, the resend timer and
+  the end-to-end login. The B findings are kept on `wip/pr54-slice-b`.
+- **Fixture-mode submissions terminate the same way.** A scene/headless app has no
+  engine; the immediate `Unsupported` answer is the same terminal path the app uses until
+  B, and the affected screen tests assert `Failed` instead of a forever-`Busy`.
+- **Tagged logout and tombstone-side reporting remain #28.** Slice A has no sign-out UI
+  and does not change legacy logout.
+
+
+## Login wiring slice B1 (S3, part of #28)
+
+- **Interactive login is wired end to end.** `features/ente-feature-auth/src/effects.rs`
+  moves each consumed secret out of its zeroizing buffer into the engine `AuthCommand` at
+  queue time; the app drains `request.rs` on each poll and sends a tagged `Command::Auth`
+  with the worker generation and an absolute 45 s deadline. `link.rs` maps tagged
+  `AuthResult`/`AuthChanged`/`SessionStorage`/`Error` answers back onto the machine,
+  rebuilding a `Challenge`'s email/purpose from the waiting form. The 3 s resend cooldown
+  is one one-shot shell wake correlated by its arming attempt.
 - **A refused request is a terminal answer.** A full command queue or a stale/busy
-  admission settles the attempt as `EngineError` (`Transient`/`SessionExpired`), never
-  by leaving `Busy` or resend `Sending` pending. A tagged `Unsupported` from the engine
-  is terminal and non-retryable: the screen offers `Back`/`Start over`, not a retry that
-  can never succeed in this slice (`docs/design/auth.md` §3.4). Most passkey/recovery/sign-out
-  effects have no reachable control in B1 and are explicit no-ops; the password screen's
-  **Forgot password** is reachable, so `RecoverAccount` is queued as
-  `AuthRequest::Unsupported { attempt }` and the shell settles it with the terminal
-  `Unsupported` error (never a stuck `Busy`). Slice B2 queues the real commands with the
-  logout wiring.
-- **Fixture-mode submits also settle.** Scene/headless apps have no engine, so a submit
-  in that mode receives one terminal `Transient` refusal. The affected screen tests now
-  assert `Failed` instead of the old forever-`Busy`; the alternative (leave the effect
-  queued with no producer) is exactly #44's stuck-Busy bug.
-- **Secrets move at queue time.** The view owns the buffers; `run_effects` moves a
-  password out of the secure `TextEdit` or a code out of `Secret` into the zeroizing
-  `AuthCommand`, then `ClearSecrets` wipes the empty buffer. The app shell only sends a
-  command already carrying its secret; no secret enters `AuthEvent`, `AuthState`,
+  admission settles the attempt as `EngineError` (`Transient`/`SessionExpired`), never by
+  leaving `Busy` or resend `Sending` pending. Typed backend failures keep their class;
+  `TotpRateLimited` is restart-only, and dead-worker/panic failures stay `Other` →
+  retryable `Transient`.
+- **Session-save failures are `SaveFailed`.** `Fence::commit` reports a failed save after
+  valid credentials as `AuthFailureKind::SaveFailed`, which the feature maps to its
+  non-retryable `SaveFailed` copy. Users are not invited to retry a password the server
+  already accepted; the tagged outcome settles the attempt only.
+- **Fixture-mode submits also settle.** Scene/headless apps have no engine, so a submit in
+  that mode receives one terminal `Transient` refusal; the affected screen tests assert
+  `Failed` instead of a forever-`Busy`.
+- **Secrets move at queue time.** The view owns the buffers; `run_effects` moves a password
+  out of the secure `TextEdit` or a code out of `Secret` into the zeroizing `AuthCommand`,
+  then `ClearSecrets` wipes the empty buffer. No secret enters `AuthEvent`, `AuthState`,
   `AuthEffect` or Debug output.
 - **Passkey targets stay in `PasskeyUrl` end to end.** A CodeRabbit major on the wiring
   review showed that converting the engine's `PasskeyUrl` to `String` put a live challenge
   URL into `SecondFactorMethods`/`SecondFactorOptions`/`AuthEffect::OpenBrowser`, whose
-  derived Debug printed it and whose `String` did not zeroize. The feature now carries
+  derived Debug printed it and whose `String` did not zeroize. The feature carries
   `ente_sync::auth::PasskeyUrl` in those types, and that wrapper implements a redacting
-  Debug over its zeroizing buffer. Tests pin that neither the options nor the browser
-  effect prints the challenge.
-- **Idle keeps the calendar's next midnight wake.** The wiring tests assert no per-frame
-  work and no auth/resend timer after sign-in; a single ~24 h calendar wake is the
-  existing day-label contract, not idle churn (`docs/design/auth.md` §2.2).
-- **The auth outbox is transition-bounded, not backlog-bounded.** A CodeRabbit minor
-  asked for an entry/byte cap on `LoginView::requests`. It is a one-transition outbox:
-  `step` emits at most one `Send*` per event, the primary chain adds at most `Retry` +
-  one submit, and the shell drains it in a loop on every poll and after every answer.
-  A hard cap would have to drop a command whose attempt is owed a terminal answer, which
-  is the stuck-Busy bug this slice fixes. `queue_request` carries a debug assertion and
-  `a_primary_chain_never_emits_more_than_one_submit` pins the transition bound; no cap
-  added.
+  Debug over its zeroizing buffer.
+- **Backend error text never leaves the backend.** `AuthOutcome::Failed` carries only the
+  fixed `AuthFailureKind`; `auth_backend::Failure` keeps no raw `to_string()` (reqwest
+  errors include the request URL/email, serde errors echo input). Logs use the kind only.
+- **Forgot password is reachable but unsupported.** The password screen emits
+  `RecoverAccount`; `effects.rs` queues `AuthRequest::Unsupported { attempt }`, and the
+  shell answers the attempt with the terminal `Unsupported` error. The `Busy` transition
+  keeps the originating form, so the user lands back on the password screen (email kept,
+  password cleared) with the fixed message, not an empty email screen. Recovery itself is
+  a tracked ledger gap, not claimed.
 - **The wiring mock's sync 404 is not a parity claim.** End-to-end tests serve only the
   accounts routes; the first sync fails visibly. Sync itself is covered by its own
   fixtures, and the orchestrator's real-account smoke run is the live check.
 - **A boot fence failure is slice B2.** Startup resume maps a pending `Logout` fence that
-  still cannot clean up to `AuthChanged(SignOutFailed)`. Slice A left it on the later-PR
-  placeholder because `SendLogout` was ignored; with logout unwired B1 keeps that
-  placeholder. B2 (after B1 merges) renders the dedicated failure screen, wires
-  `SendLogout` so **Try again** retries the legacy untagged `Command::Logout`, and adds
-  the non-cancelable progress screen plus the boot-fence e2e. Deferred for the hard
-  1,000-line PR budget, not for design reasons.
+  still cannot clean up to `AuthChanged(SignOutFailed)`. This slice keeps the later-PR
+  placeholder because logout is unwired; B2 (after B1 merges) renders the dedicated
+  failure screen, wires `SendLogout` so **Try again** retries the legacy untagged
+  `Command::Logout`, and adds the non-cancelable progress screen plus the boot-fence e2e.
+  Deferred for the hard 1,000-line PR budget, not for design reasons.
 - **Tagged logout and tombstone-side reporting remain #28.** Slice B1 sends no logout
-  command at all: `SendLogout` is an explicit no-op until B2 wires the legacy untagged
-  `Command::Logout`; `SigningOutInProgress` then stays settled by
-  `AuthChanged(SignedOut|SignOutFailed)`. The shell sign-out trigger and confirmation
-  dialog remain issue #11. Do not re-raise the #28 comment as a slice-B finding.
+  command: `SendLogout` is an explicit no-op until B2 wires the legacy untagged
+  `Command::Logout`. The shell sign-out trigger and confirmation dialog remain issue #11.
+
+## Slice B is split by capability for the hard size gate (2026-12-05)
+
+The full interactive-login+logout checkpoint measures 1,364 counted non-test lines against
+the 1,000 budget (`BASE=d9bb3a9 scripts/guardrails.sh`). It splits cleanly on the user
+capability: B1 (this PR) wires email → code → password → signed in, the resend timer, typed
+failures, the effect outbox and the `BootFailed` restart. B2 (follow-up, branch
+`wip/slice-b-full` locally) adds logout: `SendLogout`/`Command::Logout`, the boot fence's
+real `SignOutFailed` screen and retry, the non-cancelable progress screen, passkey/recovery
+command queueing and their scenes/parity rows. B2 is not stacked on B1; it starts from the
+B1 merge base after this PR lands. No `size-exception` label is used.
+
 ## Loop v2: bounded review rounds, hard PR size gate, WIP limit (2026-12-05)
 
 Owner-approved review-loop changes:
@@ -254,17 +277,6 @@ Logout waits for the entered save and then fences/clears it. Shutdown retires th
 consumer and joins the worker; it can discard the old reply, with restart
 reconciliation as documented below (#32). Process death has no live consumer to
 answer. None of these exits adds a second answer or bypasses the machine.
-
-## Slice B is split by capability for the hard size gate (2026-12-05)
-
-The full interactive-login+logout checkpoint measures 1,364 counted non-test lines against the
-1,000 budget (`BASE=d9bb3a9 scripts/guardrails.sh`). It splits cleanly on the user capability:
-B1 (this PR) wires email → code → password → signed in, the resend timer, typed engine failures,
-the effect outbox and the `BootFailed` restart, and measures 970 counted lines. B2 (follow-up,
-branch `wip/slice-b-full` locally) adds logout: `SendLogout`/`Command::Logout`, the boot fence's
-real `SignOutFailed` screen and retry, the non-cancelable progress screen, passkey/recovery
-command queueing and their scenes/parity rows. B2 is not stacked on B1; it starts from the B1
-merge base after this PR lands. No `size-exception` label is used.
 
 ## The publish point is the only replica-owner writer (#47)
 

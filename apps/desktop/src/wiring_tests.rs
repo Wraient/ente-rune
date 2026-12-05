@@ -357,10 +357,15 @@ fn resend_runs_through_the_engine_and_arms_the_shell_timer() {
             >= 2,
         "the resend must reach the engine"
     );
-    // The one-shot cooldown fires on the shell's clock and re-enables the link.
-    for _ in 0..4 {
-        rt.frame(1.0);
-    }
+    // Only the cooldown's own requested wake advances the runtime; no extra frames and no
+    // wall-clock sleeps. The deadline must be the 3 s shell timer, not an unrelated wake.
+    let armed_at = rt.clock;
+    let due = rt.wake_deadline().expect("the armed cooldown must request a wake");
+    assert!(
+        due > armed_at && due - armed_at <= 3.1,
+        "the cooldown requested {due} from {armed_at}, not its 3 s deadline"
+    );
+    rt.frame(due - armed_at);
     assert!(
         matches!(
             rt.state.auth.auth(),
@@ -373,6 +378,7 @@ fn resend_runs_through_the_engine_and_arms_the_shell_timer() {
         rt.state.auth.auth()
     );
     assert!(matches!(rt.state.resend, ResendTimer::Idle));
+    assert!(!rt.frame(1.0 / 60.0), "idle after the cooldown must request no frame");
     rt.state.shutdown_engine();
     drop(rt);
     api.finish().unwrap();

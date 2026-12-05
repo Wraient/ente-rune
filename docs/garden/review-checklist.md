@@ -329,3 +329,7 @@ line in the same PR that fixes it: the list only grows from real escapes.
 86. **Recovery rejects late success from a failed index attempt.** Failed then Indexed must release the payload and stay Recoverable; retry requires a fresh attempt in the same source generation. Pin actual uploaded coverage independently of the requested plan. *(#82 independent verification)*
 
 87. **Diagnosis and publication are different epochs.** Only capacity diagnoses consume their own recorded epoch; decoder/content failures preserve refusal history. A released Complete payload cannot certify a retained provisional view. Keep every state-machine summary in sync with added recovery variants. *(#87 round 1)*
+
+88. **Docs diff is owned by this PR.** `git diff origin/main -- docs/` shows only edits this PR
+    owns; no section of `decisions.md` or `ledger.md` is deleted or reverted by a stale copy.
+    *(#88 stale decisions overwrite)*

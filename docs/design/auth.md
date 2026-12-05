@@ -237,7 +237,7 @@ recovery, passkey UI and tagged logout remain later slices.
   as the attempt's terminal retryable error.
 - **Answers (`features/ente-feature-auth/src/link.rs`).** `AuthResult { ticket, outcome }`
   maps to the feature's attempt-carrying events; a `Challenge` rebuilds its email/purpose
-  from the waiting form. Typed `Failed { kind, message }` outcomes keep the upstream
+  from the waiting form. Typed `Failed { kind }` outcomes keep the upstream
   error classification (the message is logged only); `Unsupported` is the terminal,
   non-retryable `AuthErrorKind::Unsupported`; `Refused` settles the attempt (`Superseded`
   is restart-only `SessionExpired`). Untagged `AuthChanged`/`SessionStorage` map to the

@@ -141,6 +141,16 @@ fn forgot_password_returns_to_the_password_form_not_an_empty_email() {
         shown.iter().any(|t| t.contains("isn't available")),
         "the unsupported message must be visible: {shown:?}"
     );
+    // The restored form is usable: pressing Sign in returns to Password (Retry) rather
+    // than silently doing nothing or restarting at email.
+    let (x, y) = rt.find("auth-primary").expect("password Sign in button");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    assert!(matches!(
+        rt.state.auth.auth(),
+        ente_feature_auth::AuthState::Password { .. }
+    ));
 }
 
 /// Rendered texts of every element, for asserting hints appear and clear.

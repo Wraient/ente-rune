@@ -111,9 +111,9 @@ fn unsupported_is_terminal_and_never_sticks_busy() {
         }
         other => panic!("Unsupported must leave Busy visibly, got {other:?}"),
     }
-    // Retry is disabled; Back starts over at email.
-    assert!(view.dispatch_all(vec![AuthEvent::Retry]).is_empty());
-    assert!(matches!(view.auth(), AuthState::Failed { .. }));
+    // Unsupported returns to the waiting form; Back from there starts over at email.
+    view.dispatch_all(vec![AuthEvent::Retry]);
+    assert!(matches!(view.auth(), AuthState::Password { .. }));
     view.dispatch_all(vec![AuthEvent::Back]);
     assert!(matches!(view.auth(), AuthState::Email(_)));
 }

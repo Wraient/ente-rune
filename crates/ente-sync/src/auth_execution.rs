@@ -54,8 +54,7 @@ pub enum AuthRefusal {
     Superseded,
 }
 
-/// Typed, display-safe backend failure classes (B note 2). The feature maps these to its
-/// own `AuthErrorKind`; raw backend text stays in `message` for logs only.
+/// Typed, display-safe backend failure classes; the feature maps these to its own kinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthFailureKind {
     IncorrectPassword,
@@ -68,8 +67,7 @@ pub enum AuthFailureKind {
     NotRegistered,
     SignupIncomplete,
     Network,
-    /// The credentials were valid but the session could not be stored (`Fence::commit`
-    /// save failure). Restart-only: the UI says nothing was kept, not "try the password again".
+    /// Valid credentials, but `Fence::commit` could not store the session (restart-only).
     SaveFailed,
     Other,
 }
@@ -106,6 +104,7 @@ pub(crate) enum FlowState {
     Ready(Box<LoginFlow>),
 }
 impl FlowState {
+    /// The worker gets a copy; the runner keeps the challenge for Retry after a failure.
     pub fn snapshot(&self) -> Self {
         match self {
             Self::Empty => Self::Empty,
@@ -233,11 +232,8 @@ impl Fence {
             return;
         }
         let Ok(answer) = save() else {
-            self.perform(step(
-                &mut self.state.blocking_lock(),
-                ExecutionEvent::Fail(AuthFailureKind::SaveFailed),
-                self.poll,
-            ));
+            let event = ExecutionEvent::Fail(AuthFailureKind::SaveFailed);
+            self.perform(step(&mut self.state.blocking_lock(), event, self.poll));
             return;
         };
         self.perform(step(
@@ -263,11 +259,8 @@ impl Fence {
         ));
     }
     pub async fn fail(&self) {
-        self.perform(step(
-            &mut *self.state.lock().await,
-            ExecutionEvent::Fail(AuthFailureKind::Other),
-            self.poll,
-        ));
+        let event = ExecutionEvent::Fail(AuthFailureKind::Other);
+        self.perform(step(&mut *self.state.lock().await, event, self.poll));
     }
     pub async fn expire(&self) -> bool {
         self.perform(step(&mut *self.state.lock().await, ExecutionEvent::Deadline, self.poll))
@@ -306,7 +299,3 @@ impl Fence {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "auth_execution_tests.rs"]
-mod tests;

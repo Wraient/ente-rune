@@ -1,7 +1,5 @@
-//! Engine adapter owned by the feature: tagged answers, challenge/factor reconstruction,
-//! typed error classification and the one-shot resend machine. The app shell only calls
-//! these functions and executes their returned events/effects. Secrets never pass through
-//! here: they stay inside the zeroizing `AuthCommand` payload until the engine consumes it.
+//! Engine adapter: tagged answers, challenge reconstruction, typed failure classification
+//! and the one-shot resend machine. Secrets stay inside the zeroizing `AuthCommand`.
 
 use crate::{
     Attempt, AuthError, AuthErrorKind, AuthEvent, AuthRequest, EngineAuthState, LoginView, SecondFactorMethods,
@@ -98,8 +96,7 @@ fn answer(view: &LoginView, attempt: Attempt, outcome: &AuthOutcome) -> Vec<Auth
         AuthOutcome::ResendSent => vec![AuthEvent::EngineResendSent { attempt }],
         AuthOutcome::PasskeyPending => vec![AuthEvent::EnginePasskeyPending { attempt }],
         AuthOutcome::PasskeyPollExpired => vec![AuthEvent::PasskeyPollExpired { attempt }],
-        // Typed backend classes are preserved end to end; only the fixed kind is logged
-        // (backend errors can echo URLs, serde input or response values).
+        // Only the fixed kind is logged; raw backend text can echo URLs or serde input.
         AuthOutcome::Failed { kind } => {
             log::warn!("auth request failed ({kind:?})");
             error(classify(*kind))

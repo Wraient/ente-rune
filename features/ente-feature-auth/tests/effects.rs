@@ -4,8 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+use ente_feature_auth::LoginView;
 use ente_feature_auth::machine::{AuthEvent, AuthState, FlowPurpose};
-use ente_feature_auth::{EngineAuthState, LoginView};
 
 #[test]
 fn take_password_moves_the_buffer_and_wipes_the_editor() {
@@ -34,19 +34,22 @@ fn take_code_moves_the_zeroizing_buffer() {
 }
 
 #[test]
-fn auth_events_carry_only_shape_not_secrets() {
-    let events = vec![
-        AuthEvent::SubmitPassword { non_empty: true },
-        AuthEvent::SubmitCode { is_six_digits: true },
-        AuthEvent::EditEmail("fixture@example.com".into()),
-        AuthEvent::EngineAuthChanged {
-            attempt: None,
-            state: EngineAuthState::SignedOut,
-        },
-    ];
-    let debug = format!("{events:?}");
-    assert!(!debug.contains("sentinel"));
-    assert!(!debug.contains("123456"));
+fn a_real_password_submit_never_debugs_the_sentinel() {
+    // Drive the machine's submit event, not a synthetic event list: the password stays in
+    // the view's secure buffer and must not appear in the resulting events or effects.
+    let mut view = LoginView::new(AuthState::Password {
+        email: "fixture@example.com".into(),
+    });
+    view.set_password("sentinel-hunter2");
+    let events = vec![AuthEvent::SubmitPassword { non_empty: true }];
+    let effects = view.dispatch_all(events.clone());
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, ente_feature_auth::machine::AuthEffect::SendPassword { .. }))
+    );
+    let debug = format!("{events:?} {effects:?}");
+    assert!(!debug.contains("sentinel-hunter2"), "{debug}");
 }
 
 #[test]

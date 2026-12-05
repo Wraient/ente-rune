@@ -151,14 +151,9 @@ impl LoginView {
         std::mem::take(&mut self.requests)
     }
 
-    /// Queue one shell effect. Called by `screen::run_effects` only; the view owns the
-    /// secret buffers, so a send must be queued while the buffer is still populated.
-    ///
-    /// This is a one-transition outbox, not a backlog: `step` emits at most one `Send*` per
-    /// event, the primary chain adds at most `Retry` + one submit, and the shell drains it in
-    /// a loop on every poll and after every answer. A hard cap would have to drop a command
-    /// whose attempt is owed a terminal answer, so the transition contract is the bound;
-    /// the assertion makes a future transition that breaks it loud in tests.
+    /// Queue one shell effect while its secret buffer is still populated. This is a
+    /// one-transition outbox, not a backlog: `step` emits at most one `Send*` per event and
+    /// the shell drains it every poll; the assertion makes a broken transition loud.
     pub fn queue_request(&mut self, request: AuthRequest) {
         debug_assert!(self.requests.len() < 4, "auth outbox exceeded its per-transition bound");
         self.requests.push(request);
@@ -194,14 +189,8 @@ impl LoginView {
             AuthState::Password { email } => return Some((email.as_str(), FlowPurpose::Login)),
             AuthState::SecondFactor(opts) => return Some((opts.email.as_str(), opts.purpose)),
             AuthState::PasskeyWaiting { prior, .. } => return Some((prior.email.as_str(), prior.purpose)),
-            AuthState::Recovery { email, kind, .. } => {
-                let purpose = match kind {
-                    crate::machine::RecoveryKind::Account => FlowPurpose::AccountRecovery,
-                    crate::machine::RecoveryKind::TwoFactor(_) => FlowPurpose::Login,
-                };
-                return Some((email.as_str(), purpose));
-            }
             AuthState::EmailCode { .. }
+            | AuthState::Recovery { .. }
             | AuthState::RecoveryHelp { .. }
             | AuthState::Booting
             | AuthState::SignedIn(_)

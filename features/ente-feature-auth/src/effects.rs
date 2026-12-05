@@ -1,10 +1,7 @@
 //! Shell effects returned by the auth machine (`docs/design/auth.md` §3, §5).
 //!
-//! An interactive-login `Send*` moves its secret out of the view buffer into a zeroizing
-//! `AuthCommand` here, before the following `ClearSecrets` wipes the now-empty buffer.
-//! Engine requests are queued for the app shell, which owns the engine; `Focus` moves focus.
-//! Passkey, recovery and sign-out sends have no producer while their screens are
-//! placeholders, so they are explicit no-ops; the closed `match` lists every variant.
+//! An interactive-login `Send*` moves its secret into a zeroizing `AuthCommand` here,
+//! before `ClearSecrets` wipes the buffer; engine requests are queued for the app shell.
 
 use ente_sync::AuthCommand;
 use rune::Tx;
@@ -13,7 +10,6 @@ use crate::machine::{AuthEffect, AuthEvent, Field};
 use crate::request::{AUTH_REQUEST_DEADLINE_SECS, AuthRequest};
 use crate::screen::{EMAIL_KEY, PASSWORD_KEY, code_key};
 use crate::view::LoginView;
-
 /// Dispatch `events` through the view and run the returned effects in order. Public for the
 /// app's engine-answer pump; input callbacks use the same path through `screen::run`.
 pub fn dispatch_and_run(view: &mut LoginView, events: Vec<AuthEvent>, tx: &mut Tx) {
@@ -42,9 +38,7 @@ pub(crate) fn run_effects(view: &mut LoginView, pending: Vec<AuthEffect>, tx: &m
                 // reason: no recovery field exists until the recovery slice.
                 Field::RecoveryKey => {}
             },
-            AuthEffect::SendLoginStart { attempt, email } => {
-                queue(view, attempt, AuthCommand::LoginStart { email });
-            }
+            AuthEffect::SendLoginStart { attempt, email } => queue(view, attempt, AuthCommand::LoginStart { email }),
             AuthEffect::SendPassword { attempt } => {
                 let password = view.take_password();
                 queue(view, attempt, AuthCommand::Password(password));
@@ -53,28 +47,23 @@ pub(crate) fn run_effects(view: &mut LoginView, pending: Vec<AuthEffect>, tx: &m
                 let code = view.take_code();
                 queue(view, attempt, AuthCommand::Code(code));
             }
-            AuthEffect::SendResend { attempt } => {
-                queue(view, attempt, AuthCommand::Resend);
-            }
+            AuthEffect::SendResend { attempt } => queue(view, attempt, AuthCommand::Resend),
             AuthEffect::ArmResendCooldown { timer, secs } => {
-                view.queue_request(AuthRequest::ArmResendCooldown { timer, secs });
+                view.queue_request(AuthRequest::ArmResendCooldown { timer, secs })
             }
             AuthEffect::DisarmResendCooldown => view.queue_request(AuthRequest::DisarmResendCooldown),
             AuthEffect::RestartEngine => view.queue_request(AuthRequest::RestartEngine),
-            // Passkey polling, deep links and recovery have no engine producer in this
-            // slice. Their attempts still settle terminally as `Unsupported`, so a control
-            // that reaches them (Forgot password) leaves Busy instead of hanging.
-            AuthEffect::SendPollPasskey { attempt, .. }
-            | AuthEffect::SendPasskeyDeepLink { attempt }
-            | AuthEffect::SendStartAccountRecovery { attempt }
-            | AuthEffect::SendStartTwoFactorRecovery { attempt, .. }
-            | AuthEffect::SendRecovery { attempt, .. } => {
-                view.queue_request(AuthRequest::Unsupported { attempt });
+            // The reachable Forgot password action settles its attempt terminally.
+            AuthEffect::SendStartAccountRecovery { attempt } => {
+                view.queue_request(AuthRequest::Unsupported { attempt })
             }
-            // reason: retirement moves no form state; sign-out, the dead-worker restart and
-            // browser handoff have no reachable control in this slice. `Redraw` needs no
-            // effect; Rune redraws on the state change.
-            AuthEffect::RetirePasskeyPoll { .. }
+            // reason: passkey/recovery/second-factor and sign-out effects have no reachable
+            // control; retirement moves no form state; `Redraw` needs no effect.
+            AuthEffect::SendPollPasskey { .. }
+            | AuthEffect::SendPasskeyDeepLink { .. }
+            | AuthEffect::SendStartTwoFactorRecovery { .. }
+            | AuthEffect::SendRecovery { .. }
+            | AuthEffect::RetirePasskeyPoll { .. }
             | AuthEffect::SendLogout
             | AuthEffect::OpenBrowser { .. }
             | AuthEffect::Redraw
