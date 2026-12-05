@@ -209,7 +209,7 @@ monotonic_ns() {
         4) echo 160500000000;;
         5) if [ "$MODE" = warmup-late ]; then echo 167000000000; else echo 165000000000; fi;;
         6) echo 165250000000;;
-        7) if [ "$MODE" = steady-short ]; then echo 224000000000; elif [ "$MODE" = steady-long ]; then echo 227000000000; else echo 225000000000; fi;;
+        7) if [ "$MODE" = steady-short ]; then echo 224000000000; elif [ "$MODE" = steady-long ] || [ "$MODE" = warmup-late ]; then echo 227000000000; else echo 225000000000; fi;;
         3) if [ "$MODE" = late-probes ]; then echo 164000000000; elif [ "$MODE" = late-baseline ]; then echo 160300000000; elif [ "$MODE" = distinct-observation ]; then echo 160500000000; else echo 160000000000; fi;;
         0) [ -f "$WORK/probe-ready-$label-$run" ] || return 1; echo 100000000000;;
         1) if [ "$MODE" = late-baseline ]; then echo 160100000000; elif [ "$MODE" = near-deadline ]; then echo 159500000000; else echo 105000000000; fi;;
@@ -306,10 +306,8 @@ cat "$RUNS_TSV"
 
     def test_fixture_mode_does_not_prepare_or_launch_electron(self):
         source = (BENCH / 'compare.sh').read_text()
-        setup = source.split('if [ -z "$FIXTURE_ONLY" ]; then prepare_electron; fi', 1)[1]
-        self.assertTrue(setup.startswith('\nprepare_rune\n'))
-        setup = 'if [ -z "$FIXTURE_ONLY" ]; then prepare_electron; fi\nprepare_rune\n'
-        dispatch = 'LABELS=()\n' + source.split('LABELS=()\n', 1)[1].split('log "=== summary', 1)[0]
+        setup = function('prepare_apps') + '\nprepare_apps\n'
+        dispatch = function('run_cases') + '\nrun_cases\n'
         for fixture, labels in [('0', ['rune-fixture-0']), ('', ['electron-signed-out', 'rune-signed-out'])]:
             script = ('FIXTURE_ONLY="$1"; RUNS=1; WORK=/samples; RQ_BIN=/rune; APPIMAGE=/electron\n'
                       'prepare_electron() { echo prepare-electron; }; prepare_rune() { echo prepare-rune; }\n'

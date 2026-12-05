@@ -281,8 +281,11 @@ prepare_rune() {
         log "fixture-only or disk < 10 GiB: skipping fat-LTO size build"
     fi
 }
-if [ -z "$FIXTURE_ONLY" ]; then prepare_electron; fi
-prepare_rune
+prepare_apps() {
+    if [ -z "$FIXTURE_ONLY" ]; then prepare_electron; fi
+    prepare_rune
+}
+prepare_apps
 
 # --- helpers -----------------------------------------------------------------
 free_display() {
@@ -627,24 +630,27 @@ summary() {
 
 # One attempt per sample: any failure aborts that app's row with a clear
 # message and a non-zero exit. No retries, no partial tables.
-LABELS=()
-if [ -z "$FIXTURE_ONLY" ]; then
-    LABELS=(electron-signed-out rune-signed-out)
-    i=1
-    while [ "$i" -le "$RUNS" ]; do measure electron-signed-out "$i" "$APPIMAGE"; i=$((i + 1)); done
-    i=1
-    while [ "$i" -le "$RUNS" ]; do
-        measure rune-signed-out "$i" "$RQ_BIN" --native --trace "$WORK/frames-rune-signed-out-$i.jsonl"
-        i=$((i + 1))
-    done
-else
-    LABELS=("rune-fixture-$FIXTURE_ONLY")
-    i=1
-    while [ "$i" -le "$RUNS" ]; do
-        measure "${LABELS[0]}" "$i" "$RQ_BIN" --fixture "$FIXTURE_ONLY" --native --trace "$WORK/frames-${LABELS[0]}-$i.jsonl"
-        i=$((i + 1))
-    done
-fi
+run_cases() {
+    LABELS=()
+    if [ -z "$FIXTURE_ONLY" ]; then
+        LABELS=(electron-signed-out rune-signed-out)
+        i=1
+        while [ "$i" -le "$RUNS" ]; do measure electron-signed-out "$i" "$APPIMAGE"; i=$((i + 1)); done
+        i=1
+        while [ "$i" -le "$RUNS" ]; do
+            measure rune-signed-out "$i" "$RQ_BIN" --native --trace "$WORK/frames-rune-signed-out-$i.jsonl"
+            i=$((i + 1))
+        done
+    else
+        LABELS=("rune-fixture-$FIXTURE_ONLY")
+        i=1
+        while [ "$i" -le "$RUNS" ]; do
+            measure "${LABELS[0]}" "$i" "$RQ_BIN" --fixture "$FIXTURE_ONLY" --native --trace "$WORK/frames-${LABELS[0]}-$i.jsonl"
+            i=$((i + 1))
+        done
+    fi
+}
+run_cases
 
 log "=== summary (median, range) ==="
 for m in "${LABELS[@]}"; do
