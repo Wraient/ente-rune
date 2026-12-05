@@ -45,6 +45,34 @@ zeroizing memory and stale files are swept on startup. Sequential original authe
 finish before random decode. This is encoded-byte storage, not coefficient paging. Storage
 failure is recoverable, never a content diagnosis; crypto-inclusive latency remains unmeasured.
 
+## Boot/resume wiring (S3 slice A, part of #28)
+
+- **A presented frame, not a poll, launches the engine.** A Sol review caught that
+  `Tx::request_poll` can run a same-frame follow-up poll before Rune paints anything.
+  `BootState::Starting` now waits for `Tx::read_presented("auth-splash")` to report the
+  splash in the last presented frame; its callback then runs `FrameDrawn` directly.
+  The runtime test drives Rune's real headless runtime and asserts the first poll leaves
+  `Starting`; launching on the first poll fails it. `on_frame_presented` is desktop-only,
+  so the presented-frame read is the boundary every runtime has at the pinned rev.
+- **Boot owns only engine lifetime.** `SignedOut`/`SignedIn` stay in the auth machine;
+  the root tree is derived from `AuthState::SignedIn`. A second signed-in flag in the
+  shell would be the duplicate-state bug the design forbids.
+- **One engine, split handle.** `Engine` keeps the worker/profile lock;
+  `EngineHandle` is the cloneable command/event side. The shell owns the engine so boot
+  can precede the gallery; the gallery no longer creates a profile in `setup`, so
+  scene/headless/`--fixture` runs never touch one.
+- **Interactive login is slice B.** Slice A sends no auth commands. Every `Send*` effect
+  is answered immediately as the terminal, non-retryable `Unsupported`, so a fresh-login
+  submit never stays `Busy`/`Sending`; a test pins this. Slice B adds the zeroizing
+  outbox, real `Command::Auth`/`AuthResult` mapping, typed errors, the resend timer and
+  the end-to-end login. The B findings are kept on `wip/pr54-slice-b`.
+- **Fixture-mode submissions terminate the same way.** A scene/headless app has no
+  engine; the immediate `Unsupported` answer is the same terminal path the app uses until
+  B, and the affected screen tests assert `Failed` instead of a forever-`Busy`.
+- **Tagged logout and tombstone-side reporting remain #28.** Slice A has no sign-out UI
+  and does not change legacy logout.
+
+
 ## Loop v2: bounded review rounds, hard PR size gate, WIP limit (2026-12-05)
 
 Owner-approved review-loop changes:

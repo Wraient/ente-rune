@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 ente-sync.workspace = true
 ente-ui.workspace = true
+log.workspace = true
 rune.workspace = true
 zeroize.workspace = true
 

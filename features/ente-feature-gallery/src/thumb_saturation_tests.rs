@@ -61,7 +61,7 @@ impl Harness {
             fetches: HashMap::new(),
             total_fetches: 0,
         };
-        for event in harness.services.start(Source::Fixture, &waker) {
+        for event in harness.services.start(&waker) {
             harness.dispatch(event);
         }
         harness

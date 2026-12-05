@@ -50,7 +50,6 @@ fn escape_dispatches_back_exactly_once() {
     use ente_feature_auth::{AuthState, PasskeyPhase};
     let mut rt = headless_auth_rt();
     let prior = passkey_prior();
-    rt.state.root = Root::Auth;
     rt.state.auth = LoginView::new(AuthState::PasskeyWaiting {
         prior: prior.clone(),
         phase: PasskeyPhase::Waiting,
@@ -75,7 +74,6 @@ fn held_escape_repeat_is_ignored() {
     use ente_feature_auth::{AuthState, PasskeyPhase};
     let mut rt = headless_auth_rt();
     let prior = passkey_prior();
-    rt.state.root = Root::Auth;
     rt.state.auth = LoginView::new(AuthState::PasskeyWaiting {
         prior: prior.clone(),
         phase: PasskeyPhase::Waiting,
@@ -100,27 +98,20 @@ fn escape_on_main_root_ignores_auth() {
     // `Esc` while `Root::Main` is active must not touch the auth machine:
     // without the root gate it would dispatch `Back` into the parked
     // `LoginView`.
-    use ente_feature_auth::{AuthState, FlowPurpose, ResendPhase};
+    use ente_feature_auth::AuthState;
     let mut rt = headless_auth_rt();
-    rt.state.root = Root::Main;
-    rt.state.auth = LoginView::new(AuthState::EmailCode {
-        email: "user@example.com".into(),
-        purpose: FlowPurpose::Login,
-        resend: ResendPhase::Ready,
-        wrong: 0,
-    });
+    rt.state.auth = LoginView::new(AuthState::SignedIn(ente_feature_auth::SignedInSession {
+        user_id: 7,
+        resumed: true,
+        storage: None,
+    }));
+    let main = rt.state.auth.auth().clone();
     rt.frame(1.0 / 60.0);
     rt.key(rune::KeyEvent {
         key: rune::Key::Escape,
         mods: rune::Mods::default(),
     });
     rt.frame(1.0 / 60.0);
-    match rt.state.auth.auth() {
-        AuthState::EmailCode { email, wrong, .. } => {
-            assert_eq!(email, "user@example.com");
-            assert_eq!(*wrong, 0);
-        }
-        other => panic!("Escape on Main must leave the parked auth state alone, got {other:?}"),
-    }
-    assert_eq!(rt.state.root, Root::Main);
+    assert_eq!(rt.state.auth.auth(), &main);
+    assert_eq!(rt.state.root(), Root::Main);
 }
