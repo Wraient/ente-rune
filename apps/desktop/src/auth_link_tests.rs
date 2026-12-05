@@ -4,7 +4,6 @@
 use ente_feature_auth::link as auth_link;
 use ente_feature_auth::{
     AuthErrorKind, AuthEvent, AuthRequest, AuthState, FlowPurpose, FormSnapshot, IdleResend, LoginView, ResendPhase,
-    SecondFactorMethods,
 };
 use ente_sync::{
     AuthCommand, AuthOutcome, AuthRefusal, AuthTicket, CredentialStorage, Event as EngineEvent, Operation,
@@ -205,23 +204,23 @@ fn challenge_answers_rebuild_the_waiting_form_context() {
         AuthState::Password { email } if email == "fixture@example.com"
     ));
 
+    // No 2FA screen in this build: the challenge settles on the waiting password form.
     let mut view = busy_password(5);
-    let url = "https://accounts.test/passkeys/verify?s=fixture".to_string();
     let state = ente_sync::auth::AuthState::SecondFactor {
         totp: true,
-        passkey_url: ente_sync::auth::PasskeyUrl::parse(url.clone()),
+        passkey_url: ente_sync::auth::PasskeyUrl::parse("https://accounts.test/passkeys/verify?s=fixture".into()),
     };
     let events = auth_link::events(&view, &result(5, AuthOutcome::Challenge(state)));
     view.dispatch_all(events);
     match view.auth() {
-        AuthState::SecondFactor(opts) => {
+        AuthState::Failed { error, return_to } => {
+            assert_eq!(error.kind(), AuthErrorKind::TwoFactorUnsupported);
             assert!(matches!(
-                &opts.factors,
-                SecondFactorMethods::Both { passkey_url } if passkey_url == &ente_sync::auth::PasskeyUrl::parse(url.clone()).unwrap()
+                return_to.as_ref(),
+                FormSnapshot::Password { email } if email == "fixture@example.com"
             ));
-            assert_eq!(opts.email, "fixture@example.com");
         }
-        other => panic!("expected SecondFactor, got {other:?}"),
+        other => panic!("expected the 2FA-unsupported failure, got {other:?}"),
     }
 }
 

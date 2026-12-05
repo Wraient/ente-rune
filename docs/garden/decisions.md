@@ -117,6 +117,10 @@ failure is recoverable, never a content diagnosis; crypto-inclusive latency rema
 - **Backend error text never leaves the backend.** `AuthOutcome::Failed` carries only the
   fixed `AuthFailureKind`; `auth_backend::Failure` keeps no raw `to_string()` (reqwest
   errors include the request URL/email, serde errors echo input). Logs use the kind only.
+- **A second factor settles unsupported.** A `SecondFactor` challenge maps to the tagged
+  `TwoFactorUnsupported` error, which `restores_form()` returns to the password/code form
+  with the user-facing copy; no `OpenBrowser` is emitted because no 2FA screen exists yet.
+  Pinned by the transition and screen tests.
 - **Forgot password is reachable but unsupported.** The password screen emits
   `RecoverAccount`; `effects.rs` queues `AuthRequest::Unsupported { attempt }`, and the
   shell answers the attempt with the terminal `Unsupported` error. The `Busy` transition

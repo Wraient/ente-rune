@@ -256,7 +256,10 @@ recovery, passkey UI and tagged logout remain later slices.
   terminal `Unsupported` error instead of leaving the form `Busy`. Tagged
   `PollPasskey`/`PasskeyDeepLink` already execute the vendored `LoginFlow` poll in the
   worker, but B1's UI cannot reach them; tagged recovery commands and tagged logout still
-  answer `Unsupported`. Logout (`SendLogout` and the boot fence's `SignOutFailed` screen)
+  answer `Unsupported`. A `SecondFactor` challenge (TOTP or passkey) settles on the
+  originating form with "Two-factor sign-in isn't available in this version yet."; no
+  browser handoff is emitted and Change email/back still works. Logout (`SendLogout` and
+  the boot fence's `SignOutFailed` screen)
   is the follow-up slice B2; tagged logout and tombstone-side reporting remain under #28,
   and the shell sign-out trigger/dialog under #11.
 

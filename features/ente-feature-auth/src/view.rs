@@ -292,9 +292,7 @@ impl LoginView {
             } => Vec::new(),
             AuthState::EmailCode { .. } => vec![self.submit_code()],
             AuthState::Password { .. } => vec![self.submit_password()],
-            AuthState::Failed { error, return_to }
-                if error.retryable() || error.kind() == crate::error::AuthErrorKind::Unsupported =>
-            {
+            AuthState::Failed { error, return_to } if error.kind().restores_form() => {
                 let mut events = vec![AuthEvent::Retry];
                 match return_to.as_ref() {
                     FormSnapshot::Email(_) => {

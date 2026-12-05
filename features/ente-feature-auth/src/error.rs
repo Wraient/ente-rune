@@ -44,6 +44,8 @@ pub enum AuthErrorKind {
     /// (recovery, 2FA recovery and the tagged passkey commands, `AuthOutcome::Unsupported`).
     /// Terminal for the attempt: the machine leaves `Busy`/resend `Sending` visibly.
     Unsupported,
+    /// The engine offered a second factor (TOTP or passkey); this build has no 2FA screen.
+    TwoFactorUnsupported,
     /// Another engine owns this profile (`ente_sync::AlreadyRunning`). Main showed
     /// "another Ente Photos instance is already running"; the official desktop focuses the
     /// first instance (`desktop/src/main.ts:42-46,62-66` @82415edd).
@@ -86,6 +88,7 @@ impl AuthErrorKind {
             // Official web/packages/base/locales/en-US/translation.json:33 (generic_error_retry).
             Self::Transient => "Something went wrong, please try again",
             Self::Unsupported => "This sign-in option isn't available yet. Try signing in another way.",
+            Self::TwoFactorUnsupported => "Two-factor sign-in isn't available in this version yet.",
             Self::AlreadyRunning => "Another Ente Photos instance is already running.",
             Self::SaveFailed => "Could not save the session. Nothing was kept; please try again.",
             Self::EngineFatal => "The background engine isn't running. Try again to restart it.",
@@ -101,6 +104,13 @@ impl AuthErrorKind {
         matches!(self, Self::EngineFatal | Self::AlreadyRunning)
     }
 
+    /// Whether a failure returns to the form it came from: no server retry is owed, but the
+    /// local form (email/password/code progress) is still usable.
+    #[must_use]
+    pub const fn restores_form(self) -> bool {
+        self.is_retryable() || matches!(self, Self::Unsupported | Self::TwoFactorUnsupported)
+    }
+
     /// Rate-limit/session/save/boot failures end the flow server-side (or engine-side),
     /// so the UI shows `Start over` (`Restart`) only; everything else offers `Retry`.
     #[must_use]
@@ -110,6 +120,7 @@ impl AuthErrorKind {
             Self::TotpRateLimited
                 | Self::SessionExpired
                 | Self::Unsupported
+                | Self::TwoFactorUnsupported
                 | Self::AlreadyRunning
                 | Self::SaveFailed
                 | Self::EngineFatal

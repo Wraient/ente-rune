@@ -153,6 +153,25 @@ fn forgot_password_returns_to_the_password_form_not_an_empty_email() {
     ));
 }
 
+#[test]
+fn a_two_factor_challenge_shows_user_copy_and_change_email_works() {
+    let mut rt = headless_scene_rt("auth-two-factor-unsupported");
+    assert!(rt.find("auth-password-screen").is_some(), "the password form stays");
+    assert!(rt.find("auth-placeholder").is_none(), "no developer placeholder");
+    let shown: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        shown
+            .iter()
+            .any(|t| t == "Two-factor sign-in isn't available in this version yet."),
+        "the 2FA copy must be user-facing: {shown:?}"
+    );
+    let (x, y) = rt.find("auth-change-email").expect("change-email link");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    assert!(matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::Email(_)));
+}
+
 /// Rendered texts of every element, for asserting hints appear and clear.
 /// Elements playing their exit transition are gone for lookups (`find`
 /// treats them as gone), so they are excluded too.

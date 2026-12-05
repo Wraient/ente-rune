@@ -1,11 +1,8 @@
 //! Engine adapter: tagged answers, challenge reconstruction, typed failure classification
 //! and the one-shot resend machine. Secrets stay inside the zeroizing `AuthCommand`.
 
-use crate::{
-    Attempt, AuthError, AuthErrorKind, AuthEvent, AuthRequest, EngineAuthState, LoginView, SecondFactorMethods,
-    SecondFactorOptions,
-};
-use ente_sync::auth::{AuthState as EngineAuth, PasskeyUrl};
+use crate::{Attempt, AuthError, AuthErrorKind, AuthEvent, AuthRequest, EngineAuthState, LoginView};
+use ente_sync::auth::AuthState as EngineAuth;
 use ente_sync::{
     AuthFailureKind, AuthOutcome, AuthRefusal, AuthTicket, Command, EngineHandle, Event as EngineEvent, Operation,
 };
@@ -128,19 +125,13 @@ fn challenge(view: &LoginView, attempt: Attempt, state: &EngineAuth) -> Vec<Auth
             purpose,
         },
         EngineAuth::Password => EngineAuthState::Password { email: email.into() },
-        EngineAuth::SecondFactor { totp, passkey_url } => {
-            let Some(factors) = factors(*totp, passkey_url.as_ref()) else {
-                log::warn!("auth challenge has neither a TOTP nor a passkey factor");
-                return vec![AuthEvent::EngineError {
-                    attempt: Some(attempt),
-                    error: AuthError::new(AuthErrorKind::Transient),
-                }];
-            };
-            EngineAuthState::SecondFactor(SecondFactorOptions {
-                email: email.into(),
-                purpose,
-                factors,
-            })
+        // This build has no 2FA screen: settle the challenge on the waiting form instead
+        // of carrying factor data that the UI cannot use (and never open a browser).
+        EngineAuth::SecondFactor { .. } => {
+            return vec![AuthEvent::EngineError {
+                attempt: Some(attempt),
+                error: AuthError::new(AuthErrorKind::TwoFactorUnsupported),
+            }];
         }
         // The runner publishes only challenge states here; anything else is a protocol
         // violation and fails the waiting attempt rather than leaving it Busy.
@@ -174,19 +165,6 @@ fn classify(kind: AuthFailureKind) -> AuthErrorKind {
         AuthFailureKind::Network => AuthErrorKind::NetworkUnavailable,
         AuthFailureKind::SaveFailed => AuthErrorKind::SaveFailed,
         AuthFailureKind::Other => AuthErrorKind::Transient,
-    }
-}
-
-fn factors(totp: bool, passkey: Option<&PasskeyUrl>) -> Option<SecondFactorMethods> {
-    match (totp, passkey) {
-        (true, None) => Some(SecondFactorMethods::TotpOnly),
-        (false, Some(url)) => Some(SecondFactorMethods::PasskeyOnly { url: url.clone() }),
-        (true, Some(url)) => Some(SecondFactorMethods::Both {
-            passkey_url: url.clone(),
-        }),
-        // reason: the vendored flow never publishes an empty factor set; refusing here
-        // fails the waiting attempt closed instead of inventing a method.
-        (false, None) => None,
     }
 }
 

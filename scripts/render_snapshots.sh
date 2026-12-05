@@ -22,6 +22,7 @@ for theme in dark light; do
   snap "auth-shell-narrow-$theme" --scene auth-shell --size 800x700 --theme "$theme"
   snap "auth-boot-failed-$theme" --scene auth-boot-failed --theme "$theme"
   snap "auth-unsupported-$theme" --scene auth-unsupported --theme "$theme"
+  snap "auth-two-factor-unsupported-$theme" --scene auth-two-factor-unsupported --theme "$theme"
   snap "auth-email-$theme" --scene auth-email --theme "$theme"
   snap "auth-email-busy-$theme" --scene auth-email-busy --theme "$theme"
   snap "auth-email-error-$theme" --scene auth-email-error --theme "$theme"

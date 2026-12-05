@@ -99,3 +99,59 @@ async fn a_closed_loopback_port_is_a_network_failure() {
     assert!(!kind.to_string().contains("sentinel"));
     assert!(!format!("{kind:?}").contains("sentinel"));
 }
+
+#[test]
+fn every_typed_accounts_error_keeps_its_kind() {
+    for (error, kind) in [
+        (
+            ente_accounts::Error::IncorrectPassword,
+            crate::AuthFailureKind::IncorrectPassword,
+        ),
+        (
+            ente_accounts::Error::IncorrectEmailVerificationCode,
+            crate::AuthFailureKind::IncorrectEmailCode,
+        ),
+        (
+            ente_accounts::Error::EmailVerificationCodeExpired,
+            crate::AuthFailureKind::EmailCodeExpired,
+        ),
+        (
+            ente_accounts::Error::EmailVerificationRateLimited,
+            crate::AuthFailureKind::EmailRateLimited,
+        ),
+        (
+            ente_accounts::Error::IncorrectTotp,
+            crate::AuthFailureKind::IncorrectTotp,
+        ),
+        (
+            ente_accounts::Error::TotpRateLimited,
+            crate::AuthFailureKind::TotpRateLimited,
+        ),
+        (
+            ente_accounts::Error::SrpSessionExpired,
+            crate::AuthFailureKind::SessionExpired,
+        ),
+        (
+            ente_accounts::Error::SecondFactorSessionExpired,
+            crate::AuthFailureKind::SessionExpired,
+        ),
+        (
+            ente_accounts::Error::SessionInvalid,
+            crate::AuthFailureKind::SessionExpired,
+        ),
+        (
+            ente_accounts::Error::NotRegistered,
+            crate::AuthFailureKind::NotRegistered,
+        ),
+        (
+            ente_accounts::Error::SignupIncomplete,
+            crate::AuthFailureKind::SignupIncomplete,
+        ),
+        (
+            ente_accounts::Error::Decode("fixture".into()),
+            crate::AuthFailureKind::Other,
+        ),
+    ] {
+        assert_eq!(crate::AuthFailureKind::from(error), kind);
+    }
+}

@@ -8,7 +8,7 @@ use ente_feature_auth::{
 use super::Scene;
 
 /// The auth scenes, appended to the gallery ones in [`super::spec`].
-pub fn scenes() -> [Scene; 20] {
+pub fn scenes() -> [Scene; 21] {
     [
         ("auth-boot-failed", |s| {
             s.auth = LoginView::new(AuthState::BootFailed {
@@ -20,6 +20,17 @@ pub fn scenes() -> [Scene; 20] {
             // email progress kept, the secret cleared, the fixed Unsupported message.
             s.auth = LoginView::new(AuthState::Failed {
                 error: AuthError::new(AuthErrorKind::Unsupported),
+                return_to: Box::new(FormSnapshot::Password {
+                    email: "user@example.com".into(),
+                }),
+            });
+            s.auth.email_edit_mut().replace_text("user@example.com");
+        }),
+        ("auth-two-factor-unsupported", |s| {
+            // A correct password for a TOTP/passkey account settles here: the password
+            // form keeps its email, the secret is gone, and the 2FA copy is user-facing.
+            s.auth = LoginView::new(AuthState::Failed {
+                error: AuthError::new(AuthErrorKind::TwoFactorUnsupported),
                 return_to: Box::new(FormSnapshot::Password {
                     email: "user@example.com".into(),
                 }),

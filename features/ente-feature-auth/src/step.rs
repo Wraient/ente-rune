@@ -254,20 +254,10 @@ pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthSt
         Engine::Password { .. } => {
             return failed_transient(from);
         }
-        Engine::SecondFactor(opts) => {
-            if let Some(url) = opts.factors.passkey_target()
-                && matches!(opts.factors, crate::machine::SecondFactorMethods::PasskeyOnly { .. })
-            {
-                fx.push(AuthEffect::OpenBrowser { url: url.clone() });
-                AuthState::PasskeyWaiting {
-                    prior: opts.clone(),
-                    phase: crate::machine::PasskeyPhase::Waiting,
-                }
-            } else {
-                fx.push(AuthEffect::Focus(Field::Code));
-                AuthState::SecondFactor(opts.clone())
-            }
-        }
+        Engine::SecondFactor(_) => AuthState::Failed {
+            error: AuthError::new(AuthErrorKind::TwoFactorUnsupported),
+            return_to: Box::new(from.clone()),
+        },
         // Official web/packages/accounts/pages/recover.tsx:37-59 also admits direct recovery via OTT verification.
         Engine::AccountRecoveryReady { email } => {
             fx.push(AuthEffect::Focus(Field::RecoveryKey));
