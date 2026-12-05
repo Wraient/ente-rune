@@ -59,11 +59,19 @@ impl ViewerView {
 
     pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let input = key_input(ev);
-        let ViewerState::Open(open) = &self.state else {
+        let ViewerState::Open(_) = &self.state else {
             return false;
         };
         // PR-3b renders the Info/Shortcuts panels; until then keep them inactive so
         // I/? can never open an invisible overlay that swallows the other keys.
+        // Reconcile with the window BEFORE reading the chrome: Esc must see
+        // the reconciled state, or it re-requests fullscreen while its own
+        // earlier request is still unconfirmed (and an OS-initiated exit that
+        // has not been reconciled yet reads stale too).
+        let pre = self.poll_window_transition(tx);
+        let ViewerState::Open(open) = &self.state else {
+            return false;
+        };
         let action = match crate::map_key(open.overlay, input) {
             None | Some(KeyAction::OpenInfo | KeyAction::OpenShortcuts) => return false,
             Some(action) => action,
@@ -72,12 +80,13 @@ impl ViewerView {
         // Chromium consumes the first Esc to exit HTML fullscreen while the
         // viewer stays open; only a second Esc closes it. Match it: Esc in
         // fullscreen exits first (the machine toggles and emits SetFullscreen,
-        // which `input` forwards), Esc windowed closes.
-        if matches!(action, KeyAction::CloseViewer) && open.controls.is_fullscreen() {
-            self.input(ViewerEvent::ToggleFullscreen, tx);
-            return true;
-        }
-        self.input(ViewerEvent::KeyPressed(input), tx);
+        // which `commit` forwards), Esc windowed closes.
+        let event = if matches!(action, KeyAction::CloseViewer) && open.controls.is_fullscreen() {
+            ViewerEvent::ToggleFullscreen
+        } else {
+            ViewerEvent::KeyPressed(input)
+        };
+        self.commit(event, pre, tx);
         true
     }
 
@@ -86,14 +95,21 @@ impl ViewerView {
     fn input(&mut self, event: ViewerEvent, tx: &mut Tx) {
         // Converge with the window before acting: a divergence between the
         // machine and the last OS report becomes the machine state first.
-        let mut effects = self.poll_window_transition(tx);
-        effects.extend(self.dispatch(tx.clock(), event));
+        let pre = self.poll_window_transition(tx);
+        self.commit(event, pre, tx);
+    }
+
+    /// Dispatch one input event after a reconcile, then run the shared tail:
+    /// forward the window request, idle the frame unless something rebuilt,
+    /// and park focus on the viewer (or its closed placeholder).
+    fn commit(&mut self, event: ViewerEvent, mut fx: Vec<ViewerEffect>, tx: &mut Tx) {
+        fx.extend(self.dispatch(tx.clock(), event));
         // The window owns fullscreen: forward the machine's request. The next
         // poll reconciles back if the OS never confirms (see `step_sync`).
-        if let Some(fullscreen) = fullscreen_request(&effects) {
+        if let Some(fullscreen) = fullscreen_request(&fx) {
             tx.set_full_screen(fullscreen);
         }
-        if !effects.iter().any(|e| matches!(e, ViewerEffect::Rebuild)) {
+        if !fx.iter().any(|e| matches!(e, ViewerEffect::Rebuild)) {
             tx.live_only();
         }
         // Scenes deliberately do not execute fetch/decode/timer/fullscreen effects.

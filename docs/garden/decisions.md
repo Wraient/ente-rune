@@ -860,7 +860,9 @@ and refusal (same-turn flicker is bounded by the frame rate and self-corrects).
 dislodge it, so interactive fixture tests stay stable. `app_poll`/desktop
 `view` cannot host the converge point (no `Cx`/no `&mut`+`tx` there), so
 `input`/layout own it; the idle test still passes (no transitions, no
-Rebuild churn). Esc in fullscreen exits first per
+Rebuild churn). `key` reconciles before reading the chrome, so Esc after an
+unconfirmed request (or a lapsed OS exit) closes instead of re-requesting
+fullscreen. Esc in fullscreen exits first per
 `FileViewer.tsx:1219-1225` (second Esc closes). Pinned by
 `step_sync` unit tests (every state × event pair),
 `zoom_button_visible`/`dims_over_limit` unit tests (M11),
@@ -868,7 +870,8 @@ Rebuild churn). Esc in fullscreen exits first per
 `fullscreen_button_and_key_request_the_window`,
 `os_confirmed_fullscreen_updates_the_chrome`,
 `os_initiated_exit_is_reflected`, `opening_into_fullscreen_converges`,
-`refused_fullscreen_request_reverts` and `escape_exits_fullscreen_before_closing`.
+`refused_fullscreen_request_reverts`, `escape_exits_fullscreen_before_closing`
+and `escape_after_unconfirmed_fullscreen_closes`.
 The one-line `tx.set_full_screen`
 forward is headless-unobservable (headless drops window requests by design)
 and stands review-verified against Rune's documented example. Toolbar

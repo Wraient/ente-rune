@@ -707,6 +707,21 @@ fn escape_exits_fullscreen_before_closing() {
 }
 
 #[test]
+fn escape_after_unconfirmed_fullscreen_closes() {
+    // F requests fullscreen but the OS never confirms: the next key
+    // reconciles first, so Esc reads a windowed window and closes instead of
+    // toggling back to a fullscreen the window never entered.
+    let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
+    rt.key(KeyEvent::from(Key::Text("f".into())));
+    rt.frame(0.0);
+    assert!(controls(&rt).is_fullscreen());
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.0);
+    assert!(!rt.state.viewer.state().is_open());
+    assert_eq!(rt.presented_focus_key(), Some("viewer-closed"));
+}
+
+#[test]
 fn off_centre_click_pans_about_the_focal_point() {
     // view.rs click(): focal = click - viewport centre; TogglePreset pans by
     // focal * (1 - ratio). viewer-ready-fit is a 1600x1000 image fitted at
