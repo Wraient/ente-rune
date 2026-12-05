@@ -281,9 +281,10 @@ LGPLv2.1). The release's dependency notices are at
 | `windows-x86_64` | `vips-x86_64.exe` | `91f5b1299b59452cff1762e7f4b1700fc4fd096306af76af1df394238265ff0b` | 31,219,200 B (31.22 MB) |
 
 The manifest's `installed_size` equals the asset size: each helper is a single executable. `fetch`
-stages it at `<out>/<target>/<install_name>`; the installer copies it to `<exe dir>/helpers/vips`
-(`vips.exe` on Windows), never `<exe dir>/vips`, so a distribution's `/usr/bin/vips` is not mistaken
-for our bundled helper. Upstream also
+stages it at `<out>/<target>/helpers/<install_name>`; the installer copies that `helpers/`
+directory next to the executable, so the locator sees `<exe dir>/helpers/vips` (`helpers/vips.exe`
+on Windows), never `<exe dir>/vips`, and a distribution's `/usr/bin/vips` is not mistaken for our
+bundled helper. Upstream also
 publishes a Windows arm64 helper (`vips.js:24-28`), but this client has no Windows arm64 target; the
 locator reports `UnsupportedPlatform` there instead of guessing. The `packaging` CI job runs the
 manifest fixture and `python3 -I scripts/fetch-vips.py verify` with `target/vips-cache` cached on the

@@ -56,12 +56,20 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def child_env() -> dict[str, str]:
+    environment = dict(os.environ)
+    environment["no_proxy"] = "127.0.0.1,localhost"
+    environment["NO_PROXY"] = "127.0.0.1,localhost"
+    return environment
+
+
 def run(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-I", str(SCRIPT), *args],
         capture_output=True,
         text=True,
         timeout=60,
+        env=child_env(),
     )
 
 
@@ -73,16 +81,23 @@ class AssetServer:
         assets: dict[str, bytes],
         declare_length: bool = True,
         stall: threading.Event | None = None,
+        redirect_to: str | None = None,
     ):
         outer = self
         self.assets = assets
         self.declare_length = declare_length
         self.stall = stall
+        self.redirect_to = redirect_to
         self.requested = threading.Event()
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 - stdlib callback name
                 outer.requested.set()
+                if outer.redirect_to is not None:
+                    self.send_response(302)
+                    self.send_header("Location", outer.redirect_to)
+                    self.end_headers()
+                    return
                 if outer.stall is not None:
                     outer.stall.wait(timeout=30)
                 body = outer.assets.get(self.path.lstrip("/"))
@@ -226,7 +241,7 @@ class FetchTests(unittest.TestCase):
         with self.server:
             result = self.fetch(manifest, self.server)
         self.assertEqual(result.returncode, 0, result.stderr)
-        installed = self.directory / "out" / "test-x86_64" / "vips"
+        installed = self.directory / "out" / "test-x86_64" / "helpers" / "vips"
         self.assertEqual(installed.read_bytes(), self.asset)
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o744)
@@ -248,7 +263,7 @@ class FetchTests(unittest.TestCase):
         result = self.fetch(manifest)
         self.assertEqual(result.returncode, 0, result.stderr)
         # A corrupted installed copy is repaired from the still-verified cache.
-        installed = self.directory / "out" / "test-x86_64" / "vips"
+        installed = self.directory / "out" / "test-x86_64" / "helpers" / "vips"
         installed.write_bytes(b"corrupt")
         result = self.fetch(manifest)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -264,7 +279,7 @@ class FetchTests(unittest.TestCase):
             result = self.fetch(manifest, server)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("download failed", result.stderr)
-        self.assertEqual((self.directory / "out" / "test-x86_64" / "vips").read_bytes(), self.asset)
+        self.assertEqual((self.directory / "out" / "test-x86_64" / "helpers" / "vips").read_bytes(), self.asset)
         with AssetServer({"vips-test": self.asset}) as server:
             self.assertEqual(self.fetch(manifest, server).returncode, 0)
         self.assertEqual(cached.read_bytes(), self.asset)
@@ -277,6 +292,7 @@ class FetchTests(unittest.TestCase):
         self.assertIn("SHA-256", result.stderr)
         self.assertFalse((self.directory / "out").exists())
         self.assertFalse((self.directory / "cache" / "vips-test").exists())
+        self.assertEqual(list((self.directory / "cache").glob(".vips-test-*")), [])
 
     def test_oversized_download_is_refused_while_streaming(self) -> None:
         pinned = len(self.asset) - 1
@@ -286,6 +302,7 @@ class FetchTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("exceeds pinned size", result.stderr)
         self.assertFalse((self.directory / "cache" / "vips-test").exists())
+        self.assertEqual(list((self.directory / "cache").glob(".vips-test-*")), [])
 
     @unittest.skipUnless(os.name == "posix", "SIGTERM staging cleanup is POSIX-only")
     def test_sigterm_removes_download_staging(self) -> None:
@@ -299,6 +316,7 @@ class FetchTests(unittest.TestCase):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                env=child_env(),
             )
             if not server.requested.wait(timeout=10):
                 process.kill()
@@ -313,7 +331,29 @@ class FetchTests(unittest.TestCase):
                 release.set()
         self.assertNotEqual(code, 0)
         self.assertFalse(staging[0].exists())
-        self.assertFalse((self.directory / "out" / "test-x86_64" / "vips").exists())
+        self.assertFalse((self.directory / "out" / "test-x86_64" / "helpers" / "vips").exists())
+
+    def test_https_only_redirects_reject_cleartext(self) -> None:
+        manifest = fixture_manifest(self.directory, self.asset)
+        with AssetServer({"vips-test": self.asset}) as target:
+            with AssetServer({}, redirect_to=f"{target.url}/vips-test") as redirect:
+                result = self.fetch(manifest, redirect)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("redirect target is not HTTPS", result.stderr)
+        self.assertEqual(list((self.directory / "cache").glob(".vips-test-*")), [])
+
+    def test_non_https_base_is_refused(self) -> None:
+        manifest = fixture_manifest(self.directory, self.asset)
+        result = run(
+            "fetch",
+            "--target",
+            "test-x86_64",
+            *common_args(self.directory, manifest, None),
+            "--base-url",
+            "http://example.com/vips",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing non-HTTPS", result.stderr)
 
     def test_unknown_target_is_refused(self) -> None:
         manifest = fixture_manifest(self.directory, self.asset)

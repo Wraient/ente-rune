@@ -149,6 +149,36 @@ fn non_executable_bundled_helper_is_unavailable() {
 
 #[cfg(unix)]
 #[test]
+fn owner_without_execute_is_unavailable_and_uses_a_valid_override() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempdir().expect("tempdir");
+    let program = bundled_path(directory.path(), OperatingSystem::Linux);
+    fs::create_dir_all(program.parent().expect("program parent")).expect("mkdir helpers");
+    fs::write(&program, b"#!/bin/sh\nexit 0\n").expect("write file");
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o641)).expect("chmod");
+    let reason = unavailable(locate(&host(
+        directory.path(),
+        OperatingSystem::Linux,
+        Architecture::X86_64,
+    )));
+    assert_eq!(
+        reason,
+        UnavailableReason::NotExecutable {
+            location: ProgramLocation::Bundled,
+            path: program.clone(),
+        }
+    );
+    let override_path = directory.path().join("dev-vips");
+    make_executable(&override_path);
+    let mut host = host(directory.path(), OperatingSystem::Linux, Architecture::X86_64);
+    host.dev_override = Some(override_path.clone());
+    let converter = available(locate(&host));
+    assert_eq!(converter.program(), override_path);
+    assert_eq!(converter.location(), ProgramLocation::DevOverride);
+}
+
+#[cfg(unix)]
+#[test]
 fn non_executable_override_reports_the_override() {
     use std::os::unix::fs::PermissionsExt;
     let directory = tempdir().expect("tempdir");

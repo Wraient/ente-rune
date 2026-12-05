@@ -287,14 +287,14 @@ fn names_cannot_escape_the_root() {
         long.as_str(),
     ] {
         assert!(
-            matches!(root.session(name), Err(ScratchError::UnsafeName { .. })),
+            matches!(root.session(name), Err(ScratchError::UnsafePath { .. })),
             "session name {name:?} was accepted"
         );
     }
     let session = root.session("work").expect("session");
     for name in ["", "..", ".hidden", "a/b", "a\\b"] {
         assert!(
-            matches!(session.create_file(name), Err(ScratchError::UnsafeName { .. })),
+            matches!(session.create_file(name), Err(ScratchError::UnsafePath { .. })),
             "file name {name:?} was accepted"
         );
     }

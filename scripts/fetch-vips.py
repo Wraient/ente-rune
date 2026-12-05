@@ -37,6 +37,14 @@ FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 class FetchError(Exception):
     """A manifest, download, verification or install failure. Always fatal."""
 
+
+class HttpsRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        if not args[5].startswith("https://"):
+            fail(f"redirect target is not HTTPS: {args[5]}")
+        return super().redirect_request(*args)
+OPENER = urllib.request.build_opener(HttpsRedirects())
+
 def fail(message: str) -> None:
     raise FetchError(message)
 
@@ -110,13 +118,15 @@ def file_matches(path: Path, asset: dict) -> bool:
 
 def download(asset: dict, base_url: str, cache: Path) -> Path:
     url = f"{base_url.rstrip('/')}/{urllib.parse.quote(asset['name'])}"
+    if not url.startswith("https://") and not base_url.startswith(("http://127.0.0.1:", "http://localhost:")):
+        fail(f"{asset['name']}: refusing non-HTTPS URL {url}")
     cache.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{asset['name']}-", dir=cache)
     temporary = Path(temporary_name)
     try:
         with os.fdopen(descriptor, "wb") as output:
             try:
-                with urllib.request.urlopen(url, timeout=60) as response:
+                with OPENER.open(url, timeout=60) as response:
                     declared = response.headers.get("Content-Length")
                     if declared is not None:
                         try:
@@ -140,6 +150,8 @@ def download(asset: dict, base_url: str, cache: Path) -> Path:
         actual = digest.hexdigest()
         if actual != asset["sha256"]:
             fail(f"{asset['name']}: SHA-256 {actual} does not match pinned {asset['sha256']}")
+        if temporary.stat().st_size != asset["size"] or sha256_file(temporary) != asset["sha256"]:
+            fail(f"{asset['name']}: staged file changed before install")
         os.chmod(temporary, 0o744)
         installed = cache / asset["name"]
         os.replace(temporary, installed)
@@ -153,7 +165,7 @@ def ensure_asset(asset: dict, base_url: str, cache: Path) -> Path:
     return cached if file_matches(cached, asset) else download(asset, base_url, cache)
 
 def install(cached: Path, asset: dict, out: Path) -> Path:
-    destination = out / asset["target"] / asset["install_name"]
+    destination = out / asset["target"] / "helpers" / asset["install_name"]
     destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{destination.name}-", dir=destination.parent)
     os.close(descriptor)

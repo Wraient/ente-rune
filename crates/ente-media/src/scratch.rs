@@ -1,12 +1,9 @@
 //! Validated private scratch space for the converter helper.
 //!
-//! The vips/sips adapter writes plaintext paths (`image.ts:18-30`); the official app uses
-//! private 0600 files deleted in `finally`. This module owns a fixed `ente-<uid>-converter`
-//! leaf below the caller's base: it creates it 0700, refuses an existing non-0700 or
-//! foreign-owned directory instead of chmodding it, creates sessions and 0600 files relative
-//! to opened handles with `O_EXCL | O_NOFOLLOW`, and sweeps at startup. It does not encrypt
-//! the disk backing; that and Windows ACL/owner checks remain slice-10 work. The base parent
-//! must be private; multi-instance sweeping is recorded in #62.
+//! Owns a fixed `ente-<uid>-converter` leaf below the caller's base: creates it 0700, refuses
+//! an existing non-0700/foreign directory (no chmod), and creates sessions/0600 files relative
+//! to opened handles with `O_EXCL | O_NOFOLLOW`; sweeps at startup. Plaintext backing is not
+//! encrypted; Windows ACL/owner and multi-instance sweeps are slice-10/#62 work.
 
 use std::env;
 use std::fs::{self, File};
@@ -24,8 +21,7 @@ pub struct ScratchRoot {
 }
 
 impl ScratchRoot {
-    /// Create or open the fixed leaf below `base`, verify it is 0700 and owned by this user,
-    /// and remove leftovers; refuse a loose directory. Call once at startup.
+    /// Create/open the fixed leaf below `base`, verify 0700 ownership, and remove leftovers.
     pub fn prepare(base: &Path) -> Result<Self, ScratchError> {
         let root = normalize_root(base)?.join(scratch_directory_name());
         #[cfg(unix)]
@@ -53,7 +49,6 @@ impl ScratchRoot {
         }
     }
 }
-
 pub struct ScratchSession {
     path: Option<PathBuf>,
     #[cfg(unix)]
@@ -96,8 +91,7 @@ impl ScratchSession {
             })
         }
     }
-    /// Remove the session and report failure; disarm the destructor so a later same-label
-    /// session is never removed by this one.
+    /// Remove the session and disarm the destructor so a later same-label session survives.
     pub fn close(mut self) -> Result<(), ScratchError> {
         match self.path.take() {
             Some(path) => remove_session(&path),
@@ -130,9 +124,6 @@ pub enum ScratchError {
         path: PathBuf,
         mode: u64,
     },
-    UnsafeName {
-        name: String,
-    },
     UnsafePath {
         path: PathBuf,
     },
@@ -152,7 +143,6 @@ impl std::fmt::Display for ScratchError {
             Self::InsecureMode { path, mode } => {
                 write!(formatter, "mode {mode:04o} is not private: {}", path.display())
             }
-            Self::UnsafeName { name } => write!(formatter, "unsafe scratch name: {name:?}"),
             Self::UnsafePath { path } => write!(formatter, "unsafe scratch path: {}", path.display()),
             Self::Io { action, path, source } => write!(formatter, "cannot {action} {}: {source}", path.display()),
         }
@@ -214,7 +204,9 @@ fn check_name(name: &str) -> Result<(), ScratchError> {
     if valid {
         Ok(())
     } else {
-        Err(ScratchError::UnsafeName { name: name.to_owned() })
+        Err(ScratchError::UnsafePath {
+            path: PathBuf::from(name),
+        })
     }
 }
 
@@ -372,7 +364,7 @@ fn session_windows(root: &ScratchRoot, label: &str) -> Result<ScratchSession, Sc
 #[cfg(not(unix))]
 fn inspect_directory(path: &Path) -> Result<(), ScratchError> {
     let metadata = fs::symlink_metadata(path).map_err(|error| io_error("inspect scratch directory", path, error))?;
-    if metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
+    if metadata.file_type().is_symlink() || windows_attributes(&metadata) & 0x400 != 0 {
         return Err(ScratchError::Symlink {
             path: path.to_path_buf(),
         });
@@ -392,8 +384,8 @@ fn sweep_entries(path: &Path) -> Result<(), ScratchError> {
         let entry_path = entry.path();
         let metadata =
             fs::symlink_metadata(&entry_path).map_err(|error| io_error("inspect scratch entry", &entry_path, error))?;
-        let removal = if metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
-            if is_directory_link(&metadata) {
+        let removal = if metadata.file_type().is_symlink() || windows_attributes(&metadata) & 0x400 != 0 {
+            if windows_attributes(&metadata) & 0x10 != 0 {
                 fs::remove_dir(&entry_path)
             } else {
                 fs::remove_file(&entry_path)
@@ -408,29 +400,16 @@ fn sweep_entries(path: &Path) -> Result<(), ScratchError> {
     Ok(())
 }
 
-fn is_directory_link(metadata: &fs::Metadata) -> bool {
+fn windows_attributes(metadata: &fs::Metadata) -> u32 {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x10 != 0
+        metadata.file_attributes()
     }
     #[cfg(not(windows))]
     {
         let _ = metadata;
-        false
-    }
-}
-
-fn is_reparse_point(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = metadata;
-        false
+        0
     }
 }
 

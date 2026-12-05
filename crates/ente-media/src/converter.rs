@@ -251,20 +251,30 @@ fn check_program(
         });
     }
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o111 == 0 {
-            return Err(UnavailableReason::NotExecutable {
-                location,
-                path: program,
-            });
-        }
+    if !executable_for_user(&metadata) {
+        return Err(UnavailableReason::NotExecutable {
+            location,
+            path: program,
+        });
     }
     Ok(Converter {
         backend,
         program,
         location,
     })
+}
+
+#[cfg(unix)]
+fn executable_for_user(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mode = metadata.permissions().mode();
+    if metadata.uid() == rustix::process::geteuid().as_raw() {
+        mode & 0o100 != 0
+    } else if metadata.gid() == rustix::process::getegid().as_raw() {
+        mode & 0o010 != 0
+    } else {
+        mode & 0o001 != 0
+    }
 }
 
 fn host_os() -> OperatingSystem {

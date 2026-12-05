@@ -125,13 +125,15 @@ conversion remain open): `packaging/vips/manifest.json`
 pins release `8.18.7-1` for `linux-x86_64`, `linux-aarch64` and `windows-x86_64` with asset name,
 install name, SHA-256, size, LGPL licence, source and notices; `scripts/fetch-vips.py` verifies
 size/digest and publishes mode 0744, and the `packaging` CI job re-hashes the cached assets.
-`crates/ente-media/src/converter.rs` resolves `<exe dir>/helpers/vips`, the debug-only absolute
-`ENTE_VIPS_PATH` override, or macOS `/usr/bin/sips`, returning a typed availability result and
-the exact official argv for the slice-10 hook. On Unix, `crates/ente-media/src/scratch.rs` owns a
-fixed `ente-<uid>-converter` leaf, creates it 0700, refuses an existing non-0700/foreign directory
-instead of chmodding it, and creates 0600 files relative to opened handles with
-`O_EXCL | O_NOFOLLOW`; Windows rejects symlinks/reparse points but its owner/ACL/by-handle
-verification remains slice-10 work. Both clean on drop and at startup. No conversion
+`crates/ente-media/src/converter.rs` resolves `<exe dir>/helpers/vips` (`helpers/vips.exe` on
+Windows), the debug-only absolute `ENTE_VIPS_PATH` override, or macOS `/usr/bin/sips`, returning a
+typed availability result and the exact official argv for the slice-10 hook. On Unix,
+`crates/ente-media/src/scratch.rs` owns a fixed `ente-<uid>-converter` leaf, creates it 0700,
+refuses an existing non-0700/foreign directory instead of chmodding it, and creates 0600 files
+relative to opened handles with `O_EXCL | O_NOFOLLOW`; Windows rejects symlinks/reparse points but
+its owner/ACL/by-handle verification remains slice-10 work. `ScratchRoot::prepare` performs the
+startup sweep when called, but the app has no startup caller yet and drop cleanup is best effort;
+startup wiring and descriptor-relative removal remain slice-10 work. No conversion
 adapter or format decode is implemented here; HEIC/RAW/TIFF/PSD/JP2 conversion is slice 10. Loader coverage, bounded
 region output, RSS and the non-persistent/encrypted scratch backing remain acceptance work under
 #62. The manifest also records the upstream references (`desktop/scripts/vips.js:6-28,37-94,96-109`,
