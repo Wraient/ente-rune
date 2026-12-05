@@ -10,6 +10,9 @@ mod end_tests;
 #[path = "scrubber_state_tests.rs"]
 mod state_tests;
 
+#[path = "scrubber_focus_tests.rs"]
+mod focus_tests;
+
 use crate::scrubber::{
     ACTIVE, FocusEvent, GRIP, INSET, Overlays, PILL_HALF, PointerState, REST, ScrollLive, THUMB, ThumbEvent,
     thumb_centre,

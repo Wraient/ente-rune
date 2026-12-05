@@ -71,13 +71,6 @@ enum Hover {
     },
 }
 
-/// The last seek a drag issued: a row key, or the explicit top of the timeline.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DragSeek {
-    Top,
-    Row(usize),
-}
-
 /// What the overlays draw from, updated as the list scrolls.
 #[derive(Clone)]
 pub struct ScrollLive {

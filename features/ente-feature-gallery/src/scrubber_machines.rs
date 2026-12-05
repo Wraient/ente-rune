@@ -3,6 +3,13 @@
 
 use super::metrics::{ACTIVE, REST};
 
+/// The last seek a drag issued: a row key, or the explicit top of the timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DragSeek {
+    Top,
+    Row(usize),
+}
+
 /// A scene's armed hover/focus preview, applied once the months are laid out.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Arm {
