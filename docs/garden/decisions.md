@@ -89,10 +89,13 @@ Owner-approved review-loop changes:
   pre-push guardrails stays warn-only. The only escape hatch is the `size-exception` label
   (`PR_SIZE_EXCEPTION=1`) **and** a change to this file in the same diff: CI rejects a label without
   a `docs/garden/decisions.md` change. `--no-renames` counts a pure move as a delete plus an add.
-- **WIP limit is orchestrator-enforced.** At most ~4 open feature PRs at once, prioritised along the
-  MVP path (login → gallery → viewer → wiring → logout); hardening that no user-visible flow needs
-  waits. A feature PR changes product behaviour (`feat`/`fix`/`perf`); docs, CI and bench PRs don't
-  count. Agents don't open a new PR while 4 are open unless the orchestrator says so.
+- **WIP limit is orchestrator-enforced.** Originally at most ~4 open feature PRs. Raised on
+  2026-12-05 by the owner to about 8 concurrent agents/PRs, because agents sat idle waiting on
+  reviews. Quality gates are unchanged. Concurrent PRs must own disjoint file areas named in their
+  briefs. Build contention is managed by `build-slot` (2 slots) and a shared target by default, with
+  private targets for branches that change vendored crates or a first-party crate's public API
+  and for every mutation run, exactly as the "Disk and machine etiquette" section of AGENTS.md
+  requires.
 - **Gate changes need cross-model review.** A PR that changes `scripts/guardrails.py` or the CI gate
   wiring is visible in its diff; the orchestrator's cross-model reviewer checks that the gate was not
   weakened for that PR before merge. No base-checkout machinery is added.
