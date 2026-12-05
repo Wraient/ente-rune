@@ -10,7 +10,7 @@ use ente_ui::icons;
 use ente_ui::tokens::auth::{AuthPalette, space as aspace, type_ as atype};
 use rune::{Align, Color, El, Key, KeyEvent, Tx, col, el, icon, row, text, text_input};
 
-use crate::error::AuthError;
+use crate::error::{AuthError, AuthErrorKind};
 use crate::machine::{AuthEffect, AuthEvent, AuthState, EmailValidity, Field, FormSnapshot, ResendPhase};
 use crate::password_screen::password_screen;
 use crate::view::{CODE_LEN, CodeValidity, LoginView, ServerError};
@@ -56,6 +56,7 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
         AuthState::Password { email } => password_screen(v, ap, lens_mut, email, FormMode::Live),
         AuthState::Busy { return_to, .. } => busy_screen(v, ap, lens_mut, return_to),
         AuthState::Failed { error, return_to } => failed_screen(v, ap, lens_mut, error, return_to),
+        AuthState::BootFailed { error } => boot_failed_screen(ap, error),
         // reason: second-factor, passkey, recovery, help, sign-out and fatal states
         // render here only as placeholders until their PRs land.
         AuthState::Booting
@@ -66,8 +67,7 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
         | AuthState::SignedIn(_)
         | AuthState::SigningOutConfirm(_)
         | AuthState::SigningOutInProgress
-        | AuthState::SignOutFailed
-        | AuthState::BootFailed { .. } => placeholder(ap, v.auth()),
+        | AuthState::SignOutFailed => placeholder(ap, v.auth()),
     };
     // `Esc` triggers `Back` from anywhere on the card, even inside the email field
     // (`docs/design/auth.md` §4). The preview runs before text editing; repeats are
@@ -133,7 +133,7 @@ pub(crate) fn run<S: 'static>(s: &mut S, lens_mut: fn(&mut S) -> &mut LoginView,
 /// Run shell effects returned by [`LoginView::dispatch`]: `Focus` moves keyboard
 /// focus; engine effects have no engine yet. Shared by the card preview and the
 /// app-level `Esc` fallback so both execute the same effects.
-fn run_effects(view: &mut LoginView, pending: Vec<AuthEffect>, tx: &mut Tx) {
+pub fn run_effects(view: &mut LoginView, pending: Vec<AuthEffect>, tx: &mut Tx) {
     for effect in pending {
         match effect {
             AuthEffect::ClearSecrets => view.clear_secrets(),
@@ -164,6 +164,31 @@ fn run_effects(view: &mut LoginView, pending: Vec<AuthEffect>, tx: &mut Tx) {
             | AuthEffect::Redraw
             | AuthEffect::DropDeepLink => {}
         }
+    }
+    // The interactive login slice is not in this build: settle any attempt a send/cooldown
+    // left pending as the explicit terminal Unsupported instead of a forever-Busy screen.
+    if let Some(attempt) = pending_attempt(view) {
+        let pending = view.dispatch_all(vec![AuthEvent::EngineError {
+            attempt: Some(attempt),
+            error: AuthError::new(AuthErrorKind::Unsupported),
+        }]);
+        run_effects(view, pending, tx);
+    }
+}
+
+/// Attempt that a UI action left waiting for an engine answer this slice cannot send.
+fn pending_attempt(view: &LoginView) -> Option<u64> {
+    match view.auth() {
+        AuthState::Busy { attempt, .. } => Some(*attempt),
+        AuthState::EmailCode {
+            resend: ResendPhase::Sending { attempt },
+            ..
+        } => Some(*attempt),
+        AuthState::PasskeyWaiting {
+            phase: crate::machine::PasskeyPhase::Checking { attempt, .. },
+            ..
+        } => Some(*attempt),
+        _ => None,
     }
 }
 
@@ -206,6 +231,16 @@ fn failed_screen<S: 'static>(
             placeholder(ap, v.auth())
         }
     }
+}
+
+/// Fatal engine failure: a real screen, never the "later PR" placeholder. Slice B adds the
+/// in-app restart action; this slice says to restart the app.
+fn boot_failed_screen(ap: &AuthPalette, error: &AuthError) -> El {
+    col().key("auth-boot-failed").gap(aspace::FORM_GAP).child(header(
+        ap,
+        "Ente couldn't start",
+        text(error.message()).font(atype::SUBTITLE).color(ap.text_muted),
+    ))
 }
 
 /// The page around the card (`AuthPageShell.tsx:204-262`): 40 px page padding below

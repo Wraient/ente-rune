@@ -9,12 +9,19 @@ fn scrubber_focus_scene_focuses_the_mounted_slider_without_hover() {
         // background decode threads (no settled waits on real threads in tests).
         let mut rt = configure_app(
             App::new(spec()).init(|| {
-                State::new(
+                let mut state = State::new(
                     Gallery::fixture(300).with_manual_decoder(),
                     Report::Off,
                     MidnightState::Fixed,
                     Arc::new(|| jiff::Timestamp::UNIX_EPOCH),
-                )
+                    EngineConfig::Fixture,
+                );
+                state.auth = LoginView::new(AuthState::SignedIn(SignedInSession {
+                    user_id: 7,
+                    resumed: true,
+                    storage: None,
+                }));
+                state
             }),
             Duration::from_secs(30),
         )
@@ -25,6 +32,7 @@ fn scrubber_focus_scene_focuses_the_mounted_slider_without_hover() {
             .find(|(name, _)| *name == "gallery-scrubber-focus")
             .unwrap();
         apply(&mut rt.state);
+        rt.frame(0.0);
         for _ in 0..1000 {
             rt.frame(1.0 / 60.0);
             if rt.state.gallery.drive_decodes() > 0 {
@@ -36,7 +44,8 @@ fn scrubber_focus_scene_focuses_the_mounted_slider_without_hover() {
         }
         assert!(
             rt.state.gallery.settled() && !rt.animating,
-            "scene settles before capture"
+            "scene settles before capture: {:?}",
+            rt.state.gallery.stats()
         );
         let elements = rt.elements();
         let thumb = elements

@@ -5,7 +5,7 @@ use ente_media::{Decoded, DropReason, Dropped, Job, JobSource, ManualDecodePool,
 use rune::Waker;
 
 use super::*;
-use crate::machine::TileState;
+use crate::machine::{Source, TileState};
 use crate::tile_events::{TileEffect, TileEvent, TileToken};
 use crate::tiles::{MAX_BUDGET_DROPS, Tiles};
 use crate::{Gallery, Screen};
@@ -15,7 +15,7 @@ fn cancelling_a_queued_decode_reports_its_token() {
     let mut services = Services::new();
     services.set_executor_factory(|wake| Ok(ManualDecodePool::new(1, wake)));
     let waker: Waker = Arc::new(|| {});
-    for event in services.start(Source::Fixture, &waker) {
+    for event in services.start(&waker) {
         let _ = event;
     }
     let job = Job {
@@ -95,7 +95,7 @@ fn drain_turns_dropped_outcomes_into_token_events() {
         })
     });
     let waker: Waker = Arc::new(|| {});
-    for event in services.start(Source::Fixture, &waker) {
+    for event in services.start(&waker) {
         let _ = event;
     }
     let events = services.drain();
@@ -128,7 +128,7 @@ fn decode_pool_startup_failure_stops_engine_and_surfaces_failed_screen() {
         .services
         .set_executor_factory(|_| Err::<DecodePool, _>(std::io::Error::other("thread limit reached")));
     let waker: Waker = Arc::new(|| {});
-    let events = gallery.services.start(gallery.model.source(), &waker);
+    let events = gallery.services.start(&waker);
     for event in events {
         gallery.handle(event, None);
     }
@@ -170,12 +170,12 @@ fn failing_custom_factory_is_kept_for_retry_instead_of_falling_back_to_default()
     }
     let waker: Waker = Arc::new(|| {});
     // Fixture source keeps the engine out of the picture; only the executor slot matters.
-    let events = services.start(Source::Fixture, &waker);
+    let events = services.start(&waker);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(events.iter().any(|e| matches!(e, GalleryEvent::DecoderUnavailable(_))));
     assert!(matches!(services.executor, ExecutorSlot::Custom(_)));
 
-    let events = services.start(Source::Fixture, &waker);
+    let events = services.start(&waker);
     assert_eq!(
         calls.load(Ordering::SeqCst),
         2,
@@ -191,7 +191,7 @@ fn installing_a_factory_after_start_panics() {
     let mut services = Services::new();
     services.set_executor_factory(|wake| Ok(ManualDecodePool::new(DECODE_QUEUE, wake)));
     let waker: Waker = Arc::new(|| {});
-    for event in services.start(Source::Fixture, &waker) {
+    for event in services.start(&waker) {
         let _ = event;
     }
     services.set_executor_factory(|wake| Ok(ManualDecodePool::new(DECODE_QUEUE, wake)));
@@ -252,7 +252,7 @@ fn a_silently_cancelled_executor_job_reports_its_token() {
     let mut services = Services::new();
     services.set_executor_factory(|_wake| Ok(SilentCancelExecutor::default()));
     let waker: Waker = Arc::new(|| {});
-    for event in services.start(Source::Fixture, &waker) {
+    for event in services.start(&waker) {
         let _ = event;
     }
     let job = |id: i64| Job {

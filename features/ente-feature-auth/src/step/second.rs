@@ -8,7 +8,6 @@
 //! 2FA recovery (`recover.tsx:25-85`, `two-factor/recover.tsx:32-141`,
 //! `RecoveryForm.tsx:23-172`).
 
-use crate::error::AuthErrorKind;
 use crate::machine::{
     AuthEffect, AuthEvent, AuthState, EmailField, EngineAuthState, Field, FormSnapshot, PasskeyPhase, RecoveryKind,
     RecoveryOrigin, SecondFactorOptions, TwoFactorKind, next_attempt,
@@ -19,9 +18,7 @@ use crate::step::{arrival, passkey_browser_url, resumed_signed_in};
 pub(super) fn second_factor(opts: &SecondFactorOptions, event: &AuthEvent) -> (AuthState, Vec<AuthEffect>) {
     let here = || AuthState::SecondFactor(opts.clone());
     match event {
-        AuthEvent::EngineError { error, .. } if error.kind() == AuthErrorKind::EngineFatal => {
-            crate::step::engine_dead(error)
-        }
+        AuthEvent::EngineError { error, .. } if error.kind().is_boot_fatal() => crate::step::engine_dead(error),
         AuthEvent::SubmitCode { is_six_digits: true } if opts.factors.accepts_code() => {
             let attempt = next_attempt();
             (
@@ -136,9 +133,7 @@ pub(super) fn passkey_waiting(
         })
     };
     match event {
-        AuthEvent::EngineError { error, .. } if error.kind() == AuthErrorKind::EngineFatal => {
-            crate::step::engine_dead(&error)
-        }
+        AuthEvent::EngineError { error, .. } if error.kind().is_boot_fatal() => crate::step::engine_dead(&error),
         AuthEvent::OpenPasskey if matches!(phase, PasskeyPhase::Waiting | PasskeyPhase::Stalled) => {
             // reason: re-opening resets `Stalled` (the browser window may have been
             // closed); the guard proves no poll is in flight, and `None` (unreachable:
@@ -388,9 +383,7 @@ pub(super) fn recovery(
         origin: origin.clone(),
     };
     match event {
-        AuthEvent::EngineError { error, .. } if error.kind() == AuthErrorKind::EngineFatal => {
-            crate::step::engine_dead(error)
-        }
+        AuthEvent::EngineError { error, .. } if error.kind().is_boot_fatal() => crate::step::engine_dead(error),
         AuthEvent::SubmitRecovery { non_empty: true } => {
             let attempt = next_attempt();
             (
@@ -496,9 +489,7 @@ pub(super) fn recovery_help(
     event: &AuthEvent,
 ) -> (AuthState, Vec<AuthEffect>) {
     match event {
-        AuthEvent::EngineError { error, .. } if error.kind() == AuthErrorKind::EngineFatal => {
-            crate::step::engine_dead(error)
-        }
+        AuthEvent::EngineError { error, .. } if error.kind().is_boot_fatal() => crate::step::engine_dead(error),
         AuthEvent::DismissHelp | AuthEvent::Back => {
             let (next, focus) = crate::step::restore(return_to);
             let mut fx = vec![AuthEffect::Redraw];

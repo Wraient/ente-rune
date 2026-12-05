@@ -7,6 +7,12 @@ not block. Call `drain_events()` on the UI thread. `send()` is nonblocking and
 reports a full/closed 32-command queue. Password and code commands take
 `zeroize::Zeroizing<String>` and intentionally have no Debug implementation.
 
+The shell owns the `Engine` (worker, profile lock, shutdown) and hands features an
+`EngineHandle` from `engine.handle()`: a cloneable command/event side with `send`,
+`drain_events` and `worker_generation`. Dropping a handle never stops the engine, so
+one runtime's queue feeds auth and media in the same order. Start the engine off the
+UI thread: creating it touches the profile directories and locks them.
+
 ## UI contract
 
 Start at `AuthChanged` (startup resume). Send auth operations with

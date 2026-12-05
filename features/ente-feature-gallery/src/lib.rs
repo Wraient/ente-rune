@@ -110,9 +110,10 @@ impl Gallery {
         self.services.drive_decodes()
     }
 
-    /// Starts background work with the window's waker (`AppSpec::setup`).
+    /// Starts the decode pool with the window's waker (`AppSpec::setup`). The shell owns the
+    /// engine and links its handle once the boot machine has one.
     pub fn start(&mut self, waker: &Waker) {
-        let events = self.services.start(self.model.source(), waker);
+        let events = self.services.start(waker);
         for event in events {
             self.handle(event, None);
         }
@@ -495,7 +496,7 @@ mod tests {
             let mut model = Model::new(Source::Engine, fixture::calendar(), Vec::new());
             let mut services = Services::new();
             services.set_executor_factory(|wake| Ok(ente_media::ManualDecodePool::new(512, wake)));
-            for ev in services.start(Source::Fixture, &waker) {
+            for ev in services.start(&waker) {
                 dispatch(&mut model, &mut services, &mut Vec::new(), ev);
             }
             let mut pending_fetches = Vec::new();

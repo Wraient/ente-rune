@@ -3,6 +3,22 @@
 
 use super::metrics::{ACTIVE, REST};
 
+/// A scene's armed hover/focus preview, applied once the months are laid out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Arm {
+    None,
+    Hover(f32),
+    /// Keyboard-focus preview, plus a real focus request for the slider.
+    Focus,
+}
+
+/// A pending keyboard-focus request for the slider (focus scene), consumed by the poll.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FocusRequest {
+    Idle,
+    Requested,
+}
+
 /// The drawn look is derived from an explicit overflow/interaction/focus machine, never numeric
 /// hover flags. Rune owns the drag origin; we retain the pointer's position during a drag
 /// so releasing outside returns to resting instead of leaving the thumb active.

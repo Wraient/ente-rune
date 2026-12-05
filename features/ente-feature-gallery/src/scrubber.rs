@@ -54,22 +54,6 @@ mod machines;
 
 pub(crate) use machines::*;
 
-/// A scene's armed hover/focus preview, applied once the months are laid out.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Arm {
-    None,
-    Hover(f32),
-    /// Keyboard-focus preview, plus a real focus request for the slider.
-    Focus,
-}
-
-/// A pending keyboard-focus request for the slider (focus scene), consumed by the poll.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum FocusRequest {
-    Idle,
-    Requested,
-}
-
 /// What the pointer previews on the strip: nothing, a rail fraction, or a year button's
 /// own month (which can differ from the row's first month on packed date rows).
 #[derive(Clone, Copy, Debug, PartialEq)]

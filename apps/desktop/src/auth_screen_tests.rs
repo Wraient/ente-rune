@@ -67,9 +67,10 @@ fn pasting_a_full_code_on_the_auth_screen_submits_it() {
     rt.paste("123456");
     rt.frame(2.0 / 60.0);
     rt.frame(3.0 / 60.0);
+    // No interactive engine in this slice: the submit gets the terminal Unsupported.
     assert!(matches!(
         rt.state.auth.auth(),
-        ente_feature_auth::AuthState::Busy { .. }
+        ente_feature_auth::AuthState::Failed { .. }
     ));
 }
 
@@ -281,7 +282,7 @@ fn enter_in_the_password_field_submits() {
     rt.frame(3.0 / 60.0);
     rt.frame(4.0 / 60.0);
     assert!(
-        matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::Busy { .. }),
+        matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::Failed { .. }),
         "non-empty Enter must send: {:?}",
         rt.state.auth.auth()
     );
@@ -574,7 +575,7 @@ fn long_password_scrolls_under_the_caret_with_the_toggle_inside() {
     rt.frame(5.0 / 60.0);
     rt.frame(6.0 / 60.0);
     assert!(
-        matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::Busy { .. }),
+        matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::Failed { .. }),
         "Enter in the single-line field must submit: {:?}",
         rt.state.auth.auth()
     );

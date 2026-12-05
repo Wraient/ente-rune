@@ -485,6 +485,7 @@ fn error_generator_reaches_every_classified_kind() {
         KeyDerivationFailed,
         NetworkUnavailable,
         Transient,
+        Unsupported,
         SaveFailed,
         EngineFatal,
     ] {

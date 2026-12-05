@@ -4,7 +4,7 @@
 //! (`VerifyEmailForm.tsx`, `TwoFactorForm.tsx:43`, `CredentialsForm.tsx`),
 //! session-expired restart (`dialog.ts:8`), save-failure copy (§3.4).
 
-use crate::error::{AuthError, AuthErrorKind};
+use crate::error::AuthError;
 use crate::machine::{Attempt, AuthEffect, AuthEvent, AuthState, EmailField, EngineAuthState, Field, FormSnapshot};
 use crate::step::{
     arrival, bumps_wrong, fresh_email_effects, restore, resumed_signed_in, tick_snapshot, two_factor_origin,
@@ -17,9 +17,7 @@ pub(super) fn busy(attempt: Attempt, return_to: &FormSnapshot, event: AuthEvent)
         return_to: Box::new(return_to.clone()),
     };
     match event {
-        AuthEvent::EngineError { error, .. } if error.kind() == AuthErrorKind::EngineFatal => {
-            crate::step::engine_dead(&error)
-        }
+        AuthEvent::EngineError { error, .. } if error.kind().is_boot_fatal() => crate::step::engine_dead(&error),
         AuthEvent::EngineAuthChanged {
             attempt: Some(a),
             state: engine,
@@ -124,9 +122,7 @@ pub(super) fn failed(error: &AuthError, return_to: &FormSnapshot, event: &AuthEv
         return_to: Box::new(return_to.clone()),
     };
     match event {
-        AuthEvent::EngineError { error, .. } if error.kind() == AuthErrorKind::EngineFatal => {
-            crate::step::engine_dead(error)
-        }
+        AuthEvent::EngineError { error, .. } if error.kind().is_boot_fatal() => crate::step::engine_dead(error),
         AuthEvent::Retry | AuthEvent::Back if error.retryable() => {
             let (next, focus) = restore(return_to);
             let mut fx = vec![AuthEffect::Redraw];
