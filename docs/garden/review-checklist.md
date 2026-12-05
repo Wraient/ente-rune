@@ -321,3 +321,8 @@ line in the same PR that fixes it: the list only grows from real escapes.
     Keep marker, pointer and focused previews in one coordinate space. Read the pill's
     own text against fixture-derived row/month expectations; exercise inactive presses
     while ticks fade, rather than checking only absent markers. *(#43)*
+
+84. **Benchmark observers are exercised by dispatch.** Assert actual trace arguments and labelled
+    paths in fixture and paired modes, pin fixed window defaults, and test a positive frame delta.
+    Place counter observations at the intended CPU endpoints and reject directories as binaries.
+    *(#79 bench cross-model review)*

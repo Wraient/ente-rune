@@ -233,8 +233,17 @@ python3() {
             touch "$WORK/alive-read"
             [ "$MODE" != main-died-at-20 ];;
         */frame_count.py)
+            [ "$3" = "$WORK/frames-$label-$run.jsonl" ] || return 2
             [ "$MODE" != frame-read-fails ] || return 2
-            if [ -f "$WORK/frame-read" ] && [ "$MODE" = frame-decreases ]; then echo 6; else echo 7; fi
+            if [ -f "$WORK/frame-read" ]; then
+                # Final frame observation must precede the final CPU read/clock.
+                [ "$(cat "$WORK/cpu-read")" = 3 ] && [ "$(cat "$WORK/clock")" = 7 ] || return 2
+                case "$MODE" in frame-decreases) echo 6;; frame-increase) echo 9;; *) echo 7;; esac
+            else
+                # Baseline frame observation must precede the baseline CPU read/start clock.
+                [ "$(cat "$WORK/cpu-read")" = 2 ] && [ "$(cat "$WORK/clock")" = 5 ] || return 2
+                echo 7
+            fi
             touch "$WORK/frame-read";;
         */proctree.py) echo 'TOTAL 1024 512 2';;
         */profile_guard.py)
@@ -276,6 +285,11 @@ cat "$RUNS_TSV"
             else:
                 self.assertNotIn('rss_mib=', result.stdout)
 
+    def test_positive_frame_delta_uses_labelled_reader_path_inside_cpu_window(self):
+        result = self.measure('frame-increase')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('steady_frames=2', result.stdout)
+
     def test_native_frame_counter_distinguishes_zero_missing_and_torn_records(self):
         counter = load('frame_count')
         with tempfile.TemporaryDirectory() as directory:
@@ -305,22 +319,44 @@ cat "$RUNS_TSV"
         self.assertEqual(result.stdout, 'NA\n')
 
     def test_fixture_mode_does_not_prepare_or_launch_electron(self):
-        source = (BENCH / 'compare.sh').read_text()
         setup = function('prepare_apps') + '\nprepare_apps\n'
         dispatch = function('run_cases') + '\nrun_cases\n'
         for fixture, labels in [('0', ['rune-fixture-0']), ('', ['electron-signed-out', 'rune-signed-out'])]:
             script = ('FIXTURE_ONLY="$1"; RUNS=1; WORK=/samples; RQ_BIN=/rune; APPIMAGE=/electron\n'
                       'prepare_electron() { echo prepare-electron; }; prepare_rune() { echo prepare-rune; }\n'
-                      'measure() { echo "$1"; shift 2; printf "arg=%s\\n" "$@"; }\n' + setup + dispatch)
+                      'measure() { echo "$1"; shift 2; printf "arg=%s\\n" "$@"; }\n' + setup + dispatch +
+                      'printf "label=%s\\n" "${LABELS[@]}"\n')
             result = shell(script, fixture)
             self.assertEqual(result.returncode, 0, result.stderr)
+            expected = ['prepare-rune'] if fixture else ['prepare-electron', 'prepare-rune']
             for label in labels:
-                self.assertIn(label, result.stdout)
-            if fixture:
-                self.assertNotIn('electron', result.stdout)
-                self.assertIn('arg=--fixture\narg=0', result.stdout)
-                self.assertIn('arg=--native', result.stdout)
-                self.assertNotIn('arg=--frames', result.stdout)
+                expected.append(label)
+                if label.startswith('electron-'):
+                    expected.append('arg=/electron')
+                else:
+                    expected.append('arg=/rune')
+                    if fixture:
+                        expected.extend(['arg=--fixture', 'arg=0'])
+                    expected.extend(['arg=--native', 'arg=--trace',
+                                     f'arg=/samples/frames-{label}-1.jsonl'])
+            expected.extend('label=' + label for label in labels)
+            self.assertEqual(result.stdout.splitlines(), expected)
+
+    def test_fixed_steady_duration_is_sixty_seconds(self):
+        prefix = (BENCH / 'compare.sh').read_text().split('REPO=', 1)[0]
+        result = shell(prefix + '\nprintf "%s\\n" "$STEADY_S"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '60\n')
+
+    def test_supplied_binary_rejects_executable_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory, 'app')
+            binary.write_text('#!/bin/sh\n')
+            binary.chmod(0o700)
+            for path, valid in [(directory, False), (str(binary), True)]:
+                result = shell('RUNE_BIN="$1"; log() { :; };\n' +
+                               function('prepare_rune') + '\nprepare_rune\n', path)
+                self.assertEqual(result.returncode == 0, valid, result.stderr)
 
     def test_status_preview_drains_and_cleanup_skips_unconfirmed_wait(self):
         source = (BENCH / 'compare.sh').read_text()

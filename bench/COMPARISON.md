@@ -109,8 +109,9 @@ the first 13 columns in their original order with truthful post-map field names,
 then appends the five steady/warmup fields shown in `bench/compare.sh`.
 
 Rune uses `--native --trace` without `--frames`: its native submission trace
-observes frames without forcing continuous redraws. The delta counts completed
-trace records at the two steady endpoints; the asynchronous trace writer may
+observes frames without forcing continuous redraws. The baseline is read before the CPU baseline/start clock and the final count
+before the CPU endpoint, avoiding a frame interval shifted after the CPU window.
+The delta counts completed trace records at these endpoints; the asynchronous trace writer may
 lag a live submission. Electron has no equivalent counter in this harness and
 reports `NA`, never zero. Missing/malformed Rune counters reject the row.
 Native trace instrumentation adds a writer thread/startup work; do not treat

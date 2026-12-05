@@ -188,7 +188,7 @@ verify_appimage() {
 }
 
 prepare_electron() {
-        need curl; need sha512sum
+    need curl; need sha512sum
     mkdir -p "$CACHE_DIR"
     chmod 700 "$CACHE_DIR"
     echo "$APP_SHA512_B64" | base64 -d > "$WORK/expected.sha512raw"
@@ -246,7 +246,7 @@ prepare_rune() {
     RELEASE_BIN=""
     if [ -n "$RUNE_BIN" ]; then
         RQ_BIN=$(python3 -I -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$RUNE_BIN")
-        [ -x "$RQ_BIN" ] || { log "supplied binary is not executable" >&2; return 1; }
+        [ -f "$RQ_BIN" ] && [ -x "$RQ_BIN" ] || { log "supplied binary is not executable" >&2; return 1; }
         log "supplied Rune binary: source/profile provenance not inferred from this checkout; sha256=$(sha256sum "$RQ_BIN" | awk '{print $1}')"
         return
     fi
@@ -263,7 +263,7 @@ prepare_rune() {
         cargo build --manifest-path "$REPO/Cargo.toml" --locked -p ente-desktop --profile release-quick
     fi
     RQ_BIN="$CARGO_TARGET_DIR/release-quick/ente-desktop"
-    [ -x "$RQ_BIN" ] || { echo "no binary at $RQ_BIN" >&2; exit 1; }
+    [ -f "$RQ_BIN" ] && [ -x "$RQ_BIN" ] || { echo "no binary at $RQ_BIN" >&2; exit 1; }
     log "ente-rune release-quick: $(stat -c%s "$RQ_BIN") bytes sha256=$(sha256sum "$RQ_BIN" | awk '{print $1}')"
 
     RELEASE_BIN=""
@@ -377,25 +377,26 @@ measure_steady() {
     check_uint warmup-clock "$warm_ns" || return 1
     remaining=$(awk -v target="$planned" -v now="$warm_ns" 'BEGIN {printf "%.9f", (target > now ? target-now : 0) / 1000000000}') || return 1
     sleep "$remaining" || return 1
+    frames_before=$(frame_count) || return 1
     before=$(cpu_usage_usec "$CGPATH") || return 1; check_uint steady-cpu-baseline "$before" || return 1
     start_ns=$(monotonic_ns) || return 1
     check_uint steady-start-clock "$start_ns" || return 1
     WARMUP_ELAPSED_S=$(awk -v now="$start_ns" -v base="$BASELINE_NS" 'BEGIN {printf "%.9f", (now-base)/1000000000}') || return 1
     awk -v actual="$WARMUP_ELAPSED_S" -v wanted="$WARMUP_S" 'BEGIN {exit !(actual >= wanted-0.01 && actual <= wanted+1)}' || { log "warmup deadline missed — rejecting"; return 1; }
-    frames_before=$(frame_count) || return 1
-    # Count reader time inside this fixed wall window, not as an extra sleep.
+    # Frame baseline precedes CPU start; final frame read precedes CPU end.
+    # Count endpoint reader time in the fixed wall window, not an extra sleep.
     planned=$(awk -v start="$start_ns" -v duration="$STEADY_S" 'BEGIN {printf "%.0f", start + duration*1000000000}') || return 1
     check_uint planned-deadline "$planned" || return 1
     now_ns=$(monotonic_ns) || return 1
     check_uint steady-wait-clock "$now_ns" || return 1
     remaining=$(awk -v target="$planned" -v now="$now_ns" 'BEGIN {printf "%.9f", (target > now ? target-now : 0)/1000000000}') || return 1
     sleep "$remaining" || return 1
+    frames_after=$(frame_count) || return 1
     after=$(cpu_usage_usec "$CGPATH") || return 1; check_uint steady-cpu-final "$after" || return 1
     end_ns=$(monotonic_ns) || return 1
     check_uint steady-end-clock "$end_ns" || return 1
     STEADY_INTERVAL_S=$(awk -v end="$end_ns" -v start="$start_ns" 'BEGIN {printf "%.9f", (end-start)/1000000000}') || return 1
     awk -v actual="$STEADY_INTERVAL_S" -v wanted="$STEADY_S" -v before="$before" -v after="$after" 'BEGIN {exit !(actual >= wanted-0.01 && actual <= wanted+1 && after >= before)}' || { log "invalid steady-idle interval/counter — rejecting"; return 1; }
-    frames_after=$(frame_count) || return 1
     if [ "$frames_before" = NA ] && [ "$frames_after" = NA ]; then
         STEADY_FRAMES=NA
     else
@@ -626,7 +627,7 @@ measure() {
 }
 
 summary() {
-    # $1 = label, $2 = column (3..11): median + range over runs.tsv.
+    # $1 = label, $2 = column (3..18): median + range over runs.tsv.
     awk -F '\t' -v label="$1" -v col="$2" '$1 == label {print $col}' "$RUNS_TSV" | sort -n | awk '
         {a[NR] = $1} END {
             if (NR == 0) {print "n=0"; exit}
