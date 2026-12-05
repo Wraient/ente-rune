@@ -1,11 +1,10 @@
 //! Validated private scratch space for the converter helper.
 //!
-//! The vips/sips adapter writes plaintext input/output paths (`image.ts:18-30`); the official
-//! app uses private 0600 files and deletes them in `finally`. This module supplies the
-//! viewer-design contract: a 0700 owner-verified, non-symlink root; sessions and 0600 files
-//! created relative to opened handles with `O_EXCL | O_NOFOLLOW`; cleanup on drop plus a
-//! fail-closed startup sweep. It does not encrypt the disk backing or provide crash-safe
-//! non-persistence; that, bounded conversion and Windows ACL/owner checks remain slice-10.
+//! The vips/sips adapter writes plaintext paths (`image.ts:18-30`); the official app uses
+//! private 0600 files deleted in `finally`. This module supplies the viewer-design contract:
+//! a 0700 owner-verified, non-symlink root; sessions and 0600 files created relative to
+//! opened handles with `O_EXCL | O_NOFOLLOW`; cleanup on drop and at startup. It does not
+//! encrypt the disk backing; that, bounded conversion and Windows ACL/owner checks are slice-10.
 //!
 //! Threat model: another local user or a stale/corrupt cache, not a same-user process.
 
@@ -57,8 +56,7 @@ impl ScratchRoot {
     }
 }
 
-/// One conversion's private directory. Dropping it removes its contents best-effort;
-/// [`ScratchSession::close`] reports a cleanup failure and is the path converters should use.
+/// One conversion's private directory; [`ScratchSession::close`] reports cleanup failure.
 pub struct ScratchSession {
     path: PathBuf,
     closed: bool,
