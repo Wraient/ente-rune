@@ -272,20 +272,16 @@ fn directory_output_is_refused() {
 #[cfg(unix)]
 #[test]
 fn cleanup_failure_does_not_discard_a_good_conversion() {
-    use std::os::unix::fs::PermissionsExt;
     let base = tempdir().expect("tempdir");
-    let converter = fake_converter(
-        base.path(),
-        "#!/bin/sh\nprintf x > \"$3\"\nchmod 500 \"$(dirname \"$3\")\"\n",
-    );
+    let converter = fake_converter(base.path(), "#!/bin/sh\nprintf x > \"$3\"\n");
     let _guard = lock_exec();
     let converted = converter.convert("tiff", b"input").expect("conversion");
     let session = converted.path().parent().expect("session parent").to_path_buf();
     assert_eq!(converted.read_all().expect("read"), b"x");
+    crate::scratch::fail_next_removal();
     drop(converted);
     assert!(session.exists(), "the failed removal is left for the startup sweep");
     drop(converter);
-    fs::set_permissions(&session, fs::Permissions::from_mode(0o700)).expect("restore session");
     let _ = ScratchRoot::prepare(&base.path().join("scratch"));
     assert!(!session.exists(), "startup sweep reclaims the session");
 }

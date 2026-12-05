@@ -236,7 +236,25 @@ fn io_error(action: &'static str, path: &Path, source: io::Error) -> ScratchErro
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_removal() {
+    FAIL_NEXT_REMOVAL.with(|fault| fault.set(true));
+}
+
 fn remove_session(path: &Path) -> Result<(), ScratchError> {
+    #[cfg(test)]
+    if FAIL_NEXT_REMOVAL.with(|fault| fault.replace(false)) {
+        return Err(ScratchError::Io {
+            action: "remove scratch session",
+            path: path.to_path_buf(),
+            source: io::Error::from(io::ErrorKind::PermissionDenied),
+        });
+    }
     match fs::remove_dir_all(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
