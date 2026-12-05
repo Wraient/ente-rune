@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic shell/FS fixtures. Never run compare.sh's entry point or apps."""
+"""Shell/FS fixtures and real observer deadlines. Never launch apps."""
 import base64
 import contextlib
 import ctypes
@@ -7,6 +7,7 @@ import hashlib
 import io
 import importlib.util
 import os
+import signal
 from pathlib import Path
 import subprocess
 import tempfile
@@ -112,7 +113,7 @@ check_app_env
 
     def measure(self, mode):
         with tempfile.TemporaryDirectory(prefix="literal-${USER}-") as directory:
-            funcs = ''.join(function(n) for n in ('check_uint', 'check_app_env', 'check_listeners', 'validate_window_end', 'frame_count', 'measure_steady', 'measure'))
+            funcs = ''.join(function(n) for n in ('check_uint', 'check_app_env', 'check_listeners', 'validate_window_end', 'observer_failed', 'frame_count', 'measure_steady', 'measure'))
             script = 'REPO="$1"; WORK="$2"; MODE="$3"\n' + funcs + r'''
 RUNS_TSV="$WORK/rows"; : > "$RUNS_TSV"
 IDLE_S=60; WARMUP_S=60; STEADY_S=60; FIXTURE_ONLY=; KEEP=0; PATH="$WORK/bin:/usr/bin:/bin"; LANG=C
@@ -199,6 +200,10 @@ cpu_usage_usec() {
         *) case "$MODE" in steady-counter-bad) echo bad;; steady-counter-decreases) echo 1999000;; *) echo 2002000;; esac;;
     esac
 }
+timeout() {
+    [ "$1" = --foreground ] && [ "$2" = --signal=TERM ] && [ "$3" = --kill-after=1s ] && [ "$4" = 1s ] || return 2
+    shift 4; "$@"
+}
 date() { echo wall-clock-must-not-be-used >&2; return 1; }
 monotonic_ns() {
     if [ -f "$WORK/shot-delay" ]; then echo 164000000000; return; fi
@@ -239,7 +244,7 @@ python3() {
             if [ -f "$WORK/frame-read" ]; then
                 # Final frame observation must precede the final CPU read/clock.
                 [ "$(cat "$WORK/cpu-read")" = 3 ] && [ "$(cat "$WORK/clock")" = 7 ] || return 2
-                case "$MODE" in frame-decreases) echo 6;; frame-increase) echo 9;; *) echo 7;; esac
+                case "$MODE" in frame-final-fails) return 124;; frame-decreases) echo 6;; frame-increase) echo 9;; *) echo 7;; esac
             else
                 # Baseline frame observation must precede the baseline CPU read/start clock.
                 [ "$(cat "$WORK/cpu-read")" = 2 ] && [ "$(cat "$WORK/clock")" = 5 ] || return 2
@@ -265,7 +270,10 @@ measure fixture 1 "$WORK/app"
 cat "$RUNS_TSV"
 [ -f "$WORK/auth-checked" ]
 '''
-            return shell(script, str(BENCH.parent), directory, mode)
+            result = shell(script, str(BENCH.parent), directory, mode)
+            rows = Path(directory, 'rows')
+            result.rows = rows.read_text() if rows.exists() else ''
+            return result
 
     def test_measure_end_validity_and_timing(self):
         for mode in ('ok', 'main-died-at-20', 'late-map', 'late-elapsed', 'no-windows', 'replaced-window', 'resources-low', 'late-probes', 'late-baseline', 'near-deadline', 'distinct-observation', 'warmup-late', 'steady-short', 'steady-long', 'steady-counter-bad', 'steady-counter-decreases', 'steady-window-lost', 'steady-main-lost', 'frame-read-fails', 'frame-decreases', 'post-counter-decreases', 'steady-cpu-read-error', 'steady-clock-read-error', 'steady-clock-bad', 'steady-observation-late'):
@@ -285,6 +293,12 @@ cat "$RUNS_TSV"
                 self.assertIn('observed_s=' + ('60.500000000' if mode == 'distinct-observation' else '60.000000000'), result.stdout)
             else:
                 self.assertNotIn('rss_mib=', result.stdout)
+
+    def test_final_frame_timeout_rejects_without_a_tsv_row(self):
+        result = self.measure('frame-final-fails')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.rows, '')
+        self.assertIn('native-frame reader timed out', result.stderr)
 
     def test_positive_frame_delta_uses_labelled_reader_path_inside_cpu_window(self):
         result = self.measure('frame-increase')
@@ -313,8 +327,68 @@ cat "$RUNS_TSV"
             self.assertEqual(result.stdout, '')
             self.assertNotIn(directory, result.stderr)
 
+    def test_native_frame_reader_times_out_a_source_that_never_reaches_eof(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fifo = Path(directory, 'frames-rune-fixture-300-1.jsonl')
+            os.mkfifo(fifo)
+            for mode in ('fifo', 'ignores-term'):
+                setup = 'log() { echo "$*" >&2; }; REPO="$1"; WORK="$2"; label=rune-fixture-300; run=1\n'
+                if mode == 'ignores-term':
+                    binary = Path(directory, 'python3')
+                    binary.write_text("#!/bin/bash\ntrap '' TERM\nexec /usr/bin/sleep 30\n")
+                    binary.chmod(0o700)
+                    setup += 'export PATH="$WORK:$PATH"\n'
+                process = subprocess.Popen(['bash', '-c', 'set -euo pipefail\n' + setup +
+                                            function('observer_failed') + function('frame_count') + '\nframe_count\n',
+                                            'fixture', str(BENCH.parent), directory],
+                                           text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           start_new_session=True)
+                try:
+                    out, err = process.communicate(timeout=4)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.communicate()
+                    self.fail(f'{mode}: reader deadline did not terminate the observer')
+                self.assertIn(process.returncode, (124, 137), (mode, err))
+                self.assertEqual(out, '')
+
+    def test_window_probes_time_out_before_the_cleanup_boundary(self):
+        source = (BENCH / 'compare.sh').read_text()
+        for marker in ('windows-steady-$label-$run.err', 'windows-$label-$run.err'):
+            line = next(line for line in source.splitlines() if marker in line)
+            # Exercise each production invocation and its actual rejection path.
+            if line.lstrip().startswith('if WINDOWS='):
+                line += '\n observer_failed "$?" post-map-window; return 1; fi'
+            with tempfile.TemporaryDirectory() as directory:
+                binary = Path(directory, 'python3')
+                binary.write_text("#!/bin/bash\ntouch \"$WORK/xprobe-entered\"\ntrap '' TERM\nexec /usr/bin/sleep 30\n")
+                binary.chmod(0o700)
+                script = ('WORK="$1"; REPO="$1"; label=fixture; run=1; export WORK; export PATH="$WORK:$PATH"\n'
+                          'log() { echo "$*" >&2; };\n' + function('observer_failed') +
+                          'probe() {\n' + line + '\n}; probe\n')
+                process = subprocess.Popen(['bash', '-c', script, 'fixture', directory],
+                                           text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           start_new_session=True)
+                try:
+                    out, err = process.communicate(timeout=4)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.communicate()
+                    self.fail(f'{marker}: window observer escaped its deadline')
+                self.assertNotEqual(process.returncode, 0, err)
+                self.assertIn('reader timed out', err)
+                self.assertEqual(out, '')
+                self.assertTrue(Path(directory, 'xprobe-entered').exists())
+
+    def test_observer_diagnostics_distinguish_timeout_from_bad_data(self):
+        for status in (2, 124, 137):
+            result = shell('log() { echo "$*" >&2; };\n' + function('observer_failed') +
+                           f'\nobserver_failed {status} fixture')
+            self.assertEqual(result.returncode, status)
+            self.assertIn('timed out' if status in (124, 137) else 'malformed data', result.stderr)
+
     def test_electron_frames_are_unavailable_not_zero(self):
-        result = shell(function('frame_count') +
+        result = shell(function('observer_failed') + function('frame_count') +
                        'label=electron-signed-out; python3() { echo should-not-run; return 2; }; frame_count')
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, 'NA\n')
