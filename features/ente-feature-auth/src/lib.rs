@@ -22,6 +22,7 @@ pub mod password_screen;
 pub mod request;
 pub mod screen;
 pub mod secret;
+mod sign_out_screen;
 pub mod step;
 pub mod view;
 mod widgets;
