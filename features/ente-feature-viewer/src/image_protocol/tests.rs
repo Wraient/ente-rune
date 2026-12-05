@@ -19,7 +19,13 @@ fn visible() -> ImageState {
             height: 400,
         }),
         fallback: FallbackState::Primary,
-        view: TextureLease(99),
+        view: TextureLease(
+            99,
+            Request::Fit(Extent {
+                width: 800,
+                height: 400,
+            }),
+        ),
     }
 }
 fn decoding() -> (ImageState, Ticket) {
@@ -81,7 +87,13 @@ fn decode_refusal_issues_a_reduced_reservation() {
         state,
         ImageState::Reserving {
             work: Work {
-                retained: RetainedView::Mounted(TextureLease(99)),
+                retained: RetainedView::Mounted(TextureLease(
+                    99,
+                    Request::Fit(Extent {
+                        width: 800,
+                        height: 400
+                    })
+                )),
                 ..
             },
             ..
@@ -124,7 +136,13 @@ fn upload_refusal_issues_a_reduced_reservation() {
         state,
         ImageState::Reserving {
             work: Work {
-                retained: RetainedView::Mounted(TextureLease(99)),
+                retained: RetainedView::Mounted(TextureLease(
+                    99,
+                    Request::Fit(Extent {
+                        width: 800,
+                        height: 400
+                    })
+                )),
                 ..
             },
             ..
@@ -148,7 +166,13 @@ fn superseding_retire_releases_preview_without_waiting_for_worker() {
     assert_eq!(
         step(&mut state, ImageEvent::Retire),
         vec![
-            ImageEffect::Release(Lease::Texture(TextureLease(99))),
+            ImageEffect::Release(Lease::Texture(TextureLease(
+                99,
+                Request::Fit(Extent {
+                    width: 800,
+                    height: 400
+                })
+            ))),
             ImageEffect::Rebuild,
             ImageEffect::Release(Lease::Source(SourceLease {
                 generation: 71,
@@ -181,6 +205,7 @@ fn unsupported_backend_preserves_preview_and_tries_converter_before_terminal() {
         step(
             &mut state,
             ImageEvent::Failed {
+                diagnosed_at: 3,
                 ticket,
                 failure: ImageFailure::Unsupported(MediaFormat::Heif)
             }
@@ -202,7 +227,16 @@ fn unsupported_backend_preserves_preview_and_tries_converter_before_terminal() {
     let ImageState::Reserving { ticket, work } = &state else {
         panic!("must try fallback")
     };
-    assert_eq!(work.retained, RetainedView::Mounted(TextureLease(99)));
+    assert_eq!(
+        work.retained,
+        RetainedView::Mounted(TextureLease(
+            99,
+            Request::Fit(Extent {
+                width: 800,
+                height: 400
+            })
+        ))
+    );
     let ticket = *ticket;
     step(
         &mut state,
@@ -215,6 +249,7 @@ fn unsupported_backend_preserves_preview_and_tries_converter_before_terminal() {
         step(
             &mut state,
             ImageEvent::Failed {
+                diagnosed_at: 3,
                 ticket,
                 failure: ImageFailure::Unsupported(MediaFormat::Heif)
             }
@@ -224,14 +259,28 @@ fn unsupported_backend_preserves_preview_and_tries_converter_before_terminal() {
     assert!(matches!(
         state,
         ImageState::Unsupported {
-            retained: RetainedView::Mounted(TextureLease(99)),
+            retained: RetainedView::Mounted(TextureLease(
+                99,
+                Request::Fit(Extent {
+                    width: 800,
+                    height: 400
+                })
+            )),
             ..
         }
     ));
     for _ in 0..1000 {
         assert!(step(&mut state, ImageEvent::Retry).is_empty());
     }
-    assert!(step(&mut state, ImageEvent::Retire).contains(&ImageEffect::Release(Lease::Texture(TextureLease(99)))));
+    assert!(
+        step(&mut state, ImageEvent::Retire).contains(&ImageEffect::Release(Lease::Texture(TextureLease(
+            99,
+            Request::Fit(Extent {
+                width: 800,
+                height: 400
+            })
+        ))))
+    );
 }
 fn assert_plan_and_preview(state: &ImageState, expected: Ticket) {
     let ImageState::Decoding { ticket, work } = state else {
@@ -245,7 +294,16 @@ fn assert_plan_and_preview(state: &ImageState, expected: Ticket) {
             extent: extent()
         }
     );
-    assert_eq!(work.retained, RetainedView::Mounted(TextureLease(99)));
+    assert_eq!(
+        work.retained,
+        RetainedView::Mounted(TextureLease(
+            99,
+            Request::Fit(Extent {
+                width: 800,
+                height: 400
+            })
+        ))
+    );
 }
 #[test]
 fn wrong_ticket_cannot_reduce_current_plan_or_consume_its_preview() {
@@ -320,11 +378,19 @@ fn attempt_exhaustion_preserves_preview_and_requires_a_new_generation() {
         vec![ImageEffect::ShowRecovery(RecoveryCause::AttemptExhausted)]
     );
     assert!(
-        matches!(&state, ImageState::Exhausted { work } if work.retained == RetainedView::Mounted(TextureLease(99)))
+        matches!(&state, ImageState::Exhausted { work } if work.retained == RetainedView::Mounted(TextureLease(99, Request::Fit(Extent { width: 800, height: 400 }))))
     );
     assert!(step(&mut state, ImageEvent::Retry).is_empty());
     assert!(step(&mut state, ImageEvent::Demand(Request::Fit(extent()))).is_empty());
-    assert!(step(&mut state, ImageEvent::Retire).contains(&ImageEffect::Release(Lease::Texture(TextureLease(99)))));
+    assert!(
+        step(&mut state, ImageEvent::Retire).contains(&ImageEffect::Release(Lease::Texture(TextureLease(
+            99,
+            Request::Fit(Extent {
+                width: 800,
+                height: 400
+            })
+        ))))
+    );
 }
 #[test]
 fn undecodable_tries_converter_before_terminal_diagnosis() {
@@ -332,6 +398,7 @@ fn undecodable_tries_converter_before_terminal_diagnosis() {
     let effects = step(
         &mut state,
         ImageEvent::Failed {
+            diagnosed_at: 3,
             ticket,
             failure: ImageFailure::Undecodable,
         },
@@ -342,11 +409,12 @@ fn undecodable_tries_converter_before_terminal_diagnosis() {
     assert_eq!(plan.backend, Backend::Converter);
     let ticket = *ticket;
     assert!(
-        matches!(&state, ImageState::Reserving { work, .. } if work.retained == RetainedView::Mounted(TextureLease(99)))
+        matches!(&state, ImageState::Reserving { work, .. } if work.retained == RetainedView::Mounted(TextureLease(99, Request::Fit(Extent { width: 800, height: 400 }))))
     );
     let effects = step(
         &mut state,
         ImageEvent::Failed {
+            diagnosed_at: 3,
             ticket,
             failure: ImageFailure::Undecodable,
         },
@@ -354,7 +422,13 @@ fn undecodable_tries_converter_before_terminal_diagnosis() {
     assert_eq!(
         effects,
         vec![
-            ImageEffect::Release(Lease::Texture(TextureLease(99))),
+            ImageEffect::Release(Lease::Texture(TextureLease(
+                99,
+                Request::Fit(Extent {
+                    width: 800,
+                    height: 400
+                })
+            ))),
             ImageEffect::Rebuild
         ]
     );
@@ -368,13 +442,25 @@ fn yield_unsupported_releases_preview_and_preserves_diagnosis() {
             next_attempt: 3,
             format: MediaFormat::Other,
         },
-        retained: RetainedView::Mounted(TextureLease(99)),
+        retained: RetainedView::Mounted(TextureLease(
+            99,
+            Request::Fit(Extent {
+                width: 800,
+                height: 400,
+            }),
+        )),
         format: MediaFormat::Heif,
     };
     assert_eq!(
         step(&mut state, ImageEvent::Yield),
         vec![
-            ImageEffect::Release(Lease::Texture(TextureLease(99))),
+            ImageEffect::Release(Lease::Texture(TextureLease(
+                99,
+                Request::Fit(Extent {
+                    width: 800,
+                    height: 400
+                })
+            ))),
             ImageEffect::Rebuild
         ]
     );
@@ -434,7 +520,7 @@ fn device_loss_is_lease_tagged_and_reserves_the_current_request() {
         },
     );
     assert!(
-        matches!(effects.as_slice(), [ImageEffect::Release(Lease::Texture(TextureLease(99))),
+        matches!(effects.as_slice(), [ImageEffect::Release(Lease::Texture(TextureLease(99, Request::Fit(Extent { width: 800, height: 400 })))),
         ImageEffect::Rebuild, ImageEffect::Reserve { plan, .. }] if plan.extent == Extent { width: 800, height: 400 })
     );
     assert!(matches!(
@@ -465,7 +551,13 @@ fn retire_each_live_phase_releases_controller_ownership() {
         }
         let effects = step(&mut state, ImageEvent::Retire);
         assert!(matches!(effects.first(), Some(ImageEffect::Retire(..))));
-        assert!(effects.contains(&ImageEffect::Release(Lease::Texture(TextureLease(99)))));
+        assert!(effects.contains(&ImageEffect::Release(Lease::Texture(TextureLease(
+            99,
+            Request::Fit(Extent {
+                width: 800,
+                height: 400
+            })
+        )))));
         assert!(matches!(effects.last(), Some(ImageEffect::Release(Lease::Source(..)))));
         assert_eq!(state, ImageState::Retired);
         // Source release is the controller ref only; the runner's worker ref is held until exit.
@@ -589,7 +681,7 @@ fn changed_demand_after_actual_refusal_and_floor_uses_new_extent() {
         }
         assert!(matches!(effects.as_slice(), [ImageEffect::Reserve { plan, .. }] if plan.extent == request.extent()));
         assert!(matches!(&state, ImageState::Reserving { work, .. }
-            if work.retained == RetainedView::Mounted(TextureLease(99)) && work.plan.backend == Backend::Native));
+            if work.retained == RetainedView::Mounted(TextureLease(99, Request::Fit(Extent { width: 800, height: 400 }))) && work.plan.backend == Backend::Native));
         for _ in 0..1000 {
             assert!(step(&mut state, ImageEvent::Demand(request)).is_empty());
         }
@@ -601,3 +693,12 @@ mod completion;
 
 #[path = "recovery_tests.rs"]
 mod recovery;
+
+#[path = "wiring_tests.rs"]
+mod wiring;
+
+#[path = "coverage_tests.rs"]
+mod coverage;
+
+#[path = "review_tests.rs"]
+mod review;

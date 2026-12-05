@@ -821,3 +821,11 @@ we reject baselines later than deadline minus one second and idle intervals belo
 one second, and report CPU duration and observation completion separately.
 The near-deadline and distinct-observation fixtures pin rejection/reporting.
 No sample retries are added, and runtime results remain unmeasured.
+
+## 2026-12-05 — A dropped upload cannot certify a retained preview (#87)
+
+Completion belongs to the upload whose texture is accepted. When a sharper retained bundle
+causes a smaller Complete upload to be released, keep refinement pending rather than borrow
+that completion flag. This conservative rule also keeps a previously complete retained view
+pending after a dropped smaller result; it remains mounted and sharp. A future coverage-reuse
+optimization may carry explicit provenance, tracked with the remaining #82 work.
