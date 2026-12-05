@@ -210,6 +210,26 @@ fn device_loss_replans_half_size_pending_refinement_to_full_extent() {
 }
 #[test]
 fn admission_epoch_prevents_redundant_capacity_failure_retry() {
+    // Provisional output at the unchanged admission epoch must settle, too.
+    let mut initial = visible();
+    let effects = deliver(&mut initial, ImageEvent::Demand(Request::Fit(extent())), 9);
+    let [ImageEffect::Reserve { ticket, .. }] = effects.as_slice() else {
+        panic!("initial admission")
+    };
+    let ticket = *ticket;
+    upload(&mut initial, ticket);
+    assert!(
+        !deliver(
+            &mut initial,
+            ImageEvent::Uploaded {
+                ticket,
+                result: UploadState::Provisional(preview(100, 1024, 512))
+            },
+            9
+        )
+        .iter()
+        .any(|effect| matches!(effect, ImageEffect::Reserve { .. }))
+    );
     let mut state = visible();
     let effects = deliver(&mut state, ImageEvent::Demand(Request::Fit(extent())), 9);
     let [ImageEffect::Reserve { ticket, .. }] = effects.as_slice() else {
@@ -247,4 +267,82 @@ fn older_refusal_cannot_roll_back_admission_epoch() {
     assert!(matches!(effects.as_slice(), [ImageEffect::Reserve { plan, .. }]
         if plan.extent == Extent { width: 512, height: 256 }));
     assert!(matches!(&state, ImageState::Reserving { work, .. } if work.capacity == CapacityEpoch::Observed(9)));
+}
+
+#[test]
+fn decode_progress_preserves_new_capacity_for_provisional_upload_replay() {
+    let mut state = visible();
+    let effects = deliver(&mut state, ImageEvent::Demand(Request::Fit(extent())), 3);
+    let [ImageEffect::Reserve { ticket, .. }] = effects.as_slice() else {
+        panic!("admission")
+    };
+    let ticket = *ticket;
+    deliver(
+        &mut state,
+        ImageEvent::Granted {
+            ticket,
+            lease: MediaLease(8),
+        },
+        4,
+    );
+    deliver(
+        &mut state,
+        ImageEvent::Decoded {
+            ticket,
+            decoded: DecodedLease(9),
+        },
+        4,
+    );
+    assert!(
+        deliver(
+            &mut state,
+            ImageEvent::Failed {
+                ticket: Ticket {
+                    attempt: ticket.attempt + 1,
+                    ..ticket
+                },
+                failure: ImageFailure::Recoverable(RecoveryCause::Capacity),
+            },
+            4
+        )
+        .is_empty()
+    );
+    let effects = deliver(
+        &mut state,
+        ImageEvent::Uploaded {
+            ticket,
+            result: UploadState::Provisional(preview(100, 1024, 512)),
+        },
+        4,
+    );
+    assert!(matches!(effects.as_slice(), [ImageEffect::Release(Lease::Texture(_)),
+        ImageEffect::Rebuild, ImageEffect::Reserve { plan, .. }] if plan.extent == extent()));
+}
+#[test]
+fn stale_answer_releases_its_lease_without_consuming_recovery_wakeup() {
+    let (mut state, ticket) = recovery::half_uploading();
+    step(
+        &mut state,
+        ImageEvent::Uploaded {
+            ticket,
+            result: UploadState::Provisional(preview(100, 512, 256)),
+        },
+    );
+    let stale = Ticket {
+        attempt: ticket.attempt - 1,
+        ..ticket
+    };
+    let effects = deliver(
+        &mut state,
+        ImageEvent::Granted {
+            ticket: stale,
+            lease: MediaLease(88),
+        },
+        4,
+    );
+    assert!(
+        matches!(effects.as_slice(), [ImageEffect::Release(Lease::Media(MediaLease(88))),
+        ImageEffect::Reserve { plan, .. }] if plan.extent == extent())
+    );
+    assert!(matches!(&state, ImageState::Reserving { work, .. } if work.capacity == CapacityEpoch::Observed(4)));
 }

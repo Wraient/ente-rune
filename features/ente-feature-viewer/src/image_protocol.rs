@@ -297,17 +297,25 @@ pub mod index;
 /// fn bypass(state: &mut ImageState) { step(state, ImageEvent::CapacityAvailable(1)); }
 /// ```
 pub fn deliver(state: &mut ImageState, answer: ImageEvent, capacity_epoch: u64) -> Vec<ImageEffect> {
-    // Stamp admission/current work before a diagnosis can enter recovery.
-    // Keep the previous epoch for refusals/uploads so a newer snapshot can wake them.
-    let admission = !matches!(
-        answer,
-        ImageEvent::ResourceLimited { .. } | ImageEvent::Uploaded { .. } | ImageEvent::CapacityAvailable(..)
-    );
-    if admission {
+    // Only a live diagnosis describes capacity at failure. Progress and stale
+    // replies must preserve admission/refusal history for the final wake replay.
+    if matches!((&*state, &answer), (
+        ImageState::Reserving { ticket: live, .. } | ImageState::Decoding { ticket: live, .. }
+        | ImageState::Uploading { ticket: live, .. }, ImageEvent::Failed { ticket, .. }
+    ) if live == ticket)
+    {
         observe_capacity(state, capacity_epoch);
     }
+    let intent = matches!(
+        answer,
+        ImageEvent::Demand(..) | ImageEvent::Retry | ImageEvent::DeviceLost { .. } | ImageEvent::Released { .. }
+    );
     let mut effects = step(state, answer);
-    if admission {
+    if intent
+        && effects
+            .iter()
+            .any(|effect| matches!(effect, ImageEffect::Reserve { .. }))
+    {
         observe_capacity(state, capacity_epoch);
     }
     effects.extend(notify_capacity(state, capacity_epoch));

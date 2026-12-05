@@ -452,7 +452,7 @@ A ResourceLimited/Failed answer ends its operation's lease first (or the broker 
 until its actual release); it cannot overlap fallback allocations with the retired operation.
 
 **Ordered broker delivery is mandatory.** All refusals, grants, decode and upload completions
-must go through `deliver(state, answer, current_capacity_epoch)` in the parent; raw image `step` is crate-private, with a compile-fail API test. Standalone capacity notifications use `notify_capacity(state, epoch)`. Admission and non-upload diagnoses record the current snapshot before recovery, avoiding a redundant retry at Unseen; older refusals cannot roll back a recorded epoch. This is enforced at the public API boundary in the parent
+must go through `deliver(state, answer, current_capacity_epoch)` in the parent; raw image `step` is crate-private, with a compile-fail API test. Standalone capacity notifications use `notify_capacity(state, epoch)`. Newly admitted intent and ticket/stage-matching diagnoses record the current snapshot; Granted/Decoded progress and stale replies preserve the prior epoch for upload/recovery replay, avoiding a redundant retry at Unseen; older refusals cannot roll back a recorded epoch. This is enforced at the public API boundary in the parent
 adapter. The single broker publisher snapshots its current epoch when publishing, serializes
 answer then capacity snapshot as one indivisible batch, and never coalesces away that snapshot.
 A capacity notification may have arrived while an image was Reserving/Decoding and been ignored;
