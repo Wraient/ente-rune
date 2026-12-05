@@ -198,6 +198,10 @@ pub fn scene(name: &str) -> ViewerView {
             v.dispatch(0.0, ViewerEvent::ToggleControls);
         }
         "viewer-fullscreen" | "viewer-auto-hidden" | "viewer-locked-hidden" => {
+            // Fixture-declared fullscreen: no window stands behind the scene,
+            // so the sync machine assumes it instead of following OS reports
+            // (which would revert the chrome on the first input).
+            v.assume_window_fullscreen();
             v.dispatch(0.0, ViewerEvent::ToggleFullscreen);
             if name == "viewer-auto-hidden" {
                 if let ViewerState::Open(open) = v.state()

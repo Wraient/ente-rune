@@ -30,6 +30,6 @@ fn set(s: &mut super::State, name: &str) {
     // The shell mounts the viewer screen once opened and keeps it mounted
     // after close (closed placeholder + focus); the gallery→viewer wiring
     // that will manage this flag lands in PR-2.
-    s.viewer_open = true;
+    s.viewer_mount = super::ViewerMount::Shown;
     s.viewer = ente_feature_viewer::fixture::scene(name);
 }

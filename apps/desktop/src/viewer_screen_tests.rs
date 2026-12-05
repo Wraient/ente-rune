@@ -595,8 +595,8 @@ fn os_confirmed_fullscreen_updates_the_chrome() {
     let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
     rt.set_full_screen(true);
     rt.frame(0.0);
-    // Pump an input through the view: Up is a no-op at Fit, but `input`
-    // consumes the armed OS transition first.
+    // Pump an input through the view: Up is a no-op at Fit, but the head of
+    // `input` reconciles first.
     rt.key(KeyEvent::from(Key::Up));
     rt.frame(0.0);
     assert!(controls(&rt).is_fullscreen());
@@ -619,12 +619,91 @@ fn os_initiated_exit_is_reflected() {
     rt.frame(0.0);
     rt.set_full_screen(false);
     rt.frame(0.0);
-    // Pump an input through the view: Up is a no-op at Fit, but `input`
-    // consumes the armed OS transition first.
+    // Pump an input through the view: Up is a no-op at Fit, but the head of
+    // `input` reconciles first.
     rt.key(KeyEvent::from(Key::Up));
     rt.frame(0.0);
     assert_eq!(controls(&rt), ControlsState::WindowedVisible);
     focus(&rt);
+}
+
+#[test]
+fn opening_into_fullscreen_converges() {
+    // The viewer opens while the OS is already fullscreen: the first
+    // reconciliation flips the windowed chrome up instead of waiting for a
+    // transition that already happened.
+    let mut rt = app(&Options {
+        fixture: Some(0),
+        ..Options::default()
+    })
+    .headless_runtime(space::WINDOW, Env::new(true, 1.0));
+    rt.set_full_screen(true);
+    rt.frame(0.0);
+    rt.state.viewer_mount = super::ViewerMount::Shown;
+    rt.state.viewer.dispatch(
+        0.0,
+        ViewerEvent::Open {
+            source: Source::Engine,
+            items: vec![ViewerItem {
+                id: 1,
+                title: "Full.png".into(),
+                creation_time: 0,
+                kind: FileKind::Image,
+                width: Some(1600),
+                height: Some(1000),
+                size_bytes: Some(6400000),
+                thumb: None,
+            }],
+            index: 0,
+            viewport: Viewport::new(1170.0, 710.0),
+            fullscreen: false,
+        },
+    );
+    // Pump until the machine converges with the window (bounded: headless
+    // view/input/layout ordering is an implementation detail; what matters
+    // is that convergence always happens). Up is a no-op at Fit.
+    for _ in 0..10 {
+        rt.frame(0.0);
+        if controls(&rt).is_fullscreen() {
+            break;
+        }
+        rt.key(KeyEvent::from(Key::Up));
+    }
+    rt.frame(0.0);
+    assert!(controls(&rt).is_fullscreen());
+    focus(&rt);
+}
+
+#[test]
+fn refused_fullscreen_request_reverts() {
+    // The request goes out but the OS never confirms: the next reconcile
+    // drops the optimistic chrome instead of holding it indefinitely.
+    let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
+    rt.key(KeyEvent::from(Key::Text("f".into())));
+    rt.frame(0.0);
+    assert!(controls(&rt).is_fullscreen());
+    rt.key(KeyEvent::from(Key::Up));
+    rt.frame(0.0);
+    assert_eq!(controls(&rt), ControlsState::WindowedVisible);
+    focus(&rt);
+}
+
+#[test]
+fn escape_exits_fullscreen_before_closing() {
+    // Official 82415ed FileViewer.tsx:1219-1225: Chromium consumes the first
+    // Esc to exit HTML fullscreen while the viewer stays open; only a second
+    // Esc closes it.
+    let mut rt = scene_rt("viewer-fullscreen", true, space::WINDOW);
+    assert!(controls(&rt).is_fullscreen());
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.0);
+    assert!(rt.state.viewer.state().is_open());
+    assert_eq!(controls(&rt), ControlsState::WindowedVisible);
+    focus(&rt);
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.0);
+    assert!(!rt.state.viewer.state().is_open());
+    assert_eq!(rt.presented_focus_key(), Some("viewer-closed"));
 }
 
 #[test]
@@ -682,7 +761,7 @@ fn mismatched_aspect_thumb_lays_out_at_its_own_dims() {
         },
     );
     // Mount the viewer screen (scenes do this via viewer_scenes::set).
-    rt.state.viewer_open = true;
+    rt.state.viewer_mount = super::ViewerMount::Shown;
     rt.frame(0.0);
     rt.frame(0.0);
     rt.settle_all();

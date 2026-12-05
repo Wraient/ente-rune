@@ -848,17 +848,28 @@ rev") — Rune rev `45e2375` does expose one: `Tx::set_full_screen` /
 via `Cx::is_full_screen` (`runtime/cx.rs:456`; `Runtime::set_full_screen`
 for headless). The gate is reverted; the control is wired instead:
 `ViewerView::input` forwards the machine's `SetFullscreen` to the window,
-and the view records `Cx::is_full_screen()` at build time, edge-triggering a
-`WindowFullscreenChanged` dispatch (consumed at the head of `input` and
-layout) so the chrome reconciles when the OS enters/exits behind us. The
-machine keeps its optimistic toggle and never assumes the request: denial
-leaves the chrome optimistic until the next toggle (documented residual).
-First sighting only baselines, so fixture scenes stay stable; a same-size
-transition without input or layout converges on the next of either.
+and a `WindowFullscreenSync` machine (`Unseen`/`Assumed`/`Synced`, total
+`step_sync`, no wildcards) folds every OS report into polled reconciliation
+at the head of `input`/layout. Opus's review asked for an explicit machine
+rather than the two-`Cell` encoding; the `Requested` example variant was
+deliberately omitted — a denied request has no verdict signal at this rev,
+so suppressing the follow-up while "in flight" would leave refused chrome
+stale indefinitely, and the level-triggered poll converges both confirmation
+and refusal (same-turn flicker is bounded by the frame rate and self-corrects).
+`Assumed` holds fixture chrome without a window: unconfirmed reports never
+dislodge it, so interactive fixture tests stay stable. `app_poll`/desktop
+`view` cannot host the converge point (no `Cx`/no `&mut`+`tx` there), so
+`input`/layout own it; the idle test still passes (no transitions, no
+Rebuild churn). Esc in fullscreen exits first per
+`FileViewer.tsx:1219-1225` (second Esc closes). Pinned by
+`step_sync` unit tests (every state × event pair),
+`zoom_button_visible`/`dims_over_limit` unit tests (M11),
+`fullscreen_request` unit tests, plus desktop
 `fullscreen_button_and_key_request_the_window`,
-`os_confirmed_fullscreen_updates_the_chrome` and `os_initiated_exit_is_reflected`
-pin exposure and both OS directions (gate-removal, feedback-removal and
-record-removal mutations each fail their test). The one-line `tx.set_full_screen`
+`os_confirmed_fullscreen_updates_the_chrome`,
+`os_initiated_exit_is_reflected`, `opening_into_fullscreen_converges`,
+`refused_fullscreen_request_reverts` and `escape_exits_fullscreen_before_closing`.
+The one-line `tx.set_full_screen`
 forward is headless-unobservable (headless drops window requests by design)
 and stands review-verified against Rune's documented example. Toolbar
 baselines regenerated for the restored button.

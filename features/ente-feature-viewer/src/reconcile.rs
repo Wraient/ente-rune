@@ -129,16 +129,8 @@ pub(crate) fn handle_slot_event(
     }
 }
 
-/// Downscales decoded pixels to fit the atlas side limit, preserving aspect.
-/// Box filter stopgap until the decode lane delivers fittable pixels itself
-/// (issue #57); a 9000x1000 still decodes to 8192x910, never blank. In place
-/// with no additional allocation, so the decode's existing reservation already
-/// covers the peak: every covered input row stays at or below the output row
-/// being written, and each output element is fully accumulated before its
-/// write, so no read ever follows its write.
-/// Shape check for the resample guard: the host downscale indexes
-/// `pixels` directly, so a result whose buffer does not match its dims must
-/// fall through to `step_slot`, which fails it permanently — never Resample.
+/// Shape check for the resample guard: only well-formed buffers reach the
+/// host downscale.
 fn well_formed(rgba: &ente_media::Rgba) -> bool {
     let expected = (rgba.width as usize)
         .saturating_mul(rgba.height as usize)
@@ -146,6 +138,11 @@ fn well_formed(rgba: &ente_media::Rgba) -> bool {
     rgba.width != 0 && rgba.height != 0 && rgba.pixels.len() == expected
 }
 
+/// Downscales decoded pixels to fit the texture side limit, preserving
+/// aspect (the box filter stopgap; see the module docs). Indexes `pixels`
+/// directly, so callers must pass a buffer matching its dims: the resample
+/// guard admits only well-formed input and malformed results fall through to
+/// `step_slot`, which fails them permanently — never Resample.
 pub(crate) fn downscale_to_limit(mut image: ente_media::Rgba, limit: u32) -> ente_media::Rgba {
     let (w, h) = (image.width, image.height);
     if w <= limit && h <= limit || w == 0 || h == 0 {

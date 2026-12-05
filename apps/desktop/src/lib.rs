@@ -106,6 +106,16 @@ impl Section {
     }
 }
 
+/// Whether the viewer screen is mounted. A mount enum rather than a mode
+/// bool: `root()` derives the auth mode, and only an explicit mount keeps
+/// the viewer screen sticky across close without a second mode flag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ViewerMount {
+    #[default]
+    Hidden,
+    Shown,
+}
+
 type Now = Arc<dyn Fn() -> jiff::Timestamp + Send + Sync>;
 
 /// Which top-level UI fills the window: the viewer screen once opened (sticky:
@@ -126,12 +136,12 @@ pub struct State {
     pub gallery: Gallery,
     pub auth: LoginView,
     pub viewer: ente_feature_viewer::view::ViewerView,
-    /// The viewer screen stays mounted once opened (scenes open it; the
-    /// gallery→viewer wiring lands in PR-2). `root()` exposes it as
+    /// Whether the viewer screen is mounted. Once `Shown` (scenes mount it;
+    /// the gallery→viewer wiring lands in PR-2), `root()` reports
     /// `Root::Viewer`, so the screen — including the closed placeholder and
     /// its focus — survives the viewer machine closing, mirroring the
     /// pre-merge semantics the scene probes pin.
-    pub viewer_open: bool,
+    pub viewer_mount: ViewerMount,
     report: Report,
     midnight: MidnightState,
     now: Now,
@@ -165,7 +175,7 @@ impl State {
             gallery,
             auth: LoginView::default(),
             viewer: ente_feature_viewer::view::ViewerView::default(),
-            viewer_open: false,
+            viewer_mount: ViewerMount::Hidden,
             report,
             midnight,
             now,
@@ -181,10 +191,10 @@ impl State {
 
     /// The auth machine is the single owner of signed-in state: the gallery shows exactly
     /// while it is `SignedIn` (sign-out dialogs render over the auth tree in this slice).
-    /// An opened viewer takes precedence and stays mounted (see `viewer_open`).
+    /// An opened viewer takes precedence and stays mounted (see `viewer_mount`).
     #[must_use]
     pub fn root(&self) -> Root {
-        if self.viewer_open {
+        if self.viewer_mount == ViewerMount::Shown {
             Root::Viewer
         } else if matches!(self.auth.auth(), AuthState::SignedIn(_)) {
             Root::Main

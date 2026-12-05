@@ -7,22 +7,73 @@ use rune::{El, Icon, KeyEvent, Pixels, Tx, el, icon, row, text};
 
 use crate::input::{PointerEffect, PointerState, drag_event, key_input, pointer_step};
 use crate::{
-    FileKind, KeyAction, SlotState, ViewerEffect, ViewerEvent, ViewerProgress, ViewerState, Viewport, ZoomState,
+    FileKind, KeyAction, OpenViewer, SlotState, ViewerEffect, ViewerEvent, ViewerProgress, ViewerState, Viewport,
+    ZoomState,
 };
+
+/// OS fullscreen follow-up: explicit sync machine (no encoded state — one
+/// enum, total step below). The window is the source of truth; the machine
+/// never assumes a request. A `Requested` state was deliberately left out: a
+/// denied request has no verdict signal at this Rune rev, so suppressing the
+/// follow-up while "in flight" would leave refused chrome stale indefinitely.
+/// Level-triggered reconcile converges both confirmation and refusal; the
+/// same-turn flicker it permits is bounded by the frame rate and self-corrects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WindowFullscreenSync {
+    /// No OS report seen yet; nothing to reconcile against.
+    #[default]
+    Unseen,
+    /// A fixture scene declares fullscreen chrome without a window behind it.
+    /// OS reports never dislodge it; only real confirmation syncs it.
+    Assumed,
+    /// Last OS-reported window state. The poll below follows it whenever the
+    /// machine disagrees — including open-into-fullscreen and a refused
+    /// request, which edge-triggered designs miss.
+    Synced(bool),
+}
+
+/// Inputs to the window-fullscreen sync machine. `Observed` arrives from the
+/// view on every build (`Cx::is_full_screen`); `Reconcile` arrives from
+/// `input`/layout with what the machine currently shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyncEvent {
+    Observed(bool),
+    Reconcile { showing: bool },
+}
+
+/// Total transition table: every state × event pair is named, no wildcards.
+/// The follow-up (`Some`) tells the caller to dispatch
+/// `WindowFullscreenChanged`; the machine itself reconciles (no-op if it
+/// already matches), so converging never churns.
+fn step_sync(state: WindowFullscreenSync, event: SyncEvent) -> (WindowFullscreenSync, Option<bool>) {
+    match (state, event) {
+        // First sighting baselines; the poll below converges the machine
+        // (open-into-fullscreen flips here, the usual case reconciles silent).
+        (WindowFullscreenSync::Unseen, SyncEvent::Observed(have)) => (WindowFullscreenSync::Synced(have), None),
+        (WindowFullscreenSync::Unseen, SyncEvent::Reconcile { .. }) => (WindowFullscreenSync::Unseen, None),
+        // Fixture fiction holds until the OS actually confirms it.
+        (WindowFullscreenSync::Assumed, SyncEvent::Observed(true)) => (WindowFullscreenSync::Synced(true), None),
+        (WindowFullscreenSync::Assumed, SyncEvent::Observed(false)) => (WindowFullscreenSync::Assumed, None),
+        (WindowFullscreenSync::Assumed, SyncEvent::Reconcile { .. }) => (WindowFullscreenSync::Assumed, None),
+        // Steady state tracks the OS; the poll follows real divergences.
+        (WindowFullscreenSync::Synced(_), SyncEvent::Observed(have)) => (WindowFullscreenSync::Synced(have), None),
+        (WindowFullscreenSync::Synced(have), SyncEvent::Reconcile { showing }) if showing == have => {
+            (WindowFullscreenSync::Synced(have), None)
+        }
+        (WindowFullscreenSync::Synced(have), SyncEvent::Reconcile { .. }) => {
+            (WindowFullscreenSync::Synced(have), Some(have))
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct ViewerView {
     state: ViewerState,
     painted: Vec<Pixels>,
     pointer: PointerState,
-    /// Fullscreen state the OS last reported at view-build time
-    /// (`Cx::is_full_screen`). `view` records it; only a *change* arms the
-    /// machine follow-up below, so the first sighting just baselines and
-    /// fixture scenes stay stable. Plain observation cache like `painted`.
-    last_seen_fullscreen: std::cell::Cell<Option<bool>>,
-    /// An OS fullscreen transition arrived since the last reconciliation.
-    /// Consumed by the next `input` or layout, whichever runs first.
-    window_transition_pending: std::cell::Cell<bool>,
+    /// The window-fullscreen sync machine above. `view` feeds it OS reports
+    /// (shared ref is enough: `Cell`); `input`/layout reconcile through it.
+    sync: std::cell::Cell<WindowFullscreenSync>,
 }
 
 impl ViewerView {
@@ -67,9 +118,18 @@ impl ViewerView {
         };
         // PR-3b renders the Info/Shortcuts panels; until then keep them inactive so
         // I/? can never open an invisible overlay that swallows the other keys.
-        match crate::map_key(open.overlay, input) {
+        let action = match crate::map_key(open.overlay, input) {
             None | Some(KeyAction::OpenInfo | KeyAction::OpenShortcuts) => return false,
-            Some(_) => (),
+            Some(action) => action,
+        };
+        // Official 82415ed web/packages/gallery/components/viewer/FileViewer.tsx:1219-1225:
+        // Chromium consumes the first Esc to exit HTML fullscreen while the
+        // viewer stays open; only a second Esc closes it. Match it: Esc in
+        // fullscreen exits first (the machine toggles and emits SetFullscreen,
+        // which `input` forwards), Esc windowed closes.
+        if matches!(action, KeyAction::CloseViewer) && open.controls.is_fullscreen() {
+            self.input(ViewerEvent::ToggleFullscreen, tx);
+            return true;
         }
         self.input(ViewerEvent::KeyPressed(input), tx);
         true
@@ -78,18 +138,14 @@ impl ViewerView {
     /// Rune owns focus; its Tx queues focus after the current control activation.
     /// The host receives I/O effects separately through dispatch (PR-2 integration).
     fn input(&mut self, event: ViewerEvent, tx: &mut Tx) {
-        // Converge with the window before acting: an OS transition observed
-        // since the last reconciliation becomes the machine state first.
+        // Converge with the window before acting: a divergence between the
+        // machine and the last OS report becomes the machine state first.
         let mut effects = self.poll_window_transition(tx);
         effects.extend(self.dispatch(tx.clock(), event));
-        // The window owns fullscreen: forward the machine's request. The
-        // machine already shows its intent optimistically; if the OS refuses,
-        // the next observed transition reconciles back (residual documented
-        // in decisions.md).
-        for effect in &effects {
-            if let ViewerEffect::SetFullscreen(fullscreen) = effect {
-                tx.set_full_screen(*fullscreen);
-            }
+        // The window owns fullscreen: forward the machine's request. The next
+        // poll reconciles back if the OS never confirms (see `step_sync`).
+        if let Some(fullscreen) = fullscreen_request(&effects) {
+            tx.set_full_screen(fullscreen);
         }
         if !effects.iter().any(|e| matches!(e, ViewerEffect::Rebuild)) {
             tx.live_only();
@@ -106,48 +162,40 @@ impl ViewerView {
         );
     }
 
-    fn over_limit_ready(&self) -> bool {
-        let ViewerState::Open(open) = &self.state else {
-            return false;
-        };
-        let limit = rune::image::pixels::max_side();
-        open.current_image_dims().is_some_and(|(w, h)| w > limit || h > limit)
+    /// Fixture scenes with fullscreen chrome declare the OS assumption
+    /// directly: no window stands behind them, so OS reports must not
+    /// dislodge their chrome. Real opens start `Unseen` and converge.
+    pub(crate) fn assume_window_fullscreen(&self) {
+        self.sync.set(WindowFullscreenSync::Assumed);
     }
 
-    /// Record the OS-reported window fullscreen state (`Cx::is_full_screen`),
-    /// read at view-build time. Only a change since the last sighting arms a
-    /// machine follow-up; the first sighting just baselines.
+    /// Feed one OS report into the sync machine. Runs on every view build;
+    /// the follow-up itself is dispatched by `poll_window_transition`, which
+    /// compares against what the machine shows.
     fn note_window_fullscreen(&self, fullscreen: bool) {
-        match self.last_seen_fullscreen.get() {
-            None => self.last_seen_fullscreen.set(Some(fullscreen)),
-            Some(prev) if prev != fullscreen => {
-                self.last_seen_fullscreen.set(Some(fullscreen));
-                self.window_transition_pending.set(true);
-            }
-            _ => {}
-        }
+        let (next, _) = step_sync(self.sync.get(), SyncEvent::Observed(fullscreen));
+        self.sync.set(next);
     }
 
-    /// Reconcile the machine against a reported OS fullscreen transition, if
-    /// one is armed. Runs at the head of `input` and layout so the machine
+    /// Reconcile the machine against the last OS-reported window state, if it
+    /// disagrees. Runs at the head of `input` and layout so the machine
     /// converges with the window before acting or measuring. Closed machines
-    /// and unconverged states are a silent no-op (the machine ignores the
-    /// event when already matching).
+    /// stay silent; matching machines dispatch a no-op the machine ignores,
+    /// so there is no rebuild churn.
     fn poll_window_transition(&mut self, tx: &mut Tx) -> Vec<ViewerEffect> {
-        if !self.window_transition_pending.get() {
-            return Vec::new();
+        let showing = match &self.state {
+            ViewerState::Open(open) => open.controls.is_fullscreen(),
+            _ => return Vec::new(),
+        };
+        let (next, follow) = step_sync(self.sync.get(), SyncEvent::Reconcile { showing });
+        self.sync.set(next);
+        match follow {
+            Some(confirmed) => self.dispatch(
+                tx.clock(),
+                ViewerEvent::WindowFullscreenChanged { fullscreen: confirmed },
+            ),
+            None => Vec::new(),
         }
-        self.window_transition_pending.set(false);
-        let ViewerState::Open(_) = &self.state else {
-            return Vec::new();
-        };
-        let Some(confirmed) = self.last_seen_fullscreen.get() else {
-            return Vec::new();
-        };
-        self.dispatch(
-            tx.clock(),
-            ViewerEvent::WindowFullscreenChanged { fullscreen: confirmed },
-        )
     }
 
     fn image_rect(&self) -> Option<[f32; 4]> {
@@ -191,6 +239,30 @@ impl ViewerView {
     }
 }
 
+/// Whether the toolbar zoom button renders for this slide: zoomable and
+/// paintable. An over-limit Ready slide shows only the thumbnail
+/// placeholder, so the button stays hidden there.
+fn zoom_button_visible(open: &OpenViewer, texture_limit: u32) -> bool {
+    open.is_zoomable() && !dims_over_limit(open.current_image_dims(), texture_limit)
+}
+
+/// Whether image dims exceed the texture side limit. Pure so tests can
+/// pin the gate without mutating the process-global limit.
+fn dims_over_limit(dims: Option<(u32, u32)>, limit: u32) -> bool {
+    dims.is_some_and(|(w, h)| w > limit || h > limit)
+}
+
+/// The window request to forward, if any. Later effects win: at most one
+/// window state exists, so a toggle pair collapses to its last word. Pure so
+/// tests can pin the extraction; the single call site in `input` applies it
+/// to the window (headless-unobservable: headless runs drop the request).
+fn fullscreen_request(effects: &[ViewerEffect]) -> Option<bool> {
+    effects.iter().rev().find_map(|e| match e {
+        ViewerEffect::SetFullscreen(fullscreen) => Some(*fullscreen),
+        _ => None,
+    })
+}
+
 type Lens<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut ViewerView>;
 
 /// Entire viewer root is measured by Rune. No estimated layout coordinates enter input.
@@ -200,9 +272,9 @@ pub fn view<S: 'static>(
     touch: bool,
     window_fullscreen: bool,
 ) -> El {
-    // The OS owns fullscreen: record its reported state for the machine
-    // follow-up in `input`/layout. Edge-triggered (see `note_window_fullscreen`),
-    // so fixture scenes without a window stay stable.
+    // The OS owns fullscreen: feed its reported state into the sync machine.
+    // Fixture scenes declare `Assumed` instead, so their chrome stays stable
+    // without a window behind them.
     v.note_window_fullscreen(window_fullscreen);
     let lens: Lens<S> = Rc::new(lens);
     let p = ente_ui::tokens::viewer_palette(); // Official island colour-scheme: dark in both themes (photoswipe.css:803-828).
@@ -391,7 +463,7 @@ pub fn view<S: 'static>(
         // Zoom sorts next to the counter/status group (order 6), ahead of the
         // spacer that pushes fullscreen/close to the trailing edge. Hidden
         // while an over-limit Ready slide shows only the placeholder.
-        if open.is_zoomable() && !v.over_limit_ready() {
+        if zoom_button_visible(open, rune::image::pixels::max_side()) {
             bar = bar.child(button(
                 "viewer-zoom",
                 "Zoom",
@@ -677,5 +749,151 @@ mod tests {
         assert!(v.state.is_open());
         assert!(v.painted.is_empty());
         assert!(weak.upgrade().is_none(), "timeline retirement kept pixels");
+    }
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+
+    fn step(state: WindowFullscreenSync, event: SyncEvent) -> (WindowFullscreenSync, Option<bool>) {
+        step_sync(state, event)
+    }
+
+    #[test]
+    fn unseen_first_sighting_baselines() {
+        // The first sighting only records; the poll converges the machine
+        // (open-into-fullscreen flips there, the usual case is a no-op).
+        assert_eq!(
+            step(WindowFullscreenSync::Unseen, SyncEvent::Observed(true)),
+            (WindowFullscreenSync::Synced(true), None)
+        );
+        assert_eq!(
+            step(WindowFullscreenSync::Unseen, SyncEvent::Observed(false)),
+            (WindowFullscreenSync::Synced(false), None)
+        );
+        assert_eq!(
+            step(WindowFullscreenSync::Unseen, SyncEvent::Reconcile { showing: false }),
+            (WindowFullscreenSync::Unseen, None)
+        );
+    }
+
+    #[test]
+    fn steady_state_tracks_the_os_and_follows_divergence() {
+        assert_eq!(
+            step(WindowFullscreenSync::Synced(false), SyncEvent::Observed(false)),
+            (WindowFullscreenSync::Synced(false), None)
+        );
+        // Refused (or lapsed) requests converge: the machine reverts on the
+        // next reconcile instead of holding stale chrome.
+        assert_eq!(
+            step(
+                WindowFullscreenSync::Synced(false),
+                SyncEvent::Reconcile { showing: true }
+            ),
+            (WindowFullscreenSync::Synced(false), Some(false))
+        );
+        assert_eq!(
+            step(WindowFullscreenSync::Synced(true), SyncEvent::Observed(false)),
+            (WindowFullscreenSync::Synced(false), None)
+        );
+        assert_eq!(
+            step(
+                WindowFullscreenSync::Synced(true),
+                SyncEvent::Reconcile { showing: true }
+            ),
+            (WindowFullscreenSync::Synced(true), None)
+        );
+    }
+
+    #[test]
+    fn fixture_assumption_holds_until_confirmed() {
+        // No window stands behind fixture chrome: unconfirmed reports never
+        // dislodge it, so interactive fixture tests stay stable.
+        assert_eq!(
+            step(WindowFullscreenSync::Assumed, SyncEvent::Observed(false)),
+            (WindowFullscreenSync::Assumed, None)
+        );
+        assert_eq!(
+            step(WindowFullscreenSync::Assumed, SyncEvent::Reconcile { showing: true }),
+            (WindowFullscreenSync::Assumed, None)
+        );
+        assert_eq!(
+            step(WindowFullscreenSync::Assumed, SyncEvent::Observed(true)),
+            (WindowFullscreenSync::Synced(true), None)
+        );
+    }
+}
+
+#[cfg(test)]
+mod forward_tests {
+    use super::*;
+
+    fn set(fullscreen: bool) -> ViewerEffect {
+        ViewerEffect::SetFullscreen(fullscreen)
+    }
+
+    #[test]
+    fn fullscreen_request_takes_the_last_window_word() {
+        assert_eq!(fullscreen_request(&[]), None);
+        assert_eq!(fullscreen_request(&[set(true)]), Some(true));
+        assert_eq!(
+            fullscreen_request(&[set(true), ViewerEffect::Rebuild, set(false)]),
+            Some(false)
+        );
+        assert_eq!(fullscreen_request(&[ViewerEffect::Rebuild]), None);
+    }
+}
+
+#[cfg(test)]
+mod zoom_gate_tests {
+    use super::*;
+    use crate::slots::SlotState;
+
+    /// M11: removing the over-limit conjunct must fail this test. The
+    /// call-site deletion (always show the button) is headless-unobservable:
+    /// no public path constructs an over-limit Ready slide, so only the
+    /// predicate itself is pinned here.
+    #[test]
+    fn zoom_button_hides_on_unpaintable_slides() {
+        let mut v = crate::fixture::scene("viewer-ready-fit");
+        let ViewerState::Open(ref mut open) = v.state else {
+            panic!("fixture must open");
+        };
+        // Paintable and zoomable: the button shows.
+        assert!(zoom_button_visible(open, 8192));
+        // Same slide past the texture limit: the view shows only the
+        // thumbnail placeholder, so the button hides.
+        let id = open.current_item().id;
+        let Some(slot) = open.slots.iter_mut().find(|s| s.file_id == id) else {
+            panic!("no slot for the current file");
+        };
+        slot.state = SlotState::Ready {
+            width: 9000,
+            height: 100,
+            bytes: 9000 * 100 * 4,
+            exif: None,
+        };
+        assert!(!zoom_button_visible(&*open, 8192));
+        // At exactly the limit the slide is paintable again.
+        let Some(slot) = open.slots.iter_mut().find(|s| s.file_id == id) else {
+            panic!("no slot for the current file");
+        };
+        slot.state = SlotState::Ready {
+            width: 8192,
+            height: 100,
+            bytes: 8192 * 100 * 4,
+            exif: None,
+        };
+        assert!(zoom_button_visible(&*open, 8192));
+    }
+
+    #[test]
+    fn dims_over_limit_checks_both_axes() {
+        assert!(!dims_over_limit(Some((8192, 100)), 8192));
+        assert!(!dims_over_limit(Some((100, 8192)), 8192));
+        assert!(dims_over_limit(Some((8193, 100)), 8192));
+        assert!(dims_over_limit(Some((100, 8193)), 8192));
+        assert!(!dims_over_limit(None, 8192));
     }
 }

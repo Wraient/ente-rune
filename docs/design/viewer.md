@@ -289,9 +289,12 @@ I/? keep their machine mappings but the view holds them inactive until PR-3b
 renders the panels, so they can never open an invisible overlay that swallows keys.
 F and the toolbar Fullscreen button are exposed with a real host path:
 `input` forwards the machine's `SetFullscreen` to the window via
-`tx.set_full_screen`, and the view feeds the OS-confirmed state
-(`Cx::is_full_screen`) back into the machine as `WindowFullscreenChanged`,
-so the chrome reconciles when the OS enters/exits behind us. The rest of the
+`tx.set_full_screen`, and a `WindowFullscreenSync` machine
+(`Unseen`/`Assumed`/`Synced`, total `step_sync`) folds the OS-confirmed
+state (`Cx::is_full_screen`) into polled reconciliation at the head of
+`input`/layout, so the chrome converges with the window — including
+open-into-fullscreen and refused requests. Fixture fullscreen scenes declare
+`Assumed` (no window behind them). The rest of the
 PR-2 effect routing (fetch/decode/timer/fullscreen follow-ups) stays deferred.
 
 Ready pixels fit the texture limit by contract; oversize is the decode lane's
