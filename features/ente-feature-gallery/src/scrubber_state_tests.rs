@@ -520,6 +520,71 @@ fn height_only_resize_keeps_the_focused_pill_and_presented_row() {
     );
 }
 
+/// A width-only relayout that keeps every row key keeps the presented-row stamp, so the
+/// focused pill does not go blank while Rune has no new range to report.
+#[test]
+fn width_only_relayout_keeps_the_focused_pill() {
+    use crate::layout::Grid;
+    use crate::machine::{Layout, LayoutState};
+    use jiff::civil::date;
+
+    let grid = Grid::for_width(1063.0);
+    let items: Vec<crate::Item> = (0..10)
+        .map(|i| crate::Item {
+            id: 10 - i as i64,
+            creation_time: 10 - i as i64,
+            day: if i < 5 { date(2026, 11, 20) } else { date(2026, 11, 19) },
+        })
+        .collect();
+    let days: Vec<jiff::civil::Date> = items.iter().map(|i| i.day).collect();
+    let layout = LayoutState::Measured(Layout {
+        width: 1063.0,
+        scale: 1.0,
+        grid,
+        rows: crate::layout::rows(&days, &grid),
+        version: 1,
+        target_px: 200,
+    });
+    let mut at = ScrollPos::default();
+    at.offset = [0.0, 0.0];
+    at.max = [0.0, 9_000.0];
+    at.viewport = [1063.0, 300.0];
+    let live = ScrollLive::default();
+    live.follow(at);
+    live.sync_months(&items, &layout, 300.0);
+    live.set_visible(1..4);
+    live.focus_event(FocusEvent::Slider {
+        inside: true,
+        visible: true,
+    });
+    live.refresh();
+    let label = live.pill_label();
+    assert_eq!(label.as_deref(), Some("November 2026"), "focused pill has its month");
+
+    // A wider layout with the same column count keeps every row key but bumps the
+    // version; the presented range stays valid and must be re-stamped.
+    let wide = Grid::for_width(1068.0);
+    let rows = crate::layout::rows(&days, &wide);
+    let LayoutState::Measured(first) = &layout else {
+        panic!("measured");
+    };
+    assert_eq!(rows, first.rows, "the width change keeps the same rows");
+    let layout2 = LayoutState::Measured(Layout {
+        width: 1068.0,
+        scale: 1.0,
+        grid: wide,
+        rows,
+        version: 2,
+        target_px: 200,
+    });
+    live.sync_months(&items, &layout2, 300.0);
+    assert_eq!(
+        live.pill_label(),
+        label,
+        "a width-only relayout keeps the focused pill's month"
+    );
+}
+
 /// A 300-pt list viewport can overflow by ~24 pt while End still shows the title row, so the
 /// tail row index is zero. Drag seeks and the no-hover pill must use the clamped offset
 /// fraction there instead of collapsing every Move onto the last row.
@@ -743,6 +808,34 @@ fn year_to_year_focus_transfer_survives_reversed_order() {
             frac: 0.6,
         },
         "a stale year blur must not clear the new year's focus"
+    );
+}
+
+/// A stale year blur must not rewrite the hover preview (the pointer may have moved to
+/// the rail after the year gained focus).
+#[test]
+fn stale_year_blur_leaves_the_hover_preview_alone() {
+    let live = ScrollLive::default();
+    live.focus_event(FocusEvent::Year {
+        inside: true,
+        visible: true,
+        year: 2026,
+        month: 6,
+        frac: 0.6,
+    });
+    live.set_hover_frac(0.3);
+    assert_eq!(live.hover_for_test(), Some(0.3));
+    live.focus_event(FocusEvent::Year {
+        inside: false,
+        visible: false,
+        year: 2026,
+        month: 5,
+        frac: 0.5,
+    });
+    assert_eq!(
+        live.hover_for_test(),
+        Some(0.3),
+        "a stale blur must not restore the old year's preview"
     );
 }
 

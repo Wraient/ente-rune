@@ -146,8 +146,10 @@ pub(crate) fn interaction_step(state: InteractionState, event: ThumbEvent) -> In
 
 /// The total focus transition table. A blur for a control that no longer owns focus is
 /// stale and changes nothing; this is what makes the reversed focus/blur order safe.
+/// `None` means the focus owner did not change, so the caller must not rewrite opacity or
+/// hover from a stale blur.
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
-pub(crate) fn focus_step(state: &mut StripFocus, thumb: ThumbState, event: FocusEvent) -> Vec<ThumbEffect> {
+pub(crate) fn focus_step(state: &mut StripFocus, thumb: ThumbState, event: FocusEvent) -> Option<Vec<ThumbEffect>> {
     use StripFocus::{None, Slider, Year};
     let next = match (*state, event) {
         (None, FocusEvent::Slider { inside: true, visible }) => Slider { visible },
@@ -220,12 +222,16 @@ pub(crate) fn focus_step(state: &mut StripFocus, thumb: ThumbState, event: Focus
         // year before blurring the old one).
         (Year { .. }, FocusEvent::Year { inside: false, .. }) => *state,
     };
+    let changed = next != *state;
     *state = next;
+    if !changed {
+        return Option::None;
+    }
     let (thumb_opacity, ticks_opacity) = opacities(thumb.look(next.visible()));
-    vec![
+    Some(vec![
         ThumbEffect::ThumbOpacity(thumb_opacity),
         ThumbEffect::TicksOpacity(ticks_opacity),
-    ]
+    ])
 }
 
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]

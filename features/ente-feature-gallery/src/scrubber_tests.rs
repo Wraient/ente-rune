@@ -693,6 +693,51 @@ fn scrubber_drag_reversal_seeks_the_pointer_row_before_the_range_catches_up() {
     );
 }
 
+/// A drag past the top replaces the row record with the top, so returning to the row it
+/// last sought moves the viewport off the top.
+#[test]
+fn scrubber_drag_after_top_returns_to_the_earlier_row() {
+    let mut rt = probe_harness();
+    rt.update(|_, tx| tx.focus("scrubber-thumb", true));
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    let start = rt.state.model.visible.as_ref().unwrap().start;
+    let height = rt.state.scroll.viewport_h();
+    let track = (height - 2.0 * INSET).max(1.0);
+    let crate::machine::LayoutState::Measured(layout) = &rt.state.model.layout else {
+        panic!("measured");
+    };
+    let rows = end_row(layout, height);
+    let target = start + 2;
+    assert!(rows > target);
+    let y = |row: usize| INSET + row as f32 / rows as f32 * track;
+    let (sx, sy) = rt.find("scrubber-thumb").expect("scrubber-thumb mounted");
+    rt.pointer_move(sx, sy);
+    rt.pointer_down(sx, sy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(sx, y(target));
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    assert_eq!(rt.state.model.visible.as_ref().unwrap().start, target);
+    // Past the top, then back to the same interior row.
+    rt.pointer_move(sx, INSET - 50.0);
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    assert_eq!(rt.state.model.visible.as_ref().unwrap().start, 0, "dragged to the top");
+    rt.pointer_move(sx, y(target));
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.model.visible.as_ref().unwrap().start,
+        target,
+        "returning to the row after the top seeks it"
+    );
+}
+
 /// At End the presented first row is the end row itself; dragging one row above it must
 /// move, not be skipped as if End were the row before it.
 #[test]

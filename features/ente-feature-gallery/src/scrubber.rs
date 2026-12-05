@@ -71,6 +71,13 @@ enum Hover {
     },
 }
 
+/// The last seek a drag issued: a row key, or the explicit top of the timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragSeek {
+    Top,
+    Row(usize),
+}
+
 /// What the overlays draw from, updated as the list scrolls.
 #[derive(Clone)]
 pub struct ScrollLive {
@@ -90,9 +97,9 @@ pub struct ScrollLive {
     /// `virtual_rows` keys for every laid-out row, for row-key seeks.
     row_keys: Rc<RefCell<Vec<String>>>,
     track_rows: Rc<Cell<usize>>,
-    /// The row the current drag last issued, so a reversal before the presented range
-    /// catches up still moves (the visible range can lag a coalesced move).
-    drag_target: Rc<Cell<Option<usize>>>,
+    /// The row (or explicit top) the current drag last issued, so a reversal before the
+    /// presented range catches up still moves (the visible range can lag a coalesced move).
+    drag_target: Rc<Cell<Option<DragSeek>>>,
     /// The viewport's presented first-row range (`on_visible_rows`).
     visible: Rc<RefCell<Option<Range<usize>>>>,
     /// The layout version `visible` came from: a range from an older layout must never be
@@ -198,7 +205,11 @@ impl ScrollLive {
 
     pub(crate) fn focus_event(&self, event: FocusEvent) {
         let mut focus = self.strip_focus.get();
-        let effects = focus_step(&mut focus, self.thumb.get(), event);
+        let Some(effects) = focus_step(&mut focus, self.thumb.get(), event) else {
+            // Stale blur: the focus owner did not change, so neither opacity nor the
+            // hover preview may be rewritten from it.
+            return;
+        };
         self.strip_focus.set(focus);
         self.apply(effects);
         match focus {
@@ -500,7 +511,9 @@ impl ScrollLive {
         if position <= 0.0 {
             // An explicit seek to the start still reaches offset zero; a tiny move that
             // rounds back to the starting top row must not pull a partially scrolled
-            // viewport back to it.
+            // viewport back to it. Record the top so returning to an earlier row still
+            // seeks (the presented range may not have caught up).
+            self.drag_target.set(Some(DragSeek::Top));
             tx.scroll_to_instant(VIEWPORT, 0.0, 0.0);
             return;
         }
@@ -514,14 +527,15 @@ impl ScrollLive {
         // The presented range can lag a coalesced move, so compare with the row this drag
         // last issued once it has one; the first move still compares with what is on
         // screen so a press on the current row preserves a partially scrolled offset.
+        let seek = DragSeek::Row(target);
         let already_there = match self.drag_target.get() {
-            Some(last) => last == target,
+            Some(last) => last == seek,
             None => current == Some(target),
         };
         if already_there {
             return;
         }
-        self.drag_target.set(Some(target));
+        self.drag_target.set(Some(seek));
         tx.scroll_key_to(keys[target.min(keys.len() - 1)].clone(), 0.0);
     }
 
@@ -593,6 +607,7 @@ impl ScrollLive {
             keys.push(key);
         }
         self.scan_count.set(self.scan_count.get().wrapping_add(1));
+        let rows_unchanged = *self.row_keys.borrow() == keys;
         *self.months.borrow_mut() = months;
         *self.markers.borrow_mut() = markers;
         *self.row_keys.borrow_mut() = keys;
@@ -609,11 +624,12 @@ impl ScrollLive {
         self.last_height_bits.set(height_bits);
         if layout_changed {
             // The presented range belongs to the previous row set; never divide its row
-            // index by the new row count. The viewport's next report re-stamps it. A
-            // height-only change keeps the same rows, so the stamp stays valid: Rune
-            // reports rows only when the range changes, and the focused pill must not go
-            // blank on a resize that leaves the range unchanged.
-            self.visible_version.set(u64::MAX);
+            // index by the new row count. A width-only change that keeps every row key
+            // keeps the range valid, so re-stamp it against the new version instead of
+            // blanking the focused pill until Rune reports again (it reports rows only
+            // when the range changes).
+            self.visible_version
+                .set(if rows_unchanged { version } else { u64::MAX });
         }
         if layout_changed || height_changed {
             // Timeline or height changed: the hovered point no longer maps to the same month.
