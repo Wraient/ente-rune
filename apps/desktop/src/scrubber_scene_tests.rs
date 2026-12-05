@@ -23,7 +23,7 @@ fn scrubber_focus_scene_focuses_the_mounted_slider_without_hover() {
         apply(&mut rt.state);
         for _ in 0..1000 {
             rt.frame(1.0 / 60.0);
-            if rt.state.gallery.settled() && !rt.animating {
+            if rt.state.gallery.settled() && !rt.animating && !rt.state.gallery.scroll.scene_settling() {
                 break;
             }
         }

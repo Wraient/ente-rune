@@ -323,6 +323,10 @@ fn back_to_top_hides_while_the_scrubber_is_active_and_returns_after_leave() {
         (rt.state.scroll.scroll_at()[0] - deep).abs() < 1.0,
         "a hidden back-to-top ignores a retained AccessKit Click"
     );
+    assert!(
+        rt.elements().iter().all(|e| !e.focused),
+        "the hidden Click must not move focus either"
+    );
     // Leaving the strip restores it.
     rt.pointer_move(x - 200.0, y);
     rt.frame(1.0 / 60.0);

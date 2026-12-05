@@ -8,7 +8,9 @@
 
 use ente_ui::icons;
 use ente_ui::tokens::{Palette, type_};
-use rune::{Color, Curve, Easing, El, Key, Live, Orientation, Phase, PointerEvent, Shadow, Transition, el, icon, text};
+use rune::{
+    Color, Curve, Easing, El, Key, KeyEvent, Live, Orientation, Phase, PointerEvent, Shadow, Transition, el, icon, text,
+};
 
 use crate::Gallery;
 use crate::scrubber::{
@@ -36,7 +38,8 @@ pub fn overlays<S: 'static>(g: &Gallery, p: &Palette, which: Overlays) -> Vec<El
 }
 
 fn scrubber<S: 'static>(live: &ScrollLive, p: &Palette) -> El {
-    let (hovered, moved, dragged, focused_owner, grip_focus, rail_focus, stepped, limited) = (
+    let (hovered, moved, dragged, focused_owner, grip_focus, rail_focus, stepped, limited, keyed) = (
+        live.clone(),
         live.clone(),
         live.clone(),
         live.clone(),
@@ -72,6 +75,20 @@ fn scrubber<S: 'static>(live: &ScrollLive, p: &Palette) -> El {
         .live_offset(&live.thumb_y)
         .live_opacity(live.thumb_opacity.smooth_with(Curve::tween(0.25, Easing::EASE_IN_OUT)))
         .cursor(rune::Cursor::ResizeNs)
+        .on_key_preview(move |_: &mut S, ev: &KeyEvent, tx| match ev.key {
+            // Electron: Right/Down are older, Left/Up are newer (DateScrubber.tsx:279-289).
+            // Rune sends +1 for both Up and Right, so consume the horizontal keys here
+            // before on_step sees them.
+            Key::Right => {
+                keyed.seek_key(&Key::Down, tx);
+                true
+            }
+            Key::Left => {
+                keyed.seek_key(&Key::Up, tx);
+                true
+            }
+            _ => false,
+        })
         .on_step(move |_: &mut S, delta, tx| {
             // Arrow keys keep Electron's direction (DateScrubber.tsx:279-289): Up/Right
             // move newer, Down/Left older. Rune maps Up/Right and AccessKit Increment to

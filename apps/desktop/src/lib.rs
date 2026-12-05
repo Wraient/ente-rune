@@ -291,7 +291,9 @@ fn configure_app(app: App<State>, settle: Duration) -> App<State> {
 /// shows, but the auth tree builds no gallery, so an auth scene with a nonempty
 /// fixture is ready once sampling ends instead of waiting out the settle limit.
 fn ready(s: &State) -> bool {
-    (s.root == Root::Auth || s.section != Section::Photos || s.gallery.settled()) && !s.report.is_sampling()
+    (s.root == Root::Auth || s.section != Section::Photos || s.gallery.settled())
+        && !s.gallery.scroll.scene_settling()
+        && !s.report.is_sampling()
 }
 
 pub fn run() {

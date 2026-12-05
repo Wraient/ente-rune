@@ -238,3 +238,38 @@ fn wheel_scroll_while_focused_updates_the_pill_text() {
         "the focused pill text follows a wheel scroll"
     );
 }
+
+/// Electron's handle maps Right/Down to older and Left/Up to newer
+/// (DateScrubber.tsx:279-289); Rune sends +1 for both Up and Right, so the
+/// horizontal keys are consumed before on_step.
+#[test]
+fn right_and_left_follow_electron_directions() {
+    let mut rt = probe_harness();
+    rt.update(|_, tx| tx.focus("scrubber-thumb", true));
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    // Start on a month row, not the title row: Left/Right step between month stops.
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    let start = rt.state.model.visible.as_ref().unwrap().start;
+    rt.key(KeyEvent {
+        key: Key::Right,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    let older = rt.state.model.visible.as_ref().unwrap().start;
+    assert!(older > start, "Right moves older: {older} vs {start}");
+    rt.key(KeyEvent {
+        key: Key::Left,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.model.visible.as_ref().unwrap().start,
+        start,
+        "Left moves newer again"
+    );
+}

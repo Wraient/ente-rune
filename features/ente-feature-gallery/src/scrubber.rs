@@ -134,6 +134,8 @@ pub struct ScrollLive {
     last_version: Rc<Cell<u64>>,
     last_height_bits: Rc<Cell<u32>>,
     scan_count: Rc<Cell<usize>>,
+    /// Frames a scene waits for its 250 ms opacity tweens to land before capture.
+    scene_settle: Rc<Cell<u8>>,
 }
 
 impl Default for ScrollLive {
@@ -173,6 +175,7 @@ impl Default for ScrollLive {
             last_version: Rc::new(Cell::new(u64::MAX)),
             last_height_bits: Rc::new(Cell::new(0)),
             scan_count: Rc::new(Cell::new(0)),
+            scene_settle: Rc::new(Cell::new(0)),
         }
     }
 }
@@ -727,6 +730,7 @@ impl ScrollLive {
     /// Scenes: arm a hover preview at `frac` of the track, applied once months lay out.
     pub fn arm_hover_preview(&self, frac: f32) {
         self.armed.set(Arm::Hover(frac));
+        self.scene_settle.set(30);
     }
 
     /// Scenes: arm a real keyboard-focus preview, applied once months lay out. No hover
@@ -734,6 +738,18 @@ impl ScrollLive {
     pub fn arm_focus_preview(&self) {
         self.armed.set(Arm::Focus);
         self.focus_request.set(FocusRequest::Requested);
+        self.scene_settle.set(30);
+    }
+
+    /// A scene is still waiting out its opacity tweens before capture.
+    pub fn scene_settling(&self) -> bool {
+        self.scene_settle.get() > 0
+    }
+
+    pub(crate) fn tick_scene(&self) {
+        if self.scene_settle.get() > 0 {
+            self.scene_settle.set(self.scene_settle.get() - 1);
+        }
     }
 
     #[cfg(test)]

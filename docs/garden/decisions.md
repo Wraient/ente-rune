@@ -433,7 +433,7 @@ cancels are keyed by it, and a stale token's answer is a no-op. Settled alongsid
 ## Scrubber accessibility value is inverted (#43)
 
 The official handle exposes `scrollOffset / max * 100` (0 at the newest, 100 at the oldest,
-DateScrubber.tsx:269), while ArrowUp/Right move newer and lower that number. Pinned Rune maps
+DateScrubber.tsx:269), while ArrowUp/Left move newer and ArrowDown/Right older (DateScrubber.tsx:279-289), lowering that number. Pinned Rune maps
 AccessKit Increment and Up/Right to the same positive step, so the official value makes native
 Increment decrease the reading. This client keeps Electron's arrow directions and exposes
 `100 - scroll%` (newest = 100), so Increment raises the value and Decrement lowers it. The

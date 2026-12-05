@@ -57,18 +57,7 @@ pub enum Screen {
     Failed { message: String, retryable: bool },
 }
 
-/// Numbers for benches and real-data checks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Stats {
-    pub items: usize,
-    pub rows: usize,
-    pub tiles_ready: usize,
-    pub tiles_loading: usize,
-    pub cache_bytes: usize,
-    pub cache_peak_bytes: usize,
-    pub painted: u64,
-    pub generation: u64,
-}
+pub use machine::Stats;
 
 pub struct Gallery {
     pub model: Model,
@@ -151,6 +140,7 @@ impl Gallery {
     /// 250 ms opacity fade) need no poll work; a pending scene focus is asked for here.
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         self.model.now = now;
+        self.scroll.tick_scene();
         let mut rebuild = self.scroll.take_pill_dirty();
         if self.scroll.take_focus_request() {
             tx.focus("scrubber-thumb", true);
