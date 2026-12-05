@@ -5,7 +5,7 @@
 SHA-256 digests. Like `desktop/scripts/vips.js` at official rev
 82415edd33928745d9b0ac1b2eccbe6755d7ee7d, a cache is re-hashed before use, a
 download is capped at its pinned size, verified and published atomically with
-mode 0744. `verify` installs nothing; `fetch` copies each verified helper to
+mode 0744. `verify` installs nothing; `fetch` copies each helper to
 `<out>/<target>/<install_name>`. Cache and output default under `target/`.
 """
 from __future__ import annotations

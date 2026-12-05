@@ -61,6 +61,23 @@ fn prepare_rejects_a_symlinked_root_without_touching_its_target() {
 
 #[cfg(unix)]
 #[test]
+fn a_trailing_separator_does_not_bypass_the_symlink_check() {
+    let directory = tempdir().expect("tempdir");
+    let outside = directory.path().join("outside");
+    let path = root_path(&directory);
+    fs::create_dir(&outside).expect("mkdir outside");
+    fs::write(outside.join("sentinel"), b"keep me").expect("write sentinel");
+    std::os::unix::fs::symlink(&outside, &path).expect("symlink");
+    let trailing = PathBuf::from(format!("{}/", path.display()));
+    let error = ScratchRoot::prepare(&trailing)
+        .map(|_| ())
+        .expect_err("a trailing slash must not hide the symlink");
+    assert!(matches!(error, ScratchError::Symlink { .. }));
+    assert_eq!(fs::read(outside.join("sentinel")).expect("sentinel"), b"keep me");
+}
+
+#[cfg(unix)]
+#[test]
 fn prepare_rejects_a_foreign_owned_root_without_chmod() {
     use std::os::unix::fs::PermissionsExt;
     let directory = tempdir().expect("tempdir");

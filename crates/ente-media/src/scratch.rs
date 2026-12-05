@@ -4,7 +4,7 @@
 //! private 0600 files deleted in `finally`. This module supplies the viewer-design contract:
 //! a 0700 owner-verified, non-symlink root; sessions and 0600 files created relative to
 //! opened handles with `O_EXCL | O_NOFOLLOW`; cleanup on drop and at startup. It does not
-//! encrypt the disk backing; that, bounded conversion and Windows ACL/owner checks are slice-10.
+//! encrypt the disk backing; that and Windows ACL/owner checks remain slice-10 work.
 //!
 //! Threat model: another local user or a stale/corrupt cache, not a same-user process.
 
@@ -28,13 +28,14 @@ impl ScratchRoot {
     /// remove every leftover entry from an interrupted run. Call once at startup: the parent
     /// must exist and a second call would sweep live sessions too.
     pub fn prepare(path: &Path) -> Result<Self, ScratchError> {
+        let path = normalize_root(path)?;
         #[cfg(unix)]
         {
-            prepare_unix(path)
+            prepare_unix(&path)
         }
         #[cfg(not(unix))]
         {
-            prepare_windows(path)
+            prepare_windows(&path)
         }
     }
 
@@ -167,6 +168,15 @@ impl std::error::Error for ScratchError {
             _ => None,
         }
     }
+}
+
+/// Drop trailing separators so `lstat`/`O_NOFOLLOW` inspect the named entry; refuse roots.
+fn normalize_root(path: &Path) -> Result<PathBuf, ScratchError> {
+    let normalized: PathBuf = path.components().collect();
+    if normalized.as_os_str().is_empty() || normalized.parent().is_none() {
+        return Err(ScratchError::NotDirectory { path: normalized });
+    }
+    Ok(normalized)
 }
 
 fn check_name(name: &str) -> Result<(), ScratchError> {
