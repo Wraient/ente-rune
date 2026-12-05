@@ -25,6 +25,8 @@ mod scrubber_scene_tests;
 #[cfg(test)]
 mod shell_tests;
 mod startup;
+#[cfg(test)]
+mod viewer_fullscreen_tests;
 mod viewer_scenes;
 #[cfg(test)]
 mod viewer_screen_tests;
