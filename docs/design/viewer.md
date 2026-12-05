@@ -392,11 +392,42 @@ and 0600 files relative to opened `O_DIRECTORY | O_NOFOLLOW` handles with `O_EXC
 and cleans on drop plus a fail-closed startup sweep. The official `temp.ts:10-24` checks owner and
 0700 mode; this is the same contract with handle-relative creation and no-follow cleanup. The base
 parent must not be writable by another user; descriptor-relative recursive removal and
-multi-instance sweeps remain slice-10 hardening. Windows rejects symlinks and reparse points but
+multi-instance sweeps remain #62 hardening. Windows rejects symlinks and reparse points but
 cannot verify the profile ACL through `std`, so owner/ACL and by-handle verification remain
 slice-10 per-OS acceptance work. Installer acceptance (#62) also ships `THIRD-PARTY-NOTICES` and the
 LGPL texts next to the helper with a written source offer, and records the Windows reparse-placeholder
 sweep.
+
+### Headless converter adapter (slice 10)
+
+`crates/ente-media/src/convert.rs` implements the synchronous conversion step for the exact
+official list: `arw`, `cr2`, `cr3`, `dng`, `heic`, `jp2`, `nef`, `nrw`, `orf`, `pef`, `psd`,
+`raf`, `rw2`, `srw`, `tif`, `tiff`, plus `heif` (`web/packages/media/formats.ts:4-21,26-29`). It
+writes the input as a 0600 file, pre-creates the JPEG output 0600, and runs the existing
+`Converter::conversion_command` argv (`desktop/src/main/services/image.ts:33-61`). A fresh
+`ente-<uid>-converter` session per attempt keeps both files private and deletes them on drop;
+`ente-sync`'s `Engine::start` calls `ScratchRoot::prepare` on the cache root so the startup sweep
+runs even before the viewer exists. `ImageConverter::locate(cache_dir)` is the production
+constructor; `convert`/`convert_with(&ConvertCancel, extension, &bytes)` are the clean headless
+API. The viewer decode runner should call it from its existing worker before native decode; no
+viewer wiring is part of this slice.
+
+The process lifecycle is an explicit `ProcessState`/`ProcessEvent`/`ProcessEffect` machine with
+attempt-tagged events: spawn → wait → exit, or deadline/cancel → kill → reap. The wait is a 10 ms
+slice loop only while a conversion runs. Defaults are a 120 s deadline and a 64 MiB output cap;
+both are deliberate safety bounds, not claimed Electron parity. Errors are typed: unavailable
+converter, unsupported input, scratch/I/O, timeout, cancellation, nonzero exit and oversize
+output. Output is re-checked as a regular file and reset to 0600 after the helper exits.
+
+Linux tests generate a 32×32 TIFF and HEIC fixture (HEIC via `heif-enc`; no committed binaries),
+assert both are ≤50 KiB with a synthetic-image licence note, convert both through the real fetched
+libvips 8.18.7, and skip with an explicit message when the helper is absent. Fake shell helpers
+cover timeout, cancellation, nonzero exit, oversize output and the 0600 output mode. CI's `linux`
+job stages the pinned vips helper before `scripts/test.sh`. A measured 4000×3000 TIFF → JPEG
+conversion with libvips 8.18.7 took **0.106 s** wall and **47.7 MiB** peak child RSS on this
+Linux x86_64 machine (warm cache; helper process only). Thumbnail/region output, actual loader
+RSS per format, the non-persistent/encrypted scratch backing and the viewer call site remain #62
+work.
 
 Use `vips thumbnail` for Fit (official thumbnail invocation `image.ts:138-148`), and demand-driven
 region extraction for detail. For sips, use bounded thumbnail output and investigate its region
@@ -404,8 +435,8 @@ and memory behavior; if it cannot produce bounded full-detail regions, that rema
 not a reason to claim zoom parity. A subprocess avoids Rust FFI and isolates crashes, but does
 **not** by itself prove bounded decoder RSS: audit loader/reference-plane peaks, native caches and
 materialization for each format. Do not implement full-resolution JPEG conversion followed by
-resize and call that bounded Fit. Slice 10 owns the actual HEIC/RAW/TIFF/PSD/JP2 adapters and still
-needs per-OS loader/region/crash evidence.
+resize and call that bounded Fit. Slice 10 now implements the headless HEIC/RAW/TIFF/PSD/JP2
+adapter above; per-OS loader/region/crash evidence and viewer wiring remain open.
 
 The stock converter needs plaintext input/output paths. A private 0600 temp file alone is not
 crash-safe privacy. The adapter must supply a streaming/anonymous non-persistent source and output
@@ -710,9 +741,9 @@ Slice 9's packaging, locator and scratch validation are implemented: the pin liv
 `packaging/vips/manifest.json`, fetching/verification in `scripts/fetch-vips.py` plus the
 `packaging` CI job, resolution in `crates/ente-media/src/converter.rs`, and the private scratch
 contract in `crates/ente-media/src/scratch.rs` (see
-[Converter baseline and packaging](#converter-baseline-and-packaging)). No conversion adapter
-exists yet; row 10 owns HEIC/RAW/TIFF/PSD/JP2, and per-OS loader/region/RSS plus the
-non-persistent/encrypted scratch backing remain #62 acceptance work.
+[Converter baseline and packaging](#converter-baseline-and-packaging)). Slice 10 adds the headless
+vips/sips JPEG adapter in `crates/ente-media/src/convert.rs`; viewer wiring, thumbnail/region
+generation and per-OS loader/RSS evidence remain #62 acceptance work.
 
 Auth submit intent (#59), art (#60), slow-success reconciliation (#61), code correction (#65),
 sub-fit presets (#66), scrubber layout (#67) and password correction (#71) are independent branches

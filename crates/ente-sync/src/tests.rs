@@ -410,6 +410,26 @@ fn second_engine_on_the_same_data_or_cache_dir_is_refused_until_the_first_stops(
 }
 
 #[test]
+fn engine_start_sweeps_stale_converter_scratch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config {
+        endpoint: "https://test.invalid".into(),
+        data_dir: dir.path().join("data"),
+        cache_dir: dir.path().join("cache"),
+        thumbnail_cache_bytes: 0,
+        plaintext_session_fallback: false,
+    };
+    session::private_dir(&config.cache_dir)?;
+    let root = ente_media::scratch::ScratchRoot::prepare(&config.cache_dir)?;
+    let stale = root.path().join("stale-input.heic");
+    std::fs::write(&stale, b"plaintext")?;
+    drop(root);
+    let engine = Engine::start(config, Arc::new(|| ()))?;
+    assert!(!stale.exists(), "startup must sweep converter scratch");
+    engine.shutdown()
+}
+
+#[test]
 fn undecryptable_file_is_skipped_and_the_rest_of_its_page_commits() -> Result<()> {
     let collection_key = Key::generate();
     let file = |id: i64, readable: bool, deleted: bool| -> Result<ente_collections::client::File> {

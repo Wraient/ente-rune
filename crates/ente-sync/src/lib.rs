@@ -422,10 +422,13 @@ impl Engine {
     pub fn start(config: Config, waker: Arc<dyn Fn() + Send + Sync>) -> Result<Self> {
         session::private_dir(&config.data_dir)?;
         let data_lock = lock_dir(&config.data_dir)?;
-        let cache_lock = (|| {
+        let cache_lock: Result<std::fs::File> = (|| {
             session::private_dir(&config.cache_dir)?;
             ensure_separate_dirs(&config.data_dir, &config.cache_dir)?;
-            lock_dir(&config.cache_dir)
+            let lock = lock_dir(&config.cache_dir)?;
+            // Only the cache owner may sweep: a second engine must not delete a live attempt.
+            ente_media::scratch::ScratchRoot::prepare(&config.cache_dir).context("converter scratch")?;
+            Ok(lock)
         })();
         let cache_lock = match cache_lock {
             Ok(lock) => lock,
