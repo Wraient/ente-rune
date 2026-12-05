@@ -34,7 +34,7 @@ fn downscale_averages_covered_rects_exactly() {
     assert_eq!(out.pixels.capacity(), out.pixels.len(), "no retained slack");
     let at = |x: usize, y: usize| out.pixels[(y * 2 + x) * 4];
     assert_eq!((at(0, 0), at(1, 0), at(0, 1), at(1, 1)), (2, 4, 10, 12));
-    assert!(out.pixels.chunks_exact(4).all(|p| p[3] == 255));
+    assert!(out.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
 }
 
 /// Alternating single-pixel stripes must average out, never survive as pure
@@ -57,7 +57,7 @@ fn downscale_blurs_away_subpixel_stripes() {
     };
     let out = downscale_to_limit(image, 8);
     assert_eq!((out.width, out.height), (8, 4));
-    let reds: Vec<u8> = out.pixels.chunks_exact(4).map(|p| p[0]).collect();
+    let reds: Vec<u8> = out.pixels.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
     assert!(
         reds.iter().all(|&v| v == 85 || v == 127 || v == 170),
         "stripes must average, not survive: {reds:?}"
