@@ -99,6 +99,23 @@ fn failed_index_recovers_only_on_fresh_retry_and_resumes_tiles() {
             cause: RecoveryCause::Infrastructure
         }
     );
+    assert_eq!(
+        index::step(
+            &mut state,
+            IndexEvent::Indexed {
+                ticket,
+                index: IndexLease(7)
+            }
+        ),
+        vec![IndexEffect::Release(IndexLease(7))]
+    );
+    assert_eq!(
+        state,
+        IndexState::Recoverable {
+            ticket,
+            cause: RecoveryCause::Infrastructure
+        }
+    );
     let next = Ticket { attempt: 2, ..ticket };
     for _ in 0..1000 {
         assert!(index::step(&mut state, IndexEvent::FitPresented).is_empty());
@@ -345,4 +362,34 @@ fn stale_answer_releases_its_lease_without_consuming_recovery_wakeup() {
         ImageEffect::Reserve { plan, .. }] if plan.extent == extent())
     );
     assert!(matches!(&state, ImageState::Reserving { work, .. } if work.capacity == CapacityEpoch::Observed(4)));
+}
+
+#[test]
+fn matching_capacity_diagnosis_consumes_current_epoch_before_replay() {
+    let mut state = visible();
+    let effects = deliver(&mut state, ImageEvent::Demand(Request::Fit(extent())), 3);
+    let [ImageEffect::Reserve { ticket, .. }] = effects.as_slice() else {
+        panic!("admission")
+    };
+    let ticket = *ticket;
+    assert_eq!(
+        deliver(
+            &mut state,
+            ImageEvent::Failed {
+                ticket,
+                failure: ImageFailure::Recoverable(RecoveryCause::Capacity)
+            },
+            4
+        ),
+        vec![ImageEffect::ShowRecovery(RecoveryCause::Capacity)]
+    );
+    assert!(matches!(&state, ImageState::Recoverable { work, .. }
+        if work.capacity == CapacityEpoch::Observed(4)));
+    for _ in 0..1000 {
+        assert!(notify_capacity(&mut state, 4).is_empty());
+    }
+    assert!(matches!(
+        notify_capacity(&mut state, 5).as_slice(),
+        [ImageEffect::Reserve { .. }]
+    ));
 }

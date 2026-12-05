@@ -473,7 +473,7 @@ unhandled skeleton pairs. Its deny lints reject wildcard enum arms. The matrices
 | Retry | ignored | ignored | ignored | ignored | ignored |
 | Granted | release incoming | live -> Decoding + Decode | release incoming | release incoming | release incoming |
 | Decoded | release incoming | release incoming | live -> Uploading + Upload | release incoming | release incoming |
-| Uploaded | release incoming | release incoming | release incoming | live: transfer texture, Release replaced texture + Rebuild; complete density/coverage -> Visible; provisional -> retained new view, next plan Reserving + Reserve, or Recoverable at capacity/floor | release incoming |
+| Uploaded | release incoming | release incoming | release incoming | live: if retained coverage is sharper, Release incoming and keep it mounted; otherwise transfer texture, Release replaced texture + Rebuild. Complete requested plan/density/coverage -> Visible; incomplete/provisional -> Recoverable(RefinementPending), waiting for newer capacity | release incoming |
 | ResourceLimited | ignored | live -> reduce plan/alternate backend + Reserve, or Recoverable | live -> preserve view, reduce plan/alternate backend -> Reserving + Reserve, or Recoverable | live -> release failed upload, smaller texture/decode plan -> Reserving + Reserve, or Recoverable | ignored |
 | Failed | ignored | live diagnosis -> try remaining backend + Reserve, exhausted -> Undecodable + release view; infrastructure -> Recoverable; unsupported -> try remaining backend + Reserve, retaining view; exhausted -> Unsupported with view | live diagnosis -> Native then Converter + Reserve with retained view; only exhausted -> Release retained view + Rebuild, Undecodable; unsupported -> try remaining backend + Reserve, retaining view; exhausted -> Unsupported with view; infrastructure -> Recoverable with view | live unsupported -> try remaining backend + Reserve with view, exhausted -> Unsupported with view; other failure -> Recoverable with view (content diagnosis invalid at upload) | ignored |
 | Released | ignored | ignored | ignored | ignored | ignored |
@@ -583,3 +583,12 @@ generation and a strictly newer attempt; it returns to Building and emits BuildI
 failure cannot stop that retry, and a stale successful index is released. On success, the parent
 replays its pending demands against Ready. Retire from recovery drops that intent without I/O.
 No automatic retry timer is armed; repeated FitPresented/old Retry events are silent.
+
+Admission snapshots are recorded after Demand, Retry, matching DeviceLost recovery or matching
+Released of a superseded worker emits Reserve for new intent. Only a matching Failed diagnosis
+records its snapshot before recovery; that snapshot describes capacity already considered at
+failure. Granted and Decoded preserve the admission/refusal epoch, as do stale replies. A
+Complete upload with short actual coverage (for example, a texture cap) currently waits in
+RefinementPending and attempts the full request once per genuinely newer epoch. The future
+renderer must diagnose persistent caps or produce bounded tiles to avoid unproductive repeated
+full decodes; a cap is never terminal. Same-epoch replay stays silent.

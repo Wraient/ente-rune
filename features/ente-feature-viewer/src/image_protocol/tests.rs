@@ -692,3 +692,6 @@ mod recovery;
 
 #[path = "wiring_tests.rs"]
 mod wiring;
+
+#[path = "coverage_tests.rs"]
+mod coverage;
