@@ -370,23 +370,30 @@ frame_count() {
 }
 
 measure_steady() {
-    local planned remaining warm_ns start_ns end_ns before after frames_before frames_after windows
-    planned=$(awk -v base="$BASELINE_NS" -v warmup="$WARMUP_S" 'BEGIN {printf "%.0f", base + warmup * 1000000000}')
-    warm_ns=$(monotonic_ns)
-    remaining=$(awk -v target="$planned" -v now="$warm_ns" 'BEGIN {printf "%.9f", (target > now ? target-now : 0) / 1000000000}')
-    sleep "$remaining"
-    before=$(cpu_usage_usec "$CGPATH"); check_uint steady-cpu-baseline "$before" || return 1
-    start_ns=$(monotonic_ns)
-    WARMUP_ELAPSED_S=$(awk -v now="$start_ns" -v base="$BASELINE_NS" 'BEGIN {printf "%.9f", (now-base)/1000000000}')
+    local planned remaining warm_ns start_ns end_ns before after frames_before frames_after windows now_ns
+    planned=$(awk -v base="$BASELINE_NS" -v warmup="$WARMUP_S" 'BEGIN {printf "%.0f", base + warmup * 1000000000}') || return 1
+    check_uint planned-deadline "$planned" || return 1
+    warm_ns=$(monotonic_ns) || return 1
+    check_uint warmup-clock "$warm_ns" || return 1
+    remaining=$(awk -v target="$planned" -v now="$warm_ns" 'BEGIN {printf "%.9f", (target > now ? target-now : 0) / 1000000000}') || return 1
+    sleep "$remaining" || return 1
+    before=$(cpu_usage_usec "$CGPATH") || return 1; check_uint steady-cpu-baseline "$before" || return 1
+    start_ns=$(monotonic_ns) || return 1
+    check_uint steady-start-clock "$start_ns" || return 1
+    WARMUP_ELAPSED_S=$(awk -v now="$start_ns" -v base="$BASELINE_NS" 'BEGIN {printf "%.9f", (now-base)/1000000000}') || return 1
     awk -v actual="$WARMUP_ELAPSED_S" -v wanted="$WARMUP_S" 'BEGIN {exit !(actual >= wanted-0.01 && actual <= wanted+1)}' || { log "warmup deadline missed — rejecting"; return 1; }
     frames_before=$(frame_count) || return 1
     # Count reader time inside this fixed wall window, not as an extra sleep.
-    planned=$(awk -v start="$start_ns" -v duration="$STEADY_S" 'BEGIN {printf "%.0f", start + duration*1000000000}')
-    remaining=$(awk -v target="$planned" -v now="$(monotonic_ns)" 'BEGIN {printf "%.9f", (target > now ? target-now : 0)/1000000000}')
-    sleep "$remaining"
-    after=$(cpu_usage_usec "$CGPATH"); check_uint steady-cpu-final "$after" || return 1
-    end_ns=$(monotonic_ns)
-    STEADY_INTERVAL_S=$(awk -v end="$end_ns" -v start="$start_ns" 'BEGIN {printf "%.9f", (end-start)/1000000000}')
+    planned=$(awk -v start="$start_ns" -v duration="$STEADY_S" 'BEGIN {printf "%.0f", start + duration*1000000000}') || return 1
+    check_uint planned-deadline "$planned" || return 1
+    now_ns=$(monotonic_ns) || return 1
+    check_uint steady-wait-clock "$now_ns" || return 1
+    remaining=$(awk -v target="$planned" -v now="$now_ns" 'BEGIN {printf "%.9f", (target > now ? target-now : 0)/1000000000}') || return 1
+    sleep "$remaining" || return 1
+    after=$(cpu_usage_usec "$CGPATH") || return 1; check_uint steady-cpu-final "$after" || return 1
+    end_ns=$(monotonic_ns) || return 1
+    check_uint steady-end-clock "$end_ns" || return 1
+    STEADY_INTERVAL_S=$(awk -v end="$end_ns" -v start="$start_ns" 'BEGIN {printf "%.9f", (end-start)/1000000000}') || return 1
     awk -v actual="$STEADY_INTERVAL_S" -v wanted="$STEADY_S" -v before="$before" -v after="$after" 'BEGIN {exit !(actual >= wanted-0.01 && actual <= wanted+1 && after >= before)}' || { log "invalid steady-idle interval/counter — rejecting"; return 1; }
     frames_after=$(frame_count) || return 1
     if [ "$frames_before" = NA ] && [ "$frames_after" = NA ]; then
@@ -401,8 +408,8 @@ measure_steady() {
     python3 -I "$REPO/bench/process_guard.py" alive "$ROOT_PID" "$SDRUN_IDENTITY" || return 1
     windows=$(python3 -I "$REPO/bench/xprobe.py" 2>"$WORK/windows-steady-$label-$run.err") || return 1
     printf '%s\n' "$windows" | awk -v xid="$FIRST_XID" '$1 == xid {found=1} END {exit !found}' || { log "first window lost during steady-idle — rejecting"; return 1; }
-    CPU_STEADY_S=$(awk -v after="$after" -v before="$before" 'BEGIN {printf "%.6f", (after-before)/1000000}')
-    STEADY_START_S=$(awk -v start="$start_ns" -v launch="$START_NS" 'BEGIN {printf "%.9f", (start-launch)/1000000000}')
+    CPU_STEADY_S=$(awk -v after="$after" -v before="$before" 'BEGIN {printf "%.6f", (after-before)/1000000}') || return 1
+    STEADY_START_S=$(awk -v start="$start_ns" -v launch="$START_NS" 'BEGIN {printf "%.9f", (start-launch)/1000000000}') || return 1
 }
 
 # measure LABEL RUN CMD... — one start + IDLE_S window; appends to $RUNS_TSV:

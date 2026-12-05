@@ -195,7 +195,7 @@ cpu_usage_usec() {
     local n=0; [ ! -f "$WORK/cpu-read" ] || n=$(cat "$WORK/cpu-read")
     echo $((n+1)) > "$WORK/cpu-read"
     case "$n" in
-        0) echo 1000000;; 1) if [ "$MODE" = post-counter-decreases ]; then echo 999999; else echo 1040000; fi;; 2) echo 2000000;;
+        0) echo 1000000;; 1) if [ "$MODE" = post-counter-decreases ]; then echo 999999; else echo 1040000; fi;; 2) echo 2000000; [ "$MODE" != steady-cpu-read-error ];;
         *) case "$MODE" in steady-counter-bad) echo bad;; steady-counter-decreases) echo 1999000;; *) echo 2002000;; esac;;
     esac
 }
@@ -207,7 +207,7 @@ monotonic_ns() {
     echo $((n+1)) > "$WORK/clock"
     case "$n" in
         4) echo 160500000000;;
-        5) if [ "$MODE" = warmup-late ]; then echo 167000000000; else echo 165000000000; fi;;
+        5) if [ "$MODE" = steady-clock-read-error ]; then echo 165000000000; return 1; elif [ "$MODE" = steady-clock-bad ]; then echo bad; elif [ "$MODE" = warmup-late ]; then echo 167000000000; else echo 165000000000; fi;;
         6) echo 165250000000;;
         7) if [ "$MODE" = steady-short ]; then echo 224000000000; elif [ "$MODE" = steady-long ] || [ "$MODE" = warmup-late ]; then echo 227000000000; else echo 225000000000; fi;;
         3) if [ "$MODE" = late-probes ]; then echo 164000000000; elif [ "$MODE" = late-baseline ]; then echo 160300000000; elif [ "$MODE" = distinct-observation ]; then echo 160500000000; else echo 160000000000; fi;;
@@ -258,7 +258,7 @@ cat "$RUNS_TSV"
             return shell(script, str(BENCH.parent), directory, mode)
 
     def test_measure_end_validity_and_timing(self):
-        for mode in ('ok', 'main-died-at-20', 'late-map', 'late-elapsed', 'no-windows', 'replaced-window', 'resources-low', 'late-probes', 'late-baseline', 'near-deadline', 'distinct-observation', 'warmup-late', 'steady-short', 'steady-long', 'steady-counter-bad', 'steady-counter-decreases', 'steady-window-lost', 'steady-main-lost', 'frame-read-fails', 'frame-decreases', 'post-counter-decreases'):
+        for mode in ('ok', 'main-died-at-20', 'late-map', 'late-elapsed', 'no-windows', 'replaced-window', 'resources-low', 'late-probes', 'late-baseline', 'near-deadline', 'distinct-observation', 'warmup-late', 'steady-short', 'steady-long', 'steady-counter-bad', 'steady-counter-decreases', 'steady-window-lost', 'steady-main-lost', 'frame-read-fails', 'frame-decreases', 'post-counter-decreases', 'steady-cpu-read-error', 'steady-clock-read-error', 'steady-clock-bad'):
             result = self.measure(mode)
             self.assertEqual(result.returncode == 0, mode in ('ok', 'distinct-observation'), (mode, result.stdout, result.stderr))
             if mode in ('ok', 'distinct-observation'):
