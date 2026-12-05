@@ -1,5 +1,5 @@
 //! Viewer scenes compose the fixture feature; the live gallery/engine is not connected.
-use super::{Root, Scene};
+use super::Scene;
 
 pub fn scenes() -> Vec<Scene> {
     ente_feature_viewer::fixture::SCENES
@@ -27,6 +27,9 @@ pub fn scenes() -> Vec<Scene> {
 }
 
 fn set(s: &mut super::State, name: &str) {
-    s.root = Root::Viewer;
+    // The shell mounts the viewer screen once opened and keeps it mounted
+    // after close (closed placeholder + focus); the gallery→viewer wiring
+    // that will manage this flag lands in PR-2.
+    s.viewer_open = true;
     s.viewer = ente_feature_viewer::fixture::scene(name);
 }

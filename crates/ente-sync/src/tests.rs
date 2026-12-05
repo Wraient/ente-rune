@@ -51,15 +51,13 @@ fn undrained_viewer_wakes_refuse_new_timers() {
     // timers can always be retired.
     let events = test_events();
     let (commands, receiver) = tokio::sync::mpsc::channel(32);
-    let engine = crate::Engine {
+    let engine = crate::Engine::fixture_with_bound(
         commands,
-        events: events.clone(),
-        generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        worker_generation: 1,
-        stop: None,
-        thread: None,
-        viewer_plaintext_bound: usize::MAX,
-    };
+        events.clone(),
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        1,
+        usize::MAX,
+    );
     let _receiver = receiver;
     let mut refused_at = None;
     for id in 0..100u64 {
@@ -622,7 +620,7 @@ fn shutdown_does_not_wait_for_pending_removal_notification_to_be_drained() -> Re
         .spawn(move || {
             let result = (|| -> Result<()> {
                 let engine = Engine::start(config, Arc::new(|| ()))?;
-                engine.events.push(Event::FilesRemoved {
+                engine.core().events.push(Event::FilesRemoved {
                     generation: 0,
                     files: RemovedFiles::Ids(vec![33]),
                 });

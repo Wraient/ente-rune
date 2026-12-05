@@ -223,15 +223,13 @@ impl FetchBackend for Arc<GatedBlockingFetch> {
 
 fn bound_engine(events: Events, bound: usize) -> (crate::Engine, tokio::sync::mpsc::Receiver<crate::Command>) {
     let (commands, receiver) = tokio::sync::mpsc::channel(8);
-    let engine = crate::Engine {
+    let engine = crate::Engine::fixture_with_bound(
         commands,
         events,
-        generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        worker_generation: 1,
-        stop: None,
-        thread: None,
-        viewer_plaintext_bound: bound,
-    };
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        1,
+        bound,
+    );
     (engine, receiver)
 }
 

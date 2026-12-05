@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod fixture;
+pub mod image_protocol;
 mod input;
 pub mod keymap;
 pub mod machine;

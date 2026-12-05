@@ -59,14 +59,14 @@ impl ViewerView {
         };
         // PR-3b renders the Info/Shortcuts panels; until then keep them inactive so
         // I/? can never open an invisible overlay that swallows the other keys.
-        // Zoom and pan stay inactive while an over-limit Ready slide shows only
-        // the thumbnail placeholder (issue #57).
-        let action = match crate::map_key(open.overlay, input) {
+        // No zoom/pan gate here: the resample protocol (issue #57) guarantees
+        // Ready pixels fit the texture limit, so an over-limit Ready slide no
+        // longer exists to guard; the paint path still falls back to the
+        // thumbnail placeholder if the per-GPU limit ever drops below an
+        // admitted image.
+        match crate::map_key(open.overlay, input) {
             None | Some(KeyAction::OpenInfo | KeyAction::OpenShortcuts) => return false,
-            Some(action) => action,
-        };
-        if matches!(action, KeyAction::ToggleZoom | KeyAction::Pan(_)) && self.over_limit_ready() {
-            return false;
+            Some(_) => (),
         }
         self.input(ViewerEvent::KeyPressed(input), tx);
         true
@@ -75,19 +75,10 @@ impl ViewerView {
     /// Rune owns focus; its Tx queues focus after the current control activation.
     /// The host receives I/O effects separately through dispatch (PR-2 integration).
     fn input(&mut self, event: ViewerEvent, tx: &mut Tx) {
-        // An over-limit Ready slide shows only the thumbnail placeholder
-        // (issue #57): zoom and pan inputs would change a ZoomState the screen
-        // does not show, so they are dropped here — the machine never learns
-        // paintability, and keyboard/wheel/button paths all funnel through.
-        let effects = if matches!(
-            event,
-            ViewerEvent::ToggleZoom | ViewerEvent::ZoomBy { .. } | ViewerEvent::PanBy { .. }
-        ) && self.over_limit_ready()
-        {
-            Vec::new()
-        } else {
-            self.dispatch(tx.clock(), event)
-        };
+        // Zoom and pan funnel through the machine, which owns their geometry;
+        // the resample protocol keeps over-limit pixels out of Ready, so there
+        // is no unpaintable state for inputs to guard against here.
+        let effects = self.dispatch(tx.clock(), event);
         if !effects.iter().any(|e| matches!(e, ViewerEffect::Rebuild)) {
             tx.live_only();
         }

@@ -5,17 +5,20 @@ use ente_feature_auth::{
     AuthError, AuthErrorKind, AuthState, EmailField, FlowPurpose, FormSnapshot, IdleResend, LoginView, ResendPhase,
 };
 
-use super::{Root, Scene};
+use super::Scene;
 
 /// The auth scenes, appended to the gallery ones in [`super::spec`].
-pub fn scenes() -> [Scene; 18] {
+pub fn scenes() -> [Scene; 19] {
     [
+        ("auth-boot-failed", |s| {
+            s.auth = LoginView::new(AuthState::BootFailed {
+                error: AuthError::new(AuthErrorKind::EngineFatal),
+            });
+        }),
         ("auth-email", |s| {
-            s.root = Root::Auth;
             s.auth = LoginView::email("");
         }),
         ("auth-email-busy", |s| {
-            s.root = Root::Auth;
             s.auth = LoginView::new(AuthState::Busy {
                 attempt: 1,
                 return_to: Box::new(FormSnapshot::Email(EmailField::unchecked("user@example.com".into()))),
@@ -23,7 +26,6 @@ pub fn scenes() -> [Scene; 18] {
             s.auth.email_edit_mut().replace_text("user@example.com");
         }),
         ("auth-email-error", |s| {
-            s.root = Root::Auth;
             s.auth = LoginView::new(AuthState::Failed {
                 error: AuthError::new(AuthErrorKind::NotRegistered),
                 return_to: Box::new(FormSnapshot::Email(EmailField::unchecked("user@example.com".into()))),
@@ -31,7 +33,6 @@ pub fn scenes() -> [Scene; 18] {
             s.auth.email_edit_mut().replace_text("user@example.com");
         }),
         ("auth-code", |s| {
-            s.root = Root::Auth;
             s.auth = LoginView::new(AuthState::EmailCode {
                 email: "user@example.com".into(),
                 purpose: FlowPurpose::Login,
@@ -44,7 +45,6 @@ pub fn scenes() -> [Scene; 18] {
             s.auth.email_edit_mut().replace_text("user@example.com");
         }),
         ("auth-code-busy", |s| {
-            s.root = Root::Auth;
             s.auth = LoginView::new(AuthState::Busy {
                 attempt: 1,
                 return_to: Box::new(FormSnapshot::EmailCode {
@@ -57,7 +57,6 @@ pub fn scenes() -> [Scene; 18] {
             s.auth.email_edit_mut().replace_text("user@example.com");
         }),
         ("auth-code-error", |s| {
-            s.root = Root::Auth;
             s.auth = LoginView::new(AuthState::Failed {
                 error: AuthError::new(AuthErrorKind::IncorrectEmailCode),
                 return_to: Box::new(FormSnapshot::EmailCode {
@@ -70,7 +69,6 @@ pub fn scenes() -> [Scene; 18] {
             s.auth.email_edit_mut().replace_text("user@example.com");
         }),
         ("auth-code-cooldown", |s| {
-            s.root = Root::Auth;
             s.auth = LoginView::new(AuthState::EmailCode {
                 email: "user@example.com".into(),
                 purpose: FlowPurpose::Login,
@@ -82,7 +80,6 @@ pub fn scenes() -> [Scene; 18] {
         }),
         ("auth-code-sending", |s| {
             // Submit path disabled while a resend is in flight; boxes stay live.
-            s.root = Root::Auth;
             s.auth = LoginView::new(AuthState::EmailCode {
                 email: "user@example.com".into(),
                 purpose: FlowPurpose::Login,
@@ -94,7 +91,6 @@ pub fn scenes() -> [Scene; 18] {
         }),
         ("auth-code-resend-error", |s| {
             // The resend failure renders under the field, beside the form error.
-            s.root = Root::Auth;
             s.auth = LoginView::new(AuthState::EmailCode {
                 email: "user@example.com".into(),
                 purpose: FlowPurpose::Login,
@@ -105,7 +101,6 @@ pub fn scenes() -> [Scene; 18] {
         }),
         ("auth-email-empty", |s| {
             // Submitted empty: the local `Required` under the field.
-            s.root = Root::Auth;
             let mut view = LoginView::email("");
             let events = view.primary_events();
             let _ = view.dispatch_all(events);
@@ -113,7 +108,6 @@ pub fn scenes() -> [Scene; 18] {
         }),
         ("auth-email-invalid", |s| {
             // Submitted malformed: `Enter a valid email` under the field.
-            s.root = Root::Auth;
             let mut view = LoginView::email("not-an-email");
             let events = view.primary_events();
             let _ = view.dispatch_all(events);
@@ -121,7 +115,6 @@ pub fn scenes() -> [Scene; 18] {
         }),
         ("auth-code-incomplete", |s| {
             // Submitted incomplete: the view-owned `Required` hint under the boxes.
-            s.root = Root::Auth;
             let mut view = LoginView::new(AuthState::EmailCode {
                 email: "user@example.com".into(),
                 purpose: FlowPurpose::Login,
@@ -135,14 +128,12 @@ pub fn scenes() -> [Scene; 18] {
             s.auth = view;
         }),
         ("auth-password", |s| {
-            s.root = Root::Auth;
             s.auth = LoginView::new(AuthState::Password {
                 email: "user@example.com".into(),
             });
             s.auth.email_edit_mut().replace_text("user@example.com");
         }),
         ("auth-password-shown", |s| {
-            s.root = Root::Auth;
             let mut view = LoginView::new(AuthState::Password {
                 email: "user@example.com".into(),
             });
@@ -153,7 +144,6 @@ pub fn scenes() -> [Scene; 18] {
         }),
         ("auth-password-filled", |s| {
             // Hidden field with text, so the masked bullets show.
-            s.root = Root::Auth;
             let mut view = LoginView::new(AuthState::Password {
                 email: "user@example.com".into(),
             });
@@ -162,7 +152,6 @@ pub fn scenes() -> [Scene; 18] {
             s.auth = view;
         }),
         ("auth-password-busy", |s| {
-            s.root = Root::Auth;
             s.auth = LoginView::new(AuthState::Busy {
                 attempt: 1,
                 return_to: Box::new(FormSnapshot::Password {
@@ -172,7 +161,6 @@ pub fn scenes() -> [Scene; 18] {
             s.auth.email_edit_mut().replace_text("user@example.com");
         }),
         ("auth-password-error", |s| {
-            s.root = Root::Auth;
             s.auth = LoginView::new(AuthState::Failed {
                 error: AuthError::new(AuthErrorKind::IncorrectPassword),
                 return_to: Box::new(FormSnapshot::Password {
@@ -183,7 +171,6 @@ pub fn scenes() -> [Scene; 18] {
         }),
         ("auth-password-empty", |s| {
             // Submitted empty: the view-owned `Required` under the field.
-            s.root = Root::Auth;
             let mut view = LoginView::new(AuthState::Password {
                 email: "user@example.com".into(),
             });

@@ -1,7 +1,9 @@
 //! Real Rune input/scene probes; synthetic answers only, no service or OS fullscreen.
 use super::*;
+use ente_feature_viewer::Viewport;
 use ente_feature_viewer::{
-    ControlsState, DecodedImage, FullSource, SlotState, ViewerEffect, ViewerEvent, ViewerState, ZoomState,
+    ControlsState, DecodedImage, FileKind, FullSource, SlotState, Source, ViewerEffect, ViewerEvent, ViewerItem,
+    ViewerState, ZoomState,
 };
 use rune::{Env, Key, KeyEvent, MagnifyEvent, TouchPhase, WheelEvent};
 
@@ -566,4 +568,73 @@ fn settled_viewer_requests_no_frames_or_periodic_wakes() {
             assert_eq!(rt.wake_deadline(), None, "{scene} armed a runtime wake");
         }
     }
+}
+
+#[test]
+fn off_centre_click_pans_about_the_focal_point() {
+    // view.rs click(): focal = click - viewport centre; TogglePreset pans by
+    // focal * (1 - ratio). viewer-ready-fit is a 1600x1000 image fitted at
+    // 0.6175 into the 1170x710 window (preset 1.0); a click right-below centre
+    // must pan left-up, pinning both the focal-x sign and the focal-y term.
+    let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
+    // Inside the image rect [91, 46.25, 988, 617.5], clear of the toolbar/island.
+    rt.pointer_down(885.0, 455.0);
+    rt.pointer_up(885.0, 455.0);
+    rt.frame(0.0);
+    let ZoomState::Zoomed { scale, pan_x, pan_y } = open_zoom(&rt) else {
+        panic!("off-centre image click must zoom");
+    };
+    let ratio = 1.0 / (988.0 / 1600.0);
+    assert!((scale - 1.0).abs() < 1e-4, "{scale}");
+    assert!((pan_x - 300.0 * (1.0 - ratio)).abs() < 1.0, "{pan_x}");
+    assert!((pan_y - 100.0 * (1.0 - ratio)).abs() < 1.0, "{pan_y}");
+    assert!(pan_x < 0.0 && pan_y < 0.0, "click right-below centre pans left-up");
+    focus(&rt);
+}
+
+#[test]
+fn mismatched_aspect_thumb_lays_out_at_its_own_dims() {
+    // data-source-core.ts thumbnailDimensions: the thumb lays out at the
+    // full-image dims only when its aspect matches within 0.1 (blur-up),
+    // else at its own dims. A square 192x192 thumb on the 1600x1000 image
+    // must paint 192x192 centred, not the fitted 988x617.5 full-image rect.
+    let mut rt = app(&Options {
+        fixture: Some(0),
+        ..Options::default()
+    })
+    .headless_runtime(space::WINDOW, Env::new(true, 1.0));
+    let thumb = rune::Pixels::new();
+    thumb.set(192, 192, vec![0xAA; 192 * 192 * 4]);
+    rt.state.viewer.dispatch(
+        0.0,
+        ViewerEvent::Open {
+            source: Source::Engine,
+            items: vec![ViewerItem {
+                id: 1,
+                title: "Square thumb.png".into(),
+                creation_time: 0,
+                kind: FileKind::Image,
+                width: Some(1600),
+                height: Some(1000),
+                size_bytes: Some(6400000),
+                thumb: Some(thumb),
+            }],
+            index: 0,
+            viewport: Viewport::new(1170.0, 710.0),
+            fullscreen: false,
+        },
+    );
+    // Mount the viewer screen (scenes do this via viewer_scenes::set).
+    rt.state.viewer_open = true;
+    rt.frame(0.0);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let Some(([x, y, w, h], _)) = rt.presented("viewer-thumb") else {
+        panic!("thumb rect");
+    };
+    assert!(
+        (x - 489.0).abs() < 1.0 && (y - 259.0).abs() < 1.0 && (w - 192.0).abs() < 1.0 && (h - 192.0).abs() < 1.0,
+        "thumb rect [{x}, {y}, {w}, {h}]"
+    );
 }

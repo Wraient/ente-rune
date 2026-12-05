@@ -15,15 +15,13 @@ fn refused_decode_returns_its_fetched_lease() -> Result<()> {
     let lease = FetchedFile::new(&path)?;
     let events = test_events();
     let (commands, receiver) = tokio::sync::mpsc::channel(1);
-    let engine = crate::Engine {
+    let engine = crate::Engine::fixture_with_bound(
         commands,
         events,
-        generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        worker_generation: 1,
-        stop: None,
-        thread: None,
-        viewer_plaintext_bound: usize::MAX,
-    };
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        1,
+        usize::MAX,
+    );
     // Fill the one-slot command channel so the Decode is refused.
     engine.send(crate::Command::Sync).unwrap();
     let refused = engine
@@ -100,15 +98,13 @@ fn viewer_plaintext_bound_child() -> Result<()> {
     crate::viewer_execution::start_cleanup()?;
     let events = test_events();
     let (commands, _receiver) = tokio::sync::mpsc::channel(32);
-    let engine = crate::Engine {
+    let engine = crate::Engine::fixture_with_bound(
         commands,
         events,
-        generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        worker_generation: 1,
-        stop: None,
-        thread: None,
-        viewer_plaintext_bound: crate::send_refused::MAX_VIEWER_PLAINTEXT_FILES,
-    };
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        1,
+        crate::send_refused::MAX_VIEWER_PLAINTEXT_FILES,
+    );
     let dir = tempfile::tempdir()?;
     let mut leases = Vec::new();
     for i in 0..crate::send_refused::MAX_VIEWER_PLAINTEXT_FILES {
