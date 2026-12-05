@@ -151,6 +151,9 @@ fn non_executable_bundled_helper_is_unavailable() {
 #[test]
 fn owner_without_execute_is_unavailable_and_uses_a_valid_override() {
     use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
     let directory = tempdir().expect("tempdir");
     let program = bundled_path(directory.path(), OperatingSystem::Linux);
     fs::create_dir_all(program.parent().expect("program parent")).expect("mkdir helpers");
