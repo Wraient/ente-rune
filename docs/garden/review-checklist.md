@@ -307,3 +307,10 @@ line in the same PR that fixes it: the list only grows from real escapes.
 80. **Floor recovery changes the plan.** A newer capacity epoch must replan the requested extent,
     not reserve the exhausted one-pixel plan. Bound refusal probes and mutation-check release
     identity guards. Keep extent/epoch facts in one owner. *(#68 Opus verification)*
+
+81. **Refinement survives result handoff.** Carry the operation's capacity epoch through upload;
+    a newer epoch must refine a provisional preview. Serialize broker answers with current-capacity
+    snapshots, including uploads, so an early notification cannot be lost. *(#68 final verification)*
+82. **Device loss invalidates every retained owner.** Test all working, retiring, recoverable and
+    diagnosed states, not only Visible. Pin checkpoint generation guards and upload-stage error
+    classification with mutations. *(#68 final verification)*

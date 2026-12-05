@@ -370,7 +370,7 @@ unimplemented event pairs are explicit no-ops/owned-payload cleanup. Do not conn
 to the live viewer until those slices implement their target behavior below.
 
 `Work` carries source/request/fallback/retained-view/plan data valid in each working phase.
-Only Work.plan carries the planned extent; only Recoverable(Capacity(epoch)) owns a refusal epoch.
+Only Work.plan carries the planned extent; only Work.capacity owns the relevant broker epoch (Unseen or Observed(epoch)); RecoveryCause is a diagnosis, not another epoch owner.
 FallbackState retains backend history without duplicate extent/epoch fields; there is no separate AtFloor variant.
 `Ticket { generation, attempt }` binds a source's immutable session/file/content revision through
 a caller-minted unique generation; each intent/attempt receives a fresh attempt. The opaque
@@ -384,7 +384,7 @@ an implemented decoder. Electron's `web/packages/gallery/services/convert-core.t
 native after vips/sips. Audit a safe libheif/native/WASM adapter in #62; vips bundling alone does
 not prove this third path redundant.
 `Unsupported` retains an existing mounted preview after all applicable backends are exhausted,
-with no futile Retry control. The broker's exhaustive design stub performs no allocation yet.
+with no futile Retry control. The broker's exhaustive allocation stub performs no allocation yet; the pure delivery boundary below is implemented.
 
 `step` owns no shared budget mutation. `Reserve` goes to the single explicit worker/budget broker,
 which accounts for **all images and retired workers across engine generations** and answers
@@ -403,14 +403,16 @@ retained view and a capacity cause. Do not enter Visible until the requested den
 complete. The executable Complete path now mounts the new TextureLease, releases the old view
 then emits Rebuild. It also verifies that plan extent equals requested output extent. Provisional
 (or smaller-plan Complete) currently retains the new texture in Recoverable(RefinementPending),
-releases the replaced texture and emits Rebuild; automatic refinement remains an ignored runner
-acceptance test. It never releases the new live upload as a stale payload. In the target runner an idle user still receives refinement; no repeated pointer/Demand event
+releases the replaced texture and emits Rebuild. A newer CapacityAvailable epoch now re-plans
+the full request on the selected backend, retaining the preview until replacement completes.
+Actual allocation/renderer integration remains an ignored runner acceptance test. It never releases the new live upload as a stale payload. In the target runner an idle user still receives refinement; no repeated pointer/Demand event
 is required. Each successful refinement covers new requested samples, or waits for a genuinely
 new capacity epoch. It cannot cycle between the same provisional upload and the same refused plan.
 `DeviceLost { generation, texture }` from Visible verifies both identities, releases the view,
 emits Rebuild and Reserve for the current request, and re-decodes from encrypted source.
-Stale device-loss events do nothing; the runner must invalidate retained views in other phases
-before this protocol is wired (named acceptance work). Every transition leaving a state with mounted textures must either move that view into the next
+Stale device-loss events do nothing. Every state owning a retained view clears a matching dead
+lease and emits Release + Rebuild. Recoverable also re-plans immediately; active/retiring states
+keep their ticket and continue existing work, while Unsupported/Exhausted keep their diagnosis. Every transition leaving a state with mounted textures must either move that view into the next
 state or emit Release plus Rebuild; terminal/Unsupported/Retired targets have no hidden view owner.
 The broker still charges the texture until actual GPU retirement. A retained view in
 Reserving/Decoding/Uploading/Superseding contains only previously mounted GPU leases. Stale
@@ -423,7 +425,7 @@ and sufficient output extent. `rect` is [x,y,width,height] in oriented source pi
 of IDCT level; `extent` is output pixels.
 Changed intent replans from the **new extent**, preserving backend/remaining choices, never the
 old reduced dimensions or one-pixel floor. Thus layout cannot restart a same-intent refusal loop,
-while an actual changed request gets its correct density. Only explicit user Retry resets recoverable attempt planning.
+while an actual changed request gets its correct density. Explicit Retry restores the full requested extent on the selected backend, preserving tried-backend history; it does not restart HEIF at Native.
 It never retries Unsupported or Undecodable. New content revision creates a new image machine.
 Valid unsupported formats show an honest unsupported-yet presentation with no futile Retry and
 link to #62; they are not malformed media. A genuine decode diagnosis is allowed only after
@@ -449,10 +451,20 @@ before any mutation; stale payloads release only their incoming lease and otherw
 A ResourceLimited/Failed answer ends its operation's lease first (or the broker holds admission
 until its actual release); it cannot overlap fallback allocations with the retired operation.
 
+**Ordered broker delivery is mandatory.** All refusals, grants, decode and upload completions
+must go through `deliver(state, answer, current_capacity_epoch)`, not bare step, in the parent
+adapter. The single broker publisher snapshots its current epoch when publishing, serializes
+answer then capacity snapshot as one indivisible batch, and never coalesces away that snapshot.
+A capacity notification may have arrived while an image was Reserving/Decoding and been ignored;
+a later refusal or Uploaded batch replays the current epoch after the image enters its waiting
+state. Thus an early e+1 cannot strand a later refusal at e. Work.capacity retains the last
+relevant epoch until the request is complete; equal/older epochs do nothing. The executable
+adapter and named ordered-delivery probe pin refusal ordering and upload-snapshot replay.
+Actual broker allocation and parent transport integration remain acceptance work.
+
 The total source match spells every state and event variant explicitly, including deliberate
 unhandled skeleton pairs. Its deny lints reject wildcard enum arms. The matrices describe the
-**target** behavior; the ignored tests mark the remaining implementation, including automatic provisional
-refinement and real broker release acknowledgements.
+**target** behavior; the ignored tests mark the remaining implementation, including real renderer refinement and broker release acknowledgements.
 
 
 | Event | Dormant | Reserving | Decoding | Uploading | Visible |
@@ -472,14 +484,14 @@ refinement and real broker release acknowledgements.
 | Event | Superseding | Yielding | Recoverable | Unsupported | Undecodable | Retired |
 |---|---|---|---|---|---|---|
 | Demand | replace next, preserve fallback | -> Superseding with retiring ticket and next | changed intent replans preserving fallback; identical no-op | unchanged | unchanged | ignored |
-| Retry | ignored | ignored | reset recoverable retry/plan -> Reserving + Reserve | ignored, no Retry control | ignored | ignored |
+| Retry | ignored | ignored | restore full extent on selected backend -> Reserving + Reserve | ignored, no Retry control | ignored | ignored |
 | Granted | release incoming | release incoming | release incoming | release incoming | release incoming | release incoming |
 | Decoded | release incoming | release incoming | release incoming | release incoming | release incoming | release incoming |
 | Uploaded | release incoming | release incoming | release incoming | release incoming | release incoming | release incoming |
 | ResourceLimited | ignored | ignored | ignored | ignored | ignored | ignored |
 | Failed | ignored | ignored | ignored | ignored | ignored | ignored |
 | Released | live retiring -> plan next, Reserving + Reserve | live retiring -> release view, Dormant with source | ignored | ignored | ignored | ignored |
-| CapacityAvailable | unchanged | unchanged | new actionable epoch for capacity cause -> replan full request extent, Reserving + Reserve; same epoch/other cause unchanged | unchanged | unchanged | unchanged |
+| CapacityAvailable | unchanged | unchanged | new actionable epoch for Capacity or RefinementPending -> replan full request extent, Reserving + Reserve; same epoch/other cause unchanged; epoch is carried in Work.capacity | unchanged | unchanged | unchanged |
 | Yield | -> Yielding, keep source | unchanged | release view -> Dormant | release retained view + Rebuild, retain unsupported diagnosis | unchanged, retain diagnosis | ignored |
 | Retire | Release view + Rebuild + Release source -> Retired; runner keeps any reader lease until exit | Release view + Rebuild + Release source -> Retired | Release view/source -> Retired | Release retained view + Rebuild + Release source -> Retired | release source -> Retired | unchanged |
 

@@ -17,6 +17,33 @@ fn work(source: SourceLease, request: Request, fallback: FallbackState, retained
         fallback,
         retained,
         plan,
+        capacity: CapacityEpoch::Unseen,
+    }
+}
+fn replan(mut work: Work) -> Work {
+    work.plan.extent = work.request.extent();
+    work
+}
+fn clear_view(source: u64, view: &mut RetainedView, generation: u64, texture: u64) -> Vec<ImageEffect> {
+    match view {
+        RetainedView::Mounted(lease) if source == generation && lease.0 == texture => {
+            release(std::mem::replace(view, RetainedView::Empty))
+        }
+        RetainedView::Empty | RetainedView::Mounted(..) => vec![],
+    }
+}
+fn clear_retained(state: &mut ImageState, generation: u64, texture: u64) -> Vec<ImageEffect> {
+    use ImageState as S;
+    match state {
+        S::Reserving { work, .. }
+        | S::Decoding { work, .. }
+        | S::Uploading { work, .. }
+        | S::Superseding { work, .. }
+        | S::Yielding { work, .. }
+        | S::Recoverable { work, .. }
+        | S::Exhausted { work } => clear_view(work.source.generation, &mut work.retained, generation, texture),
+        S::Unsupported { source, retained, .. } => clear_view(source.generation, retained, generation, texture),
+        S::Dormant { .. } | S::Visible { .. } | S::Undecodable { .. } | S::Retired => vec![],
     }
 }
 fn reserve(mut work: Work) -> (ImageState, Vec<ImageEffect>) {
@@ -78,13 +105,10 @@ fn unsupported(mut work: Work, format: MediaFormat) -> (ImageState, Vec<ImageEff
     }
 }
 fn limited(mut work: Work, epoch: u64) -> (ImageState, Vec<ImageEffect>) {
+    work.capacity = CapacityEpoch::Observed(epoch);
     let Extent { width, height } = work.plan.extent;
     if width <= 1 && height <= 1 {
-        work.fallback = FallbackState::Refining {
-            backend: work.plan.backend,
-            remaining: choices(work.fallback, work.source.format),
-        };
-        let cause = RecoveryCause::Capacity(epoch);
+        let cause = RecoveryCause::Capacity;
         return (
             ImageState::Recoverable { work, cause },
             vec![ImageEffect::ShowRecovery(cause)],
@@ -93,10 +117,6 @@ fn limited(mut work: Work, epoch: u64) -> (ImageState, Vec<ImageEffect>) {
     work.plan.extent = Extent {
         width: width.div_ceil(2),
         height: height.div_ceil(2),
-    };
-    work.fallback = FallbackState::Refining {
-        backend: work.plan.backend,
-        remaining: choices(work.fallback, work.source.format),
     };
     reserve(work)
 }
@@ -141,6 +161,30 @@ pub fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
     use ImageState as S;
     let current = std::mem::replace(state, S::Retired);
     let (next, effects) = match (current, event) {
+        (S::Recoverable { mut work, cause }, E::DeviceLost { generation, texture }) => {
+            let mut effects = clear_view(work.source.generation, &mut work.retained, generation, texture);
+            if effects.is_empty() {
+                (S::Recoverable { work, cause }, effects)
+            } else {
+                let (next, reserve) = reserve(replan(work));
+                effects.extend(reserve);
+                (next, effects)
+            }
+        }
+        (
+            mut state @ (S::Reserving { .. }
+            | S::Decoding { .. }
+            | S::Uploading { .. }
+            | S::Superseding { .. }
+            | S::Yielding { .. }
+            | S::Exhausted { .. }
+            | S::Unsupported { .. }),
+            E::DeviceLost { generation, texture },
+        ) => {
+            let effects = clear_retained(&mut state, generation, texture);
+            (state, effects)
+        }
+
         (
             S::Visible {
                 source,
@@ -203,9 +247,7 @@ pub fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
         (S::Recoverable { work: old, .. }, E::Demand(request)) if old.request != request => {
             reserve(work(old.source, request, old.fallback, old.retained))
         }
-        (S::Recoverable { work: old, .. }, E::Retry) => {
-            reserve(work(old.source, old.request, FallbackState::Primary, old.retained))
-        }
+        (S::Recoverable { work: old, .. }, E::Retry) => reserve(replan(old)),
         (S::Reserving { ticket: live, work }, E::Granted { ticket, lease }) if live == ticket => {
             let effect = ImageEffect::Decode {
                 ticket,
@@ -329,19 +371,13 @@ pub fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect> {
         ),
         (
             S::Recoverable {
-                work,
-                cause: RecoveryCause::Capacity(old),
+                mut work,
+                cause: RecoveryCause::Capacity | RecoveryCause::RefinementPending,
             },
             E::CapacityAvailable(epoch),
-        ) if epoch > old => {
-            let Work {
-                source,
-                request,
-                fallback,
-                retained,
-                ..
-            } = work;
-            reserve(self::work(source, request, fallback, retained))
+        ) if work.capacity.accepts(epoch) => {
+            work.capacity = CapacityEpoch::Observed(epoch);
+            reserve(replan(work))
         }
         (S::Reserving { ticket, work } | S::Decoding { ticket, work } | S::Uploading { ticket, work }, E::Yield) => (
             S::Yielding { retiring: ticket, work },

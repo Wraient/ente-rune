@@ -570,8 +570,8 @@ fn changed_demand_after_actual_refusal_and_floor_uses_new_extent() {
         }
         if at_floor {
             assert!(
-                matches!(&state, ImageState::Recoverable { work, cause: RecoveryCause::Capacity(3) }
-                if work.plan.extent == Extent { width: 1, height: 1 })
+                matches!(&state, ImageState::Recoverable { work, cause: RecoveryCause::Capacity }
+                if work.plan.extent == Extent { width: 1, height: 1 } && work.capacity == CapacityEpoch::Observed(3))
             );
         } else {
             assert!(matches!(&state, ImageState::Reserving { work, .. }
@@ -598,3 +598,6 @@ fn changed_demand_after_actual_refusal_and_floor_uses_new_extent() {
 
 #[path = "completion_tests.rs"]
 mod completion;
+
+#[path = "recovery_tests.rs"]
+mod recovery;

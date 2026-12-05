@@ -102,7 +102,7 @@ pub enum Lease {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecoveryCause {
-    Capacity(u64),
+    Capacity,
     Infrastructure,
     Renderer,
     AttemptExhausted,
@@ -126,6 +126,20 @@ pub enum UploadState {
     Complete(TextureLease),
     Provisional(TextureLease),
 }
+/// Identity of the broker snapshot that last constrained this operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapacityEpoch {
+    Unseen,
+    Observed(u64),
+}
+impl CapacityEpoch {
+    fn accepts(self, epoch: u64) -> bool {
+        match self {
+            Self::Unseen => true,
+            Self::Observed(old) => epoch > old,
+        }
+    }
+}
 #[derive(Debug, PartialEq, Eq)]
 pub struct Work {
     pub source: SourceLease,
@@ -133,6 +147,7 @@ pub struct Work {
     pub fallback: FallbackState,
     pub retained: RetainedView,
     pub plan: BoundedPlan,
+    pub capacity: CapacityEpoch,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum ImageState {
@@ -266,6 +281,15 @@ pub fn broker_step(state: &mut BrokerState, event: BrokerEvent) -> Vec<BrokerEff
 
 #[path = "image_protocol/index.rs"]
 pub mod index;
+
+/// Required broker delivery boundary: serialize each answer with its current capacity snapshot.
+/// Publish this entire batch before processing another answer; never coalesce away its snapshot.
+/// Upload completion snapshots replay capacity changes that arrived while decode was active.
+pub fn deliver(state: &mut ImageState, answer: ImageEvent, capacity_epoch: u64) -> Vec<ImageEffect> {
+    let mut effects = step(state, answer);
+    effects.extend(step(state, ImageEvent::CapacityAvailable(capacity_epoch)));
+    effects
+}
 
 #[cfg(test)]
 #[path = "image_protocol/tests.rs"]

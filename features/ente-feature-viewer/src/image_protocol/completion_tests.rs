@@ -10,8 +10,8 @@ fn floor_recovery() -> ImageState {
         }
     }
     assert!(
-        matches!(&state, ImageState::Recoverable { work, cause: RecoveryCause::Capacity(3) }
-        if work.plan.extent == Extent { width: 1, height: 1 })
+        matches!(&state, ImageState::Recoverable { work, cause: RecoveryCause::Capacity }
+        if work.plan.extent == Extent { width: 1, height: 1 } && work.capacity == CapacityEpoch::Observed(3))
     );
     state
 }
