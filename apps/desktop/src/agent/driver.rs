@@ -27,11 +27,12 @@ const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 /// pumps one frame per step and cannot reply or handle `quit` until the drag ends.
 const MAX_DRAG_STEPS: u64 = 120;
 
-/// Frames that must pass without the runtime asking for more before `wait idle`
-/// returns. Deliberately long: async arrivals (font loads, engine answers) can split
-/// into batches with a few quiet frames between them, and a short window mistakes the
-/// gap for settled. Sixty frames is still milliseconds of virtual time.
-const IDLE_QUIET_FRAMES: u64 = 60;
+/// Frames that must pass without the runtime asking for more before `wait idle` can
+/// succeed. Kept small on purpose: periodic UI work (a blinking caret requests a
+/// frame roughly every 30 frames) means a long window never fills while typing.
+/// Settlement across async arrivals comes from the tree-hash check in
+/// `wait_satisfied`, not from stretching this window.
+const IDLE_QUIET_FRAMES: u64 = 5;
 
 /// A live agent session.
 pub struct Driver {
@@ -499,14 +500,16 @@ impl Driver {
     }
 
     /// Pump back-to-back until the condition holds on a presented frame: a target
-    /// appears, or the app stops requesting frames (`idle` = a long run of quiet
-    /// frames, the idle-is-zero-frames check). The engine runs on its own threads
-    /// concurrently, so a frame budget alone cannot bound the wait: under CPU
-    /// contention the driver burns frames faster than the engine answers. The loop
-    /// therefore ends only when the frame budget (60 Hz virtual time) *and* the
-    /// wall-clock deadline have both expired; it yields regularly (and sleeps past the
-    /// frame budget) so engine threads progress. A timeout fails with a diagnostic
-    /// dump. No `sleep` command exists; the pacing sleep is internal.
+    /// appears, or the app goes quiet *and* the presented tree stops changing
+    /// (`idle`). Frame quiet alone cannot prove settlement, and the window stays
+    /// short on purpose (a blinking caret requests frames periodically); instead a
+    /// hash of the redacted tree must match across the quiet run, so a late font
+    /// load, engine answer or relayout restarts the verdict instead of passing
+    /// through its gap. The engine runs on its own threads concurrently, so the
+    /// loop ends only when the frame budget (60 Hz virtual time) *and* the
+    /// wall-clock deadline have both expired; it yields and paces past the budget
+    /// so engine threads progress. A timeout fails with a diagnostic dump.
+    /// No `sleep` command exists; the pacing sleep is internal.
     fn cmd_wait(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
         let timeout_ms = spec
             .get("timeout_ms")

@@ -68,7 +68,7 @@ failed `expect` fails the run.
 | `type` | Paste literal text into the focused field (visible in the transcript as `***`). |
 | `type_env` | Paste `$VAR` without echoing it. Names must match `^ENTE_TEST_[A-Z_]+$`. |
 | `resize` | `{"w","h"}`: headless viewport resize on the virtual clock. |
-| `wait` | `{"for": target\|"idle", "timeout_ms"?}`: pumps frames (60 Hz virtual time, engine wakes, `poll` drains, with scheduler yields) until the condition holds on a presented frame. `idle` = a long run of quiet frames (the idle-is-zero-frames check for free; long enough that async font/sync batches cannot hide in the gap). The loop ends only when the frame budget *and* the wall-clock deadline both expire, so a slow engine under load cannot false-timeout. A timeout fails with a state/tree diagnostic dump. There is no `sleep` command. |
+| `wait` | `{"for": target\|"idle", "timeout_ms"?}`: pumps frames (60 Hz virtual time, engine wakes, `poll` drains, with scheduler yields) until the condition holds on a presented frame. `idle` requires both frame quiet *and* an unchanged presented tree across the quiet run (a blinking caret still settles; a late font load, engine answer or relayout restarts the verdict). The loop ends only when the frame budget *and* the wall-clock deadline both expire, so a slow engine under load cannot false-timeout. A timeout fails with a state/tree diagnostic dump. There is no `sleep` command. |
 | `snap` | `{"path"?}`: current frame PNG at session size × scale. |
 | `state` | Redacted auth/gallery/viewer summary (variant names and counts only). |
 | `quit` | Final dump, engine shutdown, exit 0. EOF behaves the same. |
