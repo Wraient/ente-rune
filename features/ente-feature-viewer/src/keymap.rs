@@ -95,6 +95,28 @@ pub fn map_key(overlay: OverlayState, input: KeyInput) -> Option<KeyAction> {
             | ViewerKey::F
             | ViewerKey::Other => None,
         },
+        // The `⋯` menu moves focus between its items natively (Rune `menu`
+        // role + `focus_group`): arrows, Return and typeahead never reach the
+        // machine. `Esc` is swallowed here too: Rune's modal takes it first
+        // and dismisses through `ViewerEvent::CloseMoreMenu`, so the keymap
+        // never produces a close action of its own.
+        OverlayState::MoreMenu => match input.key {
+            ViewerKey::Escape
+            | ViewerKey::ArrowLeft
+            | ViewerKey::ArrowRight
+            | ViewerKey::ArrowUp
+            | ViewerKey::ArrowDown
+            | ViewerKey::Question
+            | ViewerKey::W
+            | ViewerKey::A
+            | ViewerKey::S
+            | ViewerKey::D
+            | ViewerKey::Z
+            | ViewerKey::H
+            | ViewerKey::I
+            | ViewerKey::F
+            | ViewerKey::Other => None,
+        },
         OverlayState::Info => match input.key {
             ViewerKey::Escape if plain => Some(KeyAction::CloseInfo),
             ViewerKey::ArrowLeft if alt_only => Some(KeyAction::Prev),
