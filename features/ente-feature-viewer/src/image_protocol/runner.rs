@@ -314,8 +314,8 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                         Notice::Abandoned(..) => {
                             queue.push_back(Pending::Broker(BrokerEvent::Abandoned(id)));
                             if let Some(ticket) = ticket {
-                                self.abandoned
-                                    .retain(|(_, prior)| prior.generation != ticket.generation);
+                                debug_assert!(!self.abandoned.iter().any(|(pending, _)| *pending == id));
+                                debug_assert!(self.abandoned.len() < MAX_LEASES);
                                 self.abandoned.push((id, ticket));
                             }
                         }

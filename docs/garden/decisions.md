@@ -1041,7 +1041,7 @@ forbidden. The dependency graph and smaller next capabilities (compositor, then 
 remain in [viewer-broker.md](../design/viewer-broker.md). The approved honest total includes the livelock repair and hosted round-one ownership fixes:
 runner-scoped teardown, explicit abandonment, panic settlement (including owner disposal during an existing unwind), completed-upload suppression,
 incompatible-coverage preview preservation, retired-target resize validation, terminal-retained reconciliation before replacement coverage,
-current-first reservation dispatch after a capacity release, and settlement of a completed or abandoned texture before its invalidation can
-start a replacement reservation.
+current-first reservation dispatch after a capacity release, settlement of a completed or abandoned texture before its invalidation can
+start a replacement reservation, and one abandonment record per outstanding lease rather than per source generation.
 These repair the same admission/ownership capability; splitting would expose its known Major
 accounting paths. The exception does not extend to the later slices. Add the `size-exception` PR label.
