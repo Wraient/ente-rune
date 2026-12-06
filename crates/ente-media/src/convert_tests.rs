@@ -148,55 +148,57 @@ fn retryable_read(error: &std::io::Error) -> bool {
     )
 }
 
+/// Messages from the helper's readiness reader and from the conversion worker. Waiting on
+/// both means an early helper exit is reported with its exit code instead of a timeout.
+#[cfg(target_os = "linux")]
+enum Ready {
+    Pids(std::io::Result<String>),
+    Finished(Result<ConvertedJpeg, ConvertError>),
+}
+
+/// The helper announces readiness by opening and writing `ready.pids.fifo`; the blocking
+/// open/write is the notification, and the channel wait below is only the failure watchdog.
+/// It inherits the socket's write end without naming it. Naming it was the flaw: CI's
+/// `/bin/sh` is dash, whose redirection parser accepts only a single-digit descriptor
+/// (`fixredir` in `parser.c`), so `1>&$fd` exits 2 with "Bad fd number" as soon as the
+/// descriptor is 10 or higher — which depends on how many files the parallel tests hold
+/// open. The socket is the liveness witness: every process in the helper's tree inherits
+/// the write end, so EOF after a kill proves the whole tree is gone.
 #[cfg(target_os = "linux")]
 struct Readiness {
-    reader: std::io::BufReader<std::os::unix::net::UnixStream>,
+    reader: std::os::unix::net::UnixStream,
     writer: Option<std::os::unix::net::UnixStream>,
     extra: Option<std::os::fd::OwnedFd>,
 }
 
 #[cfg(target_os = "linux")]
 impl Readiness {
-    fn new(base: &Path) -> Self {
-        use std::os::fd::AsRawFd;
+    fn new(base: &Path, sender: std::sync::mpsc::Sender<Ready>) -> Self {
         use std::os::unix::net::UnixStream;
 
+        let fifo = base.join("ready.pids.fifo");
+        rustix::fs::mkfifoat(rustix::fs::CWD, fifo.as_path(), rustix::fs::Mode::from_raw_mode(0o600))
+            .expect("create readiness fifo");
+        // This thread blocks in open until the helper opens the write end, then reads the
+        // pids; the test thread waits on the channel with READINESS_TIMEOUT as its watchdog.
+        std::thread::Builder::new()
+            .name("readiness-reader".into())
+            .spawn(move || {
+                let _ = sender.send(Ready::Pids(fs::read_to_string(&fifo)));
+            })
+            .expect("spawn readiness reader");
+
         let (reader, writer) = UnixStream::pair().expect("socket pair");
-        // Short per-read timeout; `pid` retries until its overall deadline, so Linux's
-        // `WouldBlock` timeout is not treated as a failed readiness report.
+        // Short per-read timeout; `expect_eof` retries until its overall deadline.
         reader
             .set_read_timeout(Some(Duration::from_millis(500)))
             .expect("read timeout");
-        let extra = rustix::io::dup(&writer).expect("duplicate readiness fd");
+        let extra = rustix::io::dup(&writer).expect("duplicate liveness fd");
         rustix::io::fcntl_setfd(&extra, rustix::io::FdFlags::empty()).expect("clear close-on-exec");
-        fs::write(base.join("ready.fd"), extra.as_raw_fd().to_string()).expect("write readiness fd");
         Self {
-            reader: std::io::BufReader::new(reader),
+            reader,
             writer: Some(writer),
             extra: Some(extra),
-        }
-    }
-
-    fn pid(&mut self) -> std::io::Result<String> {
-        use std::io::BufRead;
-        let deadline = Instant::now() + READINESS_TIMEOUT;
-        let mut line = String::new();
-        loop {
-            match self.reader.read_line(&mut line) {
-                Ok(0) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "helper exited before reporting readiness",
-                    ));
-                }
-                Ok(_) => return Ok(line.trim().to_owned()),
-                Err(error) if retryable_read(&error) => {
-                    if Instant::now() >= deadline {
-                        return Err(error);
-                    }
-                }
-                Err(error) => return Err(error),
-            }
         }
     }
 
@@ -225,17 +227,26 @@ impl Readiness {
 }
 
 #[cfg(target_os = "linux")]
-fn helper_pids(
-    readiness: &mut Readiness,
-    receiver: &std::sync::mpsc::Receiver<Result<ConvertedJpeg, ConvertError>>,
-) -> String {
-    match readiness.pid() {
-        Ok(pids) => pids,
-        Err(error) => {
-            if let Ok(answer) = receiver.try_recv() {
-                panic!("conversion finished before readiness ({error}): {answer:?}");
-            }
-            panic!("helper readiness failed: {error}");
+fn helper_pids(receiver: &std::sync::mpsc::Receiver<Ready>) -> String {
+    match receiver.recv_timeout(READINESS_TIMEOUT) {
+        Ok(Ready::Pids(Ok(pids))) => pids.trim().to_owned(),
+        Ok(Ready::Pids(Err(error))) => panic!("helper readiness failed: {error}"),
+        Ok(Ready::Finished(result)) => panic!("conversion finished before readiness: {result:?}"),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("helper readiness timed out after {READINESS_TIMEOUT:?}")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("readiness channel closed"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn await_conversion(receiver: &std::sync::mpsc::Receiver<Ready>) -> Result<ConvertedJpeg, ConvertError> {
+    loop {
+        match receiver.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ready::Finished(result)) => return result,
+            Ok(Ready::Pids(_)) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("conversion did not stop in time"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("conversion channel closed"),
         }
     }
 }
@@ -246,29 +257,28 @@ fn timeout_kills_and_reaps_the_converter() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let base = tempdir().expect("tempdir");
-    let body = "#!/bin/sh\nfd=$(cat \"$(dirname \"$0\")/ready.fd\")\necho $$ >&$fd\nexec sleep 30\n";
+    let body = "#!/bin/sh\ndir=$(dirname \"$0\")\nprintf '%s\\n' \"$$\" > \"$dir/ready.pids.fifo\"\nexec sleep 30\n";
     let signal = Arc::new(AtomicBool::new(false));
     let converter = fake_converter(base.path(), body).with_timeout_signal(signal.clone());
     let _guard = lock_exec();
-    let mut readiness = Readiness::new(base.path());
-    let cancel = ConvertCancel::new();
     let (sender, receiver) = std::sync::mpsc::channel();
+    let mut readiness = Readiness::new(base.path(), sender.clone());
+    let cancel = ConvertCancel::new();
     let worker_cancel = cancel.clone();
+    let worker_sender = sender;
     let mut worker = Some(
         std::thread::Builder::new()
             .name("timeout-worker".into())
             .spawn(move || {
                 let result = converter.convert_with(&worker_cancel, "tiff", b"input");
-                let _ = sender.send(result);
+                let _ = worker_sender.send(Ready::Finished(result));
             })
             .expect("spawn conversion worker"),
     );
-    let pid = helper_pids(&mut readiness, &receiver);
+    let pid = helper_pids(&receiver);
     signal.store(true, Ordering::Release);
     readiness.close_parent_ends();
-    let result = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("conversion answer");
+    let result = await_conversion(&receiver);
     if let Some(worker) = worker.take() {
         let _ = worker.join();
     }
@@ -285,32 +295,31 @@ fn timeout_kills_and_reaps_the_converter() {
 #[test]
 fn cancel_kills_the_helpers_process_group() {
     let base = tempdir().expect("tempdir");
-    let body = "#!/bin/sh\nfd=$(cat \"$(dirname \"$0\")/ready.fd\")\nsleep 30 &\nchild=$!\necho \"$$ $child\" 1>&$fd\nexec sleep 30\n";
+    let body = "#!/bin/sh\ndir=$(dirname \"$0\")\nsleep 30 &\nprintf '%s %s\\n' \"$$\" \"$!\" > \"$dir/ready.pids.fifo\"\nexec sleep 30\n";
     let converter = fake_converter(base.path(), body);
     let _guard = lock_exec();
-    let mut readiness = Readiness::new(base.path());
-    let cancel = ConvertCancel::new();
     let (sender, receiver) = std::sync::mpsc::channel();
+    let mut readiness = Readiness::new(base.path(), sender.clone());
+    let cancel = ConvertCancel::new();
     let worker_cancel = cancel.clone();
+    let worker_sender = sender;
     let mut worker = Some(
         std::thread::Builder::new()
             .name("group-kill-worker".into())
             .spawn(move || {
                 let result = converter.convert_with(&worker_cancel, "tiff", b"input");
-                let _ = sender.send(result);
+                let _ = worker_sender.send(Ready::Finished(result));
             })
             .expect("spawn conversion worker"),
     );
-    let pids = helper_pids(&mut readiness, &receiver);
+    let pids = helper_pids(&receiver);
     let mut pids = pids.split_whitespace();
     let pid = pids.next().expect("direct helper pid");
     let descendant = pids.next().expect("descendant pid");
     assert!(!descendant.is_empty());
     cancel.cancel();
     readiness.close_parent_ends();
-    let result = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("conversion answer");
+    let result = await_conversion(&receiver);
     if let Some(worker) = worker.take() {
         let _ = worker.join();
     }
