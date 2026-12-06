@@ -72,13 +72,15 @@ impl AlbumKind {
         }
     }
 
-    /// The overview section this kind renders in, or `None` when hidden.
-    pub(crate) fn section(self) -> Option<Section> {
+    /// The overview sections this kind renders in; empty when hidden. The "ente" group keeps
+    /// shares in both directions (`album-filters.ts:38-44` excludes only system,
+    /// uncategorized, quickLink, archived and empty favourites), so shares list twice.
+    pub(crate) fn sections(self) -> &'static [Section] {
         match self {
-            AlbumKind::Favourites | AlbumKind::Album | AlbumKind::Uncategorized => Some(Section::Mine),
-            AlbumKind::SharedByMe => Some(Section::SharedByMe),
-            AlbumKind::SharedWithMe => Some(Section::SharedWithYou),
-            AlbumKind::Hidden => None,
+            AlbumKind::Favourites | AlbumKind::Album | AlbumKind::Uncategorized => &[Section::Mine],
+            AlbumKind::SharedByMe => &[Section::Mine, Section::SharedByMe],
+            AlbumKind::SharedWithMe => &[Section::Mine, Section::SharedWithYou],
+            AlbumKind::Hidden => &[],
         }
     }
 }
@@ -148,25 +150,29 @@ pub struct ReadyData {
     pub covers: Covers,
 }
 
-/// Overview phase. Every phase retains the last viewport and cover generation so loads
-/// lay out immediately and reloads fence stale pool replies.
+/// Overview phase. Every phase retains the last viewport, cover generation and chosen sort
+/// so loads lay out immediately, reloads fence stale pool replies and the sort preference
+/// survives an empty or failed list (Electron persists it, `use-gallery-preferences.ts:28-29`).
 pub enum AlbumsState {
     Loading {
         attempt: u64,
         viewport: Option<Viewport>,
         generation: u64,
+        sort_by: SortBy,
     },
     Ready(ReadyData),
     Empty {
         attempt: u64,
         viewport: Option<Viewport>,
         generation: u64,
+        sort_by: SortBy,
     },
     Failed {
         attempt: u64,
         message: String,
         viewport: Option<Viewport>,
         generation: u64,
+        sort_by: SortBy,
     },
 }
 
@@ -203,6 +209,10 @@ pub enum AlbumsEvent {
 }
 
 pub enum AlbumsEffect {
+    /// Run the album query for this attempt; its answer arrives as `AlbumsLoaded`/`AlbumsFailed`.
+    Load {
+        attempt: u64,
+    },
     /// A tile press; the album page slice consumes it.
     OpenAlbum(i64),
     /// Submit a cover decode to the pool.
@@ -235,10 +245,9 @@ fn sort_and_section(albums: &mut [AlbumEntry], by: SortBy) -> Vec<SectionList> {
         if album.kind == AlbumKind::Favourites && album.file_count == 0 {
             continue;
         }
-        let Some(section) = album.kind.section() else {
-            continue;
-        };
-        sections[section as usize].indices.push(index);
+        for section in album.kind.sections() {
+            sections[*section as usize].indices.push(index);
+        }
     }
     sections
 }
@@ -449,6 +458,7 @@ fn apply_loaded(
                 attempt,
                 viewport,
                 generation,
+                sort_by,
             }
         }
     }
@@ -470,23 +480,26 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                 attempt: live,
                 viewport,
                 generation,
+                sort_by,
             }
             | AlbumsState::Empty {
                 attempt: live,
                 viewport,
                 generation,
+                sort_by,
             }
             | AlbumsState::Failed {
                 attempt: live,
                 viewport,
                 generation,
+                sort_by,
                 ..
             } => {
                 if *live != attempt {
                     return Vec::new();
                 }
-                let (viewport, generation) = (*viewport, *generation);
-                apply_loaded(state, attempt, SortBy::DEFAULT, albums, generation, viewport, None);
+                let (viewport, generation, sort_by) = (*viewport, *generation, *sort_by);
+                apply_loaded(state, attempt, sort_by, albums, generation, viewport, None);
                 vec![AlbumsEffect::Rebuild]
             }
             AlbumsState::Ready(old) => {
@@ -509,16 +522,19 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                 attempt: live,
                 viewport,
                 generation,
+                sort_by,
             }
             | AlbumsState::Empty {
                 attempt: live,
                 viewport,
                 generation,
+                sort_by,
             }
             | AlbumsState::Failed {
                 attempt: live,
                 viewport,
                 generation,
+                sort_by,
                 ..
             } => {
                 if *live != attempt {
@@ -529,6 +545,7 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                     message,
                     viewport: *viewport,
                     generation: *generation,
+                    sort_by: *sort_by,
                 };
                 vec![AlbumsEffect::Rebuild]
             }
@@ -540,14 +557,17 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                 attempt,
                 viewport,
                 generation,
+                sort_by,
                 ..
             } => {
+                let attempt = *attempt + 1;
                 *state = AlbumsState::Loading {
-                    attempt: *attempt + 1,
+                    attempt,
                     viewport: *viewport,
                     generation: *generation,
+                    sort_by: *sort_by,
                 };
-                vec![AlbumsEffect::Rebuild]
+                vec![AlbumsEffect::Load { attempt }, AlbumsEffect::Rebuild]
             }
             AlbumsState::Loading { .. } | AlbumsState::Empty { .. } | AlbumsState::Ready(_) => Vec::new(),
         },

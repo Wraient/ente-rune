@@ -15,13 +15,27 @@ service stub and tile presses have no shell effect.
 `cover_file_id`, `kind` (`Favourites` / `Album` / `SharedByMe` / `SharedWithMe` /
 `Uncategorized` / `Hidden`), `pinned`, and `updated_us` (`None` sorts as 0, like the
 official `?? 0`). The engine slice maps its rows onto this struct and feeds
-`AlbumsEvent::AlbumsLoaded`; nothing else in the feature changes.
+`AlbumsEvent::AlbumsLoaded`; nothing else in the feature changes. That slice owns the cover
+choice and must match `findCoverFiles` (`web/apps/photos/src/components/gallery/reducer.ts:1046-1075`):
+the `coverID` from public magic metadata when it is in the album, else the newest file, or the
+oldest when the album sorts ascending (`asc`).
+
+## Groups
+
+The "Ente" section holds every displayable album, including shares in both directions, as the
+official `ente` filter does (`web/apps/photos/src/utils/album-filters.ts:38-44` excludes only
+system, uncategorized, quickLink, archived and empty favourites); "Shared by you" and "Shared
+with you" are the `shared`/`received` subsets (`:45-57`), so a shared album lists in two
+sections, keyed to one cover.
 
 ## State machine
 
 `AlbumsState`: `Loading` / `Ready` / `Empty` / `Failed`, with an exhaustive `step` and no
 wildcards. Async answers carry attempt tokens (`AlbumsLoaded`/`AlbumsFailed`) and cover
-answers carry generation + token; stale ones change nothing. A reload bumps the cover
+answers carry generation + token; stale ones change nothing. Retry from `Failed` returns
+`AlbumsEffect::Load { attempt }` for the caller to run. Every phase carries the chosen sort,
+so a list that empties or fails and then refills keeps it (Electron persists the preference,
+`use-gallery-preferences.ts:28-29`). A reload bumps the cover
 generation, cancels in-flight decodes explicitly, and the tail re-admits the visible
 covers with a `Rebuild` so the view releases the old handles (checklist #46).
 
@@ -76,3 +90,6 @@ other 0, after the priority sort in `use-album-navigation-data.ts:37-40`), ids b
 - Name sorting compares case-folded code points; a locale-aware collation is a gap.
 - Production (non-fixture) starts `Loading` until the engine query slice feeds
   `AlbumsLoaded`.
+- Gap: the official "Ente" group shows a Create-album tile and never `no_results`
+  (`AlbumsOverview.tsx:81-82,169`); album creation is not implemented here, so an empty
+  "Ente" section shows `no_results` until that slice adds the tile.

@@ -98,7 +98,7 @@ fn reload_replaces_the_list_and_cancels_decodes() {
         "reload fences the generation and re-admits"
     );
     assert!(!data.covers.decoding().is_empty(), "visible covers are re-admitted");
-    assert!(section_ids(&state, Section::Mine).is_empty());
+    assert_eq!(section_ids(&state, Section::Mine), vec![21, 22, 23]);
     assert_eq!(section_ids(&state, Section::SharedWithYou), vec![21, 22, 23]);
 }
 
@@ -350,6 +350,7 @@ fn full_covers_evict_offscreen_ready_ones_before_refusing() {
         attempt: 0,
         viewport: None,
         generation: 0,
+        sort_by: SortBy::DEFAULT,
     };
     advance(&mut state, AlbumsEvent::AlbumsLoaded { attempt: 0, albums });
     advance(
@@ -446,6 +447,7 @@ fn retired_absent_covers_do_not_block_entry_budget() {
         attempt: 0,
         viewport: None,
         generation: 0,
+        sort_by: SortBy::DEFAULT,
     };
     advance(&mut state, AlbumsEvent::AlbumsLoaded { attempt: 0, albums });
     // Compact 0.5x covers (64 px, 16 KiB) let the entry cap bind before the byte cap so
@@ -589,6 +591,7 @@ fn admission_is_bounded_in_entries_and_bytes() {
             attempt: 0,
             viewport: None,
             generation: 0,
+            sort_by: SortBy::DEFAULT,
         };
         advance(&mut state, AlbumsEvent::AlbumsLoaded { attempt: 0, albums });
         advance(
@@ -629,6 +632,7 @@ fn offscreen_failed_covers_are_reclaimed_under_entry_pressure() {
         attempt: 0,
         viewport: None,
         generation: 0,
+        sort_by: SortBy::DEFAULT,
     };
     advance(&mut state, AlbumsEvent::AlbumsLoaded { attempt: 0, albums });
     advance(

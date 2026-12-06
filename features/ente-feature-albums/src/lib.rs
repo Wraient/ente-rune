@@ -38,6 +38,7 @@ impl Albums {
                 attempt: 0,
                 viewport: None,
                 generation: 0,
+                sort_by: machine::SortBy::DEFAULT,
             },
         }
     }
@@ -77,9 +78,9 @@ impl Albums {
         let mut rebuild = false;
         for effect in effects {
             match effect {
-                AlbumsEffect::OpenAlbum(_) => {
-                    // The album page is a separate slice; until it lands the shell runs no
-                    // effect for a tile press (`docs/design/albums.md`).
+                AlbumsEffect::Load { .. } | AlbumsEffect::OpenAlbum(_) => {
+                    // The engine query and the album page are separate slices; until they
+                    // land the shell runs neither (`docs/design/albums.md`).
                 }
                 AlbumsEffect::Decode(_) | AlbumsEffect::CancelCovers { .. } | AlbumsEffect::Paint { .. } => {
                     // Ignored service stub (viewer S4 PR-1 precedent): the decode-pool

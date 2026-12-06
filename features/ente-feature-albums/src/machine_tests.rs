@@ -10,6 +10,7 @@ pub(crate) fn ready_mixed() -> AlbumsState {
         attempt: 0,
         viewport: None,
         generation: 0,
+        sort_by: SortBy::DEFAULT,
     };
     let fx = advance(
         &mut state,
@@ -47,8 +48,12 @@ pub(crate) fn is_rebuild_only(fx: &[AlbumsEffect]) -> bool {
 
 #[test]
 fn sections_group_albums_by_kind() {
+    // Electron's "ente" group keeps shared albums in both directions: `matchesAlbumFilter`
+    // excludes only system, uncategorized, quickLink, archived and empty favourites
+    // (`web/apps/photos/src/utils/album-filters.ts:38-44` at ente 82415edd), so shares
+    // also appear in their own groups.
     let state = ready_mixed();
-    assert_eq!(mine_ids(&state), vec![1, 10, 2, 3, 4, 9]);
+    assert_eq!(mine_ids(&state), vec![1, 10, 2, 3, 4, 5, 6, 7, 8, 9]);
     assert_eq!(section_ids(&state, Section::SharedByMe), vec![5, 6]);
     assert_eq!(section_ids(&state, Section::SharedWithYou), vec![7, 8]);
 }
@@ -56,7 +61,7 @@ fn sections_group_albums_by_kind() {
 #[test]
 fn default_sort_is_updated_desc_with_favourites_first() {
     let state = ready_mixed();
-    assert_eq!(mine_ids(&state), vec![1, 10, 2, 3, 4, 9]);
+    assert_eq!(mine_ids(&state), vec![1, 10, 2, 3, 4, 5, 6, 7, 8, 9]);
 }
 
 #[test]
@@ -129,6 +134,7 @@ fn change_sort_covers_all_orders_and_preserves_priority() {
         attempt: 0,
         viewport: None,
         generation: 0,
+        sort_by: SortBy::DEFAULT,
     };
     advance(&mut state, AlbumsEvent::AlbumsLoaded { attempt: 0, albums });
     advance(
@@ -177,6 +183,7 @@ fn missing_updated_timestamp_sorts_as_zero_and_ties_break_by_id() {
         attempt: 0,
         viewport: None,
         generation: 0,
+        sort_by: SortBy::DEFAULT,
     };
     let albums = vec![
         AlbumEntry {
@@ -221,6 +228,7 @@ fn empty_favourites_and_hidden_load_empty() {
         attempt: 0,
         viewport: None,
         generation: 0,
+        sort_by: SortBy::DEFAULT,
     };
     let fx = advance(
         &mut state,
@@ -240,7 +248,7 @@ fn uncategorized_groups_with_mine_and_hidden_has_no_section() {
         mine_ids(&state).contains(&4),
         "Uncategorized stays visible with the owned albums"
     );
-    assert_eq!(AlbumKind::Hidden.section(), None);
+    assert!(AlbumKind::Hidden.sections().is_empty());
 }
 
 #[test]
@@ -286,6 +294,7 @@ fn stale_load_answers_change_nothing() {
         attempt: 0,
         viewport: None,
         generation: 0,
+        sort_by: SortBy::DEFAULT,
     };
     let fx = advance(
         &mut state,
@@ -300,7 +309,8 @@ fn stale_load_answers_change_nothing() {
         AlbumsState::Loading {
             attempt: 0,
             viewport: None,
-            generation: 0
+            generation: 0,
+            sort_by: SortBy::DEFAULT,
         }
     ));
     let fx = advance(
@@ -316,6 +326,7 @@ fn stale_load_answers_change_nothing() {
         message: "down".into(),
         viewport: None,
         generation: 0,
+        sort_by: SortBy::DEFAULT,
     };
     let fx = advance(
         &mut failed,
@@ -334,6 +345,7 @@ fn a_load_landing_without_a_fresh_resize_still_lays_out() {
         attempt: 0,
         viewport: None,
         generation: 0,
+        sort_by: SortBy::DEFAULT,
     };
     advance(
         &mut state,
@@ -366,9 +378,16 @@ fn retry_after_failure_loads_with_a_fresh_attempt() {
         message: "down".into(),
         viewport: None,
         generation: 0,
+        sort_by: SortBy::DEFAULT,
     };
     let fx = advance(&mut state, AlbumsEvent::Retry);
-    assert!(is_rebuild_only(&fx));
+    assert!(
+        matches!(
+            fx.as_slice(),
+            [AlbumsEffect::Load { attempt: 1 }, AlbumsEffect::Rebuild]
+        ),
+        "Retry asks the caller to run the fresh load"
+    );
     assert!(matches!(state, AlbumsState::Loading { attempt: 1, .. }));
     let fx = advance(
         &mut state,
@@ -407,9 +426,45 @@ fn ready_reload_to_empty_cancels_covers_and_preserves_viewport() {
         AlbumsState::Empty {
             attempt: 1,
             viewport: Some(_),
-            generation: 2
+            generation: 2,
+            sort_by: SortBy::DEFAULT,
         }
     ));
+}
+
+#[test]
+fn chosen_sort_survives_a_reload_through_empty_and_failed() {
+    // Electron keeps the sort in a persisted preference, not in the list
+    // (`use-gallery-preferences.ts:28-29`), so a list that empties and refills keeps it.
+    let mut state = ready_mixed();
+    advance(&mut state, AlbumsEvent::ChangeSort(SortBy::NameAsc));
+    advance(
+        &mut state,
+        AlbumsEvent::AlbumsLoaded {
+            attempt: 1,
+            albums: fixture::hidden_only(),
+        },
+    );
+    advance(
+        &mut state,
+        AlbumsEvent::AlbumsFailed {
+            attempt: 1,
+            message: "down".into(),
+        },
+    );
+    advance(&mut state, AlbumsEvent::Retry);
+    advance(
+        &mut state,
+        AlbumsEvent::AlbumsLoaded {
+            attempt: 2,
+            albums: fixture::mixed(),
+        },
+    );
+    let AlbumsState::Ready(data) = &state else {
+        panic!("not ready");
+    };
+    assert_eq!(data.sort_by, SortBy::NameAsc);
+    assert_eq!(mine_ids(&state), vec![1, 10, 7, 2, 9, 5, 6, 8, 3, 4]);
 }
 
 #[test]
@@ -474,18 +529,21 @@ fn transition_table_covers_every_state_event_pair() {
                     attempt: 0,
                     viewport: None,
                     generation: 0,
+                    sort_by: SortBy::DEFAULT,
                 },
                 Init::Ready => ready_mixed(),
                 Init::Empty => AlbumsState::Empty {
                     attempt: 0,
                     viewport: None,
                     generation: 0,
+                    sort_by: SortBy::DEFAULT,
                 },
                 Init::Failed => AlbumsState::Failed {
                     attempt: 0,
                     message: "down".into(),
                     viewport: None,
                     generation: 0,
+                    sort_by: SortBy::DEFAULT,
                 },
             };
             let event = match ev {
@@ -534,7 +592,10 @@ fn transition_table_covers_every_state_event_pair() {
                     assert!(matches!(state, AlbumsState::Ready(_)));
                 }
                 (Init::Failed, Ev::Retry) => {
-                    assert!(is_rebuild_only(&fx));
+                    assert!(matches!(
+                        fx.as_slice(),
+                        [AlbumsEffect::Load { attempt: 1 }, AlbumsEffect::Rebuild]
+                    ));
                     assert!(matches!(state, AlbumsState::Loading { attempt: 1, .. }));
                 }
                 (Init::Loading, Ev::Retry) => {
