@@ -565,15 +565,6 @@ impl Driver {
                 Some(h) if h == now => true,
                 _ => {
                     self.idle_tree = Some(now);
-                    // Temporary flake hunt: trace quiescence when explicitly asked.
-                    if std::env::var_os("ENTE_AGENT_TRACE_IDLE").is_some() {
-                        eprintln!(
-                            "idle trace frame={} quiet={} resnapshot focus={:?}",
-                            self.frame,
-                            self.quiet_streak,
-                            self.focus_key()
-                        );
-                    }
                     false
                 }
             }
