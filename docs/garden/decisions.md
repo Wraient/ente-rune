@@ -1020,11 +1020,11 @@ optimization may carry explicit provenance, tracked with the remaining #82 work.
 
 ## Size exception: agent driver PR1 (virtual clock, mock mode, assertions)
 
-PR1 of the `--agent` driver lands at ~1,039 counted lines against the 1,000 budget (local
+PR1 of the `--agent` driver lands at ~1,086 counted lines against the 1,000 budget (local
 guardrails warns; CI needs the `size-exception` label plus this entry). It cannot split
 at a capability boundary:
 
-- The counted bulk is one new module, `apps/desktop/src/agent/driver.rs` (~716 lines):
+- The counted bulk is one new module, `apps/desktop/src/agent/driver.rs` (~755 lines):
   a single dispatch table (`tree`/`find`/`tap`/`move`/`drag`/`wheel`/`key`/`type`/
   `type_env`/`resize`/`wait`/`snap`/`state`/`quit`) over one `Driver` session. Each
   command is 5–30 lines; no command works without the session setup (engine start,
@@ -1038,7 +1038,7 @@ at a capability boundary:
   hook, `scripts/agent-drive` and the AGENTS.md pointer — all required to invoke the
   driver at all.
 - The capability split already happened: PR2 takes real-clock mode, the `metrics`
-  command and the CI wiring. The residual ~39 lines over budget are dispatch arms and
+  command and the CI wiring. The residual ~86 lines over budget are dispatch arms and
   redaction guards, not a separable capability; trimming them further would golf the
   code (duplicate match arms, abbreviated diagnostics) against review-checklist #25's
   total-transition-table spirit.
