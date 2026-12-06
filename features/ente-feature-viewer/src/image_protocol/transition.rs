@@ -318,7 +318,8 @@ pub(crate) fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect
                 RetainedView::Mounted(view)
                     if complete
                         && work.plan.extent == work.request.extent()
-                        && (matches!(work.request, Request::Fit(..)) || view.1.covers(work.request)) =>
+                        && (matches!((work.request, view.1), (Request::Fit(..), Request::Fit(..)))
+                            || view.1.covers(work.request)) =>
                 {
                     S::Visible {
                         source: work.source,

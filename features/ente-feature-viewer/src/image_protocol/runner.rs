@@ -35,6 +35,12 @@ pub enum RunnerError {
     DuplicateGeneration,
 }
 enum Pending {
+    Uploaded {
+        id: LeaseId,
+        ticket: Ticket,
+        coverage: Request,
+        quality: Quality,
+    },
     Image(usize, ImageEvent),
     Broker(BrokerEvent),
 }
@@ -194,7 +200,8 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
             && let Some(ImageState::Uploading { ticket: live, work }) = self.image(image)
             && *live == ticket
             && work.plan.extent == work.request.extent()
-            && (matches!(work.request, Request::Fit(..)) || coverage.covers(work.request))
+            && (matches!((work.request, coverage), (Request::Fit(..), Request::Fit(..)))
+                || coverage.covers(work.request))
         {
             let discarded = match &work.retained {
                 RetainedView::Empty => false,
@@ -228,16 +235,12 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                     coverage,
                     quality,
                 } => {
-                    let cause = self.publication_cause(ticket, coverage, quality);
-                    queue.push_back(Pending::Broker(BrokerEvent::Uploaded(id, cause)));
-                    if let Some(image) = self.image_for(ticket) {
-                        let lease = TextureLease(id.0, coverage);
-                        let result = match quality {
-                            Quality::Complete => UploadState::Complete(lease),
-                            Quality::Provisional => UploadState::Provisional(lease),
-                        };
-                        queue.push_back(Pending::Image(image, ImageEvent::Uploaded { ticket, result }));
-                    }
+                    queue.push_back(Pending::Uploaded {
+                        id,
+                        ticket,
+                        coverage,
+                        quality,
+                    });
                 }
                 Notice::Failed { id, ticket, failure } => {
                     let _ = broker_step(&mut self.state.broker, BrokerEvent::Retire(id));
@@ -297,6 +300,23 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
         let mut output = vec![];
         while let Some(pending) = queue.pop_front() {
             match pending {
+                Pending::Uploaded {
+                    id,
+                    ticket,
+                    coverage,
+                    quality,
+                } => {
+                    let cause = self.publication_cause(ticket, coverage, quality);
+                    if let Some(image) = self.image_for(ticket) {
+                        let lease = TextureLease(id.0, coverage);
+                        let result = match quality {
+                            Quality::Complete => UploadState::Complete(lease),
+                            Quality::Provisional => UploadState::Provisional(lease),
+                        };
+                        queue.push_front(Pending::Image(image, ImageEvent::Uploaded { ticket, result }));
+                    }
+                    queue.push_front(Pending::Broker(BrokerEvent::Uploaded(id, cause)));
+                }
                 Pending::Image(image, event) => {
                     let effects = deliver(&mut self.state.images[image], event, self.state.broker.epoch());
                     for effect in effects {
