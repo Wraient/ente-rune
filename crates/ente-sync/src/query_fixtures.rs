@@ -336,5 +336,5 @@ pub(crate) fn metadata(title: &str, file_type: i64, creation_time: i64) -> Value
 }
 
 pub(crate) fn run_query(world: &World, client: &Client, query: Query) -> Result<QueryAnswer, QueryFailure> {
-    execute(&world.store, client, query)
+    execute(&world.store, client, query, &QueryCancel::never())
 }

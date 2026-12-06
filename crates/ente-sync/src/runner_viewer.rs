@@ -43,6 +43,8 @@ impl Runner {
             sync_attempts: HashMap::new(),
             queries: JoinSet::new(),
             query_tasks: HashMap::new(),
+            query_epoch: Arc::new(AtomicU64::new(0)),
+            query_permits: Arc::new(tokio::sync::Semaphore::new(super::query_plumbing::MAX_QUERY_TASKS)),
             removal_ledger: Arc::new(Mutex::new(replica::RemovalLedger::default())),
             gate: media::CacheGate::default(),
             #[cfg(test)]

@@ -38,9 +38,9 @@ const HIDDEN_FILE: &str = "NOT EXISTS (SELECT 1 FROM trash t WHERE t.file_id=f.i
      WHERE m.file_id=f.id
      AND NOT EXISTS (SELECT 1 FROM skipped_collections k WHERE k.id=c.id))";
 
-/// The All pseudo timeline: not own-archived, not in an archived collection, not in any
-/// hidden collection, not trashed or skipped (official `allSectionFiles`).
-const ALL_FILE: &str = "f.visibility<>'archived'
+/// The All pseudo timeline: own-visible only, not in an archived or hidden collection, not
+/// trashed or skipped. Own-hidden files belong to Hidden, never All (official allSectionFiles).
+const ALL_FILE: &str = "f.visibility='visible'
     AND NOT EXISTS (SELECT 1 FROM trash t WHERE t.file_id=f.id)
     AND NOT EXISTS (SELECT 1 FROM skipped_files s WHERE s.file_id=f.id)
     AND NOT EXISTS (SELECT 1 FROM memberships h JOIN collections hc ON hc.id=h.collection_id
@@ -58,6 +58,9 @@ pub struct AlbumStats {
     pub file_count: u64,
     pub newest: Option<i64>,
     pub oldest: Option<i64>,
+    /// Whether `cover_id` was passed and is one of the album view's files, read in the same
+    /// statement as the counts so a summary never mixes two store states.
+    pub contains_cover: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,9 +132,10 @@ impl Store {
             .optional()
     }
 
-    /// Count, newest and oldest file under the album's own view predicate. One statement so
-    /// the caller can run it with the store lock held only for this collection.
-    pub fn album_stats(&self, collection_id: i64) -> Result<AlbumStats> {
+    /// Count, newest, oldest and (when `cover_id` is set) whether that file is in the album
+    /// view, all in one statement so the summary reads one store state. The caller holds the
+    /// lock for this one call, not across the collection list.
+    pub fn album_stats(&self, collection_id: i64, cover_id: Option<i64>) -> Result<AlbumStats> {
         self.0.query_row(
             &format!(
                 "SELECT
@@ -142,15 +146,19 @@ impl Store {
                         ORDER BY f.creation_time DESC,f.id DESC LIMIT 1),
                        (SELECT f.id FROM memberships m JOIN files f ON f.id=m.file_id
                         JOIN collections c ON c.id=m.collection_id WHERE {ALBUM_FILE}
-                        ORDER BY f.creation_time ASC,f.id ASC LIMIT 1)"
+                        ORDER BY f.creation_time ASC,f.id ASC LIMIT 1),
+                       EXISTS (SELECT 1 FROM memberships m JOIN files f ON f.id=m.file_id
+                        JOIN collections c ON c.id=m.collection_id
+                        WHERE {ALBUM_FILE} AND m.file_id=?2)"
             ),
-            [collection_id],
+            params![collection_id, cover_id.unwrap_or(-1)],
             |r| {
                 let count: i64 = r.get(0)?;
                 Ok(AlbumStats {
                     file_count: u64::try_from(count).map_err(|_| rusqlite::Error::InvalidQuery)?,
                     newest: r.get(1)?,
                     oldest: r.get(2)?,
+                    contains_cover: r.get::<_, i64>(3)? != 0,
                 })
             },
         )
@@ -216,6 +224,15 @@ impl Store {
             ))?
             .query_map(params![limit as i64, offset as i64], file_row)?
             .collect()
+    }
+
+    /// Total keyed files and a bounded raw page, read under the caller's one store guard so
+    /// the count and page describe the same snapshot. `scan` bounds raw rows inspected per
+    /// request independently of how many decrypt successfully.
+    pub fn trash_page(&self, offset: usize, scan: usize) -> Result<(u64, Vec<TrashRow>)> {
+        let total = self.trash_total()?;
+        let rows = self.trash(scan, offset)?;
+        Ok((total, rows))
     }
 
     /// Keyed trash rows, newest deletion first, one row per file. Rows missing either

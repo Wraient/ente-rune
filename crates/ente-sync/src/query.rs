@@ -1,6 +1,10 @@
 //! Read queries over the synced replica. Everything runs on the blocking pool; the runner
 //! publishes one tagged answer per admitted attempt. Results are bounded by rows, bytes and
 //! a text cap; consumers advance by the returned count or an explicit next offset.
+#[path = "query_cancel.rs"]
+mod query_cancel;
+pub(crate) use query_cancel::QueryCancel;
+
 use crate::lock;
 use crate::session::Client;
 use ente_store::{File, Store, TrashRow};
@@ -15,6 +19,8 @@ pub const MAX_ALBUM_BYTES: usize = 256 * 1024;
 pub const MAX_PAGE_BYTES: usize = 512 * 1024;
 const MAX_TEXT_BYTES: usize = 512;
 const MAX_CAPTION_BYTES: usize = 4096;
+/// Raw trash rows one request may inspect, independent of how many decrypt.
+const MAX_TRASH_SCAN: usize = 4096;
 
 /// Identifies one query attempt. The caller mints attempts; the answer echoes both this
 /// ticket and the query, so two callers with equal tickets cannot mistake each other's page.
@@ -251,6 +257,8 @@ pub enum QueryFailure {
     Decrypt,
     /// The replica read failed.
     Store,
+    /// The request was retired by sign-out/shutdown before it finished.
+    Cancelled,
 }
 
 #[derive(Debug)]
@@ -263,7 +271,15 @@ pub(crate) fn page_limit(limit: usize) -> usize {
     limit.min(MAX_QUERY_PAGE)
 }
 
-pub(crate) fn execute(store: &Mutex<Store>, session: &Client, query: Query) -> Result<QueryAnswer, QueryFailure> {
+pub(crate) fn execute(
+    store: &Mutex<Store>,
+    session: &Client,
+    query: Query,
+    cancel: &QueryCancel,
+) -> Result<QueryAnswer, QueryFailure> {
+    if cancel.is_cancelled() {
+        return Err(QueryFailure::Cancelled);
+    }
     match query {
         Query::Albums { section, limit, offset } => albums(store, session, section, limit, offset),
         Query::AlbumFiles {
@@ -283,8 +299,8 @@ pub(crate) fn execute(store: &Mutex<Store>, session: &Client, query: Query) -> R
                 .map_err(|_| QueryFailure::Store)?;
             Ok(QueryAnswer::Files(cap_files(files)))
         }
-        Query::Trash { limit, offset } => trash(store, session, limit, offset),
-        Query::FileDetails { file } => details(store, session, file),
+        Query::Trash { limit, offset } => trash(store, session, limit, offset, cancel),
+        Query::FileDetails { file } => details(store, session, file, cancel),
     }
 }
 
@@ -409,16 +425,13 @@ fn album_summary(
     let public = collection_public(&remote, session);
     let incoming = remote.owner.id != session.user_id;
     let stats = lock(store)
-        .album_stats(collection.id)
+        .album_stats(collection.id, public.cover_id)
         .map_err(|_| QueryFailure::Store)?;
-    let mut cover = None;
-    if let Some(id) = public.cover_id
-        && lock(store)
-            .album_contains(collection.id, id)
-            .map_err(|_| QueryFailure::Store)?
-    {
-        cover = Some(id);
-    }
+    let cover =
+        public
+            .cover_id
+            .filter(|_| stats.contains_cover)
+            .or(if public.asc { stats.oldest } else { stats.newest });
     Ok(AlbumSummary {
         id: collection.id,
         kind: CollectionKind::from_name(&collection.kind),
@@ -426,7 +439,7 @@ fn album_summary(
         owner_id: remote.owner.id,
         share: share(&remote, session.user_id),
         file_count: stats.file_count,
-        cover: cover.or(if public.asc { stats.oldest } else { stats.newest }),
+        cover,
         latest_file: stats.newest,
         updation_time: remote.updation_time,
         archived: collection.visibility == "archived",
@@ -443,12 +456,8 @@ fn album_summary(
 
 fn pseudo_summaries(store: &Mutex<Store>) -> Result<Vec<PseudoCollectionSummary>, QueryFailure> {
     let stats = lock(store).pseudo_stats().map_err(|_| QueryFailure::Store)?;
-    let trash_total = lock(store).trash_total().map_err(|_| QueryFailure::Store)?;
-    let trash_latest = lock(store)
-        .trash(1, 0)
-        .map_err(|_| QueryFailure::Store)?
-        .first()
-        .map(|row| row.file_id);
+    let (trash_total, trash_rows) = lock(store).trash_page(0, 1).map_err(|_| QueryFailure::Store)?;
+    let trash_latest = trash_rows.first().map(|row| row.file_id);
     Ok(vec![
         PseudoCollectionSummary {
             kind: PseudoCollectionKind::All,
@@ -503,45 +512,52 @@ fn album_files(
     Ok(QueryAnswer::Files(cap_files(files)))
 }
 
-fn trash(store: &Mutex<Store>, session: &Client, limit: usize, offset: usize) -> Result<QueryAnswer, QueryFailure> {
+fn trash(
+    store: &Mutex<Store>,
+    session: &Client,
+    limit: usize,
+    offset: usize,
+    cancel: &QueryCancel,
+) -> Result<QueryAnswer, QueryFailure> {
     let limit = page_limit(limit);
-    let total = lock(store).trash_total().map_err(|_| QueryFailure::Store)?;
-    let mut items = Vec::new();
-    let mut consumed = 0usize;
+    // One store call carries both the total and the raw page, so an insert between them
+    // cannot make next_offset skip a row. The scan is bounded independently of decrypts.
+    let scan = if limit == 0 {
+        0
+    } else {
+        limit.saturating_mul(4).min(MAX_TRASH_SCAN)
+    };
+    let (total, rows) = lock(store).trash_page(offset, scan).map_err(|_| QueryFailure::Store)?;
+    let total_len = usize::try_from(total).unwrap_or(usize::MAX);
+    let mut items = Vec::with_capacity(limit.min(rows.len()));
     let mut bytes = 0usize;
-    let mut cursor = offset;
-    'pages: while items.len() < limit {
-        let rows = lock(store).trash(limit, cursor).map_err(|_| QueryFailure::Store)?;
-        let chunk_len = rows.len();
-        for row in rows {
-            let id = row.file_id;
-            match trash_item(row, session) {
-                Ok(item) => {
-                    let size = std::mem::size_of::<TrashItem>() + item.title.len();
-                    if !items.is_empty() && bytes.saturating_add(size) > MAX_PAGE_BYTES {
-                        break 'pages;
-                    }
-                    bytes = bytes.saturating_add(size);
-                    consumed += 1;
-                    items.push(item);
-                    if items.len() == limit {
-                        break 'pages;
-                    }
+    let mut processed = 0usize;
+    for row in rows {
+        if cancel.is_cancelled() {
+            return Err(QueryFailure::Cancelled);
+        }
+        processed += 1;
+        let id = row.file_id;
+        match trash_item(row, session) {
+            Ok(item) => {
+                let size = std::mem::size_of::<TrashItem>() + item.title.len();
+                if !items.is_empty() && bytes.saturating_add(size) > MAX_PAGE_BYTES {
+                    processed -= 1;
+                    break;
                 }
-                Err(_) => {
-                    // One unrecoverable row must not hide later readable ones.
-                    log::warn!("skipping unreadable trash entry {id}");
-                    consumed += 1;
+                bytes = bytes.saturating_add(size);
+                items.push(item);
+                if items.len() == limit {
+                    break;
                 }
             }
+            Err(_) => {
+                // One unrecoverable row must not hide later readable ones.
+                log::warn!("skipping unreadable trash entry {id}");
+            }
         }
-        if chunk_len < limit {
-            break;
-        }
-        cursor = offset + consumed;
     }
-    let total_len = usize::try_from(total).unwrap_or(usize::MAX);
-    let more = limit > 0 && offset.saturating_add(consumed) < total_len;
+    let more = limit > 0 && offset.saturating_add(processed) < total_len;
     items.sort_by(|a, b| {
         b.delete_by
             .cmp(&a.delete_by)
@@ -552,7 +568,7 @@ fn trash(store: &Mutex<Store>, session: &Client, limit: usize, offset: usize) ->
     Ok(QueryAnswer::Trash(TrashList {
         items,
         total,
-        next_offset: more.then(|| offset + consumed),
+        next_offset: more.then(|| offset + processed),
     }))
 }
 
@@ -584,7 +600,10 @@ fn trash_item(row: TrashRow, session: &Client) -> Result<TrashItem, QueryFailure
     })
 }
 
-fn details(store: &Mutex<Store>, session: &Client, id: i64) -> Result<QueryAnswer, QueryFailure> {
+fn details(store: &Mutex<Store>, session: &Client, id: i64, cancel: &QueryCancel) -> Result<QueryAnswer, QueryFailure> {
+    if cancel.is_cancelled() {
+        return Err(QueryFailure::Cancelled);
+    }
     if !lock(store).is_available(id).map_err(|_| QueryFailure::Store)? {
         return Err(QueryFailure::NotInReplica);
     }
@@ -621,6 +640,9 @@ fn details(store: &Mutex<Store>, session: &Client, id: i64) -> Result<QueryAnswe
         .map(|(width, height)| f64::from(width) * f64::from(height) / 1_000_000.0);
     let albums = lock(store).albums_of(id).map_err(|_| QueryFailure::Store)?;
     // A sync that marked the file skipped while this decrypt ran must not publish the answer.
+    if cancel.is_cancelled() {
+        return Err(QueryFailure::Cancelled);
+    }
     if !lock(store).is_available(id).map_err(|_| QueryFailure::Store)? {
         return Err(QueryFailure::NotInReplica);
     }
@@ -724,7 +746,8 @@ fn cap_text(text: &mut String, max: usize) {
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    text.truncate(end);
+    // Allocate the prefix rather than truncating the oversized backing allocation in place.
+    *text = text[..end].to_owned();
 }
 
 fn cap_files(mut files: Vec<File>) -> Vec<File> {

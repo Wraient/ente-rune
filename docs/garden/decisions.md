@@ -1049,7 +1049,7 @@ accounting paths. The exception does not extend to the later slices. Add the `si
 ## Engine read queries: size exception — this PR, t3/engine-queries (2026-12-07)
 
 Orchestrator-authorised exception under the owner’s delegated size authority for the engine
-read-query capability: 1,390 counted changed lines (tests, fixtures and docs excluded). Keep the
+read-query capability: 1,480 counted changed lines (tests, fixtures and docs excluded). Keep the
 migration-5 trash-key columns, the public `Command::Query`/`Event::QueryAnswer` API, the store
 read predicates, the runner admission/retirement and the album/archive/hidden/trash/details
 semantics together: the albums, archive and gallery agents are about to build on this exact API,

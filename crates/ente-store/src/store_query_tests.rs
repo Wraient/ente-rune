@@ -113,7 +113,7 @@ fn fixture_hidden_members_leave_normal_album_views_and_counts() -> Result<()> {
     )?;
     db.apply_files(2, &[change_with(10, "visible", 1)], &[], 3)?;
     db.apply_files(3, &[change_with(11, "visible", 1)], &[], 4)?;
-    let stats = db.album_stats(1)?;
+    let stats = db.album_stats(1, None)?;
     assert_eq!(
         (stats.file_count, stats.newest, stats.oldest),
         (0, None, None),
@@ -151,9 +151,15 @@ fn fixture_album_stats_include_archived_and_exclude_hidden_members() -> Result<(
         2,
     )?;
     db.apply_files(2, &[change_with(12, "visible", 1)], &[], 3)?;
-    let stats = db.album_stats(1)?;
+    let stats = db.album_stats(1, None)?;
     assert_eq!((stats.file_count, stats.newest, stats.oldest), (2, Some(13), Some(10)));
     assert_eq!(ids(&db.album_timeline(1, false, false, 10, 0)?), [13, 10]);
+    let with_cover = db.album_stats(1, Some(10))?;
+    assert!(with_cover.contains_cover, "stats and cover membership share one state");
+    assert!(
+        !db.album_stats(1, Some(12))?.contains_cover,
+        "a hidden member is not a cover"
+    );
     Ok(())
 }
 
@@ -260,10 +266,12 @@ fn fixture_pseudo_stats_cover_all_archive_and_hidden() -> Result<()> {
     )?;
     db.apply_files(2, &[change_with(12, "visible", 300)], &[], 2)?;
     db.apply_files(3, &[change_with(13, "visible", 400)], &[], 2)?;
+    // A legacy own-hidden file in a visible album belongs to Hidden, never All.
+    db.apply_files(1, &[change_with(14, "hidden", 500)], &[], 3)?;
     let stats = db.pseudo_stats()?;
     assert_eq!((stats.all_count, stats.all_latest), (1, Some(10)));
     assert_eq!((stats.archive_count, stats.archive_latest), (1, Some(11)));
-    assert_eq!((stats.hidden_count, stats.hidden_latest), (1, Some(12)));
+    assert_eq!((stats.hidden_count, stats.hidden_latest), (2, Some(14)));
     Ok(())
 }
 

@@ -21,9 +21,9 @@ fn fixture_album_files_honour_asc_and_file_name() -> anyhow::Result<()> {
         "visible",
         Some(json!({"asc": true, "sortBy": "fileName"})),
     )?;
-    world.file(20, 2, 7, "visible", metadata("Zebra", 0, 100), None, None)?;
-    world.file(21, 2, 7, "visible", metadata("apple", 0, 300), None, None)?;
-    world.file(22, 2, 7, "visible", metadata("Mango", 0, 200), None, None)?;
+    world.file(20, 2, 7, "visible", metadata("Zebra", 0, 200), None, None)?;
+    world.file(21, 2, 7, "visible", metadata("apple", 0, 100), None, None)?;
+    world.file(22, 2, 7, "visible", metadata("Mango", 0, 300), None, None)?;
     let client = world.client(7);
     let files = |collection| match run_query(
         &world,
@@ -192,6 +192,52 @@ fn fixture_trash_orders_skips_unreadable_and_pages() -> anyhow::Result<()> {
     };
     assert_eq!(second.items.iter().map(|item| item.id).collect::<Vec<_>>(), [4]);
     assert_eq!(second.next_offset, None);
+    let QueryAnswer::Trash(zero) =
+        run_query(&world, &client, Query::Trash { limit: 0, offset: 0 }).expect("empty page")
+    else {
+        panic!("wrong answer");
+    };
+    assert!(
+        zero.items.is_empty() && zero.next_offset.is_none(),
+        "zero-limit page cannot loop"
+    );
+    Ok(())
+}
+
+#[test]
+fn fixture_trash_scan_is_bounded_and_continues() -> anyhow::Result<()> {
+    let mut world = World::new()?;
+    world.collection(1, 7, "Trip", "album", "visible", None)?;
+    world.file(100, 1, 7, "visible", metadata("readable.jpg", 0, 1), None, None)?;
+    world.trash(100, 1, 500)?;
+    let mut changes = Vec::new();
+    for index in 0..30 {
+        changes.push(ente_store::TrashChange {
+            id: 200 + index,
+            collection_id: 1,
+            removed: false,
+            remote_json: format!(r#"{{"deleteBy":{}}}"#, 900 + index),
+            file_json: Some("{".into()),
+            collection_json: Some(r#"{"id":1}"#.into()),
+        });
+    }
+    let cursor = world.tick();
+    lock(&world.store).apply_trash(&changes, cursor)?;
+    let client = world.client(7);
+    let first = run_query(&world, &client, Query::Trash { limit: 5, offset: 0 }).expect("first page");
+    let QueryAnswer::Trash(first) = first else {
+        panic!("wrong answer");
+    };
+    assert!(first.items.is_empty(), "the bounded scan hits only unreadable rows");
+    assert_eq!(first.total, 31);
+    assert_eq!(first.next_offset, Some(20), "the unconsumed offset continues");
+    let QueryAnswer::Trash(second) =
+        run_query(&world, &client, Query::Trash { limit: 5, offset: 20 }).expect("second page")
+    else {
+        panic!("wrong answer");
+    };
+    assert_eq!(second.items.iter().map(|item| item.id).collect::<Vec<_>>(), [100]);
+    assert_eq!(second.next_offset, None);
     Ok(())
 }
 
@@ -207,7 +253,10 @@ fn fixture_trash_long_title_is_capped() -> anyhow::Result<()> {
     else {
         panic!("wrong answer");
     };
-    assert!(list.items[0].title.len() <= MAX_TEXT_BYTES, "trash title is not capped");
+    assert!(
+        list.items[0].title.len() <= MAX_TEXT_BYTES && list.items[0].title.capacity() <= MAX_TEXT_BYTES,
+        "trash title is not allocation-capped"
+    );
     Ok(())
 }
 
@@ -293,9 +342,15 @@ fn fixture_details_survive_trash_with_empty_albums() -> anyhow::Result<()> {
 
 #[test]
 fn fixture_page_and_text_caps_hold() {
-    let mut text = "é".repeat(1000);
+    let mut text = format!("a{}", "é".repeat(1000));
     cap_text(&mut text, MAX_TEXT_BYTES);
-    assert!(text.len() <= MAX_TEXT_BYTES && text.is_char_boundary(text.len()));
+    assert_eq!(
+        text,
+        format!("a{}", "é".repeat(255)),
+        "the cut lands on the UTF-8 boundary"
+    );
+    assert_eq!(text.len(), 511);
+    assert!(text.capacity() <= MAX_TEXT_BYTES);
     let files = (0..2000)
         .map(|id| ente_store::File {
             id,
@@ -310,5 +365,13 @@ fn fixture_page_and_text_caps_hold() {
     let capped = cap_files(files);
     assert!(capped.len() < 2000, "page is not byte-capped");
     assert!(capped.iter().all(|file| file.title.len() <= MAX_TEXT_BYTES));
+    assert!(capped.iter().all(|file| file.title.capacity() <= MAX_TEXT_BYTES));
+    let bytes: usize = capped
+        .iter()
+        .map(|file| std::mem::size_of::<ente_store::File>() + file.title.len())
+        .sum();
+    assert!(bytes <= MAX_PAGE_BYTES, "returned page exceeds the byte budget");
+    let next = std::mem::size_of::<ente_store::File>() + MAX_TEXT_BYTES;
+    assert!(bytes + next > MAX_PAGE_BYTES, "an arbitrary short page would pass");
     assert!(!capped.is_empty());
 }

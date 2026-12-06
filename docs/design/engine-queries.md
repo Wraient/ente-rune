@@ -32,7 +32,8 @@ state machine to model because no admission state survives a request.
 
 `QueryFailure` is typed and carries no strings, so no serde or decrypted text can reach a log or
 error message: `LoginRequired`, `Busy` (16 queries already running; retry later), `NotInReplica`,
-`KeyMissing`, `Decrypt`, `Store`. A stale generation or attempt zero changes nothing.
+`KeyMissing`, `Decrypt`, `Store`, `Cancelled` (a retired request stopped at a checkpoint; its
+wrapper's answer is discarded). A stale generation or attempt zero changes nothing.
 
 ## Calling it
 
@@ -40,14 +41,16 @@ error message: `LoginRequired`, `Busy` (16 queries already running; retry later)
 use ente_sync::{AlbumSection, Command, Event, Query, QueryAnswer, QueryRequest, QueryTicket};
 
 let ticket = QueryTicket { generation: engine.worker_generation(), attempt: 1 };
+let expected_query = Query::Albums { section: AlbumSection::Normal, limit: 100, offset: 0 };
 engine.send(Command::Query(QueryRequest {
     ticket,
-    query: Query::Albums { section: AlbumSection::Normal, limit: 100, offset: 0 },
+    query: expected_query,
 }))?;
 
 // While draining:
 if let Event::QueryAnswer { ticket: answer, query, result } = event
     && answer == ticket
+    && query == expected_query
 {
     match result {
         Ok(QueryAnswer::Albums(list)) => { /* list.albums, list.pseudo, list.next_offset */ }
@@ -56,7 +59,6 @@ if let Event::QueryAnswer { ticket: answer, query, result } = event
         Ok(QueryAnswer::FileDetails(details)) => { /* Box<FileDetails> */ }
         Err(failure) => { /* QueryFailure */ }
     }
-    let _ = query; // identifies the section/page that answered
 }
 ```
 
@@ -74,28 +76,35 @@ Query::FileDetails { file: file_id };
 ```
 
 The caller owns the attempt counter for each request and ignores any answer whose ticket it no
-longer holds; the echoed `query` distinguishes pages that were issued with equal tickets.
+longer holds; it also matches the echoed `query`, so two callers with equal tickets for different
+pages cannot accept each other's answer.
 
 ## Execution and bounds
 
 `Runner::start_query` (`runner_queries.rs`) spawns a task; the store read plus envelope
 decryption runs in `tokio::task::spawn_blocking`, on the engine's blocking workers. No SQLite
 call, key unwrap or metadata parse runs on the UI thread or the engine's async thread. The
-command channel, the 16-query task cap and the 16-undrained-answer send gate bound work; a store
-error is one terminal answer, never a retry loop or a timer. Sign-out aborts and drains query
-work before it clears the queue; a publish-time availability check rejects details for a file
-that sync marked skipped during the decrypt.
+command channel, a 16-permit semaphore and the 16-undrained-answer send gate bound work. A query
+acquires its permit before `spawn_blocking` and moves it into the blocking closure, so capacity
+is released only when the raw read ends even if the async wrapper is aborted. Sign-out and
+teardown bump a cancellation epoch, abort/drain the wrappers, and the trash/details reads check
+the epoch between rows/phases; a retired wrapper never publishes. The publish-time availability
+recheck for FileDetails runs on the blocking pool, not the async thread. A store error is one
+terminal answer, never a retry loop or a timer.
 
 | Query | Bound |
 |---|---|
 | `Albums` | `limit.min(MAX_QUERY_PAGE = 1000)` rows, `MAX_ALBUM_BYTES = 256 KiB` of names; real `offset` and `next_offset` |
 | `AlbumFiles`, `Archive`, `Hidden` | `limit.min(MAX_QUERY_PAGE)` rows; `MAX_PAGE_BYTES = 512 KiB` and `MAX_TEXT_BYTES = 512` per title |
-| `Trash` | a page fills until `limit` readable items, `MAX_PAGE_BYTES`, or exhaustion; `total` and `next_offset` |
+| `Trash` | at most `MAX_TRASH_SCAN = 4096` raw rows per request (4 x limit for small pages), `MAX_PAGE_BYTES`; one count+page store snapshot, `total` and `next_offset` |
 | `FileDetails` | one row, text/caption caps |
 
 A short file page means either the end or a byte cap; the caller advances `offset` by the number
 of returned items. `Albums` and `Trash` return an explicit `next_offset` (`None` = exhausted).
-Long display strings are truncated on a UTF-8 boundary; a caption is capped at 4 KiB.
+Long display strings are cut on a UTF-8 boundary and copied into a new, exactly-sized allocation
+(never `String::truncate`, which retains the oversized backing allocation); a caption is capped at
+4 KiB. The album summary reads counts, newest/oldest and the `coverID` membership in one store
+statement, under one lock, so it never reports a cover from a different replica state.
 
 ## Albums and sections
 
@@ -153,7 +162,8 @@ from `deriveHiddenFileIDs`.
 `Hidden { limit, offset }` lists default-hidden album members plus files whose own visibility is
 hidden (legacy clients wrote that without moving the file), never trashed or skipped. A
 user-hidden album's own files are reached through `AlbumFiles` on that collection; it also
-appears in the Hidden section.
+appears in the Hidden section. `All` requires own visibility `visible`, so a legacy own-hidden
+file is counted in Hidden only, never in All or its cover.
 
 ## Trash and its key path
 
@@ -162,11 +172,15 @@ trash rows; the page walks the same set and skips a row whose envelope cannot be
 decrypted, so an unreadable row can never make a page come back empty while readable rows remain.
 `next_offset` is the store position after the consumed rows (including skipped ones); `None`
 means exhausted. Pages fill to `limit` or `MAX_PAGE_BYTES`; the consumer pages with `next_offset`,
-not the returned item count.
+not the returned item count. A page may be shorter than `limit` (or empty) when unreadable rows
+dominate the bounded raw scan; `next_offset` still points past every consumed raw row, so a caller
+continues until it is `None`.
 
 One item per file: the dedup row prefers a row with both envelopes before `deleteBy`, so a
 readable lower-ranked row wins over an unreadable higher-ranked one (the reported `deleteBy` is
-the selected row's). Rows missing an envelope are filtered before `LIMIT/OFFSET`. Ordering is the
+the selected row's). Rows missing an envelope are filtered before `LIMIT/OFFSET`. The raw page and
+its total come from one store call under one lock, so an insert cannot make the count and page
+disagree. Ordering is the
 official `sortTrashItems`: `deleteBy` desc, then creation time desc, then modification time desc
 (`web/packages/new/photos/services/trash.ts:121-138`). Pages are pre-sorted by those keys; a
 consumer that concatenates pages can re-sort the accumulated items with the same keys for a
@@ -211,8 +225,8 @@ text is placed in an error or log. It returns:
   trash memberships are not exposed.
 
 A file that is not in the readable replica, or that an undecryptable update has marked skipped,
-is rejected with `NotInReplica`; availability is checked before the read and again before
-publication. A trashed file opens from its trash envelope with an empty album list.
+is rejected with `NotInReplica`; availability is checked before the read, after decrypt and again
+before publication (the last check runs on the blocking pool, never on the async thread). A trashed file opens from its trash envelope with an empty album list.
 
 ## Accessibility
 
@@ -250,7 +264,16 @@ Mutation pins (revert the line, the named test must fail):
 | Trash dedup | rank by `deleteBy` before key presence | `fixture_trash_keyed_row_wins_over_an_unreadable_higher_ranked_row` |
 | Availability skip | let a trash row bypass `skipped_files` | `fixture_skipped_file_stays_unavailable_even_with_a_trash_row` |
 | Trash paging | filter unreadable rows after `LIMIT/OFFSET` | `fixture_trash_pages_filter_unreadable_rows_before_limit` |
+| Trash raw scan | remove the per-request raw-row cap | `fixture_trash_scan_is_bounded_and_continues` |
+| All own-hidden | drop own-visible from `ALL_FILE` | `fixture_pseudo_stats_cover_all_archive_and_hidden` |
 | Page bytes | drop the title/page caps | `fixture_page_and_text_caps_hold` |
+| Text allocation | truncate in place instead of allocating the prefix | `fixture_page_and_text_caps_hold` |
+| UTF-8 cut | truncate at the raw byte limit | `fixture_page_and_text_caps_hold` |
+| Query permits | admit without a permit | `query_admission_is_bounded_by_permits` |
+| Cancel epoch | keep a read after the epoch bump | `query_cancel_epoch_retires_a_read` |
+| Album cover state | read stats and cover membership separately | structural (one `album_stats` statement) |
+| Trash snapshot | read the count and page separately | structural (one `trash_page` call under one lock) |
+| Publish recheck | check details availability on the async thread | structural (blocking-pool recheck) |
 | Skipped details | drop the availability checks | `fixture_file_details_lenient_metadata_and_normal_albums` |
 | Trash ordering | drop the creation/modification tie-break | `fixture_trash_orders_skips_unreadable_and_pages` |
 | Archive hidden members | drop `hc.visibility='hidden'` from the archive exclusion | `fixture_archive_excludes_any_hidden_collection_member` |

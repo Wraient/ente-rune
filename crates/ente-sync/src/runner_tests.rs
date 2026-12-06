@@ -713,5 +713,41 @@ async fn sign_out_retires_query_work_before_publishing_answers() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn query_admission_is_bounded_by_permits() -> Result<()> {
+    use crate::{Query, QueryFailure, QueryRequest, QueryTicket};
+    let dir = tempfile::tempdir()?;
+    let mut runner = signed_in_runner(dir.path())?;
+    let generation = runner.worker_generation;
+    let request = |attempt| QueryRequest {
+        ticket: QueryTicket { generation, attempt },
+        query: Query::Archive { limit: 1, offset: 0 },
+    };
+    // Hold the store so every admitted read stays inside its blocking closure and keeps a
+    // permit; the 17th request must then receive an explicit Busy answer.
+    let store = runner.store.clone();
+    let guard = lock(&store);
+    for attempt in 1..=16 {
+        runner.start_query(request(attempt));
+    }
+    runner.start_query(request(17));
+    let busy = drain(&runner)
+        .into_iter()
+        .filter(|event| matches!(event, Event::QueryAnswer { ticket, result: Err(QueryFailure::Busy), .. } if ticket.attempt == 17))
+        .count();
+    assert_eq!(busy, 1, "a request beyond the permit budget gets one Busy answer");
+    drop(guard);
+    while let Some(done) = runner.queries.join_next_with_id().await {
+        runner.query_finished(done).await;
+    }
+    let answers = drain(&runner)
+        .into_iter()
+        .filter(|event| matches!(event, Event::QueryAnswer { .. }))
+        .count();
+    assert_eq!(answers, 16, "the 16 admitted reads each answer once");
+    runner.teardown().await;
+    Ok(())
+}
+
 #[path = "runner_viewer_tests.rs"]
 mod viewer;

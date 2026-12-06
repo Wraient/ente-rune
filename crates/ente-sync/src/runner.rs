@@ -69,6 +69,11 @@ pub(crate) struct Runner {
     /// Replica read queries on the blocking pool; retired attempts are dropped at completion.
     queries: JoinSet<crate::query::QueryDone>,
     query_tasks: HashMap<task::Id, (crate::query::QueryTicket, crate::query::Query)>,
+    /// Bumped on sign-out/teardown so blocking reads stop at their next checkpoint.
+    query_epoch: Arc<AtomicU64>,
+    /// Held by a blocking read, acquired before spawn_blocking; bounds raw query work even
+    /// after an async wrapper is aborted.
+    query_permits: Arc<tokio::sync::Semaphore>,
     /// Reported removals for the current gallery generation, kept across sync retries.
     removal_ledger: Arc<Mutex<replica::RemovalLedger>>,
     gate: media::CacheGate,
@@ -661,8 +666,9 @@ impl Runner {
     /// All work has stopped. The durable record written first lets startup finish the logout.
     async fn sign_out(&mut self, mut session: Option<Arc<Client>>) {
         self.viewer.close();
-        // Query work belongs to the session being retired: stop it before the queue clear
+        // Query work belongs to the session being retired: cancel it before the queue clear
         // so a read admitted before logout cannot publish an answer afterwards.
+        self.query_epoch.fetch_add(1, Ordering::AcqRel);
         self.queries.abort_all();
         while self.queries.join_next().await.is_some() {}
         self.query_tasks.clear();
@@ -766,6 +772,7 @@ impl Runner {
 
     async fn teardown(&mut self) {
         self.viewer.close();
+        self.query_epoch.fetch_add(1, Ordering::AcqRel);
         // Stop ends the consumer's generation, unlike logout. Drop its replies;
         // Engine's runtime drop awaits entered saves before releasing profile locks.
         // A replacement consumer reconciles their durable state through resume.

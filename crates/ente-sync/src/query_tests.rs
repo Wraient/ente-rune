@@ -356,3 +356,12 @@ fn review_probe_query_answer_survives_a_full_queue() {
         "query answer evicted"
     );
 }
+
+#[test]
+fn query_cancel_epoch_retires_a_read() {
+    let epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let cancel = QueryCancel::new(epoch.clone());
+    assert!(!cancel.is_cancelled());
+    epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    assert!(cancel.is_cancelled(), "a later sign-out epoch retires the read");
+}
