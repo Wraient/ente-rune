@@ -5,7 +5,7 @@
 use super::*;
 use rune::{Env, Key, KeyEvent};
 
-fn headless_scene_rt(scene: &str) -> rune::Runtime<State> {
+pub(crate) fn headless_scene_rt(scene: &str) -> rune::Runtime<State> {
     let env = Env {
         system_dark: true,
         scale: 1.0,
@@ -153,29 +153,10 @@ fn forgot_password_returns_to_the_password_form_not_an_empty_email() {
     ));
 }
 
-#[test]
-fn a_two_factor_challenge_shows_user_copy_and_change_email_works() {
-    let mut rt = headless_scene_rt("auth-two-factor-unsupported");
-    assert!(rt.find("auth-password-screen").is_some(), "the password form stays");
-    assert!(rt.find("auth-placeholder").is_none(), "no developer placeholder");
-    let shown: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
-    assert!(
-        shown
-            .iter()
-            .any(|t| t == "Two-factor sign-in isn't available in this version yet."),
-        "the 2FA copy must be user-facing: {shown:?}"
-    );
-    let (x, y) = rt.find("auth-change-email").expect("change-email link");
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(2.0 / 60.0);
-    assert!(matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::Email(_)));
-}
-
 /// Rendered texts of every element, for asserting hints appear and clear.
 /// Elements playing their exit transition are gone for lookups (`find`
 /// treats them as gone), so they are excluded too.
-fn texts(rt: &rune::Runtime<State>) -> Vec<String> {
+pub(crate) fn texts(rt: &rune::Runtime<State>) -> Vec<String> {
     rt.elements()
         .into_iter()
         .filter(|e| !e.exiting)
@@ -183,7 +164,7 @@ fn texts(rt: &rune::Runtime<State>) -> Vec<String> {
         .collect()
 }
 
-fn press(rt: &mut rune::Runtime<State>, key: &str) {
+pub(crate) fn press(rt: &mut rune::Runtime<State>, key: &str) {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key}"));
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
@@ -191,7 +172,7 @@ fn press(rt: &mut rune::Runtime<State>, key: &str) {
     rt.frame(3.0 / 60.0);
 }
 
-fn type_text(rt: &mut rune::Runtime<State>, field: &str, text: &str) {
+pub(crate) fn type_text(rt: &mut rune::Runtime<State>, field: &str, text: &str) {
     // Focus the field with a click, then type through the production key path.
     let (x, y) = rt.find(field).unwrap_or_else(|| panic!("{field}"));
     rt.pointer_down(x, y);

@@ -5,6 +5,8 @@
 //! fixture session, so they need no login.
 
 use super::*;
+
+mod totp;
 use crate::startup::app_with_engine_wake;
 use ente_core::b64;
 use ente_feature_auth::{AuthErrorKind, AuthState, ResendPhase};

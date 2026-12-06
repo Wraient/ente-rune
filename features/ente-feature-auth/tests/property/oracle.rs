@@ -47,12 +47,23 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
                 | AuthEffect::SendRecovery { .. }
                 | AuthEffect::SendPasskeyDeepLink { .. }
         ) {
-            assert!(
-                fx.iter()
-                    .position(|e| matches!(e, AuthEffect::ClearSecrets))
-                    .is_some_and(|clear| at < clear),
-                "secret command must precede ClearSecrets: {fx:?}"
-            );
+            // The TOTP screen retains its code for correction (#65), so its submit is
+            // the one secret send that may be deliberately not followed by
+            // `ClearSecrets`. A present `ClearSecrets` must still come after the send.
+            let retains_totp_code = matches!(effect, AuthEffect::SendCode { .. })
+                && matches!(
+                    pre,
+                    AuthState::SecondFactor(opts)
+                        if !matches!(opts.factors, ente_feature_auth::SecondFactorMethods::PasskeyOnly { .. })
+                );
+            if let Some(clear) = fx.iter().position(|e| matches!(e, AuthEffect::ClearSecrets)) {
+                assert!(at < clear, "secret command must precede ClearSecrets: {fx:?}");
+            } else {
+                assert!(
+                    retains_totp_code,
+                    "secret command must be followed by ClearSecrets: {fx:?}"
+                );
+            }
         }
     }
     if matches!(pre, AuthState::SigningOutInProgress(_)) && !matches!(post, AuthState::SigningOutInProgress(_)) {
