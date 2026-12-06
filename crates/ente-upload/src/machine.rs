@@ -161,6 +161,7 @@ fn succeeded(state: &mut UploadState, attempt: Attempt, stage: Stage) -> Vec<Upl
 
 /// Host routes by job identity AND attempt. Every result answers the named stage;
 /// a result for an old stage/attempt changes nothing. No I/O or timers inside step.
+#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub fn step(state: &mut UploadState, event: UploadEvent) -> Vec<UploadEffect> {
     use UploadEvent as E;
     use UploadState as S;
