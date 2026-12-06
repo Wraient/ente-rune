@@ -19,7 +19,10 @@ pub enum AuthErrorKind {
     EmailRateLimited,
     /// `IncorrectTotp` (`error.rs:78`).
     IncorrectTotp,
-    /// `TotpRateLimited` (`error.rs:81`): the flow ended server-side, restart-only.
+    /// `TotpRateLimited` (`error.rs:81`): the attempt is rate-limited but the 2FA session
+    /// survives (`LoginFlow::submit_code` keeps `State::SecondFactor`); Electron shows
+    /// `generic_error` and leaves the form submittable (`TwoFactorForm.tsx:37-45`,
+    /// `verify.tsx:55-61`).
     TotpRateLimited,
     /// `SrpSessionExpired` (`:27`), `SecondFactorSessionExpired` (`:84`),
     /// `SessionInvalid` (`:90`): the flow ended server-side, restart-only.
@@ -74,7 +77,7 @@ impl AuthErrorKind {
                 "Too many incorrect email verification attempts. Please wait and request a new code."
             }
             Self::IncorrectTotp => "Incorrect code",
-            Self::TotpRateLimited => "Too many incorrect TOTP attempts. Please restart login.",
+            Self::TotpRateLimited => "Something went wrong",
             Self::SessionExpired => "Your session has expired, please login again to continue",
             Self::TwoFactorRecoveryNotConfigured => {
                 "No recovery key is set for this factor. Drop an email to support@ente.com from your registered address."
@@ -110,14 +113,13 @@ impl AuthErrorKind {
         self.is_retryable() || matches!(self, Self::Unsupported | Self::TwoFactorUnsupported)
     }
 
-    /// Rate-limit/session/save/boot failures end the flow server-side (or engine-side),
-    /// so the UI shows `Start over` (`Restart`) only; everything else offers `Retry`.
+    /// Session/save/boot failures end the flow server-side (or engine-side), so the UI
+    /// shows `Start over` (`Restart`) only; everything else offers `Retry`.
     #[must_use]
     pub const fn is_retryable(self) -> bool {
         !matches!(
             self,
-            Self::TotpRateLimited
-                | Self::SessionExpired
+            Self::SessionExpired
                 | Self::Unsupported
                 | Self::TwoFactorUnsupported
                 | Self::AlreadyRunning
@@ -175,6 +177,7 @@ mod tests {
             AuthErrorKind::EmailCodeExpired,
             AuthErrorKind::EmailRateLimited,
             AuthErrorKind::IncorrectTotp,
+            AuthErrorKind::TotpRateLimited,
             AuthErrorKind::TwoFactorRecoveryNotConfigured,
             AuthErrorKind::IncorrectRecoveryKey,
             AuthErrorKind::NotRegistered,
@@ -186,7 +189,6 @@ mod tests {
             assert!(kind.is_retryable(), "{kind:?} must offer Retry");
         }
         for kind in [
-            AuthErrorKind::TotpRateLimited,
             AuthErrorKind::SessionExpired,
             AuthErrorKind::Unsupported,
             AuthErrorKind::AlreadyRunning,

@@ -94,8 +94,9 @@ failure is recoverable, never a content diagnosis; crypto-inclusive latency rema
 - **A refused request is a terminal answer.** A full command queue or a stale/busy
   admission settles the attempt as `EngineError` (`Transient`/`SessionExpired`), never by
   leaving `Busy` or resend `Sending` pending. Typed backend failures keep their class;
-  `TotpRateLimited` is restart-only, and dead-worker/panic failures stay `Other` →
-  retryable `Transient`.
+  `TotpRateLimited` keeps the 2FA session and is retryable (official `generic_error`,
+  `TwoFactorForm.tsx:37-45`), and dead-worker/panic failures stay `Other` → retryable
+  `Transient`.
 - **Session-save failures are `SaveFailed`.** `Fence::commit` reports a failed save after
   valid credentials as `AuthFailureKind::SaveFailed`, which the feature maps to its
   non-retryable `SaveFailed` copy. Users are not invited to retry a password the server

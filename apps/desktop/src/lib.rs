@@ -14,7 +14,9 @@ mod auth_esc_tests;
 mod auth_link_tests;
 mod auth_scenes;
 #[cfg(test)]
-mod auth_screen_tests;
+mod auth_screen_2fa_tests;
+#[cfg(test)]
+pub(crate) mod auth_screen_tests;
 mod bench;
 mod boot;
 #[cfg(test)]
