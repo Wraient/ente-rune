@@ -4,6 +4,9 @@ use crate::view::ViewerView;
 use crate::*;
 use rune::Pixels;
 
+/// Decoded photo for the Fit texture scene (1200×750 JPEG, generated, no third-party content).
+pub const FIT_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fit.jpg");
+
 pub const SCENES: &[&str] = &[
     "viewer-loading",
     "viewer-progress",

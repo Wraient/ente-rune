@@ -13,6 +13,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod fit;
+pub mod fit_gpu;
 pub mod fixture;
 pub mod image_protocol;
 mod input;

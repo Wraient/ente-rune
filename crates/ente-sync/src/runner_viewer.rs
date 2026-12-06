@@ -36,6 +36,7 @@ impl Runner {
             barrier: Arc::new(NoBarrier),
             admission: AdmissionState::Initial,
             auth_blocking: Arc::new(tokio::sync::Semaphore::new(1)),
+            feature_blocking: Arc::new(tokio::sync::Semaphore::new(2)),
             scheduler: Scheduler::new(None),
             media: JoinSet::new(),
             tasks: HashMap::new(),

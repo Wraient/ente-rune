@@ -107,6 +107,23 @@ pub enum Command {
     RequestFullFile {
         id: i64,
     },
+    /// CPU-bound feature work (the viewer's Fit decode) on this runtime's blocking pool (PLAN D3),
+    /// two at a time. A refused, saturated or never-started job is dropped, releasing what it owns.
+    Blocking(BlockingJob),
+}
+
+/// A job for [`Command::Blocking`]. The mutex only makes a refused command `Sync` (errors
+/// carry it); the job runs once, uncontended.
+pub struct BlockingJob(std::sync::Mutex<Box<dyn FnOnce() + Send>>);
+
+impl BlockingJob {
+    pub fn new(job: impl FnOnce() + Send + 'static) -> Self {
+        Self(std::sync::Mutex::new(Box::new(job)))
+    }
+    pub(crate) fn run(self) {
+        let job = self.0.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+        job();
+    }
 }
 
 /// One thumbnail request: the tile plus the per-attempt token its gallery admission minted.

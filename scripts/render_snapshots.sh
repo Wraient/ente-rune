@@ -58,6 +58,8 @@ for theme in dark light; do
   snap "viewer-shortcuts-$theme" --scene viewer-shortcuts --theme "$theme"
   snap "viewer-shortcuts-narrow-$theme" --scene viewer-shortcuts --size 390x710 --theme "$theme"
   snap "viewer-more-menu-$theme" --scene viewer-more-menu --theme "$theme"
+  # Frame 0 decodes and uploads; the fence settles on a later frame, so capture at 0.1 s.
+  snap "viewer-fit-texture-$theme" --scene viewer-fit-texture --at 0.1 --theme "$theme"
 done
 snap gallery-1920x1080 --scene gallery --size 1920x1080
 snap gallery-600x710 --scene gallery --size 600x710

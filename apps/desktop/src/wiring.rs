@@ -39,6 +39,11 @@ pub(crate) fn ready(s: &State) -> bool {
 /// `AppSpec::poll` entry point.
 pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    // Settle the Fit host's answers without waiting for a frame; GPU work runs in render.
+    if s.fit_wake.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        s.fit.borrow_mut().pump(None, None);
+        changed = true;
+    }
     if let Some(result) = s.engine_boot.poll() {
         let event = match result {
             Ok(engine) => BootEvent::Started(engine),
@@ -123,6 +128,7 @@ fn run_boot(s: &mut State, event: BootEvent, tx: &mut Tx) -> bool {
                 s.engine_boot.start(s.engine_config.clone(), waker, previous);
             }
             boot::BootEffect::LinkGallery(handle) => {
+                s.fit.borrow_mut().spawn = engine_spawn(handle.clone());
                 s.gallery.link_engine(handle);
                 changed = true;
             }
@@ -246,4 +252,15 @@ fn no_engine_answer(request: &ente_feature_auth::AuthRequest) -> Vec<AuthEvent> 
         | AuthRequest::RestartEngine
         | AuthRequest::Unsupported { .. } => Vec::new(),
     }
+}
+
+/// Runs Fit decodes on the engine's runtime (PLAN D3). A refused command drops its job, whose
+/// permit then answers the attempt.
+fn engine_spawn(handle: ente_sync::EngineHandle) -> ente_feature_viewer::fit::Spawn {
+    std::rc::Rc::new(move |job: ente_feature_viewer::fit::Job| {
+        let command = ente_sync::Command::Blocking(ente_sync::BlockingJob::new(job));
+        if let Err(refused) = handle.send(command) {
+            log::warn!("viewer: engine refused a decode job ({:?})", refused.reason);
+        }
+    })
 }

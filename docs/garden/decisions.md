@@ -1046,3 +1046,42 @@ current-first reservation dispatch after a capacity release, settlement of a com
 start a replacement reservation, and one abandonment record per outstanding lease rather than per source generation.
 These repair the same admission/ownership capability; splitting would expose its known Major
 accounting paths. The exception does not extend to the later slices. Add the `size-exception` PR label.
+
+## Viewer 3b-lite: fenced abandonment teardown (2026-12-07)
+
+viewer-broker.md:58-60 asks the host to tear an abandoned texture's device generation down
+before `release_gpu(&ack)`. The host cannot make Rune drop its device, and does not need to: wgpu
+keeps a dropped texture alive until the submitted commands that use it finish, so the
+`on_submitted_work_done` fence of the next frame proves no command still references it. The
+host acks after that fence and keeps every other owner. Retiring live textures and discarding the
+in-flight replacement as well (the first draft) left the photo in `Recoverable` with nothing
+drawn, contradicting viewer-broker.md:153-156; `abandoned_preview_keeps_the_in_flight_replacement`
+pins this. A real device loss still goes through Rune's `release_gpu`, which completes every
+owner at once. Revisit if a backend is found that frees a dropped texture before its commands
+complete.
+
+## Viewer 3b-lite: device-key change waits for the old device (2026-12-07)
+
+A local CodeRabbit round asked `FitCompositor::render` not to wait for the old device when the
+`DeviceKey` changes without `Compositor::release_gpu`. Kept, with evidence: Rune calls
+`release_compositor_gpu` on every device drop and loss (pinned Rune 45e2375
+`overlay/gpu_loss.rs:113-132`, `overlay/surface.rs`), and `compose.rs:53` names an overlay moved to
+another GPU as the only other key change. ente-desktop attaches no overlay, so the branch is
+unreachable today. If it is reached, the old device is healthy and its last submission is at most
+one frame of work, while refunding its leases without that wait (the first draft) lets the broker
+admit replacements against memory the old device still holds. Revisit with a non-blocking
+old-device registry if an overlay ever hosts the viewer.
+
+## Viewer 3b-lite: decode scratch and native Metal allocation stay upstream (2026-12-07)
+
+Two local CodeRabbit Majors on the Fit host are not fixed in this PR:
+
+- **JPEG decoder scratch.** `WORKSPACE` reuses ente-media's audited peak (RGBA cap plus buffered
+  input); `full_decode.rs:6` already records that JPEG scratch is outside `max_alloc`. That gap
+  belongs to `ente_media::full::decode_full`, which the existing full-image lane calls with the
+  same caps, so a host-side constant here could only guess at it. It stays with the decoder
+  memory work in #57, where the codec audit names its scratch.
+- **Native Metal allocation panics.** The Fit upload captures wgpu OutOfMemory and Validation
+  scopes, so allocation failures on wgpu backends refuse placement. Whether Rune's native Metal
+  device can panic on allocation before a scope sees it is a framework question; per AGENTS.md
+  ("Framework bugs are fixed in Rune first") it is raised with Rune, not worked around here.
