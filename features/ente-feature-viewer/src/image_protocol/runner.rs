@@ -51,6 +51,7 @@ pub struct MediaRunner<E = fn(usize, BoundedPlan) -> Option<Bytes>> {
     estimate: E,
     port: Port,
     notices: Receiver<Notice>,
+    abandoned: Vec<(LeaseId, Ticket)>,
 }
 impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
     /// estimate includes codec/input/staging peak; the legacy decoder remains unbounded.
@@ -90,6 +91,7 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
             estimate,
             port,
             notices,
+            abandoned: Vec::new(),
         })
     }
     pub fn image(&self, index: usize) -> Option<&ImageState> {
@@ -292,12 +294,31 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                     );
                 }
                 notice @ (Notice::Released(id) | Notice::Abandoned(id)) => {
-                    // DeviceLost also invalidates a normally retired matching lease; stale IDs do nothing.
-                    self.invalidate_texture(&mut queue, id);
+                    // Capture the ticket before settlement can free the slot.
+                    let ticket = self.state.broker.by_id(id).and_then(Slot::ticket);
                     let _ = broker_step(&mut self.state.broker, BrokerEvent::Retire(id));
                     match notice {
-                        Notice::Released(..) => queue.push_back(Pending::Broker(BrokerEvent::Released(id))),
-                        Notice::Abandoned(..) => queue.push_back(Pending::Broker(BrokerEvent::Abandoned(id))),
+                        Notice::Released(..) => {
+                            queue.push_back(Pending::Broker(BrokerEvent::Released(id)));
+                            if let Some(ticket) = ticket {
+                                self.answer(
+                                    &mut queue,
+                                    ticket,
+                                    ImageEvent::DeviceLost {
+                                        generation: ticket.generation,
+                                        texture: id.0,
+                                    },
+                                );
+                            }
+                        }
+                        Notice::Abandoned(..) => {
+                            queue.push_back(Pending::Broker(BrokerEvent::Abandoned(id)));
+                            if let Some(ticket) = ticket {
+                                self.abandoned
+                                    .retain(|(_, prior)| prior.generation != ticket.generation);
+                                self.abandoned.push((id, ticket));
+                            }
+                        }
                         Notice::Uploaded { .. } | Notice::Failed { .. } | Notice::UploadAbandoned { .. } => {
                             unreachable!("retirement notice")
                         }
@@ -469,6 +490,11 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                     }
                 }
                 Pending::Broker(event) => {
+                    let teardown = if let BrokerEvent::Teardown(id) = event {
+                        Some(id)
+                    } else {
+                        None
+                    };
                     let origin = match event {
                         BrokerEvent::Uploaded(id, _)
                         | BrokerEvent::Mounted(id)
@@ -483,6 +509,20 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                     };
                     let before = self.state.broker.epoch();
                     let effects = broker_step(&mut self.state.broker, event);
+                    if let Some(id) = teardown
+                        && let Some(position) = self.abandoned.iter().position(|(pending, _)| *pending == id)
+                    {
+                        let (_, ticket) = self.abandoned.remove(position);
+                        if let Some(image) = self.image_for(ticket) {
+                            queue.push_front(Pending::Image(
+                                image,
+                                ImageEvent::DeviceLost {
+                                    generation: ticket.generation,
+                                    texture: id.0,
+                                },
+                            ));
+                        }
+                    }
                     for effect in effects {
                         match effect {
                             BrokerEffect::Granted(ticket, id) => self.answer(

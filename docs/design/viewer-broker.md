@@ -149,7 +149,9 @@ availability is not a claim that those journeys were already tested.
 Resize validates the viewport and retained preview again after draining ownership notices. A stale preview, a retired target image or an invalid/closed broker returns an explicit `ResizeRefused` host effect alongside the already-produced poll effects; it does not change the current image or admit a demand under the old viewport. The host refreshes its lease identity before trying again. Ownership notices completed in the same poll suppress redundant RetireTexture effects for
 those IDs and prevent installation of their uploads in either order. A terminal notice for an
 image's retained texture is delivered before a live replacement upload, so the coverage check
-compares only usable textures. The image receives a
+compares only usable textures. A Released notice settles the freed slot before the image's
+replacement reservation; an abandoned texture invalidates its view only after the host confirms
+teardown, so settlement also precedes the reservation it triggers. The image receives a
 tagged Renderer failure and retains its previous usable preview until a live replacement arrives.
 
 Mounted acknowledges a newly accepted replacement. Reuse acknowledges a settled Visible image, including a source-limited Complete Fit, even
