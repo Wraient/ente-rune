@@ -314,7 +314,10 @@ fullscreen lives in the menu and on `F`, and the menu label follows the real
 window state through the existing `WindowFullscreenSync` reconcile. Pending
 S4-external work, listed here rather than built: the file-action rows (Download,
 Send link, Delete, Archive/Unarchive, Add to album, Copy as PNG, Edit image),
-which need mutations/download the stills scope has no effects for.
+which need mutations/download the stills scope has no effects for. After the
+fullscreen pick focus goes to the viewer root, not back to the `⋯` button:
+MUI would return it to the menu anchor, but the toolbar auto-hides, so the
+anchor may be gone; parking the viewer keeps keyboard ownership deterministic.
 
 ### S4 engine viewer runner
 

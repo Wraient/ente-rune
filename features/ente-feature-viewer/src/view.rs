@@ -265,11 +265,16 @@ pub(crate) fn toolbar_geometry(w: f32) -> ToolbarGeometry {
 }
 
 /// Entire viewer root is measured by Rune. No estimated layout coordinates enter input.
+///
+/// `dark` selects the app palette for the portal surfaces (the `⋯` menu and
+/// the Shortcuts dialog render outside the dark-only island, in the app theme):
+/// the slide chrome itself always uses the island palette.
 pub fn view<S: 'static>(
     v: &ViewerView,
     lens: impl for<'a> Fn(&'a mut S) -> &'a mut ViewerView + 'static,
     touch: bool,
     window_fullscreen: bool,
+    dark: bool,
 ) -> El {
     // The OS owns fullscreen: feed its reported state into the sync machine.
     // Fixture scenes declare `Assumed` instead, so their chrome stays stable
@@ -277,6 +282,9 @@ pub fn view<S: 'static>(
     v.note_window_fullscreen(window_fullscreen);
     let lens: Lens<S> = Rc::new(lens);
     let p = ente_ui::tokens::viewer_palette(); // Official island colour-scheme: dark in both themes (photoswipe.css:803-828).
+    // The menu and the dialog render outside the island (MUI portals), in the
+    // app theme (`colorSchemeSelector: "class"`, `theme.ts:12`).
+    let pa = ente_ui::tokens::Palette::for_dark(dark);
     let ViewerState::Open(open) = &v.state else {
         return el()
             .key("viewer-closed")
@@ -459,8 +467,10 @@ pub fn view<S: 'static>(
             }
         }
         // Zoom sorts next to the counter/status group (order 6), ahead of the
-        // spacer that pushes fullscreen/close to the trailing edge. Hidden
-        // while an over-limit Ready slide shows only the placeholder.
+        // spacer that pushes the `⋯` menu and close to the trailing edge
+        // (more at order 16; the Photos app shows no toolbar fullscreen
+        // button). Hidden while an over-limit Ready slide shows only the
+        // placeholder.
         if zoom_button_visible(open, rune::image::pixels::max_side()) {
             bar = bar.child(button(
                 "viewer-zoom",
@@ -527,7 +537,7 @@ pub fn view<S: 'static>(
     // The Shortcuts dialog floats over the slide (FileViewer.tsx:1956: the MUI
     // Dialog over the PhotoSwipe slide), rendered exactly when the machine holds it.
     if open.overlay == OverlayState::Shortcuts {
-        root = root.child(crate::shortcuts::overlay(lens.clone(), w, h, &p));
+        root = root.child(crate::shortcuts::overlay(lens.clone(), w, h, dark, &pa));
     }
     // The `⋯` menu floats below its toolbar button, right-aligned
     // (`FileViewer.tsx:1854-1859`: `anchorEl={moreMenuAnchorEl}`), same gate.
@@ -536,7 +546,7 @@ pub fn view<S: 'static>(
             lens.clone(),
             w,
             open.controls.is_fullscreen(),
-            &p,
+            &pa,
         ));
     }
     bind(root, lens, touch)

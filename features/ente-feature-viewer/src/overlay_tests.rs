@@ -134,9 +134,12 @@ fn viewer_keys_are_silent_while_the_menu_is_open() {
     }
     assert!(matches!(open_state(&state).overlay, OverlayState::MoreMenu));
     assert_eq!(open_state(&state).index, 1);
+    // `Esc` is swallowed at the keymap: Rune's modal takes it first and
+    // dismisses through the `CloseMoreMenu` event (pinned by the runtime Esc
+    // probes), so the key path itself must stay silent here.
     let fx = step(&mut state, 0.0, ViewerEvent::KeyPressed(plain(ViewerKey::Escape)));
-    assert!(matches!(open_state(&state).overlay, OverlayState::None));
-    assert!(fx.iter().any(|e| matches!(e, ViewerEffect::Rebuild)));
+    assert!(fx.is_empty(), "Esc answered while the menu is open");
+    assert!(matches!(open_state(&state).overlay, OverlayState::MoreMenu));
 }
 
 #[test]
@@ -159,8 +162,22 @@ fn fullscreen_hide_waits_for_the_menu_to_close() {
     assert!(open_state(&state).controls.is_fullscreen());
     assert!(matches!(open_state(&state).overlay, OverlayState::MoreMenu));
     let fx = step(&mut state, 3.5, ViewerEvent::CloseMoreMenu);
+    assert!(matches!(open_state(&state).overlay, OverlayState::None));
+    // Closing the menu restarts the hide from the close, so the toolbar the
+    // focus just returned to stays up until the new deadline.
+    let (deadline, timer) = wake_armed(&fx);
+    assert!(
+        (deadline - 6.5).abs() < 1e-9,
+        "close restarts the hide from here: {deadline}"
+    );
+    let fx = step(&mut state, 6.0, ViewerEvent::Wake { timer });
+    assert!(
+        !fx.iter().any(|e| matches!(e, ViewerEffect::Rebuild)),
+        "nothing hides before the new deadline: {fx:?}"
+    );
+    assert!(open_state(&state).controls.is_visible());
     let (_, timer) = wake_armed(&fx);
-    let fx = step(&mut state, 3.5, ViewerEvent::Wake { timer });
+    let fx = step(&mut state, 6.6, ViewerEvent::Wake { timer });
     assert!(matches!(
         open_state(&state).controls,
         ControlsState::FullscreenAutoHidden
@@ -296,6 +313,7 @@ fn host_view(s: &Host, cx: &mut Cx<Host>) -> El {
         |s: &mut Host| &mut s.viewer,
         cx.touch_controls(),
         cx.is_full_screen(),
+        cx.system_dark(),
     )
 }
 
@@ -500,9 +518,11 @@ fn menu_stays_anchored_past_the_hide_deadline() {
     // the OS confirm it (an unconfirmed request reconciles back to windowed on
     // the menu-open input, which would make this test vacuous), open the menu,
     // let the hide deadline pass, then Esc. The chrome must still be up (the
-    // ⋯ button mounted) so focus returns to it.
+    // ⋯ button mounted) so focus returns to it. The toggle is dispatched at
+    // machine-time 100 to keep the stale wait distinct; the exact restarted
+    // deadline is pinned by the machine tests, which control `now` absolutely.
     let mut rt = host_rt("viewer-ready-fit");
-    let fx = rt.state.viewer.dispatch(0.0, ViewerEvent::ToggleFullscreen);
+    let fx = rt.state.viewer.dispatch(100.0, ViewerEvent::ToggleFullscreen);
     let (_, timer) = wake_armed(&fx);
     rt.set_full_screen(true);
     rt.frame(0.0);
@@ -513,7 +533,7 @@ fn menu_stays_anchored_past_the_hide_deadline() {
         panic!("viewer closed");
     };
     assert!(open.controls.is_fullscreen());
-    rt.state.viewer.dispatch(3.5, ViewerEvent::Wake { timer });
+    rt.state.viewer.dispatch(103.5, ViewerEvent::Wake { timer });
     rt.invalidate();
     rt.frame(0.0);
     menu_open(&rt);
@@ -526,6 +546,32 @@ fn menu_stays_anchored_past_the_hide_deadline() {
     rt.frame(0.0);
     menu_closed(&rt);
     assert_eq!(rt.presented_focus_key(), Some("viewer-more"));
+    // Closing the menu restarted the hide from the close: firing the re-armed
+    // wait keeps the toolbar up until its deadline, then auto-hides as usual.
+    let (deadline, timer) = match &open_state(rt.state.viewer.state()).wake {
+        WakeTracker::Armed { deadline, timer } => (*deadline, *timer),
+        WakeTracker::Unarmed => panic!("close must re-arm the hide"),
+    };
+    rt.state.viewer.dispatch(deadline - 0.5, ViewerEvent::Wake { timer });
+    rt.invalidate();
+    rt.frame(0.0);
+    let crate::ViewerState::Open(open) = rt.state.viewer.state() else {
+        panic!("viewer closed");
+    };
+    assert!(open.controls.is_visible());
+    assert!(rt.find("viewer-more").is_some());
+    let timer = match &open_state(rt.state.viewer.state()).wake {
+        WakeTracker::Armed { timer, .. } => *timer,
+        WakeTracker::Unarmed => panic!("hide wait must re-arm after firing early"),
+    };
+    rt.state.viewer.dispatch(deadline + 0.1, ViewerEvent::Wake { timer });
+    rt.invalidate();
+    rt.frame(0.0);
+    let crate::ViewerState::Open(open) = rt.state.viewer.state() else {
+        panic!("viewer closed");
+    };
+    assert!(!open.controls.is_visible());
+    assert!(rt.find("viewer-more").is_none());
 }
 
 #[test]

@@ -391,61 +391,16 @@ fn step_open(state: &mut ViewerState, now: f64, event: ViewerEvent) -> Vec<Viewe
                 apply_controls_cmd(open, now, ControlsCommand::Tap, &mut fx);
             }
         }
-        ViewerEvent::OpenInfo => {
+        ViewerEvent::OpenInfo
+        | ViewerEvent::CloseInfo
+        | ViewerEvent::OpenShortcuts
+        | ViewerEvent::CloseShortcuts
+        | ViewerEvent::OpenMoreMenu
+        | ViewerEvent::CloseMoreMenu => {
             let Some(open) = open_mut(state) else {
                 return fx;
             };
-            if matches!(open.overlay, OverlayState::None) {
-                open.overlay = OverlayState::Info;
-                fx.push(ViewerEffect::Rebuild);
-            }
-        }
-        ViewerEvent::CloseInfo => {
-            let Some(open) = open_mut(state) else {
-                return fx;
-            };
-            if matches!(open.overlay, OverlayState::Info) {
-                open.overlay = OverlayState::None;
-                fx.push(ViewerEffect::Rebuild);
-            }
-        }
-        ViewerEvent::OpenShortcuts => {
-            let Some(open) = open_mut(state) else {
-                return fx;
-            };
-            // The menu's Shortcuts pick replaces the menu with the dialog; the
-            // dialog's own modal then owns focus (PR-3b focus report).
-            if matches!(open.overlay, OverlayState::None | OverlayState::MoreMenu) {
-                open.overlay = OverlayState::Shortcuts;
-                fx.push(ViewerEffect::Rebuild);
-            }
-        }
-        ViewerEvent::CloseShortcuts => {
-            let Some(open) = open_mut(state) else {
-                return fx;
-            };
-            if matches!(open.overlay, OverlayState::Shortcuts) {
-                open.overlay = OverlayState::None;
-                fx.push(ViewerEffect::Rebuild);
-            }
-        }
-        ViewerEvent::OpenMoreMenu => {
-            let Some(open) = open_mut(state) else {
-                return fx;
-            };
-            if matches!(open.overlay, OverlayState::None) {
-                open.overlay = OverlayState::MoreMenu;
-                fx.push(ViewerEffect::Rebuild);
-            }
-        }
-        ViewerEvent::CloseMoreMenu => {
-            let Some(open) = open_mut(state) else {
-                return fx;
-            };
-            if matches!(open.overlay, OverlayState::MoreMenu) {
-                open.overlay = OverlayState::None;
-                fx.push(ViewerEffect::Rebuild);
-            }
+            overlay::step_overlay(open, now, &event, &mut fx);
         }
         ViewerEvent::ToggleFullscreen => {
             let Some(open) = open_mut(state) else {
@@ -626,7 +581,7 @@ fn apply_key_action(state: &mut ViewerState, now: f64, action: KeyAction) -> Vec
             close_session(state, &mut fx);
             return fx;
         }
-        KeyAction::CloseInfo | KeyAction::CloseShortcuts | KeyAction::CloseMoreMenu => {
+        KeyAction::CloseInfo | KeyAction::CloseShortcuts => {
             let Some(open) = open_mut(state) else {
                 return fx;
             };
@@ -753,6 +708,9 @@ fn apply_zoom_cmd(open: &mut OpenViewer, cmd: ZoomCommand, fx: &mut Vec<ViewerEf
 #[cfg(test)]
 #[path = "test_support.rs"]
 mod support;
+
+#[path = "overlay.rs"]
+mod overlay;
 
 #[cfg(test)]
 #[path = "machine_tests.rs"]

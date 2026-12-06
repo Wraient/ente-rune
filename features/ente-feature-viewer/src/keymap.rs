@@ -54,7 +54,6 @@ pub enum KeyAction {
     CloseViewer,
     CloseInfo,
     CloseShortcuts,
-    CloseMoreMenu,
     Prev,
     Next,
     ToggleZoom,
@@ -98,9 +97,10 @@ pub fn map_key(overlay: OverlayState, input: KeyInput) -> Option<KeyAction> {
         },
         // The `⋯` menu moves focus between its items natively (Rune `menu`
         // role + `focus_group`): arrows, Return and typeahead never reach the
-        // machine, so everything but Esc is swallowed here too.
+        // machine. `Esc` is swallowed here too: Rune's modal takes it first
+        // and dismisses through `ViewerEvent::CloseMoreMenu`, so the keymap
+        // never produces a close action of its own.
         OverlayState::MoreMenu => match input.key {
-            ViewerKey::Escape if plain => Some(KeyAction::CloseMoreMenu),
             ViewerKey::Escape
             | ViewerKey::ArrowLeft
             | ViewerKey::ArrowRight

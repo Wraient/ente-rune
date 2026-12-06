@@ -9,17 +9,14 @@ use rune::{Env, Key, KeyEvent};
 
 #[test]
 fn menu_fullscreen_pick_and_key_request_the_window() {
-    // The toolbar button and F key send ToggleFullscreen; the machine flips
+    // The menu pick and the F key send ToggleFullscreen; the machine flips
     // chrome optimistically and emits SetFullscreen, which `input` forwards
     // to the window via `tx.set_full_screen` (Major r4810264487: chrome must
-    // track a real window request, not just machine state). The Photos app has
-    // no toolbar fullscreen button, so the button path goes through the `⋯`
-    // menu pick instead.
+    // track a real window request, not just machine state).
     let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
     assert!(rt.find("viewer-more").is_some());
     press(&mut rt, "viewer-more", 0);
     press(&mut rt, "viewer-menu-fullscreen", 0);
-    assert!(controls(&rt).is_fullscreen());
     assert!(controls(&rt).is_fullscreen());
     let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
     rt.key(KeyEvent::from(Key::Text("f".into())));

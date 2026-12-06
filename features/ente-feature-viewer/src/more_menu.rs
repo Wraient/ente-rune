@@ -31,7 +31,7 @@
 //! machine's [`OverlayState`]; this module only renders the menu.
 
 use ente_ui::tokens::{Palette, type_};
-use rune::{El, HasPopup, Icon, Tx, col, el, icon, row, text};
+use rune::{Color, El, HasPopup, Icon, Shadow, Tx, col, el, icon, row, text};
 
 use crate::ViewerEvent;
 use crate::view::{Lens, button};
@@ -78,9 +78,13 @@ const MENU_W: f32 = 260.0;
 const ITEM_H: f32 = 44.0;
 
 /// The menu panel, anchored below the `⋯` button and right-aligned with it (the
-/// MUI Menu default the ContextMenu keeps), 4 pt below the button
-/// (the island `marginTop`, `FileViewer.tsx:2116`).
-pub fn menu<S: 'static>(lens: Lens<S>, w: f32, fullscreen: bool, p: &Palette) -> El {
+/// MUI Menu default the ContextMenu keeps, `FileViewer.tsx:1854-1859`), 4 pt
+/// below the button. Island styling for the Photos app (`FileViewer.tsx:2112-2125`,
+/// over `ContextMenu.styles.ts`): `elevatedPaper` surface, 20 pt radius, 260 min
+/// width, 6 pt list padding, 44 pt rows at 14 pt radius, the island
+/// `0 24px 60px rgba(0, 0, 0, .25)` shadow. Rows have no gap (a MUI list has
+/// none); the divider carries 8 pt margins (17 total).
+pub fn menu<S: 'static>(lens: Lens<S>, w: f32, fullscreen: bool, pa: &Palette) -> El {
     let geo = crate::view::toolbar_geometry(w);
     // Toolbar flow: [... spacer, ⋯ (38), gap (8), close (38)] right-aligned, the
     // ⋯ button centred in the 44 pt row — the same 38/8 constants as `button()`.
@@ -100,9 +104,16 @@ pub fn menu<S: 'static>(lens: Lens<S>, w: f32, fullscreen: bool, p: &Palette) ->
         .shrink()
         .w(MENU_W)
         .radius(20.0)
-        .fill(p.paper)
-        .padding(6.0)
-        .gap(4.0);
+        .fill(pa.elevated)
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: 24.0,
+            blur: 60.0,
+            spread: 0.0,
+            color: Color::BLACK.alpha(0.25),
+            inset: false,
+        })
+        .padding(6.0);
     let (icon, label) = if fullscreen {
         (&crate::view::FULLSCREEN_EXIT, "Exit fullscreen")
     } else {
@@ -114,18 +125,18 @@ pub fn menu<S: 'static>(lens: Lens<S>, w: f32, fullscreen: bool, p: &Palette) ->
         icon,
         || ViewerEvent::ToggleFullscreen,
         lens.clone(),
-        p,
+        pa,
     ));
     // The official `Divider` between the fullscreen toggle and Shortcuts
-    // (`FileViewer.tsx:1919`).
-    list = list.child(el().h(5.0).center().child(el().h(1.0).w_full().fill(p.divider)));
+    // (`FileViewer.tsx:1919`), 8 pt margins around the 1 pt rule.
+    list = list.child(el().h(17.0).center().child(el().h(1.0).w_full().fill(pa.divider)));
     list = list.child(menu_item(
         "viewer-menu-shortcuts",
         "Shortcuts",
         &KEYBOARD,
         || ViewerEvent::OpenShortcuts,
         lens,
-        p,
+        pa,
     ));
     list.absolute(menu_x, menu_y)
 }
