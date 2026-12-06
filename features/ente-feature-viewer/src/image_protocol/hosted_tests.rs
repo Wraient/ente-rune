@@ -686,3 +686,89 @@ fn abandoned_current_texture_settles_before_replacement_recovery() {
     }
     r.poll();
 }
+
+fn retiring_abandon_pair() -> (MediaRunner, GpuResource<()>, GpuResource<()>) {
+    let mut r = runner();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let old = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
+    r.poll();
+    let large = Extent { width: 64, height: 32 };
+    let (ticket, p) = permit(
+        r.resize(0, large, Preview::Retained(old.id()), Request::Fit(large))
+            .unwrap(),
+    );
+    r.decoded(ticket);
+    let current = p.own(()).uploaded((), Request::Fit(large), Quality::Complete);
+    r.poll();
+    assert!(matches!(r.image(0), Some(ImageState::Visible { view, .. }) if view.0 == current.id().0));
+    (r, old, current)
+}
+
+#[test]
+fn abandoned_leases_keep_separate_records_in_both_ack_orders() {
+    for current_first in [true, false] {
+        let (mut r, old, current) = retiring_abandon_pair();
+        let (old_id, current_id) = (old.id(), current.id());
+        drop(current);
+        drop(old);
+        let effects = r.poll();
+        let mut acks: Vec<_> = effects
+            .into_iter()
+            .filter_map(|e| match e {
+                HostEffect::AbandonedTexture(ack) => Some(ack),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(acks.len(), 2, "both abandoned leases must be acknowledged");
+        let ack = |acks: &mut Vec<GpuTeardown>, id: LeaseId| {
+            let position = acks.iter().position(|ack| ack.id() == id).expect("lease ack");
+            acks.remove(position)
+        };
+        let first = ack(&mut acks, if current_first { current_id } else { old_id });
+        let effects = r.release_gpu(&first);
+        if current_first {
+            let decode = effects.iter().find_map(|e| match e {
+                HostEffect::Decode {
+                    image: 0,
+                    request,
+                    plan,
+                    ..
+                } => Some((*request, plan.extent)),
+                _ => None,
+            });
+            assert_eq!(
+                decode,
+                Some((
+                    Request::Fit(Extent { width: 64, height: 32 }),
+                    Extent { width: 64, height: 32 }
+                )),
+                "acking the current texture must replace it at the full Fit"
+            );
+        }
+        let second = ack(&mut acks, if current_first { old_id } else { current_id });
+        let effects = r.release_gpu(&second);
+        if !current_first {
+            let decode = effects.iter().find_map(|e| match e {
+                HostEffect::Decode {
+                    image: 0,
+                    request,
+                    plan,
+                    ..
+                } => Some((*request, plan.extent)),
+                _ => None,
+            });
+            assert_eq!(
+                decode,
+                Some((
+                    Request::Fit(Extent { width: 64, height: 32 }),
+                    Extent { width: 64, height: 32 }
+                )),
+                "acking the older texture first must not lose the current texture record"
+            );
+        }
+        r.close();
+        drop(effects);
+        r.poll();
+    }
+}
