@@ -156,15 +156,23 @@ impl ConvertedJpeg {
 
     /// Convenience for tests and small callers; charge `len()` first.
     pub fn read_all(&self) -> Result<Vec<u8>, ConvertError> {
+        let len = usize::try_from(self.len).map_err(|_| ConvertError::Io {
+            action: "read converted jpeg",
+            path: self.path.clone(),
+            source: io::Error::new(io::ErrorKind::InvalidData, "converted jpeg length exceeds usize"),
+        })?;
         let mut bytes = Vec::new();
-        self.open()?
-            .take(self.len)
-            .read_to_end(&mut bytes)
-            .map_err(|error| ConvertError::Io {
-                action: "read converted jpeg",
-                path: self.path.clone(),
-                source: error,
-            })?;
+        bytes.try_reserve_exact(len).map_err(|error| ConvertError::Io {
+            action: "read converted jpeg",
+            path: self.path.clone(),
+            source: io::Error::other(error),
+        })?;
+        bytes.resize(len, 0);
+        self.open()?.read_exact(&mut bytes).map_err(|error| ConvertError::Io {
+            action: "read converted jpeg",
+            path: self.path.clone(),
+            source: error,
+        })?;
         Ok(bytes)
     }
 }

@@ -429,7 +429,9 @@ impl Engine {
             // Only the cache owner may sweep: a second engine must not delete a live attempt.
             // A converter-only scratch problem must not block login/sync; the viewer's
             // ImageConverter::locate reports the typed scratch error when it needs a converter.
-            let _ = ente_media::scratch::ScratchRoot::prepare(&config.cache_dir);
+            if ente_media::scratch::ScratchRoot::prepare(&config.cache_dir).is_err() {
+                log::warn!("converter scratch sweep failed");
+            }
             Ok(lock)
         })();
         let cache_lock = match cache_lock {

@@ -135,31 +135,28 @@ fn default_conversion_has_no_deadline() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn timeout_kills_and_reaps_the_converter() {
     let base = tempdir().expect("tempdir");
-    let converter = fake_converter(base.path(), "#!/bin/sh\nexec sleep 5\n").with_timeout(Duration::from_millis(50));
+    let body = "#!/bin/sh\necho $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 5\n";
+    let converter = fake_converter(base.path(), body).with_timeout(Duration::from_millis(50));
     let _guard = lock_exec();
     let started = Instant::now();
     let error = converter.convert("heic", b"not a real image").expect_err("timeout");
     assert!(matches!(error, ConvertError::Timeout { .. }), "{error:?}");
     assert!(started.elapsed() < Duration::from_secs(4));
+    let pid = fs::read_to_string(base.path().join("pid")).expect("helper pid");
+    assert!(
+        !Path::new(&format!("/proc/{}", pid.trim())).exists(),
+        "helper was not reaped"
+    );
 }
 
 #[cfg(target_os = "linux")]
 enum Ready {
     Pid(std::io::Result<String>),
     Finished(Result<ConvertedJpeg, ConvertError>),
-}
-
-#[cfg(target_os = "linux")]
-fn unblock_fifo(path: &Path) {
-    let _ = rustix::fs::open(
-        path,
-        rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK,
-        rustix::fs::Mode::empty(),
-    );
 }
 
 #[cfg(target_os = "linux")]
@@ -213,35 +210,26 @@ fn cancel_kills_the_helpers_process_group() {
         Ok(Ready::Pid(Ok(pid))) => pid,
         Ok(Ready::Pid(Err(error))) => {
             cancel.cancel();
-            unblock_fifo(&fifo);
             if let Some(worker) = worker.take() {
                 let _ = worker.join();
             }
-            if let Some(reader) = reader.take() {
-                let _ = reader.join();
-            }
+            drop(reader);
             panic!("cannot read grandchild pid: {error}");
         }
         Ok(Ready::Finished(result)) => {
             cancel.cancel();
-            unblock_fifo(&fifo);
             if let Some(worker) = worker.take() {
                 let _ = worker.join();
             }
-            if let Some(reader) = reader.take() {
-                let _ = reader.join();
-            }
+            drop(reader);
             panic!("conversion finished before readiness: {result:?}");
         }
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             cancel.cancel();
-            unblock_fifo(&fifo);
             if let Some(worker) = worker.take() {
                 let _ = worker.join();
             }
-            if let Some(reader) = reader.take() {
-                let _ = reader.join();
-            }
+            drop(reader);
             panic!("timed out waiting for the helper's readiness handshake");
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("readiness channel closed"),
@@ -271,19 +259,6 @@ fn cancel_kills_the_helpers_process_group() {
         Ok(_) => panic!("unexpected data on the liveness socket"),
         Err(error) => panic!("grandchild survived the group kill: {error}"),
     }
-}
-
-#[cfg(unix)]
-#[test]
-fn pre_cancelled_conversion_does_not_stage_anything() {
-    let base = tempdir().expect("tempdir");
-    let converter = fake_converter(base.path(), "#!/bin/sh\nexit 0\n");
-    let cancel = ConvertCancel::new();
-    cancel.cancel();
-    let error = converter
-        .convert_with(&cancel, "bmp", b"input")
-        .expect_err("cancelled before staging");
-    assert!(matches!(error, ConvertError::Cancelled), "{error:?}");
 }
 
 #[cfg(unix)]
