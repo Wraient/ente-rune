@@ -20,6 +20,8 @@ pub mod layout;
 pub mod machine;
 
 #[cfg(test)]
+mod cover_tests;
+#[cfg(test)]
 mod machine_tests;
 
 use machine::{AlbumsEffect, AlbumsEvent, AlbumsState, advance};

@@ -38,7 +38,7 @@ pub enum LayoutState {
     Measured(Layout),
 }
 
-/// Points and gaps per width class (`AlbumsOverview.tsx:53-57`: 140/22/24, compact 104/12/16
+/// Points and gaps per width class (`AlbumsOverview.tsx:83-86`: 140/22/24, compact 104/12/16
 /// below the `md` breakpoint).
 pub fn tile_metrics(narrow: bool) -> (f32, f32, f32) {
     if narrow {

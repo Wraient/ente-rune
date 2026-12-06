@@ -45,24 +45,26 @@ tile rows at the official card shape (`tileWidth + 8 + 20 + 2 + 16` by
 
 ## Sort
 
-Default `updation-time-desc` (`use-gallery-preferences.ts:29`); the follow-up's menu
-lists the three `CollectionsSortOptions` categories with the same defaults and
-click-flips-active semantics (`SortOptions.tsx`). Within equal sort priority (favorites 8,
-pinned 7, other 0, after the priority sort in `use-album-navigation-data.ts`), ids break
-ties.
+Default `updation-time-desc` (`use-gallery-preferences.ts:29`); `AlbumsEvent::ChangeSort`
+switches across all six `SortBy` orders (re-sorting and rebuilding layout rows while keeping
+cover handles keyed by album id), and the follow-up's menu surfaces the three
+`CollectionsSortOptions` categories with the same defaults and click-flips-active
+semantics (`SortOptions.tsx:53-62`). Within equal sort priority (favorites 8, pinned 7,
+other 0, after the priority sort in `use-album-navigation-data.ts:37-40`), ids break ties.
 
-## Electron reference (ente rev `82415ed`)
+## Electron reference (ente rev `82415edd`)
 
-- `web/apps/photos/src/components/gallery/sections/albums/AlbumsOverview.tsx`: grid,
-  tiles, titles, counts, empty branch.
-- `AlbumTile.tsx`: cover, name/count lines, badges, button behavior.
-- `AlbumsNavigation.tsx` + `CollectionsSortOptions.tsx` + `SortOptions.tsx`: sort control.
-- `web/apps/photos/src/utils/album-filters.ts`: group membership.
-- `collection-summary.ts`: priorities, `?? 0`, id-ordered creation.
+- `web/apps/photos/src/components/gallery/sections/albums/AlbumsOverview.tsx:83-93,142-206`:
+  grid, tiles, titles, counts, empty branch.
+- `AlbumTile.tsx:32-118`: cover, name/count lines, badges, button behavior.
+- `AlbumsNavigation.tsx` + `CollectionsSortOptions.tsx:22-58` + `SortOptions.tsx:53-62`:
+  sort control.
+- `web/apps/photos/src/utils/album-filters.ts:32-57`: group membership.
+- `collection-summary.ts:69-119`: priorities, `?? 0`, id-ordered creation.
 - `NavigationFrame` / `NavigationEmptyState`: header pattern, centred `no_results`.
 - `web/apps/photos/src/components/gallery/hooks/use-gallery-preferences.ts:29`: default.
-- `translation.json`: `album_overview_count`, `album_items_count`, `no_results`, `sort_by`,
-  section titles.
+- `translation.json:54-59,517,1036`: `album_overview_count`, `album_items_count`,
+  `no_results`, `sort_by`, section titles.
 
 ## Intentional differences from Electron (all no-worse, still visible on one screen)
 
