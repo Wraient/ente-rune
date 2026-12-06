@@ -19,6 +19,9 @@ mod show_tests;
 #[path = "scrubber_focus_tests.rs"]
 mod focus_tests;
 
+#[path = "scrubber_a11y_tests.rs"]
+mod a11y_tests;
+
 use crate::scrubber::{
     ACTIVE, FocusEvent, GRIP, INSET, Overlays, PILL_HALF, PointerState, REST, ScrollLive, THUMB, ThumbEvent,
     thumb_centre,

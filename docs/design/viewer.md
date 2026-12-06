@@ -277,25 +277,28 @@ The app exposes fixture-only `viewer-*` scenes, without connecting the gallery o
 engine. Fetch, decode, timer and fullscreen effects are not executed by these
 scenes; every fixture completion carries the issued attempt. There are no new
 asynchronous operations or terminal-answer paths in this slice. WakeAt/Wake stays
-the sole auto-hide path. I/? retain their existing machine mappings; Info and
-Shortcuts UI and overlay focus wait for PR-3b. No editable fields are introduced.
+the sole auto-hide path. I/? retain their existing machine mappings; the Info UI
+waits for its own slice (PR-3b renders the Shortcuts UI and overlay focus, and
+the view still holds `I` inactive). No editable fields are introduced.
 
 Snapshot coverage merges presentations that are visually identical: Backoff and
 Preparing (including BudgetSkipped); decrypting fetch and Decoding; auto-hidden and locked-hidden
 fullscreen controls; video, live-photo and unknown-kind unsupported messages.
 Reduced-cap failures share the retryable presentation. Tests retain separate
 machine/input probes where the behaviours differ.
-I/? keep their machine mappings but the view holds them inactive until PR-3b
-renders the panels, so they can never open an invisible overlay that swallows keys.
-F and the toolbar Fullscreen button are exposed with a real host path:
-`input` forwards the machine's `SetFullscreen` to the window via
-`tx.set_full_screen`, and a `WindowFullscreenSync` machine
-(`Unseen`/`Assumed`/`Synced`, total `step_sync`) folds the OS-confirmed
-state (`Cx::is_full_screen`) into polled reconciliation at the head of
-`input`/layout, so the chrome converges with the window — including
-open-into-fullscreen and refused requests. Fixture fullscreen scenes declare
-`Assumed` (no window behind them). The rest of the
-PR-2 effect routing (fetch/decode/timer/fullscreen follow-ups) stays deferred.
+`I` keeps its machine mapping but the view holds it inactive until the Info slice
+renders the panel, so it can never open an invisible overlay that swallows keys.
+`?` opens the Shortcuts dialog; F and the `⋯` menu's Go fullscreen/Exit
+fullscreen item toggle fullscreen with a real host path: `input` forwards the
+machine's `SetFullscreen` to the window via `tx.set_full_screen`, and a
+`WindowFullscreenSync` machine (`Unseen`/`Assumed`/`Synced`, total `step_sync`)
+folds the OS-confirmed state (`Cx::is_full_screen`) into polled reconciliation
+at the head of `input`/layout, so the chrome — including the menu item label —
+converges with the window, including open-into-fullscreen and refused requests.
+Like the Photos app (`photoswipe-core.ts:1414`), this client shows no toolbar
+fullscreen button. Fixture fullscreen scenes declare `Assumed` (no window behind
+them). The rest of the PR-2 effect routing (fetch/decode/timer/fullscreen
+follow-ups) stays deferred.
 
 Ready pixels fit the texture limit by contract; oversize is the decode lane's
 job (display-resolution decode for Fit, higher-res/region decode for zoom —
@@ -386,13 +389,15 @@ none (`image.ts`: `isDev ? "build" : process.resourcesPath`). It returns a typed
 available/unavailable result (unsupported platform, relative override, missing/non-file/
 non-executable/unreadable program) and exposes the exact official argv as the slice-10 hook; it
 never spawns a process. [`crates/ente-media/src/scratch.rs`](../../crates/ente-media/src/scratch.rs)
-owns a fixed `ente-<uid>-converter` leaf below the caller's base directory: it creates it 0700,
+owns a fixed `ente-<uid>-converter-v2` leaf below the caller's base directory: it creates it 0700,
 refuses an existing non-0700 or foreign-owned directory instead of chmodding it, creates sessions
 and 0600 files relative to opened `O_DIRECTORY | O_NOFOLLOW` handles with `O_EXCL | O_NOFOLLOW`,
-and cleans on drop plus a fail-closed startup sweep. The official `temp.ts:10-24` checks owner and
-0700 mode; this is the same contract with handle-relative creation and no-follow cleanup. The base
-parent must not be writable by another user; descriptor-relative recursive removal and
-multi-instance sweeps remain #62 hardening. Windows rejects symlinks and reparse points but
+and cleans on drop plus a best-effort startup sweep. The previous
+`ente-<uid>-converter` leaf is deliberately left untouched so new and old builds never sweep each
+other's live sessions; its plaintext cleanup remains under #62. The official `temp.ts:10-24`
+checks owner and 0700 mode; this is the same contract with handle-relative creation and no-follow
+cleanup. The base parent must not be writable by another user; descriptor-relative recursive
+removal remains #62 hardening. Windows rejects symlinks and reparse points but
 cannot verify the profile ACL through `std`, so owner/ACL and by-handle verification remain
 slice-10 per-OS acceptance work. Installer acceptance (#62) also ships `THIRD-PARTY-NOTICES` and the
 LGPL texts next to the helper with a written source offer, and records the Windows reparse-placeholder
@@ -405,10 +410,19 @@ official list: `arw`, `cr2`, `cr3`, `dng`, `heic`, `jp2`, `nef`, `nrw`, `orf`, `
 `raf`, `rw2`, `srw`, `tif`, `tiff`, plus `heif` (`web/packages/media/formats.ts:4-21,26-29`). It
 writes the input as a 0600 file, pre-creates the JPEG output 0600, and runs the existing
 `Converter::conversion_command` argv (`desktop/src/main/services/image.ts:33-61`). A fresh
-`ente-<uid>-converter` session per attempt keeps both files private and deletes them on drop;
-`ente-sync`'s `Engine::start` calls `ScratchRoot::prepare` under the cache lock so the startup
-sweep runs before the viewer exists. `ImageConverter::locate(cache_dir)` uses `ScratchRoot::open`,
-which never sweeps a live session; `convert`/`convert_with(&ConvertCancel, extension, &bytes)`
+`ente-<uid>-converter-v2` session per attempt keeps both files private and deletes them on
+drop; `ente-sync`'s `Engine::start` calls `ScratchRoot::prepare` under the cache lock so the
+startup sweep runs before the viewer exists. Opening holds the root `.sweep.lock` only when it
+is free: a sweep already running elsewhere is skipped rather than awaited, and a sweep failure
+is logged, so neither startup nor a standalone `locate` waits for maintenance. Session creation
+also uses the root lock, and conversion retries a busy root while checking its cancellation and
+deadline, so a sweep cannot delay a conversion unobservably. Each live session/result holds an
+`owner.lock`, and cleanup releases that lock and removes the directory while still holding the
+root lock, so a sweep or a same-label replacement cannot interleave with the path-based removal.
+The sweep retains at most 1,024 paths / 1 MiB of path bytes and stops after a one-second
+budget; remaining entries are retried by the next open/start. A concurrent engine start or a
+second `locate` therefore cannot delete an active attempt or a retained `ConvertedJpeg`.
+`ImageConverter::locate(cache_dir)` uses `ScratchRoot::open`; `convert`/`convert_with(&ConvertCancel, extension, &bytes)`
 return a `ConvertedJpeg` that owns the session and exposes `len()`, `open()` and `read_all()`. The
 viewer decode runner should call it from its existing worker before native decode; no viewer
 wiring is part of this slice. The caller charges `len()` against its memory budget before reading
@@ -424,7 +438,8 @@ trusted, restrictive directory. The process lifecycle remains an explicit
 `ProcessState`/`ProcessEvent`/`ProcessEffect` machine with attempt-tagged events: spawn → wait →
 exit, or deadline/cancel → kill → reap. On Unix the helper runs in its own process group, so a
 timeout or cancellation kills the whole converter tree; the wait is a 10 ms slice loop only while
-a conversion runs.
+a conversion runs. A cleanup failure is best-effort: the next `open`/start retries stale sessions,
+and the engine logs a failed sweep without blocking login/sync.
 
 Linux tests generate a 32×32 TIFF and HEIC fixture (HEIC via `heif-enc`; no committed binaries),
 assert both are ≤50 KiB with a synthetic-image licence note, convert both through the real fetched

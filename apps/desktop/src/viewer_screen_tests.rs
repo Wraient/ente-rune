@@ -140,24 +140,35 @@ fn controls_activate_by_mouse_enter_and_touch_and_return_focus() {
             ("viewer-next", "viewer-ready-fit"),
             ("viewer-prev", "viewer-ready-fit"),
             ("viewer-zoom", "viewer-ready-fit"),
-            ("viewer-fullscreen", "viewer-ready-fit"),
+            ("viewer-menu-fullscreen", "viewer-ready-fit"),
             ("viewer-retry", "viewer-failed-retry"),
             ("viewer-close", "viewer-ready-fit"),
         ] {
             let mut rt = scene_rt(scene, true, space::WINDOW);
+            // Fullscreen lives in the `⋯` menu (the Photos app shows no toolbar
+            // fullscreen button): open the menu first, with the same modality.
+            if key == "viewer-menu-fullscreen" {
+                press(&mut rt, "viewer-more", modality);
+            }
             press(&mut rt, key, modality);
             if key == "viewer-close" {
                 assert!(!rt.state.viewer.state().is_open());
                 assert_eq!(rt.presented_focus_key(), Some("viewer-closed"));
                 continue;
             }
-            focus(&rt);
+            if key == "viewer-menu-fullscreen" {
+                // The menu pick returns focus to the `⋯` button (still
+                // mounted), not the viewer root.
+                assert_eq!(rt.presented_focus_key(), Some("viewer-more"));
+            } else {
+                focus(&rt);
+            }
             let open = open(&rt);
             match key {
                 "viewer-next" => assert_eq!(open.current_item().id, 2),
                 "viewer-prev" => assert_eq!(open.current_item().id, 3),
                 "viewer-zoom" => assert!(matches!(open_zoom(&rt), ZoomState::Zoomed { .. })),
-                "viewer-fullscreen" => assert!(controls(&rt).is_fullscreen()),
+                "viewer-menu-fullscreen" => assert!(controls(&rt).is_fullscreen()),
                 "viewer-retry" => assert!(matches!(
                     open.current_slot().map(|s| &s.state),
                     Some(SlotState::Fetching { .. })
@@ -417,17 +428,31 @@ fn cancelled_touch_drag_pans_but_never_clicks() {
 }
 
 #[test]
-fn info_and_shortcut_keys_stay_inactive_until_pr3b() {
+fn info_key_stays_inert_and_shortcut_key_opens_the_dialog() {
     let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
+    // `I` opens no overlay and swallows no keys: arrows still navigate.
     rt.key(KeyEvent::from(Key::Text("i".into())));
     rt.frame(0.0);
-    rt.key(KeyEvent::from(Key::Text("?".into())));
-    rt.frame(0.0);
-    // No hidden overlay: arrows still navigate and Esc still closes the viewer.
+    assert!(rt.find("viewer-shortcuts-dialog").is_none());
     rt.key(KeyEvent::from(Key::Right));
     rt.frame(0.0);
     assert_eq!(open(&rt).current_item().id, 2);
     focus(&rt);
+    // `?` opens the Shortcuts dialog and parks focus on its close button.
+    rt.key(KeyEvent::from(Key::Text("?".into())));
+    rt.frame(0.0);
+    assert!(rt.find("viewer-shortcuts-dialog").is_some());
+    assert_eq!(rt.presented_focus_key(), Some("viewer-shortcuts-close"));
+    // Keys do not reach the viewer underneath: arrows hold position.
+    rt.key(KeyEvent::from(Key::Right));
+    rt.frame(0.0);
+    assert_eq!(open(&rt).current_item().id, 2);
+    assert_eq!(rt.presented_focus_key(), Some("viewer-shortcuts-close"));
+    // Esc closes the dialog and returns focus; a second Esc closes the viewer.
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.0);
+    assert!(rt.find("viewer-shortcuts-dialog").is_none());
+    assert_eq!(rt.presented_focus_key(), Some("viewer"));
     rt.key(KeyEvent::from(Key::Escape));
     rt.frame(0.0);
     assert!(!rt.state.viewer.state().is_open());

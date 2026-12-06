@@ -8,14 +8,15 @@ use ente_feature_viewer::{ControlsState, FileKind, Source, ViewerEvent, ViewerIt
 use rune::{Env, Key, KeyEvent};
 
 #[test]
-fn fullscreen_button_and_key_request_the_window() {
-    // The toolbar button and F send ToggleFullscreen; the machine flips
+fn menu_fullscreen_pick_and_key_request_the_window() {
+    // The menu pick and the F key send ToggleFullscreen; the machine flips
     // chrome optimistically and emits SetFullscreen, which `input` forwards
     // to the window via `tx.set_full_screen` (Major r4810264487: chrome must
     // track a real window request, not just machine state).
     let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
-    assert!(rt.find("viewer-fullscreen").is_some());
-    press(&mut rt, "viewer-fullscreen", 0);
+    assert!(rt.find("viewer-more").is_some());
+    press(&mut rt, "viewer-more", 0);
+    press(&mut rt, "viewer-menu-fullscreen", 0);
     assert!(controls(&rt).is_fullscreen());
     let mut rt = scene_rt("viewer-ready-fit", true, space::WINDOW);
     rt.key(KeyEvent::from(Key::Text("f".into())));

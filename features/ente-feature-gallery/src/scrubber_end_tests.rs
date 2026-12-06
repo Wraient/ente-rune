@@ -1,6 +1,6 @@
 //! Input continuity probes through the mounted scrubber.
 #![forbid(unsafe_code)]
-use crate::scrubber_probe_tests::{probe_harness, settle};
+use crate::scrubber_probe_tests::{probe_harness, probe_harness_items, settle};
 use rune::{Key, KeyEvent, Mods};
 
 fn slider_value(rt: &rune::Runtime<crate::Gallery>) -> f64 {
@@ -276,34 +276,50 @@ fn hovered_pill_tracks_the_pointer_not_the_month_start() {
 }
 
 #[test]
-fn inactive_year_accessibility_press_is_ignored_but_active_press_seeks() {
+fn resting_year_pointer_click_is_ignored_while_accessibility_click_seeks() {
     let mut rt = probe_harness();
     rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 1e9));
     settle(&mut rt);
     let before = rt.state.scroll.scroll_at()[0];
-    // While the ticks fade out, AccessKit can still activate a mounted year target
-    // without moving the pointer back into the strip. This reaches the real guard.
+    // At rest (`opacity: 0`), pointer presses over the hidden year tick fall through
+    // without seeking, matching `pointer-events: none` (DateScrubber.tsx:170). This half
+    // pins the opacity hit floor (a resting tick is not hit at all, Rune hit.rs:561); the
+    // press gate itself is pinned by the AccessKit half below.
+    let (bx, by) = rt.find("scrubber-year-2026").unwrap();
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.scroll.scroll_at()[0],
+        before,
+        "resting pointer click must seek nothing"
+    );
+
+    // While the ticks fade out (`!active()`), AccessKit Click still activates the
+    // mounted `<button>` (DateScrubber.tsx:209-258) without showing a stray pill.
     let (x, y) = rt.find("scrubber").unwrap();
     rt.pointer_move(x, y);
     settle(&mut rt);
     rt.pointer_move(x - 200.0, y);
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.scroll.active());
-    assert!(rt.find("scrubber-year-2026").is_some());
+
+    let (expected_row, expected) = year_destination(&rt, 2026);
     assert!(rt.accessibility_action("scrubber-year-2026", rune::accesskit::Action::Click, None));
     settle(&mut rt);
-    assert_eq!(
-        rt.state.scroll.scroll_at()[0],
-        before,
-        "inactive press must seek nothing"
-    );
+    assert_eq!(rt.state.model.visible.as_ref().unwrap().start, expected_row);
     assert!(rt.find("scrubber-pill").is_none());
     assert!(rt.elements().iter().all(|e| !e.focused));
+
     let (x, y) = rt.find("scrubber").unwrap();
     rt.pointer_move(x, y);
     settle(&mut rt);
     assert!(rt.state.scroll.active());
-    let (expected_row, expected) = year_destination(&rt, 2026);
+    assert_ne!(
+        pill_text(&rt),
+        expected,
+        "rail enter previews pointer position, not a stale 2026 marker"
+    );
     assert!(rt.accessibility_action("scrubber-year-2026", rune::accesskit::Action::Click, None));
     settle(&mut rt);
     assert_eq!(rt.state.model.visible.as_ref().unwrap().start, expected_row);
@@ -593,5 +609,188 @@ fn accesskit_increment_steps_the_slider_one_month() {
         rt.state.model.visible.as_ref().unwrap().start,
         deeper,
         "Decrement reaches exactly the next month row, not a skip"
+    );
+}
+
+fn find_a11y_node<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if v.get("key").and_then(serde_json::Value::as_str) == Some(key) {
+        return Some(v);
+    }
+    v.get("children")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|kids| kids.iter().find_map(|kid| find_a11y_node(kid, key)))
+}
+
+#[test]
+fn a11y_click_on_resting_year_marker_seeks_like_pointer() {
+    let mut rt = probe_harness();
+    let (expected_row, expected_label) = year_destination(&rt, 2025);
+    let tree = rt.accessibility_json();
+    let node = find_a11y_node(&tree, "scrubber-year-2025").expect("2025 a11y node");
+    assert_eq!(node.get("role").and_then(serde_json::Value::as_str), Some("button"));
+    assert_eq!(
+        node.get("name").and_then(serde_json::Value::as_str),
+        Some(format!("Jump to {expected_label}").as_str())
+    );
+    let actions: Vec<&str> = node
+        .get("actions")
+        .and_then(serde_json::Value::as_array)
+        .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    assert!(actions.contains(&"click"), "year button exposes click: {actions:?}");
+
+    assert!(!rt.state.scroll.active(), "scrubber starts resting");
+    assert!(
+        rt.accessibility_action("scrubber-year-2025", rune::accesskit::Action::Click, None),
+        "a11y Click queues on resting year button"
+    );
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.model.visible.as_ref().unwrap().start,
+        expected_row,
+        "a11y Click while resting seeks to 2025 just like a pointer click"
+    );
+    assert!(slider_value(&rt) < 100.0, "slider value leaves top");
+    assert!(
+        rt.find("scrubber-pill").is_none(),
+        "resting a11y click shows no stray pill"
+    );
+    assert!(
+        rt.elements().iter().all(|e| !e.focused),
+        "a11y Click does not steal focus"
+    );
+}
+
+#[test]
+fn clicking_expanded_year_pill_does_not_reset_to_top() {
+    use jiff::civil::date;
+
+    // Multi-year 406-item library (years 2020..=2026) shaped so 2021 sits in the lower
+    // track where back-to-top (40x40 at right:24, bottom:24) overlaps the year label pill
+    // (right:32), matching the smoke-run failure geometry.
+    let mut items = Vec::new();
+    let mut next_id = 406i64;
+    let mut push_year = |year: i16, month: i8, count: usize| {
+        for _ in 0..count {
+            items.push(crate::Item {
+                id: next_id,
+                creation_time: next_id,
+                day: date(year, month, 15),
+            });
+            next_id -= 1;
+        }
+    };
+    push_year(2026, 12, 60);
+    push_year(2025, 6, 60);
+    push_year(2024, 6, 60);
+    push_year(2023, 6, 60);
+    push_year(2022, 6, 140);
+    push_year(2021, 6, 20);
+    push_year(2020, 6, 6);
+    assert_eq!(items.len(), 406);
+
+    let mut rt = probe_harness_items("scrubber-pill-click", (1063.0, 623.0), items);
+    // 1. Drag the thumb down to ~2023 (slider ~58, past the 500-pt back-to-top threshold).
+    let rail = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("scrubber"))
+        .expect("scrubber mounted");
+    let (sx, sy) = rt.find("scrubber-thumb").expect("thumb mounted");
+    rt.pointer_move(sx, sy);
+    rt.pointer_down(sx, sy);
+    rt.frame(1.0 / 60.0);
+    let drag_y = rail.rect[1] + crate::scrubber::INSET + 0.42 * (rail.rect[3] - 2.0 * crate::scrubber::INSET);
+    rt.pointer_move(sx, drag_y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(sx, drag_y);
+    settle(&mut rt);
+    let dragged_offset = rt.state.scroll.scroll_at()[0];
+    assert!(
+        dragged_offset > crate::scrubber::BACK_TO_TOP_AFTER,
+        "dragged past back-to-top threshold: {dragged_offset}"
+    );
+
+    // 2. Hover the rail so the year pills expand completely.
+    rt.pointer_move(sx, rail.rect[1] + rail.rect[3] / 2.0);
+    for _ in 0..25 {
+        rt.frame(1.0 / 60.0);
+    }
+    settle(&mut rt);
+    assert!(rt.state.scroll.active(), "rail is expanded");
+
+    // 3. Locate the laid-out "2021" pill rect via elements() and click it (move, press,
+    //    small move within slop, release).
+    let (expected_row, _) = year_destination(&rt, 2021);
+    let elements = rt.elements();
+    let year_2021 = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("scrubber-year-2021"))
+        .expect("2021 tick mounted");
+    let text_2021 = elements
+        .iter()
+        .find(|e| e.path.starts_with(&(year_2021.path.clone() + "/")) && e.text.as_deref() == Some("2021"))
+        .expect("2021 label text mounted");
+    let pill_path = text_2021.path.rsplit_once('/').expect("pill parent").0;
+    let pill_2021 = elements.iter().find(|e| e.path == pill_path).expect("2021 pill rect");
+    let px = pill_2021.rect[0] + pill_2021.rect[2] / 2.0;
+    let py = pill_2021.rect[1] + pill_2021.rect[3] / 2.0;
+
+    // Clicking the expanded 2021 pill keeps hover on the rail (back-to-top stays hidden)
+    // and seeks to 2021 instead of hitting back-to-top and jumping to the top.
+    rt.pointer_move(px, py);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.scroll.active(), "moving onto expanded pill keeps rail active");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("back-to-top") && e.opacity == 0.0),
+        "back-to-top stays hidden while hovering expanded pill"
+    );
+    rt.pointer_down(px, py);
+    rt.pointer_move(px + 1.0, py);
+    rt.pointer_up(px + 1.0, py);
+    settle(&mut rt);
+
+    let after_offset = rt.state.scroll.scroll_at()[0];
+    assert!(
+        after_offset > dragged_offset,
+        "clicking expanded 2021 pill must advance down to 2021, not reset: after={after_offset}, dragged={dragged_offset}, slider={}",
+        slider_value(&rt)
+    );
+    assert_eq!(rt.state.model.visible.as_ref().unwrap().start, expected_row);
+
+    // Even after a brief diagonal leave (ticks fading, back-to-top target=1) or when
+    // clicking the 8 px gap between pill and rail, landing on/beside the fading 2021
+    // pill must seek to 2021 rather than jumping to the top.
+    let gap_x = pill_2021.rect[0] + pill_2021.rect[2] + 4.0;
+    rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, dragged_offset));
+    rt.pointer_move(sx - 200.0, rail.rect[1] + rail.rect[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.scroll.active());
+    rt.pointer_move(gap_x, py);
+    rt.pointer_down(gap_x, py);
+    rt.pointer_up(gap_x, py);
+    settle(&mut rt);
+    assert_eq!(rt.state.model.visible.as_ref().unwrap().start, expected_row);
+    assert!(rt.state.scroll.scroll_at()[0] > dragged_offset);
+
+    // Once settled at rest (ticks fully faded out), back-to-top owns its corner again.
+    rt.pointer_move(sx - 200.0, rail.rect[1] + rail.rect[3] * 0.5);
+    for _ in 0..25 {
+        rt.frame(1.0 / 60.0);
+    }
+    settle(&mut rt);
+    rt.pointer_move(px, py);
+    rt.pointer_down(px, py);
+    rt.pointer_up(px, py);
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+    settle(&mut rt);
+    assert!(
+        rt.state.scroll.scroll_at()[0] < 1.0,
+        "at rest, back-to-top still owns its corner: offset={}",
+        rt.state.scroll.scroll_at()[0]
     );
 }
