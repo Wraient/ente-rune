@@ -74,7 +74,11 @@ fn reply_ok(reply: &serde_json::Value) -> bool {
 fn write_reply(reply: &serde_json::Value) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut out = std::io::stdout().lock();
-    writeln!(out, "{}", serde_json::to_string(reply).unwrap_or_else(|_| r#"{"ok":false}"#.into()))?;
+    writeln!(
+        out,
+        "{}",
+        serde_json::to_string(reply).unwrap_or_else(|_| r#"{"ok":false}"#.into())
+    )?;
     out.flush()
 }
 

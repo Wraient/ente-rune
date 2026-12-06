@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(debug_assertions, feature = "tooling"))]
+pub(crate) mod agent;
 #[cfg(test)]
 mod auth_esc_tests;
 #[cfg(test)]
@@ -15,8 +17,6 @@ mod auth_link_tests;
 mod auth_scenes;
 #[cfg(test)]
 mod auth_screen_tests;
-#[cfg(any(debug_assertions, feature = "tooling"))]
-pub(crate) mod agent;
 mod bench;
 mod boot;
 #[cfg(test)]

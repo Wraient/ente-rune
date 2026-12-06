@@ -84,7 +84,9 @@ fn parse_count(args: &mut Args, flag: &str) -> Result<usize, String> {
 
 /// Parse a `--flag DIR` directory for `--profile-dir` and `--run-dir` alike.
 fn parse_dir(args: &mut Args, flag: &str) -> Result<PathBuf, String> {
-    args.next().map(PathBuf::from).ok_or(format!("{flag} needs a directory"))
+    args.next()
+        .map(PathBuf::from)
+        .ok_or(format!("{flag} needs a directory"))
 }
 
 /// Parse an agent `--size WxH` viewport; Rune's own `--size` flag is forwarded untouched.
@@ -142,7 +144,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
             }
             "--scale" if agent_mode => {
                 let scale = args.next().ok_or("--scale needs a factor")?;
-                let factor: f32 = scale.parse().map_err(|_| format!("--scale: `{scale}` is not a number"))?;
+                let factor: f32 = scale
+                    .parse()
+                    .map_err(|_| format!("--scale: `{scale}` is not a number"))?;
                 if !factor.is_finite() || factor <= 0.0 {
                     return Err(format!("--scale: `{scale}` is not a positive number"));
                 }

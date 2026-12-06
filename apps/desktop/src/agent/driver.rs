@@ -75,7 +75,9 @@ impl Driver {
         } else {
             None
         };
-        let endpoint = mock.as_ref().map_or_else(|| "https://api.ente.io".to_string(), |m| m.endpoint());
+        let endpoint = mock
+            .as_ref()
+            .map_or_else(|| "https://api.ente.io".to_string(), |m| m.endpoint());
 
         let scratch = run_dir.join("profile");
         let config = engine_config(options, &endpoint, &scratch)?;
@@ -92,7 +94,16 @@ impl Driver {
         secrets: HashMap<String, String>,
         run_dir: &Path,
     ) -> Result<Self, String> {
-        Self::start_with(config, mock, gallery_items, secrets, ente_ui::tokens::space::WINDOW, 1.0, true, run_dir)
+        Self::start_with(
+            config,
+            mock,
+            gallery_items,
+            secrets,
+            ente_ui::tokens::space::WINDOW,
+            1.0,
+            true,
+            run_dir,
+        )
     }
 
     fn start_with(
@@ -111,10 +122,7 @@ impl Driver {
 
         ente_ui::fonts::register();
         let (gallery, midnight) = match gallery_items {
-            Some(n) => (
-                ente_feature_gallery::Gallery::fixture(n),
-                MidnightState::Fixed,
-            ),
+            Some(n) => (ente_feature_gallery::Gallery::fixture(n), MidnightState::Fixed),
             None => (
                 ente_feature_gallery::Gallery::library(startup::local_calendar()),
                 MidnightState::Unarmed,
@@ -123,12 +131,16 @@ impl Driver {
         let now: Arc<dyn Fn() -> jiff::Timestamp + Send + Sync> = Arc::new(startup::wall_now);
         let report = crate::report::Report::Off;
         let app: App<State> = configure_app(
-            App::new(spec()).init(move || {
-                State::new(gallery, report, midnight, now, boot::EngineConfig::Fixture)
-            }),
+            App::new(spec()).init(move || State::new(gallery, report, midnight, now, boot::EngineConfig::Fixture)),
             Duration::from_secs(120),
         );
-        let mut rt = app.headless_runtime(size, Env { system_dark: dark, scale });
+        let mut rt = app.headless_runtime(
+            size,
+            Env {
+                system_dark: dark,
+                scale,
+            },
+        );
         rt.update(|s, _| {
             s.gallery.link_engine(engine.handle());
         });
@@ -197,10 +209,7 @@ impl Driver {
     }
 
     fn dispatch(&mut self, command: &serde_json::Value) -> Result<serde_json::Value, String> {
-        let cmd = command
-            .get("cmd")
-            .and_then(|c| c.as_str())
-            .ok_or("missing \"cmd\"")?;
+        let cmd = command.get("cmd").and_then(|c| c.as_str()).ok_or("missing \"cmd\"")?;
         match cmd {
             "tree" => Ok(serde_json::json!({"tree": self.tree(), "focus": self.focus_key()})),
             "a11y" => Ok(serde_json::json!({"a11y": self.rt.accessibility_json()})),
@@ -292,7 +301,10 @@ impl Driver {
     /// Resolve a target: coordinates, an exact key, or a text/label substring.
     /// Centres follow `Runtime::find` (`runtime/elements.rs:556-559` @45e2375).
     fn resolve_target(&self, spec: &serde_json::Value) -> Result<(f32, f32, String), String> {
-        if let (Some(x), Some(y)) = (spec.get("x").and_then(|v| v.as_f64()), spec.get("y").and_then(|v| v.as_f64())) {
+        if let (Some(x), Some(y)) = (
+            spec.get("x").and_then(|v| v.as_f64()),
+            spec.get("y").and_then(|v| v.as_f64()),
+        ) {
             return Ok((x as f32, y as f32, format!("{x},{y}")));
         }
         if let Some(key) = spec.get("key").and_then(|v| v.as_str()) {
@@ -371,7 +383,10 @@ impl Driver {
     /// `^ENTE_TEST_[A-Z_]+$` names resolve, so scripts cannot exfiltrate the rest
     /// of the environment through this channel.
     fn cmd_type_env(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
-        let var = spec.get("var").and_then(|v| v.as_str()).ok_or("type_env needs \"var\"")?;
+        let var = spec
+            .get("var")
+            .and_then(|v| v.as_str())
+            .ok_or("type_env needs \"var\"")?;
         if !valid_secret_name(var) {
             return Err(format!("type_env refuses \"{var}\": names match ^ENTE_TEST_[A-Z_]+$"));
         }
@@ -401,7 +416,10 @@ impl Driver {
     /// appears, or the app stops requesting frames (`idle` = two quiet frames, the
     /// idle-is-zero-frames check). A timeout fails with a diagnostic dump. No `sleep`.
     fn cmd_wait(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
-        let timeout_ms = spec.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_TIMEOUT_MS);
+        let timeout_ms = spec
+            .get("timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(DEFAULT_TIMEOUT_MS);
         let idle = spec.get("for").and_then(|v| v.as_str()) == Some("idle");
         let target = (!idle).then(|| spec.get("for").cloned()).flatten();
         if !idle && target.is_none() {
@@ -414,7 +432,10 @@ impl Driver {
                 return Ok(serde_json::Value::Object(Default::default()));
             }
         }
-        Err(format!("wait timed out: {}", self.wait_diagnostic(idle, target.as_ref())))
+        Err(format!(
+            "wait timed out: {}",
+            self.wait_diagnostic(idle, target.as_ref())
+        ))
     }
 
     fn wait_satisfied(&self, idle: bool, target: Option<&serde_json::Value>) -> bool {
@@ -440,10 +461,10 @@ impl Driver {
     /// Render the current frame offscreen, the same path `--snap` takes
     /// (`render/offscreen.rs:142-170` @45e2375).
     fn cmd_snap(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
-        let path = spec
-            .get("path")
-            .and_then(|p| p.as_str())
-            .map_or_else(|| self.run_dir.join(format!("snap-{}.png", self.snap_count)), PathBuf::from);
+        let path = spec.get("path").and_then(|p| p.as_str()).map_or_else(
+            || self.run_dir.join(format!("snap-{}.png", self.snap_count)),
+            PathBuf::from,
+        );
         let (w, h) = self.render(&path)?;
         self.snap_count += 1;
         Ok(serde_json::json!({"path": path.to_string_lossy(), "width": w, "height": h}))
@@ -459,11 +480,15 @@ impl Driver {
         let gpu = match &mut self.gpu {
             Some(cache) => cache,
             slot => {
-                let built = std::panic::catch_unwind(rune::render::Gpu::headless)
-                    .map_err(|_| "no GPU for snap".to_string())?;
+                let built =
+                    std::panic::catch_unwind(rune::render::Gpu::headless).map_err(|_| "no GPU for snap".to_string())?;
                 let renderer = rune::render::Renderer::try_new(&built.device, rune::render::OFFSCREEN_FORMAT)
                     .map_err(|e| format!("snap renderer: {e}"))?;
-                slot.insert(GpuCache { gpu: built, renderer, target: None })
+                slot.insert(GpuCache {
+                    gpu: built,
+                    renderer,
+                    target: None,
+                })
             }
         };
         let rebuild = gpu.target.as_ref().is_none_or(|(tw, th, _)| *tw != w || *th != h);
@@ -537,7 +562,10 @@ impl Driver {
 
     /// Evaluate an `expect`: state shapes, tree/a11y substrings, presented focus.
     /// Mismatch returns expected vs actual plus a failure snap (null without a GPU).
-    fn check_expect(&mut self, expect: &serde_json::Value) -> Result<(), (serde_json::Value, serde_json::Value, serde_json::Value)> {
+    fn check_expect(
+        &mut self,
+        expect: &serde_json::Value,
+    ) -> Result<(), (serde_json::Value, serde_json::Value, serde_json::Value)> {
         let fail = |expected: &serde_json::Value, actual: &serde_json::Value, driver: &mut Self| {
             let snap_path = driver.run_dir.join(format!("expect-fail-{}.png", driver.snap_count));
             let snap = match driver.render(&snap_path) {
@@ -610,7 +638,11 @@ pub fn open_transcript(run_dir: &Path) -> Result<Mutex<std::fs::File>, String> {
 
 /// Append a command/reply line to the transcript.
 pub fn record_line(transcript: &Mutex<std::fs::File>, dir: &str, value: &serde_json::Value) {
-    let value = if dir == "in" { crate::agent::scrub_command(value) } else { value.clone() };
+    let value = if dir == "in" {
+        crate::agent::scrub_command(value)
+    } else {
+        value.clone()
+    };
     crate::agent::write_line(transcript, &serde_json::json!({dir: value}).to_string());
 }
 
@@ -625,7 +657,10 @@ fn snapshot_secrets() -> HashMap<String, String> {
 fn valid_secret_name(name: &str) -> bool {
     name.starts_with("ENTE_TEST_")
         && name.len() > "ENTE_TEST_".len()
-        && name.bytes().skip("ENTE_TEST_".len()).all(|b| b == b'_' || b.is_ascii_uppercase())
+        && name
+            .bytes()
+            .skip("ENTE_TEST_".len())
+            .all(|b| b == b'_' || b.is_ascii_uppercase())
 }
 
 /// Build the engine config (scratch dirs, else `Config::standard`).
@@ -688,7 +723,11 @@ fn parse_key(name: &str) -> Result<Key, String> {
 
 /// Parse held modifiers; everything defaults to released.
 fn parse_mods(mods: Option<&serde_json::Value>) -> Result<Mods, String> {
-    let flag = |name: &str| mods.and_then(|m| m.get(name)).and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let flag = |name: &str| {
+        mods.and_then(|m| m.get(name))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
     Ok(Mods {
         shift: flag("shift"),
         cmd: flag("cmd"),
