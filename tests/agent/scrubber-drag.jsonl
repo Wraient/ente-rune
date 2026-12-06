@@ -4,19 +4,23 @@
 #   tests/agent/scrubber-drag.jsonl
 # The drag starts on the scrubber thumb and travels up (toward older months); the pill
 # must follow and the app must be idle afterwards.
+
 {"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 60000}
 {"cmd": "wait", "for": "idle", "timeout_ms": 60000}
 {"cmd": "tap", "key": "auth-email"}
 {"cmd": "type_env", "var": "ENTE_TEST_EMAIL"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
 {"cmd": "tap", "key": "auth-primary"}
 {"cmd": "wait", "for": {"key": "auth-code-screen"}, "timeout_ms": 60000}
 {"cmd": "wait", "for": "idle", "timeout_ms": 60000}
 {"cmd": "type_env", "var": "ENTE_TEST_CODE"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
 {"cmd": "tap", "key": "auth-primary"}
 {"cmd": "wait", "for": {"key": "auth-password-screen"}, "timeout_ms": 60000}
 {"cmd": "wait", "for": "idle", "timeout_ms": 60000}
 {"cmd": "tap", "key": "auth-password"}
 {"cmd": "type_env", "var": "ENTE_TEST_PASSWORD"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
 {"cmd": "tap", "key": "auth-primary"}
 {"cmd": "wait", "for": {"key": "scrubber-thumb"}, "timeout_ms": 60000, "expect": {"state": {"auth": "SignedIn", "gallery": {"screen": "Grid"}}}}
 {"cmd": "drag", "from": {"key": "scrubber-thumb"}, "dy": -200, "steps": 12}

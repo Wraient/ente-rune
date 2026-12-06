@@ -195,6 +195,10 @@ fn login_logout_journey_with_redaction() {
         &serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_EMAIL"}),
     );
     assert_redacted(&reply);
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+    );
     run(&mut driver, &serde_json::json!({"cmd": "tap", "key": "auth-primary"}));
 
     wait_screen(&mut driver, "auth-code-screen");
@@ -203,6 +207,10 @@ fn login_logout_journey_with_redaction() {
         &serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_CODE"}),
     );
     assert_redacted(&reply);
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+    );
     run(&mut driver, &serde_json::json!({"cmd": "tap", "key": "auth-primary"}));
     wait_screen(&mut driver, "auth-password-screen");
 
@@ -219,6 +227,10 @@ fn login_logout_journey_with_redaction() {
     let reply = run(&mut driver, &serde_json::json!({"cmd": "tree"}));
     assert_redacted(&reply);
     assert!(!serde_json::to_string(&reply).unwrap().contains(PASSWORD));
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+    );
     run(&mut driver, &serde_json::json!({"cmd": "tap", "key": "auth-primary"}));
     run(
         &mut driver,
@@ -256,11 +268,19 @@ fn mock_items_keep_the_grid_after_sign_in() {
         &mut driver,
         &serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_EMAIL"}),
     );
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+    );
     run(&mut driver, &serde_json::json!({"cmd": "tap", "key": "auth-primary"}));
     wait_screen(&mut driver, "auth-code-screen");
     run(
         &mut driver,
         &serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_CODE"}),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
     );
     run(&mut driver, &serde_json::json!({"cmd": "tap", "key": "auth-primary"}));
     wait_screen(&mut driver, "auth-password-screen");
@@ -268,6 +288,10 @@ fn mock_items_keep_the_grid_after_sign_in() {
     run(
         &mut driver,
         &serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_PASSWORD"}),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
     );
     run(&mut driver, &serde_json::json!({"cmd": "tap", "key": "auth-primary"}));
     let reply = run(
@@ -302,12 +326,14 @@ fn same_script_twice_gives_the_same_transcript() {
         serde_json::json!({"cmd": "state"}),
         serde_json::json!({"cmd": "tap", "key": "auth-email"}),
         serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_EMAIL"}),
+        serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
         serde_json::json!({"cmd": "tree"}),
         serde_json::json!({"cmd": "tap", "key": "auth-primary"}),
         serde_json::json!({"cmd": "wait", "for": {"key": "auth-code-screen"}, "timeout_ms": 60_000}),
         serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
         serde_json::json!({"cmd": "state"}),
         serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_CODE"}),
+        serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
         serde_json::json!({"cmd": "tap", "key": "auth-primary"}),
         serde_json::json!({"cmd": "wait", "for": {"key": "auth-password-screen"}, "timeout_ms": 60_000}),
         serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),

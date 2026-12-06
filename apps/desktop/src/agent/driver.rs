@@ -13,7 +13,9 @@ use ente_feature_gallery::calendar_clock::MidnightState;
 use ente_sync::{Config, Engine};
 use rune::{App, Env, KeyEvent, Runtime};
 
-use super::protocol::{engine_config, expect_state_matches, parse_key, parse_mods, snapshot_secrets, valid_secret_name};
+use super::protocol::{
+    engine_config, expect_state_matches, parse_key, parse_mods, snapshot_secrets, valid_secret_name,
+};
 use crate::options::Options;
 use crate::{State, boot, configure_app, spec, startup};
 
@@ -464,9 +466,11 @@ impl Driver {
     /// Pump back-to-back until the condition holds on a presented frame: a target
     /// appears, or the app stops requesting frames (`idle` = a long run of quiet
     /// frames, the idle-is-zero-frames check). The engine runs on its own threads
-    /// concurrently; the `timeout_ms` budget is frame-counted at 60 Hz virtual time,
-    /// and the loop yields to the scheduler regularly so engine threads progress even
-    /// on a loaded machine. A timeout fails with a diagnostic dump. No `sleep`.
+    /// concurrently, so a frame budget alone cannot bound the wait: under CPU
+    /// contention the driver burns frames faster than the engine answers. The loop
+    /// therefore ends only when the frame budget (60 Hz virtual time) *and* the
+    /// wall-clock deadline have both expired; it yields regularly so engine threads
+    /// progress. A timeout fails with a diagnostic dump. No `sleep`.
     fn cmd_wait(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
         let timeout_ms = spec
             .get("timeout_ms")
@@ -477,15 +481,23 @@ impl Driver {
         if !idle && target.is_none() {
             return Err("wait needs \"for\" (a target or \"idle\")".into());
         }
+        // Both budgets: frames advance virtual time (timers, layouts), while the wall
+        // deadline paces the engine's own threads, which no frame count can bound.
         let budget = ((timeout_ms as f64 / 1000.0) * 60.0).ceil() as u64;
-        for pumped in 0..budget.max(1) {
+        let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let mut pumped = 0u64;
+        loop {
             self.pump();
+            pumped += 1;
             if self.wait_satisfied(idle, target.as_ref()) {
                 return Ok(serde_json::Value::Object(Default::default()));
             }
+            if pumped >= budget && std::time::Instant::now() >= deadline {
+                break;
+            }
             // Let engine and decode threads run: a tight virtual loop must not starve
             // the very work the condition waits for.
-            if pumped % 16 == 15 {
+            if pumped % 16 == 0 {
                 std::thread::yield_now();
             }
         }
