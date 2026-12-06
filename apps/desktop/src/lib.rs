@@ -28,6 +28,8 @@ mod report;
 mod scrubber_scene_tests;
 #[cfg(test)]
 mod shell_tests;
+#[cfg(test)]
+mod sign_out_screen_tests;
 mod startup;
 #[cfg(test)]
 mod viewer_fullscreen_tests;
@@ -160,6 +162,10 @@ pub struct State {
     wake_signal: Option<std::sync::mpsc::Sender<()>>,
     #[cfg(test)]
     test_event: Option<ente_sync::Event>,
+    /// Test-only count of logout requests the shell actually submitted, so a UI test can
+    /// distinguish a resubmit from the same refusal dialog merely staying mounted.
+    #[cfg(test)]
+    pub(crate) auth_logout_requests: u32,
 }
 
 /// A named headless snapshot scene: modifies the initial state for `--snap`.
@@ -193,6 +199,8 @@ impl State {
             wake_signal: None,
             #[cfg(test)]
             test_event: None,
+            #[cfg(test)]
+            auth_logout_requests: 0,
         }
     }
 

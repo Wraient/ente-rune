@@ -189,6 +189,10 @@ fn drain_auth_requests(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
         for request in requests {
+            #[cfg(test)]
+            if matches!(&request, ente_feature_auth::AuthRequest::Logout) {
+                s.auth_logout_requests += 1;
+            }
             match request {
                 ente_feature_auth::AuthRequest::ArmResendCooldown { timer, secs } => {
                     let _ = auth_link::timer_step(&mut s.resend, TimerEvent::Arm { timer, secs }, now);
@@ -233,6 +237,9 @@ fn no_engine_answer(request: &ente_feature_auth::AuthRequest) -> Vec<AuthEvent> 
             attempt: Some(*attempt),
             error: AuthError::new(AuthErrorKind::Transient),
         }],
+        // Fixture mode cannot log out: no command was admitted, so keep the session return
+        // path instead of claiming cleanup failed.
+        AuthRequest::Logout => vec![AuthEvent::LogoutNotAdmitted],
         // reason: the resend timer, engine restart and unsupported settlement are shell-owned.
         AuthRequest::ArmResendCooldown { .. }
         | AuthRequest::DisarmResendCooldown

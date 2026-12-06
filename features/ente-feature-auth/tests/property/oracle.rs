@@ -55,20 +55,20 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
             );
         }
     }
-    if matches!(pre, AuthState::SigningOutInProgress) && !matches!(post, AuthState::SigningOutInProgress) {
+    if matches!(pre, AuthState::SigningOutInProgress(_)) && !matches!(post, AuthState::SigningOutInProgress(_)) {
         assert!(
             matches!(
                 event,
                 AuthEvent::EngineAuthChanged {
                     attempt: None,
                     state: EngineAuthState::SignedOut | EngineAuthState::SignOutFailed
-                }
+                } | AuthEvent::LogoutNotAdmitted
             ) || matches!(event, AuthEvent::EngineError { error, .. } if boot_fatal(error.kind())),
             "logout progress requires engine completion"
         );
     }
     if let (
-        AuthState::SigningOutInProgress,
+        AuthState::SigningOutInProgress(_),
         AuthEvent::EngineAuthChanged {
             attempt: None,
             state: result,
@@ -97,6 +97,36 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
             }
             _ => {}
         }
+    }
+    if let (
+        AuthState::SigningOutInProgress(ente_feature_auth::SignOutStart::First(session)),
+        AuthEvent::LogoutNotAdmitted,
+    ) = (pre, event)
+    {
+        assert_eq!(
+            post,
+            &AuthState::SignOutNotAdmitted(*session),
+            "a refused first logout must offer the exact still-valid session back"
+        );
+    }
+    if matches!(
+        (pre, event),
+        (
+            AuthState::SigningOutInProgress(ente_feature_auth::SignOutStart::Retry),
+            AuthEvent::LogoutNotAdmitted
+        )
+    ) {
+        assert_eq!(
+            post,
+            &AuthState::SignOutFailed,
+            "a refused retry must not offer a return to SignedIn"
+        );
+    }
+    if matches!(pre, AuthState::SignOutNotAdmitted(_)) && matches!(post, AuthState::SignedIn(_)) {
+        assert!(
+            matches!(event, AuthEvent::CancelSignOut | AuthEvent::Back),
+            "only Keep signed in may restore a not-admitted session: {event:?}"
+        );
     }
     if matches!(pre, AuthState::BootFailed { .. }) {
         match event {
@@ -235,15 +265,32 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
         assert!(
             matches!(
                 (pre, event),
-                (AuthState::SigningOutConfirm(_), AuthEvent::ConfirmSignOut)
-                    | (AuthState::SignOutFailed, AuthEvent::ConfirmSignOut | AuthEvent::Retry)
+                (
+                    AuthState::SigningOutConfirm(_) | AuthState::SignOutNotAdmitted(_) | AuthState::SignOutFailed,
+                    AuthEvent::ConfirmSignOut,
+                ) | (
+                    AuthState::SignOutFailed | AuthState::SignOutNotAdmitted(_),
+                    AuthEvent::Retry,
+                )
             ),
             "logout sends only on confirm or retry for {event:?}: {pre:?} -> {post:?}"
         );
+        let expected = match (pre, event) {
+            (
+                AuthState::SigningOutConfirm(session) | AuthState::SignOutNotAdmitted(session),
+                AuthEvent::ConfirmSignOut,
+            )
+            | (AuthState::SignOutNotAdmitted(session), AuthEvent::Retry) => {
+                AuthState::SigningOutInProgress(ente_feature_auth::SignOutStart::First(*session))
+            }
+            (AuthState::SignOutFailed, AuthEvent::ConfirmSignOut | AuthEvent::Retry) => {
+                AuthState::SigningOutInProgress(ente_feature_auth::SignOutStart::Retry)
+            }
+            _ => unreachable!("allowed logout command pair"),
+        };
         assert_eq!(
-            post,
-            &AuthState::SigningOutInProgress,
-            "logout send must enter the logout run for {event:?}: {pre:?} -> {post:?}"
+            post, &expected,
+            "logout send must preserve its start for {event:?}: {pre:?} -> {post:?}"
         );
     }
     if !matches!(event, AuthEvent::ResendCode) {
@@ -399,7 +446,10 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
     // (d) `SignedIn` is reachable only via a signed-in engine answer or by leaving the
     // sign-out confirm dialog.
     if matches!(post, AuthState::SignedIn(_))
-        && !matches!(pre, AuthState::SignedIn(_) | AuthState::SigningOutConfirm(_))
+        && !matches!(
+            pre,
+            AuthState::SignedIn(_) | AuthState::SigningOutConfirm(_) | AuthState::SignOutNotAdmitted(_)
+        )
     {
         assert!(
             matches!(

@@ -293,6 +293,13 @@ fn a_closed_engine_still_answers_a_queued_request() {
         matches!(answers.as_slice(), [AuthEvent::EngineError { attempt: Some(9), error }] if error.kind() == AuthErrorKind::Transient),
         "{answers:?}"
     );
+    // A refused logout is reported as not admitted, never as a cleanup failure: nothing
+    // ran, so the machine may still return to the session.
+    let logout = auth_link::send(&handle, AuthRequest::Logout);
+    assert!(
+        matches!(logout.as_slice(), [AuthEvent::LogoutNotAdmitted]),
+        "{logout:?}"
+    );
 }
 
 #[test]
