@@ -41,6 +41,13 @@ impl Secret {
         std::mem::replace(&mut self.0, Zeroizing::new(String::new()))
     }
 
+    /// A zeroizing copy for a command whose screen keeps the buffer for correction (the
+    /// TOTP screen, #65). The view's buffer stays; both allocations zeroize.
+    #[must_use]
+    pub fn copy(&self) -> Zeroizing<String> {
+        Zeroizing::new(self.0.to_string())
+    }
+
     /// Zeroize and empty the buffer. Dropping does the same.
     pub fn clear(&mut self) {
         self.set(String::new());

@@ -6,3 +6,5 @@ mod transitions_close;
 mod transitions_login;
 #[path = "cases/transitions_second.rs"]
 mod transitions_second;
+#[path = "cases/transitions_totp.rs"]
+mod transitions_totp;

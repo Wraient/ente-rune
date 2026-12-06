@@ -26,11 +26,12 @@ pub(super) fn second_factor(opts: &SecondFactorOptions, event: &AuthEvent) -> (A
                     attempt,
                     return_to: Box::new(FormSnapshot::SecondFactor(opts.clone())),
                 },
-                vec![
-                    AuthEffect::SendCode { attempt },
-                    AuthEffect::ClearSecrets,
-                    AuthEffect::Redraw,
-                ],
+                // reason: unlike the email code, the TOTP code stays in the view's
+                // zeroizing buffer so a wrong sixth digit can be corrected without
+                // re-entry (#65); the engine receives a zeroizing copy in `SendCode`.
+                // Official `TwoFactorForm.tsx:36,39` resets the form on submit and on
+                // error, which is the correction bug #65 tracks, not copied here.
+                vec![AuthEffect::SendCode { attempt }, AuthEffect::Redraw],
             )
         }
         AuthEvent::OpenPasskey => match passkey_browser_url(opts) {
@@ -83,6 +84,11 @@ pub(super) fn second_factor(opts: &SecondFactorOptions, event: &AuthEvent) -> (A
             attempt: None,
             state: EngineAuthState::SignedIn { user_id, resumed: true },
         } => resumed_signed_in(*user_id, false),
+        AuthEvent::SubmitCode { is_six_digits: false } if opts.factors.accepts_code() => {
+            // reason: an incomplete `Enter` arms the inline `Required` on the TOTP form
+            // and leaves the form in place (`TwoFactorForm.tsx:28-32`).
+            (here(), vec![AuthEffect::Redraw])
+        }
         AuthEvent::SubmitCode { .. } | AuthEvent::RecoverTwoFactor(_) => {
             // reason: a code submit on `PasskeyOnly`, or recovering through a disabled
             // factor, is a stale/misrouted event.
