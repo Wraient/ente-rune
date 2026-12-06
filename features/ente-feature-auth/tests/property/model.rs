@@ -16,6 +16,7 @@ pub fn retryable(kind: AuthErrorKind) -> bool {
         | AuthErrorKind::EmailCodeExpired
         | AuthErrorKind::EmailRateLimited
         | AuthErrorKind::IncorrectTotp
+        | AuthErrorKind::TotpRateLimited
         | AuthErrorKind::TwoFactorRecoveryNotConfigured
         | AuthErrorKind::IncorrectRecoveryKey
         | AuthErrorKind::NotRegistered
@@ -23,8 +24,7 @@ pub fn retryable(kind: AuthErrorKind) -> bool {
         | AuthErrorKind::KeyDerivationFailed
         | AuthErrorKind::NetworkUnavailable
         | AuthErrorKind::Transient => true,
-        AuthErrorKind::TotpRateLimited
-        | AuthErrorKind::SessionExpired
+        AuthErrorKind::SessionExpired
         | AuthErrorKind::Unsupported
         | AuthErrorKind::TwoFactorUnsupported
         | AuthErrorKind::SaveFailed

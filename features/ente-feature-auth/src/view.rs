@@ -28,6 +28,8 @@ use crate::password::{
 use crate::request::AuthRequest;
 use crate::secret::Secret;
 
+mod second_factor;
+
 /// OTP length (`VerifyEmailForm.tsx:17`, `/^\d{6}$/`).
 pub const CODE_LEN: usize = 6;
 
@@ -289,6 +291,7 @@ impl LoginView {
             } => Vec::new(),
             AuthState::EmailCode { .. } => vec![self.submit_code()],
             AuthState::Password { .. } => vec![self.submit_password()],
+            AuthState::SecondFactor(opts) if opts.factors.accepts_code() => vec![self.submit_code()],
             AuthState::Failed { error, return_to } if error.kind().restores_form() => {
                 let mut events = vec![AuthEvent::Retry];
                 match return_to.as_ref() {
@@ -298,8 +301,11 @@ impl LoginView {
                     }
                     FormSnapshot::EmailCode { .. } => events.push(self.submit_code()),
                     FormSnapshot::Password { .. } => events.push(self.submit_password()),
-                    // reason: second-factor, passkey and recovery screens land in
-                    // PR 3b. Their `Failed` primary retries without resubmitting.
+                    FormSnapshot::SecondFactor(opts) if opts.factors.accepts_code() => {
+                        events.push(self.submit_code());
+                    }
+                    // reason: a passkey-only failure and the recovery screens land in
+                    // later slices; their `Failed` primary retries without resubmitting.
                     FormSnapshot::SecondFactor(_)
                     | FormSnapshot::PasskeyWaiting { .. }
                     | FormSnapshot::Recovery { .. } => {}
@@ -557,18 +563,12 @@ impl LoginView {
         self.code.set(filtered);
         self.note_edited();
         let focus = self.code_focus_box();
-        let events = if !was_complete && self.is_six_digits() {
-            self.submit_code_chain()
-        } else {
-            Vec::new()
-        };
+        // reason: the failed TOTP form retains a complete code for correction (#65),
+        // so a correcting paste would be complete-to-complete; it must still resubmit,
+        // where a typed digit on that form waits for `Verify`.
+        let resubmit = self.is_six_digits() && (!was_complete || self.failed_totp_resubmits_paste());
+        let events = if resubmit { self.submit_code_chain() } else { Vec::new() };
         (events, Some(focus))
-    }
-
-    /// Whether the OTP boxes show and take input.
-    fn on_code_form(&self) -> bool {
-        matches!(&self.auth, AuthState::EmailCode { .. })
-            || matches!(&self.auth, AuthState::Failed { error, return_to } if error.kind().restores_form() && matches!(return_to.as_ref(), FormSnapshot::EmailCode { .. }))
     }
 
     #[must_use]
@@ -695,13 +695,20 @@ impl LoginView {
                 ..
             } => Vec::new(),
             AuthState::EmailCode { .. } => vec![self.submit_code()],
+            AuthState::SecondFactor(opts) if opts.factors.accepts_code() => vec![self.submit_code()],
             AuthState::Failed { error, return_to }
                 if error.kind().restores_form() && matches!(return_to.as_ref(), FormSnapshot::EmailCode { .. }) =>
             {
                 vec![AuthEvent::Retry, self.submit_code()]
             }
-            // reason: `EmailCode` is handled above; repeating it here would be
-            // unreachable.
+            AuthState::Failed { error, return_to }
+                if error.kind().restores_form()
+                    && matches!(return_to.as_ref(), FormSnapshot::SecondFactor(opts) if opts.factors.accepts_code()) =>
+            {
+                vec![AuthEvent::Retry, self.submit_code()]
+            }
+            // reason: `EmailCode` and `SecondFactor` are handled above; repeating them
+            // here would be unreachable.
             AuthState::Email(_)
             | AuthState::Password { .. }
             | AuthState::SecondFactor(_)

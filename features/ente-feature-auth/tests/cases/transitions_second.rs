@@ -19,7 +19,7 @@ use ente_feature_auth::{
 };
 
 #[test]
-fn totp_submit_sends_code() {
+fn totp_submit_sends_code_and_keeps_it_for_correction() {
     let (next, fx) = run(
         AuthState::SecondFactor(totp_opts()),
         AuthEvent::SubmitCode { is_six_digits: true },
@@ -31,14 +31,10 @@ fn totp_submit_sends_code() {
                 e,
                 AuthEffect::SendCode { attempt: a } if *a == attempt
             )));
-            assert_eq!(
-                fx,
-                [
-                    AuthEffect::SendCode { attempt },
-                    AuthEffect::ClearSecrets,
-                    AuthEffect::Redraw
-                ]
-            );
+            // #65: the TOTP screen keeps the typed code in its zeroizing buffer, so the
+            // submit must not clear it (unlike the email code). Mutation: re-adding
+            // `ClearSecrets` here fails this pin.
+            assert_eq!(fx, [AuthEffect::SendCode { attempt }, AuthEffect::Redraw]);
         }
         other => panic!("expected Busy, got {other:?}"),
     }
@@ -53,11 +49,14 @@ fn passkey_only_submit_is_ignored() {
 }
 
 #[test]
-fn short_totp_submit_sends_nothing() {
+fn short_totp_submit_redraws_for_required_and_sends_nothing() {
     let from = AuthState::SecondFactor(totp_opts());
     let (next, fx) = run(from.clone(), AuthEvent::SubmitCode { is_six_digits: false });
     assert_eq!(next, from);
     assert!(!has_send(&fx));
+    // The inline `Required` hint needs the redraw; nothing leaves the form
+    // (`TwoFactorForm.tsx:28-32`).
+    assert_eq!(fx, [AuthEffect::Redraw]);
 }
 
 #[test]
@@ -721,7 +720,7 @@ fn poll_expiry_consumes_queued_deep_link_after_retiring_poll() {
 // Controlled-clock/commit-barrier coverage now lives in ente-sync::runner::auth_tests.
 
 #[test]
-fn second_factor_challenge_settles_unsupported_on_the_originating_form() {
+fn totp_challenge_enters_the_two_factor_screen() {
     let email = "user@example.com";
     let (next, fx) = run(
         AuthState::Busy {
@@ -730,7 +729,28 @@ fn second_factor_challenge_settles_unsupported_on_the_originating_form() {
         },
         AuthEvent::EngineAuthChanged {
             attempt: Some(7),
-            state: EngineAuthState::SecondFactor(totp_opts()),
+            state: EngineAuthState::SecondFactor(common::totp_opts()),
+        },
+    );
+    assert_eq!(next, AuthState::SecondFactor(totp_opts()));
+    assert_eq!(fx, [AuthEffect::Focus(Field::Code), AuthEffect::Redraw]);
+    assert!(
+        !fx.iter().any(|effect| matches!(effect, AuthEffect::OpenBrowser { .. })),
+        "TOTP never opens a browser"
+    );
+}
+
+#[test]
+fn passkey_only_challenge_settles_unsupported_on_the_originating_form() {
+    let email = "user@example.com";
+    let (next, fx) = run(
+        AuthState::Busy {
+            attempt: 7,
+            return_to: Box::new(FormSnapshot::Password { email: email.into() }),
+        },
+        AuthEvent::EngineAuthChanged {
+            attempt: Some(7),
+            state: EngineAuthState::SecondFactor(common::passkey_only_opts()),
         },
     );
     match &next {
@@ -743,12 +763,13 @@ fn second_factor_challenge_settles_unsupported_on_the_originating_form() {
                 FormSnapshot::Password { email: e } if e == email
             ));
         }
-        other => panic!("expected the 2FA-unsupported failure, got {other:?}"),
+        other => panic!("expected the passkey-unsupported failure, got {other:?}"),
     }
     assert!(
         !fx.iter().any(|effect| matches!(effect, AuthEffect::OpenBrowser { .. })),
-        "no browser handoff without a 2FA screen"
+        "no browser handoff until 98b"
     );
+    assert!(has(&fx, &AuthEffect::ClearSecrets));
     assert!(has(&fx, &AuthEffect::Redraw));
     let (form, _) = run(next, AuthEvent::Retry);
     assert!(matches!(&form, AuthState::Password { email: e } if e == email));
