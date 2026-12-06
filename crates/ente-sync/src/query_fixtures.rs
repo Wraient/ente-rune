@@ -29,6 +29,8 @@ pub(crate) fn sealed(value: &Value, key: &Key) -> anyhow::Result<Value> {
     }))
 }
 
+// reason: one parameter per envelope field keeps the fixture readable; it is test-only.
+#[expect(clippy::too_many_arguments)]
 fn collection_json(
     id: i64,
     owner: i64,
