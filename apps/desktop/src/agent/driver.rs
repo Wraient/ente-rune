@@ -23,6 +23,10 @@ use crate::{State, boot, configure_app, spec, startup};
 const VIRTUAL_DT: f64 = 1.0 / 60.0;
 /// Default `wait` budget when the command names none.
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+/// Drag step counts above this are rejected before the pointer goes down: the driver
+/// pumps one frame per step and cannot reply or handle `quit` until the drag ends.
+const MAX_DRAG_STEPS: u64 = 120;
+
 /// Frames that must pass without the runtime asking for more before `wait idle`
 /// returns. Deliberately long: async arrivals (font loads, engine answers) can split
 /// into batches with a few quiet frames between them, and a short window mistakes the
@@ -42,6 +46,11 @@ pub struct Driver {
     /// Driver frames pumped; every reply carries it.
     frame: u64,
     quiet_streak: u64,
+    /// Tree hash at the moment the quiet streak first reached the idle threshold;
+    /// `idle` additionally requires the presented tree to be unchanged since, so a
+    /// layout-affecting arrival (late font, engine answer) resets the verdict instead
+    /// of counting as settled.
+    idle_tree: Option<u64>,
     /// `--mock-items` to reseed on sign-in: the startup resume clears the fixture,
     /// so the driver restores it on the first `SignedIn` frame (then the feed is
     /// `Live`, on which sync events are no-ops and the grid stays put).
@@ -185,6 +194,7 @@ impl Driver {
             scale,
             frame: 0,
             quiet_streak: 0,
+            idle_tree: None,
             seed_items: gallery_items,
             seeded: false,
             run_dir: run_dir.to_path_buf(),
@@ -233,10 +243,12 @@ impl Driver {
         reply
     }
 
-    /// Write the final dump and shut the engine down.
-    pub fn finish(&mut self) {
+    /// Write the final state/tree dump and shut the engine down. The dump error is
+    /// returned after cleanup runs, so a failed write is reported, not silent.
+    pub fn finish(&mut self) -> Result<(), String> {
         let dump = serde_json::json!({"frame": self.frame, "state": self.state_summary(), "focus": self.focus_key()});
-        let _ = std::fs::write(self.run_dir.join("final.json"), format!("{dump}\n"));
+        let dump_outcome =
+            std::fs::write(self.run_dir.join("final.json"), format!("{dump}\n")).map_err(|e| format!("final dump: {e}"));
         if let Some(mut mock) = self._mock.take()
             && let Err(e) = mock.finish()
         {
@@ -245,6 +257,7 @@ impl Driver {
         if let Some(engine) = self.engine.take() {
             let _ = engine.shutdown();
         }
+        dump_outcome
     }
 
     fn dispatch(&mut self, command: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -290,19 +303,29 @@ impl Driver {
     fn pump(&mut self) {
         if self.rt.frame(VIRTUAL_DT) {
             self.quiet_streak = 0;
+            self.idle_tree = None;
         } else {
             self.quiet_streak += 1;
+            if self.quiet_streak == IDLE_QUIET_FRAMES {
+                self.idle_tree = Some(self.tree_hash());
+            }
         }
         self.frame += 1;
         self.reseed_after_sign_in();
     }
 
-    /// Restore the `--mock-items` fixture on the first `SignedIn` frame.
+    /// Restore the `--mock-items` fixture on the first `SignedIn` frame. The restore
+    /// is re-armed whenever the session leaves `SignedIn`, so a second sign-in in one
+    /// session reseeds again instead of loading the engine library.
     fn reseed_after_sign_in(&mut self) {
         let Some(n) = self.seed_items else {
             return;
         };
-        if self.seeded || !matches!(self.rt.state.auth.auth(), ente_feature_auth::AuthState::SignedIn(_)) {
+        if !matches!(self.rt.state.auth.auth(), ente_feature_auth::AuthState::SignedIn(_)) {
+            self.seeded = false;
+            return;
+        }
+        if self.seeded {
             return;
         }
         self.seeded = true;
@@ -395,6 +418,9 @@ impl Driver {
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(10)
             .max(1);
+        if steps > MAX_DRAG_STEPS {
+            return Err(format!("drag steps over {MAX_DRAG_STEPS} would block replies; split the gesture"));
+        }
         self.rt.pointer_move(x, y);
         self.rt.pointer_down(x, y);
         for i in 1..=steps {
@@ -476,8 +502,9 @@ impl Driver {
     /// concurrently, so a frame budget alone cannot bound the wait: under CPU
     /// contention the driver burns frames faster than the engine answers. The loop
     /// therefore ends only when the frame budget (60 Hz virtual time) *and* the
-    /// wall-clock deadline have both expired; it yields regularly so engine threads
-    /// progress. A timeout fails with a diagnostic dump. No `sleep`.
+    /// wall-clock deadline have both expired; it yields regularly (and sleeps past the
+    /// frame budget) so engine threads progress. A timeout fails with a diagnostic
+    /// dump. No `sleep` command exists; the pacing sleep is internal.
     fn cmd_wait(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
         let timeout_ms = spec
             .get("timeout_ms")
@@ -507,6 +534,11 @@ impl Driver {
             if pumped.is_multiple_of(16) {
                 std::thread::yield_now();
             }
+            // Past the frame budget, pace instead of spinning: the condition can only
+            // change via async answers now, so burn no more CPU than a poll interval.
+            if pumped >= budget {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
         Err(format!(
             "wait timed out: {}",
@@ -516,9 +548,21 @@ impl Driver {
 
     fn wait_satisfied(&self, idle: bool, target: Option<&serde_json::Value>) -> bool {
         if idle {
-            return self.quiet_streak >= IDLE_QUIET_FRAMES;
+            // Both the frame requests AND the presented content must have settled:
+            // the hash is taken at the threshold, so a layout shift from a late
+            // arrival fails the comparison and the streak rebuilds from zero.
+            return self.quiet_streak >= IDLE_QUIET_FRAMES && self.idle_tree.is_some_and(|h| h == self.tree_hash());
         }
         target.is_some_and(|t| self.resolve_target(t).is_ok())
+    }
+
+    /// A hash of the redacted tree for idle comparison. Process-local only: never
+    /// leaves the driver, so hasher randomization cannot affect transcripts.
+    fn tree_hash(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+        let mut hasher = DefaultHasher::new();
+        serde_json::to_string(&self.tree()).unwrap_or_default().hash(&mut hasher);
+        hasher.finish()
     }
 
     /// Timeout diagnostic: wanted, state, tree, mock request count. No secrets.
@@ -569,6 +613,12 @@ impl Driver {
         };
         let rebuild = gpu.target.as_ref().is_none_or(|(tw, th, _)| *tw != w || *th != h);
         if rebuild {
+            // `Offscreen::new` panics or aborts past the GPU's limits, outside the
+            // `catch_unwind` above, so reject oversized viewports as a command error.
+            let max = gpu.gpu.device.limits().max_texture_dimension_2d;
+            if w > max || h > max {
+                return Err(format!("snap viewport {w}x{h} exceeds the GPU limit {max}"));
+            }
             gpu.target = Some((w, h, rune::render::Offscreen::new(&gpu.gpu.device, w, h)));
         }
         let (_, _, target) = gpu.target.as_ref().ok_or("snap target missing")?;

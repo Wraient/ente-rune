@@ -64,10 +64,24 @@ pub fn record_line(transcript: &Mutex<std::fs::File>, dir: &str, value: &serde_j
     crate::agent::write_line(transcript, &serde_json::json!({dir: value}).to_string())
 }
 
-/// Snapshot every `ENTE_TEST_*` variable once at startup.
+/// Snapshot every `ENTE_TEST_*` variable once at startup; later exports never apply,
+/// so a recorded script replays against the same secrets. Reads through `vars_os` so
+/// an unrelated non-Unicode entry cannot abort startup; undecodable values are skipped.
 pub(crate) fn snapshot_secrets() -> HashMap<String, String> {
-    std::env::vars()
-        .filter_map(|(name, value)| valid_secret_name(&name).then_some((name, value)))
+    std::env::vars_os()
+        .filter_map(|(name, value)| {
+            let name = name.into_string().ok()?;
+            if !valid_secret_name(&name) {
+                return None;
+            }
+            match value.into_string() {
+                Ok(secret) => Some((name, secret)),
+                Err(_) => {
+                    eprintln!("ente-desktop --agent: ignoring undecodable ${name}");
+                    None
+                }
+            }
+        })
         .collect()
 }
 
@@ -180,8 +194,14 @@ pub(crate) fn validate_expect(expect: &serde_json::Value) -> Result<(), String> 
     let object = expect.as_object().ok_or("expect must be a JSON object".to_string())?;
     for (key, value) in object {
         match key.as_str() {
-            "state" if value.is_object() => {}
-            "state" => return Err("expect.state must be an object".into()),
+            "state" => {
+                let state = value.as_object().ok_or("expect.state must be an object".to_string())?;
+                if let Some(gallery) = state.get("gallery")
+                    && !gallery.is_object()
+                {
+                    return Err("expect.state.gallery must be an object".to_string());
+                }
+            }
             "tree_contains" | "a11y_contains" if value.is_string() => {}
             "tree_contains" | "a11y_contains" => {
                 return Err(format!("expect.{key} must be a string"));

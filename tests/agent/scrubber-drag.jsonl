@@ -2,8 +2,8 @@
 # Run: ENTE_TEST_PASSWORD=... ENTE_TEST_EMAIL=... ENTE_TEST_CODE=... \
 #   scripts/agent-drive --mock --mock-items 600 --clock virtual \
 #   tests/agent/scrubber-drag.jsonl
-# The drag starts on the scrubber thumb and travels up (toward older months); the pill
-# must follow and the app must be idle afterwards.
+# The drag starts on the scrubber thumb and travels down (toward older months). The
+# thumb's rendered position must move with the drag; the app is idle afterwards.
 
 {"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 60000}
 {"cmd": "wait", "for": "idle", "timeout_ms": 60000}
@@ -23,7 +23,8 @@
 {"cmd": "wait", "for": "idle", "timeout_ms": 60000}
 {"cmd": "tap", "key": "auth-primary"}
 {"cmd": "wait", "for": {"key": "scrubber-thumb"}, "timeout_ms": 60000, "expect": {"state": {"auth": "SignedIn", "gallery": {"screen": "Grid"}}}}
-{"cmd": "drag", "from": {"key": "scrubber-thumb"}, "dy": -200, "steps": 12}
+{"cmd": "drag", "from": {"key": "scrubber-thumb"}, "dy": 200, "steps": 12}
 {"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "tree", "expect": {"tree_contains": "1124.0,313.890625"}}
 {"cmd": "state", "expect": {"state": {"auth": "SignedIn", "gallery": {"screen": "Grid"}}}}
 {"cmd": "snap"}

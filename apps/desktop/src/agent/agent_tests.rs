@@ -345,12 +345,14 @@ fn same_script_twice_gives_the_same_transcript() {
 }
 
 /// Run the script lines on a fresh session and collect the transcript (sans `frame`).
+/// Every command must succeed: a failing reply fails the test before comparison, so
+/// equal transcripts always mean equal successful runs.
 fn run_script(script: &[serde_json::Value]) -> Vec<serde_json::Value> {
     let (mut driver, _dir) = session(None);
     script
         .iter()
         .map(|command| {
-            let mut reply = driver.execute(command);
+            let mut reply = run(&mut driver, command);
             reply.as_object_mut().unwrap().remove("frame");
             serde_json::json!({"in": crate::agent::scrub_command(command), "out": reply})
         })

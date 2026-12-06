@@ -38,32 +38,42 @@ fn run_inner(options: &Options) -> Result<i32, String> {
     let mut session = Driver::start(options, &run_dir)?;
     let transcript = protocol::open_transcript(&run_dir)?;
 
+    // The loop only reports the run outcome; the session is always finalized below,
+    // so a mid-run failure still writes final.json and shuts the engine down.
+    let outcome = run_loop(&mut session, &transcript);
+    if let Err(cleanup) = session.finish() {
+        eprintln!("ente-desktop --agent: final dump failed: {cleanup}");
+        return Err(cleanup);
+    }
+    outcome
+}
+
+/// Run commands until EOF, `quit`, or the first failure; returns the process exit code.
+fn run_loop(session: &mut Driver, transcript: &std::sync::Mutex<std::fs::File>) -> Result<i32, String> {
     let stdin = std::io::stdin();
     loop {
         let line = read_bounded_line(&stdin).map_err(|e| format!("read stdin: {e}"))?;
         let Some(line) = line else {
-            break;
+            return Ok(0);
         };
         if line.trim().is_empty() {
             continue;
         }
         let command: serde_json::Value =
             serde_json::from_str(&line).map_err(|e| format!("bad command (one JSON object per line): {e}"))?;
-        protocol::record_line(&transcript, "in", &command).map_err(|e| format!("transcript: {e}"))?;
+        protocol::record_line(transcript, "in", &command).map_err(|e| format!("transcript: {e}"))?;
         let reply = session.execute(&command);
         let quit = command.get("cmd").and_then(|c| c.as_str()) == Some("quit") && reply_ok(&reply);
-        protocol::record_line(&transcript, "out", &reply).map_err(|e| format!("transcript: {e}"))?;
+        protocol::record_line(transcript, "out", &reply).map_err(|e| format!("transcript: {e}"))?;
         // A closed stdout (the client went away) ends the run quietly, never with a
         // broken-pipe panic; the evidence stays in the run dir.
         if write_reply(&reply).is_err() {
-            break;
+            return Ok(0);
         }
         if quit {
-            break;
+            return Ok(0);
         }
     }
-    session.finish();
-    Ok(0)
 }
 
 /// One command line, capped so a malformed pipe cannot exhaust memory before JSON
