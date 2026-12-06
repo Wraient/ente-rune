@@ -28,5 +28,6 @@ pub fn dedupe_hash(reader: &mut impl Read) -> Result<DedupeHash> {
             Err(e) => return Err(e.into()),
         }
     }
-    Ok(DedupeHash(SecretString::new(b64::encode(&state.finalize()))))
+    let digest = Zeroizing::new(state.finalize());
+    Ok(DedupeHash(SecretString::new(b64::encode(&digest))))
 }

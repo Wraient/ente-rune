@@ -269,10 +269,16 @@ pub fn step(state: &mut UploadState, event: UploadEvent) -> Vec<UploadEffect> {
             S::Failed {
                 attempt: previous,
                 stage,
-                ..
+                reason,
             },
             E::Retry,
         ) => {
+            let stage = match reason {
+                Failure::SourceChanged | Failure::SourceMissing => Stage::Read,
+                Failure::Io | Failure::Authentication | Failure::Quota | Failure::Unsupported | Failure::Transient => {
+                    stage
+                }
+            };
             let Some(next) = previous.0.checked_add(1) else {
                 *state = S::Exhausted;
                 return vec![UploadEffect::Discard { attempt: previous }];

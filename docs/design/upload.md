@@ -18,7 +18,7 @@ reference's behavior, our required behavior, and what this first slice actually 
 | Source/read | `web/packages/gallery/services/upload/upload-service.ts:511-529,1071-1076`: identify media, skip zero-sized sources, 10 GiB ordinary/20 GiB internal account boundary | Stable, reopenable file/ZIP-entry handles; u64 lengths. No lower resource-induced size limit. Surface server/account policy errors distinctly. The primitive also defines a valid empty stream, even though selection skips zero-sized media. |
 | Dedupe | `upload-service.ts:533-566,1001-1026`; `web/packages/base/crypto/libsodium.ts:307-329,19-22` | Unkeyed BLAKE2b **512-bit**, ORIGINAL (padded standard) Base64. Same **title + media type + hash** identity; hash alone is not sufficient. Same-collection match finishes without PUT; a different-collection match links the existing encrypted file into the destination collection. |
 | Metadata | `upload-service.ts:841-938`; `web/packages/gallery/services/exif.ts:12-25,51-93,155-219` | Preserve EXIF/XMP capture time, timezone/subseconds, camera, oriented dimensions, GPS and video duration. Takeout JSON takes precedence for dates/location; merge embedded metadata and external sidecars as reference does. Integer microseconds and finite numeric dimensions/coordinates, never NaN. |
-| Thumbnail | `web/packages/gallery/services/upload/thumbnail.ts:21-97,154-168` | Image adapter uses bounded display-resolution decode/converter (viewer design), JPEG thumbnail with reference dimension/size/quality policy. Video adapter later uses `ente-video`; fallback static image carries `hasStaticThumbnail`. Thumbnail failure must not discard a decodable original. |
+| Thumbnail | `web/packages/gallery/services/upload/thumbnail.ts:21-97,154-168` | Image adapter uses bounded display-resolution decode/converter (viewer design), JPEG thumbnail at the reference 720 px dimension, 100 KiB soft size target and quality 0.7 down to 0.5 (`thumbnail.ts:14-15,77-97`). Video adapter later uses `ente-video`; fallback static image carries `hasStaticThumbnail`. Thumbnail failure must not discard a decodable original. |
 | Encrypt | `upload-service.ts:1141-1207,1236-1303`; `libsodium.ts:82-123,125-189` | New random file key per fresh encryption. File is 4 MiB secretstream messages; thumbnail and JSON metadata are separate one-message FINAL secretstreams under that key, each with a new header. Wrap file key with the collection key using the existing secretbox helper. Public magic metadata is encrypted too. |
 | URLs/PUT | `web/packages/gallery/services/upload/remote.ts:21-49,74-95,134-141`; `upload-service.ts:1338-1377,1443-1625` | Separate file and thumbnail objects. Single PUT below five crypto chunks; multipart from five chunks, five chunks per part (20 MiB plaintext + 85 B). Part URLs, ETags, length and Content-MD5 match API contracts. Stream each replayable ciphertext range instead of collecting the whole file or part. |
 | Finalize | `upload-service.ts:604-614,1627-1676` | Complete multipart first, then create remote file with object descriptors, encrypted key/nonce and encrypted metadata. Only confirmed creation/linking emits Finished and releases the durable job. |
@@ -106,7 +106,7 @@ pub enum UploadEffect {
 | Running(LinkExisting) + matching Succeeded | Complete(AddedToCollection) | Discard local bundle + Finished |
 | Running(Finalize) + matching Created | Complete(Uploaded) | Discard + Finished; generic Succeeded cannot finish |
 | Running + matching Failed | Failed | Worker is already settled; retain only replay-safe artifacts |
-| Failed + Retry | Running(same stage), fresh attempt | Restart settles old artifacts first; no automatic retry loop |
+| Failed + Retry | Running(same stage, or Read for a changed/missing source), fresh attempt | Restart settles old artifacts first; no automatic retry loop |
 | Running + Cancel | Cancelling | Abort current stage; do not delete an active worker's input |
 | Queued / Failed + Cancel | Cancelled | No worker exists; discard failed bundle |
 | Cancelling + matching Stopped | Cancelled | Discard after cancellation/reconciliation is confirmed |
@@ -125,8 +125,8 @@ dropped by the runner before its payload-free event is ignored.
 
 Restart is deliberately a separate effect: an Encrypt restart discards any partial ciphertext and
 uses a fresh key/header, never resumes an old push stream. A Put restart can replay retained exact
-ciphertext ranges; Finalize restart reconciles uncertainty first. A changed source invalidates all
-artifacts and must be re-enqueued as a fresh job after the old job settles, rather than retrying
+ciphertext ranges; Finalize restart reconciles uncertainty first. A changed or missing source invalidates all
+artifacts; Retry starts Read with a fresh attempt after the old job settles, rather than resuming
 with a stale digest. Explicit Retry has no background timer. A later transport retry submachine
 must ship executable enums, exhaustive transitions and its own tests in the runner slice.
 
