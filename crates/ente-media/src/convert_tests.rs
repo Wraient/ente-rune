@@ -142,9 +142,9 @@ fn timeout_kills_and_reaps_the_converter() {
 
     let base = tempdir().expect("tempdir");
     let fifo = base.path().join("pid.fifo");
-    let body = format!("#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n", fifo.display());
+    let body = "#!/bin/sh\necho $$ > \"$(dirname \"$0\")/pid.fifo\"\nexec sleep 30\n";
     let signal = Arc::new(AtomicBool::new(false));
-    let converter = fake_converter(base.path(), &body).with_timeout_signal(signal.clone());
+    let converter = fake_converter(base.path(), body).with_timeout_signal(signal.clone());
     let _guard = lock_exec();
     let fifo_status = std::process::Command::new("mkfifo")
         .arg(&fifo)
@@ -239,7 +239,7 @@ fn cancel_kills_the_helpers_process_group() {
     let base = tempdir().expect("tempdir");
     let fifo = base.path().join("pid.fifo");
     let body = "#!/bin/sh\nsleep 30 &\necho $! > \"$(dirname \"$0\")/pid.fifo\"\nexec sleep 30\n";
-    let converter = fake_converter(base.path(), &body);
+    let converter = fake_converter(base.path(), body);
     let _guard = lock_exec();
     let fifo_status = std::process::Command::new("mkfifo")
         .arg(&fifo)
