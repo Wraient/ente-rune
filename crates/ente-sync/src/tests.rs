@@ -410,6 +410,26 @@ fn second_engine_on_the_same_data_or_cache_dir_is_refused_until_the_first_stops(
 }
 
 #[test]
+fn engine_start_survives_an_unusable_converter_scratch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config {
+        endpoint: "https://test.invalid".into(),
+        data_dir: dir.path().join("data"),
+        cache_dir: dir.path().join("cache"),
+        thumbnail_cache_bytes: 0,
+        plaintext_session_fallback: false,
+    };
+    session::private_dir(&config.cache_dir)?;
+    let root = ente_media::scratch::ScratchRoot::open(&config.cache_dir)?;
+    let leaf = root.path().to_path_buf();
+    drop(root);
+    std::fs::remove_dir(&leaf)?;
+    std::fs::write(&leaf, b"not a directory")?;
+    let engine = Engine::start(config, Arc::new(|| ()))?;
+    engine.shutdown()
+}
+
+#[test]
 fn engine_start_sweeps_stale_converter_scratch() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let config = Config {

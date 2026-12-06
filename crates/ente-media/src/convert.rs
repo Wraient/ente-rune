@@ -201,6 +201,9 @@ pub enum ConvertError {
     UnsafeOutput {
         path: PathBuf,
     },
+    EmptyOutput {
+        path: PathBuf,
+    },
 }
 
 impl std::fmt::Display for ConvertError {
@@ -216,6 +219,7 @@ impl std::fmt::Display for ConvertError {
             Self::UnsafeOutput { path } => {
                 write!(formatter, "converter output is not a regular file: {}", path.display())
             }
+            Self::EmptyOutput { path } => write!(formatter, "converter wrote no output: {}", path.display()),
         }
     }
 }
@@ -230,7 +234,8 @@ impl std::error::Error for ConvertError {
             | Self::Timeout { .. }
             | Self::Cancelled
             | Self::NonZeroExit { .. }
-            | Self::UnsafeOutput { .. } => None,
+            | Self::UnsafeOutput { .. }
+            | Self::EmptyOutput { .. } => None,
         }
     }
 }
@@ -288,14 +293,18 @@ impl ImageConverter {
     /// session; charge its `len()` against your memory budget before reading it. The caller
     /// owns cancellation: cancel on supersede, viewer close or engine shutdown (#31).
     ///
-    /// The scratch is plaintext 0600 inside a 0700 directory and is swept at startup. Do not
-    /// pass private media until the #62 encrypted/non-persistent backing lands.
+    /// On Unix the scratch is plaintext 0600 inside a 0700 directory; on Windows it inherits
+    /// the base directory's ACLs, so the base must be trusted and restrictive. It is swept at
+    /// startup. Do not pass private media until the #62 encrypted/non-persistent backing lands.
     pub fn convert_with(
         &self,
         cancel: &ConvertCancel,
         extension: &str,
         input: &[u8],
     ) -> Result<ConvertedJpeg, ConvertError> {
+        if cancel.is_cancelled() {
+            return Err(ConvertError::Cancelled);
+        }
         let format = ConversionFormat::from_extension(extension).ok_or_else(|| ConvertError::UnsupportedFormat {
             extension: extension.to_owned(),
         })?;
@@ -311,6 +320,9 @@ impl ImageConverter {
         let output_path = session.path().join(output_name);
         let mut command = self.converter.conversion_command(&input_path, &output_path);
         command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        if cancel.is_cancelled() {
+            return Err(ConvertError::Cancelled);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -336,7 +348,7 @@ impl ImageConverter {
     ) -> Result<ExitOutcome, ConvertError> {
         let mut state = ProcessState::NotStarted;
         let _ = step(&mut state, ProcessEvent::Spawn { attempt });
-        let deadline = self.timeout.map(|timeout| Instant::now() + timeout);
+        let started = Instant::now();
         loop {
             if cancel.is_cancelled() {
                 let effects = step(&mut state, ProcessEvent::Cancel { attempt });
@@ -344,8 +356,8 @@ impl ImageConverter {
                 reap(child, &mut state, effects, attempt, self.converter.program())?;
                 return Err(stop_error(cause, self.timeout));
             }
-            if let Some(deadline) = deadline
-                && Instant::now() >= deadline
+            if let Some(timeout) = self.timeout
+                && started.elapsed() >= timeout
             {
                 let effects = step(&mut state, ProcessEvent::Deadline { attempt });
                 let cause = stop_cause(&state);
@@ -394,6 +406,9 @@ fn finish_output(session: ScratchSession, path: PathBuf) -> Result<ConvertedJpeg
     })?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(ConvertError::UnsafeOutput { path });
+    }
+    if metadata.len() == 0 {
+        return Err(ConvertError::EmptyOutput { path });
     }
     #[cfg(unix)]
     {

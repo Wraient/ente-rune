@@ -90,7 +90,9 @@ fn open_does_not_sweep_a_live_session() {
     drop(root);
     let root = ScratchRoot::open(directory.path()).expect("open again");
     assert!(session_path.exists(), "open must not sweep a live session");
+    fail_next_removal();
     drop(session);
+    assert!(session_path.exists(), "the failed drop is left for the startup sweep");
     drop(root);
     let _ = ScratchRoot::prepare(directory.path()).expect("sweep");
     assert!(!session_path.exists());

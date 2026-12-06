@@ -148,31 +148,142 @@ fn timeout_kills_and_reaps_the_converter() {
 }
 
 #[cfg(target_os = "linux")]
+enum Ready {
+    Pid(std::io::Result<String>),
+    Finished(Result<ConvertedJpeg, ConvertError>),
+}
+
+#[cfg(target_os = "linux")]
+fn unblock_fifo(path: &Path) {
+    let _ = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK,
+        rustix::fs::Mode::empty(),
+    );
+}
+
+#[cfg(target_os = "linux")]
 #[test]
-fn timeout_kills_the_helpers_process_group() {
+fn cancel_kills_the_helpers_process_group() {
     use std::io::Read;
     use std::os::unix::net::UnixStream;
 
     let base = tempdir().expect("tempdir");
-    let converter =
-        fake_converter(base.path(), "#!/bin/sh\nsleep 30 &\nexec sleep 30\n").with_timeout(Duration::from_secs(2));
+    let fifo = base.path().join("pid.fifo");
+    let body = format!(
+        "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nexec sleep 30\n",
+        fifo.display()
+    );
+    let converter = fake_converter(base.path(), &body);
     let _guard = lock_exec();
-    // The helper and its background child inherit this write end; EOF means both exited.
+    let fifo_status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(fifo_status.success());
     let (mut alive, writer) = UnixStream::pair().expect("socket pair");
     alive
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("read timeout");
     rustix::io::fcntl_setfd(&writer, rustix::io::FdFlags::empty()).expect("clear close-on-exec");
-    let result = converter.convert("tiff", b"input");
+    let cancel = ConvertCancel::new();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let fifo_path = fifo.clone();
+    let reader_sender = sender.clone();
+    let mut reader = Some(
+        std::thread::Builder::new()
+            .name("fifo-reader".into())
+            .spawn(move || {
+                let _ = reader_sender.send(Ready::Pid(fs::read_to_string(fifo_path)));
+            })
+            .expect("spawn fifo reader"),
+    );
+    let worker_cancel = cancel.clone();
+    let worker_sender = sender;
+    let mut worker = Some(
+        std::thread::Builder::new()
+            .name("group-kill-worker".into())
+            .spawn(move || {
+                let result = converter.convert_with(&worker_cancel, "tiff", b"input");
+                let _ = worker_sender.send(Ready::Finished(result));
+            })
+            .expect("spawn conversion worker"),
+    );
+    let pid = match receiver.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ready::Pid(Ok(pid))) => pid,
+        Ok(Ready::Pid(Err(error))) => {
+            cancel.cancel();
+            unblock_fifo(&fifo);
+            if let Some(worker) = worker.take() {
+                let _ = worker.join();
+            }
+            if let Some(reader) = reader.take() {
+                let _ = reader.join();
+            }
+            panic!("cannot read grandchild pid: {error}");
+        }
+        Ok(Ready::Finished(result)) => {
+            cancel.cancel();
+            unblock_fifo(&fifo);
+            if let Some(worker) = worker.take() {
+                let _ = worker.join();
+            }
+            if let Some(reader) = reader.take() {
+                let _ = reader.join();
+            }
+            panic!("conversion finished before readiness: {result:?}");
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            cancel.cancel();
+            unblock_fifo(&fifo);
+            if let Some(worker) = worker.take() {
+                let _ = worker.join();
+            }
+            if let Some(reader) = reader.take() {
+                let _ = reader.join();
+            }
+            panic!("timed out waiting for the helper's readiness handshake");
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("readiness channel closed"),
+    };
+    assert!(!pid.trim().is_empty());
+    cancel.cancel();
     drop(writer);
-    let error = result.expect_err("timeout");
-    assert!(matches!(error, ConvertError::Timeout { .. }), "{error:?}");
+    let result = loop {
+        match receiver.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ready::Finished(result)) => break result,
+            Ok(Ready::Pid(_)) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("conversion did not stop after cancel"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("conversion channel closed"),
+        }
+    };
+    if let Some(worker) = worker.take() {
+        let _ = worker.join();
+    }
+    if let Some(reader) = reader.take() {
+        let _ = reader.join();
+    }
+    let error = result.expect_err("cancelled");
+    assert!(matches!(error, ConvertError::Cancelled), "{error:?}");
     let mut byte = [0u8; 1];
     match alive.read(&mut byte) {
         Ok(0) => {}
         Ok(_) => panic!("unexpected data on the liveness socket"),
         Err(error) => panic!("grandchild survived the group kill: {error}"),
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn pre_cancelled_conversion_does_not_stage_anything() {
+    let base = tempdir().expect("tempdir");
+    let converter = fake_converter(base.path(), "#!/bin/sh\nexit 0\n");
+    let cancel = ConvertCancel::new();
+    cancel.cancel();
+    let error = converter
+        .convert_with(&cancel, "bmp", b"input")
+        .expect_err("cancelled before staging");
+    assert!(matches!(error, ConvertError::Cancelled), "{error:?}");
 }
 
 #[cfg(unix)]
@@ -200,6 +311,16 @@ fn nonzero_exit_is_typed() {
         matches!(error, ConvertError::NonZeroExit { code: Some(7) }),
         "{error:?}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn empty_output_is_refused() {
+    let base = tempdir().expect("tempdir");
+    let converter = fake_converter(base.path(), "#!/bin/sh\nexit 0\n");
+    let _guard = lock_exec();
+    let error = converter.convert("psd", b"input").expect_err("empty output");
+    assert!(matches!(error, ConvertError::EmptyOutput { .. }), "{error:?}");
 }
 
 #[cfg(unix)]
