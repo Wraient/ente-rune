@@ -1,0 +1,128 @@
+# Video stream reader
+
+Slice 1 of video playback: a headless, seekable reader that decrypts any 4 MiB secretstream chunk
+on demand. It is the byte source a later FFmpeg custom-AVIO slice and a later progressive-download
+slice build on; neither is part of this change. Plaintext exists only in the reader's one-chunk
+cache and the caller's buffer.
+
+## Why the sequential decryptor is not enough
+
+`ente_core::crypto::stream::Decryptor` wraps `crypto_secretstream::PullStream`, which advances
+forward one message at a time and keeps the next nonce/counter private. Seeking is therefore
+impossible without decrypting every earlier chunk into memory or disk. Ente's own Electron client
+has the same restriction: it streams the decrypted bytes into a `Blob`, so playback needs the whole
+plaintext in memory (`web/packages/gallery/services/download-core.ts:366-436` chunk decryption,
+`:447-482` `new Response(body).blob()`). The Rust reader is chunk-random-access and never writes
+plaintext anywhere.
+
+## Wire format
+
+Sources: `crypto_secretstream-0.2.0/src/stream.rs` (the crate Ente uses through
+`crypto_secretstream = "=0.2.0"`, `vendor/ente/core/Cargo.toml`) and
+`vendor/ente/core/src/crypto/stream.rs`.
+
+- The 24-byte header is stored beside the body. Bytes 0..16 seed HChaCha20; bytes 16..24 are the
+  initial 8-byte nonce (`stream.rs:46-54`, `header.rs:29-32`).
+- Chunk `k` is `[encrypted tag][ciphertext][16-byte MAC]`, `plaintext_len + 17` bytes. Every chunk
+  but the last holds exactly 4 MiB of plaintext (`vendor/ente/core/src/crypto/stream.rs:18-20,
+  284-341`). The empty file is one 17-byte FINAL chunk and nothing else; an exact multiple of
+  4 MiB does not get an extra empty final chunk. A zero-length FINAL message after full chunks is
+  a valid secretstream shape (Ente's producers never emit it) and is accepted like the sequential
+  decryptor accepts it.
+- Chunk `k`'s ChaCha20 nonce is `(k + 1) as u32 LE || nonce_k`, with
+  `nonce_k = header[16..24] XOR MAC_0[..8] XOR ... XOR MAC_{k-1}[..8]`; only the **first 8** bytes
+  of each 16-byte MAC enter the nonce (`stream.rs:71-88`, `:145-150`).
+- The Poly1305 key is keystream 0..32, the tag byte is keystream byte 64, the payload starts at
+  keystream byte 128, and the MAC covers the 64-byte tag block plus the ciphertext with libsodium's
+  padding quirk (`stream.rs:56-69`, `:90-126`, `:230-303`). `compute_mac` is copied verbatim from
+  `:90-126` so the result is byte-identical to the vendored encryptor.
+
+Only MESSAGE (0) and FINAL (3) tags occur in Ente files. The web upload stream passes exactly one
+of them (`web/packages/gallery/services/upload/upload-service.ts:1258-1263`,
+`web/packages/base/crypto/libsodium.ts:174-191`) and the vendored Rust wrapper maps `is_final` to
+the same pair (`vendor/ente/core/src/crypto/stream.rs:51-53`). PUSH (1) and REKEY (2) are rejected
+with `UnsupportedTag`: a REKEY would also reseed the key and reset the counter, so the fixed
+`k + 1` counter cannot describe a rekeyed stream.
+
+## API
+
+```text
+ChunkSource::len(&self) -> u64                       fixed ciphertext body length
+ChunkSource::read_at(&mut self, offset, buf)         exact bytes, or SourceError
+RandomAccessDecryptor::new(&Key, header, source)     layout validation, no body I/O
+RandomAccessDecryptor: Read + Seek                   plaintext; EOF is validated
+```
+
+The source owns the ciphertext bytes. The next progressive-download slice backs it with a partial
+cache file and answers `SourceError::Unavailable` for ranges that have not arrived; the reader
+returns that as an `io::Error` with kind `WouldBlock`, and `stream_error(&io::Error)` recovers the
+typed cause so an AVIO read callback can report `AVERROR(EAGAIN)` and retry. `StreamError::
+is_retryable` is true only for `Unavailable`. A failed read never advances the position and never
+copies bytes, but nonce entries completed before the failure are retained; the nonce scan runs on
+the read after a seek, not inside `seek` itself. A terminal `SourceError::Io` whose kind is
+`Interrupted` is exposed as `Other` so a standard `Read` loop cannot retry it forever. The reader
+blocks on source I/O by design; the AVIO slice runs it on the FFmpeg decode thread, never the UI
+thread.
+
+The decrypted chunk cache is one chunk: at most `DECRYPTION_CHUNK_SIZE` = 4 MiB + 17 bytes
+allocated, at most 4 MiB plaintext. It is replaced only after the new chunk authenticates, so an
+error (including `Unavailable`) keeps the previous cache intact. Eviction and reader drop zeroize
+the plaintext. The HChaCha20-derived key and the per-chunk Poly1305 key live in `Zeroizing`, the
+`chacha20` and `poly1305` dependencies enable their `zeroize` features so internal cipher and MAC
+state is cleared on drop, and the input `Key` stays owned by the caller and is never stored.
+
+The MAC-derived nonce table grows lazily at 8 bytes per chunk. Seeking to chunk `k` reads, for each
+earlier chunk not yet seen, its 1-byte encrypted tag plus its 16-byte MAC and never its body; the
+tag read is what rejects an earlier FINAL or PUSH/REKEY. If an inspected prefix tag is not MESSAGE,
+the reader reads and authenticates that whole chunk before reporting the structural error, so a
+corrupt tag reports `Authentication` instead of masquerading as FINAL/PUSH/REKEY; that exception
+runs only on an invalid stream. Seeking backwards reuses the table. A source must keep every range
+it has served unchanged: a replacement MAC would invalidate the cached nonce of every later
+chunk, so a progressive source answers `Unavailable` until a range is stable and a replaced range
+needs a new reader.
+
+## Failure rules
+
+| Input | Result |
+|---|---|
+| Body shorter than 17 bytes, or a final chunk shorter than 17 bytes | `InvalidLayout` at construction |
+| A chunk's MAC does not match | `Authentication { index }`; no plaintext from that chunk |
+| Last chunk's tag is MESSAGE | `MissingFinal` |
+| Any earlier chunk's tag is FINAL | `EarlyFinal { index }` after that chunk authenticates |
+| PUSH or REKEY on any chunk | `UnsupportedTag { index, tag }`; an earlier prefix is authenticated first |
+| Any earlier chunk's tag byte is corrupt | `Authentication { index }` |
+| Source range not downloaded | `Source(Unavailable)`, retryable; output and position unchanged, completed nonce entries retained |
+| Tampered first-8 MAC byte of chunk `j` | chunk `j` and every later chunk fail (`Authentication`) |
+| Tampered ciphertext byte or MAC bytes 8..16 of chunk `j` | only chunk `j` fails (`Authentication`) |
+| Tampered tag byte of chunk `j` | chunk `j` fails; a later cold read also fails with `Authentication { index: j }` |
+
+A boundary truncation removes the FINAL chunk; the previously non-final full chunk becomes the
+last chunk and its MESSAGE tag is rejected. A mid-chunk truncation either fails the MAC or, below
+17 bytes of final chunk, the layout. A later chunk's nonce breaks only when the first 8 MAC bytes
+of an earlier chunk change; a corrupt earlier tag byte instead fails the prefix inspection that the
+later read performs.
+
+EOF is also an authentication point: a read at or past `plaintext_len` decrypts the last chunk if
+it is not cached, so a zero-length file (whose only chunk has no plaintext) and a seek straight to
+the end both require a valid FINAL chunk. Reads stop returning plaintext at the first failure.
+
+## No state machine
+
+The reader has no modes or phases: position and cache state are plain values, every operation is
+a pure function of them, and no asynchronous work exists. AGENTS.md's explicit-state-machine rule
+therefore does not apply; a `step` machine here would only encode `pos` and `cached` twice.
+
+## Tests
+
+`crates/ente-media/src/stream_reader_tests.rs` covers: round trips for 0, 1, chunk−1, chunk,
+chunk+1 and three chunks + partial bytes, each also compared with the sequential
+`decrypt_file_data`; reverse, cross-boundary and seeded-random seeks; the lazy-read byte budget;
+MAC, ciphertext and header tampering (both header halves); early FINAL, corrupt prefix tags,
+missing FINAL, boundary and mid-chunk truncation, empty final chunk; PUSH/REKEY rejection;
+unavailable range during a chunk body read and during nonce-table building, each retried
+successfully; terminal `Interrupted` mapping; and seek semantics. The PR body lists the mutation
+checks.
+
+Not covered here: wiring to FFmpeg's AVIO, the progressive-download source, real-service downloads,
+authenticity of an earlier chunk whose bytes are never read (its tag is inspected but its MAC is
+only checked when it is read), and media larger than the synthetic in-memory fixtures.

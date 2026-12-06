@@ -8,14 +8,22 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+chacha20.workspace = true
+ente-core.workspace = true
 image = { workspace = true, features = ["jpeg", "png", "webp"] }
 image-webp.workspace = true
 log.workspace = true
+poly1305.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
 
 [dev-dependencies]
+crypto_secretstream = "=0.2.0"
+rand_core_06 = { package = "rand_core", version = "0.6.0", features = ["getrandom"] }
 tempfile.workspace = true
 
 [lints]
