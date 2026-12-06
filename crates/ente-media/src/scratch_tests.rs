@@ -177,6 +177,31 @@ fn try_session_does_not_wait_for_a_busy_root() {
 }
 
 #[test]
+fn a_failed_session_lock_does_not_deadlock_on_drop() {
+    let directory = tempdir().expect("tempdir");
+    let root = ScratchRoot::prepare(directory.path()).expect("prepare");
+    let session_path = root.path().join("work");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("failed-session-lock".into())
+        .spawn(move || {
+            fail_next_session_lock();
+            let result = root.try_session("work");
+            let _ = sender.send(result.map(|_| ()));
+        })
+        .expect("spawn failed-lock worker");
+    let result = receiver
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("a failed session lock must not deadlock its destructor");
+    assert!(matches!(result, Err(ScratchError::Io { .. })), "{result:?}");
+    assert!(
+        !session_path.exists(),
+        "the partial session is removed while the root lock is still held"
+    );
+    worker.join().expect("join");
+}
+
+#[test]
 fn open_sweeps_a_stale_session_left_by_a_failed_drop() {
     let directory = tempdir().expect("tempdir");
     let root = ScratchRoot::open(directory.path()).expect("open");

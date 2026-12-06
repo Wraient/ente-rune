@@ -282,11 +282,17 @@ fn io_error(action: &'static str, path: &Path, source: io::Error) -> ScratchErro
 #[cfg(test)]
 thread_local! {
     static FAIL_NEXT_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_NEXT_SESSION_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
 pub(crate) fn fail_next_removal() {
     FAIL_NEXT_REMOVAL.with(|fault| fault.set(true));
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_session_lock() {
+    FAIL_NEXT_SESSION_LOCK.with(|fault| fault.set(true));
 }
 
 fn remove_session(path: &Path) -> Result<(), ScratchError> {
@@ -379,8 +385,20 @@ fn session_unix(root: &ScratchRoot, label: &str) -> Result<ScratchSession, Scrat
         lock: None,
         dir,
     };
-    session.lock = Some(lock_session(&session)?);
-    Ok(session)
+    match lock_session(&session) {
+        Ok(lock) => {
+            session.lock = Some(lock);
+            Ok(session)
+        }
+        Err(error) => {
+            // The caller still holds the root lock. Remove the partial session here so
+            // its destructor does not try to reacquire that same lock and deadlock.
+            if let Some(path) = session.path.take() {
+                let _ = remove_session(&path);
+            }
+            Err(error)
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -456,8 +474,20 @@ fn session_windows(root: &ScratchRoot, label: &str) -> Result<ScratchSession, Sc
         path: Some(path),
         lock: None,
     };
-    session.lock = Some(lock_session(&session)?);
-    Ok(session)
+    match lock_session(&session) {
+        Ok(lock) => {
+            session.lock = Some(lock);
+            Ok(session)
+        }
+        Err(error) => {
+            // The caller still holds the root lock; remove the partial session here so
+            // its destructor cannot reacquire the same lock and deadlock.
+            if let Some(path) = session.path.take() {
+                let _ = remove_session(&path);
+            }
+            Err(error)
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -515,6 +545,14 @@ fn try_lock_root(root: &Path) -> Result<Option<File>, ScratchError> {
 
 fn lock_session(session: &ScratchSession) -> Result<File, ScratchError> {
     let path = session.path().join("owner.lock");
+    #[cfg(test)]
+    if FAIL_NEXT_SESSION_LOCK.with(|fault| fault.replace(false)) {
+        return Err(io_error(
+            "lock scratch session",
+            &path,
+            io::Error::from(io::ErrorKind::PermissionDenied),
+        ));
+    }
     let file = session.create_file("owner.lock")?;
     match file.try_lock() {
         Ok(()) => Ok(file),
