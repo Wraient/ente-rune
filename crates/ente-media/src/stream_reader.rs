@@ -37,11 +37,15 @@
 //! chunk, because their nonces mix in those bytes; a changed ciphertext byte or MAC bytes 8..16
 //! fail only chunk `j` (later nonces do not depend on them). A changed tag byte fails chunk `j`,
 //! and a later cold read fails too because it authenticates that prefix before reporting a
-//! structural tag. Reads are lazy: for an ordinary MESSAGE prefix, reaching chunk `k` reads only
-//! the 1-byte tag and 16-byte MAC of each earlier chunk not yet seen, never its body. When an
-//! inspected prefix tag is not MESSAGE, that earlier chunk is read and authenticated before the
-//! structural error is reported, so a corrupt tag cannot masquerade as FINAL or PUSH/REKEY; this
-//! runs only on an invalid stream.
+//! structural tag. Earlier chunks are only inspected until one of them is authenticated, so their
+//! stored MACs are trusted for nonce derivation; when a chunk then fails authentication, the
+//! derived nonce entries are dropped and a retry rebuilds them, which heals a source that served a
+//! wrong MAC byte once (see [`ChunkSource`]). Reads are lazy: for an ordinary MESSAGE prefix,
+//! reaching chunk `k` reads only the 1-byte tag and 16-byte MAC of each earlier chunk not yet
+//! seen, never its body. When an inspected prefix tag is not MESSAGE, that earlier chunk is read
+//! and authenticated before the structural error is reported, so a corrupt tag cannot masquerade as
+//! FINAL or PUSH/REKEY; this runs only on an invalid stream, and an authenticated MESSAGE re-read
+//! after a non-MESSAGE tag byte reports [`StreamError::SourceChanged`].
 //!
 //! The reader keeps one decrypted chunk in memory and zeroizes it on eviction and drop. The key
 //! arrives as a reference to the zeroizing [`Key`] and is re-derived into a zeroizing HChaCha20
@@ -74,10 +78,14 @@ pub trait ChunkSource {
     /// Total ciphertext length in bytes, excluding the 24-byte header. It must stay constant for
     /// the reader's lifetime; a progressive source grows availability, not this length.
     ///
-    /// Successfully read ranges must also never change: the reader caches the nonce derived from
-    /// a chunk's MAC and would reject later chunks if that MAC were replaced. A progressive source
-    /// answers [`SourceError::Unavailable`] until a range's bytes are stable, and replacing bytes
-    /// that were already served requires a new reader.
+    /// A successful [`read_at`](Self::read_at) is a final snapshot: only report a range as readable
+    /// once its bytes are durably written, and answer [`SourceError::Unavailable`] until then.
+    /// Bytes that change after being served break the nonce chain derived from the stored MACs of
+    /// earlier chunks. The reader recovers on retry: when a chunk fails authentication it drops the
+    /// nonce entries derived from earlier MACs and rebuilds them from the header nonce, so a source
+    /// that served a wrong byte once and is honest afterwards heals on the next read. The reported
+    /// index names the chunk whose authentication failed, not necessarily the chunk whose stored
+    /// MAC changed.
     fn len(&self) -> u64;
 
     fn is_empty(&self) -> bool {
@@ -124,6 +132,12 @@ pub enum StreamError {
     /// A PUSH or REKEY tag, which Ente never emits (see the module documentation).
     #[error("chunk {index} carries unsupported tag {tag}; Ente emits MESSAGE and FINAL only")]
     UnsupportedTag { index: usize, tag: u8 },
+    /// The source served a different tag byte for chunk `index` on a second read: the metadata
+    /// pass saw something other than MESSAGE but the authenticated re-read found MESSAGE. A
+    /// [`ChunkSource`] must keep every range it has served stable, so this is a contract violation
+    /// rather than stream corruption.
+    #[error("the source changed the bytes of chunk {index} between reads")]
+    SourceChanged { index: usize },
     /// The source could not provide a range.
     #[error(transparent)]
     Source(#[from] SourceError),
@@ -148,7 +162,8 @@ impl StreamError {
             | Self::Authentication { .. }
             | Self::EarlyFinal { .. }
             | Self::MissingFinal
-            | Self::UnsupportedTag { .. } => io::ErrorKind::InvalidData,
+            | Self::UnsupportedTag { .. }
+            | Self::SourceChanged { .. } => io::ErrorKind::InvalidData,
         }
     }
 
@@ -285,7 +300,9 @@ impl<S: ChunkSource> RandomAccessDecryptor<S> {
                 // FINAL/PUSH/REKEY is reported as such and a corrupt tag byte as Authentication.
                 // This path runs only for an unexpected prefix; ordinary prefixes stay metadata-only.
                 self.load_chunk(previous)?;
-                return Err(StreamError::Authentication { index: previous });
+                // The chunk authenticated as MESSAGE, so the source served a different tag byte
+                // for it on this earlier read; that violates the source contract.
+                return Err(StreamError::SourceChanged { index: previous });
             }
 
             let mut mac = [0u8; MAC_BYTES];
@@ -307,13 +324,29 @@ impl<S: ChunkSource> RandomAccessDecryptor<S> {
         let mut buffer = vec![0u8; (end - start) as usize];
         debug_assert!(buffer.len() <= MAX_CACHED_BYTES);
         self.source.read_at(start, &mut buffer)?;
-        decrypt_chunk(
+        match decrypt_chunk(
             &self.chunk_key,
             &self.nonces[index],
             index,
             self.chunk_count - 1,
             &mut buffer,
-        )?;
+        ) {
+            Ok(()) => {}
+            Err(StreamError::Authentication { index: failed }) => {
+                if failed > 0 {
+                    // Chunk `failed`'s nonce mixes in the stored MAC bytes `[0..8]` of every
+                    // earlier chunk, and the metadata pass above does not authenticate those
+                    // chunks. A source that once served a wrong MAC byte (a torn write, or a range
+                    // reported before its bytes were durable) would otherwise fail every later
+                    // chunk forever. Drop the derived entries so a retry rebuilds the chain from
+                    // the header nonce; the error names the chunk that failed to authenticate,
+                    // which is not necessarily the chunk whose stored MAC changed.
+                    self.nonces.truncate(1);
+                }
+                return Err(StreamError::Authentication { index: failed });
+            }
+            Err(other) => return Err(other),
+        }
         self.cached = Some(CachedChunk {
             index,
             plaintext: buffer,
@@ -484,7 +517,12 @@ fn compute_mac(
     tag_block: &[u8; TAG_BLOCK_BYTES],
     ciphertext: &[u8],
 ) -> universal_hash::Block<Poly1305> {
-    let mut mac = Poly1305::new(&poly1305::Key::from(*mac_key));
+    // Borrow the zeroizing keystream buffer as a Poly1305 key instead of copying it onto the
+    // stack; `Array` is `repr(transparent)` over `[u8; 32]` and the length is checked here.
+    let Ok(mac_key) = <&poly1305::Key>::try_from(&mac_key[..]) else {
+        unreachable!("the Poly1305 key is always 32 bytes");
+    };
+    let mut mac = Poly1305::new(mac_key);
     let mac_padding_error_size = ((0x10i64 - 64 + ciphertext.len() as i64) & 0xf) as usize;
 
     let mut size_block = [0u8; MAC_BYTES];

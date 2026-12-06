@@ -64,6 +64,11 @@ the read after a seek, not inside `seek` itself. A terminal `SourceError::Io` wh
 blocks on source I/O by design; the AVIO slice runs it on the FFmpeg decode thread, never the UI
 thread.
 
+Seeking to the end (an MP4 with its `moov` atom at the end does this before any frame) still
+authenticates every earlier chunk, so slice 2's downloader must fetch each earlier chunk's
+authentication metadata — its leading 1-byte tag and trailing 16-byte MAC, 17 bytes per chunk — before
+the last chunk's body.
+
 The decrypted chunk cache is one chunk: at most `DECRYPTION_CHUNK_SIZE` = 4 MiB + 17 bytes
 allocated, at most 4 MiB plaintext. It is replaced only after the new chunk authenticates, so an
 error (including `Unavailable`) keeps the previous cache intact. Eviction and reader drop zeroize
@@ -76,10 +81,16 @@ earlier chunk not yet seen, its 1-byte encrypted tag plus its 16-byte MAC and ne
 tag read is what rejects an earlier FINAL or PUSH/REKEY. If an inspected prefix tag is not MESSAGE,
 the reader reads and authenticates that whole chunk before reporting the structural error, so a
 corrupt tag reports `Authentication` instead of masquerading as FINAL/PUSH/REKEY; that exception
-runs only on an invalid stream. Seeking backwards reuses the table. A source must keep every range
-it has served unchanged: a replacement MAC would invalidate the cached nonce of every later
-chunk, so a progressive source answers `Unavailable` until a range is stable and a replaced range
-needs a new reader.
+runs only on an invalid stream. If the authenticated re-read says MESSAGE, the source served
+different bytes for the chunk between the two reads, and the reader reports `SourceChanged`.
+Earlier chunks are thus inspected but their stored MACs are trusted for nonce derivation; when a
+chunk fails authentication, the reader drops the nonce entries derived from those MACs and a retry
+rebuilds the chain from the header nonce. A source that served a wrong byte once and is honest
+afterwards therefore heals on the next read, and the reported index names the chunk whose
+authentication failed, not necessarily the chunk whose stored MAC changed. Seeking backwards reuses
+the table. A progressive source must still report a range only after its bytes are durably written,
+answer `Unavailable` until then, and keep served ranges stable: the retry recovery handles a one-off
+wrong read, not a source that keeps changing the same range.
 
 ## Failure rules
 
@@ -91,8 +102,10 @@ needs a new reader.
 | Any earlier chunk's tag is FINAL | `EarlyFinal { index }` after that chunk authenticates |
 | PUSH or REKEY on any chunk | `UnsupportedTag { index, tag }`; an earlier prefix is authenticated first |
 | Any earlier chunk's tag byte is corrupt | `Authentication { index }` |
+| Prefix tag byte differs from the authenticated re-read | `SourceChanged { index }`; the source violated its stability contract |
 | Source range not downloaded | `Source(Unavailable)`, retryable; output and position unchanged, completed nonce entries retained |
-| Tampered first-8 MAC byte of chunk `j` | chunk `j` and every later chunk fail (`Authentication`) |
+| Chunk authentication fails at index > 0 | nonce entries derived from earlier MACs are dropped and a retry rebuilds them; a source corrected to the honest MAC heals, a persisted tamper keeps failing |
+| Tampered first-8 MAC byte of chunk `j` | chunk `j` and every later chunk fail (`Authentication`) until the MAC is honest again, then a retry rebuilds |
 | Tampered ciphertext byte or MAC bytes 8..16 of chunk `j` | only chunk `j` fails (`Authentication`) |
 | Tampered tag byte of chunk `j` | chunk `j` fails; a later cold read also fails with `Authentication { index: j }` |
 
@@ -120,8 +133,9 @@ chunk+1 and three chunks + partial bytes, each also compared with the sequential
 MAC, ciphertext and header tampering (both header halves); early FINAL, corrupt prefix tags,
 missing FINAL, boundary and mid-chunk truncation, empty final chunk; PUSH/REKEY rejection;
 unavailable range during a chunk body read and during nonce-table building, each retried
-successfully; terminal `Interrupted` mapping; and seek semantics. The PR body lists the mutation
-checks.
+successfully, and a prefix MAC that lies once, which must heal on retry; a prefix tag that changes
+between reads, reported as `SourceChanged`; terminal `Interrupted` mapping; and seek semantics. The
+PR body lists the mutation checks.
 
 Not covered here: wiring to FFmpeg's AVIO, the progressive-download source, real-service downloads,
 authenticity of an earlier chunk whose bytes are never read (its tag is inspected but its MAC is

@@ -104,6 +104,50 @@ impl ChunkSource for FlakySource {
     }
 }
 
+/// Corrupts one byte of the first read matching `(offset, len)`, then serves honest bytes.
+struct LieOnceSource {
+    data: Vec<u8>,
+    lie: Option<(u64, usize)>,
+}
+
+impl ChunkSource for LieOnceSource {
+    fn len(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+        let start = offset as usize;
+        buf.copy_from_slice(&self.data[start..start + buf.len()]);
+        if self.lie == Some((offset, buf.len())) {
+            self.lie = None;
+            buf[0] ^= 0x80;
+        }
+        Ok(())
+    }
+}
+
+/// Corrupts the 1-byte tag read at offset 0 once; every whole-chunk read stays honest.
+struct LyingTagSource {
+    data: Vec<u8>,
+    lie: bool,
+}
+
+impl ChunkSource for LyingTagSource {
+    fn len(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+        let start = offset as usize;
+        buf.copy_from_slice(&self.data[start..start + buf.len()]);
+        if self.lie && offset == 0 && buf.len() == 1 {
+            self.lie = false;
+            buf[0] ^= 0x01;
+        }
+        Ok(())
+    }
+}
+
 #[test]
 fn round_trips_every_layout_size_and_matches_the_sequential_decryptor() {
     for &size in &[0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK + 517] {
@@ -452,6 +496,66 @@ fn an_unavailable_nonce_table_read_is_retryable() {
     // serves the correct chunk 2.
     assert_eq!(decryptor.read(&mut out).unwrap(), 10);
     assert_eq!(out, &plaintext[2 * CHUNK..]);
+}
+
+#[test]
+fn a_source_that_lies_once_about_a_prefix_mac_heals_the_nonce_chain_on_retry() {
+    let key = test_key(89);
+    let plaintext = pattern(2 * CHUNK + 10);
+    let (header, ciphertext) = encrypt(&plaintext, &key);
+    // Chunk 0's stored MAC seeds chunk 1's nonce. The first read of it is wrong, as a torn write
+    // or a range reported before its bytes were durable would be; the source is honest afterwards.
+    let source = LieOnceSource {
+        data: ciphertext,
+        lie: Some(((CT - MAC_BYTES) as u64, MAC_BYTES)),
+    };
+    let mut decryptor = RandomAccessDecryptor::new(&key, header, source).unwrap();
+
+    decryptor.seek(SeekFrom::Start(CHUNK as u64)).unwrap();
+    let mut out = [0xa5u8; 10];
+    let error = decryptor.read(&mut out).unwrap_err();
+    assert!(
+        matches!(stream_failure(&error), StreamError::Authentication { index: 1 }),
+        "the wrong prefix MAC poisons chunk 1's nonce"
+    );
+    assert_eq!(out, [0xa5u8; 10], "a failed read returns no bytes");
+
+    // The nonce entries derived from the wrong MAC were dropped, so this retry re-reads the
+    // now-honest MAC and heals instead of failing chunk 1 forever.
+    assert_eq!(decryptor.read(&mut out).unwrap(), 10);
+    assert_eq!(out, &plaintext[CHUNK..CHUNK + 10]);
+
+    // Chunk 2 reuses the rebuilt table and reads correctly too.
+    decryptor.seek(SeekFrom::Start(2 * CHUNK as u64)).unwrap();
+    assert_eq!(decryptor.read(&mut out).unwrap(), 10);
+    assert_eq!(out, &plaintext[2 * CHUNK..2 * CHUNK + 10]);
+}
+
+#[test]
+fn a_prefix_tag_that_changes_between_reads_reports_source_changed() {
+    let key = test_key(97);
+    let plaintext = pattern(CHUNK + 10);
+    let (header, ciphertext) = encrypt(&plaintext, &key);
+    let source = LyingTagSource {
+        data: ciphertext,
+        lie: true,
+    };
+    let mut decryptor = RandomAccessDecryptor::new(&key, header, source).unwrap();
+
+    decryptor.seek(SeekFrom::Start(CHUNK as u64)).unwrap();
+    let mut out = [0xa5u8; 10];
+    let error = decryptor.read(&mut out).unwrap_err();
+    assert!(
+        matches!(stream_failure(&error), StreamError::SourceChanged { index: 0 }),
+        "the authenticated re-read disagrees with the earlier tag byte"
+    );
+    assert!(!stream_failure(&error).is_retryable());
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(out, [0xa5u8; 10], "a failed read returns no bytes");
+
+    // A retry re-inspects the now-honest tag byte and serves chunk 1.
+    assert_eq!(decryptor.read(&mut out).unwrap(), 10);
+    assert_eq!(out, &plaintext[CHUNK..CHUNK + 10]);
 }
 
 #[test]
