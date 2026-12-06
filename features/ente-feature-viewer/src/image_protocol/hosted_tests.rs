@@ -11,6 +11,11 @@ fn abandoned(effects: Vec<HostEffect>) -> GpuTeardown {
         .expect("abandonment acknowledgement")
 }
 
+#[expect(clippy::disallowed_methods)] // reason: subprocess test startup reads its own recursion marker
+fn child_fixture(name: &str) -> bool {
+    std::env::var_os(name).is_some()
+}
+
 #[test]
 fn source_limited_visible_resize_reopens_prefetch_at_same_and_intermediate_sizes() {
     for next in [Extent { width: 64, height: 32 }, Extent { width: 48, height: 24 }] {
@@ -213,7 +218,7 @@ fn completed_upload_preserves_the_previous_preview_in_both_notice_orders() {
 #[test]
 fn simultaneous_cpu_and_texture_destructor_panics_are_isolated() {
     const CHILD: &str = "ENTE_UPLOAD_DOUBLE_PANIC_FIXTURE";
-    if std::env::var_os(CHILD).is_some() {
+    if child_fixture(CHILD) {
         let mut r = runner();
         let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
         r.decoded(ticket);
@@ -370,7 +375,7 @@ fn incompatible_region_upload_keeps_the_whole_fit_preview_until_a_valid_replacem
 
 fn owner_unwind_test(name: &str, mode: &str) {
     const CHILD: &str = "ENTE_OWNER_UNWIND_FIXTURE";
-    if std::env::var_os(CHILD).is_some() {
+    if child_fixture(CHILD) {
         struct Bomb;
         impl Drop for Bomb {
             fn drop(&mut self) {
