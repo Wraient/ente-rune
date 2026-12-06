@@ -190,9 +190,8 @@ impl<T> WorkResource<T> {
     /// Invoke only after upload/staging completion. No decoded CPU owner survives this transfer.
     pub fn uploaded<U>(self, texture: U, coverage: Request, quality: Quality) -> GpuResource<U> {
         let Self { mut value, mut permit } = self;
-        let value = match value.0.take() {
-            Some(value) => value,
-            None => unreachable!("CPU payload transfers exactly once"),
+        let Some(value) = value.0.take() else {
+            unreachable!("CPU payload transfers exactly once")
         };
         if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))) {
             // CPU unwinding has stopped: a second destructor panic gets its own boundary.

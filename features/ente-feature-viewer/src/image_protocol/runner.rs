@@ -494,7 +494,7 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                                 output.push(HostEffect::RetireTexture(id));
                             }
                             BrokerEffect::Abandoned(id) => {
-                                output.push(HostEffect::AbandonedTexture(self.port.teardown(id)))
+                                output.push(HostEffect::AbandonedTexture(self.port.teardown(id)));
                             }
                             BrokerEffect::Released(ticket) => {
                                 self.answer(&mut queue, ticket, ImageEvent::Released { ticket });
