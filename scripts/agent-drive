@@ -1,15 +1,9 @@
 #!/usr/bin/env python3
-"""Drive `ente-desktop --agent` over stdin/stdout JSON lines.
+"""Drive `ente-desktop --agent`: send a SCRIPT.jsonl, or read a REPL from stdin.
 
-Usage:
-  scripts/agent-drive [--binary PATH] [driver flags] SCRIPT.jsonl
-  scripts/agent-drive [--binary PATH] [driver flags]   # REPL on stdin
-
-SCRIPT.jsonl holds one JSON object per line (blank lines and `#` comments
-skipped). Any line may carry an `expect` object, checked by the driver; the
-first `ok: false` reply stops the run with exit 1 and prints the expected vs
-actual JSON. Secrets travel as `{"cmd": "type_env", "var": ...}` and never
-reach the transcript: the driver scrubs `type`/`key` text before recording it.
+Script lines are JSON objects (blank lines and `#` comments skipped) that may
+carry `expect`; the first `ok: false` reply stops the run with exit 1. Secrets
+travel as `{"cmd": "type_env", "var": ...}` and never reach the transcript.
 """
 import json
 import os

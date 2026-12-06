@@ -6,9 +6,8 @@
 //! Only tooling or debug builds contain this module (`lib.rs` gates it); release builds
 //! without `tooling` have no `--agent` flag.
 //!
-//! Protocol sketch follows Rune's own JSON-RPC-over-stdio direction (research/09 §A3):
-//! every reply carries `ok` and the driver's `frame` counter. See
-//! `docs/garden/agent-driver.md` for the command table.
+//! Protocol: one JSON object per line; every reply carries `ok` and `frame`.
+//! See `docs/garden/agent-driver.md` for the command table.
 
 #[cfg(test)]
 mod agent_tests;
@@ -66,12 +65,12 @@ fn run_inner(options: &Options) -> Result<i32, String> {
     Ok(0)
 }
 
-/// Whether the reply counts as success (the loop only quits on a successful `quit`).
+/// Whether the reply counts as success.
 fn reply_ok(reply: &serde_json::Value) -> bool {
     reply.get("ok").and_then(|ok| ok.as_bool()).unwrap_or(false)
 }
 
-/// Print one reply; an `Err` means stdout is gone (EPIPE) and the caller exits quietly.
+/// Print one reply; `Err` means stdout is gone and the caller exits quietly.
 fn write_reply(reply: &serde_json::Value) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut out = std::io::stdout().lock();
@@ -79,9 +78,8 @@ fn write_reply(reply: &serde_json::Value) -> std::io::Result<()> {
     out.flush()
 }
 
-/// Scrub operator secrets out of a command before it reaches the transcript: `type` carries
-/// literal text and `key` names can be password characters, while `type_env` only names the
-/// variable. Execution still sees the original value.
+/// Scrub secrets from a command before the transcript (`type`/`key` text only;
+/// `type_env` names the variable). Execution still sees the original value.
 pub(crate) fn scrub_command(command: &serde_json::Value) -> serde_json::Value {
     let mut redacted = command.clone();
     if let Some(object) = redacted.as_object_mut() {
@@ -99,7 +97,7 @@ pub(crate) fn scrub_command(command: &serde_json::Value) -> serde_json::Value {
     redacted
 }
 
-/// Flush a line to the locked transcript sink; a failed write is terminal for the run.
+/// Flush a line to the locked transcript sink.
 pub(crate) fn write_line(sink: &std::sync::Mutex<std::fs::File>, line: &str) {
     use std::io::Write as _;
     if let Ok(mut file) = sink.lock() {

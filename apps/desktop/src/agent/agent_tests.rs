@@ -64,6 +64,13 @@ fn assert_redacted(reply: &serde_json::Value) {
     }
 }
 
+/// Wait for a screen key, then for the app to go quiet, so taps land on the settled
+/// layout: async arrivals (font loads) can shift coordinates after the first present.
+fn wait_screen(driver: &mut Driver, key: &str) {
+    run(driver, serde_json::json!({"cmd": "wait", "for": {"key": key}, "timeout_ms": 60_000}));
+    run(driver, serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}));
+}
+
 #[test]
 fn protocol_round_trip_over_mock() {
     let (mut driver, _dir) = session(None);
@@ -88,7 +95,7 @@ fn protocol_round_trip_over_mock() {
 #[test]
 fn tap_by_key_text_and_label() {
     let (mut driver, _dir) = session(None);
-    run(&mut driver, serde_json::json!({"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 60_000}));
+    wait_screen(&mut driver, "auth-email-screen");
     // By key: focusing the email field presents its focus key.
     let reply = run(&mut driver, serde_json::json!({"cmd": "tap", "key": "auth-email"}));
     assert_eq!(reply["matched"], "key:auth-email");
@@ -154,17 +161,17 @@ fn snap_writes_a_non_empty_png() {
 #[test]
 fn login_logout_journey_with_redaction() {
     let (mut driver, _dir) = session(None);
-    run(&mut driver, serde_json::json!({"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 60_000}));
+    wait_screen(&mut driver, "auth-email-screen");
     run(&mut driver, serde_json::json!({"cmd": "tap", "key": "auth-email"}));
     let reply = run(&mut driver, serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_EMAIL"}));
     assert_redacted(&reply);
     run(&mut driver, serde_json::json!({"cmd": "tap", "key": "auth-primary"}));
 
-    run(&mut driver, serde_json::json!({"cmd": "wait", "for": {"key": "auth-code-screen"}, "timeout_ms": 60_000}));
+    wait_screen(&mut driver, "auth-code-screen");
     let reply = run(&mut driver, serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_CODE"}));
     assert_redacted(&reply);
     run(&mut driver, serde_json::json!({"cmd": "tap", "key": "auth-primary"}));
-    run(&mut driver, serde_json::json!({"cmd": "wait", "for": {"key": "auth-password-screen"}, "timeout_ms": 60_000}));
+    wait_screen(&mut driver, "auth-password-screen");
 
     let reply = run(&mut driver, serde_json::json!({"cmd": "tree"}));
     assert_redacted(&reply);
@@ -183,7 +190,7 @@ fn login_logout_journey_with_redaction() {
 
     // Signed out again through the rail's Logout row and the confirmation dialog.
     run(&mut driver, serde_json::json!({"cmd": "tap", "key": "account-sign-out"}));
-    run(&mut driver, serde_json::json!({"cmd": "wait", "for": {"key": "auth-signout-dialog"}, "timeout_ms": 60_000}));
+    wait_screen(&mut driver, "auth-signout-dialog");
     run(&mut driver, serde_json::json!({"cmd": "tap", "key": "auth-signout-confirm"}));
     run(
         &mut driver,
@@ -200,14 +207,14 @@ fn login_logout_journey_with_redaction() {
 #[test]
 fn mock_items_keep_the_grid_after_sign_in() {
     let (mut driver, _dir) = session(Some(600));
-    run(&mut driver, serde_json::json!({"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 60_000}));
+    wait_screen(&mut driver, "auth-email-screen");
     run(&mut driver, serde_json::json!({"cmd": "tap", "key": "auth-email"}));
     run(&mut driver, serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_EMAIL"}));
     run(&mut driver, serde_json::json!({"cmd": "tap", "key": "auth-primary"}));
-    run(&mut driver, serde_json::json!({"cmd": "wait", "for": {"key": "auth-code-screen"}, "timeout_ms": 60_000}));
+    wait_screen(&mut driver, "auth-code-screen");
     run(&mut driver, serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_CODE"}));
     run(&mut driver, serde_json::json!({"cmd": "tap", "key": "auth-primary"}));
-    run(&mut driver, serde_json::json!({"cmd": "wait", "for": {"key": "auth-password-screen"}, "timeout_ms": 60_000}));
+    wait_screen(&mut driver, "auth-password-screen");
     run(&mut driver, serde_json::json!({"cmd": "tap", "key": "auth-password"}));
     run(&mut driver, serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_PASSWORD"}));
     run(&mut driver, serde_json::json!({"cmd": "tap", "key": "auth-primary"}));
@@ -232,16 +239,20 @@ fn mock_items_keep_the_grid_after_sign_in() {
 fn same_script_twice_gives_the_same_transcript() {
     let script = vec![
         serde_json::json!({"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 60_000}),
+        // Settle async arrivals (font loads) before tapping: coordinates must be stable.
+        serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
         serde_json::json!({"cmd": "state"}),
         serde_json::json!({"cmd": "tap", "key": "auth-email"}),
         serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_EMAIL"}),
         serde_json::json!({"cmd": "tree"}),
         serde_json::json!({"cmd": "tap", "key": "auth-primary"}),
         serde_json::json!({"cmd": "wait", "for": {"key": "auth-code-screen"}, "timeout_ms": 60_000}),
+        serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
         serde_json::json!({"cmd": "state"}),
         serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_CODE"}),
         serde_json::json!({"cmd": "tap", "key": "auth-primary"}),
         serde_json::json!({"cmd": "wait", "for": {"key": "auth-password-screen"}, "timeout_ms": 60_000}),
+        serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
         serde_json::json!({"cmd": "state"}),
     ];
     let once = run_script(&script);

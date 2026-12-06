@@ -70,6 +70,23 @@ impl Options {
 
 const MAX_FIXTURE: usize = 10_000_000;
 
+type Args = std::iter::Peekable<std::vec::IntoIter<String>>;
+
+/// Parse a `--flag N` item count for `--fixture` and `--mock-items` alike.
+fn parse_count(args: &mut Args, flag: &str) -> Result<usize, String> {
+    let n = args.next().ok_or(format!("{flag} needs an item count"))?;
+    let count: usize = n.parse().map_err(|_| format!("{flag}: `{n}` is not a count"))?;
+    if count > MAX_FIXTURE {
+        return Err(format!("{flag}: `{n}` exceeds maximum ({MAX_FIXTURE})"));
+    }
+    Ok(count)
+}
+
+/// Parse a `--flag DIR` directory for `--profile-dir` and `--run-dir` alike.
+fn parse_dir(args: &mut Args, flag: &str) -> Result<PathBuf, String> {
+    args.next().map(PathBuf::from).ok_or(format!("{flag} needs a directory"))
+}
+
 /// Parse an agent `--size WxH` viewport; Rune's own `--size` flag is forwarded untouched.
 fn parse_agent_size(size: &str) -> Result<(f32, f32), String> {
     let (w, h) = size.split_once('x').ok_or(format!("--size: `{size}` is not WxH"))?;
@@ -91,12 +108,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--fixture" => {
-                let n = args.next().ok_or("--fixture needs an item count")?;
-                let count: usize = n.parse().map_err(|_| format!("--fixture: `{n}` is not a count"))?;
-                if count > MAX_FIXTURE {
-                    return Err(format!("--fixture: `{n}` exceeds maximum ({MAX_FIXTURE})"));
-                }
-                out.fixture = Some(count);
+                out.fixture = Some(parse_count(&mut args, "--fixture")?);
             }
             "--bench" => {
                 let path = match args.peek() {
@@ -109,12 +121,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
             "--agent" => out.agent = true,
             "--mock" => out.mock = true,
             "--mock-items" => {
-                let n = args.next().ok_or("--mock-items needs an item count")?;
-                let count: usize = n.parse().map_err(|_| format!("--mock-items: `{n}` is not a count"))?;
-                if count > MAX_FIXTURE {
-                    return Err(format!("--mock-items: `{n}` exceeds maximum ({MAX_FIXTURE})"));
-                }
-                out.mock_items = Some(count);
+                out.mock_items = Some(parse_count(&mut args, "--mock-items")?);
             }
             "--clock" => {
                 // PR1 runs the virtual clock only; PR2 adds the real-clock smoke mode.
@@ -124,12 +131,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
                 }
             }
             "--profile-dir" => {
-                let dir = args.next().ok_or("--profile-dir needs a directory")?;
-                out.profile_dir = Some(PathBuf::from(dir));
+                out.profile_dir = Some(parse_dir(&mut args, "--profile-dir")?);
             }
             "--run-dir" => {
-                let dir = args.next().ok_or("--run-dir needs a directory")?;
-                out.run_dir = Some(PathBuf::from(dir));
+                out.run_dir = Some(parse_dir(&mut args, "--run-dir")?);
             }
             "--size" if agent_mode => {
                 let size = args.next().ok_or("--size needs WxH")?;
