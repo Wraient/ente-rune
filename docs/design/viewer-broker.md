@@ -8,7 +8,7 @@ JPEG fixture uses the existing zune path; its upload/retirement acknowledgements
 The dependency graph is `broker + ownership -> runner publisher -> compositor adapter -> view
 and desktop wiring`. Land 3a (this boundary), 3b (the compositor's tile upload/draw/refusal and GPU
 fixtures), then 3c (view/desktop integration and named real fixture journeys), each from main
-and below 1,000 counted lines. #56 supplied the view, reconciliation and desktop viewer files and is now merged; 3a keeps the publisher boundary separate and does not edit them. Encryption/spool, streaming large codecs and directional prefetch
+and below 1,000 counted lines unless an explicit size exception applies. #56 supplied the view, reconciliation and desktop viewer files and is now merged; 3a keeps the publisher boundary separate and does not edit them. Encryption/spool, streaming large codecs and directional prefetch
 remain their separately numbered slices in [viewer.md](viewer.md).
 
 ## Broker contract
@@ -22,7 +22,13 @@ checks additions before allocation. This is not a new claim about zune's scratch
 the eventual decoder adapter must supply that audit; it cannot pass RGBA bytes as its estimate.
 
 For this Fit-only boundary, transition GPU is bounded by four times the largest still-live physical
-viewport RGBA8 envelope; CPU has that envelope plus the configured decoder workspace. Detail
+viewport RGBA8 envelope. Write `F(e) = width(e) × height(e) × 4` bytes: transition GPU
+is at most `4 × max(F(current), F(each live admitting viewport))`; new CPU admission is at most
+`4 × F(current) + workspace`. A retained 200×200 preview followed by a 100×100 viewport permits
+a 640,000-byte transition GPU ceiling, but only 160,000 bytes plus workspace for new CPU work.
+The four-slot bound and per-output `GPU <= F(admitting viewport)` imply the aggregate GPU bound
+for valid slots; the aggregate check is defensive, not independently reachable through valid
+admission. Mixed-viewport and fourth-slot journeys pin that invariant. Detail
 and HDR pools are not implemented here. Every slot retains its admitting viewport through
 retirement, so repeated shrink cannot lower the ceiling beneath live allocations or accumulate
 unbounded generations. Retire does not refund. Only actual worker exit or GPU completion does.

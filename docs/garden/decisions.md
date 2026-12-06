@@ -973,8 +973,8 @@ optimization may carry explicit provenance, tracked with the remaining #82 work.
 
 Source: approved slice-3 scoping; pinned Rune source/API audit in
 [viewer-broker.md](../design/viewer-broker.md). Land the executable broker/lease/runner boundary
-without editing open #56's view/reconciliation/desktop files, then independently land the
-compositor and wiring after their prerequisites. Each PR stays below 1,000 counted lines.
+without editing #56's now-merged view/reconciliation/desktop files, then independently land the
+compositor and wiring after their prerequisites. Each PR stays below 1,000 counted lines unless explicitly excepted below.
 Rune's ordinary Pixels path retains CPU RGBA and has no per-image acknowledgement/refusal;
 its documented Compositor/effect-slot/encoder-completion APIs allow an app-owned tiled texture
 renderer with GPU-only retention and retirement acknowledgements. Use that supported extension;
