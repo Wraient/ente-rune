@@ -18,7 +18,7 @@ use crate::layout::{GAP, GROUP_SPACER, Row};
 use crate::machine::{GalleryEvent, LayoutState};
 use crate::scrubber::Overlays;
 use crate::scrubber_view;
-use crate::{Gallery, Screen};
+use crate::{FileKind, Gallery, Item, Screen};
 
 /// The scroll viewport's key; its width drives the grid.
 pub const VIEWPORT: &str = "gallery-viewport";
@@ -447,7 +447,7 @@ fn build_row(g: &Gallery, p: &Palette, i: usize) -> El {
                     r = r.child(el().w(GROUP_SPACER).h(1.0));
                 }
                 for index in group.clone() {
-                    r = r.child(tile(g, p, g.model.items[index].id, grid.tile));
+                    r = r.child(tile(g, p, g.model.items[index], grid.tile));
                 }
             }
             r
@@ -455,10 +455,49 @@ fn build_row(g: &Gallery, p: &Palette, i: usize) -> El {
     }
 }
 
-fn tile(g: &Gallery, p: &Palette, id: i64, size: f32) -> El {
-    let t = el().size(size, size).radius(radius::TILE).fill(p.fill_faint);
-    match g.model.tiles.get(&id) {
-        Some(tile) => t.pixels(&tile.pixels),
-        None => t,
+fn tile(g: &Gallery, p: &Palette, item: Item, size: f32) -> El {
+    let mut t = el()
+        .key(format!("tile-{}", item.id))
+        .size(size, size)
+        .radius(radius::TILE)
+        .fill(p.fill_faint);
+    if let Some(tile) = g.model.tiles.get(&item.id) {
+        t = t.pixels(&tile.pixels);
     }
+    // The official grid overlays only videos and live photos (FileList.tsx:1246-1253), and the
+    // tile's accessible name carries the kind the decorative glyph cannot speak.
+    match item.kind {
+        FileKind::Video => t
+            .label("Video")
+            .child(file_type_badge(item.id, &icons::PLAY_CIRCLE_OUTLINE)),
+        FileKind::LivePhoto => t
+            .label("Live photo")
+            .child(file_type_badge(item.id, &icons::ALBUM_OUTLINED)),
+        FileKind::Image | FileKind::Unknown => t,
+    }
+}
+
+/// The official `FileTypeIndicatorOverlay` and its white glyph (FileList.tsx:1246-1253,
+/// 1427-1439): a full-tile 315deg scrim, from rgba(0,0,0,0.14) through rgba(0,0,0,0.05) at
+/// 30% to transparent at 50%, with the 20 pt icon 5 pt from the bottom-right. The glyph is
+/// hidden from accessibility; the tile's label names the kind.
+fn file_type_badge(id: i64, glyph: &'static Icon) -> El {
+    el().key(format!("badge-{id}"))
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .px(5.0)
+        .py(5.0)
+        .justify_end()
+        .items_end()
+        .clip_rounded(radius::TILE)
+        .linear_gradient(
+            // CSS 315deg runs bottom-right to top-left.
+            std::f32::consts::PI * 7.0 / 4.0,
+            [
+                (0.0, Color::BLACK.alpha(0.14)),
+                (0.3, Color::BLACK.alpha(0.05)),
+                (0.5, Color::TRANSPARENT),
+            ],
+        )
+        .a11y_hidden()
+        .child(icon(glyph, 20.0).color(Color::WHITE))
 }
