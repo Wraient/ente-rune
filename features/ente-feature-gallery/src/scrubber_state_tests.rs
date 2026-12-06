@@ -167,6 +167,12 @@ fn month_scan_skipped_when_hidden_and_reused_while_layout_unchanged() {
         scrubber: true,
         back_to_top: false,
     };
+    // Leave overlays' layout-read fallback with a real viewport: the show gate mounts the
+    // rail only for a list taller than 64 with positive overflow.
+    let mut at = ScrollPos::default();
+    at.max = [0.0, 9_000.0];
+    at.viewport = [1063.0, 587.0];
+    gallery.scroll.follow(at);
     let _ = crate::scrubber_view::overlays::<crate::Gallery>(&gallery, &p, shown_which);
     assert!(!gallery.scroll.months_for_test().is_empty(), "months built");
     let scans_after_first = gallery.scroll.scans_for_test();
@@ -223,7 +229,7 @@ fn year_gap_48_vs_24_with_realistic_spacing() {
 
 /// Inactive presses seek nothing; key seeks clear the hover.
 #[test]
-fn inactive_year_press_seeks_nothing_and_key_seek_clears_hover() {
+fn key_seek_clears_hover_and_inactive_strips_preview_nothing() {
     use rune::{Key, KeyEvent, Mods};
     // No overflow: the thumb hides, so even a hovered strip previews nothing.
     let live = ScrollLive::default();
@@ -258,48 +264,56 @@ fn inactive_year_press_seeks_nothing_and_key_seek_clears_hover() {
         "a key seek clears the runtime hover"
     );
     assert!(rt.state.scroll.scroll_at()[0] > 0.0, "the key seek scrolled");
-    // An inactive year press (no overflow) seeks nothing through the runtime.
-    let mut rt = {
-        let spec = AppSpec {
-            setup: Some(|g: &mut crate::Gallery, waker| g.start(&waker)),
-            poll: Some(|g: &mut crate::Gallery, now, tx| g.poll(now, tx)),
-            ..AppSpec::new(
-                "scrubber-inactive",
-                (1063.0, 623.0),
-                || crate::Gallery::fixture(5).with_manual_decoder(),
-                |g: &crate::Gallery, cx: &mut Cx<crate::Gallery>| {
-                    let p = Palette::for_dark(cx.system_dark());
-                    crate::view::view(
-                        g,
-                        &p,
-                        |g| g,
-                        |g| g,
-                        Overlays {
-                            scrubber: true,
-                            back_to_top: false,
-                        },
-                        Width::Wide,
-                    )
-                },
-            )
-        };
-        let mut rt = App::new(spec).headless_runtime((1063.0, 623.0), Env::new(true, 1.0));
-        settle(&mut rt);
-        rt
+}
+
+/// Electron mounts `DateScrubber` only when the timeline overflows (`showScrubber`,
+/// FileList.tsx:228-231). A tiny library must expose neither the rail nor its named slider,
+/// so Tab has no focus stop on a control that cannot move (#72).
+#[test]
+fn non_overflowing_library_mounts_no_scrubber_or_slider() {
+    let spec = AppSpec {
+        setup: Some(|g: &mut crate::Gallery, waker| g.start(&waker)),
+        poll: Some(|g: &mut crate::Gallery, now, tx| g.poll(now, tx)),
+        ..AppSpec::new(
+            "scrubber-inactive",
+            (1063.0, 623.0),
+            || crate::Gallery::fixture(5).with_manual_decoder(),
+            |g: &crate::Gallery, cx: &mut Cx<crate::Gallery>| {
+                let p = Palette::for_dark(cx.system_dark());
+                crate::view::view(
+                    g,
+                    &p,
+                    |g| g,
+                    |g| g,
+                    Overlays {
+                        scrubber: true,
+                        back_to_top: false,
+                    },
+                    Width::Wide,
+                )
+            },
+        )
     };
-    let before = rt.state.scroll.scroll_at()[0];
-    assert_eq!(before, 0.0, "tiny fixture does not overflow");
-    let (x, y) = rt.find("scrubber").expect("scrubber mounted");
-    rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
-    // No year ticks without overflow-driven months; pressing the strip seeks nothing.
+    let mut rt = App::new(spec).headless_runtime((1063.0, 623.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    assert!(rt.state.scroll.viewport_h() > 0.0, "the viewport is measured");
+    assert!(
+        rt.state.scroll.scroll_at()[1] <= 0.0,
+        "the tiny fixture has no scroll maximum: {:?}",
+        rt.state.scroll.scroll_at()
+    );
+    assert_eq!(rt.state.scroll.scroll_at()[0], 0.0, "tiny fixture does not overflow");
+    assert!(rt.find("scrubber").is_none(), "no rail without overflow");
     assert!(
         rt.elements()
             .into_iter()
-            .all(|e| e.key.as_deref().is_none_or(|k| !k.starts_with("scrubber-year-"))),
-        "inactive strip mounts no year buttons"
+            .all(|e| e.key.as_deref() != Some("scrubber-thumb")),
+        "no slider focus stop without overflow"
     );
-    assert_eq!(rt.state.scroll.scroll_at()[0], before);
+    assert!(
+        !rt.accessibility_json().to_string().contains("Browse photos by date"),
+        "no named slider in the accessibility tree"
+    );
 }
 
 /// Back to top follows Electron `FileList.tsx:931-934`: past 500 points it hides while the
@@ -643,7 +657,28 @@ fn short_viewport_end_drag_and_focused_pill_share_offset_space() {
     rt.pointer_up(sx, sy + 100.0);
     rt.frame(1.0 / 60.0);
 
-    // Focused End: the pill and thumb share the offset endpoint.
+    // Ticks survive a viewport that overflows while End still shows the title row:
+    // Electron keeps `timelineMarkers` whenever its maximum is positive, and the tick,
+    // thumb and pill share the offset space here (#72, #86).
+    let rail_top = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("scrubber"))
+        .map(|e| e.rect[1])
+        .expect("rail rect");
+    let (rx, _) = rt.find("scrubber").expect("scrubber mounted");
+    rt.pointer_move(rx, rail_top + INSET + 0.5 * track);
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    assert!(
+        rt.elements()
+            .into_iter()
+            .any(|e| e.key.as_deref().is_some_and(|k| k.starts_with("scrubber-year-"))),
+        "an overflowing one-row tail still draws year ticks"
+    );
+
+    // Focused End: the offset reaches the live maximum and the pill and thumb share the
+    // rail endpoint.
     rt.update(|_, tx| tx.focus("scrubber-thumb", true));
     rt.frame(1.0 / 60.0);
     rt.key(KeyEvent {
@@ -651,86 +686,109 @@ fn short_viewport_end_drag_and_focused_pill_share_offset_space() {
         mods: Mods::default(),
     });
     settle(&mut rt);
+    let [end_offset, max] = rt.state.scroll.scroll_at();
+    assert!(
+        (end_offset - max).abs() < 1.0,
+        "End reaches the live maximum: {end_offset} of {max}"
+    );
     let thumb = centre(&rt, "scrubber-thumb");
     let pill = centre(&rt, "scrubber-pill");
+    let endpoint = rail_top + INSET + track;
+    assert!(
+        (thumb - endpoint).abs() < 1.0,
+        "the thumb sits at the rail endpoint at End: {thumb} vs {endpoint}"
+    );
     assert!(
         (pill - thumb).abs() < 1.0,
         "focused pill stays beside the thumb at a zero-row endpoint: {pill} vs {thumb}"
     );
 }
 
-/// The oldest-month snap is the live scroll endpoint, not the whole final reachable row:
-/// 12 points before End the first visible row can already be the tail row, and must keep
-/// its own month. The endpoint change then marks the pill for a text rebuild.
+/// Row keys are derived from the laid-out rows; a height-only resize changes no row, so
+/// `sync_months` must reuse them instead of allocating a key per row (#72).
 #[test]
-fn oldest_month_snap_uses_the_live_endpoint_not_the_tail_row() {
+fn height_only_resize_reuses_row_keys() {
     use crate::layout::Grid;
     use crate::machine::{Layout, LayoutState};
     use jiff::civil::date;
 
-    let mut items = Vec::new();
-    let mut id = 26i64;
-    for _ in 0..15 {
-        items.push(crate::Item {
-            id,
-            creation_time: id,
-            day: date(2026, 11, 1),
-        });
-        id -= 1;
-    }
-    for _ in 0..10 {
-        items.push(crate::Item {
-            id,
-            creation_time: id,
-            day: date(2026, 10, 1),
-        });
-        id -= 1;
-    }
-    items.push(crate::Item {
-        id,
-        creation_time: id,
-        day: date(2026, 9, 1),
-    });
     let grid = Grid::for_width(1063.0);
+    let items: Vec<crate::Item> = (0..30)
+        .map(|i| {
+            let id = 30 - i as i64;
+            crate::Item {
+                id,
+                creation_time: id,
+                day: date(2026, 11, 1).checked_sub(jiff::Span::new().days(i as i64)).unwrap(),
+            }
+        })
+        .collect();
     let days: Vec<jiff::civil::Date> = items.iter().map(|i| i.day).collect();
     let rows = crate::layout::rows(&days, &grid);
-    let total: f32 = rows.iter().map(|r| r.height(&grid)).sum();
-    let viewport = 587.0;
-    let max = total - viewport;
-    let layout = LayoutState::Measured(Layout {
-        width: 1063.0,
-        scale: 1.0,
-        grid,
-        rows,
-        version: 1,
-        target_px: 200,
-    });
-    let at = |offset: f32| {
-        let mut at = ScrollPos::default();
-        at.offset = [0.0, offset];
-        at.max = [0.0, max];
-        at.viewport = [1063.0, viewport];
-        at
+    let layout = |version| {
+        LayoutState::Measured(Layout {
+            width: 1063.0,
+            scale: 1.0,
+            grid,
+            rows: rows.clone(),
+            version,
+            target_px: 200,
+        })
     };
     let live = ScrollLive::default();
-    live.follow(at(max - 12.0));
-    live.sync_months(&items, &layout, viewport);
-    live.set_visible(6..7);
-    live.focus_event(FocusEvent::Slider {
-        inside: true,
-        visible: true,
-    });
-    live.refresh();
+    live.sync_months(&items, &layout(1), 587.0);
+    assert_eq!(live.key_builds_for_test(), 1, "the first layout builds the keys");
+    live.sync_months(&items, &layout(1), 527.0);
     assert_eq!(
-        live.pill_label().as_deref(),
-        Some("October 2026"),
-        "12 points before End the tail row still names its own month"
+        live.key_builds_for_test(),
+        1,
+        "a height-only resize reuses the row keys"
     );
-    live.follow(at(max));
-    assert_eq!(
-        live.pill_label().as_deref(),
-        Some("September 2026"),
-        "the exact endpoint snaps to the oldest month"
+    live.sync_months(&items, &layout(2), 527.0);
+    assert_eq!(live.key_builds_for_test(), 2, "a new row set rebuilds the keys");
+}
+
+/// The exposed percent keeps the fractional offset, so two nearby month stops that would
+/// round to the same whole percent still publish distinct native values (#86).
+#[test]
+fn slider_value_keeps_a_fractional_offset_unrounded() {
+    let live = ScrollLive::default();
+    let mut at = ScrollPos::default();
+    at.offset = [0.0, 1_234.5];
+    at.max = [0.0, 9_000.0];
+    at.viewport = [1063.0, 587.0];
+    live.follow(at);
+    let value = live.aria_percent();
+    let expected = 100.0 - 1_234.5 / 9_000.0 * 100.0;
+    assert!((value - expected).abs() < 1e-5, "{value} vs {expected}");
+    assert_ne!(value, value.round(), "a fractional offset stays fractional: {value}");
+}
+
+/// A height-only window resize crosses the overflow threshold without a width change:
+/// the viewport layout read in `overlays` must re-run the view so the scrubber mounts
+/// when it starts overflowing and unmounts when it fits again.
+#[test]
+fn height_only_resize_mounts_and_unmounts_the_scrubber() {
+    let mut rt = probe_harness_sized("scrubber-height", (1063.0, 623.0), fixture_1);
+    let [_, max] = rt.state.scroll.scroll_at();
+    assert!(max <= 0.0, "the one-item fixture fits at 623: max {max}");
+    assert!(rt.find("scrubber").is_none(), "no rail without overflow");
+    rt.set_viewport((1063.0, 240.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    let [_, max] = rt.state.scroll.scroll_at();
+    assert!(max > 1.0, "the shorter viewport overflows: max {max}");
+    assert!(
+        rt.find("scrubber").is_some(),
+        "a height-only shrink mounts the scrubber"
     );
-    assert!(live.take_pill_dirty(), "the endpoint label change requests a view run");
+    rt.set_viewport((1063.0, 900.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    let [_, max] = rt.state.scroll.scroll_at();
+    assert!(max <= 0.0, "the taller viewport fits: max {max}");
+    assert!(
+        rt.find("scrubber").is_none(),
+        "a height-only grow unmounts the scrubber"
+    );
 }

@@ -34,7 +34,14 @@ pub fn view<S: 'static>(
     width: Width,
 ) -> El {
     match g.screen() {
-        Screen::Grid => grid(g, p, lens, lens_mut, overlays),
+        // One outer column for both states: a degraded-sync banner appearing mid-drag must
+        // insert a sibling above the grid, not replace the root and remount the list (which
+        // drops the held drag and resets the scroll offset; #67).
+        Screen::Grid => col()
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .child(grid(g, p, lens, lens_mut, overlays)),
         Screen::Degraded(why) => col()
             .grow(1.0)
             .min_h(0.0)
