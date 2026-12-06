@@ -20,6 +20,26 @@ fn work(source: SourceLease, request: Request, fallback: FallbackState, retained
         capacity: CapacityEpoch::Unseen,
     }
 }
+fn compatible(request: Request, coverage: Request) -> bool {
+    match (request, coverage) {
+        (Request::Fit(..), Request::Fit(..)) => true,
+        (Request::Region { rect: r, level: a, .. }, Request::Region { rect: q, level: b, .. }) => r == q && a == b,
+        (Request::Fit(..), Request::Region { .. }) | (Request::Region { .. }, Request::Fit(..)) => false,
+    }
+}
+fn sharper(old: Request, incoming: Request) -> bool {
+    old.covers(incoming) && !incoming.covers(old)
+}
+pub(super) fn settles(work: &Work, coverage: Request, complete: bool) -> bool {
+    complete
+        && compatible(work.request, coverage)
+        && work.plan.extent == work.request.extent()
+        && (matches!((work.request, coverage), (Request::Fit(..), Request::Fit(..))) || coverage.covers(work.request))
+        && match &work.retained {
+            RetainedView::Empty => true,
+            RetainedView::Mounted(old) => !sharper(old.1, coverage),
+        }
+}
 fn replan(mut work: Work) -> Work {
     work.plan.extent = work.request.extent();
     work
@@ -297,40 +317,51 @@ pub(crate) fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect
             let incoming = match result {
                 UploadState::Complete(view) | UploadState::Provisional(view) => view,
             };
-            // Coverage belongs to the uploaded bundle, not the requested decode plan.
-            // Do not publish a reduced result over a sharper retained preview.
-            let (retained, effects, complete) = match work.retained {
-                RetainedView::Mounted(old) if old.1.covers(incoming.1) && !incoming.1.covers(old.1) => (
-                    RetainedView::Mounted(old),
-                    vec![ImageEffect::Release(Lease::Texture(incoming))],
-                    false,
-                ),
-                old @ (RetainedView::Empty | RetainedView::Mounted(..)) => {
-                    let mut effects = match old {
-                        RetainedView::Empty => vec![],
-                        RetainedView::Mounted(old) => vec![ImageEffect::Release(Lease::Texture(old))],
-                    };
-                    effects.push(ImageEffect::Rebuild);
-                    (RetainedView::Mounted(incoming), effects, complete)
-                }
-            };
-            let next = match retained {
-                RetainedView::Mounted(view)
-                    if complete && work.plan.extent == work.request.extent() && view.1.covers(work.request) =>
-                {
-                    S::Visible {
+            if !compatible(work.request, incoming.1) {
+                (
+                    S::Recoverable {
+                        work,
+                        cause: RecoveryCause::Renderer,
+                    },
+                    vec![
+                        ImageEffect::Release(Lease::Texture(incoming)),
+                        ImageEffect::Rebuild,
+                        ImageEffect::ShowRecovery(RecoveryCause::Renderer),
+                    ],
+                )
+            } else {
+                let complete = settles(&work, incoming.1, complete);
+                // Coverage belongs to the uploaded bundle, not the requested decode plan.
+                // Do not publish a reduced result over a sharper retained preview.
+                let (retained, effects, complete) = match work.retained {
+                    RetainedView::Mounted(old) if sharper(old.1, incoming.1) => (
+                        RetainedView::Mounted(old),
+                        vec![ImageEffect::Release(Lease::Texture(incoming))],
+                        false,
+                    ),
+                    old @ (RetainedView::Empty | RetainedView::Mounted(..)) => {
+                        let mut effects = match old {
+                            RetainedView::Empty => vec![],
+                            RetainedView::Mounted(old) => vec![ImageEffect::Release(Lease::Texture(old))],
+                        };
+                        effects.push(ImageEffect::Rebuild);
+                        (RetainedView::Mounted(incoming), effects, complete)
+                    }
+                };
+                let next = match retained {
+                    RetainedView::Mounted(view) if complete => S::Visible {
                         source: work.source,
                         request: work.request,
                         fallback: work.fallback,
                         view,
-                    }
-                }
-                retained @ (RetainedView::Empty | RetainedView::Mounted(..)) => S::Recoverable {
-                    work: Work { retained, ..work },
-                    cause: RecoveryCause::RefinementPending,
-                },
-            };
-            (next, effects)
+                    },
+                    retained @ (RetainedView::Empty | RetainedView::Mounted(..)) => S::Recoverable {
+                        work: Work { retained, ..work },
+                        cause: RecoveryCause::RefinementPending,
+                    },
+                };
+                (next, effects)
+            }
         }
         (
             s @ (S::Dormant { .. }

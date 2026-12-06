@@ -544,6 +544,12 @@ policy, this does not pretend encoded/codec scratch is free. Disk quotas bound s
 current ciphertext plus the encrypted encoded-source spool may need substantial disk and a storage-recovery UI. Disk availability and
 slower replay are honest operational limits, not settled parity exceptions.
 
+## Slice 3 ownership boundary
+
+The broker/lease/publisher capability is specified in
+[viewer-broker.md](viewer-broker.md), including the pinned Rune API audit and the remaining
+compositor/view integration order. It does not remove the legacy decoder caps or wire the UI.
+
 ## Explicit machine: reservation, decode and presentation
 
 Keep the outer fetch/session, controls/fullscreen, overlay, retry clock and zoom geometry
@@ -554,8 +560,9 @@ machines. The executable first-PR artifacts now live in
 
 This is an **unwired protocol skeleton**, not the active viewer or a decoder implementation.
 `ImageState`/`ImageEvent`/`ImageEffect` and broker/parent types compile. The reviewed reservation,
-supersession/retirement and backend-fallback transitions have real tests. Broker allocation,
-parent routing and automatic provisional refinement remain named ignored acceptance tests; their
+supersession/retirement and backend-fallback transitions have real tests. Broker accounting, move-only ownership and renderer-neutral publication are implemented in
+[slice 3a](viewer-broker.md). Actual GPU allocation, desktop routing and automatic tiled
+refinement remain named ignored acceptance tests; their
 unimplemented event pairs are explicit no-ops/owned-payload cleanup. Do not connect this module
 to the live viewer until those slices implement their target behavior below.
 
@@ -574,7 +581,7 @@ an implemented decoder. Electron's `web/packages/gallery/services/convert-core.t
 native after vips/sips. Audit a safe libheif/native/WASM adapter in #62; vips bundling alone does
 not prove this third path redundant.
 `Unsupported` retains an existing mounted preview after all applicable backends are exhausted,
-with no futile Retry control. The broker's exhaustive allocation stub performs no allocation yet; the pure delivery boundary below is implemented.
+with no futile Retry control. The broker now accounts reservations, including retiring work; actual allocation stays in the host effects, outside the pure transition.
 
 `step` owns no shared budget mutation. `Reserve` goes to the single explicit worker/budget broker,
 which accounts for **all images and retired workers across engine generations** and answers
@@ -586,12 +593,12 @@ may allocate, dispose a lease or edit shared capacity from inside image step.
 On matching `Uploaded`, the runner has dropped CPU decoded storage and transfers its GPU
 `TextureLease` into the `Visible` state (or the affected tile). That view is the sole texture owner until
 replacement/eviction/close emits Release; the broker counts it until GPU retirement is acknowledged.
-If that upload is provisional or leaves requested regions uncovered, compute the next bounded
+If that upload is provisional or its plan is reduced below requested output, compute the next bounded
 source-region plan immediately, keep the newly mounted texture as retained, and enter Reserving
 with Reserve. If capacity is unavailable or the floor is reached, enter Recoverable with that
 retained view and a capacity cause. Do not enter Visible until the requested density/coverage is
-complete. The executable Complete path now mounts the new TextureLease, releases the old view
-then emits Rebuild. It also verifies that plan extent equals requested output extent. Provisional
+complete, up to the source’s available detail. Complete means the full available source was decoded for the plan; a texture-cap-limited output must be Provisional, not Complete. A full-plan Complete Fit settles at its actual Fit source coverage (a 32×16 original in a 64×32 Fit box is final), preventing self-refund epochs from re-decoding it forever. The executable Complete path now mounts the new TextureLease, releases the old view
+then emits Rebuild. It also verifies that plan extent equals requested output extent; a Region additionally requires the mounted view to cover the requested rect and level, as in the Visible coverage rule below. Cross-kind coverage cannot certify completion. Provisional
 (or smaller-plan Complete) currently retains the new texture in Recoverable(RefinementPending),
 releases the replaced texture and emits Rebuild. If the retained bundle strictly covers a reduced incoming bundle, release only the incoming texture and keep the sharper preview mounted; equal-density or improved results may replace it. Different source regions are different coverage, not a density downgrade. A newer CapacityAvailable epoch now re-plans
 the full request on the selected backend, retaining the preview until replacement completes.
