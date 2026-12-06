@@ -10,6 +10,59 @@ use ente_core::b64;
 use std::io::{BufRead, Read, Write};
 use std::sync::{Arc, Mutex};
 
+/// A keyring that always fails like a headless machine, so the engine takes its durable
+/// plaintext test fallback. The real OS keyring is never touched.
+struct NoKeyring;
+struct BrokenCredential {
+    user: String,
+}
+pub(crate) static DELETED_KEYRING_USERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn no_keyring() -> keyring::Error {
+    keyring::Error::PlatformFailure("test: no OS keyring".into())
+}
+
+impl keyring::credential::CredentialBuilderApi for NoKeyring {
+    fn build(&self, _target: Option<&str>, _service: &str, user: &str) -> keyring::Result<Box<keyring::Credential>> {
+        Ok(Box::new(BrokenCredential { user: user.to_string() }))
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl keyring::credential::CredentialApi for BrokenCredential {
+    fn set_secret(&self, _password: &[u8]) -> keyring::Result<()> {
+        Err(no_keyring())
+    }
+
+    fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+        Err(no_keyring())
+    }
+
+    fn delete_credential(&self) -> keyring::Result<()> {
+        // This profile never saved a keyring credential, so a delete finds nothing. A
+        // delete failure would make every logout retry fail at credential cleanup.
+        DELETED_KEYRING_USERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(self.user.clone());
+        Err(keyring::Error::NoEntry)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+pub(crate) fn once_mock_keyring() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        keyring::set_default_credential_builder(Box::new(NoKeyring));
+    });
+}
+
 /// The fixture is for a handful of login requests; a regression that loops requests must
 /// fail loudly instead of retaining an unbounded history.
 const MAX_REQUESTS: usize = 256;
@@ -21,8 +74,27 @@ pub struct MockAccounts {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// What the loopback sync routes serve. The default 404s every sync route, which is what
+/// the auth wiring tests assert (a signed-in gallery shows the sync failure). The empty
+/// library lets gallery-content scenarios run: collections, diffs and trash all answer
+/// successfully with no rows, so the engine's sync completes and stays quiet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MockSync {
+    Fail,
+    EmptyLibrary,
+}
+
 impl MockAccounts {
     pub fn start(password: &str) -> std::io::Result<Self> {
+        Self::start_with(password, MockSync::Fail)
+    }
+
+    /// Serve the accounts API plus an empty successful sync (for `--mock-items` runs).
+    pub fn start_with_empty_library(password: &str) -> std::io::Result<Self> {
+        Self::start_with(password, MockSync::EmptyLibrary)
+    }
+
+    pub fn start_with(password: &str, sync: MockSync) -> std::io::Result<Self> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -80,7 +152,7 @@ impl MockAccounts {
                 let _ = reader.read_exact(&mut payload);
                 let payload = String::from_utf8_lossy(&payload);
                 record_request(&seen, &request);
-                let (status, response) = route(&request, &payload, &body);
+                let (status, response) = route(&request, &payload, &body, sync);
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
@@ -154,7 +226,18 @@ fn record_overflow(seen: &Mutex<Vec<String>>, what: &str) {
     }
 }
 
-fn route(request: &str, payload: &str, verify_body: &str) -> (&'static str, String) {
+fn route(request: &str, payload: &str, verify_body: &str, sync: MockSync) -> (&'static str, String) {
+    if sync == MockSync::EmptyLibrary {
+        let mut parts = request.split_whitespace();
+        let path = parts.nth(1).unwrap_or_default().split('?').next().unwrap_or_default();
+        match path {
+            "/collections/v2" => return ("200 OK", r#"{"collections":[]}"#.into()),
+            "/collections/v2/diff" | "/trash/v2/diff" => {
+                return ("200 OK", r#"{"diff":[],"hasMore":false}"#.into());
+            }
+            _ => {}
+        }
+    }
     const EMAIL: &str = "fixture@example.com";
     const CODE: &str = "123456";
     let value: serde_json::Value = serde_json::from_str(payload).unwrap_or_default();

@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Drive `ente-desktop --agent` over stdin/stdout JSON lines.
+
+Usage:
+  scripts/agent-drive [--binary PATH] [driver flags] SCRIPT.jsonl
+  scripts/agent-drive [--binary PATH] [driver flags]   # REPL on stdin
+
+SCRIPT.jsonl holds one JSON object per line (blank lines and `#` comments
+skipped). Any line may carry an `expect` object, checked by the driver; the
+first `ok: false` reply stops the run with exit 1 and prints the expected vs
+actual JSON. Secrets travel as `{"cmd": "type_env", "var": ...}` and never
+reach the transcript: the driver scrubs `type`/`key` text before recording it.
+"""
+import json
+import os
+import subprocess
+import sys
+
+
+def launch(binary, driver_args):
+    return subprocess.Popen(
+        [binary, "--agent"] + driver_args,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=sys.stderr,
+        text=True,
+        bufsize=1,
+    )
+
+
+def send(proc, command):
+    proc.stdin.write(json.dumps(command) + "\n")
+    proc.stdin.flush()
+    line = proc.stdout.readline()
+    if not line:
+        raise RuntimeError("driver closed stdout; see its stderr above")
+    return json.loads(line)
+
+
+def run_script(proc, path):
+    with open(path, encoding="utf-8") as handle:
+        lines = handle.readlines()
+    for number, raw in enumerate(lines, 1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        try:
+            command = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            return f"{path}:{number}: bad JSON: {exc}"
+        reply = send(proc, command)
+        print(json.dumps(reply))
+        if not reply.get("ok"):
+            detail = {k: reply.get(k) for k in ("expected", "actual", "snap", "error")}
+            return f"{path}:{number}: FAILED {json.dumps(command)} -> {json.dumps(detail)}"
+    return None
+
+
+def main(argv):
+    binary = os.environ.get("ENTE_DESKTOP_BIN", "target/debug/ente-desktop")
+    driver_args, script = [], None
+    args = list(argv)
+    i = 0
+    while i < len(args):
+        if args[i] == "--binary":
+            i += 1
+            binary = args[i]
+        elif args[i].endswith(".jsonl"):
+            script = args[i]
+        else:
+            driver_args.append(args[i])
+        i += 1
+    if not os.path.isfile(binary):
+        print(f"agent-drive: no binary at {binary} (--binary PATH)", file=sys.stderr)
+        return 2
+    proc = launch(binary, driver_args)
+    try:
+        if script is None:  # REPL
+            print("agent REPL: one JSON object per line; Ctrl-D quits.", file=sys.stderr)
+            for raw in sys.stdin:
+                if not raw.strip():
+                    continue
+                try:
+                    print(json.dumps(send(proc, json.loads(raw))))
+                except (json.JSONDecodeError, BrokenPipeError, RuntimeError) as exc:
+                    print(f"driver: {exc}", file=sys.stderr)
+                    return 1
+            return 0
+        failure = run_script(proc, script)
+        if failure is not None:
+            print(f"agent-drive: {failure}", file=sys.stderr)
+            return 1
+        send(proc, {"cmd": "quit"})
+        return 0
+    finally:
+        try:
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        proc.wait()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

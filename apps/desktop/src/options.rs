@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Options {
     /// `--fixture N`: a synthetic library of N items instead of the signed-in account.
     pub fixture: Option<usize>,
@@ -11,11 +11,27 @@ pub struct Options {
     pub bench: Option<PathBuf>,
     /// `--report`: print time to first thumbnails, settle time and RSS to stderr.
     pub report: bool,
+    /// `--agent`: run the headless JSON-lines driver instead of opening a window.
+    pub agent: bool,
+    /// `--mock`: serve the accounts API from the in-process loopback mock (no network).
+    pub mock: bool,
+    /// `--mock-items N`: seed the mock gallery with N deterministic fixture items.
+    pub mock_items: Option<usize>,
+    /// `--profile-dir DIR`: engine data/cache/scratch under DIR instead of the profile.
+    pub profile_dir: Option<PathBuf>,
+    /// `--run-dir DIR`: evidence directory for the transcript, snaps and dumps.
+    pub run_dir: Option<PathBuf>,
+    /// `--size WxH`: viewport in points (agent mode only; default 1170x800).
+    pub agent_size: Option<(f32, f32)>,
+    /// `--scale S`: device pixels per point (agent mode only; default 1).
+    pub agent_scale: Option<f32>,
+    /// `--theme light|dark`: appearance (agent mode only; default dark).
+    pub agent_dark: Option<bool>,
     /// Arguments for Rune.
     pub rune: Vec<String>,
 }
 
-pub const USAGE: &str = "ente-desktop [--fixture N] [--bench [OUT.json]] [--report] [rune flags; --scene/--snap use --fixture or an empty synthetic gallery, never the account engine; --help lists them]";
+pub const USAGE: &str = "ente-desktop [--fixture N] [--bench [OUT.json]] [--report] [--agent [--mock [--mock-items N] | --profile-dir DIR] [--run-dir DIR] [--size WxH] [--scale S] [--theme light|dark]] [rune flags; --scene/--snap use --fixture or an empty synthetic gallery, never the account engine; --help lists them]";
 
 impl Options {
     /// Whether Rune's forwarded flags select a named scene or a headless run (`--snap`,
@@ -54,9 +70,24 @@ impl Options {
 
 const MAX_FIXTURE: usize = 10_000_000;
 
+/// Parse an agent `--size WxH` viewport; Rune's own `--size` flag is forwarded untouched.
+fn parse_agent_size(size: &str) -> Result<(f32, f32), String> {
+    let (w, h) = size.split_once('x').ok_or(format!("--size: `{size}` is not WxH"))?;
+    let w: f32 = w.parse().map_err(|_| format!("--size: `{size}` is not WxH"))?;
+    let h: f32 = h.parse().map_err(|_| format!("--size: `{size}` is not WxH"))?;
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return Err(format!("--size: `{size}` is not a positive WxH"));
+    }
+    Ok((w, h))
+}
+
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     let mut out = Options::default();
-    let mut args = args.into_iter().peekable();
+    let collected: Vec<String> = args.into_iter().collect();
+    // `--size`/`--scale`/`--theme` belong to Rune's tooling parser except in `--agent`
+    // mode, where the driver builds its own headless runtime and consumes them.
+    let agent_mode = collected.iter().any(|arg| arg == "--agent");
+    let mut args = collected.into_iter().peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--fixture" => {
@@ -75,6 +106,51 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
                 out.bench = Some(PathBuf::from(path));
             }
             "--report" => out.report = true,
+            "--agent" => out.agent = true,
+            "--mock" => out.mock = true,
+            "--mock-items" => {
+                let n = args.next().ok_or("--mock-items needs an item count")?;
+                let count: usize = n.parse().map_err(|_| format!("--mock-items: `{n}` is not a count"))?;
+                if count > MAX_FIXTURE {
+                    return Err(format!("--mock-items: `{n}` exceeds maximum ({MAX_FIXTURE})"));
+                }
+                out.mock_items = Some(count);
+            }
+            "--clock" => {
+                // PR1 runs the virtual clock only; PR2 adds the real-clock smoke mode.
+                let which = args.next().ok_or("--clock needs virtual or real")?;
+                if which != "virtual" {
+                    return Err(format!("--clock `{which}` lands in PR2; PR1 runs the virtual clock"));
+                }
+            }
+            "--profile-dir" => {
+                let dir = args.next().ok_or("--profile-dir needs a directory")?;
+                out.profile_dir = Some(PathBuf::from(dir));
+            }
+            "--run-dir" => {
+                let dir = args.next().ok_or("--run-dir needs a directory")?;
+                out.run_dir = Some(PathBuf::from(dir));
+            }
+            "--size" if agent_mode => {
+                let size = args.next().ok_or("--size needs WxH")?;
+                out.agent_size = Some(parse_agent_size(&size)?);
+            }
+            "--scale" if agent_mode => {
+                let scale = args.next().ok_or("--scale needs a factor")?;
+                let factor: f32 = scale.parse().map_err(|_| format!("--scale: `{scale}` is not a number"))?;
+                if !factor.is_finite() || factor <= 0.0 {
+                    return Err(format!("--scale: `{scale}` is not a positive number"));
+                }
+                out.agent_scale = Some(factor);
+            }
+            "--theme" if agent_mode => {
+                let theme = args.next().ok_or("--theme needs light or dark")?;
+                out.agent_dark = Some(match theme.as_str() {
+                    "dark" => true,
+                    "light" => false,
+                    _ => return Err(format!("--theme: `{theme}` is not light or dark")),
+                });
+            }
             _ => out.rune.push(arg),
         }
     }

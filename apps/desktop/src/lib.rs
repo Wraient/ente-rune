@@ -15,12 +15,14 @@ mod auth_link_tests;
 mod auth_scenes;
 #[cfg(test)]
 mod auth_screen_tests;
+#[cfg(any(debug_assertions, feature = "tooling"))]
+pub(crate) mod agent;
 mod bench;
 mod boot;
 #[cfg(test)]
 mod boot_tests;
 mod chrome;
-#[cfg(test)]
+#[cfg(any(test, debug_assertions, feature = "tooling"))]
 mod mock_accounts_tests;
 pub mod options;
 mod report;
@@ -407,6 +409,15 @@ pub fn run() {
             std::process::exit(2);
         }
     };
+    #[cfg(any(debug_assertions, feature = "tooling"))]
+    if options.agent {
+        std::process::exit(agent::run(&options));
+    }
+    #[cfg(not(any(debug_assertions, feature = "tooling")))]
+    if options.agent {
+        eprintln!("ente-desktop: --agent needs a tooling or debug build");
+        std::process::exit(2);
+    }
     if let Some(out) = &options.bench {
         std::process::exit(bench::run(&options, out));
     }

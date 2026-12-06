@@ -1,0 +1,25 @@
+# Login → gallery → logout over the loopback mock.
+# Run: ENTE_TEST_PASSWORD=... ENTE_TEST_EMAIL=... ENTE_TEST_CODE=... \
+#   scripts/agent-drive --mock --mock-items 600 --clock virtual \
+#   tests/agent/login-gallery-logout.jsonl
+# Secrets travel only as type_env names; the transcript never carries values.
+{"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 60000}
+{"cmd": "tap", "key": "auth-email"}
+{"cmd": "type_env", "var": "ENTE_TEST_EMAIL"}
+{"cmd": "tap", "key": "auth-primary"}
+{"cmd": "wait", "for": {"key": "auth-code-screen"}, "timeout_ms": 60000, "expect": {"state": {"auth": "EmailCode"}}}
+{"cmd": "type_env", "var": "ENTE_TEST_CODE"}
+{"cmd": "tap", "key": "auth-primary"}
+{"cmd": "wait", "for": {"key": "auth-password-screen"}, "timeout_ms": 60000}
+{"cmd": "tap", "key": "auth-password"}
+{"cmd": "type_env", "var": "ENTE_TEST_PASSWORD"}
+{"cmd": "tap", "key": "auth-primary"}
+{"cmd": "wait", "for": {"key": "root"}, "timeout_ms": 60000, "expect": {"state": {"auth": "SignedIn", "gallery": {"screen": "Grid"}}}}
+{"cmd": "wait", "for": {"key": "t600"}, "timeout_ms": 60000}
+{"cmd": "tap", "key": "t600"}
+{"cmd": "snap", "expect": {"state": {"auth": "SignedIn", "gallery": {"screen": "Grid"}}}}
+{"cmd": "tap", "key": "account-sign-out"}
+{"cmd": "wait", "for": {"key": "auth-signout-dialog"}, "timeout_ms": 60000}
+{"cmd": "tap", "key": "auth-signout-confirm"}
+{"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 60000}
+{"cmd": "state", "expect": {"auth": "Email", "root": "Auth"}}

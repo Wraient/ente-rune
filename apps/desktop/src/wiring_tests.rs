@@ -10,7 +10,8 @@ use ente_core::b64;
 use ente_feature_auth::{AuthErrorKind, AuthState, ResendPhase};
 use ente_sync::{Engine, Event as EngineEvent, Operation};
 use rune::{Env, Runtime};
-use std::sync::Mutex;
+
+use crate::mock_accounts_tests::{DELETED_KEYRING_USERS, once_mock_keyring};
 
 const EMAIL: &str = "fixture@example.com";
 const CODE: &str = "123456";
@@ -24,59 +25,6 @@ fn config(dir: &std::path::Path, endpoint: impl Into<String>) -> Config {
         thumbnail_cache_bytes: 1024 * 1024,
         plaintext_session_fallback: true,
     }
-}
-
-/// A keyring that always fails like a headless machine, so the engine takes its durable
-/// plaintext test fallback. The real OS keyring is never touched.
-struct NoKeyring;
-struct BrokenCredential {
-    user: String,
-}
-static DELETED_KEYRING_USERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-fn no_keyring() -> keyring::Error {
-    keyring::Error::PlatformFailure("test: no OS keyring".into())
-}
-
-impl keyring::credential::CredentialBuilderApi for NoKeyring {
-    fn build(&self, _target: Option<&str>, _service: &str, user: &str) -> keyring::Result<Box<keyring::Credential>> {
-        Ok(Box::new(BrokenCredential { user: user.to_string() }))
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
-impl keyring::credential::CredentialApi for BrokenCredential {
-    fn set_secret(&self, _password: &[u8]) -> keyring::Result<()> {
-        Err(no_keyring())
-    }
-
-    fn get_secret(&self) -> keyring::Result<Vec<u8>> {
-        Err(no_keyring())
-    }
-
-    fn delete_credential(&self) -> keyring::Result<()> {
-        // This profile never saved a keyring credential, so a delete finds nothing. A
-        // delete failure would make every logout retry fail at credential cleanup.
-        DELETED_KEYRING_USERS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(self.user.clone());
-        Err(keyring::Error::NoEntry)
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
-pub(crate) fn once_mock_keyring() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        keyring::set_default_credential_builder(Box::new(NoKeyring));
-    });
 }
 
 fn hex(text: &str) -> String {
