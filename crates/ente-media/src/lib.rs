@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod convert;
 pub mod converter;
 mod decode;
 pub mod full;
