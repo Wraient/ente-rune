@@ -61,81 +61,218 @@ using the bundle, so failure, cancellation, shutdown and panic cannot race artif
 
 ## Executable file machine
 
-These are the actual slice-1 enum shapes (additional payload-free Failure/Progress enums are in code):
+The enums and exhaustive `step` in
+[`crates/ente-upload/src/machine.rs`](../../crates/ente-upload/src/machine.rs) are the
+executable specification. A job has one active owner: the stage worker in Running, Abort in
+Cancelling, or the query identified by its fresh ticket in Reconciling. Unresolved has no active
+query. No ordinary stage failure can replace an active settlement operation.
 
 ```rust
+pub enum Stage {
+    Read,
+    Hash,
+    Dedupe,
+    Metadata,
+    Thumbnail,
+    Encrypt,
+    UploadUrls,
+    Put,
+    Finalize,
+    LinkExisting { file_id: i64 },
+}
+pub enum CommitStage {
+    Finalize,
+    LinkExisting { file_id: i64 },
+}
+pub struct CommitEvidence {
+    pub attempt: Attempt,
+    pub stage: CommitStage,
+}
+pub enum ReconcileIntent {
+    Cancel,
+    Retry,
+    RestartSource,
+}
+pub enum ReconcileResult {
+    Committed { file_id: i64 },
+    Absent,
+    Failed(Failure),
+}
 pub enum UploadState {
+    #[default]
     Queued,
-    Running { attempt: Attempt, stage: Stage, progress: StageProgress },
-    Failed { attempt: Attempt, stage: Stage, reason: Failure },
-    Cancelling { attempt: Attempt, stage: Stage },
+    Running {
+        attempt: Attempt,
+        stage: Stage,
+        progress: StageProgress,
+    },
+    Failed {
+        attempt: Attempt,
+        stage: Stage,
+        reason: Failure,
+    },
+    /// Abort owns settlement. Ordinary worker failures cannot replace it.
+    Cancelling {
+        attempt: Attempt,
+        stage: Stage,
+    },
+    Reconciling {
+        evidence: CommitEvidence,
+        attempt: Attempt,
+        intent: ReconcileIntent,
+    },
+    Unresolved {
+        evidence: CommitEvidence,
+        attempt: Attempt,
+        intent: ReconcileIntent,
+        reason: Failure,
+    },
+    /// Cannot allocate another query token; retain evidence, never claim cancellation.
+    SettlementExhausted(CommitEvidence),
     Complete(Outcome),
     Cancelled,
     Exhausted,
 }
-pub enum Stage {
-    Read, Hash, Dedupe, Metadata, Thumbnail, Encrypt, UploadUrls, Put, Finalize,
-    LinkExisting { file_id: i64 },
-}
 pub enum UploadEvent {
     Start,
-    Succeeded { attempt: Attempt, stage: Stage },
-    Duplicate { attempt: Attempt, found: Duplicate },
-    Created { attempt: Attempt, file_id: i64 },
-    Failed { attempt: Attempt, stage: Stage, reason: Failure },
-    Progress { attempt: Attempt, stage: Stage, done: u64, total: u64 },
+    Succeeded {
+        attempt: Attempt,
+        stage: Stage,
+    },
+    Duplicate {
+        attempt: Attempt,
+        found: Duplicate,
+    },
+    Created {
+        attempt: Attempt,
+        file_id: i64,
+    },
+    Failed {
+        attempt: Attempt,
+        stage: Stage,
+        reason: Failure,
+    },
+    Progress {
+        attempt: Attempt,
+        stage: Stage,
+        done: u64,
+        total: u64,
+    },
     Cancel,
-    Stopped { attempt: Attempt },
+    /// Abort acknowledgement: worker exited and any remote commit is confirmed absent.
+    Stopped {
+        attempt: Attempt,
+    },
+    /// Abort's own failure answer, distinct from the ordinary Run/Restart result.
+    SettlementFailed {
+        attempt: Attempt,
+        reason: Failure,
+    },
+    /// Answers only the fresh query ticket, not the original stage attempt.
+    Reconciled {
+        attempt: Attempt,
+        result: ReconcileResult,
+    },
     Retry,
 }
 pub enum UploadEffect {
-    Run { attempt: Attempt, stage: Stage },
-    Restart { previous: Attempt, attempt: Attempt, stage: Stage },
-    Abort { attempt: Attempt, stage: Stage },
-    Reconcile { attempt: Attempt, stage: Stage },
-    Discard { attempt: Attempt },
-    Progress { stage: Stage, done: u64, total: u64 },
+    Run {
+        attempt: Attempt,
+        stage: Stage,
+    },
+    /// Retire previous artifacts before restarting; Encrypt uses a fresh key/header.
+    /// A committing predecessor is already confirmed absent before this is emitted.
+    Restart {
+        previous: Attempt,
+        attempt: Attempt,
+        stage: Stage,
+    },
+    /// Own settlement, suppress ordinary negative results, answer Stopped or
+    /// SettlementFailed. Confirmed Created/link facts remain valid.
+    Abort {
+        attempt: Attempt,
+        stage: Stage,
+    },
+    /// Retain evidence until committed/absent is confirmed and all predecessor I/O
+    /// is settled. Answer Reconciled with this query's fresh attempt.
+    Reconcile {
+        attempt: Attempt,
+        evidence: CommitEvidence,
+    },
+    Discard {
+        attempt: Attempt,
+    },
+    Progress {
+        stage: Stage,
+        done: u64,
+        total: u64,
+    },
     Finished(Outcome),
 }
 ```
 
-| State + event | Next state | Effect/contract |
+| State + event | Next state | Effect/ownership |
 |---|---|---|
-| Queued + Start | Running(Read), attempt 1 | Run(Read); queue admission precedes Start |
-| Running + matching Succeeded | Running(next stage) | Run(next); stage progress resets |
-| Running(Dedupe) + Duplicate | Complete(AlreadyPresent) or Running(LinkExisting) | Skip encryption/PUT, or Run(LinkExisting) |
-| Running(LinkExisting) + matching Succeeded | Complete(AddedToCollection) | Discard local bundle + Finished |
-| Running(Finalize) + matching Created | Complete(Uploaded) | Discard + Finished; generic Succeeded cannot finish |
-| Running + matching Failed | Failed | Worker is settled, not necessarily the remote commit; retain replay/reconciliation artifacts |
-| Failed + Retry | Running(same stage, or Read for a changed/missing source), fresh attempt | Restart settles old artifacts first; no automatic retry loop |
-| Running + Cancel | Cancelling | Abort current stage; do not delete an active worker's input |
-| Queued / Failed(non-committing stage) + Cancel | Cancelled | No remote file/link commit is possible; discard failed bundle |
-| Failed(Finalize/LinkExisting) + Cancel | Cancelling | Reconcile remote outcome; keep artifacts despite worker settlement |
-| Cancelling(committing stage) + matching Failed | Failed | Reconciliation could not confirm outcome; retain artifacts for explicit Retry/Cancel |
-| Cancelling + matching Stopped | Cancelled | Discard after cancellation/reconciliation is confirmed |
-| Cancelling(Finalize/LinkExisting) + committed result | Complete | Report the actual remote commit, not a false cancellation |
-| Running + matching increasing Progress | Running | Progress effect only for a valid, monotonic, same-total sample |
-| Retry at exhausted attempt counter | Exhausted | Discard; never wrap to an old attempt |
-| Old attempt, wrong stage, unhandled pair, any terminal event | Unchanged | No effects, no idle churn |
+| Queued + Start | Running(Read), attempt 1 | Run after queue admission |
+| Running + matching Succeeded | Running(next stage) | Run(next); reset stage progress |
+| Running(Dedupe) + Duplicate | Complete or Running(LinkExisting) | Same-collection skip, or link existing encrypted file |
+| Running(Finalize/LinkExisting) + confirmed commit | Complete | Discard original bundle, then Finished |
+| Running + matching Failed | Failed | Local worker is settled; remote commit can remain uncertain |
+| Running + Cancel | Cancelling | Abort now owns settlement; repeated Cancel/Retry and ordinary Failed cannot start another operation |
+| Cancelling + matching Stopped | Cancelled | Abort certifies worker exit **and** remote non-commit before Discard |
+| Cancelling + matching SettlementFailed | Unresolved (committing stage), otherwise Failed | Distinct Abort acknowledgement; retain original evidence when remote outcome is uncertain |
+| Failed(non-committing stage) + Retry | Running, fresh attempt | Restart at the stage, or Read for changed/missing source |
+| Failed(committing stage) + Retry | Reconciling | Retain original CommitEvidence; intent Retry or RestartSource; **no Read/Restart yet** |
+| Failed(committing stage) + Cancel | Reconciling | Query before deleting anything; intent Cancel |
+| Reconciling + matching Reconciled(Failed) | Unresolved | Keep evidence, query identity and intent; no cleanup |
+| Unresolved + Retry/Cancel | Reconciling, fresh query ticket | Retry retains intent; Cancel changes it to Cancel |
+| Reconciling + Cancel | Reconciling, same ticket | Change intent to Cancel without starting a second query |
+| Reconciling + Reconciled(Absent) | Cancelled or Running | Cancel discards the original bundle; Retry restarts original stage; RestartSource begins Read only now |
+| Reconciling/Unresolved + confirmed original commit | Complete | Original attempt identifies the bundle to discard; query ticket never replaces that evidence |
+| Queued/Failed(non-committing stage) + Cancel | Cancelled | No outstanding remote commit obligation |
+| Running + increasing matching Progress | Running | Monotonic, same-total progress effect |
+| Non-committing attempt exhaustion | Exhausted | No counter wrap; discard settled local artifacts |
+| Settlement ticket exhaustion | SettlementExhausted | Retain original evidence and still accept a late confirmed commit; never claim cancellation merely because a ticket cannot be allocated |
+| Other state/event pairs or stale identity | Unchanged | Explicit no-op pairs; no idle churn |
 
-`Succeeded(Dedupe)` means no duplicate. `Succeeded(Put)` means all file/thumbnail PUTs AND multipart
-completion succeeded. It does not mean bytes merely reached a socket. `Created` is accepted only
-from Finalize; LinkExisting uses its matching Succeeded. Abort of either committing stage must
-resolve an in-flight server result before Stopped; a confirmed commit sends Created/Succeeded
-instead. A Failed committing worker does not certify non-commit. Cancel emits Reconcile and retains its
-artifacts; confirmed remote success finishes the job, and Stopped certifies remote non-commit. A
-reconciliation failure returns to Failed, retaining artifacts so Retry/Cancel can query again.
-Other successes arriving while Cancelling do not advance the pipeline. The host sends exactly one
-terminal answer for each abort/reconciliation operation: confirmed success, Failed if the outcome
-remains unresolved, or Stopped only for confirmed non-commit. Late/stale payload owners are
-dropped by the runner before its payload-free event is ignored.
+`Succeeded(Dedupe)` means no duplicate. `Succeeded(Put)` certifies all file/thumbnail PUTs and
+multipart completion, not just bytes reaching a socket. Only Created confirms Finalize;
+LinkExisting uses its matching Succeeded. Both are monotonic commit facts: they remain valid
+for the original artifact attempt while Cancelling, Reconciling, Unresolved or SettlementExhausted
+retains that obligation. Their terminal effect batch is exactly Discard(original) then Finished.
 
-Restart is deliberately a separate effect: an Encrypt restart discards any partial ciphertext and
-uses a fresh key/header, never resumes an old push stream. A Put restart can replay retained exact
-ciphertext ranges; Finalize/LinkExisting restart reconciles uncertainty first. A changed or missing source invalidates all
-artifacts; Retry starts Read with a fresh attempt after the old job settles, rather than resuming
-with a stale digest. Explicit Retry has no background timer. A later transport retry submachine
-must ship executable enums, exhaustive transitions and its own tests in the runner slice.
+The negative acknowledgements are **not** ordinary worker results. `Failed` belongs to Run/Restart;
+`SettlementFailed` and `Stopped` belong only to Abort. The runner must not relabel an ordinary
+worker failure as Abort's answer. Stopped certifies exit and, for a committing stage, confirmed
+non-commit. After handoff, ordinary Failed is ignored even if attempt/stage still match, so
+Cancel → Failed → Created still reports success. Each Abort has exactly one settlement answer;
+separate positive commit facts are idempotent after completion.
+
+A reconciliation effect carries two identities: its new query attempt and the original
+`CommitEvidence { attempt, stage }`. The latter locates the original object descriptors, wrapped
+file key, collection and artifact bundle. Reconciled answers only the query ticket. A late old
+query, ordinary stage failure or Stopped for a replacement attempt cannot discharge the original
+obligation. A LinkExisting confirmation must match the recorded file ID; a mismatched response
+remains Unresolved. A query failure keeps its intent and evidence for a fresh explicit retry.
+
+Every committing retry reconciles before doing anything else, including retries triggered by
+SourceChanged/SourceMissing. Read does not begin while that obligation is unresolved. An early
+Read failure is therefore stale; Cancel preserves the pending query and switches its intent.
+Only Reconciled(Absent), which certifies that predecessor I/O is settled and cannot still commit,
+permits Restart/re-reading or cleanup. After that receipt, a new Read failure may safely cancel
+without reconciling an obligation that is already proven absent. The successor uses the query's
+fresh attempt; any later result for the original attempt is stale once absence was certified.
+
+Absent with Retry restarts the original committing stage; absent with RestartSource starts Read.
+The returned Restart transfers/invalidates the old artifacts only after settlement. Encrypt then
+uses a fresh key/header, while Put replays only exact complete ciphertext. No partial push state
+is resumed. Source changes outside a committing phase can restart Read directly because no remote
+file/link obligation exists. A host persisting a SettlementExhausted job must preserve its evidence
+for recovery under a new job lifecycle; it must not erase it as a completed cancellation.
+
+Artifacts and signed URLs/keys remain runner-owned redacting types. Each operation publishes its
+terminal event only after it stops using the bundle. The future HTTP runner must prove these
+settlement claims with real mock-server journeys before wiring this library into product uploads.
 
 ## Streaming encryption and hash contract (implemented)
 
