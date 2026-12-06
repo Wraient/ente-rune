@@ -26,6 +26,12 @@ use crate::view::VIEWPORT;
 /// layout version and viewport height are unchanged (`sync_months` owns the cache).
 pub fn overlays<S: 'static>(g: &Gallery, p: &Palette, which: Overlays) -> Vec<El> {
     let mut out = Vec::new();
+    // Push back-to-top below the scrubber so expanded or fading year labels (right:32)
+    // win hits over its [W-64, W-24] corner instead of stealing clicks for the top; at
+    // rest `scrubber-ticks` is opacity 0 so hits outside the 24 px rail still reach it.
+    if which.back_to_top {
+        out.push(back_to_top(&g.scroll, p));
+    }
     if which.scrubber {
         let viewport_h = rune::memo::layout_size(VIEWPORT).map_or_else(|| g.scroll.viewport_h(), |size| size[1]);
         // The rail's committed window top, like the web's `railRef.current` rect measured
@@ -42,9 +48,6 @@ pub fn overlays<S: 'static>(g: &Gallery, p: &Palette, which: Overlays) -> Vec<El
         }
     } else {
         g.scroll.rail_suppressed();
-    }
-    if which.back_to_top {
-        out.push(back_to_top(&g.scroll, p));
     }
     out
 }
@@ -223,18 +226,62 @@ fn scrubber<S: 'static>(live: &ScrollLive, p: &Palette) -> El {
     rail.child(grip)
 }
 
+/// Hovering a year button or its expanded pill snaps the preview pill to that year's
+/// month (`DateScrubber.tsx:222-227` `onPointerMove`).
+fn hover_year(live: &ScrollLive, year: i32, month: u8, frac: f32, tx: &mut rune::Tx) {
+    live.set_hover_marker(year, month, frac);
+    live.refresh();
+    if live.pill_text_current() {
+        tx.live_only();
+    }
+}
+
+/// Seeks a year marker's first month, refreshing the pill only while the strip is active
+/// so a resting accessibility activation never plants a stale hover preview.
+fn seek_year(live: &ScrollLive, year: i32, month: u8, frac: f32, key: Option<&str>, tx: &mut rune::Tx) {
+    if live.active() {
+        live.set_hover_marker(year, month, frac);
+        live.refresh();
+    }
+    if let Some(key) = key {
+        tx.scroll_key_to(key, 0.0);
+    }
+}
+
 /// A year tick: a 24 × 24 button seeking the year's first month, with its 8 × 2 dash and
-/// year label (DateScrubber.tsx:209-257). The buttons stay mounted at rest like the
-/// official's (their CSS only fades `opacity`, and `pointer-events: none` guards presses),
-/// so a press while inactive seeks nothing. A pointer press focuses the button like the
-/// upstream `<button>` default (only the handle calls `preventDefault`); hovering or
-/// focusing snaps the pill to the year's month (DateScrubber.tsx `onPointerMove`/`onFocus`
-/// set `hoverOffset` to `marker.offset`).
+/// year label (DateScrubber.tsx:209-257, en-US/translation.json:529 `jump_to_date`). The
+/// buttons stay mounted at rest with `pointer-events: none` semantics (`opacity: 0` skips
+/// pointer hit-testing and resting pointer clicks return early), keeping the `<button>`
+/// enabled in the accessibility tree so `Action::Click` seeks even when resting
+/// (DateScrubber.tsx:170,185,215). Extending the hit wrapper across the year label and
+/// its 8 px rail gap keeps hover inside the rail and seeks when clicked instead of
+/// dropping hover and exposing `back-to-top` underneath (DateScrubber.tsx:248 sets
+/// `pointerEvents: "none"` on `.date-year-label`, letting clicks fall into `.back-to-top`
+/// in FileList.tsx:931-934; improved here as a bug fix, docs/parity/ledger.md).
 fn year_tick(live: &ScrollLive, p: &Palette, marker: &Marker, top: &Live<[f32; 2]>) -> El {
     let (pressed, hovered, focused) = (live.clone(), live.clone(), live.clone());
+    let (pill_pressed, pill_hovered) = (live.clone(), live.clone());
     let key = pressed.marker_key(marker);
+    let pill_key = key.clone();
     let (year, month, frac) = (marker.year, marker.month, marker.frac);
-    el().key(format!("scrubber-year-{}", marker.year))
+    let year_key = format!("scrubber-year-{}", marker.year);
+    let pill_focus_key = year_key.clone();
+    let pill = el()
+        .px(PILL_PAD.0)
+        .py(PILL_PAD.1)
+        .radius(PILL_RADIUS)
+        .border(PILL_BORDER, p.divider)
+        .fill(p.elevated)
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: 2.0,
+            blur: 3.0,
+            spread: 0.0,
+            color: Color::BLACK.alpha(0.1),
+            ..Shadow::default()
+        })
+        .child(text(marker.year.to_string()).font(type_::MINI).color(p.text_muted));
+    el().key(year_key)
         .role("button")
         .press_on_return()
         .label(format!("Jump to {}", marker.label))
@@ -242,24 +289,15 @@ fn year_tick(live: &ScrollLive, p: &Palette, marker: &Marker, top: &Live<[f32; 2
         .absolute(TRACK_WIDTH - YEAR_BUTTON, 0.0)
         .size(YEAR_BUTTON, YEAR_BUTTON)
         .live_offset(top)
-        .on_pointer_move_any(move |_, tx| {
-            // Hovering snaps the pill to this year's month (DateScrubber.tsx
-            // `onPointerMove` stops propagation and sets `hoverOffset`).
-            hovered.set_hover_marker(year, month, frac);
-            hovered.refresh();
-            if hovered.pill_text_current() {
-                tx.live_only();
-            }
-        })
+        .on_pointer_move_any(move |_, tx| hover_year(&hovered, year, month, frac, tx))
         .on_press_tx_any(move |tx| {
-            if pressed.active() {
-                // Snap the pill like a hover would, then seek by row key.
-                pressed.set_hover_marker(year, month, frac);
-                pressed.refresh();
-                if let Some(key) = key.clone() {
-                    tx.scroll_key_to(key, 0.0);
-                }
+            // Pointer presses require an active strip (matching `pointer-events: none` at
+            // rest), while AccessKit `Action::Click` / Return (`press_point().is_none()`)
+            // seek unconditionally like an enabled `<button>`'s `onClick`.
+            if tx.press_point().is_some() && !pressed.active() {
+                return;
             }
+            seek_year(&pressed, year, month, frac, key.as_deref(), tx);
         })
         .on_focus_change_any(move |inside, tx| {
             focused.focus_event(FocusEvent::Year {
@@ -276,21 +314,19 @@ fn year_tick(live: &ScrollLive, p: &Palette, marker: &Marker, top: &Live<[f32; 2
                 .fill(p.text_muted),
         )
         .child(
-            el().pin(None, Some(-0.5), Some(YEAR_LABEL_RIGHT), None)
-                .px(PILL_PAD.0)
-                .py(PILL_PAD.1)
-                .radius(PILL_RADIUS)
-                .border(PILL_BORDER, p.divider)
-                .fill(p.elevated)
-                .box_shadow(Shadow {
-                    x: 0.0,
-                    y: 2.0,
-                    blur: 3.0,
-                    spread: 0.0,
-                    color: Color::BLACK.alpha(0.1),
-                    ..Shadow::default()
+            el().pin(None, Some(-0.5), Some(YEAR_BUTTON), None)
+                .pr(YEAR_LABEL_RIGHT - YEAR_BUTTON)
+                .a11y_hidden()
+                .keyboard_focus_only()
+                .on_pointer_move_any(move |_, tx| hover_year(&pill_hovered, year, month, frac, tx))
+                .on_press_tx_any(move |tx| {
+                    if !pill_pressed.active() {
+                        return;
+                    }
+                    seek_year(&pill_pressed, year, month, frac, pill_key.as_deref(), tx);
+                    tx.focus(pill_focus_key.clone(), false);
                 })
-                .child(text(marker.year.to_string()).font(type_::MINI).color(p.text_muted)),
+                .child(pill),
         )
 }
 
