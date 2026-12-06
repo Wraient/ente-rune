@@ -364,3 +364,29 @@ fn oversized_auth_allocations_are_rejected_before_enqueue() {
     );
     assert!(rx.try_recv().is_ok());
 }
+
+#[test]
+fn undrained_query_answers_refuse_more_queries() {
+    // A consumer that never drains must not grow the event queue with more answers.
+    let (commands, _rx) = mpsc::channel(32);
+    let events = test_events();
+    let engine = Engine::fixture(commands, events.clone(), Arc::new(AtomicU64::new(0)), 1);
+    for attempt in 1..=16 {
+        events.push(Event::QueryAnswer {
+            ticket: QueryTicket { generation: 1, attempt },
+            result: Err(QueryFailure::Busy),
+        });
+    }
+    let refused = engine
+        .send(Command::Query(QueryRequest {
+            ticket: QueryTicket {
+                generation: 1,
+                attempt: 17,
+            },
+            query: Query::Albums,
+        }))
+        .expect_err("undrained query answers must refuse another query");
+    assert_eq!(refused.reason, SendRefusal::QueryAnswersUndrained);
+    // Other commands are unaffected; the bound protects only the query answer stream.
+    engine.send(Command::Sync).expect("sync is not a query");
+}

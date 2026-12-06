@@ -41,6 +41,9 @@ impl Runner {
             tasks: HashMap::new(),
             sync: JoinSet::new(),
             sync_attempts: HashMap::new(),
+            queries: JoinSet::new(),
+            query_tasks: HashMap::new(),
+            query_gate: crate::query::QueryGate::default(),
             removal_ledger: Arc::new(Mutex::new(replica::RemovalLedger::default())),
             gate: media::CacheGate::default(),
             #[cfg(test)]

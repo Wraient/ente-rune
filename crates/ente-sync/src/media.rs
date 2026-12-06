@@ -91,8 +91,9 @@ pub async fn thumbnail(
     if current.load(Ordering::Acquire) != generation {
         return Ok(None);
     }
-    // Files deleted, hidden or archived by sync must not be served, even from the cache.
-    if !lock(&store).is_visible(id)? {
+    // A file deleted from every album must not be served, even from the cache. Archived
+    // and hidden files stay fetchable: the Archive and Hidden views request their tiles.
+    if !lock(&store).is_available(id)? {
         return Ok(None);
     }
     let path = cache.dir.join(format!("{id}.jpg"));

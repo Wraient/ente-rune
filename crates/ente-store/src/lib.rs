@@ -5,6 +5,9 @@ use rusqlite::{Connection, OptionalExtension, Result, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+mod queries;
+pub use queries::{AlbumRow, TrashRow};
+
 // Evaluate only affected identities inside the page transaction. A connection-local temp
 // table keeps this one query even past SQLite's bound-parameter limit; the store owns its
 // connection, so no other user races on the table.
@@ -35,6 +38,7 @@ const MIGRATION_1: &str = include_str!("migration_001.sql");
 const MIGRATION_2: &str = include_str!("migration_002.sql");
 const MIGRATION_3: &str = include_str!("migration_003.sql");
 const MIGRATION_4: &str = include_str!("migration_004.sql");
+const MIGRATION_5: &str = include_str!("migration_005.sql");
 
 /// The one rule for what the user may see: a visible file in at least one visible album.
 /// Fail closed on skipped updates: a file with an undecryptable update, or an album with one,
@@ -84,6 +88,10 @@ pub struct TrashChange {
     pub collection_id: i64,
     pub removed: bool,
     pub remote_json: String,
+    /// The trash entry's file envelope; a trashed file has usually lost its memberships.
+    pub file_json: Option<String>,
+    /// The collection envelope at trash time ("trash can outlive its collection").
+    pub collection_json: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,13 +116,13 @@ impl Store {
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            0..=3 => {
-                let pending = [MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4];
+            0..=4 => {
+                let pending = [MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5];
                 for migration in &pending[usize::try_from(version).unwrap_or_default()..] {
                     connection.execute_batch(migration)?;
                 }
             }
-            4 => (),
+            5 => (),
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
         Ok(Self(connection))
@@ -272,9 +280,17 @@ impl Store {
                     params![c.id, c.collection_id],
                 )?;
             } else {
+                // A later change can arrive after the collection left the local replica:
+                // keep each saved envelope when the incoming row has none, so one update
+                // cannot erase the key path of a file that is still in trash.
                 tx.execute(
-                    "INSERT OR REPLACE INTO trash VALUES(?,?,?)",
-                    params![c.id, c.collection_id, c.remote_json],
+                    "INSERT INTO trash(file_id,collection_id,remote_json,file_json,collection_json)
+                    VALUES(?,?,?,?,?)
+                    ON CONFLICT(file_id,collection_id) DO UPDATE SET
+                        remote_json=excluded.remote_json,
+                        file_json=COALESCE(excluded.file_json,trash.file_json),
+                        collection_json=COALESCE(excluded.collection_json,trash.collection_json)",
+                    params![c.id, c.collection_id, c.remote_json, c.file_json, c.collection_json],
                 )?;
             }
         }
@@ -356,12 +372,28 @@ impl Store {
         Ok(())
     }
 
-    /// A file's encrypted envelope and the matching collection's encrypted key.
+    /// A file's encrypted envelope and the matching collection's encrypted key. A trashed
+    /// file has no membership left, so its trash row carries both from when it was trashed.
     pub fn file_envelope(&self, id: i64) -> Result<Option<(String, String)>> {
-        self.0
+        let member = self
+            .0
             .query_row(
                 "SELECT m.remote_json,c.remote_json FROM memberships m
-            JOIN collections c ON c.id=m.collection_id WHERE m.file_id=? LIMIT 1",
+                 JOIN collections c ON c.id=m.collection_id WHERE m.file_id=? LIMIT 1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if member.is_some() {
+            return Ok(member);
+        }
+        self.0
+            .query_row(
+                "SELECT file_json,collection_json FROM trash
+                 WHERE file_id=?1 AND file_json IS NOT NULL AND collection_json IS NOT NULL
+                 ORDER BY COALESCE(CASE WHEN json_valid(remote_json)
+                     THEN json_extract(remote_json,'$.deleteBy') END,0) DESC,collection_id
+                 LIMIT 1",
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -545,7 +577,7 @@ mod tests {
         connection.execute_batch(MIGRATION_1)?;
         let db = Store::from_connection(connection)?;
         let version: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         let plan: String = db.0.query_row(
             "EXPLAIN QUERY PLAN SELECT file_id FROM memberships WHERE collection_id=1",
             [],
@@ -569,7 +601,7 @@ mod tests {
         }
         let mut db = Store::open(&path)?;
         let version: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         assert_eq!(db.counts()?.collections, 1);
         assert_eq!(db.owner()?, None);
         db.set_owner("https://api.ente.io#7")?;
@@ -623,6 +655,8 @@ mod tests {
             collection_id: 1,
             removed: false,
             remote_json: "{}".into(),
+            file_json: None,
+            collection_json: None,
         };
         assert_eq!(db.apply_trash(&[t], 3)?, [1]);
         assert!(!db.is_visible(1)?);
@@ -633,6 +667,8 @@ mod tests {
             collection_id: 1,
             removed: true,
             remote_json: "{}".into(),
+            file_json: None,
+            collection_json: None,
         };
         assert!(db.apply_trash(&[t], 4)?.is_empty());
         assert!(db.is_visible(1)?);
