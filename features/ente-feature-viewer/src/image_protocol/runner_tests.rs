@@ -280,12 +280,18 @@ fn payload_drop_precedes_every_wake_and_gpu_refund_waits_for_completion() {
 #[test]
 fn scheduled_poll_survives_a_panicking_post_schedule_observer() {
     let (send, scheduled) = std::sync::mpsc::channel();
-    let schedule: ente_media::Wake = Arc::new(move || { let _ = send.send(()); });
+    let schedule: ente_media::Wake = Arc::new(move || {
+        let _ = send.send(());
+    });
     let observer: ente_media::Wake = Arc::new(|| panic!("fixture observer panic"));
     let mut r = runner_with_wake(wake_after_schedule(schedule, observer));
     let (_, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
     drop(p);
-    assert_eq!(scheduled.try_recv(), Ok(()), "poll must be scheduled without another input");
+    assert_eq!(
+        scheduled.try_recv(),
+        Ok(()),
+        "poll must be scheduled without another input"
+    );
     r.poll();
     assert_eq!(r.broker().used(), Bytes::default());
     assert!(matches!(r.image(0), Some(ImageState::Recoverable { .. })));

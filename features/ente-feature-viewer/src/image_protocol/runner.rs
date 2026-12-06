@@ -195,13 +195,16 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
         if quality == Quality::Complete
             && let Some(image) = self.image_for(ticket)
             && let Some(ImageState::Uploading { ticket: live, work }) = self.image(image)
-            && *live == ticket && work.plan.extent == work.request.extent()
+            && *live == ticket
+            && work.plan.extent == work.request.extent()
         {
             let discarded = match &work.retained {
                 RetainedView::Empty => false,
                 RetainedView::Mounted(old) => old.1.covers(coverage) && !coverage.covers(old.1),
             };
-            if !discarded { return CapacityCause::Change; }
+            if !discarded {
+                return CapacityCause::Change;
+            }
         }
         CapacityCause::NonProgress
     }
@@ -452,10 +455,12 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                                 self.answer(&mut queue, ticket, ImageEvent::Released { ticket });
                             }
                             BrokerEffect::Capacity(epoch, cause) => {
-                                for image in std::iter::once(self.current).chain((0..4).filter(|i| *i != self.current))
-                                {
-                                    if before != epoch && (cause == CapacityCause::NonProgress
-                                        || origin.is_some_and(|ticket| self.image_for(ticket) == Some(image))) {
+                                let current = self.current;
+                                for image in std::iter::once(current).chain((0..4).filter(|i| *i != current)) {
+                                    if before != epoch
+                                        && (cause == CapacityCause::NonProgress
+                                            || origin.is_some_and(|ticket| self.image_for(ticket) == Some(image)))
+                                    {
                                         self.observe_publication(image, before, epoch);
                                     }
                                     queue.push_back(Pending::Image(image, ImageEvent::CapacityAvailable(epoch)));

@@ -4,40 +4,53 @@ use std::collections::VecDeque;
 
 #[test]
 fn provisional_neighbors_settle_after_their_initial_decodes() {
-    let mut r = runner();
-    let mut queue = VecDeque::from(r.demand(0, Request::Fit(extent())).unwrap());
-    queue.extend(r.demand(1, Request::Fit(extent())).unwrap());
-    let mut owners: Vec<GpuResource<()>> = vec![];
-    let mut decodes = 0;
-    for _ in 0..128 {
-        for effect in std::mem::take(&mut queue) {
-            match effect {
-                HostEffect::Decode { ticket, permit, .. } => {
-                    decodes += 1;
-                    queue.extend(r.decoded(ticket));
-                    owners.push(permit.own(()).uploaded((), Request::Fit(extent()), Quality::Provisional));
-                }
-                HostEffect::RetireTexture(id) => {
-                    if let Some(index) = owners.iter().position(|owner| owner.id() == id) {
-                        owners.remove(index).retire().complete();
+    for quality in [Quality::Provisional, Quality::Complete] {
+        let requested = match quality {
+            Quality::Provisional => extent(),
+            Quality::Complete => Extent { width: 64, height: 32 },
+        };
+        let request = Request::Fit(requested);
+
+        let mut r = runner();
+        let mut queue = VecDeque::from(r.demand(0, request).unwrap());
+        queue.extend(r.demand(1, request).unwrap());
+        let mut owners: Vec<GpuResource<()>> = vec![];
+        let mut decodes = 0;
+        for _ in 0..128 {
+            for effect in std::mem::take(&mut queue) {
+                match effect {
+                    HostEffect::Decode {
+                        ticket, permit, plan, ..
+                    } => {
+                        decodes += 1;
+                        queue.extend(r.decoded(ticket));
+                        owners.push(permit.own(()).uploaded((), Request::Fit(plan.extent), quality));
                     }
+                    HostEffect::RetireTexture(id) => {
+                        if let Some(index) = owners.iter().position(|owner| owner.id() == id) {
+                            owners.remove(index).retire().complete();
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+            }
+            queue.extend(r.poll());
+            if queue.is_empty() {
+                break;
             }
         }
-        queue.extend(r.poll());
-        if queue.is_empty() {
-            break;
+        let settled = queue.is_empty();
+        r.close();
+        drop(queue);
+        for owner in owners {
+            owner.retire().complete();
         }
+        r.poll();
+        assert!(
+            settled && decodes == 2,
+            "provisional feedback: settled={settled}, decodes={decodes}"
+        );
     }
-    let settled = queue.is_empty();
-    r.close();
-    drop(queue);
-    for owner in owners {
-        owner.retire().complete();
-    }
-    r.poll();
-    assert!(settled && decodes == 2, "provisional feedback: settled={settled}, decodes={decodes}");
 }
 
 struct PanickingTexture;
@@ -52,7 +65,9 @@ fn destructor_panic_reports_abandonment_without_refunding_raw_or_callback_owners
         let mut r = runner();
         let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
         r.decoded(ticket);
-        let gpu = p.own(()).uploaded(PanickingTexture, Request::Fit(extent()), Quality::Complete);
+        let gpu = p
+            .own(())
+            .uploaded(PanickingTexture, Request::Fit(extent()), Quality::Complete);
         r.poll();
         let id = gpu.id();
         r.retire(0).unwrap();
@@ -62,9 +77,64 @@ fn destructor_panic_reports_abandonment_without_refunding_raw_or_callback_owners
             _ => gpu.retire().complete(),
         }));
         assert!(result.is_err());
-        assert!(r.poll().iter().any(|effect| matches!(effect, HostEffect::AbandonedTexture(old) if *old == id)));
+        assert!(
+            r.poll()
+                .iter()
+                .any(|effect| matches!(effect, HostEffect::AbandonedTexture(old) if *old == id))
+        );
         assert_eq!(r.broker().used(), Bytes { cpu: 0, gpu: 2048 });
         r.release_gpu(id);
         assert_eq!(r.broker().used(), Bytes::default());
     }
+}
+
+#[test]
+fn growing_viewport_retries_the_same_pending_fit_intent() {
+    let mut r = runner();
+    let large = Extent { width: 64, height: 32 };
+    let request = Request::Fit(large);
+    let (ticket, p) = permit(r.demand(0, request).unwrap());
+    assert!(matches!(r.image(0), Some(ImageState::Decoding { work, .. }) if work.plan.extent == extent()));
+    r.decoded(ticket);
+    let gpu = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
+    assert!(!r.poll().iter().any(|e| matches!(e, HostEffect::Decode { .. })));
+    let effects = r.resize(0, large, Preview::Retained(gpu.id()), request).unwrap();
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::Decode { plan, .. } if plan.extent == large))
+    );
+    let (_, p) = permit(effects);
+    r.close();
+    drop(p);
+    gpu.retire().complete();
+    r.poll();
+}
+
+#[test]
+fn rejected_smaller_complete_upload_is_tagged_as_non_progress() {
+    let mut r = runner();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let preview = Request::Fit(Extent { width: 24, height: 12 });
+    let old = p.own(()).uploaded((), preview, Quality::Provisional);
+    r.poll();
+    let (ticket, p) = permit(r.retry(0).unwrap());
+    r.decoded(ticket);
+    let incoming = p
+        .own(())
+        .uploaded((), Request::Fit(Extent { width: 16, height: 8 }), Quality::Complete);
+    let id = incoming.id();
+    let effects = r.poll();
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::RetireTexture(retiring) if *retiring == id))
+    );
+    assert!(r.broker().slots().iter().any(|slot| matches!(slot,
+        Slot::RetiringTexture(owner, _, CapacityCause::NonProgress) if owner.id == id)));
+    r.close();
+    incoming.retire().complete();
+    old.retire().complete();
+    r.poll();
 }
