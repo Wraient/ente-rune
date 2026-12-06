@@ -148,12 +148,14 @@ size/digest and publishes mode 0744, and the `packaging` CI job re-hashes the ca
 `crates/ente-media/src/converter.rs` resolves `<exe dir>/helpers/vips` (`helpers/vips.exe` on
 Windows), the debug-only absolute `ENTE_VIPS_PATH` override, or macOS `/usr/bin/sips`, returning a
 typed availability result and the exact official argv for the slice-10 hook. On Unix,
-`crates/ente-media/src/scratch.rs` owns a fixed `ente-<uid>-converter` leaf, creates it 0700,
+`crates/ente-media/src/scratch.rs` owns a fixed `ente-<uid>-converter-v2` leaf, creates it 0700,
 refuses an existing non-0700/foreign directory instead of chmodding it, and creates 0600 files
-relative to opened handles with `O_EXCL | O_NOFOLLOW`; Windows rejects symlinks/reparse points but
-its owner/ACL/by-handle verification remains slice-10 work. `Engine::start` calls
-`ScratchRoot::prepare` so the startup sweep runs before the viewer exists; drop cleanup is best
-effort and descriptor-relative removal remain #62 hardening. The headless HEIC/RAW/TIFF/PSD/JP2
+relative to opened handles with `O_EXCL | O_NOFOLLOW`; the previous leaf is left untouched so an
+old build's live session is never swept. Windows rejects symlinks/reparse points but its
+owner/ACL/by-handle verification remains slice-10 work. `Engine::start` calls
+`ScratchRoot::prepare` so the startup sweep runs before the viewer exists; opening skips a sweep
+another owner holds, cleanup is best effort, and descriptor-relative removal remains #62
+hardening. The headless HEIC/RAW/TIFF/PSD/JP2
 adapter is implemented below; loader coverage, bounded region output, RSS and the
 non-persistent/encrypted scratch backing remain acceptance work under #62. The manifest also records the upstream references (`desktop/scripts/vips.js:6-28,37-94,96-109`,
 `desktop/src/main/services/image.ts:33-61`); upstream also publishes a Windows arm64 helper that
