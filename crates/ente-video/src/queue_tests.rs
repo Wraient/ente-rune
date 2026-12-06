@@ -1,0 +1,107 @@
+use super::*;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+fn recv_with_timeout<T: Send + 'static>(
+    label: &'static str,
+    timeout: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = mpsc::channel();
+    let h = match std::thread::Builder::new().name(label.into()).spawn(move || {
+        let _ = tx.send(f());
+    }) {
+        Ok(h) => h,
+        Err(e) => panic!("{label} spawn failed: {e}"),
+    };
+    let val = rx
+        .recv_timeout(timeout)
+        .unwrap_or_else(|e| panic!("{label} timed out after {timeout:?}: {e}"));
+    if let Err(e) = h.join() {
+        std::panic::resume_unwind(e);
+    }
+    val
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SizedItem {
+    id: u32,
+    bytes: usize,
+}
+
+impl QueuedItem for SizedItem {
+    fn byte_len(&self) -> usize {
+        self.bytes
+    }
+}
+
+#[test]
+fn entry_and_byte_caps_apply_backpressure_and_reject_oversized() {
+    let q = BoundedQueue::new(2, 100);
+    let reader = QueueReader(Arc::clone(&q));
+    let stop = AtomicBool::new(false);
+    let pause = AtomicBool::new(false);
+
+    q.push(SizedItem { id: 1, bytes: 60 }, &stop, &pause).unwrap();
+    assert_eq!(reader.len(), 1);
+
+    let q_prod = Arc::clone(&q);
+    let (done_tx, done_rx) = mpsc::channel();
+    let t = std::thread::Builder::new()
+        .name("queue-test-producer".into())
+        .spawn(move || {
+            let stop2 = AtomicBool::new(false);
+            let pause2 = AtomicBool::new(false);
+            q_prod.push(SizedItem { id: 2, bytes: 60 }, &stop2, &pause2).unwrap();
+            done_tx.send(()).unwrap();
+        })
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while q.waiters() == 0 {
+        assert!(Instant::now() < deadline, "producer never entered capacity wait");
+        std::thread::yield_now();
+    }
+    assert_eq!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(reader.try_pop(), Some(SizedItem { id: 1, bytes: 60 }));
+    done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    t.join().unwrap();
+
+    assert_eq!(reader.try_pop(), Some(SizedItem { id: 2, bytes: 60 }));
+    assert_eq!(
+        q.push(SizedItem { id: 3, bytes: 150 }, &stop, &pause),
+        Err(PushInterrupted::Oversized)
+    );
+    assert!(reader.is_empty());
+}
+
+#[test]
+fn pause_interrupt_returns_item_and_finish_ends_pop() {
+    let q = BoundedQueue::new(1, 100);
+    let reader = QueueReader(Arc::clone(&q));
+    let stop = AtomicBool::new(false);
+    let pause = AtomicBool::new(false);
+
+    q.push(SizedItem { id: 1, bytes: 10 }, &stop, &pause).unwrap();
+
+    pause.store(true, Ordering::Release);
+    q.wake_producers();
+    let res = q.push(SizedItem { id: 2, bytes: 10 }, &stop, &pause);
+    assert_eq!(res, Err(PushInterrupted::Paused(SizedItem { id: 2, bytes: 10 })));
+
+    assert_eq!(reader.try_pop(), Some(SizedItem { id: 1, bytes: 10 }));
+    assert!(reader.is_empty());
+
+    pause.store(false, Ordering::Release);
+    q.push(SizedItem { id: 3, bytes: 10 }, &stop, &pause).unwrap();
+    q.finish(false);
+    let (first, second, reader) = recv_with_timeout("queue-test-pop", Duration::from_secs(2), move || {
+        (reader.pop(), reader.pop(), reader)
+    });
+    assert_eq!(first, Some(SizedItem { id: 3, bytes: 10 }));
+    assert_eq!(second, None);
+
+    // Dropping the last reader unblocks further pushes instead of stalling producers.
+    drop(reader);
+    assert_eq!(q.push(SizedItem { id: 4, bytes: 10 }, &stop, &pause), Ok(()));
+}

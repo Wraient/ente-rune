@@ -1,0 +1,63 @@
+# Video decode engine (`crates/ente-video`, slice 3)
+
+Headless FFmpeg video and audio decode engine over any `Read + Seek + Send` [`MediaSource`](../../crates/ente-video/src/types.rs). Reads random-access streams without writing plaintext to disk, decodes on a dedicated background thread, and pushes 8-bit NV12 video frames and 48 kHz stereo s16 interleaved PCM audio into bounded queues.
+
+## Architecture and layering
+
+- **Tier:** headless crate (`crates/ente-video`). Never depends on `rune*` or `ente-ui` (enforced by `scripts/guardrails.py`).
+- **Zero `unsafe` & sandboxing:** uses `ffmpeg-next` 9.1.0's safe `StreamIo::from_read_seek` + `format::input_from_stream_with_interrupt` (`#![forbid(unsafe_code)]` stays intact at the crate root) with `protocol_whitelist = "none"` and `format_whitelist` restricting containers to single-stream formats so manifests (HLS/DASH/ffconcat) cannot open network or local sub-resources.
+- **Platform gating:** on Linux (`cfg(target_os = "linux")`), `ente-video` links system FFmpeg (`libavcodec`, `libavformat`, `libavutil`, `libswscale`, `libswresample`) via `ffmpeg-next`. On macOS and Windows, a stub `Backend` returns `VideoError::UnsupportedPlatform` so workspace CI builds stay green until slice 8 packages FFmpeg per OS (`docs/garden/decisions.md`).
+- **Licensing:** `ente-rune` is `AGPL-3.0-only`. System FFmpeg dynamically linked on Linux is typically GPLv3 (`--enable-gpl --enable-version3` on Arch) or GPLv2+ (`ffmpeg` on Ubuntu); slice 8's bundled FFmpeg builds must target LGPLv2.1+ or GPLv3 (`--enable-version3` if GPL codecs are included), never GPLv2-only, so linkage stays compatible with `AGPL-3.0-only`.
+
+## Threads and parking
+
+1. **Caller thread (`VideoEngine::open`, `Opened` / `VideoControl`):**
+   - `open` admits at most `MAX_LIVE_WORKERS = 16` live worker threads (holding the slot until the worker exits, even after a detached `stop()`), spawns `"ente-video-decode"`, and blocks only until the initial open/probe completes (`MediaInfo` or typed `VideoError`).
+   - Post-open `play()`, `pause()`, and `stop()` mutate a small bounded mailbox (`64` entries) and notify the worker `Condvar`. Callers never run FFmpeg or block on decode backpressure.
+   - `pause()` sets `pause_flag` and wakes any full-queue producer push so the worker transitions to `Paused` promptly without dropping in-flight decoded frames.
+   - `stop()` sets `stop_flag` (polled by `StreamIo` interrupt callback), closes both queues, waits up to 500 ms for the worker closure to exit (after dropping the FFmpeg backend and `MediaSource`), and joins finished/exited threads without hanging on a blocked `MediaSource::read` or `MediaSource::drop`.
+   - Dropping `Opened.audio` closes only the audio queue so video-only consumers continue uninterrupted past the audio queue cap.
+2. **Decode worker thread:**
+   - Owns the FFmpeg format context, video/audio decoders, `swscale` context, and `swresample` context exclusively.
+   - Parks on `Condvar::wait` in `Paused`, `Ended`, and `Failed(_)` — zero CPU, zero polling, zero wakeups until a command arrives.
+
+## Bounded queues and backpressure
+
+| Queue | Entry cap | Byte cap | Oversized item rule | Backpressure |
+|---|---|---|---|---|
+| Video (`VideoFrame`, tightly packed NV12) | `MAX_VIDEO_FRAMES = 6` | `MAX_VIDEO_BYTES = 32 MiB` | Dimensions exceeding `MAX_VIDEO_BYTES` are rejected with `VideoError::Corrupt` before `swscale` allocation/conversion; queue hard-rejects items above `max_bytes` with `PushInterrupted::Oversized` | Blocks worker thread on `Condvar`; never drops frames or blocks caller |
+| Audio (`AudioChunk`, 48 kHz stereo `i16`) | `MAX_AUDIO_CHUNKS = 128` | `MAX_AUDIO_BYTES = 2 MiB` (~10.9 s) | Chunks exceeding `MAX_AUDIO_BYTES` are rejected before `swresample` output allocation and by the queue | Blocks worker thread on `Condvar` |
+
+At 1080p NV12 (~3.0 MiB/frame), the video queue holds all 6 frames (~18 MiB); at 4K NV12 (~11.9 MiB/frame), the 32 MiB byte cap limits depth to 2 frames (~24 MiB).
+
+## Format conversion and metadata
+
+- **Rotation:** parsed from the video stream's `DisplayMatrix` side data using the `av_display_rotation_get` fixed-point formula, negated and wrapped into `[0, 360)` clockwise display degrees (with fallback to stream `"rotate"` metadata).
+- **Video pixels:** `swscale` (`Flags::BILINEAR`) converts any decoded pixel format to 8-bit NV12, tightly packed into `[Y, UV]` planes ready for Rune's `NativeSurface::push_bytes`. 10-bit HEVC and HDR sources are converted directly to 8-bit NV12 (HDR tone-mapping and metadata flagging are deferred to follow-up slices).
+- **Audio PCM:** `swresample` resamples decoded audio to 48 kHz stereo interleaved signed 16-bit (`i16`) and flushes internal delay samples at EOF.
+- **EOF draining:** at demuxer EOF, the worker transitions to `Draining`, calls `send_eof()` on both decoders, drains every buffered frame (including multi-threaded H.264/HEVC lookahead frames), and flushes `swresample` before entering `Ended`.
+
+## Explicit state machine (`crates/ente-video/src/machine.rs`)
+
+```text
+Opening ──OpenSucceeded──► Paused ◄──Pause──┐
+   │                          │              │
+   │OpenFailed / Stop    Play │              │
+   ▼                          ▼              │
+Failed / Stopped          Decoding ──────────┘
+                              │
+                   PacketStep(Eof)
+                              ▼
+                          Draining ──DrainFinished(Done)──► Ended
+```
+
+`step(&mut DecoderState, DecoderEvent) -> Vec<DecoderEffect>` is exhaustive over all 7 states (`Opening`, `Paused`, `Decoding`, `Draining`, `Ended`, `Failed`, `Stopped`) × 7 events with `#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]` and zero wildcard arms.
+
+## Follow-up slices
+
+- **Slice 3b (Accurate seek):** random-access keyframe seek (`avformat_seek_file`), stale `SeekAttempt` dropping, and seek-epoch queue fencing (preserved on `wip/video-decode-full`).
+
+- **Slice 4 (Player & A/V sync):** playback clock paced by `rune::AudioOutput::position()`, frame upload to `NativeSurface::push_bytes`, viewer controls (`Space`, `M`, Up/Down volume, Left/Right seek), and UI wiring.
+- **Slice 5 (Encrypted source wiring):** connect `ente-media`'s random-access secretstream spool reader (`Read + Seek`) as `MediaSource`.
+- **Slice 8 (Per-OS FFmpeg packaging):** bundle LGPL/GPLv3-compatible FFmpeg shared libraries and enable the FFmpeg backend on macOS and Windows, replacing the non-Linux `Backend` stub.
+- **Slice 9 (HDR tone-mapping):** detect HDR / 10-bit transfers and tone-map (BT.2020 -> BT.709) instead of 8-bit `swscale` truncation.

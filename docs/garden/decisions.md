@@ -1122,3 +1122,29 @@ not separate features. Follow-ups explicitly
 outside this PR are listed in [engine-queries.md](../design/engine-queries.md): FileDetails
 owner/uploader and original EXIF, a durable deleted-collection key table, the migration-5
 rollback note, and a barrier sign-out test. Add the `size-exception` PR label.
+
+## 2026-12-06 — `ente-video` FFmpeg gating, safe AVIO, and licensing (slice 3)
+
+- **Zero-`unsafe` custom AVIO via `ffmpeg-next` 9.1.0 `StreamIo`:** `ffmpeg-next` 9.1.0 ships safe
+  `StreamIo::from_read_seek` + `format::input_from_stream_with_interrupt`, owning both the
+  `AVIOContext` and the boxed `Read + Seek + Send` stream (`src/format/context/stream_io.rs`).
+  `crates/ente-video` keeps `#![forbid(unsafe_code)]` at its root with no `unsafe` exception.
+- **Linux-gated FFmpeg dependency until slice 8:** `ffmpeg-next` is scoped under
+  `[target.'cfg(target_os = "linux")'.dependencies]` in `crates/ente-video/Cargo.toml`, while
+  non-Linux targets compile `worker::Backend` returning `VideoError::UnsupportedPlatform`. This avoids heavy
+  vcpkg/Homebrew FFmpeg setup on `windows-latest`/`macos-latest` CI until slice 8 bundles
+  per-OS FFmpeg binaries. The state machine and bounded queue compile and pass unit tests on all
+  platforms; `.github/workflows/ci.yml`'s `linux` job installs `libavcodec-dev`,
+  `libavformat-dev`, `libavutil-dev`, `libswscale-dev`, `libswresample-dev`, `libclang-dev`, and
+  `ffmpeg` so all real-media tests run in Linux CI.
+- **License compatibility:** `ente-rune` is `AGPL-3.0-only`. Dynamic linkage against system
+  FFmpeg on Linux (GPLv3 or LGPLv2.1+) is compatible; slice 8's bundled FFmpeg builds must use
+  LGPLv2.1+ or GPLv3 (`--enable-version3` if GPL), never GPLv2-only.
+- **Core vs follow-up split (slice 3a vs 3b):** This PR ships the core decode engine
+  (crate/CI/guardrails wiring, `DecoderState` machine, bounded queues with reader-disconnect
+  unblocking, `MAX_LIVE_WORKERS = 16` admission cap + bounded 500 ms `stop()`,
+  open/metadata/rotation, sequential NV12 + 48 kHz PCM decode, pause/stop/EOF drain) within the
+  1,000-line PR budget. Accurate keyframe seek, seek-epoch queue fencing, `EngineConfig`,
+  `VideoColor`/`ColorMatrix` (BT.601/BT.709/full-range), `sample_aspect_ratio`, and
+  `is_10bit`/`pixel_format` sit on `wip/video-decode-full` for the immediate slice 3b follow-up PR
+  before viewer rendering integrates NV12 shaders in slice 4.
