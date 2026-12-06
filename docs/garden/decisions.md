@@ -1017,3 +1017,31 @@ causes a smaller Complete upload to be released, keep refinement pending rather 
 that completion flag. This conservative rule also keeps a previously complete retained view
 pending after a dropped smaller result; it remains mounted and sharp. A future coverage-reuse
 optimization may carry explicit provenance, tracked with the remaining #82 work.
+
+## Viewer slice 3: documented compositor and bounded broker first (2026-12-05)
+
+Source: approved slice-3 scoping; pinned Rune source/API audit in
+[viewer-broker.md](../design/viewer-broker.md). Land the executable broker/lease/runner boundary
+without editing #56's now-merged view/reconciliation/desktop files, then independently land the
+compositor and wiring after their prerequisites. Each PR stays below 1,000 counted lines unless explicitly excepted below.
+Rune's ordinary Pixels path retains CPU RGBA and has no per-image acknowledgement/refusal;
+its documented Compositor/effect-slot/encoder-completion APIs allow an app-owned tiled texture
+renderer with GPU-only retention and retirement acknowledgements. Use that supported extension;
+no upstream missing-contract issue is required for this route. Do not claim actual GPU parity
+until its adapter, resource peaks, device-loss and cross-platform fixture journeys are verified.
+
+## Viewer upload broker: size exception — this PR, feat/viewer-upload-broker (2026-12-06)
+
+Orchestrator-authorised exception under the owner’s delegated size authority for this one
+reservation/ownership/publisher capability: 1,500
+counted changed lines (tests, fixture and docs excluded). Keep the broker, move-only leases,
+resize gate and ordered runner publication together. Separating the review fixes from this
+boundary would land a broker with known Major accounting and self-wakeup bugs; stacking is
+forbidden. The dependency graph and smaller next capabilities (compositor, then desktop wiring)
+remain in [viewer-broker.md](../design/viewer-broker.md). The approved honest total includes the livelock repair and hosted round-one ownership fixes:
+runner-scoped teardown, explicit abandonment, panic settlement (including owner disposal during an existing unwind), completed-upload suppression,
+incompatible-coverage preview preservation, retired-target resize validation, terminal-retained reconciliation before replacement coverage,
+current-first reservation dispatch after a capacity release, settlement of a completed or abandoned texture before its invalidation can
+start a replacement reservation, and one abandonment record per outstanding lease rather than per source generation.
+These repair the same admission/ownership capability; splitting would expose its known Major
+accounting paths. The exception does not extend to the later slices. Add the `size-exception` PR label.

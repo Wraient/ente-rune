@@ -178,9 +178,9 @@ fn equal_density_replaces_old() {
         ]
     );
 }
-// a full-plan Complete whose actual coverage is short must not become Visible.
+// Complete at the full plan can be source-limited; it must settle instead of replaying forever.
 #[test]
-fn complete_with_short_actual_coverage_is_pending() {
+fn complete_at_full_plan_settles_at_actual_source_coverage() {
     let (mut state, ticket) = decoding();
     step(
         &mut state,
@@ -199,10 +199,7 @@ fn complete_with_short_actual_coverage_is_pending() {
     assert!(
         matches!(
             &state,
-            ImageState::Recoverable {
-                cause: RecoveryCause::RefinementPending,
-                ..
-            }
+            ImageState::Visible { view, .. } if view == &tex(100, 1000, 500)
         ),
         "{state:?}"
     );
@@ -284,4 +281,103 @@ fn index_identities() {
     );
     assert!(index::step(&mut s, IndexEvent::Retire).is_empty());
     assert_eq!(s, IndexState::Retired);
+}
+
+#[test]
+fn complete_region_upload_must_match_the_requested_region_and_level() {
+    let request = Request::Region {
+        extent: extent(),
+        level: 1,
+        rect: [100, 200, 1024, 512],
+    };
+    for coverage in [
+        Request::Region {
+            extent: extent(),
+            level: 1,
+            rect: [2000, 200, 1024, 512],
+        },
+        Request::Region {
+            extent: extent(),
+            level: 2,
+            rect: [100, 200, 1024, 512],
+        },
+        Request::Region {
+            extent: Extent {
+                width: 512,
+                height: 512,
+            },
+            level: 1,
+            rect: [100, 200, 1024, 512],
+        },
+        Request::Region {
+            extent: Extent {
+                width: 1024,
+                height: 256,
+            },
+            level: 1,
+            rect: [100, 200, 1024, 512],
+        },
+        Request::Fit(extent()),
+        request,
+    ] {
+        let mut state = visible();
+        let effects = step(&mut state, ImageEvent::Demand(request));
+        let [ImageEffect::Reserve { ticket, .. }] = effects.as_slice() else {
+            panic!("reserve region")
+        };
+        let ticket = *ticket;
+        step(
+            &mut state,
+            ImageEvent::Granted {
+                ticket,
+                lease: MediaLease(8),
+            },
+        );
+        step(
+            &mut state,
+            ImageEvent::Decoded {
+                ticket,
+                decoded: DecodedLease(9),
+            },
+        );
+        step(
+            &mut state,
+            ImageEvent::Uploaded {
+                ticket,
+                result: UploadState::Complete(TextureLease(100, coverage)),
+            },
+        );
+        if coverage == request {
+            assert!(matches!(state, ImageState::Visible { view: TextureLease(100, actual), .. } if actual == request));
+        } else if matches!(
+            coverage,
+            Request::Region {
+                level: 1,
+                rect: [100, 200, 1024, 512],
+                ..
+            }
+        ) {
+            assert!(
+                matches!(state, ImageState::Recoverable {
+                work: Work { retained: RetainedView::Mounted(TextureLease(100, actual)), .. },
+                cause: RecoveryCause::RefinementPending,
+            } if actual == coverage),
+                "{state:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    state,
+                    ImageState::Recoverable {
+                        work: Work {
+                            retained: RetainedView::Mounted(TextureLease(99, _)),
+                            ..
+                        },
+                        cause: RecoveryCause::Renderer,
+                    }
+                ),
+                "incompatible source footprint must preserve the old preview: {state:?}"
+            );
+        }
+    }
 }
