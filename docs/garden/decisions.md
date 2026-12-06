@@ -1017,3 +1017,28 @@ causes a smaller Complete upload to be released, keep refinement pending rather 
 that completion flag. This conservative rule also keeps a previously complete retained view
 pending after a dropped smaller result; it remains mounted and sharp. A future coverage-reuse
 optimization may carry explicit provenance, tracked with the remaining #82 work.
+
+## Size exception: agent driver PR1 (virtual clock, mock mode, assertions)
+
+PR1 of the `--agent` driver lands at ~1,039 counted lines against the 1,000 budget (local
+guardrails warns; CI needs the `size-exception` label plus this entry). It cannot split
+at a capability boundary:
+
+- The counted bulk is one new module, `apps/desktop/src/agent/driver.rs` (~716 lines):
+  a single dispatch table (`tree`/`find`/`tap`/`move`/`drag`/`wheel`/`key`/`type`/
+  `type_env`/`resize`/`wait`/`snap`/`state`/`quit`) over one `Driver` session. Each
+  command is 5–30 lines; no command works without the session setup (engine start,
+  gallery link, secret snapshot, run-dir evidence) in the same file.
+- Mock mode (`MockSync::EmptyLibrary`, the reseed on first `SignedIn`) is the same
+  session setup with a different `Config`: landing the driver without it ships a CLI
+  that can only run against the real profile, which the brief forbids touching, and
+  landing the mock without the driver ships unused code (the loopback server's only
+  other consumer is `wiring_tests`).
+- The remainder (~300 lines) is the option parsing (`options.rs`), the `lib.rs`/`main.rs`
+  hook, `scripts/agent-drive` and the AGENTS.md pointer — all required to invoke the
+  driver at all.
+- The capability split already happened: PR2 takes real-clock mode, the `metrics`
+  command and the CI wiring. The residual ~39 lines over budget are dispatch arms and
+  redaction guards, not a separable capability; trimming them further would golf the
+  code (duplicate match arms, abbreviated diagnostics) against review-checklist #25's
+  total-transition-table spirit.
