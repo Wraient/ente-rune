@@ -599,6 +599,8 @@ fn menu_fullscreen_pick_toggles_and_the_label_follows() {
     // the window like the OS would: an unconfirmed request reverts on the next
     // reconcile (`refused_fullscreen_request_reverts`), so without the verdict
     // below the reopened menu would honestly read "Go fullscreen" again.
+    // Focus returns to the `⋯` button (it stays mounted: windowed chrome
+    // never auto-hides), not the viewer root.
     let mut rt = host_rt("viewer-ready-fit");
     press(&mut rt, "viewer-more");
     rt.frame(0.0);
@@ -608,7 +610,7 @@ fn menu_fullscreen_pick_toggles_and_the_label_follows() {
         panic!("viewer closed");
     };
     assert!(open.controls.is_fullscreen());
-    assert_eq!(rt.presented_focus_key(), Some("viewer"));
+    assert_eq!(rt.presented_focus_key(), Some("viewer-more"));
     rt.set_full_screen(true);
     rt.frame(0.0);
     press(&mut rt, "viewer-more");
@@ -625,6 +627,40 @@ fn menu_fullscreen_pick_toggles_and_the_label_follows() {
     press(&mut rt, "viewer-more");
     rt.frame(0.0);
     assert!(texts(&rt).iter().any(|s| s == "Go fullscreen"));
+}
+
+#[test]
+fn auto_hide_moves_menu_button_focus_back_to_the_viewer() {
+    // The fullscreen pick parks focus on the `⋯` button; when the hide
+    // deadline unmounts the toolbar under it, Rune's focus rescue must leave
+    // keyboard users on a mounted target (the viewer root), not a dead key
+    // or nothing. Pinning the rescue target keeps the pick's focus return
+    // honest past the auto-hide.
+    let mut rt = host_rt("viewer-ready-fit");
+    press(&mut rt, "viewer-more");
+    rt.frame(0.0);
+    press(&mut rt, "viewer-menu-fullscreen");
+    menu_closed(&rt);
+    assert_eq!(rt.presented_focus_key(), Some("viewer-more"));
+    rt.set_full_screen(true);
+    rt.frame(0.0);
+    let crate::ViewerState::Open(open) = rt.state.viewer.state() else {
+        panic!("viewer closed");
+    };
+    assert!(open.controls.is_fullscreen());
+    let (deadline, timer) = match &open_state(rt.state.viewer.state()).wake {
+        WakeTracker::Armed { deadline, timer } => (*deadline, *timer),
+        WakeTracker::Unarmed => panic!("entering fullscreen must arm the hide"),
+    };
+    rt.state.viewer.dispatch(deadline + 0.1, ViewerEvent::Wake { timer });
+    rt.invalidate();
+    rt.frame(0.0);
+    let crate::ViewerState::Open(open) = rt.state.viewer.state() else {
+        panic!("viewer closed");
+    };
+    assert!(!open.controls.is_visible(), "hide must have fired");
+    assert!(rt.find("viewer-more").is_none(), "toolbar must be unmounted");
+    assert_eq!(rt.presented_focus_key(), Some("viewer"));
 }
 
 #[test]

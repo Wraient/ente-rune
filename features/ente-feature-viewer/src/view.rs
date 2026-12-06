@@ -108,9 +108,18 @@ impl ViewerView {
     fn commit(&mut self, event: ViewerEvent, mut fx: Vec<ViewerEffect>, tx: &mut Tx) {
         // Dismissing the `⋯` menu hands focus back to its button (the menu's
         // anchor), with the focus-visible ring only when the keyboard closed
-        // it — the one commit whose parking target is not the viewer root.
+        // it. The menu's fullscreen pick closes the menu the same way: under
+        // an open menu the keymap swallows every key, so a ToggleFullscreen
+        // with the menu open is always the pick, never the `F` key. The
+        // trigger stays mounted (windowed chrome never auto-hides), so focus
+        // returns to it instead of the viewer root.
+        let menu_open = matches!(
+            &self.state,
+            ViewerState::Open(open) if matches!(open.overlay, OverlayState::MoreMenu)
+        );
         let close_more = matches!(event, ViewerEvent::CloseMoreMenu);
-        let ring = close_more && tx.by_keys();
+        let menu_pick = matches!(event, ViewerEvent::ToggleFullscreen) && menu_open;
+        let ring = (close_more || menu_pick) && tx.by_keys();
         fx.extend(self.dispatch(tx.clock(), event));
         // The window owns fullscreen: forward the machine's request. The next
         // poll reconciles back if the OS never confirms (see `step_sync`).
@@ -121,7 +130,7 @@ impl ViewerView {
             tx.live_only();
         }
         // Scenes deliberately do not execute fetch/decode/timer/fullscreen effects.
-        if close_more {
+        if close_more || menu_pick {
             tx.focus("viewer-more", ring);
             return;
         }

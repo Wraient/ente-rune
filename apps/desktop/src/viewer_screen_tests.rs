@@ -156,7 +156,13 @@ fn controls_activate_by_mouse_enter_and_touch_and_return_focus() {
                 assert_eq!(rt.presented_focus_key(), Some("viewer-closed"));
                 continue;
             }
-            focus(&rt);
+            if key == "viewer-menu-fullscreen" {
+                // The menu pick returns focus to the `⋯` button (still
+                // mounted), not the viewer root.
+                assert_eq!(rt.presented_focus_key(), Some("viewer-more"));
+            } else {
+                focus(&rt);
+            }
             let open = open(&rt);
             match key {
                 "viewer-next" => assert_eq!(open.current_item().id, 2),
