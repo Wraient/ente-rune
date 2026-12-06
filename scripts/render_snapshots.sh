@@ -50,6 +50,9 @@ for theme in dark light; do
     snap "viewer-$scene-$theme" --scene "viewer-$scene" --theme "$theme"
   done
   snap "viewer-narrow-$theme" --scene viewer-narrow --size 390x710 --theme "$theme"
+  snap "viewer-shortcuts-$theme" --scene viewer-shortcuts --theme "$theme"
+  snap "viewer-shortcuts-narrow-$theme" --scene viewer-shortcuts --size 390x710 --theme "$theme"
+  snap "viewer-more-menu-$theme" --scene viewer-more-menu --theme "$theme"
 done
 snap gallery-1920x1080 --scene gallery --size 1920x1080
 snap gallery-600x710 --scene gallery --size 600x710

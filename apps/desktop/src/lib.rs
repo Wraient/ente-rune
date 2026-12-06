@@ -425,6 +425,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             |s: &mut State| &mut s.viewer,
             cx.touch_controls(),
             cx.is_full_screen(),
+            dark,
         );
     }
     if s.root() == Root::Auth {
