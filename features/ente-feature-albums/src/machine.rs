@@ -282,12 +282,14 @@ fn cancel_targets(covers: &Covers) -> Vec<(i64, u64)> {
 
 /// Drop offscreen covers until one more cover fits (`MAX_COVER_ENTRIES` and
 /// `MAX_COVER_BYTES`). Offscreen `Ready` covers go first (relieving both bytes and entries);
-/// offscreen `Absent` entries go second only for entry pressure once the byte budget fits.
-/// `Failed` covers stay so failures are not retried. Admission emits `Rebuild` so the view
-/// drops evicted handles (checklist #46).
+/// under entry pressure once the byte budget fits, offscreen `Absent` entries go second and
+/// offscreen `Failed` entries last (so visible failures stay suppressed while offscreen ones
+/// cannot wedge `MAX_COVER_ENTRIES`). Admission emits `Rebuild` so the view drops evicted
+/// handles (checklist #46).
 fn evict_offscreen_ready(data: &mut ReadyData, wanted: &HashSet<i64>, cost: usize) {
     let mut offscreen_ready: Vec<i64> = Vec::new();
     let mut offscreen_absent: Vec<i64> = Vec::new();
+    let mut offscreen_failed: Vec<i64> = Vec::new();
     for (&id, cover) in &data.covers.entries {
         if wanted.contains(&id) {
             continue;
@@ -295,7 +297,8 @@ fn evict_offscreen_ready(data: &mut ReadyData, wanted: &HashSet<i64>, cost: usiz
         match cover.state {
             CoverState::Ready { .. } => offscreen_ready.push(id),
             CoverState::Absent => offscreen_absent.push(id),
-            CoverState::Decoding { .. } | CoverState::Failed => {}
+            CoverState::Failed => offscreen_failed.push(id),
+            CoverState::Decoding { .. } => {}
         }
     }
     offscreen_ready.sort_unstable();
@@ -312,12 +315,14 @@ fn evict_offscreen_ready(data: &mut ReadyData, wanted: &HashSet<i64>, cost: usiz
     if data.covers.reserved + cost > MAX_COVER_BYTES {
         return;
     }
-    offscreen_absent.sort_unstable();
-    for id in offscreen_absent {
-        if data.covers.entries.len() < MAX_COVER_ENTRIES {
-            break;
+    for mut bucket in [offscreen_absent, offscreen_failed] {
+        bucket.sort_unstable();
+        for id in bucket {
+            if data.covers.entries.len() < MAX_COVER_ENTRIES {
+                return;
+            }
+            data.covers.entries.remove(&id);
         }
-        data.covers.entries.remove(&id);
     }
 }
 
@@ -548,7 +553,12 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
         },
         AlbumsEvent::SelectAlbum(id) => match state {
             AlbumsState::Ready(data) => {
-                if data.albums.iter().any(|album| album.id == id) {
+                if data
+                    .sections
+                    .iter()
+                    .flat_map(|section| &section.indices)
+                    .any(|&index| data.albums[index].id == id)
+                {
                     vec![AlbumsEffect::OpenAlbum(id)]
                 } else {
                     Vec::new()

@@ -610,3 +610,69 @@ fn admission_is_bounded_in_entries_and_bytes() {
         assert!(admitted < count as usize, "the caps leave the rest as placeholders");
     }
 }
+
+#[test]
+fn offscreen_failed_covers_are_reclaimed_under_entry_pressure() {
+    let mut albums = Vec::new();
+    for id in 1..=4000i64 {
+        albums.push(AlbumEntry {
+            id,
+            name: format!("Album {id}"),
+            file_count: 1,
+            cover_file_id: Some(id),
+            kind: AlbumKind::Album,
+            pinned: false,
+            updated_us: Some(id),
+        });
+    }
+    let mut state = AlbumsState::Loading {
+        attempt: 0,
+        viewport: None,
+        generation: 0,
+    };
+    advance(&mut state, AlbumsEvent::AlbumsLoaded { attempt: 0, albums });
+    advance(
+        &mut state,
+        AlbumsEvent::Resized {
+            width: 4000.0,
+            scale: 0.5,
+            narrow: true,
+        },
+    );
+    // Fill all `MAX_COVER_ENTRIES` slots with failed covers across successive windows.
+    for (start, end) in [(1, 25), (25, 50), (50, 75), (75, 100)] {
+        advance(&mut state, AlbumsEvent::VisibleRows(start..end));
+        let batch: Vec<(i64, u64, u64)> = match &state {
+            AlbumsState::Ready(data) => data.covers.decoding(),
+            _ => panic!("not ready"),
+        };
+        for (id, generation, token) in batch {
+            advance(
+                &mut state,
+                AlbumsEvent::CoverDecoded {
+                    id,
+                    generation,
+                    token,
+                    result: Err(ente_media::DecodeError::TooLarge),
+                },
+            );
+        }
+    }
+    // While still on window (75..100), those visible failed covers stay suppressed (no retry).
+    let AlbumsState::Ready(data) = &state else {
+        panic!("not ready");
+    };
+    assert_eq!(data.covers.entries.len(), MAX_COVER_ENTRIES);
+    assert!(data.covers.decoding().is_empty(), "visible failures stay suppressed");
+
+    // Scrolling to new unseen albums must reclaim offscreen Failed entries so admission works.
+    advance(&mut state, AlbumsEvent::VisibleRows(100..105));
+    let AlbumsState::Ready(data) = &state else {
+        panic!("not ready");
+    };
+    assert!(
+        !data.covers.decoding().is_empty(),
+        "offscreen failures do not wedge admit"
+    );
+    assert!(data.covers.entries.len() <= MAX_COVER_ENTRIES);
+}

@@ -61,13 +61,76 @@ fn default_sort_is_updated_desc_with_favourites_first() {
 
 #[test]
 fn change_sort_covers_all_orders_and_preserves_priority() {
-    // Priorities: Favourites (1) = 8, Pinned (10) = 7, others (2,3,4,9) = 0.
-    // Within priority 0:
-    //   2: "Camera", id=2, updated=base-1d
-    //   3: "Screenshots", id=3, updated=base-2d
-    //   4: "Uncategorized", id=4, updated=base-3d
-    //   9: "Empty draft", id=9, updated=base-8d
-    let mut state = ready_mixed();
+    // Give each priority-0 album distinct creation id, name, and non-monotonic updated_us
+    // so every single one of the six `SortBy` orders yields a unique id sequence:
+    //   1: Favorites (priority 8)
+    //  10: Pinned    (priority 7)
+    //   2: "Delta",  id=2, updated=100
+    //   3: "Alpha",  id=3, updated=400
+    //   4: "Charlie",id=4, updated=200
+    //   5: "Bravo",  id=5, updated=300
+    let albums = vec![
+        AlbumEntry {
+            id: 1,
+            name: "Favorites".into(),
+            file_count: 5,
+            cover_file_id: None,
+            kind: AlbumKind::Favourites,
+            pinned: false,
+            updated_us: Some(10),
+        },
+        AlbumEntry {
+            id: 10,
+            name: "Pinned".into(),
+            file_count: 3,
+            cover_file_id: None,
+            kind: AlbumKind::Album,
+            pinned: true,
+            updated_us: Some(20),
+        },
+        AlbumEntry {
+            id: 2,
+            name: "Delta".into(),
+            file_count: 1,
+            cover_file_id: None,
+            kind: AlbumKind::Album,
+            pinned: false,
+            updated_us: Some(100),
+        },
+        AlbumEntry {
+            id: 3,
+            name: "Alpha".into(),
+            file_count: 1,
+            cover_file_id: None,
+            kind: AlbumKind::Album,
+            pinned: false,
+            updated_us: Some(400),
+        },
+        AlbumEntry {
+            id: 4,
+            name: "Charlie".into(),
+            file_count: 1,
+            cover_file_id: None,
+            kind: AlbumKind::Album,
+            pinned: false,
+            updated_us: Some(200),
+        },
+        AlbumEntry {
+            id: 5,
+            name: "Bravo".into(),
+            file_count: 1,
+            cover_file_id: None,
+            kind: AlbumKind::Album,
+            pinned: false,
+            updated_us: Some(300),
+        },
+    ];
+    let mut state = AlbumsState::Loading {
+        attempt: 0,
+        viewport: None,
+        generation: 0,
+    };
+    advance(&mut state, AlbumsEvent::AlbumsLoaded { attempt: 0, albums });
     advance(
         &mut state,
         AlbumsEvent::Resized {
@@ -81,12 +144,12 @@ fn change_sort_covers_all_orders_and_preserves_priority() {
     assert!(fx.is_empty(), "selecting the active sort is a no-op");
 
     for (sort, expected_mine) in [
-        (SortBy::NameAsc, vec![1, 10, 2, 9, 3, 4]),
-        (SortBy::NameDesc, vec![1, 10, 4, 3, 9, 2]),
-        (SortBy::CreatedAsc, vec![1, 10, 2, 3, 4, 9]),
-        (SortBy::CreatedDesc, vec![1, 10, 9, 4, 3, 2]),
-        (SortBy::UpdatedAsc, vec![1, 10, 9, 4, 3, 2]),
-        (SortBy::UpdatedDesc, vec![1, 10, 2, 3, 4, 9]),
+        (SortBy::NameAsc, vec![1, 10, 3, 5, 4, 2]),
+        (SortBy::NameDesc, vec![1, 10, 2, 4, 5, 3]),
+        (SortBy::CreatedAsc, vec![1, 10, 2, 3, 4, 5]),
+        (SortBy::CreatedDesc, vec![1, 10, 5, 4, 3, 2]),
+        (SortBy::UpdatedAsc, vec![1, 10, 2, 4, 5, 3]),
+        (SortBy::UpdatedDesc, vec![1, 10, 3, 5, 4, 2]),
     ] {
         let fx = advance(&mut state, AlbumsEvent::ChangeSort(sort));
         assert!(is_rebuild_only(&fx), "sort {sort:?} rebuilds layout rows");
@@ -105,7 +168,7 @@ fn change_sort_covers_all_orders_and_preserves_priority() {
         panic!("expected tile row after Mine header");
     };
     let row_ids: Vec<i64> = first_row.iter().map(|&idx| data.albums[idx].id).collect();
-    assert_eq!(row_ids, vec![1, 10, 2, 9, 3, 4]);
+    assert_eq!(row_ids, vec![1, 10, 3, 5, 4, 2]);
 }
 
 #[test]
@@ -181,13 +244,40 @@ fn uncategorized_groups_with_mine_and_hidden_has_no_section() {
 }
 
 #[test]
-fn tile_press_emits_open_album_for_known_ids_only() {
+fn tile_press_emits_open_album_for_visible_overview_ids_only() {
     let mut state = ready_mixed();
     let fx = advance(&mut state, AlbumsEvent::SelectAlbum(5));
     assert_eq!(fx.len(), 1);
     assert!(matches!(fx[0], AlbumsEffect::OpenAlbum(5)));
     let fx = advance(&mut state, AlbumsEvent::SelectAlbum(999));
     assert!(fx.is_empty());
+
+    // Hidden collections and empty Favourites stay in `data.albums` but have no tile in
+    // `sections`; pressing their id must be ignored while visible albums still open.
+    let mut albums = fixture::mixed();
+    albums.push(AlbumEntry {
+        id: 77,
+        name: "Secret".into(),
+        file_count: 5,
+        cover_file_id: None,
+        kind: AlbumKind::Hidden,
+        pinned: false,
+        updated_us: Some(1),
+    });
+    albums.push(AlbumEntry {
+        id: 78,
+        name: "Empty Favs".into(),
+        file_count: 0,
+        cover_file_id: None,
+        kind: AlbumKind::Favourites,
+        pinned: false,
+        updated_us: Some(1),
+    });
+    advance(&mut state, AlbumsEvent::AlbumsLoaded { attempt: 0, albums });
+    assert!(advance(&mut state, AlbumsEvent::SelectAlbum(77)).is_empty());
+    assert!(advance(&mut state, AlbumsEvent::SelectAlbum(78)).is_empty());
+    let fx = advance(&mut state, AlbumsEvent::SelectAlbum(2));
+    assert!(matches!(fx.as_slice(), [AlbumsEffect::OpenAlbum(2)]));
 }
 
 #[test]
@@ -346,61 +436,194 @@ fn tile_size_change_rebuilds_without_a_column_change() {
 
 #[test]
 fn transition_table_covers_every_state_event_pair() {
-    fn events() -> Vec<AlbumsEvent> {
-        vec![
-            AlbumsEvent::AlbumsLoaded {
-                attempt: 0,
-                albums: fixture::mixed(),
-            },
-            AlbumsEvent::AlbumsFailed {
-                attempt: 0,
-                message: "x".into(),
-            },
-            AlbumsEvent::Retry,
-            AlbumsEvent::SelectAlbum(1),
-            AlbumsEvent::ChangeSort(SortBy::NameAsc),
-            AlbumsEvent::Resized {
-                width: 1000.0,
-                scale: 1.0,
-                narrow: false,
-            },
-            AlbumsEvent::VisibleRows(0..3),
-            AlbumsEvent::CoverDecoded {
-                id: 1,
-                generation: 0,
-                token: 0,
-                result: Err(ente_media::DecodeError::TooLarge),
-            },
-            AlbumsEvent::CoverDropped {
-                id: 1,
-                generation: 0,
-                token: 0,
-                reason: ente_media::DropReason::Stale,
-            },
-        ]
+    #[derive(Clone, Copy)]
+    enum Init {
+        Loading,
+        Ready,
+        Empty,
+        Failed,
     }
-    for initial in ["loading", "ready", "empty", "failed"] {
-        for event in events() {
-            let mut state = match initial {
-                "loading" => AlbumsState::Loading {
+    #[derive(Clone, Copy)]
+    enum Ev {
+        Loaded,
+        Failed,
+        Retry,
+        Select,
+        Sort,
+        Resize,
+        Visible,
+        Decoded,
+        Dropped,
+    }
+    let inits = [Init::Loading, Init::Ready, Init::Empty, Init::Failed];
+    let evs = [
+        Ev::Loaded,
+        Ev::Failed,
+        Ev::Retry,
+        Ev::Select,
+        Ev::Sort,
+        Ev::Resize,
+        Ev::Visible,
+        Ev::Decoded,
+        Ev::Dropped,
+    ];
+    for init in inits {
+        for ev in evs {
+            let mut state = match init {
+                Init::Loading => AlbumsState::Loading {
                     attempt: 0,
                     viewport: None,
                     generation: 0,
                 },
-                "ready" => ready_mixed(),
-                "empty" => AlbumsState::Empty {
+                Init::Ready => ready_mixed(),
+                Init::Empty => AlbumsState::Empty {
                     attempt: 0,
                     viewport: None,
                     generation: 0,
                 },
-                _ => AlbumsState::Failed {
+                Init::Failed => AlbumsState::Failed {
                     attempt: 0,
                     message: "down".into(),
                     viewport: None,
                     generation: 0,
                 },
             };
-            let _ = advance(&mut state, event);
+            let event = match ev {
+                Ev::Loaded => AlbumsEvent::AlbumsLoaded {
+                    attempt: 0,
+                    albums: fixture::mixed(),
+                },
+                Ev::Failed => AlbumsEvent::AlbumsFailed {
+                    attempt: 0,
+                    message: "x".into(),
+                },
+                Ev::Retry => AlbumsEvent::Retry,
+                Ev::Select => AlbumsEvent::SelectAlbum(1),
+                Ev::Sort => AlbumsEvent::ChangeSort(SortBy::NameAsc),
+                Ev::Resize => AlbumsEvent::Resized {
+                    width: 1000.0,
+                    scale: 1.0,
+                    narrow: false,
+                },
+                Ev::Visible => AlbumsEvent::VisibleRows(0..3),
+                Ev::Decoded => AlbumsEvent::CoverDecoded {
+                    id: 1,
+                    generation: 0,
+                    token: 0,
+                    result: Err(ente_media::DecodeError::TooLarge),
+                },
+                Ev::Dropped => AlbumsEvent::CoverDropped {
+                    id: 1,
+                    generation: 0,
+                    token: 0,
+                    reason: ente_media::DropReason::Stale,
+                },
+            };
+            let fx = advance(&mut state, event);
+            match (init, ev) {
+                (Init::Loading | Init::Ready | Init::Empty | Init::Failed, Ev::Loaded) => {
+                    assert!(is_rebuild_only(&fx));
+                    assert!(matches!(state, AlbumsState::Ready(_)));
+                }
+                (Init::Loading | Init::Empty | Init::Failed, Ev::Failed) => {
+                    assert!(is_rebuild_only(&fx));
+                    assert!(matches!(state, AlbumsState::Failed { attempt: 0, .. }));
+                }
+                (Init::Ready, Ev::Failed) => {
+                    assert!(fx.is_empty());
+                    assert!(matches!(state, AlbumsState::Ready(_)));
+                }
+                (Init::Failed, Ev::Retry) => {
+                    assert!(is_rebuild_only(&fx));
+                    assert!(matches!(state, AlbumsState::Loading { attempt: 1, .. }));
+                }
+                (Init::Loading, Ev::Retry) => {
+                    assert!(fx.is_empty());
+                    assert!(matches!(state, AlbumsState::Loading { attempt: 0, .. }));
+                }
+                (Init::Empty, Ev::Retry) => {
+                    assert!(fx.is_empty());
+                    assert!(matches!(state, AlbumsState::Empty { attempt: 0, .. }));
+                }
+                (Init::Ready, Ev::Retry) => {
+                    assert!(fx.is_empty());
+                    assert!(matches!(state, AlbumsState::Ready(_)));
+                }
+                (Init::Ready, Ev::Select) => {
+                    assert!(matches!(fx.as_slice(), [AlbumsEffect::OpenAlbum(1)]));
+                    assert!(matches!(state, AlbumsState::Ready(_)));
+                }
+                (Init::Ready, Ev::Sort) => {
+                    assert!(is_rebuild_only(&fx));
+                    assert!(matches!(
+                        &state,
+                        AlbumsState::Ready(d) if d.sort_by == SortBy::NameAsc
+                    ));
+                }
+                (Init::Ready, Ev::Resize) => {
+                    assert!(is_rebuild_only(&fx));
+                    assert!(matches!(
+                        &state,
+                        AlbumsState::Ready(d) if matches!(d.layout, LayoutState::Measured(_))
+                    ));
+                }
+                (Init::Ready, Ev::Visible) => {
+                    assert!(fx.is_empty());
+                    assert!(matches!(
+                        &state,
+                        AlbumsState::Ready(d) if d.visible == Some(0..3)
+                    ));
+                }
+                (Init::Loading, Ev::Resize) => {
+                    assert!(fx.is_empty());
+                    assert!(matches!(state, AlbumsState::Loading { viewport: Some(_), .. }));
+                }
+                (Init::Empty, Ev::Resize) => {
+                    assert!(fx.is_empty());
+                    assert!(matches!(state, AlbumsState::Empty { viewport: Some(_), .. }));
+                }
+                (Init::Failed, Ev::Resize) => {
+                    assert!(fx.is_empty());
+                    assert!(matches!(state, AlbumsState::Failed { viewport: Some(_), .. }));
+                }
+                (Init::Loading, Ev::Select | Ev::Sort | Ev::Visible | Ev::Decoded | Ev::Dropped) => {
+                    assert!(fx.is_empty());
+                    assert!(matches!(
+                        state,
+                        AlbumsState::Loading {
+                            attempt: 0,
+                            viewport: None,
+                            ..
+                        }
+                    ));
+                }
+                (Init::Empty, Ev::Select | Ev::Sort | Ev::Visible | Ev::Decoded | Ev::Dropped) => {
+                    assert!(fx.is_empty());
+                    assert!(matches!(
+                        state,
+                        AlbumsState::Empty {
+                            attempt: 0,
+                            viewport: None,
+                            ..
+                        }
+                    ));
+                }
+                (Init::Failed, Ev::Select | Ev::Sort | Ev::Visible | Ev::Decoded | Ev::Dropped) => {
+                    assert!(fx.is_empty());
+                    assert!(matches!(
+                        state,
+                        AlbumsState::Failed {
+                            attempt: 0,
+                            viewport: None,
+                            ..
+                        }
+                    ));
+                }
+                (Init::Ready, Ev::Decoded | Ev::Dropped) => {
+                    assert!(fx.is_empty());
+                    assert!(matches!(state, AlbumsState::Ready(_)));
+                }
+            }
         }
     }
 }
