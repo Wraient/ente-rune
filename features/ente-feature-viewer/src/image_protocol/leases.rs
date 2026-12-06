@@ -124,8 +124,14 @@ impl<T> WorkResource<T> {
     }
     /// Invoke only after upload/staging completion. No decoded CPU owner survives this transfer.
     pub fn uploaded<U>(self, texture: U, coverage: Request, quality: Quality) -> GpuResource<U> {
-        let Self { value, mut permit } = self;
+        let Self { value, permit } = self;
+        // If CPU disposal unwinds, drop the texture before publishing the permit's failure.
+        let pending = WorkResource { value: texture, permit };
         drop(value);
+        let WorkResource {
+            value: texture,
+            mut permit,
+        } = pending;
         let sender = permit.sender.take();
         if let Some(sender) = sender {
             publish(
