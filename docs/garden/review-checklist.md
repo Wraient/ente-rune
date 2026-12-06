@@ -340,3 +340,5 @@ line in the same PR that fixes it: the list only grows from real escapes.
 90. **Docs diff is owned by this PR.** `git diff origin/main -- docs/` shows only edits this PR
     owns; no section of `decisions.md` or `ledger.md` is deleted or reverted by a stale copy.
     *(#88 stale decisions overwrite)*
+
+91. **Upload retries bind to source content.** A replaced or missing source must restart Read/hash and invalidate old ciphertext, never resume a stale PUT. Pin chunk finality, separate headers and the exact dedupe hash parameters with independent fixtures. Reject early Created in every stage, including Put and Cancelling. A failed committing worker does not certify non-commit: cancel must reconcile before discard, and a failed query must remain recoverable. *(#114 cross-model and hosted round 1)*
