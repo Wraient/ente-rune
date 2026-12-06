@@ -418,8 +418,9 @@ There is **no output-size refusal and no default deadline**, matching Electron's
 (`image.ts:12-31`) and its fallback to the original blob (`convert-core.ts:29-56`). A caller may
 opt into a deadline with `with_timeout`; `ConvertCancel` is the normal termination path. Errors
 are typed: unavailable converter, unsupported input, scratch/I/O, timeout, cancellation, nonzero
-exit and unsafe output (symlink/non-regular file). Output is checked as a regular file and reset
-to 0600 after the helper exits. The process lifecycle remains an explicit
+exit, empty output and unsafe output (symlink/non-regular file). Output is checked as a regular
+file and reset to 0600 after the helper exits; on Windows the base inherits ACLs, so it must be a
+trusted, restrictive directory. The process lifecycle remains an explicit
 `ProcessState`/`ProcessEvent`/`ProcessEffect` machine with attempt-tagged events: spawn → wait →
 exit, or deadline/cancel → kill → reap. On Unix the helper runs in its own process group, so a
 timeout or cancellation kills the whole converter tree; the wait is a 10 ms slice loop only while

@@ -260,6 +260,8 @@ pub struct ImageConverter {
     converter: Converter,
     scratch: ScratchRoot,
     timeout: Option<Duration>,
+    #[cfg(test)]
+    timeout_signal: Option<Arc<AtomicBool>>,
 }
 
 impl ImageConverter {
@@ -275,6 +277,8 @@ impl ImageConverter {
             converter,
             scratch,
             timeout: None,
+            #[cfg(test)]
+            timeout_signal: None,
         })
     }
 
@@ -283,6 +287,8 @@ impl ImageConverter {
             converter,
             scratch,
             timeout: None,
+            #[cfg(test)]
+            timeout_signal: None,
         }
     }
 
@@ -290,6 +296,12 @@ impl ImageConverter {
     /// should normally rely on [`ConvertCancel`] on supersede/close (see #31).
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_timeout_signal(mut self, signal: Arc<AtomicBool>) -> Self {
+        self.timeout_signal = Some(signal);
         self
     }
 
@@ -364,9 +376,20 @@ impl ImageConverter {
                 reap(child, &mut state, effects, attempt, self.converter.program())?;
                 return Err(stop_error(cause, self.timeout));
             }
-            if let Some(timeout) = self.timeout
-                && started.elapsed() >= timeout
-            {
+            let signal_expired = {
+                #[cfg(test)]
+                {
+                    self.timeout_signal
+                        .as_ref()
+                        .is_some_and(|signal| signal.load(Ordering::Acquire))
+                }
+                #[cfg(not(test))]
+                {
+                    false
+                }
+            };
+            let expired = self.timeout.is_some_and(|timeout| started.elapsed() >= timeout) || signal_expired;
+            if expired {
                 let effects = step(&mut state, ProcessEvent::Deadline { attempt });
                 let cause = stop_cause(&state);
                 reap(child, &mut state, effects, attempt, self.converter.program())?;
