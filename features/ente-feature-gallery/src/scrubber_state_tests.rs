@@ -421,6 +421,7 @@ fn relayout_drops_a_stale_visible_row_and_set_visible_repositions() {
             id: 30 - i as i64,
             creation_time: 30 - i as i64,
             day: date(2026, 11, 1).checked_sub(jiff::Span::new().days(i as i64)).unwrap(),
+            kind: crate::FileKind::Image,
         })
         .collect();
     let items_b: Vec<crate::Item> = (0..10)
@@ -428,6 +429,7 @@ fn relayout_drops_a_stale_visible_row_and_set_visible_repositions() {
             id: 10 - i as i64,
             creation_time: 10 - i as i64,
             day: if i < 5 { date(2026, 11, 20) } else { date(2026, 11, 19) },
+            kind: crate::FileKind::Image,
         })
         .collect();
     let layout_a = layout_of(&items_a, 1);
@@ -491,6 +493,7 @@ fn height_only_resize_keeps_the_focused_pill_and_presented_row() {
             id: 10 - i as i64,
             creation_time: 10 - i as i64,
             day: if i < 5 { date(2026, 11, 20) } else { date(2026, 11, 19) },
+            kind: crate::FileKind::Image,
         })
         .collect();
     let days: Vec<jiff::civil::Date> = items.iter().map(|i| i.day).collect();
@@ -548,6 +551,7 @@ fn width_only_relayout_keeps_the_focused_pill() {
             id: 10 - i as i64,
             creation_time: 10 - i as i64,
             day: if i < 5 { date(2026, 11, 20) } else { date(2026, 11, 19) },
+            kind: crate::FileKind::Image,
         })
         .collect();
     let days: Vec<jiff::civil::Date> = items.iter().map(|i| i.day).collect();
@@ -720,6 +724,7 @@ fn height_only_resize_reuses_row_keys() {
                 id,
                 creation_time: id,
                 day: date(2026, 11, 1).checked_sub(jiff::Span::new().days(i as i64)).unwrap(),
+                kind: crate::FileKind::Image,
             }
         })
         .collect();

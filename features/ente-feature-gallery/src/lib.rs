@@ -10,6 +10,7 @@ pub mod budget;
 pub mod calendar_clock;
 pub mod dates;
 pub mod fixture;
+pub mod item;
 pub mod layout;
 pub mod machine;
 pub mod scrubber;
@@ -20,7 +21,8 @@ pub mod tiles;
 pub mod timeline;
 pub mod view;
 
-use jiff::civil::Date;
+pub use item::{FileKind, Item};
+
 use rune::{Tx, Waker};
 
 use dates::Calendar;
@@ -29,15 +31,6 @@ use machine::TileState;
 use machine::{FailedPhase, FeedState, GalleryEvent, JumpState, Model, Source, step};
 use scrubber::ScrollLive;
 use services::Services;
-
-/// One timeline entry: a file id, its timeline sort key and the local day it was taken.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Item {
-    pub id: i64,
-    /// Epoch microseconds; the timeline orders newest first, then id descending.
-    pub creation_time: i64,
-    pub day: Date,
-}
 
 /// What the app shell shows in the content area.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -789,6 +782,8 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod badge_tests;
 #[cfg(test)]
 mod empty_tests;
 #[cfg(test)]

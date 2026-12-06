@@ -4,8 +4,13 @@
 use jiff::civil::Date;
 use jiff::{Span, Timestamp, tz::TimeZone};
 
+use crate::FileKind;
+use crate::Gallery;
 use crate::Item;
 use crate::dates::Calendar;
+use crate::machine::{Model, Source};
+use crate::scrubber::ScrollLive;
+use crate::services::Services;
 use ente_media::synthetic::mix;
 
 /// The fixed "now" of fixture runs, so labels ("Today", year suffixes) never drift.
@@ -46,6 +51,7 @@ pub fn library(n: usize, calendar: &Calendar) -> Vec<Item> {
                 id,
                 creation_time: id,
                 day,
+                kind: FileKind::Image,
             });
         }
     }
@@ -57,9 +63,39 @@ pub fn library(n: usize, calendar: &Calendar) -> Vec<Item> {
             id,
             creation_time: id,
             day: oldest,
+            kind: FileKind::Image,
         });
     }
     items
+}
+
+/// [`library`] with kinds cycling image, video, image, live photo: enough badges on every
+/// mounted row for the `gallery-video-badges` scene without changing the plain fixture.
+fn mixed_library(n: usize, calendar: &Calendar) -> Vec<Item> {
+    let mut items = library(n, calendar);
+    for (index, item) in items.iter_mut().enumerate() {
+        item.kind = match index % 4 {
+            1 => FileKind::Video,
+            3 => FileKind::LivePhoto,
+            _ => FileKind::Image,
+        };
+    }
+    items
+}
+
+impl Gallery {
+    /// The same deterministic library as [`Gallery::fixture`], with every fourth tile a video
+    /// and every fourth a live photo, for the badge scene and tests. Existing scenes keep
+    /// [`Gallery::fixture`] so their pixels (and baselines) stay unchanged.
+    pub fn fixture_mixed(n: usize) -> Self {
+        let calendar = calendar();
+        let items = mixed_library(n, &calendar);
+        Self {
+            model: Model::new(Source::Fixture, calendar, items),
+            scroll: ScrollLive::default(),
+            services: Services::new(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -96,5 +132,37 @@ mod tests {
         let c = calendar();
         assert!(library(0, &c).is_empty());
         assert_eq!(library(3, &c).len(), 3);
+    }
+
+    #[test]
+    fn mixed_library_cycles_both_badge_kinds_on_the_same_timeline() {
+        let c = calendar();
+        let plain = library(12, &c);
+        let mixed = mixed_library(12, &c);
+        assert!(plain.iter().all(|item| item.kind == FileKind::Image));
+        assert_eq!(
+            mixed.iter().map(|item| item.kind).collect::<Vec<_>>(),
+            [
+                FileKind::Image,
+                FileKind::Video,
+                FileKind::Image,
+                FileKind::LivePhoto,
+                FileKind::Image,
+                FileKind::Video,
+                FileKind::Image,
+                FileKind::LivePhoto,
+                FileKind::Image,
+                FileKind::Video,
+                FileKind::Image,
+                FileKind::LivePhoto,
+            ]
+        );
+        assert!(
+            mixed
+                .iter()
+                .map(|item| (item.id, item.day))
+                .eq(plain.iter().map(|item| (item.id, item.day))),
+            "mixed kinds keep the plain fixture's ids and days"
+        );
     }
 }

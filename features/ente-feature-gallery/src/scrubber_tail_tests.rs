@@ -61,12 +61,14 @@ fn hover_at_the_tail_endpoint_previews_the_oldest_month() {
             id: 6 - i,
             creation_time: 6 - i,
             day: date(2026, 12, 1),
+            kind: crate::FileKind::Image,
         });
     }
     items.push(crate::Item {
         id: 1,
         creation_time: 1,
         day: date(2026, 11, 30),
+        kind: crate::FileKind::Image,
     });
     let days: Vec<jiff::civil::Date> = items.iter().map(|i| i.day).collect();
     let rows = crate::layout::rows(&days, &grid);
@@ -148,6 +150,7 @@ fn oldest_month_snap_uses_the_live_endpoint_not_the_tail_row() {
             id,
             creation_time: id,
             day: date(2026, 11, 1),
+            kind: crate::FileKind::Image,
         });
         id -= 1;
     }
@@ -156,6 +159,7 @@ fn oldest_month_snap_uses_the_live_endpoint_not_the_tail_row() {
             id,
             creation_time: id,
             day: date(2026, 10, 1),
+            kind: crate::FileKind::Image,
         });
         id -= 1;
     }
@@ -163,6 +167,7 @@ fn oldest_month_snap_uses_the_live_endpoint_not_the_tail_row() {
         id,
         creation_time: id,
         day: date(2026, 9, 1),
+        kind: crate::FileKind::Image,
     });
     let grid = Grid::for_width(1063.0);
     let days: Vec<jiff::civil::Date> = items.iter().map(|i| i.day).collect();
@@ -223,11 +228,13 @@ fn packed_row_offset_space_names_one_month_across_drag_start() {
             id: 2,
             creation_time: 2,
             day: date(2026, 1, 1),
+            kind: crate::FileKind::Image,
         },
         crate::Item {
             id: 1,
             creation_time: 1,
             day: date(2025, 12, 31),
+            kind: crate::FileKind::Image,
         },
     ];
     let days: Vec<jiff::civil::Date> = items.iter().map(|i| i.day).collect();
@@ -610,6 +617,7 @@ fn sync_hiding_the_rail_retires_a_held_drag() {
                 id,
                 creation_time: id,
                 day: date(2026, 1, 1),
+                kind: crate::FileKind::Image,
             }
         })
         .collect();

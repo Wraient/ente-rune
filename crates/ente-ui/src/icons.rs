@@ -7,6 +7,8 @@
 //! - Navigation-panel toggle: ente's own inline SVG (PhotosNavigationShell.tsx
 //!   `NormalHeaderContents`).
 //! - Back-to-top chevron: `@mui/icons-material` `KeyboardArrowUp` (MIT), as FileList.tsx uses.
+//! - Grid tile badges: `@mui/icons-material` 9.5.0 `PlayCircleOutlineOutlined` and
+//!   `AlbumOutlined` (MIT), as FileList.tsx draws its video/live-photo overlay.
 //! - Wordmark: web/packages/base/components/ente-wordmark.ts (AGPL-3.0, as this repository).
 //! - Empty-state duck: web/apps/photos/public/images/empty-album/duck.svg (AGPL-3.0).
 //! - Empty-library artwork: web/apps/photos/public/images/empty-state/ente_empty_state_figma.svg
@@ -81,6 +83,21 @@ pub static NAV_PANEL: Icon = hugeicon(
 pub static ARROW_UP: Icon = hugeicon(
     "ente-arrow-up",
     r#"<path d="M7.41 15.41 12 10.83l4.59 4.58L18 14l-6-6-6 6z" fill="currentColor"/>"#,
+);
+
+/// MUI `PlayCircleOutlineOutlined` (`@mui/icons-material` 9.5.0). FileList.tsx draws it in the
+/// grid's file-type indicator when a video has no duration string; it is the same 20 pt size as
+/// MUI's `fontSize="small"` (FileList.tsx:1471-1472).
+pub static PLAY_CIRCLE_OUTLINE: Icon = hugeicon(
+    "ente-play-circle-outline",
+    r#"<path d="m10 16.5 6-4.5-6-4.5zM12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2m0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8" fill="currentColor"/>"#,
+);
+
+/// MUI `AlbumOutlined` (`@mui/icons-material` 9.5.0), the live-photo badge at 20 pt
+/// (`fontSize="small"`, FileList.tsx:1246-1249).
+pub static ALBUM_OUTLINED: Icon = hugeicon(
+    "ente-album-outlined",
+    r#"<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2m0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8m0-12.5c-2.49 0-4.5 2.01-4.5 4.5s2.01 4.5 4.5 4.5 4.5-2.01 4.5-4.5-2.01-4.5-4.5-4.5m0 5.5c-.55 0-1-.45-1-1s.45-1 1-1 1 .45 1 1-.45 1-1 1" fill="currentColor"/>"#,
 );
 
 /// The `ente` wordmark (viewBox 844×264); drawn `WORDMARK_WIDTH` square it is 20 pt tall, as

@@ -18,6 +18,7 @@ snap() {
 }
 for theme in dark light; do
   snap "gallery-$theme" --scene gallery --theme "$theme"
+  snap "gallery-video-badges-$theme" --scene gallery-video-badges --theme "$theme"
   snap "auth-shell-$theme" --scene auth-shell --theme "$theme"
   snap "auth-shell-narrow-$theme" --scene auth-shell --size 800x700 --theme "$theme"
   snap "auth-boot-failed-$theme" --scene auth-boot-failed --theme "$theme"
