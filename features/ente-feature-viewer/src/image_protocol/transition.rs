@@ -20,6 +20,18 @@ fn work(source: SourceLease, request: Request, fallback: FallbackState, retained
         capacity: CapacityEpoch::Unseen,
     }
 }
+fn sharper(old: Request, incoming: Request) -> bool {
+    old.covers(incoming) && !incoming.covers(old)
+}
+pub(super) fn settles(work: &Work, coverage: Request, complete: bool) -> bool {
+    complete
+        && work.plan.extent == work.request.extent()
+        && (matches!((work.request, coverage), (Request::Fit(..), Request::Fit(..))) || coverage.covers(work.request))
+        && match &work.retained {
+            RetainedView::Empty => true,
+            RetainedView::Mounted(old) => !sharper(old.1, coverage),
+        }
+}
 fn replan(mut work: Work) -> Work {
     work.plan.extent = work.request.extent();
     work
@@ -297,10 +309,11 @@ pub(crate) fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect
             let incoming = match result {
                 UploadState::Complete(view) | UploadState::Provisional(view) => view,
             };
+            let complete = settles(&work, incoming.1, complete);
             // Coverage belongs to the uploaded bundle, not the requested decode plan.
             // Do not publish a reduced result over a sharper retained preview.
             let (retained, effects, complete) = match work.retained {
-                RetainedView::Mounted(old) if old.1.covers(incoming.1) && !incoming.1.covers(old.1) => (
+                RetainedView::Mounted(old) if sharper(old.1, incoming.1) => (
                     RetainedView::Mounted(old),
                     vec![ImageEffect::Release(Lease::Texture(incoming))],
                     false,
@@ -315,19 +328,12 @@ pub(crate) fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect
                 }
             };
             let next = match retained {
-                RetainedView::Mounted(view)
-                    if complete
-                        && work.plan.extent == work.request.extent()
-                        && (matches!((work.request, view.1), (Request::Fit(..), Request::Fit(..)))
-                            || view.1.covers(work.request)) =>
-                {
-                    S::Visible {
-                        source: work.source,
-                        request: work.request,
-                        fallback: work.fallback,
-                        view,
-                    }
-                }
+                RetainedView::Mounted(view) if complete => S::Visible {
+                    source: work.source,
+                    request: work.request,
+                    fallback: work.fallback,
+                    view,
+                },
                 retained @ (RetainedView::Empty | RetainedView::Mounted(..)) => S::Recoverable {
                     work: Work { retained, ..work },
                     cause: RecoveryCause::RefinementPending,

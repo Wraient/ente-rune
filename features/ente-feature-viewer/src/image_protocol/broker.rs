@@ -43,6 +43,7 @@ pub enum Slot {
     Texture(Owner, u64, Role, CapacityCause),
     RetiringWork(Owner, Bytes),
     RetiringTexture(Owner, u64, CapacityCause),
+    Abandoned(Owner, u64),
 }
 impl Slot {
     fn owner(self) -> Option<Owner> {
@@ -51,7 +52,8 @@ impl Slot {
             Self::Working(owner, ..)
             | Self::Texture(owner, ..)
             | Self::RetiringWork(owner, ..)
-            | Self::RetiringTexture(owner, ..) => Some(owner),
+            | Self::RetiringTexture(owner, ..)
+            | Self::Abandoned(owner, _) => Some(owner),
         }
     }
     pub fn id(self) -> Option<LeaseId> {
@@ -64,7 +66,9 @@ impl Slot {
         match self {
             Self::Empty => Bytes::default(),
             Self::Working(_, bytes, _) | Self::RetiringWork(_, bytes) => bytes,
-            Self::Texture(_, bytes, ..) | Self::RetiringTexture(_, bytes, ..) => Bytes { cpu: 0, gpu: bytes },
+            Self::Texture(_, bytes, ..) | Self::RetiringTexture(_, bytes, ..) | Self::Abandoned(_, bytes) => {
+                Bytes { cpu: 0, gpu: bytes }
+            }
         }
     }
 }
@@ -105,6 +109,8 @@ pub enum BrokerEvent {
     Retire(LeaseId),
     /// Actual worker exit or GPU completion/drop, never logical cancellation.
     Released(LeaseId),
+    Abandoned(LeaseId),
+    Teardown(LeaseId),
     Resize {
         extent: Extent,
         preview: Preview,
@@ -122,6 +128,7 @@ pub enum BrokerEffect {
     RetireWork(Ticket, LeaseId),
     RetireTexture(LeaseId),
     Released(Ticket),
+    Abandoned(LeaseId),
     Capacity(u64, CapacityCause),
 }
 impl BrokerState {
@@ -262,7 +269,7 @@ fn retire(slot: &mut Slot) -> Vec<BrokerEffect> {
             *slot = Slot::RetiringTexture(owner, bytes, cause);
             vec![BrokerEffect::RetireTexture(owner.id)]
         }
-        Slot::Empty | Slot::RetiringWork(..) | Slot::RetiringTexture(..) => vec![],
+        Slot::Empty | Slot::RetiringWork(..) | Slot::RetiringTexture(..) | Slot::Abandoned(..) => vec![],
     }
 }
 fn released(b: &mut Budget, id: LeaseId) -> Vec<BrokerEffect> {
@@ -270,10 +277,12 @@ fn released(b: &mut Budget, id: LeaseId) -> Vec<BrokerEffect> {
         return vec![];
     };
     match *slot {
-        Slot::RetiringWork(owner, _) | Slot::RetiringTexture(owner, ..) => {
+        Slot::RetiringWork(owner, _) | Slot::RetiringTexture(owner, ..) | Slot::Abandoned(owner, _) => {
             let cause = match *slot {
                 Slot::RetiringTexture(_, _, cause) => cause,
-                Slot::Empty | Slot::Working(..) | Slot::Texture(..) | Slot::RetiringWork(..) => CapacityCause::Change,
+                Slot::Empty | Slot::Working(..) | Slot::Texture(..) | Slot::RetiringWork(..) | Slot::Abandoned(..) => {
+                    CapacityCause::Change
+                }
             };
             let ticket = owner.ticket;
             *slot = Slot::Empty;
@@ -330,7 +339,7 @@ pub fn broker_step(state: &mut BrokerState, event: BrokerEvent) -> Vec<BrokerEff
                     b.epoch = b.epoch.saturating_add(1);
                     vec![BrokerEffect::RetireTexture(id), BrokerEffect::Capacity(b.epoch, cause)]
                 }
-                Slot::Empty | Slot::Texture(..) | Slot::RetiringTexture(..) => vec![],
+                Slot::Empty | Slot::Texture(..) | Slot::RetiringTexture(..) | Slot::Abandoned(..) => vec![],
             }
         }
         (BrokerState::Open(b), event @ (BrokerEvent::Mounted(id) | BrokerEvent::Reuse(id))) => {
@@ -340,7 +349,8 @@ pub fn broker_step(state: &mut BrokerState, event: BrokerEvent) -> Vec<BrokerEff
                 | Slot::Working(..)
                 | Slot::Texture(..)
                 | Slot::RetiringWork(..)
-                | Slot::RetiringTexture(..) => None,
+                | Slot::RetiringTexture(..)
+                | Slot::Abandoned(..) => None,
             }) else {
                 return vec![];
             };
@@ -379,9 +389,37 @@ pub fn broker_step(state: &mut BrokerState, event: BrokerEvent) -> Vec<BrokerEff
             effects.push(BrokerEffect::Capacity(b.epoch, CapacityCause::Change));
             effects
         }
-        (state @ (BrokerState::Open(..) | BrokerState::Closing(..)), BrokerEvent::Released(id)) => {
+        (BrokerState::Open(b) | BrokerState::Closing(b), BrokerEvent::Abandoned(id)) => {
+            let Some(slot) = b.slots.iter_mut().find(|s| s.id() == Some(id)) else {
+                return vec![];
+            };
+            let (owner, bytes, working) = match *slot {
+                Slot::Working(owner, bytes, _) | Slot::RetiringWork(owner, bytes) => (owner, bytes.gpu, true),
+                Slot::Texture(owner, bytes, ..) | Slot::RetiringTexture(owner, bytes, _) => (owner, bytes, false),
+                Slot::Empty | Slot::Abandoned(..) => return vec![],
+            };
+            *slot = Slot::Abandoned(owner, bytes);
+            let mut effects = vec![BrokerEffect::Released(owner.ticket), BrokerEffect::Abandoned(id)];
+            if working {
+                b.epoch = b.epoch.saturating_add(1);
+                effects.push(BrokerEffect::Capacity(b.epoch, CapacityCause::NonProgress));
+            }
+            effects
+        }
+        (
+            state @ (BrokerState::Open(..) | BrokerState::Closing(..)),
+            event @ (BrokerEvent::Released(id) | BrokerEvent::Teardown(id)),
+        ) => {
             let effects = match state {
-                BrokerState::Open(b) | BrokerState::Closing(b) => released(b, id),
+                BrokerState::Open(b) | BrokerState::Closing(b) => {
+                    if matches!(event, BrokerEvent::Teardown(..))
+                        == matches!(b.slots.iter().find(|s| s.id() == Some(id)), Some(Slot::Abandoned(..)))
+                    {
+                        released(b, id)
+                    } else {
+                        vec![]
+                    }
+                }
                 BrokerState::Closed => vec![],
             };
             if matches!(state,BrokerState::Closing(b) if b.slots.iter().all(|s|matches!(s,Slot::Empty))) {
@@ -406,7 +444,14 @@ pub fn broker_step(state: &mut BrokerState, event: BrokerEvent) -> Vec<BrokerEff
             BrokerState::Closing(..) | BrokerState::Closed,
             BrokerEvent::Mounted(..) | BrokerEvent::Reuse(..) | BrokerEvent::Resize { .. } | BrokerEvent::Close,
         )
-        | (BrokerState::Closed, BrokerEvent::Uploaded(..) | BrokerEvent::Retire(..) | BrokerEvent::Released(..)) => {
+        | (
+            BrokerState::Closed,
+            BrokerEvent::Uploaded(..)
+            | BrokerEvent::Retire(..)
+            | BrokerEvent::Released(..)
+            | BrokerEvent::Abandoned(..)
+            | BrokerEvent::Teardown(..),
+        ) => {
             vec![]
         }
     }

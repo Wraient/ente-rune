@@ -3,16 +3,47 @@ use super::{
     ImageFailure, RecoveryCause, Request, Ticket,
     broker::{Bytes, LeaseId, MAX_LEASES},
 };
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{
+    Arc,
+    mpsc::{self, Receiver, SyncSender, TrySendError},
+};
 #[derive(Clone)]
 pub(crate) struct Port {
     pub sender: SyncSender<Notice>,
     pub wake: ente_media::Wake,
+    origin: Arc<()>,
 }
 impl Port {
     pub(crate) fn channel(wake: ente_media::Wake) -> (Self, Receiver<Notice>) {
         let (sender, inbox) = mpsc::sync_channel(2 * MAX_LEASES);
-        (Self { sender, wake }, inbox)
+        (
+            Self {
+                sender,
+                wake,
+                origin: Arc::new(()),
+            },
+            inbox,
+        )
+    }
+    pub(crate) fn teardown(&self, id: LeaseId) -> GpuTeardown {
+        GpuTeardown {
+            id,
+            origin: self.origin.clone(),
+        }
+    }
+    pub(crate) fn accepts(&self, acknowledgement: &GpuTeardown) -> bool {
+        Arc::ptr_eq(&self.origin, &acknowledgement.origin)
+    }
+}
+/// Issued only after abandonment is consumed; acknowledge after device teardown.
+#[derive(Debug)]
+pub struct GpuTeardown {
+    id: LeaseId,
+    origin: Arc<()>,
+}
+impl GpuTeardown {
+    pub fn id(&self) -> LeaseId {
+        self.id
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +59,10 @@ pub(crate) enum Notice {
         quality: Quality,
     },
     Released(LeaseId),
+    UploadAbandoned {
+        id: LeaseId,
+        ticket: Ticket,
+    },
     Abandoned(LeaseId),
     Failed {
         id: LeaseId,
@@ -43,15 +78,26 @@ pub fn wake_after_schedule(schedule: ente_media::Wake, observer: ente_media::Wak
         observer();
     })
 }
+pub(crate) fn isolate<T>(f: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            if let Err(nested) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
+                std::mem::forget(nested);
+            }
+            None
+        }
+    }
+}
 fn publish(port: &Port, notice: Notice) {
-    // Four move-only leases emit at most Uploaded + one terminal notice each. Slots are
-    // not reused until their settlement is consumed. See viewer-broker.md's bound proof.
-    // Isolate foreign waker/destructor panics.
-    if port.sender.try_send(notice).is_ok()
-        && let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (port.wake)()))
-        && let Err(nested) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
-    {
-        std::mem::forget(nested);
+    // At most two notices per admitted lease; disconnected means the runner is gone.
+    let sent = port.sender.try_send(notice);
+    debug_assert!(
+        !matches!(&sent, Err(TrySendError::Full(..))),
+        "ownership notice queue exceeded its producer bound"
+    );
+    if sent.is_ok() {
+        let _ = isolate(|| (port.wake)());
     }
 }
 /// Sent before allocation. Dropping it after worker exit refunds even a failed/unused command.
@@ -124,14 +170,22 @@ impl<T> WorkResource<T> {
     }
     /// Invoke only after upload/staging completion. No decoded CPU owner survives this transfer.
     pub fn uploaded<U>(self, texture: U, coverage: Request, quality: Quality) -> GpuResource<U> {
-        let Self { value, permit } = self;
-        // If CPU disposal unwinds, drop the texture before publishing the permit's failure.
-        let pending = WorkResource { value: texture, permit };
-        drop(value);
-        let WorkResource {
-            value: texture,
-            mut permit,
-        } = pending;
+        let Self { value, mut permit } = self;
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))) {
+            // CPU unwinding has stopped: a second destructor panic gets its own boundary.
+            if isolate(|| drop(texture)).is_some() {
+                permit.failed(ImageFailure::Recoverable(RecoveryCause::Infrastructure));
+            } else if let Some(sender) = permit.sender.take() {
+                publish(
+                    &sender,
+                    Notice::UploadAbandoned {
+                        id: permit.id,
+                        ticket: permit.ticket,
+                    },
+                );
+            }
+            std::panic::resume_unwind(payload);
+        }
         let sender = permit.sender.take();
         if let Some(sender) = sender {
             publish(

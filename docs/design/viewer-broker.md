@@ -14,7 +14,7 @@ remain their separately numbered slices in [viewer.md](viewer.md).
 ## Broker contract
 
 `BrokerState::{Open, Closing, Closed}` owns a fixed four-entry array of explicit slot states:
-Working, Texture, RetiringWork, RetiringTexture and Empty. One working/retiring worker at a
+Working, Texture, RetiringWork, RetiringTexture, Abandoned and Empty. One working/retiring worker at a
 time; up to four live/retiring Fit allocations. Duplicate live tickets never receive a second
 terminal answer. Invalid, exhausted, closed and capacity refusals are distinct. CPU admission
 includes the caller's audited codec/input/staging peak, not just decoded output. Each new Fit output is at most one current viewport RGBA8 envelope; codec CPU admission uses four current envelopes plus workspace, even while a larger old preview survives. The broker
@@ -55,14 +55,18 @@ all draws, move it into an encoder-completion callback via `retire()`, then call
 Dropping a raw GPU handle or a retirement callback publishes Abandoned without refunding its charge: handle drop
 alone cannot prove that in-flight commands stopped referencing it. A dropped retirement callback
 publishes a distinct Abandoned notice, as Rune's `rune-staging/src/lib.rs:166-183` LostGuard does.
-The runner reports AbandonedTexture(id) and keeps the slot charged and retiring. Slice 3b must
+The runner reports AbandonedTexture(ack) and keeps the slot charged in Abandoned; `ack.id()` identifies it. Slice 3b must
 record lease IDs by device generation, tear that generation down via compositor `release_gpu`,
-then call runner `release_gpu(id)` for its abandoned leases. Never refund at callback drop alone.
+then pass the emitted opaque `GpuTeardown` acknowledgement to runner `release_gpu(&ack)`.
+The acknowledgement retains its issuing runner's identity; another runner rejects it even when
+numeric IDs collide. Only `Slot::Abandoned` accepts teardown, so a retiring worker or texture
+cannot be refunded early. Ordinary completion cannot refund an abandoned slot. Never refund at
+callback drop alone.
 Lease IDs are monotonic and never reused; a late old-generation acknowledgement cannot refund
-a newer texture. The normal callback calls complete(); dropping it without invocation takes only the same raw-owner abandonment path. A move-only value field is taken at completion, so Drop cannot publish twice. The adapter owns the device-generation registry, not the decoder.
+a newer texture within that runner; the opaque origin also fences replacement runners. The normal callback calls complete(); dropping it without invocation takes only the same raw-owner abandonment path. A move-only value field is taken at completion, so Drop cannot publish twice. The adapter owns the device-generation registry, not the decoder.
 
 The inbox bound is derived from the producer graph, not a lossy overflow policy. Each of at most
-four admitted move-only permits has either one Failed notice, or Uploaded followed by exactly one
+four admitted move-only permits has either one Failed/UploadAbandoned notice, or Uploaded followed by exactly one
 Released/Abandoned notice. Moving into GPU ownership removes the permit sender; completing GPU
 retirement takes its value before Drop, so neither path can publish a third notice. Broker slots
 are reused only after the runner consumes settlement. `release_gpu` is the exception only after
@@ -70,12 +74,19 @@ an Abandoned notice was consumed and the host confirms device teardown. Host eff
 executed until the runner returns. Thus no valid producer interleaving can exceed eight queued
 notices. The shared `Port::channel` constructor allocates `2 * MAX_LEASES`; an over-approximation
 test publishes both notices for all four leases before any drain and verifies every identity.
-The actual broker admits only one worker at a time, making its production peak stricter. The
-full-queue finding is rebutted by this ownership bound; a new producer or early slot reuse must
-revise both the proof and the test before landing. Notifications wake the host; no idle timer drives polling. Waker panics are isolated. The queue-only Rune scheduler must run before fallible application
+The actual broker admits only one worker at a time, making its production peak stricter.
+Debug builds assert that sending never returns Full; Disconnected is allowed after runner drop.
+Poll drains `2 * MAX_LEASES`. A new producer or early slot reuse must revise both this proof
+and its tests before landing. Notifications wake the host; no idle timer drives polling. Waker panics are isolated. The queue-only Rune scheduler must run before fallible application
 observers (`wake_after_schedule` enforces that composition); catching an opaque callback that
 panics before scheduling cannot manufacture a wake. GPU settlement arms Abandoned before calling
-a foreign destructor and upgrades to Released only after successful completion. During the CPU-to-GPU transfer, a texture-before-permit owner also keeps GPU bytes charged if CPU disposal unwinds; failure is published only after texture disposal. Unwinding therefore
+a foreign destructor and upgrades to Released only after successful completion. During CPU-to-GPU transfer, CPU disposal and texture cleanup have separate unwind boundaries.
+CPU failure still answers its ticket. If texture cleanup also panics, the runner records
+Abandoned and retains GPU charges until the bound teardown acknowledgement arrives. There is
+one explicit raw-drop refund exception: CPU disposal failed before publishing/mounting the
+new texture, upload/staging completion was already confirmed by the caller, and raw texture
+cleanup succeeded. Only then may its failed permit refund the reservation. This exception
+never applies to a published or mounted GPU owner. Unwinding therefore
 notifies the host without refunding unconfirmed GPU storage.
 The runner processes image answers and the current capacity snapshot through `deliver`, never
 exposes raw step or an externally forgeable grant, and forwards genuine capacity changes to all
@@ -135,8 +146,19 @@ terminal content diagnoses. No periodic polling, cloned hidden CPU copy, or same
 loop is acceptable. This custom renderer needs three-platform GPU evidence; source/API
 availability is not a claim that those journeys were already tested.
 
-Resize validates the viewport and retained preview again after draining ownership notices. A stale preview or invalid/closed broker returns an explicit `ResizeRefused` host effect alongside the already-produced poll effects; it does not change the current image or admit a demand under the old viewport. The host refreshes its lease identity before trying again. Ownership notices completed in the same poll suppress redundant RetireTexture effects for those IDs.
+Resize validates the viewport and retained preview again after draining ownership notices. A stale preview or invalid/closed broker returns an explicit `ResizeRefused` host effect alongside the already-produced poll effects; it does not change the current image or admit a demand under the old viewport. The host refreshes its lease identity before trying again. Ownership notices completed in the same poll suppress redundant RetireTexture effects for
+those IDs and prevent installation of their uploads in either order. The image receives a
+tagged Renderer failure and retains its previous usable preview until a live replacement arrives.
 
-Mounted acknowledges a newly accepted replacement. Reuse explicitly acknowledges an old preview only when its coverage satisfies the current request; failed grow replacements cannot open the prefetch gate with the old preview. Broker retirement immediately invalidates the matching image view, while physical retirement alone refunds bytes. Close terminalizes image intent before draining notices through the same completed-owner filter, so queued uploads cannot become visible and already-completed owners are not retired again.
+Mounted acknowledges a newly accepted replacement. Reuse acknowledges a settled Visible image, including a source-limited Complete Fit, even
+when the accepted Fit box exceeds actual source detail. Recoverable previews still require
+coverage, so failed grow replacements cannot open the gate. An empty-preview resize yields
+current intent before retirement, preventing old-view invalidation from restoring an obsolete
+request. Broker retirement immediately invalidates the matching image view, while physical retirement alone refunds bytes. Close terminalizes image intent before draining notices through the same completed-owner filter, so queued uploads cannot become visible and already-completed owners are not retired again.
 
 The 3b adapter must keep pending uploads (their WorkResource, staging and GPU objects) in an owned registry until submission completion or confirmed device teardown. A CPU decoder exit or dropped upload callback alone cannot refund submitted GPU work: callbacks should carry registry IDs, and failed()/Drop of the work owner must wait for that fence. The post-ack GPU owner then uses the retirement/abandonment path above. This fence is an actual-GPU acceptance test for 3b, not established by the simulated renderer tests here.
+
+The pure upload-settlement predicate is shared by image transition and ordered publication,
+including plan extent, coverage kind/region dimensions and sharper retained previews. Estimator
+panics are isolated and produce the same tagged Infrastructure failure as an unavailable
+estimate; Retry can create a fresh attempt. No estimator panic may strand Reserving.

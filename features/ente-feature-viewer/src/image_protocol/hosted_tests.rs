@@ -1,7 +1,7 @@
 //! Hosted round-one regressions: real ownership notices, simulated GPU resources.
 use super::*;
 
-fn abandoned(effects: Vec<HostEffect>) -> LeaseId {
+fn abandoned(effects: Vec<HostEffect>) -> GpuTeardown {
     effects
         .into_iter()
         .find_map(|e| match e {
@@ -102,7 +102,7 @@ fn teardown_ack_cannot_refund_a_retiring_owner_without_abandonment() {
     r.poll();
     r.retire(0).unwrap();
     let before = r.broker().used();
-    r.release_gpu(gpu.id());
+    broker_step(&mut r.state.broker, BrokerEvent::Teardown(gpu.id()));
     let after = r.broker().used();
     gpu.retire().complete();
     r.poll();
@@ -129,10 +129,10 @@ fn abandonment_ack_is_bound_to_its_issuing_runner() {
     let aa = abandoned(a.poll());
     let ab = abandoned(b.poll());
     let before = b.broker().used();
-    b.release_gpu(aa);
+    b.release_gpu(&aa);
     let after = b.broker().used();
-    a.release_gpu(aa);
-    b.release_gpu(ab);
+    a.release_gpu(&aa);
+    b.release_gpu(&ab);
     assert_eq!(
         after, before,
         "foreign acknowledgement must leave the abandoned slot charged"
@@ -177,11 +177,24 @@ fn completed_upload_preserves_the_previous_preview_in_both_notice_orders() {
                 _ => None,
             });
             if let Some(ack) = ack {
-                r.release_gpu(ack);
+                r.release_gpu(&ack);
             }
+            assert!(retained && !retired_old, "completed upload replaced the previous preview");
+            let (ticket, p) = permit(r.retry(0).unwrap());
+            r.decoded(ticket);
+            let live = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
+            let mounted = r.poll();
+            let installed = matches!(r.image(0), Some(ImageState::Visible { view, .. }) if view.0 == live.id().0);
+            assert!(
+                mounted
+                    .iter()
+                    .any(|e| matches!(e, HostEffect::RetireTexture(id) if *id == old.id()))
+            );
             r.close();
             old.retire().complete();
+            live.retire().complete();
             r.poll();
+            assert!(installed);
             assert!(
                 retained && !retired_old,
                 "reverse={reverse}, abandoned={abandon}, dead={dead:?}"
@@ -198,53 +211,108 @@ fn simultaneous_cpu_and_texture_destructor_panics_are_isolated() {
         let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
         r.decoded(ticket);
         struct Bomb;
-        impl Drop for Bomb { fn drop(&mut self) { panic!("fixture destructor panic"); } }
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                panic!("fixture destructor panic");
+            }
+        }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _gpu = p.own(Bomb).uploaded(Bomb, Request::Fit(extent()), Quality::Complete);
         }));
         assert!(result.is_err());
         let effects = r.poll();
         let ack = abandoned(effects);
-        assert!(matches!(r.image(0), Some(ImageState::Recoverable { cause: RecoveryCause::Infrastructure, .. })));
+        assert!(matches!(
+            r.image(0),
+            Some(ImageState::Recoverable {
+                cause: RecoveryCause::Infrastructure,
+                ..
+            })
+        ));
         assert_eq!(r.broker().used(), Bytes { cpu: 0, gpu: 2048 });
-        r.release_gpu(ack);
+        r.release_gpu(&ack);
         assert_eq!(r.broker().used(), Bytes::default());
         return;
     }
     let executable = std::env::current_exe().unwrap();
     let mut command = if cfg!(unix) {
         let mut command = std::process::Command::new("sh");
-        command.args(["-c", "ulimit -c 0; exec \"$@\"", "upload-panic-fixture"]).arg(&executable);
         command
-    } else { std::process::Command::new(executable) };
-    let output = command.args(["--exact", "image_protocol::runner::tests::hosted::simultaneous_cpu_and_texture_destructor_panics_are_isolated", "--nocapture"])
+            .args(["-c", "ulimit -c 0; exec \"$@\"", "upload-panic-fixture"])
+            .arg(&executable);
+        command
+    } else {
+        std::process::Command::new(executable)
+    };
+    let output = command
+        .args([
+            "--exact",
+            "image_protocol::runner::tests::hosted::simultaneous_cpu_and_texture_destructor_panics_are_isolated",
+            "--nocapture",
+        ])
         .env(CHILD, "1")
-        .output().unwrap();
-    assert!(String::from_utf8_lossy(&output.stdout).contains("running 1 test"), "child fixture did not run");
-    assert!(output.status.success(), "child failed: {}", String::from_utf8_lossy(&output.stderr));
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+        "child fixture did not run"
+    );
+    assert!(
+        output.status.success(),
+        "child failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
 #[should_panic(expected = "ownership notice queue exceeded its producer bound")]
 fn impossible_notice_overflow_is_a_debug_invariant_failure() {
     let (port, _inbox) = Port::channel(Arc::new(|| {}));
-    for n in 0..2 * MAX_LEASES { assert!(port.sender.try_send(Notice::Released(LeaseId(n as u64))).is_ok()); }
-    WorkPermit::new(Ticket { generation: 1, attempt: 1 }, LeaseId(99), port, Bytes::default())
-        .failed(ImageFailure::Recoverable(RecoveryCause::Infrastructure));
+    for n in 0..2 * MAX_LEASES {
+        assert!(port.sender.try_send(Notice::Released(LeaseId(n as u64))).is_ok());
+    }
+    WorkPermit::new(
+        Ticket {
+            generation: 1,
+            attempt: 1,
+        },
+        LeaseId(99),
+        port,
+        Bytes::default(),
+    )
+    .failed(ImageFailure::Recoverable(RecoveryCause::Infrastructure));
 }
 
 #[test]
 fn disconnected_notice_inbox_is_allowed_and_never_wakes() {
     let (port, inbox) = Port::channel(Arc::new(|| panic!("must not wake a dropped runner")));
     drop(inbox);
-    WorkPermit::new(Ticket { generation: 1, attempt: 1 }, LeaseId(99), port, Bytes::default())
-        .failed(ImageFailure::Recoverable(RecoveryCause::Infrastructure));
+    WorkPermit::new(
+        Ticket {
+            generation: 1,
+            attempt: 1,
+        },
+        LeaseId(99),
+        port,
+        Bytes::default(),
+    )
+    .failed(ImageFailure::Recoverable(RecoveryCause::Infrastructure));
 }
 
 #[test]
 fn one_poll_drains_the_full_bounded_notice_inbox() {
     let mut r = runner();
-    for n in 0..2 * MAX_LEASES { assert!(r.port.sender.try_send(Notice::Released(LeaseId(100 + n as u64))).is_ok()); }
+    for n in 0..2 * MAX_LEASES {
+        assert!(
+            r.port
+                .sender
+                .try_send(Notice::Released(LeaseId(100 + n as u64)))
+                .is_ok()
+        );
+    }
     r.poll();
-    assert!(matches!(r.notices.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    assert!(matches!(
+        r.notices.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
 }

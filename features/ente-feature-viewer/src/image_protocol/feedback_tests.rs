@@ -89,13 +89,10 @@ fn destructor_panic_reports_abandonment_without_refunding_raw_or_callback_owners
             _ => gpu.retire().complete(),
         }));
         assert!(result.is_err());
-        assert!(
-            r.poll()
-                .iter()
-                .any(|effect| matches!(effect, HostEffect::AbandonedTexture(old) if *old == id))
-        );
+        let effects = r.poll();
+        assert_eq!(acknowledgement(&effects, id).id(), id);
         assert_eq!(r.broker().used(), Bytes { cpu: 0, gpu: 2048 });
-        r.release_gpu(id);
+        r.release_gpu(acknowledgement(&effects, id));
         assert_eq!(r.broker().used(), Bytes::default());
     }
 }

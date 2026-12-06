@@ -51,6 +51,16 @@ impl<T> Drop for Probe<T> {
         self.drops.fetch_add(1, Ordering::SeqCst);
     }
 }
+fn acknowledgement(effects: &[HostEffect], id: LeaseId) -> &GpuTeardown {
+    effects
+        .iter()
+        .find_map(|effect| match effect {
+            HostEffect::AbandonedTexture(ack) if ack.id() == id => Some(ack),
+            _ => None,
+        })
+        .expect("abandonment acknowledgement")
+}
+
 #[test]
 fn real_jpeg_travels_from_dormant_to_gpu_only_visible_then_acknowledged_close() {
     let mut r = runner();
@@ -145,13 +155,10 @@ fn abandoned_gpu_handle_reports_its_lease_and_waits_for_device_teardown() {
     let id = gpu.id();
     r.retire(0).unwrap();
     drop(gpu);
-    assert!(
-        r.poll()
-            .iter()
-            .any(|e| matches!(e, HostEffect::AbandonedTexture(old) if *old == id))
-    );
+    let effects = r.poll();
+    assert_eq!(acknowledgement(&effects, id).id(), id);
     assert_eq!(r.broker().used().gpu, 2048);
-    r.release_gpu(id);
+    r.release_gpu(acknowledgement(&effects, id));
     assert_eq!(r.broker().used(), Bytes::default());
 }
 #[test]
@@ -488,13 +495,13 @@ fn dropped_gpu_callback_stays_charged_until_device_teardown_without_refunding_a_
     assert!(
         effects
             .iter()
-            .any(|e| matches!(e, HostEffect::AbandonedTexture(old) if *old == id))
+            .any(|e| matches!(e, HostEffect::AbandonedTexture(old) if old.id() == id))
     );
     assert_eq!(r.broker().used(), Bytes { cpu: 0, gpu: 2048 });
     for _ in 0..1000 {
         assert!(r.poll().is_empty());
     }
-    r.release_gpu(id); // The adapter has now torn down that device generation.
+    r.release_gpu(acknowledgement(&effects, id)); // The adapter has now torn down that device generation.
     assert_eq!(r.broker().used(), Bytes::default());
     let (ticket, p) = permit(r.demand(1, Request::Fit(extent())).unwrap());
     r.decoded(ticket);
@@ -502,7 +509,7 @@ fn dropped_gpu_callback_stays_charged_until_device_teardown_without_refunding_a_
     r.poll();
     r.retire(1).unwrap();
     let charged = r.broker().used();
-    assert!(r.release_gpu(id).is_empty());
+    assert!(r.release_gpu(acknowledgement(&effects, id)).is_empty());
     assert_eq!(r.broker().used(), charged, "old callback must not refund a new lease");
     r.close();
     new_gpu.retire().complete();

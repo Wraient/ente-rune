@@ -476,3 +476,26 @@ fn idle_viewport_growth_publishes_capacity_for_waiting_images() {
             .any(|e| matches!(e, BrokerEffect::Capacity(epoch, CapacityCause::Change) if *epoch > before))
     );
 }
+
+#[test]
+fn teardown_only_refunds_abandoned_slots_and_normal_completion_cannot_refund_them() {
+    for working in [true, false] {
+        let mut b = BrokerState::new(extent(100), 0);
+        let id = reserve(&mut b, 1, 100, Role::Current);
+        if !working {
+            broker_step(&mut b, BrokerEvent::Uploaded(id, CapacityCause::Change));
+        }
+        broker_step(&mut b, BrokerEvent::Retire(id));
+        let before = b.used();
+        assert!(broker_step(&mut b, BrokerEvent::Teardown(id)).is_empty());
+        assert_eq!(b.used(), before);
+        broker_step(&mut b, BrokerEvent::Abandoned(id));
+        assert_eq!(b.used(), Bytes { cpu: 0, gpu: 40000 });
+        assert!(matches!(b.by_id(id), Some(Slot::Abandoned(..))));
+        assert!(broker_step(&mut b, BrokerEvent::Released(id)).is_empty());
+        assert_eq!(b.used().gpu, 40000);
+        broker_step(&mut b, BrokerEvent::Teardown(id));
+        assert_eq!(b.used(), Bytes::default());
+        assert!(broker_step(&mut b, BrokerEvent::Teardown(id)).is_empty());
+    }
+}

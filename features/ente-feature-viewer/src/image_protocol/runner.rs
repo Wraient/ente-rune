@@ -1,7 +1,7 @@
 //! Renderer-neutral publisher. Every broker answer and wake uses the ordered delivery boundary.
 use super::{
     broker::*,
-    leases::{Notice, Port, Quality, WorkPermit},
+    leases::{GpuTeardown, Notice, Port, Quality, WorkPermit, isolate},
     *,
 };
 use std::{collections::VecDeque, sync::mpsc::Receiver};
@@ -20,7 +20,7 @@ pub enum HostEffect {
     },
     RetireWork(Ticket, LeaseId),
     RetireTexture(LeaseId),
-    AbandonedTexture(LeaseId),
+    AbandonedTexture(GpuTeardown),
     ResizeRefused,
     ReleaseSource(SourceLease),
     Rebuild(usize),
@@ -139,16 +139,15 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
             return Ok(effects);
         }
         self.current = current;
-        effects.extend(self.run(VecDeque::from([
+        let mut queue = VecDeque::new();
+        if matches!(preview, Preview::Empty) {
+            queue.push_back(Pending::Image(current, ImageEvent::Yield));
+        }
+        queue.extend([
             Pending::Broker(BrokerEvent::Resize { extent, preview }),
             Pending::Image(current, ImageEvent::Demand(request)),
-        ])));
-        if let Some(ImageState::Visible { view, .. }) = self.image(current)
-            && view.1.covers(request)
-        {
-            let id = LeaseId(view.0);
-            effects.extend(self.run(VecDeque::from([Pending::Broker(BrokerEvent::Reuse(id))])));
-        }
+        ]);
+        effects.extend(self.run(queue));
         Ok(effects)
     }
     /// The host still owns WorkResource<decoded payload>; this notification cannot refund bytes.
@@ -179,8 +178,13 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
         self.poll_after(effects)
     }
     /// Acknowledge only after release_gpu tears down the abandoned lease's device generation.
-    pub fn release_gpu(&mut self, id: LeaseId) -> Vec<HostEffect> {
-        self.run(VecDeque::from([Pending::Broker(BrokerEvent::Released(id))]))
+    pub fn release_gpu(&mut self, acknowledgement: &GpuTeardown) -> Vec<HostEffect> {
+        if !self.port.accepts(acknowledgement) {
+            return vec![];
+        }
+        self.run(VecDeque::from([Pending::Broker(BrokerEvent::Teardown(
+            acknowledgement.id(),
+        ))]))
     }
     fn invalidate_texture(&self, queue: &mut VecDeque<Pending>, id: LeaseId) {
         if let Some(ticket) = self.state.broker.by_id(id).and_then(Slot::ticket) {
@@ -195,21 +199,12 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
         }
     }
     fn publication_cause(&self, ticket: Ticket, coverage: Request, quality: Quality) -> CapacityCause {
-        if quality == Quality::Complete
-            && let Some(image) = self.image_for(ticket)
+        if let Some(image) = self.image_for(ticket)
             && let Some(ImageState::Uploading { ticket: live, work }) = self.image(image)
             && *live == ticket
-            && work.plan.extent == work.request.extent()
-            && (matches!((work.request, coverage), (Request::Fit(..), Request::Fit(..)))
-                || coverage.covers(work.request))
+            && super::transition::settles(work, coverage, quality == Quality::Complete)
         {
-            let discarded = match &work.retained {
-                RetainedView::Empty => false,
-                RetainedView::Mounted(old) => old.1.covers(coverage) && !coverage.covers(old.1),
-            };
-            if !discarded {
-                return CapacityCause::Change;
-            }
+            return CapacityCause::Change;
         }
         CapacityCause::NonProgress
     }
@@ -218,11 +213,11 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
         self.poll_after(vec![])
     }
     fn poll_after(&mut self, mut effects: Vec<HostEffect>) -> Vec<HostEffect> {
-        let notices: Vec<_> = self.notices.try_iter().take(8).collect();
+        let notices: Vec<_> = self.notices.try_iter().take(2 * MAX_LEASES).collect();
         let completed: Vec<_> = notices
             .iter()
             .filter_map(|n| match n {
-                Notice::Released(id) | Notice::Abandoned(id) => Some(*id),
+                Notice::Released(id) | Notice::Abandoned(id) | Notice::UploadAbandoned { id, .. } => Some(*id),
                 Notice::Uploaded { .. } | Notice::Failed { .. } => None,
             })
             .collect();
@@ -235,12 +230,36 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                     coverage,
                     quality,
                 } => {
-                    queue.push_back(Pending::Uploaded {
-                        id,
+                    if completed.contains(&id) {
+                        self.answer(
+                            &mut queue,
+                            ticket,
+                            ImageEvent::Failed {
+                                ticket,
+                                failure: ImageFailure::Recoverable(RecoveryCause::Renderer),
+                                diagnosed_at: 0,
+                            },
+                        );
+                    } else {
+                        queue.push_back(Pending::Uploaded {
+                            id,
+                            ticket,
+                            coverage,
+                            quality,
+                        });
+                    }
+                }
+                Notice::UploadAbandoned { id, ticket } => {
+                    queue.push_back(Pending::Broker(BrokerEvent::Abandoned(id)));
+                    self.answer(
+                        &mut queue,
                         ticket,
-                        coverage,
-                        quality,
-                    });
+                        ImageEvent::Failed {
+                            ticket,
+                            failure: ImageFailure::Recoverable(RecoveryCause::Infrastructure),
+                            diagnosed_at: 0,
+                        },
+                    );
                 }
                 Notice::Failed { id, ticket, failure } => {
                     let _ = broker_step(&mut self.state.broker, BrokerEvent::Retire(id));
@@ -261,8 +280,10 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                     let _ = broker_step(&mut self.state.broker, BrokerEvent::Retire(id));
                     match notice {
                         Notice::Released(..) => queue.push_back(Pending::Broker(BrokerEvent::Released(id))),
-                        Notice::Abandoned(..) => effects.push(HostEffect::AbandonedTexture(id)),
-                        Notice::Uploaded { .. } | Notice::Failed { .. } => unreachable!("retirement notice"),
+                        Notice::Abandoned(..) => queue.push_back(Pending::Broker(BrokerEvent::Abandoned(id))),
+                        Notice::Uploaded { .. } | Notice::Failed { .. } | Notice::UploadAbandoned { .. } => {
+                            unreachable!("retirement notice")
+                        }
                     }
                 }
             }
@@ -321,26 +342,28 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                     let effects = deliver(&mut self.state.images[image], event, self.state.broker.epoch());
                     for effect in effects {
                         match effect {
-                            ImageEffect::Reserve { ticket, plan } => match (self.estimate)(image, plan) {
-                                Some(bytes) => queue.push_back(Pending::Broker(BrokerEvent::Reserve {
-                                    ticket,
-                                    plan,
-                                    bytes,
-                                    role: if image == self.current {
-                                        Role::Current
-                                    } else {
-                                        Role::Prefetch
-                                    },
-                                })),
-                                None => queue.push_back(Pending::Image(
-                                    image,
-                                    ImageEvent::Failed {
+                            ImageEffect::Reserve { ticket, plan } => {
+                                match isolate(|| (self.estimate)(image, plan)).flatten() {
+                                    Some(bytes) => queue.push_back(Pending::Broker(BrokerEvent::Reserve {
                                         ticket,
-                                        failure: ImageFailure::Recoverable(RecoveryCause::Infrastructure),
-                                        diagnosed_at: self.state.broker.epoch(),
-                                    },
-                                )),
-                            },
+                                        plan,
+                                        bytes,
+                                        role: if image == self.current {
+                                            Role::Current
+                                        } else {
+                                            Role::Prefetch
+                                        },
+                                    })),
+                                    None => queue.push_back(Pending::Image(
+                                        image,
+                                        ImageEvent::Failed {
+                                            ticket,
+                                            failure: ImageFailure::Recoverable(RecoveryCause::Infrastructure),
+                                            diagnosed_at: self.state.broker.epoch(),
+                                        },
+                                    )),
+                                }
+                            }
                             ImageEffect::Decode {
                                 ticket,
                                 request,
@@ -388,7 +411,7 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                         }
                     }
                     let mounted = match &self.state.images[image] {
-                        ImageState::Visible { view, request, .. } => Some((view, *request)),
+                        ImageState::Visible { view, .. } => Some(BrokerEvent::Reuse(LeaseId(view.0))),
                         ImageState::Recoverable {
                             work:
                                 Work {
@@ -397,7 +420,11 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                                     ..
                                 },
                             ..
-                        } => Some((view, *request)),
+                        } => Some(if view.1.covers(*request) {
+                            BrokerEvent::Reuse(LeaseId(view.0))
+                        } else {
+                            BrokerEvent::Mounted(LeaseId(view.0))
+                        }),
                         ImageState::Dormant { .. }
                         | ImageState::Reserving { .. }
                         | ImageState::Decoding { .. }
@@ -410,14 +437,9 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                         | ImageState::Exhausted { .. }
                         | ImageState::Retired => None,
                     };
-                    if let Some((view, request)) = mounted
+                    if let Some(event) = mounted
                         && image == self.current
                     {
-                        let event = if view.1.covers(request) {
-                            BrokerEvent::Reuse(LeaseId(view.0))
-                        } else {
-                            BrokerEvent::Mounted(LeaseId(view.0))
-                        };
                         queue.push_back(Pending::Broker(event));
                     }
                 }
@@ -426,7 +448,9 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                         BrokerEvent::Uploaded(id, _)
                         | BrokerEvent::Mounted(id)
                         | BrokerEvent::Reuse(id)
-                        | BrokerEvent::Released(id) => self.state.broker.by_id(id).and_then(Slot::ticket),
+                        | BrokerEvent::Released(id)
+                        | BrokerEvent::Abandoned(id)
+                        | BrokerEvent::Teardown(id) => self.state.broker.by_id(id).and_then(Slot::ticket),
                         BrokerEvent::Reserve { .. }
                         | BrokerEvent::Retire(..)
                         | BrokerEvent::Resize { .. }
@@ -468,6 +492,9 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                             BrokerEffect::RetireTexture(id) => {
                                 self.invalidate_texture(&mut queue, id);
                                 output.push(HostEffect::RetireTexture(id));
+                            }
+                            BrokerEffect::Abandoned(id) => {
+                                output.push(HostEffect::AbandonedTexture(self.port.teardown(id)))
                             }
                             BrokerEffect::Released(ticket) => {
                                 self.answer(&mut queue, ticket, ImageEvent::Released { ticket });
