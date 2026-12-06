@@ -358,6 +358,91 @@ fn review_probe_query_answer_survives_a_full_queue() {
 }
 
 #[test]
+fn fixture_albums_byte_budget_stops_early_and_sets_next_offset() -> anyhow::Result<()> {
+    let world = World::new()?;
+    let name = "a".repeat(MAX_TEXT_BYTES);
+    let count = (MAX_ALBUM_BYTES / MAX_TEXT_BYTES) + 2;
+    let rows = (1..=count as i64)
+        .map(|id| {
+            let remote = format!(
+                r#"{{"id":{id},"owner":{{"id":7}},"encryptedKey":"AA==","name":"{name}","type":"album","updationTime":1}}"#
+            );
+            (
+                id,
+                Some(ente_store::Collection {
+                    id,
+                    name: name.clone(),
+                    kind: "album".into(),
+                    visibility: "visible".into(),
+                    remote_json: remote,
+                }),
+            )
+        })
+        .collect::<Vec<_>>();
+    lock(&world.store).apply_collections(&rows, &[], 1)?;
+    let client = world.client(7);
+    let QueryAnswer::Albums(first) = run_query(
+        &world,
+        &client,
+        Query::Albums {
+            section: AlbumSection::Normal,
+            limit: MAX_QUERY_PAGE,
+            offset: 0,
+        },
+    )
+    .expect("first page") else {
+        panic!("wrong answer");
+    };
+    assert_eq!(first.albums.len(), MAX_ALBUM_BYTES / MAX_TEXT_BYTES);
+    assert_eq!(first.next_offset, Some(first.albums.len()));
+    let QueryAnswer::Albums(second) = run_query(
+        &world,
+        &client,
+        Query::Albums {
+            section: AlbumSection::Normal,
+            limit: MAX_QUERY_PAGE,
+            offset: first.next_offset.unwrap(),
+        },
+    )
+    .expect("second page") else {
+        panic!("wrong answer");
+    };
+    assert_eq!(second.albums.len(), 2);
+    assert_eq!(second.next_offset, None);
+    Ok(())
+}
+
+#[test]
+fn mixed_backlog_of_thumbnails_and_query_answers_never_evicts_answers() {
+    let events = crate::Events {
+        queue: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        waker: std::sync::Arc::new(|| {}),
+        drained: std::sync::Arc::new(tokio::sync::Notify::new()),
+    };
+    for token in 0..55u64 {
+        events.push(crate::Event::ThumbnailFailed {
+            id: token as i64,
+            generation: 0,
+            token,
+            message: String::new(),
+        });
+    }
+    for attempt in 1..=10u64 {
+        events.push(crate::Event::QueryAnswer {
+            ticket: QueryTicket { generation: 1, attempt },
+            query: Query::Archive { limit: 1, offset: 0 },
+            result: Err(QueryFailure::Busy),
+        });
+    }
+    let queue = crate::lock(&events.queue);
+    let answers = queue
+        .iter()
+        .filter(|e| matches!(e, crate::Event::QueryAnswer { .. }))
+        .count();
+    assert_eq!(answers, 10, "all 10 query answers must remain protected");
+}
+
+#[test]
 fn query_cancel_epoch_retires_a_read() {
     let epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let cancel = QueryCancel::new(epoch.clone());

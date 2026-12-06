@@ -749,5 +749,41 @@ async fn query_admission_is_bounded_by_permits() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn equal_tickets_from_two_callers_echo_their_distinct_queries() -> Result<()> {
+    use crate::{Query, QueryRequest, QueryTicket};
+    let dir = tempfile::tempdir()?;
+    let mut runner = signed_in_runner(dir.path())?;
+    let shared_ticket = QueryTicket {
+        generation: runner.worker_generation,
+        attempt: 1,
+    };
+    let archive = Query::Archive { limit: 1, offset: 0 };
+    let hidden = Query::Hidden { limit: 1, offset: 0 };
+    runner.start_query(QueryRequest {
+        ticket: shared_ticket,
+        query: archive,
+    });
+    runner.start_query(QueryRequest {
+        ticket: shared_ticket,
+        query: hidden,
+    });
+    while let Some(done) = runner.queries.join_next_with_id().await {
+        runner.query_finished(done).await;
+    }
+    let answers = drain(&runner)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::QueryAnswer { ticket, query, .. } => Some((ticket, query)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(answers.len(), 2);
+    assert!(answers.contains(&(shared_ticket, archive)));
+    assert!(answers.contains(&(shared_ticket, hidden)));
+    runner.teardown().await;
+    Ok(())
+}
+
 #[path = "runner_viewer_tests.rs"]
 mod viewer;
