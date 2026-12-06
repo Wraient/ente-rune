@@ -105,6 +105,12 @@ These are #57/#62 gaps, not acceptable resource differences. The [replacement de
 requires bounded source/tile streaming, recoverable renderer/storage/worker failures, and isolated
 worker recovery; it does not claim this is implemented. Existing #31/#40 remain historical context.
 
+The renderer-neutral [broker/ownership boundary](../design/viewer-broker.md) now accounts for
+four live/retiring Fit leases, CPU release after upload, GPU retirement, resize admission and
+ordered capacity replay. Its JPEG fixture uses the real decoder with simulated GPU completion.
+It is not wired to the desktop and does not remove any format/cap gap above; real compositor
+uploads, app lifetime enforcement, scenes and three-platform journeys remain follow-up work.
+
 ## Media formats
 
 Audit scope: official source revision above, inspected 2026-12-05, not a fixture-verified promise
