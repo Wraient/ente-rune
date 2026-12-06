@@ -24,6 +24,10 @@ fn source_limited_visible_resize_reopens_prefetch_at_same_and_intermediate_sizes
         let resize = r
             .resize(0, next, Preview::Retained(gpu.id()), Request::Fit(next))
             .unwrap();
+        assert!(
+            !resize.iter().any(|e| matches!(e, HostEffect::ResizeRefused)),
+            "resize must be accepted"
+        );
         assert!(!resize.iter().any(|e| matches!(e, HostEffect::Decode { image: 0, .. })));
         let effects = r.demand(1, Request::Fit(Extent { width: 16, height: 8 })).unwrap();
         let opened = effects.iter().any(|e| matches!(e, HostEffect::Decode { image: 1, .. }));
@@ -362,4 +366,110 @@ fn incompatible_region_upload_keeps_the_whole_fit_preview_until_a_valid_replacem
         assert_eq!(charged, 4096, "both GPU owners are charged before incoming retirement");
         assert_eq!(after, 2048, "the usable Fit stays mounted and charged");
     }
+}
+
+fn owner_unwind_test(name: &str, mode: &str) {
+    const CHILD: &str = "ENTE_OWNER_UNWIND_FIXTURE";
+    if std::env::var_os(CHILD).is_some() {
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                panic!("payload destructor during outer unwind");
+            }
+        }
+        let mut r = runner();
+        let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+        if mode == "cpu" {
+            let result: Result<(), _> = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _owner = p.own(Bomb);
+                panic!("worker outer panic");
+            }));
+            assert!(result.is_err());
+            r.poll();
+            assert!(matches!(
+                r.image(0),
+                Some(ImageState::Recoverable {
+                    cause: RecoveryCause::Infrastructure,
+                    ..
+                })
+            ));
+            assert_eq!(r.broker().used(), Bytes::default());
+        } else {
+            r.decoded(ticket);
+            let gpu = p.own(()).uploaded(Bomb, Request::Fit(extent()), Quality::Complete);
+            r.poll();
+            r.retire(0).unwrap();
+            struct CompleteOnDrop(Option<crate::image_protocol::leases::GpuRetirement<Bomb>>);
+            impl Drop for CompleteOnDrop {
+                fn drop(&mut self) {
+                    if let Some(owner) = self.0.take() {
+                        owner.complete();
+                    }
+                }
+            }
+            let result: Result<(), _> = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match mode {
+                "raw" => {
+                    let _owner = gpu;
+                    panic!("host outer panic");
+                }
+                "retirement" => {
+                    let _owner = gpu.retire();
+                    panic!("host outer panic");
+                }
+                "completion" => {
+                    let _owner = CompleteOnDrop(Some(gpu.retire()));
+                    panic!("host outer panic");
+                }
+                _ => unreachable!("fixture mode"),
+            }));
+            assert!(result.is_err());
+            let ack = abandoned(r.poll());
+            assert_eq!(r.broker().used(), Bytes { cpu: 0, gpu: 2048 });
+            r.release_gpu(&ack);
+            assert_eq!(r.broker().used(), Bytes::default());
+        }
+        return;
+    }
+    let executable = std::env::current_exe().unwrap();
+    let mut command = if cfg!(unix) {
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "ulimit -c 0; exec \"$@\"", "owner-unwind-fixture"])
+            .arg(&executable);
+        command
+    } else {
+        std::process::Command::new(executable)
+    };
+    let qualified = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
+    let output = command
+        .args(["--exact", &qualified, "--nocapture"])
+        .env(CHILD, mode)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+        "child fixture did not run"
+    );
+    assert!(
+        output.status.success(),
+        "mode={mode}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn worker_unwind_contains_cpu_destructor_panic() {
+    owner_unwind_test("worker_unwind_contains_cpu_destructor_panic", "cpu");
+}
+#[test]
+fn raw_gpu_unwind_contains_texture_destructor_panic() {
+    owner_unwind_test("raw_gpu_unwind_contains_texture_destructor_panic", "raw");
+}
+#[test]
+fn retirement_unwind_contains_texture_destructor_panic() {
+    owner_unwind_test("retirement_unwind_contains_texture_destructor_panic", "retirement");
+}
+#[test]
+fn completion_unwind_keeps_failed_texture_cleanup_abandoned() {
+    owner_unwind_test("completion_unwind_keeps_failed_texture_cleanup_abandoned", "completion");
 }
