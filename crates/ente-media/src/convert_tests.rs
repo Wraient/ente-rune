@@ -238,10 +238,7 @@ fn cancel_kills_the_helpers_process_group() {
 
     let base = tempdir().expect("tempdir");
     let fifo = base.path().join("pid.fifo");
-    let body = format!(
-        "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nexec sleep 30\n",
-        fifo.display()
-    );
+    let body = "#!/bin/sh\nsleep 30 &\necho $! > \"$(dirname \"$0\")/pid.fifo\"\nexec sleep 30\n";
     let converter = fake_converter(base.path(), &body);
     let _guard = lock_exec();
     let fifo_status = std::process::Command::new("mkfifo")
