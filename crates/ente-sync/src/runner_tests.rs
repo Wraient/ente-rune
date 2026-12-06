@@ -632,5 +632,73 @@ async fn viewer_initialization_failure_child() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn stale_query_attempt_is_not_published() -> Result<()> {
+    use crate::{Query, QueryAnswer, QueryRequest, QueryTicket};
+    let dir = tempfile::tempdir()?;
+    let mut runner = signed_in_runner(dir.path())?;
+    let generation = runner.worker_generation;
+    let query = Query::Archive { limit: 10, offset: 0 };
+    let request = |attempt| QueryRequest {
+        ticket: QueryTicket { generation, attempt },
+        query,
+    };
+    // Two attempts for the same slot: the newer one retires the older one even if the older
+    // read finishes last.
+    runner.start_query(request(1));
+    runner.start_query(request(2));
+    while let Some(done) = runner.queries.join_next_with_id().await {
+        runner.query_finished(done).await;
+    }
+    let answers = drain(&runner)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::QueryAnswer { ticket, result } => Some((ticket.attempt, result)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(answers.len(), 1, "one answer per slot: {answers:?}");
+    assert_eq!(answers[0].0, 2);
+    assert!(matches!(&answers[0].1, Ok(QueryAnswer::Files(files)) if files.is_empty()));
+
+    // A ticket from another worker generation changes nothing: no task, no answer.
+    runner.start_query(QueryRequest {
+        ticket: QueryTicket {
+            generation: generation + 1,
+            attempt: 3,
+        },
+        query,
+    });
+    assert!(runner.queries.is_empty(), "a stale generation spawns no work");
+    assert!(drain(&runner).is_empty());
+    runner.teardown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sign_out_retires_query_work_before_publishing_answers() -> Result<()> {
+    use crate::{Query, QueryRequest, QueryTicket};
+    let dir = tempfile::tempdir()?;
+    let mut runner = signed_in_runner(dir.path())?;
+    let generation = runner.worker_generation;
+    runner.start_query(QueryRequest {
+        ticket: QueryTicket { generation, attempt: 1 },
+        query: Query::Archive { limit: 10, offset: 0 },
+    });
+    runner.sign_out(None).await;
+    assert!(runner.queries.is_empty(), "sign-out must retire query work");
+    // Draining the retired set must publish nothing: the old session owns no answers.
+    while let Some(done) = runner.queries.join_next_with_id().await {
+        runner.query_finished(done).await;
+    }
+    assert!(
+        !drain(&runner)
+            .into_iter()
+            .any(|event| matches!(event, Event::QueryAnswer { .. })),
+        "no query answer may follow SignedOut"
+    );
+    Ok(())
+}
+
 #[path = "runner_viewer_tests.rs"]
 mod viewer;

@@ -1,6 +1,7 @@
 //! Headless Photos engine. One current-thread runtime; at most two blocking workers.
 #![forbid(unsafe_code)]
 
+mod account;
 pub mod auth;
 mod auth_admission;
 mod auth_backend;
@@ -12,7 +13,9 @@ pub use auth_execution::{
 mod engine;
 mod events;
 mod media;
+mod mutate;
 mod profile;
+mod query;
 mod removal;
 mod replica;
 mod runner;
@@ -21,6 +24,12 @@ mod session;
 pub mod viewer;
 mod viewer_execution;
 mod viewer_fetch;
+pub use account::AccountRequest;
+pub use mutate::MutateRequest;
+pub use query::{
+    AlbumList, AlbumSummary, CollectionKind, FileDetails, FileKind, GeoPoint, MAX_ALBUM_BYTES, MAX_QUERY_ALBUMS,
+    MAX_QUERY_PAGE, Query, QueryAnswer, QueryFailure, QueryRequest, QueryTicket, TrashItem,
+};
 pub use send_refused::{SendRefusal, SendRefused};
 pub use viewer_execution::{FetchProgress, FetchedFile, ViewerAnswer, ViewerFailure, ViewerReply, ViewerTicket};
 
@@ -84,6 +93,12 @@ pub enum Command {
     RetireAuth {
         ticket: AuthTicket,
     },
+    /// A read over the replica. Handled by `query::execute` on the blocking pool.
+    Query(QueryRequest),
+    /// Placeholder for write commands; see `mutate.rs`.
+    Mutate(MutateRequest),
+    /// Placeholder for account settings; see `account.rs`.
+    Account(AccountRequest),
     Viewer(viewer::ViewerCommand),
     Logout,
     Sync,
@@ -141,6 +156,12 @@ pub enum Event {
     SyncProgress(Counts),
     SyncDone(Counts),
     Timeline(Vec<File>),
+    /// One tagged answer to [`Command::Query`]. An answer for a retired attempt is never
+    /// published; a consumer must still check the ticket against the attempt it holds.
+    QueryAnswer {
+        ticket: QueryTicket,
+        result: std::result::Result<QueryAnswer, QueryFailure>,
+    },
     /// A committed replica stage made these files ineligible (at most 65,536 ids).
     FilesRemoved {
         generation: u64,
@@ -343,6 +364,16 @@ impl EngineHandle {
             return Err(SendRefused {
                 command,
                 reason: SendRefusal::ViewerRepliesUndrained,
+            });
+        }
+        // Query answers are one per request and carry bounded pages, but an undrained
+        // consumer must not grow the queue with more requests it will never read.
+        let query_answers_undrained = matches!(&command, Command::Query(_))
+            && queue.iter().filter(|e| matches!(e, Event::QueryAnswer { .. })).count() >= 16;
+        if query_answers_undrained {
+            return Err(SendRefused {
+                command,
+                reason: SendRefusal::QueryAnswersUndrained,
             });
         }
         // Undrained wakes are terminal and never evicted: without a bound,
@@ -589,10 +620,11 @@ fn drain_current(queue: &mut VecDeque<Event>, generation: u64) -> Vec<Event> {
         .collect()
 }
 
-/// Sync can delete, hide or archive a file while its thumbnail is fetched or decrypted, so
-/// visibility is checked again on the engine thread right before the event is queued.
+/// Sync can delete a file while its thumbnail is fetched or decrypted, so availability is
+/// checked again on the engine thread right before the event is queued. Archived, hidden and
+/// trashed files stay available: their own views request those thumbnails.
 fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation: u64, token: u64, jpeg: Vec<u8>) {
-    match lock(store).is_visible(id) {
+    match lock(store).is_available(id) {
         Ok(true) => {
             events.push(Event::ThumbnailReady {
                 id,
@@ -606,7 +638,7 @@ fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation:
                 id,
                 generation,
                 token,
-                message: "file is no longer visible".into(),
+                message: "file is no longer available".into(),
             });
         }
         Err(e) => {
