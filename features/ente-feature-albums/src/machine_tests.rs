@@ -70,10 +70,10 @@ fn change_sort_covers_all_orders_and_preserves_priority() {
     // so every single one of the six `SortBy` orders yields a unique id sequence:
     //   1: Favorites (priority 8)
     //  10: Pinned    (priority 7)
-    //   2: "Delta",  id=2, updated=100
-    //   3: "Alpha",  id=3, updated=400
-    //   4: "Charlie",id=4, updated=200
-    //   5: "Bravo",  id=5, updated=300
+    //   2: "Delta",  id=2, updated=300
+    //   3: "Alpha",  id=3, updated=100
+    //   4: "Charlie",id=4, updated=400
+    //   5: "Bravo",  id=5, updated=200
     let albums = vec![
         AlbumEntry {
             id: 1,
@@ -100,7 +100,7 @@ fn change_sort_covers_all_orders_and_preserves_priority() {
             cover_file_id: None,
             kind: AlbumKind::Album,
             pinned: false,
-            updated_us: Some(100),
+            updated_us: Some(300),
         },
         AlbumEntry {
             id: 3,
@@ -109,7 +109,7 @@ fn change_sort_covers_all_orders_and_preserves_priority() {
             cover_file_id: None,
             kind: AlbumKind::Album,
             pinned: false,
-            updated_us: Some(400),
+            updated_us: Some(100),
         },
         AlbumEntry {
             id: 4,
@@ -118,7 +118,7 @@ fn change_sort_covers_all_orders_and_preserves_priority() {
             cover_file_id: None,
             kind: AlbumKind::Album,
             pinned: false,
-            updated_us: Some(200),
+            updated_us: Some(400),
         },
         AlbumEntry {
             id: 5,
@@ -127,7 +127,7 @@ fn change_sort_covers_all_orders_and_preserves_priority() {
             cover_file_id: None,
             kind: AlbumKind::Album,
             pinned: false,
-            updated_us: Some(300),
+            updated_us: Some(200),
         },
     ];
     let mut state = AlbumsState::Loading {
@@ -154,27 +154,45 @@ fn change_sort_covers_all_orders_and_preserves_priority() {
         (SortBy::NameDesc, vec![1, 10, 2, 4, 5, 3]),
         (SortBy::CreatedAsc, vec![1, 10, 2, 3, 4, 5]),
         (SortBy::CreatedDesc, vec![1, 10, 5, 4, 3, 2]),
-        (SortBy::UpdatedAsc, vec![1, 10, 2, 4, 5, 3]),
-        (SortBy::UpdatedDesc, vec![1, 10, 3, 5, 4, 2]),
+        (SortBy::UpdatedAsc, vec![1, 10, 3, 5, 2, 4]),
+        (SortBy::UpdatedDesc, vec![1, 10, 4, 2, 5, 3]),
     ] {
         let fx = advance(&mut state, AlbumsEvent::ChangeSort(sort));
         assert!(is_rebuild_only(&fx), "sort {sort:?} rebuilds layout rows");
         assert_eq!(mine_ids(&state), expected_mine, "order mismatch for {sort:?}");
     }
+}
 
-    // `layout.rows` must also reflect the new order, not just `sections`.
-    advance(&mut state, AlbumsEvent::ChangeSort(SortBy::NameAsc));
+#[test]
+fn change_sort_rebuilds_layout_row_indices() {
+    // Albums sort in place, so stale row indices would name other albums: under NameDesc the
+    // "Shared with you" row's old indices [7, 8] now hold ids [2, 7], not [8, 7].
+    let mut state = ready_mixed();
+    advance(
+        &mut state,
+        AlbumsEvent::Resized {
+            width: 1000.0,
+            scale: 1.0,
+            narrow: false,
+        },
+    );
+    advance(&mut state, AlbumsEvent::ChangeSort(SortBy::NameDesc));
     let AlbumsState::Ready(data) = &state else {
         panic!("not ready");
     };
     let LayoutState::Measured(layout) = &data.layout else {
         panic!("measured");
     };
-    let AlbumRow::TileRow(first_row) = &layout.rows[1] else {
-        panic!("expected tile row after Mine header");
+    let header = layout
+        .rows
+        .iter()
+        .position(|row| matches!(row, AlbumRow::SectionHeader(Section::SharedWithYou)))
+        .expect("shared-with-you header");
+    let AlbumRow::TileRow(row) = &layout.rows[header + 1] else {
+        panic!("expected tile row after the header");
     };
-    let row_ids: Vec<i64> = first_row.iter().map(|&idx| data.albums[idx].id).collect();
-    assert_eq!(row_ids, vec![1, 10, 3, 5, 4, 2]);
+    let row_ids: Vec<i64> = row.iter().map(|&idx| data.albums[idx].id).collect();
+    assert_eq!(row_ids, vec![8, 7]);
 }
 
 #[test]
