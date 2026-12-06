@@ -81,6 +81,24 @@ fn totp_paste_autosubmits_and_retains_the_code() {
 }
 
 #[test]
+fn totp_paste_after_a_wrong_code_retries_and_resubmits() {
+    // The failed form retains a complete code (#65), so the live-screen
+    // complete-to-complete guard would drop a correcting paste; it must chain
+    // `Retry` and submit the pasted six digits instead.
+    let mut view = totp_failed_view();
+    view.set_code("000000");
+    assert_eq!(view.server_error(), ServerError::Fresh);
+    let (events, focus) = view.paste("654321");
+    assert_eq!(
+        events,
+        vec![AuthEvent::Retry, AuthEvent::SubmitCode { is_six_digits: true }]
+    );
+    assert_eq!(focus, Some(5));
+    assert_eq!(view.code().expose(), "654321");
+    assert_eq!(view.server_error(), ServerError::Dismissed);
+}
+
+#[test]
 fn totp_enter_submits_the_typed_code() {
     let mut view = totp_view();
     view.set_code("112233");

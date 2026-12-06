@@ -563,11 +563,11 @@ impl LoginView {
         self.code.set(filtered);
         self.note_edited();
         let focus = self.code_focus_box();
-        let events = if !was_complete && self.is_six_digits() {
-            self.submit_code_chain()
-        } else {
-            Vec::new()
-        };
+        // reason: the failed TOTP form retains a complete code for correction (#65),
+        // so a correcting paste would be complete-to-complete; it must still resubmit,
+        // where a typed digit on that form waits for `Verify`.
+        let resubmit = self.is_six_digits() && (!was_complete || self.failed_totp_resubmits_paste());
+        let events = if resubmit { self.submit_code_chain() } else { Vec::new() };
         (events, Some(focus))
     }
 

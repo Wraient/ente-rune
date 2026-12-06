@@ -859,8 +859,10 @@ fix (review-checklist 17). Mandatory cases:
   wrong → correction → SignedIn, expiry, double submit, and a stale answer.
 - `SigningOutConfirm --CancelSignOut--> SignedIn` preserves `resumed` and `MemoryOnly`
   `storage`; `ConfirmSignOut` enters `SigningOutInProgress`.
-- `ClearSecrets` emitted on every `SubmitPassword`, `SubmitCode`, `SubmitRecovery`, and
-  immediate/dequeued `PasskeyDeepLinkArrived` (and on `SignedIn`/error exit if queued).
+- `ClearSecrets` emitted on every `SubmitPassword`, email-code `SubmitCode`, `SubmitRecovery`,
+  and immediate/dequeued `PasskeyDeepLinkArrived` (and on `SignedIn`/error exit if queued).
+  The TOTP `SubmitCode` is the deliberate exception (#65): it keeps the code for correction,
+  and its retention has its own pin instead of the submit-clearing requirement.
 - Account recovery from `Password` both with and without held `AuthResponse`, plus
   2FA recovery (`Totp` and `Passkey`) including `TwoFactorRecoveryNotConfigured`.
 - Total-transition test iterating all 14 `AuthState` (including all 3 `PasskeyPhase`

@@ -159,4 +159,23 @@ fn two_factor_submitting_scene_keeps_the_digits_visible() {
     let rt = headless_scene_rt("auth-2fa-busy");
     assert!(rt.find("auth-two-factor-screen").is_some());
     assert_eq!(rt.state.auth.code().expose(), "123456");
+    // The buffer alone does not prove the busy boxes still draw the digits; each
+    // box must contain a text element with its digit.
+    let elements = rt.elements();
+    for (index, digit) in "123456".chars().enumerate() {
+        let key = format!("auth-code-{index}");
+        let otp_box = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key.as_str()))
+            .unwrap_or_else(|| panic!("{key} missing"));
+        let digit = digit.to_string();
+        let shown = elements.iter().any(|e| {
+            e.text.as_deref() == Some(digit.as_str())
+                && e.rect[0] >= otp_box.rect[0] - 0.5
+                && e.rect[1] >= otp_box.rect[1] - 0.5
+                && e.rect[0] + e.rect[2] <= otp_box.rect[0] + otp_box.rect[2] + 0.5
+                && e.rect[1] + e.rect[3] <= otp_box.rect[1] + otp_box.rect[3] + 0.5
+        });
+        assert!(shown, "busy box {index} must render {digit}");
+    }
 }

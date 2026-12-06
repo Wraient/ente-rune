@@ -9,7 +9,10 @@ use ente_sync::{AuthOutcome, AuthTicket};
 const TOTP: &str = "654321";
 
 /// Email → OTT → the TOTP screen over the loopback mock (no real service).
-fn reach_totp(rt: &mut Runtime<State>, wake: &std::sync::mpsc::Receiver<()>) {
+/// Returns the OTT attempt this flow issued, so stale-answer fixtures can replay an
+/// identity the flow really owned instead of guessing `attempt - 1` under a
+/// process-global counter shared with parallel tests.
+fn reach_totp(rt: &mut Runtime<State>, wake: &std::sync::mpsc::Receiver<()>) -> u64 {
     wait_for_signal(rt, wake, "email screen", |s| {
         matches!(s.auth.auth(), AuthState::Email(_))
     });
@@ -20,6 +23,10 @@ fn reach_totp(rt: &mut Runtime<State>, wake: &std::sync::mpsc::Receiver<()>) {
     });
     rt.state.auth.set_code(CODE);
     click(rt, "auth-primary");
+    let ott_attempt = match rt.state.auth.auth() {
+        AuthState::Busy { attempt, .. } => *attempt,
+        other => panic!("expected Busy after the OTT submit, got {other:?}"),
+    };
     wait_for_signal(rt, wake, "two-factor screen", |s| {
         matches!(s.auth.auth(), AuthState::SecondFactor(_))
     });
@@ -27,6 +34,7 @@ fn reach_totp(rt: &mut Runtime<State>, wake: &std::sync::mpsc::Receiver<()>) {
     for index in 0..6 {
         assert!(rt.find(&format!("auth-code-{index}")).is_some());
     }
+    ott_attempt
 }
 
 /// Set the TOTP code in the view and rebuild the screen so the Verify button's
@@ -299,7 +307,7 @@ fn two_factor_totp_stale_answer_changes_nothing() {
     )
     .unwrap();
     let (mut rt, wake) = signal_runtime(config(dir.path(), api.endpoint()));
-    reach_totp(&mut rt, &wake);
+    let stale_attempt = reach_totp(&mut rt, &wake);
 
     set_totp(&mut rt, TOTP);
     click(&mut rt, "auth-primary");
@@ -307,8 +315,10 @@ fn two_factor_totp_stale_answer_changes_nothing() {
         AuthState::Busy { attempt, .. } => *attempt,
         other => panic!("expected Busy after submit, got {other:?}"),
     };
-    assert!(attempt > 1, "the TOTP attempt follows earlier issued attempts");
-    let stale_attempt = attempt - 1;
+    assert!(
+        attempt > stale_attempt,
+        "the TOTP attempt follows the OTT attempt this flow issued"
+    );
     let generation = rt.state.engine().expect("engine").worker_generation();
     rt.state.test_event = Some(EngineEvent::AuthResult {
         ticket: AuthTicket {

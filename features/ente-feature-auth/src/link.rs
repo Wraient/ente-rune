@@ -130,7 +130,9 @@ fn challenge(view: &LoginView, attempt: Attempt, state: &EngineAuth) -> Vec<Auth
         // Verified against the vendored login step: `LoginStep::SecondFactor { totp, passkey }`
         // (`vendor/ente/accounts/src/login.rs:171-186`) carries TOTP availability and a
         // passkey URL only. A challenge with neither factor cannot be represented by
-        // `SecondFactorMethods`; fail the waiting attempt closed instead of leaving it Busy.
+        // `SecondFactorMethods`; settle the waiting attempt with the fixed
+        // `TwoFactorUnsupported` outcome (same user copy as passkey-only until 98b)
+        // instead of leaving it Busy.
         EngineAuth::SecondFactor { totp, passkey_url } => {
             let factors = match (totp, passkey_url.clone()) {
                 (true, Some(url)) => SecondFactorMethods::Both { passkey_url: url },
@@ -139,7 +141,7 @@ fn challenge(view: &LoginView, attempt: Attempt, state: &EngineAuth) -> Vec<Auth
                 (false, None) => {
                     return vec![AuthEvent::EngineError {
                         attempt: Some(attempt),
-                        error: AuthError::new(AuthErrorKind::Transient),
+                        error: AuthError::new(AuthErrorKind::TwoFactorUnsupported),
                     }];
                 }
             };

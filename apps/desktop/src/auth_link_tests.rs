@@ -267,20 +267,39 @@ fn both_factor_challenge_keeps_the_passkey_url_without_opening_it() {
 }
 
 #[test]
-fn a_second_factor_challenge_with_no_factor_fails_closed() {
+fn a_second_factor_challenge_with_no_factor_settles_unsupported() {
+    // A challenge with neither TOTP nor a passkey cannot be represented by
+    // `SecondFactorMethods`; the settled decision is the fixed not-available outcome,
+    // keeping the attempt tag so the waiting form leaves `Busy`.
     let mut view = busy_password(5);
     let state = ente_sync::auth::AuthState::SecondFactor {
         totp: false,
         passkey_url: None,
     };
     let events = auth_link::events(&view, &result(5, AuthOutcome::Challenge(state)));
+    assert!(matches!(
+        events.as_slice(),
+        [AuthEvent::EngineError {
+            attempt: Some(5),
+            error,
+        }] if error.kind() == AuthErrorKind::TwoFactorUnsupported
+    ));
     view.dispatch_all(events);
     match view.auth() {
-        AuthState::Failed { error, .. } => {
-            assert_eq!(error.kind(), AuthErrorKind::Transient);
-            assert!(error.retryable());
+        AuthState::Failed { error, return_to } => {
+            assert_eq!(error.kind(), AuthErrorKind::TwoFactorUnsupported);
+            assert!(!error.retryable());
+            assert!(error.kind().restores_form());
+            assert_eq!(
+                error.kind().copy(),
+                "Two-factor sign-in isn't available in this version yet."
+            );
+            assert!(matches!(
+                return_to.as_ref(),
+                FormSnapshot::Password { email } if email == "fixture@example.com"
+            ));
         }
-        other => panic!("expected a retryable protocol failure, got {other:?}"),
+        other => panic!("expected the fixed not-available failure, got {other:?}"),
     }
 }
 
