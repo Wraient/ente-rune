@@ -532,6 +532,25 @@ fn accesskit_increment_steps_the_slider_one_month() {
         .iter()
         .position(|r| matches!(r, crate::layout::Row::Dates(_)))
         .expect("first month header");
+    // The next stop is the next distinct month in the fixture items, located in the
+    // laid-out date rows: neither `build_months` nor a prior seek defines the expectation,
+    // so an omitted month fails the exact-row assertions.
+    let items = &rt.state.model.items;
+    let first_day = items.first().expect("fixture items").day;
+    let first_month = (first_day.year(), first_day.month());
+    let deeper = layout
+        .rows
+        .iter()
+        .enumerate()
+        .skip(first_month_row + 1)
+        .find_map(|(i, row)| {
+            let crate::layout::Row::Dates(cells) = row else {
+                return None;
+            };
+            let item = cells.first().and_then(|c| items.get(c.first))?;
+            ((item.day.year(), item.day.month()) != first_month).then_some(i)
+        })
+        .expect("another month row");
     let newest = slider_value(&rt);
     assert!((newest - 100.0).abs() < 1.0, "newest reads 100: {newest}");
     // One keyboard step older, then the native Increment steps newer again.
@@ -540,8 +559,11 @@ fn accesskit_increment_steps_the_slider_one_month() {
         mods: Mods::default(),
     });
     settle(&mut rt);
-    let deeper = rt.state.model.visible.as_ref().unwrap().start;
-    assert!(deeper > first_month_row, "Down moved to the next month row");
+    assert_eq!(
+        rt.state.model.visible.as_ref().unwrap().start,
+        deeper,
+        "Down reaches exactly the next month row"
+    );
     let older = slider_value(&rt);
     assert!(older < newest, "moving older lowers the exposed value: {older}");
     assert!(
@@ -567,8 +589,9 @@ fn accesskit_increment_steps_the_slider_one_month() {
         decremented < newer,
         "Decrement lowers the exposed value: {decremented} vs {newer}"
     );
-    assert!(
-        rt.state.model.visible.as_ref().unwrap().start > first_month_row,
-        "Decrement moves to an older month row"
+    assert_eq!(
+        rt.state.model.visible.as_ref().unwrap().start,
+        deeper,
+        "Decrement reaches exactly the next month row, not a skip"
     );
 }

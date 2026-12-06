@@ -50,6 +50,9 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
             .child(splash(ap))
             .on_key_preview(esc_to_back(lens_mut));
     }
+    if let Some(dialog) = crate::sign_out_screen::dialog(v, ap, lens_mut) {
+        return crate::sign_out_screen::page(ap, dialog, lens_mut).on_key_preview(esc_to_back(lens_mut));
+    }
     let body: El = match v.auth() {
         AuthState::Email(_) => email_screen(v, ap, lens_mut, v.email_validity(), FormMode::Live),
         AuthState::EmailCode { email, resend, .. } => code_screen(v, ap, lens_mut, email, *resend, FormMode::Live),
@@ -66,8 +69,9 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
         | AuthState::RecoveryHelp { .. }
         | AuthState::SignedIn(_)
         | AuthState::SigningOutConfirm(_)
-        | AuthState::SigningOutInProgress
-        | AuthState::SignOutFailed => placeholder(ap, v.auth()),
+        | AuthState::SigningOutInProgress(_)
+        | AuthState::SignOutFailed
+        | AuthState::SignOutNotAdmitted(_) => placeholder(ap, v.auth()),
     };
     // `Esc` triggers `Back` from anywhere on the card, even inside the email field
     // (`docs/design/auth.md` §4). The preview runs before text editing; repeats are
@@ -108,7 +112,7 @@ pub fn esc_unfocused(view: &mut LoginView, key: &KeyEvent, tx: &mut Tx) -> bool 
 }
 
 /// `Esc` (not a repeat) dispatches `Back` through the view.
-fn esc_to_back<S: 'static>(
+pub(crate) fn esc_to_back<S: 'static>(
     lens_mut: fn(&mut S) -> &mut LoginView,
 ) -> impl Fn(&mut S, &rune::KeyEvent, &mut Tx) -> bool {
     move |s: &mut S, key: &rune::KeyEvent, tx: &mut Tx| {

@@ -19,7 +19,7 @@ fn fixture_passkey(url: &str) -> ente_sync::auth::PasskeyUrl {
 
 use ente_feature_auth::{
     Attempt, AuthEffect, AuthEvent, AuthState, EngineAuthState, FlowPurpose, FormSnapshot, IdleResend, PasskeyPhase,
-    ResendPhase, SecondFactorMethods, SecondFactorOptions, SignedInSession, step,
+    ResendPhase, SecondFactorMethods, SecondFactorOptions, SignOutStart, SignedInSession, step,
 };
 
 fn drive_to_checking_queued() -> (AuthState, Vec<Attempt>, Option<Attempt>) {
@@ -118,6 +118,18 @@ fn walk(seed: u64, start: AuthState, mut issued: Vec<Attempt>, mut shell: Option
             "shell timer disagrees with reducer after {event:?}: {pre:?} -> {state:?}"
         );
     }
+}
+
+/// Every random-event outcome must stay reachable: the fallback is the only source of
+/// `PasskeyPollExpired`, so widening an explicit arm must also widen the selector.
+#[test]
+fn random_events_keep_passkey_expiry_reachable() {
+    let mut rng = Rng::new(41);
+    let state = AuthState::Email(ente_feature_auth::EmailField::empty());
+    let saw = (0..4096)
+        .map(|_| random_event(&mut rng, &state, None, &[]))
+        .any(|event| matches!(event, AuthEvent::PasskeyPollExpired { .. }));
+    assert!(saw, "random_event must still generate PasskeyPollExpired");
 }
 
 #[test]
@@ -306,7 +318,11 @@ fn oracle_rejects_password_cleared_before_send() {
 #[should_panic(expected = "logout progress requires engine completion")]
 fn oracle_rejects_logout_exit_on_form_input() {
     check_invariants(
-        &AuthState::SigningOutInProgress,
+        &AuthState::SigningOutInProgress(SignOutStart::First(SignedInSession {
+            user_id: 1,
+            resumed: true,
+            storage: None,
+        })),
         &AuthEvent::EditEmail("user@example.com".into()),
         &AuthState::Email(ente_feature_auth::EmailField::empty()),
         &[AuthEffect::Redraw],
@@ -530,15 +546,40 @@ fn delayed_poll_reply_is_generated_after_the_poll_has_ended() {
 }
 
 #[test]
+#[should_panic(expected = "logout send must preserve its start")]
+fn oracle_rejects_first_provenance_after_failure() {
+    let session = SignedInSession {
+        user_id: 7,
+        resumed: true,
+        storage: None,
+    };
+    check_invariants(
+        &AuthState::SignOutFailed,
+        &AuthEvent::Retry,
+        &AuthState::SigningOutInProgress(SignOutStart::First(session)),
+        &[AuthEffect::SendLogout, AuthEffect::Redraw],
+        &[],
+    );
+}
+
+#[test]
 #[should_panic(expected = "logout completion must resolve progress")]
 fn oracle_rejects_ignored_logout_completion() {
     check_invariants(
-        &AuthState::SigningOutInProgress,
+        &AuthState::SigningOutInProgress(SignOutStart::First(SignedInSession {
+            user_id: 1,
+            resumed: true,
+            storage: None,
+        })),
         &AuthEvent::EngineAuthChanged {
             attempt: None,
             state: EngineAuthState::SignedOut,
         },
-        &AuthState::SigningOutInProgress,
+        &AuthState::SigningOutInProgress(SignOutStart::First(SignedInSession {
+            user_id: 1,
+            resumed: true,
+            storage: None,
+        })),
         &[],
         &[],
     );
@@ -548,7 +589,11 @@ fn oracle_rejects_ignored_logout_completion() {
 #[should_panic(expected = "logout completion must resolve progress")]
 fn oracle_rejects_logout_completion_to_password() {
     check_invariants(
-        &AuthState::SigningOutInProgress,
+        &AuthState::SigningOutInProgress(SignOutStart::First(SignedInSession {
+            user_id: 1,
+            resumed: true,
+            storage: None,
+        })),
         &AuthEvent::EngineAuthChanged {
             attempt: None,
             state: EngineAuthState::SignedOut,
@@ -565,12 +610,20 @@ fn oracle_rejects_logout_completion_to_password() {
 #[should_panic(expected = "logout failure must enable retry")]
 fn oracle_rejects_ignored_logout_failure() {
     check_invariants(
-        &AuthState::SigningOutInProgress,
+        &AuthState::SigningOutInProgress(SignOutStart::First(SignedInSession {
+            user_id: 1,
+            resumed: true,
+            storage: None,
+        })),
         &AuthEvent::EngineAuthChanged {
             attempt: None,
             state: EngineAuthState::SignOutFailed,
         },
-        &AuthState::SigningOutInProgress,
+        &AuthState::SigningOutInProgress(SignOutStart::First(SignedInSession {
+            user_id: 1,
+            resumed: true,
+            storage: None,
+        })),
         &[],
         &[],
     );

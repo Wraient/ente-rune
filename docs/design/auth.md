@@ -147,7 +147,10 @@ Already implemented invariants:
 - Logout (`runner.rs:518-592`): `mark_signed_out` writes durable tombstone first;
   `POST /users/logout` runs best-effort; `finish_sign_out` clears replica, cache, and
   credentials and unmarks tombstone only if `keyring_available()`. Failure →
-  `AuthState::SignOutFailed`; `Logout` retries (`auth.rs:16-19,59-60`).
+  `AuthState::SignOutFailed`; `Logout` retries (`auth.rs:16-19,59-60`). A refused
+  `EngineHandle::send(Command::Logout)` starts nothing and reaches `SignOutNotAdmitted`,
+  where the still-valid session can be kept; a refused retry after a failure stays in
+  `SignOutFailed`.
 - Secrets on `Command` use `Zeroizing<String>` (`lib.rs:58-60`); `AccountSecrets`,
   `AuthenticatedAccount`, `AuthResponse`, and 2FA/recovery request structs redact in
   `Debug` (`vendor/ente/accounts/src/types.rs:70-97`,
@@ -194,7 +197,8 @@ Upstream: `vendor/ente/accounts/src/login.rs:13-231` and
 
 Deliberate UI additions over `LoginFlow`: `Booting` (anti-flash resume), `Email` entry
 with validation, `EmailCode` 3s resend phase, `RecoveryHelp` ("No recovery key?"
-dialog), `SigningOutConfirm` / `SigningOutInProgress` / `SignOutFailed`, and monotonic
+dialog), `SigningOutConfirm` / `SigningOutInProgress` / `SignOutNotAdmitted` /
+`SignOutFailed`, and monotonic
 `Attempt` correlation (review-checklist 8).
 
 ### 2.2 App wiring (slice 1: login end to end)
@@ -258,10 +262,18 @@ recovery, passkey UI and tagged logout remain later slices.
   worker, but B1's UI cannot reach them; tagged recovery commands and tagged logout still
   answer `Unsupported`. A `SecondFactor` challenge (TOTP or passkey) settles on the
   originating form with "Two-factor sign-in isn't available in this version yet."; no
-  browser handoff is emitted and Change email/back still works. Logout (`SendLogout` and
-  the boot fence's `SignOutFailed` screen)
-  is the follow-up slice B2; tagged logout and tombstone-side reporting remain under #28,
-  and the shell sign-out trigger/dialog under #11.
+  browser handoff is emitted and Change email/back still works.
+- **Logout (slice B2).** The signed-in navigation rail exposes the official red **Logout**
+  row; it opens a centered confirmation dialog (`"Are you sure you want to logout?"`,
+  Cancel / Logout). Confirming enters a non-cancelable `"Logging out…"` dialog and sends
+  the legacy untagged `Command::Logout` to the engine thread. The engine writes the
+  durable fence first, revokes best-effort, then clears replica, cache (including viewer
+  plaintext) and the keyring session; only `AuthChanged(SignedOut)` returns the app to
+  the login screen. A partial wipe or failed fence lands on a retryable failure dialog;
+  the boot fence's `SignOutFailed` reaches the same dialog. Tagged logout and
+  tombstone-side reporting remain under #28. The dialog replaces the gallery rather than
+  overlaying it; both are modal and block interaction until the engine answers
+  (`docs/parity/ledger.md`).
 
 ## 3. UI state machine (normative)
 
@@ -363,6 +375,12 @@ pub struct SignedInSession {
     pub storage: Option<ente_sync::CredentialStorage>, // None = awaiting SessionStorage
 }
 
+/// What an in-flight logout may return to if the engine refuses its command.
+pub enum SignOutStart {
+    First(SignedInSession), // nothing was admitted yet; Cancel is safe
+    Retry,                  // an earlier admitted attempt may have cleaned; no Cancel
+}
+
 pub enum AuthState {
     /// Startup before engine resume answers; renders splash only (anti-flash).
     Booting,
@@ -380,9 +398,13 @@ pub enum AuthState {
     SignedIn(SignedInSession),
     /// Sign-out confirmation modal; keeps full `SignedInSession` for lossless Cancel.
     SigningOutConfirm(SignedInSession),
-    /// Non-cancelable logout progress after user confirmed.
-    SigningOutInProgress,
-    /// Logout hit an error after starting; retry re-sends `Command::Logout`.
+    /// Non-cancelable logout progress after user confirmed. `SignOutStart::First` keeps
+    /// the session so a refused enqueue can return to it; `Retry` cannot.
+    SigningOutInProgress(SignOutStart),
+    /// The engine refused the first logout command: nothing ran, so the session is still
+    /// valid and the user may keep it or try again.
+    SignOutNotAdmitted(SignedInSession),
+    /// Logout hit an error after starting; retry re-sends `Command::Logout`. No Cancel.
     SignOutFailed,
     /// Fatal engine failure at boot (vault/replica open made the engine worker exit, so
     /// no engine command can run). Terminal: the only action restarts the engine, never
@@ -435,6 +457,7 @@ pub enum AuthEvent {
     RequestSignOut,
     ConfirmSignOut,
     CancelSignOut,
+    LogoutNotAdmitted, // `EngineHandle::send(Command::Logout)` was refused
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -562,13 +585,19 @@ Retirement runs before secret clearing, new commands or browser navigation (exec
 | `SignedIn(s)` | `RequestSignOut` | `SigningOutConfirm(s)` | `Redraw` |
 | `SignedIn(s)` | `SessionStorage(st)` (when `s.storage.is_none()`) | `SignedIn(SignedInSession { storage: Some(st), ..s })` | `Redraw` |
 | `SignedIn(_)` | `EngineAuthChanged { attempt: None, state: SignedOut }` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
-| `SigningOutConfirm(s)` | `ConfirmSignOut` | `SigningOutInProgress` | `SendLogout`, `Redraw` |
+| `SigningOutConfirm(s)` | `ConfirmSignOut` | `SigningOutInProgress(SignOutStart::First(s))` | `SendLogout`, `Redraw` |
 | `SigningOutConfirm(s)` | `CancelSignOut` or `Back` | `SignedIn(s)` (restores exact `user_id`, `resumed`, `storage`) | `Redraw` |
 | `SigningOutConfirm(s)` | `SessionStorage(st)` (when `s.storage.is_none()`) | `SigningOutConfirm(SignedInSession { storage: Some(st), ..s })` | `Redraw` |
 | `SigningOutConfirm(_)` | `EngineAuthChanged { attempt: None, state: SignedOut }` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
-| `SigningOutInProgress` | `EngineAuthChanged { attempt: None, state: SignedOut }` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
-| `SigningOutInProgress` | `EngineAuthChanged { attempt: None, state: SignOutFailed }` | `SignOutFailed` | `Redraw` |
-| `SignOutFailed` | `ConfirmSignOut` or `Retry` | `SigningOutInProgress` | `SendLogout`, `Redraw` |
+| `SigningOutInProgress(_)` | `EngineAuthChanged { attempt: None, state: SignedOut }` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
+| `SigningOutInProgress(_)` | `EngineAuthChanged { attempt: None, state: SignOutFailed }` | `SignOutFailed` | `Redraw` |
+| `SigningOutInProgress(SignOutStart::First(s))` | `LogoutNotAdmitted` | `SignOutNotAdmitted(s)` | `Redraw` |
+| `SigningOutInProgress(SignOutStart::Retry)` | `LogoutNotAdmitted` | `SignOutFailed` (no return to `SignedIn`) | `Redraw` |
+| `SignOutNotAdmitted(s)` | `CancelSignOut` or `Back` | `SignedIn(s)` (restores the never-asked session) | `Redraw` |
+| `SignOutNotAdmitted(s)` | `ConfirmSignOut` or `Retry` | `SigningOutInProgress(SignOutStart::First(s))` | `SendLogout`, `Redraw` |
+| `SignOutNotAdmitted(_)` | `EngineAuthChanged { attempt: None, state: SignedOut }` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
+| `SignOutNotAdmitted(_)` | `EngineAuthChanged { attempt: None, state: SignOutFailed }` | `SignOutFailed` (authoritative: cleanup began) | `Redraw` |
+| `SignOutFailed` | `ConfirmSignOut` or `Retry` | `SigningOutInProgress(SignOutStart::Retry)` | `SendLogout`, `Redraw` |
 | `BootFailed { error }` | `Restart` | `Booting` | `RestartEngine`, `Redraw` |
 | `BootFailed { error }` | `EngineAuthChanged { attempt: None, state: SignedIn { user_id, resumed: true } }` | unchanged (dead worker cannot resume) | none |
 | any pre-`SignedIn` state (`Booting`, `Email`, `EmailCode`, `Password`, `SecondFactor`, `PasskeyWaiting`, `Recovery`, `RecoveryHelp`, `Busy`, `Failed`) | `EngineAuthChanged { attempt: None, state: SignedIn { user_id, resumed: true } }` | `SignedIn(SignedInSession { user_id, resumed: true, storage: None })` (resumed wins) | `ClearSecrets`, `DisarmResendCooldown` (if leaving `EmailCode` or a `Busy`/`Failed` holding `EmailCode`), `Redraw` |
@@ -589,21 +618,22 @@ never appear in a row's ignored list.
 
 | State | Active events (§3.1) | Explicitly ignored events (no change, no effects) |
 |---|---|---|
-| `Booting` | `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`, `SignedOut`, `SignOutFailed`), `EngineError` (`attempt: None`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError` (`attempt: Some(_)`), `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `Restart`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired` |
-| `Email` | `EditEmail`, `SubmitEmail`, `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired` |
-| `EmailCode` | `SubmitCode` (`resend` != `Sending`), `ResendCode` (`Ready` or `Failed`), `ResendTick` (`Cooldown { timer }` with `t == timer`), `EngineResendSent` (matching `Sending`), `EngineError` (matching `Sending`), `Back`, `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `SubmitCode` (while `Sending`), `EngineAuthChanged` (all other), `EngineResendSent` (non-`Sending` or wrong attempt), `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError` (non-`Sending` or wrong attempt), `ResendCode` (`Sending` or `Cooldown`), `ResendTick` (non-`Cooldown` or `t != timer`), `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitPassword`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired` |
-| `Password` | `SubmitPassword`, `RecoverAccount`, `Back`, `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired` |
-| `SecondFactor` | `SubmitCode`, `OpenPasskey` (`PasskeyOnly` or `Both`), `RecoverTwoFactor` (matching factor), `Back`, `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey` (`TotpOnly`), `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor` (disabled factor), `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired` |
-| `PasskeyWaiting` | `OpenPasskey` / `CheckPasskeyStatus` / `RecoverTwoFactor` (`Passkey`) / `Back` / `Restart` (when `Waiting` or `Stalled`), `PasskeyDeepLinkArrived` (`Waiting` / `Stalled` launches check; `Checking` queues `deep_link_queued`), `EnginePasskeyPending` / `EngineAuthChanged` (`Some(a)`) / `EngineError` (`Some(a)`) matching `Checking`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyPollExpired` (matching `Checking.attempt`) | `OpenPasskey` / `CheckPasskeyStatus` / `RecoverTwoFactor` (`Passkey`) / `Back` / `Restart` while `Checking`, `RecoverTwoFactor` (`Totp`), stale or non-matching `EnginePasskeyPending` / `EngineAuthChanged` / `EngineError`, `EngineResendSent`, `EngineTwoFactorRecoveryReady`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `RecoverAccount`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, stale or non-Checking `PasskeyPollExpired` |
-| `Recovery` | `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `Back`, `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `DismissHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired` |
-| `RecoveryHelp` | `DismissHelp`, `Back`, `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired` |
-| `Busy` | `EngineAuthChanged` (`Some(a == attempt)`), `EngineTwoFactorRecoveryReady` (`a == attempt`), `EngineError` (`Some(a == attempt)`), `ResendTick` (`return_to` holds `EmailCode(Cooldown { timer })` and `t == timer`), `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | Stale-attempt `EngineAuthChanged` / `EngineTwoFactorRecoveryReady` / `EngineError`, non-matching `ResendTick`, `EngineResendSent`, `EnginePasskeyPending`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `Restart`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired` |
-| `Failed` | `Retry` (if `error.is_retryable()`), `Back`, `Restart`, `ResendTick` (`return_to` holds `EmailCode(Cooldown { timer })` and `t == timer`), `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `Retry` (when `!error.is_retryable()`), `EngineAuthChanged` (all other), non-matching `ResendTick`, `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired` |
-| `SignedIn` | `RequestSignOut`, `SessionStorage` (when `storage.is_none()`), `EngineAuthChanged` (`attempt: None`, `SignedOut`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | Duplicate `SessionStorage`, `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `Restart`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired` |
-| `SigningOutConfirm` | `ConfirmSignOut`, `CancelSignOut`, `Back`, `SessionStorage` (when `storage.is_none()`), `EngineAuthChanged` (`attempt: None`, `SignedOut`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | Duplicate `SessionStorage`, `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Retry`, `Restart`, `RequestSignOut`, `PasskeyPollExpired` |
-| `SigningOutInProgress` | `EngineAuthChanged` (`attempt: None`, `SignedOut` or `SignOutFailed`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError` (e.g. non-fatal `"revoke session"`, `runner.rs:545`), `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `Restart`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired` |
-| `SignOutFailed` | `ConfirmSignOut`, `Retry`, `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged`, `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Restart`, `RequestSignOut`, `CancelSignOut`, `PasskeyPollExpired` |
-| `BootFailed` | `Restart`, `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged` (all), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired` |
+| `Booting` | `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`, `SignedOut`, `SignOutFailed`), `EngineError` (`attempt: None`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError` (`attempt: Some(_)`), `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `Restart`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired`, `LogoutNotAdmitted` |
+| `Email` | `EditEmail`, `SubmitEmail`, `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired`, `LogoutNotAdmitted` |
+| `EmailCode` | `SubmitCode` (`resend` != `Sending`), `ResendCode` (`Ready` or `Failed`), `ResendTick` (`Cooldown { timer }` with `t == timer`), `EngineResendSent` (matching `Sending`), `EngineError` (matching `Sending`), `Back`, `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `SubmitCode` (while `Sending`), `EngineAuthChanged` (all other), `EngineResendSent` (non-`Sending` or wrong attempt), `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError` (non-`Sending` or wrong attempt), `ResendCode` (`Sending` or `Cooldown`), `ResendTick` (non-`Cooldown` or `t != timer`), `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitPassword`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired`, `LogoutNotAdmitted` |
+| `Password` | `SubmitPassword`, `RecoverAccount`, `Back`, `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired`, `LogoutNotAdmitted` |
+| `SecondFactor` | `SubmitCode`, `OpenPasskey` (`PasskeyOnly` or `Both`), `RecoverTwoFactor` (matching factor), `Back`, `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey` (`TotpOnly`), `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor` (disabled factor), `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired`, `LogoutNotAdmitted` |
+| `PasskeyWaiting` | `OpenPasskey` / `CheckPasskeyStatus` / `RecoverTwoFactor` (`Passkey`) / `Back` / `Restart` (when `Waiting` or `Stalled`), `PasskeyDeepLinkArrived` (`Waiting` / `Stalled` launches check; `Checking` queues `deep_link_queued`), `EnginePasskeyPending` / `EngineAuthChanged` (`Some(a)`) / `EngineError` (`Some(a)`) matching `Checking`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyPollExpired` (matching `Checking.attempt`) | `OpenPasskey` / `CheckPasskeyStatus` / `RecoverTwoFactor` (`Passkey`) / `Back` / `Restart` while `Checking`, `RecoverTwoFactor` (`Totp`), stale or non-matching `EnginePasskeyPending` / `EngineAuthChanged` / `EngineError`, `EngineResendSent`, `EngineTwoFactorRecoveryReady`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `RecoverAccount`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, stale or non-Checking `PasskeyPollExpired`, `LogoutNotAdmitted` |
+| `Recovery` | `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `Back`, `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `DismissHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired`, `LogoutNotAdmitted` |
+| `RecoveryHelp` | `DismissHelp`, `Back`, `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired`, `LogoutNotAdmitted` |
+| `Busy` | `EngineAuthChanged` (`Some(a == attempt)`), `EngineTwoFactorRecoveryReady` (`a == attempt`), `EngineError` (`Some(a == attempt)`), `ResendTick` (`return_to` holds `EmailCode(Cooldown { timer })` and `t == timer`), `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | Stale-attempt `EngineAuthChanged` / `EngineTwoFactorRecoveryReady` / `EngineError`, non-matching `ResendTick`, `EngineResendSent`, `EnginePasskeyPending`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `Restart`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired`, `LogoutNotAdmitted` |
+| `Failed` | `Retry` (if `error.is_retryable()`), `Back`, `Restart`, `ResendTick` (`return_to` holds `EmailCode(Cooldown { timer })` and `t == timer`), `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `Retry` (when `!error.is_retryable()`), `EngineAuthChanged` (all other), non-matching `ResendTick`, `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired`, `LogoutNotAdmitted` |
+| `SignedIn` | `RequestSignOut`, `SessionStorage` (when `storage.is_none()`), `EngineAuthChanged` (`attempt: None`, `SignedOut`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | Duplicate `SessionStorage`, `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `Restart`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired`, `LogoutNotAdmitted` |
+| `SigningOutConfirm` | `ConfirmSignOut`, `CancelSignOut`, `Back`, `SessionStorage` (when `storage.is_none()`), `EngineAuthChanged` (`attempt: None`, `SignedOut`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | Duplicate `SessionStorage`, `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Retry`, `Restart`, `RequestSignOut`, `PasskeyPollExpired`, `LogoutNotAdmitted` |
+| `SigningOutInProgress` | `EngineAuthChanged` (`attempt: None`, `SignedOut` or `SignOutFailed`), `LogoutNotAdmitted` (`First` → `SignOutNotAdmitted`; `Retry` → `SignOutFailed`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError` (e.g. non-fatal `"revoke session"`, `runner.rs:545`), `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `Restart`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired` |
+| `SignOutFailed` | `ConfirmSignOut`, `Retry`, `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged`, `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Restart`, `RequestSignOut`, `CancelSignOut`, `PasskeyPollExpired`, `LogoutNotAdmitted` |
+| `SignOutNotAdmitted` | `CancelSignOut`, `Back`, `ConfirmSignOut`, `Retry`, `EngineAuthChanged` (`attempt: None`, `SignedOut` or `SignOutFailed`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Restart`, `RequestSignOut`, `LogoutNotAdmitted`, `PasskeyPollExpired` |
+| `BootFailed` | `Restart`, `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged` (all), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired`, `LogoutNotAdmitted` |
 
 Ignored `PasskeyDeepLinkArrived` cells preserve state and emit only `DropDeepLink`,
 without `Redraw`; every other ignored cell emits nothing.
@@ -694,7 +724,12 @@ routes to `Email(empty)` rather than reopening a dead session.
    (`runner.rs:563-591`).
 3. UI transitions to `Email(empty)` **only** on `EngineAuthChanged(SignedOut)` (never
    earlier, review-checklist 3).
-4. `EngineAuthChanged(SignOutFailed)` → `SignOutFailed`: `"Sign-out didn't finish. Some
+4. A refused `EngineHandle::send(Command::Logout)` → `SignOutNotAdmitted`: nothing ran,
+   so `"Logout didn't start"` / `"Ente couldn't start logging out. Your session is still
+   active."` offers `[Keep signed in]` (restores the exact session) and `[Try again]`.
+   A refused **retry** after `SignOutFailed` stays in `SignOutFailed` instead: cleanup may
+   already have begun, so no Cancel is offered.
+5. `EngineAuthChanged(SignOutFailed)` → `SignOutFailed`: `"Sign-out didn't finish. Some
    local data or your session may not have been removed yet. [Try again]"`.
    (Do **not** claim `"Nothing was revoked or removed"`: only a tombstone-write failure
    at `runner.rs:523-534` leaves everything untouched; a failure in `finish_sign_out`
@@ -726,14 +761,16 @@ Brand panel uses a stand-in glyph for `ente-login-ducky.riv` until an asset land
 | `RecoveryHelp` | Modal over `Recovery`: `"Sorry"` (account) or `"Contact support"` (`support@ente.com`, 2FA) | `RecoveryForm.tsx:36-60`, `two-factor/recover.tsx:45-58` | `auth-recover-help` |
 | `Busy` | Same screen as `return_to`, inputs/links inert, button spinner | `disabled={formik.isSubmitting}` in official forms | covered by scene `busy` variants |
 | `Failed` | Same screen + inline field error (`#f63a3a`) or banner; restart-only shows `"Start over"` only | Official inline errors (`VerifyEmailForm`, `TwoFactorForm`, `CredentialsForm`) | `auth-error` + field-error variants |
-| `SigningOutConfirm` | Centered dialog over content: `"Are you sure you want to sign out? Downloaded and cached photos on this device will be removed."`, `[Cancel]` `[Sign out]` (danger) | `Sidebar.tsx:193-206`, `MiniDialog.tsx:184-210` | `signout-confirm` |
-| `SigningOutInProgress` | Non-cancelable modal over content: spinner + `"Signing out…"` | `MiniDialog.tsx:66-103` (`phase == "loading"`) | `auth-signing-out` |
-| `SignOutFailed` | Modal/screen: `"Sign-out didn't finish. Some local data or your session may not have been removed yet."` + `[Try again]` | New (required by review-checklist 3) | `auth-signout-failed` |
+| `SigningOutConfirm` | Centered 440 px dialog: `"Logout"`, `"Are you sure you want to logout?"`, `[Cancel]` `[Logout]` (critical) | `Sidebar.tsx:193-206,858-868`, `MiniDialog.tsx:184-210` | `auth-signout-confirm` |
+| `SigningOutInProgress` | Non-cancelable dialog: spinner + `"Logging out…"` | `MiniDialog.tsx:66-103` (`phase == "loading"`) | `auth-signing-out` |
+| `SignOutNotAdmitted` | Dialog: `"Logout didn't start"` / `"Ente couldn't start logging out. Your session is still active."` + `[Keep signed in]` `[Try again]` | New (refused enqueue; nothing ran) | `auth-signout-not-admitted` |
+| `SignOutFailed` | Dialog: `"Logout didn't finish. Some local data or your session may not have been removed yet."` + `[Try again]`; no Cancel once cleanup may have begun | New (required by review-checklist 3) | `auth-signout-failed` |
 
 Keyboard: `Enter` submits (including `RecoveryForm` textarea without Shift,
-`RecoveryForm.tsx:112-123`); `Esc` triggers `Back` (or `CancelSignOut` / `DismissHelp`;
-never submits); `Tab` order field → primary → links. Focus moves come only from
-`Focus(Field)` effects.
+`RecoveryForm.tsx:112-123`) and presses the focused dialog button through
+`press_on_return`; `Esc` triggers `Back` (or `CancelSignOut` / `DismissHelp`; never
+submits); `Tab` order field → primary → links. Focus moves come only from `Focus(Field)`
+effects and the sign-out dialog's `on_mount`.
 
 Missing reference shots (to capture before PR-3): `auth-email`, `auth-verify`,
 `auth-2fa`, `auth-passkey`, `auth-passkey-waiting`, `auth-passkey-stalled`,

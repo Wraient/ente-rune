@@ -10,6 +10,12 @@ mod end_tests;
 #[path = "scrubber_state_tests.rs"]
 mod state_tests;
 
+#[path = "scrubber_tail_tests.rs"]
+mod tail_tests;
+
+#[path = "scrubber_show_tests.rs"]
+mod show_tests;
+
 #[path = "scrubber_focus_tests.rs"]
 mod focus_tests;
 
@@ -127,6 +133,33 @@ pub(super) fn pill_text(rt: &rune::Runtime<crate::Gallery>) -> Option<String> {
         .iter()
         .find(|e| e.path.starts_with(&(pill.path.clone() + "/")) && e.text.is_some())
         .and_then(|e| e.text.clone())
+}
+
+/// The one named slider node in the accessibility tree.
+pub(super) fn slider_json(rt: &rune::Runtime<crate::Gallery>) -> serde_json::Value {
+    fn find(v: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+        if v.get("role").and_then(|r| r.as_str()) == Some("slider")
+            && v.get("name").and_then(|n| n.as_str()) == Some("Browse photos by date")
+        {
+            out.push(v.clone());
+        }
+        if let Some(kids) = v.get("children").and_then(|c| c.as_array()) {
+            kids.iter().for_each(|c| find(c, out));
+        }
+    }
+    let mut out = Vec::new();
+    find(&rt.accessibility_json(), &mut out);
+    assert_eq!(out.len(), 1, "one named slider in the a11y tree");
+    out.into_iter().next().unwrap()
+}
+
+/// The slider's exposed `[value, min, max]` numbers.
+pub(super) fn slider_range(rt: &rune::Runtime<crate::Gallery>) -> Vec<f64> {
+    slider_json(rt)
+        .get("range")
+        .and_then(|r| r.as_array())
+        .map(|a| a.iter().filter_map(serde_json::Value::as_f64).collect())
+        .expect("slider has a numeric range")
 }
 
 /// The pill helper reads the mounted pill's own text, not the probe view's decoy month.
@@ -406,49 +439,25 @@ fn thumb_reports_a_vertical_slider_with_a_live_percent() {
     assert_eq!(grip.role, "slider");
     assert_eq!(grip.label.as_deref(), Some("Browse photos by date"));
     assert!(grip.focusable, "slider is Tab-reachable");
-    fn slider_json(rt: &rune::Runtime<crate::Gallery>) -> serde_json::Value {
-        // The one named slider subtree in the accessibility tree.
-        fn find(v: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
-            if v.get("role").and_then(|r| r.as_str()) == Some("slider")
-                && v.get("name").and_then(|n| n.as_str()) == Some("Browse photos by date")
-            {
-                out.push(v.clone());
-            }
-            if let Some(kids) = v.get("children").and_then(|c| c.as_array()) {
-                kids.iter().for_each(|c| find(c, out));
-            }
-        }
-        let mut out = Vec::new();
-        find(&rt.accessibility_json(), &mut out);
-        assert_eq!(out.len(), 1, "one named slider in the a11y tree");
-        out.into_iter().next().unwrap()
-    }
     let slider = slider_json(&rt);
     assert_eq!(
         slider.get("orientation").and_then(|o| o.as_str()),
         Some("vertical"),
         "slider is vertical"
     );
-    let range = |v: &serde_json::Value| {
-        v.get("range")
-            .and_then(|r| r.as_array())
-            .map(|a| a.iter().filter_map(serde_json::Value::as_f64).collect::<Vec<_>>())
-    };
-    let top_range = range(&slider).expect("slider has a numeric range");
+    let top_range = slider_range(&rt);
     assert!(
         (top_range[0] - 100.0).abs() < 1.0 && top_range[1] == 0.0 && top_range[2] == 100.0,
         "top of the list reads 100 (newest) of 0-100: {top_range:?}"
     );
-    // A partial scroll publishes a whole percentage, like `Math.round` upstream
-    // (DateScrubber.tsx:269), not the raw fraction. Rune's accessibility_json exposes the
-    // authored `range_value`, not the live-bound value, so this sample reads the live
-    // value; the top/End samples above pin the authored bounds.
+    // A partial scroll publishes a fractional percentage, so two nearby month stops keep
+    // distinct announced values instead of rounding together (#86).
     rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 50_000.0));
     rt.frame(1.0 / 60.0);
     settle(&mut rt);
     let partial = rt.state.scroll.aria_percent();
     assert!(partial > 1.0 && partial < 100.0, "a true partial percentage: {partial}");
-    assert_eq!(partial, partial.round(), "aria-valuenow is rounded: {partial}");
+    assert_ne!(partial, partial.round(), "aria-valuenow is unrounded: {partial}");
     rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 1e9));
     rt.frame(1.0 / 60.0);
     settle(&mut rt);
@@ -467,10 +476,52 @@ fn thumb_reports_a_vertical_slider_with_a_live_percent() {
         rt.state.scroll.aria_percent()
     );
     let slider = slider_json(&rt);
-    let end_range = range(&slider).expect("slider keeps its range at the end");
     assert!(
-        (end_range[0] - 0.0).abs() < 1.0,
-        "bottom of the list reads 0 (oldest): {end_range:?}"
+        (range_value(&slider) - 0.0).abs() < 1.0,
+        "bottom of the list reads 0 (oldest): {slider:?}"
+    );
+}
+
+fn range_value(slider: &serde_json::Value) -> f64 {
+    slider
+        .get("range")
+        .and_then(|r| r.as_array())
+        .and_then(|a| a.first())
+        .and_then(serde_json::Value::as_f64)
+        .expect("slider exposes its value")
+}
+
+/// The accessibility tree publishes the exact live offset, not a rounded or stale whole
+/// percent: two interior samples must match `100 - offset/max*100` and differ (#72.5, #86).
+#[test]
+fn slider_value_exposes_the_exact_interior_offset() {
+    let mut rt = probe_harness();
+    let mut values = Vec::new();
+    for fraction in [0.253_f32, 0.747] {
+        let max = rt.state.scroll.scroll_at()[1];
+        rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, max * fraction));
+        rt.frame(1.0 / 60.0);
+        settle(&mut rt);
+        let [offset, max] = rt.state.scroll.scroll_at();
+        assert!(
+            offset > max * 0.1 && offset < max * 0.9,
+            "the scroll lands at an interior offset: {offset} of {max}"
+        );
+        let expected = f64::from(100.0 - offset / max * 100.0);
+        assert!(
+            (expected - expected.round()).abs() > 0.01,
+            "the sample must exercise rounding, not an exact integer: {expected}"
+        );
+        let value = range_value(&slider_json(&rt));
+        assert!(
+            (value - expected).abs() < 0.01,
+            "the exposed value is the exact interior offset: {value} vs {expected}"
+        );
+        values.push(value);
+    }
+    assert!(
+        values[0] - values[1] > 40.0,
+        "the two samples differ by the quarter of the range: {values:?}"
     );
 }
 

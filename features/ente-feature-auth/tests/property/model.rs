@@ -385,8 +385,11 @@ pub fn expected_command(pre: &AuthState, event: &AuthEvent) -> Option<&'static s
             },
             AuthEvent::RecoverTwoFactor(TwoFactorKind::Passkey),
         ) => Some("SendStartTwoFactorRecovery"),
-        (AuthState::SigningOutConfirm(_), AuthEvent::ConfirmSignOut)
-        | (AuthState::SignOutFailed, AuthEvent::ConfirmSignOut | AuthEvent::Retry) => Some("SendLogout"),
+        (
+            AuthState::SigningOutConfirm(_) | AuthState::SignOutNotAdmitted(_) | AuthState::SignOutFailed,
+            AuthEvent::ConfirmSignOut,
+        )
+        | (AuthState::SignOutFailed | AuthState::SignOutNotAdmitted(_), AuthEvent::Retry) => Some("SendLogout"),
         _ => None,
     }
 }

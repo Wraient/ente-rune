@@ -26,6 +26,23 @@ pub(crate) enum FocusRequest {
     Requested,
 }
 
+/// What the pointer previews on the strip: nothing, a rail fraction, or a year button's
+/// own month (which can differ from the row's first month on packed date rows).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Hover {
+    None,
+    Rail(f32),
+    /// A year button previews its own month when several months share its row. Current
+    /// `timeline_markers` gap-suppresses a second year start at the same position, so no
+    /// real marker reaches this variant today; it is kept as future-proofing and driven
+    /// directly by the synthetic packed-row probe.
+    Year {
+        year: i32,
+        month: u8,
+        frac: f32,
+    },
+}
+
 /// The drawn look is derived from an explicit overflow/interaction/focus machine, never numeric
 /// hover flags. Rune owns the drag origin; we retain the pointer's position during a drag
 /// so releasing outside returns to resting instead of leaving the thumb active.
@@ -53,6 +70,58 @@ pub(crate) enum InteractionState {
 pub(crate) enum ThumbState {
     Hidden(InteractionState),
     Visible(InteractionState),
+}
+
+/// Whether the rail mounts at all, from Electron's `showScrubber` conditions
+/// (`FileList.tsx:228-231`): months exist, the content overflows, and the viewport is taller
+/// than 64. The thumb's `Hidden` state only reflects a reported overflow, which arrives
+/// after the first scroll; this decides the mount from the laid-out content, so a short
+/// library never exposes a focus stop or a named slider node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrubberShow {
+    Hidden,
+    Shown,
+}
+
+/// What can change the rail's mount decision.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ScrubberShowEvent {
+    /// The laid-out timeline can mount the rail: months exist, the content overflows and
+    /// the viewport is taller than 64 (Electron's `showScrubber`).
+    Layout { can_show: bool },
+    /// The width gate suppresses the rail without a layout scan.
+    WidthSuppressed,
+}
+
+/// What the caller runs after a mount transition. `show_step` never performs these itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrubberShowEffect {
+    /// Teach the thumb machine whether the laid-out content overflows.
+    Overflow(bool),
+    /// Publish the current opacity targets without a tween (the first mounted frame).
+    SnapOpacity,
+    /// Retire a held drag and pointer state because the rail no longer mounts.
+    RetireDrag,
+}
+
+/// The total mount transition table. Both the overflow decision and the width gate route
+/// through here; the caller applies the returned effects in order.
+#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
+pub(crate) fn show_step(state: &mut ScrubberShow, event: ScrubberShowEvent) -> Vec<ScrubberShowEffect> {
+    use ScrubberShow::{Hidden, Shown};
+    use ScrubberShowEffect::{Overflow, RetireDrag, SnapOpacity};
+    use ScrubberShowEvent::{Layout, WidthSuppressed};
+
+    let (next, effects) = match (*state, event) {
+        (Hidden, Layout { can_show: true }) => (Shown, vec![Overflow(true), SnapOpacity]),
+        (Hidden, Layout { can_show: false }) => (Hidden, Vec::new()),
+        (Shown, Layout { can_show: true }) => (Shown, Vec::new()),
+        (Shown, Layout { can_show: false }) => (Hidden, vec![RetireDrag]),
+        (Hidden, WidthSuppressed) => (Hidden, vec![RetireDrag]),
+        (Shown, WidthSuppressed) => (Hidden, vec![RetireDrag]),
+    };
+    *state = next;
+    effects
 }
 
 /// Focus inside the strip: none, the slider, or a year button. `visible` is Rune's
@@ -114,6 +183,22 @@ pub(crate) enum FocusEvent {
 pub(crate) enum ThumbEffect {
     ThumbOpacity(f32),
     TicksOpacity(f32),
+}
+
+/// The drag anchor Electron keeps across a gesture: the pointer's window y minus the rail's
+/// top and the thumb's track position at press (`grabOffset`, DateScrubber.tsx:126-134). A
+/// Move rebuilds the thumb's place from the live rail rect,
+/// `pointerWindowY - railTop - grab` (DateScrubber.tsx:69-75, :147): a sync banner inserted
+/// above the grid or a window resize rebases the anchor with the pointer that the old rail
+/// top would leave behind. The value lives in Rune's `Drag::data` scratch, so it can never
+/// outlive its gesture.
+pub(crate) fn drag_grab(pointer_window_y: f32, rail_top: f32, track_position: f32) -> f32 {
+    pointer_window_y - rail_top - track_position
+}
+
+/// The thumb's track position for a Move, from the live rail top and the press anchor.
+pub(crate) fn drag_track(pointer_window_y: f32, rail_top: f32, grab: f32) -> f32 {
+    pointer_window_y - rail_top - grab
 }
 
 impl ThumbState {

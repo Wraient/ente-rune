@@ -30,6 +30,8 @@ pub enum AuthRequest {
         secs: u64,
     },
     DisarmResendCooldown,
+    /// Legacy untagged logout; `AuthChanged` is its answer.
+    Logout,
     /// Fatal boot failure: restart the engine (the shell re-enters `Booting`).
     RestartEngine,
     /// An effect this build cannot send while its screen is a placeholder. The shell answers

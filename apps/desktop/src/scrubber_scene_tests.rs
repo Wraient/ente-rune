@@ -43,8 +43,8 @@ fn scrubber_focus_scene_focuses_the_mounted_slider_without_hover() {
             }
         }
         assert!(
-            rt.state.gallery.settled() && !rt.animating,
-            "scene settles before capture: {:?}",
+            rt.state.gallery.settled() && !rt.animating && !rt.state.gallery.scroll.scene_settling(),
+            "scene settles before capture (including the opacity tween): {:?}",
             rt.state.gallery.stats()
         );
         let elements = rt.elements();

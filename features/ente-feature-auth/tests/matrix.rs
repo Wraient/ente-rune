@@ -6,8 +6,8 @@
 
 use ente_feature_auth::{
     AuthEffect, AuthError, AuthErrorKind, AuthEvent, AuthState, EmailField, EngineAuthState, FlowPurpose, FormSnapshot,
-    IdleResend, PasskeyPhase, RecoveryKind, RecoveryOrigin, SecondFactorMethods, SecondFactorOptions, SignedInSession,
-    TwoFactorKind, step,
+    IdleResend, PasskeyPhase, RecoveryKind, RecoveryOrigin, SecondFactorMethods, SecondFactorOptions, SignOutStart,
+    SignedInSession, TwoFactorKind, step,
 };
 
 fn fixture_passkey(url: &str) -> ente_sync::auth::PasskeyUrl {
@@ -122,7 +122,8 @@ fn states() -> Vec<AuthState> {
         },
         AuthState::SignedIn(session),
         AuthState::SigningOutConfirm(session),
-        AuthState::SigningOutInProgress,
+        AuthState::SigningOutInProgress(SignOutStart::First(session)),
+        AuthState::SignOutNotAdmitted(session),
         AuthState::SignOutFailed,
         AuthState::BootFailed {
             error: AuthError::new(AuthErrorKind::EngineFatal),
@@ -214,6 +215,7 @@ fn events() -> Vec<AuthEvent> {
         AuthEvent::RequestSignOut,
         AuthEvent::ConfirmSignOut,
         AuthEvent::CancelSignOut,
+        AuthEvent::LogoutNotAdmitted,
     ]
 }
 
@@ -296,6 +298,9 @@ fn ignored_cells() -> Vec<(&'static str, &'static str)> {
         ("SignOutFailed", "SessionStorage"),
         ("SignOutFailed", "EngineAuthChanged None SignedOut"),
         ("SignOutFailed", "SubmitEmail"),
+        ("SignOutNotAdmitted", "RequestSignOut"),
+        ("SignOutNotAdmitted", "SubmitEmail"),
+        ("SignOutNotAdmitted", "Restart"),
         ("BootFailed", "Retry"),
         ("BootFailed", "Back"),
         ("BootFailed", "SubmitEmail"),
@@ -333,7 +338,8 @@ fn state_name(s: &AuthState) -> &'static str {
         AuthState::Failed { .. } => "Failed fatal",
         AuthState::SignedIn(_) => "SignedIn",
         AuthState::SigningOutConfirm(_) => "SigningOutConfirm",
-        AuthState::SigningOutInProgress => "SigningOutInProgress",
+        AuthState::SigningOutInProgress(_) => "SigningOutInProgress",
+        AuthState::SignOutNotAdmitted(_) => "SignOutNotAdmitted",
         AuthState::SignOutFailed => "SignOutFailed",
         AuthState::BootFailed { .. } => "BootFailed",
     }
@@ -396,7 +402,7 @@ fn total_matrix_runs_without_panicking() {
         }
     }
     assert_eq!(ran, all.len() * events.len());
-    assert_eq!(events.len(), 43, "event list must cover all 27 variants");
+    assert_eq!(events.len(), 44, "event list must cover all 28 variants");
     // reason: the count alone cannot prove coverage — a swapped fixture keeps the
     // number. Name the fixtures this matrix must contain so a deletion fails loudly.
     assert!(
