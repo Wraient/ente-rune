@@ -50,6 +50,7 @@ pub(crate) fn run_effects(view: &mut LoginView, pending: Vec<AuthEffect>, tx: &m
             }
             AuthEffect::DisarmResendCooldown => view.queue_request(AuthRequest::DisarmResendCooldown),
             AuthEffect::RestartEngine => view.queue_request(AuthRequest::RestartEngine),
+            AuthEffect::SendLogout => view.queue_request(AuthRequest::Logout),
             // The reachable Forgot password action settles its attempt terminally.
             AuthEffect::SendStartAccountRecovery { attempt } => {
                 view.queue_request(AuthRequest::Unsupported { attempt });
@@ -60,7 +61,6 @@ pub(crate) fn run_effects(view: &mut LoginView, pending: Vec<AuthEffect>, tx: &m
             | AuthEffect::SendStartTwoFactorRecovery { .. }
             | AuthEffect::SendRecovery { .. }
             | AuthEffect::RetirePasskeyPoll { .. }
-            | AuthEffect::SendLogout
             | AuthEffect::OpenBrowser { .. }
             | AuthEffect::Redraw
             | AuthEffect::DropDeepLink => {}

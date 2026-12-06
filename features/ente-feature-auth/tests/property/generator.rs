@@ -155,7 +155,7 @@ fn fabricated_attempt(rng: &mut Rng, issued: &[Attempt]) -> Attempt {
 
 pub fn random_event(rng: &mut Rng, state: &AuthState, shell_timer: Option<Attempt>, issued: &[Attempt]) -> AuthEvent {
     let email: String = (*rng.pick(&EMAILS)).into();
-    match rng.below(27) {
+    match rng.below(28) {
         0 => {
             if rng.below(4) == 0 {
                 AuthEvent::EngineAuthChanged {
@@ -266,6 +266,7 @@ pub fn random_event(rng: &mut Rng, state: &AuthState, shell_timer: Option<Attemp
         23 => AuthEvent::RequestSignOut,
         24 => AuthEvent::ConfirmSignOut,
         25 => AuthEvent::CancelSignOut,
+        26 => AuthEvent::LogoutNotAdmitted,
         _ => AuthEvent::PasskeyPollExpired {
             attempt: answer_for(rng, state, issued).unwrap_or(999),
         },

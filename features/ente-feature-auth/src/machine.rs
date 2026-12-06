@@ -327,6 +327,17 @@ pub struct SignedInSession {
     pub storage: Option<CredentialStorage>, // None = awaiting SessionStorage
 }
 
+/// What an in-flight logout may return to if the engine refuses to admit its command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignOutStart {
+    /// First confirm from `SignedIn`; nothing has been asked of the engine yet, so a
+    /// refused send can restore this still-valid session.
+    First(SignedInSession),
+    /// Retried after `SignOutFailed`; an earlier admitted logout may already have revoked
+    /// or cleared data, so there is no safe return to `SignedIn`.
+    Retry,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthState {
     /// Startup before the engine resume answers; renders splash only (anti-flash).
@@ -368,9 +379,15 @@ pub enum AuthState {
     SignedIn(SignedInSession),
     /// Sign-out confirmation modal; keeps the full `SignedInSession` for lossless Cancel.
     SigningOutConfirm(SignedInSession),
-    /// Non-cancelable logout progress after the user confirmed.
-    SigningOutInProgress,
-    /// Logout hit an error after starting; retry re-sends `Command::Logout`.
+    /// Non-cancelable logout progress after the user confirmed. `start` records whether a
+    /// refused enqueue may still return to the signed-in screen.
+    SigningOutInProgress(SignOutStart),
+    /// The engine refused the first logout command, so no cleanup began and the session is
+    /// still valid: the user may keep it or try again. A refused retry after
+    /// `SignOutFailed` stays there instead, because cleanup may already have begun.
+    SignOutNotAdmitted(SignedInSession),
+    /// Logout hit an error after starting; retry re-sends `Command::Logout`. No Cancel:
+    /// server revocation or local cleanup may already have completed.
     SignOutFailed,
     /// Fatal engine failure: the worker exited (at boot or later), so no engine
     /// command can run. Terminal: the only action restarts the engine, never Retry.
@@ -449,6 +466,8 @@ pub enum AuthEvent {
     RequestSignOut,
     ConfirmSignOut,
     CancelSignOut,
+    /// The shell's `EngineHandle::send(Command::Logout)` was refused; no logout ran.
+    LogoutNotAdmitted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -103,7 +103,9 @@ failure is recoverable, never a content diagnosis; crypto-inclusive latency rema
   added. Release builds rely on the structural invariant, not a runtime `assert!`.
 - **Fixture-mode submits also settle.** Scene/headless apps have no engine, so a submit in
   that mode receives one terminal `Transient` refusal; the affected screen tests assert
-  `Failed` instead of a forever-`Busy`.
+  `Failed` instead of a forever-`Busy`. A logout request is reported as
+  `LogoutNotAdmitted`, so scene runs land on the session-return dialog, not a failure
+  claiming cleanup ran.
 - **Secrets move at queue time.** The view owns the buffers; `run_effects` moves a password
   out of the secure `TextEdit` or a code out of `Secret` into the zeroizing `AuthCommand`,
   then `ClearSecrets` wipes the empty buffer. No secret enters `AuthEvent`, `AuthState`,
@@ -130,15 +132,53 @@ failure is recoverable, never a content diagnosis; crypto-inclusive latency rema
 - **The wiring mock's sync 404 is not a parity claim.** End-to-end tests serve only the
   accounts routes; the first sync fails visibly. Sync itself is covered by its own
   fixtures, and the orchestrator's real-account smoke run is the live check.
-- **A boot fence failure is slice B2.** Startup resume maps a pending `Logout` fence that
-  still cannot clean up to `AuthChanged(SignOutFailed)`. This slice keeps the later-PR
-  placeholder because logout is unwired; B2 (after B1 merges) renders the dedicated
-  failure screen, wires `SendLogout` so **Try again** retries the legacy untagged
-  `Command::Logout`, and adds the non-cancelable progress screen plus the boot-fence e2e.
-  Deferred for the hard 1,000-line PR budget, not for design reasons.
-- **Tagged logout and tombstone-side reporting remain #28.** Slice B1 sends no logout
-  command: `SendLogout` is an explicit no-op until B2 wires the legacy untagged
-  `Command::Logout`. The shell sign-out trigger and confirmation dialog remain issue #11.
+- **Boot fence failures and logout are wired in B2.** Startup resume maps a pending
+  `Logout` fence that still cannot clean up to `AuthChanged(SignOutFailed)`; B2 renders
+  the real retry dialog and wires `SendLogout` to the legacy untagged `Command::Logout`,
+  including the boot-fence e2e. See the B2 section below.
+- **Tagged logout and tombstone-side reporting remain #28.** B2 sends the legacy untagged
+  `Command::Logout`; tagged logout and tombstone-side reporting stay under #28.
+
+## Logout wiring (S3 slice B2, part of #28)
+
+- **Logout is a dialog state machine on the engine's answer.** The signed-in rail's red
+  **Logout** row dispatches `RequestSignOut`; `SigningOutConfirm` keeps the full session
+  snapshot so Cancel is lossless. Confirm sends the legacy untagged `Command::Logout`; a
+  second Confirm while `SigningOutInProgress` is ignored, and a stale untagged
+  `SignOutFailed` after `SignedOut` changes nothing (the login screen ignores it).
+- **The engine owns durability and cleanup on its thread.** The existing runner writes the
+  #38 logout fence before revoking, then clears replica and cache through
+  `profile::clear_cache` (partial-wipe failures keep the fence and report
+  `SignOutFailed`) and asks the OS keyring to delete this profile's `io.ente.rune`
+  session; no UI-thread I/O is added. Only the engine's `AuthChanged(SignedOut)` moves the
+  UI to `Email`.
+- **A keyring that cannot be opened is the one cleanup exception.** `Vault::new` treats
+  `keyring::Entry::new` returning `NoStorageAccess`/`PlatformFailure` as "no keyring"
+  (`crates/ente-sync/src/session.rs:130-136`); `Vault::clear` then has no entry to delete
+  and still succeeds (`session.rs:596-613`). Logout therefore completes, and the fence it
+  wrote makes any existing keyring credential unresumable, but that credential is not
+  deleted. A delete failure after the entry opens is different: `clear` clears files, then
+  errs, and logout reports `SignOutFailed` so the user can retry.
+- **Failure is retryable, never "nothing was removed".** `SignOutFailed` shows the
+  dialog copy and **Try again** re-sends `Command::Logout`; a boot fence failure reaches
+  the same dialog. This does not claim the server was not revoked or that no local data
+  was removed (the failure can follow either).
+- **A refused enqueue is a separate, cancelable outcome.** `EngineHandle::send(Command::Logout)`
+  can fail before the engine admits anything. The adapter reports `LogoutNotAdmitted`; the
+  machine moves to `SignOutNotAdmitted`, keeps the exact session snapshot, and offers
+  **Keep signed in** or **Try again**. A refused *retry* from `SignOutFailed` returns to
+  `SignOutFailed` instead, because an earlier admitted attempt may already have revoked or
+  cleared; Cancel is never offered once cleanup may have begun. Both confirmation buttons
+  also use `press_on_return`, so Enter presses the focused button as a native dialog and
+  the auto-focused MUI continue button do.
+- **Dialog over content is replaced by a modal auth page.** The official confirmation and
+  loading dialogs overlay the gallery; this build keeps the gallery out of the tree once
+  the auth machine leaves `SignedIn`, so the 440 px dialog is the whole page. Both are
+  modal and block interaction until the engine answers; no functional loss is claimed
+  beyond the visible backdrop (`docs/parity/ledger.md`).
+- **The entry point is in the shell chrome, not the gallery.** `chrome::sign_out` adds the
+  official red Logout row to the rail bottom; it calls the auth feature's public effect
+  runner, so the gallery's scrubber files and the app shell's viewer root stay untouched.
 
 ## Slice B is split by capability for the hard size gate (2026-12-05)
 
