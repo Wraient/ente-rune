@@ -407,9 +407,11 @@ writes the input as a 0600 file, pre-creates the JPEG output 0600, and runs the 
 `Converter::conversion_command` argv (`desktop/src/main/services/image.ts:33-61`). A fresh
 `ente-<uid>-converter` session per attempt keeps both files private and deletes them on drop;
 `ente-sync`'s `Engine::start` calls `ScratchRoot::prepare` under the cache lock so the startup
-sweep runs before the viewer exists. Each live session/result holds an `owner.lock`, and
-`ScratchRoot::open`/`prepare` sweep only stale unlocked sessions, so a concurrent engine start or a
-second `locate` cannot delete an active attempt or a retained `ConvertedJpeg`. `ImageConverter::locate(cache_dir)` uses `ScratchRoot::open`; `convert`/`convert_with(&ConvertCancel, extension, &bytes)`
+sweep runs before the viewer exists. A root `sweep.lock` serializes session creation with the
+sweep, and each live session/result holds an `owner.lock`; `ScratchRoot::open`/`prepare` therefore
+sweep only stale unlocked sessions, so a concurrent engine start or a second `locate` cannot delete
+an active attempt or a retained `ConvertedJpeg`. A sweep failure is logged and best-effort; a valid
+root still opens and cleanup is retried by the next open/start. `ImageConverter::locate(cache_dir)` uses `ScratchRoot::open`; `convert`/`convert_with(&ConvertCancel, extension, &bytes)`
 return a `ConvertedJpeg` that owns the session and exposes `len()`, `open()` and `read_all()`. The
 viewer decode runner should call it from its existing worker before native decode; no viewer
 wiring is part of this slice. The caller charges `len()` against its memory budget before reading

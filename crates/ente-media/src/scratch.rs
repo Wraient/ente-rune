@@ -6,6 +6,7 @@
 //! encrypted; Windows ACL/owner and multi-instance sweeps are slice-10/#62 work.
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 const MAX_NAME_LEN: usize = 128;
 const MAX_SWEEP_ENTRIES: usize = 1024;
 const MAX_SWEEP_PATH_BYTES: usize = 1024 * 1024;
+const ROOT_LOCK_NAME: &str = "sweep.lock";
 
 pub struct ScratchRoot {
     path: PathBuf,
@@ -49,6 +51,7 @@ impl ScratchRoot {
     /// Create a fresh 0700 session; an existing label is an error, never a reused directory.
     pub fn session(&self, label: &str) -> Result<ScratchSession, ScratchError> {
         check_name(label)?;
+        let _root_lock = lock_root(&self.path)?;
         #[cfg(unix)]
         {
             session_unix(self, label)
@@ -288,7 +291,10 @@ fn prepare_unix_for_owner(root: &Path, owner: u32) -> Result<ScratchRoot, Scratc
     }
     let dir = open_directory(root)?;
     validate_directory(&dir, root, owner)?;
-    sweep_entries(root)?;
+    let _root_lock = lock_root(root)?;
+    if sweep_entries(root).is_err() {
+        log::warn!("converter scratch sweep failed");
+    }
     Ok(ScratchRoot {
         path: root.to_path_buf(),
         dir,
@@ -384,7 +390,10 @@ fn prepare_windows(root: &Path) -> Result<ScratchRoot, ScratchError> {
         Err(error) => return Err(io_error("create scratch root", root, error)),
     }
     inspect_directory(root)?;
-    sweep_entries(root)?;
+    let _root_lock = lock_root(root)?;
+    if sweep_entries(root).is_err() {
+        log::warn!("converter scratch sweep failed");
+    }
     Ok(ScratchRoot {
         path: root.to_path_buf(),
     })
@@ -417,6 +426,23 @@ fn inspect_directory(path: &Path) -> Result<(), ScratchError> {
         });
     }
     Ok(())
+}
+
+fn lock_root(root: &Path) -> Result<File, ScratchError> {
+    let path = root.join(ROOT_LOCK_NAME);
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|error| io_error("open scratch root lock", &path, error))?;
+    file.lock()
+        .map_err(|error| io_error("lock scratch root", &path, error))?;
+    Ok(file)
 }
 
 fn lock_session(session: &ScratchSession) -> Result<File, ScratchError> {
@@ -456,6 +482,9 @@ fn sweep_entries(path: &Path) -> Result<(), ScratchError> {
         match entry {
             Ok(entry) => {
                 let entry_path = entry.path();
+                if entry_path.file_name() == Some(OsStr::new(ROOT_LOCK_NAME)) {
+                    continue;
+                }
                 path_bytes = path_bytes.saturating_add(entry_path.as_os_str().len());
                 if paths.len() >= MAX_SWEEP_ENTRIES || path_bytes > MAX_SWEEP_PATH_BYTES {
                     first_error.get_or_insert_with(|| {

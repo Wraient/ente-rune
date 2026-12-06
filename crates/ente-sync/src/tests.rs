@@ -444,7 +444,7 @@ fn engine_start_survives_an_unusable_converter_scratch() -> Result<()> {
     let root = ente_media::scratch::ScratchRoot::open(&config.cache_dir)?;
     let leaf = root.path().to_path_buf();
     drop(root);
-    std::fs::remove_dir(&leaf)?;
+    std::fs::remove_dir_all(&leaf)?;
     std::fs::write(&leaf, b"not a directory")?;
     let engine = Engine::start(config, Arc::new(|| ()))?;
     engine.shutdown()

@@ -105,11 +105,20 @@ fn sweep_bounds_the_entries_it_retains() {
     for index in 0..=MAX_SWEEP_ENTRIES {
         fs::write(root.path().join(format!("stale-{index:05}")), b"x").expect("write stale");
     }
-    let error = ScratchRoot::prepare(directory.path())
-        .map(|_| ())
-        .expect_err("oversized sweep must fail");
-    assert!(matches!(error, ScratchError::Io { .. }));
-    let _ = ScratchRoot::prepare(directory.path()).expect("second sweep completes");
+    let _ = ScratchRoot::prepare(directory.path()).expect("bounded sweep");
+    let remaining = fs::read_dir(root.path())
+        .expect("read root")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name() != "sweep.lock")
+        .count();
+    assert_eq!(remaining, 1, "one entry is left for the next best-effort sweep");
+    let _ = ScratchRoot::prepare(directory.path()).expect("second sweep");
+    let remaining = fs::read_dir(root.path())
+        .expect("read root")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name() != "sweep.lock")
+        .count();
+    assert_eq!(remaining, 0);
 }
 
 #[test]
@@ -239,6 +248,7 @@ fn prepare_sweeps_stale_entries_without_following_symlinks() {
     let remaining: Vec<_> = fs::read_dir(&path)
         .expect("read root")
         .map(|entry| entry.expect("entry").file_name())
+        .filter(|name| name != "sweep.lock")
         .collect();
     assert!(remaining.is_empty(), "stale entries survived: {remaining:?}");
     assert_eq!(fs::read(&outside).expect("outside survives"), b"keep me");
@@ -264,7 +274,7 @@ fn prepare_removes_a_stale_directory_link() {
 
 #[cfg(unix)]
 #[test]
-fn prepare_fails_closed_when_a_stale_entry_cannot_be_removed() {
+fn prepare_continues_when_a_stale_entry_cannot_be_removed() {
     use std::os::unix::fs::PermissionsExt;
     if rustix::process::geteuid().is_root() {
         return;
@@ -279,16 +289,8 @@ fn prepare_fails_closed_when_a_stale_entry_cannot_be_removed() {
     fs::write(&other, b"plaintext").expect("write other stale file");
     drop(root);
 
-    let error = ScratchRoot::prepare(directory.path())
-        .map(|_| ())
-        .expect_err("unremovable leftover must fail closed");
-    assert!(matches!(
-        error,
-        ScratchError::Io {
-            source,
-            ..
-        } if source.kind() == io::ErrorKind::PermissionDenied
-    ));
+    let _root = ScratchRoot::prepare(directory.path()).expect("best-effort sweep");
+    assert!(stuck.exists(), "the unremovable entry remains for a later retry");
     assert!(!other.exists(), "the sweep continues after a failed entry");
 
     fs::set_permissions(&stuck, fs::Permissions::from_mode(0o700)).expect("restore mode");

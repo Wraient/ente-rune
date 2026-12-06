@@ -427,11 +427,9 @@ impl Engine {
             ensure_separate_dirs(&config.data_dir, &config.cache_dir)?;
             let lock = lock_dir(&config.cache_dir)?;
             // Only the cache owner may sweep: a second engine must not delete a live attempt.
-            // A converter-only scratch problem must not block login/sync; the viewer's
-            // ImageConverter::locate reports the typed scratch error when it needs a converter.
-            if ente_media::scratch::ScratchRoot::prepare(&config.cache_dir).is_err() {
-                log::warn!("converter scratch sweep failed");
-            }
+            // A converter-only scratch problem must not block login/sync; ScratchRoot::open
+            // retries/logs stale cleanup and the viewer's locate reports a hard scratch error.
+            let _ = ente_media::scratch::ScratchRoot::prepare(&config.cache_dir);
             Ok(lock)
         })();
         let cache_lock = match cache_lock {
