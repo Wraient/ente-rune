@@ -257,3 +257,118 @@ fn mismatched_complete_region_does_not_publish_refinement_progress() {
     gpu.retire().complete();
     r.poll();
 }
+
+#[test]
+fn complete_region_cannot_replace_a_fit_or_publish_progress() {
+    let mut r = runner();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let wrong = Request::Region {
+        extent: extent(),
+        level: 0,
+        rect: [0, 0, 32, 16],
+    };
+    let gpu = p.own(()).uploaded((), wrong, Quality::Complete);
+    r.poll();
+    let recoverable = matches!(
+        r.image(0),
+        Some(ImageState::Recoverable {
+            cause: RecoveryCause::RefinementPending,
+            ..
+        })
+    );
+    let non_progress = r
+        .broker()
+        .slots()
+        .iter()
+        .any(|s| matches!(s, Slot::Texture(owner, _, _, CapacityCause::NonProgress) if owner.id == gpu.id()));
+    r.close();
+    gpu.retire().complete();
+    r.poll();
+    assert!(recoverable, "a Region cannot certify the whole Fit");
+    assert!(non_progress, "cross-kind completion cannot advance other refinements");
+}
+
+#[test]
+fn same_poll_retirement_order_controls_replacement_progress_and_neighbour_wake() {
+    for retire_first in [true, false] {
+        let mut r = runner();
+        let large = Extent { width: 64, height: 32 };
+        let (ticket, p) = permit(r.resize(0, large, Preview::Empty, Request::Fit(extent())).unwrap());
+        r.decoded(ticket);
+        let old = p.own(()).uploaded((), Request::Fit(extent()), Quality::Provisional);
+        r.poll();
+        let (ticket, p) = permit(r.demand(1, Request::Fit(large)).unwrap());
+        r.decoded(ticket);
+        let neighbour = p.own(()).uploaded((), Request::Fit(extent()), Quality::Provisional);
+        r.poll();
+        let (ticket, p) = permit(r.demand(0, Request::Fit(large)).unwrap());
+        r.decoded(ticket);
+        let small = Request::Fit(Extent { width: 16, height: 8 });
+        let incoming = if retire_first {
+            old.retire().complete();
+            p.own(()).uploaded((), small, Quality::Complete)
+        } else {
+            let incoming = p.own(()).uploaded((), small, Quality::Complete);
+            old.retire().complete();
+            incoming
+        };
+        let effects = r.poll();
+        let neighbour_woke = effects.iter().any(|e| matches!(e, HostEffect::Decode { image: 1, .. }));
+        let expected = if retire_first {
+            CapacityCause::Change
+        } else {
+            CapacityCause::NonProgress
+        };
+        let cause_matches = r.broker().slots().iter().any(|s| {
+            matches!(s,
+            Slot::Texture(owner, _, _, cause) | Slot::RetiringTexture(owner, _, cause)
+                if owner.id == incoming.id() && *cause == expected)
+        });
+        r.close();
+        drop(effects);
+        incoming.retire().complete();
+        neighbour.retire().complete();
+        r.poll();
+        assert!(cause_matches, "retire_first={retire_first}");
+        assert_eq!(neighbour_woke, retire_first, "retire_first={retire_first}");
+    }
+}
+
+#[test]
+fn cpu_destructor_panic_cannot_refund_before_the_texture_destructor_finishes() {
+    struct BlockingTexture(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+    impl Drop for BlockingTexture {
+        fn drop(&mut self) {
+            self.0.send(()).unwrap();
+            self.1.recv().unwrap();
+        }
+    }
+    let mut r = runner();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let (entered, wait) = std::sync::mpsc::channel();
+    let (release, finish) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let _gpu = p.own(PanickingTexture).uploaded(
+            BlockingTexture(entered, finish),
+            Request::Fit(extent()),
+            Quality::Complete,
+        );
+    });
+    wait.recv().unwrap();
+    r.poll();
+    let during = r.broker().used();
+    release.send(()).unwrap();
+    assert!(worker.join().is_err());
+    r.poll();
+    assert_eq!(during.gpu, 2048, "texture still exists at the poll barrier");
+    assert_eq!(r.broker().used(), Bytes::default());
+    assert!(matches!(
+        r.image(0),
+        Some(ImageState::Recoverable {
+            cause: RecoveryCause::Infrastructure,
+            ..
+        })
+    ));
+}
