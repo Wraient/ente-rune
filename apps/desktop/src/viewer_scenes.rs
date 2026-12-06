@@ -20,6 +20,7 @@ pub fn scenes() -> Vec<Scene> {
                 "viewer-unsupported" => |s| set(s, "viewer-unsupported"),
                 "viewer-narrow" => |s| set(s, "viewer-narrow"),
                 "viewer-shortcuts" => |s| set(s, "viewer-shortcuts"),
+                "viewer-more-menu" => |s| set(s, "viewer-more-menu"),
                 _ => unreachable!("registered viewer fixture"),
             };
             (name, apply)

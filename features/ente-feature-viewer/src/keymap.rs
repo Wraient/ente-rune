@@ -54,6 +54,7 @@ pub enum KeyAction {
     CloseViewer,
     CloseInfo,
     CloseShortcuts,
+    CloseMoreMenu,
     Prev,
     Next,
     ToggleZoom,
@@ -79,6 +80,27 @@ pub fn map_key(overlay: OverlayState, input: KeyInput) -> Option<KeyAction> {
     match overlay {
         OverlayState::Shortcuts => match input.key {
             ViewerKey::Escape if plain => Some(KeyAction::CloseShortcuts),
+            ViewerKey::Escape
+            | ViewerKey::ArrowLeft
+            | ViewerKey::ArrowRight
+            | ViewerKey::ArrowUp
+            | ViewerKey::ArrowDown
+            | ViewerKey::Question
+            | ViewerKey::W
+            | ViewerKey::A
+            | ViewerKey::S
+            | ViewerKey::D
+            | ViewerKey::Z
+            | ViewerKey::H
+            | ViewerKey::I
+            | ViewerKey::F
+            | ViewerKey::Other => None,
+        },
+        // The `⋯` menu moves focus between its items natively (Rune `menu`
+        // role + `focus_group`): arrows, Return and typeahead never reach the
+        // machine, so everything but Esc is swallowed here too.
+        OverlayState::MoreMenu => match input.key {
+            ViewerKey::Escape if plain => Some(KeyAction::CloseMoreMenu),
             ViewerKey::Escape
             | ViewerKey::ArrowLeft
             | ViewerKey::ArrowRight

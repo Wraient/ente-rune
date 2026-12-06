@@ -288,15 +288,17 @@ Reduced-cap failures share the retryable presentation. Tests retain separate
 machine/input probes where the behaviours differ.
 `I` keeps its machine mapping but the view holds it inactive until the Info slice
 renders the panel, so it can never open an invisible overlay that swallows keys.
-F and the toolbar Fullscreen button are exposed with a real host path:
-`input` forwards the machine's `SetFullscreen` to the window via
-`tx.set_full_screen`, and a `WindowFullscreenSync` machine
-(`Unseen`/`Assumed`/`Synced`, total `step_sync`) folds the OS-confirmed
-state (`Cx::is_full_screen`) into polled reconciliation at the head of
-`input`/layout, so the chrome converges with the window — including
-open-into-fullscreen and refused requests. Fixture fullscreen scenes declare
-`Assumed` (no window behind them). The rest of the
-PR-2 effect routing (fetch/decode/timer/fullscreen follow-ups) stays deferred.
+`?` opens the Shortcuts dialog; F and the `⋯` menu's Go fullscreen/Exit
+fullscreen item toggle fullscreen with a real host path: `input` forwards the
+machine's `SetFullscreen` to the window via `tx.set_full_screen`, and a
+`WindowFullscreenSync` machine (`Unseen`/`Assumed`/`Synced`, total `step_sync`)
+folds the OS-confirmed state (`Cx::is_full_screen`) into polled reconciliation
+at the head of `input`/layout, so the chrome — including the menu item label —
+converges with the window, including open-into-fullscreen and refused requests.
+Like the Photos app (`photoswipe-core.ts:1414`), this client shows no toolbar
+fullscreen button. Fixture fullscreen scenes declare `Assumed` (no window behind
+them). The rest of the PR-2 effect routing (fetch/decode/timer/fullscreen
+follow-ups) stays deferred.
 
 Ready pixels fit the texture limit by contract; oversize is the decode lane's
 job (display-resolution decode for Fit, higher-res/region decode for zoom —

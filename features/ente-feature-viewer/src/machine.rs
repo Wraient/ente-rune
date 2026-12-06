@@ -109,6 +109,8 @@ pub enum ViewerEvent {
     CloseInfo,
     OpenShortcuts,
     CloseShortcuts,
+    OpenMoreMenu,
+    CloseMoreMenu,
     ToggleFullscreen,
     /// The platform reports the window's actual fullscreen mode (e.g. the OS left
     /// fullscreen behind our back; official `fullscreenchange` listener in
@@ -246,6 +248,8 @@ pub fn step(state: &mut ViewerState, now: f64, event: ViewerEvent) -> Vec<Viewer
             | ViewerEvent::CloseInfo
             | ViewerEvent::OpenShortcuts
             | ViewerEvent::CloseShortcuts
+            | ViewerEvent::OpenMoreMenu
+            | ViewerEvent::CloseMoreMenu
             | ViewerEvent::ToggleFullscreen
             | ViewerEvent::WindowFullscreenChanged { .. }
             | ViewerEvent::Retry
@@ -409,7 +413,9 @@ fn step_open(state: &mut ViewerState, now: f64, event: ViewerEvent) -> Vec<Viewe
             let Some(open) = open_mut(state) else {
                 return fx;
             };
-            if matches!(open.overlay, OverlayState::None) {
+            // The menu's Shortcuts pick replaces the menu with the dialog; the
+            // dialog's own modal then owns focus (PR-3b focus report).
+            if matches!(open.overlay, OverlayState::None | OverlayState::MoreMenu) {
                 open.overlay = OverlayState::Shortcuts;
                 fx.push(ViewerEffect::Rebuild);
             }
@@ -423,11 +429,33 @@ fn step_open(state: &mut ViewerState, now: f64, event: ViewerEvent) -> Vec<Viewe
                 fx.push(ViewerEffect::Rebuild);
             }
         }
-        ViewerEvent::ToggleFullscreen => {
+        ViewerEvent::OpenMoreMenu => {
             let Some(open) = open_mut(state) else {
                 return fx;
             };
             if matches!(open.overlay, OverlayState::None) {
+                open.overlay = OverlayState::MoreMenu;
+                fx.push(ViewerEffect::Rebuild);
+            }
+        }
+        ViewerEvent::CloseMoreMenu => {
+            let Some(open) = open_mut(state) else {
+                return fx;
+            };
+            if matches!(open.overlay, OverlayState::MoreMenu) {
+                open.overlay = OverlayState::None;
+                fx.push(ViewerEffect::Rebuild);
+            }
+        }
+        ViewerEvent::ToggleFullscreen => {
+            let Some(open) = open_mut(state) else {
+                return fx;
+            };
+            // The menu's fullscreen pick toggles and closes the menu in one
+            // transition; the toggle always flips the chrome, so the menu's
+            // unmount always rebuilds with it.
+            if matches!(open.overlay, OverlayState::None | OverlayState::MoreMenu) {
+                open.overlay = OverlayState::None;
                 apply_controls_cmd(open, now, ControlsCommand::ToggleFullscreen, &mut fx);
             }
         }
@@ -474,7 +502,14 @@ fn step_open(state: &mut ViewerState, now: f64, event: ViewerEvent) -> Vec<Viewe
             // Consume the timer; `emit_timer` below decides whether the next
             // deadline needs a fresh one.
             open.wake = WakeTracker::Unarmed;
-            apply_controls_cmd(open, now, ControlsCommand::Wake, &mut fx);
+            // The fullscreen auto-hide must not unmount the toolbar while the
+            // `⋯` menu is open: the menu's anchor and its Esc/outside-click
+            // focus return (`viewer-more`) live in that toolbar, and the menu
+            // itself stays mounted. Retry/backoff admission below still runs —
+            // only the chrome hide waits for the menu to close.
+            if !matches!(open.overlay, OverlayState::MoreMenu) {
+                apply_controls_cmd(open, now, ControlsCommand::Wake, &mut fx);
+            }
             reconcile::reconcile_and_admit(open, now, &mut fx);
         }
         ViewerEvent::TimelineUpdated { items, clear_failed } => {
@@ -591,7 +626,7 @@ fn apply_key_action(state: &mut ViewerState, now: f64, action: KeyAction) -> Vec
             close_session(state, &mut fx);
             return fx;
         }
-        KeyAction::CloseInfo | KeyAction::CloseShortcuts => {
+        KeyAction::CloseInfo | KeyAction::CloseShortcuts | KeyAction::CloseMoreMenu => {
             let Some(open) = open_mut(state) else {
                 return fx;
             };

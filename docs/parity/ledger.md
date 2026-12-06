@@ -285,10 +285,9 @@ dialog: S4 photo-only subset of the official `Shortcuts` modal rows
 (`FileViewer.tsx:1985-2043`, titles/order/grouping from
 `web/packages/base/locales/en-US/translation.json`), title plus close button,
 blurred dim backdrop (`backdropFilter: blur(30px)` at `FileViewer.tsx:1978`).
-`?` (plain or Shift-held, `photoswipe-core.ts:1710-1711,1774-1775`) and the toolbar
-`?` entry — the native stand-in for the official `⋯` menu row
-(`FileViewer.tsx:1920-1923`), since this client has no more-menu — open the real
-overlay. Focus moves into the dialog's close button (Rune modal: background inert,
+`?` (plain or Shift-held, `photoswipe-core.ts:1710-1711,1774-1775`) and the
+`⋯` menu's Shortcuts row (`FileViewer.tsx:1920-1923`) open the real overlay.
+Focus moves into the dialog's close button (Rune modal: background inert,
 Esc/outside-click dismissal) and returns to the viewer on Esc/close/backdrop;
 keys reach only the overlay while it is open and the viewer underneath does not
 react. Dropped official rows need keys S4 never maps (video seek/play/volume/mute,
@@ -297,7 +296,25 @@ the Pan row also lists `↑`/`↓` (stills Up/Down pan — upstream PhotoSwipe 5
 own `src/js/keyboard.js` handler; the official `Audio` row owns them for video
 volume, which has no player here), and `View info` is omitted while `I` stays
 inert — listing it would promise a dead shortcut; it lands with the Info panel
-slice. Scenes: `viewer-shortcuts` (light/dark).
+slice. The menu opens with focus on its first item (Rune's first-Tab-stop rule)
+rather than the official `disableAutoFocusItem` container focus — the WAI-ARIA
+menu-button pattern; arrows/Home/End move from there. Scenes:
+`viewer-shortcuts` and `viewer-more-menu` (light/dark).
+
+The `⋯` more menu (`features/ente-feature-viewer/src/more_menu.rs`) matches the
+official toolbar `more` button (`photoswipe-core.ts:1393-1411`, order 16, title
+`t("more")`, `aria-haspopup`) and its ContextMenu (`FileViewer.tsx:1854-1925`):
+Go fullscreen/Exit fullscreen with the swapping icons, a Divider, and Shortcuts
+with the Hugeicons KeyboardIcon — at the island styling (`FileViewer.tsx:2112-2125`,
+20 pt radius, 260 min width, 44 pt rows) and the Menu default placement (below
+the button, right-aligned, 4 pt gap). The Photos app never shows a toolbar
+fullscreen button (`showFullscreenButton` is only set by the embed and
+public-album apps, `photoswipe-core.ts:1414`), so this client has none either:
+fullscreen lives in the menu and on `F`, and the menu label follows the real
+window state through the existing `WindowFullscreenSync` reconcile. Pending
+S4-external work, listed here rather than built: the file-action rows (Download,
+Send link, Delete, Archive/Unarchive, Add to album, Copy as PNG, Edit image),
+which need mutations/download the stills scope has no effects for.
 
 ### S4 engine viewer runner
 

@@ -18,6 +18,7 @@ pub mod image_protocol;
 mod input;
 pub mod keymap;
 pub mod machine;
+pub mod more_menu;
 pub mod open;
 pub mod shortcuts;
 pub mod slots;

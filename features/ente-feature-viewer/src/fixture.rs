@@ -19,6 +19,7 @@ pub const SCENES: &[&str] = &[
     "viewer-unsupported",
     "viewer-narrow",
     "viewer-shortcuts",
+    "viewer-more-menu",
 ];
 
 pub fn scene(name: &str) -> ViewerView {
@@ -200,6 +201,9 @@ pub fn scene(name: &str) -> ViewerView {
         }
         "viewer-shortcuts" => {
             v.dispatch(0.0, ViewerEvent::OpenShortcuts);
+        }
+        "viewer-more-menu" => {
+            v.dispatch(0.0, ViewerEvent::OpenMoreMenu);
         }
         "viewer-fullscreen" | "viewer-auto-hidden" | "viewer-locked-hidden" => {
             // Fixture-declared fullscreen: no window stands behind the scene,

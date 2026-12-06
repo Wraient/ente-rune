@@ -106,6 +106,11 @@ impl ViewerView {
     /// forward the window request, idle the frame unless something rebuilt,
     /// and park focus on the viewer (or its closed placeholder).
     fn commit(&mut self, event: ViewerEvent, mut fx: Vec<ViewerEffect>, tx: &mut Tx) {
+        // Dismissing the `⋯` menu hands focus back to its button (the menu's
+        // anchor), with the focus-visible ring only when the keyboard closed
+        // it — the one commit whose parking target is not the viewer root.
+        let close_more = matches!(event, ViewerEvent::CloseMoreMenu);
+        let ring = close_more && tx.by_keys();
         fx.extend(self.dispatch(tx.clock(), event));
         // The window owns fullscreen: forward the machine's request. The next
         // poll reconciles back if the OS never confirms (see `step_sync`).
@@ -116,6 +121,10 @@ impl ViewerView {
             tx.live_only();
         }
         // Scenes deliberately do not execute fetch/decode/timer/fullscreen effects.
+        if close_more {
+            tx.focus("viewer-more", ring);
+            return;
+        }
         tx.focus(
             if self.state.is_open() {
                 "viewer"
@@ -228,6 +237,32 @@ fn fullscreen_request(effects: &[ViewerEffect]) -> Option<bool> {
 }
 
 pub(crate) type Lens<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut ViewerView>;
+
+/// Shared toolbar geometry: the chrome row's origin and content right edge, from
+/// which the toolbar lays its buttons out and the `⋯` menu anchors itself, so the
+/// menu stays right-aligned under its button if the island math ever changes.
+/// Mirrors the `photoswipe.css:836-856` island insets the toolbar below reuses.
+pub(crate) struct ToolbarGeometry {
+    pub row_x: f32,
+    pub row_y: f32,
+    pub content_right: f32,
+}
+
+pub(crate) fn toolbar_geometry(w: f32) -> ToolbarGeometry {
+    // photoswipe.css:836-842,849-856: the chrome keeps the 11/8pt island inset
+    // even in fullscreen (no :fullscreen override for the bar); only the #000
+    // island surface hides there (:1204-1206), showing the #161616 ground.
+    let narrow = w < 450.0;
+    let bar_inset = if narrow { 8.0 } else { 11.0 };
+    let bar_pad = if narrow { 0.0 } else { 12.0 };
+    let (pad_l, pad_r, nudge) = if narrow { (16.0, 8.0, 3.0) } else { (28.0, 16.0, 6.0) };
+    let bar_x = bar_inset + bar_pad;
+    ToolbarGeometry {
+        row_x: bar_x + pad_l,
+        row_y: bar_inset + 1.0 + 16.0,
+        content_right: w - bar_x - pad_r + nudge,
+    }
+}
 
 /// Entire viewer root is measured by Rune. No estimated layout coordinates enter input.
 pub fn view<S: 'static>(
@@ -363,15 +398,14 @@ pub fn view<S: 'static>(
         // bar's 16/8pt inline padding plus the island's own 12pt (28/16 from
         // the bar edge), 16pt below the bar top; the close button overhangs
         // its side by 6/3pt. Zoom sorts next to the counter/status group
-        // (uiElementsData order 6), ahead of fullscreen/close.
-        let bar_pad = if narrow { 0.0 } else { 12.0 };
-        let bar_x = bar_inset + bar_pad;
-        let bar_y = bar_inset + 1.0;
-        let (pad_l, pad_r, nudge) = if narrow { (16.0, 8.0, 3.0) } else { (28.0, 16.0, 6.0) };
+        // (uiElementsData order 6); the `⋯` more button sorts at order 16 and
+        // the close button trails (`photoswipe-core.ts:1393-1411` — the Photos
+        // app shows no toolbar fullscreen button, only the menu entry).
+        let geo = toolbar_geometry(w);
         let mut bar = row()
             .key("viewer-toolbar")
-            .absolute(bar_x + pad_l, bar_y + 16.0)
-            .size(((w - bar_x - pad_r + nudge) - (bar_x + pad_l)).max(0.0), 44.0)
+            .absolute(geo.row_x, geo.row_y)
+            .size((geo.content_right - geo.row_x).max(0.0), 44.0)
             .items_center()
             .gap(8.0);
         if open.items.len() > 1 {
@@ -443,21 +477,9 @@ pub fn view<S: 'static>(
         }
         bar = bar.child(el().grow(1.0));
         bar = bar
-            .child(crate::shortcuts::toolbar_button(lens.clone(), &p))
-            .child(button(
-                "viewer-fullscreen",
-                if open.controls.is_fullscreen() {
-                    "Exit fullscreen"
-                } else {
-                    "Fullscreen"
-                },
-                Some(if open.controls.is_fullscreen() {
-                    &FULLSCREEN_EXIT
-                } else {
-                    &FULLSCREEN
-                }),
-                || ViewerEvent::ToggleFullscreen,
+            .child(crate::more_menu::more_button(
                 lens.clone(),
+                matches!(open.overlay, OverlayState::MoreMenu),
                 &p,
             ))
             .child(button(
@@ -506,6 +528,16 @@ pub fn view<S: 'static>(
     // Dialog over the PhotoSwipe slide), rendered exactly when the machine holds it.
     if open.overlay == OverlayState::Shortcuts {
         root = root.child(crate::shortcuts::overlay(lens.clone(), w, h, &p));
+    }
+    // The `⋯` menu floats below its toolbar button, right-aligned
+    // (`FileViewer.tsx:1854-1859`: `anchorEl={moreMenuAnchorEl}`), same gate.
+    if open.overlay == OverlayState::MoreMenu {
+        root = root.child(crate::more_menu::menu(
+            lens.clone(),
+            w,
+            open.controls.is_fullscreen(),
+            &p,
+        ));
     }
     bind(root, lens, touch)
 }
@@ -656,11 +688,11 @@ static NEXT: Icon = glyph(
     "viewer-next",
     r#"<path d="M9 6C9 6 15 10.4189 15 12C15 13.5812 9 18 9 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 );
-static FULLSCREEN: Icon = glyph(
+pub(crate) static FULLSCREEN: Icon = glyph(
     "viewer-fullscreen",
     r#"<path d="M7 14H5v5h5v-2H7zm-2-4h2V7h3V5H5zm12 7h-3v2h5v-5h-2zM14 5v2h3v3h2V5z" fill="currentColor"/>"#,
 );
-static FULLSCREEN_EXIT: Icon = glyph(
+pub(crate) static FULLSCREEN_EXIT: Icon = glyph(
     "viewer-fullscreen-exit",
     r#"<path d="M5 16h3v3h2v-5H5zm3-8H5v2h5V5H8zm6 11h2v-3h3v-2h-5zm2-11V5h-2v5h5V8z" fill="currentColor"/>"#,
 );

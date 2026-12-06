@@ -441,6 +441,8 @@ fn run_seed(seed: u64) {
             (true, 9) => ViewerEvent::CloseInfo,
             (true, 10) => ViewerEvent::OpenShortcuts,
             (true, 11) => ViewerEvent::CloseShortcuts,
+            (true, 22) => ViewerEvent::OpenMoreMenu,
+            (true, 23) => ViewerEvent::CloseMoreMenu,
             (true, 12) => ViewerEvent::ToggleFullscreen,
             (true, 13) => ViewerEvent::PointerMoved,
             (true, 14) => ViewerEvent::TapImage {
@@ -591,7 +593,7 @@ fn run_seed(seed: u64) {
         };
         let tap_controls = match (&state, &event) {
             (ViewerState::Open(open), ViewerEvent::TapBackground) => Some(match open.overlay {
-                OverlayState::Info | OverlayState::Shortcuts => open.controls,
+                OverlayState::Info | OverlayState::Shortcuts | OverlayState::MoreMenu => open.controls,
                 OverlayState::None => match open.controls {
                     ControlsState::WindowedVisible => ControlsState::WindowedHidden,
                     ControlsState::WindowedHidden => ControlsState::WindowedVisible,

@@ -1,11 +1,10 @@
-//! The keyboard Shortcuts overlay: dialog rows, toolbar entry and dismissal wiring.
+//! The keyboard Shortcuts overlay: dialog rows and dismissal wiring.
 //!
 //! Official contract: the `Shortcuts` dialog (`FileViewer.tsx:1956-1960,1968-2043`,
 //! rev `82415ed`) with its title, close button and two-column rows, opened from the
-//! (`photoswipe-core.ts:1774-1775`) and the `⋯` menu's Shortcuts entry
-//! (`FileViewer.tsx:1920-1923`, `KeyboardIcon` + `t("shortcuts")`). This client has no
-//! more-menu, so the toolbar carries a `?` entry point with the same label; the dialog
-//! itself matches the official rows, order and backdrop (`blur(30px)` at
+//! `?` key (`photoswipe-core.ts:1774-1775`) and the `⋯` menu's Shortcuts entry
+//! (`FileViewer.tsx:1920-1923`, `KeyboardIcon` + `t("shortcuts")`). The dialog
+//! matches the official rows, order and backdrop (`blur(30px)` at
 //! `FileViewer.tsx:1978`), restricted to the S4 photo-only key subset the machine maps.
 //!
 //! Focus is Rune's modal machine, not a second state here: the panel mounts with
@@ -48,14 +47,6 @@ pub const ROWS: &[(&str, &str)] = &[
 /// Width of the action column, in points: the longest action (`Toggle fullscreen`)
 /// fits at `SMALL_LINE` with room left for the shortcut column at narrow widths.
 const ACTION_W: f32 = 160.0;
-
-/// The toolbar entry: the native stand-in for the official `⋯` menu row. The `?` face
-/// matches the keyboard shortcut it documents; label and help carry the menu's words.
-pub fn toolbar_button<S: 'static>(lens: Lens<S>, p: &Palette) -> El {
-    button("viewer-shortcuts", "?", None, || ViewerEvent::OpenShortcuts, lens, p)
-        .label("Shortcuts")
-        .help("Show shortcuts")
-}
 
 /// The overlay itself: a dimmed, blurred full-window backdrop centring the dialog
 /// panel. Dismissal (Esc, outside click) routes through the normal close event so
