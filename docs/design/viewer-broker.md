@@ -162,3 +162,8 @@ The pure upload-settlement predicate is shared by image transition and ordered p
 including plan extent, coverage kind/region dimensions and sharper retained previews. Estimator
 panics are isolated and produce the same tagged Infrastructure failure as an unavailable
 estimate; Retry can create a fresh attempt. No estimator panic may strand Reserving.
+
+Incompatible upload coverage (Fit/Region kind, or a different requested region rectangle or
+level) is a tagged Renderer failure. Retire only the incoming GPU lease, keep the previous
+usable preview mounted and charged, and leave Uploading. A matching region at lower output
+density remains a provisional refinement; valid complete Fits retain the source-limit exception.

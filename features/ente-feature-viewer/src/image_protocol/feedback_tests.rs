@@ -237,16 +237,13 @@ fn mismatched_complete_region_does_not_publish_refinement_progress() {
     r.decoded(ticket);
     let gpu = p.own(()).uploaded((), wrong, Quality::Complete);
     assert!(!r.poll().iter().any(|e| matches!(e, HostEffect::Decode { .. })));
-    assert!(
-        r.broker()
-            .slots()
-            .iter()
-            .any(|slot| matches!(slot, Slot::Texture(owner, _, _, CapacityCause::NonProgress) if owner.id == gpu.id()))
-    );
+    assert!(r.broker().slots().iter().any(
+        |slot| matches!(slot, Slot::RetiringTexture(owner, _, CapacityCause::NonProgress) if owner.id == gpu.id())
+    ));
     assert!(matches!(
         r.image(0),
         Some(ImageState::Recoverable {
-            cause: RecoveryCause::RefinementPending,
+            cause: RecoveryCause::Renderer,
             ..
         })
     ));
@@ -270,7 +267,7 @@ fn complete_region_cannot_replace_a_fit_or_publish_progress() {
     let recoverable = matches!(
         r.image(0),
         Some(ImageState::Recoverable {
-            cause: RecoveryCause::RefinementPending,
+            cause: RecoveryCause::Renderer,
             ..
         })
     );
@@ -278,7 +275,7 @@ fn complete_region_cannot_replace_a_fit_or_publish_progress() {
         .broker()
         .slots()
         .iter()
-        .any(|s| matches!(s, Slot::Texture(owner, _, _, CapacityCause::NonProgress) if owner.id == gpu.id()));
+        .any(|s| matches!(s, Slot::RetiringTexture(owner, _, CapacityCause::NonProgress) if owner.id == gpu.id()));
     r.close();
     gpu.retire().complete();
     r.poll();

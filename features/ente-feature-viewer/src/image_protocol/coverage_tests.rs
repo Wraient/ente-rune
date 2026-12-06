@@ -349,13 +349,34 @@ fn complete_region_upload_must_match_the_requested_region_and_level() {
         );
         if coverage == request {
             assert!(matches!(state, ImageState::Visible { view: TextureLease(100, actual), .. } if actual == request));
-        } else {
+        } else if matches!(
+            coverage,
+            Request::Region {
+                level: 1,
+                rect: [100, 200, 1024, 512],
+                ..
+            }
+        ) {
             assert!(
                 matches!(state, ImageState::Recoverable {
                 work: Work { retained: RetainedView::Mounted(TextureLease(100, actual)), .. },
                 cause: RecoveryCause::RefinementPending,
             } if actual == coverage),
                 "{state:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    state,
+                    ImageState::Recoverable {
+                        work: Work {
+                            retained: RetainedView::Mounted(TextureLease(99, _)),
+                            ..
+                        },
+                        cause: RecoveryCause::Renderer,
+                    }
+                ),
+                "incompatible source footprint must preserve the old preview: {state:?}"
             );
         }
     }
