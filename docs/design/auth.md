@@ -1,7 +1,7 @@
 # S3 auth flow design: login / sign-out UI
 
-Status: machine, first-factor screens and interactive login wiring implemented (slice B1);
-second-factor, passkey, recovery, sign-out and logout wiring pending. Owner:
+Status: machine, first-factor screens, interactive login wiring and TOTP second factor
+implemented (slices B1, 98a); passkey, recovery and 2FA recovery pending. Owner:
 `features/ente-feature-auth`.
 Reference rev: ente `82415ed` (`82415edd33928745d9b0ac1b2eccbe6755d7ee7d`,
 matching `vendor/ente/VENDOR.md`), verified directly against the official
@@ -27,7 +27,7 @@ change password/email, sessions list, delete-account, custom-server UI, and app 
 | Email OTT verify | `web/packages/accounts/pages/verify.tsx:49-225`, `web/packages/accounts/components/auth/VerifyEmailForm.tsx:17-127` | 6-digit OTT, `/^\d{6}$/` auto-submits; `resend` transitions `"enable" -> "sending" -> "sent"` with a 3000ms cooldown (`verify.tsx:144-149`, `VerifyEmailForm.tsx:102-106` disables resend during sending/sent, though submit stays enabled in official UI — S3 intentionally keeps them mutually exclusive, `docs/parity/ledger.md`); `"Change email"` calls `logout` → `/`. Dispatches via `useSecondFactorChoiceIfNeeded` to passkey, `/two-factor/verify`, `/credentials`, or `/generate` (incomplete signup). `email_code_expired` shows field error `"Your verification code has expired"` without auto-resending |
 | SRP password | `web/packages/accounts/pages/credentials.tsx:79-380`, `web/packages/accounts/components/auth/CredentialsForm.tsx:15-91`, `VerifyMasterPasswordForm.tsx:31-93`, `services/verify-master-password.ts:25-94` | SRP (`verifySRP`) + Argon2 KEK derivation (`deriveKey`) + `decryptBox(encryptedKey)`. Stashes KEK in sessionStorage across 2FA (`credentials.tsx:185-205,257,264`) so post-2FA `/credentials` unlocks without re-prompting; validates session on reauth (`checkSessionValidity`, `credentials.tsx:109-136`); `"Forgot password"` → `/recover`, `"Change email"` → `logout` |
 | Second-factor choice | `web/packages/accounts/components/utils/second-factor-choice.ts:30-68`, `components/auth/SecondFactorChoiceDialog.tsx:14-53` | When both TOTP and passkey are enabled, prompts `"Two-factor"` (`"Confirm it’s you with the second factor you set up."`) with `"Login with TOTP"` / `"Login with passkey"` |
-| TOTP 2FA | `web/packages/accounts/pages/two-factor/verify.tsx:24-82`, `web/packages/accounts/components/auth/TwoFactorForm.tsx:19-109` | 6-digit TOTP, `/^\d{6}$/` auto-submits, Verify button disabled until 6 digits (`TwoFactorForm.tsx:87`), resets OTP on submit/error (`TwoFactorForm.tsx:36,39`), `"Lost two-factor device"` → `/two-factor/recover`, `"Change email"` → `logout`; `session_expired` calls `logout()` |
+| TOTP 2FA | `web/packages/accounts/pages/two-factor/verify.tsx:24-82`, `web/packages/accounts/components/auth/TwoFactorForm.tsx:19-109` | 6-digit TOTP, `/^\d{6}$/` auto-submits, Verify button disabled until 6 digits (`TwoFactorForm.tsx:87`), `"Lost two-factor device"` → `/two-factor/recover`, `"Change email"` → `logout`; `session_expired` calls `logout()`. S3 98a matches the form but keeps the typed code on error for correction (#65; official `resetForm()` at `TwoFactorForm.tsx:36,39` is the bug tracked there), draws `"Lost two-factor device"` inert until #99, and treats `session_expired` as restart-only (`Failed` over an empty email, the `logout()` equivalent) |
 | 2FA recovery | `web/packages/accounts/pages/two-factor/recover.tsx:32-141`, `web/packages/accounts/pages/passkeys/recover.tsx:1-5`, `components/auth/RecoveryForm.tsx:66-172` | `GET /users/two-factor/recover` (`totp` or `passkey`) + `POST /users/two-factor/remove` with 24-word/hex recovery key; routes to `/credentials` on success. `two_factor_recovery_not_configured` (400 on passkey) opens `"Contact support"` (`support@ente.com`) and goes back; `"No recovery key?"` opens `"Contact support"` |
 | Account recovery | `web/packages/accounts/pages/recover.tsx:25-85`, `web/packages/accounts/components/auth/RecoveryForm.tsx:23-62` | If `!user.encryptedToken && !user.token` (SRP `Password(None)` path without OTT yet), sends OTT (`sendOTT`), stashes redirect `"/recover"`, and routes via `/verify` (and 2FA if enabled) first (`recover.tsx:42-47`). Once `AuthResponse`/`keyAttributes` exist, `recoverAccount` restores `masterKey` + `token` and routes to `/change-password?op=reset` (deferred in S3, §8 Q4). `"No recovery key?"` opens `"Sorry"` dialog |
 | Recovery-key generation + plan (out of S3) | `web/packages/accounts/pages/generate.tsx:39-145`, `RecoveryKeyForm.tsx:14-64`, `web/apps/photos/src/pages/plan.tsx:16-58` | Generate + confirm-saved 24-word key, then `/plan` |
@@ -251,18 +251,34 @@ recovery, passkey UI and tagged logout remain later slices.
 - **Timer and idle.** The 3-second resend cooldown is one one-shot wake correlated by
   its arming attempt; it disarms on every exit. After sign-in and a quiet sync the app
   requests no frames; the only remaining wake is the calendar's next local midnight.
-- **Out of scope here (reachable but unsupported).** Passkey polling/retirement, deep
-  links, account/2FA recovery and sign-out are not implemented as engine sends in slice
-  B1. Passkey/recovery screens are placeholders with no control that emits their effects,
-  so those effects are explicit no-ops in `effects.rs` — except the password screen's
-  **Forgot password**, which is reachable: it emits `RecoverAccount`, `effects.rs` queues
-  `AuthRequest::Unsupported { attempt }`, and the shell answers that attempt with the
-  terminal `Unsupported` error instead of leaving the form `Busy`. Tagged
-  `PollPasskey`/`PasskeyDeepLink` already execute the vendored `LoginFlow` poll in the
-  worker, but B1's UI cannot reach them; tagged recovery commands and tagged logout still
-  answer `Unsupported`. A `SecondFactor` challenge (TOTP or passkey) settles on the
-  originating form with "Two-factor sign-in isn't available in this version yet."; no
-  browser handoff is emitted and Change email/back still works.
+- **Second factor (slice 98a) and the rest of the auth surface.** TOTP works end to
+  end: a `SecondFactor` challenge with `totp` enters the two-factor screen, and its
+  `AuthCommand::Code` goes through the vendored `LoginFlow` → `verify_totp`
+  (`vendor/ente/accounts/src/login.rs:107-122`, `client.rs:419-440`). A wrong code
+  returns to the screen with "Incorrect code" and the typed code kept in its zeroizing
+  buffer for correction (#65); `session_expired` settles as the restart-only
+  `Failed` over an empty email, the equivalent of the official `logout()`. A 429
+  (`TOTP_RATE_LIMITED`) keeps the 2FA session and shows the official `generic_error`
+  `"Something went wrong"` with the form retryable, not the restart-only copy
+  (`TwoFactorForm.tsx:37-45`, `verify.tsx:55-61`); `Enter` below six digits shows the
+  inline `"Required"` (`TwoFactorForm.tsx:28-32`). A passkey-only challenge keeps
+  "Two-factor sign-in isn't available in this version yet." on its originating form
+  until 98b; a `Both` challenge shows only the TOTP form in this slice (no browser
+  handoff). The official second-factor choice dialog
+  (`components/auth/SecondFactorChoiceDialog.tsx:14-53`, driven by
+  `components/utils/second-factor-choice.ts:30-68`: title `"Two-factor"`,
+  `"Confirm it’s you with the second factor you set up."`, `"Login with TOTP"` /
+  `"Login with passkey"`) is 98c, after the 98b passkey hand-off. `Lost two-factor device` is drawn inert
+  because recovery is #99.
+  Passkey polling/retirement, deep links, account/2FA recovery and tagged logout wiring
+  remain later slices. Passkey/recovery screens are placeholders with no control that
+  emits their effects, so those effects are explicit no-ops in `effects.rs` — except the
+  password screen's **Forgot password**, which is reachable: it emits `RecoverAccount`,
+  `effects.rs` queues `AuthRequest::Unsupported { attempt }`, and the shell answers that
+  attempt with the terminal `Unsupported` error instead of leaving the form `Busy`.
+  Tagged `PollPasskey`/`PasskeyDeepLink` already execute the vendored `LoginFlow` poll in
+  the worker, but this slice's UI cannot reach them; tagged recovery commands still
+  answer `Unsupported`.
 - **Logout (slice B2).** The signed-in navigation rail exposes the official red **Logout**
   row; it opens a centered confirmation dialog (`"Are you sure you want to logout?"`,
   Cancel / Logout). Confirming enters a non-cancelable `"Logging out…"` dialog and sends
@@ -492,7 +508,11 @@ passkey deep-link response live in shell-owned `Zeroizing<String>` buffers, neve
 `AuthEvent` / `AuthState` / `AuthEffect` (`Submit*` carries only shape booleans).
 Every `Send*` effect that consumes a secret is immediately followed by `ClearSecrets` in
 the same `step` return (`Vec<AuthEffect>`), so the shell feeds `Command` from the
-buffer and immediately zeroizes it before waiting on the network. (Only exception: when
+buffer and immediately zeroizes it before waiting on the network. The one deliberate
+exception is the TOTP submit (`SecondFactor --SubmitCode--> Busy`): it copies the code
+into the zeroizing `AuthCommand` and keeps the view buffer for correction (#65); that
+buffer is zeroized on any exit from the second-factor stage (success, non-retryable
+error, `Back`, `Restart`). (Other exception: when
 `PasskeyDeepLinkArrived` queues during `PasskeyWaiting(Checking)`, the latest deep-link
 payload stays in its shell `Zeroizing` buffer until the in-flight poll completes — cleared
 immediately on `SignedIn`/non-retryable error/exit, or consumed by the follow-up
@@ -548,8 +568,9 @@ Retirement runs before secret clearing, new commands or browser navigation (exec
 | `Password { email }` | `RecoverAccount` | `Busy { attempt: a, return_to: Password { email } }` | `SendStartAccountRecovery { attempt: a }`, `ClearSecrets`, `Redraw` |
 | `Password { email }` | `Back` | `Email(EmailField { text: email, validity: Unchecked })` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
 | `Password` | `Restart` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
-| `SecondFactor(opts)` | `SubmitCode { is_six_digits: true }` (when `TotpOnly` or `Both`) | `Busy { attempt: a, return_to: SecondFactor(opts) }` | `SendCode { attempt: a }`, `ClearSecrets`, `Redraw` |
-| `SecondFactor` | `SubmitCode { is_six_digits: false }` (or when `PasskeyOnly`) | unchanged (+ inline hint) | `Redraw` |
+| `SecondFactor(opts)` | `SubmitCode { is_six_digits: true }` (when `TotpOnly` or `Both`) | `Busy { attempt: a, return_to: SecondFactor(opts) }` | `SendCode { attempt: a }`, `Redraw` — deliberately no `ClearSecrets`: the TOTP screen keeps its zeroizing code for correction (#65) |
+| `SecondFactor(opts)` | `SubmitCode { is_six_digits: false }` (when `opts.factors.accepts_code()`) | unchanged (+ inline `"Required"` hint) | `Redraw` |
+| `SecondFactor(PasskeyOnly)` | `SubmitCode` / `RecoverTwoFactor(disabled)` | unchanged (stale event) | none |
 | `SecondFactor(opts)` | `OpenPasskey` (when `PasskeyOnly { url }` or `Both { passkey_url }`) | `PasskeyWaiting { prior: opts, phase: Waiting }` | `OpenBrowser { url }`, `ClearSecrets`, `Redraw` |
 | `SecondFactor(opts)` | `RecoverTwoFactor(kind)` (valid for `opts.factors`) | `Busy { attempt: a, return_to: SecondFactor(opts) }` | `SendStartTwoFactorRecovery { attempt: a, kind }`, `ClearSecrets`, `Redraw` |
 | `SecondFactor(opts)` | `Back` | `Email(EmailField { text: opts.email, validity: Unchecked })` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
@@ -574,9 +595,9 @@ Retirement runs before secret clearing, new commands or browser navigation (exec
 | `Recovery` | `Restart` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
 | `RecoveryHelp { return_to, .. }` | `DismissHelp` or `Back` | restores `Recovery` from `return_to` | `Redraw` |
 | `RecoveryHelp` | `Restart` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
-| `Busy { attempt: e, return_to }` | `EngineAuthChanged { attempt: Some(a), state }` (`a == e`) | `EmailCode(Ready)` / `Password` (only where the flow purpose is login — `Email`/`Password` snapshots, login-purpose `EmailCode`/`SecondFactor`, and `Recovery(TwoFactor, ...)` from the email-code stage or a login-purpose second factor; account recovery and dead-end origins → `Failed(Transient)`) / `SecondFactor` (auto-enters `PasskeyWaiting` + `OpenBrowser` if `PasskeyOnly`) / `Recovery(Account)` (on `AccountRecoveryReady`: `origin` is `Password` if `return_to` was `Password`, else `Email`) / `SignedIn` / `Failed(SaveFailed, Email)` (on `SignedOut`) | `DisarmResendCooldown` (if `return_to` holds an armed cooldown), `ClearSecrets` (on `SignedIn`), `OpenBrowser` (if `PasskeyOnly`), `Redraw`, `Focus(...)` |
+| `Busy { attempt: e, return_to }` | `EngineAuthChanged { attempt: Some(a), state }` (`a == e`) | `EmailCode(Ready)` / `Password` (only where the flow purpose is login — `Email`/`Password` snapshots, login-purpose `EmailCode`/`SecondFactor`, and `Recovery(TwoFactor, ...)` from the email-code stage or a login-purpose second factor; account recovery and dead-end origins → `Failed(Transient)`) / `SecondFactor` (`TotpOnly` or `Both`; `Focus(Code)`) / `Failed(TwoFactorUnsupported, return_to)` for `PasskeyOnly` until 98b (`ClearSecrets`) / `Recovery(Account)` (on `AccountRecoveryReady`: `origin` is `Password` if `return_to` was `Password`, else `Email`) / `SignedIn` / `Failed(SaveFailed, Email)` (on `SignedOut`) | `DisarmResendCooldown` (if `return_to` holds an armed cooldown), `ClearSecrets` (on `SignedIn`, on a passkey-only failure, and whenever leaving a `SecondFactor` snapshot for another screen), `Redraw`, `Focus(...)` |
 | `Busy { attempt: e, return_to }` | `EngineTwoFactorRecoveryReady { attempt: a, kind }` (`a == e`) | `Recovery { email, kind: TwoFactor(kind), origin: from return_to }` | `DisarmResendCooldown` (if `return_to` holds an armed cooldown), `Redraw`, `Focus(RecoveryKey)` |
-| `Busy { attempt: e, return_to }` | `EngineError { attempt: Some(a), error }` (`a == e`) | `Failed { error, return_to: if !error.is_retryable() { Email(empty) } else { return_to } }` | `ClearSecrets`, `DisarmResendCooldown` (if `!is_retryable()` and leaving `EmailCode`), `Redraw` |
+| `Busy { attempt: e, return_to }` | `EngineError { attempt: Some(a), error }` (`a == e`) | `Failed { error, return_to: if error.restores_form() { return_to } else { Email(empty) } }` | `ClearSecrets` (unless a retryable error over `SecondFactor` keeps its code), `DisarmResendCooldown` (if `!error.restores_form()` and leaving `EmailCode`), `Redraw`; a retryable error over `SecondFactor` adds `Focus(Code)` |
 | `Busy` (`return_to` is `EmailCode { resend: Cooldown { timer }, .. }`) | `ResendTick { timer: t }` (`t == timer`) | updates `return_to`'s `resend` to `IdleResend::Ready` (`t != timer` ignored) | none |
 | `Failed { error, return_to }` | `Retry` (when `error.is_retryable()`) | restores `return_to` (for `EmailCode`, converts `IdleResend` → `ResendPhase` preserving `Cooldown { timer }`; next submit mints fresh `Attempt`) | `Redraw`, `Focus(...)` |
 | `Failed { error, return_to }` | `Back` | if `error.is_retryable()` restores `return_to` (for `EmailCode`, converts `IdleResend` → `ResendPhase` preserving `Cooldown { timer }`); else `Email(empty)` | `ClearSecrets` + `DisarmResendCooldown` (if restart from `EmailCode`), `Redraw`, `Focus(...)` |
@@ -694,8 +715,9 @@ copy, `is_retryable()`):
 | `IncorrectEmailVerificationCode` (`:68`) | `"Invalid verification code"` (`verify.tsx:134`), `wrong + 1` | yes | `Failed` → `EmailCode` |
 | `EmailVerificationCodeExpired` (`:71`) | `"Your verification code has expired"` (`verify.tsx:136`; user clicks `"Resend code"`, no auto-resend) | yes | `Failed` → `EmailCode` |
 | `EmailVerificationRateLimited` (`:74`) | `"Too many incorrect email verification attempts. Please wait and request a new code."` | yes (wait & resend / restart) | `Failed` → `EmailCode` (or `Email` if on resend) |
-| `IncorrectTotp` (`:77`) | `"Incorrect code"` (`TwoFactorForm.tsx:43`) | yes | `Failed` → `SecondFactor` |
-| `TotpRateLimited` (`:80`) | `"Too many incorrect TOTP attempts. Please restart login."` | no (restart-only) | `Failed` → `Email(empty)` |
+| `IncorrectTotp` (`:77`) | `"Incorrect code"` (`TwoFactorForm.tsx:43`); the typed code stays in its zeroizing buffer for correction (#65) | yes | `Failed` → `SecondFactor` |
+| `TotpRateLimited` (`:80`) | `"Something went wrong"` (`generic_error`, `TwoFactorForm.tsx:41`); the 2FA session survives, so the form stays retryable and keeps the typed code for the retry | yes | `Failed` → `SecondFactor` |
+| `TwoFactorUnsupported` (S3, passkey-only until 98b) | `"Two-factor sign-in isn't available in this version yet."` | no (terminal) | `Failed` over the originating form |
 | `SrpSessionExpired` (`:26`), `SecondFactorSessionExpired` (`:83`), `SessionInvalid` (`:89`) | `"Your session has expired, please login again to continue"` (`dialog.ts:8`) | no (restart-only) | `Failed` → `Email(empty)` |
 | `TwoFactorRecoveryNotConfigured` (`:86`) | `"No recovery key is set for this factor. Drop an email to support@ente.com from your registered address."` (`two-factor/recover.tsx:87-90`) | yes (`Back`/`Retry` returns to `SecondFactor`/`PasskeyWaiting`) | `Failed` → `SecondFactor` / `PasskeyWaiting` |
 | `IncorrectRecoveryKey` (`:29`), `MalformedRecoveryKey` (`:32`) | `"Incorrect recovery key"` (`recover.tsx:74`, `two-factor/recover.tsx:121`; `"Malformed recovery key"` logged) | yes | `Failed` → `Recovery` |
@@ -708,10 +730,11 @@ copy, `is_retryable()`):
 | `AuthOutcome::Unsupported` (recovery, 2FA recovery and tagged passkey commands in this slice; #28) | `"This sign-in option isn't available yet. Try signing in another way."` | no (terminal) | `Failed` over the form (`Back` starts over) |
 | Fatal engine failure (the worker exited — vault/replica open at boot via `Vault::new` `?` at `runner.rs:80-84`, `Store::open` `?` at `runner.rs:143-144`, `resume()` `?` at `runner.rs:93`, or any later `runner.command(command).await?` at `runner.rs:124` — reported as `Event::Error { operation: Engine }` before the thread ends at `lib.rs:337-356`) | `"The background engine isn't running. Try again to restart it."` | no (terminal: restart-only) | `BootFailed` from any state (only `Restart` → `Booting` + `RestartEngine`) |
 
-Rate-limit (`TotpRateLimited`) and expiry (`SrpSessionExpired`,
-`SecondFactorSessionExpired`, `SessionInvalid`) errors end the flow server-side, so
-`is_retryable() == false`: the UI shows `"Start over"` (`Restart`) only, and `Back`/`Esc`
-routes to `Email(empty)` rather than reopening a dead session.
+Expiry (`SrpSessionExpired`, `SecondFactorSessionExpired`, `SessionInvalid`) errors end
+the flow server-side, so `is_retryable() == false`: the UI shows `"Start over"`
+(`Restart`) only, and `Back`/`Esc` routes to `Email(empty)` rather than reopening a dead
+session. `TotpRateLimited` (429) is different: the vendored `LoginFlow` stays in
+`State::SecondFactor`, so it is retryable and restores the TOTP form.
 
 ### 3.5 Sign-out (durable first)
 
@@ -754,8 +777,8 @@ Brand panel uses a stand-in glyph for `ente-login-ducky.riv` until an asset land
 | `Email` | `"Welcome back"`, email field, `"Login"`, `"Don't have an account? Signup"` (opens browser to web app) | `LoginForm.tsx:27-77` | `auth-email` |
 | `EmailCode` | `"Check your inbox"`, 6-digit boxes, auto-submit on `/^\d{6}$/` (auto-submit and `"Verify"` disabled while `resend` is `Sending`), `"Resend code"` / `"Sending..."` / `"Sent!"` (3s) + inline resend error if `Failed`, `"Change email"` → `Email` | `VerifyEmailForm.tsx:68-113` | `auth-verify` |
 | `Password` | `"Enter your password"`, `"Signing in as <email>"`, masked password + show/hide toggle, `"Sign in"`, `"Forgot password"`, `"Change email"` | `CredentialsForm.tsx:24-88`, shot `01-login-password.webp` | `auth-password` |
-| `SecondFactor` (TOTP / Both) | `"Two-factor"`, `"Enter the 6-digit code from your authenticator app."`, 6-digit boxes, `"Verify"` (disabled until 6 digits), optional `"Login with passkey"` when `Both`, `"Lost two-factor device"` → `RecoverTwoFactor(Totp)`, `"Change email"` | `TwoFactorForm.tsx:64-106`, `SecondFactorChoiceDialog.tsx:26-50` | `auth-2fa` |
-| `SecondFactor` (`PasskeyOnly`) | `"Verify your passkey"`, `"Continue with passkey"` button, `"Recover account"`, `"Change email"` (shown if user navigates `Back` from `PasskeyWaiting`) | `PasskeyVerificationForm.tsx` / `SecondFactorChoiceDialog` | `auth-passkey` |
+| `SecondFactor` (TOTP / Both) | `"Two-factor"`, `"Enter the 6-digit code from your authenticator app."`, 6-digit boxes, `"Verify"` (disabled until 6 digits), `"Lost two-factor device"` (drawn inert until #99), `"Change email"`. A wrong code shows `"Incorrect code"` under the boxes and keeps the typed code for correction (#65); a retryable error returns focus to the boxes. A 429 shows the official `"Something went wrong"` and stays retryable; `Enter` below six digits shows the inline `"Required"`. This slice shows no choice dialog or `"Login with passkey"` control for `Both`; the official `SecondFactorChoiceDialog` is 98c | `TwoFactorForm.tsx:64-106`; the retention is the documented #65 improvement over `TwoFactorForm.tsx:36,39` | `auth-2fa`, `auth-2fa-filled`, `auth-2fa-error`, `auth-2fa-busy` |
+| `SecondFactor` (`PasskeyOnly`) | Until 98b, the originating form keeps the fixed `"Two-factor sign-in isn't available in this version yet."`; `Change email`/`Back` still work. The passkey waiting screen is 98b | `PasskeyVerificationForm.tsx` / `SecondFactorChoiceDialog` (later slice) | `auth-two-factor-unsupported` |
 | `PasskeyWaiting` (`Waiting` / `Checking` / `Stalled`) | `"Verify your passkey"`, `"We opened a browser window for <email>"`; `Waiting`: spinner + `"Waiting for verification..."` (`"This page updates on its own"` once PR-4 deep link is wired, else `"Click Check status after verifying in your browser"`), `"Check status"` (primary) + `"Open the browser window again"` (secondary); `Checking`: button spinner, `"Check status"` / `"Open the browser window again"` / `"Recover account"` / `"Change email"` / `Back` disabled until resolved; `Stalled`: caution card `"Still waiting"` / `"The browser window may have been closed before you finished. Open it again to retry."`, `"Open the browser window again"` (primary) + `"Check status"` (secondary); `"Recover account"`, `"Change email"` | `PasskeyVerificationForm.tsx:39-131`, `LoginComponents.tsx:74-158` | `auth-passkey-waiting`, `auth-passkey-stalled` |
 | `Recovery` (`Account` / `TwoFactor`) | `Account`: `"Recover account"` / `"Enter the recovery key you saved when you created your account."`; `TwoFactor`: `"Recover two-factor"` / `"Enter your recovery key to regain access to your account."`; 5-row mnemonic/hex field (`420px` column), `"Recover"`, `"No recovery key?"` → `RecoveryHelp`, `"Go back"` | `RecoveryForm.tsx:23-171`, `recover.tsx`, `two-factor/recover.tsx` | `auth-recover`, `auth-recover-2fa` |
 | `RecoveryHelp` | Modal over `Recovery`: `"Sorry"` (account) or `"Contact support"` (`support@ente.com`, 2FA) | `RecoveryForm.tsx:36-60`, `two-factor/recover.tsx:45-58` | `auth-recover-help` |
@@ -782,6 +805,9 @@ Missing reference shots (to capture before PR-3): `auth-email`, `auth-verify`,
 1. Password, OTT/TOTP, recovery key, and passkey deep-link response are `Zeroizing`
    from shell buffer to engine `Command`; `ClearSecrets` runs on every `Send*` submit
    and every exit path (`Busy → Failed`, `→ SignedIn`, `Back`, `Restart`, `Recover*`).
+   The TOTP screen is the one submit that keeps its code for correction (#65): the
+   engine gets a zeroizing copy, and the view buffer is zeroized on success, a
+   non-retryable error, `Back`, `Restart` or any other screen arrival.
    Never place raw secrets inside `AuthState`, `AuthEvent`, or `AuthEffect`; any secret
    wrapper outside the UI machine must be redacting and zeroizing, never `String` in a
    `Debug` enum (review-checklist 6 & 25).
@@ -825,7 +851,12 @@ fix (review-checklist 17). Mandatory cases:
   and launches `SendPasskeyDeepLink` with a fresh `Attempt` if `e` answers `EnginePasskeyPending`
   or a retryable `EngineError`.
 - `Failed --Back--> Email(empty)` on restart-only errors (`SrpSessionExpired`,
-  `SecondFactorSessionExpired`, `TotpRateLimited`, `SessionInvalid`).
+  `SecondFactorSessionExpired`, `SessionInvalid`).
+- TOTP: a wrong code keeps the code across `Busy -> Failed -> Retry`; a retryable
+  error over `SecondFactor` emits `Focus(Code)` and no `ClearSecrets`; an expired
+  session clears the code and offers only `Restart`; a password challenge after TOTP
+  clears the retained code. Loopback tests cover correct → password → SignedIn,
+  wrong → correction → SignedIn, expiry, double submit, and a stale answer.
 - `SigningOutConfirm --CancelSignOut--> SignedIn` preserves `resumed` and `MemoryOnly`
   `storage`; `ConfirmSignOut` enters `SigningOutInProgress`.
 - `ClearSecrets` emitted on every `SubmitPassword`, `SubmitCode`, `SubmitRecovery`, and
@@ -914,9 +945,19 @@ split, so `ente-feature-gallery` keeps compiling.
      real app runtime and engine (§2.2); boot/resume, tagged effects and answers, the
      resend timer, terminal `Unsupported`, and `BootFailed` with **Try again** are covered
      by loopback-mock end-to-end tests and `auth-boot-failed`/`auth-unsupported` scenes.
-     Second-factor/passkey/recovery screens, sign-out dialogs and logout wiring (including
+     Passkey/recovery screens, sign-out dialogs and logout wiring (including
      the boot fence's `SignOutFailed` screen) remain placeholders; slice B2 follows after
      B1 merges (size budget). Tagged logout/tombstone work stays under #28.
+   - **Slice 98a status:** the TOTP second factor is wired end to end (§2.2): the
+     `SecondFactor` screen (copy, boxes, auto-submit, paste, Enter, disabled Verify),
+     `AuthCommand::Code` through the vendored `verify_totp`, the official wrong-code and
+     expired-session behaviour, code retention for correction (#65), and the normal
+     SignedIn save/gallery. Loopback-mock tests cover correct, wrong-then-corrected,
+     429-then-retry, expired, double-submit and stale answers; scenes `auth-2fa`,
+     `auth-2fa-filled`, `auth-2fa-error`, `auth-2fa-busy`. Passkey-only keeps the
+     not-available copy and is 98b; the official second-factor choice dialog for `Both`
+     (`SecondFactorChoiceDialog.tsx:14-53`: `"Login with TOTP"` /
+     `"Login with passkey"`) is 98c; `Lost two-factor device` is inert until #99.
    - Verify: every §4 `--scene` snapped light+dark, eyeballed against `01-login-password*.webp`;
      `scripts/guardrails.sh`; real-account resume check (`<= 1` password login).
 4. **PR-4 (only if PR-3 overflows): Passkey deep-link return**:
@@ -969,6 +1010,15 @@ split, so `ente-feature-gallery` keeps compiling.
   the final tree. Headless `crates/ente-sync` citations (`lib.rs`, `runner.rs`, `session.rs`,
   `auth.rs`) and `vendor/ente/accounts/src/*` (`login.rs`, `error.rs`, `lifecycle.rs`,
   `client.rs`, `models.rs`, `types.rs`, `security.rs`) were read directly in this session.
+- TOTP live-service behaviour is unverified: no real 2FA account was used. The 98a
+  tests drive an in-process loopback mock of `/users/verify-email` and
+  `/users/two-factor/verify` through the real vendored `LoginFlow` and app runtime; the
+  mock status mapping mirrors `vendor/ente/accounts/src/client.rs:428-438`
+  (401 `IncorrectTotp`, 404/410 `SecondFactorSessionExpired`, 429 `TotpRateLimited`).
+  The OTT + TOTP → password → SignedIn journey exercises the normal save and gallery;
+  the direct SRP + TOTP → SignedIn arm is the vendored `advance(kek: Some(..))` path
+  (`login.rs:171-186`) plus the feature's `AuthOutcome::SignedIn` mapping, not a
+  live-service claim. A real account with 2FA remains the manual acceptance test.
 
 ### Review clarifications (2026-12-02)
 

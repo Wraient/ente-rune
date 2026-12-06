@@ -256,15 +256,26 @@ pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthSt
         Engine::Password { .. } => {
             return failed_transient(from);
         }
-        Engine::SecondFactor(_) => {
-            // Arrival disarms an email-code cooldown; drop it from the restored snapshot too.
-            let mut return_to = from.clone();
-            if let FormSnapshot::EmailCode { resend, .. } = &mut return_to {
-                *resend = IdleResend::Ready;
-            }
-            AuthState::Failed {
-                error: AuthError::new(AuthErrorKind::TwoFactorUnsupported),
-                return_to: Box::new(return_to),
+        Engine::SecondFactor(opts) => {
+            // TOTP (alone or alongside a configured passkey) is the only second factor
+            // this slice can complete. A passkey-only account keeps the existing
+            // not-available copy on its originating form until 98b; carrying a
+            // `PasskeyOnly` screen here would render boxes that cannot submit.
+            if opts.factors.accepts_code() {
+                fx.push(AuthEffect::Focus(Field::Code));
+                AuthState::SecondFactor(opts.clone())
+            } else {
+                // Arrival disarms an email-code cooldown; drop it from the restored
+                // snapshot too so `Retry` cannot resurrect a timer the shell cancelled.
+                let mut return_to = from.clone();
+                if let FormSnapshot::EmailCode { resend, .. } = &mut return_to {
+                    *resend = IdleResend::Ready;
+                }
+                fx.push(AuthEffect::ClearSecrets);
+                AuthState::Failed {
+                    error: AuthError::new(AuthErrorKind::TwoFactorUnsupported),
+                    return_to: Box::new(return_to),
+                }
             }
         }
         // Official web/packages/accounts/pages/recover.tsx:37-59 also admits direct recovery via OTT verification.
@@ -288,6 +299,15 @@ pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthSt
             return failed_transient(from);
         }
     };
+    // A TOTP code kept in the view for correction (#65) must not outlive the
+    // second-factor stage; `SignedIn` and the passkey-only failure already clear, and
+    // the early exits above clear through `failed_transient` / fresh-email effects.
+    if matches!(from, FormSnapshot::SecondFactor(_))
+        && !matches!(next, AuthState::SecondFactor(_))
+        && !fx.contains(&AuthEffect::ClearSecrets)
+    {
+        fx.push(AuthEffect::ClearSecrets);
+    }
     fx.push(AuthEffect::Redraw);
     (next, fx)
 }

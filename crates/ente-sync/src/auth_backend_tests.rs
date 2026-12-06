@@ -155,3 +155,19 @@ fn every_typed_accounts_error_keeps_its_kind() {
         assert_eq!(crate::AuthFailureKind::from(error), kind);
     }
 }
+
+#[test]
+fn two_factor_session_ids_redact_in_debug() {
+    let response: ente_accounts::models::AuthResponse = serde_json::from_value(serde_json::json!({
+        "id": 7,
+        "twoFactorSessionID": "fixture-2fa-session-sentinel",
+    }))
+    .expect("fixture two-factor response");
+    assert_eq!(
+        response.get_two_factor_session_id().map(String::as_str),
+        Some("fixture-2fa-session-sentinel")
+    );
+    let debug = format!("{response:?}");
+    assert!(!debug.contains("fixture-2fa-session-sentinel"), "{debug}");
+    assert!(debug.contains("[REDACTED]"), "{debug}");
+}
