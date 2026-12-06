@@ -82,10 +82,12 @@ impl ChunkSource for RecordingSource {
     }
 }
 
-/// Fails exactly one matching `(offset, len)` read with `Unavailable`, then serves normally.
+/// Fails exactly one matching `(offset, len)` read with `Unavailable`, then serves normally,
+/// recording every read even when it fails.
 struct FlakySource {
     data: Vec<u8>,
     fail: Option<(u64, usize)>,
+    reads: Rc<RefCell<Vec<(u64, usize)>>>,
 }
 
 impl ChunkSource for FlakySource {
@@ -94,6 +96,7 @@ impl ChunkSource for FlakySource {
     }
 
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+        self.reads.borrow_mut().push((offset, buf.len()));
         if self.fail == Some((offset, buf.len())) {
             self.fail = None;
             return Err(SourceError::Unavailable);
@@ -457,6 +460,7 @@ fn an_unavailable_chunk_read_is_retryable_without_losing_state() {
     let source = FlakySource {
         data: ciphertext,
         fail: Some((CT as u64, tail_len)),
+        reads: Rc::new(RefCell::new(Vec::new())),
     };
     let mut decryptor = RandomAccessDecryptor::new(&key, header, source).unwrap();
 
@@ -480,9 +484,12 @@ fn an_unavailable_nonce_table_read_is_retryable() {
     let key = test_key(59);
     let plaintext = pattern(2 * CHUNK + 10);
     let (header, ciphertext) = encrypt(&plaintext, &key);
+    let tail_len = ciphertext.len() - 2 * CT;
+    let reads = Rc::new(RefCell::new(Vec::new()));
     let source = FlakySource {
         data: ciphertext,
         fail: Some(((2 * CT - MAC_BYTES) as u64, MAC_BYTES)),
+        reads: Rc::clone(&reads),
     };
     let mut decryptor = RandomAccessDecryptor::new(&key, header, source).unwrap();
 
@@ -494,10 +501,20 @@ fn an_unavailable_nonce_table_read_is_retryable() {
         StreamError::Source(SourceError::Unavailable)
     ));
 
-    // The table did not advance past the failed MAC read; the retry reads it again and then
-    // serves the correct chunk 2.
+    // The table did not advance past the failed MAC read; the retry reads that MAC again and then
+    // serves chunk 2, without re-reading chunk 0's metadata or body.
+    reads.borrow_mut().clear();
     assert_eq!(decryptor.read(&mut out).unwrap(), 10);
     assert_eq!(out, &plaintext[2 * CHUNK..]);
+    assert_eq!(
+        *reads.borrow(),
+        vec![
+            (CT as u64, 1),
+            ((2 * CT - MAC_BYTES) as u64, MAC_BYTES),
+            (2 * CT as u64, tail_len),
+        ],
+        "the retry must resume at chunk 1's metadata"
+    );
 }
 
 #[test]

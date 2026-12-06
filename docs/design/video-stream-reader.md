@@ -113,19 +113,21 @@ wrong read, not a source that keeps changing the same range.
 | Last chunk's tag is MESSAGE | `MissingFinal` |
 | Any earlier chunk's tag is FINAL | `EarlyFinal { index }` after that chunk authenticates |
 | PUSH or REKEY on any chunk | `UnsupportedTag { index, tag }`; an earlier prefix is authenticated first |
-| Any earlier chunk's tag byte is corrupt | `Authentication { index }` |
+| Any earlier chunk's tag byte is corrupt | `Authentication { index }` when a direct read or a prefix inspection sees a non-MESSAGE value; a value that decrypts to MESSAGE is only caught by reading that chunk |
 | Prefix tag byte differs from the authenticated re-read | `SourceChanged { index }`; the source violated its stability contract |
 | Source range not downloaded | `Source(Unavailable)`, retryable; output and position unchanged, completed nonce entries retained |
 | Chunk authentication fails at index > 0 | nonce entries derived from earlier MACs are dropped and a retry rebuilds them; a source corrected to the honest MAC heals, a persisted tamper keeps failing |
 | Tampered first-8 MAC byte of chunk `j` | chunk `j` and every later chunk fail (`Authentication`) until the MAC is honest again, then a retry rebuilds |
 | Tampered ciphertext byte or MAC bytes 8..16 of chunk `j` | only chunk `j` fails (`Authentication`) |
-| Tampered tag byte of chunk `j` | chunk `j` fails; a later cold read also fails with `Authentication { index: j }` |
+| Tampered tag byte of chunk `j` | a direct read of chunk `j` fails (`Authentication`); a later cold read also fails (`Authentication { index: j }`) when the changed byte decrypts to a non-MESSAGE tag, which is always true for Ente's MESSAGE prefixes |
 
 A boundary truncation removes the FINAL chunk; the previously non-final full chunk becomes the
 last chunk and its MESSAGE tag is rejected. A mid-chunk truncation either fails the MAC or, below
 17 bytes of final chunk, the layout. A later chunk's nonce breaks only when the first 8 MAC bytes
-of an earlier chunk change; a corrupt earlier tag byte instead fails the prefix inspection that the
-later read performs.
+of an earlier chunk change; a corrupt earlier tag byte that decrypts to a non-MESSAGE value instead
+fails the prefix inspection that the later read performs. A corruption that decrypts to MESSAGE
+passes that metadata-only inspection and is only detected when the prefix chunk itself is read, so a
+stream that already carried PUSH/REKEY on that prefix can hide it from later cold reads.
 
 EOF is also an authentication point: a nonempty read at or past `plaintext_len` decrypts the last
 chunk if it is not cached, so a zero-length file (whose only chunk has no plaintext) and the read

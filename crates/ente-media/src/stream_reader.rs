@@ -35,17 +35,22 @@
 //! the last and FINAL on the last, so truncating at a chunk boundary and forging FINAL cannot
 //! pass. A changed MAC byte among the first 8 of chunk `j` fails chunk `j` and every later
 //! chunk, because their nonces mix in those bytes; a changed ciphertext byte or MAC bytes 8..16
-//! fail only chunk `j` (later nonces do not depend on them). A changed tag byte fails chunk `j`,
-//! and a later cold read fails too because it authenticates that prefix before reporting a
-//! structural tag. Earlier chunks are only inspected until one of them is authenticated, so their
-//! stored MACs are trusted for nonce derivation; when a chunk then fails authentication, the
-//! derived nonce entries are dropped and a retry rebuilds them, which heals a source that served a
-//! wrong MAC byte once (see [`ChunkSource`]). Reads are lazy: for an ordinary MESSAGE prefix,
-//! reaching chunk `k` reads only the 1-byte tag and 16-byte MAC of each earlier chunk not yet
-//! seen, never its body. When an inspected prefix tag is not MESSAGE, that earlier chunk is read
-//! and authenticated before the structural error is reported, so a corrupt tag cannot masquerade as
-//! FINAL or PUSH/REKEY; this runs only on an invalid stream, and an authenticated MESSAGE re-read
-//! after a non-MESSAGE tag byte reports [`StreamError::SourceChanged`].
+//! fail only chunk `j` (later nonces do not depend on them). A changed tag byte fails a direct
+//! read of chunk `j`, and a later cold read also fails when the changed byte decrypts to a
+//! non-MESSAGE value, because it then authenticates that prefix before reporting the structural
+//! tag. Ente streams carry MESSAGE on every prefix, so any changed tag byte there decrypts to a
+//! non-MESSAGE value and is detected. A stream that already carried PUSH or REKEY on a prefix
+//! could instead have that tag corrupted to decode as MESSAGE; the metadata-only scan trusts it
+//! and only a read of that prefix catches the corruption. Earlier chunks are only inspected
+//! until one of them is authenticated, so their stored MACs are trusted for nonce derivation;
+//! when a chunk then fails authentication, the derived nonce entries are dropped and a retry
+//! rebuilds them, which heals a source that served a wrong MAC byte once (see [`ChunkSource`]).
+//! Reads are lazy: for an ordinary MESSAGE prefix, reaching chunk `k` reads only the 1-byte tag
+//! and 16-byte MAC of each earlier chunk not yet seen, never its body. When an inspected prefix
+//! tag is not MESSAGE, that earlier chunk is read and authenticated before the structural error is
+//! reported, so a corrupt tag cannot masquerade as FINAL or PUSH/REKEY; this runs only on an
+//! invalid stream, and an authenticated MESSAGE re-read after a non-MESSAGE tag byte reports
+//! [`StreamError::SourceChanged`].
 //!
 //! The reader keeps one decrypted chunk in memory and zeroizes it on eviction and drop; replacing
 //! it transiently holds the old cached chunk and the new buffer, both zeroized. The key
