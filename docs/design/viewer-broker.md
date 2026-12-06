@@ -44,7 +44,7 @@ Upload classification runs at ordered dispatch, after earlier retirement/image e
 so two neighbours cannot wake one another indefinitely. Capacity waiters can still use the freed
 bytes; genuine earlier external changes still replay after upload. A viewport resize itself
 publishes Change so same-intent growth can refine. Opening the gate publishes capacity even if an already-sharp retained preview needed no new
-upload. Capacity wakeups consider the current image before speculative images.
+upload. Capacity wakeups and the reservations they trigger consider the current image before speculative images.
 
 ## Ownership and publication
 
@@ -146,8 +146,10 @@ terminal content diagnoses. No periodic polling, cloned hidden CPU copy, or same
 loop is acceptable. This custom renderer needs three-platform GPU evidence; source/API
 availability is not a claim that those journeys were already tested.
 
-Resize validates the viewport and retained preview again after draining ownership notices. A stale preview or invalid/closed broker returns an explicit `ResizeRefused` host effect alongside the already-produced poll effects; it does not change the current image or admit a demand under the old viewport. The host refreshes its lease identity before trying again. Ownership notices completed in the same poll suppress redundant RetireTexture effects for
-those IDs and prevent installation of their uploads in either order. The image receives a
+Resize validates the viewport and retained preview again after draining ownership notices. A stale preview, a retired target image or an invalid/closed broker returns an explicit `ResizeRefused` host effect alongside the already-produced poll effects; it does not change the current image or admit a demand under the old viewport. The host refreshes its lease identity before trying again. Ownership notices completed in the same poll suppress redundant RetireTexture effects for
+those IDs and prevent installation of their uploads in either order. A terminal notice for an
+image's retained texture is delivered before a live replacement upload, so the coverage check
+compares only usable textures. The image receives a
 tagged Renderer failure and retains its previous usable preview until a live replacement arrives.
 
 Mounted acknowledges a newly accepted replacement. Reuse acknowledges a settled Visible image, including a source-limited Complete Fit, even

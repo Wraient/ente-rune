@@ -1033,13 +1033,14 @@ until its adapter, resource peaks, device-loss and cross-platform fixture journe
 ## Viewer upload broker: size exception — this PR, feat/viewer-upload-broker (2026-12-06)
 
 Orchestrator-authorised exception under the owner’s delegated size authority for this one
-reservation/ownership/publisher capability: 1,423
+reservation/ownership/publisher capability: 1,460
 counted changed lines (tests, fixture and docs excluded). Keep the broker, move-only leases,
 resize gate and ordered runner publication together. Separating the review fixes from this
 boundary would land a broker with known Major accounting and self-wakeup bugs; stacking is
 forbidden. The dependency graph and smaller next capabilities (compositor, then desktop wiring)
 remain in [viewer-broker.md](../design/viewer-broker.md). The approved honest total includes the livelock repair and hosted round-one ownership fixes:
-runner-scoped teardown, explicit abandonment, panic settlement (including owner disposal during an existing unwind), completed-upload suppression
-and incompatible-coverage preview preservation.
+runner-scoped teardown, explicit abandonment, panic settlement (including owner disposal during an existing unwind), completed-upload suppression,
+incompatible-coverage preview preservation, retired-target resize validation, terminal-retained reconciliation before replacement coverage and
+current-first reservation dispatch after a capacity release.
 These repair the same admission/ownership capability; splitting would expose its known Major
 accounting paths. The exception does not extend to the later slices. Add the `size-exception` PR label.

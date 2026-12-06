@@ -134,6 +134,10 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
             return Err(RunnerError::InvalidImage);
         }
         let mut effects = self.poll();
+        if matches!(self.image(current), Some(ImageState::Retired)) {
+            effects.push(HostEffect::ResizeRefused);
+            return Ok(effects);
+        }
         if !self.state.broker.accepts_resize(extent, preview) {
             effects.push(HostEffect::ResizeRefused);
             return Ok(effects);
@@ -241,6 +245,19 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                             },
                         );
                     } else {
+                        if let Some(image) = self.image_for(ticket)
+                            && let Some(ImageState::Uploading { work, .. }) = self.image(image)
+                            && let RetainedView::Mounted(view) = &work.retained
+                            && completed.iter().any(|completed| completed.0 == view.0)
+                        {
+                            queue.push_back(Pending::Image(
+                                image,
+                                ImageEvent::DeviceLost {
+                                    generation: work.source.generation,
+                                    texture: view.0,
+                                },
+                            ));
+                        }
                         queue.push_back(Pending::Uploaded {
                             id,
                             ticket,
@@ -344,16 +361,24 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                         match effect {
                             ImageEffect::Reserve { ticket, plan } => {
                                 match isolate(|| (self.estimate)(image, plan)).flatten() {
-                                    Some(bytes) => queue.push_back(Pending::Broker(BrokerEvent::Reserve {
-                                        ticket,
-                                        plan,
-                                        bytes,
-                                        role: if image == self.current {
+                                    Some(bytes) => {
+                                        let role = if image == self.current {
                                             Role::Current
                                         } else {
                                             Role::Prefetch
-                                        },
-                                    })),
+                                        };
+                                        let reserve = Pending::Broker(BrokerEvent::Reserve {
+                                            ticket,
+                                            plan,
+                                            bytes,
+                                            role,
+                                        });
+                                        if role == Role::Current {
+                                            queue.push_front(reserve);
+                                        } else {
+                                            queue.push_back(reserve);
+                                        }
+                                    }
                                     None => queue.push_back(Pending::Image(
                                         image,
                                         ImageEvent::Failed {
@@ -501,6 +526,17 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                             }
                             BrokerEffect::Capacity(epoch, cause) => {
                                 let current = self.current;
+                                let mut deferred = VecDeque::new();
+                                let mut kept = VecDeque::new();
+                                while let Some(pending) = queue.pop_front() {
+                                    match pending {
+                                        Pending::Broker(BrokerEvent::Reserve {
+                                            role: Role::Prefetch, ..
+                                        }) => deferred.push_back(pending),
+                                        pending => kept.push_back(pending),
+                                    }
+                                }
+                                queue = kept;
                                 for image in std::iter::once(current).chain((0..4).filter(|i| *i != current)) {
                                     if before != epoch
                                         && (cause == CapacityCause::NonProgress
@@ -510,6 +546,7 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                                     }
                                     queue.push_back(Pending::Image(image, ImageEvent::CapacityAvailable(epoch)));
                                 }
+                                queue.extend(deferred);
                             }
                         }
                     }
