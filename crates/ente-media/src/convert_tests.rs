@@ -136,6 +136,19 @@ fn default_conversion_has_no_deadline() {
 }
 
 #[cfg(target_os = "linux")]
+const READINESS_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(target_os = "linux")]
+const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "linux")]
+fn retryable_read(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+    )
+}
+
+#[cfg(target_os = "linux")]
 struct Readiness {
     reader: std::io::BufReader<std::os::unix::net::UnixStream>,
     writer: Option<std::os::unix::net::UnixStream>,
@@ -149,8 +162,10 @@ impl Readiness {
         use std::os::unix::net::UnixStream;
 
         let (reader, writer) = UnixStream::pair().expect("socket pair");
+        // Short per-read timeout; `pid` retries until its overall deadline, so Linux's
+        // `WouldBlock` timeout is not treated as a failed readiness report.
         reader
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_millis(500)))
             .expect("read timeout");
         let extra = rustix::io::dup(&writer).expect("duplicate readiness fd");
         rustix::io::fcntl_setfd(&extra, rustix::io::FdFlags::empty()).expect("clear close-on-exec");
@@ -164,9 +179,25 @@ impl Readiness {
 
     fn pid(&mut self) -> std::io::Result<String> {
         use std::io::BufRead;
+        let deadline = Instant::now() + READINESS_TIMEOUT;
         let mut line = String::new();
-        self.reader.read_line(&mut line)?;
-        Ok(line.trim().to_owned())
+        loop {
+            match self.reader.read_line(&mut line) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "helper exited before reporting readiness",
+                    ));
+                }
+                Ok(_) => return Ok(line.trim().to_owned()),
+                Err(error) if retryable_read(&error) => {
+                    if Instant::now() >= deadline {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     fn close_parent_ends(&mut self) {
@@ -176,11 +207,35 @@ impl Readiness {
 
     fn expect_eof(&mut self) {
         use std::io::Read;
+        let deadline = Instant::now() + EXIT_TIMEOUT;
         let mut byte = [0u8; 1];
-        match self.reader.read(&mut byte) {
-            Ok(0) => {}
-            Ok(_) => panic!("unexpected data on the readiness socket"),
-            Err(error) => panic!("converter tree survived: {error}"),
+        loop {
+            match self.reader.read(&mut byte) {
+                Ok(0) => return,
+                Ok(_) => panic!("unexpected data on the readiness socket"),
+                Err(error) if retryable_read(&error) => {
+                    if Instant::now() >= deadline {
+                        panic!("converter tree survived: no EOF after {EXIT_TIMEOUT:?}");
+                    }
+                }
+                Err(error) => panic!("converter tree survived: {error}"),
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn helper_pids(
+    readiness: &mut Readiness,
+    receiver: &std::sync::mpsc::Receiver<Result<ConvertedJpeg, ConvertError>>,
+) -> String {
+    match readiness.pid() {
+        Ok(pids) => pids,
+        Err(error) => {
+            if let Ok(answer) = receiver.try_recv() {
+                panic!("conversion finished before readiness ({error}): {answer:?}");
+            }
+            panic!("helper readiness failed: {error}");
         }
     }
 }
@@ -208,7 +263,7 @@ fn timeout_kills_and_reaps_the_converter() {
             })
             .expect("spawn conversion worker"),
     );
-    let pid = readiness.pid().expect("helper pid");
+    let pid = helper_pids(&mut readiness, &receiver);
     signal.store(true, Ordering::Release);
     readiness.close_parent_ends();
     let result = receiver
@@ -230,7 +285,7 @@ fn timeout_kills_and_reaps_the_converter() {
 #[test]
 fn cancel_kills_the_helpers_process_group() {
     let base = tempdir().expect("tempdir");
-    let body = "#!/bin/sh\nfd=$(cat \"$(dirname \"$0\")/ready.fd\")\nsleep 30 &\nchild=$!\necho \"$$ $child\" >&$fd\nexec sleep 30\n";
+    let body = "#!/bin/sh\nfd=$(cat \"$(dirname \"$0\")/ready.fd\")\nsleep 30 &\nchild=$!\necho \"$$ $child\" 1>&$fd\nexec sleep 30\n";
     let converter = fake_converter(base.path(), body);
     let _guard = lock_exec();
     let mut readiness = Readiness::new(base.path());
@@ -246,7 +301,7 @@ fn cancel_kills_the_helpers_process_group() {
             })
             .expect("spawn conversion worker"),
     );
-    let pids = readiness.pid().expect("helper pid");
+    let pids = helper_pids(&mut readiness, &receiver);
     let mut pids = pids.split_whitespace();
     let pid = pids.next().expect("direct helper pid");
     let descendant = pids.next().expect("descendant pid");
@@ -266,6 +321,57 @@ fn cancel_kills_the_helpers_process_group() {
         !Path::new(&format!("/proc/{}", pid.trim())).exists(),
         "helper was not reaped"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn conversion_observes_its_deadline_while_the_root_lock_is_busy() {
+    let base = tempdir().expect("tempdir");
+    let converter = fake_converter(base.path(), "#!/bin/sh\nexec sleep 30\n").with_timeout(Duration::from_millis(50));
+    let _guard = lock_exec();
+    let held = crate::scratch::hold_root_lock_for_test(converter.scratch.path());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("deadline-root-lock".into())
+        .spawn(move || {
+            let result = converter.convert("tiff", b"input");
+            let _ = sender.send(result);
+        })
+        .expect("spawn deadline worker");
+    let result = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("conversion must observe its deadline while the root lock is busy");
+    drop(held);
+    let error = result.expect_err("deadline");
+    assert!(matches!(error, ConvertError::Timeout { .. }), "{error:?}");
+    worker.join().expect("join");
+}
+
+#[cfg(unix)]
+#[test]
+fn conversion_observes_cancellation_while_the_root_lock_is_busy() {
+    let base = tempdir().expect("tempdir");
+    let converter = fake_converter(base.path(), "#!/bin/sh\nexec sleep 30\n");
+    let _guard = lock_exec();
+    let held = crate::scratch::hold_root_lock_for_test(converter.scratch.path());
+    let cancel = ConvertCancel::new();
+    let worker_cancel = cancel.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("cancel-root-lock".into())
+        .spawn(move || {
+            let result = converter.convert_with(&worker_cancel, "tiff", b"input");
+            let _ = sender.send(result);
+        })
+        .expect("spawn cancellation worker");
+    std::thread::sleep(Duration::from_millis(50));
+    cancel.cancel();
+    let result = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("conversion must observe cancellation while the root lock is busy");
+    drop(held);
+    assert!(matches!(result, Err(ConvertError::Cancelled)), "{result:?}");
+    worker.join().expect("join");
 }
 
 #[cfg(unix)]

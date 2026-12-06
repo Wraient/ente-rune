@@ -4,16 +4,7 @@ use std::io;
 use tempfile::tempdir;
 
 fn root_path(directory: &tempfile::TempDir) -> PathBuf {
-    #[cfg(unix)]
-    {
-        directory
-            .path()
-            .join(format!("ente-{}-converter", rustix::process::geteuid().as_raw()))
-    }
-    #[cfg(not(unix))]
-    {
-        directory.path().join("ente-converter")
-    }
+    directory.path().join(scratch_directory_name())
 }
 
 #[test]
@@ -79,6 +70,20 @@ fn prepare_refuses_a_loose_root_instead_of_chmodding_it() {
 }
 
 #[test]
+fn a_previous_scratch_leaf_is_left_untouched() {
+    let directory = tempdir().expect("tempdir");
+    let legacy = directory.path().join(scratch_directory_name().replace("-v2", ""));
+    fs::create_dir(&legacy).expect("mkdir legacy");
+    fs::write(legacy.join("live-input.heic"), b"old").expect("write legacy");
+    let root = ScratchRoot::prepare(directory.path()).expect("prepare");
+    assert_ne!(root.path(), legacy);
+    assert!(
+        legacy.join("live-input.heic").exists(),
+        "old versions keep their leaf during upgrade/rollback"
+    );
+}
+
+#[test]
 fn open_does_not_sweep_a_live_session() {
     let directory = tempdir().expect("tempdir");
     let root = ScratchRoot::open(directory.path()).expect("open");
@@ -109,14 +114,14 @@ fn sweep_bounds_the_entries_it_retains() {
     let remaining = fs::read_dir(root.path())
         .expect("read root")
         .filter_map(Result::ok)
-        .filter(|entry| entry.file_name() != "sweep.lock")
+        .filter(|entry| entry.file_name() != ROOT_LOCK_NAME)
         .count();
     assert_eq!(remaining, 1, "one entry is left for the next best-effort sweep");
     let _ = ScratchRoot::prepare(directory.path()).expect("second sweep");
     let remaining = fs::read_dir(root.path())
         .expect("read root")
         .filter_map(Result::ok)
-        .filter(|entry| entry.file_name() != "sweep.lock")
+        .filter(|entry| entry.file_name() != ROOT_LOCK_NAME)
         .count();
     assert_eq!(remaining, 0);
 }
@@ -132,6 +137,43 @@ fn prepare_keeps_a_locked_live_session() {
     drop(session);
     let _swept = ScratchRoot::prepare(directory.path()).expect("sweep");
     assert!(!session_path.exists());
+}
+
+#[test]
+fn open_skips_a_busy_sweep_instead_of_waiting() {
+    let directory = tempdir().expect("tempdir");
+    let root = ScratchRoot::prepare(directory.path()).expect("prepare");
+    let stale = root.path().join("stale-input.heic");
+    fs::write(&stale, b"plaintext").expect("write stale");
+    drop(root);
+    let held = lock_root(&root_path(&directory)).expect("root lock");
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let base = directory.path().to_path_buf();
+    let handle = std::thread::Builder::new()
+        .name("open-root-lock".into())
+        .spawn(move || {
+            let opened = ScratchRoot::open(&base).expect("open");
+            done_tx.send(opened.path().to_path_buf()).expect("send");
+        })
+        .expect("spawn open");
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("open must not wait for the root lock");
+    handle.join().expect("join");
+    assert!(stale.exists(), "a busy sweep is skipped, not waited for");
+    drop(held);
+    let _root = ScratchRoot::open(directory.path()).expect("open retries");
+    assert!(!stale.exists());
+}
+
+#[test]
+fn try_session_does_not_wait_for_a_busy_root() {
+    let directory = tempdir().expect("tempdir");
+    let root = ScratchRoot::prepare(directory.path()).expect("prepare");
+    let held = lock_root(root.path()).expect("root lock");
+    assert!(root.try_session("work").expect("try").is_none());
+    drop(held);
+    assert!(root.try_session("work").expect("try again").is_some());
 }
 
 #[test]
@@ -248,7 +290,7 @@ fn prepare_sweeps_stale_entries_without_following_symlinks() {
     let remaining: Vec<_> = fs::read_dir(&path)
         .expect("read root")
         .map(|entry| entry.expect("entry").file_name())
-        .filter(|name| name != "sweep.lock")
+        .filter(|name| name != ROOT_LOCK_NAME)
         .collect();
     assert!(remaining.is_empty(), "stale entries survived: {remaining:?}");
     assert_eq!(fs::read(&outside).expect("outside survives"), b"keep me");
@@ -329,6 +371,72 @@ fn close_removes_the_session() {
     let session = root.session("work").expect("session");
     let session_path = session.path().to_path_buf();
     session.close().expect("close");
+    assert!(!session_path.exists());
+}
+
+#[test]
+fn close_waits_for_the_root_lock_before_removing() {
+    let directory = tempdir().expect("tempdir");
+    let root = ScratchRoot::prepare(directory.path()).expect("prepare");
+    let session = root.session("work").expect("session");
+    let session_path = session.path().to_path_buf();
+    let held = lock_root(root.path()).expect("root lock");
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::Builder::new()
+        .name("close-root-lock".into())
+        .spawn(move || {
+            started_tx.send(()).expect("started");
+            session.close().expect("close");
+            done_tx.send(()).expect("done");
+        })
+        .expect("spawn close");
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("close started");
+    assert!(
+        done_rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+        "close removed the session while the root lock was held"
+    );
+    assert!(session_path.exists());
+    drop(held);
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("close completes");
+    handle.join().expect("join");
+    assert!(!session_path.exists());
+}
+
+#[test]
+fn drop_waits_for_the_root_lock_before_removing() {
+    let directory = tempdir().expect("tempdir");
+    let root = ScratchRoot::prepare(directory.path()).expect("prepare");
+    let session = root.session("work").expect("session");
+    let session_path = session.path().to_path_buf();
+    let held = lock_root(root.path()).expect("root lock");
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::Builder::new()
+        .name("drop-root-lock".into())
+        .spawn(move || {
+            started_tx.send(()).expect("started");
+            drop(session);
+            done_tx.send(()).expect("done");
+        })
+        .expect("spawn drop");
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("drop started");
+    assert!(
+        done_rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+        "drop removed the session while the root lock was held"
+    );
+    assert!(session_path.exists());
+    drop(held);
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("drop completes");
+    handle.join().expect("join");
     assert!(!session_path.exists());
 }
 

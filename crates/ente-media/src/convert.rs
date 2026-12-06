@@ -265,8 +265,9 @@ pub struct ImageConverter {
 }
 
 impl ImageConverter {
-    /// Open the scratch leaf, sweep stale unlocked sessions, and resolve the helper. Live
-    /// sessions/results hold an `owner.lock`, so a second `locate` cannot delete them.
+    /// Open the scratch leaf, best-effort sweep stale unlocked sessions, and resolve the
+    /// helper. Opening never waits for a held sweep. Live sessions/results hold an
+    /// `owner.lock`, so a second `locate` cannot delete them.
     pub fn locate(base: &Path) -> Result<Self, ConvertError> {
         let converter = match locate_current() {
             ConverterAvailability::Available(converter) => converter,
@@ -336,7 +337,30 @@ impl ImageConverter {
         }
         let attempt = NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed);
         let label = format!("convert-{}-{attempt}", std::process::id());
-        let session = self.scratch.session(&label)?;
+        // Session creation waits for the root lock in short, non-blocking attempts so
+        // cancellation/deadline are observed while a sweep or another attempt owns it.
+        let session = loop {
+            if cancel.is_cancelled() {
+                return Err(ConvertError::Cancelled);
+            }
+            if let Some(timeout) = self.timeout
+                && started.elapsed() >= timeout
+            {
+                return Err(ConvertError::Timeout { limit: timeout });
+            }
+            match self.scratch.try_session(&label)? {
+                Some(session) => break session,
+                None => std::thread::sleep(WAIT_SLICE),
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err(ConvertError::Cancelled);
+        }
+        if let Some(timeout) = self.timeout
+            && started.elapsed() >= timeout
+        {
+            return Err(ConvertError::Timeout { limit: timeout });
+        }
         let input_name = format!("input.{}", format.extension());
         write_input(&session, &input_name, input)?;
         let output_name = "output.jpeg";

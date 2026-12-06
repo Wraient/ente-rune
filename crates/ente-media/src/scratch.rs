@@ -1,20 +1,25 @@
 //! Validated private scratch space for the converter helper.
 //!
-//! Owns a fixed `ente-<uid>-converter` leaf below the caller's base: creates it 0700, refuses
-//! an existing non-0700/foreign directory (no chmod), and creates sessions/0600 files relative
-//! to opened handles with `O_EXCL | O_NOFOLLOW`; sweeps at startup. Plaintext backing is not
-//! encrypted; Windows ACL/owner and multi-instance sweeps are slice-10/#62 work.
+//! Owns a fixed `ente-<uid>-converter-v2` leaf below the caller's base: creates it 0700,
+//! refuses an existing non-0700/foreign directory (no chmod), and creates sessions/0600 files
+//! relative to opened handles with `O_EXCL | O_NOFOLLOW`; best-effort sweep at startup.
+//! Plaintext backing is not encrypted; Windows ACL/owner and multi-instance sweeps are
+//! slice-10/#62 work. The v2 leaf isolates locked sessions from the previous unlocked format.
 
 use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const MAX_NAME_LEN: usize = 128;
 const MAX_SWEEP_ENTRIES: usize = 1024;
 const MAX_SWEEP_PATH_BYTES: usize = 1024 * 1024;
-const ROOT_LOCK_NAME: &str = "sweep.lock";
+const SWEEP_BUDGET: Duration = Duration::from_secs(1);
+const SESSION_RETRY: Duration = Duration::from_millis(5);
+// Leading dot: `check_name` rejects it, so no session can collide with the root lock.
+const ROOT_LOCK_NAME: &str = ".sweep.lock";
 
 pub struct ScratchRoot {
     path: PathBuf,
@@ -25,15 +30,17 @@ pub struct ScratchRoot {
 }
 
 impl ScratchRoot {
-    /// Create/open the fixed leaf, verify 0700 ownership, and sweep leftovers. The startup
-    /// caller runs this once under the cache lock; the base must not be writable by others.
+    /// Create/open the fixed leaf, verify 0700 ownership, and best-effort sweep leftovers.
+    /// The startup caller runs this once under the cache lock; the base must not be writable
+    /// by others.
     pub fn prepare(base: &Path) -> Result<Self, ScratchError> {
         Self::open(base)
     }
 
-    /// Open the fixed leaf and sweep **stale unlocked** sessions. A live session or a
-    /// retained [`ScratchSession`] holds its `owner.lock`, so a second open/start cannot
-    /// delete it. [`Self::prepare`] is the startup alias.
+    /// Open the fixed leaf and best-effort sweep **stale unlocked** sessions. The sweep is
+    /// skipped while another owner holds the root lock, so opening never waits for
+    /// maintenance. A live session or a retained [`ScratchSession`] holds its `owner.lock`,
+    /// so a second open/start cannot delete it. [`Self::prepare`] is the startup alias.
     pub fn open(base: &Path) -> Result<Self, ScratchError> {
         let root = normalize_root(base)?.join(scratch_directory_name());
         #[cfg(unix)]
@@ -49,20 +56,35 @@ impl ScratchRoot {
         &self.path
     }
     /// Create a fresh 0700 session; an existing label is an error, never a reused directory.
+    /// Blocks while another thread/process holds the root lock; interruptible callers should
+    /// poll [`Self::try_session`] and observe their own cancellation/deadline.
     pub fn session(&self, label: &str) -> Result<ScratchSession, ScratchError> {
+        loop {
+            if let Some(session) = self.try_session(label)? {
+                return Ok(session);
+            }
+            std::thread::sleep(SESSION_RETRY);
+        }
+    }
+    /// Try to create a fresh session without waiting for a sweep or another session creation.
+    /// `Ok(None)` means the root lock is busy; retry later.
+    pub fn try_session(&self, label: &str) -> Result<Option<ScratchSession>, ScratchError> {
         check_name(label)?;
-        let _root_lock = lock_root(&self.path)?;
+        let Some(_root_lock) = try_lock_root(&self.path)? else {
+            return Ok(None);
+        };
         #[cfg(unix)]
         {
-            session_unix(self, label)
+            session_unix(self, label).map(Some)
         }
         #[cfg(not(unix))]
         {
-            session_windows(self, label)
+            session_windows(self, label).map(Some)
         }
     }
 }
 pub struct ScratchSession {
+    root: PathBuf,
     path: Option<PathBuf>,
     lock: Option<File>,
     #[cfg(unix)]
@@ -106,7 +128,14 @@ impl ScratchSession {
         }
     }
     /// Remove the session and disarm the destructor so a later same-label session survives.
+    /// Holds the root lock while releasing ownership and removing, so a sweep or a new
+    /// same-label session cannot interleave with the path-based removal.
     pub fn close(mut self) -> Result<(), ScratchError> {
+        let _root_lock = match lock_root(&self.root) {
+            Ok(lock) => Some(lock),
+            Err(ScratchError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
         self.lock = None;
         match self.path.take() {
             Some(path) => remove_session(&path),
@@ -117,10 +146,17 @@ impl ScratchSession {
 
 impl Drop for ScratchSession {
     fn drop(&mut self) {
-        // Release the lock before removing so Windows can delete the directory.
-        self.lock = None;
-        if let Some(path) = self.path.take() {
-            let _ = remove_session(&path);
+        if self.path.is_none() {
+            self.lock = None;
+            return;
+        }
+        // Release the owner lock and remove under the root lock. If the root lock is
+        // unavailable, dropping `lock` at the end lets the next sweep retry the removal.
+        if let Ok(_root_lock) = lock_root(&self.root) {
+            self.lock = None;
+            if let Some(path) = self.path.take() {
+                let _ = remove_session(&path);
+            }
         }
     }
 }
@@ -177,11 +213,13 @@ impl std::error::Error for ScratchError {
 fn scratch_directory_name() -> String {
     #[cfg(unix)]
     {
-        format!("ente-{}-converter", rustix::process::geteuid().as_raw())
+        // v2: the locked-session format. The previous leaf is left untouched so a new
+        // standalone lookup cannot delete a live session created by an older build.
+        format!("ente-{}-converter-v2", rustix::process::geteuid().as_raw())
     }
     #[cfg(not(unix))]
     {
-        "ente-converter".to_owned()
+        "ente-converter-v2".to_owned()
     }
 }
 
@@ -267,6 +305,20 @@ fn remove_session(path: &Path) -> Result<(), ScratchError> {
     }
 }
 
+/// Cleanup is best effort: another process may own the sweep, and a failure must never stop
+/// a caller from opening a valid root. The next open/start retries.
+fn sweep_best_effort(root: &Path) {
+    match try_lock_root(root) {
+        Ok(Some(_root_lock)) => {
+            if let Err(error) = sweep_entries(root) {
+                log::warn!("converter scratch sweep failed: {error}");
+            }
+        }
+        Ok(None) => log::debug!("converter scratch sweep skipped: root is busy"),
+        Err(error) => log::warn!("converter scratch sweep lock failed: {error}"),
+    }
+}
+
 #[cfg(unix)]
 fn prepare_unix(path: &Path) -> Result<ScratchRoot, ScratchError> {
     prepare_unix_for_owner(path, rustix::process::geteuid().as_raw())
@@ -291,10 +343,7 @@ fn prepare_unix_for_owner(root: &Path, owner: u32) -> Result<ScratchRoot, Scratc
     }
     let dir = open_directory(root)?;
     validate_directory(&dir, root, owner)?;
-    let _root_lock = lock_root(root)?;
-    if sweep_entries(root).is_err() {
-        log::warn!("converter scratch sweep failed");
-    }
+    sweep_best_effort(root);
     Ok(ScratchRoot {
         path: root.to_path_buf(),
         dir,
@@ -325,6 +374,7 @@ fn session_unix(root: &ScratchRoot, label: &str) -> Result<ScratchSession, Scrat
     .map_err(|error| open_directory_error(&path, error))?;
     validate_directory(&dir, &path, root.owner)?;
     let mut session = ScratchSession {
+        root: root.path.clone(),
         path: Some(path),
         lock: None,
         dir,
@@ -390,10 +440,7 @@ fn prepare_windows(root: &Path) -> Result<ScratchRoot, ScratchError> {
         Err(error) => return Err(io_error("create scratch root", root, error)),
     }
     inspect_directory(root)?;
-    let _root_lock = lock_root(root)?;
-    if sweep_entries(root).is_err() {
-        log::warn!("converter scratch sweep failed");
-    }
+    sweep_best_effort(root);
     Ok(ScratchRoot {
         path: root.to_path_buf(),
     })
@@ -405,6 +452,7 @@ fn session_windows(root: &ScratchRoot, label: &str) -> Result<ScratchSession, Sc
     fs::create_dir(&path).map_err(|error| io_error("create scratch session", &path, error))?;
     inspect_directory(&path)?;
     let mut session = ScratchSession {
+        root: root.path.clone(),
         path: Some(path),
         lock: None,
     };
@@ -428,7 +476,7 @@ fn inspect_directory(path: &Path) -> Result<(), ScratchError> {
     Ok(())
 }
 
-fn lock_root(root: &Path) -> Result<File, ScratchError> {
+fn open_root_lock(root: &Path) -> Result<(File, PathBuf), ScratchError> {
     let path = root.join(ROOT_LOCK_NAME);
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true);
@@ -440,9 +488,29 @@ fn lock_root(root: &Path) -> Result<File, ScratchError> {
     let file = options
         .open(&path)
         .map_err(|error| io_error("open scratch root lock", &path, error))?;
+    Ok((file, path))
+}
+
+#[cfg(test)]
+pub(crate) fn hold_root_lock_for_test(root: &Path) -> File {
+    lock_root(root).expect("test root lock")
+}
+
+fn lock_root(root: &Path) -> Result<File, ScratchError> {
+    let (file, path) = open_root_lock(root)?;
     file.lock()
         .map_err(|error| io_error("lock scratch root", &path, error))?;
     Ok(file)
+}
+
+/// Non-blocking root lock. `Ok(None)` means another sweep or session creation owns it.
+fn try_lock_root(root: &Path) -> Result<Option<File>, ScratchError> {
+    let (file, path) = open_root_lock(root)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(io_error("lock scratch root", &path, error)),
+    }
 }
 
 fn lock_session(session: &ScratchSession) -> Result<File, ScratchError> {
@@ -504,7 +572,18 @@ fn sweep_entries(path: &Path) -> Result<(), ScratchError> {
         }
     }
     paths.sort();
+    let deadline = Instant::now() + SWEEP_BUDGET;
     for entry_path in paths {
+        if Instant::now() >= deadline {
+            first_error.get_or_insert_with(|| {
+                io_error(
+                    "sweep scratch root",
+                    path,
+                    io::Error::other("scratch sweep budget exceeded"),
+                )
+            });
+            break;
+        }
         let metadata = match fs::symlink_metadata(&entry_path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
