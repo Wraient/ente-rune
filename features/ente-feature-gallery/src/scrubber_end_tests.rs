@@ -282,7 +282,9 @@ fn resting_year_pointer_click_is_ignored_while_accessibility_click_seeks() {
     settle(&mut rt);
     let before = rt.state.scroll.scroll_at()[0];
     // At rest (`opacity: 0`), pointer presses over the hidden year tick fall through
-    // without seeking, matching `pointer-events: none` (DateScrubber.tsx:170).
+    // without seeking, matching `pointer-events: none` (DateScrubber.tsx:170). This half
+    // pins the opacity hit floor (a resting tick is not hit at all, Rune hit.rs:561); the
+    // press gate itself is pinned by the AccessKit half below.
     let (bx, by) = rt.find("scrubber-year-2026").unwrap();
     rt.pointer_down(bx, by);
     rt.pointer_up(bx, by);

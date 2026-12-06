@@ -227,7 +227,7 @@ fn scrubber<S: 'static>(live: &ScrollLive, p: &Palette) -> El {
 }
 
 /// Hovering a year button or its expanded pill snaps the preview pill to that year's
-/// month (`DateScrubber.tsx:222-227` `onPointerMove`).
+/// month (`DateScrubber.tsx:218-221` `onPointerMove`).
 fn hover_year(live: &ScrollLive, year: i32, month: u8, frac: f32, tx: &mut rune::Tx) {
     live.set_hover_marker(year, month, frac);
     live.refresh();
@@ -236,8 +236,10 @@ fn hover_year(live: &ScrollLive, year: i32, month: u8, frac: f32, tx: &mut rune:
     }
 }
 
-/// Seeks a year marker's first month, refreshing the pill only while the strip is active
-/// so a resting accessibility activation never plants a stale hover preview.
+/// Seeks a year marker's first month. While the strip is active, also snap the preview pill
+/// to that year's month. A resting activation skips the preview: `preview()`/`pill_month()`
+/// already return `None` when inactive, so this guard is defensive and leaves `hover` clean
+/// for the next activation instead of storing a resting marker.
 fn seek_year(live: &ScrollLive, year: i32, month: u8, frac: f32, key: Option<&str>, tx: &mut rune::Tx) {
     if live.active() {
         live.set_hover_marker(year, month, frac);
@@ -253,11 +255,13 @@ fn seek_year(live: &ScrollLive, year: i32, month: u8, frac: f32, key: Option<&st
 /// buttons stay mounted at rest with `pointer-events: none` semantics (`opacity: 0` skips
 /// pointer hit-testing and resting pointer clicks return early), keeping the `<button>`
 /// enabled in the accessibility tree so `Action::Click` seeks even when resting
-/// (DateScrubber.tsx:170,185,215). Extending the hit wrapper across the year label and
-/// its 8 px rail gap keeps hover inside the rail and seeks when clicked instead of
-/// dropping hover and exposing `back-to-top` underneath (DateScrubber.tsx:248 sets
-/// `pointerEvents: "none"` on `.date-year-label`, letting clicks fall into `.back-to-top`
-/// in FileList.tsx:931-934; improved here as a bug fix, docs/parity/ledger.md).
+/// (DateScrubber.tsx:170,185,215). The `a11y_hidden` wrapper extends the hit area across
+/// the year label and its 8 px rail gap, forwards hover and seeks on press, and focuses the
+/// year button; without it the label would drop hover and expose `back-to-top` underneath
+/// (DateScrubber.tsx:248 sets `pointerEvents: "none"` on `.date-year-label`, letting clicks
+/// fall into `.back-to-top` in FileList.tsx:931-934; improved here as a bug fix,
+/// docs/parity/ledger.md). `keyboard_focus_only` records that a press must focus the year
+/// button, never the wrapper.
 fn year_tick(live: &ScrollLive, p: &Palette, marker: &Marker, top: &Live<[f32; 2]>) -> El {
     let (pressed, hovered, focused) = (live.clone(), live.clone(), live.clone());
     let (pill_pressed, pill_hovered) = (live.clone(), live.clone());
