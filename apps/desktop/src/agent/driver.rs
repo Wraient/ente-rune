@@ -247,8 +247,8 @@ impl Driver {
     /// returned after cleanup runs, so a failed write is reported, not silent.
     pub fn finish(&mut self) -> Result<(), String> {
         let dump = serde_json::json!({"frame": self.frame, "state": self.state_summary(), "focus": self.focus_key()});
-        let dump_outcome =
-            std::fs::write(self.run_dir.join("final.json"), format!("{dump}\n")).map_err(|e| format!("final dump: {e}"));
+        let dump_outcome = std::fs::write(self.run_dir.join("final.json"), format!("{dump}\n"))
+            .map_err(|e| format!("final dump: {e}"));
         if let Some(mut mock) = self._mock.take()
             && let Err(e) = mock.finish()
         {
@@ -419,7 +419,9 @@ impl Driver {
             .unwrap_or(10)
             .max(1);
         if steps > MAX_DRAG_STEPS {
-            return Err(format!("drag steps over {MAX_DRAG_STEPS} would block replies; split the gesture"));
+            return Err(format!(
+                "drag steps over {MAX_DRAG_STEPS} would block replies; split the gesture"
+            ));
         }
         self.rt.pointer_move(x, y);
         self.rt.pointer_down(x, y);
@@ -561,7 +563,9 @@ impl Driver {
     fn tree_hash(&self) -> u64 {
         use std::hash::{DefaultHasher, Hash as _, Hasher as _};
         let mut hasher = DefaultHasher::new();
-        serde_json::to_string(&self.tree()).unwrap_or_default().hash(&mut hasher);
+        serde_json::to_string(&self.tree())
+            .unwrap_or_default()
+            .hash(&mut hasher);
         hasher.finish()
     }
 
