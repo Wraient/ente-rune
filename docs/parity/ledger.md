@@ -387,3 +387,18 @@ which still reports restores. Beyond that,
 timeline reload to prune, matching the previous behavior for this exceptional case. Publication never waits
 for a UI consumer. A partial sync failure or failed timeline reload after overflow
 can retain stale tiles until Retry succeeds; ordinary batches prune immediately.
+
+## Upload core (design and slice 1)
+
+Reference: official rev `82415edd33928745d9b0ac1b2eccbe6755d7ee7d`.
+`web/packages/base/crypto/libsodium.ts:307-329` uses BLAKE2b-512 with ORIGINAL Base64
+for the plaintext dedupe hash; `:125-189` encrypts 4 MiB secretstream messages with
+FINAL on the last message and a separate header. `ente-upload` now implements those
+bounded primitives and an exhaustive per-file protocol, including retry/cancel,
+duplicate linking and confirmed-create completion. Fixtures compare independent
+libsodium hash vectors and round-trip the existing vendored file decryptor.
+
+This establishes **core wire semantics only**. No HTTP, metadata/thumbnail adapter,
+durable resume, live-photo/video container or UI is connected yet, so upload parity
+is still a gap. The pipeline and bounded landing slices are specified in
+[upload.md](../design/upload.md). No user-facing upload support is claimed by slice 1.

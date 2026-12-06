@@ -31,6 +31,7 @@ ente-photos = { path = "vendor/ente/photos" }
 ente-store = { path = "crates/ente-store" }
 ente-sync = { path = "crates/ente-sync" }
 ente-ui = { path = "crates/ente-ui" }
+ente-upload = { path = "crates/ente-upload" }
 ente-vecdb = { path = "vendor/ente/vecdb" }
 flate2 = "1.1.10"
 futures-util = "0.3.32"
