@@ -1020,15 +1020,17 @@ optimization may carry explicit provenance, tracked with the remaining #82 work.
 
 ## Size exception: agent driver PR1 (virtual clock, mock mode, assertions)
 
-PR1 of the `--agent` driver lands at ~1,086 counted lines against the 1,000 budget (local
+PR1 of the `--agent` driver lands at ~1,168 counted lines against the 1,000 budget (local
 guardrails warns; CI needs the `size-exception` label plus this entry). It cannot split
 at a capability boundary:
 
-- The counted bulk is one new module, `apps/desktop/src/agent/driver.rs` (~755 lines):
-  a single dispatch table (`tree`/`find`/`tap`/`move`/`drag`/`wheel`/`key`/`type`/
-  `type_env`/`resize`/`wait`/`snap`/`state`/`quit`) over one `Driver` session. Each
-  command is 5–30 lines; no command works without the session setup (engine start,
-  gallery link, secret snapshot, run-dir evidence) in the same file.
+- The counted bulk is one capability in two modules: `apps/desktop/src/agent/driver.rs`
+  (~670 lines: the `Driver` session and command dispatch) and
+  `apps/desktop/src/agent/protocol.rs` (~175 lines: key parsing, secret validation,
+  assertion matching, run-dir evidence). Each command is 5–30 lines; no command works
+  without the session setup (engine start, gallery link, secret snapshot, run-dir
+  evidence), and the split is purely the 800-line file cap — the two halves call each
+  other constantly and would land dead separately.
 - Mock mode (`MockSync::EmptyLibrary`, the reseed on first `SignedIn`) is the same
   session setup with a different `Config`: landing the driver without it ships a CLI
   that can only run against the real profile, which the brief forbids touching, and
@@ -1038,7 +1040,7 @@ at a capability boundary:
   hook, `scripts/agent-drive` and the AGENTS.md pointer — all required to invoke the
   driver at all.
 - The capability split already happened: PR2 takes real-clock mode, the `metrics`
-  command and the CI wiring. The residual ~86 lines over budget are dispatch arms and
+  command and the CI wiring. The residual ~168 lines over budget are dispatch arms and
   redaction guards, not a separable capability; trimming them further would golf the
   code (duplicate match arms, abbreviated diagnostics) against review-checklist #25's
   total-transition-table spirit.

@@ -12,6 +12,7 @@
 #[cfg(test)]
 mod agent_tests;
 mod driver;
+mod protocol;
 
 use std::io::BufRead;
 
@@ -34,10 +35,10 @@ fn run_inner(options: &Options) -> Result<i32, String> {
     if options.mock_items.is_some() && !options.mock {
         return Err("--mock-items needs --mock".into());
     }
-    let run_dir = driver::make_run_dir(options.run_dir.clone())?;
+    let run_dir = protocol::make_run_dir(options.run_dir.clone())?;
     eprintln!("ente-desktop --agent: run dir {}", run_dir.display());
     let mut session = Driver::start(options, &run_dir)?;
-    let transcript = driver::open_transcript(&run_dir)?;
+    let transcript = protocol::open_transcript(&run_dir)?;
 
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
@@ -47,10 +48,10 @@ fn run_inner(options: &Options) -> Result<i32, String> {
         }
         let command: serde_json::Value =
             serde_json::from_str(&line).map_err(|e| format!("bad command (one JSON object per line): {e}"))?;
-        driver::record_line(&transcript, "in", &command);
+        protocol::record_line(&transcript, "in", &command);
         let reply = session.execute(&command);
         let quit = command.get("cmd").and_then(|c| c.as_str()) == Some("quit") && reply_ok(&reply);
-        driver::record_line(&transcript, "out", &reply);
+        protocol::record_line(&transcript, "out", &reply);
         // A closed stdout (the client went away) ends the run quietly, never with a
         // broken-pipe panic; the evidence stays in the run dir.
         if write_reply(&reply).is_err() {
