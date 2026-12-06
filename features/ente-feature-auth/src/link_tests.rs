@@ -24,7 +24,9 @@ fn typed_engine_failures_keep_the_upstream_error_copy() {
     }
     assert!(AuthErrorKind::EmailCodeExpired.is_retryable());
     assert!(!AuthErrorKind::SessionExpired.is_retryable());
-    assert!(!AuthErrorKind::TotpRateLimited.is_retryable());
+    // A 429 leaves the vendored `LoginFlow` in `State::SecondFactor`, so the form stays
+    // retryable like Electron (`TwoFactorForm.tsx:37-45`); only the session end is final.
+    assert!(AuthErrorKind::TotpRateLimited.is_retryable());
     assert!(!AuthErrorKind::SaveFailed.is_retryable());
 }
 

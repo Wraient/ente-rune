@@ -13,7 +13,10 @@ use crate::{
 };
 
 /// Modal overlay gate. `Shortcuts` blocks viewer keys; `Info` still lets `Alt`+arrows
-/// navigate (`shouldIgnoreKeyboardEvent` in `FileViewer.tsx:1243-1300`).
+/// navigate (`shouldIgnoreKeyboardEvent` in `FileViewer.tsx:1243-1300`);
+/// `MoreMenu` is the `⋯` ContextMenu (`FileViewer.tsx:1854-1925`): while open,
+/// viewer keys are swallowed like the Shortcuts dialog and picks route through
+/// the menu's own events below.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayState {
     None,
@@ -21,6 +24,8 @@ pub enum OverlayState {
     Info,
     /// Keyboard shortcuts modal (the `Shortcuts` rows, `FileViewer.tsx:1968-2047`).
     Shortcuts,
+    /// The `⋯` more menu: Go fullscreen/Exit fullscreen, divider, Shortcuts.
+    MoreMenu,
 }
 
 /// The single armed timer: none, or one deadline plus the attempt that scheduled it.
@@ -241,7 +246,16 @@ impl OpenViewer {
             })
             .map(|(_, due)| due)
             .reduce(f64::min);
-        match (actionable, self.controls.hide_deadline()) {
+        // The fullscreen hide counts only with no menu open: suppressing it in
+        // the Wake arm above must also keep it out of the arming, or the past
+        // hide due would re-arm a wake that fires at once for nothing on every
+        // pass. Closing the menu re-arms the still-pending hide at once.
+        let hide = if matches!(self.overlay, OverlayState::MoreMenu) {
+            None
+        } else {
+            self.controls.hide_deadline()
+        };
+        match (actionable, hide) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
             (None, None) => None,

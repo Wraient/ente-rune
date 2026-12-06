@@ -1460,6 +1460,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "image-webp",
+ "log",
  "rustix 1.1.6",
  "tempfile",
 ]

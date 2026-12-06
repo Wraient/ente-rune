@@ -36,6 +36,7 @@ fn dense(height: f32, width: f32, scale: f32, items: usize) -> (Model, Range<usi
             id,
             creation_time: id,
             day,
+            kind: crate::FileKind::Image,
         })
         .collect();
     let mut model = Model::new(Source::Engine, calendar, items);

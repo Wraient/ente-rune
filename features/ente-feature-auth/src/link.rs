@@ -1,6 +1,9 @@
 //! Engine adapter: tagged answers, typed failures and the one-shot resend machine.
 
-use crate::{Attempt, AuthError, AuthErrorKind, AuthEvent, AuthRequest, EngineAuthState, LoginView};
+use crate::{
+    Attempt, AuthError, AuthErrorKind, AuthEvent, AuthRequest, EngineAuthState, LoginView, SecondFactorMethods,
+    SecondFactorOptions,
+};
 use ente_sync::auth::AuthState as EngineAuth;
 use ente_sync::{
     AuthFailureKind, AuthOutcome, AuthRefusal, AuthTicket, Command, EngineHandle, Event as EngineEvent, Operation,
@@ -124,13 +127,29 @@ fn challenge(view: &LoginView, attempt: Attempt, state: &EngineAuth) -> Vec<Auth
             purpose,
         },
         EngineAuth::Password => EngineAuthState::Password { email: email.into() },
-        // This build has no 2FA screen: settle the challenge on the waiting form instead
-        // of carrying factor data that the UI cannot use (and never open a browser).
-        EngineAuth::SecondFactor { .. } => {
-            return vec![AuthEvent::EngineError {
-                attempt: Some(attempt),
-                error: AuthError::new(AuthErrorKind::TwoFactorUnsupported),
-            }];
+        // Verified against the vendored login step: `LoginStep::SecondFactor { totp, passkey }`
+        // (`vendor/ente/accounts/src/login.rs:171-186`) carries TOTP availability and a
+        // passkey URL only. A challenge with neither factor cannot be represented by
+        // `SecondFactorMethods`; settle the waiting attempt with the fixed
+        // `TwoFactorUnsupported` outcome (same user copy as passkey-only until 98b)
+        // instead of leaving it Busy.
+        EngineAuth::SecondFactor { totp, passkey_url } => {
+            let factors = match (totp, passkey_url.clone()) {
+                (true, Some(url)) => SecondFactorMethods::Both { passkey_url: url },
+                (true, None) => SecondFactorMethods::TotpOnly,
+                (false, Some(url)) => SecondFactorMethods::PasskeyOnly { url },
+                (false, None) => {
+                    return vec![AuthEvent::EngineError {
+                        attempt: Some(attempt),
+                        error: AuthError::new(AuthErrorKind::TwoFactorUnsupported),
+                    }];
+                }
+            };
+            EngineAuthState::SecondFactor(SecondFactorOptions {
+                email: email.into(),
+                purpose,
+                factors,
+            })
         }
         // The runner publishes only challenge states here; anything else is a protocol
         // violation and fails the waiting attempt rather than leaving it Busy.

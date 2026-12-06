@@ -39,6 +39,7 @@ impl Harness {
                 id,
                 creation_time: id,
                 day,
+                kind: crate::FileKind::Image,
             })
             .collect();
         let model = Model::new(Source::Engine, calendar, items);

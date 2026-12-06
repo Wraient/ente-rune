@@ -41,7 +41,14 @@ pub(crate) fn run_effects(view: &mut LoginView, pending: Vec<AuthEffect>, tx: &m
                 queue(view, attempt, AuthCommand::Password(password));
             }
             AuthEffect::SendCode { attempt } => {
-                let code = view.take_code();
+                // reason: the TOTP screen keeps its typed code for correction (#65), so
+                // the command gets a zeroizing copy; the email-code screen moves its
+                // buffer out before `ClearSecrets`.
+                let code = if view.retains_code_for_correction() {
+                    view.copy_code()
+                } else {
+                    view.take_code()
+                };
                 queue(view, attempt, AuthCommand::Code(code));
             }
             AuthEffect::SendResend { attempt } => queue(view, attempt, AuthCommand::Resend),

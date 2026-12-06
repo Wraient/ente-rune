@@ -18,11 +18,16 @@ snap() {
 }
 for theme in dark light; do
   snap "gallery-$theme" --scene gallery --theme "$theme"
+  snap "gallery-video-badges-$theme" --scene gallery-video-badges --theme "$theme"
   snap "auth-shell-$theme" --scene auth-shell --theme "$theme"
   snap "auth-shell-narrow-$theme" --scene auth-shell --size 800x700 --theme "$theme"
   snap "auth-boot-failed-$theme" --scene auth-boot-failed --theme "$theme"
   snap "auth-unsupported-$theme" --scene auth-unsupported --theme "$theme"
   snap "auth-two-factor-unsupported-$theme" --scene auth-two-factor-unsupported --theme "$theme"
+  snap "auth-2fa-$theme" --scene auth-2fa --theme "$theme"
+  snap "auth-2fa-filled-$theme" --scene auth-2fa-filled --theme "$theme"
+  snap "auth-2fa-error-$theme" --scene auth-2fa-error --theme "$theme"
+  snap "auth-2fa-busy-$theme" --scene auth-2fa-busy --theme "$theme"
   snap "auth-signout-confirm-$theme" --scene auth-signout-confirm --theme "$theme"
   snap "auth-signout-not-admitted-$theme" --scene auth-signout-not-admitted --theme "$theme"
   snap "auth-signing-out-$theme" --scene auth-signing-out --theme "$theme"
@@ -50,6 +55,9 @@ for theme in dark light; do
     snap "viewer-$scene-$theme" --scene "viewer-$scene" --theme "$theme"
   done
   snap "viewer-narrow-$theme" --scene viewer-narrow --size 390x710 --theme "$theme"
+  snap "viewer-shortcuts-$theme" --scene viewer-shortcuts --theme "$theme"
+  snap "viewer-shortcuts-narrow-$theme" --scene viewer-shortcuts --size 390x710 --theme "$theme"
+  snap "viewer-more-menu-$theme" --scene viewer-more-menu --theme "$theme"
 done
 snap gallery-1920x1080 --scene gallery --size 1920x1080
 snap gallery-600x710 --scene gallery --size 600x710

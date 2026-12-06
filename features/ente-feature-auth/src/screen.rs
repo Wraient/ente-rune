@@ -1,10 +1,10 @@
-//! The auth card: brand panel plus the first-factor forms (`docs/design/auth.md` §4).
+//! The auth card: brand panel plus the auth forms (`docs/design/auth.md` §4).
 //!
 //! Layout and copy follow the official auth UI; every builder cites its source at
 //! ente rev `82415ed`. Booting renders the splash alone on the page background — no
 //! card, so a resumed session never flashes the login card on its way to the gallery
-//! (anti-flash, `docs/design/auth.md` §2). Second-factor, passkey and recovery render
-//! placeholders until PR 3b.
+//! (anti-flash, `docs/design/auth.md` §2). The TOTP second factor lives in
+//! [`second_factor`]; passkey and recovery still render placeholders until their slices.
 
 use ente_ui::icons;
 use ente_ui::tokens::auth::{AuthPalette, space as aspace, type_ as atype};
@@ -15,6 +15,10 @@ use crate::machine::{AuthEvent, AuthState, EmailValidity, FormSnapshot, ResendPh
 use crate::password_screen::password_screen;
 use crate::view::{CODE_LEN, CodeValidity, LoginView, ServerError};
 use crate::widgets::{error_message, header, primary_button, spinner, subtitle_with_email, text_link};
+
+mod second_factor;
+
+use second_factor::second_factor_screen;
 
 /// Focus keys, so `Focus(Field)` effects land on the right control.
 pub const EMAIL_KEY: &str = "auth-email";
@@ -57,13 +61,13 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
         AuthState::Email(_) => email_screen(v, ap, lens_mut, v.email_validity(), FormMode::Live),
         AuthState::EmailCode { email, resend, .. } => code_screen(v, ap, lens_mut, email, *resend, FormMode::Live),
         AuthState::Password { email } => password_screen(v, ap, lens_mut, email, FormMode::Live),
+        AuthState::SecondFactor(_) => second_factor_screen(v, ap, lens_mut, FormMode::Live),
         AuthState::Busy { return_to, .. } => busy_screen(v, ap, lens_mut, return_to),
         AuthState::Failed { error, return_to } => failed_screen(v, ap, lens_mut, error, return_to),
         AuthState::BootFailed { error } => boot_failed_screen(ap, lens_mut, error),
-        // reason: second-factor, passkey, recovery, help, sign-out and fatal states
-        // render here only as placeholders until their PRs land.
+        // reason: passkey, recovery, help, sign-out and fatal states render here only
+        // as placeholders until their PRs land.
         AuthState::Booting
-        | AuthState::SecondFactor(_)
         | AuthState::PasskeyWaiting { .. }
         | AuthState::Recovery { .. }
         | AuthState::RecoveryHelp { .. }
@@ -146,11 +150,10 @@ fn busy_screen<S: 'static>(
             code_screen(v, ap, lens_mut, email, resend.to_phase(), FormMode::Busy)
         }
         FormSnapshot::Password { email } => password_screen(v, ap, lens_mut, email, FormMode::Busy),
-        // reason: second-factor, passkey and recovery screens land in PR 3b.
-        // Their `Busy` has no form yet.
-        FormSnapshot::SecondFactor(_) | FormSnapshot::PasskeyWaiting { .. } | FormSnapshot::Recovery { .. } => {
-            placeholder(ap, v.auth())
-        }
+        FormSnapshot::SecondFactor(_) => second_factor_screen(v, ap, lens_mut, FormMode::Busy),
+        // reason: passkey and recovery screens land in later slices; their `Busy` has no
+        // form yet.
+        FormSnapshot::PasskeyWaiting { .. } | FormSnapshot::Recovery { .. } => placeholder(ap, v.auth()),
     }
 }
 
@@ -168,10 +171,9 @@ fn failed_screen<S: 'static>(
         FormSnapshot::Email(_) => email_screen(v, ap, lens_mut, v.email_validity(), mode),
         FormSnapshot::EmailCode { email, resend, .. } => code_screen(v, ap, lens_mut, email, resend.to_phase(), mode),
         FormSnapshot::Password { email } => password_screen(v, ap, lens_mut, email, mode),
+        FormSnapshot::SecondFactor(_) => second_factor_screen(v, ap, lens_mut, mode),
         // reason: as above; a `Failed` over a future screen shows the placeholder.
-        FormSnapshot::SecondFactor(_) | FormSnapshot::PasskeyWaiting { .. } | FormSnapshot::Recovery { .. } => {
-            placeholder(ap, v.auth())
-        }
+        FormSnapshot::PasskeyWaiting { .. } | FormSnapshot::Recovery { .. } => placeholder(ap, v.auth()),
     }
 }
 
@@ -353,7 +355,6 @@ fn splash(ap: &AuthPalette) -> El {
 /// Placeholder for states whose screens land in later PRs.
 fn placeholder(ap: &AuthPalette, auth: &AuthState) -> El {
     let name = match auth {
-        AuthState::SecondFactor(_) => "two-factor",
         AuthState::PasskeyWaiting { .. } => "passkey",
         AuthState::Recovery { .. } | AuthState::RecoveryHelp { .. } => "recovery",
         _ => "auth",
@@ -596,9 +597,14 @@ fn code_screen<S: 'static>(
     // (`SubmitCode` ignored during `Sending`, `docs/design/auth.md` §1.1), so the
     // button disables instead of taking a dead click (ledger).
     let primary_disabled = matches!(resend, ResendPhase::Sending { .. });
-    let mut fields = col()
-        .gap(aspace::FIELDS_GAP)
-        .child(code_boxes(v, ap, lens_mut, error.is_some(), busy));
+    let mut fields = col().gap(aspace::FIELDS_GAP).child(code_boxes(
+        v,
+        ap,
+        lens_mut,
+        Some("Verification code"),
+        error.is_some(),
+        busy,
+    ));
     if let Some(message) = error {
         fields = fields.child(error_message(ap, "auth-error", message));
     }
@@ -664,6 +670,7 @@ fn code_boxes<S: 'static>(
     v: &LoginView,
     ap: &AuthPalette,
     lens_mut: fn(&mut S) -> &mut LoginView,
+    label: Option<&str>,
     error: bool,
     busy: bool,
 ) -> El {
@@ -714,8 +721,14 @@ fn code_boxes<S: 'static>(
         }
         boxes = boxes.child(otp_box);
     }
-    col()
-        .gap(16.0)
-        .child(text("Verification code").font(atype::MINI).color(ap.text_muted))
-        .child(boxes)
+    // `TwoFactorForm.tsx:64-71` uses OTPField without a label; the email-code form
+    // passes `verification_code` (`VerifyEmailForm.tsx:78-86`).
+    if let Some(label) = label {
+        col()
+            .gap(16.0)
+            .child(text(label).font(atype::MINI).color(ap.text_muted))
+            .child(boxes)
+    } else {
+        boxes
+    }
 }

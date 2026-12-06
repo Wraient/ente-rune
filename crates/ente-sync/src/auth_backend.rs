@@ -64,6 +64,9 @@ async fn execute_typed(client: &AccountsClient, session: FlowState, command: Aut
                 .await?,
         ),
         AuthCommand::Code(code) => Some(
+            // One command serves both code screens: `LoginFlow::submit_code` routes an
+            // email OTT or a TOTP code by its flow state (`login.rs:107-122`), and the
+            // TOTP branch calls `client.verify_totp` (`client.rs:419-440`).
             flow.as_mut()
                 .ok_or(AuthFailureKind::Other)?
                 .submit_code(client, &code)
