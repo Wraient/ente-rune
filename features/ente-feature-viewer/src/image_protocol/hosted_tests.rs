@@ -267,6 +267,7 @@ fn simultaneous_cpu_and_texture_destructor_panics_are_isolated() {
     );
 }
 
+#[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "ownership notice queue exceeded its producer bound")]
 fn impossible_notice_overflow_is_a_debug_invariant_failure() {
