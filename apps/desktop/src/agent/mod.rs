@@ -54,11 +54,10 @@ fn run_inner(options: &Options) -> Result<i32, String> {
         // A closed stdout (the client went away) ends the run quietly, never with a
         // broken-pipe panic; the evidence stays in the run dir.
         if write_reply(&reply).is_err() {
-            session.finish();
-            return Ok(0);
+            break;
         }
         if quit {
-            return Ok(0);
+            break;
         }
     }
     session.finish();

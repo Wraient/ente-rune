@@ -1,9 +1,10 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -I
 """Drive `ente-desktop --agent`: send a SCRIPT.jsonl, or read a REPL from stdin.
 
 Script lines are JSON objects (blank lines and `#` comments skipped) that may
 carry `expect`; the first `ok: false` reply stops the run with exit 1. Secrets
 travel as `{"cmd": "type_env", "var": ...}` and never reach the transcript.
+The `-I` flag keeps a planted module in the working tree from shadowing stdlib.
 """
 import json
 import os
@@ -46,7 +47,10 @@ def run_script(proc, path):
         print(json.dumps(reply))
         if not reply.get("ok"):
             detail = {k: reply.get(k) for k in ("expected", "actual", "snap", "error")}
-            return f"{path}:{number}: FAILED {json.dumps(command)} -> {json.dumps(detail)}"
+            # Never print the command itself: a `type` line carries literal secrets.
+            return f"{path}:{number}: FAILED {command.get('cmd')} -> {json.dumps(detail)}"
+        if command.get("cmd") == "quit":
+            return "quit"
     return None
 
 
@@ -82,8 +86,10 @@ def main(argv):
             return 0
         failure = run_script(proc, script)
         if failure is not None:
-            print(f"agent-drive: {failure}", file=sys.stderr)
-            return 1
+            if failure != "quit":
+                print(f"agent-drive: {failure}", file=sys.stderr)
+                return 1
+            return 0
         send(proc, {"cmd": "quit"})
         return 0
     finally:

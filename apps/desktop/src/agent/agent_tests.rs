@@ -210,6 +210,7 @@ fn login_logout_journey_with_redaction() {
     assert_redacted(&reply);
     let reply = run(&mut driver, &serde_json::json!({"cmd": "a11y"}));
     assert_redacted(&reply);
+    run(&mut driver, &serde_json::json!({"cmd": "tap", "key": "auth-password"}));
     let reply = run(
         &mut driver,
         &serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_PASSWORD"}),

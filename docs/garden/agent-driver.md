@@ -11,11 +11,13 @@ and DPI.
 
 ```sh
 # Deterministic mock run (no network, no real profile):
-ENTE_TEST_PASSWORD=hunter2... scripts/agent-drive --mock --mock-items 600 \
+ENTE_TEST_PASSWORD=hunter2... ENTE_TEST_EMAIL=fixture@example.com \
+    ENTE_TEST_CODE=123456 scripts/agent-drive --mock --mock-items 600 \
     --clock virtual tests/agent/login-gallery-logout.jsonl
 
-# Real-account smoke run (real profile; paces wall time):
-scripts/agent-drive --clock real
+# Real-account smoke run (PR2: `--clock real` paces wall time; PR1 always runs
+# the virtual clock):
+scripts/agent-drive
 # then type JSON lines at the REPL; Ctrl-D quits.
 ```
 
@@ -66,7 +68,7 @@ failed `expect` fails the run.
 | `type` | Paste literal text into the focused field (visible in the transcript as `***`). |
 | `type_env` | Paste `$VAR` without echoing it. Names must match `^ENTE_TEST_[A-Z_]+$`. |
 | `resize` | `{"w","h"}`: headless viewport resize on the virtual clock. |
-| `wait` | `{"for": target\|"idle", "timeout_ms"?}`: pumps real time (60 Hz frames, engine wakes, `poll` drains) until the condition holds on a presented frame. `idle` = two quiet frames (the idle-is-zero-frames check for free). A timeout fails with a state/tree diagnostic dump. There is no `sleep` command. |
+| `wait` | `{"for": target\|"idle", "timeout_ms"?}`: pumps frames (60 Hz virtual time, engine wakes, `poll` drains, with scheduler yields) until the condition holds on a presented frame. `idle` = a long run of quiet frames (the idle-is-zero-frames check for free; long enough that async font/sync batches cannot hide in the gap). A timeout fails with a state/tree diagnostic dump. There is no `sleep` command. `timeout_ms` maps to a frame budget (PR1 runs the virtual clock only). |
 | `snap` | `{"path"?}`: current frame PNG at session size × scale. |
 | `state` | Redacted auth/gallery/viewer summary (variant names and counts only). |
 | `quit` | Final dump, engine shutdown, exit 0. EOF behaves the same. |

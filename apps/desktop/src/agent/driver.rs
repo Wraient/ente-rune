@@ -20,8 +20,11 @@ use crate::{State, boot, configure_app, spec, startup};
 const VIRTUAL_DT: f64 = 1.0 / 60.0;
 /// Default `wait` budget when the command names none.
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
-/// Frames that must pass without the runtime asking for more before `wait idle` returns.
-const IDLE_QUIET_FRAMES: u64 = 2;
+/// Frames that must pass without the runtime asking for more before `wait idle`
+/// returns. Deliberately long: async arrivals (font loads, engine answers) can split
+/// into batches with a few quiet frames between them, and a short window mistakes the
+/// gap for settled. Sixty frames is still milliseconds of virtual time.
+const IDLE_QUIET_FRAMES: u64 = 60;
 
 /// A live agent session.
 pub struct Driver {
@@ -458,8 +461,11 @@ impl Driver {
     }
 
     /// Pump back-to-back until the condition holds on a presented frame: a target
-    /// appears, or the app stops requesting frames (`idle` = two quiet frames, the
-    /// idle-is-zero-frames check). A timeout fails with a diagnostic dump. No `sleep`.
+    /// appears, or the app stops requesting frames (`idle` = a long run of quiet
+    /// frames, the idle-is-zero-frames check). The engine runs on its own threads
+    /// concurrently; the `timeout_ms` budget is frame-counted at 60 Hz virtual time,
+    /// and the loop yields to the scheduler regularly so engine threads progress even
+    /// on a loaded machine. A timeout fails with a diagnostic dump. No `sleep`.
     fn cmd_wait(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
         let timeout_ms = spec
             .get("timeout_ms")
@@ -471,10 +477,15 @@ impl Driver {
             return Err("wait needs \"for\" (a target or \"idle\")".into());
         }
         let budget = ((timeout_ms as f64 / 1000.0) * 60.0).ceil() as u64;
-        for _ in 0..budget.max(1) {
+        for pumped in 0..budget.max(1) {
             self.pump();
             if self.wait_satisfied(idle, target.as_ref()) {
                 return Ok(serde_json::Value::Object(Default::default()));
+            }
+            // Let engine and decode threads run: a tight virtual loop must not starve
+            // the very work the condition waits for.
+            if pumped % 16 == 15 {
+                std::thread::yield_now();
             }
         }
         Err(format!(
@@ -657,19 +668,40 @@ impl Driver {
     }
 }
 
-/// Create the evidence directory (`--run-dir`, else a fresh temp dir).
+/// Create the evidence directory: the operator's `--run-dir` as given, else a fresh
+/// private temp dir. The default path is created exclusively (`create_dir`, never
+/// `create_dir_all`): on a shared temp filesystem another local user must not be able
+/// to precreate the directory or plant a `transcript.jsonl` symlink inside it.
 pub fn make_run_dir(requested: Option<PathBuf>) -> Result<PathBuf, String> {
-    let dir = requested
-        .unwrap_or_else(|| std::env::temp_dir().join(format!("ente-agent-{}-{}", std::process::id(), unique_suffix())));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("run dir {}: {e}", dir.display()))?;
-    Ok(dir)
+    if let Some(dir) = requested {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("run dir {}: {e}", dir.display()))?;
+        return Ok(dir);
+    }
+    // Bounded attempts; the pid plus a counter makes collision essentially impossible,
+    // and exclusivity turns the residue into an error instead of a reuse.
+    for n in 0..1000u32 {
+        let dir = std::env::temp_dir().join(format!("ente-agent-{}-{n}", std::process::id()));
+        match private_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("run dir {}: {e}", dir.display())),
+        }
+    }
+    Err("could not create a fresh run dir".into())
 }
 
-/// A process-unique suffix, so run dirs never collide.
-fn unique_suffix() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    NEXT.fetch_add(1, Ordering::Relaxed).to_string()
+/// Create a directory readable only by its owner. Exclusivity (`create`, not
+/// `create_all`) is the point: a preexisting path is someone else's.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new().mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(dir)
+    }
 }
 
 /// Open the transcript sink.
@@ -752,14 +784,16 @@ fn parse_key(name: &str) -> Result<Key, String> {
         "Space" => Key::Text(" ".into()),
         _ if name.len() == 1 => Key::Text(name.to_string()),
         _ if name.starts_with('F') => {
-            let n: u8 = name[1..].parse().map_err(|_| format!("unknown key \"{name}\""))?;
+            // The name is never echoed: a mistyped `key` name can carry secret text,
+            // which would otherwise land in the reply and the transcript.
+            let n: u8 = name[1..].parse().map_err(|_| "unknown function key".to_string())?;
             if (1..=24).contains(&n) {
                 Key::Function(n)
             } else {
-                return Err(format!("unknown key \"{name}\""));
+                return Err("unknown function key".into());
             }
         }
-        _ => return Err(format!("unknown key \"{name}\"")),
+        _ => return Err("unknown key".into()),
     };
     Ok(key)
 }

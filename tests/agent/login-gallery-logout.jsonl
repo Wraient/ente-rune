@@ -26,4 +26,4 @@
 {"cmd": "tap", "key": "auth-signout-confirm"}
 {"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 60000}
 {"cmd": "wait", "for": "idle", "timeout_ms": 60000}
-{"cmd": "state", "expect": {"auth": "Email", "root": "Auth"}}
+{"cmd": "state", "expect": {"state": {"auth": "Email", "root": "Auth"}}}

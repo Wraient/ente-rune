@@ -21,5 +21,5 @@
 {"cmd": "wait", "for": {"key": "scrubber-thumb"}, "timeout_ms": 60000, "expect": {"state": {"auth": "SignedIn", "gallery": {"screen": "Grid"}}}}
 {"cmd": "drag", "from": {"key": "scrubber-thumb"}, "dy": -200, "steps": 12}
 {"cmd": "wait", "for": "idle", "timeout_ms": 60000}
-{"cmd": "state", "expect": {"auth": "SignedIn", "gallery": {"screen": "Grid"}}}
+{"cmd": "state", "expect": {"state": {"auth": "SignedIn", "gallery": {"screen": "Grid"}}}}
 {"cmd": "snap"}
