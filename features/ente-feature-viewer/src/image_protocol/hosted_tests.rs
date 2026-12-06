@@ -320,3 +320,46 @@ fn one_poll_drains_the_full_bounded_notice_inbox() {
         Err(std::sync::mpsc::TryRecvError::Empty)
     ));
 }
+
+#[test]
+fn incompatible_region_upload_keeps_the_whole_fit_preview_until_a_valid_replacement() {
+    for quality in [Quality::Complete, Quality::Provisional] {
+        let mut r = runner();
+        let request = Request::Fit(extent());
+        let (ticket, p) = permit(r.demand(0, request).unwrap());
+        r.decoded(ticket);
+        let old = p.own(()).uploaded((), request, Quality::Provisional);
+        r.poll();
+        let (ticket, p) = permit(r.retry(0).unwrap());
+        r.decoded(ticket);
+        let incoming = p.own(()).uploaded(
+            (),
+            Request::Region {
+                extent: extent(),
+                level: 0,
+                rect: [0, 0, 32, 16],
+            },
+            quality,
+        );
+        let effects = r.poll();
+        let kept = matches!(r.image(0), Some(ImageState::Recoverable {
+            work: Work { retained: RetainedView::Mounted(view), .. }, cause: RecoveryCause::Renderer,
+        }) if view.0 == old.id().0);
+        let retire_incoming = effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::RetireTexture(id) if *id == incoming.id()));
+        let retire_old = effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::RetireTexture(id) if *id == old.id()));
+        let charged = r.broker().used().gpu;
+        incoming.retire().complete();
+        r.poll();
+        let after = r.broker().used().gpu;
+        r.close();
+        old.retire().complete();
+        r.poll();
+        assert!(kept && retire_incoming && !retire_old, "quality={quality:?}");
+        assert_eq!(charged, 4096, "both GPU owners are charged before incoming retirement");
+        assert_eq!(after, 2048, "the usable Fit stays mounted and charged");
+    }
+}
