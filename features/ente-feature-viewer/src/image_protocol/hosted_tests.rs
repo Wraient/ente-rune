@@ -1,0 +1,250 @@
+//! Hosted round-one regressions: real ownership notices, simulated GPU resources.
+use super::*;
+
+fn abandoned(effects: Vec<HostEffect>) -> LeaseId {
+    effects
+        .into_iter()
+        .find_map(|e| match e {
+            HostEffect::AbandonedTexture(id) => Some(id),
+            _ => None,
+        })
+        .expect("abandonment acknowledgement")
+}
+
+#[test]
+fn source_limited_visible_resize_reopens_prefetch_at_same_and_intermediate_sizes() {
+    for next in [Extent { width: 64, height: 32 }, Extent { width: 48, height: 24 }] {
+        let mut r = runner();
+        let large = Extent { width: 64, height: 32 };
+        let (ticket, p) = permit(r.resize(0, large, Preview::Empty, Request::Fit(large)).unwrap());
+        r.decoded(ticket);
+        let gpu = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
+        r.poll();
+        assert!(matches!(r.image(0), Some(ImageState::Visible { .. })));
+        let resize = r
+            .resize(0, next, Preview::Retained(gpu.id()), Request::Fit(next))
+            .unwrap();
+        assert!(!resize.iter().any(|e| matches!(e, HostEffect::Decode { image: 0, .. })));
+        let effects = r.demand(1, Request::Fit(Extent { width: 16, height: 8 })).unwrap();
+        let opened = effects.iter().any(|e| matches!(e, HostEffect::Decode { image: 1, .. }));
+        r.close();
+        drop(effects);
+        gpu.retire().complete();
+        r.poll();
+        assert!(opened, "next={next:?}");
+    }
+}
+
+#[test]
+fn empty_preview_resize_decodes_the_new_intent_not_the_retired_request() {
+    let mut r = runner();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let gpu = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
+    r.poll();
+    let small = Extent { width: 16, height: 8 };
+    let effects = r.resize(0, small, Preview::Empty, Request::Fit(small)).unwrap();
+    let correct = effects.iter().any(|e| {
+        matches!(e, HostEffect::Decode { request, plan, .. }
+        if *request == Request::Fit(small) && plan.extent == small)
+    });
+    r.close();
+    drop(effects);
+    gpu.retire().complete();
+    r.poll();
+    assert!(correct, "resize must not decode the obsolete full-size intent");
+}
+
+#[test]
+fn estimator_panic_answers_failure_and_retry_can_start_a_new_attempt() {
+    let calls = AtomicUsize::new(0);
+    let sources = std::array::from_fn(|i| SourceLease {
+        generation: i as u64 + 1,
+        next_attempt: 1,
+        format: MediaFormat::Other,
+    });
+    let mut r = MediaRunner::new(
+        sources,
+        0,
+        extent(),
+        32768,
+        |image, plan| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("fixture estimator panic");
+            }
+            estimate(image, plan)
+        },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.demand(0, Request::Fit(extent()))));
+    let recovered = matches!(
+        r.image(0),
+        Some(ImageState::Recoverable {
+            cause: RecoveryCause::Infrastructure,
+            ..
+        })
+    );
+    assert!(result.is_ok() && recovered, "estimator panic must settle the ticket");
+    let effects = r.retry(0).unwrap();
+    assert!(effects.iter().any(|e| matches!(e, HostEffect::Decode { .. })));
+    r.close();
+    drop(effects);
+    r.poll();
+}
+
+#[test]
+fn teardown_ack_cannot_refund_a_retiring_owner_without_abandonment() {
+    let mut r = runner();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let gpu = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
+    r.poll();
+    r.retire(0).unwrap();
+    let before = r.broker().used();
+    r.release_gpu(gpu.id());
+    let after = r.broker().used();
+    gpu.retire().complete();
+    r.poll();
+    assert_eq!(after, before, "a normal completion callback still owns these bytes");
+}
+
+#[test]
+fn abandonment_ack_is_bound_to_its_issuing_runner() {
+    let mut a = runner();
+    let mut b = runner();
+    let (ta, pa) = permit(a.demand(0, Request::Fit(extent())).unwrap());
+    let (tb, pb) = permit(b.demand(0, Request::Fit(extent())).unwrap());
+    a.decoded(ta);
+    b.decoded(tb);
+    let ga = pa.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
+    let gb = pb.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
+    assert_eq!(ga.id(), gb.id(), "exercise the numeric ID collision");
+    a.poll();
+    b.poll();
+    a.retire(0).unwrap();
+    b.retire(0).unwrap();
+    drop(ga);
+    drop(gb);
+    let aa = abandoned(a.poll());
+    let ab = abandoned(b.poll());
+    let before = b.broker().used();
+    b.release_gpu(aa);
+    let after = b.broker().used();
+    a.release_gpu(aa);
+    b.release_gpu(ab);
+    assert_eq!(
+        after, before,
+        "foreign acknowledgement must leave the abandoned slot charged"
+    );
+    assert_eq!(b.broker().used(), Bytes::default());
+}
+
+#[test]
+fn completed_upload_preserves_the_previous_preview_in_both_notice_orders() {
+    for reverse in [false, true] {
+        for abandon in [false, true] {
+            let mut r = runner();
+            let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+            r.decoded(ticket);
+            let old = p.own(()).uploaded((), Request::Fit(extent()), Quality::Provisional);
+            r.poll();
+            let (ticket, p) = permit(r.retry(0).unwrap());
+            r.decoded(ticket);
+            let incoming = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
+            let dead = incoming.id();
+            if abandon {
+                drop(incoming);
+            } else {
+                incoming.retire().complete();
+            }
+            let mut notices: Vec<_> = r.notices.try_iter().collect();
+            if reverse {
+                notices.reverse();
+            }
+            for notice in notices {
+                assert!(r.port.sender.try_send(notice).is_ok());
+            }
+            let effects = r.poll();
+            let retained = matches!(r.image(0), Some(ImageState::Recoverable {
+                work: Work { retained: RetainedView::Mounted(view), .. }, ..
+            }) if view.0 == old.id().0);
+            let retired_old = effects
+                .iter()
+                .any(|e| matches!(e, HostEffect::RetireTexture(id) if *id == old.id()));
+            let ack = effects.into_iter().find_map(|e| match e {
+                HostEffect::AbandonedTexture(ack) => Some(ack),
+                _ => None,
+            });
+            if let Some(ack) = ack {
+                r.release_gpu(ack);
+            }
+            r.close();
+            old.retire().complete();
+            r.poll();
+            assert!(
+                retained && !retired_old,
+                "reverse={reverse}, abandoned={abandon}, dead={dead:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn simultaneous_cpu_and_texture_destructor_panics_are_isolated() {
+    const CHILD: &str = "ENTE_UPLOAD_DOUBLE_PANIC_FIXTURE";
+    if std::env::var_os(CHILD).is_some() {
+        let mut r = runner();
+        let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+        r.decoded(ticket);
+        struct Bomb;
+        impl Drop for Bomb { fn drop(&mut self) { panic!("fixture destructor panic"); } }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _gpu = p.own(Bomb).uploaded(Bomb, Request::Fit(extent()), Quality::Complete);
+        }));
+        assert!(result.is_err());
+        let effects = r.poll();
+        let ack = abandoned(effects);
+        assert!(matches!(r.image(0), Some(ImageState::Recoverable { cause: RecoveryCause::Infrastructure, .. })));
+        assert_eq!(r.broker().used(), Bytes { cpu: 0, gpu: 2048 });
+        r.release_gpu(ack);
+        assert_eq!(r.broker().used(), Bytes::default());
+        return;
+    }
+    let executable = std::env::current_exe().unwrap();
+    let mut command = if cfg!(unix) {
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "ulimit -c 0; exec \"$@\"", "upload-panic-fixture"]).arg(&executable);
+        command
+    } else { std::process::Command::new(executable) };
+    let output = command.args(["--exact", "image_protocol::runner::tests::hosted::simultaneous_cpu_and_texture_destructor_panics_are_isolated", "--nocapture"])
+        .env(CHILD, "1")
+        .output().unwrap();
+    assert!(String::from_utf8_lossy(&output.stdout).contains("running 1 test"), "child fixture did not run");
+    assert!(output.status.success(), "child failed: {}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+#[should_panic(expected = "ownership notice queue exceeded its producer bound")]
+fn impossible_notice_overflow_is_a_debug_invariant_failure() {
+    let (port, _inbox) = Port::channel(Arc::new(|| {}));
+    for n in 0..2 * MAX_LEASES { assert!(port.sender.try_send(Notice::Released(LeaseId(n as u64))).is_ok()); }
+    WorkPermit::new(Ticket { generation: 1, attempt: 1 }, LeaseId(99), port, Bytes::default())
+        .failed(ImageFailure::Recoverable(RecoveryCause::Infrastructure));
+}
+
+#[test]
+fn disconnected_notice_inbox_is_allowed_and_never_wakes() {
+    let (port, inbox) = Port::channel(Arc::new(|| panic!("must not wake a dropped runner")));
+    drop(inbox);
+    WorkPermit::new(Ticket { generation: 1, attempt: 1 }, LeaseId(99), port, Bytes::default())
+        .failed(ImageFailure::Recoverable(RecoveryCause::Infrastructure));
+}
+
+#[test]
+fn one_poll_drains_the_full_bounded_notice_inbox() {
+    let mut r = runner();
+    for n in 0..2 * MAX_LEASES { assert!(r.port.sender.try_send(Notice::Released(LeaseId(100 + n as u64))).is_ok()); }
+    r.poll();
+    assert!(matches!(r.notices.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+}

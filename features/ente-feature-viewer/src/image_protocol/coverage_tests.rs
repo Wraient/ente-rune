@@ -301,6 +301,8 @@ fn complete_region_upload_must_match_the_requested_region_and_level() {
             level: 2,
             rect: [100, 200, 1024, 512],
         },
+        Request::Region { extent: Extent { width: 512, height: 512 }, level: 1, rect: [100, 200, 1024, 512] },
+        Request::Region { extent: Extent { width: 1024, height: 256 }, level: 1, rect: [100, 200, 1024, 512] },
         Request::Fit(extent()),
         request,
     ] {

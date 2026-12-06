@@ -1,5 +1,6 @@
 //! Real zune JPEG decoding, simulated renderer completion (no GPU/service claims).
-use super::{broker::*, leases::*, runner::*, *};
+use super::*;
+use crate::image_protocol::leases::{GpuResource, wake_after_schedule};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -762,3 +763,6 @@ fn source_limited_visible_preview_can_be_reused_after_a_sufficient_shrink() {
 
 #[path = "feedback_tests.rs"]
 mod feedback;
+
+#[path = "hosted_tests.rs"]
+mod hosted;

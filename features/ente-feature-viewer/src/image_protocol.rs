@@ -353,7 +353,3 @@ mod tests;
 #[cfg(test)]
 #[path = "image_protocol/broker_tests.rs"]
 mod broker_tests;
-
-#[cfg(test)]
-#[path = "image_protocol/runner_tests.rs"]
-mod runner_tests;

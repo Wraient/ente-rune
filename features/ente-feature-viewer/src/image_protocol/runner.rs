@@ -492,3 +492,7 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
         output
     }
 }
+
+#[cfg(test)]
+#[path = "runner_tests.rs"]
+mod tests;
