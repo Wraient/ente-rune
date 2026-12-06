@@ -567,3 +567,111 @@ fn commit_reconciliation_failure_retains_artifacts_and_allows_another_cancel_att
         assert_eq!(s, UploadState::Cancelled);
     }
 }
+
+#[test]
+fn round_two_abort_handoff_ignores_original_failure_and_reports_late_commit() {
+    for stage in [Stage::Finalize, Stage::LinkExisting { file_id: 44 }] {
+        let mut s = active(stage);
+        step(&mut s, UploadEvent::Cancel);
+        assert!(
+            step(
+                &mut s,
+                UploadEvent::Failed {
+                    attempt: Attempt(7),
+                    stage,
+                    reason: Failure::Io
+                }
+            )
+            .is_empty()
+        );
+        let (event, outcome) = if stage == Stage::Finalize {
+            (
+                UploadEvent::Created {
+                    attempt: Attempt(7),
+                    file_id: 33,
+                },
+                Outcome::Uploaded(33),
+            )
+        } else {
+            (
+                UploadEvent::Succeeded {
+                    attempt: Attempt(7),
+                    stage,
+                },
+                Outcome::AddedToCollection(44),
+            )
+        };
+        assert_eq!(
+            step(&mut s, event),
+            vec![
+                UploadEffect::Discard { attempt: Attempt(7) },
+                UploadEffect::Finished(outcome)
+            ]
+        );
+        assert_eq!(s, UploadState::Complete(outcome));
+    }
+}
+
+#[test]
+fn round_two_abort_handoff_does_not_start_a_second_settlement_on_cancel() {
+    let mut s = active(Stage::Finalize);
+    step(&mut s, UploadEvent::Cancel);
+    step(
+        &mut s,
+        UploadEvent::Failed {
+            attempt: Attempt(7),
+            stage: Stage::Finalize,
+            reason: Failure::Io,
+        },
+    );
+    assert!(
+        step(&mut s, UploadEvent::Cancel).is_empty(),
+        "Abort already owns settlement"
+    );
+}
+
+#[test]
+fn round_two_source_change_retry_reconciles_before_reading_again() {
+    for stage in [Stage::Finalize, Stage::LinkExisting { file_id: 44 }] {
+        for reason in [Failure::SourceChanged, Failure::SourceMissing] {
+            let mut s = UploadState::Failed {
+                attempt: Attempt(7),
+                stage,
+                reason,
+            };
+            let effects = step(&mut s, UploadEvent::Retry);
+            assert!(
+                matches!(effects.as_slice(), [UploadEffect::Reconcile { .. }]),
+                "{effects:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn round_two_read_failure_then_cancel_does_not_clear_commit_obligation() {
+    for stage in [Stage::Finalize, Stage::LinkExisting { file_id: 44 }] {
+        let mut s = UploadState::Failed {
+            attempt: Attempt(7),
+            stage,
+            reason: Failure::SourceChanged,
+        };
+        step(&mut s, UploadEvent::Retry);
+        step(
+            &mut s,
+            UploadEvent::Failed {
+                attempt: Attempt(8),
+                stage: Stage::Read,
+                reason: Failure::Io,
+            },
+        );
+        let effects = step(&mut s, UploadEvent::Cancel);
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, UploadEffect::Discard { .. })),
+            "commit evidence must survive"
+        );
+        assert_ne!(s, UploadState::Cancelled);
+    }
+}
