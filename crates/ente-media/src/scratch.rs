@@ -11,6 +11,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 const MAX_NAME_LEN: usize = 128;
+const MAX_SWEEP_ENTRIES: usize = 1024;
+const MAX_SWEEP_PATH_BYTES: usize = 1024 * 1024;
 
 pub struct ScratchRoot {
     path: PathBuf,
@@ -24,24 +26,21 @@ impl ScratchRoot {
     /// Create/open the fixed leaf, verify 0700 ownership, and sweep leftovers. The startup
     /// caller runs this once under the cache lock; the base must not be writable by others.
     pub fn prepare(base: &Path) -> Result<Self, ScratchError> {
-        Self::with_sweep(base, true)
+        Self::open(base)
     }
 
-    /// Open the fixed leaf without sweeping. Safe for a second converter while a live
-    /// session exists; the startup sweep is [`Self::prepare`].
+    /// Open the fixed leaf and sweep **stale unlocked** sessions. A live session or a
+    /// retained [`ScratchSession`] holds its `owner.lock`, so a second open/start cannot
+    /// delete it. [`Self::prepare`] is the startup alias.
     pub fn open(base: &Path) -> Result<Self, ScratchError> {
-        Self::with_sweep(base, false)
-    }
-
-    fn with_sweep(base: &Path, sweep: bool) -> Result<Self, ScratchError> {
         let root = normalize_root(base)?.join(scratch_directory_name());
         #[cfg(unix)]
         {
-            prepare_unix(&root, sweep)
+            prepare_unix(&root)
         }
         #[cfg(not(unix))]
         {
-            prepare_windows(&root, sweep)
+            prepare_windows(&root)
         }
     }
     pub fn path(&self) -> &Path {
@@ -62,6 +61,7 @@ impl ScratchRoot {
 }
 pub struct ScratchSession {
     path: Option<PathBuf>,
+    lock: Option<File>,
     #[cfg(unix)]
     dir: std::os::fd::OwnedFd,
 }
@@ -104,6 +104,7 @@ impl ScratchSession {
     }
     /// Remove the session and disarm the destructor so a later same-label session survives.
     pub fn close(mut self) -> Result<(), ScratchError> {
+        self.lock = None;
         match self.path.take() {
             Some(path) => remove_session(&path),
             None => Ok(()),
@@ -113,7 +114,8 @@ impl ScratchSession {
 
 impl Drop for ScratchSession {
     fn drop(&mut self) {
-        // Best effort for a session that was not explicitly closed.
+        // Release the lock before removing so Windows can delete the directory.
+        self.lock = None;
         if let Some(path) = self.path.take() {
             let _ = remove_session(&path);
         }
@@ -263,12 +265,12 @@ fn remove_session(path: &Path) -> Result<(), ScratchError> {
 }
 
 #[cfg(unix)]
-fn prepare_unix(path: &Path, sweep: bool) -> Result<ScratchRoot, ScratchError> {
-    prepare_unix_for_owner(path, rustix::process::geteuid().as_raw(), sweep)
+fn prepare_unix(path: &Path) -> Result<ScratchRoot, ScratchError> {
+    prepare_unix_for_owner(path, rustix::process::geteuid().as_raw())
 }
 
 #[cfg(unix)]
-fn prepare_unix_for_owner(root: &Path, owner: u32, sweep: bool) -> Result<ScratchRoot, ScratchError> {
+fn prepare_unix_for_owner(root: &Path, owner: u32) -> Result<ScratchRoot, ScratchError> {
     match create_root(root) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -286,9 +288,7 @@ fn prepare_unix_for_owner(root: &Path, owner: u32, sweep: bool) -> Result<Scratc
     }
     let dir = open_directory(root)?;
     validate_directory(&dir, root, owner)?;
-    if sweep {
-        sweep_entries(root)?;
-    }
+    sweep_entries(root)?;
     Ok(ScratchRoot {
         path: root.to_path_buf(),
         dir,
@@ -318,7 +318,13 @@ fn session_unix(root: &ScratchRoot, label: &str) -> Result<ScratchSession, Scrat
     )
     .map_err(|error| open_directory_error(&path, error))?;
     validate_directory(&dir, &path, root.owner)?;
-    Ok(ScratchSession { path: Some(path), dir })
+    let mut session = ScratchSession {
+        path: Some(path),
+        lock: None,
+        dir,
+    };
+    session.lock = Some(lock_session(&session)?);
+    Ok(session)
 }
 
 #[cfg(unix)]
@@ -371,16 +377,14 @@ fn validate_directory(dir: &std::os::fd::OwnedFd, path: &Path, owner: u32) -> Re
 }
 
 #[cfg(not(unix))]
-fn prepare_windows(root: &Path, sweep: bool) -> Result<ScratchRoot, ScratchError> {
+fn prepare_windows(root: &Path) -> Result<ScratchRoot, ScratchError> {
     match fs::create_dir(root) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(io_error("create scratch root", root, error)),
     }
     inspect_directory(root)?;
-    if sweep {
-        sweep_entries(root)?;
-    }
+    sweep_entries(root)?;
     Ok(ScratchRoot {
         path: root.to_path_buf(),
     })
@@ -391,7 +395,12 @@ fn session_windows(root: &ScratchRoot, label: &str) -> Result<ScratchSession, Sc
     let path = root.path.join(label);
     fs::create_dir(&path).map_err(|error| io_error("create scratch session", &path, error))?;
     inspect_directory(&path)?;
-    Ok(ScratchSession { path: Some(path) })
+    let mut session = ScratchSession {
+        path: Some(path),
+        lock: None,
+    };
+    session.lock = Some(lock_session(&session)?);
+    Ok(session)
 }
 
 #[cfg(not(unix))]
@@ -410,27 +419,102 @@ fn inspect_directory(path: &Path) -> Result<(), ScratchError> {
     Ok(())
 }
 
+fn lock_session(session: &ScratchSession) -> Result<File, ScratchError> {
+    let path = session.path().join("owner.lock");
+    let file = session.create_file("owner.lock")?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(io_error(
+            "lock scratch session",
+            &path,
+            io::Error::from(io::ErrorKind::AlreadyExists),
+        )),
+        Err(std::fs::TryLockError::Error(error)) => Err(io_error("lock scratch session", &path, error)),
+    }
+}
+
+fn session_is_live(path: &Path) -> Result<bool, ScratchError> {
+    let lock_path = path.join("owner.lock");
+    let file = match fs::OpenOptions::new().read(true).write(true).open(&lock_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(io_error("inspect scratch session lock", &lock_path, error)),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(error)) => Err(io_error("lock scratch session", &lock_path, error)),
+    }
+}
+
 fn sweep_entries(path: &Path) -> Result<(), ScratchError> {
     let entries = fs::read_dir(path).map_err(|error| io_error("read scratch root", path, error))?;
+    let mut first_error = None;
+    let mut paths = Vec::new();
+    let mut path_bytes = 0usize;
     for entry in entries {
-        let entry = entry.map_err(|error| io_error("read scratch entry", path, error))?;
-        let entry_path = entry.path();
-        let metadata =
-            fs::symlink_metadata(&entry_path).map_err(|error| io_error("inspect scratch entry", &entry_path, error))?;
-        let removal = if metadata.file_type().is_symlink() || windows_attributes(&metadata) & 0x400 != 0 {
-            if windows_attributes(&metadata) & 0x10 != 0 {
+        match entry {
+            Ok(entry) => {
+                let entry_path = entry.path();
+                path_bytes = path_bytes.saturating_add(entry_path.as_os_str().len());
+                if paths.len() >= MAX_SWEEP_ENTRIES || path_bytes > MAX_SWEEP_PATH_BYTES {
+                    first_error.get_or_insert_with(|| {
+                        io_error(
+                            "read scratch root",
+                            path,
+                            io::Error::other("scratch root exceeds the sweep bound"),
+                        )
+                    });
+                    break;
+                }
+                paths.push(entry_path);
+            }
+            Err(error) => {
+                first_error.get_or_insert_with(|| io_error("read scratch entry", path, error));
+            }
+        }
+    }
+    paths.sort();
+    for entry_path in paths {
+        let metadata = match fs::symlink_metadata(&entry_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                first_error.get_or_insert_with(|| io_error("inspect scratch entry", &entry_path, error));
+                continue;
+            }
+        };
+        if metadata.is_dir() && !metadata.file_type().is_symlink() && windows_attributes(&metadata) & 0x400 == 0 {
+            match session_is_live(&entry_path) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            }
+            if let Err(error) = fs::remove_dir_all(&entry_path)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                first_error.get_or_insert_with(|| io_error("remove stale scratch entry", &entry_path, error));
+            }
+        } else {
+            let removal = if windows_attributes(&metadata) & 0x10 != 0 {
                 fs::remove_dir(&entry_path)
             } else {
                 fs::remove_file(&entry_path)
+            };
+            if let Err(error) = removal
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                first_error.get_or_insert_with(|| io_error("remove stale scratch entry", &entry_path, error));
             }
-        } else if metadata.is_dir() {
-            fs::remove_dir_all(&entry_path)
-        } else {
-            fs::remove_file(&entry_path)
-        };
-        removal.map_err(|error| io_error("remove stale scratch entry", &entry_path, error))?;
+        }
     }
-    Ok(())
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 fn windows_attributes(metadata: &fs::Metadata) -> u32 {

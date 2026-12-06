@@ -407,8 +407,9 @@ writes the input as a 0600 file, pre-creates the JPEG output 0600, and runs the 
 `Converter::conversion_command` argv (`desktop/src/main/services/image.ts:33-61`). A fresh
 `ente-<uid>-converter` session per attempt keeps both files private and deletes them on drop;
 `ente-sync`'s `Engine::start` calls `ScratchRoot::prepare` under the cache lock so the startup
-sweep runs before the viewer exists. `ImageConverter::locate(cache_dir)` uses `ScratchRoot::open`,
-which never sweeps a live session; `convert`/`convert_with(&ConvertCancel, extension, &bytes)`
+sweep runs before the viewer exists. Each live session/result holds an `owner.lock`, and
+`ScratchRoot::open`/`prepare` sweep only stale unlocked sessions, so a concurrent engine start or a
+second `locate` cannot delete an active attempt or a retained `ConvertedJpeg`. `ImageConverter::locate(cache_dir)` uses `ScratchRoot::open`; `convert`/`convert_with(&ConvertCancel, extension, &bytes)`
 return a `ConvertedJpeg` that owns the session and exposes `len()`, `open()` and `read_all()`. The
 viewer decode runner should call it from its existing worker before native decode; no viewer
 wiring is part of this slice. The caller charges `len()` against its memory budget before reading
@@ -424,7 +425,8 @@ trusted, restrictive directory. The process lifecycle remains an explicit
 `ProcessState`/`ProcessEvent`/`ProcessEffect` machine with attempt-tagged events: spawn → wait →
 exit, or deadline/cancel → kill → reap. On Unix the helper runs in its own process group, so a
 timeout or cancellation kills the whole converter tree; the wait is a 10 ms slice loop only while
-a conversion runs.
+a conversion runs. A cleanup failure is best-effort: the next `open`/start retries stale sessions,
+and the engine logs a failed sweep without blocking login/sync.
 
 Linux tests generate a 32×32 TIFF and HEIC fixture (HEIC via `heif-enc`; no committed binaries),
 assert both are ≤50 KiB with a synthetic-image licence note, convert both through the real fetched

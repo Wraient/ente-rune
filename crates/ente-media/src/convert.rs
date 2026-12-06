@@ -265,8 +265,8 @@ pub struct ImageConverter {
 }
 
 impl ImageConverter {
-    /// Open the scratch leaf (no sweep) and resolve the helper. The startup sweep belongs to
-    /// `ente-sync`'s `Engine::start`; a second `locate` must not delete a live attempt.
+    /// Open the scratch leaf, sweep stale unlocked sessions, and resolve the helper. Live
+    /// sessions/results hold an `owner.lock`, so a second `locate` cannot delete them.
     pub fn locate(base: &Path) -> Result<Self, ConvertError> {
         let converter = match locate_current() {
             ConverterAvailability::Available(converter) => converter,
@@ -328,6 +328,12 @@ impl ImageConverter {
         let format = ConversionFormat::from_extension(extension).ok_or_else(|| ConvertError::UnsupportedFormat {
             extension: extension.to_owned(),
         })?;
+        let started = Instant::now();
+        if let Some(timeout) = self.timeout
+            && started.elapsed() >= timeout
+        {
+            return Err(ConvertError::Timeout { limit: timeout });
+        }
         let attempt = NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed);
         let label = format!("convert-{}-{attempt}", std::process::id());
         let session = self.scratch.session(&label)?;
@@ -343,6 +349,11 @@ impl ImageConverter {
         if cancel.is_cancelled() {
             return Err(ConvertError::Cancelled);
         }
+        if let Some(timeout) = self.timeout
+            && started.elapsed() >= timeout
+        {
+            return Err(ConvertError::Timeout { limit: timeout });
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -353,7 +364,7 @@ impl ImageConverter {
             path: self.converter.program().to_path_buf(),
             source: error,
         })?;
-        let outcome = self.wait_for_child(&mut child, cancel, attempt)?;
+        let outcome = self.wait_for_child(&mut child, cancel, attempt, started)?;
         if !outcome.success {
             return Err(ConvertError::NonZeroExit { code: outcome.code });
         }
@@ -365,10 +376,10 @@ impl ImageConverter {
         child: &mut Child,
         cancel: &ConvertCancel,
         attempt: u64,
+        started: Instant,
     ) -> Result<ExitOutcome, ConvertError> {
         let mut state = ProcessState::NotStarted;
         let _ = step(&mut state, ProcessEvent::Spawn { attempt });
-        let started = Instant::now();
         loop {
             if cancel.is_cancelled() {
                 let effects = step(&mut state, ProcessEvent::Cancel { attempt });

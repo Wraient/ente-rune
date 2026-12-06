@@ -98,6 +98,46 @@ fn open_does_not_sweep_a_live_session() {
     assert!(!session_path.exists());
 }
 
+#[test]
+fn sweep_bounds_the_entries_it_retains() {
+    let directory = tempdir().expect("tempdir");
+    let root = ScratchRoot::open(directory.path()).expect("open");
+    for index in 0..=MAX_SWEEP_ENTRIES {
+        fs::write(root.path().join(format!("stale-{index:05}")), b"x").expect("write stale");
+    }
+    let error = ScratchRoot::prepare(directory.path())
+        .map(|_| ())
+        .expect_err("oversized sweep must fail");
+    assert!(matches!(error, ScratchError::Io { .. }));
+    let _ = ScratchRoot::prepare(directory.path()).expect("second sweep completes");
+}
+
+#[test]
+fn prepare_keeps_a_locked_live_session() {
+    let directory = tempdir().expect("tempdir");
+    let root = ScratchRoot::prepare(directory.path()).expect("prepare");
+    let session = root.session("live").expect("session");
+    let session_path = session.path().to_path_buf();
+    let _again = ScratchRoot::prepare(directory.path()).expect("prepare again");
+    assert!(session_path.exists(), "a live locked session must survive the sweep");
+    drop(session);
+    let _swept = ScratchRoot::prepare(directory.path()).expect("sweep");
+    assert!(!session_path.exists());
+}
+
+#[test]
+fn open_sweeps_a_stale_session_left_by_a_failed_drop() {
+    let directory = tempdir().expect("tempdir");
+    let root = ScratchRoot::open(directory.path()).expect("open");
+    let session = root.session("stale").expect("session");
+    let session_path = session.path().to_path_buf();
+    fail_next_removal();
+    drop(session);
+    assert!(session_path.exists());
+    let _root = ScratchRoot::open(directory.path()).expect("open again");
+    assert!(!session_path.exists(), "open retries stale cleanup");
+}
+
 #[cfg(unix)]
 #[test]
 fn prepare_rejects_a_symlinked_root_without_touching_its_target() {
@@ -187,7 +227,7 @@ fn prepare_sweeps_stale_entries_without_following_symlinks() {
     let outside = directory.path().join("outside.txt");
     fs::write(&outside, b"keep me").expect("write outside");
     let root = ScratchRoot::prepare(directory.path()).expect("prepare");
-    fs::write(path.join("stale-input.heic"), b"plaintext").expect("write stale file");
+    fs::write(path.join("z-stale-input.heic"), b"plaintext").expect("write stale file");
     let nested = path.join("stale-session");
     fs::create_dir(&nested).expect("mkdir stale session");
     fs::write(nested.join("output.jpeg"), b"plaintext").expect("write nested");
@@ -235,6 +275,8 @@ fn prepare_fails_closed_when_a_stale_entry_cannot_be_removed() {
     fs::create_dir(&stuck).expect("mkdir stuck");
     fs::write(stuck.join("plaintext"), b"left behind").expect("write stuck file");
     fs::set_permissions(&stuck, fs::Permissions::from_mode(0o500)).expect("chmod stuck");
+    let other = root.path().join("z-z-stale-input.heic");
+    fs::write(&other, b"plaintext").expect("write other stale file");
     drop(root);
 
     let error = ScratchRoot::prepare(directory.path())
@@ -247,6 +289,7 @@ fn prepare_fails_closed_when_a_stale_entry_cannot_be_removed() {
             ..
         } if source.kind() == io::ErrorKind::PermissionDenied
     ));
+    assert!(!other.exists(), "the sweep continues after a failed entry");
 
     fs::set_permissions(&stuck, fs::Permissions::from_mode(0o700)).expect("restore mode");
 }
