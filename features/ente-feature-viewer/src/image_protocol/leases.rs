@@ -118,7 +118,10 @@ impl WorkPermit {
         }
     }
     pub fn own<T>(self, value: T) -> WorkResource<T> {
-        WorkResource { value, permit: self }
+        WorkResource {
+            value: CpuPayload(Some(value)),
+            permit: self,
+        }
     }
     pub fn limits(&self) -> Bytes {
         self.limits
@@ -154,14 +157,30 @@ impl Drop for WorkPermit {
         }
     }
 }
+// Option permits extracting a payload from its Drop guard.
+struct CpuPayload<T>(Option<T>);
+impl<T> Drop for CpuPayload<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.0.take() {
+            if std::thread::panicking() {
+                let _ = isolate(|| drop(value));
+            } else {
+                drop(value);
+            }
+        }
+    }
+}
 /// Field order ensures the payload drops BEFORE the permit publishes worker release.
 pub struct WorkResource<T> {
-    value: T,
+    value: CpuPayload<T>,
     permit: WorkPermit,
 }
 impl<T> WorkResource<T> {
     pub fn value(&self) -> &T {
-        &self.value
+        match &self.value.0 {
+            Some(value) => value,
+            None => unreachable!("CPU payload transfers exactly once"),
+        }
     }
     pub fn failed(self, failure: ImageFailure) {
         let Self { value, permit } = self;
@@ -170,7 +189,11 @@ impl<T> WorkResource<T> {
     }
     /// Invoke only after upload/staging completion. No decoded CPU owner survives this transfer.
     pub fn uploaded<U>(self, texture: U, coverage: Request, quality: Quality) -> GpuResource<U> {
-        let Self { value, mut permit } = self;
+        let Self { mut value, mut permit } = self;
+        let value = match value.0.take() {
+            Some(value) => value,
+            None => unreachable!("CPU payload transfers exactly once"),
+        };
         if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))) {
             // CPU unwinding has stopped: a second destructor panic gets its own boundary.
             if isolate(|| drop(texture)).is_some() {
@@ -227,6 +250,14 @@ impl<T> GpuResource<T> {
     pub fn retire(self) -> GpuRetirement<T> {
         GpuRetirement(self)
     }
+    fn dispose(value: Option<T>) -> bool {
+        if std::thread::panicking() {
+            isolate(|| drop(value)).is_some()
+        } else {
+            drop(value);
+            true
+        }
+    }
 }
 /// The armed notice survives a foreign texture destructor unwinding.
 struct GpuSettlement<'a> {
@@ -247,7 +278,7 @@ impl<T> Drop for GpuResource<T> {
                 port: &self.sender,
                 notice: Some(Notice::Abandoned(self.id)),
             };
-            drop(value);
+            let _ = Self::dispose(Some(value));
         }
     }
 }
@@ -259,7 +290,8 @@ impl<T> GpuRetirement<T> {
             port: &self.0.sender,
             notice: Some(Notice::Abandoned(self.0.id)),
         };
-        drop(self.0.value.take());
-        settlement.notice = Some(Notice::Released(self.0.id));
+        if GpuResource::dispose(self.0.value.take()) {
+            settlement.notice = Some(Notice::Released(self.0.id));
+        }
     }
 }

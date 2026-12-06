@@ -167,3 +167,8 @@ Incompatible upload coverage (Fit/Region kind, or a different requested region r
 level) is a tagged Renderer failure. Retire only the incoming GPU lease, keep the previous
 usable preview mounted and charged, and leave Uploading. A matching region at lower output
 density remains a provisional refinement; valid complete Fits retain the source-limit exception.
+
+If cleanup begins during an existing worker/host unwind, the private CPU payload guard and
+GPU settlement path isolate payload destructor panics. The permit remains armed until CPU
+cleanup finishes; failed GPU cleanup remains Abandoned. The original outer panic still
+propagates to its supervisor. Ordinary non-unwinding cleanup semantics are unchanged.
