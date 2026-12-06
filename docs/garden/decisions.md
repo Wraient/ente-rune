@@ -1033,7 +1033,7 @@ until its adapter, resource peaks, device-loss and cross-platform fixture journe
 ## Viewer upload broker: size exception — this PR, feat/viewer-upload-broker (2026-12-06)
 
 Orchestrator-authorised exception under the owner’s delegated size authority for this one
-reservation/ownership/publisher capability: 1,159
+reservation/ownership/publisher capability: 1,153
 counted changed lines (tests, fixture and docs excluded). Keep the broker, move-only leases,
 resize gate and ordered runner publication together. Separating the review fixes from this
 boundary would land a broker with known Major accounting and self-wakeup bugs; stacking is
