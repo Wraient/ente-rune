@@ -175,7 +175,10 @@ impl Drop for GpuSettlement<'_> {
 impl<T> Drop for GpuResource<T> {
     fn drop(&mut self) {
         if let Some(value) = self.value.take() {
-            let _settlement = GpuSettlement { port: &self.sender, notice: Some(Notice::Abandoned(self.id)) };
+            let _settlement = GpuSettlement {
+                port: &self.sender,
+                notice: Some(Notice::Abandoned(self.id)),
+            };
             drop(value);
         }
     }
@@ -184,7 +187,10 @@ pub struct GpuRetirement<T>(GpuResource<T>);
 impl<T> GpuRetirement<T> {
     /// Called by GPU completion (or confirmed device teardown), never logical cancellation.
     pub fn complete(mut self) {
-        let mut settlement = GpuSettlement { port: &self.0.sender, notice: Some(Notice::Abandoned(self.0.id)) };
+        let mut settlement = GpuSettlement {
+            port: &self.0.sender,
+            notice: Some(Notice::Abandoned(self.0.id)),
+        };
         drop(self.0.value.take());
         settlement.notice = Some(Notice::Released(self.0.id));
     }

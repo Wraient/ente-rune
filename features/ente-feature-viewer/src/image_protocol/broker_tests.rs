@@ -93,7 +93,10 @@ fn cancelled_worker_keeps_bytes_and_serial_lane_until_exit() {
     assert_eq!(b.used(), Bytes { cpu: 80000, gpu: 40000 });
     assert_eq!(
         broker_step(&mut b, BrokerEvent::Uploaded(id, CapacityCause::Change)),
-        vec![BrokerEffect::RetireTexture(id), BrokerEffect::Capacity(1, CapacityCause::NonProgress)]
+        vec![
+            BrokerEffect::RetireTexture(id),
+            BrokerEffect::Capacity(1, CapacityCause::NonProgress)
+        ]
     );
     broker_step(&mut b, BrokerEvent::Released(id));
     reserve(&mut b, 2, 100, Role::Current);
@@ -160,7 +163,10 @@ fn repeated_shrink_drains_previous_generation_and_keeps_largest_live_envelope() 
                 preview: Preview::Retained(old)
             }
         ),
-        vec![BrokerEffect::RetireWork(ticket(2), active), BrokerEffect::Capacity(3, CapacityCause::Change)]
+        vec![
+            BrokerEffect::RetireWork(ticket(2), active),
+            BrokerEffect::Capacity(3, CapacityCause::Change)
+        ]
     );
     assert!(matches!(
         demand(&mut b, 3, Role::Current)[..],
@@ -415,16 +421,29 @@ fn closing_ignores_owned_duplicate_tickets_but_refuses_new_ones() {
     reserve(&mut b, 1, 100, Role::Current);
     broker_step(&mut b, BrokerEvent::Close);
     assert!(demand(&mut b, 1, Role::Current).is_empty());
-    assert!(matches!(demand(&mut b, 2, Role::Current)[..], [BrokerEffect::Refused { reason: Refusal::Closed, .. }]));
+    assert!(matches!(
+        demand(&mut b, 2, Role::Current)[..],
+        [BrokerEffect::Refused {
+            reason: Refusal::Closed,
+            ..
+        }]
+    ));
 }
 
 #[test]
 fn non_progress_publication_cause_survives_texture_retirement() {
     let mut b = BrokerState::new(extent(100), 0);
     let id = reserve(&mut b, 1, 100, Role::Current);
-    assert_eq!(broker_step(&mut b, BrokerEvent::Uploaded(id, CapacityCause::NonProgress)),
-        vec![BrokerEffect::Capacity(1, CapacityCause::NonProgress)]);
+    assert_eq!(
+        broker_step(&mut b, BrokerEvent::Uploaded(id, CapacityCause::NonProgress)),
+        vec![BrokerEffect::Capacity(1, CapacityCause::NonProgress)]
+    );
     broker_step(&mut b, BrokerEvent::Retire(id));
-    assert_eq!(broker_step(&mut b, BrokerEvent::Released(id)),
-        vec![BrokerEffect::Released(ticket(1)), BrokerEffect::Capacity(2, CapacityCause::NonProgress)]);
+    assert_eq!(
+        broker_step(&mut b, BrokerEvent::Released(id)),
+        vec![
+            BrokerEffect::Released(ticket(1)),
+            BrokerEffect::Capacity(2, CapacityCause::NonProgress)
+        ]
+    );
 }

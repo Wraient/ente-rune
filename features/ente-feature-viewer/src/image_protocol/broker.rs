@@ -308,7 +308,10 @@ pub fn broker_step(state: &mut BrokerState, event: BrokerEvent) -> Vec<BrokerEff
             },
         ) => reserve(b, ticket, plan, bytes, role),
         (BrokerState::Closing(b), BrokerEvent::Reserve { ticket, .. })
-            if b.slots.iter().any(|slot| slot.ticket() == Some(ticket)) => vec![],
+            if b.slots.iter().any(|slot| slot.ticket() == Some(ticket)) =>
+        {
+            vec![]
+        }
         (BrokerState::Closing(b), BrokerEvent::Reserve { ticket, .. }) => refuse(ticket, Refusal::Closed, b.epoch),
         (BrokerState::Closed, BrokerEvent::Reserve { ticket, .. }) => refuse(ticket, Refusal::Closed, u64::MAX),
         (BrokerState::Open(b) | BrokerState::Closing(b), BrokerEvent::Uploaded(id, cause)) => {
@@ -333,8 +336,14 @@ pub fn broker_step(state: &mut BrokerState, event: BrokerEvent) -> Vec<BrokerEff
         (BrokerState::Open(b), event @ (BrokerEvent::Mounted(id) | BrokerEvent::Reuse(id))) => {
             let Some(cause) = b.slots.iter().find_map(|slot| match *slot {
                 Slot::Texture(owner, _, _, cause) if owner.id == id => Some(cause),
-                Slot::Empty | Slot::Working(..) | Slot::Texture(..) | Slot::RetiringWork(..) | Slot::RetiringTexture(..) => None,
-            }) else { return vec![]; };
+                Slot::Empty
+                | Slot::Working(..)
+                | Slot::Texture(..)
+                | Slot::RetiringWork(..)
+                | Slot::RetiringTexture(..) => None,
+            }) else {
+                return vec![];
+            };
             if matches!((b.viewport, event), (ViewportState::Replacing { preview: Preview::Retained(old), .. }, BrokerEvent::Mounted(_)) if old == id)
             {
                 return vec![];
@@ -357,7 +366,8 @@ pub fn broker_step(state: &mut BrokerState, event: BrokerEvent) -> Vec<BrokerEff
                 return vec![];
             }
             b.viewport = ViewportState::Replacing { extent, preview };
-            let mut effects: Vec<_> = b.slots
+            let mut effects: Vec<_> = b
+                .slots
                 .iter_mut()
                 .filter(|s| match preview {
                     Preview::Empty => true,
