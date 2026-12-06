@@ -119,6 +119,7 @@ fn focused_year_without_hover_has_no_pill() {
         id: 1,
         creation_time: 1,
         day: date(2026, 5, 20),
+        kind: crate::FileKind::Image,
     };
     let grid = Grid::for_width(1063.0);
     let rows = crate::layout::rows(&[item.day], &grid);

@@ -432,6 +432,7 @@ fn tombstones_are_bounded_and_reset_with_the_generation() {
         id,
         creation_time: id,
         day: today,
+        kind: crate::FileKind::Image,
     };
     let mut removed = RemovedItems::new();
     removed.remember(2, (0..TOMBSTONE_BUDGET as i64 + 5).map(item));

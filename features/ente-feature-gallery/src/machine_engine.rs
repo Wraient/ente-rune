@@ -10,6 +10,7 @@ use super::{
     FailedPhase, FeedState, GalleryEffect, Model, PAGE, Purpose, TileEvent, reconcile_timeline_viewport, relayout,
     step_tiles,
 };
+use crate::FileKind;
 use crate::Item;
 
 pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<GalleryEffect>) {
@@ -280,6 +281,7 @@ fn timeline(m: &mut Model, files: Vec<File>, fx: &mut Vec<GalleryEffect>) {
         id: file.id,
         creation_time: file.creation_time,
         day: calendar.day(file.creation_time),
+        kind: FileKind::from_store(&file.kind),
     }));
     if let Some(last) = pages.last() {
         *prefix_end = Some((last.creation_time, last.id));

@@ -58,6 +58,7 @@ fn width_gate_suppression_uses_the_mount_machine() {
                 id,
                 creation_time: id,
                 day: date(2026, 1, 1),
+                kind: crate::FileKind::Image,
             }
         })
         .collect();
@@ -102,12 +103,14 @@ fn offset_space_hover_uses_the_marker_maximum() {
             id: 6 - i,
             creation_time: 6 - i,
             day: date(2026, 12, 1),
+            kind: crate::FileKind::Image,
         });
     }
     items.push(crate::Item {
         id: 1,
         creation_time: 1,
         day: date(2026, 11, 30),
+        kind: crate::FileKind::Image,
     });
     let days: Vec<jiff::civil::Date> = items.iter().map(|i| i.day).collect();
     let rows = crate::layout::rows(&days, &grid);

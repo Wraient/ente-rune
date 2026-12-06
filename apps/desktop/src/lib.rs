@@ -321,6 +321,13 @@ pub fn spec() -> AppSpec<State> {
             }
             s.gallery.set_sync_degraded("network timeout");
         }),
+        ("gallery-video-badges", |s| {
+            s.section = Section::Photos;
+            // The same deterministic timeline as `gallery`, with every fourth tile a video and
+            // every fourth a live photo. The plain fixture stays all images so the other
+            // gallery scenes and their baselines keep their pixels.
+            s.gallery = Gallery::fixture_mixed(s.gallery.model.items.len().max(600));
+        }),
         ("albums", |s| s.section = Section::Albums),
         ("search", |s| s.section = Section::Search),
         ("gallery-empty", |s| {

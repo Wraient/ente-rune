@@ -542,11 +542,13 @@ fn year_preview_clears_when_the_pointer_returns_to_the_rail() {
             id: 2,
             creation_time: 2,
             day: date(2026, 1, 15),
+            kind: crate::FileKind::Image,
         },
         crate::Item {
             id: 1,
             creation_time: 1,
             day: date(2025, 12, 20),
+            kind: crate::FileKind::Image,
         },
     ];
     let grid = Grid::for_width(1063.0);
