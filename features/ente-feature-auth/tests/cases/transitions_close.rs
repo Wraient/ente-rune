@@ -40,11 +40,7 @@ fn busy_routes_engine_answers() {
             EngineAuthState::SecondFactor(totp_opts()),
             Box::new(|s| {
                 assert!(
-                    matches!(
-                        s,
-                        AuthState::Failed { error, .. }
-                        if error.kind() == AuthErrorKind::TwoFactorUnsupported
-                    ),
+                    matches!(s, AuthState::SecondFactor(opts) if opts.factors.accepts_code()),
                     "{s:?}"
                 );
             }),
@@ -298,12 +294,21 @@ fn failed_retry_restores_form() {
 }
 
 #[test]
+fn rate_limited_totp_retry_restores_the_second_factor() {
+    // A 429 leaves the vendored `LoginFlow` in `State::SecondFactor`, so `Retry`
+    // restores the TOTP form instead of resetting to email (`TwoFactorForm.tsx:37-45`).
+    let failed = AuthState::Failed {
+        error: AuthError::new(AuthErrorKind::TotpRateLimited),
+        return_to: Box::new(FormSnapshot::SecondFactor(totp_opts())),
+    };
+    let (next, fx) = run(failed, AuthEvent::Retry);
+    assert_eq!(next, AuthState::SecondFactor(totp_opts()));
+    assert!(has(&fx, &AuthEffect::Focus(Field::Code)));
+}
+
+#[test]
 fn failed_retry_disabled_on_restart_only_errors() {
-    for kind in [
-        AuthErrorKind::TotpRateLimited,
-        AuthErrorKind::SessionExpired,
-        AuthErrorKind::SaveFailed,
-    ] {
+    for kind in [AuthErrorKind::SessionExpired, AuthErrorKind::SaveFailed] {
         let failed = AuthState::Failed {
             error: AuthError::new(kind),
             return_to: Box::new(email_snapshot()),
@@ -316,9 +321,9 @@ fn failed_retry_disabled_on_restart_only_errors() {
 
 #[test]
 fn failed_back_on_restart_only_error_goes_to_fresh_email() {
-    // reason: rate-limit/session errors end the flow server-side (`SrpSessionExpired`,
-    // `SecondFactorSessionExpired`, `TotpRateLimited`, `SessionInvalid`), so `Back`
-    // routes to `Email(empty)` rather than reopening a dead session.
+    // reason: session-expiry errors end the flow server-side (`SrpSessionExpired`,
+    // `SecondFactorSessionExpired`, `SessionInvalid`), so `Back` routes to
+    // `Email(empty)` rather than reopening a dead session.
     let failed = AuthState::Failed {
         error: AuthError::new(AuthErrorKind::SessionExpired),
         return_to: Box::new(email_snapshot()),
