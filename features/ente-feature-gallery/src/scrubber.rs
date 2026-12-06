@@ -5,10 +5,13 @@
 //! live values set from the viewport's `on_scroll_offset`, so scrolling never runs the view.
 //! Months and tick placement come from `timeline.rs` (timeline.ts at the same rev).
 //!
-//! Rune owns the press anchor in `Drag::data`. It stores the displayed row-fraction
-//! position; moves seek row keys using total anchored travel and the fresh track/row
-//! count. Down and Up retain the same display mapping, so neither can jump the thumb.
-//! The explicit thumb and focus machines consume overflow, pointer, focus and drag
+//! Rune owns the press anchor in `Drag::data`. It stores Electron's `grabOffset`: the
+//! pointer's window y minus the rail's top and the displayed row-fraction position at press
+//! (DateScrubber.tsx:126-134). Every Move rebuilds the position from the live rail top and
+//! the fresh track/row count (`offsetAtPointer`, DateScrubber.tsx:69-75, :147), so a sync
+//! banner inserted above the grid or a resize rebases the anchor instead of leaving it on
+//! the old rail. Down and Up retain the same display mapping, so neither can jump the
+//! thumb. The explicit thumb and focus machines consume overflow, pointer, focus and drag
 //! events and return opacity effects; live values only publish their output.
 //! The thumb's 250 ms fade (DateScrubber.tsx:166-168) is a time-based Rune tween:
 //! the view binds `thumb_opacity`/`tick_opacity` with
@@ -17,11 +20,14 @@
 //! stays at zero frames. Ticks fade with the thumb while the pill mounts instantly
 //! (`.date-label` has no transition, DateScrubber.tsx:173-181).
 //!
-//! One space: ticks sit at `row / last_reachable_row` along the track, seeks go by row key
-//! (`Tx::scroll_key_to`), and the pill names the viewport's presented first row. Rune
-//! 45e2375 has no exact per-row-height API (`virtual_rows` estimates every unmeasured row
-//! with one height), so offset-based ticks drift from the viewport's maximum; row keys
-//! land exactly and the pill stays truthful while estimates shift.
+//! One space: with a distinct tail row, ticks sit at `row / last_reachable_row` along the
+//! track and seeks go by row key (`Tx::scroll_key_to`); with zero or one reachable tail row
+//! the row space has only one or two stops, so the thumb, pill, ticks and drag share the
+//! clamped offset fraction (Electron's `Math.min(offset, max) / max`). The pill names the
+//! viewport's presented first row. Rune 45e2375 has no exact per-row-height API
+//! (`virtual_rows` estimates every unmeasured row with one height), so offset-based ticks
+//! drift from the viewport's maximum; row keys land exactly and the pill stays truthful
+//! while estimates shift.
 
 use std::{
     cell::{Cell, RefCell},
@@ -29,11 +35,13 @@ use std::{
     rc::Rc,
 };
 
-use rune::{Key, Live, ScrollPos};
+use rune::{Live, ScrollPos};
 
 use crate::layout::Row;
 use crate::machine::LayoutState;
-use crate::timeline::{Marker, MonthMark, build_months, month_for_row, timeline_markers};
+use crate::timeline::{
+    Marker, MonthMark, build_months, month_at_offset, month_for_row, timeline_markers, timeline_markers_by_offset,
+};
 use crate::view::VIEWPORT;
 
 #[path = "scrubber_metrics.rs"]
@@ -54,22 +62,11 @@ mod machines;
 
 pub(crate) use machines::*;
 
-/// What the pointer previews on the strip: nothing, a rail fraction, or a year button's
-/// own month (which can differ from the row's first month on packed date rows).
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Hover {
-    None,
-    Rail(f32),
-    /// A year button previews its own month when several months share its row. Current
-    /// `timeline_markers` gap-suppresses a second year start at the same position, so no
-    /// real marker reaches this variant today; it is kept as future-proofing and driven
-    /// directly by the synthetic packed-row probe.
-    Year {
-        year: i32,
-        month: u8,
-        frac: f32,
-    },
-}
+#[path = "scrubber_seek.rs"]
+mod seek;
+
+#[path = "scrubber_mount.rs"]
+mod mount;
 
 /// What the overlays draw from, updated as the list scrolls.
 #[derive(Clone)]
@@ -78,6 +75,16 @@ pub struct ScrollLive {
     pub(crate) at: Live<[f32; 2]>,
     /// The viewport's height, for mapping a thumb drag back to a scroll offset.
     pub(crate) height: Live<f32>,
+    /// The laid-out content maximum (`total - viewport`), the space ticks are placed in.
+    /// Offset-space rail hover uses the same maximum so a tick previews its own month even
+    /// when Rune's estimated live maximum differs.
+    max_exact: Rc<Cell<f32>>,
+    /// The rail's top in window points, read from the committed layout every view build.
+    /// A banner above the grid or a window move changes it; the held drag's grab offset
+    /// subtracts the live value so the pointer keeps its place on the rail.
+    rail_top: Rc<Cell<f32>>,
+    /// Electron's `showScrubber`: whether the rail mounts at all (see [`ScrubberShow`]).
+    show: Rc<Cell<ScrubberShow>>,
     thumb: Rc<Cell<ThumbState>>,
     strip_focus: Rc<Cell<StripFocus>>,
     /// A scroll changed the pill's month without a view run (the endpoint snap); the poll
@@ -119,6 +126,9 @@ pub struct ScrollLive {
     last_version: Rc<Cell<u64>>,
     last_height_bits: Rc<Cell<u32>>,
     scan_count: Rc<Cell<usize>>,
+    /// Test-only count of row-key rebuilds, to pin height-only changes reusing them.
+    #[cfg(test)]
+    key_builds: Rc<Cell<usize>>,
     /// Frames a scene waits for its 250 ms opacity tweens to land before capture.
     scene_settle: Rc<Cell<u8>>,
 }
@@ -128,6 +138,9 @@ impl Default for ScrollLive {
         Self {
             at: Live::new([0.0; 2]),
             height: Live::new(0.0),
+            max_exact: Rc::new(Cell::new(0.0)),
+            rail_top: Rc::new(Cell::new(0.0)),
+            show: Rc::new(Cell::new(ScrubberShow::Hidden)),
             thumb: Rc::new(Cell::new(ThumbState::Hidden(InteractionState::Resting))),
             strip_focus: Rc::new(Cell::new(StripFocus::None)),
             pill_dirty: Rc::new(Cell::new(false)),
@@ -159,12 +172,24 @@ impl Default for ScrollLive {
             last_version: Rc::new(Cell::new(u64::MAX)),
             last_height_bits: Rc::new(Cell::new(0)),
             scan_count: Rc::new(Cell::new(0)),
+            #[cfg(test)]
+            key_builds: Rc::new(Cell::new(0)),
             scene_settle: Rc::new(Cell::new(0)),
         }
     }
 }
 
 impl ScrollLive {
+    /// Publish the rail's committed window top (read by the view from the layout, like the
+    /// web's `railRef.current.getBoundingClientRect().top` on every move).
+    pub(crate) fn set_rail_top(&self, top: f32) {
+        self.rail_top.set(top);
+    }
+
+    pub(crate) fn rail_top(&self) -> f32 {
+        self.rail_top.get()
+    }
+
     /// The viewport's `on_scroll_offset`.
     pub fn follow(&self, at: ScrollPos) {
         let (offset, max, height) = (at.offset[1], at.max[1], at.viewport[1]);
@@ -186,7 +211,9 @@ impl ScrollLive {
     }
 
     pub(crate) fn transition(&self, event: ThumbEvent) {
-        if matches!(event, ThumbEvent::Grab) {
+        if matches!(event, ThumbEvent::Grab | ThumbEvent::Release) {
+            // A drag's requested row only spans one gesture; a keyboard seek may take
+            // over while it is held (`seek_key` also retires it).
             self.drag_target.set(None);
         }
         let mut state = self.thumb.get();
@@ -288,8 +315,25 @@ impl ScrollLive {
             .map(|start| (start as f32 / rows as f32).clamp(0.0, 1.0))
     }
 
+    /// Zero or one reachable tail row leaves the row space one or two stops wide; the thumb,
+    /// pill and ticks then share the clamped offset fraction, the one mapping that reaches
+    /// both ends continuously (DateScrubber.tsx:46-48; Electron's timelineMarkers position).
+    fn uses_offset_space(&self) -> bool {
+        self.track_rows.get() <= 1
+    }
+
+    /// The one track fraction the thumb and pill draw from: rows when a distinct tail row
+    /// exists, the clamped offset otherwise.
+    fn track_fraction(&self) -> Option<f32> {
+        if self.uses_offset_space() {
+            self.offset_fraction()
+        } else {
+            self.row_fraction()
+        }
+    }
+
     /// The scroll offset as a 0..1 fraction: the one mapping that reaches both ends when
-    /// the layout has no distinct tail row (End still in row zero).
+    /// the layout has no distinct tail row (End still in row zero or one).
     fn offset_fraction(&self) -> Option<f32> {
         let [offset, max] = self.at.get();
         (max > 0.0).then(|| (offset / max).clamp(0.0, 1.0))
@@ -301,7 +345,11 @@ impl ScrollLive {
     }
 
     pub(crate) fn is_dragging(&self) -> bool {
-        matches!(self.thumb.get(), ThumbState::Visible(InteractionState::Dragging(_)))
+        match self.thumb.get() {
+            ThumbState::Hidden(interaction) | ThumbState::Visible(interaction) => {
+                matches!(interaction, InteractionState::Dragging(_))
+            }
+        }
     }
 
     /// The pointer is over the strip (pointing or dragging), even when no hover sample is
@@ -331,17 +379,22 @@ impl ScrollLive {
     }
 
     /// Whether the scroll is at the bottom. Upstream snaps `monthAt` to the oldest month
-    /// at or past `floor(maxOffset)` (DateScrubber.tsx:60-64).
+    /// at or past `floor(maxOffset)` (DateScrubber.tsx:60-64); in offset space that snap
+    /// lives in [`month_at_offset`], the lookup the drag, hover and focused pill share.
     fn at_end(&self) -> bool {
         // The live scroll endpoint, not the whole final reachable row: the row can be the
         // first visible one several points before `max`, and must keep its own month
-        // until the endpoint is actually reached. Both conditions are required; when the
-        // tail row has no distinct index (End in row zero), only the offset can tell.
+        // until the endpoint is actually reached.
         let [offset, max] = self.at.get();
         if max <= 0.0 || offset <= 0.0 || offset < max.floor() {
             return false;
         }
-        self.track_rows.get() == 0 || self.row_fraction().is_some_and(|f| f >= 1.0)
+        if self.uses_offset_space() {
+            // No distinct tail row exists, so the live endpoint is the only signal; keep
+            // `seek_key`'s End-alignment branch for the sparse-tail layouts too.
+            return true;
+        }
+        self.row_fraction().is_some_and(|f| f >= 1.0)
     }
 
     /// The previewed track fraction: an explicit rail/year hover, or the displayed row
@@ -364,17 +417,17 @@ impl ScrollLive {
             }
         }
         // Row space whenever the layout has a distinct tail row; otherwise the clamped
-        // offset fraction, which still reaches both ends when End is in row zero.
-        self.row_fraction().or_else(|| self.offset_fraction())
+        // offset fraction, which still reaches both ends when End is in row zero or one.
+        self.track_fraction()
     }
 
     /// The pill's month: the drag reads the presented first row (the hover fraction is
     /// stale mid-drag), a year button previews its own month even on packed rows, and a
     /// rail hover maps to its row. At the bottom upstream snaps `monthAt` to the oldest
     /// month, because the viewport's top row can still belong to a newer sparse month
-    /// (DateScrubber.tsx:60-64). A focused strip with no hover falls back to the
-    /// presented row. Row keys land exactly, so the pill names the month on screen even
-    /// as estimates shift.
+    /// (DateScrubber.tsx:60-64). In offset space the live offset names the month directly,
+    /// like `monthAt`; a focused strip with no hover falls back to the presented row. Row
+    /// keys land exactly, so the pill names the month on screen even as estimates shift.
     fn pill_month(&self) -> Option<MonthMark> {
         if !self.active() {
             return None;
@@ -384,6 +437,10 @@ impl ScrollLive {
             return None;
         }
         if self.is_dragging() {
+            if self.uses_offset_space() {
+                let [offset, max] = self.at.get();
+                return month_at_offset(&months, offset, max);
+            }
             if self.at_end() {
                 return months.last().cloned();
             }
@@ -395,15 +452,24 @@ impl ScrollLive {
         {
             return Some(found.clone());
         }
-        let total = self.track_rows.get().max(1) as f32;
         if let Hover::Rail(frac) = self.hover.get() {
+            if self.uses_offset_space() {
+                let max = self.max_exact.get().max(0.0);
+                return month_at_offset(&months, frac * max, max);
+            }
             if frac >= 1.0 {
                 // The rail endpoint previews the same oldest month a drag to End seeks.
                 return months.last().cloned();
             }
             // `round` inverts `row / total` exactly; `floor` can slip one row down when
             // the `f32` product lands a hair under the integer (e.g. 28.999998).
-            let row = (frac * total).round() as usize;
+            let row = (frac * self.track_rows.get() as f32).round() as usize;
+            // The same End test the drag applies: at or past the first tail row the seek
+            // lands at the list end, whose pill is the oldest month, not the tail row's
+            // first month (DateScrubber.tsx:60-64, :140-147).
+            if row >= self.track_rows.get() {
+                return months.last().cloned();
+            }
             return month_for_row(&months, row.min(self.row_keys.borrow().len().saturating_sub(1))).cloned();
         }
         if !self.strip_focus.get().slider() {
@@ -411,43 +477,17 @@ impl ScrollLive {
             // has no hoverOffset and only the slider's own focus keeps the pill.
             return None;
         }
+        if self.uses_offset_space() {
+            // Same lookup as the drag, so a packed row names the same month before and
+            // after a Grab without movement; `month_at_offset` still snaps End to oldest.
+            let [offset, max] = self.at.get();
+            return month_at_offset(&months, offset, max);
+        }
         if self.at_end() {
             return months.last().cloned();
         }
         let start = self.visible_start()?;
         month_for_row(&months, start).cloned()
-    }
-
-    pub(crate) fn ticks(&self) -> Vec<(Marker, Live<[f32; 2]>)> {
-        let markers = self.markers.borrow();
-        let tops = self.tick_tops.borrow();
-        markers.iter().cloned().zip(tops.iter().cloned()).collect()
-    }
-
-    /// A marker's row key for `Tx::scroll_key_to`: the year button seeks exactly what the
-    /// pill previews for the same tick, in the viewport's own space.
-    pub(crate) fn marker_key(&self, marker: &Marker) -> Option<String> {
-        self.row_keys.borrow().get(marker.row).cloned()
-    }
-
-    fn month_key(&self, row: usize) -> Option<String> {
-        self.row_keys.borrow().get(row).cloned()
-    }
-
-    /// The pill's month label for the current preview, if the pill draws.
-    pub(crate) fn pill_label(&self) -> Option<String> {
-        self.pill_month().map(|m| m.label)
-    }
-
-    /// Whether the pill text the view built still matches the current preview: moves that
-    /// stay inside one month publish positions through lives and skip the view.
-    pub(crate) fn pill_text_current(&self) -> bool {
-        self.pill_label().as_deref().unwrap_or("") == self.built_label.borrow().as_str()
-    }
-
-    /// Record the label the view just built the pill with.
-    pub(crate) fn mark_pill_built(&self, label: &str) {
-        *self.built_label.borrow_mut() = label.to_owned();
     }
 
     /// Re-publish every position from the live scroll, geometry and hover/focus state.
@@ -459,18 +499,19 @@ impl ScrollLive {
         let track = (height - 2.0 * INSET).max(1.0);
         // One row-space mapping in every interaction phase: pressing/releasing must
         // not switch to Rune's estimated offset fraction (DateScrubber.tsx:126-134).
-        // Without a distinct tail row (End still in row zero) the clamped offset
+        // Without a distinct tail row (End still in row zero or one) the clamped offset
         // fraction is the only mapping that reaches both ends.
         let centre = self
-            .row_fraction()
+            .track_fraction()
             .map_or_else(|| thumb_centre(offset, max, height), |f| INSET + f * track);
         self.thumb_y.set([0.0, centre - THUMB.1 / 2.0 - GRIP.1]);
         let clamped = offset.clamp(0.0, max.max(0.0));
-        // `aria-valuenow` is a whole percent, inverted so newest reads 100 and AccessKit
-        // Increment raises it (DateScrubber.tsx:269; the official exposes scroll % but
-        // its Up/Right keys decrease it, which conflicts with Increment).
+        // `aria-valuenow` is an unrounded percent, inverted so newest reads 100 and AccessKit
+        // Increment raises it (DateScrubber.tsx:269). Rounding would make two nearby month
+        // stops publish the same whole percent, so a native Increment would move the
+        // viewport without changing the announced value (#86).
         self.aria_value.set(if max > 0.0 {
-            (100.0 - clamped / max * 100.0).round()
+            100.0 - clamped / max * 100.0
         } else {
             100.0
         });
@@ -490,9 +531,13 @@ impl ScrollLive {
     pub(crate) fn seek_track(&self, position: f32, tx: &mut rune::Tx) {
         let track = (self.height.get() - 2.0 * INSET).max(1.0);
         let frac = (position / track).clamp(0.0, 1.0);
-        if self.track_rows.get() == 0 {
-            // End still in row zero: no row endpoint exists, so seek the clamped pixel
-            // fraction like the official `offsetAtPointer` (DateScrubber.tsx:69-75).
+        if self.uses_offset_space() {
+            // No distinct tail endpoint: seek the clamped pixel fraction like the
+            // official `offsetAtPointer` (DateScrubber.tsx:69-75), which is continuous
+            // even when only one tail row is reachable. The offset seek replaces any
+            // row-space request, so a later row-space layout must not treat the stale
+            // row record as already satisfied.
+            self.drag_target.set(None);
             let max = self.at.get()[1].max(0.0);
             tx.scroll_to_instant(VIEWPORT, 0.0, frac * max);
             return;
@@ -525,7 +570,12 @@ impl ScrollLive {
             Some(last) => last == seek,
             None => current == Some(target),
         };
-        if already_there {
+        // A banner insert or resize can move the list end farther away while the pointer
+        // still selects the last row; the same-row guard must not leave the viewport short
+        // of the live end (DateScrubber.tsx:140-147 re-seeks every move).
+        let [offset, max] = self.at.get();
+        let short_of_end = target == keys.len() - 1 && offset + 0.5 < max;
+        if already_there && !short_of_end {
             return;
         }
         self.drag_target.set(Some(seek));
@@ -543,6 +593,8 @@ impl ScrollLive {
             *self.markers.borrow_mut() = Vec::new();
             *self.row_keys.borrow_mut() = Vec::new();
             self.track_rows.set(0);
+            self.max_exact.set(0.0);
+            self.apply_show_event(ScrubberShowEvent::Layout { can_show: false });
             self.height.set(viewport_h);
             self.last_version.set(u64::MAX);
             self.visible_version.set(u64::MAX);
@@ -556,6 +608,10 @@ impl ScrollLive {
             && !self.months.borrow().is_empty()
         {
             self.height.set(viewport_h);
+            // The cache hit still owns the mount decision: a width-gate round trip or a
+            // re-enabled overlay can hide/show the rail without changing the month cache.
+            let can_show = mount::mount_eligible(&self.months.borrow(), self.max_exact.get(), viewport_h);
+            self.apply_show_event(ScrubberShowEvent::Layout { can_show });
             self.refresh();
             return;
         }
@@ -577,33 +633,49 @@ impl ScrollLive {
             .unwrap_or(0);
         let track = (viewport_h - 2.0 * INSET).max(1.0);
         // No overflow: no ticks, like `timelineMarkers` returning [] when its maximum
-        // is not positive (timeline.ts:96-124).
+        // is not positive (timeline.ts:96-124). With zero or one reachable tail row the
+        // row space has only one or two stops, so ticks share the offset space with the
+        // thumb instead of collapsing at the ends (#72, #86).
         let max_exact = (total - viewport_h).max(0.0);
+        self.max_exact.set(max_exact);
         let markers = if max_exact <= 0.0 {
             Vec::new()
+        } else if track_rows <= 1 {
+            timeline_markers_by_offset(&months, track, max_exact)
         } else {
             timeline_markers(&months, track_rows, track, max_exact)
         };
-        let mut keys = Vec::with_capacity(layout.rows.len());
-        for row in &layout.rows {
-            let key = match row {
-                Row::Title => "title".to_owned(),
-                Row::Dates(cells) => {
-                    let id = cells.first().and_then(|c| items.get(c.first)).map_or(0, |it| it.id);
-                    format!("d{id}")
-                }
-                Row::Tiles(groups) => {
-                    let id = groups.first().and_then(|g| items.get(g.start)).map_or(0, |it| it.id);
-                    format!("t{id}")
-                }
-            };
-            keys.push(key);
-        }
+        // Row keys depend only on the laid-out rows, which carry `layout.version`; a
+        // height-only change (a banner or a window resize) must not rebuild them.
+        let rows_unchanged = if layout_changed {
+            #[cfg(test)]
+            self.key_builds.set(self.key_builds.get() + 1);
+            let mut keys = Vec::with_capacity(layout.rows.len());
+            for row in &layout.rows {
+                let key = match row {
+                    Row::Title => "title".to_owned(),
+                    Row::Dates(cells) => {
+                        let id = cells.first().and_then(|c| items.get(c.first)).map_or(0, |it| it.id);
+                        format!("d{id}")
+                    }
+                    Row::Tiles(groups) => {
+                        let id = groups.first().and_then(|g| items.get(g.start)).map_or(0, |it| it.id);
+                        format!("t{id}")
+                    }
+                };
+                keys.push(key);
+            }
+            let unchanged = *self.row_keys.borrow() == keys;
+            *self.row_keys.borrow_mut() = keys;
+            unchanged
+        } else {
+            true
+        };
         self.scan_count.set(self.scan_count.get().wrapping_add(1));
-        let rows_unchanged = *self.row_keys.borrow() == keys;
         *self.months.borrow_mut() = months;
         *self.markers.borrow_mut() = markers;
-        *self.row_keys.borrow_mut() = keys;
+        let can_show = mount::mount_eligible(&self.months.borrow(), max_exact, viewport_h);
+        self.apply_show_event(ScrubberShowEvent::Layout { can_show });
         self.track_rows.set(track_rows);
         {
             let markers = self.markers.borrow();
@@ -647,94 +719,6 @@ impl ScrollLive {
             }
         }
         self.refresh();
-    }
-
-    /// Keyboard seeking on the focused thumb (DateScrubber.tsx:273-295): arrows move one
-    /// month, Home and End jump to the ends. Unknown keys are left for focus navigation.
-    /// Months step by INDEX in row space: the current month is the viewport's presented
-    /// first row (`month_for_row`), Down seeks the next month's row key and Up the
-    /// previous one via `Tx::scroll_key_to` (the same row-key mechanism as year ticks).
-    /// Months sharing one packed date row are a single stop: like upstream
-    /// `adjacentMonthOffset`/`indexAtOffset`, which group equal offsets, stepping skips to
-    /// the next month on a different row, so every seek visibly moves. At End the first
-    /// Up aligns the last month header above the viewport (upstream's End branch,
-    /// timeline.ts:77-83); the presented row already belongs to that month, so the
-    /// ordinary previous-month step would skip it. Exact content offsets are never mixed
-    /// with Rune's estimated live offset/maximum, which drift by tens of thousands of
-    /// points; Home and End keep their instant offset jumps to the ends.
-    pub(crate) fn seek_key(&self, key: &Key, tx: &mut rune::Tx) -> bool {
-        enum Seek {
-            Offset(f32),
-            Row(String),
-        }
-        let target = {
-            let months = self.months.borrow();
-            if months.is_empty() {
-                return false;
-            }
-            let start = self.visible_start().unwrap_or(0);
-            // At End the viewport's first row already belongs to the last reachable
-            // month, so the ordinary previous-month step would skip that month's own
-            // header. Upstream handles End separately (timeline.ts:77-83).
-            let at_end = self.at_end();
-            let current = month_for_row(&months, start)
-                .and_then(|m| months.iter().position(|x| x == m))
-                .unwrap_or(0);
-            let current_row = months.get(current).map(|m| m.row);
-            // Adjacent months on other rows, skipping packed same-row months (a seek to
-            // the current row would not move).
-            let next_on_other_row = months
-                .iter()
-                .enumerate()
-                .skip(current + 1)
-                .find(|(_, m)| Some(m.row) != current_row)
-                .map(|(_, m)| m);
-            let prev_on_other_row = months
-                .iter()
-                .enumerate()
-                .take(current)
-                .rev()
-                .find(|(_, m)| Some(m.row) != current_row)
-                .map(|(_, m)| m);
-            match key {
-                Key::Home => Some(Seek::Offset(0.0)),
-                Key::End => Some(Seek::Offset(self.at.get()[1].max(0.0))),
-                Key::Down | Key::Right => next_on_other_row
-                    .and_then(|m| self.month_key(m.row))
-                    .map(Seek::Row)
-                    .or_else(|| Some(Seek::Offset(self.at.get()[1].max(0.0)))),
-                Key::Up | Key::Left if at_end => {
-                    let offset = self.at.get()[0];
-                    months
-                        .iter()
-                        .rev()
-                        .find(|m| m.row < start || (m.row == start && m.offset < offset - 0.5))
-                        .and_then(|m| self.month_key(m.row))
-                        .map(Seek::Row)
-                        .or(Some(Seek::Offset(0.0)))
-                }
-                Key::Up | Key::Left => {
-                    if current == 0 {
-                        Some(Seek::Offset(0.0))
-                    } else {
-                        prev_on_other_row.and_then(|m| self.month_key(m.row)).map(Seek::Row)
-                    }
-                }
-                _ => None,
-            }
-        };
-        let Some(target) = target else {
-            return false;
-        };
-        // The web clears the hover so the pill follows the sought scroll (DateScrubber.tsx:293).
-        // The pill text rebuilds in the view, so keyboard seeks run it.
-        self.clear_hover();
-        self.refresh();
-        match target {
-            Seek::Offset(at) => tx.scroll_to_instant(VIEWPORT, 0.0, at),
-            Seek::Row(key) => tx.scroll_key_to(key, 0.0),
-        }
-        true
     }
 
     /// Scenes: arm a hover preview at `frac` of the track, applied once months lay out.
@@ -783,6 +767,16 @@ impl ScrollLive {
     #[cfg(test)]
     pub(crate) fn scans_for_test(&self) -> usize {
         self.scan_count.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_exact_for_test(&self) -> f32 {
+        self.max_exact.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn key_builds_for_test(&self) -> usize {
+        self.key_builds.get()
     }
 
     pub(crate) fn viewport_h(&self) -> f32 {

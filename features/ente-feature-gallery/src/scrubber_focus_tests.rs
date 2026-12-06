@@ -108,7 +108,8 @@ fn stale_year_blur_leaves_the_hover_preview_alone() {
     );
 }
 
-/// A focused year with no hover sample must not borrow the slider's scroll preview.
+/// A focused year with no hover sample must not borrow the slider's scroll preview, and a
+/// focused slider must still show the presented row's month.
 #[test]
 fn focused_year_without_hover_has_no_pill() {
     use crate::layout::Grid;
@@ -131,6 +132,9 @@ fn focused_year_without_hover_has_no_pill() {
     });
     let live = ScrollLive::default();
     live.sync_months(&[item], &layout, 587.0);
+    // Publish a presented row, so the "no pill" fallback is the year focus's doing and
+    // not a missing range.
+    live.set_visible(0..1);
     let mut at = ScrollPos::default();
     at.offset = [0.0, 0.0];
     at.max = [0.0, 9_000.0];
@@ -150,6 +154,16 @@ fn focused_year_without_hover_has_no_pill() {
     live.refresh();
     assert!(
         live.pill_label().is_none(),
-        "no hover sample and no slider focus means no pill"
+        "a focused year with no hover sample does not borrow the slider preview"
+    );
+    live.focus_event(FocusEvent::Slider {
+        inside: true,
+        visible: true,
+    });
+    live.refresh();
+    assert_eq!(
+        live.pill_label().as_deref(),
+        Some("May 2026"),
+        "slider focus shows the presented row's month"
     );
 }
