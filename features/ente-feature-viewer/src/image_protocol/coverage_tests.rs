@@ -199,7 +199,7 @@ fn complete_at_full_plan_settles_at_actual_source_coverage() {
     assert!(
         matches!(
             &state,
-            ImageState::Visible { view, .. } if view.1 == tex(100, 1000, 500).1
+            ImageState::Visible { view, .. } if view == &tex(100, 1000, 500)
         ),
         "{state:?}"
     );

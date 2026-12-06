@@ -39,6 +39,18 @@ fn provisional_neighbors_settle_after_their_initial_decodes() {
                 break;
             }
         }
+        for owner in &owners {
+            let image = r.broker().by_id(owner.id()).and_then(Slot::ticket).unwrap().generation - 1;
+            assert!(matches!(r.image(image as usize), Some(ImageState::Recoverable {
+                work: Work { retained: RetainedView::Mounted(view), .. },
+                cause: RecoveryCause::RefinementPending,
+            }) if view.0 == owner.id().0));
+        }
+        assert_eq!(
+            owners.len(),
+            2,
+            "both neighbours must publish and retain their own uploads"
+        );
         let settled = queue.is_empty();
         r.close();
         drop(queue);
@@ -154,7 +166,16 @@ fn retiring_own_complete_preview_cannot_restart_provisional_replacement() {
     );
     r.decoded(ticket);
     let next = p.own(()).uploaded((), Request::Fit(large), Quality::Provisional);
-    r.poll();
+    let effects = r.poll();
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::RetireTexture(id) if *id == old.id()))
+    );
+    assert!(matches!(r.image(0), Some(ImageState::Recoverable {
+        work: Work { retained: RetainedView::Mounted(view), .. },
+        cause: RecoveryCause::RefinementPending,
+    }) if view.0 == next.id().0));
     old.retire().complete();
     assert!(!r.poll().iter().any(|e| matches!(e, HostEffect::Decode { .. })));
     r.close();
