@@ -154,7 +154,7 @@ pub fn locate(host: &HostEnvironment) -> ConverterAvailability {
     locate_with_sips(host, Path::new(SYSTEM_SIPS))
 }
 
-fn locate_with_sips(host: &HostEnvironment, sips: &Path) -> ConverterAvailability {
+pub(crate) fn locate_with_sips(host: &HostEnvironment, sips: &Path) -> ConverterAvailability {
     match host.os {
         OperatingSystem::MacOs => availability(check_program(sips, ProgramLocation::System, ConverterBackend::Sips)),
         OperatingSystem::Linux | OperatingSystem::Windows => {

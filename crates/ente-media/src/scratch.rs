@@ -21,17 +21,27 @@ pub struct ScratchRoot {
 }
 
 impl ScratchRoot {
-    /// Create/open the fixed leaf below `base`, verify 0700 ownership, and remove leftovers.
-    /// The base must not be writable by other users; descriptor-relative removal is #62 work.
+    /// Create/open the fixed leaf, verify 0700 ownership, and sweep leftovers. The startup
+    /// caller runs this once under the cache lock; the base must not be writable by others.
     pub fn prepare(base: &Path) -> Result<Self, ScratchError> {
+        Self::with_sweep(base, true)
+    }
+
+    /// Open the fixed leaf without sweeping. Safe for a second converter while a live
+    /// session exists; the startup sweep is [`Self::prepare`].
+    pub fn open(base: &Path) -> Result<Self, ScratchError> {
+        Self::with_sweep(base, false)
+    }
+
+    fn with_sweep(base: &Path, sweep: bool) -> Result<Self, ScratchError> {
         let root = normalize_root(base)?.join(scratch_directory_name());
         #[cfg(unix)]
         {
-            prepare_unix(&root)
+            prepare_unix(&root, sweep)
         }
         #[cfg(not(unix))]
         {
-            prepare_windows(&root)
+            prepare_windows(&root, sweep)
         }
     }
     pub fn path(&self) -> &Path {
@@ -226,7 +236,25 @@ fn io_error(action: &'static str, path: &Path, source: io::Error) -> ScratchErro
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_removal() {
+    FAIL_NEXT_REMOVAL.with(|fault| fault.set(true));
+}
+
 fn remove_session(path: &Path) -> Result<(), ScratchError> {
+    #[cfg(test)]
+    if FAIL_NEXT_REMOVAL.with(|fault| fault.replace(false)) {
+        return Err(ScratchError::Io {
+            action: "remove scratch session",
+            path: path.to_path_buf(),
+            source: io::Error::from(io::ErrorKind::PermissionDenied),
+        });
+    }
     match fs::remove_dir_all(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -235,12 +263,12 @@ fn remove_session(path: &Path) -> Result<(), ScratchError> {
 }
 
 #[cfg(unix)]
-fn prepare_unix(path: &Path) -> Result<ScratchRoot, ScratchError> {
-    prepare_unix_for_owner(path, rustix::process::geteuid().as_raw())
+fn prepare_unix(path: &Path, sweep: bool) -> Result<ScratchRoot, ScratchError> {
+    prepare_unix_for_owner(path, rustix::process::geteuid().as_raw(), sweep)
 }
 
 #[cfg(unix)]
-fn prepare_unix_for_owner(root: &Path, owner: u32) -> Result<ScratchRoot, ScratchError> {
+fn prepare_unix_for_owner(root: &Path, owner: u32, sweep: bool) -> Result<ScratchRoot, ScratchError> {
     match create_root(root) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -258,7 +286,9 @@ fn prepare_unix_for_owner(root: &Path, owner: u32) -> Result<ScratchRoot, Scratc
     }
     let dir = open_directory(root)?;
     validate_directory(&dir, root, owner)?;
-    sweep_entries(root)?;
+    if sweep {
+        sweep_entries(root)?;
+    }
     Ok(ScratchRoot {
         path: root.to_path_buf(),
         dir,
@@ -341,14 +371,16 @@ fn validate_directory(dir: &std::os::fd::OwnedFd, path: &Path, owner: u32) -> Re
 }
 
 #[cfg(not(unix))]
-fn prepare_windows(root: &Path) -> Result<ScratchRoot, ScratchError> {
+fn prepare_windows(root: &Path, sweep: bool) -> Result<ScratchRoot, ScratchError> {
     match fs::create_dir(root) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(io_error("create scratch root", root, error)),
     }
     inspect_directory(root)?;
-    sweep_entries(root)?;
+    if sweep {
+        sweep_entries(root)?;
+    }
     Ok(ScratchRoot {
         path: root.to_path_buf(),
     })

@@ -140,8 +140,8 @@ desktop binary even though standalone ente-media only requests JPEG/PNG/WebP.
 
 Owner sign-off 2026-12-05: baseline C-family conversion uses libvips 8.18.7 helpers on
 Linux/Windows and built-in sips on macOS; see [decision](../garden/decisions.md#baseline-image-converters-owner-sign-off-2026-12-05).
-Slice 9 pins/verifies the helper, locates it, and validates scratch (installer wiring and
-conversion remain open): `packaging/vips/manifest.json`
+Slice 9 pins/verifies the helper, locates it, and validates scratch; slice 10 adds the headless
+conversion adapter. `packaging/vips/manifest.json`
 pins release `8.18.7-1` for `linux-x86_64`, `linux-aarch64` and `windows-x86_64` with asset name,
 install name, SHA-256, size, LGPL licence, source and notices; `scripts/fetch-vips.py` verifies
 size/digest and publishes mode 0744, and the `packaging` CI job re-hashes the cached assets.
@@ -151,14 +151,21 @@ typed availability result and the exact official argv for the slice-10 hook. On 
 `crates/ente-media/src/scratch.rs` owns a fixed `ente-<uid>-converter` leaf, creates it 0700,
 refuses an existing non-0700/foreign directory instead of chmodding it, and creates 0600 files
 relative to opened handles with `O_EXCL | O_NOFOLLOW`; Windows rejects symlinks/reparse points but
-its owner/ACL/by-handle verification remains slice-10 work. `ScratchRoot::prepare` performs the
-startup sweep when called, but the app has no startup caller yet and drop cleanup is best effort;
-startup wiring and descriptor-relative removal remain slice-10 work. No conversion
-adapter or format decode is implemented here; HEIC/RAW/TIFF/PSD/JP2 conversion is slice 10. Loader coverage, bounded
-region output, RSS and the non-persistent/encrypted scratch backing remain acceptance work under
-#62. The manifest also records the upstream references (`desktop/scripts/vips.js:6-28,37-94,96-109`,
+its owner/ACL/by-handle verification remains slice-10 work. `Engine::start` calls
+`ScratchRoot::prepare` so the startup sweep runs before the viewer exists; drop cleanup is best
+effort and descriptor-relative removal remain #62 hardening. The headless HEIC/RAW/TIFF/PSD/JP2
+adapter is implemented below; loader coverage, bounded region output, RSS and the
+non-persistent/encrypted scratch backing remain acceptance work under #62. The manifest also records the upstream references (`desktop/scripts/vips.js:6-28,37-94,96-109`,
 `desktop/src/main/services/image.ts:33-61`); upstream also publishes a Windows arm64 helper that
-this client does not build. Rune `crates/rune-image/Cargo.toml:19-24,32-35` (at the pin above) offers the AVIF candidate
+this client does not build. Slice 10 adds the headless adapter in `crates/ente-media/src/convert.rs`
+for `web/packages/media/formats.ts:4-21` plus `heif` (`:26-29`): 0600 scratch input/output,
+`vips copy`/`sips -s format jpeg` (`image.ts:33-61`), a file-backed `ConvertedJpeg`, caller-owned
+cancellation and memory (`len()`), no output-size refusal and no default deadline (matching
+Electron; `convert-core.ts:29-56` falls back to the original blob), typed timeout/cancel/nonzero/
+unsafe-output errors and a kill/reap process machine. Linux tests convert a generated 32×32 TIFF
+and HEIC through libvips 8.18.7; a 4000×3000 TIFF → JPEG measured 0.106 s wall and 47.7 MiB peak
+child RSS (helper only, warm cache). Viewer wiring, thumbnail/region output and per-OS loader
+evidence remain #62. Rune `crates/rune-image/Cargo.toml:19-24,32-35` (at the pin above) offers the AVIF candidate
 (avif-parse + rav1d + yuv), and its default `svg` feature uses resvg; headless media reuse must
 respect the no-Rune dependency boundary.
 
@@ -176,22 +183,22 @@ plans per family are in [viewer.md](../design/viewer.md#locked-decoder-audit-202
 | GIF, static/animated | I; known GIF MIME in `web/packages/media/file-type.ts:19` | Not explicitly enabled by media lane | Gap #62 |
 | APNG | I: PNG passthrough preserves source; playback depends on browser | No animation playback | Gap #62 (fixture confirmation required) |
 | AVIF, still/animation | I: no forced JPEG conversion; browser capability decides each profile/animation | Not enabled | Gap #62; animation/profile matrix required |
-| HEIC/HEIF | C: detector extension `heic` enters native JPEG conversion, then HEIC probe/Wasm fallback (I). `isHEICExtension` accepts heif, but `needsJPEGConversion` lists heic only: a literal heif detection would bypass conversion. Do not assume both always convert. | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62; validate detector normalization and OS capabilities |
-| ARW | C: requested native JPEG conversion, success depends on packaged loader/OS | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
-| CR2 | C: native JPEG conversion | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
-| CR3 | C: native JPEG conversion | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
-| DNG | C: native JPEG conversion | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
-| NEF | C: native JPEG conversion | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
-| NRW | C: native JPEG conversion; MIME fallback `file-type.ts:39-42` | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
-| ORF | C: native JPEG conversion; MIME fallback `file-type.ts:29-32` | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
-| PEF | C: native JPEG conversion; MIME fallback `file-type.ts:44-47` | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
-| RAF | C: native JPEG conversion; MIME fallback `file-type.ts:24-27` | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
-| RW2 | C: native JPEG conversion | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
-| SRW | C: native JPEG conversion; MIME fallback `file-type.ts:49-52` | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
+| HEIC/HEIF | C: detector extension `heic` enters native JPEG conversion, then HEIC probe/Wasm fallback (I). `isHEICExtension` accepts heif, but `needsJPEGConversion` lists heic only: a literal heif detection would bypass conversion. Do not assume both always convert. | Headless vips/sips conversion to JPEG; viewer/package pending | Gap #62; validate detector normalization and OS capabilities |
+| ARW | C: requested native JPEG conversion, success depends on packaged loader/OS | Headless vips/sips conversion to JPEG; viewer/package pending | Gap #62 |
+| CR2 | C: native JPEG conversion | Headless vips/sips conversion to JPEG; viewer/package pending | Gap #62 |
+| CR3 | C: native JPEG conversion | Headless vips/sips conversion to JPEG; viewer/package pending | Gap #62 |
+| DNG | C: native JPEG conversion | Headless vips/sips conversion to JPEG; viewer/package pending | Gap #62 |
+| NEF | C: native JPEG conversion | Headless vips/sips conversion to JPEG; viewer/package pending | Gap #62 |
+| NRW | C: native JPEG conversion; MIME fallback `file-type.ts:39-42` | Headless vips/sips conversion to JPEG; viewer/package pending | Gap #62 |
+| ORF | C: native JPEG conversion; MIME fallback `file-type.ts:29-32` | Headless vips/sips conversion to JPEG; viewer/package pending | Gap #62 |
+| PEF | C: native JPEG conversion; MIME fallback `file-type.ts:44-47` | Headless vips/sips conversion to JPEG; viewer/package pending | Gap #62 |
+| RAF | C: native JPEG conversion; MIME fallback `file-type.ts:24-27` | Headless vips/sips conversion to JPEG; viewer/package pending | Gap #62 |
+| RW2 | C: native JPEG conversion | Headless vips/sips conversion to JPEG; viewer/package pending | Gap #62 |
+| SRW | C: native JPEG conversion; MIME fallback `file-type.ts:49-52` | Headless vips/sips conversion to JPEG; viewer/package pending | Gap #62 |
 | CRW | Detected fallback `file-type.ts:34-37`, but absent from C conversion list; I passes through | None | Capability unproven — investigate #62, not a claimed Electron decode |
-| TIFF/TIF | C: native JPEG conversion, browser fallback if conversion fails | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
-| JPEG 2000 / JP2 | C: native JPEG conversion, platform loader dependent | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
-| PSD | C: native JPEG conversion, platform loader dependent | Helper pinned and verified; not yet packaged; adapter pending slice 10 | Gap #62 |
+| TIFF/TIF | C: native JPEG conversion, browser fallback if conversion fails | Headless vips/sips conversion to JPEG; viewer/package pending | Gap #62 |
+| JPEG 2000 / JP2 | C: native JPEG conversion, platform loader dependent | Headless vips/sips conversion to JPEG; viewer/package pending | Gap #62 |
+| PSD | C: native JPEG conversion, platform loader dependent | Headless vips/sips conversion to JPEG; viewer/package pending | Gap #62 |
 | BMP | I: browser image; L includes BMP pairing | Not explicitly enabled by media lane | Gap #62 |
 | JPEG XL / JXL | I generic detection/passthrough only; absent from C conversion list, no explicit JXL viewer decoder | None | Capability unproven — #62 fixtures; do not promise Chromium JXL support |
 | SVG | No known-extension fallback; text SVG can fail binary type detection (`detect-type.ts:19-49,65-69`). I returns original on error, so a stored image may render in browser; no dedicated SVG converter | None | Capability unproven — #62 stored-file and import fixtures; no active SVG execution proposed |

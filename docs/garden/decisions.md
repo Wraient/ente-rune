@@ -20,6 +20,15 @@ Auth deadlines are also gaps until slow-success reconciliation is demonstrated (
 S3 scope deferrals below remain work, not exceptions to this rule; in particular mutual exclusion
 must preserve the user's submit intent (#59).
 
+## Converter scratch is plaintext until #62's encrypted backing lands (2026-12-06)
+
+`ente_media::convert` writes the converter input and output as 0600 files inside a 0700,
+owner-verified scratch directory, removes them on drop and sweeps leftovers at startup. This is
+not crash-safe privacy: a crash can leave plaintext until the next start, and the design's
+encrypted/non-persistent scratch backing is still #62 work. No production caller passes private
+media to this path yet; a caller must not do so until that backing lands. This is the same
+tracked gap as the slice-9 scratch decision, not a new exception.
+
 ## Baseline image converters: owner sign-off (2026-12-05)
 
 Wraient approved bundling **libvips 8.18.7 as a helper subprocess on Linux and Windows**, and
