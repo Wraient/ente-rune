@@ -393,6 +393,26 @@ fn type_text_and_key_names_never_reach_the_transcript_line() {
     assert_eq!(env, crate::agent::scrub_command(&env));
 }
 
+/// A secret pasted while a plain field is focused is refused before anything is
+/// typed, so the value can never surface in the tree, the a11y dump or a snap.
+#[test]
+fn type_env_refuses_secrets_into_plain_fields() {
+    let (mut driver, _dir) = session(None);
+    wait_screen(&mut driver, "auth-email-screen");
+    run(&mut driver, &serde_json::json!({"cmd": "tap", "key": "auth-email"}));
+    let reply = driver.execute(&serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_PASSWORD"}));
+    assert_eq!(
+        reply["ok"], false,
+        "secret paste into a plain field must be refused: {reply}"
+    );
+    // The refusal happens before typing: nothing secret reached the tree or a11y.
+    let reply = run(&mut driver, &serde_json::json!({"cmd": "tree"}));
+    assert_redacted(&reply);
+    assert!(!serde_json::to_string(&reply).unwrap().contains(PASSWORD));
+    let reply = run(&mut driver, &serde_json::json!({"cmd": "a11y"}));
+    assert_redacted(&reply);
+}
+
 #[test]
 fn agent_flags_are_taken_in_agent_mode_only() {
     fn args(s: &str) -> Vec<String> {

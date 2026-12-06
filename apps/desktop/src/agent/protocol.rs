@@ -95,6 +95,25 @@ pub(crate) fn valid_secret_name(name: &str) -> bool {
             .all(|b| b == b'_' || b.is_ascii_uppercase())
 }
 
+/// Whether a `type_env` variable holds a secret, recognized by suffix, so operator
+/// emails and hosts paste anywhere while passwords, codes and tokens are confined
+/// to secure destinations (see `Driver::secret_destination_ok`).
+pub(crate) fn is_secret_var(name: &str) -> bool {
+    [
+        "_PASSWORD",
+        "_PASSWD",
+        "_PASS",
+        "_SECRET",
+        "_TOKEN",
+        "_KEY",
+        "_CODE",
+        "_OTP",
+        "_PIN",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix))
+}
+
 /// Build the engine config (scratch dirs, else `Config::standard`).
 pub(crate) fn engine_config(options: &Options, endpoint: &str, scratch: &Path) -> Result<Config, String> {
     if options.mock {

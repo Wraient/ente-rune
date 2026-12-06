@@ -66,7 +66,7 @@ failed `expect` fails the run.
 | `wheel` | `{"dy", "dx"?, "x"?, "y"?}` at the viewport centre by default. |
 | `key` | `{"name", "mods"?}`: `Enter`, `Backspace`, arrows, `F1`–`F24`, single chars → `Key::Text`. |
 | `type` | Paste literal text into the focused field (visible in the transcript as `***`). |
-| `type_env` | Paste `$VAR` without echoing it. Names must match `^ENTE_TEST_[A-Z_]+$`. |
+| `type_env` | Paste `$VAR` without echoing it. Names must match `^ENTE_TEST_[A-Z_]+$`; secret suffixes (`_PASSWORD`, `_SECRET`, `_CODE`, …) paste only into secure fields and code boxes. |
 | `resize` | `{"w","h"}`: headless viewport resize on the virtual clock. |
 | `wait` | `{"for": target\|"idle", "timeout_ms"?}`: pumps frames (60 Hz virtual time, engine wakes, `poll` drains, with scheduler yields) until the condition holds on a presented frame. `idle` requires both frame quiet *and* an unchanged presented tree across the quiet run (a blinking caret still settles; a late font load, engine answer or relayout restarts the verdict). The loop ends only when the frame budget *and* the wall-clock deadline both expire, so a slow engine under load cannot false-timeout. A timeout fails with a state/tree diagnostic dump. There is no `sleep` command. |
 | `snap` | `{"path"?}`: current frame PNG at session size × scale. |
@@ -80,12 +80,18 @@ reply is `ok: false` with `expected`/`actual` JSON and an auto-`snap` of the fai
 ## Secrets
 
 `type_env` values come from the `ENTE_TEST_*` snapshot taken once at startup, so a
-recorded script replays against the same secrets. Replies, the tree, `a11y`, the
-transcript and logs never carry them: secure fields have no text in the first place,
-and `type`/`key` text is scrubbed to `***` before the transcript line is written. The
-sample journey uses `type_env` for email and password alike (email shows as typed text
-afterwards, exactly as with a real user typing it — that is app behaviour, not an
-echo: the command, reply and transcript never contain the value).
+recorded script replays against the same secrets. Names matching `*_PASSWORD`,
+`*_SECRET`, `*_TOKEN`, `*_KEY`, `*_CODE`, `*_OTP` or `*_PIN` are secrets and only
+paste into a secure field or a code box — anywhere else (for example the plain
+email field) the command is refused before anything is typed, so the value can
+never surface in the tree, the a11y dump or a snapshot. Non-secret names (emails,
+hosts) paste anywhere. Replies, the tree, `a11y`, the transcript and logs never
+carry secret values: secure fields have no text in the first place, and `type`/`key`
+text is scrubbed to `***` before the transcript line is written. The sample journey
+uses `type_env` for email and password alike (email shows as typed text afterwards,
+exactly as with a real user typing it — that is app behaviour, not an echo: the
+command, reply and transcript never contain the value). Snaps render pixels as-is,
+like `--snap`: do not snap a screen showing secrets.
 
 ## Determinism
 

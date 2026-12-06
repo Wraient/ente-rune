@@ -14,7 +14,8 @@ use ente_sync::{Config, Engine};
 use rune::{App, Env, KeyEvent, Runtime};
 
 use super::protocol::{
-    engine_config, expect_state_matches, parse_key, parse_mods, snapshot_secrets, valid_secret_name, validate_expect,
+    engine_config, expect_state_matches, is_secret_var, parse_key, parse_mods, snapshot_secrets, valid_secret_name,
+    validate_expect,
 };
 use crate::options::Options;
 use crate::{State, boot, configure_app, spec, startup};
@@ -471,11 +472,30 @@ impl Driver {
         if !valid_secret_name(var) {
             return Err(format!("type_env refuses \"{var}\": names match ^ENTE_TEST_[A-Z_]+$"));
         }
+        if !self.secret_destination_ok(var) {
+            return Err(format!(
+                "type_env refuses {var} here: focus a password field or code box first"
+            ));
+        }
         let value = self.secrets.get(var).ok_or(format!("type_env: \"{var}\" is not set"))?;
         self.rt.paste(value.clone());
         self.pump();
         self.pump();
         Ok(serde_json::Value::Object(Default::default()))
+    }
+
+    /// Whether a `type_env` value may be pasted with the current focus. Secret
+    /// values (passwords, codes, tokens: see `is_secret_var`) only reach secure
+    /// Rune fields and the OTP boxes, never a plain field where they would show up
+    /// in the tree, the a11y dump and snapshots. Non-secret names paste anywhere.
+    fn secret_destination_ok(&self, var: &str) -> bool {
+        if !is_secret_var(var) {
+            return true;
+        }
+        if self.rt.has_secure_focus() {
+            return true;
+        }
+        self.focus_key().as_deref().is_some_and(|k| k.starts_with("auth-code-"))
     }
 
     fn cmd_resize(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
