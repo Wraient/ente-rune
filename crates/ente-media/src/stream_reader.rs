@@ -47,7 +47,8 @@
 //! FINAL or PUSH/REKEY; this runs only on an invalid stream, and an authenticated MESSAGE re-read
 //! after a non-MESSAGE tag byte reports [`StreamError::SourceChanged`].
 //!
-//! The reader keeps one decrypted chunk in memory and zeroizes it on eviction and drop. The key
+//! The reader keeps one decrypted chunk in memory and zeroizes it on eviction and drop; replacing
+//! it transiently holds the old cached chunk and the new buffer, both zeroized. The key
 //! arrives as a reference to the zeroizing [`Key`] and is re-derived into a zeroizing HChaCha20
 //! key; `chacha20` and `poly1305` enable their `zeroize` features, so their internal state is
 //! cleared on drop. There are no modes or phases, so no state machine is needed.
@@ -69,6 +70,13 @@ const MAC_BYTES: usize = 16;
 const TAG_BLOCK_BYTES: usize = 64;
 const TAG_MESSAGE: u8 = 0;
 const TAG_FINAL: u8 = 3;
+
+/// Ceiling on the MAC-derived nonce table: one 8-byte entry per chunk. 1 MiB covers 131,072
+/// chunks (512 GiB of ciphertext body), far above any Ente file, and keeps a cold tail read's
+/// table bounded instead of the 32 GiB the `u32` chunk counter alone would allow. The cap is a
+/// power of two, so `Vec` growth never allocates more than the cap.
+const MAX_NONCE_TABLE_BYTES: usize = 1 << 20;
+const MAX_CHUNKS: u64 = (MAX_NONCE_TABLE_BYTES / 8) as u64;
 
 /// Ciphertext bytes at rest for [`RandomAccessDecryptor`].
 ///
@@ -120,6 +128,10 @@ pub enum StreamError {
     /// tag byte and a MAC. This includes a body shorter than 17 bytes and a truncated final chunk.
     #[error("ciphertext length {length} does not match the secretstream chunk layout")]
     InvalidLayout { length: u64 },
+    /// The body would need a nonce table above the reader's 1 MiB budget (131,072 chunks, 512 GiB
+    /// of ciphertext). Rejected at construction so a cold tail read cannot allocate unboundedly.
+    #[error("ciphertext length {length} exceeds the reader's nonce-table budget")]
+    BodyTooLarge { length: u64 },
     /// The stored MAC did not match. The chunk's bytes were not returned.
     #[error("chunk {index} failed authentication")]
     Authentication { index: usize },
@@ -154,11 +166,14 @@ impl StreamError {
         match self {
             Self::Source(SourceError::Unavailable) => io::ErrorKind::WouldBlock,
             Self::Source(SourceError::Io(error)) => match error.kind() {
-                // A standard `Read` retries `Interrupted` forever; this error is terminal.
-                io::ErrorKind::Interrupted => io::ErrorKind::Other,
+                // A standard `Read` retries `Interrupted` forever, and kind-based callers treat
+                // `WouldBlock` as "try again"; both are terminal unless the typed cause says
+                // `Unavailable`. The original error stays as the cause.
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => io::ErrorKind::Other,
                 kind => kind,
             },
             Self::InvalidLayout { .. }
+            | Self::BodyTooLarge { .. }
             | Self::Authentication { .. }
             | Self::EarlyFinal { .. }
             | Self::MissingFinal
@@ -180,8 +195,10 @@ pub fn stream_error(error: &io::Error) -> Option<&StreamError> {
     error.get_ref()?.downcast_ref()
 }
 
-/// Ceiling on the decrypted chunk kept in memory: one ciphertext chunk is at most
-/// `DECRYPTION_CHUNK_SIZE` = 4 MiB + 17 bytes, and its plaintext is at most 4 MiB.
+/// Ceiling on one decrypted chunk buffer: a ciphertext chunk is at most
+/// `DECRYPTION_CHUNK_SIZE` = 4 MiB + 17 bytes, and its plaintext is at most 4 MiB. Replacing the
+/// cached chunk keeps the old plaintext live while the new buffer is decrypted, so two of these
+/// can exist at once.
 const MAX_CACHED_BYTES: usize = DECRYPTION_CHUNK_SIZE;
 
 /// A seekable reader over a file's decrypted plaintext.
@@ -426,6 +443,11 @@ impl Layout {
         // Chunk k uses counter k + 1; keep every counter representable.
         if chunk_count > u32::MAX as u64 {
             return Err(invalid);
+        }
+        // Bound the nonce table below the counter limit; a cold tail read would otherwise build
+        // an 8-byte entry for every earlier chunk.
+        if chunk_count > MAX_CHUNKS {
+            return Err(StreamError::BodyTooLarge { length: ciphertext_len });
         }
         let last_len = ciphertext_len - (chunk_count - 1) * chunk_bytes;
         if last_len < ABYTES as u64 {

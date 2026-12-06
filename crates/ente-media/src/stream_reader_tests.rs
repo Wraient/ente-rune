@@ -604,13 +604,14 @@ fn a_changed_prefix_tag_keeps_the_cached_chunk() {
 }
 
 #[test]
-fn a_terminal_interrupted_source_error_is_not_retried_by_read_to_end() {
-    struct InterruptedSource {
+fn a_terminal_source_error_is_not_advertised_as_a_retryable_io_kind() {
+    struct TerminalSource {
         calls: usize,
+        kind: io::ErrorKind,
         data: Vec<u8>,
     }
 
-    impl ChunkSource for InterruptedSource {
+    impl ChunkSource for TerminalSource {
         fn len(&self) -> u64 {
             self.data.len() as u64
         }
@@ -618,7 +619,7 @@ fn a_terminal_interrupted_source_error_is_not_retried_by_read_to_end() {
         fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
             self.calls += 1;
             if self.calls <= 3 {
-                return Err(SourceError::Io(io::Error::from(io::ErrorKind::Interrupted)));
+                return Err(SourceError::Io(io::Error::from(self.kind)));
             }
             let start = offset as usize;
             buf.copy_from_slice(&self.data[start..start + buf.len()]);
@@ -629,20 +630,52 @@ fn a_terminal_interrupted_source_error_is_not_retried_by_read_to_end() {
     let key = test_key(83);
     let plaintext = pattern(100);
     let (header, ciphertext) = encrypt(&plaintext, &key);
-    let source = InterruptedSource {
-        calls: 0,
-        data: ciphertext,
-    };
-    let mut decryptor = RandomAccessDecryptor::new(&key, header, source).unwrap();
 
-    // `read_to_end` retries `Interrupted` itself, so the outer kind must not be Interrupted.
-    let error = read_all(&mut decryptor).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::Other);
-    assert!(matches!(
-        stream_error(&error),
-        Some(StreamError::Source(SourceError::Io(inner)))
-            if inner.kind() == io::ErrorKind::Interrupted
-    ));
+    // `read_to_end` retries `Interrupted`, and kind-based callers wait on `WouldBlock`; a terminal
+    // source error must use neither outer kind.
+    for kind in [io::ErrorKind::Interrupted, io::ErrorKind::WouldBlock] {
+        let source = TerminalSource {
+            calls: 0,
+            kind,
+            data: ciphertext.clone(),
+        };
+        let mut decryptor = RandomAccessDecryptor::new(&key, header, source).unwrap();
+        let error = read_all(&mut decryptor).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other, "{kind:?}");
+        assert!(
+            matches!(
+                stream_error(&error),
+                Some(StreamError::Source(SourceError::Io(inner))) if inner.kind() == kind
+            ),
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn a_body_above_the_nonce_table_budget_is_rejected() {
+    struct ClaimedLenSource(u64);
+
+    impl ChunkSource for ClaimedLenSource {
+        fn len(&self) -> u64 {
+            self.0
+        }
+
+        fn read_at(&mut self, _offset: u64, _buf: &mut [u8]) -> Result<(), SourceError> {
+            unreachable!("construction performs no source I/O");
+        }
+    }
+
+    let chunk_bytes = DECRYPTION_CHUNK_SIZE as u64;
+    let at_limit = MAX_CHUNKS * chunk_bytes;
+    assert!(
+        RandomAccessDecryptor::new(&test_key(103), Header::from_bytes([0; 24]), ClaimedLenSource(at_limit),).is_ok(),
+        "a body at the nonce-table budget is accepted"
+    );
+
+    let over = at_limit + chunk_bytes;
+    let result = RandomAccessDecryptor::new(&test_key(103), Header::from_bytes([0; 24]), ClaimedLenSource(over));
+    assert!(matches!(result, Err(StreamError::BodyTooLarge { length }) if length == over));
 }
 
 #[test]

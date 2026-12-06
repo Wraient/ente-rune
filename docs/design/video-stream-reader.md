@@ -2,8 +2,8 @@
 
 Slice 1 of video playback: a headless, seekable reader that decrypts any 4 MiB secretstream chunk
 on demand. It is the byte source a later FFmpeg custom-AVIO slice and a later progressive-download
-slice build on; neither is part of this change. Plaintext exists only in the reader's one-chunk
-cache and the caller's buffer.
+slice build on; neither is part of this change. Plaintext exists only in the reader's cached chunk,
+its replacement buffer while a new chunk is decrypted, and the caller's buffer.
 
 ## Why the sequential decryptor is not enough
 
@@ -58,27 +58,34 @@ cache file and answers `SourceError::Unavailable` for ranges that have not arriv
 returns that as an `io::Error` with kind `WouldBlock`, and `stream_error(&io::Error)` recovers the
 typed cause so an AVIO read callback can report `AVERROR(EAGAIN)` and retry. `StreamError::
 is_retryable` is true only for `Unavailable`. A failed read never advances the position and never
-copies bytes, but nonce entries completed before the failure are retained; the nonce scan runs on
-the read after a seek, not inside `seek` itself. A terminal `SourceError::Io` whose kind is
-`Interrupted` is exposed as `Other` so a standard `Read` loop cannot retry it forever. The reader
-blocks on source I/O by design; the AVIO slice runs it on the FFmpeg decode thread, never the UI
-thread.
+copies bytes. A source that answers `Unavailable` keeps the nonce entries completed before the
+failure; an authentication failure instead drops the entries derived from earlier MACs, so its
+retry may read those metadata ranges again. The nonce scan runs on the read after a seek, not inside
+`seek` itself. A terminal `SourceError::Io` whose kind is `Interrupted` or `WouldBlock` is exposed as
+`Other`, so neither a standard `Read` loop nor a kind-based waiter retries it forever; the original
+error stays recoverable as the typed cause. The reader blocks on source I/O by design; the AVIO
+slice runs it on the FFmpeg decode thread, never the UI thread.
 
-Seeking to the end (an MP4 with its `moov` atom at the end does this before any frame) authenticates
-the last chunk but only inspects the earlier chunks: their tag bytes and stored MACs are read, not
-their payloads. Slice 2's downloader must therefore fetch each earlier chunk's authentication
-metadata — its leading 1-byte tag and trailing 16-byte MAC, 17 bytes per chunk — before the last
-chunk's body. A successful tail read proves the last chunk's payload and the final tag, not the
-authenticity of earlier bodies.
+Seeking to the end (an MP4 with its `moov` atom at the end does this before any frame) is only a
+position change: `SeekFrom::End(0)` returns the layout-derived length without validating the final
+MAC. The next nonempty read at or past `plaintext_len` authenticates the last chunk; it inspects the
+earlier chunks' tag bytes and stored MACs but not their payloads. Slice 2's downloader must therefore
+fetch each earlier chunk's authentication metadata — its leading 1-byte tag and trailing 16-byte MAC,
+17 bytes per chunk — before the last chunk's body. A successful tail read proves the last chunk's
+payload and the final tag, not the authenticity of earlier bodies.
 
-The decrypted chunk cache is one chunk: at most `DECRYPTION_CHUNK_SIZE` = 4 MiB + 17 bytes
-allocated, at most 4 MiB plaintext. It is replaced only after the new chunk authenticates, so an
+The decrypted chunk cache is one chunk in steady state: at most `DECRYPTION_CHUNK_SIZE` = 4 MiB + 17
+bytes allocated, at most 4 MiB plaintext. While a new chunk is decrypted the cached chunk stays live,
+so replacement transiently holds two such buffers (8 MiB + 34 bytes); the nonce table and the
+caller's buffer are separate. The cache is replaced only after the new chunk authenticates, so an
 error (including `Unavailable`) keeps the previous cache intact. Eviction and reader drop zeroize
 the plaintext. The HChaCha20-derived key and the per-chunk Poly1305 key live in `Zeroizing`, the
 `chacha20` and `poly1305` dependencies enable their `zeroize` features so internal cipher and MAC
 state is cleared on drop, and the input `Key` stays owned by the caller and is never stored.
 
-The MAC-derived nonce table grows lazily at 8 bytes per chunk. Seeking to chunk `k` reads, for each
+The MAC-derived nonce table grows lazily at 8 bytes per chunk, capped at 1 MiB (131,072 chunks,
+512 GiB of ciphertext body); a larger body is rejected at construction with `BodyTooLarge` so a cold
+tail read cannot allocate unboundedly. Seeking to chunk `k` reads, for each
 earlier chunk not yet seen, its 1-byte encrypted tag plus its 16-byte MAC and never its body; the
 tag read is what rejects an earlier FINAL or PUSH/REKEY. If an inspected prefix tag is not MESSAGE,
 the reader reads and authenticates that whole chunk before reporting the structural error, so a
@@ -101,6 +108,7 @@ wrong read, not a source that keeps changing the same range.
 | Input | Result |
 |---|---|
 | Body shorter than 17 bytes, or a final chunk shorter than 17 bytes | `InvalidLayout` at construction |
+| Body above the 1 MiB nonce-table budget (131,072 chunks) | `BodyTooLarge` at construction |
 | A chunk's MAC does not match | `Authentication { index }`; no plaintext from that chunk |
 | Last chunk's tag is MESSAGE | `MissingFinal` |
 | Any earlier chunk's tag is FINAL | `EarlyFinal { index }` after that chunk authenticates |
@@ -119,9 +127,10 @@ last chunk and its MESSAGE tag is rejected. A mid-chunk truncation either fails 
 of an earlier chunk change; a corrupt earlier tag byte instead fails the prefix inspection that the
 later read performs.
 
-EOF is also an authentication point: a read at or past `plaintext_len` decrypts the last chunk if
-it is not cached, so a zero-length file (whose only chunk has no plaintext) and a seek straight to
-the end both require a valid FINAL chunk. Reads stop returning plaintext at the first failure.
+EOF is also an authentication point: a nonempty read at or past `plaintext_len` decrypts the last
+chunk if it is not cached, so a zero-length file (whose only chunk has no plaintext) and the read
+that follows a seek to the end both require a valid FINAL chunk. A seek alone never authenticates.
+Reads stop returning plaintext at the first failure.
 
 ## No state machine
 
@@ -138,8 +147,9 @@ MAC, ciphertext and header tampering (both header halves); early FINAL, corrupt 
 missing FINAL, boundary and mid-chunk truncation, empty final chunk; PUSH/REKEY rejection;
 unavailable range during a chunk body read and during nonce-table building, each retried
 successfully, and a prefix MAC that lies once, which must heal on retry; a prefix tag that changes
-between reads, reported as `SourceChanged` while the cached chunk survives; terminal `Interrupted`
-mapping; and seek semantics. The PR body lists the mutation checks.
+between reads, reported as `SourceChanged` while the cached chunk survives; a body above the
+nonce-table budget; terminal `Interrupted` and `WouldBlock` source errors; and seek semantics. The
+PR body lists the mutation checks.
 
 Not covered here: wiring to FFmpeg's AVIO, the progressive-download source, real-service downloads,
 authenticity of an earlier chunk whose bytes are never read (its tag is inspected but its MAC is
