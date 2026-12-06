@@ -358,6 +358,30 @@ fn run_script(script: &[serde_json::Value]) -> Vec<serde_json::Value> {
 }
 
 #[test]
+fn malformed_expect_fails_before_the_command_runs() {
+    let (mut driver, _dir) = session(None);
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 60_000}),
+    );
+    // A non-object expect, an unknown predicate and a wrongly typed one all fail
+    // without running the command (no `tree` key in the reply proves no dispatch).
+    for bad in [
+        serde_json::json!({"cmd": "tree", "expect": 42}),
+        serde_json::json!({"cmd": "tree", "expect": {"bogus": 1}}),
+        serde_json::json!({"cmd": "tree", "expect": {"tree_contains": 42}}),
+    ] {
+        let reply = driver.execute(&bad);
+        assert_eq!(reply["ok"], false, "malformed expect passed: {reply}");
+        assert!(reply.get("tree").is_none(), "command ran despite bad expect: {reply}");
+        assert!(
+            reply["error"].as_str().unwrap_or_default().contains("expect"),
+            "error names the problem: {reply}"
+        );
+    }
+}
+
+#[test]
 fn type_text_and_key_names_never_reach_the_transcript_line() {
     let typed = serde_json::json!({"cmd": "type", "text": "hunter2"});
     assert_eq!(crate::agent::scrub_command(&typed)["text"], "***");
@@ -389,6 +413,9 @@ fn agent_flags_are_taken_in_agent_mode_only() {
     assert!(crate::options::parse(args("--agent --clock virtual")).is_ok());
     assert!(crate::options::parse(args("--agent --size 800")).is_err());
     assert!(crate::options::parse(args("--agent --theme sepia")).is_err());
+    // A directory flag followed by another flag is a missing argument, not a path.
+    assert!(crate::options::parse(args("--agent --profile-dir --mock")).is_err());
+    assert!(crate::options::parse(args("--agent --run-dir --mock")).is_err());
     // Without --agent the same flags still belong to Rune's tooling parser.
     let o = crate::options::parse(args("--snap a.png --scene gallery --size 800x600")).unwrap();
     assert!(!o.agent);

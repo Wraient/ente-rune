@@ -82,11 +82,14 @@ fn parse_count(args: &mut Args, flag: &str) -> Result<usize, String> {
     Ok(count)
 }
 
-/// Parse a `--flag DIR` directory for `--profile-dir` and `--run-dir` alike.
+/// Parse a `--flag DIR` directory for `--profile-dir` and `--run-dir` alike. A value
+/// that looks like another option is a missing argument, not a directory.
 fn parse_dir(args: &mut Args, flag: &str) -> Result<PathBuf, String> {
-    args.next()
-        .map(PathBuf::from)
-        .ok_or(format!("{flag} needs a directory"))
+    let dir = args.next().ok_or(format!("{flag} needs a directory"))?;
+    if dir.starts_with("--") {
+        return Err(format!("{flag} needs a directory, not another option"));
+    }
+    Ok(PathBuf::from(dir))
 }
 
 /// Parse an agent `--size WxH` viewport; Rune's own `--size` flag is forwarded untouched.

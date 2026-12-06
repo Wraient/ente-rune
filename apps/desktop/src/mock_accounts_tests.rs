@@ -16,7 +16,21 @@ struct NoKeyring;
 struct BrokenCredential {
     user: String,
 }
+/// Which mock profiles a logout cleared, for the logout test's assertion. Test-only:
+/// agent runtime sessions must not retain unbounded per-profile history.
+#[cfg(test)]
 pub(crate) static DELETED_KEYRING_USERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn record_deleted_user(user: &str) {
+    DELETED_KEYRING_USERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(user.to_string());
+}
+
+#[cfg(not(test))]
+fn record_deleted_user(_user: &str) {}
 
 fn no_keyring() -> keyring::Error {
     keyring::Error::PlatformFailure("test: no OS keyring".into())
@@ -44,10 +58,7 @@ impl keyring::credential::CredentialApi for BrokenCredential {
     fn delete_credential(&self) -> keyring::Result<()> {
         // This profile never saved a keyring credential, so a delete finds nothing. A
         // delete failure would make every logout retry fail at credential cleanup.
-        DELETED_KEYRING_USERS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(self.user.clone());
+        record_deleted_user(&self.user);
         Err(keyring::Error::NoEntry)
     }
 

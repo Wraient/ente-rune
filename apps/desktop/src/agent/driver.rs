@@ -14,7 +14,7 @@ use ente_sync::{Config, Engine};
 use rune::{App, Env, KeyEvent, Runtime};
 
 use super::protocol::{
-    engine_config, expect_state_matches, parse_key, parse_mods, snapshot_secrets, valid_secret_name,
+    engine_config, expect_state_matches, parse_key, parse_mods, snapshot_secrets, valid_secret_name, validate_expect,
 };
 use crate::options::Options;
 use crate::{State, boot, configure_app, spec, startup};
@@ -200,6 +200,13 @@ impl Driver {
 
     /// Execute one command; the envelope always carries `ok` and `frame`.
     pub fn execute(&mut self, command: &serde_json::Value) -> serde_json::Value {
+        // A malformed `expect` is rejected before anything runs: the command must not
+        // perform its action and then report success on an unchecked assertion.
+        if let Some(expect) = command.get("expect")
+            && let Err(error) = validate_expect(expect)
+        {
+            return serde_json::json!({"ok": false, "frame": self.frame, "error": error});
+        }
         let result = self.dispatch(command);
         let mut reply = match result {
             Ok(mut value) => {
@@ -497,7 +504,7 @@ impl Driver {
             }
             // Let engine and decode threads run: a tight virtual loop must not starve
             // the very work the condition waits for.
-            if pumped % 16 == 0 {
+            if pumped.is_multiple_of(16) {
                 std::thread::yield_now();
             }
         }

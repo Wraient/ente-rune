@@ -53,14 +53,15 @@ pub fn open_transcript(run_dir: &Path) -> Result<Mutex<std::fs::File>, String> {
     Ok(Mutex::new(file))
 }
 
-/// Append a command/reply line to the transcript.
-pub fn record_line(transcript: &Mutex<std::fs::File>, dir: &str, value: &serde_json::Value) {
+/// Append a command/reply line to the transcript; a failed write aborts the run
+/// instead of recording success without evidence.
+pub fn record_line(transcript: &Mutex<std::fs::File>, dir: &str, value: &serde_json::Value) -> std::io::Result<()> {
     let value = if dir == "in" {
         crate::agent::scrub_command(value)
     } else {
         value.clone()
     };
-    crate::agent::write_line(transcript, &serde_json::json!({dir: value}).to_string());
+    crate::agent::write_line(transcript, &serde_json::json!({dir: value}).to_string())
 }
 
 /// Snapshot every `ENTE_TEST_*` variable once at startup.
@@ -171,4 +172,24 @@ pub(crate) fn expect_state_matches(expected: &serde_json::Value, actual: &serde_
             actual.get(key) == Some(value)
         }
     })
+}
+
+/// Reject `expect` values that `check_expect` would skip without evaluating, so a
+/// malformed expectation cannot pass: the value must be an object of known predicates.
+pub(crate) fn validate_expect(expect: &serde_json::Value) -> Result<(), String> {
+    let object = expect.as_object().ok_or("expect must be a JSON object".to_string())?;
+    for (key, value) in object {
+        match key.as_str() {
+            "state" if value.is_object() => {}
+            "state" => return Err("expect.state must be an object".into()),
+            "tree_contains" | "a11y_contains" if value.is_string() => {}
+            "tree_contains" | "a11y_contains" => {
+                return Err(format!("expect.{key} must be a string"));
+            }
+            "focus" if value.is_null() || value.is_string() => {}
+            "focus" => return Err("expect.focus must be a string or null".into()),
+            other => return Err(format!("unknown expect predicate: {other}")),
+        }
+    }
+    Ok(())
 }

@@ -14,8 +14,6 @@ mod agent_tests;
 mod driver;
 mod protocol;
 
-use std::io::BufRead;
-
 use crate::options::Options;
 
 pub use driver::Driver;
@@ -41,17 +39,20 @@ fn run_inner(options: &Options) -> Result<i32, String> {
     let transcript = protocol::open_transcript(&run_dir)?;
 
     let stdin = std::io::stdin();
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|e| format!("read stdin: {e}"))?;
+    loop {
+        let line = read_bounded_line(&stdin).map_err(|e| format!("read stdin: {e}"))?;
+        let Some(line) = line else {
+            break;
+        };
         if line.trim().is_empty() {
             continue;
         }
         let command: serde_json::Value =
             serde_json::from_str(&line).map_err(|e| format!("bad command (one JSON object per line): {e}"))?;
-        protocol::record_line(&transcript, "in", &command);
+        protocol::record_line(&transcript, "in", &command).map_err(|e| format!("transcript: {e}"))?;
         let reply = session.execute(&command);
         let quit = command.get("cmd").and_then(|c| c.as_str()) == Some("quit") && reply_ok(&reply);
-        protocol::record_line(&transcript, "out", &reply);
+        protocol::record_line(&transcript, "out", &reply).map_err(|e| format!("transcript: {e}"))?;
         // A closed stdout (the client went away) ends the run quietly, never with a
         // broken-pipe panic; the evidence stays in the run dir.
         if write_reply(&reply).is_err() {
@@ -63,6 +64,27 @@ fn run_inner(options: &Options) -> Result<i32, String> {
     }
     session.finish();
     Ok(0)
+}
+
+/// One command line, capped so a malformed pipe cannot exhaust memory before JSON
+/// validation runs. `None` is clean EOF.
+fn read_bounded_line(stdin: &std::io::Stdin) -> std::io::Result<Option<String>> {
+    use std::io::{BufRead as _, Read as _};
+    // A command is a small object; anything larger is a malformed pipe, not input.
+    const MAX_LINE_BYTES: usize = 1024 * 1024;
+    let mut line = String::new();
+    let mut limited = stdin.lock().take(MAX_LINE_BYTES as u64 + 1);
+    limited.read_line(&mut line)?;
+    if line.is_empty() {
+        return Ok(None);
+    }
+    if !line.ends_with('\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "command line too long",
+        ));
+    }
+    Ok(Some(line))
 }
 
 /// Whether the reply counts as success.
@@ -101,11 +123,13 @@ pub(crate) fn scrub_command(command: &serde_json::Value) -> serde_json::Value {
     redacted
 }
 
-/// Flush a line to the locked transcript sink.
-pub(crate) fn write_line(sink: &std::sync::Mutex<std::fs::File>, line: &str) {
+/// Flush a line to the locked transcript sink; a failed write or flush is an error,
+/// never a silent gap in the evidence.
+pub(crate) fn write_line(sink: &std::sync::Mutex<std::fs::File>, line: &str) -> std::io::Result<()> {
     use std::io::Write as _;
-    if let Ok(mut file) = sink.lock() {
-        let _ = writeln!(file, "{line}");
-        let _ = file.flush();
-    }
+    let mut file = sink
+        .lock()
+        .map_err(|_| std::io::Error::other("transcript lock poisoned"))?;
+    writeln!(file, "{line}")?;
+    file.flush()
 }
