@@ -51,6 +51,8 @@ pub struct MediaRunner<E = fn(usize, BoundedPlan) -> Option<Bytes>> {
 }
 impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
     /// estimate includes codec/input/staging peak; the legacy decoder remains unbounded.
+    /// wake must enqueue a poll before fallible hooks (use leases::wake_after_schedule).
+    /// An opaque callback that panics before scheduling violates this contract.
     pub fn new(
         sources: [SourceLease; 4],
         current: usize,
@@ -189,6 +191,20 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
             );
         }
     }
+    fn publication_cause(&self, ticket: Ticket, coverage: Request, quality: Quality) -> CapacityCause {
+        if quality == Quality::Complete
+            && let Some(image) = self.image_for(ticket)
+            && let Some(ImageState::Uploading { ticket: live, work }) = self.image(image)
+            && *live == ticket && work.plan.extent == work.request.extent()
+        {
+            let discarded = match &work.retained {
+                RetainedView::Empty => false,
+                RetainedView::Mounted(old) => old.1.covers(coverage) && !coverage.covers(old.1),
+            };
+            if !discarded { return CapacityCause::Change; }
+        }
+        CapacityCause::NonProgress
+    }
     /// Woken by ownership transfer/drop, never polled by an idle timer.
     pub fn poll(&mut self) -> Vec<HostEffect> {
         self.poll_after(vec![])
@@ -211,7 +227,8 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                     coverage,
                     quality,
                 } => {
-                    queue.push_back(Pending::Broker(BrokerEvent::Uploaded(id)));
+                    let cause = self.publication_cause(ticket, coverage, quality);
+                    queue.push_back(Pending::Broker(BrokerEvent::Uploaded(id, cause)));
                     if let Some(image) = self.image_for(ticket) {
                         let lease = TextureLease(id.0, coverage);
                         let result = match quality {
@@ -250,8 +267,7 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
         effects.retain(|e| !matches!(e, HostEffect::RetireTexture(id) if completed.contains(id)));
         effects
     }
-    fn observe_own_publication(&mut self, origin: Ticket, before: u64) {
-        let Some(image) = self.image_for(origin) else { return };
+    fn observe_publication(&mut self, image: usize, before: u64, epoch: u64) {
         let work = match &mut self.state.images[image] {
             ImageState::Reserving { work, .. }
             | ImageState::Decoding { work, .. }
@@ -273,7 +289,7 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
         if let Some(work) = work
             && !work.capacity.accepts(before)
         {
-            work.capacity.observe(self.state.broker.epoch());
+            work.capacity.observe(epoch);
         }
     }
     fn run(&mut self, mut queue: VecDeque<Pending>) -> Vec<HostEffect> {
@@ -386,7 +402,7 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                 }
                 Pending::Broker(event) => {
                     let origin = match event {
-                        BrokerEvent::Uploaded(id)
+                        BrokerEvent::Uploaded(id, _)
                         | BrokerEvent::Mounted(id)
                         | BrokerEvent::Reuse(id)
                         | BrokerEvent::Released(id) => self.state.broker.by_id(id).and_then(Slot::ticket),
@@ -397,11 +413,6 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                     };
                     let before = self.state.broker.epoch();
                     let effects = broker_step(&mut self.state.broker, event);
-                    if let Some(origin) = origin
-                        && before != self.state.broker.epoch()
-                    {
-                        self.observe_own_publication(origin, before);
-                    }
                     for effect in effects {
                         match effect {
                             BrokerEffect::Granted(ticket, id) => self.answer(
@@ -440,9 +451,13 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
                             BrokerEffect::Released(ticket) => {
                                 self.answer(&mut queue, ticket, ImageEvent::Released { ticket });
                             }
-                            BrokerEffect::Capacity(epoch) => {
+                            BrokerEffect::Capacity(epoch, cause) => {
                                 for image in std::iter::once(self.current).chain((0..4).filter(|i| *i != self.current))
                                 {
+                                    if before != epoch && (cause == CapacityCause::NonProgress
+                                        || origin.is_some_and(|ticket| self.image_for(ticket) == Some(image))) {
+                                        self.observe_publication(image, before, epoch);
+                                    }
                                     queue.push_back(Pending::Image(image, ImageEvent::CapacityAvailable(epoch)));
                                 }
                             }
