@@ -11,7 +11,7 @@ const NARROW: (f32, f32) = (800.0, 700.0);
 /// The wide slot's width after 50 ms of the 200 ms `cubic-bezier(0.32, 0.72, 0, 1)` slide:
 /// `328 × y(0.25) = 255.555`. An independent cubic-bezier solve, not `Easing::eval`.
 const QUARTER_CURVE_WIDTH: f32 = 255.56;
-/// The same curve at 75 % of the time: `328 × y(0.375) = 323.59`.
+/// The same curve at 75 % of the time: `328 × y(0.75) = 325.49`.
 const THREE_QUARTER_CURVE_WIDTH: f32 = 325.49;
 
 fn runtime(size: (f32, f32), reduced: bool) -> rune::Runtime<State> {
@@ -378,6 +378,149 @@ fn the_drawer_is_modal_and_the_wide_panel_is_not() {
     narrow.pointer_up(x, y);
     narrow.frame(0.0);
     assert_eq!(narrow.state.section, Section::Photos, "the drawer blocks the rail");
+}
+
+#[test]
+fn the_closed_panel_is_inert_and_the_toggle_reports_expanded() {
+    let mut rt = runtime(WIDE, false);
+    let toggle = info(&rt, "nav-toggle");
+    assert_eq!(toggle.label.as_deref(), Some("Show navigation panel"));
+    assert_eq!(toggle.expanded, Some(false));
+    assert!(info(&rt, "sidebar-body").inert, "closed panel is inert");
+    click(&mut rt, "nav-toggle");
+    settle(&mut rt);
+    let toggle = info(&rt, "nav-toggle");
+    assert_eq!(toggle.label.as_deref(), Some("Hide navigation panel"));
+    assert_eq!(toggle.expanded, Some(true));
+    assert!(!info(&rt, "sidebar-body").inert, "open panel is interactive");
+}
+
+#[test]
+fn toggling_closed_mid_open_retargets_on_the_same_slide() {
+    let mut rt = runtime(WIDE, false);
+    click(&mut rt, "nav-toggle");
+    rt.frame(0.05);
+    assert!((width(&rt, "sidebar-slot") - QUARTER_CURVE_WIDTH).abs() <= 1.5);
+    click(&mut rt, "nav-toggle");
+    assert_eq!(rt.state.sidebar.state, SidebarState::Wide { panel_open: false });
+    let at_toggle = width(&rt, "sidebar-slot");
+    assert!(
+        at_toggle > 200.0 && at_toggle < 328.0,
+        "the panel keeps its position at the interrupt, got {at_toggle}"
+    );
+    settle(&mut rt);
+    assert_eq!(width(&rt, "sidebar-slot"), 0.0);
+    assert_eq!(element(&rt, "content").expect("card")[0], 72.0);
+    assert_eq!(element(&rt, "sidebar-body").expect("body")[0], -256.0);
+}
+
+#[test]
+fn narrowing_and_widening_mid_slide_keep_the_panel_state() {
+    let mut rt = runtime(WIDE, false);
+    click(&mut rt, "nav-toggle");
+    rt.frame(0.05);
+    rt.set_viewport(NARROW, 1.0);
+    rt.frame(FRAME);
+    rt.frame(FRAME);
+    assert_eq!(
+        rt.state.sidebar.state,
+        SidebarState::Narrow {
+            drawer_open: false,
+            panel_open: true
+        },
+        "the wide panel's open state survives a narrow layout"
+    );
+    settle(&mut rt);
+    assert_eq!(width(&rt, "sidebar-slot"), 0.0);
+    assert_eq!(element(&rt, "content").expect("card")[0], 72.0);
+    rt.set_viewport(WIDE, 1.0);
+    rt.frame(FRAME);
+    rt.frame(FRAME);
+    assert_eq!(rt.state.sidebar.state, SidebarState::Wide { panel_open: true });
+    settle(&mut rt);
+    assert_eq!(width(&rt, "sidebar-slot"), 328.0);
+    assert_eq!(element(&rt, "content").expect("card")[0], 400.0);
+}
+
+#[test]
+fn mid_exit_escape_and_backdrop_do_not_revive_the_drawer() {
+    let mut rt = runtime(NARROW, false);
+    click(&mut rt, "nav-toggle");
+    settle(&mut rt);
+    click(&mut rt, "sidebar-close");
+    assert_eq!(rt.presented_focus_key(), Some("nav-toggle"));
+    rt.frame(0.05);
+    assert!(element(&rt, "sidebar-drawer").is_some(), "the exit is playing");
+    escape(&mut rt);
+    rt.pointer_down(650.0, 350.0);
+    rt.pointer_up(650.0, 350.0);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.sidebar.state,
+        SidebarState::Narrow {
+            drawer_open: false,
+            panel_open: false
+        },
+        "mid-exit input cannot reopen the drawer"
+    );
+    settle(&mut rt);
+    assert!(element(&rt, "sidebar-drawer").is_none());
+    assert!(element(&rt, "sidebar-backdrop").is_none());
+}
+
+#[test]
+fn switching_sections_under_an_open_drawer_keeps_the_state_and_hides_it() {
+    let mut rt = runtime(NARROW, false);
+    click(&mut rt, "nav-toggle");
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.sidebar.state,
+        SidebarState::Narrow {
+            drawer_open: true,
+            panel_open: false
+        }
+    );
+    rt.update(|s, _| s.section = Section::Search);
+    rt.frame(0.0);
+    rt.frame(FRAME);
+    assert_eq!(
+        rt.state.sidebar.state,
+        SidebarState::Narrow {
+            drawer_open: true,
+            panel_open: false
+        },
+        "the drawer state survives a section without navigation"
+    );
+    let toggle = info(&rt, "nav-toggle");
+    assert_eq!(toggle.label.as_deref(), Some("Show navigation panel"));
+    assert_eq!(toggle.expanded, Some(false), "a disabled toggle reports closed");
+    settle(&mut rt);
+    assert!(element(&rt, "sidebar-drawer").is_none());
+    let search_focus = rt.presented_focus_key().map(str::to_owned);
+    assert_eq!(
+        search_focus, None,
+        "hiding the drawer under a disabled toggle leaves no focus"
+    );
+    rt.update(|s, _| s.section = Section::Photos);
+    rt.frame(0.0);
+    rt.frame(FRAME);
+    assert_eq!(
+        rt.state.sidebar.state,
+        SidebarState::Narrow {
+            drawer_open: true,
+            panel_open: false
+        }
+    );
+    assert!(
+        element(&rt, "sidebar-drawer").is_some(),
+        "returning to a navigating section shows the still-open drawer"
+    );
+    settle(&mut rt);
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some("sidebar-close"),
+        "the returning drawer takes focus, so the keyboard is not stranded"
+    );
 }
 
 #[test]

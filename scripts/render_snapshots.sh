@@ -18,6 +18,10 @@ snap() {
 }
 for theme in dark light; do
   snap "gallery-$theme" --scene gallery --theme "$theme"
+  # The sidebar's settled wide panel and narrow drawer; --at lands their first-frame /
+  # entrance motion before the capture.
+  snap "sidebar-open-$theme" --scene sidebar-open --theme "$theme" --at 0.6
+  snap "sidebar-drawer-open-$theme" --scene sidebar-drawer-open --size 800x700 --theme "$theme" --at 0.6
   snap "auth-shell-$theme" --scene auth-shell --theme "$theme"
   snap "auth-shell-narrow-$theme" --scene auth-shell --size 800x700 --theme "$theme"
   snap "auth-boot-failed-$theme" --scene auth-boot-failed --theme "$theme"
