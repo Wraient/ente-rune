@@ -179,7 +179,10 @@ fn completed_upload_preserves_the_previous_preview_in_both_notice_orders() {
             if let Some(ack) = ack {
                 r.release_gpu(&ack);
             }
-            assert!(retained && !retired_old, "completed upload replaced the previous preview");
+            assert!(
+                retained && !retired_old,
+                "completed upload replaced the previous preview"
+            );
             let (ticket, p) = permit(r.retry(0).unwrap());
             r.decoded(ticket);
             let live = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
