@@ -478,3 +478,124 @@ fn retirement_unwind_contains_texture_destructor_panic() {
 fn completion_unwind_keeps_failed_texture_cleanup_abandoned() {
     owner_unwind_test("completion_unwind_keeps_failed_texture_cleanup_abandoned", "completion");
 }
+
+#[test]
+fn resize_refuses_a_retired_target_without_disturbing_the_live_view() {
+    let mut r = runner();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let live = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
+    r.poll();
+    r.retire(1).unwrap();
+    let used = r.broker().used();
+    let large = Extent { width: 64, height: 32 };
+    let effects = r.resize(1, large, Preview::Empty, Request::Fit(large)).unwrap();
+    assert!(
+        effects.iter().any(|e| matches!(e, HostEffect::ResizeRefused)),
+        "a retired target must be refused"
+    );
+    assert!(!effects.iter().any(|e| matches!(e, HostEffect::Decode { image: 1, .. })));
+    assert!(matches!(r.image(0), Some(ImageState::Visible { .. })));
+    assert!(matches!(r.image(1), Some(ImageState::Retired)));
+    assert_eq!(
+        r.broker().used(),
+        used,
+        "the live preview must stay mounted and charged"
+    );
+    r.close();
+    drop(effects);
+    live.retire().complete();
+    r.poll();
+}
+
+#[test]
+fn current_image_reserves_before_a_neighbour_after_a_texture_release() {
+    let mut r = MediaRunner::new(
+        std::array::from_fn(|i| SourceLease {
+            generation: i as u64 + 1,
+            next_attempt: 1,
+            format: MediaFormat::Other,
+        }),
+        0,
+        Extent { width: 64, height: 32 },
+        32768,
+        estimate,
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let mut textures = vec![];
+    for image in 0..4 {
+        let (ticket, p) = permit(r.demand(image, Request::Fit(extent())).unwrap());
+        r.decoded(ticket);
+        textures.push(p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete));
+        r.poll();
+    }
+    let large = Extent { width: 64, height: 32 };
+    r.demand(0, Request::Fit(large)).unwrap();
+    r.demand(1, Request::Fit(large)).unwrap();
+    assert!(matches!(
+        r.image(0),
+        Some(ImageState::Recoverable {
+            cause: RecoveryCause::Capacity,
+            ..
+        })
+    ));
+    assert!(matches!(
+        r.image(1),
+        Some(ImageState::Recoverable {
+            cause: RecoveryCause::Capacity,
+            ..
+        })
+    ));
+    textures.remove(1).retire().complete();
+    let effects = r.poll();
+    let current = effects
+        .iter()
+        .any(|e| matches!(e, HostEffect::Decode { image: 0, request: Request::Fit(e), .. } if *e == large));
+    let neighbour = effects.iter().any(|e| matches!(e, HostEffect::Decode { image: 1, .. }));
+    assert!(current, "the current image must take the released slot first");
+    assert!(!neighbour, "a neighbour prefetch must not preempt the current image");
+    r.close();
+    drop(effects);
+    for texture in textures {
+        texture.retire().complete();
+    }
+    r.poll();
+}
+
+#[test]
+fn terminal_retained_texture_does_not_hide_a_live_replacement() {
+    let mut r = runner();
+    let (ticket, p) = permit(r.demand(0, Request::Fit(extent())).unwrap());
+    r.decoded(ticket);
+    let old = p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete);
+    r.poll();
+    assert!(matches!(r.image(0), Some(ImageState::Visible { .. })));
+
+    let large = Extent { width: 64, height: 32 };
+    let (ticket, p) = permit(r.demand(0, Request::Fit(large)).unwrap());
+    r.decoded(ticket);
+    let incoming = p
+        .own(())
+        .uploaded((), Request::Fit(Extent { width: 16, height: 8 }), Quality::Provisional);
+    drop(old);
+    let effects = r.poll();
+    let installed = matches!(
+        r.image(0),
+        Some(ImageState::Recoverable {
+            work: Work {
+                retained: RetainedView::Mounted(view),
+                ..
+            },
+            ..
+        }) if view.0 == incoming.id().0
+    );
+    assert!(
+        installed,
+        "a live replacement must install before the terminal old texture clears"
+    );
+    r.close();
+    drop(effects);
+    incoming.retire().complete();
+    r.poll();
+}

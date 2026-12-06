@@ -1,6 +1,34 @@
 //! Offline simulated renderer: no new demand or external capacity after the initial pair.
 use super::*;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::mpsc::RecvTimeoutError, time::Duration};
+
+const DESTRUCTOR_WAIT: Duration = Duration::from_secs(30);
+
+fn bounded_wait<T>(wait: &std::sync::mpsc::Receiver<T>, what: &str, limit: Duration) -> T {
+    match wait.recv_timeout(limit) {
+        Ok(value) => value,
+        Err(RecvTimeoutError::Timeout) => panic!("{what} did not signal within {limit:?}"),
+        Err(RecvTimeoutError::Disconnected) => panic!("{what} disconnected before signalling"),
+    }
+}
+
+fn bounded_join(worker: std::thread::JoinHandle<()>, what: &str, limit: Duration) -> bool {
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name(format!("{what}-watchdog"))
+        .spawn(move || {
+            let _ = done.send(worker.join().is_err());
+        })
+        .unwrap();
+    bounded_wait(&wait, what, limit)
+}
+
+#[test]
+fn bounded_destructor_wait_reports_a_missing_signal() {
+    let (_live, wait) = std::sync::mpsc::channel::<()>();
+    let result = std::panic::catch_unwind(|| bounded_wait(&wait, "texture destructor", Duration::from_millis(10)));
+    assert!(result.is_err(), "a missing signal must fail instead of blocking");
+}
 
 #[test]
 fn provisional_neighbors_settle_after_their_initial_decodes() {
@@ -284,13 +312,14 @@ fn complete_region_cannot_replace_a_fit_or_publish_progress() {
 }
 
 #[test]
-fn same_poll_retirement_order_controls_replacement_progress_and_neighbour_wake() {
-    for retire_first in [true, false] {
+fn terminal_retirement_order_does_not_change_replacement_progress() {
+    for order in ["first", "second", "live"] {
+        let terminal = order != "live";
         let mut r = runner();
         let large = Extent { width: 64, height: 32 };
         let (ticket, p) = permit(r.resize(0, large, Preview::Empty, Request::Fit(extent())).unwrap());
         r.decoded(ticket);
-        let old = p.own(()).uploaded((), Request::Fit(extent()), Quality::Provisional);
+        let mut old = Some(p.own(()).uploaded((), Request::Fit(extent()), Quality::Provisional));
         r.poll();
         let (ticket, p) = permit(r.demand(1, Request::Fit(large)).unwrap());
         r.decoded(ticket);
@@ -299,17 +328,21 @@ fn same_poll_retirement_order_controls_replacement_progress_and_neighbour_wake()
         let (ticket, p) = permit(r.demand(0, Request::Fit(large)).unwrap());
         r.decoded(ticket);
         let small = Request::Fit(Extent { width: 16, height: 8 });
-        let incoming = if retire_first {
-            old.retire().complete();
-            p.own(()).uploaded((), small, Quality::Complete)
-        } else {
-            let incoming = p.own(()).uploaded((), small, Quality::Complete);
-            old.retire().complete();
-            incoming
+        let incoming = match order {
+            "first" => {
+                old.take().unwrap().retire().complete();
+                p.own(()).uploaded((), small, Quality::Complete)
+            }
+            "second" => {
+                let incoming = p.own(()).uploaded((), small, Quality::Complete);
+                old.take().unwrap().retire().complete();
+                incoming
+            }
+            _ => p.own(()).uploaded((), small, Quality::Complete),
         };
         let effects = r.poll();
         let neighbour_woke = effects.iter().any(|e| matches!(e, HostEffect::Decode { image: 1, .. }));
-        let expected = if retire_first {
+        let expected = if terminal {
             CapacityCause::Change
         } else {
             CapacityCause::NonProgress
@@ -319,13 +352,16 @@ fn same_poll_retirement_order_controls_replacement_progress_and_neighbour_wake()
             Slot::Texture(owner, _, _, cause) | Slot::RetiringTexture(owner, _, cause)
                 if owner.id == incoming.id() && *cause == expected)
         });
+        if let Some(old) = old.take() {
+            old.retire().complete();
+        }
         r.close();
         drop(effects);
         incoming.retire().complete();
         neighbour.retire().complete();
         r.poll();
-        assert!(cause_matches, "retire_first={retire_first}");
-        assert_eq!(neighbour_woke, retire_first, "retire_first={retire_first}");
+        assert!(cause_matches, "order={order}");
+        assert_eq!(neighbour_woke, terminal, "order={order}");
     }
 }
 
@@ -353,11 +389,18 @@ fn cpu_destructor_panic_cannot_refund_before_the_texture_destructor_finishes() {
             );
         })
         .unwrap();
-    wait.recv().unwrap();
+    match wait.recv_timeout(DESTRUCTOR_WAIT) {
+        Ok(()) => {}
+        Err(RecvTimeoutError::Timeout) => {
+            let _ = release.send(());
+            panic!("texture destructor did not start within {DESTRUCTOR_WAIT:?}");
+        }
+        Err(RecvTimeoutError::Disconnected) => panic!("texture destructor disconnected before signalling"),
+    }
     r.poll();
     let during = r.broker().used();
     release.send(()).unwrap();
-    assert!(worker.join().is_err());
+    assert!(bounded_join(worker, "worker join", DESTRUCTOR_WAIT));
     r.poll();
     assert_eq!(during.gpu, 2048, "texture still exists at the poll barrier");
     assert_eq!(r.broker().used(), Bytes::default());
