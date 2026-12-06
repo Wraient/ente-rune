@@ -1,13 +1,19 @@
 //! Move-only ownership across worker, upload completion and GPU retirement.
 use super::{
     ImageFailure, RecoveryCause, Request, Ticket,
-    broker::{Bytes, LeaseId},
+    broker::{Bytes, LeaseId, MAX_LEASES},
 };
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{self, Receiver, SyncSender};
 #[derive(Clone)]
 pub(crate) struct Port {
     pub sender: SyncSender<Notice>,
     pub wake: ente_media::Wake,
+}
+impl Port {
+    pub(crate) fn channel(wake: ente_media::Wake) -> (Self, Receiver<Notice>) {
+        let (sender, inbox) = mpsc::sync_channel(2 * MAX_LEASES);
+        (Self { sender, wake }, inbox)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quality {
@@ -38,7 +44,9 @@ pub fn wake_after_schedule(schedule: ente_media::Wake, observer: ente_media::Wak
     })
 }
 fn publish(port: &Port, notice: Notice) {
-    // Eight notices maximum; overflow fails closed. Isolate foreign waker/destructor panics.
+    // Four move-only leases emit at most Uploaded + one terminal notice each. Slots are
+    // not reused until their settlement is consumed. See viewer-broker.md's bound proof.
+    // Isolate foreign waker/destructor panics.
     if port.sender.try_send(notice).is_ok()
         && let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (port.wake)()))
         && let Err(nested) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))

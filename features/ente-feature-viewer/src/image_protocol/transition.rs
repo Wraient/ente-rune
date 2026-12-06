@@ -315,12 +315,18 @@ pub(crate) fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect
                 }
             };
             let next = match retained {
-                RetainedView::Mounted(view) if complete && work.plan.extent == work.request.extent() => S::Visible {
-                    source: work.source,
-                    request: work.request,
-                    fallback: work.fallback,
-                    view,
-                },
+                RetainedView::Mounted(view)
+                    if complete
+                        && work.plan.extent == work.request.extent()
+                        && (matches!(work.request, Request::Fit(..)) || view.1.covers(work.request)) =>
+                {
+                    S::Visible {
+                        source: work.source,
+                        request: work.request,
+                        fallback: work.fallback,
+                        view,
+                    }
+                }
                 retained @ (RetainedView::Empty | RetainedView::Mounted(..)) => S::Recoverable {
                     work: Work { retained, ..work },
                     cause: RecoveryCause::RefinementPending,

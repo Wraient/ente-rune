@@ -182,3 +182,78 @@ fn retiring_own_complete_preview_cannot_restart_provisional_replacement() {
     next.retire().complete();
     r.poll();
 }
+
+#[test]
+fn four_move_only_leases_can_publish_both_notices_before_any_poll_without_loss() {
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let seen = wakes.clone();
+    let (port, inbox) = Port::channel(Arc::new(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+    }));
+    // Deliberately over-approximate real admission: all four upload and drop before any drain.
+    for n in 1..=MAX_LEASES as u64 {
+        let ticket = Ticket {
+            generation: n,
+            attempt: 1,
+        };
+        drop(
+            WorkPermit::new(ticket, LeaseId(n), port.clone(), Bytes::default())
+                .own(())
+                .uploaded((), Request::Fit(extent()), Quality::Provisional),
+        );
+    }
+    let notices: Vec<_> = inbox.try_iter().collect();
+    assert_eq!(wakes.load(Ordering::SeqCst), 2 * MAX_LEASES);
+    assert_eq!(notices.len(), 2 * MAX_LEASES);
+    for n in 1..=MAX_LEASES as u64 {
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|notice| matches!(notice, Notice::Uploaded { id, .. } if id.0 == n))
+                .count(),
+            1
+        );
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|notice| matches!(notice, Notice::Abandoned(id) if id.0 == n))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn mismatched_complete_region_does_not_publish_refinement_progress() {
+    let mut r = runner();
+    let request = Request::Region {
+        extent: extent(),
+        level: 0,
+        rect: [0, 0, 32, 16],
+    };
+    let wrong = Request::Region {
+        extent: extent(),
+        level: 0,
+        rect: [32, 0, 32, 16],
+    };
+    let (ticket, p) = permit(r.demand(0, request).unwrap());
+    r.decoded(ticket);
+    let gpu = p.own(()).uploaded((), wrong, Quality::Complete);
+    assert!(!r.poll().iter().any(|e| matches!(e, HostEffect::Decode { .. })));
+    assert!(
+        r.broker()
+            .slots()
+            .iter()
+            .any(|slot| matches!(slot, Slot::Texture(owner, _, _, CapacityCause::NonProgress) if owner.id == gpu.id()))
+    );
+    assert!(matches!(
+        r.image(0),
+        Some(ImageState::Recoverable {
+            cause: RecoveryCause::RefinementPending,
+            ..
+        })
+    ));
+    r.close();
+    gpu.retire().complete();
+    r.poll();
+}

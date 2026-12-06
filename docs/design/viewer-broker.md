@@ -61,8 +61,18 @@ then call runner `release_gpu(id)` for its abandoned leases. Never refund at cal
 Lease IDs are monotonic and never reused; a late old-generation acknowledgement cannot refund
 a newer texture. The normal callback calls complete(); dropping it without invocation takes only the same raw-owner abandonment path. A move-only value field is taken at completion, so Drop cannot publish twice. The adapter owns the device-generation registry, not the decoder.
 
-There are at most two ownership notices per each of four admitted leases, so the inbox has eight
-entries. Notifications wake the host; no idle timer drives polling. Waker panics are isolated. The queue-only Rune scheduler must run before fallible application
+The inbox bound is derived from the producer graph, not a lossy overflow policy. Each of at most
+four admitted move-only permits has either one Failed notice, or Uploaded followed by exactly one
+Released/Abandoned notice. Moving into GPU ownership removes the permit sender; completing GPU
+retirement takes its value before Drop, so neither path can publish a third notice. Broker slots
+are reused only after the runner consumes settlement. `release_gpu` is the exception only after
+an Abandoned notice was consumed and the host confirms device teardown. Host effects are not
+executed until the runner returns. Thus no valid producer interleaving can exceed eight queued
+notices. The shared `Port::channel` constructor allocates `2 * MAX_LEASES`; an over-approximation
+test publishes both notices for all four leases before any drain and verifies every identity.
+The actual broker admits only one worker at a time, making its production peak stricter. The
+full-queue finding is rebutted by this ownership bound; a new producer or early slot reuse must
+revise both the proof and the test before landing. Notifications wake the host; no idle timer drives polling. Waker panics are isolated. The queue-only Rune scheduler must run before fallible application
 observers (`wake_after_schedule` enforces that composition); catching an opaque callback that
 panics before scheduling cannot manufacture a wake. GPU settlement arms Abandoned before calling
 a foreign destructor and upgrades to Released only after successful completion. Unwinding therefore

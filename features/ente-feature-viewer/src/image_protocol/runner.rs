@@ -4,10 +4,7 @@ use super::{
     leases::{Notice, Port, Quality, WorkPermit},
     *,
 };
-use std::{
-    collections::VecDeque,
-    sync::mpsc::{self, Receiver},
-};
+use std::{collections::VecDeque, sync::mpsc::Receiver};
 pub enum HostEffect {
     Decode {
         image: usize,
@@ -72,7 +69,7 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
         {
             return Err(RunnerError::DuplicateGeneration);
         }
-        let (sender, notices) = mpsc::sync_channel(8);
+        let (port, notices) = Port::channel(wake);
         Ok(Self {
             state: ViewerMediaState {
                 images: sources.map(|source| ImageState::Dormant {
@@ -85,7 +82,7 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
             generations,
             current,
             estimate,
-            port: Port { sender, wake },
+            port,
             notices,
         })
     }
@@ -197,6 +194,7 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
             && let Some(ImageState::Uploading { ticket: live, work }) = self.image(image)
             && *live == ticket
             && work.plan.extent == work.request.extent()
+            && (matches!(work.request, Request::Fit(..)) || coverage.covers(work.request))
         {
             let discarded = match &work.retained {
                 RetainedView::Empty => false,
