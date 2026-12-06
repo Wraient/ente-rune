@@ -12,191 +12,257 @@ same file again:
 | Command | Module | State |
 |---|---|---|
 | `Command::Query(QueryRequest)` | `crates/ente-sync/src/query.rs` | Implemented here |
-| `Command::Mutate(MutateRequest)` | `crates/ente-sync/src/mutate.rs` | Uninhabited placeholder; writes agent fills it |
-| `Command::Account(AccountRequest)` | `crates/ente-sync/src/account.rs` | Uninhabited placeholder; settings agent fills it |
+| `Command::Mutate(MutateRequest)` | `crates/ente-sync/src/mutate.rs` | No-public-field placeholder; writes agent fills it |
+| `Command::Account(AccountRequest)` | `crates/ente-sync/src/account.rs` | No-public-field placeholder; settings agent fills it |
 
 `lib.rs` owns the public enum and re-exports; the runner matches the three variants once, and
 each module owns its behaviour. Adding a query kind edits `query.rs` only. Adding a write or an
-account command edits its own module and, for a new answer, the matching event. The placeholders
-are deliberately uninhabited: nothing can construct them until their owner adds a request.
+account command edits its own module.
 
 Every query request carries a `QueryTicket { generation: u64, attempt: u64 }`. The answer is
-`Event::QueryAnswer { ticket, result: Result<QueryAnswer, QueryFailure> }`. `generation` must be
-the engine worker's generation; `attempt` is minted by the calling machine and compared by it.
-The query gate (`QueryGate` in `query.rs`) additionally remembers the newest admitted attempt
-per slot (albums, one album id, archive, hidden, trash, one file id). Admitting a newer attempt
-retires the older one, and a completion the gate no longer holds is dropped, so a late answer
-changes nothing. An answer carries the attempt it answers, and the consumer must still compare
-it before publishing; the gate cannot know which attempt a *different* consumer holds.
+`Event::QueryAnswer { ticket, query, result: Result<QueryAnswer, QueryFailure> }`. `generation`
+must be the engine worker's generation; `attempt` is minted by the caller. The answer echoes the
+whole `Query` (section, page, collection), so two callers with equal tickets can never mistake
+each other's page.
 
-`QueryFailure` has three terminal variants: `LoginRequired`, `Busy` (more than 16 queries in
-flight; retry the same attempt) and `Unavailable(String)` (replica or envelope read/decrypt
-failure). Every admitted request gets exactly one answer unless a newer attempt for the same
-slot supersedes it: a superseded request is a no-answer case, and its consumer must retire it
-without waiting for an event. A stale worker generation or attempt zero also gets none.
+There is **no per-slot admission state and no supersede**: every request with the worker's
+generation and a non-zero attempt gets exactly one answer — `Ok`, `LoginRequired`, `Busy` or a
+typed failure. Two pages of one album, or two independent consumers, both complete. There is no
+state machine to model because no admission state survives a request.
+
+`QueryFailure` is typed and carries no strings, so no serde or decrypted text can reach a log or
+error message: `LoginRequired`, `Busy` (16 queries already running; retry later), `NotInReplica`,
+`KeyMissing`, `Decrypt`, `Store`. A stale generation or attempt zero changes nothing.
+
+## Calling it
+
+```rust
+use ente_sync::{AlbumSection, Command, Event, Query, QueryAnswer, QueryRequest, QueryTicket};
+
+let ticket = QueryTicket { generation: engine.worker_generation(), attempt: 1 };
+engine.send(Command::Query(QueryRequest {
+    ticket,
+    query: Query::Albums { section: AlbumSection::Normal, limit: 100, offset: 0 },
+}))?;
+
+// While draining:
+if let Event::QueryAnswer { ticket: answer, query, result } = event
+    && answer == ticket
+{
+    match result {
+        Ok(QueryAnswer::Albums(list)) => { /* list.albums, list.pseudo, list.next_offset */ }
+        Ok(QueryAnswer::Files(files)) => { /* Vec<ente_store::File> */ }
+        Ok(QueryAnswer::Trash(list)) => { /* list.items, list.total, list.next_offset */ }
+        Ok(QueryAnswer::FileDetails(details)) => { /* Box<FileDetails> */ }
+        Err(failure) => { /* QueryFailure */ }
+    }
+    let _ = query; // identifies the section/page that answered
+}
+```
+
+Requests:
+
+```rust
+Query::Albums { section: AlbumSection::Normal, limit: 100, offset: 0 };
+Query::Albums { section: AlbumSection::Archived, limit: 100, offset: next };
+Query::Albums { section: AlbumSection::Hidden, limit: 100, offset: next };
+Query::AlbumFiles { collection: album_id, limit: 200, offset: 0 };
+Query::Archive { limit: 200, offset: 0 };
+Query::Hidden { limit: 200, offset: 0 };
+Query::Trash { limit: 200, offset: 0 };
+Query::FileDetails { file: file_id };
+```
+
+The caller owns the attempt counter for each request and ignores any answer whose ticket it no
+longer holds; the echoed `query` distinguishes pages that were issued with equal tickets.
 
 ## Execution and bounds
 
-`Runner::start_query` (`runner_queries.rs`) spawns a task, and the actual store read plus
-envelope decryption runs in `tokio::task::spawn_blocking`, on the engine's two blocking workers.
-No SQLite call, key unwrap, or metadata parse runs on the UI thread or on the engine's single
-async thread. The command channel, the 16-query task cap and the per-slot gate bound concurrent
-work; a store error is one terminal answer, never a retry loop or a timer.
+`Runner::start_query` (`runner_queries.rs`) spawns a task; the store read plus envelope
+decryption runs in `tokio::task::spawn_blocking`, on the engine's blocking workers. No SQLite
+call, key unwrap or metadata parse runs on the UI thread or the engine's async thread. The
+command channel, the 16-query task cap and the 16-undrained-answer send gate bound work; a store
+error is one terminal answer, never a retry loop or a timer. Sign-out aborts and drains query
+work before it clears the queue; a publish-time availability check rejects details for a file
+that sync marked skipped during the decrypt.
 
 | Query | Bound |
 |---|---|
-| `Albums` | `MAX_QUERY_ALBUMS = 1024` rows or `MAX_ALBUM_BYTES = 256 KiB` of names; `AlbumList::truncated` reports either cut |
-| `AlbumFiles`, `Archive`, `Hidden`, `Trash` | `limit.min(MAX_QUERY_PAGE)` with `MAX_QUERY_PAGE = 1000`, plus `offset` |
-| `FileDetails` | one row |
+| `Albums` | `limit.min(MAX_QUERY_PAGE = 1000)` rows, `MAX_ALBUM_BYTES = 256 KiB` of names; real `offset` and `next_offset` |
+| `AlbumFiles`, `Archive`, `Hidden` | `limit.min(MAX_QUERY_PAGE)` rows; `MAX_PAGE_BYTES = 512 KiB` and `MAX_TEXT_BYTES = 512` per title |
+| `Trash` | a page fills until `limit` readable items, `MAX_PAGE_BYTES`, or exhaustion; `total` and `next_offset` |
+| `FileDetails` | one row, text/caption caps |
 
-`Albums` also runs at most three small indexed reads (count, newest, oldest) per collection, so
-the work is linear in the returned list, not in the library. An answer is a plain owned value;
-no cache is retained by the engine, and idle queries arm no timer or frame.
+A short file page means either the end or a byte cap; the caller advances `offset` by the number
+of returned items. `Albums` and `Trash` return an explicit `next_offset` (`None` = exhausted).
+Long display strings are truncated on a UTF-8 boundary; a caption is capped at 4 KiB.
 
-## Album list
+## Albums and sections
 
-`Albums` returns collections where `visibility != 'archived'`, owned or shared, plus the three
-system collections users expect in the sidebar:
+`Query::Albums { section, limit, offset }` has three sections, matching the official split of
+normal, archived and hidden collections (`deriveHiddenInfo` / `isHiddenCollection`,
+`web/packages/new/photos/services/collection.ts:1293-1312`):
 
-- `Favorites` (`kind = 'favorites'`) — the server's favourites album;
-- `Uncategorized` (`kind = 'uncategorized'`);
-- `Hidden` (`kind = 'defaultHidden'`, stored visibility `hidden`) — included as a collection so
-  the UI can show it after unlock; hidden *files* are listed by `Hidden`, not by the timeline.
+- **Normal** — `visibility='visible'` collections only. Favourites and Uncategorized live here;
+  the default-hidden album and user-hidden albums do **not**.
+- **Archived** — `visibility='archived'` collections.
+- **Hidden** — `visibility='hidden'` collections: the default-hidden album and user-hidden albums.
 
-Archive is a visibility filter, not an album: archived collections and archived files are
-absent here. `AlbumSummary` carries `id`, `kind` (`CollectionKind`), the decrypted `name` sync
-already stored, `file_count`, `cover`, and `shared` (owner id differs from the signed-in user).
-A skipped collection (its update could not be decrypted) is absent, not counted.
+`AlbumSummary` carries `id`, `kind`, decrypted `name`, `owner_id`, `share` (`Owned`,
+`SharedOutgoing`, `SharedViaLink`, `SharedOnlyViaLink`, `Incoming { Viewer | Collaborator |
+Admin }`), `file_count`, `cover`, `latest_file`, `updation_time`, `archived`, `pinned`,
+`sharee_pinned`, `asc` and `sort_by` (`Date | FileName`). Share roles come from the collection's
+`sharees`; outgoing/links follow the official attributes (`reducer.ts:980-1010`,
+`collection-summary.ts`), which the album filters consume (`album-filters.ts:35-70`).
+`pinned` is the owner's private `order == 1`; `sharee_pinned` is the
+incoming sharee's shared `order == 1`. `sort_by`/`asc` are the public magic metadata settings.
 
-`file_count` is exactly the number of items `AlbumFiles` returns for that album, so the card
-count and the grid cannot disagree. A visible album lists only files whose own visibility is
-visible; the hidden and archived album views list every non-trashed file, because those views are
-the only way to reach their contents. Trashed files, skipped files, and membership in a skipped
-collection are always excluded.
+`file_count`, `cover` and `latest_file` use the album's own view. A **visible or archived**
+album excludes a file that is a member of **any hidden collection**, even when the file itself is
+visible (`isHiddenCollection`, collection.ts:1293; `deriveHiddenFileIDs`, reducer.ts:598-606).
+A **hidden album's own view** keeps its members. Trashed, skipped and skipped-collection rows
+never count.
 
-Cover selection matches the official reducer at `82415edd`:
+Archived files stay in their album view and count: the official album view only excludes hidden
+members and trashed files (`album-files.ts:48-54`), and the summary count uses the same list.
+Archive removes a file from **All**, not from its album.
 
-1. `pubMagicMetadata.data.coverID` when it names a file the album view contains
-   (`web/apps/photos/src/components/gallery/reducer.ts:1053-1060`; `coverID` schema
-   `web/packages/media/collection.ts:248,258`);
-2. otherwise the newest file, or the oldest when `pubMagicMetadata.data.asc` is set
-   (`reducer.ts:1062-1068`; the official list is newest-first, `web/packages/media/collection-sort.ts:30-49`);
-3. an unreadable public metadata block falls back to (2) and logs only the collection id — a
-   cosmetic cover never fails the album list.
+Cover selection matches `findCoverFiles` (`reducer.ts:1053-1068`):
 
-`AlbumFiles { collection, limit, offset }` returns the same `ente_store::File` item shape and
-newest-first ordering as `Command::LoadTimeline`, so the gallery grid can reuse its view. The
-album's own visibility decides the file filter as above.
+1. `pubMagicMetadata.data.coverID` when it names a file the album view contains;
+2. otherwise the newest file, or the oldest when `pubMagicMetadata.data.asc` is set;
+3. an unreadable public metadata block falls back to (2) and logs only the collection id.
 
-## Archive and Hidden
+`AlbumFiles { collection, limit, offset }` honours the album's `asc` and `sortBy == "fileName"`
+settings, matching `sortCollectionFiles` (`web/packages/media/collection-sort.ts:20-49`):
+fileName uses a case-insensitive title order with an id tie-break; otherwise creation time with
+an id tie-break. The item shape is the same `ente_store::File` as `LoadTimeline`.
 
-`Archive { limit, offset }` lists individually archived files: own visibility `archived`, at
-least one non-hidden membership, not in the default-hidden album, not skipped or trashed. This
-mirrors `deriveArchiveItemsFiles` (`reducer.ts:838-850`, `web/packages/media/file-metadata.ts:120`).
-Archived album contents are still reachable with `AlbumFiles { collection }`; a flat archive
-timeline is not where official puts them.
+`AlbumList.pseudo` always carries the four sidebar pseudocollections: All, Archive, Hidden and
+Trash, each with `count`, `cover` and `latest`. All/Archive/Hidden follow the official
+`allSectionFiles`, `deriveArchiveItemsFiles` and `defaultHiddenFiles` predicates; Trash counts
+the keyed trash rows and reports no cover (official `coverFile: undefined`, latest file only).
 
-`Hidden { limit, offset }` lists members of a `defaultHidden` collection and files whose own
-visibility is hidden (older clients wrote that without moving the file), with at least one
-non-skipped membership. This mirrors `deriveHiddenCollectionSummaries` and `defaultHiddenFiles`
-(`reducer.ts:869-884`, `web/packages/new/photos/services/collection.ts:1270-1283`). A file in
-both the hidden and a normal album appears once here and is not shown in the normal album view.
+## Archive and Hidden timelines
+
+`Archive { limit, offset }` lists own-`archived` files that are **not** members of any hidden
+collection (`hc.visibility='hidden'` or kind `defaultHidden`), with a non-skipped membership.
+This is `deriveArchiveItemsFiles` (`reducer.ts:851-859`) with the any-hidden-collection exclusion
+from `deriveHiddenFileIDs`.
+
+`Hidden { limit, offset }` lists default-hidden album members plus files whose own visibility is
+hidden (legacy clients wrote that without moving the file), never trashed or skipped. A
+user-hidden album's own files are reached through `AlbumFiles` on that collection; it also
+appears in the Hidden section.
 
 ## Trash and its key path
 
-`Trash { limit, offset }` returns one item per file, newest `deleteBy` first, with `title`,
-`kind`, creation time, dimensions, the album it was trashed from, `delete_by`, and `days_left`.
-`days_left` is the ceiling of the remaining microseconds over a day, exactly like the mobile
-overlay (`mobile/apps/photos/lib/ui/viewer/file/file_icons_widget.dart:161-165`); an overdue entry
-is zero or negative, never rounded up to a fresh retention window.
+`Trash { limit, offset }` returns `TrashList { items, total, next_offset }`. `total` counts keyed
+trash rows; the page walks the same set and skips a row whose envelope cannot be parsed or
+decrypted, so an unreadable row can never make a page come back empty while readable rows remain.
+`next_offset` is the store position after the consumed rows (including skipped ones); `None`
+means exhausted. Pages fill to `limit` or `MAX_PAGE_BYTES`; the consumer pages with `next_offset`,
+not the returned item count.
+
+One item per file: the dedup row prefers a row with both envelopes before `deleteBy`, so a
+readable lower-ranked row wins over an unreadable higher-ranked one (the reported `deleteBy` is
+the selected row's). Rows missing an envelope are filtered before `LIMIT/OFFSET`. Ordering is the
+official `sortTrashItems`: `deleteBy` desc, then creation time desc, then modification time desc
+(`web/packages/new/photos/services/trash.ts:121-138`). Pages are pre-sorted by those keys; a
+consumer that concatenates pages can re-sort the accumulated items with the same keys for a
+global order. `delete_by` is epoch microseconds; the UI formats it with its own clock, and this
+API deliberately carries no precomputed `days_left`.
 
 A trashed file usually has no membership left (the file diff removes it), so
 `Store::file_envelope` falls back to the trash row. Migration 5 adds `trash.file_json` and
-`trash.collection_json`, filled by sync from the trash entry's embedded file and the collection
-envelope at trash time; the official client persists trash collection keys for the same reason
+`trash.collection_json`, filled by sync from the trash entry and the collection envelope at trash
+time; the official client persists trash collection keys for the same reason
 (`web/packages/new/photos/services/trash.ts:50-95`, "Trash can outlive its collection"). The
 migration backfills old rows from the stored trash JSON and any collection that still exists.
 Sync keeps a pre-stage collection snapshot so an album deleted in the same sync still supplies
 the envelope to that sync's trash entries. A malformed or unrecoverable legacy row is skipped
 (logged by id only) rather than failing the page or borrowing another album's key.
 
-Because Archive, Hidden and Trash have their own grids, the thumbnail lanes now check
-`Store::is_available` (a membership in a non-skipped collection, or a trash row) instead of
-`is_visible`. A file deleted from every album remains unavailable; archived, hidden and trashed
-files keep their thumbnails. Full-file delivery (`publish_full`) keeps the old visibility gate
-until the viewer lane owns archive/hidden/trash playback; that is a tracked follow-up, not a
-claim of parity.
+Because Archive, Hidden and Trash have their own grids, the thumbnail lanes use
+`Store::is_available`: not skipped, and either a trash row or a non-skipped membership. A skipped
+file stays unavailable even when a trash row exists; a file deleted from every album stays
+unavailable. The legacy full-file lane (`media::full_file`) still requires timeline visibility, so
+a trash-only file is refused before any plaintext staging. Full-size playback for archived/
+hidden/trash items belongs to the viewer lane and remains a follow-up.
 
 ## File details
 
-`FileDetails { file }` decrypts the stored `remote_json` on demand with the same vendored
-decoder sync uses (`vendor/ente/photos/src/files.rs:129-208`) and returns:
+`FileDetails { file }` decrypts the stored envelope on demand and parses both metadata documents
+leniently. Every field is read by type: a wrong-typed `editedName`, `cameraMake`, `w`, `caption`
+or any other field falls back to `None` and never fails the query. No serde error or decrypted
+text is placed in an error or log. It returns:
 
-- `title` (public edited name over the metadata title) and `kind` (`Image`, `Video`, `Live`,
-  `Unknown` — official `FileType` 0/1/2);
-- `creation_time` (edited time when set, otherwise metadata creation time) and
-  `modification_time`;
-- `size_bytes` (the remote `info.fileSize`), `width`, `height`, and `megapixels` only when both
-  dimensions exist — one axis never invents a count;
-- `camera_make` and `camera_model` from the public magic metadata, trimmed and empty as absent
-  (`web/packages/media/file-metadata.ts:154-175`); the vendored decoder does not parse these
-  fields, so the query parses the already-decrypted public document itself;
+- `title` (public edited name over the metadata title), `kind` (`Image`, `Video`, `Live`,
+  `Unknown`);
+- `creation_time` (edited time over metadata creation time) and `modification_time`, both
+  optional;
+- `size_bytes` (the remote `info.fileSize`), `width`, `height`, `megapixels` only when both
+  dimensions exist;
+- `camera_make`/`camera_model` from public metadata, trimmed and empty as absent
+  (`web/packages/media/file-metadata.ts:154-175`);
 - `location` (public edited coordinates over metadata coordinates, `(0, 0)` absent), `caption`,
-  and `duration_seconds`;
-- `albums`: every collection that still contains the file (including the album a trashed file
-  came from), capped at 1,024 ids (an 8 KiB answer); a skipped collection is omitted.
+  `duration_seconds`;
+- `albums`: **non-hidden** albums that still contain the file, capped at 1,024 ids. Hidden and
+  trash memberships are not exposed.
 
-The envelope is read before decryption and the store lock is released before any key work, so a
-slow decrypt never blocks a sync commit. A file that is not in the replica is a terminal
-`Unavailable`, never an empty detail with invented fields.
+A file that is not in the readable replica, or that an undecryptable update has marked skipped,
+is rejected with `NotInReplica`; availability is checked before the read and again before
+publication. A trashed file opens from its trash envelope with an empty album list.
 
 ## Accessibility
 
 This layer is headless: it returns typed values and owns no control, label, focus or announcement.
 The consuming album, grid, trash and info-panel views own their accessible names and live
-regions. The API exists to keep their data work off the UI thread; `QueryTicket` is what lets a
-view ignore an answer that belongs to a screen it already replaced.
+regions. `QueryTicket` plus the echoed query is what lets a view ignore an answer that belongs to
+a screen it already replaced.
 
 ## Tests and mutation pins
 
-- `crates/ente-store/src/store_tests.rs`: album counts/covers, shared state via the collection
-  JSON, favourites, archive/hidden timelines, trash key fallback and dedupe, migration backfill,
-  `is_available`, page limits. Fixtures build replica rows directly; they are labelled fixtures
-  and are not service responses.
-- `crates/ente-sync/src/query_tests.rs`: real encrypted envelopes for cover id/asc fallback,
-  shared-with-me, favourites, hidden, album files, archive, trash days left and details
-  decryption (camera, caption, location, megapixels, albums, trashed files).
-- `crates/ente-sync/src/runner_tests.rs`: a stale query attempt and a stale generation publish
-  nothing at the real runner call site.
+- `crates/ente-store/src/store_query_tests.rs` / `store_trash_tests.rs`: section filtering,
+  hidden-member exclusion, archived files in album counts, any-hidden-collection archive
+  exclusion, album ordering, pseudo stats, normal-only FileDetails memberships, keyed trash row
+  preference, keyed-page filtering, skipped availability, migration backfill. Fixtures are
+  synthetic replica rows.
+- `crates/ente-sync/src/query_tests.rs` / `query_file_tests.rs`: real encrypted envelopes for
+  sections, share/pinned/sort summaries, paging, pseudo summaries, album ordering, archive/hidden,
+  trash ordering/skip/paging, lenient details, skipped rejection and byte/text caps.
+- `runner_tests.rs`: two pages of one album both answer (Opus probe), stale generation/attempt
+  zero change nothing, sign-out retires work.
+- `query_tests.rs` also carries the Opus full-queue probe: a `QueryAnswer` is never evicted.
 
 Mutation pins (revert the line, the named test must fail):
 
 | Pin | Mutation | Test |
 |---|---|---|
-| Trash key fallback | remove the trash branch from `Store::file_envelope` | `fixture_trash_row_keeps_the_key_after_the_membership_is_deleted` |
-| Cover id | ignore `cover_id` and always use the fallback | `fixture_albums_cover_cover_id_shared_favourites_and_hidden` |
-| Cover order | swap `newest`/`oldest` for `asc` | same |
-| Visible album filter | drop `f.visibility='visible'` from `ALBUM_FILE` | `fixture_album_files_archive_hidden_and_trash_filter_visibility` |
-| Hidden membership | drop the `defaultHidden` membership arm | same |
-| Stale attempt | publish every completion instead of gating it | `stale_query_attempt_is_not_published` |
+| Hidden album section | drop `visibility='visible'` from normal albums | `fixture_albums_sections_and_offset_paging` |
+| Hidden album members | drop the hidden-membership exclusion from `ALBUM_FILE` | `fixture_hidden_members_leave_normal_album_views_and_counts` |
+| Archived in album | add back a file-visibility filter to `ALBUM_FILE` | `review_probe_archived_file_stays_in_its_album` |
+| Admission | drop a second page (reintroduce supersede) | `review_probe_two_pages_of_one_album_both_answered` |
+| Query answer terminal | remove `QueryAnswer` from the terminal predicate | `review_probe_query_answer_survives_a_full_queue` |
+| FileDetails albums | include hidden/trash memberships in `albums_of` | `fixture_file_details_lenient_metadata_and_normal_albums` |
+| Malformed metadata | fail on a wrong-typed public field | same |
+| Album summary lock | hold one lock across all album stats | structural (per-collection lock) |
+| Trash dedup | rank by `deleteBy` before key presence | `fixture_trash_keyed_row_wins_over_an_unreadable_higher_ranked_row` |
+| Availability skip | let a trash row bypass `skipped_files` | `fixture_skipped_file_stays_unavailable_even_with_a_trash_row` |
+| Trash paging | filter unreadable rows after `LIMIT/OFFSET` | `fixture_trash_pages_filter_unreadable_rows_before_limit` |
+| Page bytes | drop the title/page caps | `fixture_page_and_text_caps_hold` |
+| Skipped details | drop the availability checks | `fixture_file_details_lenient_metadata_and_normal_albums` |
+| Trash ordering | drop the creation/modification tie-break | `fixture_trash_orders_skips_unreadable_and_pages` |
+| Archive hidden members | drop `hc.visibility='hidden'` from the archive exclusion | `fixture_archive_excludes_any_hidden_collection_member` |
+| Section filtering | return all collections regardless of section | `fixture_albums_sections_and_offset_paging` |
+| Album `asc`/`sortBy` | ignore the public sort settings | `fixture_album_files_honour_asc_and_file_name` |
 
-## Known gaps
+## Follow-ups (not this PR)
 
-- The favourites, uncategorized and hidden collections exist only after a client creates them
-  (the official web app does this on first login). This read-only slice lists what the server
-  has; an account that has never used Favourites has no favourites collection to list yet. The
-  writes slice owns creation, as the official `savedOrCreateUserFavoritesCollection` does.
-- Archived *album* cards are not in `Albums` yet (the archive screen can still call
-  `AlbumFiles` on a known archived collection id). Tracked with the archive UI work.
-- A collection deleted in one sync whose trash pull then fails before storing the entry can
-  leave that retried entry without a collection envelope. The query skips that row until the
-  file is restored; the official pull rejects the whole trash page in the same situation, so
-  this is no worse. A durable deleted-collection key table (the official
-  `savedTrashItemCollectionKeys` equivalent) is a follow-up.
-- The sign-out retirement test proves the query wrapper is aborted and no answer drains; a
-  variant that holds a blocking read at an entered checkpoint and releases it during sign-out
-  is a follow-up (the store lock serialises an entered read behind logout's clear).
-- The viewer lane (`viewer_*.rs`) still gates archived/hidden/trash files with
-  `is_visible`; full-size playback for those items follows when that lane changes hands.
-- Cover metadata is decrypted per album on each `Albums` query. It is a small public blob and
-  runs off the UI thread; a future replica column could cache `coverID` if measurement shows it.
+- FileDetails `owner_id`/`uploader_name` and the edited-vs-original distinction.
+- An original-backed EXIF query (camera/exposure) distinct from the public metadata.
+- A durable deleted-collection key table (the official `savedTrashItemCollectionKeys`
+  equivalent); the current pre-sync snapshot only covers one sync.
+- A ledger note on migration-5 rollback: an older binary cannot open schema 5; rollback needs a
+  compatible replica restore or rebuild.
+- A barrier variant of the sign-out retirement test that holds an entered blocking read.

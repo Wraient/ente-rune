@@ -374,6 +374,7 @@ fn undrained_query_answers_refuse_more_queries() {
     for attempt in 1..=16 {
         events.push(Event::QueryAnswer {
             ticket: QueryTicket { generation: 1, attempt },
+            query: Query::Archive { limit: 1, offset: 0 },
             result: Err(QueryFailure::Busy),
         });
     }
@@ -383,7 +384,11 @@ fn undrained_query_answers_refuse_more_queries() {
                 generation: 1,
                 attempt: 17,
             },
-            query: Query::Albums,
+            query: Query::Albums {
+                section: AlbumSection::Normal,
+                limit: 10,
+                offset: 0,
+            },
         }))
         .expect_err("undrained query answers must refuse another query");
     assert_eq!(refused.reason, SendRefusal::QueryAnswersUndrained);

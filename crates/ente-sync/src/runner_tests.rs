@@ -633,43 +633,56 @@ async fn viewer_initialization_failure_child() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn stale_query_attempt_is_not_published() -> Result<()> {
-    use crate::{Query, QueryAnswer, QueryRequest, QueryTicket};
+async fn review_probe_two_pages_of_one_album_both_answered() -> Result<()> {
+    use crate::{Query, QueryRequest, QueryTicket};
     let dir = tempfile::tempdir()?;
     let mut runner = signed_in_runner(dir.path())?;
     let generation = runner.worker_generation;
-    let query = Query::Archive { limit: 10, offset: 0 };
-    let request = |attempt| QueryRequest {
-        ticket: QueryTicket { generation, attempt },
-        query,
+    let page0 = Query::AlbumFiles {
+        collection: 1,
+        limit: 100,
+        offset: 0,
     };
-    // Two attempts for the same slot: the newer one retires the older one even if the older
-    // read finishes last.
-    runner.start_query(request(1));
-    runner.start_query(request(2));
+    let page1 = Query::AlbumFiles {
+        collection: 1,
+        limit: 100,
+        offset: 100,
+    };
+    runner.start_query(QueryRequest {
+        ticket: QueryTicket { generation, attempt: 1 },
+        query: page0,
+    });
+    runner.start_query(QueryRequest {
+        ticket: QueryTicket { generation, attempt: 2 },
+        query: page1,
+    });
     while let Some(done) = runner.queries.join_next_with_id().await {
         runner.query_finished(done).await;
     }
     let answers = drain(&runner)
         .into_iter()
         .filter_map(|event| match event {
-            Event::QueryAnswer { ticket, result } => Some((ticket.attempt, result)),
+            Event::QueryAnswer { ticket, query, .. } => Some((ticket.attempt, query)),
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(answers.len(), 1, "one answer per slot: {answers:?}");
-    assert_eq!(answers[0].0, 2);
-    assert!(matches!(&answers[0].1, Ok(QueryAnswer::Files(files)) if files.is_empty()));
+    assert_eq!(answers.len(), 2, "both pages are owed an answer: {answers:?}");
+    assert!(answers.contains(&(1, page0)));
+    assert!(answers.contains(&(2, page1)));
 
-    // A ticket from another worker generation changes nothing: no task, no answer.
+    // Another worker generation and attempt zero are stale and change nothing.
     runner.start_query(QueryRequest {
         ticket: QueryTicket {
             generation: generation + 1,
             attempt: 3,
         },
-        query,
+        query: page0,
     });
-    assert!(runner.queries.is_empty(), "a stale generation spawns no work");
+    runner.start_query(QueryRequest {
+        ticket: QueryTicket { generation, attempt: 0 },
+        query: page0,
+    });
+    assert!(runner.queries.is_empty(), "stale requests spawn no work");
     assert!(drain(&runner).is_empty());
     runner.teardown().await;
     Ok(())

@@ -27,8 +27,9 @@ mod viewer_fetch;
 pub use account::AccountRequest;
 pub use mutate::MutateRequest;
 pub use query::{
-    AlbumList, AlbumSummary, CollectionKind, FileDetails, FileKind, GeoPoint, MAX_ALBUM_BYTES, MAX_QUERY_ALBUMS,
-    MAX_QUERY_PAGE, Query, QueryAnswer, QueryFailure, QueryRequest, QueryTicket, TrashItem,
+    AlbumList, AlbumSection, AlbumSort, AlbumSummary, CollectionKind, FileDetails, FileKind, GeoPoint, MAX_ALBUM_BYTES,
+    MAX_PAGE_BYTES, MAX_QUERY_PAGE, PseudoCollectionKind, PseudoCollectionSummary, Query, QueryAnswer, QueryFailure,
+    QueryRequest, QueryTicket, Share, ShareRole, TrashItem, TrashList,
 };
 pub use send_refused::{SendRefusal, SendRefused};
 pub use viewer_execution::{FetchProgress, FetchedFile, ViewerAnswer, ViewerFailure, ViewerReply, ViewerTicket};
@@ -156,10 +157,12 @@ pub enum Event {
     SyncProgress(Counts),
     SyncDone(Counts),
     Timeline(Vec<File>),
-    /// One tagged answer to [`Command::Query`]. An answer for a retired attempt is never
-    /// published; a consumer must still check the ticket against the attempt it holds.
+    /// One tagged answer to [`Command::Query`]. The answer echoes the query (section, page,
+    /// collection) as well as the ticket, so equal tickets from two callers cannot be
+    /// mistaken. Every admitted request gets exactly one answer.
     QueryAnswer {
         ticket: QueryTicket,
+        query: Query,
         result: std::result::Result<QueryAnswer, QueryFailure>,
     },
     /// A committed replica stage made these files ineligible (at most 65,536 ids).

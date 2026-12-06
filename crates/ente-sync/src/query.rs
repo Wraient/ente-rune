@@ -1,23 +1,24 @@
 //! Read queries over the synced replica. Everything runs on the blocking pool; the runner
-//! publishes one tagged answer per live attempt (`MAX_QUERY_PAGE`, `MAX_QUERY_ALBUMS` bound it).
-
+//! publishes one tagged answer per admitted attempt. Results are bounded by rows, bytes and
+//! a text cap; consumers advance by the returned count or an explicit next offset.
 use crate::lock;
 use crate::session::Client;
-use ente_store::{File, Store};
-use std::{
-    collections::HashMap,
-    sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use ente_store::{File, Store, TrashRow};
+use serde_json::Value;
+use std::sync::Mutex;
 
-/// Largest page a timeline query returns, whatever the caller asks for.
+/// Largest page any list query returns, whatever the caller asks for.
 pub const MAX_QUERY_PAGE: usize = 1000;
-/// Largest album list a query returns; `AlbumList::truncated` says more rows exist.
-pub const MAX_QUERY_ALBUMS: usize = 1024;
+/// Total album-name bytes an Albums page retains; the page stops early with `next_offset`.
 pub const MAX_ALBUM_BYTES: usize = 256 * 1024;
+/// Total item bytes a file or trash page retains; the page stops early.
+pub const MAX_PAGE_BYTES: usize = 512 * 1024;
+const MAX_TEXT_BYTES: usize = 512;
+const MAX_CAPTION_BYTES: usize = 4096;
 
-/// One query attempt; the consumer ignores an answer whose attempt it no longer holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Identifies one query attempt. The caller mints attempts; the answer echoes both this
+/// ticket and the query, so two callers with equal tickets cannot mistake each other's page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueryTicket {
     pub generation: u64,
     pub attempt: u64,
@@ -30,10 +31,62 @@ pub struct QueryRequest {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlbumSection {
+    Normal,
+    Archived,
+    Hidden,
+}
+
+impl AlbumSection {
+    fn visibility(self) -> &'static str {
+        match self {
+            Self::Normal => "visible",
+            Self::Archived => "archived",
+            Self::Hidden => "hidden",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlbumSort {
+    Date,
+    FileName,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShareRole {
+    Viewer,
+    Collaborator,
+    Admin,
+}
+
+/// How the signed-in user reaches this album (official collection-summary attributes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Share {
+    Owned,
+    SharedOutgoing,
+    SharedViaLink,
+    SharedOnlyViaLink,
+    Incoming { role: ShareRole },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PseudoCollectionKind {
+    All,
+    Archive,
+    Hidden,
+    Trash,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Query {
-    /// Visible owned and shared albums plus Favourites, Uncategorized and Hidden.
-    Albums,
-    /// One album's timeline, same item shape as `Command::LoadTimeline`.
+    /// Albums in one section, with real offset paging.
+    Albums {
+        section: AlbumSection,
+        limit: usize,
+        offset: usize,
+    },
+    /// One album's timeline, honoring the album's asc/sortBy settings.
     AlbumFiles {
         collection: i64,
         limit: usize,
@@ -43,9 +96,9 @@ pub enum Query {
     Archive { limit: usize, offset: usize },
     /// Files in the hidden album or with hidden visibility.
     Hidden { limit: usize, offset: usize },
-    /// Trashed files with the days left before permanent deletion.
+    /// Trashed files; pages skip unreadable rows and return `next_offset`.
     Trash { limit: usize, offset: usize },
-    /// Decrypted metadata, location and album membership for one file.
+    /// Decrypted metadata, location and normal album membership for one file.
     FileDetails { file: i64 },
 }
 
@@ -53,7 +106,7 @@ pub enum Query {
 pub enum QueryAnswer {
     Albums(AlbumList),
     Files(Vec<File>),
-    Trash(Vec<TrashItem>),
+    Trash(TrashList),
     /// Boxed because the details payload is much larger than the other answers.
     FileDetails(Box<FileDetails>),
 }
@@ -61,8 +114,10 @@ pub enum QueryAnswer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlbumList {
     pub albums: Vec<AlbumSummary>,
-    /// True when more albums exist than [`MAX_QUERY_ALBUMS`]; the list is the first page.
-    pub truncated: bool,
+    /// All, Archive, Hidden and Trash summaries for the sidebar.
+    pub pseudo: Vec<PseudoCollectionSummary>,
+    /// Where the next page starts; `None` means the section is exhausted.
+    pub next_offset: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,11 +126,29 @@ pub struct AlbumSummary {
     pub kind: CollectionKind,
     /// The decrypted album name sync stored (`ente_store::Collection::name`).
     pub name: String,
+    pub owner_id: i64,
+    pub share: Share,
     /// Files the album's own view lists (the same predicate as `AlbumFiles`).
     pub file_count: u64,
     /// `coverID` when the album contains that file, else newest (oldest when ascending).
     pub cover: Option<i64>,
-    pub shared: bool,
+    /// The album's newest file, like the official `latestFile`.
+    pub latest_file: Option<i64>,
+    /// Epoch microseconds from the collection record.
+    pub updation_time: i64,
+    pub archived: bool,
+    pub pinned: bool,
+    pub sharee_pinned: bool,
+    pub asc: bool,
+    pub sort_by: AlbumSort,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PseudoCollectionSummary {
+    pub kind: PseudoCollectionKind,
+    pub count: u64,
+    pub cover: Option<i64>,
+    pub latest: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,8 +196,8 @@ pub struct FileDetails {
     pub id: i64,
     pub title: String,
     pub kind: FileKind,
-    /// Epoch microseconds (the edited time when one exists, like the official file).
-    pub creation_time: i64,
+    /// Epoch microseconds (edited time over metadata creation time when present).
+    pub creation_time: Option<i64>,
     pub modification_time: Option<i64>,
     pub size_bytes: Option<u64>,
     pub width: Option<u32>,
@@ -135,7 +208,7 @@ pub struct FileDetails {
     pub location: Option<GeoPoint>,
     pub caption: Option<String>,
     pub duration_seconds: Option<u64>,
-    /// Every album that still contains the file, including the album it was trashed from.
+    /// Non-hidden albums containing the file; hidden and trash memberships are not exposed.
     pub albums: Vec<i64>,
 }
 
@@ -144,26 +217,40 @@ pub struct TrashItem {
     pub id: i64,
     pub title: String,
     pub kind: FileKind,
-    pub creation_time: i64,
+    pub creation_time: Option<i64>,
+    pub modification_time: Option<i64>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     /// The album the file was in when it was trashed.
     pub collection: i64,
-    /// Epoch microseconds after which the server permanently deletes the file.
+    /// Epoch microseconds after which the server permanently deletes the file; the UI
+    /// formats this with its own clock.
     pub delete_by: i64,
-    /// Ceiling days until `delete_by`, like `file_icons_widget.dart:161-165`.
-    pub days_left: i64,
 }
 
-/// Why a query produced no answer; every variant is terminal for its ticket.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashList {
+    pub items: Vec<TrashItem>,
+    /// Keyed trash rows (the same set the page walks); unreadable rows are skipped.
+    pub total: u64,
+    /// Where the next page starts; `None` means the trash is exhausted.
+    pub next_offset: Option<usize>,
+}
+
+/// Why a query produced no answer. Every variant is terminal for its ticket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueryFailure {
-    /// The engine has no signed-in session.
     LoginRequired,
-    /// Too many queries are already in flight; the caller may retry the same attempt.
+    /// More than 16 queries are already running; retry later with a new attempt.
     Busy,
-    /// The replica or a stored envelope could not be read or decrypted.
-    Unavailable(String),
+    /// The replica has no readable envelope for this file or collection.
+    NotInReplica,
+    /// A trash row lost its file or collection envelope.
+    KeyMissing,
+    /// A stored envelope could not be parsed or decrypted.
+    Decrypt,
+    /// The replica read failed.
+    Store,
 }
 
 #[derive(Debug)]
@@ -172,286 +259,498 @@ pub(crate) struct QueryDone {
     pub result: Result<QueryAnswer, QueryFailure>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum QuerySlot {
-    Albums,
-    AlbumFiles(i64),
-    Archive,
-    Hidden,
-    Trash,
-    FileDetails(i64),
-}
-
-impl Query {
-    fn slot(self) -> QuerySlot {
-        match self {
-            Self::Albums => QuerySlot::Albums,
-            Self::AlbumFiles { collection, .. } => QuerySlot::AlbumFiles(collection),
-            Self::Archive { .. } => QuerySlot::Archive,
-            Self::Hidden { .. } => QuerySlot::Hidden,
-            Self::Trash { .. } => QuerySlot::Trash,
-            Self::FileDetails { file } => QuerySlot::FileDetails(file),
-        }
-    }
-}
-
-/// Remembers the newest admitted attempt per slot; only a completion the gate still holds
-/// is published, so an answer for a retired attempt changes nothing.
-#[derive(Default)]
-pub(crate) struct QueryGate {
-    current: HashMap<QuerySlot, u64>,
-}
-
-impl QueryGate {
-    pub(crate) fn admit(&mut self, worker_generation: u64, ticket: QueryTicket, query: Query) -> bool {
-        if ticket.generation != worker_generation || ticket.attempt == 0 {
-            return false;
-        }
-        let latest = self.current.entry(query.slot()).or_insert(0);
-        if ticket.attempt <= *latest {
-            return false;
-        }
-        *latest = ticket.attempt;
-        true
-    }
-
-    pub(crate) fn finish(&mut self, ticket: QueryTicket, query: Query) -> bool {
-        let slot = query.slot();
-        if self.current.get(&slot) == Some(&ticket.attempt) {
-            self.current.remove(&slot);
-            return true;
-        }
-        false
-    }
-}
-
 pub(crate) fn page_limit(limit: usize) -> usize {
     limit.min(MAX_QUERY_PAGE)
 }
 
-// reason: trash expiry is an absolute server epoch; tests inject `now_micros` explicitly.
-#[expect(clippy::disallowed_methods)]
-pub(crate) fn now_micros() -> Result<i64, QueryFailure> {
-    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).map_err(failed)?;
-    i64::try_from(elapsed.as_micros()).map_err(failed)
-}
-
-pub(crate) fn execute(
-    store: &Mutex<Store>,
-    session: &Client,
-    query: Query,
-    now_micros: i64,
-) -> Result<QueryAnswer, QueryFailure> {
+pub(crate) fn execute(store: &Mutex<Store>, session: &Client, query: Query) -> Result<QueryAnswer, QueryFailure> {
     match query {
-        Query::Albums => albums(store, session),
+        Query::Albums { section, limit, offset } => albums(store, session, section, limit, offset),
         Query::AlbumFiles {
             collection,
             limit,
             offset,
-        } => Ok(QueryAnswer::Files(
-            lock(store)
-                .album_timeline(collection, page_limit(limit), offset)
-                .map_err(failed)?,
-        )),
-        Query::Archive { limit, offset } => Ok(QueryAnswer::Files(
-            lock(store).archive(page_limit(limit), offset).map_err(failed)?,
-        )),
-        Query::Hidden { limit, offset } => Ok(QueryAnswer::Files(
-            lock(store).hidden(page_limit(limit), offset).map_err(failed)?,
-        )),
-        Query::Trash { limit, offset } => trash(store, session, page_limit(limit), offset, now_micros),
+        } => album_files(store, session, collection, limit, offset),
+        Query::Archive { limit, offset } => {
+            let files = lock(store)
+                .archive(page_limit(limit), offset)
+                .map_err(|_| QueryFailure::Store)?;
+            Ok(QueryAnswer::Files(cap_files(files)))
+        }
+        Query::Hidden { limit, offset } => {
+            let files = lock(store)
+                .hidden(page_limit(limit), offset)
+                .map_err(|_| QueryFailure::Store)?;
+            Ok(QueryAnswer::Files(cap_files(files)))
+        }
+        Query::Trash { limit, offset } => trash(store, session, limit, offset),
         Query::FileDetails { file } => details(store, session, file),
     }
 }
 
-fn failed(error: impl std::fmt::Display) -> QueryFailure {
-    QueryFailure::Unavailable(error.to_string())
-}
-
-#[derive(Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CollectionPublic {
-    #[serde(default)]
+#[derive(Default)]
+struct PublicMeta {
     asc: bool,
-    /// The official key is `coverID`, which `rename_all` alone would spell `coverId`.
-    #[serde(default, rename = "coverID")]
     cover_id: Option<i64>,
+    sort_by: Option<String>,
 }
 
-/// The album's public magic metadata, or defaults when absent/unreadable: a cover is
-/// cosmetic and must not hide the album list.
-fn collection_public(remote: &ente_collections::client::Collection, session: &Client) -> CollectionPublic {
+/// The album's public magic metadata, or defaults when absent/unreadable. Only the id is
+/// logged: serde errors can quote decrypted values.
+fn collection_public(remote: &ente_collections::client::Collection, session: &Client) -> PublicMeta {
     let Some(metadata) = &remote.pub_magic_metadata else {
-        return CollectionPublic::default();
+        return PublicMeta::default();
     };
-    let parsed = (|| -> anyhow::Result<CollectionPublic> {
-        let key = remote.open_key(session)?;
-        let bytes = metadata.decrypt(&key)?;
-        Ok(serde_json::from_slice(&bytes)?)
-    })();
-    parsed.unwrap_or_else(|_| {
-        // Log the id only: serde errors can quote decrypted metadata values.
+    let parsed = remote
+        .open_key(session)
+        .and_then(|key| metadata.decrypt(&key))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let Some(value) = parsed else {
         log::warn!("album {} public metadata is unreadable", remote.id);
-        CollectionPublic::default()
+        return PublicMeta::default();
+    };
+    PublicMeta {
+        asc: value.get("asc").and_then(Value::as_bool).unwrap_or(false),
+        cover_id: value.get("coverID").and_then(Value::as_i64),
+        sort_by: value.get("sortBy").and_then(Value::as_str).map(str::to_owned),
+    }
+}
+
+/// The album's private (owner) or sharee order metadata; pinned is `order == 1`.
+fn collection_pinned(remote: &ente_collections::client::Collection, session: &Client, incoming: bool) -> bool {
+    let metadata = if incoming {
+        &remote.shared_magic_metadata
+    } else {
+        &remote.magic_metadata
+    };
+    let Some(metadata) = metadata else {
+        return false;
+    };
+    remote
+        .open_key(session)
+        .and_then(|key| metadata.decrypt(&key))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| value.get("order").and_then(Value::as_i64))
+        == Some(1)
+}
+
+fn share(remote: &ente_collections::client::Collection, user_id: i64) -> Share {
+    let sharees = remote.extra.get("sharees").and_then(Value::as_array);
+    let public_urls = remote.extra.get("publicURLs").and_then(Value::as_array);
+    let has_sharees = sharees.is_some_and(|sharees| !sharees.is_empty());
+    let has_links = public_urls.is_some_and(|urls| !urls.is_empty());
+    if remote.owner.id != user_id {
+        let role = sharees
+            .and_then(|sharees| {
+                sharees
+                    .iter()
+                    .find(|sharee| sharee.get("id").and_then(Value::as_i64) == Some(user_id))
+            })
+            .and_then(|sharee| sharee.get("role"))
+            .and_then(Value::as_str);
+        Share::Incoming {
+            role: match role {
+                Some("ADMIN") => ShareRole::Admin,
+                Some("COLLABORATOR") => ShareRole::Collaborator,
+                _ => ShareRole::Viewer,
+            },
+        }
+    } else if has_sharees && has_links {
+        Share::SharedViaLink
+    } else if has_sharees {
+        Share::SharedOutgoing
+    } else if has_links {
+        Share::SharedOnlyViaLink
+    } else {
+        Share::Owned
+    }
+}
+
+fn albums(
+    store: &Mutex<Store>,
+    session: &Client,
+    section: AlbumSection,
+    limit: usize,
+    offset: usize,
+) -> Result<QueryAnswer, QueryFailure> {
+    let limit = page_limit(limit);
+    let rows = lock(store)
+        .albums(section.visibility(), limit.saturating_add(1), offset)
+        .map_err(|_| QueryFailure::Store)?;
+    let mut albums = Vec::with_capacity(rows.len().min(limit));
+    let mut name_bytes = 0usize;
+    for collection in rows.iter().take(limit) {
+        let mut name = collection.name.clone();
+        cap_text(&mut name, MAX_TEXT_BYTES);
+        if !albums.is_empty() && name_bytes.saturating_add(name.len()) > MAX_ALBUM_BYTES {
+            break;
+        }
+        name_bytes += name.len();
+        albums.push(album_summary(store, session, collection, name)?);
+    }
+    let next_offset = (limit > 0 && rows.len() > albums.len()).then(|| offset + albums.len());
+    Ok(QueryAnswer::Albums(AlbumList {
+        albums,
+        pseudo: pseudo_summaries(store)?,
+        next_offset,
+    }))
+}
+
+fn album_summary(
+    store: &Mutex<Store>,
+    session: &Client,
+    collection: &ente_store::Collection,
+    name: String,
+) -> Result<AlbumSummary, QueryFailure> {
+    let remote: ente_collections::client::Collection =
+        serde_json::from_str(&collection.remote_json).map_err(|_| QueryFailure::NotInReplica)?;
+    let public = collection_public(&remote, session);
+    let incoming = remote.owner.id != session.user_id;
+    let stats = lock(store)
+        .album_stats(collection.id)
+        .map_err(|_| QueryFailure::Store)?;
+    let mut cover = None;
+    if let Some(id) = public.cover_id
+        && lock(store)
+            .album_contains(collection.id, id)
+            .map_err(|_| QueryFailure::Store)?
+    {
+        cover = Some(id);
+    }
+    Ok(AlbumSummary {
+        id: collection.id,
+        kind: CollectionKind::from_name(&collection.kind),
+        name,
+        owner_id: remote.owner.id,
+        share: share(&remote, session.user_id),
+        file_count: stats.file_count,
+        cover: cover.or(if public.asc { stats.oldest } else { stats.newest }),
+        latest_file: stats.newest,
+        updation_time: remote.updation_time,
+        archived: collection.visibility == "archived",
+        pinned: !incoming && collection_pinned(&remote, session, false),
+        sharee_pinned: incoming && collection_pinned(&remote, session, true),
+        asc: public.asc,
+        sort_by: if public.sort_by.as_deref() == Some("fileName") {
+            AlbumSort::FileName
+        } else {
+            AlbumSort::Date
+        },
     })
 }
 
-fn albums(store: &Mutex<Store>, session: &Client) -> Result<QueryAnswer, QueryFailure> {
-    // One extra row tells the caller the list was truncated without growing the event.
-    let rows = lock(store).albums(MAX_QUERY_ALBUMS + 1).map_err(failed)?;
-    let mut truncated = rows.len() > MAX_QUERY_ALBUMS;
-    let mut albums = Vec::with_capacity(rows.len().min(MAX_QUERY_ALBUMS));
-    let mut name_bytes = 0usize;
-    for row in rows.into_iter().take(MAX_QUERY_ALBUMS) {
-        if name_bytes.saturating_add(row.collection.name.len()) > MAX_ALBUM_BYTES {
-            truncated = true;
+fn pseudo_summaries(store: &Mutex<Store>) -> Result<Vec<PseudoCollectionSummary>, QueryFailure> {
+    let stats = lock(store).pseudo_stats().map_err(|_| QueryFailure::Store)?;
+    let trash_total = lock(store).trash_total().map_err(|_| QueryFailure::Store)?;
+    let trash_latest = lock(store)
+        .trash(1, 0)
+        .map_err(|_| QueryFailure::Store)?
+        .first()
+        .map(|row| row.file_id);
+    Ok(vec![
+        PseudoCollectionSummary {
+            kind: PseudoCollectionKind::All,
+            count: stats.all_count,
+            cover: stats.all_latest,
+            latest: stats.all_latest,
+        },
+        PseudoCollectionSummary {
+            kind: PseudoCollectionKind::Archive,
+            count: stats.archive_count,
+            cover: stats.archive_latest,
+            latest: stats.archive_latest,
+        },
+        PseudoCollectionSummary {
+            kind: PseudoCollectionKind::Hidden,
+            count: stats.hidden_count,
+            cover: stats.hidden_latest,
+            latest: stats.hidden_latest,
+        },
+        PseudoCollectionSummary {
+            kind: PseudoCollectionKind::Trash,
+            count: trash_total,
+            cover: None,
+            latest: trash_latest,
+        },
+    ])
+}
+
+fn album_files(
+    store: &Mutex<Store>,
+    session: &Client,
+    collection_id: i64,
+    limit: usize,
+    offset: usize,
+) -> Result<QueryAnswer, QueryFailure> {
+    let collection = lock(store)
+        .collection(collection_id)
+        .map_err(|_| QueryFailure::Store)?
+        .ok_or(QueryFailure::NotInReplica)?;
+    let remote: ente_collections::client::Collection =
+        serde_json::from_str(&collection.remote_json).map_err(|_| QueryFailure::NotInReplica)?;
+    let public = collection_public(&remote, session);
+    let files = lock(store)
+        .album_timeline(
+            collection_id,
+            public.sort_by.as_deref() == Some("fileName"),
+            public.asc,
+            page_limit(limit),
+            offset,
+        )
+        .map_err(|_| QueryFailure::Store)?;
+    Ok(QueryAnswer::Files(cap_files(files)))
+}
+
+fn trash(store: &Mutex<Store>, session: &Client, limit: usize, offset: usize) -> Result<QueryAnswer, QueryFailure> {
+    let limit = page_limit(limit);
+    let total = lock(store).trash_total().map_err(|_| QueryFailure::Store)?;
+    let mut items = Vec::new();
+    let mut consumed = 0usize;
+    let mut bytes = 0usize;
+    let mut cursor = offset;
+    'pages: while items.len() < limit {
+        let rows = lock(store).trash(limit, cursor).map_err(|_| QueryFailure::Store)?;
+        let chunk_len = rows.len();
+        for row in rows {
+            let id = row.file_id;
+            match trash_item(row, session) {
+                Ok(item) => {
+                    let size = std::mem::size_of::<TrashItem>() + item.title.len();
+                    if !items.is_empty() && bytes.saturating_add(size) > MAX_PAGE_BYTES {
+                        break 'pages;
+                    }
+                    bytes = bytes.saturating_add(size);
+                    consumed += 1;
+                    items.push(item);
+                    if items.len() == limit {
+                        break 'pages;
+                    }
+                }
+                Err(_) => {
+                    // One unrecoverable row must not hide later readable ones.
+                    log::warn!("skipping unreadable trash entry {id}");
+                    consumed += 1;
+                }
+            }
+        }
+        if chunk_len < limit {
             break;
         }
-        name_bytes += row.collection.name.len();
-        let remote: ente_collections::client::Collection =
-            serde_json::from_str(&row.collection.remote_json).map_err(failed)?;
-        let public = collection_public(&remote, session);
-        let mut cover = None;
-        if let Some(id) = public.cover_id
-            && lock(store).album_contains(row.collection.id, id).map_err(failed)?
-        {
-            cover = Some(id);
-        }
-        albums.push(AlbumSummary {
-            id: row.collection.id,
-            kind: CollectionKind::from_name(&row.collection.kind),
-            name: row.collection.name,
-            file_count: row.file_count,
-            cover: cover.or(if public.asc { row.oldest } else { row.newest }),
-            shared: remote.owner.id != session.user_id,
-        });
+        cursor = offset + consumed;
     }
-    Ok(QueryAnswer::Albums(AlbumList { albums, truncated }))
+    let total_len = usize::try_from(total).unwrap_or(usize::MAX);
+    let more = limit > 0 && offset.saturating_add(consumed) < total_len;
+    items.sort_by(|a, b| {
+        b.delete_by
+            .cmp(&a.delete_by)
+            .then(b.creation_time.cmp(&a.creation_time))
+            .then(b.modification_time.cmp(&a.modification_time))
+            .then(b.id.cmp(&a.id))
+    });
+    Ok(QueryAnswer::Trash(TrashList {
+        items,
+        total,
+        next_offset: more.then(|| offset + consumed),
+    }))
 }
 
-#[derive(Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct FilePublic {
-    #[serde(default)]
-    camera_make: Option<String>,
-    #[serde(default)]
-    camera_model: Option<String>,
-}
-
-fn trimmed(value: Option<String>) -> Option<String> {
-    value
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
+fn trash_item(row: TrashRow, session: &Client) -> Result<TrashItem, QueryFailure> {
+    let file_json = row.file_json.ok_or(QueryFailure::KeyMissing)?;
+    let collection_json = row.collection_json.ok_or(QueryFailure::KeyMissing)?;
+    let remote: ente_collections::client::File =
+        serde_json::from_str(&file_json).map_err(|_| QueryFailure::NotInReplica)?;
+    let collection: ente_collections::client::Collection =
+        serde_json::from_str(&collection_json).map_err(|_| QueryFailure::NotInReplica)?;
+    let collection_key = collection.open_key(session).map_err(|_| QueryFailure::Decrypt)?;
+    let (_key, documents) = ente_photos::files::decrypt(&remote, &collection_key).map_err(|_| QueryFailure::Decrypt)?;
+    let original = parse_value(&documents.original);
+    let public = documents.public.as_deref().map(parse_value).unwrap_or(Value::Null);
+    let entry: ente_collections::client::TrashEntry =
+        serde_json::from_str(&row.remote_json).map_err(|_| QueryFailure::NotInReplica)?;
+    let mut title = file_title(&public, &original);
+    cap_text(&mut title, MAX_TEXT_BYTES);
+    Ok(TrashItem {
+        id: row.file_id,
+        title,
+        kind: file_kind(&original),
+        creation_time: file_creation(&public, &original),
+        modification_time: i64_field(&original, "modificationTime"),
+        width: dimension(&public, "w"),
+        height: dimension(&public, "h"),
+        collection: row.collection_id,
+        delete_by: entry.delete_by,
+    })
 }
 
 fn details(store: &Mutex<Store>, session: &Client, id: i64) -> Result<QueryAnswer, QueryFailure> {
-    let envelope = lock(store).file_envelope(id).map_err(failed)?;
-    let (file_json, collection_json) =
-        envelope.ok_or_else(|| QueryFailure::Unavailable("file is not in the replica".into()))?;
-    let remote: ente_collections::client::File = serde_json::from_str(&file_json).map_err(failed)?;
-    let collection: ente_collections::client::Collection = serde_json::from_str(&collection_json).map_err(failed)?;
-    // Decryption runs on the blocking worker that called this function, never the UI thread.
-    let collection_key = collection.open_key(session).map_err(failed)?;
-    let (key, documents) = ente_photos::files::decrypt(&remote, &collection_key).map_err(failed)?;
-    let file = ente_photos::files::interpret(&remote, &key, &documents, session.user_id).map_err(failed)?;
-    let public = documents
-        .public
-        .as_deref()
-        .map(serde_json::from_slice::<FilePublic>)
-        .transpose()
-        .map_err(failed)?
-        .unwrap_or_default();
-    let albums = lock(store).albums_of(id).map_err(failed)?;
-    // Missing dimensions stay unknown: a megapixel count from one axis would be invented.
-    let megapixels = file
-        .width
-        .zip(file.height)
+    if !lock(store).is_available(id).map_err(|_| QueryFailure::Store)? {
+        return Err(QueryFailure::NotInReplica);
+    }
+    let envelope = lock(store).file_envelope(id).map_err(|_| QueryFailure::Store)?;
+    let (file_json, collection_json) = envelope.ok_or(QueryFailure::NotInReplica)?;
+    let remote: ente_collections::client::File =
+        serde_json::from_str(&file_json).map_err(|_| QueryFailure::NotInReplica)?;
+    let collection: ente_collections::client::Collection =
+        serde_json::from_str(&collection_json).map_err(|_| QueryFailure::NotInReplica)?;
+    let collection_key = collection.open_key(session).map_err(|_| QueryFailure::Decrypt)?;
+    let (_key, documents) = ente_photos::files::decrypt(&remote, &collection_key).map_err(|_| QueryFailure::Decrypt)?;
+    let original = parse_value(&documents.original);
+    let public = documents.public.as_deref().map(parse_value).unwrap_or(Value::Null);
+    let mut title = file_title(&public, &original);
+    cap_text(&mut title, MAX_TEXT_BYTES);
+    let mut caption = caption(&public);
+    if let Some(text) = &mut caption {
+        cap_text(text, MAX_CAPTION_BYTES);
+    }
+    let mut camera_make = text_field(&public, "cameraMake").map(|text| text.trim().to_owned());
+    let mut camera_model = text_field(&public, "cameraModel").map(|text| text.trim().to_owned());
+    for value in [&mut camera_make, &mut camera_model] {
+        if let Some(text) = value {
+            cap_text(text, MAX_TEXT_BYTES);
+            if text.is_empty() {
+                *value = None;
+            }
+        }
+    }
+    let width = dimension(&public, "w");
+    let height = dimension(&public, "h");
+    let megapixels = width
+        .zip(height)
         .map(|(width, height)| f64::from(width) * f64::from(height) / 1_000_000.0);
+    let albums = lock(store).albums_of(id).map_err(|_| QueryFailure::Store)?;
+    // A sync that marked the file skipped while this decrypt ran must not publish the answer.
+    if !lock(store).is_available(id).map_err(|_| QueryFailure::Store)? {
+        return Err(QueryFailure::NotInReplica);
+    }
     Ok(QueryAnswer::FileDetails(Box::new(FileDetails {
-        id: file.id,
-        title: file.name,
-        kind: file_kind(file.kind),
-        creation_time: file.created_at_micros,
-        modification_time: file.modified_at_micros,
-        size_bytes: file.size,
-        width: file.width,
-        height: file.height,
+        id,
+        title,
+        kind: file_kind(&original),
+        creation_time: file_creation(&public, &original),
+        modification_time: i64_field(&original, "modificationTime"),
+        size_bytes: remote
+            .extra
+            .get("info")
+            .and_then(|info| info.get("fileSize"))
+            .and_then(Value::as_u64),
+        width,
+        height,
         megapixels,
-        camera_make: trimmed(public.camera_make),
-        camera_model: trimmed(public.camera_model),
-        location: file.location.map(|location| GeoPoint {
-            latitude: location.latitude,
-            longitude: location.longitude,
-        }),
-        caption: file.caption,
-        duration_seconds: file.duration_seconds,
+        camera_make,
+        camera_model,
+        location: file_location(&public, &original),
+        caption,
+        duration_seconds: u64_field(&original, "duration"),
         albums,
     })))
 }
 
-fn trash(
-    store: &Mutex<Store>,
-    session: &Client,
-    limit: usize,
-    offset: usize,
-    now_micros: i64,
-) -> Result<QueryAnswer, QueryFailure> {
-    let rows = lock(store).trash(limit, offset).map_err(failed)?;
-    let mut items = Vec::with_capacity(rows.len());
-    for row in rows {
-        let id = row.file_id;
-        match trash_item(row, session, now_micros) {
-            Ok(item) => items.push(item),
-            // One unrecoverable legacy row must not hide the rest of the page.
-            Err(error) => log::warn!("skipping trash entry {id}: {error:?}"),
-        }
-    }
-    Ok(QueryAnswer::Trash(items))
+fn parse_value(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).unwrap_or(Value::Null)
 }
 
-fn trash_item(row: ente_store::TrashRow, session: &Client, now_micros: i64) -> Result<TrashItem, QueryFailure> {
-    let file_json = row
-        .file_json
-        .ok_or_else(|| QueryFailure::Unavailable("trash entry has no file key".into()))?;
-    let collection_json = row
-        .collection_json
-        .ok_or_else(|| QueryFailure::Unavailable("trash entry has no collection key".into()))?;
-    let remote: ente_collections::client::File = serde_json::from_str(&file_json).map_err(failed)?;
-    let collection: ente_collections::client::Collection = serde_json::from_str(&collection_json).map_err(failed)?;
-    let collection_key = collection.open_key(session).map_err(failed)?;
-    let (key, documents) = ente_photos::files::decrypt(&remote, &collection_key).map_err(failed)?;
-    let file = ente_photos::files::interpret(&remote, &key, &documents, session.user_id).map_err(failed)?;
-    let entry: ente_collections::client::TrashEntry = serde_json::from_str(&row.remote_json).map_err(failed)?;
-    Ok(TrashItem {
-        id: row.file_id,
-        title: file.name,
-        kind: file_kind(file.kind),
-        creation_time: file.created_at_micros,
-        width: file.width,
-        height: file.height,
-        collection: row.collection_id,
-        delete_by: entry.delete_by,
-        days_left: days_left(entry.delete_by, now_micros),
+fn text_field(value: &Value, key: &str) -> Option<String> {
+    value.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn i64_field(value: &Value, key: &str) -> Option<i64> {
+    value.get(key).and_then(Value::as_i64)
+}
+
+fn u64_field(value: &Value, key: &str) -> Option<u64> {
+    value.get(key).and_then(Value::as_u64)
+}
+
+fn dimension(value: &Value, key: &str) -> Option<u32> {
+    u64_field(value, key).and_then(|value| u32::try_from(value).ok())
+}
+
+fn file_title(public: &Value, original: &Value) -> String {
+    text_field(public, "editedName")
+        .or_else(|| text_field(original, "title"))
+        .unwrap_or_default()
+}
+
+fn file_kind(original: &Value) -> FileKind {
+    match i64_field(original, "fileType") {
+        Some(0) => FileKind::Image,
+        Some(1) => FileKind::Video,
+        Some(2) => FileKind::Live,
+        _ => FileKind::Unknown,
+    }
+}
+
+fn file_creation(public: &Value, original: &Value) -> Option<i64> {
+    i64_field(public, "editedTime").or_else(|| i64_field(original, "creationTime"))
+}
+
+fn caption(public: &Value) -> Option<String> {
+    match public.get("caption") {
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Number(number)) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn location(value: &Value) -> Option<GeoPoint> {
+    let latitude = value.get("lat").and_then(Value::as_f64);
+    let longitude = value.get("long").and_then(Value::as_f64);
+    match latitude.zip(longitude) {
+        Some((latitude, longitude)) if latitude != 0.0 || longitude != 0.0 => Some(GeoPoint { latitude, longitude }),
+        _ => None,
+    }
+}
+
+fn file_location(public: &Value, original: &Value) -> Option<GeoPoint> {
+    location(public).or_else(|| {
+        let latitude = original.get("latitude").and_then(Value::as_f64);
+        let longitude = original.get("longitude").and_then(Value::as_f64);
+        match latitude.zip(longitude) {
+            Some((latitude, longitude)) if latitude != 0.0 || longitude != 0.0 => {
+                Some(GeoPoint { latitude, longitude })
+            }
+            _ => None,
+        }
     })
 }
 
-/// Ceiling days until `delete_by` (official mobile overlay); overdue is zero or negative.
-fn days_left(delete_by: i64, now_micros: i64) -> i64 {
-    const MICROS_PER_DAY: i128 = 86_400_000_000;
-    let remaining = i128::from(delete_by) - i128::from(now_micros);
-    let days = remaining.div_euclid(MICROS_PER_DAY) + i128::from(remaining.rem_euclid(MICROS_PER_DAY) != 0);
-    i64::try_from(days).unwrap_or(if days.is_negative() { i64::MIN } else { i64::MAX })
+fn cap_text(text: &mut String, max: usize) {
+    if text.len() <= max {
+        return;
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
 }
 
-fn file_kind(kind: ente_photos::files::Kind) -> FileKind {
-    match kind {
-        ente_photos::files::Kind::Image => FileKind::Image,
-        ente_photos::files::Kind::Video => FileKind::Video,
-        ente_photos::files::Kind::LivePhoto => FileKind::Live,
-        ente_photos::files::Kind::Unknown => FileKind::Unknown,
+fn cap_files(mut files: Vec<File>) -> Vec<File> {
+    let mut bytes = 0usize;
+    let mut kept = 0usize;
+    for file in &mut files {
+        cap_text(&mut file.title, MAX_TEXT_BYTES);
+        let size = std::mem::size_of::<File>() + file.title.len();
+        if kept > 0 && bytes.saturating_add(size) > MAX_PAGE_BYTES {
+            break;
+        }
+        bytes = bytes.saturating_add(size);
+        kept += 1;
     }
+    files.truncate(kept);
+    files
 }
+
+#[cfg(test)]
+#[path = "query_fixtures.rs"]
+mod fixtures;
 
 #[cfg(test)]
 #[path = "query_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "query_file_tests.rs"]
+mod file_tests;

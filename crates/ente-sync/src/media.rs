@@ -158,6 +158,11 @@ pub async fn full_file(
     id: i64,
     request: u64,
 ) -> Result<PathBuf> {
+    // The legacy full-file lane is the timeline's: a trash-only or hidden file must not be
+    // decrypted to staging just to be refused at publication.
+    if !lock(&store).is_visible(id)? {
+        bail!("file is not in the timeline");
+    }
     let (remote, key) = envelope(&store, &session, id)?;
     let header = Header::try_from_slice(&b64::decode(&remote.file.decryption_header)?)?;
     let (path, staging) = full_paths(cache, id, request);

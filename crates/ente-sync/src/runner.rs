@@ -69,7 +69,6 @@ pub(crate) struct Runner {
     /// Replica read queries on the blocking pool; retired attempts are dropped at completion.
     queries: JoinSet<crate::query::QueryDone>,
     query_tasks: HashMap<task::Id, (crate::query::QueryTicket, crate::query::Query)>,
-    query_gate: crate::query::QueryGate,
     /// Reported removals for the current gallery generation, kept across sync retries.
     removal_ledger: Arc<Mutex<replica::RemovalLedger>>,
     gate: media::CacheGate,
@@ -667,7 +666,6 @@ impl Runner {
         self.queries.abort_all();
         while self.queries.join_next().await.is_some() {}
         self.query_tasks.clear();
-        self.query_gate = crate::query::QueryGate::default();
         let displaced = self.auth_job.as_ref().map(|job| job.fence.ticket);
         if !self.retire_auth().await
             && let Some(job) = self.auth_job.take()

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 mod queries;
-pub use queries::{AlbumRow, TrashRow};
+pub use queries::{AlbumStats, PseudoStats, TrashRow};
 
 // Evaluate only affected identities inside the page transaction. A connection-local temp
 // table keeps this one query even past SQLite's bound-parameter limit; the store owns its
@@ -370,34 +370,6 @@ impl Store {
         self.0
             .execute("INSERT OR REPLACE INTO meta VALUES('owner',?)", [owner])?;
         Ok(())
-    }
-
-    /// A file's encrypted envelope and the matching collection's encrypted key. A trashed
-    /// file has no membership left, so its trash row carries both from when it was trashed.
-    pub fn file_envelope(&self, id: i64) -> Result<Option<(String, String)>> {
-        let member = self
-            .0
-            .query_row(
-                "SELECT m.remote_json,c.remote_json FROM memberships m
-                 JOIN collections c ON c.id=m.collection_id WHERE m.file_id=? LIMIT 1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if member.is_some() {
-            return Ok(member);
-        }
-        self.0
-            .query_row(
-                "SELECT file_json,collection_json FROM trash
-                 WHERE file_id=?1 AND file_json IS NOT NULL AND collection_json IS NOT NULL
-                 ORDER BY COALESCE(CASE WHEN json_valid(remote_json)
-                     THEN json_extract(remote_json,'$.deleteBy') END,0) DESC,collection_id
-                 LIMIT 1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
     }
 
     pub fn counts(&self) -> Result<Counts> {
