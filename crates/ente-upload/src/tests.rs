@@ -62,6 +62,7 @@ fn encryption_roundtrips_existing_decryptor_at_every_chunk_boundary() {
         let mut output = Vec::new();
         stream::decrypt_file(&mut Cursor::new(&cipher), &mut output, &result.header, &key).unwrap();
         assert_eq!(plain, output);
+        assert_eq!(result.hash, dedupe_hash(&mut Cursor::new(&plain)).unwrap());
         // Check message boundaries/tags independently of decrypt_file's EOF handling.
         let mut decoder = stream::Decryptor::new(&result.header, &key);
         let chunks: Vec<_> = cipher.chunks(C + ABYTES).collect();
@@ -217,4 +218,36 @@ fn short_writes_are_completed_before_counting_or_publishing_the_ciphertext() {
     let result = encrypt(&mut Cursor::new(input), &mut sink, &key, |_| Control::Continue).unwrap();
     assert_eq!(result.size.ciphertext, sink.0.len() as u64);
     assert_eq!(stream::decrypt_file_data(&sink.0, &result.header, &key).unwrap(), input);
+}
+
+#[test]
+fn encrypt_hash_observes_actual_same_size_source_edits() {
+    let original = b"source-before";
+    let changed = b"source-after!";
+    assert_eq!(original.len(), changed.len());
+    let expected = dedupe_hash(&mut Cursor::new(original)).unwrap();
+    let result = encrypt(
+        &mut Cursor::new(changed),
+        &mut io::sink(),
+        &Key::from_bytes([13; 32]),
+        |_| Control::Continue,
+    )
+    .unwrap();
+    assert_ne!(
+        result.hash, expected,
+        "an unchanged size/mtime cannot certify source identity"
+    );
+    assert_eq!(result.hash, dedupe_hash(&mut Cursor::new(changed)).unwrap());
+    let fixture = encrypt(
+        &mut Cursor::new(include_bytes!("../tests/fixtures/pixel.png")),
+        &mut io::sink(),
+        &Key::from_bytes([14; 32]),
+        |_| Control::Continue,
+    )
+    .unwrap();
+    assert_eq!(
+        fixture.hash.as_str(),
+        PNG,
+        "same hash parameters as the independent fixture"
+    );
 }

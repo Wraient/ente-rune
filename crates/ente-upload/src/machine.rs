@@ -95,6 +95,7 @@ pub enum UploadEvent {
         total: u64,
     },
     Cancel,
+    /// Worker exited; for Finalize/LinkExisting, remote non-commit is confirmed.
     Stopped {
         attempt: Attempt,
     },
@@ -107,13 +108,20 @@ pub enum UploadEffect {
         stage: Stage,
     },
     /// Settle the previous stage before restarting. Encrypt gets a fresh key/header;
-    /// Finalize reconciles an uncertain create rather than blindly POSTing again.
+    /// Committing stages reconcile uncertainty rather than blindly mutating again.
     Restart {
         previous: Attempt,
         attempt: Attempt,
         stage: Stage,
     },
     Abort {
+        attempt: Attempt,
+        stage: Stage,
+    },
+    /// A settled committing worker may still have committed remotely. Answer with
+    /// Created/link success, or Stopped only after confirming non-commit; on query
+    /// failure, Failed keeps artifacts and permits explicit Retry/Cancel again.
+    Reconcile {
         attempt: Attempt,
         stage: Stage,
     },
@@ -234,9 +242,45 @@ pub fn step(state: &mut UploadState, event: UploadEvent) -> Vec<UploadEffect> {
             *state = S::Cancelled;
             vec![]
         }
-        (S::Failed { attempt, .. }, E::Cancel) => {
-            *state = S::Cancelled;
-            vec![UploadEffect::Discard { attempt }]
+        (S::Failed { attempt, stage, .. }, E::Cancel) => match stage {
+            Stage::Finalize | Stage::LinkExisting { .. } => {
+                *state = S::Cancelling { attempt, stage };
+                vec![UploadEffect::Reconcile { attempt, stage }]
+            }
+            Stage::Read
+            | Stage::Hash
+            | Stage::Dedupe
+            | Stage::Metadata
+            | Stage::Thumbnail
+            | Stage::Encrypt
+            | Stage::UploadUrls
+            | Stage::Put => {
+                *state = S::Cancelled;
+                vec![UploadEffect::Discard { attempt }]
+            }
+        },
+        (
+            S::Cancelling { attempt, stage },
+            E::Failed {
+                attempt: a,
+                stage: s,
+                reason,
+            },
+        ) => {
+            if a == attempt && s == stage {
+                match stage {
+                    Stage::Finalize | Stage::LinkExisting { .. } => *state = S::Failed { attempt, stage, reason },
+                    Stage::Read
+                    | Stage::Hash
+                    | Stage::Dedupe
+                    | Stage::Metadata
+                    | Stage::Thumbnail
+                    | Stage::Encrypt
+                    | Stage::UploadUrls
+                    | Stage::Put => {}
+                }
+            }
+            vec![]
         }
         (S::Cancelling { attempt, stage }, E::Succeeded { attempt: a, stage: s }) => {
             if a != attempt || s != stage {
@@ -276,6 +320,7 @@ pub fn step(state: &mut UploadState, event: UploadEvent) -> Vec<UploadEffect> {
                     stage
                 }
             };
+            // Overflow safety only: reaching this needs 2^64 attempts.
             let Some(next) = previous.0.checked_add(1) else {
                 *state = S::Exhausted;
                 return vec![UploadEffect::Discard { attempt: previous }];
@@ -313,10 +358,7 @@ pub fn step(state: &mut UploadState, event: UploadEvent) -> Vec<UploadEffect> {
             | E::Progress { .. }
             | E::Stopped { .. },
         )
-        | (
-            S::Cancelling { .. },
-            E::Start | E::Duplicate { .. } | E::Failed { .. } | E::Progress { .. } | E::Cancel | E::Retry,
-        )
+        | (S::Cancelling { .. }, E::Start | E::Duplicate { .. } | E::Progress { .. } | E::Cancel | E::Retry)
         | (
             S::Complete(..) | S::Cancelled | S::Exhausted,
             E::Start

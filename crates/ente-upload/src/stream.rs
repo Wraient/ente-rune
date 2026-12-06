@@ -1,6 +1,7 @@
-use crate::{Error, Result};
+use crate::{DedupeHash, Error, Result, hash::finish_hash};
 use ente_core::crypto::{
     Header, Key,
+    hash::HashState,
     stream::{ENCRYPTION_CHUNK_SIZE, Encryptor},
 };
 use std::io::{ErrorKind, Read, Write};
@@ -21,6 +22,8 @@ pub struct EncryptedFile {
     /// Stored in the API file descriptor; NOT prepended to the PUT body.
     pub header: Header,
     pub size: StreamProgress,
+    /// Dedupe identity of the actual encrypted plaintext; compare before publishing.
+    pub hash: DedupeHash,
 }
 
 fn fill(reader: &mut impl Read, buffer: &mut [u8]) -> Result<usize> {
@@ -52,6 +55,7 @@ pub fn encrypt(
 ) -> Result<EncryptedFile> {
     let mut encryptor = Encryptor::new(key);
     let header = *encryptor.header();
+    let mut hash = HashState::new(Some(64), None)?;
     let mut plain = Zeroizing::new(vec![0; ENCRYPTION_CHUNK_SIZE]);
     let mut seed = Zeroizing::new([0u8; 1]);
     let mut seeded = 0;
@@ -73,6 +77,7 @@ pub fn encrypt(
             return Err(Error::Cancelled);
         }
         writer.write_all(&encrypted)?;
+        hash.update(&plain[..n]);
         size.plaintext = size.plaintext.checked_add(n as u64).ok_or(Error::SizeOverflow)?;
         size.ciphertext = size
             .ciphertext
@@ -84,7 +89,11 @@ pub fn encrypt(
             if control(size) == Control::Cancel {
                 return Err(Error::Cancelled);
             }
-            return Ok(EncryptedFile { header, size });
+            return Ok(EncryptedFile {
+                header,
+                size,
+                hash: finish_hash(hash),
+            });
         }
     }
 }

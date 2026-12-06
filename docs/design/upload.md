@@ -92,6 +92,7 @@ pub enum UploadEffect {
     Run { attempt: Attempt, stage: Stage },
     Restart { previous: Attempt, attempt: Attempt, stage: Stage },
     Abort { attempt: Attempt, stage: Stage },
+    Reconcile { attempt: Attempt, stage: Stage },
     Discard { attempt: Attempt },
     Progress { stage: Stage, done: u64, total: u64 },
     Finished(Outcome),
@@ -105,10 +106,12 @@ pub enum UploadEffect {
 | Running(Dedupe) + Duplicate | Complete(AlreadyPresent) or Running(LinkExisting) | Skip encryption/PUT, or Run(LinkExisting) |
 | Running(LinkExisting) + matching Succeeded | Complete(AddedToCollection) | Discard local bundle + Finished |
 | Running(Finalize) + matching Created | Complete(Uploaded) | Discard + Finished; generic Succeeded cannot finish |
-| Running + matching Failed | Failed | Worker is already settled; retain only replay-safe artifacts |
+| Running + matching Failed | Failed | Worker is settled, not necessarily the remote commit; retain replay/reconciliation artifacts |
 | Failed + Retry | Running(same stage, or Read for a changed/missing source), fresh attempt | Restart settles old artifacts first; no automatic retry loop |
 | Running + Cancel | Cancelling | Abort current stage; do not delete an active worker's input |
-| Queued / Failed + Cancel | Cancelled | No worker exists; discard failed bundle |
+| Queued / Failed(non-committing stage) + Cancel | Cancelled | No remote file/link commit is possible; discard failed bundle |
+| Failed(Finalize/LinkExisting) + Cancel | Cancelling | Reconcile remote outcome; keep artifacts despite worker settlement |
+| Cancelling(committing stage) + matching Failed | Failed | Reconciliation could not confirm outcome; retain artifacts for explicit Retry/Cancel |
 | Cancelling + matching Stopped | Cancelled | Discard after cancellation/reconciliation is confirmed |
 | Cancelling(Finalize/LinkExisting) + committed result | Complete | Report the actual remote commit, not a false cancellation |
 | Running + matching increasing Progress | Running | Progress effect only for a valid, monotonic, same-total sample |
@@ -119,13 +122,17 @@ pub enum UploadEffect {
 completion succeeded. It does not mean bytes merely reached a socket. `Created` is accepted only
 from Finalize; LinkExisting uses its matching Succeeded. Abort of either committing stage must
 resolve an in-flight server result before Stopped; a confirmed commit sends Created/Succeeded
-instead. Other successes arriving while Cancelling do not advance the pipeline. The host still
-sends exactly one Stopped after cancellation has actually settled. Late/stale payload owners are
+instead. A Failed committing worker does not certify non-commit. Cancel emits Reconcile and retains its
+artifacts; confirmed remote success finishes the job, and Stopped certifies remote non-commit. A
+reconciliation failure returns to Failed, retaining artifacts so Retry/Cancel can query again.
+Other successes arriving while Cancelling do not advance the pipeline. The host sends exactly one
+terminal answer for each abort/reconciliation operation: confirmed success, Failed if the outcome
+remains unresolved, or Stopped only for confirmed non-commit. Late/stale payload owners are
 dropped by the runner before its payload-free event is ignored.
 
 Restart is deliberately a separate effect: an Encrypt restart discards any partial ciphertext and
 uses a fresh key/header, never resumes an old push stream. A Put restart can replay retained exact
-ciphertext ranges; Finalize restart reconciles uncertainty first. A changed or missing source invalidates all
+ciphertext ranges; Finalize/LinkExisting restart reconciles uncertainty first. A changed or missing source invalidates all
 artifacts; Retry starts Read with a fresh attempt after the old job settles, rather than resuming
 with a stale digest. Explicit Retry has no background timer. A later transport retry submachine
 must ship executable enums, exhaustive transitions and its own tests in the runner slice.
@@ -152,7 +159,8 @@ before reading, before writing each message and after the final write. Progress 
 completed ciphertext writes and the plaintext covered by those writes, without claiming remote success. An error,
 cancellation or panic means the sink is uncommitted garbage: discard it and its header/key. A
 callback cannot interrupt a blocked Read/Write; the source/transport owner supplies bounded I/O,
-cancellation-aware adapters and deadlines. Sink flush/atomic publication is the runner's job.
+cancellation-aware adapters and deadlines. Sink flush/atomic publication is the runner's job. `EncryptedFile.hash` is the dedupe digest of
+the plaintext actually encrypted; the runner must compare it before publishing the spool.
 A writer is allowed to stream to an authenticated ciphertext spool or a network body, but replay
 and Content-Length/MD5 requirements make the spool the baseline implementation.
 
@@ -201,9 +209,19 @@ reconciliation by source identity/hash/title/type and object descriptors before 
 Do not claim server idempotency without verifying the API; exactly-once creation is an integration
 acceptance requirement, not a property established by this slice.
 
-During Encrypt, hash the bytes actually read again and compare with the dedupe digest before
+During Encrypt, the primitive hashes the bytes actually read again and returns `EncryptedFile.hash`;
+for an ordinary file the runner compares it with the dedupe digest before
 committing the ciphertext spool. Size/mtime alone cannot establish source stability; even a
 same-size edit with a preserved mtime must become SourceChanged and discard derived artifacts.
+For live photos, this returned digest describes the ZIP container, **not** the composite
+`imageHash:videoHash` metadata identity. The slice-5 ZIP source must also rehash the actual image
+and video entry streams while producing the ZIP and compare both with the original component
+hashes. Never compare a container digest directly with the composite metadata hash.
+
+This is extra source-stability protection beyond Electron: its separate hash pass at
+`upload-service.ts:1001-1014` is not rechecked by encryption at `:1237-1303`. It is not a parity gap.
+The vendored `Encryptor::push` allocates a ciphertext Vec per message; reducing that churn is a
+later performance improvement, not a wire-format change.
 
 On restart, authenticate journal and spool, validate ciphertext lengths and source identity, reuse
 only exact complete artifacts, reconcile remote commit, and resume pending PUTs. Never persist or
