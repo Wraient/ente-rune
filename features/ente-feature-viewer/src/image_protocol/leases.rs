@@ -33,8 +33,8 @@ pub(crate) enum Notice {
 /// `schedule` must only enqueue a poll; application hooks belong in `observer`.
 pub fn wake_after_schedule(schedule: ente_media::Wake, observer: ente_media::Wake) -> ente_media::Wake {
     std::sync::Arc::new(move || {
-        observer();
         schedule();
+        observer();
     })
 }
 fn publish(port: &Port, notice: Notice) {
@@ -160,11 +160,23 @@ impl<T> GpuResource<T> {
         GpuRetirement(self)
     }
 }
+/// The armed notice survives a foreign texture destructor unwinding.
+struct GpuSettlement<'a> {
+    port: &'a Port,
+    notice: Option<Notice>,
+}
+impl Drop for GpuSettlement<'_> {
+    fn drop(&mut self) {
+        if let Some(notice) = self.notice.take() {
+            publish(self.port, notice);
+        }
+    }
+}
 impl<T> Drop for GpuResource<T> {
     fn drop(&mut self) {
         if let Some(value) = self.value.take() {
+            let _settlement = GpuSettlement { port: &self.sender, notice: Some(Notice::Abandoned(self.id)) };
             drop(value);
-            publish(&self.sender, Notice::Abandoned(self.id));
         }
     }
 }
@@ -172,7 +184,8 @@ pub struct GpuRetirement<T>(GpuResource<T>);
 impl<T> GpuRetirement<T> {
     /// Called by GPU completion (or confirmed device teardown), never logical cancellation.
     pub fn complete(mut self) {
+        let mut settlement = GpuSettlement { port: &self.0.sender, notice: Some(Notice::Abandoned(self.0.id)) };
         drop(self.0.value.take());
-        publish(&self.0.sender, Notice::Released(self.0.id));
+        settlement.notice = Some(Notice::Released(self.0.id));
     }
 }

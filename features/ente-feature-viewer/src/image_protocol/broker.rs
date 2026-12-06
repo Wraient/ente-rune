@@ -14,6 +14,12 @@ pub enum Role {
     Current,
     Prefetch,
 }
+/// Whether a publication can advance other images' pending refinements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapacityCause {
+    Change,
+    NonProgress,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preview {
     Empty,
@@ -34,9 +40,9 @@ pub struct Owner {
 pub enum Slot {
     Empty,
     Working(Owner, Bytes, Role),
-    Texture(Owner, u64, Role),
+    Texture(Owner, u64, Role, CapacityCause),
     RetiringWork(Owner, Bytes),
-    RetiringTexture(Owner, u64),
+    RetiringTexture(Owner, u64, CapacityCause),
 }
 impl Slot {
     fn owner(self) -> Option<Owner> {
@@ -58,7 +64,7 @@ impl Slot {
         match self {
             Self::Empty => Bytes::default(),
             Self::Working(_, bytes, _) | Self::RetiringWork(_, bytes) => bytes,
-            Self::Texture(_, bytes, _) | Self::RetiringTexture(_, bytes) => Bytes { cpu: 0, gpu: bytes },
+            Self::Texture(_, bytes, ..) | Self::RetiringTexture(_, bytes, ..) => Bytes { cpu: 0, gpu: bytes },
         }
     }
 }
@@ -93,7 +99,7 @@ pub enum BrokerEvent {
         role: Role,
     },
     /// CPU payload and staging have actually dropped; GPU bytes remain charged.
-    Uploaded(LeaseId),
+    Uploaded(LeaseId, CapacityCause),
     Mounted(LeaseId),
     Reuse(LeaseId),
     Retire(LeaseId),
@@ -116,7 +122,7 @@ pub enum BrokerEffect {
     RetireWork(Ticket, LeaseId),
     RetireTexture(LeaseId),
     Released(Ticket),
-    Capacity(u64),
+    Capacity(u64, CapacityCause),
 }
 impl BrokerState {
     pub fn new(viewport: Extent, workspace: u64) -> Self {
@@ -252,8 +258,8 @@ fn retire(slot: &mut Slot) -> Vec<BrokerEffect> {
             *slot = Slot::RetiringWork(owner, bytes);
             vec![BrokerEffect::RetireWork(owner.ticket, owner.id)]
         }
-        Slot::Texture(owner, bytes, _) => {
-            *slot = Slot::RetiringTexture(owner, bytes);
+        Slot::Texture(owner, bytes, _, cause) => {
+            *slot = Slot::RetiringTexture(owner, bytes, cause);
             vec![BrokerEffect::RetireTexture(owner.id)]
         }
         Slot::Empty | Slot::RetiringWork(..) | Slot::RetiringTexture(..) => vec![],
@@ -264,7 +270,11 @@ fn released(b: &mut Budget, id: LeaseId) -> Vec<BrokerEffect> {
         return vec![];
     };
     match *slot {
-        Slot::RetiringWork(owner, _) | Slot::RetiringTexture(owner, _) => {
+        Slot::RetiringWork(owner, _) | Slot::RetiringTexture(owner, ..) => {
+            let cause = match *slot {
+                Slot::RetiringTexture(_, _, cause) => cause,
+                Slot::Empty | Slot::Working(..) | Slot::Texture(..) | Slot::RetiringWork(..) => CapacityCause::Change,
+            };
             let ticket = owner.ticket;
             *slot = Slot::Empty;
             b.epoch = b.epoch.saturating_add(1);
@@ -280,7 +290,7 @@ fn released(b: &mut Budget, id: LeaseId) -> Vec<BrokerEffect> {
                 }
                 ViewportState::Steady(..) | ViewportState::Replacing { .. } => {}
             }
-            vec![BrokerEffect::Released(ticket), BrokerEffect::Capacity(b.epoch)]
+            vec![BrokerEffect::Released(ticket), BrokerEffect::Capacity(b.epoch, cause)]
         }
         Slot::Empty | Slot::Working(..) | Slot::Texture(..) => vec![],
     }
@@ -297,34 +307,34 @@ pub fn broker_step(state: &mut BrokerState, event: BrokerEvent) -> Vec<BrokerEff
                 role,
             },
         ) => reserve(b, ticket, plan, bytes, role),
+        (BrokerState::Closing(b), BrokerEvent::Reserve { ticket, .. })
+            if b.slots.iter().any(|slot| slot.ticket() == Some(ticket)) => vec![],
         (BrokerState::Closing(b), BrokerEvent::Reserve { ticket, .. }) => refuse(ticket, Refusal::Closed, b.epoch),
         (BrokerState::Closed, BrokerEvent::Reserve { ticket, .. }) => refuse(ticket, Refusal::Closed, u64::MAX),
-        (BrokerState::Open(b) | BrokerState::Closing(b), BrokerEvent::Uploaded(id)) => {
+        (BrokerState::Open(b) | BrokerState::Closing(b), BrokerEvent::Uploaded(id, cause)) => {
             let Some(slot) = b.slots.iter_mut().find(|s| s.id() == Some(id)) else {
                 return vec![];
             };
             match *slot {
                 Slot::Working(owner, bytes, role) => {
-                    *slot = Slot::Texture(owner, bytes.gpu, role);
+                    *slot = Slot::Texture(owner, bytes.gpu, role, cause);
                     b.epoch = b.epoch.saturating_add(1);
-                    vec![BrokerEffect::Capacity(b.epoch)]
+                    vec![BrokerEffect::Capacity(b.epoch, cause)]
                 }
                 Slot::RetiringWork(owner, bytes) => {
-                    *slot = Slot::RetiringTexture(owner, bytes.gpu);
+                    let cause = CapacityCause::NonProgress;
+                    *slot = Slot::RetiringTexture(owner, bytes.gpu, CapacityCause::NonProgress);
                     b.epoch = b.epoch.saturating_add(1);
-                    vec![BrokerEffect::RetireTexture(id), BrokerEffect::Capacity(b.epoch)]
+                    vec![BrokerEffect::RetireTexture(id), BrokerEffect::Capacity(b.epoch, cause)]
                 }
                 Slot::Empty | Slot::Texture(..) | Slot::RetiringTexture(..) => vec![],
             }
         }
         (BrokerState::Open(b), event @ (BrokerEvent::Mounted(id) | BrokerEvent::Reuse(id))) => {
-            if !b
-                .slots
-                .iter()
-                .any(|s| matches!(s,Slot::Texture(owner,..) if owner.id==id))
-            {
-                return vec![];
-            }
+            let Some(cause) = b.slots.iter().find_map(|slot| match *slot {
+                Slot::Texture(owner, _, _, cause) if owner.id == id => Some(cause),
+                Slot::Empty | Slot::Working(..) | Slot::Texture(..) | Slot::RetiringWork(..) | Slot::RetiringTexture(..) => None,
+            }) else { return vec![]; };
             if matches!((b.viewport, event), (ViewportState::Replacing { preview: Preview::Retained(old), .. }, BrokerEvent::Mounted(_)) if old == id)
             {
                 return vec![];
@@ -334,7 +344,7 @@ pub fn broker_step(state: &mut BrokerState, event: BrokerEvent) -> Vec<BrokerEff
                 ViewportState::Steady(..) => return vec![],
             };
             b.epoch = b.epoch.saturating_add(1);
-            vec![BrokerEffect::Capacity(b.epoch)]
+            vec![BrokerEffect::Capacity(b.epoch, cause)]
         }
         (BrokerState::Open(b) | BrokerState::Closing(b), BrokerEvent::Retire(id)) => {
             match b.slots.iter_mut().find(|s| s.id() == Some(id)) {
@@ -347,14 +357,17 @@ pub fn broker_step(state: &mut BrokerState, event: BrokerEvent) -> Vec<BrokerEff
                 return vec![];
             }
             b.viewport = ViewportState::Replacing { extent, preview };
-            b.slots
+            let mut effects: Vec<_> = b.slots
                 .iter_mut()
                 .filter(|s| match preview {
                     Preview::Empty => true,
                     Preview::Retained(id) => s.id() != Some(id),
                 })
                 .flat_map(retire)
-                .collect()
+                .collect();
+            b.epoch = b.epoch.saturating_add(1);
+            effects.push(BrokerEffect::Capacity(b.epoch, CapacityCause::Change));
+            effects
         }
         (state @ (BrokerState::Open(..) | BrokerState::Closing(..)), BrokerEvent::Released(id)) => {
             let effects = match state {

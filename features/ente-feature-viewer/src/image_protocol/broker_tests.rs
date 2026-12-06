@@ -36,7 +36,7 @@ fn reserve(b: &mut BrokerState, n: u64, side: u32, role: Role) -> LeaseId {
 }
 fn uploaded(b: &mut BrokerState, n: u64, side: u32, role: Role) -> LeaseId {
     let id = reserve(b, n, side, role);
-    broker_step(b, BrokerEvent::Uploaded(id));
+    broker_step(b, BrokerEvent::Uploaded(id, CapacityCause::Change));
     id
 }
 fn demand(b: &mut BrokerState, n: u64, role: Role) -> Vec<BrokerEffect> {
@@ -59,8 +59,8 @@ fn cpu_charge_drops_only_at_upload_ack_and_gpu_waits_for_actual_retirement() {
     let id = reserve(&mut b, 1, 100, Role::Current);
     assert_eq!(b.used(), Bytes { cpu: 80000, gpu: 40000 });
     assert_eq!(
-        broker_step(&mut b, BrokerEvent::Uploaded(id)),
-        vec![BrokerEffect::Capacity(1)]
+        broker_step(&mut b, BrokerEvent::Uploaded(id, CapacityCause::Change)),
+        vec![BrokerEffect::Capacity(1, CapacityCause::Change)]
     );
     assert_eq!(b.used(), Bytes { cpu: 0, gpu: 40000 });
     assert_eq!(
@@ -92,8 +92,8 @@ fn cancelled_worker_keeps_bytes_and_serial_lane_until_exit() {
     }
     assert_eq!(b.used(), Bytes { cpu: 80000, gpu: 40000 });
     assert_eq!(
-        broker_step(&mut b, BrokerEvent::Uploaded(id)),
-        vec![BrokerEffect::RetireTexture(id), BrokerEffect::Capacity(1)]
+        broker_step(&mut b, BrokerEvent::Uploaded(id, CapacityCause::Change)),
+        vec![BrokerEffect::RetireTexture(id), BrokerEffect::Capacity(1, CapacityCause::NonProgress)]
     );
     broker_step(&mut b, BrokerEvent::Released(id));
     reserve(&mut b, 2, 100, Role::Current);
@@ -160,7 +160,7 @@ fn repeated_shrink_drains_previous_generation_and_keeps_largest_live_envelope() 
                 preview: Preview::Retained(old)
             }
         ),
-        vec![BrokerEffect::RetireWork(ticket(2), active)]
+        vec![BrokerEffect::RetireWork(ticket(2), active), BrokerEffect::Capacity(3, CapacityCause::Change)]
     );
     assert!(matches!(
         demand(&mut b, 3, Role::Current)[..],
@@ -296,7 +296,7 @@ fn mounting_retained_preview_publishes_gate_capacity_once() {
     ));
     assert_eq!(
         broker_step(&mut b, BrokerEvent::Reuse(id)),
-        vec![BrokerEffect::Capacity(2)]
+        vec![BrokerEffect::Capacity(3, CapacityCause::Change)]
     );
     assert!(broker_step(&mut b, BrokerEvent::Reuse(id)).is_empty());
     reserve(&mut b, 2, 100, Role::Prefetch);
@@ -329,7 +329,7 @@ fn pure_release_publishes_a_new_epoch_for_an_image_that_observed_the_old_one() {
     let epoch = effects
         .into_iter()
         .find_map(|effect| match effect {
-            BrokerEffect::Capacity(epoch) => Some(epoch),
+            BrokerEffect::Capacity(epoch, _) => Some(epoch),
             _ => None,
         })
         .unwrap();
@@ -416,4 +416,15 @@ fn closing_ignores_owned_duplicate_tickets_but_refuses_new_ones() {
     broker_step(&mut b, BrokerEvent::Close);
     assert!(demand(&mut b, 1, Role::Current).is_empty());
     assert!(matches!(demand(&mut b, 2, Role::Current)[..], [BrokerEffect::Refused { reason: Refusal::Closed, .. }]));
+}
+
+#[test]
+fn non_progress_publication_cause_survives_texture_retirement() {
+    let mut b = BrokerState::new(extent(100), 0);
+    let id = reserve(&mut b, 1, 100, Role::Current);
+    assert_eq!(broker_step(&mut b, BrokerEvent::Uploaded(id, CapacityCause::NonProgress)),
+        vec![BrokerEffect::Capacity(1, CapacityCause::NonProgress)]);
+    broker_step(&mut b, BrokerEvent::Retire(id));
+    assert_eq!(broker_step(&mut b, BrokerEvent::Released(id)),
+        vec![BrokerEffect::Released(ticket(1)), BrokerEffect::Capacity(2, CapacityCause::NonProgress)]);
 }
