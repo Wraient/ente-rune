@@ -138,3 +138,26 @@ fn rejected_smaller_complete_upload_is_tagged_as_non_progress() {
     old.retire().complete();
     r.poll();
 }
+
+#[test]
+fn retiring_own_complete_preview_cannot_restart_provisional_replacement() {
+    let mut r = runner();
+    let request = Request::Fit(extent());
+    let (ticket, p) = permit(r.demand(0, request).unwrap());
+    r.decoded(ticket);
+    let old = p.own(()).uploaded((), request, Quality::Complete);
+    r.poll();
+    let large = Extent { width: 64, height: 32 };
+    let (ticket, p) = permit(
+        r.resize(0, large, Preview::Retained(old.id()), Request::Fit(large))
+            .unwrap(),
+    );
+    r.decoded(ticket);
+    let next = p.own(()).uploaded((), Request::Fit(large), Quality::Provisional);
+    r.poll();
+    old.retire().complete();
+    assert!(!r.poll().iter().any(|e| matches!(e, HostEffect::Decode { .. })));
+    r.close();
+    next.retire().complete();
+    r.poll();
+}

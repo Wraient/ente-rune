@@ -39,7 +39,11 @@ preview. Prefetch waits until a replacement is mounted. After mount, the four-en
 only three new Fits while the old preview still owns a GPU slot; the fourth waits for its actual
 retirement acknowledgement. Cancelling an old worker yields and re-demands its existing intent without infrastructure recovery UI; a prefetch waits on capacity until the replacement mounts. A same-request resize also resumes after actual worker exit. Cancelling does not allow another worker alongside it.
 The smaller steady ceiling applies only after the larger live viewport leases disappear.
-The gate has only Steady/Replacing states; old-preview retirement is enforced by the slot count, not a redundant gate phase. An image never treats its own upload, mount or older-texture retirement epoch as a new refinement wake when it had no earlier external wake pending. A Capacity wait still receives genuine release wakes, including its own retired resources; only active work and RefinementPending consume their own publications. External changes still replay after upload. Opening the gate publishes capacity even if an already-sharp retained preview needed no new
+The gate has only Steady/Replacing states; old-preview retirement is enforced by the slot count, not a redundant gate phase. An image never treats its own upload, mount or older-texture retirement epoch as a new refinement wake when it had no earlier external wake pending. A Capacity wait still receives genuine release wakes, including its own retired resources; only active work and RefinementPending consume their own publications. Publications carry Change or NonProgress through upload, mount/reuse and physical retirement.
+Provisional, reduced-plan Complete, stale and discarded uploads are NonProgress for every image,
+so two neighbours cannot wake one another indefinitely. Capacity waiters can still use the freed
+bytes; genuine earlier external changes still replay after upload. A viewport resize itself
+publishes Change so same-intent growth can refine. Opening the gate publishes capacity even if an already-sharp retained preview needed no new
 upload. Capacity wakeups consider the current image before speculative images.
 
 ## Ownership and publication
@@ -58,7 +62,11 @@ Lease IDs are monotonic and never reused; a late old-generation acknowledgement 
 a newer texture. The normal callback calls complete(); dropping it without invocation takes only the same raw-owner abandonment path. A move-only value field is taken at completion, so Drop cannot publish twice. The adapter owns the device-generation registry, not the decoder.
 
 There are at most two ownership notices per each of four admitted leases, so the inbox has eight
-entries. Notifications wake the host; no idle timer drives polling. Waker panics are isolated.
+entries. Notifications wake the host; no idle timer drives polling. Waker panics are isolated. The queue-only Rune scheduler must run before fallible application
+observers (`wake_after_schedule` enforces that composition); catching an opaque callback that
+panics before scheduling cannot manufacture a wake. GPU settlement arms Abandoned before calling
+a foreign destructor and upgrades to Released only after successful completion. Unwinding therefore
+notifies the host without refunding unconfirmed GPU storage.
 The runner processes image answers and the current capacity snapshot through `deliver`, never
 exposes raw step or an externally forgeable grant, and forwards genuine capacity changes to all
 four images. Diagnosis epochs remain separate from publication epochs. Only pre-admission broker refusals

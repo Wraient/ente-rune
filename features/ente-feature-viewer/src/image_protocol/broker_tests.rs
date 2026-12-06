@@ -438,12 +438,41 @@ fn non_progress_publication_cause_survives_texture_retirement() {
         broker_step(&mut b, BrokerEvent::Uploaded(id, CapacityCause::NonProgress)),
         vec![BrokerEffect::Capacity(1, CapacityCause::NonProgress)]
     );
+    broker_step(
+        &mut b,
+        BrokerEvent::Resize {
+            extent: extent(100),
+            preview: Preview::Retained(id),
+        },
+    );
+    assert_eq!(
+        broker_step(&mut b, BrokerEvent::Reuse(id)),
+        vec![BrokerEffect::Capacity(3, CapacityCause::NonProgress)]
+    );
     broker_step(&mut b, BrokerEvent::Retire(id));
     assert_eq!(
         broker_step(&mut b, BrokerEvent::Released(id)),
         vec![
             BrokerEffect::Released(ticket(1)),
-            BrokerEffect::Capacity(2, CapacityCause::NonProgress)
+            BrokerEffect::Capacity(4, CapacityCause::NonProgress)
         ]
+    );
+}
+
+#[test]
+fn idle_viewport_growth_publishes_capacity_for_waiting_images() {
+    let mut b = BrokerState::new(extent(100), 0);
+    let before = b.epoch();
+    let effects = broker_step(
+        &mut b,
+        BrokerEvent::Resize {
+            extent: extent(200),
+            preview: Preview::Empty,
+        },
+    );
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, BrokerEffect::Capacity(epoch, CapacityCause::Change) if *epoch > before))
     );
 }
