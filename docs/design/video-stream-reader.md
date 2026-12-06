@@ -64,10 +64,12 @@ the read after a seek, not inside `seek` itself. A terminal `SourceError::Io` wh
 blocks on source I/O by design; the AVIO slice runs it on the FFmpeg decode thread, never the UI
 thread.
 
-Seeking to the end (an MP4 with its `moov` atom at the end does this before any frame) still
-authenticates every earlier chunk, so slice 2's downloader must fetch each earlier chunk's
-authentication metadata — its leading 1-byte tag and trailing 16-byte MAC, 17 bytes per chunk — before
-the last chunk's body.
+Seeking to the end (an MP4 with its `moov` atom at the end does this before any frame) authenticates
+the last chunk but only inspects the earlier chunks: their tag bytes and stored MACs are read, not
+their payloads. Slice 2's downloader must therefore fetch each earlier chunk's authentication
+metadata — its leading 1-byte tag and trailing 16-byte MAC, 17 bytes per chunk — before the last
+chunk's body. A successful tail read proves the last chunk's payload and the final tag, not the
+authenticity of earlier bodies.
 
 The decrypted chunk cache is one chunk: at most `DECRYPTION_CHUNK_SIZE` = 4 MiB + 17 bytes
 allocated, at most 4 MiB plaintext. It is replaced only after the new chunk authenticates, so an
@@ -87,7 +89,9 @@ Earlier chunks are thus inspected but their stored MACs are trusted for nonce de
 chunk fails authentication, the reader drops the nonce entries derived from those MACs and a retry
 rebuilds the chain from the header nonce. A source that served a wrong byte once and is honest
 afterwards therefore heals on the next read, and the reported index names the chunk whose
-authentication failed, not necessarily the chunk whose stored MAC changed. Seeking backwards reuses
+authentication failed, not necessarily the chunk whose stored MAC changed. The re-read that may
+report `SourceChanged` authenticates the prefix chunk without publishing it to the decrypted-chunk
+cache, so a failed read leaves a previously cached chunk in place. Seeking backwards reuses
 the table. A progressive source must still report a range only after its bytes are durably written,
 answer `Unavailable` until then, and keep served ranges stable: the retry recovery handles a one-off
 wrong read, not a source that keeps changing the same range.
@@ -134,8 +138,8 @@ MAC, ciphertext and header tampering (both header halves); early FINAL, corrupt 
 missing FINAL, boundary and mid-chunk truncation, empty final chunk; PUSH/REKEY rejection;
 unavailable range during a chunk body read and during nonce-table building, each retried
 successfully, and a prefix MAC that lies once, which must heal on retry; a prefix tag that changes
-between reads, reported as `SourceChanged`; terminal `Interrupted` mapping; and seek semantics. The
-PR body lists the mutation checks.
+between reads, reported as `SourceChanged` while the cached chunk survives; terminal `Interrupted`
+mapping; and seek semantics. The PR body lists the mutation checks.
 
 Not covered here: wiring to FFmpeg's AVIO, the progressive-download source, real-service downloads,
 authenticity of an earlier chunk whose bytes are never read (its tag is inspected but its MAC is

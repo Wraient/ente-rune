@@ -126,22 +126,24 @@ impl ChunkSource for LieOnceSource {
     }
 }
 
-/// Corrupts the 1-byte tag read at offset 0 once; every whole-chunk read stays honest.
-struct LyingTagSource {
+/// Corrupts one byte of the first matching read, then serves honest bytes, recording every read.
+struct LyingReadSource {
     data: Vec<u8>,
-    lie: bool,
+    lie: Option<(u64, usize)>,
+    reads: Rc<RefCell<Vec<(u64, usize)>>>,
 }
 
-impl ChunkSource for LyingTagSource {
+impl ChunkSource for LyingReadSource {
     fn len(&self) -> u64 {
         self.data.len() as u64
     }
 
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+        self.reads.borrow_mut().push((offset, buf.len()));
         let start = offset as usize;
         buf.copy_from_slice(&self.data[start..start + buf.len()]);
-        if self.lie && offset == 0 && buf.len() == 1 {
-            self.lie = false;
+        if self.lie == Some((offset, buf.len())) {
+            self.lie = None;
             buf[0] ^= 0x01;
         }
         Ok(())
@@ -536,9 +538,10 @@ fn a_prefix_tag_that_changes_between_reads_reports_source_changed() {
     let key = test_key(97);
     let plaintext = pattern(CHUNK + 10);
     let (header, ciphertext) = encrypt(&plaintext, &key);
-    let source = LyingTagSource {
+    let source = LyingReadSource {
         data: ciphertext,
-        lie: true,
+        lie: Some((0, 1)),
+        reads: Rc::new(RefCell::new(Vec::new())),
     };
     let mut decryptor = RandomAccessDecryptor::new(&key, header, source).unwrap();
 
@@ -556,6 +559,48 @@ fn a_prefix_tag_that_changes_between_reads_reports_source_changed() {
     // A retry re-inspects the now-honest tag byte and serves chunk 1.
     assert_eq!(decryptor.read(&mut out).unwrap(), 10);
     assert_eq!(out, &plaintext[CHUNK..CHUNK + 10]);
+}
+
+#[test]
+fn a_changed_prefix_tag_keeps_the_cached_chunk() {
+    let key = test_key(101);
+    let plaintext = pattern(3 * CHUNK + 10);
+    let (header, ciphertext) = encrypt(&plaintext, &key);
+    let reads = Rc::new(RefCell::new(Vec::new()));
+    let source = LyingReadSource {
+        data: ciphertext,
+        // The 1-byte tag read of chunk 1 lies once; the whole-chunk re-read is honest.
+        lie: Some((CT as u64, 1)),
+        reads: Rc::clone(&reads),
+    };
+    let mut decryptor = RandomAccessDecryptor::new(&key, header, source).unwrap();
+
+    // Cache chunk 0.
+    let mut out = [0u8; 10];
+    assert_eq!(decryptor.read(&mut out).unwrap(), 10);
+    assert_eq!(out, &plaintext[..10]);
+    assert_eq!(decryptor.cached.as_ref().map(|cached| cached.index), Some(0));
+
+    // Reading chunk 2 cold re-reads chunk 1's tag and reports the changed source; verifying the
+    // prefix chunk must not evict the cached chunk 0.
+    decryptor.seek(SeekFrom::Start(2 * CHUNK as u64)).unwrap();
+    let error = decryptor.read(&mut out).unwrap_err();
+    assert!(matches!(
+        stream_failure(&error),
+        StreamError::SourceChanged { index: 1 }
+    ));
+    assert_eq!(decryptor.cached.as_ref().map(|cached| cached.index), Some(0));
+
+    // Seeking back serves chunk 0 from the cache without another chunk-0 body read.
+    reads.borrow_mut().clear();
+    decryptor.seek(SeekFrom::Start(0)).unwrap();
+    assert_eq!(decryptor.read(&mut out).unwrap(), 10);
+    assert_eq!(out, &plaintext[..10]);
+    assert_eq!(
+        *reads.borrow(),
+        Vec::new(),
+        "the failed prefix check must not evict the cached chunk"
+    );
 }
 
 #[test]

@@ -202,17 +202,11 @@ pub struct RandomAccessDecryptor<S> {
     cached: Option<CachedChunk>,
 }
 
-/// One decrypted chunk. Its `Drop` zeroizes the plaintext, which also covers eviction because
-/// assigning a new value to `RandomAccessDecryptor::cached` drops the old one.
+/// One decrypted chunk. `Zeroizing` clears the plaintext when the chunk is evicted and when the
+/// reader drops; assigning a new value to `RandomAccessDecryptor::cached` drops the old one.
 struct CachedChunk {
     index: usize,
-    plaintext: Vec<u8>,
-}
-
-impl Drop for CachedChunk {
-    fn drop(&mut self) {
-        self.plaintext.zeroize();
-    }
+    plaintext: Zeroizing<Vec<u8>>,
 }
 
 impl<S: ChunkSource> RandomAccessDecryptor<S> {
@@ -299,7 +293,9 @@ impl<S: ChunkSource> RandomAccessDecryptor<S> {
                 // The tag byte alone is not authenticated. Decrypt the chunk so a genuine
                 // FINAL/PUSH/REKEY is reported as such and a corrupt tag byte as Authentication.
                 // This path runs only for an unexpected prefix; ordinary prefixes stay metadata-only.
-                self.load_chunk(previous)?;
+                // Verification must not publish the chunk: the read still fails, and the caller's
+                // cached chunk has to survive until a later successful load replaces it.
+                self.decrypt_chunk_at(previous)?;
                 // The chunk authenticated as MESSAGE, so the source served a different tag byte
                 // for it on this earlier read; that violates the source contract.
                 return Err(StreamError::SourceChanged { index: previous });
@@ -319,9 +315,18 @@ impl<S: ChunkSource> RandomAccessDecryptor<S> {
     /// Load and decrypt one chunk into the single cache slot, replacing (and zeroizing) the
     /// previous one only after the new chunk authenticates.
     fn load_chunk(&mut self, index: usize) -> Result<(), StreamError> {
+        let plaintext = self.decrypt_chunk_at(index)?;
+        self.cached = Some(CachedChunk { index, plaintext });
+        Ok(())
+    }
+
+    /// Read, authenticate and decrypt one chunk without touching the cache, so a failed
+    /// verification leaves a previously cached chunk in place. The returned plaintext is
+    /// zeroized on drop.
+    fn decrypt_chunk_at(&mut self, index: usize) -> Result<Zeroizing<Vec<u8>>, StreamError> {
         self.ensure_nonce(index)?;
         let (start, end) = self.chunk_range(index);
-        let mut buffer = vec![0u8; (end - start) as usize];
+        let mut buffer = Zeroizing::new(vec![0u8; (end - start) as usize]);
         debug_assert!(buffer.len() <= MAX_CACHED_BYTES);
         self.source.read_at(start, &mut buffer)?;
         match decrypt_chunk(
@@ -347,11 +352,7 @@ impl<S: ChunkSource> RandomAccessDecryptor<S> {
             }
             Err(other) => return Err(other),
         }
-        self.cached = Some(CachedChunk {
-            index,
-            plaintext: buffer,
-        });
-        Ok(())
+        Ok(buffer)
     }
 
     fn chunk_range(&self, index: usize) -> (u64, u64) {
