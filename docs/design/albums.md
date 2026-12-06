@@ -44,7 +44,12 @@ covers with a `Rebuild` so the view releases the old handles (checklist #46).
 Covers decode off the UI thread through `ente-media`'s `DecodePool` in the follow-up;
 the core already owns the admission contract: covers are admitted only for albums in the
 reported visible rows, reserved up front against `MAX_COVER_ENTRIES` (2048) and
-`MAX_COVER_BYTES` (48 MiB, the shared active-pixel budget). A refused submit or a
+`MAX_COVER_BYTES` (48 MiB, the shared active-pixel budget). Like the gallery's
+`ActiveBudget::plan` (`features/ente-feature-gallery/src/budget.rs:84`), a visible set
+larger than 48 MiB (4K at 2x) raises the byte cap to exactly its demand, so no visible
+cover waits; entries still bound it. A cover that scrolls away while decoding moves to
+`Cancelling`: the cancel is sent once, the reservation is held until the pool's single
+answer for that attempt (`crates/ente-media/src/pool.rs:41`), then it can readmit. A refused submit or a
 pool-budget drop fails the cover closed (terminal for this mount; a reload re-admits it)
 rather than spinning without a timer; our own cancels and superseded generations are
 silent. Fixture covers use `JobSource::Synthetic`, the same source the gallery's fixture

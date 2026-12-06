@@ -6,7 +6,7 @@
 //! tile grid (104 pt compact), covers with name and count, `updation-time-desc` default sort,
 //! and empty/Retry states.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use ente_media::{DecodeError, DropReason, Job, JobSource, Rgba};
@@ -62,13 +62,7 @@ impl AlbumKind {
             | AlbumKind::SharedByMe
             | AlbumKind::SharedWithMe
             | AlbumKind::Uncategorized
-            | AlbumKind::Hidden => {
-                if pinned {
-                    7
-                } else {
-                    0
-                }
-            }
+            | AlbumKind::Hidden => 7 * u8::from(pinned),
         }
     }
 
@@ -295,7 +289,7 @@ fn cancel_targets(covers: &Covers) -> Vec<(i64, u64)> {
 /// offscreen `Failed` entries last (so visible failures stay suppressed while offscreen ones
 /// cannot wedge `MAX_COVER_ENTRIES`). Admission emits `Rebuild` so the view drops evicted
 /// handles (checklist #46).
-fn evict_offscreen_ready(data: &mut ReadyData, wanted: &HashSet<i64>, cost: usize) {
+fn evict_offscreen_ready(data: &mut ReadyData, wanted: &HashSet<i64>, cost: usize, cap: usize) {
     let mut offscreen_ready: Vec<i64> = Vec::new();
     let mut offscreen_absent: Vec<i64> = Vec::new();
     let mut offscreen_failed: Vec<i64> = Vec::new();
@@ -307,12 +301,12 @@ fn evict_offscreen_ready(data: &mut ReadyData, wanted: &HashSet<i64>, cost: usiz
             CoverState::Ready { .. } => offscreen_ready.push(id),
             CoverState::Absent => offscreen_absent.push(id),
             CoverState::Failed => offscreen_failed.push(id),
-            CoverState::Decoding { .. } => {}
+            CoverState::Decoding { .. } | CoverState::Cancelling { .. } => {}
         }
     }
     offscreen_ready.sort_unstable();
     for id in offscreen_ready {
-        if data.covers.entries.len() < MAX_COVER_ENTRIES && data.covers.reserved + cost <= MAX_COVER_BYTES {
+        if data.covers.entries.len() < MAX_COVER_ENTRIES && data.covers.reserved + cost <= cap {
             return;
         }
         if let Some(cover) = data.covers.entries.remove(&id)
@@ -321,7 +315,7 @@ fn evict_offscreen_ready(data: &mut ReadyData, wanted: &HashSet<i64>, cost: usiz
             data.covers.reserved = data.covers.reserved.saturating_sub(bytes);
         }
     }
-    if data.covers.reserved + cost > MAX_COVER_BYTES {
+    if data.covers.reserved + cost > cap {
         return;
     }
     for mut bucket in [offscreen_absent, offscreen_failed] {
@@ -341,7 +335,8 @@ fn admit(data: &mut ReadyData, fx: &mut Vec<AlbumsEffect>) {
         return;
     };
     let mut wanted_set: HashSet<i64> = HashSet::new();
-    let rows = &layout.rows[visible.start.min(layout.rows.len())..visible.end.min(layout.rows.len())];
+    let end = visible.end.min(layout.rows.len());
+    let rows = &layout.rows[visible.start.min(end)..end];
     for row in rows {
         let AlbumRow::TileRow(indices) = row else {
             continue;
@@ -353,20 +348,21 @@ fn admit(data: &mut ReadyData, fx: &mut Vec<AlbumsEffect>) {
             }
         }
     }
-    let stale: Vec<(i64, u64)> = data
-        .covers
-        .entries
-        .iter()
-        .filter_map(|(id, cover)| match cover.state {
-            CoverState::Decoding { token, .. } if !wanted_set.contains(id) => Some((*id, token)),
-            CoverState::Decoding { .. } | CoverState::Absent | CoverState::Ready { .. } | CoverState::Failed => None,
-        })
-        .collect();
+    let mut stale: Vec<(i64, u64)> = Vec::new();
+    for (id, cover) in &mut data.covers.entries {
+        if let CoverState::Decoding { generation, token } = cover.state
+            && !wanted_set.contains(id)
+        {
+            cover.state = CoverState::Cancelling { generation, token };
+            stale.push((*id, token));
+        }
+    }
     let cancelled = !stale.is_empty();
     if cancelled {
         fx.push(AlbumsEffect::CancelCovers { targets: stale });
     }
     let cost = cover_cost(data.covers.target_px);
+    let cap = MAX_COVER_BYTES.max(wanted_set.len().saturating_mul(cost));
     let mut admitted = false;
     let mut wanted: Vec<i64> = wanted_set.iter().copied().collect();
     wanted.sort_unstable();
@@ -378,9 +374,9 @@ fn admit(data: &mut ReadyData, fx: &mut Vec<AlbumsEffect>) {
         if !absent {
             continue;
         }
-        if data.covers.entries.len() >= MAX_COVER_ENTRIES || data.covers.reserved + cost > MAX_COVER_BYTES {
-            evict_offscreen_ready(data, &wanted_set, cost);
-            if data.covers.entries.len() >= MAX_COVER_ENTRIES || data.covers.reserved + cost > MAX_COVER_BYTES {
+        if data.covers.entries.len() >= MAX_COVER_ENTRIES || data.covers.reserved + cost > cap {
+            evict_offscreen_ready(data, &wanted_set, cost, cap);
+            if data.covers.entries.len() >= MAX_COVER_ENTRIES || data.covers.reserved + cost > cap {
                 continue;
             }
         }
@@ -464,11 +460,12 @@ fn apply_loaded(
     }
 }
 
-fn is_live_decode(covers: &Covers, id: i64, generation: u64, token: u64) -> bool {
-    matches!(
-        covers.entries.get(&id).map(|cover| &cover.state),
-        Some(CoverState::Decoding { generation: g, token: t }) if *g == generation && *t == token
-    )
+/// The cover whose in-flight attempt this answer names, if it is still live.
+fn live_cover(entries: &mut HashMap<i64, Cover>, id: i64, generation: u64, token: u64) -> Option<&mut Cover> {
+    entries.get_mut(&id).filter(|cover| {
+        matches!(cover.state, CoverState::Decoding { generation: g, token: t }
+            | CoverState::Cancelling { generation: g, token: t } if g == generation && t == token)
+    })
 }
 
 /// Total transition table over every state × event pair (no wildcard arms).
@@ -648,13 +645,16 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
             result,
         } => match state {
             AlbumsState::Ready(data) => {
-                if !is_live_decode(&data.covers, id, generation, token) {
-                    return Vec::new();
-                }
                 let cost = cover_cost(data.covers.target_px);
-                let Some(cover) = data.covers.entries.get_mut(&id) else {
+                let Some(cover) = live_cover(&mut data.covers.entries, id, generation, token) else {
                     return Vec::new();
                 };
+                if let CoverState::Cancelling { .. } = cover.state {
+                    // Our own cancel lost the race: drop the pixels, readmit when visible.
+                    data.covers.reserved = data.covers.reserved.saturating_sub(cost);
+                    cover.state = CoverState::Absent;
+                    return Vec::new();
+                }
                 match result {
                     Ok(image) => {
                         cover.state = CoverState::Ready { bytes: cost };
@@ -679,14 +679,15 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
             reason,
         } => match state {
             AlbumsState::Ready(data) => {
-                if !is_live_decode(&data.covers, id, generation, token) {
-                    return Vec::new();
-                }
                 let cost = cover_cost(data.covers.target_px);
-                let Some(cover) = data.covers.entries.get_mut(&id) else {
+                let Some(cover) = live_cover(&mut data.covers.entries, id, generation, token) else {
                     return Vec::new();
                 };
                 data.covers.reserved = data.covers.reserved.saturating_sub(cost);
+                if let CoverState::Cancelling { .. } = cover.state {
+                    cover.state = CoverState::Absent;
+                    return Vec::new();
+                }
                 match reason {
                     DropReason::Cancelled | DropReason::Stale => {
                         cover.state = CoverState::Absent;

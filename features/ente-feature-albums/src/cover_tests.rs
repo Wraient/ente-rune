@@ -69,11 +69,19 @@ fn reload_replaces_the_list_and_cancels_decodes() {
             narrow: false,
         },
     );
-    advance(&mut state, AlbumsEvent::VisibleRows(0..100));
+    let issued = advance(&mut state, AlbumsEvent::VisibleRows(0..100));
+    let mut issued: Vec<(i64, u64)> = issued
+        .iter()
+        .filter_map(|effect| match effect {
+            AlbumsEffect::Decode(job) => Some((job.id, job.token)),
+            _ => None,
+        })
+        .collect();
+    issued.sort_unstable();
+    assert!(!issued.is_empty(), "visible covers are admitted");
     let AlbumsState::Ready(data) = &state else {
         panic!("not ready");
     };
-    assert!(!data.covers.decoding().is_empty(), "visible covers are admitted");
     let old_generation = data.covers.generation;
     let fx = advance(
         &mut state,
@@ -83,10 +91,15 @@ fn reload_replaces_the_list_and_cancels_decodes() {
         },
     );
     assert!(fx.iter().any(|effect| matches!(effect, AlbumsEffect::Rebuild)));
-    assert!(
-        fx.iter()
-            .any(|effect| matches!(effect, AlbumsEffect::CancelCovers { .. }))
-    );
+    let mut cancelled: Vec<(i64, u64)> = fx
+        .iter()
+        .find_map(|effect| match effect {
+            AlbumsEffect::CancelCovers { targets } => Some(targets.clone()),
+            _ => None,
+        })
+        .expect("reload cancels in-flight decodes");
+    cancelled.sort_unstable();
+    assert_eq!(cancelled, issued, "the reload cancels exactly the issued attempts");
     let AlbumsState::Ready(data) = &state else {
         panic!("not ready");
     };
@@ -361,33 +374,12 @@ fn full_covers_evict_offscreen_ready_ones_before_refusing() {
             narrow: false,
         },
     );
-    advance(&mut state, AlbumsEvent::VisibleRows(0..100));
-    let target = 144u32;
-    let cost = target as usize * target as usize * 4;
-    loop {
-        let batch: Vec<(i64, u64, u64)> = match &state {
-            AlbumsState::Ready(data) => data.covers.decoding(),
-            _ => panic!("not ready"),
-        };
-        if batch.is_empty() {
-            break;
-        }
-        for (id, generation, token) in batch {
-            let image = ente_media::Rgba {
-                width: target,
-                height: target,
-                pixels: vec![0u8; cost],
-            };
-            advance(
-                &mut state,
-                AlbumsEvent::CoverDecoded {
-                    id,
-                    generation,
-                    token,
-                    result: Ok(image),
-                },
-            );
-        }
+    // 24 columns of 144 px covers (82,944 bytes): 606 fit under the 48 MiB base cap. Two
+    // windows of 12 tile rows fill 576 Ready covers; the last 124 then fit only by evicting.
+    let cost = 144usize * 144 * 4;
+    for window in [0..13, 13..25] {
+        advance(&mut state, AlbumsEvent::VisibleRows(window));
+        decode_all_ready(&mut state);
     }
     let AlbumsState::Ready(data) = &state else {
         panic!("not ready");
@@ -399,27 +391,17 @@ fn full_covers_evict_offscreen_ready_ones_before_refusing() {
         .filter(|(_, cover)| matches!(cover.state, CoverState::Ready { .. }))
         .map(|(id, _)| *id)
         .collect();
-    assert!(!ready_before.is_empty());
+    assert_eq!(ready_before.len(), 576);
     assert!(
-        data.covers.reserved + cost > MAX_COVER_BYTES,
-        "less than one cover of headroom is left"
+        data.covers.reserved + 124 * cost > MAX_COVER_BYTES,
+        "the last window overflows"
     );
-    advance(&mut state, AlbumsEvent::VisibleRows(1..5));
+    let fx = advance(&mut state, AlbumsEvent::VisibleRows(25..31));
+    assert_eq!(decodes(&fx).len(), 124, "every visible cover is admitted, none refused");
     let AlbumsState::Ready(data) = &state else {
         panic!("not ready");
     };
-    assert!(
-        !data.covers.decoding().is_empty(),
-        "new covers are admitted, not refused"
-    );
     assert!(data.covers.reserved <= MAX_COVER_BYTES, "byte bound holds");
-    assert!(
-        data.covers
-            .decoding()
-            .iter()
-            .any(|(id, _, _)| !ready_before.contains(id)),
-        "admission made room by evicting"
-    );
     assert!(
         ready_before.iter().any(|id| !matches!(
             data.covers.get(id).map(|cover| &cover.state),
@@ -427,6 +409,29 @@ fn full_covers_evict_offscreen_ready_ones_before_refusing() {
         )),
         "an offscreen Ready cover was evicted"
     );
+}
+
+fn decode_all_ready(state: &mut AlbumsState) {
+    let AlbumsState::Ready(data) = &*state else {
+        panic!("not ready");
+    };
+    for (id, generation, token) in data.covers.decoding() {
+        let image = ente_media::Rgba {
+            width: 144,
+            height: 144,
+            pixels: vec![0u8; 144 * 144 * 4],
+        };
+        let result = Ok(image);
+        advance(
+            state,
+            AlbumsEvent::CoverDecoded {
+                id,
+                generation,
+                token,
+                result,
+            },
+        );
+    }
 }
 
 #[test]
@@ -574,7 +579,9 @@ fn repeated_failures_stay_quiet() {
 
 #[test]
 fn admission_is_bounded_in_entries_and_bytes() {
-    for (narrow, scale, count) in [(false, 1.0, 2100i64), (true, 0.5, 3000i64)] {
+    // Every row is "visible", so the cap follows the visible demand and the entry bound
+    // is what stops admission; bytes stay exactly admitted x cost (144 px, then 64 px).
+    for (narrow, scale, count, cost) in [(false, 1.0, 2100i64, 82_944usize), (true, 0.5, 3000i64, 16_384)] {
         let mut albums = Vec::new();
         for id in 1..=count {
             albums.push(AlbumEntry {
@@ -609,7 +616,11 @@ fn admission_is_bounded_in_entries_and_bytes() {
         let admitted = data.covers.decoding().len();
         assert!(admitted > 100, "the visible window admits covers");
         assert!(admitted <= MAX_COVER_ENTRIES, "entry bound holds");
-        assert!(data.covers.reserved <= MAX_COVER_BYTES, "byte bound holds");
+        assert_eq!(
+            data.covers.reserved,
+            admitted * cost,
+            "bytes are reserved per admitted cover"
+        );
         assert!(admitted < count as usize, "the caps leave the rest as placeholders");
     }
 }
@@ -679,4 +690,134 @@ fn offscreen_failed_covers_are_reclaimed_under_entry_pressure() {
         "offscreen failures do not wedge admit"
     );
     assert!(data.covers.entries.len() <= MAX_COVER_ENTRIES);
+}
+
+fn decodes(fx: &[AlbumsEffect]) -> Vec<(i64, u64)> {
+    fx.iter()
+        .filter_map(|effect| match effect {
+            AlbumsEffect::Decode(job) => Some((job.id, job.token)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn scrolled_away_cover_cancels_once_and_readmits_after_its_answer() {
+    let mut state = ready_mixed();
+    advance(
+        &mut state,
+        AlbumsEvent::Resized {
+            width: 1000.0,
+            scale: 1.0,
+            narrow: false,
+        },
+    );
+    let (id, token) = decodes(&advance(&mut state, AlbumsEvent::VisibleRows(0..100)))[0];
+    let AlbumsState::Ready(data) = &state else {
+        panic!("not ready");
+    };
+    let generation = data.covers.generation;
+    let fx = advance(&mut state, AlbumsEvent::VisibleRows(100000..100010));
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        AlbumsEffect::CancelCovers { targets } if targets.contains(&(id, token))
+    )));
+    let stale = AlbumsEvent::CoverDecoded {
+        id,
+        generation,
+        token: token + 999,
+        result: Err(ente_media::DecodeError::TooLarge),
+    };
+    assert!(
+        advance(&mut state, stale).is_empty(),
+        "a stale answer re-sends no cancel"
+    );
+    assert!(advance(&mut state, AlbumsEvent::VisibleRows(100000..100010)).is_empty());
+    let fx = advance(&mut state, AlbumsEvent::VisibleRows(0..100));
+    assert!(
+        !decodes(&fx).iter().any(|(live, _)| *live == id),
+        "no second decode while the cancelled attempt is unanswered"
+    );
+    let image = ente_media::Rgba {
+        width: 1,
+        height: 1,
+        pixels: vec![0; 4],
+    };
+    let fx = advance(
+        &mut state,
+        AlbumsEvent::CoverDecoded {
+            id,
+            generation,
+            token,
+            result: Ok(image),
+        },
+    );
+    assert!(!fx.iter().any(|effect| matches!(effect, AlbumsEffect::Paint { .. })));
+    let readmitted = decodes(&fx);
+    assert!(
+        readmitted.iter().any(|(live, fresh)| *live == id && *fresh != token),
+        "the answered cancel frees the cover to readmit with a fresh token"
+    );
+}
+
+#[test]
+fn reversed_visible_range_is_empty_and_cancels() {
+    let mut state = ready_mixed();
+    advance(
+        &mut state,
+        AlbumsEvent::Resized {
+            width: 1000.0,
+            scale: 1.0,
+            narrow: false,
+        },
+    );
+    advance(&mut state, AlbumsEvent::VisibleRows(0..100));
+    #[allow(clippy::reversed_empty_ranges)] // reason: the reversed range is the input under test.
+    let reversed = 3..2;
+    let fx = advance(&mut state, AlbumsEvent::VisibleRows(reversed));
+    assert!(
+        fx.iter()
+            .any(|effect| matches!(effect, AlbumsEffect::CancelCovers { .. }))
+    );
+    assert!(decodes(&fx).is_empty());
+}
+
+#[test]
+fn large_high_dpi_viewport_admits_every_visible_cover() {
+    // 3840 pt at 2x: 23 columns of 288 px covers (331,776 bytes each); eight tile rows show
+    // 184 covers, 61 MB, above the 48 MiB base cap (the gallery's `ActiveBudget::plan`
+    // precedent raises the cap to the visible demand).
+    let albums: Vec<AlbumEntry> = (1..=400i64)
+        .map(|id| AlbumEntry {
+            id,
+            name: format!("Album {id}"),
+            file_count: 1,
+            cover_file_id: Some(id),
+            kind: AlbumKind::Album,
+            pinned: false,
+            updated_us: Some(id),
+        })
+        .collect();
+    let mut state = AlbumsState::Loading {
+        attempt: 0,
+        viewport: None,
+        generation: 0,
+        sort_by: SortBy::DEFAULT,
+    };
+    advance(&mut state, AlbumsEvent::AlbumsLoaded { attempt: 0, albums });
+    advance(
+        &mut state,
+        AlbumsEvent::Resized {
+            width: 3840.0,
+            scale: 2.0,
+            narrow: false,
+        },
+    );
+    let fx = advance(&mut state, AlbumsEvent::VisibleRows(0..9));
+    assert_eq!(decodes(&fx).len(), 184);
+    let AlbumsState::Ready(data) = &state else {
+        panic!("not ready");
+    };
+    assert_eq!(data.covers.reserved, 184 * 331_776);
+    assert!(data.covers.reserved > MAX_COVER_BYTES);
 }

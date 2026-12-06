@@ -14,8 +14,19 @@ use rune::Pixels;
 /// One cover's decode state.
 pub enum CoverState {
     Absent,
-    Decoding { generation: u64, token: u64 },
-    Ready { bytes: usize },
+    Decoding {
+        generation: u64,
+        token: u64,
+    },
+    /// Cancelled after leaving the visible rows; keeps its reservation until the pool
+    /// answers this attempt, so the cancel is sent once and the bytes stay bounded.
+    Cancelling {
+        generation: u64,
+        token: u64,
+    },
+    Ready {
+        bytes: usize,
+    },
     Failed,
 }
 
@@ -53,9 +64,9 @@ impl Covers {
             .iter()
             .filter_map(|(id, cover)| match cover.state {
                 CoverState::Decoding { generation, token } => Some((*id, generation, token)),
-                CoverState::Absent => None,
-                CoverState::Ready { .. } => None,
-                CoverState::Failed => None,
+                CoverState::Absent | CoverState::Cancelling { .. } | CoverState::Ready { .. } | CoverState::Failed => {
+                    None
+                }
             })
             .collect()
     }
@@ -65,8 +76,9 @@ impl Covers {
 /// fewer and coarser, so 2048 album entries is ample headroom, enforced at admission).
 pub const MAX_COVER_ENTRIES: usize = 2048;
 /// Decoded cover bytes share `ente-media`'s active decoded-pixel budget (PLAN D6,
-/// `docs/design/thumbnails.md`): about 590 covers at the 144 px step, far above any
-/// visible set, enforced at admission.
+/// `docs/design/thumbnails.md`): about 590 covers at the 144 px step. Like the gallery's
+/// `ActiveBudget::plan` (`ACTIVE_BYTES.max(visible_bytes)`), a larger visible set raises the
+/// cap to exactly its demand, still bounded by [`MAX_COVER_ENTRIES`] covers.
 pub const MAX_COVER_BYTES: usize = ente_media::ACTIVE_BYTES;
 
 /// Decoded RGBA bytes for a square [`cover_target_px`] edge.

@@ -1,16 +1,9 @@
 //! The Albums overview: a sectioned album grid over fixture [`AlbumEntry`] lists until the
 //! engine's album query lands.
 //!
-//! Shape: [`machine`] holds the explicit state machine and the pure `advance` (transition
-//! plus layout and cover admission); [`fixture`] builds the deterministic scene lists.
-//! [`Albums`] ties them together for the app. This PR is the headless behavior core
-//! (the viewer S4 PR-1 precedent): the decode-pool services, the Rune view, the shell
-//! wiring and the scenes land in the follow-up; until then the emitted decode jobs are an
-//! ignored service stub and tile presses have no shell effect.
-//!
-//! The engine's album query (`Command::Query(Albums)`) maps onto the
-//! [`machine::AlbumEntry`] view-model input: collection id, decrypted name, file count
-//! and cover file id, plus the kind/pin/updated fields the grouping and sort need.
+//! [`machine`] holds the state machine and the pure `advance`; [`fixture`] builds the scene
+//! lists. Headless behaviour core: services, view, wiring and scenes follow
+//! (`docs/design/albums.md`).
 
 #![forbid(unsafe_code)]
 
