@@ -149,7 +149,7 @@ by the Rust implementation under test. Input/output fragmentation and Interrupte
 
 The synchronous primitive is for a background worker, never the UI thread. Its callback is checked
 before reading, before writing each message and after the final write. Progress reports actual
-completed ciphertext writes and consumed plaintext, without claiming remote success. An error,
+completed ciphertext writes and the plaintext covered by those writes, without claiming remote success. An error,
 cancellation or panic means the sink is uncommitted garbage: discard it and its header/key. A
 callback cannot interrupt a blocked Read/Write; the source/transport owner supplies bounded I/O,
 cancellation-aware adapters and deadlines. Sink flush/atomic publication is the runner's job.
@@ -200,6 +200,10 @@ Keep a durable upload/session manifest before PUT. Lost finalize responses requi
 reconciliation by source identity/hash/title/type and object descriptors before reissuing create.
 Do not claim server idempotency without verifying the API; exactly-once creation is an integration
 acceptance requirement, not a property established by this slice.
+
+During Encrypt, hash the bytes actually read again and compare with the dedupe digest before
+committing the ciphertext spool. Size/mtime alone cannot establish source stability; even a
+same-size edit with a preserved mtime must become SourceChanged and discard derived artifacts.
 
 On restart, authenticate journal and spool, validate ciphertext lengths and source identity, reuse
 only exact complete artifacts, reconcile remote commit, and resume pending PUTs. Never persist or
