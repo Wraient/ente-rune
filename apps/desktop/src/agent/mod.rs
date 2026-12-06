@@ -67,7 +67,7 @@ fn run_inner(options: &Options) -> Result<i32, String> {
 
 /// Whether the reply counts as success.
 fn reply_ok(reply: &serde_json::Value) -> bool {
-    reply.get("ok").and_then(|ok| ok.as_bool()).unwrap_or(false)
+    reply.get("ok").and_then(serde_json::Value::as_bool).unwrap_or(false)
 }
 
 /// Print one reply; `Err` means stdout is gone and the caller exits quietly.

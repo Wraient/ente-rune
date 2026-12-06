@@ -46,6 +46,16 @@ pub struct Driver {
     gpu: Option<GpuCache>,
 }
 
+/// What to build around the engine config: the gallery source, the secret snapshot
+/// and the headless viewport (bundled so `start_with` stays under the argument cap).
+struct SessionParams {
+    gallery_items: Option<usize>,
+    secrets: HashMap<String, String>,
+    size: (f32, f32),
+    scale: f32,
+    dark: bool,
+}
+
 /// Lazily created GPU state for `snap`.
 struct GpuCache {
     gpu: rune::render::Gpu,
@@ -75,14 +85,25 @@ impl Driver {
         } else {
             None
         };
-        let endpoint = mock
-            .as_ref()
-            .map_or_else(|| "https://api.ente.io".to_string(), |m| m.endpoint());
+        let endpoint = mock.as_ref().map_or_else(
+            || "https://api.ente.io".to_string(),
+            crate::mock_accounts_tests::MockAccounts::endpoint,
+        );
 
         let scratch = run_dir.join("profile");
         let config = engine_config(options, &endpoint, &scratch)?;
-        let gallery_items = options.mock_items;
-        Self::start_with(config, mock, gallery_items, secrets, size, scale, dark, run_dir)
+        Self::start_with(
+            config,
+            mock,
+            SessionParams {
+                gallery_items: options.mock_items,
+                secrets,
+                size,
+                scale,
+                dark,
+            },
+            run_dir,
+        )
     }
 
     /// Start on an explicit engine config (tests inject the mock).
@@ -97,11 +118,13 @@ impl Driver {
         Self::start_with(
             config,
             mock,
-            gallery_items,
-            secrets,
-            ente_ui::tokens::space::WINDOW,
-            1.0,
-            true,
+            SessionParams {
+                gallery_items,
+                secrets,
+                size: ente_ui::tokens::space::WINDOW,
+                scale: 1.0,
+                dark: true,
+            },
             run_dir,
         )
     }
@@ -109,13 +132,16 @@ impl Driver {
     fn start_with(
         config: Config,
         mock: Option<crate::mock_accounts_tests::MockAccounts>,
-        gallery_items: Option<usize>,
-        secrets: HashMap<String, String>,
-        size: (f32, f32),
-        scale: f32,
-        dark: bool,
+        params: SessionParams,
         run_dir: &Path,
     ) -> Result<Self, String> {
+        let SessionParams {
+            gallery_items,
+            secrets,
+            size,
+            scale,
+            dark,
+        } = params;
         let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         // No window: the engine starts on the driver thread before the first frame.
         let engine = Engine::start(config, waker).map_err(|e| format!("engine start: {e:#}"))?;
@@ -186,7 +212,7 @@ impl Driver {
                     reply["ok"] = false.into();
                     reply["expected"] = diagnostic.0;
                     reply["actual"] = diagnostic.1;
-                    reply["snap"] = diagnostic.2.into();
+                    reply["snap"] = diagnostic.2;
                 }
             }
         }
@@ -198,10 +224,10 @@ impl Driver {
     pub fn finish(&mut self) {
         let dump = serde_json::json!({"frame": self.frame, "state": self.state_summary(), "focus": self.focus_key()});
         let _ = std::fs::write(self.run_dir.join("final.json"), format!("{dump}\n"));
-        if let Some(mut mock) = self._mock.take() {
-            if let Err(e) = mock.finish() {
-                eprintln!("agent: mock server: {e}");
-            }
+        if let Some(mut mock) = self._mock.take()
+            && let Err(e) = mock.finish()
+        {
+            eprintln!("agent: mock server: {e}");
         }
         if let Some(engine) = self.engine.take() {
             let _ = engine.shutdown();
@@ -302,12 +328,12 @@ impl Driver {
     /// Centres follow `Runtime::find` (`runtime/elements.rs:556-559` @45e2375).
     fn resolve_target(&self, spec: &serde_json::Value) -> Result<(f32, f32, String), String> {
         if let (Some(x), Some(y)) = (
-            spec.get("x").and_then(|v| v.as_f64()),
-            spec.get("y").and_then(|v| v.as_f64()),
+            spec.get("x").and_then(serde_json::Value::as_f64),
+            spec.get("y").and_then(serde_json::Value::as_f64),
         ) {
             return Ok((x as f32, y as f32, format!("{x},{y}")));
         }
-        if let Some(key) = spec.get("key").and_then(|v| v.as_str()) {
+        if let Some(key) = spec.get("key").and_then(serde_json::Value::as_str) {
             return self
                 .rt
                 .find(key)
@@ -325,10 +351,10 @@ impl Driver {
                 })
                 .ok_or(format!("no element with {field} containing \"{needle}\""))
         };
-        if let Some(needle) = spec.get("text").and_then(|v| v.as_str()) {
+        if let Some(needle) = spec.get("text").and_then(serde_json::Value::as_str) {
             return find_in(|e| e.text.as_ref(), "text", needle);
         }
-        if let Some(needle) = spec.get("label").and_then(|v| v.as_str()) {
+        if let Some(needle) = spec.get("label").and_then(serde_json::Value::as_str) {
             return find_in(|e| e.label.as_ref(), "label", needle);
         }
         Err("a target needs \"x\"+\"y\", \"key\", \"text\" or \"label\"".into())
@@ -347,8 +373,15 @@ impl Driver {
     fn cmd_drag(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
         let from = spec.get("from").ok_or("drag needs \"from\"")?;
         let (x, y, matched) = self.resolve_target(from)?;
-        let dy = spec.get("dy").and_then(|v| v.as_f64()).ok_or("drag needs \"dy\"")? as f32;
-        let steps = spec.get("steps").and_then(|v| v.as_u64()).unwrap_or(10).max(1);
+        let dy = spec
+            .get("dy")
+            .and_then(serde_json::Value::as_f64)
+            .ok_or("drag needs \"dy\"")? as f32;
+        let steps = spec
+            .get("steps")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(10)
+            .max(1);
         self.rt.pointer_move(x, y);
         self.rt.pointer_down(x, y);
         for i in 1..=steps {
@@ -361,7 +394,10 @@ impl Driver {
     }
 
     fn cmd_wheel(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
-        let dy = spec.get("dy").and_then(|v| v.as_f64()).ok_or("wheel needs \"dy\"")? as f32;
+        let dy = spec
+            .get("dy")
+            .and_then(serde_json::Value::as_f64)
+            .ok_or("wheel needs \"dy\"")? as f32;
         self.rt.wheel(self.size.0 * 0.5, self.size.1 * 0.5, dy);
         self.pump();
         self.pump();
@@ -370,7 +406,10 @@ impl Driver {
 
     /// A named key plus held modifiers (`rune-edit/src/keys.rs:116-189` @45e2375).
     fn cmd_key(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
-        let name = spec.get("name").and_then(|v| v.as_str()).ok_or("key needs \"name\"")?;
+        let name = spec
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("key needs \"name\"")?;
         let mods = parse_mods(spec.get("mods"))?;
         let key = parse_key(name)?;
         self.rt.key(KeyEvent { key, mods });
@@ -385,7 +424,7 @@ impl Driver {
     fn cmd_type_env(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
         let var = spec
             .get("var")
-            .and_then(|v| v.as_str())
+            .and_then(serde_json::Value::as_str)
             .ok_or("type_env needs \"var\"")?;
         if !valid_secret_name(var) {
             return Err(format!("type_env refuses \"{var}\": names match ^ENTE_TEST_[A-Z_]+$"));
@@ -398,8 +437,14 @@ impl Driver {
     }
 
     fn cmd_resize(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
-        let w = spec.get("w").and_then(|v| v.as_f64()).ok_or("resize needs \"w\"")? as f32;
-        let h = spec.get("h").and_then(|v| v.as_f64()).ok_or("resize needs \"h\"")? as f32;
+        let w = spec
+            .get("w")
+            .and_then(serde_json::Value::as_f64)
+            .ok_or("resize needs \"w\"")? as f32;
+        let h = spec
+            .get("h")
+            .and_then(serde_json::Value::as_f64)
+            .ok_or("resize needs \"h\"")? as f32;
         if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
             return Err("resize needs a positive w and h".into());
         }
@@ -418,9 +463,9 @@ impl Driver {
     fn cmd_wait(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
         let timeout_ms = spec
             .get("timeout_ms")
-            .and_then(|v| v.as_u64())
+            .and_then(serde_json::Value::as_u64)
             .unwrap_or(DEFAULT_TIMEOUT_MS);
-        let idle = spec.get("for").and_then(|v| v.as_str()) == Some("idle");
+        let idle = spec.get("for").and_then(serde_json::Value::as_str) == Some("idle");
         let target = (!idle).then(|| spec.get("for").cloned()).flatten();
         if !idle && target.is_none() {
             return Err("wait needs \"for\" (a target or \"idle\")".into());
@@ -447,7 +492,7 @@ impl Driver {
 
     /// Timeout diagnostic: wanted, state, tree, mock request count. No secrets.
     fn wait_diagnostic(&self, idle: bool, target: Option<&serde_json::Value>) -> String {
-        let wanted = target.map_or_else(|| "idle".to_string(), |t| t.to_string());
+        let wanted = target.map_or_else(|| "idle".to_string(), serde_json::Value::to_string);
         let state = serde_json::to_string(&self.state_summary()).unwrap_or_default();
         let tree = serde_json::to_string(&self.tree()).unwrap_or_default();
         let mock = self
@@ -585,7 +630,7 @@ impl Driver {
         }
         // `tree_contains` and `a11y_contains` share the substring check; only the dump differs.
         for key in ["tree_contains", "a11y_contains"] {
-            if let Some(needle) = expect.get(key).and_then(|v| v.as_str()) {
+            if let Some(needle) = expect.get(key).and_then(serde_json::Value::as_str) {
                 let dump = if key == "tree_contains" {
                     serde_json::to_string(&self.tree()).unwrap_or_default()
                 } else {
@@ -614,10 +659,8 @@ impl Driver {
 
 /// Create the evidence directory (`--run-dir`, else a fresh temp dir).
 pub fn make_run_dir(requested: Option<PathBuf>) -> Result<PathBuf, String> {
-    let dir = requested.map_or_else(
-        || std::env::temp_dir().join(format!("ente-agent-{}-{}", std::process::id(), unique_suffix())),
-        |dir| dir,
-    );
+    let dir = requested
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("ente-agent-{}-{}", std::process::id(), unique_suffix())));
     std::fs::create_dir_all(&dir).map_err(|e| format!("run dir {}: {e}", dir.display()))?;
     Ok(dir)
 }
