@@ -46,8 +46,9 @@ pub enum StageProgress {
     Unknown,
     Bytes { done: u64, total: u64 },
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UploadState {
+    #[default]
     Queued,
     Running {
         attempt: Attempt,
@@ -66,11 +67,6 @@ pub enum UploadState {
     Complete(Outcome),
     Cancelled,
     Exhausted,
-}
-impl Default for UploadState {
-    fn default() -> Self {
-        Self::Queued
-    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UploadEvent {
