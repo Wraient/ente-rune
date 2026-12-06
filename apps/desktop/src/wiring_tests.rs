@@ -10,6 +10,7 @@ use ente_core::b64;
 use ente_feature_auth::{AuthErrorKind, AuthState, ResendPhase};
 use ente_sync::{Engine, Event as EngineEvent, Operation};
 use rune::{Env, Runtime};
+use std::sync::Mutex;
 
 const EMAIL: &str = "fixture@example.com";
 const CODE: &str = "123456";
@@ -28,15 +29,18 @@ fn config(dir: &std::path::Path, endpoint: impl Into<String>) -> Config {
 /// A keyring that always fails like a headless machine, so the engine takes its durable
 /// plaintext test fallback. The real OS keyring is never touched.
 struct NoKeyring;
-struct BrokenCredential;
+struct BrokenCredential {
+    user: String,
+}
+static DELETED_KEYRING_USERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn no_keyring() -> keyring::Error {
     keyring::Error::PlatformFailure("test: no OS keyring".into())
 }
 
 impl keyring::credential::CredentialBuilderApi for NoKeyring {
-    fn build(&self, _target: Option<&str>, _service: &str, _user: &str) -> keyring::Result<Box<keyring::Credential>> {
-        Ok(Box::new(BrokenCredential))
+    fn build(&self, _target: Option<&str>, _service: &str, user: &str) -> keyring::Result<Box<keyring::Credential>> {
+        Ok(Box::new(BrokenCredential { user: user.to_string() }))
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -56,6 +60,10 @@ impl keyring::credential::CredentialApi for BrokenCredential {
     fn delete_credential(&self) -> keyring::Result<()> {
         // This profile never saved a keyring credential, so a delete finds nothing. A
         // delete failure would make every logout retry fail at credential cleanup.
+        DELETED_KEYRING_USERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(self.user.clone());
         Err(keyring::Error::NoEntry)
     }
 
@@ -583,6 +591,163 @@ fn boot_requests_the_next_frame_before_the_splash_is_presented() {
         "the follow-up frame must be due now, not later: {deadline} > {}",
         rt.clock
     );
+}
+
+/// UI-only transitions do not wake the engine; drive a bounded number of frames.
+fn frame_until(rt: &mut Runtime<State>, what: &str, ready: impl Fn(&State) -> bool) {
+    for _ in 0..120 {
+        rt.frame(1.0 / 60.0);
+        if ready(&rt.state) {
+            return;
+        }
+    }
+    panic!("timed out waiting for {what}; auth={:?}", rt.state.auth.auth());
+}
+
+/// A durable `Logout` fence plus an unremovable session path, so startup cleanup fails.
+fn write_stuck_logout_fence(config: &Config) -> std::path::PathBuf {
+    std::fs::create_dir_all(&config.data_dir).unwrap();
+    let stem = config.data_dir.join(format!("session-{}", hex(&config.endpoint)));
+    let blocker = stem.with_extension("json");
+    std::fs::create_dir_all(&blocker).unwrap();
+    std::fs::write(
+        config.data_dir.join(format!("signed-out-{}", hex(&config.endpoint))),
+        b"",
+    )
+    .unwrap();
+    blocker
+}
+
+#[test]
+fn logout_from_the_rail_clears_the_session_and_returns_to_login() {
+    once_mock_keyring();
+    let dir = tempfile::tempdir().unwrap();
+    let mut api = mock_accounts_tests::MockAccounts::start(PASSWORD).unwrap();
+    let config = config(dir.path(), api.endpoint());
+    let probe = config.clone();
+    let (mut rt, wake) = signal_runtime(config);
+    sign_in(&mut rt, &wake);
+    assert_eq!(rt.state.root(), Root::Main);
+    click(&mut rt, "account-sign-out");
+    frame_until(&mut rt, "logout confirmation", |s| {
+        matches!(s.auth.auth(), AuthState::SigningOutConfirm(_))
+    });
+    assert!(rt.find("auth-signout-dialog").is_some());
+    click(&mut rt, "auth-signout-confirm");
+    wait_for_signal(&mut rt, &wake, "signed out", |s| {
+        matches!(s.auth.auth(), AuthState::Email(_))
+    });
+    assert!(rt.find("auth-email-screen").is_some());
+    assert_eq!(rt.state.root(), Root::Auth);
+    let entries: Vec<_> = std::fs::read_dir(&probe.data_dir)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let names: Vec<String> = entries
+        .iter()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !names
+            .iter()
+            .any(|name| { name.starts_with("session-") && (name.ends_with(".json") || name.ends_with(".tmp")) }),
+        "a session or staging file survived logout: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name.starts_with("signed-out-")),
+        "the logout fence or its staging file survived: {names:?}"
+    );
+    let identity = format!(
+        "{}:{}",
+        probe.endpoint,
+        probe.data_dir.canonicalize().unwrap().display()
+    );
+    assert!(
+        DELETED_KEYRING_USERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|user| user == &identity),
+        "logout did not clear this profile's io.ente.rune credential"
+    );
+    let cache: Vec<String> = std::fs::read_dir(&probe.cache_dir)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(cache, ["engine.lock"], "logout left cache data behind: {cache:?}");
+    let replica = ente_store::Store::open(probe.data_dir.join("replica.sqlite3")).unwrap();
+    let counts = replica.counts().unwrap();
+    assert_eq!(
+        (counts.collections, counts.files, counts.trash),
+        (0, 0, 0),
+        "the replica survived logout"
+    );
+    rt.state.shutdown_engine();
+    drop(rt);
+    api.finish().unwrap();
+}
+
+#[test]
+fn a_stuck_boot_logout_fence_reaches_the_failure_dialog_and_retries() {
+    once_mock_keyring();
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), "https://test.invalid");
+    let blocker = write_stuck_logout_fence(&config);
+    let (mut rt, wake) = signal_runtime(config);
+    wait_for_signal(&mut rt, &wake, "boot sign-out failure", |s| {
+        matches!(s.auth.auth(), AuthState::SignOutFailed)
+    });
+    assert!(matches!(rt.state.boot, BootState::Ready(_)));
+    assert!(rt.find("auth-signout-failed").is_some());
+    std::fs::remove_dir(&blocker).unwrap();
+    click(&mut rt, "auth-signout-retry");
+    wait_for_signal(&mut rt, &wake, "signed out after retry", |s| {
+        matches!(s.auth.auth(), AuthState::Email(_))
+    });
+    assert!(rt.find("auth-email-screen").is_some());
+    rt.state.shutdown_engine();
+}
+
+#[test]
+fn a_partial_cache_wipe_shows_the_failure_dialog_and_retries() {
+    once_mock_keyring();
+    let dir = tempfile::tempdir().unwrap();
+    let mut api = mock_accounts_tests::MockAccounts::start(PASSWORD).unwrap();
+    let config = config(dir.path(), api.endpoint());
+    let probe = config.clone();
+    let (mut rt, wake) = signal_runtime(config);
+    sign_in(&mut rt, &wake);
+    let owner = probe.cache_dir.join("owner-stuck");
+    std::fs::create_dir(&owner).unwrap();
+    std::fs::write(owner.join("33.jpg"), b"jpeg").unwrap();
+    // Replace the cache root with a file: `clear_cache` fails at `private_dir` regardless
+    // of the runner's effective UID. Restore it to let the retry finish.
+    let kept = probe.cache_dir.with_extension("kept");
+    std::fs::rename(&probe.cache_dir, &kept).unwrap();
+    std::fs::write(&probe.cache_dir, b"blocked").unwrap();
+    click(&mut rt, "account-sign-out");
+    frame_until(&mut rt, "logout confirmation", |s| {
+        matches!(s.auth.auth(), AuthState::SigningOutConfirm(_))
+    });
+    click(&mut rt, "auth-signout-confirm");
+    wait_for_signal(&mut rt, &wake, "cache-wipe failure", |s| {
+        matches!(s.auth.auth(), AuthState::SignOutFailed)
+    });
+    assert!(rt.find("auth-signout-failed").is_some());
+    std::fs::remove_file(&probe.cache_dir).unwrap();
+    std::fs::rename(&kept, &probe.cache_dir).unwrap();
+    click(&mut rt, "auth-signout-retry");
+    wait_for_signal(&mut rt, &wake, "signed out after retry", |s| {
+        matches!(s.auth.auth(), AuthState::Email(_))
+    });
+    assert!(!owner.exists(), "retry did not finish the cache wipe");
+    assert!(rt.find("auth-email-screen").is_some());
+    rt.state.shutdown_engine();
+    drop(rt);
+    api.finish().unwrap();
 }
 
 #[test]

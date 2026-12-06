@@ -8,7 +8,7 @@
 
 use ente_ui::icons;
 use ente_ui::tokens::{Palette, radius, space, type_};
-use rune::{Color, Current, El, HelpLook, Icon, Side, col, el, icon, row, spacer, text};
+use rune::{Color, Current, El, HelpLook, Icon, Side, Tx, col, el, icon, row, spacer, text};
 
 use crate::{Section, State, Width};
 
@@ -132,7 +132,35 @@ pub fn rail(s: &State, p: &Palette) -> El {
             );
         }
     }
-    rail.child(spacer()).child(rail_button(Section::Settings, s, p))
+    rail.child(spacer())
+        .child(rail_button(Section::Settings, s, p))
+        .child(sign_out(p))
+}
+
+/// The sidebar's red Logout row (`Sidebar.tsx:858-868`): a compact rail entry that opens
+/// the confirmation dialog through the auth feature. It only exists while signed in.
+fn sign_out(p: &Palette) -> El {
+    el().key("account-sign-out")
+        .role("button")
+        .label("Logout")
+        .focusable(true)
+        .w(64.0)
+        .h(28.0)
+        .center()
+        .radius(radius::BUTTON)
+        .fill(p.rail_button)
+        .hover_fill(p.rail_button_hover)
+        .focus_ring(1.0, 2.0, p.accent)
+        .help("Logout")
+        .help_side(Side::Right)
+        .child(text("Logout").font(type_::MINI).color(p.danger))
+        .on_press_tx(|s: &mut State, tx: &mut Tx| {
+            ente_feature_auth::effects::dispatch_and_run(
+                &mut s.auth,
+                vec![ente_feature_auth::AuthEvent::RequestSignOut],
+                tx,
+            );
+        })
 }
 
 fn rail_icon(section: Section) -> &'static Icon {

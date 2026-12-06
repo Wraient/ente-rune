@@ -47,7 +47,8 @@ pub fn step(state: &mut AuthState, event: AuthEvent) -> Vec<AuthEffect> {
         | AuthState::Failed { .. }
         | AuthState::SignedIn(_)
         | AuthState::SigningOutConfirm(_)
-        | AuthState::SigningOutInProgress
+        | AuthState::SigningOutInProgress(_)
+        | AuthState::SignOutNotAdmitted(_)
         | AuthState::SignOutFailed
         | AuthState::BootFailed { .. } => None,
     };
@@ -72,7 +73,8 @@ pub fn step(state: &mut AuthState, event: AuthEvent) -> Vec<AuthEffect> {
         (AuthState::Failed { error, return_to }, event) => busy::failed(error, return_to, &event),
         (AuthState::SignedIn(session), event) => session::signed_in(*session, &event),
         (AuthState::SigningOutConfirm(session), event) => session::signing_out_confirm(*session, &event),
-        (AuthState::SigningOutInProgress, event) => session::signing_out_in_progress(&event),
+        (AuthState::SigningOutInProgress(start), event) => session::signing_out_in_progress(*start, &event),
+        (AuthState::SignOutNotAdmitted(session), event) => session::sign_out_not_admitted(*session, &event),
         (AuthState::SignOutFailed, event) => session::sign_out_failed(&event),
         (AuthState::BootFailed { error }, event) => session::boot_failed(error, &event),
     };

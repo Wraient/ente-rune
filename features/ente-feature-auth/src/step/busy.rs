@@ -113,7 +113,8 @@ pub(super) fn busy(attempt: Attempt, return_to: &FormSnapshot, event: AuthEvent)
         | AuthEvent::Restart
         | AuthEvent::RequestSignOut
         | AuthEvent::ConfirmSignOut
-        | AuthEvent::CancelSignOut => (here(), vec![]),
+        | AuthEvent::CancelSignOut
+        | AuthEvent::LogoutNotAdmitted => (here(), vec![]),
     }
 }
 
@@ -175,6 +176,7 @@ pub(super) fn failed(error: &AuthError, return_to: &FormSnapshot, event: &AuthEv
         | AuthEvent::DismissHelp
         | AuthEvent::RequestSignOut
         | AuthEvent::ConfirmSignOut
-        | AuthEvent::CancelSignOut => (here(), vec![]),
+        | AuthEvent::CancelSignOut
+        | AuthEvent::LogoutNotAdmitted => (here(), vec![]),
     }
 }

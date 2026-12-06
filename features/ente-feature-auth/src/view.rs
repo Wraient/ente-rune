@@ -191,8 +191,9 @@ impl LoginView {
             | AuthState::Booting
             | AuthState::SignedIn(_)
             | AuthState::SigningOutConfirm(_)
-            | AuthState::SigningOutInProgress
+            | AuthState::SigningOutInProgress(_)
             | AuthState::SignOutFailed
+            | AuthState::SignOutNotAdmitted(_)
             | AuthState::BootFailed { .. } => return None,
         };
         Some((snapshot.email(), snapshot.purpose()))
@@ -316,8 +317,9 @@ impl LoginView {
             | AuthState::Busy { .. }
             | AuthState::SignedIn(_)
             | AuthState::SigningOutConfirm(_)
-            | AuthState::SigningOutInProgress
-            | AuthState::SignOutFailed => Vec::new(),
+            | AuthState::SigningOutInProgress(_)
+            | AuthState::SignOutFailed
+            | AuthState::SignOutNotAdmitted(_) => Vec::new(),
         };
         if events.iter().any(|event| matches!(event, AuthEvent::SubmitCode { .. })) {
             self.note_submit();
@@ -368,8 +370,9 @@ impl LoginView {
             | AuthState::Failed { .. }
             | AuthState::SignedIn(_)
             | AuthState::SigningOutConfirm(_)
-            | AuthState::SigningOutInProgress
+            | AuthState::SigningOutInProgress(_)
             | AuthState::SignOutFailed
+            | AuthState::SignOutNotAdmitted(_)
             | AuthState::BootFailed { .. } => Vec::new(),
         }
     }
@@ -421,8 +424,9 @@ impl LoginView {
             | AuthState::Failed { .. }
             | AuthState::SignedIn(_)
             | AuthState::SigningOutConfirm(_)
-            | AuthState::SigningOutInProgress
+            | AuthState::SigningOutInProgress(_)
             | AuthState::SignOutFailed
+            | AuthState::SignOutNotAdmitted(_)
             | AuthState::BootFailed { .. } => Vec::new(),
         }
     }
@@ -709,8 +713,9 @@ impl LoginView {
             | AuthState::Failed { .. }
             | AuthState::SignedIn(_)
             | AuthState::SigningOutConfirm(_)
-            | AuthState::SigningOutInProgress
+            | AuthState::SigningOutInProgress(_)
             | AuthState::SignOutFailed
+            | AuthState::SignOutNotAdmitted(_)
             | AuthState::BootFailed { .. } => Vec::new(),
         };
         if events.iter().any(|event| matches!(event, AuthEvent::SubmitCode { .. })) {
