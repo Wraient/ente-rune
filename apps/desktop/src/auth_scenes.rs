@@ -3,14 +3,50 @@
 
 use ente_feature_auth::{
     AuthError, AuthErrorKind, AuthState, EmailField, FlowPurpose, FormSnapshot, IdleResend, LoginView, ResendPhase,
-    SignOutStart, SignedInSession,
+    SecondFactorMethods, SecondFactorOptions, SignOutStart, SignedInSession,
 };
 
 use super::Scene;
 
+fn totp_options() -> SecondFactorOptions {
+    SecondFactorOptions {
+        email: "user@example.com".into(),
+        purpose: FlowPurpose::Login,
+        factors: SecondFactorMethods::TotpOnly,
+    }
+}
+
 /// The auth scenes, appended to the gallery ones in [`super::spec`].
-pub fn scenes() -> [Scene; 25] {
+pub fn scenes() -> [Scene; 29] {
     [
+        ("auth-2fa", |s| {
+            s.auth = LoginView::new(AuthState::SecondFactor(totp_options()));
+            s.auth.email_edit_mut().replace_text("user@example.com");
+        }),
+        ("auth-2fa-filled", |s| {
+            s.auth = LoginView::new(AuthState::SecondFactor(totp_options()));
+            s.auth.email_edit_mut().replace_text("user@example.com");
+            s.auth.set_code("123456");
+        }),
+        ("auth-2fa-error", |s| {
+            // A wrong code stays in the zeroizing buffer for correction (#65).
+            s.auth = LoginView::new(AuthState::Failed {
+                error: AuthError::new(AuthErrorKind::IncorrectTotp),
+                return_to: Box::new(FormSnapshot::SecondFactor(totp_options())),
+            });
+            s.auth.email_edit_mut().replace_text("user@example.com");
+            s.auth.set_code("123456");
+        }),
+        ("auth-2fa-busy", |s| {
+            // Submitting: digits stay visible while the button shows its spinner,
+            // matching `OTPField`'s disabled-but-valued state (`TwoFactorForm.tsx:72-77`).
+            s.auth = LoginView::new(AuthState::Busy {
+                attempt: 1,
+                return_to: Box::new(FormSnapshot::SecondFactor(totp_options())),
+            });
+            s.auth.email_edit_mut().replace_text("user@example.com");
+            s.auth.set_code("123456");
+        }),
         ("auth-boot-failed", |s| {
             s.auth = LoginView::new(AuthState::BootFailed {
                 error: AuthError::new(AuthErrorKind::EngineFatal),
@@ -28,7 +64,8 @@ pub fn scenes() -> [Scene; 25] {
             s.auth.email_edit_mut().replace_text("user@example.com");
         }),
         ("auth-two-factor-unsupported", |s| {
-            // A correct password for a TOTP/passkey account settles here with user copy.
+            // A passkey-only account has no TOTP field; until passkey handoff (98b) it
+            // keeps the existing not-available settlement on the originating form.
             s.auth = LoginView::new(AuthState::Failed {
                 error: AuthError::new(AuthErrorKind::TwoFactorUnsupported),
                 return_to: Box::new(FormSnapshot::Password {

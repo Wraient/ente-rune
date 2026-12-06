@@ -53,12 +53,25 @@ pub(super) fn busy(attempt: Attempt, return_to: &FormSnapshot, event: AuthEvent)
                 {
                     *wrong += 1;
                 }
+                // reason: the TOTP screen keeps its code for correction (#65), so a
+                // retryable error there neither clears the buffer nor loses focus; the
+                // error is shown under the boxes with the last digit focused, matching
+                // `OTPField.tsx:76-93` (which selects it) as far as Rune focus goes.
+                let keeps_totp_code = error.retryable() && matches!(return_to, FormSnapshot::SecondFactor(_));
+                let mut fx = Vec::new();
+                if !keeps_totp_code {
+                    fx.push(AuthEffect::ClearSecrets);
+                }
+                fx.push(AuthEffect::Redraw);
+                if keeps_totp_code {
+                    fx.push(AuthEffect::Focus(Field::Code));
+                }
                 (
                     AuthState::Failed {
                         error,
                         return_to: Box::new(snapshot),
                     },
-                    vec![AuthEffect::ClearSecrets, AuthEffect::Redraw],
+                    fx,
                 )
             } else {
                 (

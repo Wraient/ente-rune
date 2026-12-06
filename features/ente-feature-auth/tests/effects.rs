@@ -109,3 +109,79 @@ fn a_primary_chain_never_emits_more_than_one_submit() {
         assert!(submits <= 1);
     }
 }
+
+#[test]
+fn a_totp_submit_copies_the_code_and_never_debugs_it() {
+    use ente_feature_auth::machine::{SecondFactorMethods, SecondFactorOptions};
+
+    let mut view = LoginView::new(AuthState::SecondFactor(SecondFactorOptions {
+        email: "fixture@example.com".into(),
+        purpose: FlowPurpose::Login,
+        factors: SecondFactorMethods::TotpOnly,
+    }));
+    view.set_code("654321-sentinel");
+    // Only digits reach the buffer; the exposed copy is the exact engine payload.
+    view.set_code("654321");
+    let events = view.primary_events();
+    let effects = view.dispatch_all(events.clone());
+    assert!(view.retains_code_for_correction());
+    assert_eq!(&*view.copy_code(), "654321");
+    assert_eq!(view.code().expose(), "654321");
+    let debug = format!("{events:?} {effects:?} {:?}", view.auth());
+    assert!(!debug.contains("654321"), "{debug}");
+}
+
+#[test]
+fn the_effect_runner_queues_a_copy_of_the_retained_totp_code() {
+    // Drive `run_effects` itself, not just `dispatch_all`: the TOTP branch must copy
+    // the zeroizing buffer into `AuthCommand::Code` and leave the original for
+    // correction (#65). Mutation: switching the branch to `take_code` fails the
+    // retained-code assertion.
+    use ente_feature_auth::effects::dispatch_and_run;
+    use ente_feature_auth::machine::{SecondFactorMethods, SecondFactorOptions};
+    use ente_feature_auth::request::AuthRequest;
+    use ente_sync::AuthCommand;
+
+    let mut view = LoginView::new(AuthState::SecondFactor(SecondFactorOptions {
+        email: "fixture@example.com".into(),
+        purpose: FlowPurpose::Login,
+        factors: SecondFactorMethods::TotpOnly,
+    }));
+    view.set_code("654321");
+    let events = view.primary_events();
+    dispatch_and_run(&mut view, events, &mut rune::Tx::default());
+
+    let requests = view.take_requests();
+    assert_eq!(requests.len(), 1);
+    match &requests[0] {
+        AuthRequest::Auth {
+            command: AuthCommand::Code(code),
+            ..
+        } => assert_eq!(&**code, "654321"),
+        _ => panic!("expected the TOTP code command"),
+    }
+    assert_eq!(
+        view.code().expose(),
+        "654321",
+        "#65: the effect runner must leave the code in place for correction"
+    );
+}
+
+#[test]
+fn an_email_code_submit_still_takes_the_buffer_out() {
+    let mut view = LoginView::new(AuthState::EmailCode {
+        email: "fixture@example.com".into(),
+        purpose: FlowPurpose::Login,
+        resend: ente_feature_auth::machine::ResendPhase::Ready,
+        wrong: 0,
+    });
+    view.set_code("123456");
+    assert!(!view.retains_code_for_correction());
+    let events = view.primary_events();
+    let effects = view.dispatch_all(events);
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, ente_feature_auth::machine::AuthEffect::ClearSecrets))
+    );
+}

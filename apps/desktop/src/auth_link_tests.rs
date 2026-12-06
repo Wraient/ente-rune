@@ -204,10 +204,26 @@ fn challenge_answers_rebuild_the_waiting_form_context() {
         AuthState::Password { email } if email == "fixture@example.com"
     ));
 
-    // No 2FA screen in this build: the challenge settles on the waiting password form.
+    // A TOTP-only challenge enters the two-factor screen with the typed email.
     let mut view = busy_password(5);
     let state = ente_sync::auth::AuthState::SecondFactor {
         totp: true,
+        passkey_url: None,
+    };
+    let events = auth_link::events(&view, &result(5, AuthOutcome::Challenge(state)));
+    view.dispatch_all(events);
+    match view.auth() {
+        AuthState::SecondFactor(opts) => {
+            assert_eq!(opts.email, "fixture@example.com");
+            assert_eq!(opts.factors, ente_feature_auth::SecondFactorMethods::TotpOnly);
+        }
+        other => panic!("expected the TOTP screen, got {other:?}"),
+    }
+
+    // A passkey-only challenge keeps the fixed not-available settle until 98b.
+    let mut view = busy_password(5);
+    let state = ente_sync::auth::AuthState::SecondFactor {
+        totp: false,
         passkey_url: ente_sync::auth::PasskeyUrl::parse("https://accounts.test/passkeys/verify?s=fixture".into()),
     };
     let events = auth_link::events(&view, &result(5, AuthOutcome::Challenge(state)));
@@ -220,7 +236,70 @@ fn challenge_answers_rebuild_the_waiting_form_context() {
                 FormSnapshot::Password { email } if email == "fixture@example.com"
             ));
         }
-        other => panic!("expected the 2FA-unsupported failure, got {other:?}"),
+        other => panic!("expected the passkey-unsupported failure, got {other:?}"),
+    }
+}
+
+#[test]
+fn both_factor_challenge_keeps_the_passkey_url_without_opening_it() {
+    let mut view = busy_password(5);
+    let state = ente_sync::auth::AuthState::SecondFactor {
+        totp: true,
+        passkey_url: ente_sync::auth::PasskeyUrl::parse(
+            "https://accounts.test/passkeys/verify?s=sentinel-passkey-session".into(),
+        ),
+    };
+    let events = auth_link::events(&view, &result(5, AuthOutcome::Challenge(state)));
+    let debug = format!("{events:?}");
+    assert!(!debug.contains("sentinel-passkey-session"), "{debug}");
+    // 98a shows no passkey control, so no browser handoff is ever emitted here.
+    assert!(!events.iter().any(|event| matches!(event, AuthEvent::OpenPasskey)));
+    view.dispatch_all(events);
+    match view.auth() {
+        AuthState::SecondFactor(opts) => {
+            assert!(matches!(
+                opts.factors,
+                ente_feature_auth::SecondFactorMethods::Both { .. }
+            ));
+        }
+        other => panic!("expected the TOTP screen, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_second_factor_challenge_with_no_factor_settles_unsupported() {
+    // A challenge with neither TOTP nor a passkey cannot be represented by
+    // `SecondFactorMethods`; the settled decision is the fixed not-available outcome,
+    // keeping the attempt tag so the waiting form leaves `Busy`.
+    let mut view = busy_password(5);
+    let state = ente_sync::auth::AuthState::SecondFactor {
+        totp: false,
+        passkey_url: None,
+    };
+    let events = auth_link::events(&view, &result(5, AuthOutcome::Challenge(state)));
+    assert!(matches!(
+        events.as_slice(),
+        [AuthEvent::EngineError {
+            attempt: Some(5),
+            error,
+        }] if error.kind() == AuthErrorKind::TwoFactorUnsupported
+    ));
+    view.dispatch_all(events);
+    match view.auth() {
+        AuthState::Failed { error, return_to } => {
+            assert_eq!(error.kind(), AuthErrorKind::TwoFactorUnsupported);
+            assert!(!error.retryable());
+            assert!(error.kind().restores_form());
+            assert_eq!(
+                error.kind().copy(),
+                "Two-factor sign-in isn't available in this version yet."
+            );
+            assert!(matches!(
+                return_to.as_ref(),
+                FormSnapshot::Password { email } if email == "fixture@example.com"
+            ));
+        }
+        other => panic!("expected the fixed not-available failure, got {other:?}"),
     }
 }
 
