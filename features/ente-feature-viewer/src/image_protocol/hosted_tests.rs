@@ -599,3 +599,90 @@ fn terminal_retained_texture_does_not_hide_a_live_replacement() {
     incoming.retire().complete();
     r.poll();
 }
+
+fn filled_current_runner() -> (MediaRunner, Vec<GpuResource<()>>) {
+    let mut r = runner();
+    let mut textures = vec![];
+    for image in 0..4 {
+        let (ticket, p) = permit(r.demand(image, Request::Fit(extent())).unwrap());
+        r.decoded(ticket);
+        textures.push(p.own(()).uploaded((), Request::Fit(extent()), Quality::Complete));
+        r.poll();
+    }
+    (r, textures)
+}
+
+#[test]
+fn released_current_texture_replacement_keeps_the_full_fit() {
+    let (mut r, mut textures) = filled_current_runner();
+    assert!(matches!(r.image(0), Some(ImageState::Visible { .. })));
+    textures.remove(0).retire().complete();
+    let effects = r.poll();
+    let decode = effects.iter().find_map(|e| match e {
+        HostEffect::Decode {
+            image: 0,
+            request,
+            plan,
+            ..
+        } => Some((*request, plan.extent)),
+        _ => None,
+    });
+    assert_eq!(
+        decode,
+        Some((Request::Fit(extent()), extent())),
+        "a completed current texture must free its slot before the replacement reservation"
+    );
+    r.close();
+    drop(effects);
+    for texture in textures {
+        texture.retire().complete();
+    }
+    r.poll();
+}
+
+#[test]
+fn abandoned_current_texture_settles_before_replacement_recovery() {
+    let (mut r, mut textures) = filled_current_runner();
+    assert!(matches!(r.image(0), Some(ImageState::Visible { .. })));
+    drop(textures.remove(0));
+    let effects = r.poll();
+    assert!(
+        matches!(r.image(0), Some(ImageState::Visible { .. })),
+        "an abandoned texture must not trigger a halved replacement before teardown"
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::Recovery { image: 0, .. })),
+        "no capacity recovery before the abandoned slot is settled"
+    );
+    assert!(effects.iter().any(|e| matches!(e, HostEffect::AbandonedTexture(_))));
+    let ack = effects
+        .into_iter()
+        .find_map(|e| match e {
+            HostEffect::AbandonedTexture(ack) => Some(ack),
+            _ => None,
+        })
+        .expect("abandonment acknowledgement");
+    let effects = r.release_gpu(&ack);
+    let decode = effects.iter().find_map(|e| match e {
+        HostEffect::Decode {
+            image: 0,
+            request,
+            plan,
+            ..
+        } => Some((*request, plan.extent)),
+        _ => None,
+    });
+    assert_eq!(
+        decode,
+        Some((Request::Fit(extent()), extent())),
+        "teardown must recover the full Fit"
+    );
+    r.close();
+    drop(effects);
+    for texture in textures {
+        texture.retire().complete();
+    }
+    r.poll();
+}
