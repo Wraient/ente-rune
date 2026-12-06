@@ -551,14 +551,35 @@ impl Driver {
         ))
     }
 
-    fn wait_satisfied(&self, idle: bool, target: Option<&serde_json::Value>) -> bool {
+    fn wait_satisfied(&mut self, idle: bool, target: Option<&serde_json::Value>) -> bool {
         if idle {
-            // Both the frame requests AND the presented content must have settled:
-            // the hash is taken at the threshold, so a layout shift from a late
-            // arrival fails the comparison and the streak rebuilds from zero.
-            return self.quiet_streak >= IDLE_QUIET_FRAMES && self.idle_tree.is_some_and(|h| h == self.tree_hash());
+            // Both the frame requests AND the presented content must have settled.
+            // A mismatch re-snapshots instead of failing: the next check compares
+            // against the new tree, so one late arrival only delays idleness instead
+            // of poisoning it, while a perpetually changing tree never settles.
+            if self.quiet_streak < IDLE_QUIET_FRAMES {
+                return false;
+            }
+            let now = self.tree_hash();
+            match self.idle_tree {
+                Some(h) if h == now => true,
+                _ => {
+                    self.idle_tree = Some(now);
+                    // Temporary flake hunt: trace quiescence when explicitly asked.
+                    if std::env::var_os("ENTE_AGENT_TRACE_IDLE").is_some() {
+                        eprintln!(
+                            "idle trace frame={} quiet={} resnapshot focus={:?}",
+                            self.frame,
+                            self.quiet_streak,
+                            self.focus_key()
+                        );
+                    }
+                    false
+                }
+            }
+        } else {
+            target.is_some_and(|t| self.resolve_target(t).is_ok())
         }
-        target.is_some_and(|t| self.resolve_target(t).is_ok())
     }
 
     /// A hash of the redacted tree for idle comparison. Process-local only: never
