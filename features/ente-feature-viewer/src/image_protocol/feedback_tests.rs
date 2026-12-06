@@ -349,13 +349,16 @@ fn cpu_destructor_panic_cannot_refund_before_the_texture_destructor_finishes() {
     r.decoded(ticket);
     let (entered, wait) = std::sync::mpsc::channel();
     let (release, finish) = std::sync::mpsc::channel();
-    let worker = std::thread::spawn(move || {
-        let _gpu = p.own(PanickingTexture).uploaded(
-            BlockingTexture(entered, finish),
-            Request::Fit(extent()),
-            Quality::Complete,
-        );
-    });
+    let worker = std::thread::Builder::new()
+        .name("upload-unwind-fixture".into())
+        .spawn(move || {
+            let _gpu = p.own(PanickingTexture).uploaded(
+                BlockingTexture(entered, finish),
+                Request::Fit(extent()),
+                Quality::Complete,
+            );
+        })
+        .unwrap();
     wait.recv().unwrap();
     r.poll();
     let during = r.broker().used();
