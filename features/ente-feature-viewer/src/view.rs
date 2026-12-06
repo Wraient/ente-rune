@@ -8,8 +8,8 @@ use rune::{El, Icon, KeyEvent, Pixels, Tx, el, icon, row, text};
 use crate::input::{PointerEffect, PointerState, drag_event, key_input, pointer_step};
 use crate::window_sync::{SyncEvent, WindowFullscreenSync, step_sync};
 use crate::{
-    FileKind, KeyAction, OpenViewer, SlotState, ViewerEffect, ViewerEvent, ViewerProgress, ViewerState, Viewport,
-    ZoomState,
+    FileKind, KeyAction, OpenViewer, OverlayState, SlotState, ViewerEffect, ViewerEvent, ViewerProgress, ViewerState,
+    Viewport, ZoomState,
 };
 
 #[derive(Default)]
@@ -62,13 +62,13 @@ impl ViewerView {
         let ViewerState::Open(open) = &self.state else {
             return false;
         };
-        // PR-3b renders the Info/Shortcuts panels; until then keep them inactive so
-        // I/? can never open an invisible overlay that swallows the other keys.
-        // Declined keys return before any reconcile: the machine is untouched,
-        // so there is no Rebuild to drop (a declined key after an OS
-        // transition converges on the next accepted input or layout instead).
+        // The Info panel lands in a later slice, so I stays inactive: it can never
+        // open an invisible overlay that swallows the other keys. Declined keys
+        // return before any reconcile: the machine is untouched, so there is no
+        // Rebuild to drop (a declined key after an OS transition converges on the
+        // next accepted input or layout instead).
         let action = match crate::map_key(open.overlay, input) {
-            None | Some(KeyAction::OpenInfo | KeyAction::OpenShortcuts) => return false,
+            None | Some(KeyAction::OpenInfo) => return false,
             Some(action) => action,
         };
         // Reconcile with the window BEFORE reading the chrome: Esc must see
@@ -95,7 +95,7 @@ impl ViewerView {
 
     /// Rune owns focus; its Tx queues focus after the current control activation.
     /// The host receives I/O effects separately through dispatch (PR-2 integration).
-    fn input(&mut self, event: ViewerEvent, tx: &mut Tx) {
+    pub(crate) fn input(&mut self, event: ViewerEvent, tx: &mut Tx) {
         // Converge with the window before acting: a divergence between the
         // machine and the last OS report becomes the machine state first.
         let pre = self.poll_window_transition(tx);
@@ -106,6 +106,20 @@ impl ViewerView {
     /// forward the window request, idle the frame unless something rebuilt,
     /// and park focus on the viewer (or its closed placeholder).
     fn commit(&mut self, event: ViewerEvent, mut fx: Vec<ViewerEffect>, tx: &mut Tx) {
+        // Dismissing the `⋯` menu hands focus back to its button (the menu's
+        // anchor), with the focus-visible ring only when the keyboard closed
+        // it. The menu's fullscreen pick closes the menu the same way: under
+        // an open menu the keymap swallows every key, so a ToggleFullscreen
+        // with the menu open is always the pick, never the `F` key. The
+        // trigger stays mounted (windowed chrome never auto-hides), so focus
+        // returns to it instead of the viewer root.
+        let menu_open = matches!(
+            &self.state,
+            ViewerState::Open(open) if matches!(open.overlay, OverlayState::MoreMenu)
+        );
+        let close_more = matches!(event, ViewerEvent::CloseMoreMenu);
+        let menu_pick = matches!(event, ViewerEvent::ToggleFullscreen) && menu_open;
+        let ring = (close_more || menu_pick) && tx.by_keys();
         fx.extend(self.dispatch(tx.clock(), event));
         // The window owns fullscreen: forward the machine's request. The next
         // poll reconciles back if the OS never confirms (see `step_sync`).
@@ -116,7 +130,10 @@ impl ViewerView {
             tx.live_only();
         }
         // Scenes deliberately do not execute fetch/decode/timer/fullscreen effects.
-        // PR-3b supplies overlay focus; until then keyboard ownership stays here.
+        if close_more || menu_pick {
+            tx.focus("viewer-more", ring);
+            return;
+        }
         tx.focus(
             if self.state.is_open() {
                 "viewer"
@@ -228,14 +245,45 @@ fn fullscreen_request(effects: &[ViewerEffect]) -> Option<bool> {
     })
 }
 
-type Lens<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut ViewerView>;
+pub(crate) type Lens<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut ViewerView>;
+
+/// Shared toolbar geometry: the chrome row's origin and content right edge, from
+/// which the toolbar lays its buttons out and the `⋯` menu anchors itself, so the
+/// menu stays right-aligned under its button if the island math ever changes.
+/// Mirrors the `photoswipe.css:836-856` island insets the toolbar below reuses.
+pub(crate) struct ToolbarGeometry {
+    pub row_x: f32,
+    pub row_y: f32,
+    pub content_right: f32,
+}
+
+pub(crate) fn toolbar_geometry(w: f32) -> ToolbarGeometry {
+    // photoswipe.css:836-842,849-856: the chrome keeps the 11/8pt island inset
+    // even in fullscreen (no :fullscreen override for the bar); only the #000
+    // island surface hides there (:1204-1206), showing the #161616 ground.
+    let narrow = w < 450.0;
+    let bar_inset = if narrow { 8.0 } else { 11.0 };
+    let bar_pad = if narrow { 0.0 } else { 12.0 };
+    let (pad_l, pad_r, nudge) = if narrow { (16.0, 8.0, 3.0) } else { (28.0, 16.0, 6.0) };
+    let bar_x = bar_inset + bar_pad;
+    ToolbarGeometry {
+        row_x: bar_x + pad_l,
+        row_y: bar_inset + 1.0 + 16.0,
+        content_right: w - bar_x - pad_r + nudge,
+    }
+}
 
 /// Entire viewer root is measured by Rune. No estimated layout coordinates enter input.
+///
+/// `dark` selects the app palette for the portal surfaces (the `⋯` menu and
+/// the Shortcuts dialog render outside the dark-only island, in the app theme):
+/// the slide chrome itself always uses the island palette.
 pub fn view<S: 'static>(
     v: &ViewerView,
     lens: impl for<'a> Fn(&'a mut S) -> &'a mut ViewerView + 'static,
     touch: bool,
     window_fullscreen: bool,
+    dark: bool,
 ) -> El {
     // The OS owns fullscreen: feed its reported state into the sync machine.
     // Fixture scenes declare `Assumed` instead, so their chrome stays stable
@@ -243,6 +291,9 @@ pub fn view<S: 'static>(
     v.note_window_fullscreen(window_fullscreen);
     let lens: Lens<S> = Rc::new(lens);
     let p = ente_ui::tokens::viewer_palette(); // Official island colour-scheme: dark in both themes (photoswipe.css:803-828).
+    // The menu and the dialog render outside the island (MUI portals), in the
+    // app theme (`colorSchemeSelector: "class"`, `theme.ts:12`).
+    let pa = ente_ui::tokens::Palette::for_dark(dark);
     let ViewerState::Open(open) = &v.state else {
         return el()
             .key("viewer-closed")
@@ -364,15 +415,14 @@ pub fn view<S: 'static>(
         // bar's 16/8pt inline padding plus the island's own 12pt (28/16 from
         // the bar edge), 16pt below the bar top; the close button overhangs
         // its side by 6/3pt. Zoom sorts next to the counter/status group
-        // (uiElementsData order 6), ahead of fullscreen/close.
-        let bar_pad = if narrow { 0.0 } else { 12.0 };
-        let bar_x = bar_inset + bar_pad;
-        let bar_y = bar_inset + 1.0;
-        let (pad_l, pad_r, nudge) = if narrow { (16.0, 8.0, 3.0) } else { (28.0, 16.0, 6.0) };
+        // (uiElementsData order 6); the `⋯` more button sorts at order 16 and
+        // the close button trails (`photoswipe-core.ts:1393-1411` — the Photos
+        // app shows no toolbar fullscreen button, only the menu entry).
+        let geo = toolbar_geometry(w);
         let mut bar = row()
             .key("viewer-toolbar")
-            .absolute(bar_x + pad_l, bar_y + 16.0)
-            .size(((w - bar_x - pad_r + nudge) - (bar_x + pad_l)).max(0.0), 44.0)
+            .absolute(geo.row_x, geo.row_y)
+            .size((geo.content_right - geo.row_x).max(0.0), 44.0)
             .items_center()
             .gap(8.0);
         if open.items.len() > 1 {
@@ -426,8 +476,10 @@ pub fn view<S: 'static>(
             }
         }
         // Zoom sorts next to the counter/status group (order 6), ahead of the
-        // spacer that pushes fullscreen/close to the trailing edge. Hidden
-        // while an over-limit Ready slide shows only the placeholder.
+        // spacer that pushes the `⋯` menu and close to the trailing edge
+        // (more at order 16; the Photos app shows no toolbar fullscreen
+        // button). Hidden while an over-limit Ready slide shows only the
+        // placeholder.
         if zoom_button_visible(open, rune::image::pixels::max_side()) {
             bar = bar.child(button(
                 "viewer-zoom",
@@ -444,20 +496,9 @@ pub fn view<S: 'static>(
         }
         bar = bar.child(el().grow(1.0));
         bar = bar
-            .child(button(
-                "viewer-fullscreen",
-                if open.controls.is_fullscreen() {
-                    "Exit fullscreen"
-                } else {
-                    "Fullscreen"
-                },
-                Some(if open.controls.is_fullscreen() {
-                    &FULLSCREEN_EXIT
-                } else {
-                    &FULLSCREEN
-                }),
-                || ViewerEvent::ToggleFullscreen,
+            .child(crate::more_menu::more_button(
                 lens.clone(),
+                matches!(open.overlay, OverlayState::MoreMenu),
                 &p,
             ))
             .child(button(
@@ -502,10 +543,25 @@ pub fn view<S: 'static>(
             }
         }
     }
+    // The Shortcuts dialog floats over the slide (FileViewer.tsx:1956: the MUI
+    // Dialog over the PhotoSwipe slide), rendered exactly when the machine holds it.
+    if open.overlay == OverlayState::Shortcuts {
+        root = root.child(crate::shortcuts::overlay(lens.clone(), w, h, dark, &pa));
+    }
+    // The `⋯` menu floats below its toolbar button, right-aligned
+    // (`FileViewer.tsx:1854-1859`: `anchorEl={moreMenuAnchorEl}`), same gate.
+    if open.overlay == OverlayState::MoreMenu {
+        root = root.child(crate::more_menu::menu(
+            lens.clone(),
+            w,
+            open.controls.is_fullscreen(),
+            &pa,
+        ));
+    }
     bind(root, lens, touch)
 }
 
-fn button<S: 'static>(
+pub(crate) fn button<S: 'static>(
     key: &'static str,
     label: &str,
     glyph: Option<&'static Icon>,
@@ -628,7 +684,7 @@ const fn glyph(name: &'static str, body: &'static str) -> Icon {
     Icon { name, view: 24.0, body }
 }
 // PhotoSwipe default icons have a 32-unit viewBox.
-static CLOSE: Icon = Icon {
+pub(crate) static CLOSE: Icon = Icon {
     name: "viewer-close",
     view: 32.0,
     body: r#"<path d="M24 10l-2-2-6 6-6-6-2 2 6 6-6 6 2 2 6-6 6 6 2-2-6-6z" fill="currentColor"/>"#,
@@ -651,141 +707,15 @@ static NEXT: Icon = glyph(
     "viewer-next",
     r#"<path d="M9 6C9 6 15 10.4189 15 12C15 13.5812 9 18 9 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 );
-static FULLSCREEN: Icon = glyph(
+pub(crate) static FULLSCREEN: Icon = glyph(
     "viewer-fullscreen",
     r#"<path d="M7 14H5v5h5v-2H7zm-2-4h2V7h3V5H5zm12 7h-3v2h5v-5h-2zM14 5v2h3v3h2V5z" fill="currentColor"/>"#,
 );
-static FULLSCREEN_EXIT: Icon = glyph(
+pub(crate) static FULLSCREEN_EXIT: Icon = glyph(
     "viewer-fullscreen-exit",
     r#"<path d="M5 16h3v3h2v-5H5zm3-8H5v2h5V5H8zm6 11h2v-3h3v-2h-5zm2-11V5h-2v5h5V8z" fill="currentColor"/>"#,
 );
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn close_and_replacement_release_painted_pixel_owners() {
-        for replace in [false, true] {
-            let mut v = crate::fixture::scene("viewer-ready-fit");
-            assert_eq!(v.painted.len(), 1);
-            let weak = Arc::downgrade(&v.painted[0].source);
-            let event = if replace {
-                ViewerEvent::Open {
-                    source: crate::Source::Engine,
-                    items: vec![],
-                    index: 0,
-                    viewport: Viewport::new(1170.0, 710.0),
-                    fullscreen: false,
-                }
-            } else {
-                ViewerEvent::Close
-            };
-            v.dispatch(0.0, event);
-            assert!(v.painted.is_empty());
-            assert!(weak.upgrade().is_none(), "a retired pixel source is still retained");
-        }
-        let mut v = crate::fixture::scene("viewer-ready-fit");
-        let previous_tree_handle = v.painted[0].clone();
-        v.dispatch(0.0, ViewerEvent::Close);
-        assert_eq!(
-            previous_tree_handle.size(),
-            (0, 0),
-            "retired bytes must not wait for Rune's next commit"
-        );
-        let mut v = crate::fixture::scene("viewer-ready-fit");
-        let weak = Arc::downgrade(&v.painted[0].source);
-        v.dispatch(
-            0.0,
-            ViewerEvent::TimelineUpdated {
-                items: vec![crate::ViewerItem {
-                    id: 42,
-                    title: "Replacement".into(),
-                    creation_time: 0,
-                    kind: crate::FileKind::Image,
-                    width: Some(1600),
-                    height: Some(1000),
-                    size_bytes: None,
-                    thumb: None,
-                }],
-                clear_failed: false,
-            },
-        );
-        assert!(v.state.is_open());
-        assert!(v.painted.is_empty());
-        assert!(weak.upgrade().is_none(), "timeline retirement kept pixels");
-    }
-}
-
-#[cfg(test)]
-mod forward_tests {
-    use super::*;
-
-    fn set(fullscreen: bool) -> ViewerEffect {
-        ViewerEffect::SetFullscreen(fullscreen)
-    }
-
-    #[test]
-    fn fullscreen_request_takes_the_last_window_word() {
-        assert_eq!(fullscreen_request(&[]), None);
-        assert_eq!(fullscreen_request(&[set(true)]), Some(true));
-        assert_eq!(
-            fullscreen_request(&[set(true), ViewerEffect::Rebuild, set(false)]),
-            Some(false)
-        );
-        assert_eq!(fullscreen_request(&[ViewerEffect::Rebuild]), None);
-    }
-}
-
-#[cfg(test)]
-mod zoom_gate_tests {
-    use super::*;
-    use crate::slots::SlotState;
-
-    /// M11: removing the over-limit conjunct must fail this test. The
-    /// call-site deletion (always show the button) is headless-unobservable:
-    /// no public path constructs an over-limit Ready slide, so only the
-    /// predicate itself is pinned here.
-    #[test]
-    fn zoom_button_hides_on_unpaintable_slides() {
-        let mut v = crate::fixture::scene("viewer-ready-fit");
-        let ViewerState::Open(ref mut open) = v.state else {
-            panic!("fixture must open");
-        };
-        // Paintable and zoomable: the button shows.
-        assert!(zoom_button_visible(open, 8192));
-        // Same slide past the texture limit: the view shows only the
-        // thumbnail placeholder, so the button hides.
-        let id = open.current_item().id;
-        let Some(slot) = open.slots.iter_mut().find(|s| s.file_id == id) else {
-            panic!("no slot for the current file");
-        };
-        slot.state = SlotState::Ready {
-            width: 9000,
-            height: 100,
-            bytes: 9000 * 100 * 4,
-            exif: None,
-        };
-        assert!(!zoom_button_visible(&*open, 8192));
-        // At exactly the limit the slide is paintable again.
-        let Some(slot) = open.slots.iter_mut().find(|s| s.file_id == id) else {
-            panic!("no slot for the current file");
-        };
-        slot.state = SlotState::Ready {
-            width: 8192,
-            height: 100,
-            bytes: 8192 * 100 * 4,
-            exif: None,
-        };
-        assert!(zoom_button_visible(&*open, 8192));
-    }
-
-    #[test]
-    fn dims_over_limit_checks_both_axes() {
-        assert!(!dims_over_limit(Some((8192, 100)), 8192));
-        assert!(!dims_over_limit(Some((100, 8192)), 8192));
-        assert!(dims_over_limit(Some((8193, 100)), 8192));
-        assert!(dims_over_limit(Some((100, 8193)), 8192));
-        assert!(!dims_over_limit(None, 8192));
-    }
-}
+#[path = "view_tests.rs"]
+mod view_tests;

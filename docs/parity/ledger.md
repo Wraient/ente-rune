@@ -17,7 +17,7 @@ This ledger records implemented behavior; an empty shell is not library parity.
 | Albums, settings | Pending | Shell destinations only |
 | Login, session, sync, media fetch (headless) | S1 engine, no UI | `crates/ente-sync` drives vendored upstream `LoginFlow` (SRP, email OTP, TOTP) and `ente-photos` decrypt/interpret; production thumbnails use the same `thumbnails.ente.com/?fileID=` proxy as web/packages/gallery/services/download.ts. Passkey verification and trash browsing are not implemented |
 | Viewer state machine | Implemented (S4 PR-1 machine, PR-3a slide scenes) | `features/ente-feature-viewer`: `Closed/Open` + per-file fetch/decode/retry/budget machine, zoom/pan geometry, 5-state fullscreen controls, Info/Shortcuts overlays, serial current-first prefetch (`docs/design/viewer.md`). Effects returned, never performed; wiring (PR-2) remains an ignored service stub; PR-3a adds slide/control views and scenes, overlays wait for PR-3b |
-| Viewer keyboard map | Implemented, partial (S4 subset) | Esc, Left/Right (plain or Alt) nav (Esc in fullscreen exits first, per `FileViewer.tsx:1219-1225`; a second Esc closes), Z preset, H controls, WASD pan (`W` = up, `S` = down, 80 pt), I info, F fullscreen (forwards `SetFullscreen` to the window via `tx.set_full_screen` and follows the OS-confirmed `Cx::is_full_screen` back as `WindowFullscreenChanged`), ? shortcuts match the `Shortcuts` rows (`FileViewer.tsx:1968-2047`) and ente's key dispatch (`photoswipe-core.ts:1688-1810`, `pswp.on("keydown", ...)`). Stills pan with WASD and plain Up/Down (80 pt, zoomed stills only, no-op at Fit — upstream PhotoSwipe 5.4.4's own handler, `src/js/keyboard.js`, which pans ±80 past fit; ente's handler only consumes Up/Down for video volume, `photoswipe-core.ts:1735-1759`). During video Up/Down adjust volume and Left/Right seek — deferred with the rest of video. Deferred: video/audio keys (`Space`, `M`, volume, seek), mutations/copy (`L`, `K`, `Delete`, `X`, `Ctrl/C`), focus-visible blur and text-input gating (no editable fields until PR-3). Single tap now emits `TapBackground` (PR-3a), toggling control visibility without H's persistent lock; `ToggleControls` remains H and `TapImage` zooms |
+| Viewer keyboard map | Implemented, partial (S4 subset) | Esc, Left/Right (plain or Alt) nav (Esc in fullscreen exits first, per `FileViewer.tsx:1219-1225`; a second Esc closes), Z preset, H controls, WASD pan (`W` = up, `S` = down, 80 pt), I info, F fullscreen (forwards `SetFullscreen` to the window via `tx.set_full_screen` and follows the OS-confirmed `Cx::is_full_screen` back as `WindowFullscreenChanged`), ? shortcuts match the `Shortcuts` rows (`FileViewer.tsx:1968-2047`) and ente's key dispatch (`photoswipe-core.ts:1688-1810`, `pswp.on("keydown", ...)`). Stills pan with WASD and plain Up/Down (80 pt, zoomed stills only, no-op at Fit — upstream PhotoSwipe 5.4.4's own handler, `src/js/keyboard.js`, which pans ±80 past fit; ente's handler only consumes Up/Down for video volume, `photoswipe-core.ts:1735-1759`). During video Up/Down adjust volume and Left/Right seek — deferred with the rest of video. Deferred: video/audio keys (`Space`, `M`, volume, seek), mutations/copy (`L`, `K`, `Delete`, `X`, `Ctrl/C`), focus-visible blur and text-input gating (no editable fields until PR-3). Single tap now emits `TapBackground` (PR-3a), toggling control visibility without H's persistent lock; `ToggleControls` remains H and `TapImage` zooms. Touch wording: the Zoom preset row keeps the official "Tap inside image" string verbatim (`FileViewer.tsx:2000`, `tap_inside_image`), but on touch a single tap toggles controls (it emits `TapBackground` anywhere) — only a double-tap on the image zooms, matching the official single-tap-toggles / double-tap-zooms contract |
 | Viewer prefetch window | Gap — tracked [#58](https://github.com/Wraient/ente-rune/issues/58) | Current machine targets one image each way, skipping videos, versus directional slide-counted `[1, 2]`. No paired evidence supports the narrower window. Restore four requested slides with display-resolution outputs; see [viewer design](../design/viewer.md#memory-budget-and-photoswipe-prefetch) for exact PhotoSwipe 5.4.4 source/default and budgets. |
 | Viewer zoom presets | Gap — tracked [#66](https://github.com/Wraient/ente-rune/issues/66) | Keyboard `Z` and the double-tap gesture toggle a `min(1, 3x)`-fit preset capped at 4000 px wide (PhotoSwipe 5.4.4 `ZoomLevel._getSecondary`; uncapped case measures exactly `3x` fit in `docs/reference/web-ui/README.md:52`; single tap toggles controls per the `tapAction` default, bound in PR-3); gestures clamp to `max(1, 4x)` fit (e.g. fit `0.125` → ceiling `1.0`; PhotoSwipe `maxZoomLevel` default, `1` = original size); `fit` never upscales past `1.0`, matching `initialZoomLevel` in `photoswipe-core.ts:157-172`. Resizes keep the active zoom and correct pan (official `slide.js` behaviour); a resize landing exactly on fit normalizes to `Fit`. Gap (no no-worse evidence): a sub-fit preset (e.g. `0.8` on a 5000 px wide image in a 6000 pt area) is a no-op instead of zooming the fitted image smaller, which would only shrink what `fit` already shows whole |
 | Viewer decoded memory | Gap — tracked [#57](https://github.com/Wraient/ente-rune/issues/57) | Current native-size lane refuses valid images above pixel/encoded caps and conservatively over-reserves WebP; simple VP8L 16,384-axis files hit a codec bug. The old terminal-cap policy is withdrawn. Electron passes original/converted image URLs to the browser (`web/packages/gallery/services/download-core.ts:537-562`, `web/packages/gallery/components/viewer/data-source-core.ts:278-284,319-331`, at the recorded revision below). Target: display-resolution Fit, original-source detail tiles and bounded codec/encoded scratch; a resource/atlas refusal replans, never diagnoses corrupt media. [Design and honest backend blockers](../design/viewer.md). Stopgap (S4 PR-3a): an over-limit decode emits a `Resample` effect instead of refusing — the slot stays `Decoding`, the host downscales on a blocking worker and answers through the normal `Decoded` path; removed when the `image_protocol` lane (#68) wires up. |
@@ -279,6 +279,51 @@ state changes only. The progress island matches the official composition
 (`photoswipe-core.ts:1097-1156`): status words and percentage are separate
 elements, the `·` separator shows on failure, and viewports below 450 px show
 only the percentage.
+
+### Viewer shortcuts overlay (PR-3b)
+
+`features/ente-feature-viewer/src/shortcuts.rs` renders the keyboard Shortcuts
+dialog: S4 photo-only subset of the official `Shortcuts` modal rows
+(`FileViewer.tsx:1985-2043`, titles/order/grouping from
+`web/packages/base/locales/en-US/translation.json`), title plus close button,
+blurred dim backdrop (`backdropFilter: blur(30px)` at `FileViewer.tsx:1978`).
+`?` (plain or Shift-held, `photoswipe-core.ts:1710-1711,1774-1775`) and the
+`⋯` menu's Shortcuts row (`FileViewer.tsx:1920-1923`) open the real overlay.
+Focus moves into the dialog's close button (Rune modal: background inert,
+Esc/outside-click dismissal) and returns to the viewer on Esc/close/backdrop;
+keys reach only the overlay while it is open and the viewer underneath does not
+react. Dropped official rows need keys S4 never maps (video seek/play/volume/mute,
+favourite/download/delete/archive/copy, toggle-live). Two deliberate differences:
+the Pan row also lists `↑`/`↓` (stills Up/Down pan — upstream PhotoSwipe 5.4.4's
+own `src/js/keyboard.js` handler; the official `Audio` row owns them for video
+volume, which has no player here), and `View info` is omitted while `I` stays
+inert — listing it would promise a dead shortcut; it lands with the Info panel
+slice. The menu opens with focus on its first item (Rune's first-Tab-stop rule)
+rather than the official `disableAutoFocusItem` container focus — the WAI-ARIA
+menu-button pattern; arrows/Home/End move from there. Scenes:
+`viewer-shortcuts` and `viewer-more-menu` (light/dark).
+
+The `⋯` more menu (`features/ente-feature-viewer/src/more_menu.rs`) matches the
+official toolbar `more` button (`photoswipe-core.ts:1393-1411`, order 16, title
+`t("more")`, `aria-haspopup`) and its ContextMenu (`FileViewer.tsx:1854-1925`):
+Go fullscreen/Exit fullscreen with the swapping icons, a Divider, and Shortcuts
+with the Hugeicons KeyboardIcon — at the island styling (`FileViewer.tsx:2112-2125`,
+20 pt radius, 260 min width, 44 pt rows) and the Menu default placement (below
+the button, right-aligned, 4 pt gap). The Photos app never shows a toolbar
+fullscreen button (`showFullscreenButton` is only set by the embed and
+public-album apps, `photoswipe-core.ts:1414`), so this client has none either:
+fullscreen lives in the menu and on `F`, and the menu label follows the real
+window state through the existing `WindowFullscreenSync` reconcile. Pending
+S4-external work, listed here rather than built: the file-action rows (Download,
+Send link, Delete, Archive/Unarchive, Add to album, Copy as PNG, Edit image),
+which need mutations/download the stills scope has no effects for. After the
+fullscreen pick focus returns to the `⋯` button, not the viewer root: the
+toolbar is still mounted (windowed chrome never auto-hides), so keyboard
+users keep their menu-button position. If the toolbar later auto-hides under
+that focus, Rune's focus rescue parks it on the viewer root — pinned by
+`auto_hide_moves_menu_button_focus_back_to_the_viewer`, so the pick's focus
+return stays honest past the hide.
+
 ### S4 engine viewer runner
 
 - Implemented tagged full-file fetch/progress, native full decode handoff,
