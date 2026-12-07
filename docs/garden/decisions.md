@@ -1099,7 +1099,9 @@ in the moment after a logout.
 
 **Size exception (PR #118).** Before the round-1 review fixes the PR counted 999 lines; the shared
 worker, its refusal unwind boundary and their docs bring it to 1,013. The fix changes the lane
-that the same PR introduces, so it cannot land separately. Trimming already-reviewed code to fit
+that the same PR introduces, so it cannot land separately. Moving `Runner::new` into
+`runner_viewer.rs` to keep `runner.rs` under the 800-line cap after the #108 merge counts 32 more
+(1,045). Trimming already-reviewed code to fit
 would churn lines the pending cross-model review has to re-read. Labelled `size-exception`.
 
 ## Engine read queries: size exception — this PR, t3/engine-queries (2026-12-07)
