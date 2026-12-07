@@ -1050,16 +1050,18 @@ accounting paths. The exception does not extend to the later slices. Add the `si
 ## Engine read queries: size exception — this PR, t3/engine-queries (2026-12-07)
 
 Orchestrator-authorised exception under the owner’s delegated size authority for the engine
-read-query capability: 1,662 counted changed lines (tests, fixtures and docs excluded). Keep the
+read-query capability: 1,719 counted changed lines (tests, fixtures and docs excluded). Keep the
 migration-5 trash-key columns, the public `Command::Query`/`Event::QueryAnswer` API, the store
 read predicates, the runner admission/retirement and the album/archive/hidden/trash/details
 semantics together: the albums, archive and gallery agents are about to build on this exact API,
 and splitting the schema or the event shape from the predicates would land consumers against an
 old replica schema or silently missing fields. The Electron-parity fixes in review round one
 (section filtering, archived-in-album counts, hidden-member exclusion, real paging, typed
-failures and byte bounds) and review round two (store input-byte bounds, section-scoped
+failures and byte bounds), review round two (store input-byte bounds, section-scoped
 album stats, numeric file-name collation, non-wrapping pagination, the unjoined-result admission
-bound and one trash page order) are the same capability, not separate features. Follow-ups explicitly
+bound and one trash page order) and review round three (caller-recognizable answer identity and
+publishing FileDetails availability without blocking the dispatch loop) are the same capability,
+not separate features. Follow-ups explicitly
 outside this PR are listed in [engine-queries.md](../design/engine-queries.md): FileDetails
 owner/uploader and original EXIF, a durable deleted-collection key table, the migration-5
 rollback note, and a barrier sign-out test. Add the `size-exception` PR label.
