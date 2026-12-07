@@ -36,19 +36,9 @@ impl Runner {
             let result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let result = crate::query::execute(&store, &session, query, &cancel);
-                // Publish-time availability: sync may have marked the file skipped during
-                // decrypt. Rechecked here, inside the blocking read, so the runner's dispatch
-                // loop never waits on a store lock when it joins this task.
-                if let Query::FileDetails { file } = query
-                    && matches!(&result, Ok(QueryAnswer::FileDetails(_)))
-                {
-                    return match lock(&store).is_available(file) {
-                        Ok(true) => result,
-                        Ok(false) => Err(QueryFailure::NotInReplica),
-                        Err(_) => Err(QueryFailure::Store),
-                    };
-                }
-                result
+                // Rechecked inside the blocking read, so the runner's dispatch loop never
+                // waits on a store lock when it joins this task.
+                recheck_details(&store, query, result)
             })
             .await
             .unwrap_or(Err(QueryFailure::Store));
@@ -97,5 +87,26 @@ impl Runner {
             query,
             result,
         });
+    }
+}
+
+/// Publish-time availability: sync may have marked the file skipped while the read decrypted
+/// it, so a details answer is checked against the replica once more before it is published.
+/// Runs on the blocking pool only.
+pub(super) fn recheck_details(
+    store: &Mutex<Store>,
+    query: Query,
+    result: Result<QueryAnswer, QueryFailure>,
+) -> Result<QueryAnswer, QueryFailure> {
+    let Query::FileDetails { file } = query else {
+        return result;
+    };
+    if !matches!(&result, Ok(QueryAnswer::FileDetails(_))) {
+        return result;
+    }
+    match lock(store).is_available(file) {
+        Ok(true) => result,
+        Ok(false) => Err(QueryFailure::NotInReplica),
+        Err(_) => Err(QueryFailure::Store),
     }
 }

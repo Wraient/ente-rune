@@ -158,8 +158,20 @@ settings, matching `sortCollectionFiles` (`web/packages/media/collection-sort.ts
 fileName uses the official `Intl.Collator(undefined, { numeric: true, sensitivity: "base" })`
 (`collection-sort.ts:9-27`) as a SQLite collation (`ente-store/src/file_name_order.rs`): digit runs
 compare by value (`IMG_2` before `IMG_10`), case and accents are ignored, ties break by ascending
-id in both directions. Without ICU, non-ASCII punctuation and scripts compare by code point, an
-approximation of ICU's root order. Otherwise creation time with an id tie-break. The item shape is the same `ente_store::File` as `LoadTimeline`.
+id in both directions. Without ICU, every other character compares by code point, which is a
+**known parity gap** ([#121](https://github.com/Wraient/ente-rune/issues/121)); checked against
+Node 26's ICU `Intl.Collator` with the same options:
+
+- **Non-ASCII digits** are not numeric here. ICU reads Arabic-Indic and other decimal digits by
+  value (`IMG_٢` equals `IMG_2` and sorts before `IMG_10`); here they compare by code point,
+  after every ASCII letter.
+- **ASCII punctuation and symbols** sort by code point here. ICU puts all of them before digits,
+  in its own order: ICU `a_1` < `a-1` < `a:1` < `a.1` < `a{1` < `a~1` < `a1` < `ab`; here
+  `a-1` < `a.1` < `a1` < `a:1` < `a_1` < `ab` < `a{1` < `a~1`.
+- **Other non-ASCII letters** (after accent folding) compare by code point, not by ICU's root
+  order.
+
+Plain ASCII letters and digits, case, accents and leading zeros match. Otherwise creation time with an id tie-break. The item shape is the same `ente_store::File` as `LoadTimeline`.
 
 `AlbumList.pseudo` always carries the four sidebar pseudocollections: All, Archive, Hidden and
 Trash, each with `count`, `cover` and `latest`. All/Archive/Hidden follow the official
@@ -290,7 +302,10 @@ Mutation pins (revert the line, the named test must fail):
 | Cancel epoch | keep a read after the epoch bump | `query_cancel_epoch_retires_a_read` |
 | Album cover state | read stats and cover membership separately | structural (one `album_stats` statement) |
 | Trash snapshot | read the count and page separately | structural (one `trash_page` call under one lock) |
-| Publish recheck | check details availability on the async thread | structural (blocking-pool recheck) |
+| Publish recheck | check details availability in `query_finished` | `query_finished_never_waits_on_the_store_lock` |
+| Skipped during decrypt | publish the decrypted details without the recheck | `details_answer_for_a_file_skipped_during_decrypt_is_not_in_replica` (dropping the call fails clippy: `recheck_details` unused) |
+| Answer owner | echo a fixed owner instead of the request's | `identical_tickets_and_queries_stay_distinguishable_by_owner` |
+| Owner allocation | hand out the same owner twice | `query_owners_are_never_reused_across_handles` |
 | Skipped details | drop the availability checks | `fixture_file_details_lenient_metadata_and_normal_albums` |
 | Trash ordering | drop the creation/modification tie-break | `fixture_trash_orders_skips_unreadable_and_pages` |
 | Archive hidden members | drop `hc.visibility='hidden'` from the archive exclusion | `fixture_archive_excludes_any_hidden_collection_member` |

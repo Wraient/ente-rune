@@ -366,6 +366,21 @@ fn oversized_auth_allocations_are_rejected_before_enqueue() {
 }
 
 #[test]
+fn query_owners_are_never_reused_across_handles() {
+    // The gallery and the info panel each hold a handle; their owners must never collide,
+    // even after either side drops a handle (logout keeps the same engine and counter).
+    let (commands, _rx) = mpsc::channel(1);
+    let engine = Engine::fixture(commands, test_events(), Arc::new(AtomicU64::new(0)), 1);
+    let gallery = engine.handle();
+    let mut owners = vec![engine.query_owner(), gallery.query_owner()];
+    drop(gallery);
+    owners.push(engine.handle().query_owner());
+    owners.push(engine.query_owner());
+    let distinct = owners.iter().collect::<std::collections::HashSet<_>>();
+    assert_eq!(distinct.len(), owners.len(), "owners collided: {owners:?}");
+}
+
+#[test]
 fn undrained_query_answers_refuse_more_queries() {
     // A consumer that never drains must not grow the event queue with more answers.
     let (commands, _rx) = mpsc::channel(32);

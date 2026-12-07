@@ -220,7 +220,7 @@ async fn identical_tickets_and_queries_stay_distinguishable_by_owner() -> Result
 async fn query_finished_never_waits_on_the_store_lock() -> Result<()> {
     use crate::lock;
     use crate::query::QueryDone;
-    use crate::{FileDetails, FileKind, Query, QueryAnswer, QueryOwner, QueryTicket};
+    use crate::{Query, QueryAnswer, QueryOwner, QueryTicket};
     let dir = tempfile::tempdir()?;
     let mut runner = signed_in_runner(dir.path())?;
     let owner = QueryOwner::test(1);
@@ -230,23 +230,7 @@ async fn query_finished_never_waits_on_the_store_lock() -> Result<()> {
     };
     // A finished details read, waiting to be published. Publishing it must not run a store
     // read on the dispatch loop: the loop stays free while another holder owns the store.
-    let details = FileDetails {
-        id: 33,
-        title: "a.jpg".into(),
-        kind: FileKind::Image,
-        creation_time: None,
-        modification_time: None,
-        size_bytes: None,
-        width: None,
-        height: None,
-        megapixels: None,
-        camera_make: None,
-        camera_model: None,
-        location: None,
-        caption: None,
-        duration_seconds: None,
-        albums: Vec::new(),
-    };
+    let details = details(33);
     let abort = runner.queries.spawn(async move {
         QueryDone {
             owner,
@@ -283,5 +267,44 @@ async fn query_finished_never_waits_on_the_store_lock() -> Result<()> {
         "the finished details answer is published after the join"
     );
     runner.teardown().await;
+    Ok(())
+}
+
+fn details(id: i64) -> crate::FileDetails {
+    crate::FileDetails {
+        id,
+        title: "a.jpg".into(),
+        kind: crate::FileKind::Image,
+        creation_time: None,
+        modification_time: None,
+        size_bytes: None,
+        width: None,
+        height: None,
+        megapixels: None,
+        camera_make: None,
+        camera_model: None,
+        location: None,
+        caption: None,
+        duration_seconds: None,
+        albums: Vec::new(),
+    }
+}
+
+#[test]
+fn details_answer_for_a_file_skipped_during_decrypt_is_not_in_replica() -> Result<()> {
+    use crate::{Query, QueryAnswer, QueryFailure};
+    let store = std::sync::Mutex::new(crate::tests::replica_with_file(33)?);
+    let query = Query::FileDetails { file: 33 };
+    let decrypted = || Ok(QueryAnswer::FileDetails(Box::new(details(33))));
+    assert!(matches!(
+        super::super::query_plumbing::recheck_details(&store, query, decrypted()),
+        Ok(QueryAnswer::FileDetails(_))
+    ));
+    // Sync marks the file skipped after the read decrypted it but before publication.
+    lock(&store).apply_files(1, &[], &[33], 3)?;
+    assert_eq!(
+        super::super::query_plumbing::recheck_details(&store, query, decrypted()).err(),
+        Some(QueryFailure::NotInReplica)
+    );
     Ok(())
 }

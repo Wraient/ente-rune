@@ -2,7 +2,10 @@
 //! sensitivity: "base" })` (`web/packages/media/collection-sort.ts:9-12`), approximated
 //! without ICU: accents and case are ignored (NFD, combining marks dropped, lowercased) and
 //! runs of ASCII digits compare by numeric value, so `IMG_2` sorts before `IMG_10`. Other
-//! characters compare by code point, which matches ICU's root order for ASCII names.
+//! characters compare by code point, which differs from ICU even for some ASCII names: ICU
+//! sorts all punctuation before digits in its own order (`a_1` < `a-1` < `a:1` < `a1`; here
+//! `a-1` < `a1` < `a:1` < `a_1`), and reads non-ASCII digits (`IMG_٢`) as numbers. Known parity
+//! gap, tracked in issue #121 and `docs/design/engine-queries.md`.
 use std::cmp::Ordering;
 use std::iter::Peekable;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
