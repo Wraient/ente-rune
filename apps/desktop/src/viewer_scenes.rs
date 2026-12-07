@@ -19,10 +19,13 @@ pub fn scenes() -> Vec<Scene> {
                 "viewer-failed-permanent" => |s| set(s, "viewer-failed-permanent"),
                 "viewer-unsupported" => |s| set(s, "viewer-unsupported"),
                 "viewer-narrow" => |s| set(s, "viewer-narrow"),
+                "viewer-shortcuts" => |s| set(s, "viewer-shortcuts"),
+                "viewer-more-menu" => |s| set(s, "viewer-more-menu"),
                 _ => unreachable!("registered viewer fixture"),
             };
             (name, apply)
         })
+        .chain([("viewer-fit-texture", fit_texture as fn(&mut super::State))])
         .collect()
 }
 
@@ -32,4 +35,14 @@ fn set(s: &mut super::State, name: &str) {
     // that will manage this flag lands in PR-2.
     s.viewer_mount = super::ViewerMount::Shown;
     s.viewer = ente_feature_viewer::fixture::scene(name);
+}
+
+/// The current photo drawn as a broker-owned Fit texture over the loading thumbnail. The scene
+/// decodes inline on the frame that lays out the slot, so the snapshot is deterministic; the app
+/// runs the same job on the engine runtime.
+fn fit_texture(s: &mut super::State) {
+    set(s, "viewer-loading");
+    let mut host = s.fit.borrow_mut();
+    host.spawn = std::rc::Rc::new(|job: ente_feature_viewer::fit::Job| job());
+    host.show(ente_feature_viewer::fixture::FIT_FIXTURE.into());
 }

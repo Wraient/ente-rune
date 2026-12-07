@@ -60,6 +60,7 @@ line in the same PR that fixes it: the list only grows from real escapes.
     own helper; use literals or an independent model. *(#4 followup tests)*
 20. **Deterministic.** No wall-clock sleeps, no "wait until settled" on real threads, no `HashMap`
     iteration order feeding a seeded RNG. Fake clock, synchronous executor, bounded step-until-quiescent.
+    Time-budgeted best-effort paths assert bounds and eventual progress, never exact one-shot counts.
     `scripts/pre-pr.sh` stress-runs changed crates' tests to catch flakes. *(#5 scrubber test)*
 21. **Reaches the edge paths.** Property/scenario inputs large enough to hit caps
     (`MAX_PENDING`, budgets, queue limits) and the `break`/`continue` branches. Property generators
@@ -340,3 +341,24 @@ line in the same PR that fixes it: the list only grows from real escapes.
 90. **Docs diff is owned by this PR.** `git diff origin/main -- docs/` shows only edits this PR
     owns; no section of `decisions.md` or `ledger.md` is deleted or reverted by a stale copy.
     *(#88 stale decisions overwrite)*
+
+91. **Broker cancellation is preemption, not failure.** Resize-cancelled current/prefetch work must resume without Retry UI. Full-plan complete output must settle at source coverage. Drop a GPU completion callback without invoking it: retain its charge until confirmed device teardown, and ensure a late old acknowledgement cannot refund a newer lease. Pin pure-release capacity wakes. *(viewer slice 3a review)*
+
+92. **A publisher must not wake itself forever.** A provisional upload and its own retirement/mount epochs cannot restart the same image without an earlier external change. Preserve external wakes. After shrinking, old preview bytes must not lend their envelope to new Fit allocations. Reconcile queued physical completion before returning retirement effects, and validate resize identities after polling without losing prior effects. *(viewer broker local review)*
+
+93. **Mount and retirement acknowledge exact ownership.** A failed replacement cannot open resize admission with an insufficient old preview; sufficient shrink reuse remains valid. Invalidate an image when its broker retires its texture. Close reconciles queued completions without presenting uploads, and raw owner Drop uses the same abandonment notice as callback Drop. *(viewer broker second local review)*
+
+94. **Progress is shared explicitly, settlement survives unwinding.** Drive two provisional/reduced-plan neighbours to idle without new demands; carry non-progress through mount and retirement while preserving genuine external wakes. Assert mounted identities and triggering retire effects, not just quiet queues. Closing duplicate tickets cannot poison owned work. Panic in raw/callback/complete GPU destruction must publish abandonment, and a real consumer must be scheduled before a fallible observer. *(viewer broker third local review)*
+
+95. **Bound channels from all producers, and distinguish Fit from regions.** Enumerate each move-only owner's maximum notices and slot-reuse point; test the full aggregate through the production channel constructor. A source-limited Complete Fit may settle below its box, but Complete region output must cover the requested rect and level. *(viewer broker final local review)*
+
+96. **Classify publications at dispatch, and unwind across the whole transfer.** Pair release/upload notices in both orders in one poll and assert the neighbour's actual wake. Test cross-kind completion both ways. Block texture disposal during CPU destructor unwinding and poll at that barrier: no capacity refund may precede disposal, and the image must receive its terminal failure afterward. *(viewer broker bounded local loop)*
+- Drop CPU and GPU owners during an existing outer unwind in isolated subprocess tests; a panicking payload destructor must not abort the window or publish an early GPU refund.
+
+97. **Teardown is a scoped capability, not an integer release.** Bind abandonment acknowledgements to their runner; only consumed Abandoned slots accept them. Test colliding IDs across controllers and reject premature worker/texture teardown. Isolate CPU and GPU destructor panics separately, preserve previews for uploads completed in the same batch, and settle estimator panics. Visible source-limited Fits must reopen resize gates; empty-preview shrink must retain the new intent. Pin short region output in both dimensions and share settlement policy. Incompatible coverage must preserve the old usable preview and fence only the rejected incoming texture. *(#105 hosted round 1 and independent re-check)*
+
+98. **Input bounds precede output bounds.** Does a list read copy whole records out of SQLite
+    before an answer byte cap applies? Bound input bytes per read and per record, keep progress
+    for an oversized row, bind pagination without wrapping, and count unjoined completions in
+    admission limits. A summary read across two locks must apply the *listed* section's privacy
+    rule, and page selection and delivery must use one order. *(#108 hosted round 2)*

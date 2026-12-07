@@ -16,7 +16,9 @@ mod auth_esc_tests;
 mod auth_link_tests;
 mod auth_scenes;
 #[cfg(test)]
-mod auth_screen_tests;
+mod auth_screen_2fa_tests;
+#[cfg(test)]
+pub(crate) mod auth_screen_tests;
 mod bench;
 mod boot;
 #[cfg(test)]
@@ -30,6 +32,9 @@ mod report;
 mod scrubber_scene_tests;
 #[cfg(test)]
 mod shell_tests;
+mod sidebar;
+#[cfg(test)]
+mod sidebar_tests;
 #[cfg(test)]
 mod sign_out_screen_tests;
 mod startup;
@@ -44,7 +49,10 @@ mod wiring_tests;
 
 pub use startup::app;
 
+use ente_feature_viewer::fit::FitLink;
+use ente_feature_viewer::fit_gpu::Texture as FitTexture;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use boot::{BootState, EngineBoot, EngineConfig};
@@ -62,7 +70,7 @@ use ente_sync::EngineHandle;
 use ente_ui::tokens::{Palette, auth::AuthPalette, radius, space, type_};
 #[cfg(test)]
 use options::Options;
-use rune::{App, AppSpec, Cx, El, KeyEvent, PowerEvent, Tx, Waker, col, row, text};
+use rune::{App, AppSpec, Cx, El, KeyEvent, PowerEvent, Tx, Waker, col, text};
 
 use report::Report;
 use wiring::{app_poll, ready};
@@ -150,6 +158,12 @@ pub struct State {
     /// its focus — survives the viewer machine closing, mirroring the
     /// pre-merge semantics the scene probes pin.
     pub viewer_mount: ViewerMount,
+    /// The current photo's Fit texture host, shared with the compositor (`fit_gpu`).
+    pub fit: FitLink<FitTexture>,
+    /// Set by the host's wakes (decode answers, ownership notices, fences); `app_poll` pumps it.
+    fit_wake: Arc<AtomicBool>,
+    /// The navigation sidebar's wide-panel and narrow-drawer visibilities (`sidebar.rs`).
+    pub sidebar: sidebar::Sidebar,
     report: Report,
     midnight: MidnightState,
     now: Now,
@@ -189,6 +203,9 @@ impl State {
             auth: LoginView::default(),
             viewer: ente_feature_viewer::view::ViewerView::default(),
             viewer_mount: ViewerMount::Hidden,
+            fit: FitLink::default(),
+            fit_wake: Arc::default(),
+            sidebar: sidebar::Sidebar::default(),
             report,
             midnight,
             now,
@@ -315,6 +332,13 @@ pub fn spec() -> AppSpec<State> {
             }
             s.gallery.set_sync_degraded("network timeout");
         }),
+        ("gallery-video-badges", |s| {
+            s.section = Section::Photos;
+            // The same deterministic timeline as `gallery`, with every fourth tile a video and
+            // every fourth a live photo. The plain fixture stays all images so the other
+            // gallery scenes and their baselines keep their pixels.
+            s.gallery = Gallery::fixture_mixed(s.gallery.model.items.len().max(600));
+        }),
         ("albums", |s| s.section = Section::Albums),
         ("search", |s| s.section = Section::Search),
         ("gallery-empty", |s| {
@@ -336,6 +360,18 @@ pub fn spec() -> AppSpec<State> {
             s.midnight = MidnightState::Fixed;
         }),
         ("settings", |s| s.section = Section::Settings),
+        // The wide panel settles open here (scenes land their first frame at rest). The
+        // drawer scene pairs with `--size 800x700`; both are also driven mid-flight by
+        // scripts/scenes/sidebar-open.json and --at, see docs/parity/ledger.md.
+        ("sidebar-open", |s| {
+            s.sidebar.state = sidebar::SidebarState::Wide { panel_open: true };
+        }),
+        ("sidebar-drawer-open", |s| {
+            s.sidebar.state = sidebar::SidebarState::Narrow {
+                drawer_open: true,
+                panel_open: false,
+            };
+        }),
         ("auth-booting", |s| {
             s.auth = LoginView::default();
         }),
@@ -363,6 +399,8 @@ pub fn spec() -> AppSpec<State> {
             #[cfg(not(test))]
             let effective: rune::Waker = waker.clone();
             s.waker = Some(effective.clone());
+            let fit_wake = ente_feature_viewer::fit::wake_with(s.fit_wake.clone(), effective.clone());
+            s.fit.borrow_mut().wake = fit_wake;
             s.gallery.start(&effective);
             s.report.set_waker(&effective);
         }),
@@ -436,6 +474,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             |s: &mut State| &mut s.viewer,
             cx.touch_controls(),
             cx.is_full_screen(),
+            dark,
+            s.fit.borrow().show_state(),
         );
     }
     if s.root() == Root::Auth {
@@ -450,23 +490,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             px >= ente_ui::tokens::auth::space::TWO_COLUMN_MIN,
         );
     }
-    let width = cx.layout_with("root", |r| Width::of(r[2])).unwrap_or(Width::Wide);
-    col()
-        .key("root")
-        .w_full()
-        .h_full()
-        .fill(p.shell)
-        .child(chrome::top_bar(&p, width))
-        .child(
-            row()
-                .grow(1.0)
-                .min_h(0.0)
-                .w_full()
-                .pr(space::CARD_MARGIN)
-                .pb(space::CARD_MARGIN)
-                .child(chrome::rail(s, &p))
-                .child(card(s, &p, width)),
-        )
+    let window = cx.layout_with("root", |r| (r[2], r[3])).unwrap_or(space::WINDOW);
+    let width = Width::of(window.0);
+    let reduced = cx.system_reduced_motion();
+    chrome::body(s, &p, width, window, reduced, card(s, &p, width))
 }
 
 fn card(s: &State, p: &Palette, width: Width) -> El {

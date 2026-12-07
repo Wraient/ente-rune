@@ -632,5 +632,71 @@ async fn viewer_initialization_failure_child() -> Result<()> {
     Ok(())
 }
 
+#[path = "runner_query_tests.rs"]
+mod queries;
+
 #[path = "runner_viewer_tests.rs"]
 mod viewer;
+
+#[test]
+/// The engine pool's two workers (lib.rs `max_blocking_threads(2)`): feature and auth work share
+/// one, so the engine's own blocking steps (logout's sign-out record) always find the other.
+fn a_full_feature_lane_and_a_pending_auth_command_leave_a_worker_for_logout() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(2)
+        .build()?;
+    let dir = tempfile::tempdir()?;
+    runtime.block_on(async {
+        let mut runner = signed_in_runner(dir.path())?;
+        runner.vault.clear()?;
+        runner.auth = AuthState::SignedOut;
+        runner.scheduler = Scheduler::new(None);
+        let wait = Duration::from_secs(5);
+        let (started, mut running) = tokio::sync::mpsc::unbounded_channel();
+        let mut releases = Vec::new();
+        // Two long feature jobs fill the lane.
+        for n in 0..2 {
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let started = started.clone();
+            let job = crate::BlockingJob::new(move || {
+                let _ = started.send(n);
+                let _ = held.recv();
+            });
+            runner.command(Command::Blocking(job)).await?;
+            releases.push(release);
+        }
+        assert_eq!(tokio::time::timeout(wait, running.recv()).await?, Some(0));
+        // An auth command arriving now finds the shared worker taken.
+        let ticket = AuthTicket {
+            generation: runner.worker_generation,
+            attempt: 1,
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        runner.start_auth(ticket, deadline, AuthCommand::Resend).await;
+        let events: Vec<Event> = lock(&runner.events.queue).drain(..).collect();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::AuthResult {
+                    outcome: AuthOutcome::Refused(crate::AuthRefusal::Busy),
+                    ..
+                }]
+            ),
+            "{events:?}"
+        );
+        // Logout's blocking steps (the sign-out record first) still run on the other worker.
+        tokio::time::timeout(wait, runner.command(Command::Logout))
+            .await
+            .expect("logout found a free pool worker")?;
+        assert!(
+            running.try_recv().is_err(),
+            "the second feature job still waits for its worker"
+        );
+        for release in releases {
+            release.send(())?;
+        }
+        assert_eq!(tokio::time::timeout(wait, running.recv()).await?, Some(1));
+        Ok(())
+    })
+}

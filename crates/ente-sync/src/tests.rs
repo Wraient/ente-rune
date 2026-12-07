@@ -1,3 +1,5 @@
+#[path = "tests_blocking.rs"]
+mod blocking_tests;
 #[path = "tests_engine.rs"]
 mod engine_tests;
 #[path = "tests_events.rs"]
@@ -237,7 +239,8 @@ async fn cached_thumbnail_of_file_deleted_by_sync_is_not_served() -> Result<()> 
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn cached_thumbnail_of_file_hidden_or_archived_by_sync_is_not_served() -> Result<()> {
+async fn cached_thumbnail_of_archived_or_hidden_file_serves_its_view() -> Result<()> {
+    // Archive and Hidden request these tiles, so the cache must answer for them.
     let mut hidden = replica_with_file(33)?;
     let mut file = hidden.timeline(1, 0)?.remove(0);
     file.visibility = "hidden".into();
@@ -251,12 +254,12 @@ async fn cached_thumbnail_of_file_hidden_or_archived_by_sync_is_not_served() -> 
         &[],
         3,
     )?;
-    assert!(serve_cached_thumbnail(hidden).await?.is_none());
+    assert!(serve_cached_thumbnail(hidden).await?.is_some());
     let mut archived = replica_with_file(33)?;
     let mut album = archived.collections()?.remove(0);
     album.visibility = "archived".into();
     archived.apply_collections(&[(1, Some(album))], &[], 3)?;
-    assert!(serve_cached_thumbnail(archived).await?.is_none());
+    assert!(serve_cached_thumbnail(archived).await?.is_some());
     Ok(())
 }
 
@@ -284,7 +287,7 @@ fn replica_of_another_endpoint_or_account_is_wiped_before_use() -> Result<()> {
 }
 
 #[test]
-fn thumbnail_of_file_hidden_during_fetch_is_not_published() -> Result<()> {
+fn thumbnail_of_file_deleted_during_fetch_is_not_published() -> Result<()> {
     let store = Mutex::new(replica_with_file(33)?);
     let events = test_events();
     publish_thumbnail(&events, &store, 33, 1, 330, vec![1, 2]);
@@ -313,7 +316,7 @@ fn thumbnail_of_file_hidden_during_fetch_is_not_published() -> Result<()> {
                 }
             ]
         ),
-        "only the thumbnail published while visible is delivered; the second gets a terminal failure: {queued:?}"
+        "only the thumbnail published while available is delivered; the second gets a terminal failure: {queued:?}"
     );
     Ok(())
 }
@@ -410,6 +413,27 @@ fn second_engine_on_the_same_data_or_cache_dir_is_refused_until_the_first_stops(
 }
 
 #[test]
+fn engine_start_keeps_a_live_converter_session() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config {
+        endpoint: "https://test.invalid".into(),
+        data_dir: dir.path().join("data"),
+        cache_dir: dir.path().join("cache"),
+        thumbnail_cache_bytes: 0,
+        plaintext_session_fallback: false,
+    };
+    session::private_dir(&config.cache_dir)?;
+    let root = ente_media::scratch::ScratchRoot::open(&config.cache_dir)?;
+    let live = root.session("live")?;
+    let live_path = live.path().to_path_buf();
+    let engine = Engine::start(config, Arc::new(|| ()))?;
+    assert!(live_path.exists(), "engine start must not remove a locked live session");
+    drop(live);
+    engine.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn engine_start_survives_an_unusable_converter_scratch() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let config = Config {
@@ -423,7 +447,7 @@ fn engine_start_survives_an_unusable_converter_scratch() -> Result<()> {
     let root = ente_media::scratch::ScratchRoot::open(&config.cache_dir)?;
     let leaf = root.path().to_path_buf();
     drop(root);
-    std::fs::remove_dir(&leaf)?;
+    std::fs::remove_dir_all(&leaf)?;
     std::fs::write(&leaf, b"not a directory")?;
     let engine = Engine::start(config, Arc::new(|| ()))?;
     engine.shutdown()

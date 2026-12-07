@@ -1,6 +1,7 @@
 //! Headless Photos engine. One current-thread runtime; at most two blocking workers.
 #![forbid(unsafe_code)]
 
+mod account;
 pub mod auth;
 mod auth_admission;
 mod auth_backend;
@@ -12,7 +13,9 @@ pub use auth_execution::{
 mod engine;
 mod events;
 mod media;
+mod mutate;
 mod profile;
+mod query;
 mod removal;
 mod replica;
 mod runner;
@@ -21,6 +24,13 @@ mod session;
 pub mod viewer;
 mod viewer_execution;
 mod viewer_fetch;
+pub use account::AccountRequest;
+pub use mutate::MutateRequest;
+pub use query::{
+    AlbumList, AlbumSection, AlbumSort, AlbumSummary, CollectionKind, FileDetails, FileKind, GeoPoint, MAX_ALBUM_BYTES,
+    MAX_PAGE_BYTES, MAX_QUERY_PAGE, PseudoCollectionKind, PseudoCollectionSummary, Query, QueryAnswer, QueryFailure,
+    QueryOwner, QueryRequest, QueryTicket, Share, ShareRole, TrashItem, TrashList,
+};
 pub use send_refused::{SendRefusal, SendRefused};
 pub use viewer_execution::{FetchProgress, FetchedFile, ViewerAnswer, ViewerFailure, ViewerReply, ViewerTicket};
 
@@ -84,6 +94,12 @@ pub enum Command {
     RetireAuth {
         ticket: AuthTicket,
     },
+    /// A read over the replica. Handled by `query::execute` on the blocking pool.
+    Query(QueryRequest),
+    /// Placeholder for write commands; see `mutate.rs`.
+    Mutate(MutateRequest),
+    /// Placeholder for account settings; see `account.rs`.
+    Account(AccountRequest),
     Viewer(viewer::ViewerCommand),
     Logout,
     Sync,
@@ -107,6 +123,23 @@ pub enum Command {
     RequestFullFile {
         id: i64,
     },
+    /// CPU-bound feature work (the viewer's Fit decode) on this runtime's blocking pool (PLAN D3),
+    /// one at a time on auth's worker (one more waits). A refused or never-started job is dropped.
+    Blocking(BlockingJob),
+}
+
+/// A job for [`Command::Blocking`]. The mutex only makes a refused command `Sync` (errors
+/// carry it); the job runs once, uncontended.
+pub struct BlockingJob(std::sync::Mutex<Box<dyn FnOnce() + Send>>);
+
+impl BlockingJob {
+    pub fn new(job: impl FnOnce() + Send + 'static) -> Self {
+        Self(std::sync::Mutex::new(Box::new(job)))
+    }
+    pub(crate) fn run(self) {
+        let job = self.0.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+        job();
+    }
 }
 
 /// One thumbnail request: the tile plus the per-attempt token its gallery admission minted.
@@ -141,6 +174,16 @@ pub enum Event {
     SyncProgress(Counts),
     SyncDone(Counts),
     Timeline(Vec<File>),
+    /// One tagged answer to [`Command::Query`]. The answer echoes the owner, ticket and query
+    /// (section, page, collection), so two callers that happen to send equal tickets and equal
+    /// queries can still identify their own answer. Every admitted request gets exactly one
+    /// answer.
+    QueryAnswer {
+        owner: QueryOwner,
+        ticket: QueryTicket,
+        query: Query,
+        result: std::result::Result<QueryAnswer, QueryFailure>,
+    },
     /// A committed replica stage made these files ineligible (at most 65,536 ids).
     FilesRemoved {
         generation: u64,
@@ -291,12 +334,13 @@ fn wake(waker: &Arc<dyn Fn() + Send + Sync>) {
 /// Cloneable command/event side of a running engine. The shell keeps the [`Engine`] that
 /// owns the worker and hands features this handle, so auth and media commands still reach
 /// one runtime and one event queue. Dropping a handle never stops the engine.
-#[derive(Clone)]
 struct EngineCore {
     commands: mpsc::Sender<Command>,
     events: Events,
     generation: Arc<AtomicU64>,
     worker_generation: u64,
+    /// Hands out one [`QueryOwner`] per consumer; answers echo it.
+    query_owners: AtomicU64,
     /// Live/queued/reserved viewer plaintext files admitted through this handle.
     viewer_plaintext_bound: usize,
 }
@@ -309,6 +353,13 @@ pub struct EngineHandle {
 impl EngineHandle {
     pub fn worker_generation(&self) -> u64 {
         self.core.worker_generation
+    }
+
+    /// Allocates a fresh consumer identity for query requests. Each consumer keeps one and
+    /// uses it for every request; the answer echoes it, so equal tickets and equal queries
+    /// from different consumers stay distinguishable. Tickets are unique within an owner.
+    pub fn query_owner(&self) -> QueryOwner {
+        QueryOwner::from_engine(self.core.query_owners.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Nonblocking bounded channel. A refusal returns the command and a typed
@@ -343,6 +394,16 @@ impl EngineHandle {
             return Err(SendRefused {
                 command,
                 reason: SendRefusal::ViewerRepliesUndrained,
+            });
+        }
+        // Query answers are one per request and carry bounded pages, but an undrained
+        // consumer must not grow the queue with more requests it will never read.
+        let query_answers_undrained = matches!(&command, Command::Query(_))
+            && queue.iter().filter(|e| matches!(e, Event::QueryAnswer { .. })).count() >= 16;
+        if query_answers_undrained {
+            return Err(SendRefused {
+                command,
+                reason: SendRefusal::QueryAnswersUndrained,
             });
         }
         // Undrained wakes are terminal and never evicted: without a bound,
@@ -427,11 +488,10 @@ impl Engine {
             ensure_separate_dirs(&config.data_dir, &config.cache_dir)?;
             let lock = lock_dir(&config.cache_dir)?;
             // Only the cache owner may sweep: a second engine must not delete a live attempt.
-            // A converter-only scratch problem must not block login/sync; the viewer's
-            // ImageConverter::locate reports the typed scratch error when it needs a converter.
-            if ente_media::scratch::ScratchRoot::prepare(&config.cache_dir).is_err() {
-                log::warn!("converter scratch sweep failed");
-            }
+            // A converter-only scratch problem must not block login/sync; opening skips a
+            // sweep another owner is running, retries/logs stale cleanup, and the viewer's
+            // locate reports a hard scratch error.
+            let _ = ente_media::scratch::ScratchRoot::prepare(&config.cache_dir);
             Ok(lock)
         })();
         let cache_lock = match cache_lock {
@@ -486,6 +546,7 @@ impl Engine {
                     events,
                     generation,
                     worker_generation,
+                    query_owners: AtomicU64::new(1),
                     viewer_plaintext_bound: send_refused::MAX_VIEWER_PLAINTEXT_FILES,
                 }),
             },
@@ -495,6 +556,11 @@ impl Engine {
     }
     pub fn worker_generation(&self) -> u64 {
         self.handle.worker_generation()
+    }
+
+    /// Allocates a fresh consumer identity for query requests; see [`EngineHandle::query_owner`].
+    pub fn query_owner(&self) -> QueryOwner {
+        self.handle.query_owner()
     }
 
     /// Cloneable command/event handle, so the shell can keep the owner and features can
@@ -540,6 +606,7 @@ impl Engine {
                     events,
                     generation,
                     worker_generation,
+                    query_owners: AtomicU64::new(1),
                     viewer_plaintext_bound,
                 }),
             },
@@ -589,10 +656,11 @@ fn drain_current(queue: &mut VecDeque<Event>, generation: u64) -> Vec<Event> {
         .collect()
 }
 
-/// Sync can delete, hide or archive a file while its thumbnail is fetched or decrypted, so
-/// visibility is checked again on the engine thread right before the event is queued.
+/// Sync can delete a file while its thumbnail is fetched or decrypted, so availability is
+/// checked again on the engine thread right before the event is queued. Archived, hidden and
+/// trashed files stay available: their own views request those thumbnails.
 fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation: u64, token: u64, jpeg: Vec<u8>) {
-    match lock(store).is_visible(id) {
+    match lock(store).is_available(id) {
         Ok(true) => {
             events.push(Event::ThumbnailReady {
                 id,
@@ -606,7 +674,7 @@ fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation:
                 id,
                 generation,
                 token,
-                message: "file is no longer visible".into(),
+                message: "file is no longer available".into(),
             });
         }
         Err(e) => {

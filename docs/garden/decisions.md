@@ -94,8 +94,9 @@ failure is recoverable, never a content diagnosis; crypto-inclusive latency rema
 - **A refused request is a terminal answer.** A full command queue or a stale/busy
   admission settles the attempt as `EngineError` (`Transient`/`SessionExpired`), never by
   leaving `Busy` or resend `Sending` pending. Typed backend failures keep their class;
-  `TotpRateLimited` is restart-only, and dead-worker/panic failures stay `Other` →
-  retryable `Transient`.
+  `TotpRateLimited` keeps the 2FA session and is retryable (official `generic_error`,
+  `TwoFactorForm.tsx:37-45`), and dead-worker/panic failures stay `Other` → retryable
+  `Transient`.
 - **Session-save failures are `SaveFailed`.** `Fence::commit` reports a failed save after
   valid credentials as `AuthFailureKind::SaveFailed`, which the feature maps to its
   non-retryable `SaveFailed` copy. Users are not invited to retry a password the server
@@ -1044,3 +1045,106 @@ at a capability boundary:
   redaction guards, not a separable capability; trimming them further would golf the
   code (duplicate match arms, abbreviated diagnostics) against review-checklist #25's
   total-transition-table spirit.
+## Viewer slice 3: documented compositor and bounded broker first (2026-12-05)
+
+Source: approved slice-3 scoping; pinned Rune source/API audit in
+[viewer-broker.md](../design/viewer-broker.md). Land the executable broker/lease/runner boundary
+without editing #56's now-merged view/reconciliation/desktop files, then independently land the
+compositor and wiring after their prerequisites. Each PR stays below 1,000 counted lines unless explicitly excepted below.
+Rune's ordinary Pixels path retains CPU RGBA and has no per-image acknowledgement/refusal;
+its documented Compositor/effect-slot/encoder-completion APIs allow an app-owned tiled texture
+renderer with GPU-only retention and retirement acknowledgements. Use that supported extension;
+no upstream missing-contract issue is required for this route. Do not claim actual GPU parity
+until its adapter, resource peaks, device-loss and cross-platform fixture journeys are verified.
+
+## Viewer upload broker: size exception — this PR, feat/viewer-upload-broker (2026-12-06)
+
+Orchestrator-authorised exception under the owner’s delegated size authority for this one
+reservation/ownership/publisher capability: 1,500
+counted changed lines (tests, fixture and docs excluded). Keep the broker, move-only leases,
+resize gate and ordered runner publication together. Separating the review fixes from this
+boundary would land a broker with known Major accounting and self-wakeup bugs; stacking is
+forbidden. The dependency graph and smaller next capabilities (compositor, then desktop wiring)
+remain in [viewer-broker.md](../design/viewer-broker.md). The approved honest total includes the livelock repair and hosted round-one ownership fixes:
+runner-scoped teardown, explicit abandonment, panic settlement (including owner disposal during an existing unwind), completed-upload suppression,
+incompatible-coverage preview preservation, retired-target resize validation, terminal-retained reconciliation before replacement coverage,
+current-first reservation dispatch after a capacity release, settlement of a completed or abandoned texture before its invalidation can
+start a replacement reservation, and one abandonment record per outstanding lease rather than per source generation.
+These repair the same admission/ownership capability; splitting would expose its known Major
+accounting paths. The exception does not extend to the later slices. Add the `size-exception` PR label.
+
+## Viewer 3b-lite: fenced abandonment teardown (2026-12-07)
+
+viewer-broker.md:58-60 asks the host to tear an abandoned texture's device generation down
+before `release_gpu(&ack)`. The host cannot make Rune drop its device, and does not need to: wgpu
+keeps a dropped texture alive until the submitted commands that use it finish, so the
+`on_submitted_work_done` fence of the next frame proves no command still references it. The
+host acks after that fence and keeps every other owner. Retiring live textures and discarding the
+in-flight replacement as well (the first draft) left the photo in `Recoverable` with nothing
+drawn, contradicting viewer-broker.md:153-156; `abandoned_preview_keeps_the_in_flight_replacement`
+pins this. A real device loss still goes through Rune's `release_gpu`, which completes every
+owner at once. Revisit if a backend is found that frees a dropped texture before its commands
+complete.
+
+## Viewer 3b-lite: device-key change waits for the old device (2026-12-07)
+
+A local CodeRabbit round asked `FitCompositor::render` not to wait for the old device when the
+`DeviceKey` changes without `Compositor::release_gpu`. Kept, with evidence: Rune calls
+`release_compositor_gpu` on every device drop and loss (pinned Rune 45e2375
+`overlay/gpu_loss.rs:113-132`, `overlay/surface.rs`), and `compose.rs:53` names an overlay moved to
+another GPU as the only other key change. ente-desktop attaches no overlay, so the branch is
+unreachable today. If it is reached, the old device is healthy and its last submission is at most
+one frame of work, while refunding its leases without that wait (the first draft) lets the broker
+admit replacements against memory the old device still holds. Revisit with a non-blocking
+old-device registry if an overlay ever hosts the viewer.
+
+## Viewer 3b-lite: decode scratch and native Metal allocation stay upstream (2026-12-07)
+
+Two local CodeRabbit Majors on the Fit host are not fixed in this PR:
+
+- **JPEG decoder scratch.** `WORKSPACE` reuses ente-media's audited peak (RGBA cap plus buffered
+  input); `full_decode.rs:6` already records that JPEG scratch is outside `max_alloc`. That gap
+  belongs to `ente_media::full::decode_full`, which the existing full-image lane calls with the
+  same caps, so a host-side constant here could only guess at it. It stays with the decoder
+  memory work in #57, where the codec audit names its scratch.
+- **Native Metal allocation panics.** The Fit upload captures wgpu OutOfMemory and Validation
+  scopes, so allocation failures on wgpu backends refuse placement. Whether Rune's native Metal
+  device can panic on allocation before a scope sees it is a framework question; per AGENTS.md
+  ("Framework bugs are fixed in Rune first") it is raised with Rune, not worked around here.
+
+## Viewer 3b-lite: feature jobs share the auth worker (2026-12-07)
+
+The engine pool has two workers (`lib.rs` `max_blocking_threads(2)`). `Command::Blocking` jobs
+run one at a time on the worker auth work already holds through `auth_blocking`, so logout's
+sign-out record and the engine's other blocking steps always find the second worker (CodeRabbit,
+PR #118 round 1). A second job waits for that worker instead of being refused: the viewer's broker
+admits one decode at a time, and its next job can arrive while the previous one is still exiting.
+The cost: an auth command that arrives while a decode runs is refused `Busy` (a transient error the
+user can retry). Auth commands run while signed out and decodes while signed in, so they meet only
+in the moment after a logout.
+
+**Size exception (PR #118).** Before the round-1 review fixes the PR counted 999 lines; the shared
+worker, its refusal unwind boundary and their docs bring it to 1,013. The fix changes the lane
+that the same PR introduces, so it cannot land separately. Moving `Runner::new` into
+`runner_viewer.rs` to keep `runner.rs` under the 800-line cap after the #108 merge counts 32 more
+(1,045). Trimming already-reviewed code to fit
+would churn lines the pending cross-model review has to re-read. Labelled `size-exception`.
+
+## Engine read queries: size exception — this PR, t3/engine-queries (2026-12-07)
+
+Orchestrator-authorised exception under the owner’s delegated size authority for the engine
+read-query capability: 1,733 counted changed lines (tests, fixtures and docs excluded). Keep the
+migration-5 trash-key columns, the public `Command::Query`/`Event::QueryAnswer` API, the store
+read predicates, the runner admission/retirement and the album/archive/hidden/trash/details
+semantics together: the albums, archive and gallery agents are about to build on this exact API,
+and splitting the schema or the event shape from the predicates would land consumers against an
+old replica schema or silently missing fields. The Electron-parity fixes in review round one
+(section filtering, archived-in-album counts, hidden-member exclusion, real paging, typed
+failures and byte bounds), review round two (store input-byte bounds, section-scoped
+album stats, numeric file-name collation, non-wrapping pagination, the unjoined-result admission
+bound and one trash page order) and review round three (caller-recognizable answer identity and
+publishing FileDetails availability without blocking the dispatch loop, with its pins) are the same capability,
+not separate features. Follow-ups explicitly
+outside this PR are listed in [engine-queries.md](../design/engine-queries.md): FileDetails
+owner/uploader and original EXIF, a durable deleted-collection key table, the migration-5
+rollback note, and a barrier sign-out test. Add the `size-exception` PR label.

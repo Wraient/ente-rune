@@ -1,7 +1,7 @@
 //! Replacement image protocol; not wired to the active viewer yet.
 //!
-//! Tokens name runner-owned resources, not allocated pixels. The future broker must
-//! hold their byte reservations until actual worker/GPU release (docs/design/viewer.md).
+//! Tokens name runner-owned resources, not allocated pixels. The broker holds byte
+//! reservations until actual worker/GPU release (docs/design/viewer-broker.md).
 //! Reference: ente 82415ed, web/packages/gallery/components/viewer/data-source-core.ts:278-284.
 
 #[path = "image_protocol/transition.rs"]
@@ -88,6 +88,11 @@ pub struct DecodedLease(u64);
 /// A bundle of mounted textures; the runner owns retirement, never a pixel clone.
 #[derive(Debug, PartialEq, Eq)]
 pub struct TextureLease(u64, Request);
+impl TextureLease {
+    pub fn id(&self) -> broker::LeaseId {
+        broker::LeaseId(self.0)
+    }
+}
 #[derive(Debug, PartialEq, Eq)]
 pub enum RetainedView {
     Empty,
@@ -264,47 +269,20 @@ pub enum ImageEffect {
     Rebuild,
     ShowRecovery(RecoveryCause),
 }
-/// Broker artifacts only: no allocator or renderer is implemented in this slice.
-#[derive(Debug)]
-pub enum BrokerState {
-    Ready { cpu_bytes: u64, gpu_bytes: u64 },
-    Reserved { ticket: Ticket, lease: MediaLease },
-    Retiring { ticket: Ticket, lease: MediaLease },
-    Closed,
-}
-#[derive(Debug)]
-pub enum BrokerEvent {
-    Reserve { ticket: Ticket, plan: BoundedPlan },
-    Retire(Ticket),
-    Released(Ticket),
-    Close,
-}
-#[derive(Debug)]
-pub enum BrokerEffect {
-    Granted { ticket: Ticket, lease: MediaLease },
-    Limited(Ticket),
-    Released(Ticket),
-}
-/// Four preload candidates. Actual broker allocation and parent routing are later slices.
+#[path = "image_protocol/broker.rs"]
+pub mod broker;
+#[path = "image_protocol/leases.rs"]
+pub mod leases;
+#[path = "image_protocol/runner.rs"]
+pub mod runner;
+pub use broker::{BrokerEffect, BrokerEvent, BrokerState, broker_step};
+
+/// Four preload candidates; the parent owns the single serialized broker publisher.
 #[derive(Debug)]
 pub struct ViewerMediaState {
     pub images: [ImageState; 4],
     pub broker: BrokerState,
     pub indexes: [index::IndexState; 4],
-}
-
-/// Exhaustive broker design stub; allocation awaits the broker implementation slice.
-#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
-pub fn broker_step(state: &mut BrokerState, event: BrokerEvent) -> Vec<BrokerEffect> {
-    match (state, event) {
-        (
-            BrokerState::Ready { .. }
-            | BrokerState::Reserved { .. }
-            | BrokerState::Retiring { .. }
-            | BrokerState::Closed,
-            BrokerEvent::Reserve { .. } | BrokerEvent::Retire(..) | BrokerEvent::Released(..) | BrokerEvent::Close,
-        ) => vec![],
-    }
 }
 
 #[path = "image_protocol/index.rs"]
@@ -376,3 +354,7 @@ fn observe_capacity(state: &mut ImageState, epoch: u64) {
 #[cfg(test)]
 #[path = "image_protocol/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "image_protocol/broker_tests.rs"]
+mod broker_tests;

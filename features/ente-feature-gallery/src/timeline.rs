@@ -477,31 +477,37 @@ mod tests {
                 id: 6,
                 creation_time: 6,
                 day: date(2026, 12, 1),
+                kind: crate::FileKind::Image,
             },
             Item {
                 id: 5,
                 creation_time: 5,
                 day: date(2026, 12, 1),
+                kind: crate::FileKind::Image,
             },
             Item {
                 id: 4,
                 creation_time: 4,
                 day: date(2026, 12, 1),
+                kind: crate::FileKind::Image,
             },
             Item {
                 id: 3,
                 creation_time: 3,
                 day: date(2026, 12, 1),
+                kind: crate::FileKind::Image,
             },
             Item {
                 id: 2,
                 creation_time: 2,
                 day: date(2026, 12, 1),
+                kind: crate::FileKind::Image,
             },
             Item {
                 id: 1,
                 creation_time: 1,
                 day: date(2026, 11, 30),
+                kind: crate::FileKind::Image,
             },
         ];
         let grid = Grid::for_width(1063.0);

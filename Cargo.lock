@@ -1435,7 +1435,9 @@ version = "0.1.0"
 dependencies = [
  "ente-media",
  "ente-ui",
+ "log",
  "rune",
+ "wgpu",
 ]
 
 [[package]]
@@ -1452,6 +1454,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "image-webp",
+ "log",
  "rustix 1.1.6",
  "tempfile",
 ]
@@ -1483,6 +1486,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "tempfile",
+ "unicode-normalization",
 ]
 
 [[package]]

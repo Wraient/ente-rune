@@ -13,12 +13,16 @@
 
 #![forbid(unsafe_code)]
 
+pub mod fit;
+pub mod fit_gpu;
 pub mod fixture;
 pub mod image_protocol;
 mod input;
 pub mod keymap;
 pub mod machine;
+pub mod more_menu;
 pub mod open;
+pub mod shortcuts;
 pub mod slots;
 pub mod view;
 pub mod viewport;

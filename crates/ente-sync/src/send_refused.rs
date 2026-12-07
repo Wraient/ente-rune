@@ -33,6 +33,7 @@ pub enum SendRefusal {
     ViewerRepliesUndrained,
     ViewerWakesUndrained,
     ViewerPlaintextBound,
+    QueryAnswersUndrained,
     QueueFullOrClosed,
 }
 impl SendRefusal {
@@ -43,6 +44,7 @@ impl SendRefusal {
             Self::ViewerRepliesUndrained => "drain viewer replies before issuing more work",
             Self::ViewerWakesUndrained => "drain viewer wakes before arming more timers",
             Self::ViewerPlaintextBound => "release fetched viewer plaintext before fetching more",
+            Self::QueryAnswersUndrained => "drain query answers before sending more queries",
             Self::QueueFullOrClosed => "engine command queue full or closed",
         }
     }

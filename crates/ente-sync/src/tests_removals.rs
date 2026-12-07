@@ -334,3 +334,53 @@ fn ledger_resets_with_the_generation_and_stops_tracking_after_overflow() {
     ledger.finish(4);
     assert!(matches!(ledger.record(4, vec![9]), replica::Recorded::Ids(ids) if ids == [9]));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn trash_keeps_the_envelope_of_a_collection_deleted_in_the_same_sync() -> Result<()> {
+    // The collection stage deletes album 1 before the trash stage runs; the trash entry
+    // still needs that album's envelope to resolve its file key.
+    let master_key = Key::generate();
+    let (album_remote, album_key) = album(1, &master_key)?;
+    let store = Arc::new(Mutex::new(seeded_replica(&[(album_remote, Key::generate())], 33)?));
+    let deletion = json!({
+        "id": 1,
+        "owner": {"id": 7},
+        "encryptedKey": "",
+        "keyDecryptionNonce": "",
+        "name": "Album",
+        "type": "album",
+        "updationTime": 2,
+        "isDeleted": true
+    });
+    let trash_entry = json!({
+        "file": readable_file(33, 1, &album_key)?,
+        "isDeleted": false,
+        "isRestored": false,
+        "deleteBy": 99,
+        "createdAt": 1,
+        "updatedAt": 1
+    });
+    let server = PageServer::start(vec![
+        json!({"collections": [deletion]}).to_string(),
+        empty_collections(),
+        json!({"diff": [trash_entry], "hasMore": false}).to_string(),
+    ])?;
+    let events = test_events();
+    timeout(
+        Duration::from_secs(10),
+        replica::sync(
+            client(server.origin.clone(), master_key)?,
+            store.clone(),
+            &events,
+            Arc::new(AtomicU64::new(1)),
+            Arc::new(Mutex::new(replica::RemovalLedger::default())),
+        ),
+    )
+    .await??;
+    server.finish();
+    assert!(
+        lock(&store).file_envelope(33)?.is_some(),
+        "the deleted album's envelope was not retained for the trash entry"
+    );
+    Ok(())
+}

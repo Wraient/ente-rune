@@ -4,6 +4,9 @@ use crate::view::ViewerView;
 use crate::*;
 use rune::Pixels;
 
+/// Decoded photo for the Fit texture scene (1200×750 JPEG, generated, no third-party content).
+pub const FIT_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fit.jpg");
+
 pub const SCENES: &[&str] = &[
     "viewer-loading",
     "viewer-progress",
@@ -18,6 +21,8 @@ pub const SCENES: &[&str] = &[
     "viewer-failed-permanent",
     "viewer-unsupported",
     "viewer-narrow",
+    "viewer-shortcuts",
+    "viewer-more-menu",
 ];
 
 pub fn scene(name: &str) -> ViewerView {
@@ -196,6 +201,12 @@ pub fn scene(name: &str) -> ViewerView {
         }
         "viewer-controls-hidden" => {
             v.dispatch(0.0, ViewerEvent::ToggleControls);
+        }
+        "viewer-shortcuts" => {
+            v.dispatch(0.0, ViewerEvent::OpenShortcuts);
+        }
+        "viewer-more-menu" => {
+            v.dispatch(0.0, ViewerEvent::OpenMoreMenu);
         }
         "viewer-fullscreen" | "viewer-auto-hidden" | "viewer-locked-hidden" => {
             // Fixture-declared fullscreen: no window stands behind the scene,

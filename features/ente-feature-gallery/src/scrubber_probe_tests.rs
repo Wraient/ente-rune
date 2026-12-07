@@ -19,6 +19,9 @@ mod show_tests;
 #[path = "scrubber_focus_tests.rs"]
 mod focus_tests;
 
+#[path = "scrubber_a11y_tests.rs"]
+mod a11y_tests;
+
 use crate::scrubber::{
     ACTIVE, FocusEvent, GRIP, INSET, Overlays, PILL_HALF, PointerState, REST, ScrollLive, THUMB, ThumbEvent,
     thumb_centre,
@@ -539,11 +542,13 @@ fn year_preview_clears_when_the_pointer_returns_to_the_rail() {
             id: 2,
             creation_time: 2,
             day: date(2026, 1, 15),
+            kind: crate::FileKind::Image,
         },
         crate::Item {
             id: 1,
             creation_time: 1,
             day: date(2025, 12, 20),
+            kind: crate::FileKind::Image,
         },
     ];
     let grid = Grid::for_width(1063.0);

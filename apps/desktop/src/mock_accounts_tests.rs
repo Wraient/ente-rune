@@ -8,7 +8,7 @@
 use ente_accounts::auth::{KeyDerivationStrength, generate_keys_with_strength};
 use ente_core::b64;
 use std::io::{BufRead, Read, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// A keyring that always fails like a headless machine, so the engine takes its durable
 /// plaintext test fallback. The real OS keyring is never touched.
@@ -79,6 +79,53 @@ pub(crate) fn once_mock_keyring() {
 const MAX_REQUESTS: usize = 256;
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
+/// Fixture second-factor mode for the loopback accounts mock. `Totp` answers a fixed
+/// code, `Expired` ends the 2FA session, and `PasskeyOnly` advertises a passkey
+/// challenge with no TOTP factor.
+pub enum SecondFactorMode {
+    Totp {
+        code: &'static str,
+        gate: Option<Arc<TotpGate>>,
+    },
+    /// The first `/two-factor/verify` answers 429, later ones proceed normally.
+    TotpRateLimitedOnce {
+        code: &'static str,
+        used: Arc<Mutex<bool>>,
+    },
+    Expired,
+    PasskeyOnly,
+}
+
+/// Test-controlled response gate. The mock waits (bounded) until the test has
+/// observed the pending UI state, so the tests need no wall-clock sleeps.
+#[derive(Default)]
+pub struct TotpGate {
+    open: Mutex<bool>,
+    ready: Condvar,
+}
+
+impl TotpGate {
+    pub fn open(&self) {
+        *self.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.ready.notify_all();
+    }
+
+    fn wait(&self) {
+        let open = self.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (open, timeout) = match self
+            .ready
+            .wait_timeout_while(open, std::time::Duration::from_secs(5), |open| !*open)
+        {
+            Ok(value) => value,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        assert!(
+            !timeout.timed_out() || *open,
+            "TOTP mock gate was not opened within 5 s"
+        );
+    }
+}
+
 pub struct MockAccounts {
     pub address: std::net::SocketAddr,
     pub requests: Arc<Mutex<Vec<String>>>,
@@ -97,15 +144,19 @@ pub enum MockSync {
 
 impl MockAccounts {
     pub fn start(password: &str) -> std::io::Result<Self> {
-        Self::start_with(password, MockSync::Fail)
+        Self::start_with(password, MockSync::Fail, None)
     }
 
     /// Serve the accounts API plus an empty successful sync (for `--mock-items` runs).
     pub fn start_with_empty_library(password: &str) -> std::io::Result<Self> {
-        Self::start_with(password, MockSync::EmptyLibrary)
+        Self::start_with(password, MockSync::EmptyLibrary, None)
     }
 
-    pub fn start_with(password: &str, sync: MockSync) -> std::io::Result<Self> {
+    pub fn start_second_factor(password: &str, mode: SecondFactorMode) -> std::io::Result<Self> {
+        Self::start_with(password, MockSync::Fail, Some(mode))
+    }
+
+    fn start_with(password: &str, sync: MockSync, mode: Option<SecondFactorMode>) -> std::io::Result<Self> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -113,9 +164,36 @@ impl MockAccounts {
         let keys =
             generate_keys_with_strength(password, KeyDerivationStrength::Interactive).map_err(std::io::Error::other)?;
         let key_attributes = serde_json::to_value(&keys.key_attributes).map_err(std::io::Error::other)?;
-        let body = serde_json::json!({
+        let verify_body = match &mode {
+            None => serde_json::json!({
+                "id": 77,
+                "keyAttributes": key_attributes,
+                "token": b64::encode_url_safe(&[9u8; 32]),
+            }),
+            Some(SecondFactorMode::PasskeyOnly) => serde_json::json!({
+                "id": 77,
+                "keyAttributes": key_attributes,
+                // The vendored flow requires an accounts URL when a passkey session is
+                // present (`models.rs:52-60`).
+                "passkeySessionID": "fixture-passkey-session",
+                "accountsUrl": format!("http://{address}"),
+            }),
+            Some(
+                SecondFactorMode::Totp { .. }
+                | SecondFactorMode::TotpRateLimitedOnce { .. }
+                | SecondFactorMode::Expired,
+            ) => serde_json::json!({
+                "id": 77,
+                "keyAttributes": key_attributes,
+                "twoFactorSessionID": "fixture-2fa-session",
+            }),
+        }
+        .to_string();
+        let totp_body = serde_json::json!({
             "id": 77,
             "keyAttributes": key_attributes,
+            // `finish_unlock` requires a token beside the key attributes
+            // (`vendor/ente/accounts/src/login.rs:271-282`).
             "token": b64::encode_url_safe(&[9u8; 32]),
         })
         .to_string();
@@ -163,7 +241,7 @@ impl MockAccounts {
                 let _ = reader.read_exact(&mut payload);
                 let payload = String::from_utf8_lossy(&payload);
                 record_request(&seen, &request);
-                let (status, response) = route(&request, &payload, &body, sync);
+                let (status, response) = route(&request, &payload, &verify_body, &totp_body, sync, mode.as_ref());
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
@@ -237,7 +315,14 @@ fn record_overflow(seen: &Mutex<Vec<String>>, what: &str) {
     }
 }
 
-fn route(request: &str, payload: &str, verify_body: &str, sync: MockSync) -> (&'static str, String) {
+fn route(
+    request: &str,
+    payload: &str,
+    verify_body: &str,
+    totp_body: &str,
+    sync: MockSync,
+    mode: Option<&SecondFactorMode>,
+) -> (&'static str, String) {
     if sync == MockSync::EmptyLibrary {
         let mut parts = request.split_whitespace();
         let path = parts.nth(1).unwrap_or_default().split('?').next().unwrap_or_default();
@@ -264,6 +349,32 @@ fn route(request: &str, payload: &str, verify_body: &str, sync: MockSync) -> (&'
         ("POST", "/users/verify-email") if !email_ok => ("404 Not Found", "{\"code\":\"USER_NOT_REGISTERED\"}".into()),
         ("POST", "/users/verify-email") if !code_ok => ("401 Unauthorized", "{\"code\":\"INCORRECT_OTT\"}".into()),
         ("POST", "/users/verify-email") => ("200 OK", verify_body.into()),
+        ("POST", "/users/two-factor/verify") => match mode {
+            Some(SecondFactorMode::Totp { code, gate }) => {
+                if let Some(gate) = gate {
+                    gate.wait();
+                }
+                if value.get("code").and_then(|v| v.as_str()) == Some(*code) {
+                    ("200 OK", totp_body.into())
+                } else {
+                    ("401 Unauthorized", "{\"code\":\"INCORRECT_TOTP\"}".into())
+                }
+            }
+            Some(SecondFactorMode::TotpRateLimitedOnce { code, used }) => {
+                let mut used = used.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !*used {
+                    *used = true;
+                    ("429 Too Many Requests", "{\"code\":\"TOTP_RATE_LIMITED\"}".into())
+                } else if value.get("code").and_then(|v| v.as_str()) == Some(*code) {
+                    ("200 OK", totp_body.into())
+                } else {
+                    ("401 Unauthorized", "{\"code\":\"INCORRECT_TOTP\"}".into())
+                }
+            }
+            Some(SecondFactorMode::Expired) => ("410 Gone", "{\"code\":\"SESSION_EXPIRED\"}".into()),
+            // A passkey-only challenge never exposes TOTP, so this route is unreachable.
+            Some(SecondFactorMode::PasskeyOnly) | None => ("404 Not Found", "{\"code\":\"NOT_FOUND\"}".into()),
+        },
         // The vendored flow logs a failed SRP enrolment and continues; 400 is non-retryable.
         ("POST", "/users/srp/setup") => ("400 Bad Request", "{\"code\":\"SRP_UNSUPPORTED\"}".into()),
         ("POST", "/users/logout") => ("200 OK", "{}".into()),
