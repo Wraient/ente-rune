@@ -239,7 +239,6 @@ pub(crate) fn validate_expect(expect: &serde_json::Value) -> Result<(), String> 
 /// Read-only summaries of the presented app: the redacted element tree, the focused
 /// key, a content hash for idle detection, and the redacted machine summary. These
 /// borrow the runtime; the session in `driver.rs` owns it.
-
 /// One redacted row per element (secure fields carry no text, as in `--tree`).
 pub(crate) fn tree(rt: &rune::Runtime<State>) -> Vec<serde_json::Value> {
     rt.elements()
@@ -305,7 +304,7 @@ pub(crate) fn state_summary(rt: &rune::Runtime<State>) -> serde_json::Value {
     }
     serde_json::json!({
         "auth": auth, "root": root_name(&rt.state.root()), "gallery": gallery_json,
-        "viewer": viewer_name(&rt.state.viewer.state()),
+        "viewer": viewer_name(rt.state.viewer.state()),
     })
 }
 
