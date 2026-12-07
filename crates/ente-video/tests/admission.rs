@@ -21,10 +21,10 @@ impl Read for StalledSource {
         if !self.2 {
             self.2 = true;
             let (m, cv) = &*self.1;
-            let mut g = m.lock().unwrap();
+            let mut g = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             g.0 += 1;
             cv.notify_all();
-            drop(cv.wait_timeout_while(g, Duration::from_secs(60), |g| !g.1).unwrap());
+            drop(cv.wait_timeout_while(g, Duration::from_secs(60), |g| !g.1));
         }
         self.0.read(buf)
     }
@@ -46,7 +46,10 @@ fn released_stalls_free_their_slots_and_busy_clears() {
         let opens: Vec<_> = (0..MAX_LIVE_WORKERS)
             .map(|_| {
                 let src = StalledSource(Cursor::new(vec![0xA5u8; 4096]), Arc::clone(&gate), false);
-                std::thread::spawn(move || VideoEngine::open(Box::new(src)).map(drop))
+                std::thread::Builder::new()
+                    .name("stalled-open".into())
+                    .spawn(move || VideoEngine::open(Box::new(src)).map(drop))
+                    .unwrap()
             })
             .collect();
         {

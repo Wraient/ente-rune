@@ -101,9 +101,12 @@ fn worker_exit_finishes_both_queues_so_waiting_readers_wake() {
     });
     let (video, audio) = (QueueReader(Arc::clone(&shared.vq)), QueueReader(Arc::clone(&shared.aq)));
     let (tx, rx) = mpsc::channel();
-    let readers = std::thread::spawn(move || {
-        let _ = tx.send((video.pop().is_none(), audio.pop().is_none()));
-    });
+    let readers = std::thread::Builder::new()
+        .name("exit-readers".into())
+        .spawn(move || {
+            let _ = tx.send((video.pop().is_none(), audio.pop().is_none()));
+        })
+        .unwrap();
     let live = AtomicUsize::new(0);
     // A worker that unwinds past the machine (state still `Decoding`) drops its slot all the same.
     drop(acquire_slot(&live, 1, Some(Arc::clone(&shared))).expect("slot"));
