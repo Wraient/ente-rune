@@ -58,7 +58,10 @@ pub(crate) struct Runner {
     clock: Arc<dyn crate::Clock>,
     // Execution handle registry. Phase lives in the fence; identity history in admission.
     auth_job: Option<AuthJob>,
+    /// The pool worker auth and feature jobs share; the other stays free (logout's sign-out record).
     auth_blocking: Arc<tokio::sync::Semaphore>,
+    /// Two `Command::Blocking` jobs, running or waiting for `auth_blocking`, so captures stay bounded.
+    feature_blocking: Arc<tokio::sync::Semaphore>,
     barrier: Arc<dyn CommitBarrier>,
     admission: AdmissionState,
     scheduler: Scheduler<Arc<Client>>,
@@ -155,22 +158,6 @@ pub(crate) fn finish_pending_credential_cleanup(config: &Config) -> Result<()> {
 }
 
 impl Runner {
-    fn new(
-        config: Config,
-        vault: Arc<Vault>,
-        events: Events,
-        generation: Arc<AtomicU64>,
-        worker_generation: u64,
-    ) -> Result<Self> {
-        Self::new_with_viewer(
-            config,
-            vault,
-            events,
-            generation,
-            worker_generation,
-            crate::viewer::ViewerRunner::new,
-        )
-    }
     /// This account's directory in the cache root (see `owner_cache`).
     fn cache_of(&self, user_id: i64) -> Result<PathBuf> {
         owner_cache(&self.config.cache_dir, &replica_owner(&self.config.endpoint, user_id))
@@ -295,6 +282,9 @@ impl Runner {
                 .await;
             }
             Command::RequestFullFile { id } => self.apply(EngineEvent::FullFile { id }).await,
+            // Fire and forget: the job answers through its own channel; the pool bounds threads.
+            // A saturated lane refuses (drops) the job, so queued captures stay bounded.
+            Command::Blocking(job) => self.feature_job(job),
             Command::Logout => self.apply(EngineEvent::SignOut).await,
         }
         Ok(())

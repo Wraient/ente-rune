@@ -76,6 +76,7 @@ unicode-normalization = "0.1.25"
 url = "2.5.9"
 urlencoding = "2.1.3"
 uuid = "1.26.1"
+wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 zeroize = { version = "1.9.0", features = ["derive"] }
 
 # Exactly Rune's own patch list at the pinned rev (scripts/check_rune_pins.py checks it). Keep every

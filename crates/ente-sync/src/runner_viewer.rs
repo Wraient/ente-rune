@@ -5,6 +5,22 @@ use super::*;
 use crate::viewer::ViewerCommand;
 
 impl Runner {
+    pub(super) fn new(
+        config: Config,
+        vault: Arc<Vault>,
+        events: Events,
+        generation: Arc<AtomicU64>,
+        worker_generation: u64,
+    ) -> Result<Self> {
+        Self::new_with_viewer(
+            config,
+            vault,
+            events,
+            generation,
+            worker_generation,
+            crate::viewer::ViewerRunner::new,
+        )
+    }
     pub(super) fn new_with_viewer(
         config: Config,
         vault: Arc<Vault>,
@@ -36,6 +52,7 @@ impl Runner {
             barrier: Arc::new(NoBarrier),
             admission: AdmissionState::Initial,
             auth_blocking: Arc::new(tokio::sync::Semaphore::new(1)),
+            feature_blocking: Arc::new(tokio::sync::Semaphore::new(2)),
             scheduler: Scheduler::new(None),
             media: JoinSet::new(),
             tasks: HashMap::new(),
@@ -50,6 +67,22 @@ impl Runner {
             #[cfg(test)]
             owner_probe: None,
         })
+    }
+
+    /// Runs the job on the worker it shares with auth, so one pool worker always stays free.
+    pub(super) fn feature_job(&self, job: crate::BlockingJob) {
+        let Ok(place) = self.feature_blocking.clone().try_acquire_owned() else {
+            // A panicking capture destructor must not unwind into the engine loop.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(job)));
+            return;
+        };
+        let worker = self.auth_blocking.clone();
+        // Never closed. The place drops first, so the job that gets this worker next finds it free.
+        drop(tokio::spawn(async move {
+            if let Ok(worker) = worker.acquire_owned().await {
+                drop(task::spawn_blocking(move || (job.run(), drop((place, worker)))));
+            }
+        }));
     }
 
     pub(super) fn viewer_command(&mut self, command: ViewerCommand) {

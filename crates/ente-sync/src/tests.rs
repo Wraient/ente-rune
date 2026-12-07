@@ -1,3 +1,5 @@
+#[path = "tests_blocking.rs"]
+mod blocking_tests;
 #[path = "tests_engine.rs"]
 mod engine_tests;
 #[path = "tests_events.rs"]

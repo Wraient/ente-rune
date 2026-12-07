@@ -1435,7 +1435,9 @@ version = "0.1.0"
 dependencies = [
  "ente-media",
  "ente-ui",
+ "log",
  "rune",
+ "wgpu",
 ]
 
 [[package]]
