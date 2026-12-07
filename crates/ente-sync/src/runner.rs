@@ -68,7 +68,7 @@ pub(crate) struct Runner {
     sync_attempts: HashMap<task::Id, u64>,
     /// Replica read queries on the blocking pool; retired attempts are dropped at completion.
     queries: JoinSet<crate::query::QueryDone>,
-    query_tasks: HashMap<task::Id, (crate::query::QueryTicket, crate::query::Query)>,
+    query_tasks: HashMap<task::Id, (crate::query::QueryOwner, crate::query::QueryTicket, crate::query::Query)>,
     /// Bumped on sign-out/teardown so blocking reads stop at their next checkpoint.
     query_epoch: Arc<AtomicU64>,
     /// Held by a blocking read, acquired before spawn_blocking; bounds raw query work even

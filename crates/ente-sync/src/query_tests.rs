@@ -335,6 +335,7 @@ fn review_probe_query_answer_survives_a_full_queue() {
         drained: std::sync::Arc::new(tokio::sync::Notify::new()),
     };
     events.push(crate::Event::QueryAnswer {
+        owner: QueryOwner::test(1),
         ticket: QueryTicket {
             generation: 1,
             attempt: 1,
@@ -429,6 +430,7 @@ fn mixed_backlog_of_thumbnails_and_query_answers_never_evicts_answers() {
     }
     for attempt in 1..=10u64 {
         events.push(crate::Event::QueryAnswer {
+            owner: QueryOwner::test(1),
             ticket: QueryTicket { generation: 1, attempt },
             query: Query::Archive { limit: 1, offset: 0 },
             result: Err(QueryFailure::Busy),

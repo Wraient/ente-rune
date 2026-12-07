@@ -29,7 +29,7 @@ pub use mutate::MutateRequest;
 pub use query::{
     AlbumList, AlbumSection, AlbumSort, AlbumSummary, CollectionKind, FileDetails, FileKind, GeoPoint, MAX_ALBUM_BYTES,
     MAX_PAGE_BYTES, MAX_QUERY_PAGE, PseudoCollectionKind, PseudoCollectionSummary, Query, QueryAnswer, QueryFailure,
-    QueryRequest, QueryTicket, Share, ShareRole, TrashItem, TrashList,
+    QueryOwner, QueryRequest, QueryTicket, Share, ShareRole, TrashItem, TrashList,
 };
 pub use send_refused::{SendRefusal, SendRefused};
 pub use viewer_execution::{FetchProgress, FetchedFile, ViewerAnswer, ViewerFailure, ViewerReply, ViewerTicket};
@@ -157,10 +157,12 @@ pub enum Event {
     SyncProgress(Counts),
     SyncDone(Counts),
     Timeline(Vec<File>),
-    /// One tagged answer to [`Command::Query`]. The answer echoes the query (section, page,
-    /// collection) as well as the ticket, so equal tickets from two callers cannot be
-    /// mistaken. Every admitted request gets exactly one answer.
+    /// One tagged answer to [`Command::Query`]. The answer echoes the owner, ticket and query
+    /// (section, page, collection), so two callers that happen to send equal tickets and equal
+    /// queries can still identify their own answer. Every admitted request gets exactly one
+    /// answer.
     QueryAnswer {
+        owner: QueryOwner,
         ticket: QueryTicket,
         query: Query,
         result: std::result::Result<QueryAnswer, QueryFailure>,
@@ -315,12 +317,13 @@ fn wake(waker: &Arc<dyn Fn() + Send + Sync>) {
 /// Cloneable command/event side of a running engine. The shell keeps the [`Engine`] that
 /// owns the worker and hands features this handle, so auth and media commands still reach
 /// one runtime and one event queue. Dropping a handle never stops the engine.
-#[derive(Clone)]
 struct EngineCore {
     commands: mpsc::Sender<Command>,
     events: Events,
     generation: Arc<AtomicU64>,
     worker_generation: u64,
+    /// Hands out one [`QueryOwner`] per consumer; answers echo it.
+    query_owners: AtomicU64,
     /// Live/queued/reserved viewer plaintext files admitted through this handle.
     viewer_plaintext_bound: usize,
 }
@@ -333,6 +336,13 @@ pub struct EngineHandle {
 impl EngineHandle {
     pub fn worker_generation(&self) -> u64 {
         self.core.worker_generation
+    }
+
+    /// Allocates a fresh consumer identity for query requests. Each consumer keeps one and
+    /// uses it for every request; the answer echoes it, so equal tickets and equal queries
+    /// from different consumers stay distinguishable. Tickets are unique within an owner.
+    pub fn query_owner(&self) -> QueryOwner {
+        QueryOwner::from_engine(self.core.query_owners.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Nonblocking bounded channel. A refusal returns the command and a typed
@@ -519,6 +529,7 @@ impl Engine {
                     events,
                     generation,
                     worker_generation,
+                    query_owners: AtomicU64::new(1),
                     viewer_plaintext_bound: send_refused::MAX_VIEWER_PLAINTEXT_FILES,
                 }),
             },
@@ -528,6 +539,11 @@ impl Engine {
     }
     pub fn worker_generation(&self) -> u64 {
         self.handle.worker_generation()
+    }
+
+    /// Allocates a fresh consumer identity for query requests; see [`EngineHandle::query_owner`].
+    pub fn query_owner(&self) -> QueryOwner {
+        self.handle.query_owner()
     }
 
     /// Cloneable command/event handle, so the shell can keep the owner and features can
@@ -573,6 +589,7 @@ impl Engine {
                     events,
                     generation,
                     worker_generation,
+                    query_owners: AtomicU64::new(1),
                     viewer_plaintext_bound,
                 }),
             },

@@ -33,8 +33,27 @@ pub struct QueryTicket {
     pub attempt: u64,
 }
 
+/// A consumer identity allocated by the engine, unique within one engine handle. Each event
+/// consumer obtains one with `EngineHandle::query_owner()` and uses it for all its requests;
+/// the answer echoes it, so two consumers with equal tickets and equal queries still receive
+/// recognizable answers. Tickets are unique within an owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct QueryOwner(u64);
+
+impl QueryOwner {
+    pub(crate) const fn from_engine(value: u64) -> Self {
+        Self(value)
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn test(value: u64) -> Self {
+        Self(value)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueryRequest {
+    pub owner: QueryOwner,
     pub ticket: QueryTicket,
     pub query: Query,
 }
@@ -266,6 +285,7 @@ pub enum QueryFailure {
 
 #[derive(Debug)]
 pub(crate) struct QueryDone {
+    pub owner: QueryOwner,
     pub ticket: QueryTicket,
     pub result: Result<QueryAnswer, QueryFailure>,
 }

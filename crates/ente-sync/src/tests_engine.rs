@@ -373,6 +373,7 @@ fn undrained_query_answers_refuse_more_queries() {
     let engine = Engine::fixture(commands, events.clone(), Arc::new(AtomicU64::new(0)), 1);
     for attempt in 1..=16 {
         events.push(Event::QueryAnswer {
+            owner: QueryOwner::test(1),
             ticket: QueryTicket { generation: 1, attempt },
             query: Query::Archive { limit: 1, offset: 0 },
             result: Err(QueryFailure::Busy),
@@ -380,6 +381,7 @@ fn undrained_query_answers_refuse_more_queries() {
     }
     let refused = engine
         .send(Command::Query(QueryRequest {
+            owner: QueryOwner::test(1),
             ticket: QueryTicket {
                 generation: 1,
                 attempt: 17,

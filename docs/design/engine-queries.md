@@ -19,11 +19,14 @@ same file again:
 each module owns its behaviour. Adding a query kind edits `query.rs` only. Adding a write or an
 account command edits its own module.
 
-Every query request carries a `QueryTicket { generation: u64, attempt: u64 }`. The answer is
-`Event::QueryAnswer { ticket, query, result: Result<QueryAnswer, QueryFailure> }`. `generation`
-must be the engine worker's generation; `attempt` is minted by the caller. The answer echoes the
-whole `Query` (section, page, collection), so two callers with equal tickets can never mistake
-each other's page.
+Every consumer first calls `EngineHandle::query_owner()`, which allocates a `QueryOwner` unique
+within the engine, and keeps it for all its requests. Each request carries
+`QueryRequest { owner, ticket: QueryTicket { generation, attempt }, query }`. The answer is
+`Event::QueryAnswer { owner, ticket, query, result: Result<QueryAnswer, QueryFailure> }`.
+`generation` must be the engine worker's generation; `attempt` is minted by the caller and is
+unique within its owner. The answer echoes the owner, ticket and whole `Query` (section, page,
+collection), so two callers that happen to send equal tickets and equal queries still identify
+their own answers.
 
 There is **no per-slot admission state and no supersede**: every request with the worker's
 generation and a non-zero attempt gets exactly one answer — `Ok`, `LoginRequired`, `Busy` or a
@@ -40,15 +43,18 @@ wrapper's answer is discarded). A stale generation or attempt zero changes nothi
 ```rust
 use ente_sync::{AlbumSection, Command, Event, Query, QueryAnswer, QueryRequest, QueryTicket};
 
+let owner = engine.query_owner();
 let ticket = QueryTicket { generation: engine.worker_generation(), attempt: 1 };
 let expected_query = Query::Albums { section: AlbumSection::Normal, limit: 100, offset: 0 };
 engine.send(Command::Query(QueryRequest {
+    owner,
     ticket,
     query: expected_query,
 }))?;
 
 // While draining:
-if let Event::QueryAnswer { ticket: answer, query, result } = event
+if let Event::QueryAnswer { owner: answer_owner, ticket: answer, query, result } = event
+    && answer_owner == owner
     && answer == ticket
     && query == expected_query
 {
@@ -241,8 +247,8 @@ before publication (the last check runs on the blocking pool, never on the async
 
 This layer is headless: it returns typed values and owns no control, label, focus or announcement.
 The consuming album, grid, trash and info-panel views own their accessible names and live
-regions. `QueryTicket` plus the echoed query is what lets a view ignore an answer that belongs to
-a screen it already replaced.
+regions. The echoed `QueryOwner`, `QueryTicket` and query are what let a view ignore an answer
+that belongs to another consumer or a screen it already replaced.
 
 ## Tests and mutation pins
 
@@ -254,8 +260,10 @@ a screen it already replaced.
 - `crates/ente-sync/src/query_tests.rs` / `query_file_tests.rs`: real encrypted envelopes for
   sections, share/pinned/sort summaries, paging, pseudo summaries, album ordering, archive/hidden,
   trash ordering/skip/paging, lenient details, skipped rejection and byte/text caps.
-- `runner_tests.rs`: two pages of one album both answer (Opus probe), stale generation/attempt
-  zero change nothing, sign-out retires work.
+- `runner_query_tests.rs`: two pages of one album both answer (Opus probe), equal tickets with
+  equal queries stay distinguishable by owner, publishing a finished details answer never waits
+  on the store lock, stale generation/attempt zero change nothing, sign-out retires work, and
+  query admission stays within its permits.
 - `query_tests.rs` also carries the Opus full-queue probe: a `QueryAnswer` is never evicted.
 
 Mutation pins (revert the line, the named test must fail):
