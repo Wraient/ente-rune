@@ -37,6 +37,11 @@ At 1080p NV12 (~3.0 MiB/frame), the video queue holds all 6 frames (~18 MiB); at
 - **Audio PCM:** `swresample` resamples decoded audio to 48 kHz stereo interleaved signed 16-bit (`i16`) and flushes internal delay samples at EOF.
 - **EOF draining:** at demuxer EOF, the worker transitions to `Draining`, calls `send_eof()` on both decoders, drains every buffered frame (including multi-threaded H.264/HEVC lookahead frames), and flushes `swresample` before entering `Ended`.
 
+## Errors and tests
+
+- **Truncated sources fail, never end:** `ffmpeg-next`'s `StreamIo` maps `ErrorKind::UnexpectedEof` to `AVERROR_EOF`, which would turn a truncated or undecryptable stream into a clean `Ended`. `ffmpeg.rs` wraps the source (`NonEofSource`) so that error surfaces as `Failed(VideoError::Io)`, like Electron's failed-load error indicator.
+- **Watchdogs:** every integration test in `tests/playback.rs` runs under a 120 s whole-test watchdog (plus 20 s per drain), so a hang fails fast instead of holding the 90-minute CI job.
+
 ## Explicit state machine (`crates/ente-video/src/machine.rs`)
 
 ```text
