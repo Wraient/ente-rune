@@ -21,20 +21,17 @@ type SwrSlot = Option<resampling::Context>;
 /// end playback as a clean `Ended`. Re-kind it so it surfaces as `VideoError::Io`, matching
 /// Electron's failed-load error state (`web/packages/gallery/components/viewer/photoswipe-core.ts:1336-1349`).
 struct NonEofSource(Box<dyn MediaSource>);
-fn non_eof(e: io::Error) -> io::Error {
-    match e.kind() {
-        ErrorKind::UnexpectedEof => io::Error::other(e),
-        _ => e,
-    }
-}
 impl Read for NonEofSource {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        self.0.read(b).map_err(non_eof)
+        self.0.read(b).map_err(|e| match e.kind() {
+            ErrorKind::UnexpectedEof => io::Error::other(e),
+            _ => e,
+        })
     }
 }
 impl Seek for NonEofSource {
     fn seek(&mut self, p: SeekFrom) -> io::Result<u64> {
-        self.0.seek(p).map_err(non_eof)
+        self.0.seek(p)
     }
 }
 
@@ -89,9 +86,8 @@ impl Backend {
             (None, None)
         };
         let vd = ts_to_dur(Some(vs.duration()), v_tb).filter(|d| !d.is_zero());
-        let duration = (input.duration() > 0)
-            .then(|| Duration::from_micros(input.duration() as u64))
-            .or(vd);
+        let us = input.duration();
+        let duration = (us > 0).then(|| Duration::from_micros(us as u64)).or(vd);
         let me = Self {
             input,
             v: (v_idx, v_tb, v_dec, Duration::ZERO),
@@ -165,10 +161,8 @@ impl Backend {
 
 fn check_dims(w: u32, h: u32) -> Result<(usize, usize, usize), VideoError> {
     let (wu, hu, uv_w) = (w as usize, h as usize, (w as usize).div_ceil(2).saturating_mul(2));
-    let yuv = wu
-        .checked_mul(hu)
-        .and_then(|y| y.checked_add(uv_w.checked_mul(hu.div_ceil(2))?));
-    match yuv {
+    let uv = uv_w.checked_mul(hu.div_ceil(2));
+    match wu.checked_mul(hu).and_then(|y| y.checked_add(uv?)) {
         Some(n) if w > 0 && h > 0 && n <= MAX_VIDEO_BYTES => Ok((wu, hu, uv_w)),
         _ => Err(VideoError::corrupt("invalid or oversized frame dimensions")),
     }

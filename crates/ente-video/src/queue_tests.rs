@@ -58,7 +58,7 @@ fn entry_and_byte_caps_apply_backpressure_and_reject_oversized() {
         .unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    while q.waiters() == 0 {
+    while lock_unpoison(&q.inner).waiters == 0 {
         assert!(Instant::now() < deadline, "producer never entered capacity wait");
         std::thread::yield_now();
     }

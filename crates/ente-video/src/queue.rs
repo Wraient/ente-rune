@@ -107,10 +107,6 @@ impl<T: QueuedItem> BoundedQueue<T> {
         self.not_full.notify_all();
         self.not_empty.notify_all();
     }
-    #[cfg(test)]
-    pub(crate) fn waiters(&self) -> usize {
-        lock_unpoison(&self.inner).waiters
-    }
 }
 
 /// Consumer handle for decoded frames or audio chunks.

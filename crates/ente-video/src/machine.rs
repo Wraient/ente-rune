@@ -122,18 +122,12 @@ pub fn step(state: &mut DecoderState, event: DecoderEvent) -> Vec<DecoderEffect>
         },
         St::Ended | St::Failed(_) => match event {
             Ev::Stop => stop(state),
-            Ev::OpenSucceeded | Ev::OpenFailed(_) | Ev::Play | Ev::Pause | Ev::PacketStep(_) | Ev::DrainFinished(_) => {
-                vec![]
-            }
+            Ev::OpenSucceeded | Ev::OpenFailed(_) | Ev::Play => vec![],
+            Ev::Pause | Ev::PacketStep(_) | Ev::DrainFinished(_) => vec![],
         },
         St::Stopped => match event {
-            Ev::OpenSucceeded
-            | Ev::OpenFailed(_)
-            | Ev::Play
-            | Ev::Pause
-            | Ev::PacketStep(_)
-            | Ev::DrainFinished(_)
-            | Ev::Stop => vec![],
+            Ev::OpenSucceeded | Ev::OpenFailed(_) | Ev::Play | Ev::Pause => vec![],
+            Ev::PacketStep(_) | Ev::DrainFinished(_) | Ev::Stop => vec![],
         },
     }
 }
