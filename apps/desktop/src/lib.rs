@@ -30,6 +30,9 @@ mod report;
 mod scrubber_scene_tests;
 #[cfg(test)]
 mod shell_tests;
+mod sidebar;
+#[cfg(test)]
+mod sidebar_tests;
 #[cfg(test)]
 mod sign_out_screen_tests;
 mod startup;
@@ -65,7 +68,7 @@ use ente_sync::EngineHandle;
 use ente_ui::tokens::{Palette, auth::AuthPalette, radius, space, type_};
 #[cfg(test)]
 use options::Options;
-use rune::{App, AppSpec, Cx, El, KeyEvent, PowerEvent, Tx, Waker, col, row, text};
+use rune::{App, AppSpec, Cx, El, KeyEvent, PowerEvent, Tx, Waker, col, text};
 
 use report::Report;
 use wiring::{app_poll, ready};
@@ -157,6 +160,8 @@ pub struct State {
     pub fit: FitLink<FitTexture>,
     /// Set by the host's wakes (decode answers, ownership notices, fences); `app_poll` pumps it.
     fit_wake: Arc<AtomicBool>,
+    /// The navigation sidebar's wide-panel and narrow-drawer visibilities (`sidebar.rs`).
+    pub sidebar: sidebar::Sidebar,
     report: Report,
     midnight: MidnightState,
     now: Now,
@@ -198,6 +203,7 @@ impl State {
             viewer_mount: ViewerMount::Hidden,
             fit: FitLink::default(),
             fit_wake: Arc::default(),
+            sidebar: sidebar::Sidebar::default(),
             report,
             midnight,
             now,
@@ -352,6 +358,18 @@ pub fn spec() -> AppSpec<State> {
             s.midnight = MidnightState::Fixed;
         }),
         ("settings", |s| s.section = Section::Settings),
+        // The wide panel settles open here (scenes land their first frame at rest). The
+        // drawer scene pairs with `--size 800x700`; both are also driven mid-flight by
+        // scripts/scenes/sidebar-open.json and --at, see docs/parity/ledger.md.
+        ("sidebar-open", |s| {
+            s.sidebar.state = sidebar::SidebarState::Wide { panel_open: true };
+        }),
+        ("sidebar-drawer-open", |s| {
+            s.sidebar.state = sidebar::SidebarState::Narrow {
+                drawer_open: true,
+                panel_open: false,
+            };
+        }),
         ("auth-booting", |s| {
             s.auth = LoginView::default();
         }),
@@ -461,23 +479,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             px >= ente_ui::tokens::auth::space::TWO_COLUMN_MIN,
         );
     }
-    let width = cx.layout_with("root", |r| Width::of(r[2])).unwrap_or(Width::Wide);
-    col()
-        .key("root")
-        .w_full()
-        .h_full()
-        .fill(p.shell)
-        .child(chrome::top_bar(&p, width))
-        .child(
-            row()
-                .grow(1.0)
-                .min_h(0.0)
-                .w_full()
-                .pr(space::CARD_MARGIN)
-                .pb(space::CARD_MARGIN)
-                .child(chrome::rail(s, &p))
-                .child(card(s, &p, width)),
-        )
+    let window = cx.layout_with("root", |r| (r[2], r[3])).unwrap_or(space::WINDOW);
+    let width = Width::of(window.0);
+    let reduced = cx.system_reduced_motion();
+    chrome::body(s, &p, width, window, reduced, card(s, &p, width))
 }
 
 fn card(s: &State, p: &Palette, width: Width) -> El {
