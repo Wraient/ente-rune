@@ -60,6 +60,7 @@ line in the same PR that fixes it: the list only grows from real escapes.
     own helper; use literals or an independent model. *(#4 followup tests)*
 20. **Deterministic.** No wall-clock sleeps, no "wait until settled" on real threads, no `HashMap`
     iteration order feeding a seeded RNG. Fake clock, synchronous executor, bounded step-until-quiescent.
+    Time-budgeted best-effort paths assert bounds and eventual progress, never exact one-shot counts.
     `scripts/pre-pr.sh` stress-runs changed crates' tests to catch flakes. *(#5 scrubber test)*
 21. **Reaches the edge paths.** Property/scenario inputs large enough to hit caps
     (`MAX_PENDING`, budgets, queue limits) and the `break`/`continue` branches. Property generators
@@ -356,4 +357,9 @@ line in the same PR that fixes it: the list only grows from real escapes.
 
 97. **Teardown is a scoped capability, not an integer release.** Bind abandonment acknowledgements to their runner; only consumed Abandoned slots accept them. Test colliding IDs across controllers and reject premature worker/texture teardown. Isolate CPU and GPU destructor panics separately, preserve previews for uploads completed in the same batch, and settle estimator panics. Visible source-limited Fits must reopen resize gates; empty-preview shrink must retain the new intent. Pin short region output in both dimensions and share settlement policy. Incompatible coverage must preserve the old usable preview and fence only the rejected incoming texture. *(#105 hosted round 1 and independent re-check)*
 
-98. **Upload retries bind to source content.** A replaced or missing source must restart Read/hash and invalidate old ciphertext, never resume a stale PUT. Pin chunk finality, separate headers and the exact dedupe hash parameters with independent fixtures. Reject early Created in every stage, including Put and Cancelling. A failed committing worker does not certify non-commit: cancel must reconcile before discard, and a failed query must remain recoverable. Abort/query acknowledgements must be distinct from ordinary worker failures. Retain the original commit evidence across every retry and cancel until absence is confirmed; assert the entire cleanup/result batch. *(#114 cross-model and hosted rounds 1–2)*
+98. **Input bounds precede output bounds.** Does a list read copy whole records out of SQLite
+    before an answer byte cap applies? Bound input bytes per read and per record, keep progress
+    for an oversized row, bind pagination without wrapping, and count unjoined completions in
+    admission limits. A summary read across two locks must apply the *listed* section's privacy
+    rule, and page selection and delivery must use one order. *(#108 hosted round 2)*
+99. **Upload retries bind to source content.** A replaced or missing source must restart Read/hash and invalidate old ciphertext, never resume a stale PUT. Pin chunk finality, separate headers and the exact dedupe hash parameters with independent fixtures. Reject early Created in every stage, including Put and Cancelling. A failed committing worker does not certify non-commit: cancel must reconcile before discard, and a failed query must remain recoverable. Abort/query acknowledgements must be distinct from ordinary worker failures. Retain the original commit evidence across every retry and cancel until absence is confirmed; assert the entire cleanup/result batch. *(#114 cross-model and hosted rounds 1–2)*

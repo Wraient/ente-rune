@@ -47,7 +47,10 @@ mod wiring_tests;
 
 pub use startup::app;
 
+use ente_feature_viewer::fit::FitLink;
+use ente_feature_viewer::fit_gpu::Texture as FitTexture;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use boot::{BootState, EngineBoot, EngineConfig};
@@ -153,6 +156,10 @@ pub struct State {
     /// its focus — survives the viewer machine closing, mirroring the
     /// pre-merge semantics the scene probes pin.
     pub viewer_mount: ViewerMount,
+    /// The current photo's Fit texture host, shared with the compositor (`fit_gpu`).
+    pub fit: FitLink<FitTexture>,
+    /// Set by the host's wakes (decode answers, ownership notices, fences); `app_poll` pumps it.
+    fit_wake: Arc<AtomicBool>,
     /// The navigation sidebar's wide-panel and narrow-drawer visibilities (`sidebar.rs`).
     pub sidebar: sidebar::Sidebar,
     report: Report,
@@ -194,6 +201,8 @@ impl State {
             auth: LoginView::default(),
             viewer: ente_feature_viewer::view::ViewerView::default(),
             viewer_mount: ViewerMount::Hidden,
+            fit: FitLink::default(),
+            fit_wake: Arc::default(),
             sidebar: sidebar::Sidebar::default(),
             report,
             midnight,
@@ -388,6 +397,8 @@ pub fn spec() -> AppSpec<State> {
             #[cfg(not(test))]
             let effective: rune::Waker = waker.clone();
             s.waker = Some(effective.clone());
+            let fit_wake = ente_feature_viewer::fit::wake_with(s.fit_wake.clone(), effective.clone());
+            s.fit.borrow_mut().wake = fit_wake;
             s.gallery.start(&effective);
             s.report.set_waker(&effective);
         }),
@@ -453,6 +464,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             cx.touch_controls(),
             cx.is_full_screen(),
             dark,
+            s.fit.borrow().show_state(),
         );
     }
     if s.root() == Root::Auth {

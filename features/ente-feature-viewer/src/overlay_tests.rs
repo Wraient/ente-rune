@@ -305,6 +305,7 @@ fn shortcut_rows_follow_the_official_dialog_in_order() {
 #[derive(Default)]
 struct Host {
     viewer: ViewerView,
+    fit_presented: bool,
 }
 
 fn host_view(s: &Host, cx: &mut Cx<Host>) -> El {
@@ -314,6 +315,11 @@ fn host_view(s: &Host, cx: &mut Cx<Host>) -> El {
         cx.touch_controls(),
         cx.is_full_screen(),
         cx.system_dark(),
+        if s.fit_presented {
+            crate::fit::FitShow::Presented
+        } else {
+            crate::fit::FitShow::Off
+        },
     )
 }
 
@@ -691,6 +697,24 @@ fn keys_do_not_reach_the_viewer_while_the_dialog_is_open() {
     assert_eq!(open.index, 0);
     assert!(matches!(open.zoom, crate::ZoomState::Fit));
     assert_eq!(rt.presented_focus_key(), Some("viewer-shortcuts-close"));
+}
+
+#[test]
+fn zoom_hands_the_photo_back_from_the_fit_texture_slot() {
+    let mut rt = host_rt("viewer-ready-fit");
+    rt.state.fit_presented = true;
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(rt.find("viewer-fit").is_some());
+    rt.key(KeyEvent::from(Key::Text("z".into())));
+    rt.frame(0.0);
+    let crate::ViewerState::Open(open) = rt.state.viewer.state() else {
+        panic!("viewer closed");
+    };
+    assert!(matches!(open.zoom, crate::ZoomState::Zoomed { .. }));
+    // The Fit slot has no zoom geometry; the zoomed image path draws instead.
+    assert!(rt.find("viewer-fit").is_none());
+    assert!(rt.find("viewer-image").is_some());
 }
 
 #[test]

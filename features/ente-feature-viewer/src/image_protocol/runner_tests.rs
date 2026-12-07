@@ -773,3 +773,6 @@ mod feedback;
 
 #[path = "hosted_tests.rs"]
 mod hosted;
+
+#[path = "broker_contract_tests.rs"]
+mod contract;
