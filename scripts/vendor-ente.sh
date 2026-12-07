@@ -51,6 +51,8 @@ done
 # The current checkout stays intact if this upstream revision cannot accept the patch.
 git -C "$stage" apply --check "$root/scripts/patches/ente-login-snapshot.patch"
 git -C "$stage" apply "$root/scripts/patches/ente-login-snapshot.patch"
+git -C "$stage" apply --check "$root/scripts/patches/ente-stream-random-access.patch"
+git -C "$stage" apply "$root/scripts/patches/ente-stream-random-access.patch"
 git -C "$source_dir" show "$resolved:LICENSE" > "$vendor/LICENSE"
 # Clippy reads the nearest clippy.toml: keep upstream's, not this repo's first-party rules.
 git -C "$source_dir" show "$resolved:rust/clippy.toml" > "$vendor/clippy.toml"
@@ -76,7 +78,11 @@ This excludes the embedded PostgreSQL Museum harness and keeps workspace
 \`cargo test\`/\`--all-targets\` runs from compiling upstream-only test code.
 Production patch: scripts/patches/ente-login-snapshot.patch adds an owned LoginFlow
 snapshot with a zeroizing KEK copy, so retired auth work cannot mutate the live challenge.
-Production dependencies are unchanged.
+Production patch: scripts/patches/ente-stream-random-access.patch adds
+ente_core::crypto::random_access, the random-access secretstream primitive (HChaCha20 key
+derivation, the MAC-derived nonce chain, per-chunk MAC/tag verification) used by
+crates/ente-media's seekable reader; it adds workspace chacha20/poly1305 to ente-core and has no
+ente-media dependency. Other production dependencies are unchanged.
 Application tests exercise the reused APIs directly; run upstream tests in Ente.
 Workspace-inherited versions are defined in the root Cargo.toml.
 The upstream AGPL license and source license headers are preserved.

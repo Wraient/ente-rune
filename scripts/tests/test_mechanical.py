@@ -455,6 +455,14 @@ else:
         login = self.root / "rust/crates/accounts/src/login.rs"
         login.write_text("// incompatible upstream fixture\n")
         (self.root / "rust/Cargo.toml").write_text("[workspace]\n")
+        # Fixture base for the stream patch: the staged core manifest and crypto module must
+        # accept the random-access hunk, like the login fixture accepts the snapshot hunk.
+        # Committed with the incompatible revision so both script runs archive it.
+        core_manifest = self.root / "rust/crates/core/Cargo.toml"
+        core_manifest.write_text('[package]\nname = "ente-core"\nedition.workspace = true\n\n[dependencies]\nargon2.workspace = true\nbase64 = { version = "0.23.1", default-features = false, features = ["std"] }\nblake2b_simd = "1.0.5"\nchacha20poly1305 = { version = "0.11.0", default-features = false, features = ["zeroize"] }\ncrypto_secretbox = { version = "0.1.0", default-features = false, features = ["alloc", "salsa20"] }\ncrypto_secretstream = "=0.2.0"\ngetrandom.workspace = true\nhmac.workspace = true\nhpke = { version = "0.15.1", default-features = false, features = ["alloc", "chacha", "getrandom", "mlkem", "x25519"] }\nlog.workspace = true\nmd-5.workspace = true\nrand_core_06 = { package = "rand_core", version = "0.6.0", features = ["getrandom"] }\nreqwest = { workspace = true, features = ["http2", "charset", "system-proxy", "json", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }\nsalsa20 = "0.10.0"\nserde.workspace = true\nserde_json.workspace = true\nsha1.workspace = true\nsha2.workspace = true\nsubtle.workspace = true\nthiserror.workspace = true\nx25519-dalek = { version = "3.0.0", features = ["static_secrets"] }\nzeroize.workspace = true\n\n[dev-dependencies]\nmockito.workspace = true\n\n[lints]\nworkspace = true\n')
+        crypto_mod = self.root / "rust/crates/core/src/crypto/mod.rs"
+        crypto_mod.parent.mkdir(parents=True, exist_ok=True)
+        crypto_mod.write_text("pub mod aead;\npub mod argon;\npub mod blob;\npub mod hash;\npub mod hpke;\npub mod kdf;\npub mod sealed;\npub mod secretbox;\npub mod stream;\n")
         self.git("add", ".")
         self.git("commit", "-qm", "incompatible upstream")
         project = self.root / "app"
@@ -462,6 +470,7 @@ else:
         script = project / "scripts/vendor-ente.sh"
         script.write_bytes((ROOT / "scripts/vendor-ente.sh").read_bytes())
         (project / "scripts/patches/ente-login-snapshot.patch").write_bytes((ROOT / "scripts/patches/ente-login-snapshot.patch").read_bytes())
+        (project / "scripts/patches/ente-stream-random-access.patch").write_bytes((ROOT / "scripts/patches/ente-stream-random-access.patch").read_bytes())
         sentinel = project / "vendor/ente/accounts/keep"
         sentinel.parent.mkdir(parents=True)
         sentinel.write_text("preserve current vendor tree")
@@ -483,6 +492,8 @@ else:
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(sentinel.exists())
         self.assertIn("pub fn snapshot", (sentinel.parent / "src/login.rs").read_text())
+        staged_core = project / "vendor/ente/core/src/crypto/random_access.rs"
+        self.assertIn("pub fn decrypt_chunk", staged_core.read_text())
 
 
 if __name__ == "__main__":

@@ -775,3 +775,19 @@ fn seek_reports_the_plaintext_length_and_rejects_before_the_start() {
     assert!(decryptor.seek(SeekFrom::Current(-(len as i64) - 20)).is_err());
     assert!(decryptor.seek(SeekFrom::End(-(len as i64) - 1)).is_err());
 }
+
+#[test]
+fn the_vendored_primitive_rejects_a_short_chunk_buffer() {
+    use ente_core::crypto::random_access::{ChunkError, decrypt_chunk};
+
+    let key = test_key(107);
+    let header = Header::from_bytes([9u8; 24]);
+    let chunk_key = ente_core::crypto::random_access::derive_chunk_key(&key, &header);
+    let nonce = ente_core::crypto::random_access::initial_nonce(&header);
+    // Shorter than tag + MAC: the primitive's own floor, below the reader's layout check.
+    let mut buffer = vec![0u8; ABYTES - 1];
+    assert!(matches!(
+        decrypt_chunk(&chunk_key, &nonce, 0, true, &mut buffer),
+        Err(ChunkError::InvalidLayout)
+    ));
+}

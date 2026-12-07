@@ -6,6 +6,12 @@
 //! needs to seek, so this module rebuilds a chunk's nonce from the MACs stored on the earlier
 //! chunks and decrypts the requested chunk on demand.
 //!
+//! The wire-format cryptography lives in the vendored crate
+//! (`ente_core::crypto::random_access`, next to `ente_core::crypto::stream`): HChaCha20 key
+//! derivation, the MAC-derived nonce chain, and the per-chunk MAC/tag verification. This module
+//! owns only seeking, the nonce table, the decrypted-chunk cache and the [`ChunkSource`] contract,
+//! and calls the vendored primitive.
+//!
 //! Wire format, from `crypto_secretstream-0.2.0/src/stream.rs`:
 //!
 //! - The 24-byte header stored beside the body is the HChaCha20 input (bytes 0..16) followed by
@@ -55,26 +61,19 @@
 //! The reader keeps one decrypted chunk in memory and zeroizes it on eviction and drop; replacing
 //! it transiently holds the old cached chunk and the new buffer, both zeroized. The key
 //! arrives as a reference to the zeroizing [`Key`] and is re-derived into a zeroizing HChaCha20
-//! key; `chacha20` and `poly1305` enable their `zeroize` features, so their internal state is
-//! cleared on drop. There are no modes or phases, so no state machine is needed.
+//! key; the vendored primitive holds its Poly1305 key in `Zeroizing` and enables the `zeroize`
+//! features of `chacha20` and `poly1305`, so cipher and MAC state is cleared on drop. There are no
+//! modes or phases, so no state machine is needed.
 
 use std::io::{self, Read, Seek, SeekFrom};
 
-use chacha20::cipher::consts::{U10, U16, U32};
-use chacha20::cipher::generic_array::GenericArray;
-use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
-use chacha20::{ChaCha20, Nonce, hchacha};
+use ente_core::crypto::random_access::{
+    ChunkError, MAC_BYTES, TAG_MESSAGE, advance_nonce, decrypt_chunk as decrypt_chunk_primitive, decrypt_tag_byte,
+    derive_chunk_key, initial_nonce,
+};
 use ente_core::crypto::stream::{ABYTES, DECRYPTION_CHUNK_SIZE, ENCRYPTION_CHUNK_SIZE};
 use ente_core::crypto::{Header, Key};
-use poly1305::universal_hash::{KeyInit as _, UniversalHash as _};
-use poly1305::{Poly1305, universal_hash};
-use subtle::ConstantTimeEq;
-use zeroize::{Zeroize, Zeroizing};
-
-const MAC_BYTES: usize = 16;
-const TAG_BLOCK_BYTES: usize = 64;
-const TAG_MESSAGE: u8 = 0;
-const TAG_FINAL: u8 = 3;
+use zeroize::Zeroizing;
 
 /// Ceiling on the MAC-derived nonce table: one 8-byte entry per chunk. 1 MiB covers 131,072
 /// chunks (512 GiB of ciphertext body), far above any Ente file, and keeps a cold tail read's
@@ -236,17 +235,11 @@ impl<S: ChunkSource> RandomAccessDecryptor<S> {
     /// `header`. No ciphertext body is read here; the first read or seek decides what to fetch.
     pub fn new(key: &Key, header: Header, source: S) -> Result<Self, StreamError> {
         let layout = Layout::of(source.len())?;
-        let header = header.as_bytes();
-        let hchacha_nonce = GenericArray::<u8, U16>::from_slice(&header[..16]);
-        let mut derived = hchacha::<U10>(GenericArray::<u8, U32>::from_slice(key.as_bytes()), hchacha_nonce);
-        let mut chunk_key = Zeroizing::new([0u8; 32]);
-        chunk_key.copy_from_slice(&derived);
-        derived.as_mut_slice().zeroize();
-        let mut initial_nonce = [0u8; 8];
-        initial_nonce.copy_from_slice(&header[16..24]);
+        let chunk_key = derive_chunk_key(key, &header);
+        let seed = initial_nonce(&header);
         Ok(Self {
             chunk_key,
-            nonces: vec![initial_nonce],
+            nonces: vec![seed],
             source,
             ciphertext_len: layout.ciphertext_len,
             plaintext_len: layout.plaintext_len,
@@ -310,7 +303,7 @@ impl<S: ChunkSource> RandomAccessDecryptor<S> {
 
             let mut tag = [0u8; 1];
             self.source.read_at(start, &mut tag)?;
-            let tag = self.decrypt_tag(previous, tag[0]);
+            let tag = decrypt_tag_byte(&self.chunk_key, &self.nonces[previous], previous, tag[0]);
             if tag != TAG_MESSAGE {
                 // The tag byte alone is not authenticated. Decrypt the chunk so a genuine
                 // FINAL/PUSH/REKEY is reported as such and a corrupt tag byte as Authentication.
@@ -325,11 +318,8 @@ impl<S: ChunkSource> RandomAccessDecryptor<S> {
 
             let mut mac = [0u8; MAC_BYTES];
             self.source.read_at(end - MAC_BYTES as u64, &mut mac)?;
-            let mut next = self.nonces[previous];
-            for (nonce_byte, mac_byte) in next.iter_mut().zip(&mac[..8]) {
-                *nonce_byte ^= mac_byte;
-            }
-            self.nonces.push(next);
+            let mac: [u8; MAC_BYTES] = mac;
+            self.nonces.push(advance_nonce(&self.nonces[previous], &mac));
         }
         Ok(())
     }
@@ -351,16 +341,11 @@ impl<S: ChunkSource> RandomAccessDecryptor<S> {
         let mut buffer = Zeroizing::new(vec![0u8; (end - start) as usize]);
         debug_assert!(buffer.len() <= MAX_CACHED_BYTES);
         self.source.read_at(start, &mut buffer)?;
-        match decrypt_chunk(
-            &self.chunk_key,
-            &self.nonces[index],
-            index,
-            self.chunk_count - 1,
-            &mut buffer,
-        ) {
+        let is_last = index == self.chunk_count - 1;
+        match decrypt_chunk_primitive(&self.chunk_key, &self.nonces[index], index, is_last, &mut buffer) {
             Ok(()) => {}
-            Err(StreamError::Authentication { index: failed }) => {
-                if failed > 0 {
+            Err(ChunkError::Authentication) => {
+                if index > 0 {
                     // Chunk `failed`'s nonce mixes in the stored MAC bytes `[0..8]` of every
                     // earlier chunk, and the metadata pass above does not authenticate those
                     // chunks. A source that once served a wrong MAC byte (a torn write, or a range
@@ -370,9 +355,18 @@ impl<S: ChunkSource> RandomAccessDecryptor<S> {
                     // which is not necessarily the chunk whose stored MAC changed.
                     self.nonces.truncate(1);
                 }
-                return Err(StreamError::Authentication { index: failed });
+                return Err(StreamError::Authentication { index });
             }
-            Err(other) => return Err(other),
+            Err(ChunkError::EarlyFinal) => return Err(StreamError::EarlyFinal { index }),
+            Err(ChunkError::MissingFinal) => return Err(StreamError::MissingFinal),
+            Err(ChunkError::UnsupportedTag { tag }) => {
+                return Err(StreamError::UnsupportedTag { index, tag });
+            }
+            Err(ChunkError::InvalidLayout) => {
+                return Err(StreamError::InvalidLayout {
+                    length: buffer.len() as u64,
+                });
+            }
         }
         Ok(buffer)
     }
@@ -381,26 +375,6 @@ impl<S: ChunkSource> RandomAccessDecryptor<S> {
         let start = index as u64 * DECRYPTION_CHUNK_SIZE as u64;
         let end = (start + DECRYPTION_CHUNK_SIZE as u64).min(self.ciphertext_len);
         (start, end)
-    }
-
-    fn cipher_for(&self, index: usize) -> ChaCha20 {
-        // No REKEY is ever accepted, so the counter is `k + 1` for chunk `k`.
-        ChaCha20::new(
-            GenericArray::<u8, U32>::from_slice(&*self.chunk_key),
-            Nonce::from_slice(&cipher_nonce(&self.nonces[index], index)),
-        )
-    }
-
-    /// Decrypt chunk `index`'s tag byte using only its nonce, without touching the body.
-    fn decrypt_tag(&self, index: usize, ciphertext_byte: u8) -> u8 {
-        let mut cipher = self.cipher_for(index);
-        cipher.seek(TAG_BLOCK_BYTES as u64);
-        let mut block = [0u8; TAG_BLOCK_BYTES];
-        block[0] = ciphertext_byte;
-        cipher.apply_keystream(&mut block);
-        let tag = block[0];
-        block.zeroize();
-        tag
     }
 }
 
@@ -466,113 +440,9 @@ impl Layout {
     }
 }
 
-/// Authenticate and decrypt one chunk in place, leaving `buffer` holding the plaintext.
-///
-/// Nothing is written to `buffer` until the MAC has been verified. `buffer` starts as
-/// `[encrypted tag][ciphertext][MAC]`; afterwards it is `[plaintext]`.
-fn decrypt_chunk(
-    chunk_key: &[u8; 32],
-    nonce: &[u8; 8],
-    index: usize,
-    last_index: usize,
-    buffer: &mut Vec<u8>,
-) -> Result<(), StreamError> {
-    if buffer.len() < ABYTES {
-        return Err(StreamError::InvalidLayout {
-            length: buffer.len() as u64,
-        });
-    }
-    let body_end = buffer.len() - MAC_BYTES;
-    let ciphertext_tag = buffer[0];
-    let mut cipher = ChaCha20::new(
-        GenericArray::<u8, U32>::from_slice(chunk_key),
-        Nonce::from_slice(&cipher_nonce(nonce, index)),
-    );
-
-    let mut mac_key = Zeroizing::new([0u8; 32]);
-    cipher.apply_keystream(&mut *mac_key);
-
-    // The tag block at keystream offset 64 carries the tag byte at [0]; its remaining 63 bytes
-    // are keystream and are covered by the MAC in that form (libsodium's layout).
-    let mut tag_block = [0u8; TAG_BLOCK_BYTES];
-    tag_block[0] = ciphertext_tag;
-    cipher.seek(TAG_BLOCK_BYTES as u64);
-    cipher.apply_keystream(&mut tag_block);
-    let plaintext_tag = tag_block[0];
-    tag_block[0] = ciphertext_tag;
-
-    let computed = compute_mac(&mac_key, &tag_block, &buffer[1..body_end]);
-    let authenticated = bool::from(computed.as_slice().ct_eq(&buffer[body_end..]));
-    tag_block.zeroize();
-    if !authenticated {
-        return Err(StreamError::Authentication { index });
-    }
-
-    if index == last_index {
-        match plaintext_tag {
-            TAG_FINAL => {}
-            TAG_MESSAGE => return Err(StreamError::MissingFinal),
-            tag => return Err(StreamError::UnsupportedTag { index, tag }),
-        }
-    } else {
-        match plaintext_tag {
-            TAG_MESSAGE => {}
-            TAG_FINAL => return Err(StreamError::EarlyFinal { index }),
-            tag => return Err(StreamError::UnsupportedTag { index, tag }),
-        }
-    }
-
-    cipher.seek(128);
-    cipher.apply_keystream(&mut buffer[1..body_end]);
-    buffer.copy_within(1..body_end, 0);
-    buffer.truncate(body_end - 1);
-    Ok(())
-}
-
-fn cipher_nonce(nonce: &[u8; 8], index: usize) -> [u8; 12] {
-    let mut cipher_nonce = [0u8; 12];
-    cipher_nonce[..4].copy_from_slice(&(index as u32 + 1).to_le_bytes());
-    cipher_nonce[4..].copy_from_slice(nonce);
-    cipher_nonce
-}
-
-/// libsodium's secretstream MAC, including its padding quirk.
-///
-/// Copied from `crypto_secretstream-0.2.0/src/stream.rs:90-126` so the tag is byte-identical to
-/// the vendored encryptor; `associated_data` is always empty in Ente files.
-fn compute_mac(
-    mac_key: &[u8; 32],
-    tag_block: &[u8; TAG_BLOCK_BYTES],
-    ciphertext: &[u8],
-) -> universal_hash::Block<Poly1305> {
-    // Borrow the zeroizing keystream buffer as a Poly1305 key instead of copying it onto the
-    // stack; `Array` is `repr(transparent)` over `[u8; 32]` and the length is checked here.
-    let Ok(mac_key) = <&poly1305::Key>::try_from(&mac_key[..]) else {
-        unreachable!("the Poly1305 key is always 32 bytes");
-    };
-    let mut mac = Poly1305::new(mac_key);
-    let mac_padding_error_size = ((0x10i64 - 64 + ciphertext.len() as i64) & 0xf) as usize;
-
-    let mut size_block = [0u8; MAC_BYTES];
-    size_block[..8].copy_from_slice(&0u64.to_le_bytes());
-    size_block[8..].copy_from_slice(&(TAG_BLOCK_BYTES as u64 + ciphertext.len() as u64).to_le_bytes());
-
-    mac.update_padded(&[]);
-    mac.update_padded(tag_block);
-
-    let (blocks, remaining) = ciphertext.as_chunks::<MAC_BYTES>();
-    for block in blocks {
-        let block = poly1305::Block::from(*block);
-        mac.update(std::slice::from_ref(&block));
-    }
-
-    let mut last_blocks = [0u8; 3 * MAC_BYTES];
-    last_blocks[..remaining.len()].copy_from_slice(remaining);
-    let size_block_offset = remaining.len() + mac_padding_error_size;
-    last_blocks[size_block_offset..size_block_offset + MAC_BYTES].copy_from_slice(&size_block);
-    mac.compute_unpadded(&last_blocks[..size_block_offset + MAC_BYTES])
-}
-
+/// Chunk authentication and decryption live in the vendored crate
+/// (`ente_core::crypto::random_access::decrypt_chunk`); the mapping to [`StreamError`] is in
+/// [`RandomAccessDecryptor::decrypt_chunk_at`] above so this module never owns crypto rules.
 #[cfg(test)]
 #[path = "stream_reader_tests.rs"]
 mod tests;
