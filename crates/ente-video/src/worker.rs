@@ -7,7 +7,7 @@ use crate::queue::{BoundedQueue, PushInterrupted, QueueReader, QueuedItem};
 use crate::types::*;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -77,6 +77,13 @@ impl Shared {
         self.vq.finish(close);
         self.aq.finish(close);
     }
+    fn wait_obs(&self, g: MutexGuard<'_, Mailbox>, max: Duration, f: impl FnMut(&mut Mailbox) -> bool) -> (bool, u64) {
+        let (g, _) = self
+            .obs
+            .wait_timeout_while(g, max, f)
+            .unwrap_or_else(PoisonError::into_inner);
+        (g.3, g.2)
+    }
 }
 
 /// Thread-safe playback control handle returned inside [`Opened`].
@@ -96,20 +103,15 @@ impl VideoControl {
         self.shared.aq.wake_producers();
     }
     pub fn stop(&self) {
-        let first = !self.shared.stop.swap(true, Ordering::AcqRel);
-        self.shared.finish_queues(true);
-        let mut g = lock_unpoison(&self.shared.mb);
         let s = &self.shared;
+        let first = !s.stop.swap(true, Ordering::AcqRel);
+        s.finish_queues(true);
+        let mut g = lock_unpoison(&s.mb);
         if first {
             g.0.push_back(DecoderEvent::Stop);
         }
         s.cv.notify_all();
-        let exited = s
-            .obs
-            .wait_timeout_while(g, Duration::from_millis(500), |g| !g.3)
-            .unwrap_or_else(PoisonError::into_inner)
-            .0
-            .3;
+        let exited = s.wait_obs(g, Duration::from_millis(500), |g| !g.3).0;
         if let Some(h) = lock_unpoison(&self.join).take().filter(|h| exited || h.is_finished()) {
             let _ = h.join();
         }
@@ -119,13 +121,10 @@ impl VideoControl {
     }
     pub fn wait_parked(&self, after: u64, max: Duration) -> u64 {
         let s = &self.shared;
-        s.obs
-            .wait_timeout_while(lock_unpoison(&s.mb), max, |g| {
-                g.2 <= after && g.1 != DecoderState::Stopped
-            })
-            .unwrap_or_else(PoisonError::into_inner)
-            .0
-            .2
+        s.wait_obs(lock_unpoison(&s.mb), max, |g| {
+            g.2 <= after && g.1 != DecoderState::Stopped
+        })
+        .1
     }
 }
 
@@ -167,10 +166,8 @@ impl VideoEngine {
                 run_worker(source, &ws, &tx);
             })
             .map_err(|e| VideoError::corrupt(format!("failed to spawn decode thread: {e}")))?;
-        let res = rx
-            .recv()
-            .unwrap_or_else(|_| Err(VideoError::corrupt("worker exited during open")));
-        let info = match res {
+        let gone = || Err(VideoError::corrupt("worker exited during open"));
+        let info = match rx.recv().unwrap_or_else(|_| gone()) {
             Ok(info) => info,
             Err(err) => {
                 let _ = handle.join();
@@ -207,38 +204,35 @@ fn apply_ev(s: &Shared, st: &mut DecoderState, ev: DecoderEvent) -> bool {
     let fx = step(st, ev);
     lock_unpoison(&s.mb).1 = st.clone();
     s.obs.notify_all();
-    for effect in fx {
-        match effect {
-            Fx::NotifyOpenOk | Fx::NotifyOpenErr(_) | Fx::DecodeNextPacket | Fx::DrainDecoders | Fx::Park => {}
-            Fx::NotifyEnded | Fx::NotifyFailed(_) => s.finish_queues(false),
-            Fx::Shutdown => {
-                s.finish_queues(true);
-                return false;
-            }
+    fx.into_iter().fold(true, |keep, effect| match effect {
+        Fx::NotifyOpenOk | Fx::NotifyOpenErr(_) | Fx::DecodeNextPacket | Fx::DrainDecoders | Fx::Park => keep,
+        Fx::NotifyEnded | Fx::NotifyFailed(_) => {
+            s.finish_queues(false);
+            keep
         }
-    }
-    true
+        Fx::Shutdown => {
+            s.finish_queues(true);
+            false
+        }
+    })
 }
 
 fn run_worker(source: Box<dyn MediaSource>, s: &Arc<Shared>, tx: &mpsc::SyncSender<Result<MediaInfo, VideoError>>) {
     let (mut st, mut sv, mut sa) = (DecoderState::Opening, None, None);
     let mut backend = match Backend::open(source, Arc::clone(&s.stop)) {
         Ok((b, info)) => {
-            let _ = apply_ev(s, &mut st, DecoderEvent::OpenSucceeded);
-            let _ = tx.send(Ok(info));
+            let _ = (apply_ev(s, &mut st, DecoderEvent::OpenSucceeded), tx.send(Ok(info)));
             b
         }
         Err(e) => {
-            let _ = apply_ev(s, &mut st, DecoderEvent::OpenFailed(e.clone()));
-            let _ = tx.send(Err(e));
+            let _ = (
+                apply_ev(s, &mut st, DecoderEvent::OpenFailed(e.clone())),
+                tx.send(Err(e)),
+            );
             return;
         }
     };
     loop {
-        if s.stop.load(Ordering::Acquire) {
-            let _ = apply_ev(s, &mut st, DecoderEvent::Stop);
-            return;
-        }
         loop {
             let Some(ev) = lock_unpoison(&s.mb).0.pop_front() else {
                 break;
@@ -269,13 +263,14 @@ fn run_worker(source: Box<dyn MediaSource>, s: &Arc<Shared>, tx: &mpsc::SyncSend
         };
         let abort = || s.stop.load(Ordering::Acquire) || s.pause.load(Ordering::Acquire);
         let res = flush(None, None).and_then(|ok| {
-            if !ok {
-                return Ok(Some(false));
-            }
-            match backend.step_decode(draining, &abort)? {
-                StepData::More(v, a) => flush(v, a).map(Some),
-                StepData::Interrupted => Ok(Some(false)),
-                StepData::Eof => Ok(None),
+            if ok {
+                match backend.step_decode(draining, &abort)? {
+                    StepData::More(v, a) => flush(v, a).map(Some),
+                    StepData::Interrupted => Ok(Some(false)),
+                    StepData::Eof => Ok(None),
+                }
+            } else {
+                Ok(Some(false))
             }
         });
         let ev = match (draining, res) {

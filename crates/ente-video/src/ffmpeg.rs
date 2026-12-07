@@ -2,9 +2,11 @@
 
 use crate::types::{AUDIO_OUTPUT_CHANNELS as CH, AUDIO_OUTPUT_SAMPLE_RATE as HZ, *};
 use crate::worker::StepData;
+use ff::format::context::StreamIo;
 use ff::software::{resampling, scaling};
 use ff::{ChannelLayout, Packet, Rational, Rescale, codec, decoder, format, frame, media, packet, rescale, threading};
 use ffmpeg_next as ff;
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -14,6 +16,27 @@ const PCM: format::Sample = format::Sample::I16(format::sample::Type::Packed);
 const FORMAT_WHITELIST: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,flv,ogg,asf,mpeg,h264,hevc";
 type SwsSlot = Option<(scaling::Context, frame::Video)>;
 type SwrSlot = Option<resampling::Context>;
+
+/// `StreamIo` maps `UnexpectedEof` to `AVERROR_EOF`, so a truncated or undecryptable source would
+/// end playback as a clean `Ended`. Re-kind it so it surfaces as `VideoError::Io`, matching
+/// Electron's failed-load error state (`web/packages/gallery/components/viewer/photoswipe-core.ts:1336-1349`).
+struct NonEofSource(Box<dyn MediaSource>);
+fn non_eof(e: io::Error) -> io::Error {
+    match e.kind() {
+        ErrorKind::UnexpectedEof => io::Error::other(e),
+        _ => e,
+    }
+}
+impl Read for NonEofSource {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        self.0.read(b).map_err(non_eof)
+    }
+}
+impl Seek for NonEofSource {
+    fn seek(&mut self, p: SeekFrom) -> io::Result<u64> {
+        self.0.seek(p).map_err(non_eof)
+    }
+}
 
 pub(crate) struct Backend {
     input: format::context::Input,
@@ -29,7 +52,7 @@ impl Backend {
         if let Err(r) = FFMPEG_INIT.get_or_init(|| ff::init().map_err(|e| e.to_string())) {
             return Err(VideoError::corrupt(format!("ffmpeg init failed: {r}")));
         }
-        let io = ff::format::context::StreamIo::from_read_seek(source).map_err(|e| map_err(e, true))?;
+        let io = StreamIo::from_read_seek(NonEofSource(source)).map_err(|e| map_err(e, true))?;
         let mut opts = ff::Dictionary::new();
         opts.set("protocol_whitelist", "none");
         opts.set("format_whitelist", FORMAT_WHITELIST);
@@ -114,9 +137,7 @@ impl Backend {
                 let Some((a, swr)) = self.a.as_mut().zip(self.swr.as_mut()) else {
                     return Ok(StepData::Eof);
                 };
-                let mut out = frame::Audio::empty();
-                out.set_format(PCM);
-                out.set_channel_layout(ChannelLayout::STEREO);
+                let mut out = frame::Audio::new(PCM, 0, ChannelLayout::STEREO);
                 let delay = swr.flush(&mut out).map_err(|e| map_err(e, false))?;
                 let chunk = (out.samples() > 0).then(|| mk_chunk(a.4, &out));
                 a.4 += pcm_dur(out.samples());
@@ -144,8 +165,10 @@ impl Backend {
 
 fn check_dims(w: u32, h: u32) -> Result<(usize, usize, usize), VideoError> {
     let (wu, hu, uv_w) = (w as usize, h as usize, (w as usize).div_ceil(2).saturating_mul(2));
-    let uv = uv_w.checked_mul(hu.div_ceil(2));
-    match wu.checked_mul(hu).and_then(|y| y.checked_add(uv?)) {
+    let yuv = wu
+        .checked_mul(hu)
+        .and_then(|y| y.checked_add(uv_w.checked_mul(hu.div_ceil(2))?));
+    match yuv {
         Some(n) if w > 0 && h > 0 && n <= MAX_VIDEO_BYTES => Ok((wu, hu, uv_w)),
         _ => Err(VideoError::corrupt("invalid or oversized frame dimensions")),
     }
@@ -156,11 +179,11 @@ fn convert_video(sws_slot: &mut SwsSlot, dec: &frame::Video, pts: Duration) -> R
     let (wu, hu, uv_w) = check_dims(w, h)?;
     let (sws, out) = match sws_slot.as_mut() {
         Some(p) if (p.0.input().format, p.0.input().width, p.0.input().height) == (fmt, w, h) => p,
-        _ => {
-            let c = scaling::Context::get(fmt, w, h, format::Pixel::NV12, w, h, scaling::Flags::BILINEAR)
-                .map_err(|e| map_err(e, false))?;
-            sws_slot.insert((c, frame::Video::empty()))
-        }
+        _ => sws_slot.insert((
+            scaling::Context::get(fmt, w, h, format::Pixel::NV12, w, h, scaling::Flags::BILINEAR)
+                .map_err(|e| map_err(e, false))?,
+            frame::Video::empty(),
+        )),
     };
     sws.run(dec, out).map_err(|e| map_err(e, false))?;
     let copy = |idx: usize, rb: usize, rows: usize| -> Result<Vec<u8>, VideoError> {
@@ -228,9 +251,8 @@ fn recv_one(dec: &mut decoder::Opened, out: &mut ff::Frame) -> Result<bool, Vide
 }
 fn open_codec(s: &ff::Stream<'_>, th: bool) -> Result<(usize, Rational, String, decoder::Opened), VideoError> {
     let params = s.parameters();
-    let id = params.id();
-    let codec = decoder::find(id).ok_or_else(|| VideoError::UnsupportedCodec {
-        codec: format!("{id:?}"),
+    let codec = decoder::find(params.id()).ok_or_else(|| VideoError::UnsupportedCodec {
+        codec: format!("{:?}", params.id()),
     })?;
     let mut ctx = codec::Context::from_parameters(params).map_err(|e| map_err(e, true))?;
     if th {

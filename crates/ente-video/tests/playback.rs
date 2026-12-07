@@ -15,6 +15,32 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+/// Whole-test budget: a hang anywhere (open, a drain, stop) fails the test instead of wedging CI.
+const TEST_LIMIT: Duration = Duration::from_secs(120);
+
+/// Every test runs on a watchdog thread under [`TEST_LIMIT`].
+mod watched {
+    macro_rules! watched {
+        ($($name:ident),* $(,)?) => {$(
+            #[test]
+            fn $name() {
+                super::run_with_timeout(stringify!($name), super::TEST_LIMIT, super::$name);
+            }
+        )*};
+    }
+    #[cfg(target_os = "linux")]
+    watched!(
+        h264_aac_mp4_moov_at_end_opens_and_drains_every_frame,
+        hevc_10bit_mov_and_vp9_opus_webm_open_and_decode,
+        display_matrix_rotation_is_reported,
+        pause_parks_worker_and_stop_joins_even_when_queue_full,
+        corrupt_truncated_garbage_and_missing_codec_return_typed_errors,
+        dropping_audio_reader_never_stalls_video_and_stop_unblocks_stalled_read,
+    );
+    #[cfg(not(target_os = "linux"))]
+    watched!(non_linux_stub_reports_unsupported_platform);
+}
+
 fn run_with_timeout<T: Send + 'static>(
     label: &'static str,
     timeout: Duration,
@@ -70,7 +96,6 @@ fn run_ffmpeg(args: &[&str], out_path: &Path) -> Vec<u8> {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
 fn h264_aac_mp4_moov_at_end_opens_and_drains_every_frame() {
     if !has_ffmpeg_cli() {
         eprintln!("skipping h264_aac_mp4_moov_at_end_opens_and_drains_every_frame: ffmpeg absent");
@@ -174,7 +199,6 @@ fn h264_aac_mp4_moov_at_end_opens_and_drains_every_frame() {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
 fn hevc_10bit_mov_and_vp9_opus_webm_open_and_decode() {
     if !has_ffmpeg_cli() {
         eprintln!("skipping hevc_10bit_mov_and_vp9_opus_webm_open_and_decode: ffmpeg absent");
@@ -277,7 +301,6 @@ fn hevc_10bit_mov_and_vp9_opus_webm_open_and_decode() {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
 fn display_matrix_rotation_is_reported() {
     if !has_ffmpeg_cli() {
         eprintln!("skipping display_matrix_rotation_is_reported: ffmpeg absent");
@@ -339,7 +362,6 @@ fn display_matrix_rotation_is_reported() {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
 fn pause_parks_worker_and_stop_joins_even_when_queue_full() {
     if !has_ffmpeg_cli() {
         eprintln!("skipping pause_parks_worker_and_stop_joins_even_when_queue_full: ffmpeg absent");
@@ -391,7 +413,6 @@ fn pause_parks_worker_and_stop_joins_even_when_queue_full() {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
 fn corrupt_truncated_garbage_and_missing_codec_return_typed_errors() {
     // Garbage bytes -> Corrupt.
     let garbage = vec![0xA5u8; 4096];
@@ -509,10 +530,84 @@ fn corrupt_truncated_garbage_and_missing_codec_return_typed_errors() {
         matches!(err, VideoError::Corrupt { .. }),
         "expected Corrupt on oversized dimensions, got {err:?}"
     );
+
+    // MediaSource returning UnexpectedEof mid-stream after complete packets must report Io, never Ended.
+    struct FailAfterBytes {
+        data: Vec<u8>,
+        pos: usize,
+        fail_after: usize,
+        reads_after_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl std::io::Read for FailAfterBytes {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.reads_after_open.load(std::sync::atomic::Ordering::Acquire) && self.pos >= self.fail_after {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated encrypted stream",
+                ));
+            }
+            let n = (&self.data[self.pos..]).read(buf)?;
+            self.pos += n;
+            Ok(n)
+        }
+    }
+    impl std::io::Seek for FailAfterBytes {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            let mut cur = Cursor::new(&self.data);
+            cur.set_position(self.pos as u64);
+            let next = cur.seek(pos)?;
+            self.pos = next as usize;
+            Ok(next)
+        }
+    }
+    let eof_path = dir.path().join("mid_eof.mp4");
+    let eof_mp4 = run_ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=3.0:size=320x240:rate=25",
+            "-c:v",
+            "mjpeg",
+            "-q:v",
+            "2",
+            "-movflags",
+            "+faststart",
+        ],
+        &eof_path,
+    );
+    let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_after = eof_mp4.len() / 2;
+    let src = FailAfterBytes {
+        data: eof_mp4,
+        pos: 0,
+        fail_after,
+        reads_after_open: std::sync::Arc::clone(&armed),
+    };
+    let opened = VideoEngine::open(Box::new(src)).unwrap();
+    armed.store(true, std::sync::atomic::Ordering::Release);
+    opened.control.play();
+    let v_reader = opened.video;
+    let decoded = run_with_timeout("test-unexpected-eof-drain", Duration::from_secs(20), move || {
+        let mut n = 0usize;
+        while v_reader.pop().is_some() {
+            n += 1;
+        }
+        n
+    });
+    assert!(
+        decoded < 75,
+        "expected stream to fail before decoding all 75 frames, got {decoded}"
+    );
+    assert!(
+        matches!(opened.control.state(), DecoderState::Failed(VideoError::Io { .. })),
+        "expected Failed(Io) on UnexpectedEof mid-stream, got {:?}",
+        opened.control.state()
+    );
+    opened.control.stop();
 }
 
 #[cfg(target_os = "linux")]
-#[test]
 fn dropping_audio_reader_never_stalls_video_and_stop_unblocks_stalled_read() {
     if !has_ffmpeg_cli() {
         eprintln!("skipping dropping_audio_reader_never_stalls_video_and_stop_unblocks_stalled_read: ffmpeg absent");
@@ -684,7 +779,6 @@ fn dropping_audio_reader_never_stalls_video_and_stop_unblocks_stalled_read() {
 }
 
 #[cfg(not(target_os = "linux"))]
-#[test]
 fn non_linux_stub_reports_unsupported_platform() {
     let err = VideoEngine::open(Box::new(Cursor::new(vec![0u8; 64]))).unwrap_err();
     assert_eq!(err, VideoError::UnsupportedPlatform);
