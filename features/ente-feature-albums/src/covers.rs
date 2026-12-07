@@ -18,8 +18,9 @@ pub enum CoverState {
         generation: u64,
         token: u64,
     },
-    /// Cancelled after leaving the visible rows; keeps its reservation until the pool
-    /// answers this attempt, so the cancel is sent once and the bytes stay bounded.
+    /// Cancelled after leaving the visible rows; the cancel is sent once, and a drop
+    /// before the pool answers releases the reservation (the late answer then no-ops
+    /// in [`live_cover`]). In-flight pool bytes stay bounded by the pool budget.
     Cancelling {
         generation: u64,
         token: u64,
@@ -103,6 +104,20 @@ impl Covers {
         self.entries = kept;
         self.reserved = reserved;
         (self, cancels)
+    }
+
+    /// Reload merge when the answer can land in `Empty` (albums N1): an answer that
+    /// shows nothing discards the carried set with the covers, so every live decode
+    /// names its cancel target. Otherwise this is [`Covers::carry_kept`].
+    pub(crate) fn carry_kept_or_discard(mut self, keep: &HashSet<i64>, lands_empty: bool) -> (Self, Vec<(i64, u64)>) {
+        if lands_empty {
+            let mut cancels = self.cancel_targets();
+            cancels.sort_unstable();
+            self.entries.clear();
+            self.reserved = 0;
+            return (self, cancels);
+        }
+        self.carry_kept(keep)
     }
 
     /// Drop offscreen covers until one more cover fits (`MAX_COVER_ENTRIES` and

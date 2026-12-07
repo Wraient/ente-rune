@@ -1,6 +1,7 @@
 //! Pins for the cross-model review findings on PR #119 (reload trigger and merge,
 //! initial load, sort persistence, mapping contract, budget-drop synthesis, album
-//! admission bound, net content width, visible rows carried through Empty/Failed).
+//! admission bound, net content width, visible rows carried through Empty/Failed,
+//! reload into Empty cancelling kept decodes, cover-file changes, scrolled decodes).
 #![forbid(unsafe_code)]
 
 use super::fixture;
@@ -64,12 +65,94 @@ fn ready_with_settled_half() -> (AlbumsState, Vec<(i64, u64, u64)>, Vec<i64>) {
 #[test]
 fn identical_reload_keeps_covers_without_cancel_or_decode() {
     // F1: a reload rebuild must carry over painted covers whose (album id, cover file
-    // id, target px) are unchanged, and cancel/admit only the delta.
-    let (mut state, decoding_before, ready_before) = ready_with_settled_half();
-    let reserved_before = match &state {
-        AlbumsState::Ready(data) => data.covers.reserved,
-        _ => panic!("not ready"),
+    // id, target px) are unchanged, and cancel/admit only the delta. N3: decodes
+    // scrolled away before the reload stay `Cancelling` with their reservation intact.
+    let mut state = ready_mixed();
+    advance(
+        &mut state,
+        AlbumsEvent::Resized {
+            width: 1000.0,
+            scale: 1.0,
+            narrow: false,
+        },
+    );
+    advance(&mut state, AlbumsEvent::VisibleRows(0..100));
+    // Settle every cover but albums 2 (Mine tile row only) and 6 (Mine tile row 2
+    // and the SharedByMe row): showing only rows 0..2 then parks 6 as `Cancelling`
+    // — shares list under Mine and their own group, so the last row alone hides
+    // nothing — while 2 keeps decoding and the settled rows stay painted.
+    let AlbumsState::Ready(data) = &state else {
+        panic!("not ready");
     };
+    let live: Vec<(i64, u64, u64)> = data.covers.decoding();
+    assert_eq!(live.len(), 9, "every cover with a file is admitted");
+    for &(id, generation, token) in &live {
+        if id == 2 || id == 6 {
+            continue;
+        }
+        let image = ente_media::Rgba {
+            width: 144,
+            height: 144,
+            pixels: vec![0u8; 144 * 144 * 4],
+        };
+        advance(
+            &mut state,
+            AlbumsEvent::CoverDecoded {
+                id,
+                generation,
+                token,
+                result: Ok(image),
+            },
+        );
+    }
+    let AlbumsState::Ready(data) = &state else {
+        panic!("not ready");
+    };
+    let LayoutState::Measured(layout) = &data.layout else {
+        panic!("measured");
+    };
+    assert!(layout.rows.len() > 2, "scrolling needs more than two rows");
+    let mut decoding: Vec<(i64, u64, u64)> = data.covers.decoding();
+    decoding.sort_unstable();
+    assert_eq!(decoding.len(), 2, "only albums 2 and 6 are still decoding");
+    assert!(decoding.iter().all(|(id, _, _)| *id == 2 || *id == 6));
+    // Show only the header and first tile row: album 6 leaves every row it renders
+    // in, album 2 stays on screen.
+    advance(&mut state, AlbumsEvent::VisibleRows(0..2));
+    let AlbumsState::Ready(data) = &state else {
+        panic!("not ready");
+    };
+    let mut cancelling: Vec<(i64, u64)> = data
+        .covers
+        .entries
+        .iter()
+        .filter_map(|(id, cover)| match cover.state {
+            CoverState::Cancelling { token, .. } => Some((*id, token)),
+            CoverState::Absent | CoverState::Decoding { .. } | CoverState::Ready { .. } | CoverState::Failed => None,
+        })
+        .collect();
+    cancelling.sort_unstable();
+    assert_eq!(cancelling.len(), 1, "only the off-screen decode parks");
+    assert_eq!(cancelling[0].0, 6, "album 6 leaves every row it renders in");
+    assert_eq!(
+        cancelling[0].1,
+        decoding.iter().find(|(id, _, _)| *id == 6).expect("album 6 decodes").2,
+        "the parked decode keeps its token"
+    );
+    let mut decoding_left: Vec<(i64, u64, u64)> = data.covers.decoding();
+    decoding_left.sort_unstable();
+    assert_eq!(decoding_left.len(), 1, "album 2 keeps decoding on screen");
+    assert_eq!(decoding_left[0].0, 2);
+    let mut ready_before: Vec<i64> = data
+        .covers
+        .entries
+        .iter()
+        .filter(|(_, cover)| matches!(cover.state, CoverState::Ready { .. }))
+        .map(|(id, _)| *id)
+        .collect();
+    ready_before.sort_unstable();
+    assert!(!ready_before.is_empty(), "the settled rows are painted");
+    let reserved_before = data.covers.reserved;
     let fx = advance(&mut state, AlbumsEvent::Reload);
     assert!(matches!(fx.as_slice(), [AlbumsEffect::Load { attempt: 1 }]));
     let fx = advance(
@@ -86,19 +169,143 @@ fn identical_reload_keeps_covers_without_cancel_or_decode() {
     let AlbumsState::Ready(data) = &state else {
         panic!("not ready");
     };
-    let mut decoding = data.covers.decoding();
-    decoding.sort_unstable();
-    assert_eq!(decoding, decoding_before, "in-flight decodes keep their tokens");
-    let mut ready: Vec<i64> = data
+    let mut decoding_after: Vec<(i64, u64, u64)> = data.covers.decoding();
+    decoding_after.sort_unstable();
+    assert_eq!(decoding_after, decoding_left, "the on-screen decode keeps its token");
+    let mut cancelling_after: Vec<(i64, u64)> = data
+        .covers
+        .entries
+        .iter()
+        .filter_map(|(id, cover)| match cover.state {
+            CoverState::Cancelling { token, .. } => Some((*id, token)),
+            CoverState::Absent | CoverState::Decoding { .. } | CoverState::Ready { .. } | CoverState::Failed => None,
+        })
+        .collect();
+    cancelling_after.sort_unstable();
+    assert_eq!(
+        cancelling_after, cancelling,
+        "carried Cancelling entries stay Cancelling"
+    );
+    let mut ready_after: Vec<i64> = data
         .covers
         .entries
         .iter()
         .filter(|(_, cover)| matches!(cover.state, CoverState::Ready { .. }))
         .map(|(id, _)| *id)
         .collect();
-    ready.sort_unstable();
-    assert_eq!(ready, ready_before, "painted covers are kept");
-    assert_eq!(data.covers.reserved, reserved_before);
+    ready_after.sort_unstable();
+    assert_eq!(ready_after, ready_before, "painted covers are kept");
+    assert_eq!(
+        data.covers.reserved, reserved_before,
+        "carried entries keep their reservation"
+    );
+}
+
+#[test]
+fn reload_into_empty_cancels_kept_inflight_decodes() {
+    // N1: a reload that lands in `Empty` discards the carried covers, so kept
+    // in-flight decodes must still name their cancel targets.
+    let (mut state, decoding_before, _) = ready_with_settled_half();
+    assert_eq!(decoding_before.len(), 4, "half the covers are still decoding");
+    let mut expected: Vec<(i64, u64)> = decoding_before.iter().map(|(id, _, token)| (*id, *token)).collect();
+    expected.sort_unstable();
+    let hidden_same: Vec<AlbumEntry> = fixture::mixed()
+        .into_iter()
+        .map(|mut album| {
+            album.kind = AlbumKind::Hidden;
+            album
+        })
+        .collect();
+    let fx = advance(&mut state, AlbumsEvent::Reload);
+    assert!(matches!(fx.as_slice(), [AlbumsEffect::Load { attempt: 1 }]));
+    let fx = advance(
+        &mut state,
+        AlbumsEvent::AlbumsLoaded {
+            attempt: 1,
+            albums: hidden_same,
+        },
+    );
+    assert!(matches!(state, AlbumsState::Empty { attempt: 1, .. }));
+    let mut cancels: Vec<(i64, u64)> = Vec::new();
+    let mut rebuilds = 0;
+    for effect in &fx {
+        match effect {
+            AlbumsEffect::CancelCovers { targets } => cancels.extend(targets.iter().copied()),
+            AlbumsEffect::Rebuild => rebuilds += 1,
+            AlbumsEffect::Load { .. }
+            | AlbumsEffect::OpenAlbum(_)
+            | AlbumsEffect::Decode(_)
+            | AlbumsEffect::Paint { .. } => {
+                panic!("a reload into Empty admits nothing")
+            }
+        }
+    }
+    cancels.sort_unstable();
+    assert_eq!(cancels, expected, "kept in-flight decodes are cancelled");
+    assert_eq!(rebuilds, 1, "the empty grid still repaints");
+}
+
+#[test]
+fn reload_with_changed_cover_files_cancels_only_the_decoding_one() {
+    // N2: the reload merge keys on (album id, cover file id). A changed cover file
+    // drops the old entry, so a dropped decode names its cancel and both changed
+    // albums decode again; keying on album id alone would keep both silently.
+    let (mut state, decoding_before, ready_before) = ready_with_settled_half();
+    let (changed_decoding, old_token) = (decoding_before[0].0, decoding_before[0].2);
+    let changed_ready = ready_before[0];
+    assert_ne!(changed_decoding, changed_ready);
+    let changed: Vec<AlbumEntry> = fixture::mixed()
+        .into_iter()
+        .map(|mut album| {
+            if album.id == changed_decoding || album.id == changed_ready {
+                let file = album.cover_file_id.expect("changed albums have covers");
+                album.cover_file_id = Some(file + 500_000);
+            }
+            album
+        })
+        .collect();
+    let fx = advance(&mut state, AlbumsEvent::Reload);
+    assert!(matches!(fx.as_slice(), [AlbumsEffect::Load { attempt: 1 }]));
+    let fx = advance(
+        &mut state,
+        AlbumsEvent::AlbumsLoaded {
+            attempt: 1,
+            albums: changed,
+        },
+    );
+    assert!(matches!(state, AlbumsState::Ready(_)));
+    let mut cancels: Vec<(i64, u64)> = Vec::new();
+    let mut decodes: Vec<(i64, u64, u64)> = Vec::new();
+    for effect in &fx {
+        match effect {
+            AlbumsEffect::CancelCovers { targets } => cancels.extend(targets.iter().copied()),
+            AlbumsEffect::Decode(job) => match job.source {
+                ente_media::JobSource::Synthetic { seed } => decodes.push((job.id, job.token, seed)),
+                ente_media::JobSource::Encoded(_) => panic!("covers decode synthetic thumbnails"),
+            },
+            AlbumsEffect::Rebuild => {}
+            AlbumsEffect::Load { .. } | AlbumsEffect::OpenAlbum(_) | AlbumsEffect::Paint { .. } => {
+                panic!("a cover-file reload opens nothing and paints nothing yet")
+            }
+        }
+    }
+    assert_eq!(cancels, vec![(changed_decoding, old_token)]);
+    assert_eq!(decodes.len(), 2, "both changed covers decode again");
+    let mut decoded_ids: Vec<i64> = decodes.iter().map(|(id, _, _)| *id).collect();
+    decoded_ids.sort_unstable();
+    let mut expected_ids = vec![changed_decoding, changed_ready];
+    expected_ids.sort_unstable();
+    assert_eq!(decoded_ids, expected_ids);
+    for (id, token, seed) in &decodes {
+        assert_eq!(
+            *seed,
+            (*id as u64) * 1000 + 7 + 500_000,
+            "the new cover file seeds the decode"
+        );
+        if *id == changed_decoding {
+            assert_ne!(*token, old_token, "the dropped decode restarts with a fresh token");
+        }
+    }
 }
 
 #[test]

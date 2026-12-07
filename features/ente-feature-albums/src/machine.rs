@@ -487,8 +487,7 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                     return vec![AlbumsEffect::Rebuild];
                 }
                 let covers = {
-                    // Fresh cover set: the bumped generation fences any pool answer from
-                    // before the load, so late answers change nothing.
+                    // Fresh covers: the bumped generation fences pre-load pool answers.
                     let mut fresh = Covers::new(cover_target_px(tile_metrics(false).0, 1.0));
                     fresh.generation = generation.saturating_add(1);
                     fresh
@@ -497,8 +496,7 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                 vec![AlbumsEffect::Rebuild]
             }
             AlbumsState::Ready(old) => {
-                // Stale or duplicate answers change nothing; only `Reload` mints the
-                // next attempt.
+                // Stale or duplicate answers change nothing; only `Reload` mints attempts.
                 if attempt <= old.attempt {
                     return Vec::new();
                 }
@@ -520,9 +518,15 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                     .filter(|album| old_files.get(&album.id) == Some(&album.cover_file_id))
                     .map(|album| album.id)
                     .collect();
+                // N1: an answer that shows nothing lands in `Empty` and discards the
+                // carried set, so kept live decodes name their cancels as well.
+                // Keep in sync with `sort_and_section`'s hidden/empty-Favourites filter.
+                let lands_empty = albums.iter().all(|album| {
+                    album.kind.sections().is_empty() || (album.kind == AlbumKind::Favourites && album.file_count == 0)
+                });
                 let placeholder = Covers::new(old.covers.target_px);
                 let old_covers = std::mem::replace(&mut old.covers, placeholder);
-                let (covers, cancels) = old_covers.carry_kept(&keep);
+                let (covers, cancels) = old_covers.carry_kept_or_discard(&keep, lands_empty);
                 apply_loaded(state, attempt, sort_by, albums, covers, viewport, visible);
                 let mut fx = vec![AlbumsEffect::Rebuild];
                 if !cancels.is_empty() {
@@ -573,17 +577,14 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
         AlbumsEvent::Reload => match state {
             // A load is already in flight; one flight at a time.
             AlbumsState::Loading { .. } => Vec::new(),
-            // Mint only: the state keeps the produced attempt, so the answer to the
-            // minted attempt is the one `attempt` above it and anything at or below
-            // the stored one is stale or a duplicate.
+            // Mint only: an answer above the stored attempt is fresh; anything at or
+            // below it is stale or a duplicate.
             AlbumsState::Ready(data) => {
                 vec![AlbumsEffect::Load {
                     attempt: data.attempt.saturating_add(1),
                 }]
             }
-            // An empty list reloads through the same single path into `Loading` as a
-            // retry: there is nothing painted to preserve behind the load.
-            // Same single path out of `Failed` as `Retry` below.
+            // Empty and Failed reload into `Loading` through the same path as `Retry`.
             AlbumsState::Empty {
                 attempt,
                 viewport,
@@ -759,9 +760,8 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                     cover.state = CoverState::Absent;
                     return Vec::new();
                 }
-                // The pool services synthesize this `Budget` answer for a refused submit
-                // (`SubmitError::Full`/`TooLarge`), so the cover fails closed instead of
-                // wedging in `Decoding` (F6; `docs/design/albums.md`).
+                // The pool services synthesize this `Budget` answer for a refused submit,
+                // so the cover fails closed instead of wedging in `Decoding` (F6).
                 match reason {
                     DropReason::Cancelled | DropReason::Stale => {
                         cover.state = CoverState::Absent;
