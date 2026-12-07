@@ -14,6 +14,10 @@ use std::time::Duration;
 mod common;
 use common::{TEST_LIMIT, has_ffmpeg_cli, run_ffmpeg, run_with_timeout};
 
+/// FFmpeg's `AVERROR_INVALIDDATA` text: no demuxer accepted the input. Unnamed custom-IO input never
+/// probes as HLS, and `format_whitelist` excludes playlists as a second guard.
+const PROBE_REJECTED: &str = "Invalid data found when processing input";
+
 #[cfg(target_os = "linux")]
 #[test]
 fn h264_aac_mp4_moov_at_end_opens_and_drains_every_frame() {
@@ -308,13 +312,36 @@ fn corrupt_truncated_garbage_and_missing_codec_return_typed_errors() {
                 "expected Corrupt on garbage, got {err:?}"
             );
 
-            // HLS playlist pointing at an external URL / local file must be rejected by whitelists before sub-open.
-            let hls = b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\nhttp://127.0.0.1:9/seg.ts\n#EXT-X-ENDLIST\n";
-            let err = VideoEngine::open(Box::new(Cursor::new(hls.to_vec()))).unwrap_err();
-            assert!(
-                matches!(err, VideoError::Corrupt { .. } | VideoError::UnsupportedCodec { .. }),
-                "expected Corrupt or UnsupportedCodec on HLS playlist, got {err:?}"
+            // An HLS playlist must fail at probe without contacting its segment URL.
+            // A refused or attempted connection would report a different reason, and the listener sees it.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let hls = format!(
+                "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\nhttp://127.0.0.1:{port}/seg.ts\n#EXT-X-ENDLIST\n"
             );
+            let err = VideoEngine::open(Box::new(Cursor::new(hls.into_bytes()))).unwrap_err();
+            assert_eq!(
+                err,
+                VideoError::Corrupt {
+                    reason: PROBE_REJECTED.into()
+                },
+                "HLS playlist must fail at probe"
+            );
+            assert!(
+                matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                "the engine connected to the playlist's segment URL"
+            );
+            // Control: a real connection is observable, so the check above can fail.
+            let _probe = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while listener.accept().is_err() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "control connection never observed"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
 
             if !has_ffmpeg_cli() {
                 eprintln!("skipping truncated/unsupported codec checks: ffmpeg absent");
@@ -346,16 +373,17 @@ fn corrupt_truncated_garbage_and_missing_codec_return_typed_errors() {
                 "expected Corrupt on truncated mp4, got {err:?}"
             );
 
-            // HLS and ffconcat playlists referencing a valid local file must be rejected by whitelists.
+            // HLS and ffconcat playlists referencing a valid local file must be rejected before any sub-open.
             let local_hls = format!(
                 "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\nfile://{}\n#EXT-X-ENDLIST\n",
                 mp4_path.display()
             );
             let err = VideoEngine::open(Box::new(Cursor::new(local_hls.into_bytes()))).unwrap_err();
-            assert!(
-                matches!(err, VideoError::Corrupt { .. } | VideoError::UnsupportedCodec { .. }),
-                "expected whitelist rejection on local HLS playlist, got {err:?}"
-            );
+            // The segment is a valid MP4, so a sub-open would have produced a playable stream instead.
+            let probe_rejected = VideoError::Corrupt {
+                reason: PROBE_REJECTED.into(),
+            };
+            assert_eq!(err, probe_rejected, "local HLS playlist must fail at probe");
             let ffconcat = b"ffconcat version 1.0\nfile nonexistent_local_seg.mp4\n";
             let err = VideoEngine::open(Box::new(Cursor::new(ffconcat.to_vec()))).unwrap_err();
             assert!(
@@ -501,5 +529,47 @@ fn non_linux_stub_reports_unsupported_platform() {
     run_with_timeout("non_linux_stub_reports_unsupported_platform", TEST_LIMIT, || {
         let err = VideoEngine::open(Box::new(Cursor::new(vec![0u8; 64]))).unwrap_err();
         assert_eq!(err, VideoError::UnsupportedPlatform);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn raw_h264_with_b_frames_gets_advancing_timestamps() {
+    run_with_timeout("raw_h264_with_b_frames_gets_advancing_timestamps", TEST_LIMIT, || {
+        if !has_ffmpeg_cli() {
+            eprintln!("skipping raw_h264_with_b_frames_gets_advancing_timestamps: ffmpeg absent");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // An Annex B elementary stream carries no container timestamps; B-frames defeat interpolation.
+        let bytes = run_ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1.0:size=64x48:rate=20",
+                "-c:v",
+                "libx264",
+                "-bf",
+                "2",
+                "-pix_fmt",
+                "yuv420p",
+                "-f",
+                "h264",
+            ],
+            &dir.path().join("raw.h264"),
+        );
+        let opened = VideoEngine::open(Box::new(Cursor::new(bytes))).expect("open raw H.264");
+        opened.control.play();
+        let mut pts = Vec::new();
+        while let Some(frame) = opened.video.pop() {
+            pts.push(frame.pts);
+        }
+        assert_eq!(pts.len(), 20, "state={:?}", opened.control.state());
+        assert!(
+            pts.windows(2).all(|w| w[0] < w[1]),
+            "presentation times must advance frame by frame: {pts:?}"
+        );
+        opened.control.stop();
     });
 }

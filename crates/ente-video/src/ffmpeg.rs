@@ -36,7 +36,7 @@ impl Seek for NonEofSource {
 
 pub(crate) struct Backend {
     input: format::context::Input,
-    v: (usize, Rational, decoder::Video, Duration),
+    v: (usize, Rational, decoder::Video, Duration, Duration),
     a: Option<(usize, Rational, decoder::Audio, Duration, Duration)>,
     sws: SwsSlot,
     swr: SwrSlot,
@@ -85,11 +85,12 @@ impl Backend {
             (None, None)
         };
         let vd = ts_to_dur(Some(vs.duration()), v_tb).filter(|d| !d.is_zero());
+        let frame_dur = fps.map_or(Duration::ZERO, |f| Duration::from_secs_f64(1.0 / f));
         let us = input.duration();
         let duration = (us > 0).then(|| Duration::from_micros(us as u64)).or(vd);
         let me = Self {
             input,
-            v: (v_idx, v_tb, v_dec, Duration::ZERO),
+            v: (v_idx, v_tb, v_dec, Duration::ZERO, frame_dur),
             a,
             sws: None,
             swr: None,
@@ -114,8 +115,10 @@ impl Backend {
             }
             let mut dec = frame::Video::empty();
             if recv_one(&mut self.v.2, &mut dec)? {
-                self.v.3 = ts_to_dur(dec.timestamp(), self.v.1).unwrap_or(self.v.3);
-                let vf = convert_video(&mut self.sws, &dec, self.v.3)?;
+                // Untimed frames (raw Annex B H.264 with B-frames) advance by one frame interval.
+                let pts = ts_to_dur(dec.timestamp(), self.v.1).unwrap_or(self.v.3);
+                self.v.3 = pts + self.v.4;
+                let vf = convert_video(&mut self.sws, &dec, pts)?;
                 return Ok(StepData::More(Some(vf), None));
             }
             if let Some(a) = self.a.as_mut() {
