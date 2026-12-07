@@ -205,10 +205,9 @@ pub enum AlbumsEvent {
         attempt: u64,
         message: String,
     },
-    /// An explicit reload trigger (pull-to-refresh, window focus): mints the next attempt
-    /// and emits `Load` for the caller to run. From `Ready` the shown list stays up behind
-    /// the refresh, so only an answer above the produced attempt is accepted and stale or
-    /// duplicate answers change nothing; from `Empty`/`Failed` it loads like `Retry`.
+    /// Reload trigger (pull-to-refresh, window focus): mints the next attempt and emits
+    /// `Load`. `Ready` stays behind the shown list (only a higher answer is fresh);
+    /// `Empty`/`Failed` load like `Retry`.
     Reload,
     Retry,
     SelectAlbum(i64),
@@ -440,14 +439,6 @@ fn apply_loaded(
     }
 }
 
-/// Fresh cover set for a first load: the cover generation fences any pool answer from
-/// before the load, so late answers change nothing.
-fn fresh_covers(generation: u64) -> Covers {
-    let mut covers = Covers::new(cover_target_px(tile_metrics(false).0, 1.0));
-    covers.generation = generation.saturating_add(1);
-    covers
-}
-
 /// Total transition table over every state × event pair (no wildcard arms).
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
@@ -495,7 +486,13 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                     };
                     return vec![AlbumsEffect::Rebuild];
                 }
-                let covers = fresh_covers(generation);
+                let covers = {
+                    // Fresh cover set: the bumped generation fences any pool answer from
+                    // before the load, so late answers change nothing.
+                    let mut fresh = Covers::new(cover_target_px(tile_metrics(false).0, 1.0));
+                    fresh.generation = generation.saturating_add(1);
+                    fresh
+                };
                 apply_loaded(state, attempt, sort_by, albums, covers, viewport, visible);
                 vec![AlbumsEffect::Rebuild]
             }
@@ -518,12 +515,11 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                 for album in &old.albums {
                     old_files.insert(album.id, album.cover_file_id);
                 }
-                let mut keep = HashSet::with_capacity(albums.len());
-                for album in &albums {
-                    if old_files.get(&album.id) == Some(&album.cover_file_id) {
-                        keep.insert(album.id);
-                    }
-                }
+                let keep: HashSet<i64> = albums
+                    .iter()
+                    .filter(|album| old_files.get(&album.id) == Some(&album.cover_file_id))
+                    .map(|album| album.id)
+                    .collect();
                 let placeholder = Covers::new(old.covers.target_px);
                 let old_covers = std::mem::replace(&mut old.covers, placeholder);
                 let (covers, cancels) = old_covers.carry_kept(&keep);
