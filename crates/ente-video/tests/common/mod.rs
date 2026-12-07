@@ -1,15 +1,15 @@
 //! Shared fixture helpers for the `ente-video` integration tests: watchdogs and the `ffmpeg` CLI.
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 /// Whole-test budget: every test body runs under it, so a hang anywhere (open, a drain, stop)
 /// fails the test instead of wedging CI.
 pub const TEST_LIMIT: Duration = Duration::from_secs(120);
-/// Budget for one `ffmpeg` CLI run; on expiry the child is killed and reaped before failing.
+/// Budget for one `ffmpeg` CLI run; on expiry the test fails and the child is killed and reaped.
 const FFMPEG_LIMIT: Duration = Duration::from_secs(60);
 
 pub fn run_with_timeout<T: Send + 'static>(
@@ -38,37 +38,39 @@ pub fn run_with_timeout<T: Send + 'static>(
     }
 }
 
-/// Runs `cmd` to completion under [`FFMPEG_LIMIT`], killing and reaping it on expiry.
+/// Kills (if still running) and reaps the child on every exit path, including errors and panics.
+struct Reaped(Child);
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
+    }
+}
+
+/// Runs `cmd` to completion under [`FFMPEG_LIMIT`]. Stderr goes to an unnamed temp file, so no
+/// pipe can block the child and no reader outlives the deadline.
 fn output_with_deadline(cmd: &mut Command) -> std::io::Result<Output> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let Some(mut pipe) = child.stderr.take() else {
-        panic!("ffmpeg stderr was not piped");
-    };
-    // Drain stderr off-thread so a chatty child never blocks on a full pipe.
-    let reader = std::thread::Builder::new()
-        .name("ffmpeg-stderr".into())
-        .spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })?;
+    let mut log = tempfile::tempfile()?;
+    let stderr_sink = log.try_clone()?;
+    let mut child = Reaped(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(stderr_sink)
+            .spawn()?,
+    );
     let deadline = Instant::now() + FFMPEG_LIMIT;
     let status = loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = child.0.try_wait()? {
             break status;
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("ffmpeg {cmd:?} exceeded {FFMPEG_LIMIT:?}; killed and reaped");
-        }
+        assert!(Instant::now() < deadline, "ffmpeg {cmd:?} exceeded {FFMPEG_LIMIT:?}");
         std::thread::sleep(Duration::from_millis(10));
     };
-    let stderr = reader.join().unwrap_or_default();
+    let mut stderr = Vec::new();
+    log.seek(SeekFrom::Start(0))?;
+    log.read_to_end(&mut stderr)?;
     Ok(Output {
         status,
         stdout: Vec::new(),

@@ -8,7 +8,6 @@ use crate::types::*;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 static LIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
@@ -90,7 +89,6 @@ impl Shared {
 #[derive(Debug)]
 pub struct VideoControl {
     shared: Arc<Shared>,
-    join: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl VideoControl {
@@ -111,11 +109,8 @@ impl VideoControl {
             g.0.push_back(DecoderEvent::Stop);
         }
         s.cv.notify_all();
+        // Never join: a caller's thread-local destructors may still block after the exit flag.
         let _ = s.wait_obs(g, Duration::from_millis(500), |g| !g.3);
-        // Join only a finished thread: the exit flag precedes thread-local destructors, which may block.
-        if let Some(h) = lock_unpoison(&self.join).take().filter(JoinHandle::is_finished) {
-            let _ = h.join();
-        }
     }
     pub fn state(&self) -> DecoderState {
         lock_unpoison(&self.shared.mb).1.clone()
@@ -160,7 +155,8 @@ impl VideoEngine {
         });
         let slot = acquire_slot(&LIVE_WORKERS, 16, Some(Arc::clone(&shared)))?;
         let (ws, (tx, rx)) = (Arc::clone(&shared), mpsc::sync_channel(1));
-        let handle = std::thread::Builder::new()
+        // Detached: the admission slot, not a join, bounds live workers (see `WorkerSlot`).
+        std::thread::Builder::new()
             .name("ente-video-decode".into())
             .spawn(move || {
                 let _s = slot;
@@ -168,21 +164,12 @@ impl VideoEngine {
             })
             .map_err(|e| VideoError::corrupt(format!("failed to spawn decode thread: {e}")))?;
         let gone = || Err(VideoError::corrupt("worker exited during open"));
-        let info = match rx.recv().unwrap_or_else(|_| gone()) {
-            Ok(info) => info,
-            Err(err) => {
-                let _ = handle.join();
-                return Err(err);
-            }
-        };
+        let info = rx.recv().unwrap_or_else(|_| gone())?;
         Ok(Opened {
             info,
             video: QueueReader(Arc::clone(&shared.vq)),
             audio: QueueReader(Arc::clone(&shared.aq)),
-            control: VideoControl {
-                shared,
-                join: Mutex::new(Some(handle)),
-            },
+            control: VideoControl { shared },
         })
     }
 }

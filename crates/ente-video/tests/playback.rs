@@ -115,7 +115,12 @@ fn h264_aac_mp4_moov_at_end_opens_and_drains_every_frame() {
                 "must drain all 30 frames without dropping tail frames (state={:?})",
                 opened.control.state()
             );
-            assert!(!audio_chunks.is_empty());
+            // The whole 1.5 s tone arrives, not just its first chunks (one AAC frame of slack).
+            let pcm_frames: usize = audio_chunks.iter().map(|c| c.samples.len() / 2).sum();
+            assert!(
+                pcm_frames >= 48_000 * 148 / 100,
+                "only {pcm_frames} PCM frames of 1.5 s"
+            );
             for chunk in &audio_chunks {
                 assert_eq!(chunk.sample_rate, AUDIO_OUTPUT_SAMPLE_RATE);
                 assert_eq!(chunk.channels, AUDIO_OUTPUT_CHANNELS);
@@ -225,7 +230,8 @@ fn hevc_10bit_mov_and_vp9_opus_webm_open_and_decode() {
         assert!(
             a_rx.recv_timeout(Duration::from_secs(20))
                 .expect("webm audio timed out")
-                > 0
+                >= 2 * 48_000 * 48 / 100,
+            "the whole 0.5 s Opus tone must arrive"
         );
         a_thread.join().unwrap();
         assert_eq!(opened_webm.control.state(), DecoderState::Ended);

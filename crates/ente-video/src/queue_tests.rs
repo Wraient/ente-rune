@@ -165,3 +165,29 @@ fn pause_interrupt_returns_item_and_finish_ends_pop() {
     drop(reader);
     assert_eq!(q.push(SizedItem { id: 4, bytes: 10 }, &stop, &pause), Ok(()));
 }
+
+#[test]
+fn dropping_the_reader_releases_a_waiting_producer() {
+    let q = BoundedQueue::new(1, 100);
+    let reader = QueueReader(Arc::clone(&q));
+    let (stop, pause) = (AtomicBool::new(false), AtomicBool::new(false));
+    q.push(SizedItem { id: 1, bytes: 10 }, &stop, &pause).unwrap();
+    let q_prod = Arc::clone(&q);
+    let producer = std::thread::Builder::new()
+        .name("queue-test-orphaned-producer".into())
+        .spawn(move || {
+            let (stop, pause) = (AtomicBool::new(false), AtomicBool::new(false));
+            q_prod.push(SizedItem { id: 2, bytes: 10 }, &stop, &pause)
+        })
+        .unwrap();
+    await_waiter(&q);
+    drop(reader);
+    let res = recv_with_timeout("queue-test-orphaned-join", Duration::from_secs(2), move || {
+        producer.join()
+    });
+    assert_eq!(
+        res.unwrap(),
+        Ok(()),
+        "a closed queue discards the item and releases the producer"
+    );
+}
