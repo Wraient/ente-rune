@@ -580,35 +580,7 @@ fn session_is_live(path: &Path) -> Result<bool, ScratchError> {
 }
 
 fn sweep_entries(path: &Path) -> Result<(), ScratchError> {
-    let entries = fs::read_dir(path).map_err(|error| io_error("read scratch root", path, error))?;
-    let mut first_error = None;
-    let mut paths = Vec::new();
-    let mut path_bytes = 0usize;
-    for entry in entries {
-        match entry {
-            Ok(entry) => {
-                let entry_path = entry.path();
-                if entry_path.file_name() == Some(OsStr::new(ROOT_LOCK_NAME)) {
-                    continue;
-                }
-                path_bytes = path_bytes.saturating_add(entry_path.as_os_str().len());
-                if paths.len() >= MAX_SWEEP_ENTRIES || path_bytes > MAX_SWEEP_PATH_BYTES {
-                    first_error.get_or_insert_with(|| {
-                        io_error(
-                            "read scratch root",
-                            path,
-                            io::Error::other("scratch root exceeds the sweep bound"),
-                        )
-                    });
-                    break;
-                }
-                paths.push(entry_path);
-            }
-            Err(error) => {
-                first_error.get_or_insert_with(|| io_error("read scratch entry", path, error));
-            }
-        }
-    }
+    let (mut paths, mut first_error) = collect_sweep_batch(path)?;
     paths.sort();
     let deadline = Instant::now() + SWEEP_BUDGET;
     for entry_path in paths {
@@ -661,6 +633,57 @@ fn sweep_entries(path: &Path) -> Result<(), ScratchError> {
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+/// List this sweep's batch: every entry except the root lock, capped by the sweep bound.
+/// No clock is read here, so the bound is exact no matter how slow the filesystem is; the
+/// caller removes the batch within `SWEEP_BUDGET`. A directory read failure is returned,
+/// while per-entry failures are reported alongside the batch and still allow a sweep.
+fn collect_sweep_batch(path: &Path) -> Result<(Vec<PathBuf>, Option<ScratchError>), ScratchError> {
+    let entries = fs::read_dir(path).map_err(|error| io_error("read scratch root", path, error))?;
+    let listed = entries.filter_map(|entry| match entry {
+        Ok(entry) => {
+            let entry_path = entry.path();
+            (entry_path.file_name() != Some(OsStr::new(ROOT_LOCK_NAME))).then_some(Ok(entry_path))
+        }
+        Err(error) => Some(Err(error)),
+    });
+    Ok(apply_sweep_bound(path, listed))
+}
+
+/// Split a root listing into this sweep's batch. The batch holds at most
+/// `MAX_SWEEP_ENTRIES` / `MAX_SWEEP_PATH_BYTES`; anything beyond is left for a later
+/// sweep and reported as the bound error. The listing is consumed lazily, so an over-full
+/// root never materialises more than one batch. Pure: no clock, no IO.
+fn apply_sweep_bound(
+    root: &Path,
+    listed: impl IntoIterator<Item = Result<PathBuf, io::Error>>,
+) -> (Vec<PathBuf>, Option<ScratchError>) {
+    let mut paths = Vec::new();
+    let mut path_bytes = 0usize;
+    let mut bound = None;
+    for entry in listed {
+        match entry {
+            Ok(entry_path) => {
+                path_bytes = path_bytes.saturating_add(entry_path.as_os_str().len());
+                if paths.len() >= MAX_SWEEP_ENTRIES || path_bytes > MAX_SWEEP_PATH_BYTES {
+                    bound.get_or_insert_with(|| {
+                        io_error(
+                            "read scratch root",
+                            root,
+                            io::Error::other("scratch root exceeds the sweep bound"),
+                        )
+                    });
+                    break;
+                }
+                paths.push(entry_path);
+            }
+            Err(error) => {
+                bound.get_or_insert_with(|| io_error("read scratch entry", root, error));
+            }
+        }
+    }
+    (paths, bound)
 }
 
 fn windows_attributes(metadata: &fs::Metadata) -> u32 {
