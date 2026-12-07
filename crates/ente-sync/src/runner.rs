@@ -158,22 +158,6 @@ pub(crate) fn finish_pending_credential_cleanup(config: &Config) -> Result<()> {
 }
 
 impl Runner {
-    fn new(
-        config: Config,
-        vault: Arc<Vault>,
-        events: Events,
-        generation: Arc<AtomicU64>,
-        worker_generation: u64,
-    ) -> Result<Self> {
-        Self::new_with_viewer(
-            config,
-            vault,
-            events,
-            generation,
-            worker_generation,
-            crate::viewer::ViewerRunner::new,
-        )
-    }
     /// This account's directory in the cache root (see `owner_cache`).
     fn cache_of(&self, user_id: i64) -> Result<PathBuf> {
         owner_cache(&self.config.cache_dir, &replica_owner(&self.config.endpoint, user_id))

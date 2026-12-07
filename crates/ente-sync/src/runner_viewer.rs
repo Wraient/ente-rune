@@ -5,6 +5,22 @@ use super::*;
 use crate::viewer::ViewerCommand;
 
 impl Runner {
+    pub(super) fn new(
+        config: Config,
+        vault: Arc<Vault>,
+        events: Events,
+        generation: Arc<AtomicU64>,
+        worker_generation: u64,
+    ) -> Result<Self> {
+        Self::new_with_viewer(
+            config,
+            vault,
+            events,
+            generation,
+            worker_generation,
+            crate::viewer::ViewerRunner::new,
+        )
+    }
     pub(super) fn new_with_viewer(
         config: Config,
         vault: Arc<Vault>,
