@@ -272,6 +272,9 @@ fn dropping_audio_reader_never_stalls_video_and_stop_unblocks_stalled_read() {
             drop_armed.store(true, std::sync::atomic::Ordering::Release);
             let stop_drop_start = Instant::now();
             opened_drop.control.stop();
+            // The worker must already be inside the blocked `drop()` when `stop()` gives up on it.
+            let in_drop = drop_gate.0.lock().unwrap().0;
+            assert!(in_drop, "stop() returned before the worker reached MediaSource::drop()");
             assert!(
                 // A stalled worker never exits, so stop() spends exactly its budget, then detaches.
                 (STOP_WAIT..STOP_WAIT * 2).contains(&stop_drop_start.elapsed()),

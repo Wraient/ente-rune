@@ -12,7 +12,7 @@ use std::io::Cursor;
 use std::time::Duration;
 
 mod common;
-use common::{TEST_LIMIT, ffmpeg_version, has_ffmpeg_cli, run_ffmpeg, run_with_timeout};
+use common::{TEST_LIMIT, ffmpeg_supports, has_ffmpeg_cli, run_ffmpeg, run_with_timeout};
 
 /// FFmpeg's `AVERROR_INVALIDDATA` text: no demuxer accepted the input. Unnamed custom-IO input never
 /// probes as HLS, and `format_whitelist` excludes playlists as a second guard. Matched by substring so
@@ -259,9 +259,10 @@ fn hevc_10bit_mov_and_vp9_opus_webm_open_and_decode() {
 #[test]
 fn display_matrix_rotation_is_reported() {
     run_with_timeout("display_matrix_rotation_is_reported", TEST_LIMIT, || {
-        // `-display_rotation` arrived in FFmpeg 6.
-        if ffmpeg_version().is_none_or(|major| major < 6) {
-            eprintln!("skipping display_matrix_rotation_is_reported: needs the ffmpeg CLI, version 6 or newer");
+        if ffmpeg_supports("display_rotation") != Some(true) {
+            eprintln!(
+                "skipping display_matrix_rotation_is_reported: needs an ffmpeg CLI with -display_rotation (6.0+)"
+            );
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -457,9 +458,12 @@ fn corrupt_truncated_garbage_and_missing_codec_return_typed_errors() {
                 &huge_path,
             );
             let err = VideoEngine::open(Box::new(Cursor::new(huge))).unwrap_err();
-            assert!(
-                matches!(err, VideoError::Corrupt { .. }),
-                "expected Corrupt on oversized dimensions, got {err:?}"
+            assert_eq!(
+                err,
+                VideoError::Corrupt {
+                    reason: "invalid or oversized frame dimensions".into()
+                },
+                "the dimension preflight, not a later decode failure, must reject it"
             );
 
             // MediaSource returning UnexpectedEof mid-stream after complete packets must report Io, never Ended.

@@ -15,8 +15,8 @@ pub const AUDIO_OUTPUT_CHANNELS: u16 = 2;
 pub const MAX_LIVE_WORKERS: usize = 16;
 pub const STOP_WAIT: Duration = Duration::from_millis(500);
 
-/// Contract: `read`, `seek` and `drop` must not panic (a panic becomes [`VideoError::Io`]) and must return promptly:
-/// FFmpeg cannot interrupt a call in progress, so a stalled call holds a decode slot until it returns (design doc).
+/// Contract: `read`, `seek` and `drop` return promptly and never panic (a read/seek panic still becomes `Io`). FFmpeg
+/// cannot interrupt a call in progress, so a stalled call holds a decode slot until it returns (design doc).
 pub trait MediaSource: Read + Seek + Send + 'static {}
 impl<T: Read + Seek + Send + 'static> MediaSource for T {}
 

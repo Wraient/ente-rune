@@ -17,12 +17,12 @@ type Mailbox = (VecDeque<DecoderEvent>, DecoderState, u64, bool);
 struct WorkerSlot<'a>(&'a AtomicUsize, Option<Arc<Shared>>);
 impl Drop for WorkerSlot<'_> {
     fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release); // Before the exit flag, so an acknowledged `stop()` frees a slot.
         if let Some(s) = self.1.take() {
-            lock_unpoison(&s.mb).3 = true;
             s.finish_queues(false); // Wakes readers even when the worker unwinds past the machine.
+            lock_unpoison(&s.mb).3 = true;
             s.obs.notify_all();
         }
-        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 fn acquire_slot(c: &AtomicUsize, cap: usize, notify: Option<Arc<Shared>>) -> Result<WorkerSlot<'_>, VideoError> {

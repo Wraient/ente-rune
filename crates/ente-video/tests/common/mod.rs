@@ -27,19 +27,23 @@ pub fn run_with_timeout<T: Send + 'static>(
         let _ = tx.send(f());
     });
     let h = spawned.unwrap_or_else(|e| panic!("{label} spawn failed: {e}"));
-    match rx.recv_timeout(timeout) {
-        Ok(val) => {
-            if let Err(e) = h.join() {
-                std::panic::resume_unwind(e);
-            }
-            val
-        }
+    let deadline = Instant::now() + timeout;
+    let res = rx.recv_timeout(timeout);
+    if let Err(RecvTimeoutError::Timeout) = res {
+        panic!("{label} timed out after {timeout:?}");
+    }
+    // One deadline covers the result and the thread's exit: `join` also waits on thread-local destructors.
+    while !h.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "{label} timed out after {timeout:?} in thread teardown"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    match h.join() {
         // The body panicked: re-raise its own message rather than reporting a timeout.
-        Err(RecvTimeoutError::Disconnected) => match h.join() {
-            Err(e) => std::panic::resume_unwind(e),
-            Ok(()) => panic!("{label} exited without a result"),
-        },
-        Err(RecvTimeoutError::Timeout) => panic!("{label} timed out after {timeout:?}"),
+        Err(e) => std::panic::resume_unwind(e),
+        Ok(()) => res.unwrap_or_else(|_| panic!("{label} exited without a result")),
     }
 }
 
@@ -84,44 +88,29 @@ fn output_with_deadline(cmd: &mut Command) -> std::io::Result<Output> {
 }
 
 pub fn has_ffmpeg_cli() -> bool {
-    ffmpeg_version().is_some()
+    ffmpeg_help().is_some()
 }
 
-/// `Some(major)` when the `ffmpeg` CLI is on `PATH`; the major is `u32::MAX` for builds that report
-/// no release number (git snapshots such as `N-113000-g...`), which are newer than any release.
-pub fn ffmpeg_version() -> Option<u32> {
-    match output_with_deadline(Command::new("ffmpeg").arg("-version")) {
+/// Whether the `ffmpeg` CLI accepts `option` (e.g. `display_rotation`, added in FFmpeg 6.0); `None` when the
+/// CLI is absent. Probing the option itself, not the version banner, also handles git snapshots.
+pub fn ffmpeg_supports(option: &str) -> Option<bool> {
+    ffmpeg_help().map(|help| help.contains(&format!("-{option}")))
+}
+
+fn ffmpeg_help() -> Option<String> {
+    match output_with_deadline(Command::new("ffmpeg").args(["-hide_banner", "-h", "full"])) {
         Ok(out) => {
-            let text = String::from_utf8_lossy(&out.stderr);
+            let text = String::from_utf8_lossy(&out.stderr).into_owned();
             assert!(
                 out.status.success(),
-                "ffmpeg -version exited with {}: {text}",
+                "ffmpeg -h full exited with {}: {text}",
                 out.status
             );
-            Some(parse_major(&text))
+            Some(text)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => panic!("ffmpeg -version failed to launch: {e}"),
+        Err(e) => panic!("ffmpeg -h full failed to launch: {e}"),
     }
-}
-
-/// Major release from `ffmpeg version 7.1.1 ...` or `ffmpeg version n6.1 ...`.
-fn parse_major(version_output: &str) -> u32 {
-    let word = version_output.split_whitespace().nth(2).unwrap_or("");
-    let digits: String = word
-        .trim_start_matches('n')
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    digits.parse().unwrap_or(u32::MAX)
-}
-
-#[test]
-fn parse_major_reads_release_tags_and_treats_snapshots_as_newest() {
-    assert_eq!(parse_major("ffmpeg version 7.1.1 Copyright (c) 2000-2025"), 7);
-    assert_eq!(parse_major("ffmpeg version n6.1.2 Copyright"), 6);
-    assert_eq!(parse_major("ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright"), 4);
-    assert_eq!(parse_major("ffmpeg version N-113000-gabcdef Copyright"), u32::MAX);
 }
 
 pub fn run_ffmpeg(args: &[&str], out_path: &Path) -> Vec<u8> {

@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Instant;
 
 #[test]
 fn worker_slot_admission_bounds_live_workers_until_drop() {
@@ -88,6 +89,17 @@ fn mailbox_flood_keeps_the_newest_commands_and_the_pause_flag_matches_the_tail()
     lock_unpoison(&s.mb).3 = true;
 }
 
+fn spawn_reader<T: QueuedItem + Send + 'static>(
+    reader: QueueReader<T>,
+    tx: mpsc::Sender<bool>,
+) -> std::thread::JoinHandle<Result<(), mpsc::SendError<bool>>> {
+    let pop = move || tx.send(reader.pop().is_none());
+    std::thread::Builder::new()
+        .name("exit-reader".into())
+        .spawn(pop)
+        .unwrap()
+}
+
 #[test]
 fn worker_exit_finishes_both_queues_so_waiting_readers_wake() {
     let shared = Arc::new(Shared {
@@ -99,22 +111,56 @@ fn worker_exit_finishes_both_queues_so_waiting_readers_wake() {
         vq: BoundedQueue::new(1, 1),
         aq: BoundedQueue::new(1, 1),
     });
-    let (video, audio) = (QueueReader(Arc::clone(&shared.vq)), QueueReader(Arc::clone(&shared.aq)));
     let (tx, rx) = mpsc::channel();
-    let readers = std::thread::Builder::new()
-        .name("exit-readers".into())
-        .spawn(move || {
-            let _ = tx.send((video.pop().is_none(), audio.pop().is_none()));
-        })
-        .unwrap();
+    let readers = [
+        spawn_reader(QueueReader(Arc::clone(&shared.vq)), tx.clone()),
+        spawn_reader(QueueReader(Arc::clone(&shared.aq)), tx),
+    ];
+    // `pop` exposes no wait checkpoint; give both readers time to block, so a regression hangs them.
+    std::thread::sleep(Duration::from_millis(50));
     let live = AtomicUsize::new(0);
     // A worker that unwinds past the machine (state still `Decoding`) drops its slot all the same.
     drop(acquire_slot(&live, 1, Some(Arc::clone(&shared))).expect("slot"));
-    assert_eq!(
-        rx.recv_timeout(Duration::from_secs(5)),
-        Ok((true, true)),
-        "readers stayed blocked"
-    );
-    readers.join().unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "a reader stayed blocked"
+        );
+    }
+    readers.into_iter().for_each(|r| r.join().unwrap().unwrap());
     assert!(lock_unpoison(&shared.mb).3, "the exit flag is still published");
+}
+
+#[test]
+fn the_slot_is_free_before_the_exit_flag_is_published() {
+    let shared = Arc::new(Shared {
+        mb: Mutex::new((VecDeque::new(), DecoderState::Stopped, 0, false)),
+        cv: Condvar::new(),
+        obs: Condvar::new(),
+        stop: Arc::new(AtomicBool::new(true)),
+        pause: AtomicBool::new(false),
+        vq: BoundedQueue::new(1, 1),
+        aq: BoundedQueue::new(1, 1),
+    });
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    let slot = acquire_slot(&LIVE, 1, Some(Arc::clone(&shared))).expect("slot");
+    // Hold the mailbox lock, as `stop()` does while it waits for the exit flag.
+    let guard = lock_unpoison(&shared.mb);
+    let dropper = std::thread::Builder::new()
+        .name("slot-dropper".into())
+        .spawn(move || drop(slot))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while LIVE.load(Ordering::Acquire) != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the slot is still held when the exit flag can be seen"
+        );
+        std::thread::yield_now();
+    }
+    assert!(!guard.3, "the exit flag is published after the slot is freed");
+    drop(guard);
+    dropper.join().unwrap();
+    assert!(lock_unpoison(&shared.mb).3);
 }
