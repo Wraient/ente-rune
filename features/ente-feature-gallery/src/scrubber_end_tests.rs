@@ -87,11 +87,8 @@ fn end_press_move_release_preserves_the_displayed_position() {
     });
     settle(&mut rt);
     let before = centre(&rt, "scrubber-thumb");
-    let rail = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("scrubber"))
-        .unwrap();
+    let elements = rt.elements();
+    let rail = elements.iter().find(|e| e.key.as_deref() == Some("scrubber")).unwrap();
     assert!(
         (before - (rail.rect[1] + rail.rect[3] - crate::scrubber::INSET)).abs() < 1.0,
         "End must place the thumb at the shared track endpoint"
@@ -230,16 +227,19 @@ fn hovered_pill_tracks_the_pointer_not_the_month_start() {
             id: 3,
             creation_time: 3,
             day: date(2026, 5, 20),
+            kind: crate::FileKind::Image,
         },
         crate::Item {
             id: 2,
             creation_time: 2,
             day: date(2026, 5, 20),
+            kind: crate::FileKind::Image,
         },
         crate::Item {
             id: 1,
             creation_time: 1,
             day: date(2026, 5, 20),
+            kind: crate::FileKind::Image,
         },
     ];
     let grid = Grid::for_width(1063.0);
@@ -339,6 +339,7 @@ fn up_from_end_reaches_the_last_month_start_before_the_maximum() {
             id,
             creation_time: id,
             day: date(2026, 11, 1),
+            kind: crate::FileKind::Image,
         });
         id -= 1;
     }
@@ -347,6 +348,7 @@ fn up_from_end_reaches_the_last_month_start_before_the_maximum() {
             id,
             creation_time: id,
             day: date(2026, 10, 1),
+            kind: crate::FileKind::Image,
         });
         id -= 1;
     }
@@ -354,6 +356,7 @@ fn up_from_end_reaches_the_last_month_start_before_the_maximum() {
         id,
         creation_time: id,
         day: date(2026, 9, 1),
+        kind: crate::FileKind::Image,
     });
     let mut rt = super::probe_harness_items("scrubber-end-months", (1063.0, 623.0), items);
     rt.update(|_, tx| tx.focus("scrubber-thumb", true));
@@ -676,6 +679,7 @@ fn clicking_expanded_year_pill_does_not_reset_to_top() {
                 id: next_id,
                 creation_time: next_id,
                 day: date(year, month, 15),
+                kind: crate::FileKind::Image,
             });
             next_id -= 1;
         }
