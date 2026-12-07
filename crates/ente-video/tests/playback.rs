@@ -25,12 +25,10 @@ fn run_with_timeout<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> T {
     let (tx, rx) = std::sync::mpsc::channel();
-    let h = match std::thread::Builder::new().name(label.into()).spawn(move || {
+    let spawned = std::thread::Builder::new().name(label.into()).spawn(move || {
         let _ = tx.send(f());
-    }) {
-        Ok(h) => h,
-        Err(e) => panic!("{label} spawn failed: {e}"),
-    };
+    });
+    let h = spawned.unwrap_or_else(|e| panic!("{label} spawn failed: {e}"));
     let val = rx
         .recv_timeout(timeout)
         .unwrap_or_else(|e| panic!("{label} timed out after {timeout:?}: {e}"));
