@@ -103,6 +103,14 @@ fn open_does_not_sweep_a_live_session() {
     assert!(!session_path.exists());
 }
 
+fn stale_count(root: &ScratchRoot) -> usize {
+    fs::read_dir(root.path())
+        .expect("read root")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name() != ROOT_LOCK_NAME)
+        .count()
+}
+
 #[test]
 fn sweep_bounds_the_entries_it_retains() {
     let directory = tempdir().expect("tempdir");
@@ -110,20 +118,85 @@ fn sweep_bounds_the_entries_it_retains() {
     for index in 0..=MAX_SWEEP_ENTRIES {
         fs::write(root.path().join(format!("stale-{index:05}")), b"x").expect("write stale");
     }
+    // One sweep collects at most MAX_SWEEP_ENTRIES, so at least one entry is never
+    // collected and survives no matter how much of the wall-clock removal budget a
+    // loaded machine leaves this sweep.
     let _ = ScratchRoot::prepare(directory.path()).expect("bounded sweep");
-    let remaining = fs::read_dir(root.path())
-        .expect("read root")
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_name() != ROOT_LOCK_NAME)
-        .count();
-    assert_eq!(remaining, 1, "one entry is left for the next best-effort sweep");
-    let _ = ScratchRoot::prepare(directory.path()).expect("second sweep");
-    let remaining = fs::read_dir(root.path())
-        .expect("read root")
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_name() != ROOT_LOCK_NAME)
-        .count();
-    assert_eq!(remaining, 0);
+    let remaining = stale_count(&root);
+    assert!(
+        remaining >= 1,
+        "a bounded sweep leaves at least one entry for the next sweep, left {remaining}"
+    );
+    // Later sweeps finish the leftovers; each runs with a fresh removal budget.
+    for _ in 0..8 {
+        if stale_count(&root) == 0 {
+            break;
+        }
+        let _ = ScratchRoot::prepare(directory.path()).expect("follow-up sweep");
+    }
+    assert_eq!(stale_count(&root), 0, "later sweeps finish what the bounded sweep left");
+}
+
+#[test]
+fn sweep_batch_bound_pins_exactly_max_entries() {
+    let root = PathBuf::from("scratch-test-root");
+    let listed: Vec<Result<PathBuf, io::Error>> = (0..=MAX_SWEEP_ENTRIES)
+        .map(|index| Ok(root.join(format!("stale-{index:05}"))))
+        .collect();
+    let (batch, bound) = apply_sweep_bound(&root, listed);
+    assert_eq!(batch.len(), MAX_SWEEP_ENTRIES);
+    assert!(
+        batch
+            .iter()
+            .enumerate()
+            .all(|(index, path)| *path == root.join(format!("stale-{index:05}"))),
+        "the batch keeps listing order so the tail is left for the next sweep"
+    );
+    let bound = bound.expect("an over-full listing reports the sweep bound");
+    assert!(
+        matches!(&bound, ScratchError::Io { action, .. } if *action == "read scratch root"),
+        "an over-full listing reports the bound error, got {bound:?}"
+    );
+}
+
+#[test]
+fn sweep_batch_collects_a_small_listing_whole() {
+    let root = PathBuf::from("scratch-test-root");
+    let listed: Vec<Result<PathBuf, io::Error>> =
+        (0..3).map(|index| Ok(root.join(format!("stale-{index:05}")))).collect();
+    let (batch, bound) = apply_sweep_bound(&root, listed);
+    assert_eq!(batch.len(), 3);
+    assert!(bound.is_none(), "a small listing reports no bound, got {bound:?}");
+}
+
+#[test]
+fn sweep_batch_byte_bound_binds_before_the_entry_bound() {
+    let root = PathBuf::from("scratch-test-root");
+    let listed: Vec<Result<PathBuf, io::Error>> = vec![
+        Ok(root.join("x".repeat(MAX_SWEEP_PATH_BYTES))),
+        Ok(root.join("stale-00001")),
+    ];
+    let (batch, bound) = apply_sweep_bound(&root, listed);
+    assert!(
+        batch.is_empty(),
+        "an over-size listing collects nothing, got {}",
+        batch.len()
+    );
+    assert!(bound.is_some(), "an over-size listing reports the sweep bound");
+}
+
+#[test]
+fn sweep_batch_reports_a_listing_error_without_stopping() {
+    let root = PathBuf::from("scratch-test-root");
+    let listed: Vec<Result<PathBuf, io::Error>> =
+        vec![Err(io::Error::from(io::ErrorKind::Other)), Ok(root.join("stale-00000"))];
+    let (batch, bound) = apply_sweep_bound(&root, listed);
+    assert_eq!(batch.len(), 1);
+    let bound = bound.expect("a listing error is reported");
+    assert!(
+        matches!(&bound, ScratchError::Io { action, .. } if *action == "read scratch entry"),
+        "a listing error reports its own step, got {bound:?}"
+    );
 }
 
 #[test]

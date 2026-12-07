@@ -60,6 +60,7 @@ line in the same PR that fixes it: the list only grows from real escapes.
     own helper; use literals or an independent model. *(#4 followup tests)*
 20. **Deterministic.** No wall-clock sleeps, no "wait until settled" on real threads, no `HashMap`
     iteration order feeding a seeded RNG. Fake clock, synchronous executor, bounded step-until-quiescent.
+    Time-budgeted best-effort paths assert bounds and eventual progress, never exact one-shot counts.
     `scripts/pre-pr.sh` stress-runs changed crates' tests to catch flakes. *(#5 scrubber test)*
 21. **Reaches the edge paths.** Property/scenario inputs large enough to hit caps
     (`MAX_PENDING`, budgets, queue limits) and the `break`/`continue` branches. Property generators
