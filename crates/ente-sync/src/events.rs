@@ -149,6 +149,7 @@ impl Events {
                         | Event::ThumbnailFailed { .. }
                         | Event::ThumbnailsOverloaded { .. }
                         | Event::FullFileReady { .. }
+                        | Event::QueryAnswer { .. }
                 )
             };
             let is_auth = |e: &Event| matches!(e, Event::AuthChanged(_));

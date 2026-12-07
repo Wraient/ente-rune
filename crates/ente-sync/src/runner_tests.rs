@@ -632,6 +632,9 @@ async fn viewer_initialization_failure_child() -> Result<()> {
     Ok(())
 }
 
+#[path = "runner_query_tests.rs"]
+mod queries;
+
 #[path = "runner_viewer_tests.rs"]
 mod viewer;
 
