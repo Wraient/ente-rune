@@ -28,7 +28,7 @@ impl Drop for WorkerSlot<'_> {
 fn acquire_slot(c: &AtomicUsize, cap: usize, notify: Option<Arc<Shared>>) -> Result<WorkerSlot<'_>, VideoError> {
     c.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < cap).then_some(n + 1))
         .map(|_| WorkerSlot(c, notify))
-        .map_err(|_| VideoError::corrupt("too many live video decode workers"))
+        .map_err(|_| VideoError::Busy)
 }
 
 pub(crate) enum StepData {
@@ -111,8 +111,9 @@ impl VideoControl {
             g.0.push_back(DecoderEvent::Stop);
         }
         s.cv.notify_all();
-        let exited = s.wait_obs(g, Duration::from_millis(500), |g| !g.3).0;
-        if let Some(h) = lock_unpoison(&self.join).take().filter(|h| exited || h.is_finished()) {
+        let _ = s.wait_obs(g, Duration::from_millis(500), |g| !g.3);
+        // Join only a finished thread: the exit flag precedes thread-local destructors, which may block.
+        if let Some(h) = lock_unpoison(&self.join).take().filter(JoinHandle::is_finished) {
             let _ = h.join();
         }
     }

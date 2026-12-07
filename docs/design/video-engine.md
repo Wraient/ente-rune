@@ -12,10 +12,10 @@ Headless FFmpeg video and audio decode engine over any `Read + Seek + Send` [`Me
 ## Threads and parking
 
 1. **Caller thread (`VideoEngine::open`, `Opened` / `VideoControl`):**
-   - `open` admits at most `MAX_LIVE_WORKERS = 16` live worker threads (holding the slot until the worker exits, even after a detached `stop()`), spawns `"ente-video-decode"`, and blocks only until the initial open/probe completes (`MediaInfo` or typed `VideoError`).
+   - `open` admits at most `MAX_LIVE_WORKERS = 16` live worker threads (holding the slot until the worker exits, even after a detached `stop()`), spawns `"ente-video-decode"`, and blocks only until the initial open/probe completes (`MediaInfo` or typed `VideoError`). Because the probe reads the source, `open` must never run on the UI thread; slice 4 calls it from a background task.
    - Post-open `play()`, `pause()`, and `stop()` mutate a small bounded mailbox (`64` entries) and notify the worker `Condvar`. Callers never run FFmpeg or block on decode backpressure.
    - `pause()` sets `pause_flag` and wakes any full-queue producer push so the worker transitions to `Paused` promptly without dropping in-flight decoded frames.
-   - `stop()` sets `stop_flag` (polled by `StreamIo` interrupt callback), closes both queues, waits up to 500 ms for the worker closure to exit (after dropping the FFmpeg backend and `MediaSource`), and joins finished/exited threads without hanging on a blocked `MediaSource::read` or `MediaSource::drop`.
+   - `stop()` sets `stop_flag` (polled by `StreamIo` interrupt callback), closes both queues, waits up to 500 ms for the worker closure to exit (after dropping the FFmpeg backend and `MediaSource`), and joins the thread only once it has finished (never after just the exit flag, since thread-local destructors run after it), without hanging on a blocked `MediaSource::read` or `MediaSource::drop`.
    - Dropping `Opened.audio` closes only the audio queue so video-only consumers continue uninterrupted past the audio queue cap.
 2. **Decode worker thread:**
    - Owns the FFmpeg format context, video/audio decoders, `swscale` context, and `swresample` context exclusively.
@@ -39,8 +39,9 @@ At 1080p NV12 (~3.0 MiB/frame), the video queue holds all 6 frames (~18 MiB); at
 
 ## Errors and tests
 
-- **Truncated sources fail, never end:** `ffmpeg-next`'s `StreamIo` maps `ErrorKind::UnexpectedEof` to `AVERROR_EOF`, which would turn a truncated or undecryptable stream into a clean `Ended`. `ffmpeg.rs` wraps the source (`NonEofSource`) so that error surfaces as `Failed(VideoError::Io)`, like Electron's failed-load error indicator.
-- **Watchdogs:** every integration test in `tests/playback.rs` runs under a 120 s whole-test watchdog (plus 20 s per drain), so a hang fails fast instead of holding the 90-minute CI job.
+- **Truncated sources fail, never end:** `ffmpeg-next`'s `StreamIo` maps `ErrorKind::UnexpectedEof` to `AVERROR_EOF`, which would turn a truncated or undecryptable stream into a clean `Ended`. `ffmpeg.rs` wraps the source (`NonEofSource`) so that error surfaces as `Failed(VideoError::Io)` (pinned by `tests/playback.rs`). Electron shows an error indicator for a slide whose load failed (`web/packages/gallery/components/viewer/photoswipe-core.ts:1336-1349`, rev `82415ed`); slice 4 maps `Failed` to that indicator.
+- **Saturation is retryable:** with all 16 decode slots held, `open` returns `VideoError::Busy`, not `Corrupt`.
+- **Watchdogs:** every integration test (`tests/playback.rs`, `tests/lifecycle.rs`) runs under a 120 s whole-test watchdog, each drain under 20 s, and each `ffmpeg` fixture run under 60 s (killed and reaped on expiry), so a hang fails fast instead of holding the 90-minute CI job.
 
 ## Explicit state machine (`crates/ente-video/src/machine.rs`)
 
@@ -57,6 +58,20 @@ Failed / Stopped          Decoding ──────────┘
 ```
 
 `step(&mut DecoderState, DecoderEvent) -> Vec<DecoderEffect>` is exhaustive over all 7 states (`Opening`, `Paused`, `Decoding`, `Draining`, `Ended`, `Failed`, `Stopped`) × 7 events with `#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]` and zero wildcard arms.
+
+Total transition table (`—` = explicitly ignored: no state change, no effects). The diagram above is an overview.
+
+| State \ Event | `OpenSucceeded` | `OpenFailed(e)` | `Play` | `Pause` | `PacketStep(o)` | `DrainFinished(o)` | `Stop` |
+|---|---|---|---|---|---|---|---|
+| `Opening` | `Paused`; `NotifyOpenOk`, `Park` | `Failed(e)`; `NotifyOpenErr(e)`, `Shutdown` | — | — | — | — | `Stopped`; `NotifyOpenErr(Stopped)`, `Shutdown` |
+| `Paused` | — | — | `Decoding`; `DecodeNextPacket` | — | — | — | `Stopped`; `Shutdown` |
+| `Decoding` | — | — | — | `Paused`; `Park` | `Continue`: `DecodeNextPacket`. `Eof`: `Draining`; `DrainDecoders`. `Interrupted`: —. `Failed(e)`: `Failed(e)`; `NotifyFailed`, `Park` | — | `Stopped`; `Shutdown` |
+| `Draining` | — | — | — | `Paused`; `Park` (a later `Play` re-enters `Decoding`, the demuxer reports EOF again, and draining resumes on the already-flushed decoders) | — | `Done`: `Ended`; `NotifyEnded`, `Park`. `Interrupted`: —. `Failed(e)`: `Failed(e)`; `NotifyFailed`, `Park` | `Stopped`; `Shutdown` |
+| `Ended` | — | — | — | — | — | — | `Stopped`; `Shutdown` |
+| `Failed(_)` | — | — | — | — | — | — | `Stopped`; `Shutdown` |
+| `Stopped` | — | — | — | — | — | — | — |
+
+Events come only from the worker thread that owns the state (commands through its mailbox, step outcomes from its own synchronous decode call), so no answer can outlive the attempt it belongs to and no attempt token is needed. Seek (slice 3b) introduces asynchronous answers and adds a `SeekAttempt` token.
 
 ## Follow-up slices
 

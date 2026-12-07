@@ -1,0 +1,293 @@
+//! Lifecycle integration tests for `ente-video`: pause parking, bounded `stop()` over stalled
+//! sources, and reader disconnects. FFmpeg-CLI fixtures are skipped when `ffmpeg` is absent.
+
+#![forbid(unsafe_code)]
+#![cfg(target_os = "linux")]
+
+mod common;
+use common::{TEST_LIMIT, has_ffmpeg_cli, run_ffmpeg, run_with_timeout};
+use ente_video::{DecoderState, MAX_VIDEO_FRAMES, QueueReader, QueuedItem, VideoEngine};
+use std::io::Cursor;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// `stop()` waits this long for a stalled worker before detaching it (`worker.rs`).
+const STOP_BUDGET: Duration = Duration::from_millis(500);
+
+/// Polls until `reader` holds `n` items; false if `max` passes first.
+fn wait_len<T: QueuedItem>(reader: &QueueReader<T>, n: usize, max: Duration) -> bool {
+    let deadline = Instant::now() + max;
+    while reader.len() < n {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    true
+}
+
+/// A source that records when the worker drops it, which happens only as the worker exits.
+struct DropFlag(Cursor<Vec<u8>>, Arc<AtomicBool>);
+impl std::io::Read for DropFlag {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+impl std::io::Seek for DropFlag {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(pos)
+    }
+}
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.1.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pause_parks_worker_and_stop_joins_even_when_queue_full() {
+    run_with_timeout(
+        "pause_parks_worker_and_stop_joins_even_when_queue_full",
+        TEST_LIMIT,
+        || {
+            if !has_ffmpeg_cli() {
+                eprintln!("skipping pause_parks_worker_and_stop_joins_even_when_queue_full: ffmpeg absent");
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("pause_stop.mp4");
+            let bytes = run_ffmpeg(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=duration=2.0:size=64x48:rate=20",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                ],
+                &path,
+            );
+
+            let dropped = Arc::new(AtomicBool::new(false));
+            let source = DropFlag(Cursor::new(bytes), Arc::clone(&dropped));
+            let opened = VideoEngine::open(Box::new(source)).unwrap();
+            let initial_parks = opened.control.wait_parked(0, Duration::from_secs(10));
+            assert!(initial_parks >= 1);
+
+            opened.control.play();
+            assert!(wait_len(&opened.video, MAX_VIDEO_FRAMES, Duration::from_secs(10)));
+            assert_eq!(opened.video.len(), MAX_VIDEO_FRAMES);
+
+            // Pausing while full must transition to Paused and increment parked_count cleanly.
+            opened.control.pause();
+            let parks_after_pause = opened.control.wait_parked(initial_parks, Duration::from_secs(10));
+            assert_eq!(opened.control.state(), DecoderState::Paused);
+            assert!(parks_after_pause > initial_parks);
+
+            // Popping one item while paused must not trigger refills or wakeups while parked.
+            assert!(opened.video.try_pop().is_some());
+            assert_eq!(opened.video.len(), MAX_VIDEO_FRAMES - 1);
+            assert_eq!(opened.control.wait_parked(u64::MAX, Duration::ZERO), parks_after_pause);
+
+            // Resume so worker refills to full cap, then stop() must unblock and join immediately.
+            opened.control.play();
+            assert!(wait_len(&opened.video, MAX_VIDEO_FRAMES, Duration::from_secs(10)));
+            assert_eq!(opened.video.len(), MAX_VIDEO_FRAMES);
+            opened.control.stop();
+            assert_eq!(opened.control.state(), DecoderState::Stopped);
+            // The worker drops the source only as it exits, so this pins a real exit, not a detach.
+            assert!(
+                dropped.load(Ordering::Acquire),
+                "stop() returned before the worker exited"
+            );
+        },
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dropping_audio_reader_never_stalls_video_and_stop_unblocks_stalled_read() {
+    run_with_timeout(
+        "dropping_audio_reader_never_stalls_video_and_stop_unblocks_stalled_read",
+        TEST_LIMIT,
+        || {
+            if !has_ffmpeg_cli() {
+                eprintln!(
+                    "skipping dropping_audio_reader_never_stalls_video_and_stop_unblocks_stalled_read: ffmpeg absent"
+                );
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let av_path = dir.path().join("long_av.mp4");
+            // 4 s * ~47 AAC chunks/s (~188 chunks) > MAX_AUDIO_CHUNKS (128), so audio would fill and stall if not closed.
+            let av_bytes = run_ffmpeg(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=duration=4.0:size=32x24:rate=20",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000:duration=4.0",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "64k",
+                    "-movflags",
+                    "+faststart",
+                ],
+                &av_path,
+            );
+
+            let opened = VideoEngine::open(Box::new(Cursor::new(av_bytes.clone()))).unwrap();
+            drop(opened.audio);
+            opened.control.play();
+            let v_reader = opened.video;
+            let frames = run_with_timeout("test-drop-audio-video", Duration::from_secs(20), move || {
+                let mut count = 0usize;
+                while v_reader.pop().is_some() {
+                    count += 1;
+                }
+                count
+            });
+            assert_eq!(frames, 80, "expected all 80 video frames despite dropped audio reader");
+            assert_eq!(opened.control.state(), DecoderState::Ended);
+            opened.control.stop();
+
+            // Verify stop() returns promptly even if caller's Read::read or MediaSource::drop blocks indefinitely.
+            struct ReleaseGate(std::sync::Arc<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)>);
+            impl Drop for ReleaseGate {
+                fn drop(&mut self) {
+                    let (m, cv) = &*self.0;
+                    if let Ok(mut g) = m.lock() {
+                        g.1 = true;
+                        cv.notify_all();
+                    }
+                }
+            }
+            struct BlockingSource {
+                cursor: Cursor<Vec<u8>>,
+                armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+                block_on_drop: bool,
+                gate: std::sync::Arc<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)>,
+            }
+            impl std::io::Read for BlockingSource {
+                fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                    if self.armed.load(std::sync::atomic::Ordering::Acquire) {
+                        let (m, cv) = &*self.gate;
+                        let mut g = m.lock().unwrap();
+                        g.0 = true;
+                        cv.notify_all();
+                        let (g2, _) = cv.wait_timeout_while(g, Duration::from_secs(15), |g| !g.1).unwrap();
+                        drop(g2);
+                    }
+                    self.cursor.read(buf)
+                }
+            }
+            impl std::io::Seek for BlockingSource {
+                fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                    self.cursor.seek(pos)
+                }
+            }
+            impl Drop for BlockingSource {
+                fn drop(&mut self) {
+                    if self.block_on_drop && self.armed.load(std::sync::atomic::Ordering::Acquire) {
+                        let (m, cv) = &*self.gate;
+                        let mut g = m.lock().unwrap();
+                        g.0 = true;
+                        cv.notify_all();
+                        let (g2, _) = cv.wait_timeout_while(g, Duration::from_secs(15), |g| !g.1).unwrap();
+                        drop(g2);
+                    }
+                }
+            }
+
+            let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let gate = std::sync::Arc::new((std::sync::Mutex::new((false, false)), std::sync::Condvar::new()));
+            let _release_read = ReleaseGate(std::sync::Arc::clone(&gate));
+            let big_path = dir.path().join("big_mjpeg.mp4");
+            let big_bytes = run_ffmpeg(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=duration=2.0:size=320x240:rate=25",
+                    "-c:v",
+                    "mjpeg",
+                    "-q:v",
+                    "2",
+                    "-movflags",
+                    "+faststart",
+                ],
+                &big_path,
+            );
+            let src = BlockingSource {
+                cursor: Cursor::new(big_bytes),
+                armed: std::sync::Arc::clone(&armed),
+                block_on_drop: false,
+                gate: std::sync::Arc::clone(&gate),
+            };
+            let opened = VideoEngine::open(Box::new(src)).unwrap();
+            armed.store(true, std::sync::atomic::Ordering::Release);
+            opened.control.play();
+            let entered = {
+                let (m, cv) = &*gate;
+                let g = m.lock().unwrap();
+                let (g, _) = cv.wait_timeout_while(g, Duration::from_secs(5), |g| !g.0).unwrap();
+                g.0
+            };
+            assert!(entered, "worker did not reach blocking read point");
+            let stop_start = Instant::now();
+            opened.control.stop();
+            assert!(
+                // A stalled worker never exits, so stop() spends exactly its budget, then detaches.
+                (STOP_BUDGET..STOP_BUDGET * 2).contains(&stop_start.elapsed()),
+                "stop() must spend its budget on a blocked Read::read, then detach"
+            );
+            drop(_release_read);
+
+            // Also verify stop() returns within the 500 ms bound when caller's MediaSource::drop() blocks.
+            let drop_armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let drop_gate = std::sync::Arc::new((std::sync::Mutex::new((false, false)), std::sync::Condvar::new()));
+            let _release_drop = ReleaseGate(std::sync::Arc::clone(&drop_gate));
+            let drop_src = BlockingSource {
+                cursor: Cursor::new(av_bytes),
+                armed: std::sync::Arc::clone(&drop_armed),
+                block_on_drop: true,
+                gate: std::sync::Arc::clone(&drop_gate),
+            };
+            // Arm drop block only after open() completes.
+            drop_armed.store(false, std::sync::atomic::Ordering::Release);
+            let opened_drop = VideoEngine::open(Box::new(drop_src)).unwrap();
+            drop_armed.store(true, std::sync::atomic::Ordering::Release);
+            let stop_drop_start = Instant::now();
+            opened_drop.control.stop();
+            assert!(
+                // A stalled worker never exits, so stop() spends exactly its budget, then detaches.
+                (STOP_BUDGET..STOP_BUDGET * 2).contains(&stop_drop_start.elapsed()),
+                "stop() must spend its budget on a blocked MediaSource::drop(), then detach"
+            );
+            let entered_drop = {
+                let (m, cv) = &*drop_gate;
+                let g = m.lock().unwrap();
+                let (g, _) = cv.wait_timeout_while(g, Duration::from_secs(5), |g| !g.0).unwrap();
+                g.0
+            };
+            assert!(entered_drop, "worker did not reach MediaSource::drop()");
+            drop(_release_drop);
+        },
+    );
+}

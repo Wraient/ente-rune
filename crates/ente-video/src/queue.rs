@@ -4,7 +4,6 @@ use crate::types::{AudioChunk, VideoFrame, lock_unpoison};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
 
 pub trait QueuedItem {
     fn byte_len(&self) -> usize;
@@ -145,16 +144,6 @@ impl<T: QueuedItem> QueueReader<T> {
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-    pub fn wait_until_full(&self, t: Duration) -> bool {
-        let q = &self.0;
-        let (g, _) = q
-            .not_empty
-            .wait_timeout_while(lock_unpoison(&q.inner), t, |g| {
-                g.items.len() < g.max_items && g.life == Lifecycle::Open
-            })
-            .unwrap_or_else(PoisonError::into_inner);
-        g.items.len() >= g.max_items
     }
 }
 

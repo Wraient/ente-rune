@@ -66,6 +66,9 @@ pub enum VideoError {
     Io { reason: String },
     #[error("decoder stopped")]
     Stopped,
+    /// Every decode slot is in use; retry once a session stops.
+    #[error("too many video decode sessions are open")]
+    Busy,
 }
 
 impl VideoError {

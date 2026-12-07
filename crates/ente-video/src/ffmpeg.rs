@@ -17,9 +17,8 @@ const FORMAT_WHITELIST: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts
 type SwsSlot = Option<(scaling::Context, frame::Video)>;
 type SwrSlot = Option<resampling::Context>;
 
-/// `StreamIo` maps `UnexpectedEof` to `AVERROR_EOF`, so a truncated or undecryptable source would
-/// end playback as a clean `Ended`. Re-kind it so it surfaces as `VideoError::Io`, matching
-/// Electron's failed-load error state (`web/packages/gallery/components/viewer/photoswipe-core.ts:1336-1349`).
+/// `StreamIo` maps `UnexpectedEof` to `AVERROR_EOF`, ending a truncated stream as `Ended`; re-kind it to `Io`, like
+/// Electron's failed-load error (`web/packages/gallery/components/viewer/photoswipe-core.ts:1336-1349`).
 struct NonEofSource(Box<dyn MediaSource>);
 impl Read for NonEofSource {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {

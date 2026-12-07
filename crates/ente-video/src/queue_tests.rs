@@ -75,6 +75,66 @@ fn entry_and_byte_caps_apply_backpressure_and_reject_oversized() {
     assert!(reader.is_empty());
 }
 
+/// Waits (bounded) until a producer thread is parked on `not_full`.
+fn await_waiter<T: QueuedItem>(q: &BoundedQueue<T>) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while lock_unpoison(&q.inner).waiters == 0 {
+        assert!(Instant::now() < deadline, "producer never entered capacity wait");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn entry_cap_applies_backpressure_with_bytes_to_spare() {
+    let q = BoundedQueue::new(2, 100);
+    let reader = QueueReader(Arc::clone(&q));
+    let (stop, pause) = (AtomicBool::new(false), AtomicBool::new(false));
+    for id in 1..=2 {
+        q.push(SizedItem { id, bytes: 10 }, &stop, &pause).unwrap();
+    }
+    let q_prod = Arc::clone(&q);
+    let producer = std::thread::Builder::new()
+        .name("queue-test-entry-producer".into())
+        .spawn(move || {
+            let (stop, pause) = (AtomicBool::new(false), AtomicBool::new(false));
+            q_prod.push(SizedItem { id: 3, bytes: 10 }, &stop, &pause)
+        })
+        .unwrap();
+    await_waiter(&q);
+    assert_eq!(reader.len(), 2, "third item waits on the entry cap, not the byte cap");
+    assert_eq!(reader.try_pop(), Some(SizedItem { id: 1, bytes: 10 }));
+    let pushed = recv_with_timeout("queue-test-entry-join", Duration::from_secs(2), move || producer.join());
+    assert_eq!(pushed.unwrap(), Ok(()));
+    assert_eq!(reader.try_pop(), Some(SizedItem { id: 2, bytes: 10 }));
+    assert_eq!(reader.try_pop(), Some(SizedItem { id: 3, bytes: 10 }));
+}
+
+#[test]
+fn pause_wakes_a_waiting_producer_and_returns_its_item() {
+    let q = BoundedQueue::new(1, 100);
+    let reader = QueueReader(Arc::clone(&q));
+    let stop = Arc::new(AtomicBool::new(false));
+    let pause = Arc::new(AtomicBool::new(false));
+    q.push(SizedItem { id: 1, bytes: 10 }, &stop, &pause).unwrap();
+    let (q_prod, stop_p, pause_p) = (Arc::clone(&q), Arc::clone(&stop), Arc::clone(&pause));
+    let producer = std::thread::Builder::new()
+        .name("queue-test-paused-producer".into())
+        .spawn(move || q_prod.push(SizedItem { id: 2, bytes: 10 }, &stop_p, &pause_p))
+        .unwrap();
+    await_waiter(&q);
+    pause.store(true, Ordering::Release);
+    q.wake_producers();
+    let res = recv_with_timeout("queue-test-paused-join", Duration::from_secs(2), move || {
+        producer.join()
+    });
+    assert_eq!(
+        res.unwrap(),
+        Err(PushInterrupted::Paused(SizedItem { id: 2, bytes: 10 }))
+    );
+    assert_eq!(reader.len(), 1, "pausing must not drop or pop the queued item");
+    assert_eq!(reader.try_pop(), Some(SizedItem { id: 1, bytes: 10 }));
+}
+
 #[test]
 fn pause_interrupt_returns_item_and_finish_ends_pop() {
     let q = BoundedQueue::new(1, 100);
