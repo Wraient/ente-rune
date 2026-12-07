@@ -256,6 +256,11 @@ pub enum AlbumsEffect {
 
 /// Sort entries and partition into the three sections, dropping hidden collections and
 /// empty Favourites (`album-filters.ts:38-44`).
+/// Whether the overview shows `album`: hidden kinds and an empty Favourites never show.
+fn shown(album: &AlbumEntry) -> bool {
+    !album.kind.sections().is_empty() && !(album.kind == AlbumKind::Favourites && album.file_count == 0)
+}
+
 fn sort_and_section(albums: &mut [AlbumEntry], by: SortBy) -> Vec<SectionList> {
     albums.sort_by(|a, b| SortBy::compare(a, b, by));
     let mut sections: Vec<SectionList> = Section::ALL
@@ -266,7 +271,7 @@ fn sort_and_section(albums: &mut [AlbumEntry], by: SortBy) -> Vec<SectionList> {
         })
         .collect();
     for (index, album) in albums.iter().enumerate() {
-        if album.kind == AlbumKind::Favourites && album.file_count == 0 {
+        if !shown(album) {
             continue;
         }
         for section in album.kind.sections() {
@@ -518,12 +523,7 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                     .filter(|album| old_files.get(&album.id) == Some(&album.cover_file_id))
                     .map(|album| album.id)
                     .collect();
-                // N1: an answer that shows nothing lands in `Empty` and discards the
-                // carried set, so kept live decodes name their cancels as well.
-                // Keep in sync with `sort_and_section`'s hidden/empty-Favourites filter.
-                let lands_empty = albums.iter().all(|album| {
-                    album.kind.sections().is_empty() || (album.kind == AlbumKind::Favourites && album.file_count == 0)
-                });
+                let lands_empty = !albums.iter().any(shown);
                 let placeholder = Covers::new(old.covers.target_px);
                 let old_covers = std::mem::replace(&mut old.covers, placeholder);
                 let (covers, cancels) = old_covers.carry_kept_or_discard(&keep, lands_empty);
