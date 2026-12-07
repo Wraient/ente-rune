@@ -1122,3 +1122,13 @@ not separate features. Follow-ups explicitly
 outside this PR are listed in [engine-queries.md](../design/engine-queries.md): FileDetails
 owner/uploader and original EXIF, a durable deleted-collection key table, the migration-5
 rollback note, and a barrier sign-out test. Add the `size-exception` PR label.
+
+## Albums overview core: size exception — PR #119, feat/albums-overview-2 (2026-12-07)
+
+An exception granted by the orchestrator under the owner's delegated size authority. The core
+stood at 999 counted lines when the cross-model review returned one Major (a reload dropped
+painted covers) and eight sub-Major findings, all in the same state machine. Their fixes take it
+to 1,185. They cannot land separately: shipping the core without them would merge a known Major,
+and the reload, attempt, sort and visible-window fixes all change the same `step` transitions and
+its exhaustive transition table. The exception does not extend to the albums view/scenes
+follow-up. Add the `size-exception` PR label.
