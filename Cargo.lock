@@ -1437,7 +1437,9 @@ version = "0.1.0"
 dependencies = [
  "ente-media",
  "ente-ui",
+ "log",
  "rune",
+ "wgpu",
 ]
 
 [[package]]
@@ -1491,6 +1493,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "tempfile",
+ "unicode-normalization",
 ]
 
 [[package]]

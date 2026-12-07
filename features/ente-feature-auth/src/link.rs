@@ -59,6 +59,7 @@ pub fn events(view: &LoginView, event: &EngineEvent) -> Vec<AuthEvent> {
         EngineEvent::Viewer(_)
         | EngineEvent::ViewerProgress { .. }
         | EngineEvent::ViewerWake { .. }
+        | EngineEvent::QueryAnswer { .. }
         | EngineEvent::SyncProgress(_)
         | EngineEvent::SyncDone(_)
         | EngineEvent::Timeline(_)

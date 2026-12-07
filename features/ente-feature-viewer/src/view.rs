@@ -9,7 +9,7 @@ use crate::input::{PointerEffect, PointerState, drag_event, key_input, pointer_s
 use crate::window_sync::{SyncEvent, WindowFullscreenSync, step_sync};
 use crate::{
     FileKind, KeyAction, OpenViewer, OverlayState, SlotState, ViewerEffect, ViewerEvent, ViewerProgress, ViewerState,
-    Viewport, ZoomState,
+    Viewport, ZoomState, fit::FitShow,
 };
 
 #[derive(Default)]
@@ -284,6 +284,7 @@ pub fn view<S: 'static>(
     touch: bool,
     window_fullscreen: bool,
     dark: bool,
+    fit: FitShow,
 ) -> El {
     // The OS owns fullscreen: feed its reported state into the sync machine.
     // Fixture scenes declare `Assumed` instead, so their chrome stays stable
@@ -303,6 +304,12 @@ pub fn view<S: 'static>(
             .fill(p.shell);
     };
     let (w, h) = (open.viewport.width, open.viewport.height);
+    // The Fit texture has no zoom/pan geometry yet: zoomed, the existing image path draws.
+    let fit = if matches!(open.zoom, ZoomState::Fit) {
+        fit
+    } else {
+        FitShow::Off
+    };
     let fullscreen = open.controls.is_fullscreen();
     let narrow = w < 450.0;
     // photoswipe.css:836-842,849-856: the chrome keeps the 11/8pt island inset
@@ -349,7 +356,9 @@ pub fn view<S: 'static>(
                     .pixels(pixels),
             );
         }
-    } else if let Some(thumb) = &open.current_item().thumb {
+    } else if fit != FitShow::Presented
+        && let Some(thumb) = &open.current_item().thumb
+    {
         // data-source-core.ts:240-255,334-349: the thumbnail stays visible while
         // full-size loads, laid out at the full-image dims when its aspect ratio
         // matches within 0.1 (blur-up), else at its own dims.
@@ -372,11 +381,26 @@ pub fn view<S: 'static>(
                 .pixels(thumb),
         );
     }
+    if fit != FitShow::Off && open.current_item().kind == FileKind::Image {
+        // The current photo's Fit texture draws here, centred in the pan area
+        // (photoswipe-core.ts:109-114 padding, :157-172 fit); see fit_gpu.rs.
+        let (pw, ph) = crate::pan_area(open.viewport, open.controls.is_fullscreen());
+        root = root.child(
+            el().key("viewer-fit")
+                .absolute((w - pw) * 0.5, (h - ph) * 0.5)
+                .size(pw, ph)
+                .effect(crate::fit::FIT_MARK),
+        );
+    }
     let status = if open.current_item().kind != FileKind::Image {
         // translation.json:1046 (unpreviewable_file_message): the upload-flow
         // "File type not supported" (:137) is the wrong source for a viewer
         // slide; PLAN D8 stills scope shows videos/live photos as unpreviewable.
         Some(("This file could not be previewed".to_owned(), None, false))
+    } else if fit == FitShow::Presented {
+        // The status mirrors download progress (photoswipe-core.ts:1081-1100); a presented
+        // photo has finished loading, so none shows.
+        None
     } else {
         // Official 82415ed download-progress.ts:4-43 and photoswipe-core.ts:1097-1155:
         // the status words and the percentage are separate elements.
