@@ -143,15 +143,20 @@ fn well_formed(rgba: &ente_media::Rgba) -> bool {
 /// directly, so callers must pass a buffer matching its dims: the resample
 /// guard admits only well-formed input and malformed results fall through to
 /// `step_slot`, which fails them permanently — never Resample.
-pub(crate) fn downscale_to_limit(mut image: ente_media::Rgba, limit: u32) -> ente_media::Rgba {
+pub(crate) fn downscale_to_limit(image: ente_media::Rgba, limit: u32) -> ente_media::Rgba {
+    downscale_to_box(image, limit, limit)
+}
+
+/// Box-filter downscale to fit `box_w`×`box_h`, preserving aspect; never upscales.
+pub(crate) fn downscale_to_box(mut image: ente_media::Rgba, box_w: u32, box_h: u32) -> ente_media::Rgba {
     let (w, h) = (image.width, image.height);
-    if w <= limit && h <= limit || w == 0 || h == 0 {
+    if w <= box_w && h <= box_h || w == 0 || h == 0 {
         return image;
     }
-    let scale = limit as f32 / w.max(h) as f32;
+    let scale = (box_w as f32 / w as f32).min(box_h as f32 / h as f32);
     let (nw, nh) = (
-        ((w as f32 * scale).round() as u32).min(limit).max(1),
-        ((h as f32 * scale).round() as u32).min(limit).max(1),
+        ((w as f32 * scale).round() as u32).min(box_w).max(1),
+        ((h as f32 * scale).round() as u32).min(box_h).max(1),
     );
     for y in 0..nh {
         let y0 = (y as u64 * h as u64 / nh as u64) as usize;

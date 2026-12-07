@@ -140,7 +140,15 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
             effects.push(HostEffect::ResizeRefused);
             return Ok(effects);
         }
-        if !self.state.broker.accepts_resize(extent, preview) {
+        // #109 (broker.rs:259): only the resized image's own texture can stay as its preview.
+        let foreign = match preview {
+            Preview::Empty => false,
+            Preview::Retained(id) => {
+                self.state.broker.by_id(id).and_then(Slot::ticket).map(|t| t.generation)
+                    != Some(self.generations[current])
+            }
+        };
+        if foreign || !self.state.broker.accepts_resize(extent, preview) {
             effects.push(HostEffect::ResizeRefused);
             return Ok(effects);
         }
@@ -183,14 +191,19 @@ impl<E: Fn(usize, BoundedPlan) -> Option<Bytes>> MediaRunner<E> {
         let effects = self.run(queue);
         self.poll_after(effects)
     }
-    /// Acknowledge only after release_gpu tears down the abandoned lease's device generation.
+    /// Acknowledge only after confirmed teardown (a post-drop fence or device loss).
     pub fn release_gpu(&mut self, acknowledgement: &GpuTeardown) -> Vec<HostEffect> {
+        let id = acknowledgement.id();
+        // #109: a misrouted acknowledgement is a host bug; say so instead of ignoring it.
         if !self.port.accepts(acknowledgement) {
+            log::warn!("viewer: ignored a foreign GPU teardown ack for lease {id:?}");
             return vec![];
         }
-        self.run(VecDeque::from([Pending::Broker(BrokerEvent::Teardown(
-            acknowledgement.id(),
-        ))]))
+        if !matches!(self.state.broker.by_id(id), Some(Slot::Abandoned(..))) {
+            log::warn!("viewer: ignored a GPU teardown ack for non-abandoned lease {id:?}");
+            return vec![];
+        }
+        self.run(VecDeque::from([Pending::Broker(BrokerEvent::Teardown(id))]))
     }
     fn invalidate_texture(&self, queue: &mut VecDeque<Pending>, id: LeaseId) {
         if let Some(ticket) = self.state.broker.by_id(id).and_then(Slot::ticket) {

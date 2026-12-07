@@ -503,7 +503,18 @@ fn shrinking_demand_keeps_sufficient_visible_texture() {
         )
         .is_empty()
     );
-    assert_eq!(state, visible());
+    // #109: the texture stays, but the smaller Fit becomes the recorded intent.
+    let ImageState::Visible { request, view, .. } = &state else {
+        panic!("still visible: {state:?}")
+    };
+    assert_eq!(
+        *request,
+        Request::Fit(Extent {
+            width: 400,
+            height: 200
+        })
+    );
+    assert_eq!(view.id().0, 99);
 }
 #[test]
 fn device_loss_is_lease_tagged_and_reserves_the_current_request() {

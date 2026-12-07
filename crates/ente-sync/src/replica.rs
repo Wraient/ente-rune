@@ -230,6 +230,16 @@ async fn sync_stages(
     generation: &AtomicU64,
     ledger: &Mutex<RemovalLedger>,
 ) -> Result<()> {
+    // Pre-stage snapshot: the file loop's set, plus envelopes for collections deleted later.
+    let known = lock(store).collections()?;
+    let mut current = known
+        .into_iter()
+        .map(|collection| (collection.id, collection))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut collection_json = current
+        .values()
+        .map(|collection| (collection.id, collection.remote_json.clone()))
+        .collect::<std::collections::HashMap<_, _>>();
     let mut cursor = lock(store).cursor("collections")?;
     loop {
         let page = client::diff(&session, cursor).await?;
@@ -240,6 +250,17 @@ async fn sync_stages(
             collection_changes(page.collections, &session, &mut skipped_here).map(|c| (c, skipped_here))
         })
         .await??;
+        for (id, change) in &changes {
+            match change {
+                Some(collection) => {
+                    current.insert(*id, collection.clone());
+                    collection_json.insert(*id, collection.remote_json.clone());
+                }
+                None => {
+                    current.remove(id);
+                }
+            }
+        }
         let epoch = generation.load(Ordering::Acquire);
         let removed = lock(store).apply_collections(&changes, &skipped_here, next)?;
         report_stage(events, store, ledger, epoch, removed)?;
@@ -250,8 +271,7 @@ async fn sync_stages(
         }
         cursor = next;
     }
-    let collections = lock(store).collections()?;
-    for collection in collections {
+    for collection in current.values() {
         let remote: client::Collection = serde_json::from_str(&collection.remote_json)?;
         let key = Arc::new(remote.open_key(&session)?);
         let mut cursor = lock(store).cursor(&format!("files:{}", collection.id))?;
@@ -289,6 +309,8 @@ async fn sync_stages(
                     collection_id: e.file.collection_id,
                     removed: e.is_deleted || e.is_restored,
                     remote_json: serde_json::to_string(e)?,
+                    file_json: Some(serde_json::to_string(&e.file)?),
+                    collection_json: collection_json.get(&e.file.collection_id).cloned(),
                 })
             })
             .collect::<Result<Vec<_>>>()?;

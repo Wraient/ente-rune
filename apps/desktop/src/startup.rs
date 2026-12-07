@@ -61,6 +61,8 @@ fn build(
     });
     ente_ui::fonts::register();
     let now: crate::Now = Arc::new(wall_now);
+    let fit = ente_feature_viewer::fit::FitLink::default();
+    let compositor = ente_feature_viewer::fit_gpu::FitCompositor::new(fit.clone());
     configure_app(
         App::new(spec()).init(move || {
             let fixture = matches!(source, StartupSource::Fixture(_));
@@ -69,6 +71,7 @@ fn build(
                 StartupSource::Engine(calendar) => (Gallery::library(calendar), MidnightState::Unarmed),
             };
             let mut state = State::new(gallery, report, midnight, now, engine_config);
+            state.fit = fit;
             // A fixture library *is* the signed-in account for scenes and headless runs; the
             // auth screens set their own state and the production path starts `Booting`.
             if fixture {
@@ -82,6 +85,7 @@ fn build(
         }),
         settle,
     )
+    .compositor(compositor)
 }
 
 pub(crate) fn wall_now() -> jiff::Timestamp {

@@ -11,6 +11,15 @@ fixtures), then 3c (view/desktop integration and named real fixture journeys), e
 and below 1,000 counted lines unless an explicit size exception applies. #56 supplied the view, reconciliation and desktop viewer files and is now merged; 3a keeps the publisher boundary separate and does not edit them. Encryption/spool, streaming large codecs and directional prefetch
 remain their separately numbered slices in [viewer.md](viewer.md).
 
+**Slice 3b-lite status (2026-12-07).** `features/ente-feature-viewer/src/fit.rs` hosts the runner
+for the current image only and draws one Fit texture through a Rune compositor (`fit_gpu.rs`).
+Decodes run as `ente_sync::Command::Blocking` jobs on the engine runtime, one at a time on the
+pool worker auth also uses, so logout's sign-out record always finds the other; uploads, retirements and
+abandonment acknowledgements settle on `on_submitted_work_done` fences, and Rune's `release_gpu`
+(device loss) completes every owner at once. An abandoned owner is acknowledged after the next
+frame's fence rather than a whole-device teardown (decision "Viewer 3b-lite: fenced abandonment
+teardown"). Not yet: neighbour prefetch, tiles, Recovery UI, opening from the grid and close (3c).
+
 ## Broker contract
 
 `BrokerState::{Open, Closing, Closed}` owns a fixed four-entry array of explicit slot states:
@@ -55,9 +64,11 @@ all draws, move it into an encoder-completion callback via `retire()`, then call
 Dropping a raw GPU handle or a retirement callback publishes Abandoned without refunding its charge: handle drop
 alone cannot prove that in-flight commands stopped referencing it. A dropped retirement callback
 publishes a distinct Abandoned notice, as Rune's `rune-staging/src/lib.rs:166-183` LostGuard does.
-The runner reports AbandonedTexture(ack) and keeps the slot charged in Abandoned; `ack.id()` identifies it. Slice 3b must
-record lease IDs by device generation, tear that generation down via compositor `release_gpu`,
-then pass the emitted opaque `GpuTeardown` acknowledgement to runner `release_gpu(&ack)`.
+The runner reports AbandonedTexture(ack) and keeps the slot charged in Abandoned; `ack.id()` identifies it. The host
+passes the emitted opaque `GpuTeardown` acknowledgement to runner `release_gpu(&ack)` only after
+confirmed teardown: on a healthy device, the completion fence of a frame submitted after the drop
+(no earlier command can still use the texture); on device loss, compositor `release_gpu`. A
+dropped callback alone never confirms teardown.
 The acknowledgement retains its issuing runner's identity; another runner rejects it even when
 numeric IDs collide. Only `Slot::Abandoned` accepts teardown, so a retiring worker or texture
 cannot be refunded early. Ordinary completion cannot refund an abandoned slot. Never refund at
@@ -70,7 +81,7 @@ four admitted move-only permits has either one Failed/UploadAbandoned notice, or
 Released/Abandoned notice. Moving into GPU ownership removes the permit sender; completing GPU
 retirement takes its value before Drop, so neither path can publish a third notice. Broker slots
 are reused only after the runner consumes settlement. `release_gpu` is the exception only after
-an Abandoned notice was consumed and the host confirms device teardown. Host effects are not
+an Abandoned notice was consumed and the host confirms teardown (a completed post-drop fence or device loss). Host effects are not
 executed until the runner returns. Thus no valid producer interleaving can exceed eight queued
 notices. The shared `Port::channel` constructor allocates `2 * MAX_LEASES`; an over-approximation
 test publishes both notices for all four leases before any drain and verifies every identity.

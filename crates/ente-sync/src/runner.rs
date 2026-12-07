@@ -27,6 +27,8 @@ use tokio::{
 };
 type Effect = EngineEffect<Arc<Client>>;
 
+#[path = "runner_queries.rs"]
+mod query_plumbing;
 #[path = "runner_types.rs"]
 mod types;
 #[path = "runner_viewer.rs"]
@@ -38,6 +40,7 @@ enum Wake {
     Drained,
     Media(std::result::Result<(task::Id, Completed), JoinError>),
     Sync(std::result::Result<(task::Id, ()), JoinError>),
+    Query(std::result::Result<(task::Id, crate::query::QueryDone), JoinError>),
     Command(Option<Command>),
     Auth(std::result::Result<AuthDone, JoinError>),
 }
@@ -55,7 +58,10 @@ pub(crate) struct Runner {
     clock: Arc<dyn crate::Clock>,
     // Execution handle registry. Phase lives in the fence; identity history in admission.
     auth_job: Option<AuthJob>,
+    /// The pool worker auth and feature jobs share; the other stays free (logout's sign-out record).
     auth_blocking: Arc<tokio::sync::Semaphore>,
+    /// Two `Command::Blocking` jobs, running or waiting for `auth_blocking`, so captures stay bounded.
+    feature_blocking: Arc<tokio::sync::Semaphore>,
     barrier: Arc<dyn CommitBarrier>,
     admission: AdmissionState,
     scheduler: Scheduler<Arc<Client>>,
@@ -63,6 +69,14 @@ pub(crate) struct Runner {
     tasks: HashMap<task::Id, Task>,
     sync: JoinSet<()>,
     sync_attempts: HashMap<task::Id, u64>,
+    /// Replica read queries on the blocking pool; retired attempts are dropped at completion.
+    queries: JoinSet<crate::query::QueryDone>,
+    query_tasks: HashMap<task::Id, (crate::query::QueryOwner, crate::query::QueryTicket, crate::query::Query)>,
+    /// Bumped on sign-out/teardown so blocking reads stop at their next checkpoint.
+    query_epoch: Arc<AtomicU64>,
+    /// Held by a blocking read, acquired before spawn_blocking; bounds raw query work even
+    /// after an async wrapper is aborted.
+    query_permits: Arc<tokio::sync::Semaphore>,
     /// Reported removals for the current gallery generation, kept across sync retries.
     removal_ledger: Arc<Mutex<replica::RemovalLedger>>,
     gate: media::CacheGate,
@@ -102,6 +116,7 @@ pub(crate) async fn run(
             Some(done) = runner.media.join_next_with_id() => Wake::Media(done),
             Some(done) = runner.auth_tasks.join_next() => Wake::Auth(done),
             Some(done) = runner.sync.join_next_with_id() => Wake::Sync(done),
+            Some(done) = runner.queries.join_next_with_id() => Wake::Query(done),
             command = commands.recv() => Wake::Command(command),
         };
         match wake {
@@ -109,6 +124,7 @@ pub(crate) async fn run(
             Wake::Drained => {}
             Wake::Auth(done) => runner.auth_finished(done).await,
             Wake::Media(done) => runner.media_finished(done).await,
+            Wake::Query(done) => runner.query_finished(done).await,
             Wake::Sync(done) => {
                 let id = match &done {
                     Ok((id, ())) => *id,
@@ -142,22 +158,6 @@ pub(crate) fn finish_pending_credential_cleanup(config: &Config) -> Result<()> {
 }
 
 impl Runner {
-    fn new(
-        config: Config,
-        vault: Arc<Vault>,
-        events: Events,
-        generation: Arc<AtomicU64>,
-        worker_generation: u64,
-    ) -> Result<Self> {
-        Self::new_with_viewer(
-            config,
-            vault,
-            events,
-            generation,
-            worker_generation,
-            crate::viewer::ViewerRunner::new,
-        )
-    }
     /// This account's directory in the cache root (see `owner_cache`).
     fn cache_of(&self, user_id: i64) -> Result<PathBuf> {
         owner_cache(&self.config.cache_dir, &replica_owner(&self.config.endpoint, user_id))
@@ -235,6 +235,9 @@ impl Runner {
     async fn command(&mut self, command: Command) -> Result<()> {
         let current = self.generation.load(Ordering::Acquire);
         match command {
+            Command::Query(request) => self.start_query(request),
+            Command::Mutate(request) => crate::mutate::handle(&request),
+            Command::Account(request) => crate::account::handle(&request),
             Command::Viewer(command) => self.viewer_command(command),
             Command::Auth {
                 ticket,
@@ -279,6 +282,9 @@ impl Runner {
                 .await;
             }
             Command::RequestFullFile { id } => self.apply(EngineEvent::FullFile { id }).await,
+            // Fire and forget: the job answers through its own channel; the pool bounds threads.
+            // A saturated lane refuses (drops) the job, so queued captures stay bounded.
+            Command::Blocking(job) => self.feature_job(job),
             Command::Logout => self.apply(EngineEvent::SignOut).await,
         }
         Ok(())
@@ -650,6 +656,12 @@ impl Runner {
     /// All work has stopped. The durable record written first lets startup finish the logout.
     async fn sign_out(&mut self, mut session: Option<Arc<Client>>) {
         self.viewer.close();
+        // Query work belongs to the session being retired: cancel it before the queue clear
+        // so a read admitted before logout cannot publish an answer afterwards.
+        self.query_epoch.fetch_add(1, Ordering::AcqRel);
+        self.queries.abort_all();
+        while self.queries.join_next().await.is_some() {}
+        self.query_tasks.clear();
         let displaced = self.auth_job.as_ref().map(|job| job.fence.ticket);
         if !self.retire_auth().await
             && let Some(job) = self.auth_job.take()
@@ -750,6 +762,7 @@ impl Runner {
 
     async fn teardown(&mut self) {
         self.viewer.close();
+        self.query_epoch.fetch_add(1, Ordering::AcqRel);
         // Stop ends the consumer's generation, unlike logout. Drop its replies;
         // Engine's runtime drop awaits entered saves before releasing profile locks.
         // A replacement consumer reconciles their durable state through resume.
@@ -758,6 +771,8 @@ impl Runner {
         while self.auth_tasks.join_next().await.is_some() {}
         self.sync.abort_all();
         while self.sync.join_next().await.is_some() {}
+        self.queries.abort_all();
+        while self.queries.join_next().await.is_some() {}
         for task in self.tasks.values_mut() {
             task.cancel.take();
         }

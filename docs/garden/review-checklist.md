@@ -355,3 +355,9 @@ line in the same PR that fixes it: the list only grows from real escapes.
 - Drop CPU and GPU owners during an existing outer unwind in isolated subprocess tests; a panicking payload destructor must not abort the window or publish an early GPU refund.
 
 97. **Teardown is a scoped capability, not an integer release.** Bind abandonment acknowledgements to their runner; only consumed Abandoned slots accept them. Test colliding IDs across controllers and reject premature worker/texture teardown. Isolate CPU and GPU destructor panics separately, preserve previews for uploads completed in the same batch, and settle estimator panics. Visible source-limited Fits must reopen resize gates; empty-preview shrink must retain the new intent. Pin short region output in both dimensions and share settlement policy. Incompatible coverage must preserve the old usable preview and fence only the rejected incoming texture. *(#105 hosted round 1 and independent re-check)*
+
+98. **Input bounds precede output bounds.** Does a list read copy whole records out of SQLite
+    before an answer byte cap applies? Bound input bytes per read and per record, keep progress
+    for an oversized row, bind pagination without wrapping, and count unjoined completions in
+    admission limits. A summary read across two locks must apply the *listed* section's privacy
+    rule, and page selection and delivery must use one order. *(#108 hosted round 2)*

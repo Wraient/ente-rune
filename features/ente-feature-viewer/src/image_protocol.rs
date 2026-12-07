@@ -88,6 +88,11 @@ pub struct DecodedLease(u64);
 /// A bundle of mounted textures; the runner owns retirement, never a pixel clone.
 #[derive(Debug, PartialEq, Eq)]
 pub struct TextureLease(u64, Request);
+impl TextureLease {
+    pub fn id(&self) -> broker::LeaseId {
+        broker::LeaseId(self.0)
+    }
+}
 #[derive(Debug, PartialEq, Eq)]
 pub enum RetainedView {
     Empty,

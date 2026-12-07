@@ -249,7 +249,25 @@ pub(crate) fn step(state: &mut ImageState, event: ImageEvent) -> Vec<ImageEffect
                 view,
             },
             E::Demand(request),
-        ) if !old.covers(request) => reserve(work(source, request, fallback, RetainedView::Mounted(view))),
+        ) if !old.covers(request) && !view.1.covers(request) => {
+            reserve(work(source, request, fallback, RetainedView::Mounted(view)))
+        }
+        // #109 (runner.rs:152): a resize the mounted texture still covers records the new Fit
+        // intent, so recovery after losing that texture replans this request, not an old one.
+        (
+            S::Visible {
+                source, fallback, view, ..
+            },
+            E::Demand(request),
+        ) => (
+            S::Visible {
+                source,
+                request,
+                fallback,
+                view,
+            },
+            vec![],
+        ),
         (
             S::Reserving { ticket, work } | S::Decoding { ticket, work } | S::Uploading { ticket, work },
             E::Demand(request),
