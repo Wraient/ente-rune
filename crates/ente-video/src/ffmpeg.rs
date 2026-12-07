@@ -22,21 +22,23 @@ pub(crate) fn frame_interval(fps: Option<f64>) -> Duration {
     let interval = fps.and_then(|f| Duration::try_from_secs_f64(1.0 / f).ok());
     interval.filter(|d| !d.is_zero()).unwrap_or(Duration::from_millis(40))
 }
-/// `StreamIo` maps `UnexpectedEof` to `AVERROR_EOF`, ending a truncated stream as `Ended`; re-kind it to `Io`, like
-/// Electron's failed-load error (`web/packages/gallery/components/viewer/photoswipe-core.ts:1336-1349`).
-/// It also turns a source panic into an I/O error: unwinding out of the AVIO callback aborts the process.
+/// Re-kinds every source error but `Interrupted` (which `StreamIo` retries) to `EIO`, so it surfaces as `Io`:
+/// `StreamIo` maps `UnexpectedEof` to `AVERROR_EOF` (a truncated stream would end as `Ended`, unlike Electron's
+/// failed-load error, `web/packages/gallery/components/viewer/photoswipe-core.ts:1336-1349`) and passes raw errnos
+/// such as `EACCES` through as if FFmpeg raised them. It also turns a source panic into an I/O error: unwinding out of
+/// the AVIO callback aborts the process.
 struct NonEofSource(Box<dyn MediaSource>);
 impl Read for NonEofSource {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         no_panic(|| self.0.read(b), || io::Error::other("media source panicked")).map_err(|e| match e.kind() {
-            ErrorKind::UnexpectedEof => io::Error::other(e),
-            _ => e,
+            ErrorKind::Interrupted => e,
+            _ => io::Error::other(e),
         })
     }
 }
 impl Seek for NonEofSource {
     fn seek(&mut self, p: SeekFrom) -> io::Result<u64> {
-        no_panic(|| self.0.seek(p), || io::Error::other("media source panicked"))
+        no_panic(|| self.0.seek(p), || io::Error::other("media source panicked")).map_err(io::Error::other)
     }
 }
 
@@ -129,9 +131,9 @@ impl Backend {
             if let Some(a) = self.a.as_mut() {
                 let mut dec = frame::Audio::empty();
                 while recv_one(&mut a.2, &mut dec)? {
-                    // Time PCM by emitted samples (swresample holds some back); re-anchor on a >50 ms input jump.
+                    // Time PCM by emitted samples (swresample holds some back); anchor on frame 1 and >50 ms jumps.
                     let at = ts_to_dur(dec.timestamp(), a.1).unwrap_or(a.3);
-                    if at.abs_diff(a.3) > Duration::from_millis(50) {
+                    if a.4.is_zero() || at.abs_diff(a.3) > Duration::from_millis(50) {
                         a.4 = at;
                     }
                     a.3 = at + Duration::from_secs(dec.samples() as u64) / dec.rate().max(1);
@@ -262,10 +264,7 @@ fn open_codec(s: &ff::Stream<'_>, th: bool) -> Result<(usize, Rational, String, 
     })?;
     let mut ctx = codec::Context::from_parameters(params).map_err(|e| map_err(e, true))?;
     if th {
-        ctx.set_threading(threading::Config {
-            kind: threading::Type::Frame,
-            count: 0,
-        });
+        ctx.set_threading(threading::Config::kind(threading::Type::Frame)); // A literal misses FFmpeg 5's `safe`.
     }
     let opened = ctx.decoder().open_as(codec).map_err(|e| map_err(e, true))?;
     Ok((s.index(), s.time_base(), codec.name().to_owned(), opened))

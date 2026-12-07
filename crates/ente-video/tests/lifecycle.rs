@@ -270,16 +270,16 @@ fn dropping_audio_reader_never_stalls_video_and_stop_unblocks_stalled_read() {
             drop_armed.store(false, std::sync::atomic::Ordering::Release);
             let opened_drop = VideoEngine::open(Box::new(drop_src)).unwrap();
             drop_armed.store(true, std::sync::atomic::Ordering::Release);
-            let stop_drop_start = Instant::now();
-            opened_drop.control.stop();
-            // The worker must already be inside the blocked `drop()` when `stop()` gives up on it.
-            let in_drop = drop_gate.0.lock().unwrap().0;
-            assert!(in_drop, "stop() returned before the worker reached MediaSource::drop()");
-            assert!(
-                // A stalled worker never exits, so stop() spends exactly its budget, then detaches.
-                (STOP_WAIT..STOP_WAIT * 2).contains(&stop_drop_start.elapsed()),
-                "stop() must spend its budget on a blocked MediaSource::drop(), then detach"
-            );
+            // stop() runs on its own thread; the drop gate stays closed until both its entry and stop()'s reply
+            // are observed, so the reply can only come from a stop() that gave up on a blocked drop().
+            let stopping = std::thread::Builder::new()
+                .name("stop-over-blocked-drop".into())
+                .spawn(move || {
+                    let start = Instant::now();
+                    opened_drop.control.stop();
+                    start.elapsed()
+                })
+                .unwrap();
             let entered_drop = {
                 let (m, cv) = &*drop_gate;
                 let g = m.lock().unwrap();
@@ -287,6 +287,12 @@ fn dropping_audio_reader_never_stalls_video_and_stop_unblocks_stalled_read() {
                 g.0
             };
             assert!(entered_drop, "worker did not reach MediaSource::drop()");
+            let stop_elapsed = run_with_timeout("stop-reply", Duration::from_secs(5), move || stopping.join().unwrap());
+            assert!(
+                // A stalled worker never exits, so stop() spends exactly its budget, then detaches.
+                (STOP_WAIT..STOP_WAIT * 2).contains(&stop_elapsed),
+                "stop() must spend its budget on a blocked MediaSource::drop(), then detach"
+            );
             drop(_release_drop);
         },
     );
@@ -366,4 +372,66 @@ fn a_panicking_source_fails_the_session_instead_of_aborting() {
             );
         },
     );
+}
+
+/// Fails every read with `EACCES` once armed. `StreamIo` passes a raw errno through, so without the re-kind in
+/// `NonEofSource` the session fails as `Corrupt`, hiding a source access failure.
+struct AccessDeniedSource(Cursor<Vec<u8>>, Arc<AtomicBool>);
+impl std::io::Read for AccessDeniedSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.1.load(Ordering::Acquire) {
+            return Err(std::io::Error::from_raw_os_error(13));
+        }
+        self.0.read(buf)
+    }
+}
+impl std::io::Seek for AccessDeniedSource {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(pos)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_source_errno_surfaces_as_io_not_corrupt() {
+    run_with_timeout("a_source_errno_surfaces_as_io_not_corrupt", TEST_LIMIT, || {
+        let denied = AccessDeniedSource(Cursor::new(vec![0; 4096]), Arc::new(AtomicBool::new(true)));
+        let err = VideoEngine::open(Box::new(denied));
+        assert!(
+            matches!(err, Err(VideoError::Io { .. })),
+            "a probe-time EACCES must be Io, got {err:?}"
+        );
+        if !has_ffmpeg_cli() {
+            eprintln!("skipping the decode-phase errno check: ffmpeg absent");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let args = [
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2.0:size=320x240:rate=25",
+            "-c:v",
+            "mjpeg",
+            "-q:v",
+            "2",
+        ];
+        let bytes = run_ffmpeg(
+            &[&args[..], &["-movflags", "+faststart"]].concat(),
+            &dir.path().join("errno.mp4"),
+        );
+        let armed = Arc::new(AtomicBool::new(false));
+        let opened = VideoEngine::open(Box::new(AccessDeniedSource(Cursor::new(bytes), Arc::clone(&armed)))).unwrap();
+        armed.store(true, Ordering::Release);
+        opened.control.play();
+        let control = run_with_timeout("errno-drain", Duration::from_secs(20), move || {
+            while opened.video.pop().is_some() {}
+            opened.control
+        });
+        let state = control.state();
+        assert!(
+            matches!(state, DecoderState::Failed(VideoError::Io { .. })),
+            "got {state:?}"
+        );
+    });
 }

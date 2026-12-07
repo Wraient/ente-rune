@@ -39,46 +39,57 @@ fn open_garbage() -> Result<(), VideoError> {
     VideoEngine::open(Box::new(Cursor::new(vec![0xA5u8; 4096]))).map(drop)
 }
 
-#[test]
-fn released_stalls_free_their_slots_and_busy_clears() {
-    run_with_timeout("released_stalls_free_their_slots_and_busy_clears", TEST_LIMIT, || {
-        let gate: Gate = Arc::new((Mutex::new((0, false)), Condvar::new()));
-        let opens: Vec<_> = (0..MAX_LIVE_WORKERS)
-            .map(|_| {
-                let src = StalledSource(Cursor::new(vec![0xA5u8; 4096]), Arc::clone(&gate), false);
-                std::thread::Builder::new()
-                    .name("stalled-open".into())
-                    .spawn(move || VideoEngine::open(Box::new(src)).map(drop))
-                    .unwrap()
-            })
-            .collect();
-        {
-            let (m, cv) = &*gate;
-            let g = m.lock().unwrap();
-            let (g, _) = cv
-                .wait_timeout_while(g, Duration::from_secs(20), |g| g.0 < MAX_LIVE_WORKERS)
-                .unwrap();
-            assert_eq!(g.0, MAX_LIVE_WORKERS, "every worker must stall in its probe read");
-        }
-        assert_eq!(open_garbage(), Err(VideoError::Busy), "stalled workers hold every slot");
-
-        let (m, cv) = &*gate;
-        m.lock().unwrap().1 = true;
+/// Opens the gate on drop, so a failing assertion never leaves workers stalled.
+struct Release(Gate);
+impl Drop for Release {
+    fn drop(&mut self) {
+        let (m, cv) = &*self.0;
+        m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1 = true;
         cv.notify_all();
-        for h in opens {
-            assert!(matches!(h.join().unwrap(), Err(VideoError::Corrupt { .. })));
-        }
-        // A worker frees its slot as it exits, just after it answers `open`; poll briefly for that.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match open_garbage() {
-                Err(VideoError::Busy) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
-                res => {
-                    break assert!(
-                        matches!(res, Err(VideoError::Corrupt { .. })),
-                        "Busy must clear, got {res:?}"
-                    );
+    }
+}
+
+/// Starts `MAX_LIVE_WORKERS` opens that stall in their probe read, retrying `Busy` (a slot still being freed)
+/// until a deadline, and waits until every one holds a slot.
+fn stall_every_slot(gate: &Gate) -> Vec<std::thread::JoinHandle<Result<(), VideoError>>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let opens = (0..MAX_LIVE_WORKERS)
+        .map(|_| {
+            let gate = Arc::clone(gate);
+            let open = move || loop {
+                let src = StalledSource(Cursor::new(vec![0xA5u8; 4096]), Arc::clone(&gate), false);
+                match VideoEngine::open(Box::new(src)).map(drop) {
+                    Err(VideoError::Busy) if Instant::now() < deadline => std::thread::yield_now(),
+                    res => break res,
                 }
+            };
+            let spawned = std::thread::Builder::new().name("stalled-open".into()).spawn(open);
+            spawned.unwrap_or_else(|e| panic!("spawn: {e}"))
+        })
+        .collect();
+    let (m, cv) = &**gate;
+    let g = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let waited = cv.wait_timeout_while(g, Duration::from_secs(20), |g| g.0 < MAX_LIVE_WORKERS);
+    let (g, _) = waited.unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(g.0, MAX_LIVE_WORKERS, "every slot must be taken by a stalled probe");
+    opens
+}
+
+#[test]
+fn released_stalls_free_every_slot_and_busy_clears() {
+    run_with_timeout("released_stalls_free_every_slot_and_busy_clears", TEST_LIMIT, || {
+        for round in 0..2 {
+            // Round 1 fills the pool; round 2 can only fill it again if every released stall freed its slot.
+            let release = Release(Arc::new((Mutex::new((0, false)), Condvar::new())));
+            let opens = stall_every_slot(&release.0);
+            assert_eq!(
+                open_garbage(),
+                Err(VideoError::Busy),
+                "round {round}: stalls hold every slot"
+            );
+            drop(release);
+            for h in opens {
+                assert!(matches!(h.join().unwrap(), Err(VideoError::Corrupt { .. })));
             }
         }
     });

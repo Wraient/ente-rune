@@ -5,7 +5,6 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 /// Whole-test budget: every test body runs under it, so a hang anywhere (open, a drain, stop)
@@ -22,28 +21,27 @@ pub fn run_with_timeout<T: Send + 'static>(
     timeout: Duration,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> T {
+    let spawn = |name: String, body: Box<dyn FnOnce() + Send>| {
+        std::thread::Builder::new()
+            .name(name)
+            .spawn(body)
+            .unwrap_or_else(|e| panic!("{label} spawn failed: {e}"))
+    };
     let (tx, rx) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new().name(label.into()).spawn(move || {
-        let _ = tx.send(f());
-    });
-    let h = spawned.unwrap_or_else(|e| panic!("{label} spawn failed: {e}"));
-    let deadline = Instant::now() + timeout;
-    let res = rx.recv_timeout(timeout);
-    if let Err(RecvTimeoutError::Timeout) = res {
-        panic!("{label} timed out after {timeout:?}");
-    }
-    // One deadline covers the result and the thread's exit: `join` also waits on thread-local destructors.
-    while !h.is_finished() {
-        assert!(
-            Instant::now() < deadline,
-            "{label} timed out after {timeout:?} in thread teardown"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    match h.join() {
+    let body = spawn(label.into(), Box::new(move || drop(tx.send(f()))));
+    // An observer joins the body, so one deadline also covers its thread-local destructors (`join` waits on them).
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    spawn(
+        format!("{label}-join"),
+        Box::new(move || drop(done_tx.send(body.join()))),
+    );
+    match done_rx.recv_timeout(timeout) {
         // The body panicked: re-raise its own message rather than reporting a timeout.
-        Err(e) => std::panic::resume_unwind(e),
-        Ok(()) => res.unwrap_or_else(|_| panic!("{label} exited without a result")),
+        Ok(Err(e)) => std::panic::resume_unwind(e),
+        Ok(Ok(())) => rx
+            .try_recv()
+            .unwrap_or_else(|_| panic!("{label} exited without a result")),
+        Err(_) => panic!("{label} timed out after {timeout:?}"),
     }
 }
 
@@ -61,8 +59,12 @@ impl Drop for Reaped {
 /// Runs `cmd` to completion under [`FFMPEG_LIMIT`]. Stdout and stderr go to one unnamed temp file
 /// (returned as `stderr`), so no pipe can block the child and no reader outlives the deadline.
 fn output_with_deadline(cmd: &mut Command) -> std::io::Result<Output> {
-    let mut log = tempfile::tempfile()?;
-    let (stdout_sink, stderr_sink) = (log.try_clone()?, log.try_clone()?);
+    // Only spawning `ffmpeg` may report `NotFound` (CLI absent); a log-file failure must fail the test, not skip it.
+    let mut log = tempfile::tempfile().unwrap_or_else(|e| panic!("ffmpeg log tempfile: {e}"));
+    let sinks = (log.try_clone(), log.try_clone());
+    let (Ok(stdout_sink), Ok(stderr_sink)) = sinks else {
+        panic!("ffmpeg log handles")
+    };
     let mut child = Reaped(
         cmd.stdin(Stdio::null())
             .stdout(stdout_sink)
@@ -78,8 +80,9 @@ fn output_with_deadline(cmd: &mut Command) -> std::io::Result<Output> {
         std::thread::sleep(Duration::from_millis(10));
     };
     let mut stderr = Vec::new();
-    log.seek(SeekFrom::Start(0))?;
-    log.read_to_end(&mut stderr)?;
+    if let Err(e) = log.seek(SeekFrom::Start(0)).and_then(|_| log.read_to_end(&mut stderr)) {
+        panic!("read ffmpeg log: {e}");
+    }
     Ok(Output {
         status,
         stdout: Vec::new(),

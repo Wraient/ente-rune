@@ -638,3 +638,54 @@ fn an_8k_frame_opens_and_decodes() {
         assert_eq!(opened.control.state(), DecoderState::Ended);
     });
 }
+
+/// Audio that starts 30 ms in (below the 50 ms jump threshold) is stamped from its own first timestamp,
+/// not from zero.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_first_pcm_chunk_carries_the_first_audio_timestamp() {
+    run_with_timeout(
+        "the_first_pcm_chunk_carries_the_first_audio_timestamp",
+        TEST_LIMIT,
+        || {
+            if !has_ffmpeg_cli() {
+                eprintln!("skipping the_first_pcm_chunk_carries_the_first_audio_timestamp: ffmpeg absent");
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let video = ["-f", "lavfi", "-i", "testsrc=duration=0.5:size=64x48:rate=10"];
+            let audio = [
+                "-itsoffset",
+                "0.03",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=0.5:sample_rate=44100",
+            ];
+            let enc = [
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "pcm_s16le",
+            ];
+            let bytes = run_ffmpeg(
+                &[&video[..], &audio[..], &enc[..]].concat(),
+                &dir.path().join("offset.mkv"),
+            );
+            let opened = VideoEngine::open(Box::new(Cursor::new(bytes))).unwrap();
+            drop(opened.video);
+            opened.control.play();
+            let reader = opened.audio;
+            let first = run_with_timeout("offset-audio", Duration::from_secs(20), move || reader.pop());
+            let first = first.expect("an audio chunk").pts;
+            assert!(
+                (Duration::from_millis(25)..Duration::from_millis(35)).contains(&first),
+                "first PCM chunk at {first:?}, expected the 30 ms audio start"
+            );
+        },
+    );
+}
