@@ -14,8 +14,8 @@ use ente_sync::{Config, Engine};
 use rune::{App, Env, KeyEvent, Runtime};
 
 use super::protocol::{
-    engine_config, expect_state_matches, is_secret_var, parse_key, parse_mods, snapshot_secrets, valid_secret_name,
-    validate_expect,
+    self as wire, engine_config, expect_state_matches, is_secret_var, parse_key, parse_mods, snapshot_secrets,
+    valid_secret_name, validate_expect,
 };
 use crate::options::Options;
 use crate::{State, boot, configure_app, spec, startup};
@@ -248,7 +248,7 @@ impl Driver {
     /// Write the final state/tree dump and shut the engine down. The dump error is
     /// returned after cleanup runs, so a failed write is reported, not silent.
     pub fn finish(&mut self) -> Result<(), String> {
-        let dump = serde_json::json!({"frame": self.frame, "state": self.state_summary(), "focus": self.focus_key()});
+        let dump = serde_json::json!({"frame": self.frame, "state": wire::state_summary(&self.rt), "focus": wire::focus_key(&self.rt)});
         let dump_outcome = std::fs::write(self.run_dir.join("final.json"), format!("{dump}\n"))
             .map_err(|e| format!("final dump: {e}"));
         if let Some(mut mock) = self._mock.take()
@@ -265,7 +265,7 @@ impl Driver {
     fn dispatch(&mut self, command: &serde_json::Value) -> Result<serde_json::Value, String> {
         let cmd = command.get("cmd").and_then(|c| c.as_str()).ok_or("missing \"cmd\"")?;
         match cmd {
-            "tree" => Ok(serde_json::json!({"tree": self.tree(), "focus": self.focus_key()})),
+            "tree" => Ok(serde_json::json!({"tree": wire::tree(&self.rt), "focus": wire::focus_key(&self.rt)})),
             "a11y" => Ok(serde_json::json!({"a11y": self.rt.accessibility_json()})),
             "find" => {
                 let (x, y, matched) = self.resolve_target(command)?;
@@ -295,7 +295,7 @@ impl Driver {
             "resize" => self.cmd_resize(command),
             "wait" => self.cmd_wait(command),
             "snap" => self.cmd_snap(command),
-            "state" => Ok(serde_json::json!({"state": self.state_summary()})),
+            "state" => Ok(serde_json::json!({"state": wire::state_summary(&self.rt)})),
             "quit" => Ok(serde_json::Value::Object(Default::default())),
             _ => Err(format!("unknown cmd \"{cmd}\"")),
         }
@@ -309,7 +309,7 @@ impl Driver {
         } else {
             self.quiet_streak += 1;
             if self.quiet_streak == IDLE_QUIET_FRAMES {
-                self.idle_tree = Some(self.tree_hash());
+                self.idle_tree = Some(wire::tree_hash(&self.rt));
             }
         }
         self.frame += 1;
@@ -341,25 +341,6 @@ impl Driver {
             }
             s.gallery = gallery;
         });
-    }
-
-    /// One redacted row per element (secure fields carry no text, as in `--tree`).
-    fn tree(&self) -> Vec<serde_json::Value> {
-        self.rt
-            .elements()
-            .into_iter()
-            .filter(|e| !e.exiting)
-            .map(|e| {
-                serde_json::json!({
-                    "key": e.key, "role": e.role, "label": e.label, "text": e.text,
-                    "rect": e.rect, "focused": e.focused,
-                })
-            })
-            .collect()
-    }
-
-    fn focus_key(&self) -> Option<String> {
-        self.rt.presented_focus_key().map(str::to_string)
     }
 
     /// Resolve a target: coordinates, an exact key, or a text/label substring.
@@ -495,7 +476,9 @@ impl Driver {
         if self.rt.has_secure_focus() {
             return true;
         }
-        self.focus_key().as_deref().is_some_and(|k| k.starts_with("auth-code-"))
+        wire::focus_key(&self.rt)
+            .as_deref()
+            .is_some_and(|k| k.starts_with("auth-code-"))
     }
 
     fn cmd_resize(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -580,7 +563,7 @@ impl Driver {
             if self.quiet_streak < IDLE_QUIET_FRAMES {
                 return false;
             }
-            let now = self.tree_hash();
+            let now = wire::tree_hash(&self.rt);
             match self.idle_tree {
                 Some(h) if h == now => true,
                 _ => {
@@ -593,22 +576,11 @@ impl Driver {
         }
     }
 
-    /// A hash of the redacted tree for idle comparison. Process-local only: never
-    /// leaves the driver, so hasher randomization cannot affect transcripts.
-    fn tree_hash(&self) -> u64 {
-        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
-        let mut hasher = DefaultHasher::new();
-        serde_json::to_string(&self.tree())
-            .unwrap_or_default()
-            .hash(&mut hasher);
-        hasher.finish()
-    }
-
     /// Timeout diagnostic: wanted, state, tree, mock request count. No secrets.
     fn wait_diagnostic(&self, idle: bool, target: Option<&serde_json::Value>) -> String {
         let wanted = target.map_or_else(|| "idle".to_string(), serde_json::Value::to_string);
-        let state = serde_json::to_string(&self.state_summary()).unwrap_or_default();
-        let tree = serde_json::to_string(&self.tree()).unwrap_or_default();
+        let state = serde_json::to_string(&wire::state_summary(&self.rt)).unwrap_or_default();
+        let tree = serde_json::to_string(&wire::tree(&self.rt)).unwrap_or_default();
         let mock = self
             ._mock
             .as_ref()
@@ -668,63 +640,6 @@ impl Driver {
         Ok((w, h))
     }
 
-    /// Redacted summary: variant names and counts only, never secrets or tokens.
-    fn state_summary(&self) -> serde_json::Value {
-        use ente_feature_auth::AuthState;
-        let auth = match self.rt.state.auth.auth() {
-            AuthState::Booting => "Booting",
-            AuthState::Email(_) => "Email",
-            AuthState::EmailCode { .. } => "EmailCode",
-            AuthState::Password { .. } => "Password",
-            AuthState::SecondFactor(_) => "SecondFactor",
-            AuthState::PasskeyWaiting { .. } => "PasskeyWaiting",
-            AuthState::Recovery { .. } => "Recovery",
-            AuthState::RecoveryHelp { .. } => "RecoveryHelp",
-            AuthState::Busy { .. } => "Busy",
-            AuthState::Failed { .. } => "Failed",
-            AuthState::SignedIn(_) => "SignedIn",
-            AuthState::SigningOutConfirm(_) => "SigningOutConfirm",
-            AuthState::SigningOutInProgress(_) => "SigningOutInProgress",
-            AuthState::SignOutNotAdmitted(_) => "SignOutNotAdmitted",
-            AuthState::SignOutFailed => "SignOutFailed",
-            AuthState::BootFailed { .. } => "BootFailed",
-        };
-        let gallery = &self.rt.state.gallery;
-        let stats = gallery.stats();
-        let (screen, retryable) = match gallery.screen() {
-            ente_feature_gallery::Screen::Grid => ("Grid", None),
-            ente_feature_gallery::Screen::Degraded(_) => ("Degraded", None),
-            ente_feature_gallery::Screen::Empty => ("Empty", None),
-            ente_feature_gallery::Screen::SignedOut => ("SignedOut", None),
-            ente_feature_gallery::Screen::Starting => ("Starting", None),
-            ente_feature_gallery::Screen::Failed { retryable, .. } => ("Failed", Some(retryable)),
-        };
-        let mut gallery_json = serde_json::json!({"screen": screen,
-            "items": stats.items, "tiles_ready": stats.tiles_ready});
-        if let Some(retryable) = retryable {
-            gallery_json["retryable"] = retryable.into();
-        }
-        serde_json::json!({
-            "auth": auth, "root": self.root_name(), "gallery": gallery_json,
-            "viewer": self.viewer_name(),
-        })
-    }
-
-    fn root_name(&self) -> &'static str {
-        match self.rt.state.root() {
-            crate::Root::Main => "Main",
-            crate::Root::Auth => "Auth",
-            crate::Root::Viewer => "Viewer",
-        }
-    }
-
-    fn viewer_name(&self) -> &'static str {
-        match self.rt.state.viewer.state() {
-            ente_feature_viewer::ViewerState::Closed { .. } => "Closed",
-            ente_feature_viewer::ViewerState::Open(_) => "Open",
-        }
-    }
-
     /// Evaluate an `expect`: state shapes, tree/a11y substrings, presented focus.
     /// Mismatch returns expected vs actual plus a failure snap (null without a GPU).
     fn check_expect(
@@ -743,7 +658,7 @@ impl Driver {
             (expected.clone(), actual.clone(), snap)
         };
         if let Some(state) = expect.get("state") {
-            let actual = self.state_summary();
+            let actual = wire::state_summary(&self.rt);
             if !expect_state_matches(state, &actual) {
                 return Err(fail(state, &actual, self));
             }
@@ -752,7 +667,7 @@ impl Driver {
         for key in ["tree_contains", "a11y_contains"] {
             if let Some(needle) = expect.get(key).and_then(serde_json::Value::as_str) {
                 let dump = if key == "tree_contains" {
-                    serde_json::to_string(&self.tree()).unwrap_or_default()
+                    serde_json::to_string(&wire::tree(&self.rt)).unwrap_or_default()
                 } else {
                     self.rt.accessibility_json().to_string()
                 };
@@ -763,7 +678,7 @@ impl Driver {
             }
         }
         if let Some(focus) = expect.get("focus") {
-            let actual: serde_json::Value = self.focus_key().map_or(serde_json::Value::Null, Into::into);
+            let actual: serde_json::Value = wire::focus_key(&self.rt).map_or(serde_json::Value::Null, Into::into);
             let matches = if focus.is_null() {
                 actual.is_null()
             } else {

@@ -9,6 +9,7 @@ use ente_sync::Config;
 use rune::{Key, Mods};
 
 use crate::options::Options;
+use crate::{Root, State};
 
 /// Create the evidence directory: the operator's `--run-dir` as given, else a fresh
 /// private temp dir. The default path is created exclusively (`create_dir`, never
@@ -231,4 +232,92 @@ pub(crate) fn validate_expect(expect: &serde_json::Value) -> Result<(), String> 
         }
     }
     Ok(())
+}
+
+/// Read-only summaries of the presented app: the redacted element tree, the focused
+/// key, a content hash for idle detection, and the redacted machine summary. These
+/// borrow the runtime; the session in `driver.rs` owns it.
+
+/// One redacted row per element (secure fields carry no text, as in `--tree`).
+pub(crate) fn tree(rt: &rune::Runtime<State>) -> Vec<serde_json::Value> {
+    rt.elements()
+        .into_iter()
+        .filter(|e| !e.exiting)
+        .map(|e| {
+            serde_json::json!({
+                "key": e.key, "role": e.role, "label": e.label, "text": e.text,
+                "rect": e.rect, "focused": e.focused,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn focus_key(rt: &rune::Runtime<State>) -> Option<String> {
+    rt.presented_focus_key().map(str::to_string)
+}
+
+/// A hash of the redacted tree for idle comparison. Process-local only: never
+/// leaves the driver, so hasher randomization cannot affect transcripts.
+pub(crate) fn tree_hash(rt: &rune::Runtime<State>) -> u64 {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    let mut hasher = DefaultHasher::new();
+    serde_json::to_string(&tree(rt)).unwrap_or_default().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Redacted summary: variant names and counts only, never secrets or tokens.
+pub(crate) fn state_summary(rt: &rune::Runtime<State>) -> serde_json::Value {
+    use ente_feature_auth::AuthState;
+    let auth = match rt.state.auth.auth() {
+        AuthState::Booting => "Booting",
+        AuthState::Email(_) => "Email",
+        AuthState::EmailCode { .. } => "EmailCode",
+        AuthState::Password { .. } => "Password",
+        AuthState::SecondFactor(_) => "SecondFactor",
+        AuthState::PasskeyWaiting { .. } => "PasskeyWaiting",
+        AuthState::Recovery { .. } => "Recovery",
+        AuthState::RecoveryHelp { .. } => "RecoveryHelp",
+        AuthState::Busy { .. } => "Busy",
+        AuthState::Failed { .. } => "Failed",
+        AuthState::SignedIn(_) => "SignedIn",
+        AuthState::SigningOutConfirm(_) => "SigningOutConfirm",
+        AuthState::SigningOutInProgress(_) => "SigningOutInProgress",
+        AuthState::SignOutNotAdmitted(_) => "SignOutNotAdmitted",
+        AuthState::SignOutFailed => "SignOutFailed",
+        AuthState::BootFailed { .. } => "BootFailed",
+    };
+    let gallery = &rt.state.gallery;
+    let stats = gallery.stats();
+    let (screen, retryable) = match gallery.screen() {
+        ente_feature_gallery::Screen::Grid => ("Grid", None),
+        ente_feature_gallery::Screen::Degraded(_) => ("Degraded", None),
+        ente_feature_gallery::Screen::Empty => ("Empty", None),
+        ente_feature_gallery::Screen::SignedOut => ("SignedOut", None),
+        ente_feature_gallery::Screen::Starting => ("Starting", None),
+        ente_feature_gallery::Screen::Failed { retryable, .. } => ("Failed", Some(retryable)),
+    };
+    let mut gallery_json = serde_json::json!({"screen": screen,
+        "items": stats.items, "tiles_ready": stats.tiles_ready});
+    if let Some(retryable) = retryable {
+        gallery_json["retryable"] = retryable.into();
+    }
+    serde_json::json!({
+        "auth": auth, "root": root_name(&rt.state.root()), "gallery": gallery_json,
+        "viewer": viewer_name(&rt.state.viewer.state()),
+    })
+}
+
+fn root_name(root: &Root) -> &'static str {
+    match root {
+        Root::Main => "Main",
+        Root::Auth => "Auth",
+        Root::Viewer => "Viewer",
+    }
+}
+
+fn viewer_name(state: &ente_feature_viewer::ViewerState) -> &'static str {
+    match state {
+        ente_feature_viewer::ViewerState::Closed { .. } => "Closed",
+        ente_feature_viewer::ViewerState::Open(_) => "Open",
+    }
 }
