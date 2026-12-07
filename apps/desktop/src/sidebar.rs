@@ -223,8 +223,12 @@ pub fn step(state: &mut SidebarState, event: SidebarEvent) {
                     panel_open,
                 };
             }
+            // The layout widened before `ModeChanged` arrived: a press on the wide toggle still
+            // toggles the panel, as the same press in `Wide` does.
             SidebarEvent::Toggle { mode: Mode::Wide } => {
-                *state = SidebarState::Wide { panel_open };
+                *state = SidebarState::Wide {
+                    panel_open: !panel_open,
+                };
             }
             SidebarEvent::Dismiss => {
                 if drawer_open {

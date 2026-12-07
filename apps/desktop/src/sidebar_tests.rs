@@ -607,7 +607,7 @@ fn step_covers_every_state_and_event() {
                 panel_open: false,
             },
             SidebarEvent::Toggle { mode: WideMode },
-            Wide { panel_open: false },
+            Wide { panel_open: true },
         ),
         (
             Narrow {
@@ -656,7 +656,7 @@ fn step_covers_every_state_and_event() {
                 panel_open: true,
             },
             SidebarEvent::Toggle { mode: WideMode },
-            Wide { panel_open: true },
+            Wide { panel_open: false },
         ),
         (
             Narrow {
@@ -705,7 +705,7 @@ fn step_covers_every_state_and_event() {
                 panel_open: false,
             },
             SidebarEvent::Toggle { mode: WideMode },
-            Wide { panel_open: false },
+            Wide { panel_open: true },
         ),
         (
             Narrow {
@@ -754,7 +754,7 @@ fn step_covers_every_state_and_event() {
                 panel_open: true,
             },
             SidebarEvent::Toggle { mode: WideMode },
-            Wide { panel_open: true },
+            Wide { panel_open: false },
         ),
         (
             Narrow {
