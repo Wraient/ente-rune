@@ -83,10 +83,15 @@ fn reload_replaces_the_list_and_cancels_decodes() {
         panic!("not ready");
     };
     let old_generation = data.covers.generation;
+    let fx = advance(&mut state, AlbumsEvent::Reload);
+    assert!(
+        matches!(fx.as_slice(), [AlbumsEffect::Load { attempt: 1 }]),
+        "Reload mints the next attempt"
+    );
     let fx = advance(
         &mut state,
         AlbumsEvent::AlbumsLoaded {
-            attempt: 0,
+            attempt: 1,
             albums: fixture::shared_only(),
         },
     );
@@ -103,12 +108,9 @@ fn reload_replaces_the_list_and_cancels_decodes() {
     let AlbumsState::Ready(data) = &state else {
         panic!("not ready");
     };
-    assert!(
-        data.covers
-            .decoding()
-            .into_iter()
-            .all(|(_, generation, _)| generation == old_generation + 1),
-        "reload fences the generation and re-admits"
+    assert_eq!(
+        data.covers.generation, old_generation,
+        "a reload preserves the generation and carries unchanged covers"
     );
     assert!(!data.covers.decoding().is_empty(), "visible covers are re-admitted");
     assert_eq!(section_ids(&state, Section::Mine), vec![21, 22, 23]);
@@ -128,6 +130,7 @@ fn reload_preserves_sort_and_readmits_without_waiting_for_visible_rows() {
         },
     );
     advance(&mut state, AlbumsEvent::VisibleRows(0..100));
+    advance(&mut state, AlbumsEvent::Reload);
     advance(
         &mut state,
         AlbumsEvent::AlbumsLoaded {
@@ -364,6 +367,7 @@ fn full_covers_evict_offscreen_ready_ones_before_refusing() {
         viewport: None,
         generation: 0,
         sort_by: SortBy::DEFAULT,
+        visible: None,
     };
     advance(&mut state, AlbumsEvent::AlbumsLoaded { attempt: 0, albums });
     advance(
@@ -453,6 +457,7 @@ fn retired_absent_covers_do_not_block_entry_budget() {
         viewport: None,
         generation: 0,
         sort_by: SortBy::DEFAULT,
+        visible: None,
     };
     advance(&mut state, AlbumsEvent::AlbumsLoaded { attempt: 0, albums });
     // Compact 0.5x covers (64 px, 16 KiB) let the entry cap bind before the byte cap so
@@ -522,11 +527,12 @@ fn late_answers_from_before_a_reload_cannot_match() {
         panic!("not ready");
     };
     let (id, generation, token) = data.covers.decoding().into_iter().next().expect("admitted");
+    advance(&mut state, AlbumsEvent::Reload);
     advance(
         &mut state,
         AlbumsEvent::AlbumsLoaded {
             attempt: 1,
-            albums: fixture::mixed(),
+            albums: fixture::shared_only(),
         },
     );
     advance(&mut state, AlbumsEvent::VisibleRows(0..100));
@@ -599,6 +605,7 @@ fn admission_is_bounded_in_entries_and_bytes() {
             viewport: None,
             generation: 0,
             sort_by: SortBy::DEFAULT,
+            visible: None,
         };
         advance(&mut state, AlbumsEvent::AlbumsLoaded { attempt: 0, albums });
         advance(
@@ -644,6 +651,7 @@ fn offscreen_failed_covers_are_reclaimed_under_entry_pressure() {
         viewport: None,
         generation: 0,
         sort_by: SortBy::DEFAULT,
+        visible: None,
     };
     advance(&mut state, AlbumsEvent::AlbumsLoaded { attempt: 0, albums });
     advance(

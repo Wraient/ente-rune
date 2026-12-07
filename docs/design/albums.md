@@ -20,6 +20,16 @@ choice and must match `findCoverFiles` (`web/apps/photos/src/components/gallery/
 the `coverID` from public magic metadata when it is in the album, else the newest file, or the
 oldest when the album sorts ascending (`asc`).
 
+Input contract: the engine slice feeds only overview-eligible summaries. Archived,
+system (except the positive-id uncategorized collection), quickLink and trash
+pseudo-collections are never fed: the overview's `ente` filter excludes system,
+uncategorized, quickLink, archived and empty favourites
+(`web/apps/photos/src/utils/album-filters.ts:38-44`), and the navigation eligibility
+additionally drops the uncategorized placeholder, hidden, archive and trash pseudo ids
+(`use-album-navigation-data.ts:34-44` over `PseudoCollectionID`,
+`collection-summary.ts:30-41`). This core additionally drops `Hidden` collections (the
+default-hidden collections, `collection.ts:1282`) and empty `Favourites` itself.
+
 ## Groups
 
 The "Ente" section holds every displayable album, including shares in both directions, as the
@@ -32,12 +42,18 @@ sections, keyed to one cover.
 
 `AlbumsState`: `Loading` / `Ready` / `Empty` / `Failed`, with an exhaustive `step` and no
 wildcards. Async answers carry attempt tokens (`AlbumsLoaded`/`AlbumsFailed`) and cover
-answers carry generation + token; stale ones change nothing. Retry from `Failed` returns
-`AlbumsEffect::Load { attempt }` for the caller to run. Every phase carries the chosen sort,
-so a list that empties or fails and then refills keeps it (Electron persists the preference,
-`use-gallery-preferences.ts:28-29`). A reload bumps the cover
-generation, cancels in-flight decodes explicitly, and the tail re-admits the visible
-covers with a `Rebuild` so the view releases the old handles (checklist #46).
+answers carry generation + token; stale ones change nothing. Only `Reload` mints the next
+attempt (pull-to-refresh, window focus): it emits `Load`, staying in `Ready` behind the
+shown list (a higher answer replaces it; stale or duplicate answers are ignored) and
+loading like `Retry` from `Empty`/`Failed`. Retry from `Failed` is that same single path
+into `Loading`. `Reload` while `Loading` is ignored: one flight at a time. Every phase carries the last viewport, the reported
+visible rows, the cover generation and the chosen sort, so a list that empties or fails
+and then refills re-admits its covers and keeps its sort (Electron persists the
+preference, `use-gallery-preferences.ts:28-29`). Production starts `Loading` with attempt
+0; the shell emits `Albums::initial_load` (`Load { attempt: 0 }`) before anything else.
+The album list itself is bounded at admission (`MAX_ALBUMS`, 8192): an oversized fresh
+load fails explicitly into `Failed` (never a silent truncation), while an oversized
+background reload keeps the shown list like any failed reload.
 
 ## Covers
 
@@ -47,13 +63,20 @@ reported visible rows, reserved up front against `MAX_COVER_ENTRIES` (2048) and
 `MAX_COVER_BYTES` (48 MiB, the shared active-pixel budget). Like the gallery's
 `ActiveBudget::plan` (`features/ente-feature-gallery/src/budget.rs:84`), a visible set
 larger than 48 MiB (4K at 2x) raises the byte cap to exactly its demand, so no visible
-cover waits; entries still bound it. A cover that scrolls away while decoding moves to
-`Cancelling`: the cancel is sent once, the reservation is held until the pool's single
-answer for that attempt (`crates/ente-media/src/pool.rs:41`), then it can readmit. A refused submit or a
-pool-budget drop fails the cover closed (terminal for this mount; a reload re-admits it)
-rather than spinning without a timer; our own cancels and superseded generations are
-silent. Fixture covers use `JobSource::Synthetic`, the same source the gallery's fixture
-tiles use. No timers exist, so an answered pool leaves nothing armed: idle is zero frames.
+cover waits; entries still bound it. A reload carries over every cover whose album still
+names the same cover file at the same target size, so an identical reload keeps painted
+covers and live decodes with no `Cancel` or `Decode`; only the delta is cancelled and
+admitted (gallery tombstone precedent, decisions #16). A cover that scrolls away while
+decoding moves to `Cancelling`: the cancel is sent once, the reservation is held until
+the pool's single answer for that attempt (`crates/ente-media/src/pool.rs:41`), then it
+can readmit. Every admitted `Decode` is answered exactly once: the follow-up services
+synthesize `CoverDropped { reason: Budget }` for a refused submit
+(`SubmitError::Full`/`TooLarge`, `crates/ente-media/src/pool.rs:155-167`), and a refused
+submit or a pool-budget drop fails the cover closed (terminal for this mount; a reload
+re-admits it) rather than spinning without a timer; our own cancels and superseded
+generations are silent. Fixture covers use `JobSource::Synthetic`, the same source the
+gallery's fixture tiles use. No timers exist, so an answered pool leaves nothing armed:
+idle is zero frames.
 
 ## Layout
 
@@ -61,6 +84,9 @@ Measured grid, virtualized rows in the follow-up's view: section headers (48/44 
 tile rows at the official card shape (`tileWidth + 8 + 20 + 2 + 16` by
 `tileWidth + rowGap`), empty sections a `no_results` status row. Columns follow
 `AlbumsOverview.tsx` (140/22/24, compact 104/12/16 below the `md` breakpoint).
+`Resized.width` carries the net content width: the follow-up view reports
+`AutoSizer`'s width minus the scrollbar (`AlbumsOverview.tsx:191-196`), so columns
+divide what the tiles can actually use.
 
 ## Sort
 
@@ -70,6 +96,9 @@ cover handles keyed by album id), and the follow-up's menu surfaces the three
 `CollectionsSortOptions` categories with the same defaults and click-flips-active
 semantics (`SortOptions.tsx:53-62`). Within equal sort priority (favorites 8, pinned 7,
 other 0, after the priority sort in `use-album-navigation-data.ts:37-40`), ids break ties.
+A pinned favourite counts as pinned (7), not favourites (8): the summary assigns
+`favorites` first, then the pinned magic-metadata order overwrites it with `pinned`
+(`reducer.ts:1006-1017`, over priorities `collection-summary.ts:69-74`).
 
 ## Electron reference (ente rev `82415edd`)
 
@@ -79,7 +108,7 @@ other 0, after the priority sort in `use-album-navigation-data.ts:37-40`), ids b
 - `AlbumsNavigation.tsx` + `CollectionsSortOptions.tsx:22-58` + `SortOptions.tsx:53-62`:
   sort control.
 - `web/apps/photos/src/utils/album-filters.ts:32-57`: group membership.
-- `collection-summary.ts:69-119`: priorities, `?? 0`, id-ordered creation.
+- `collection-summary.ts:30-41,69-119`: pseudo ids, priorities, `?? 0`, id-ordered creation.
 - `NavigationFrame` / `NavigationEmptyState`: header pattern, centred `no_results`.
 - `web/apps/photos/src/components/gallery/hooks/use-gallery-preferences.ts:29`: default.
 - `translation.json:54-59,517,1036`: `album_overview_count`, `album_items_count`,

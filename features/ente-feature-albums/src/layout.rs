@@ -25,7 +25,9 @@ pub struct Layout {
     pub tile: f32,
 }
 
-/// The viewport the list last reported; layout waits for it.
+/// The viewport the list last reported; layout waits for it. `width` is the net content
+/// width the follow-up view reports: `AutoSizer`'s width minus the scrollbar
+/// (`AlbumsOverview.tsx:191-196`), so columns divide what the tiles can actually use.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Viewport {
     pub width: f32,
@@ -49,6 +51,8 @@ pub fn tile_metrics(narrow: bool) -> (f32, f32, f32) {
 }
 
 pub(crate) fn columns_for(content_width: f32, tile: f32, gap: f32) -> usize {
+    // `content_width` is the net width after the scrollbar (`AlbumsOverview.tsx:191-196`):
+    // callers subtract it before reporting `Resized`, never here.
     (1.0f32).max((content_width + gap) / (tile + gap)).floor() as usize
 }
 

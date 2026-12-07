@@ -12,13 +12,22 @@ use std::ops::Range;
 use ente_media::{DecodeError, DropReason, Job, JobSource, Rgba};
 use rune::Pixels;
 
-use crate::covers::{MAX_COVER_BYTES, MAX_COVER_ENTRIES, cover_cost, cover_target_px};
+use crate::covers::{MAX_COVER_BYTES, MAX_COVER_ENTRIES, cover_cost, cover_target_px, live_cover};
 use crate::layout::{build_rows, columns_for};
 
 pub use crate::covers::{Cover, CoverState, Covers};
 pub use crate::layout::{AlbumRow, Layout, LayoutState, Viewport, tile_metrics};
 
 /// View-model input for one album row; `Command::Query(Albums)` maps onto this.
+///
+/// Input contract: the engine slice feeds only overview-eligible summaries. Archived,
+/// system (except the positive-id uncategorized collection), quickLink and trash
+/// pseudo-collections never arrive here: the overview's `ente` filter excludes system,
+/// uncategorized, quickLink, archived and empty favourites
+/// (`web/apps/photos/src/utils/album-filters.ts:38-44`), and the navigation eligibility
+/// additionally drops the uncategorized placeholder, hidden, archive and trash pseudo ids
+/// (`use-album-navigation-data.ts:34-44`, `collection-summary.ts:30-41`). This core
+/// additionally drops `Hidden` collections and empty `Favourites` itself (see below).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlbumEntry {
     /// Collection id; [`AlbumsEffect::OpenAlbum`] carries it back to the shell.
@@ -36,7 +45,9 @@ pub struct AlbumEntry {
 }
 
 /// Overview group (`album-filters.ts:32-57`): owned albums in "Ente", outgoing/linked shares
-/// in "Shared by you", incoming shares in "Shared with you"; `Hidden` is excluded.
+/// in "Shared by you", incoming shares in "Shared with you". `Hidden` (the default-hidden
+/// collections, `collection.ts:1282`) is excluded here; archived, system, quickLink and
+/// trash never reach this type (see the [`AlbumEntry`] contract above).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlbumKind {
     /// `userFavorites`; renders the star badge and sorts first.
@@ -55,14 +66,20 @@ pub enum AlbumKind {
 
 impl AlbumKind {
     /// Sort precedence (`collection-summary.ts:69-74`): favorites 8, pinned 7, other 0.
+    /// A pinned favourite sorts as pinned: the summary assigns `favorites` first, then the
+    /// pinned magic-metadata order overwrites it with `pinned`
+    /// (`web/apps/photos/src/components/gallery/reducer.ts:1006-1017`).
     fn priority(self, pinned: bool) -> u8 {
+        if pinned {
+            return 7;
+        }
         match self {
             AlbumKind::Favourites => 8,
             AlbumKind::Album
             | AlbumKind::SharedByMe
             | AlbumKind::SharedWithMe
             | AlbumKind::Uncategorized
-            | AlbumKind::Hidden => 7 * u8::from(pinned),
+            | AlbumKind::Hidden => 0,
         }
     }
 
@@ -126,6 +143,12 @@ impl SortBy {
     }
 }
 
+/// Most albums one overview load admits: sections, rows and cover entries are all
+/// unbounded vectors, so a pathological sync must fail closed into `Failed` (an explicit
+/// state, checklist #14) rather than build them without a bound. 8192 is far above a real
+/// library (Electron renders thousands) while keeping the row vectors small.
+pub const MAX_ALBUMS: usize = 8_192;
+
 /// One section's albums as indices into [`ReadyData::albums`].
 pub struct SectionList {
     pub section: Section,
@@ -153,6 +176,7 @@ pub enum AlbumsState {
         viewport: Option<Viewport>,
         generation: u64,
         sort_by: SortBy,
+        visible: Option<Range<usize>>,
     },
     Ready(ReadyData),
     Empty {
@@ -160,6 +184,7 @@ pub enum AlbumsState {
         viewport: Option<Viewport>,
         generation: u64,
         sort_by: SortBy,
+        visible: Option<Range<usize>>,
     },
     Failed {
         attempt: u64,
@@ -167,6 +192,7 @@ pub enum AlbumsState {
         viewport: Option<Viewport>,
         generation: u64,
         sort_by: SortBy,
+        visible: Option<Range<usize>>,
     },
 }
 
@@ -179,6 +205,11 @@ pub enum AlbumsEvent {
         attempt: u64,
         message: String,
     },
+    /// An explicit reload trigger (pull-to-refresh, window focus): mints the next attempt
+    /// and emits `Load` for the caller to run. From `Ready` the shown list stays up behind
+    /// the refresh, so only an answer above the produced attempt is accepted and stale or
+    /// duplicate answers change nothing; from `Empty`/`Failed` it loads like `Retry`.
+    Reload,
     Retry,
     SelectAlbum(i64),
     ChangeSort(SortBy),
@@ -275,61 +306,11 @@ fn layout_key(layout: &LayoutState) -> Option<(usize, f32)> {
     }
 }
 
-fn cancel_targets(covers: &Covers) -> Vec<(i64, u64)> {
-    covers
-        .decoding()
-        .into_iter()
-        .map(|(id, _, token)| (id, token))
-        .collect()
-}
-
-/// Drop offscreen covers until one more cover fits (`MAX_COVER_ENTRIES` and
-/// `MAX_COVER_BYTES`). Offscreen `Ready` covers go first (relieving both bytes and entries);
-/// under entry pressure once the byte budget fits, offscreen `Absent` entries go second and
-/// offscreen `Failed` entries last (so visible failures stay suppressed while offscreen ones
-/// cannot wedge `MAX_COVER_ENTRIES`). Admission emits `Rebuild` so the view drops evicted
-/// handles (checklist #46).
-fn evict_offscreen_ready(data: &mut ReadyData, wanted: &HashSet<i64>, cost: usize, cap: usize) {
-    let mut offscreen_ready: Vec<i64> = Vec::new();
-    let mut offscreen_absent: Vec<i64> = Vec::new();
-    let mut offscreen_failed: Vec<i64> = Vec::new();
-    for (&id, cover) in &data.covers.entries {
-        if wanted.contains(&id) {
-            continue;
-        }
-        match cover.state {
-            CoverState::Ready { .. } => offscreen_ready.push(id),
-            CoverState::Absent => offscreen_absent.push(id),
-            CoverState::Failed => offscreen_failed.push(id),
-            CoverState::Decoding { .. } | CoverState::Cancelling { .. } => {}
-        }
-    }
-    offscreen_ready.sort_unstable();
-    for id in offscreen_ready {
-        if data.covers.entries.len() < MAX_COVER_ENTRIES && data.covers.reserved + cost <= cap {
-            return;
-        }
-        if let Some(cover) = data.covers.entries.remove(&id)
-            && let CoverState::Ready { bytes } = cover.state
-        {
-            data.covers.reserved = data.covers.reserved.saturating_sub(bytes);
-        }
-    }
-    if data.covers.reserved + cost > cap {
-        return;
-    }
-    for mut bucket in [offscreen_absent, offscreen_failed] {
-        bucket.sort_unstable();
-        for id in bucket {
-            if data.covers.entries.len() < MAX_COVER_ENTRIES {
-                return;
-            }
-            data.covers.entries.remove(&id);
-        }
-    }
-}
-
-/// Admit covers in the visible rows and cancel decodes that scrolled away.
+/// Admit covers in the visible rows and cancel decodes that scrolled away. Every
+/// `Decode` the caller runs must be answered exactly once (`CoverDecoded`/`CoverDropped`):
+/// a refused submit (`SubmitError::Full`/`TooLarge`, `pool.rs:155-167`) synthesizes
+/// `CoverDropped { reason: Budget }` so the cover fails closed instead of wedging in
+/// `Decoding` (the follow-up pool services own this synthesis).
 fn admit(data: &mut ReadyData, fx: &mut Vec<AlbumsEffect>) {
     let (LayoutState::Measured(layout), Some(visible)) = (&data.layout, &data.visible) else {
         return;
@@ -375,7 +356,7 @@ fn admit(data: &mut ReadyData, fx: &mut Vec<AlbumsEffect>) {
             continue;
         }
         if data.covers.entries.len() >= MAX_COVER_ENTRIES || data.covers.reserved + cost > cap {
-            evict_offscreen_ready(data, &wanted_set, cost, cap);
+            data.covers.evict_offscreen_ready(&wanted_set, cost, cap);
             if data.covers.entries.len() >= MAX_COVER_ENTRIES || data.covers.reserved + cost > cap {
                 continue;
             }
@@ -413,13 +394,11 @@ fn admit(data: &mut ReadyData, fx: &mut Vec<AlbumsEffect>) {
     }
 }
 
-fn ready_data(attempt: u64, sort_by: SortBy, mut albums: Vec<AlbumEntry>, generation: u64) -> Option<ReadyData> {
+fn ready_data(attempt: u64, sort_by: SortBy, mut albums: Vec<AlbumEntry>, covers: Covers) -> Option<ReadyData> {
     let sections = sort_and_section(&mut albums, sort_by);
     if sections.iter().all(|list| list.indices.is_empty()) {
         return None;
     }
-    let mut covers = Covers::new(cover_target_px(tile_metrics(false).0, 1.0));
-    covers.generation = generation;
     Some(ReadyData {
         attempt,
         sort_by,
@@ -437,12 +416,12 @@ fn apply_loaded(
     attempt: u64,
     sort_by: SortBy,
     albums: Vec<AlbumEntry>,
-    generation: u64,
+    covers: Covers,
     viewport: Option<Viewport>,
     visible: Option<Range<usize>>,
 ) {
-    let generation = generation.saturating_add(1);
-    match ready_data(attempt, sort_by, albums, generation) {
+    let generation = covers.generation;
+    match ready_data(attempt, sort_by, albums, covers) {
         Some(mut data) => {
             data.viewport = viewport;
             data.visible = visible;
@@ -453,6 +432,7 @@ fn apply_loaded(
             *state = AlbumsState::Empty {
                 attempt,
                 viewport,
+                visible,
                 generation,
                 sort_by,
             }
@@ -460,12 +440,12 @@ fn apply_loaded(
     }
 }
 
-/// The cover whose in-flight attempt this answer names, if it is still live.
-fn live_cover(entries: &mut HashMap<i64, Cover>, id: i64, generation: u64, token: u64) -> Option<&mut Cover> {
-    entries.get_mut(&id).filter(|cover| {
-        matches!(cover.state, CoverState::Decoding { generation: g, token: t }
-            | CoverState::Cancelling { generation: g, token: t } if g == generation && t == token)
-    })
+/// Fresh cover set for a first load: the cover generation fences any pool answer from
+/// before the load, so late answers change nothing.
+fn fresh_covers(generation: u64) -> Covers {
+    let mut covers = Covers::new(cover_target_px(tile_metrics(false).0, 1.0));
+    covers.generation = generation.saturating_add(1);
+    covers
 }
 
 /// Total transition table over every state × event pair (no wildcard arms).
@@ -478,35 +458,76 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                 viewport,
                 generation,
                 sort_by,
+                visible,
             }
             | AlbumsState::Empty {
                 attempt: live,
                 viewport,
                 generation,
                 sort_by,
+                visible,
             }
             | AlbumsState::Failed {
                 attempt: live,
                 viewport,
                 generation,
                 sort_by,
+                visible,
                 ..
             } => {
                 if *live != attempt {
                     return Vec::new();
                 }
-                let (viewport, generation, sort_by) = (*viewport, *generation, *sort_by);
-                apply_loaded(state, attempt, sort_by, albums, generation, viewport, None);
+                let (viewport, generation, sort_by, visible) = (*viewport, *generation, *sort_by, visible.clone());
+                if albums.len() > MAX_ALBUMS {
+                    // A pathological list stays an explicit `Failed`, never a silent
+                    // truncation (checklist #14); `Retry` re-runs the same load.
+                    *state = AlbumsState::Failed {
+                        attempt,
+                        message: format!(
+                            "too many albums: {} over the {MAX_ALBUMS} admission bound",
+                            albums.len()
+                        ),
+                        viewport,
+                        generation,
+                        sort_by,
+                        visible,
+                    };
+                    return vec![AlbumsEffect::Rebuild];
+                }
+                let covers = fresh_covers(generation);
+                apply_loaded(state, attempt, sort_by, albums, covers, viewport, visible);
                 vec![AlbumsEffect::Rebuild]
             }
             AlbumsState::Ready(old) => {
-                if attempt < old.attempt {
+                // Stale or duplicate answers change nothing; only `Reload` mints the
+                // next attempt.
+                if attempt <= old.attempt {
+                    return Vec::new();
+                }
+                // A failed background reload keeps the shown list (the `AlbumsFailed`
+                // precedent below).
+                if albums.len() > MAX_ALBUMS {
                     return Vec::new();
                 }
                 let (viewport, visible, sort_by) = (old.viewport, old.visible.clone(), old.sort_by);
-                let generation = old.covers.generation;
-                let cancels = cancel_targets(&old.covers);
-                apply_loaded(state, attempt, sort_by, albums, generation, viewport, visible);
+                // F1: keep covers whose album still names the same cover file, so an
+                // identical reload cancels and admits nothing (gallery tombstone
+                // precedent, decisions #16); the delta is cancelled/admitted only.
+                let mut old_files = HashMap::with_capacity(old.albums.len());
+                for album in &old.albums {
+                    old_files.insert(album.id, album.cover_file_id);
+                }
+                let mut keep = HashSet::with_capacity(albums.len());
+                for album in &albums {
+                    if old_files.get(&album.id) == Some(&album.cover_file_id) {
+                        keep.insert(album.id);
+                    }
+                }
+                let placeholder = Covers::new(old.covers.target_px);
+                let old_covers = std::mem::replace(&mut old.covers, placeholder);
+                let (covers, cancels) = old_covers.carry_kept(&keep);
+                apply_loaded(state, attempt, sort_by, albums, covers, viewport, visible);
                 let mut fx = vec![AlbumsEffect::Rebuild];
                 if !cancels.is_empty() {
                     fx.push(AlbumsEffect::CancelCovers { targets: cancels });
@@ -520,18 +541,21 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                 viewport,
                 generation,
                 sort_by,
+                visible,
             }
             | AlbumsState::Empty {
                 attempt: live,
                 viewport,
                 generation,
                 sort_by,
+                visible,
             }
             | AlbumsState::Failed {
                 attempt: live,
                 viewport,
                 generation,
                 sort_by,
+                visible,
                 ..
             } => {
                 if *live != attempt {
@@ -543,11 +567,52 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                     viewport: *viewport,
                     generation: *generation,
                     sort_by: *sort_by,
+                    visible: visible.clone(),
                 };
                 vec![AlbumsEffect::Rebuild]
             }
             // Keep the shown list on a failed background reload.
             AlbumsState::Ready(_) => Vec::new(),
+        },
+        AlbumsEvent::Reload => match state {
+            // A load is already in flight; one flight at a time.
+            AlbumsState::Loading { .. } => Vec::new(),
+            // Mint only: the state keeps the produced attempt, so the answer to the
+            // minted attempt is the one `attempt` above it and anything at or below
+            // the stored one is stale or a duplicate.
+            AlbumsState::Ready(data) => {
+                vec![AlbumsEffect::Load {
+                    attempt: data.attempt.saturating_add(1),
+                }]
+            }
+            // An empty list reloads through the same single path into `Loading` as a
+            // retry: there is nothing painted to preserve behind the load.
+            // Same single path out of `Failed` as `Retry` below.
+            AlbumsState::Empty {
+                attempt,
+                viewport,
+                generation,
+                sort_by,
+                visible,
+            }
+            | AlbumsState::Failed {
+                attempt,
+                viewport,
+                generation,
+                sort_by,
+                visible,
+                ..
+            } => {
+                let attempt = attempt.saturating_add(1);
+                *state = AlbumsState::Loading {
+                    attempt,
+                    viewport: *viewport,
+                    generation: *generation,
+                    sort_by: *sort_by,
+                    visible: visible.clone(),
+                };
+                vec![AlbumsEffect::Load { attempt }, AlbumsEffect::Rebuild]
+            }
         },
         AlbumsEvent::Retry => match state {
             AlbumsState::Failed {
@@ -555,6 +620,7 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                 viewport,
                 generation,
                 sort_by,
+                visible,
                 ..
             } => {
                 let attempt = *attempt + 1;
@@ -563,6 +629,7 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                     viewport: *viewport,
                     generation: *generation,
                     sort_by: *sort_by,
+                    visible: visible.clone(),
                 };
                 vec![AlbumsEffect::Load { attempt }, AlbumsEffect::Rebuild]
             }
@@ -594,7 +661,15 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                 relayout(data);
                 vec![AlbumsEffect::Rebuild]
             }
-            AlbumsState::Loading { .. } | AlbumsState::Empty { .. } | AlbumsState::Failed { .. } => Vec::new(),
+            AlbumsState::Loading { sort_by: live, .. }
+            | AlbumsState::Empty { sort_by: live, .. }
+            | AlbumsState::Failed { sort_by: live, .. } => {
+                // A pre-load choice is kept, not dropped: Electron persists the sort in a
+                // preference outside the list (`use-gallery-preferences.ts:28-29`), so the
+                // next load already uses it. No repaint until there is a list to order.
+                *live = sort_by;
+                Vec::new()
+            }
         },
         AlbumsEvent::Resized { width, scale, narrow } => match state {
             AlbumsState::Ready(data) => {
@@ -608,7 +683,7 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                 let target = cover_target_px(tile, scale);
                 let mut cleared = false;
                 if target != data.covers.target_px {
-                    let cancels = cancel_targets(&data.covers);
+                    let cancels = data.covers.cancel_targets();
                     cleared = !data.covers.entries.is_empty();
                     data.covers.entries.clear();
                     data.covers.reserved = 0;
@@ -688,6 +763,9 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                     cover.state = CoverState::Absent;
                     return Vec::new();
                 }
+                // The pool services synthesize this `Budget` answer for a refused submit
+                // (`SubmitError::Full`/`TooLarge`), so the cover fails closed instead of
+                // wedging in `Decoding` (F6; `docs/design/albums.md`).
                 match reason {
                     DropReason::Cancelled | DropReason::Stale => {
                         cover.state = CoverState::Absent;

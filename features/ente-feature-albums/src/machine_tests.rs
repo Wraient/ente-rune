@@ -11,6 +11,7 @@ pub(crate) fn ready_mixed() -> AlbumsState {
         viewport: None,
         generation: 0,
         sort_by: SortBy::DEFAULT,
+        visible: None,
     };
     let fx = advance(
         &mut state,
@@ -135,6 +136,7 @@ fn change_sort_covers_all_orders_and_preserves_priority() {
         viewport: None,
         generation: 0,
         sort_by: SortBy::DEFAULT,
+        visible: None,
     };
     advance(&mut state, AlbumsEvent::AlbumsLoaded { attempt: 0, albums });
     advance(
@@ -202,6 +204,7 @@ fn missing_updated_timestamp_sorts_as_zero_and_ties_break_by_id() {
         viewport: None,
         generation: 0,
         sort_by: SortBy::DEFAULT,
+        visible: None,
     };
     let albums = vec![
         AlbumEntry {
@@ -247,6 +250,7 @@ fn empty_favourites_and_hidden_load_empty() {
         viewport: None,
         generation: 0,
         sort_by: SortBy::DEFAULT,
+        visible: None,
     };
     let fx = advance(
         &mut state,
@@ -299,7 +303,8 @@ fn tile_press_emits_open_album_for_visible_overview_ids_only() {
         pinned: false,
         updated_us: Some(1),
     });
-    advance(&mut state, AlbumsEvent::AlbumsLoaded { attempt: 0, albums });
+    advance(&mut state, AlbumsEvent::Reload);
+    advance(&mut state, AlbumsEvent::AlbumsLoaded { attempt: 1, albums });
     assert!(advance(&mut state, AlbumsEvent::SelectAlbum(77)).is_empty());
     assert!(advance(&mut state, AlbumsEvent::SelectAlbum(78)).is_empty());
     let fx = advance(&mut state, AlbumsEvent::SelectAlbum(2));
@@ -313,6 +318,7 @@ fn stale_load_answers_change_nothing() {
         viewport: None,
         generation: 0,
         sort_by: SortBy::DEFAULT,
+        visible: None,
     };
     let fx = advance(
         &mut state,
@@ -329,6 +335,7 @@ fn stale_load_answers_change_nothing() {
             viewport: None,
             generation: 0,
             sort_by: SortBy::DEFAULT,
+            visible: None,
         }
     ));
     let fx = advance(
@@ -345,6 +352,7 @@ fn stale_load_answers_change_nothing() {
         viewport: None,
         generation: 0,
         sort_by: SortBy::DEFAULT,
+        visible: None,
     };
     let fx = advance(
         &mut failed,
@@ -364,6 +372,7 @@ fn a_load_landing_without_a_fresh_resize_still_lays_out() {
         viewport: None,
         generation: 0,
         sort_by: SortBy::DEFAULT,
+        visible: None,
     };
     advance(
         &mut state,
@@ -397,6 +406,7 @@ fn retry_after_failure_loads_with_a_fresh_attempt() {
         viewport: None,
         generation: 0,
         sort_by: SortBy::DEFAULT,
+        visible: None,
     };
     let fx = advance(&mut state, AlbumsEvent::Retry);
     assert!(
@@ -430,6 +440,11 @@ fn ready_reload_to_empty_cancels_covers_and_preserves_viewport() {
         },
     );
     advance(&mut state, AlbumsEvent::VisibleRows(0..100));
+    let fx = advance(&mut state, AlbumsEvent::Reload);
+    assert!(
+        matches!(fx.as_slice(), [AlbumsEffect::Load { attempt: 1 }]),
+        "Reload mints the next attempt"
+    );
     let fx = advance(
         &mut state,
         AlbumsEvent::AlbumsLoaded {
@@ -444,8 +459,9 @@ fn ready_reload_to_empty_cancels_covers_and_preserves_viewport() {
         AlbumsState::Empty {
             attempt: 1,
             viewport: Some(_),
-            generation: 2,
+            generation: 1,
             sort_by: SortBy::DEFAULT,
+            visible: Some(_),
         }
     ));
 }
@@ -456,6 +472,7 @@ fn chosen_sort_survives_a_reload_through_empty_and_failed() {
     // (`use-gallery-preferences.ts:28-29`), so a list that empties and refills keeps it.
     let mut state = ready_mixed();
     advance(&mut state, AlbumsEvent::ChangeSort(SortBy::NameAsc));
+    advance(&mut state, AlbumsEvent::Reload);
     advance(
         &mut state,
         AlbumsEvent::AlbumsLoaded {
@@ -520,6 +537,7 @@ fn transition_table_covers_every_state_event_pair() {
     enum Ev {
         Loaded,
         Failed,
+        Reload,
         Retry,
         Select,
         Sort,
@@ -532,6 +550,7 @@ fn transition_table_covers_every_state_event_pair() {
     let evs = [
         Ev::Loaded,
         Ev::Failed,
+        Ev::Reload,
         Ev::Retry,
         Ev::Select,
         Ev::Sort,
@@ -548,6 +567,7 @@ fn transition_table_covers_every_state_event_pair() {
                     viewport: None,
                     generation: 0,
                     sort_by: SortBy::DEFAULT,
+                    visible: None,
                 },
                 Init::Ready => ready_mixed(),
                 Init::Empty => AlbumsState::Empty {
@@ -555,6 +575,7 @@ fn transition_table_covers_every_state_event_pair() {
                     viewport: None,
                     generation: 0,
                     sort_by: SortBy::DEFAULT,
+                    visible: None,
                 },
                 Init::Failed => AlbumsState::Failed {
                     attempt: 0,
@@ -562,6 +583,7 @@ fn transition_table_covers_every_state_event_pair() {
                     viewport: None,
                     generation: 0,
                     sort_by: SortBy::DEFAULT,
+                    visible: None,
                 },
             };
             let event = match ev {
@@ -573,6 +595,7 @@ fn transition_table_covers_every_state_event_pair() {
                     attempt: 0,
                     message: "x".into(),
                 },
+                Ev::Reload => AlbumsEvent::Reload,
                 Ev::Retry => AlbumsEvent::Retry,
                 Ev::Select => AlbumsEvent::SelectAlbum(1),
                 Ev::Sort => AlbumsEvent::ChangeSort(SortBy::NameAsc),
@@ -597,8 +620,14 @@ fn transition_table_covers_every_state_event_pair() {
             };
             let fx = advance(&mut state, event);
             match (init, ev) {
-                (Init::Loading | Init::Ready | Init::Empty | Init::Failed, Ev::Loaded) => {
+                (Init::Loading | Init::Empty | Init::Failed, Ev::Loaded) => {
                     assert!(is_rebuild_only(&fx));
+                    assert!(matches!(state, AlbumsState::Ready(_)));
+                }
+                (Init::Ready, Ev::Loaded) => {
+                    // A duplicate of the answer that produced this list: only `Reload`
+                    // mints the next attempt, so this changes nothing.
+                    assert!(fx.is_empty());
                     assert!(matches!(state, AlbumsState::Ready(_)));
                 }
                 (Init::Loading | Init::Empty | Init::Failed, Ev::Failed) => {
@@ -608,6 +637,31 @@ fn transition_table_covers_every_state_event_pair() {
                 (Init::Ready, Ev::Failed) => {
                     assert!(fx.is_empty());
                     assert!(matches!(state, AlbumsState::Ready(_)));
+                }
+                (Init::Loading, Ev::Reload) => {
+                    assert!(fx.is_empty());
+                    assert!(matches!(state, AlbumsState::Loading { attempt: 0, .. }));
+                }
+                (Init::Ready, Ev::Reload) => {
+                    assert!(matches!(fx.as_slice(), [AlbumsEffect::Load { attempt: 1 }]));
+                    assert!(matches!(
+                        &state,
+                        AlbumsState::Ready(d) if d.attempt == 0
+                    ));
+                }
+                (Init::Empty, Ev::Reload) => {
+                    assert!(matches!(
+                        fx.as_slice(),
+                        [AlbumsEffect::Load { attempt: 1 }, AlbumsEffect::Rebuild]
+                    ));
+                    assert!(matches!(state, AlbumsState::Loading { attempt: 1, .. }));
+                }
+                (Init::Failed, Ev::Reload) => {
+                    assert!(matches!(
+                        fx.as_slice(),
+                        [AlbumsEffect::Load { attempt: 1 }, AlbumsEffect::Rebuild]
+                    ));
+                    assert!(matches!(state, AlbumsState::Loading { attempt: 1, .. }));
                 }
                 (Init::Failed, Ev::Retry) => {
                     assert!(matches!(
@@ -665,7 +719,7 @@ fn transition_table_covers_every_state_event_pair() {
                     assert!(fx.is_empty());
                     assert!(matches!(state, AlbumsState::Failed { viewport: Some(_), .. }));
                 }
-                (Init::Loading, Ev::Select | Ev::Sort | Ev::Visible | Ev::Decoded | Ev::Dropped) => {
+                (Init::Loading, Ev::Select | Ev::Visible | Ev::Decoded | Ev::Dropped) => {
                     assert!(fx.is_empty());
                     assert!(matches!(
                         state,
@@ -676,7 +730,19 @@ fn transition_table_covers_every_state_event_pair() {
                         }
                     ));
                 }
-                (Init::Empty, Ev::Select | Ev::Sort | Ev::Visible | Ev::Decoded | Ev::Dropped) => {
+                (Init::Loading, Ev::Sort) => {
+                    assert!(fx.is_empty());
+                    assert!(matches!(
+                        state,
+                        AlbumsState::Loading {
+                            attempt: 0,
+                            viewport: None,
+                            sort_by: SortBy::NameAsc,
+                            ..
+                        }
+                    ));
+                }
+                (Init::Empty, Ev::Select | Ev::Visible | Ev::Decoded | Ev::Dropped) => {
                     assert!(fx.is_empty());
                     assert!(matches!(
                         state,
@@ -687,13 +753,37 @@ fn transition_table_covers_every_state_event_pair() {
                         }
                     ));
                 }
-                (Init::Failed, Ev::Select | Ev::Sort | Ev::Visible | Ev::Decoded | Ev::Dropped) => {
+                (Init::Empty, Ev::Sort) => {
+                    assert!(fx.is_empty());
+                    assert!(matches!(
+                        state,
+                        AlbumsState::Empty {
+                            attempt: 0,
+                            viewport: None,
+                            sort_by: SortBy::NameAsc,
+                            ..
+                        }
+                    ));
+                }
+                (Init::Failed, Ev::Select | Ev::Visible | Ev::Decoded | Ev::Dropped) => {
                     assert!(fx.is_empty());
                     assert!(matches!(
                         state,
                         AlbumsState::Failed {
                             attempt: 0,
                             viewport: None,
+                            ..
+                        }
+                    ));
+                }
+                (Init::Failed, Ev::Sort) => {
+                    assert!(fx.is_empty());
+                    assert!(matches!(
+                        state,
+                        AlbumsState::Failed {
+                            attempt: 0,
+                            viewport: None,
+                            sort_by: SortBy::NameAsc,
                             ..
                         }
                     ));

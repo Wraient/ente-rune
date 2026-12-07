@@ -17,6 +17,8 @@ mod admission_tests;
 #[cfg(test)]
 mod cover_tests;
 #[cfg(test)]
+mod findings_tests;
+#[cfg(test)]
 mod machine_tests;
 
 use machine::{AlbumsEffect, AlbumsEvent, AlbumsState, advance};
@@ -34,7 +36,18 @@ impl Albums {
                 viewport: None,
                 generation: 0,
                 sort_by: machine::SortBy::DEFAULT,
+                visible: None,
             },
+        }
+    }
+
+    /// The first query the shell runs after [`Albums::loading`]: `Loading` holds attempt 0
+    /// with no answer in flight, so the shell emits this `Load { attempt: 0 }` before
+    /// anything else. Empty once the first answer lands.
+    pub fn initial_load(&self) -> Vec<AlbumsEffect> {
+        match &self.state {
+            AlbumsState::Loading { attempt, .. } => vec![AlbumsEffect::Load { attempt: *attempt }],
+            AlbumsState::Ready(_) | AlbumsState::Empty { .. } | AlbumsState::Failed { .. } => Vec::new(),
         }
     }
 

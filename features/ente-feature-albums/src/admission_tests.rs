@@ -109,6 +109,7 @@ fn large_high_dpi_viewport_admits_every_visible_cover() {
         viewport: None,
         generation: 0,
         sort_by: SortBy::DEFAULT,
+        visible: None,
     };
     advance(&mut state, AlbumsEvent::AlbumsLoaded { attempt: 0, albums });
     advance(

@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rune::Pixels;
 
@@ -70,6 +70,101 @@ impl Covers {
             })
             .collect()
     }
+
+    /// Live decode attempts as `(id, token)`, for reload and resize cancels.
+    pub(crate) fn cancel_targets(&self) -> Vec<(i64, u64)> {
+        self.decoding().into_iter().map(|(id, _, token)| (id, token)).collect()
+    }
+
+    /// Reload merge (albums F1): keep every entry whose album id stays wanted, so an
+    /// identical reload keeps painted covers and live decodes with no `Cancel` or `Decode`.
+    /// Dropped entries release their reservation; dropped live decodes name their cancel
+    /// targets (already-cancelled ones were sent theirs, and their late answers no-op).
+    pub(crate) fn carry_kept(mut self, keep: &HashSet<i64>) -> (Self, Vec<(i64, u64)>) {
+        let cost = cover_cost(self.target_px);
+        let mut reserved = 0usize;
+        let mut cancels = Vec::new();
+        let mut kept: HashMap<i64, Cover> = HashMap::new();
+        for (id, cover) in self.entries {
+            if !keep.contains(&id) {
+                if let CoverState::Decoding { token, .. } = cover.state {
+                    cancels.push((id, token));
+                }
+                continue;
+            }
+            match cover.state {
+                CoverState::Decoding { .. } | CoverState::Cancelling { .. } => reserved += cost,
+                CoverState::Ready { bytes } => reserved += bytes,
+                CoverState::Absent | CoverState::Failed => {}
+            }
+            kept.insert(id, cover);
+        }
+        cancels.sort_unstable();
+        self.entries = kept;
+        self.reserved = reserved;
+        (self, cancels)
+    }
+
+    /// Drop offscreen covers until one more cover fits (`MAX_COVER_ENTRIES` and
+    /// `MAX_COVER_BYTES`). Offscreen `Ready` covers go first (relieving both bytes and entries);
+    /// under entry pressure once the byte budget fits, offscreen `Absent` entries go second and
+    /// offscreen `Failed` entries last (so visible failures stay suppressed while offscreen ones
+    /// cannot wedge `MAX_COVER_ENTRIES`). Admission emits `Rebuild` so the view drops evicted
+    /// handles (checklist #46).
+    pub(crate) fn evict_offscreen_ready(&mut self, wanted: &HashSet<i64>, cost: usize, cap: usize) {
+        let mut offscreen_ready: Vec<i64> = Vec::new();
+        let mut offscreen_absent: Vec<i64> = Vec::new();
+        let mut offscreen_failed: Vec<i64> = Vec::new();
+        for (&id, cover) in &self.entries {
+            if wanted.contains(&id) {
+                continue;
+            }
+            match cover.state {
+                CoverState::Ready { .. } => offscreen_ready.push(id),
+                CoverState::Absent => offscreen_absent.push(id),
+                CoverState::Failed => offscreen_failed.push(id),
+                CoverState::Decoding { .. } | CoverState::Cancelling { .. } => {}
+            }
+        }
+        offscreen_ready.sort_unstable();
+        for id in offscreen_ready {
+            if self.entries.len() < MAX_COVER_ENTRIES && self.reserved + cost <= cap {
+                return;
+            }
+            if let Some(cover) = self.entries.remove(&id)
+                && let CoverState::Ready { bytes } = cover.state
+            {
+                self.reserved = self.reserved.saturating_sub(bytes);
+            }
+        }
+        if self.reserved + cost > cap {
+            return;
+        }
+        for mut bucket in [offscreen_absent, offscreen_failed] {
+            bucket.sort_unstable();
+            for id in bucket {
+                if self.entries.len() < MAX_COVER_ENTRIES {
+                    return;
+                }
+                self.entries.remove(&id);
+            }
+        }
+    }
+}
+
+/// The cover whose in-flight attempt this answer names, if it is still live.
+/// Takes the entries map (not the whole [`Covers`]) so callers can still adjust the
+/// byte reservation beside the returned cover.
+pub(crate) fn live_cover(
+    entries: &mut HashMap<i64, Cover>,
+    id: i64,
+    generation: u64,
+    token: u64,
+) -> Option<&mut Cover> {
+    entries.get_mut(&id).filter(|cover| {
+        matches!(cover.state, CoverState::Decoding { generation: g, token: t }
+            | CoverState::Cancelling { generation: g, token: t } if g == generation && t == token)
+    })
 }
 
 /// Most covers one overview names (the gallery's `ENTRY_BUDGET` is 4096 tiles; albums are
