@@ -1,5 +1,5 @@
 //! The window chrome around the content card: the top bar (navigation-panel toggle, wordmark,
-//! Upload) and the navigation rail, with their tooltips.
+//! Upload), the navigation rail and the sidebar, with their tooltips.
 //!
 //! Source: ente web/apps/photos/src/components/gallery/navigation/PhotosNavigationShell.tsx
 //! (`NormalHeaderContents`, `NormalNavigationRail`, `HomeButton`, `UploadButton`), the Search
@@ -10,6 +10,7 @@ use ente_ui::icons;
 use ente_ui::tokens::{Palette, radius, space, type_};
 use rune::{Color, Current, El, HelpLook, Icon, Side, Tx, col, el, icon, row, spacer, text};
 
+use crate::sidebar::{self, Mode, SidebarEvent};
 use crate::{Section, State, Width};
 
 /// MUI's tooltip as the web app shows it: `rgba(97,97,97,0.92)`, 11 pt white text, `4px 8px`,
@@ -35,20 +36,62 @@ fn wordmark_side(width: Width) -> f32 {
     height * 844.0 / 264.0
 }
 
+/// The whole signed-in shell: the top bar, the row of rail, navigation panel and content card,
+/// and the narrow drawer over them. The card is built by the caller and slides as the panel's
+/// left edge moves (Electron's `useNavigationContentMotion`, `NavigationSlide.tsx:21-70`).
+pub fn body(s: &State, p: &Palette, width: Width, window: (f32, f32), reduced: bool, card: El) -> El {
+    let mode = Mode::of(width);
+    let mut root = col()
+        .key("root")
+        .w_full()
+        .h_full()
+        .fill(p.shell)
+        .child(top_bar(s, p, width, mode))
+        .child(
+            row()
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .pr(space::CARD_MARGIN)
+                .pb(space::CARD_MARGIN)
+                .child(rail(s, p))
+                .child(sidebar::panel_slot(s, p, mode, reduced))
+                .child(
+                    // The card's surface lands at its new width once (Electron lays the card
+                    // out at the new width and animates a transform); only the slot's left edge
+                    // moves, so the gallery's grid does not reflow during the slide.
+                    row()
+                        .key("content-slot")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h_full()
+                        .frame_motion(sidebar::PANEL_MOTION)
+                        .child(card.instant_changes()),
+                ),
+        );
+    if let Some(backdrop) = sidebar::backdrop(s, mode) {
+        root = root.child(backdrop);
+    }
+    if let Some(drawer) = sidebar::drawer(s, p, mode, window.0) {
+        root = root.child(drawer);
+    }
+    root
+}
+
 /// The top bar: toggle at the start, the wordmark centred on the window, Upload at the end.
-/// The toggle and Upload have no flow behind them yet (docs/parity/ledger.md); they draw and
-/// take focus as the web's do, and do nothing when pressed.
-pub fn top_bar(p: &Palette, width: Width) -> El {
+/// The toggle is the sidebar's trigger; Upload has no flow behind it yet
+/// (docs/parity/ledger.md) and does nothing when pressed.
+pub fn top_bar(s: &State, p: &Palette, width: Width, mode: Mode) -> El {
     // Equal-growth sides from a zero basis keep the wordmark on the window's centre line
     // whatever their contents' widths, as the web's absolutely centred `EnteLogoBox` sits.
     let side = || row().w(0.0).grow(1.0).items_center();
-    row()
+    let bar = row()
         .key("top-bar")
         .w_full()
         .h(space::TOP_BAR)
         .px(space::TOP_BAR_PADDING)
         .items_center()
-        .child(side().child(nav_toggle(p)))
+        .child(side().child(nav_toggle(s, p, mode)))
         .child(
             icon(&icons::WORDMARK, wordmark_side(width))
                 .key("wordmark")
@@ -56,7 +99,10 @@ pub fn top_bar(p: &Palette, width: Width) -> El {
                 .label("ente")
                 .color(p.text),
         )
-        .child(side().justify_end().child(upload(p, width)))
+        .child(side().justify_end().child(upload(p, width)));
+    // `PhotosNavigationShell.tsx:129-131`: leaving mobile closes the drawer. The top bar spans
+    // the window, so its rect is the mode's source.
+    bar.on_layout(|s: &mut State, r: [f32; 4]| sidebar::observe(s, Width::of(r[2])))
 }
 
 fn secondary_button(p: &Palette, key: &'static str, label: &'static str) -> El {
@@ -71,10 +117,39 @@ fn secondary_button(p: &Palette, key: &'static str, label: &'static str) -> El {
         .hover_fill(p.rail_button_hover)
 }
 
-fn nav_toggle(p: &Palette) -> El {
-    secondary_button(p, "nav-toggle", "Show navigation panel")
-        .help("Show navigation panel")
-        .child(icon(&icons::NAV_PANEL, space::HEADER_ICON).color(p.text))
+fn nav_toggle(s: &State, p: &Palette, mode: Mode) -> El {
+    let available = sidebar::has_navigation(s.section);
+    let open = available && s.sidebar.state.expanded(mode);
+    let label = if open {
+        "Hide navigation panel"
+    } else {
+        "Show navigation panel"
+    };
+    // `PhotosNavigationShell.tsx:265-304`: the label and `aria-expanded` follow the active
+    // presentation, the chevron points out when closed and in when open, and a section without
+    // navigation disables the button.
+    let mut button = secondary_button(p, "nav-toggle", label)
+        .expanded(open)
+        .focus_ring(1.0, 2.0, p.accent)
+        .child(
+            icon(
+                if open {
+                    &sidebar::NAV_PANEL_OPEN
+                } else {
+                    &icons::NAV_PANEL
+                },
+                space::HEADER_ICON,
+            )
+            .color(if available { p.text } else { p.text_faint }),
+        );
+    if available {
+        button = button
+            .help(label)
+            .on_press(move |s: &mut State| sidebar::dispatch(s, SidebarEvent::Toggle { mode }));
+    } else {
+        button = button.disabled(true);
+    }
+    button
 }
 
 fn upload(p: &Palette, width: Width) -> El {
@@ -118,6 +193,10 @@ pub fn rail(s: &State, p: &Palette) -> El {
         .label("Sections")
         .w(space::RAIL_WIDTH)
         .h_full()
+        // The closed navigation panel waits at x = -328, under this rail; the rail's own fill
+        // (the shell it already sat on) and paint order keep it hidden until it slides out.
+        .fill(p.shell)
+        .paint_order(2)
         .items_center()
         .gap(space::RAIL_GAP)
         .pt(space::RAIL_TOP)
