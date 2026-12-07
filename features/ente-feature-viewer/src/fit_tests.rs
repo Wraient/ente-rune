@@ -233,13 +233,19 @@ fn abandoned_preview_keeps_the_in_flight_replacement() {
 #[test]
 fn device_loss_during_the_first_upload_reuploads_on_the_new_device() {
     let (mut host, jobs) = host();
-    let mut gpu = FakeGpu::default();
-    host.pump(Some(&mut gpu), Some(VIEW));
-    assert_eq!(gpu.uploads, 1);
-    // The old device's fence never fires; the pixels are still owned and go up again.
+    let mut old = FakeGpu::default();
+    host.pump(Some(&mut old), Some(VIEW));
+    assert_eq!(old.uploads, 1);
+    // The pixels are still owned and go up again on the new device.
     host.device_lost();
     let mut gpu = FakeGpu::default();
-    frame(&mut host, &mut gpu);
+    host.pump(Some(&mut gpu), Some(VIEW));
+    assert_eq!((gpu.uploads, gpu.fences.len()), (1, 1));
+    // The old device's late fence must not settle the replacement upload.
+    old.complete();
+    host.pump(Some(&mut gpu), Some(VIEW));
+    assert_eq!(host.show_state(), FitShow::Loading);
+    gpu.complete();
     host.pump(Some(&mut gpu), Some(VIEW));
     assert_eq!(host.show_state(), FitShow::Presented);
     assert_eq!((jobs.get(), gpu.uploads), (1, 1));
@@ -313,6 +319,9 @@ fn resize_keeps_the_old_preview_until_its_replacement_mounts() {
     assert_eq!(host.presented().map(|t| t.size), Some((600, 375)));
     gpu.complete();
     host.pump(Some(&mut gpu), Some(larger));
+    // The replacement is uploaded and its fence pending: the old preview is still drawn.
+    assert_eq!((gpu.uploads, gpu.fences.len()), (2, 1));
+    assert_eq!(host.presented().map(|t| t.size), Some((600, 375)));
     gpu.complete();
     host.pump(Some(&mut gpu), Some(larger));
     let second = presented(&host);

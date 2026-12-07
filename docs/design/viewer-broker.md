@@ -13,7 +13,8 @@ remain their separately numbered slices in [viewer.md](viewer.md).
 
 **Slice 3b-lite status (2026-12-07).** `features/ente-feature-viewer/src/fit.rs` hosts the runner
 for the current image only and draws one Fit texture through a Rune compositor (`fit_gpu.rs`).
-Decodes run as `ente_sync::Command::Blocking` jobs on the engine runtime; uploads, retirements and
+Decodes run as `ente_sync::Command::Blocking` jobs on the engine runtime, one at a time on the
+pool worker auth also uses, so logout's sign-out record always finds the other; uploads, retirements and
 abandonment acknowledgements settle on `on_submitted_work_done` fences, and Rune's `release_gpu`
 (device loss) completes every owner at once. An abandoned owner is acknowledged after the next
 frame's fence rather than a whole-device teardown (decision "Viewer 3b-lite: fenced abandonment

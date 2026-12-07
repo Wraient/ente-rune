@@ -108,7 +108,7 @@ pub enum Command {
         id: i64,
     },
     /// CPU-bound feature work (the viewer's Fit decode) on this runtime's blocking pool (PLAN D3),
-    /// two at a time. A refused, saturated or never-started job is dropped, releasing what it owns.
+    /// one at a time on auth's worker (one more waits). A refused or never-started job is dropped.
     Blocking(BlockingJob),
 }
 

@@ -49,6 +49,22 @@ impl Runner {
         })
     }
 
+    /// Runs the job on the worker it shares with auth, so one pool worker always stays free.
+    pub(super) fn feature_job(&self, job: crate::BlockingJob) {
+        let Ok(place) = self.feature_blocking.clone().try_acquire_owned() else {
+            // A panicking capture destructor must not unwind into the engine loop.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(job)));
+            return;
+        };
+        let worker = self.auth_blocking.clone();
+        // Never closed. The place drops first, so the job that gets this worker next finds it free.
+        drop(tokio::spawn(async move {
+            if let Ok(worker) = worker.acquire_owned().await {
+                drop(task::spawn_blocking(move || (job.run(), drop((place, worker)))));
+            }
+        }));
+    }
+
     pub(super) fn viewer_command(&mut self, command: ViewerCommand) {
         let session = self.scheduler.session().cloned();
         self.viewer.command(

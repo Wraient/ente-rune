@@ -1085,3 +1085,19 @@ Two local CodeRabbit Majors on the Fit host are not fixed in this PR:
   scopes, so allocation failures on wgpu backends refuse placement. Whether Rune's native Metal
   device can panic on allocation before a scope sees it is a framework question; per AGENTS.md
   ("Framework bugs are fixed in Rune first") it is raised with Rune, not worked around here.
+
+## Viewer 3b-lite: feature jobs share the auth worker (2026-12-07)
+
+The engine pool has two workers (`lib.rs` `max_blocking_threads(2)`). `Command::Blocking` jobs
+run one at a time on the worker auth work already holds through `auth_blocking`, so logout's
+sign-out record and the engine's other blocking steps always find the second worker (CodeRabbit,
+PR #118 round 1). A second job waits for that worker instead of being refused: the viewer's broker
+admits one decode at a time, and its next job can arrive while the previous one is still exiting.
+The cost: an auth command that arrives while a decode runs is refused `Busy` (a transient error the
+user can retry). Auth commands run while signed out and decodes while signed in, so they meet only
+in the moment after a logout.
+
+**Size exception (PR #118).** Before the round-1 review fixes the PR counted 999 lines; the shared
+worker, its refusal unwind boundary and their docs bring it to 1,013. The fix changes the lane
+that the same PR introduces, so it cannot land separately. Trimming already-reviewed code to fit
+would churn lines the pending cross-model review has to re-read. Labelled `size-exception`.

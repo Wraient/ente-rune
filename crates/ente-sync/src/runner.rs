@@ -55,8 +55,9 @@ pub(crate) struct Runner {
     clock: Arc<dyn crate::Clock>,
     // Execution handle registry. Phase lives in the fence; identity history in admission.
     auth_job: Option<AuthJob>,
+    /// The pool worker auth and feature jobs share; the other stays free (logout's sign-out record).
     auth_blocking: Arc<tokio::sync::Semaphore>,
-    /// Two `Command::Blocking` jobs (the pool size; one may still be exiting), permit held inside.
+    /// Two `Command::Blocking` jobs, running or waiting for `auth_blocking`, so captures stay bounded.
     feature_blocking: Arc<tokio::sync::Semaphore>,
     barrier: Arc<dyn CommitBarrier>,
     admission: AdmissionState,
@@ -283,10 +284,7 @@ impl Runner {
             Command::RequestFullFile { id } => self.apply(EngineEvent::FullFile { id }).await,
             // Fire and forget: the job answers through its own channel; the pool bounds threads.
             // A saturated lane refuses (drops) the job, so queued captures stay bounded.
-            Command::Blocking(job) => match self.feature_blocking.clone().try_acquire_owned() {
-                Ok(permit) => drop(tokio::task::spawn_blocking(move || (job.run(), drop(permit)))),
-                Err(_) => drop(job),
-            },
+            Command::Blocking(job) => self.feature_job(job),
             Command::Logout => self.apply(EngineEvent::SignOut).await,
         }
         Ok(())
