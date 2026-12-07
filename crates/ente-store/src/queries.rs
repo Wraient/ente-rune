@@ -1,19 +1,28 @@
 //! SQL-only replica reads (no crypto); `ente-sync` decrypts the envelopes these return.
 use super::*;
+use crate::file_name_order::FILE_NAME_COLLATION;
 use rusqlite::{OptionalExtension, Result, params};
 
-/// Files one album view shows (`m`, `f`, `c` joins). A visible or archived album excludes
-/// members of ANY hidden collection (official `isHiddenCollection`, collection.ts:1293);
-/// a hidden album's own view is allowed to show its members. Trashed, skipped and
+/// Files one album view shows (`m`, `f`, `c` joins). `hidden_view` is the SQL condition under
+/// which the view may show members of hidden collections: a visible or archived album excludes
+/// members of ANY hidden collection (official `isHiddenCollection`, collection.ts:1293); a
+/// hidden album's own view is allowed to show its members. Trashed, skipped and
 /// skipped-collection rows never count. Own file visibility does not filter the album view:
 /// archived files stay in their album (album-files.ts:48-54).
-const ALBUM_FILE: &str = "m.collection_id=?1
+fn album_file(hidden_view: &str) -> String {
+    format!(
+        "m.collection_id=?1
     AND NOT EXISTS (SELECT 1 FROM trash t WHERE t.file_id=f.id)
     AND NOT EXISTS (SELECT 1 FROM skipped_files s WHERE s.file_id=f.id)
     AND NOT EXISTS (SELECT 1 FROM skipped_collections k WHERE k.id=c.id)
-    AND (c.visibility='hidden' OR NOT EXISTS (
+    AND ({hidden_view} OR NOT EXISTS (
         SELECT 1 FROM memberships h JOIN collections hc ON hc.id=h.collection_id
-        WHERE h.file_id=f.id AND (hc.visibility='hidden' OR hc.kind='defaultHidden')))";
+        WHERE h.file_id=f.id AND (hc.visibility='hidden' OR hc.kind='defaultHidden')))"
+    )
+}
+
+/// The album's own view: whether hidden members show follows the album's current visibility.
+const OWN_VIEW: &str = "c.visibility='hidden'";
 
 /// The Archive pseudo timeline: own visibility archived, not a member of ANY hidden
 /// collection, with a non-skipped membership (official `deriveArchiveItemsFiles`).
@@ -51,7 +60,9 @@ const ALL_FILE: &str = "f.visibility='visible'
      WHERE m.file_id=f.id
      AND NOT EXISTS (SELECT 1 FROM skipped_collections k WHERE k.id=c.id))";
 
-const FILE_COLUMNS: &str = "f.id,f.title,f.creation_time,f.kind,f.width,f.height,f.visibility";
+/// Titles are cut to 512 characters (at most 2 KiB) in SQL, so a huge stored title is never
+/// copied out; `ente-sync` then caps it to 512 bytes.
+const FILE_COLUMNS: &str = "f.id,substr(f.title,1,512),f.creation_time,f.kind,f.width,f.height,f.visibility";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlbumStats {
@@ -84,6 +95,36 @@ pub struct TrashRow {
     pub remote_json: String,
 }
 
+/// Largest stored envelope a list read copies out; a larger one is projected as absent, so the
+/// row stays countable (paging progresses) but is skipped as unreadable.
+pub const MAX_RECORD_BYTES: i64 = 1 << 20;
+/// Input bytes one list read copies out of SQLite before it stops early. The first row always
+/// counts, so peak input is this plus one row (at most three envelopes and a 2 KiB name).
+pub const MAX_READ_BYTES: usize = 4 << 20;
+
+/// A pagination value for SQLite without wrapping: an offset past `i64::MAX` is past the end,
+/// and a limit past it means every row, exactly what the `usize` asked for.
+fn sql_int(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+/// Collects rows until their input bytes would pass `MAX_READ_BYTES`, always keeping the first.
+/// Returns whether a row was left unread.
+fn read_bounded<T>(rows: impl Iterator<Item = Result<T>>, size: impl Fn(&T) -> usize) -> Result<(Vec<T>, bool)> {
+    let mut out = Vec::new();
+    let mut bytes = 0usize;
+    for row in rows {
+        let row = row?;
+        let len = size(&row);
+        if !out.is_empty() && bytes.saturating_add(len) > MAX_READ_BYTES {
+            return Ok((out, true));
+        }
+        bytes = bytes.saturating_add(len);
+        out.push(row);
+    }
+    Ok((out, false))
+}
+
 fn collection_row(r: &rusqlite::Row<'_>) -> Result<Collection> {
     Ok(Collection {
         id: r.get(0)?,
@@ -109,17 +150,23 @@ fn file_row(r: &rusqlite::Row<'_>) -> Result<File> {
 impl Store {
     /// Collections for one Albums section: `"visible"`, `"archived"` or `"hidden"`, with
     /// real offset paging. Hidden sections include user-hidden albums and the default-hidden
-    /// album; normal sections never do.
-    pub fn albums(&self, section: &str, limit: usize, offset: usize) -> Result<Vec<Collection>> {
-        self.0
-            .prepare(
-                "SELECT c.id,c.name,c.kind,c.visibility,c.remote_json FROM collections c
-                 WHERE c.visibility=?1
-                   AND NOT EXISTS (SELECT 1 FROM skipped_collections k WHERE k.id=c.id)
-                 ORDER BY c.id LIMIT ?2 OFFSET ?3",
-            )?
-            .query_map(params![section, limit as i64, offset as i64], collection_row)?
-            .collect()
+    /// album; normal sections never do. Bounded by `MAX_READ_BYTES` (the flag says rows were
+    /// left unread); names are cut to 512 characters and an envelope over `MAX_RECORD_BYTES`
+    /// comes back empty.
+    pub fn albums(&self, section: &str, limit: usize, offset: usize) -> Result<(Vec<Collection>, bool)> {
+        let mut statement = self.0.prepare(
+            "SELECT c.id,substr(c.name,1,512),c.kind,c.visibility,
+                    CASE WHEN length(CAST(c.remote_json AS BLOB))<=?4 THEN c.remote_json ELSE '' END
+             FROM collections c
+             WHERE c.visibility=?1
+               AND NOT EXISTS (SELECT 1 FROM skipped_collections k WHERE k.id=c.id)
+             ORDER BY c.id LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = statement.query_map(
+            params![section, sql_int(limit), sql_int(offset), MAX_RECORD_BYTES],
+            collection_row,
+        )?;
+        read_bounded(rows, |c| c.name.len() + c.kind.len() + c.remote_json.len())
     }
 
     pub fn collection(&self, id: i64) -> Result<Option<Collection>> {
@@ -133,25 +180,27 @@ impl Store {
     }
 
     /// Count, newest, oldest and (when `cover_id` is set) whether that file is in the album
-    /// view, all in one statement so the summary reads one store state. The caller holds the
-    /// lock for this one call, not across the collection list.
-    pub fn album_stats(&self, collection_id: i64, cover_id: Option<i64>) -> Result<AlbumStats> {
+    /// view, all in one statement. `hidden_section` is the section the album was listed in,
+    /// not its current visibility: an album hidden by sync after a Normal page was read must
+    /// still exclude hidden-collection members, so a Normal cover never reveals one.
+    pub fn album_stats(&self, collection_id: i64, cover_id: Option<i64>, hidden_section: bool) -> Result<AlbumStats> {
+        let album_file = album_file("?3");
         self.0.query_row(
             &format!(
                 "SELECT
                        (SELECT count(*) FROM memberships m JOIN files f ON f.id=m.file_id
-                        JOIN collections c ON c.id=m.collection_id WHERE {ALBUM_FILE}),
+                        JOIN collections c ON c.id=m.collection_id WHERE {album_file}),
                        (SELECT f.id FROM memberships m JOIN files f ON f.id=m.file_id
-                        JOIN collections c ON c.id=m.collection_id WHERE {ALBUM_FILE}
+                        JOIN collections c ON c.id=m.collection_id WHERE {album_file}
                         ORDER BY f.creation_time DESC,f.id DESC LIMIT 1),
                        (SELECT f.id FROM memberships m JOIN files f ON f.id=m.file_id
-                        JOIN collections c ON c.id=m.collection_id WHERE {ALBUM_FILE}
+                        JOIN collections c ON c.id=m.collection_id WHERE {album_file}
                         ORDER BY f.creation_time ASC,f.id ASC LIMIT 1),
                        EXISTS (SELECT 1 FROM memberships m JOIN files f ON f.id=m.file_id
                         JOIN collections c ON c.id=m.collection_id
-                        WHERE {ALBUM_FILE} AND m.file_id=?2)"
+                        WHERE {album_file} AND m.file_id=?2)"
             ),
-            params![collection_id, cover_id.unwrap_or(-1)],
+            params![collection_id, cover_id.unwrap_or(-1), hidden_section],
             |r| {
                 let count: i64 = r.get(0)?;
                 Ok(AlbumStats {
@@ -165,12 +214,13 @@ impl Store {
     }
 
     pub fn album_contains(&self, collection_id: i64, file_id: i64) -> Result<bool> {
+        let album_file = album_file(OWN_VIEW);
         self.0
             .query_row(
                 &format!(
                     "SELECT 1 FROM memberships m JOIN files f ON f.id=m.file_id
                      JOIN collections c ON c.id=m.collection_id
-                     WHERE {ALBUM_FILE} AND m.file_id=?2"
+                     WHERE {album_file} AND m.file_id=?2"
                 ),
                 params![collection_id, file_id],
                 |_| Ok(()),
@@ -180,7 +230,8 @@ impl Store {
     }
 
     /// One album's timeline. `file_name` selects the official `sortBy == "fileName"` order
-    /// (case-insensitive title, id tie-break); otherwise creation time with id tie-break.
+    /// (numeric, case- and accent-insensitive title, ascending id tie-break, as
+    /// `web/packages/media/collection-sort.ts:9-27`); otherwise creation time with id tie-break.
     pub fn album_timeline(
         &self,
         collection_id: i64,
@@ -190,8 +241,9 @@ impl Store {
         offset: usize,
     ) -> Result<Vec<File>> {
         let dir = if asc { "ASC" } else { "DESC" };
+        let album_file = album_file(OWN_VIEW);
         let order = if file_name {
-            format!("f.title COLLATE NOCASE {dir},f.id ASC")
+            format!("f.title COLLATE {FILE_NAME_COLLATION} {dir},f.id ASC")
         } else {
             format!("f.creation_time {dir},f.id {dir}")
         };
@@ -199,10 +251,10 @@ impl Store {
             .prepare(&format!(
                 "SELECT {FILE_COLUMNS} FROM memberships m JOIN files f ON f.id=m.file_id
                  JOIN collections c ON c.id=m.collection_id
-                 WHERE {ALBUM_FILE}
+                 WHERE {album_file}
                  ORDER BY {order} LIMIT ?2 OFFSET ?3"
             ))?
-            .query_map(params![collection_id, limit as i64, offset as i64], file_row)?
+            .query_map(params![collection_id, sql_int(limit), sql_int(offset)], file_row)?
             .collect()
     }
 
@@ -212,7 +264,7 @@ impl Store {
                 "SELECT {FILE_COLUMNS} FROM files f WHERE {ARCHIVE_FILE}
                  ORDER BY f.creation_time DESC,f.id DESC LIMIT ?1 OFFSET ?2"
             ))?
-            .query_map(params![limit as i64, offset as i64], file_row)?
+            .query_map(params![sql_int(limit), sql_int(offset)], file_row)?
             .collect()
     }
 
@@ -222,7 +274,7 @@ impl Store {
                 "SELECT {FILE_COLUMNS} FROM files f WHERE {HIDDEN_FILE}
                  ORDER BY f.creation_time DESC,f.id DESC LIMIT ?1 OFFSET ?2"
             ))?
-            .query_map(params![limit as i64, offset as i64], file_row)?
+            .query_map(params![sql_int(limit), sql_int(offset)], file_row)?
             .collect()
     }
 
@@ -237,41 +289,54 @@ impl Store {
 
     /// Keyed trash rows, newest deletion first, one row per file. Rows missing either
     /// envelope are not returned, so a keyed lower-ranked row can never be hidden behind an
-    /// unreadable higher-ranked one, and LIMIT/OFFSET pages over usable rows only.
+    /// unreadable higher-ranked one, and LIMIT/OFFSET pages over usable rows only. A skipped
+    /// file is never listed (the same rule as `is_available`). This order is the page
+    /// contract: callers deliver rows in it. Bounded by `MAX_READ_BYTES`; an envelope over
+    /// `MAX_RECORD_BYTES` comes back as `None`, so the row is consumed as unreadable.
     pub fn trash(&self, limit: usize, offset: usize) -> Result<Vec<TrashRow>> {
-        self.0
-            .prepare(
-                "SELECT file_id,collection_id,file_json,collection_json,remote_json FROM (
-                    SELECT t.file_id,t.collection_id,t.file_json,t.collection_json,t.remote_json,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY t.file_id
-                               ORDER BY (t.file_json IS NOT NULL AND t.collection_json IS NOT NULL) DESC,
-                                        COALESCE(CASE WHEN json_valid(t.remote_json)
-                                            THEN json_extract(t.remote_json,'$.deleteBy') END,0) DESC,
-                                        t.collection_id
-                           ) AS rn
-                    FROM trash t
-                 ) WHERE rn=1 AND file_json IS NOT NULL AND collection_json IS NOT NULL
-                 ORDER BY COALESCE(CASE WHEN json_valid(remote_json)
-                     THEN json_extract(remote_json,'$.deleteBy') END,0) DESC,file_id DESC
-                 LIMIT ?1 OFFSET ?2",
-            )?
-            .query_map(params![limit as i64, offset as i64], |r| {
-                Ok(TrashRow {
-                    file_id: r.get(0)?,
-                    collection_id: r.get(1)?,
-                    file_json: r.get(2)?,
-                    collection_json: r.get(3)?,
-                    remote_json: r.get(4)?,
-                })
-            })?
-            .collect()
+        let mut statement = self.0.prepare(
+            "SELECT file_id,collection_id,
+                    CASE WHEN length(CAST(file_json AS BLOB))<=?3 THEN file_json END,
+                    CASE WHEN length(CAST(collection_json AS BLOB))<=?3 THEN collection_json END,
+                    CASE WHEN length(CAST(remote_json AS BLOB))<=?3 THEN remote_json ELSE '' END
+             FROM (
+                SELECT t.file_id,t.collection_id,t.file_json,t.collection_json,t.remote_json,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY t.file_id
+                           ORDER BY (t.file_json IS NOT NULL AND t.collection_json IS NOT NULL) DESC,
+                                    COALESCE(CASE WHEN json_valid(t.remote_json)
+                                        THEN json_extract(t.remote_json,'$.deleteBy') END,0) DESC,
+                                    t.collection_id
+                       ) AS rn
+                FROM trash t
+                WHERE NOT EXISTS (SELECT 1 FROM skipped_files s WHERE s.file_id=t.file_id)
+             ) WHERE rn=1 AND file_json IS NOT NULL AND collection_json IS NOT NULL
+             ORDER BY COALESCE(CASE WHEN json_valid(remote_json)
+                 THEN json_extract(remote_json,'$.deleteBy') END,0) DESC,file_id DESC
+             LIMIT ?1 OFFSET ?2",
+        )?;
+        let rows = statement.query_map(params![sql_int(limit), sql_int(offset), MAX_RECORD_BYTES], |r| {
+            Ok(TrashRow {
+                file_id: r.get(0)?,
+                collection_id: r.get(1)?,
+                file_json: r.get(2)?,
+                collection_json: r.get(3)?,
+                remote_json: r.get(4)?,
+            })
+        })?;
+        let size = |row: &TrashRow| {
+            row.file_json.as_ref().map_or(0, String::len)
+                + row.collection_json.as_ref().map_or(0, String::len)
+                + row.remote_json.len()
+        };
+        Ok(read_bounded(rows, size)?.0)
     }
 
     pub fn trash_total(&self) -> Result<u64> {
         let count: i64 = self.0.query_row(
-            "SELECT count(DISTINCT file_id) FROM trash
-             WHERE file_json IS NOT NULL AND collection_json IS NOT NULL",
+            "SELECT count(DISTINCT file_id) FROM trash t
+             WHERE file_json IS NOT NULL AND collection_json IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM skipped_files s WHERE s.file_id=t.file_id)",
             [],
             |r| r.get(0),
         )?;
@@ -309,7 +374,9 @@ impl Store {
     }
 
     /// Non-hidden albums that still contain this file. Hidden and trash memberships are not
-    /// leaked into FileDetails; at most 1,024 ids (an 8 KiB answer).
+    /// leaked into FileDetails; at most 1,024 ids (an 8 KiB answer). While a trash row remains
+    /// (sync commits a restore's membership before it removes that row) the file is still
+    /// trash, so it reports no albums.
     pub fn albums_of(&self, file_id: i64) -> Result<Vec<i64>> {
         self.0
             .prepare(
@@ -318,6 +385,7 @@ impl Store {
                    AND NOT EXISTS (SELECT 1 FROM skipped_collections k WHERE k.id=c.id)
                    AND EXISTS (SELECT 1 FROM memberships m
                                WHERE m.collection_id=c.id AND m.file_id=?1)
+                   AND NOT EXISTS (SELECT 1 FROM trash t WHERE t.file_id=?1)
                  ORDER BY 1 LIMIT 1024",
             )?
             .query_map([file_id], |r| r.get(0))?

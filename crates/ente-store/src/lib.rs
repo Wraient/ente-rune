@@ -5,8 +5,9 @@ use rusqlite::{Connection, OptionalExtension, Result, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+mod file_name_order;
 mod queries;
-pub use queries::{AlbumStats, PseudoStats, TrashRow};
+pub use queries::{AlbumStats, MAX_READ_BYTES, MAX_RECORD_BYTES, PseudoStats, TrashRow};
 
 // Evaluate only affected identities inside the page transaction. A connection-local temp
 // table keeps this one query even past SQLite's bound-parameter limit; the store owns its
@@ -114,6 +115,7 @@ impl Store {
 
     fn from_connection(connection: Connection) -> Result<Self> {
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")?;
+        connection.create_collation(file_name_order::FILE_NAME_COLLATION, file_name_order::compare)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
             0..=4 => {

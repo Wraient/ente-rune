@@ -179,11 +179,18 @@ fn fixture_trash_orders_skips_unreadable_and_pages() -> anyhow::Result<()> {
     else {
         panic!("wrong answer");
     };
-    assert_eq!(
-        first.items.iter().map(|item| item.id).collect::<Vec<_>>(),
-        [1, 2, 3],
-        "deleteBy tie broken by creation desc, then modification desc"
-    );
+    // Creation times (200, 100, 100) would order the tie 1, 2, 3; the engine keeps the
+    // store's page order (file id desc) so one page and its split pages agree.
+    assert_eq!(first.items.iter().map(|item| item.id).collect::<Vec<_>>(), [3, 2, 1]);
+    let split: Vec<i64> = (1..=3)
+        .flat_map(|offset| {
+            let Ok(QueryAnswer::Trash(page)) = run_query(&world, &client, Query::Trash { limit: 1, offset }) else {
+                panic!("wrong answer");
+            };
+            page.items.into_iter().map(|item| item.id)
+        })
+        .collect();
+    assert_eq!(split, [3, 2, 1], "split pages deliver the same order");
     assert_eq!(first.total, 5, "keyed rows include the corrupt one");
     assert_eq!(first.next_offset, Some(4));
     let QueryAnswer::Trash(second) = run_query(&world, &client, Query::Trash { limit: 3, offset: 4 }).expect("trash")

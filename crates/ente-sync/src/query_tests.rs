@@ -450,3 +450,67 @@ fn query_cancel_epoch_retires_a_read() {
     epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     assert!(cancel.is_cancelled(), "a later sign-out epoch retires the read");
 }
+
+#[test]
+fn fixture_albums_skip_oversized_records_and_continue_after_the_input_budget() -> anyhow::Result<()> {
+    let world = World::new()?;
+    let record = usize::try_from(ente_store::MAX_RECORD_BYTES)?;
+    let row = |id: i64, len: usize| {
+        let head =
+            format!(r#"{{"id":{id},"owner":{{"id":7}},"encryptedKey":"AA==","type":"album","updationTime":1,"pad":""#);
+        let remote = format!("{head}{}\"}}", "x".repeat(len - head.len() - 2));
+        assert_eq!(remote.len(), len);
+        let collection = ente_store::Collection {
+            id,
+            name: format!("A{id}"),
+            kind: "album".into(),
+            visibility: "visible".into(),
+            remote_json: remote,
+        };
+        (id, Some(collection))
+    };
+    let mut rows = vec![row(1, record + 1)];
+    rows.extend((2..=6).map(|id| row(id, record)));
+    lock(&world.store).apply_collections(&rows, &[], 1)?;
+    let client = world.client(7);
+    let page = |offset| {
+        let query = Query::Albums {
+            section: AlbumSection::Normal,
+            limit: 16,
+            offset,
+        };
+        let Ok(QueryAnswer::Albums(list)) = run_query(&world, &client, query) else {
+            panic!("wrong answer");
+        };
+        (
+            list.albums.iter().map(|album| album.id).collect::<Vec<_>>(),
+            list.next_offset,
+        )
+    };
+    // The oversized record is consumed unlisted; the store stops at its input budget.
+    assert_eq!(page(0), (vec![2, 3, 4], Some(4)));
+    assert_eq!(page(4), (vec![5, 6], None));
+    Ok(())
+}
+
+#[test]
+fn fixture_normal_album_cover_and_count_never_use_a_hidden_album_photo() -> anyhow::Result<()> {
+    let mut world = World::new()?;
+    world.collection(1, 7, "Trip", "album", "visible", Some(json!({"coverID": 10})))?;
+    world.collection(2, 7, "Secret", "album", "hidden", None)?;
+    world.file(10, 1, 7, "visible", metadata("secret.jpg", 0, 9), None, None)?;
+    world.file(10, 2, 7, "visible", metadata("secret.jpg", 0, 9), None, None)?;
+    world.file(11, 1, 7, "visible", metadata("trip.jpg", 0, 1), None, None)?;
+    let client = world.client(7);
+    let query = Query::Albums {
+        section: AlbumSection::Normal,
+        limit: 16,
+        offset: 0,
+    };
+    let Ok(QueryAnswer::Albums(list)) = run_query(&world, &client, query) else {
+        panic!("wrong answer");
+    };
+    let trip = &list.albums[0];
+    assert_eq!((trip.id, trip.file_count, trip.cover), (1, 1, Some(11)));
+    Ok(())
+}

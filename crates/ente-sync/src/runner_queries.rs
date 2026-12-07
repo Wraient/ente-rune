@@ -17,6 +17,12 @@ impl Runner {
             self.answer_query(ticket, query, Err(QueryFailure::LoginRequired));
             return;
         };
+        // A finished read releases its permit before the runner joins it; counting unjoined
+        // entries too keeps admitted-but-unpublished work within the bound.
+        if self.query_tasks.len() >= MAX_QUERY_TASKS {
+            self.answer_query(ticket, query, Err(QueryFailure::Busy));
+            return;
+        }
         // The permit is acquired here and moved into the blocking closure, so capacity is
         // released only when the raw read ends, even if its async wrapper is aborted.
         let Ok(permit) = self.query_permits.clone().try_acquire_owned() else {

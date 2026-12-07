@@ -737,6 +737,13 @@ async fn query_admission_is_bounded_by_permits() -> Result<()> {
         .count();
     assert_eq!(busy, 1, "a request beyond the permit budget gets one Busy answer");
     drop(guard);
+    // Every read has finished and released its permit, but none is joined yet: the
+    // unpublished results still count, so the next request is Busy, not a 17th entry.
+    drop(runner.query_permits.clone().acquire_many_owned(16).await?);
+    runner.start_query(request(18));
+    assert!(
+        matches!(&drain(&runner)[..], [Event::QueryAnswer { ticket, result: Err(QueryFailure::Busy), .. }] if ticket.attempt == 18)
+    );
     while let Some(done) = runner.queries.join_next_with_id().await {
         runner.query_finished(done).await;
     }

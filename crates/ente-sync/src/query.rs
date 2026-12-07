@@ -1,8 +1,11 @@
 //! Read queries over the synced replica. Everything runs on the blocking pool; the runner
 //! publishes one tagged answer per admitted attempt. Results are bounded by rows, bytes and
 //! a text cap; consumers advance by the returned count or an explicit next offset.
+#[path = "query_fields.rs"]
+mod fields;
 #[path = "query_cancel.rs"]
 mod query_cancel;
+use fields::*;
 pub(crate) use query_cancel::QueryCancel;
 
 use crate::lock;
@@ -392,71 +395,96 @@ fn albums(
     offset: usize,
 ) -> Result<QueryAnswer, QueryFailure> {
     let limit = page_limit(limit);
-    let rows = lock(store)
+    // The store read is bounded in input bytes too (`ente_store::MAX_READ_BYTES`); `cut`
+    // means it stopped early with rows left.
+    let (rows, cut) = lock(store)
         .albums(section.visibility(), limit.saturating_add(1), offset)
         .map_err(|_| QueryFailure::Store)?;
-    let mut albums = Vec::with_capacity(rows.len().min(limit));
+    // Decrypt outside the store lock, then read every album's stats and the sidebar from one
+    // store snapshot.
+    let mut prepared = Vec::with_capacity(rows.len().min(limit));
     let mut name_bytes = 0usize;
+    let mut consumed = 0usize;
     for collection in rows.iter().take(limit) {
-        let mut name = collection.name.clone();
-        cap_text(&mut name, MAX_TEXT_BYTES);
-        if !albums.is_empty() && name_bytes.saturating_add(name.len()) > MAX_ALBUM_BYTES {
+        if !prepared.is_empty()
+            && name_bytes.saturating_add(collection.name.len().min(MAX_TEXT_BYTES)) > MAX_ALBUM_BYTES
+        {
             break;
         }
+        consumed += 1;
+        if collection.remote_json.is_empty() {
+            // An envelope over `ente_store::MAX_RECORD_BYTES` is consumed, not listed, so
+            // paging still progresses past it.
+            log::warn!("skipping oversized album record {}", collection.id);
+            continue;
+        }
+        let mut name = collection.name.clone();
+        cap_text(&mut name, MAX_TEXT_BYTES);
         name_bytes += name.len();
-        albums.push(album_summary(store, session, collection, name)?);
+        let remote: ente_collections::client::Collection =
+            serde_json::from_str(&collection.remote_json).map_err(|_| QueryFailure::NotInReplica)?;
+        let public = collection_public(&remote, session);
+        prepared.push((collection, remote, public, name));
     }
-    let next_offset = (limit > 0 && rows.len() > albums.len()).then(|| offset + albums.len());
+    let more = cut || rows.len() > consumed;
+    let next_offset = (limit > 0 && more).then(|| offset.checked_add(consumed)).flatten();
+    let hidden_section = section == AlbumSection::Hidden;
+    let guard = lock(store);
+    let mut albums = Vec::with_capacity(prepared.len());
+    for (collection, remote, public, name) in prepared {
+        let stats = guard
+            .album_stats(collection.id, public.cover_id, hidden_section)
+            .map_err(|_| QueryFailure::Store)?;
+        albums.push(album_summary(session, collection, &remote, &public, name, &stats));
+    }
+    let pseudo = pseudo_summaries(&guard)?;
+    drop(guard);
     Ok(QueryAnswer::Albums(AlbumList {
         albums,
-        pseudo: pseudo_summaries(store)?,
+        pseudo,
         next_offset,
     }))
 }
 
 fn album_summary(
-    store: &Mutex<Store>,
     session: &Client,
     collection: &ente_store::Collection,
+    remote: &ente_collections::client::Collection,
+    public: &PublicMeta,
     name: String,
-) -> Result<AlbumSummary, QueryFailure> {
-    let remote: ente_collections::client::Collection =
-        serde_json::from_str(&collection.remote_json).map_err(|_| QueryFailure::NotInReplica)?;
-    let public = collection_public(&remote, session);
+    stats: &ente_store::AlbumStats,
+) -> AlbumSummary {
     let incoming = remote.owner.id != session.user_id;
-    let stats = lock(store)
-        .album_stats(collection.id, public.cover_id)
-        .map_err(|_| QueryFailure::Store)?;
     let cover =
         public
             .cover_id
             .filter(|_| stats.contains_cover)
             .or(if public.asc { stats.oldest } else { stats.newest });
-    Ok(AlbumSummary {
+    AlbumSummary {
         id: collection.id,
         kind: CollectionKind::from_name(&collection.kind),
         name,
         owner_id: remote.owner.id,
-        share: share(&remote, session.user_id),
+        share: share(remote, session.user_id),
         file_count: stats.file_count,
         cover,
         latest_file: stats.newest,
         updation_time: remote.updation_time,
         archived: collection.visibility == "archived",
-        pinned: !incoming && collection_pinned(&remote, session, false),
-        sharee_pinned: incoming && collection_pinned(&remote, session, true),
+        pinned: !incoming && collection_pinned(remote, session, false),
+        sharee_pinned: incoming && collection_pinned(remote, session, true),
         asc: public.asc,
         sort_by: if public.sort_by.as_deref() == Some("fileName") {
             AlbumSort::FileName
         } else {
             AlbumSort::Date
         },
-    })
+    }
 }
 
-fn pseudo_summaries(store: &Mutex<Store>) -> Result<Vec<PseudoCollectionSummary>, QueryFailure> {
-    let stats = lock(store).pseudo_stats().map_err(|_| QueryFailure::Store)?;
-    let (trash_total, trash_rows) = lock(store).trash_page(0, 1).map_err(|_| QueryFailure::Store)?;
+fn pseudo_summaries(store: &Store) -> Result<Vec<PseudoCollectionSummary>, QueryFailure> {
+    let stats = store.pseudo_stats().map_err(|_| QueryFailure::Store)?;
+    let (trash_total, trash_rows) = store.trash_page(0, 1).map_err(|_| QueryFailure::Store)?;
     let trash_latest = trash_rows.first().map(|row| row.file_id);
     Ok(vec![
         PseudoCollectionSummary {
@@ -558,13 +586,8 @@ fn trash(
         }
     }
     let more = limit > 0 && offset.saturating_add(processed) < total_len;
-    items.sort_by(|a, b| {
-        b.delete_by
-            .cmp(&a.delete_by)
-            .then(b.creation_time.cmp(&a.creation_time))
-            .then(b.modification_time.cmp(&a.modification_time))
-            .then(b.id.cmp(&a.id))
-    });
+    // Items keep the store's page order (deleteBy desc, file id desc) so one page and its
+    // split pages agree; equal-deleteBy ties are a recorded parity gap (engine-queries.md).
     Ok(QueryAnswer::Trash(TrashList {
         items,
         total,
@@ -667,75 +690,6 @@ fn details(store: &Mutex<Store>, session: &Client, id: i64, cancel: &QueryCancel
         duration_seconds: u64_field(&original, "duration"),
         albums,
     })))
-}
-
-fn parse_value(bytes: &[u8]) -> Value {
-    serde_json::from_slice(bytes).unwrap_or(Value::Null)
-}
-
-fn text_field(value: &Value, key: &str) -> Option<String> {
-    value.get(key).and_then(Value::as_str).map(str::to_owned)
-}
-
-fn i64_field(value: &Value, key: &str) -> Option<i64> {
-    value.get(key).and_then(Value::as_i64)
-}
-
-fn u64_field(value: &Value, key: &str) -> Option<u64> {
-    value.get(key).and_then(Value::as_u64)
-}
-
-fn dimension(value: &Value, key: &str) -> Option<u32> {
-    u64_field(value, key).and_then(|value| u32::try_from(value).ok())
-}
-
-fn file_title(public: &Value, original: &Value) -> String {
-    text_field(public, "editedName")
-        .or_else(|| text_field(original, "title"))
-        .unwrap_or_default()
-}
-
-fn file_kind(original: &Value) -> FileKind {
-    match i64_field(original, "fileType") {
-        Some(0) => FileKind::Image,
-        Some(1) => FileKind::Video,
-        Some(2) => FileKind::Live,
-        _ => FileKind::Unknown,
-    }
-}
-
-fn file_creation(public: &Value, original: &Value) -> Option<i64> {
-    i64_field(public, "editedTime").or_else(|| i64_field(original, "creationTime"))
-}
-
-fn caption(public: &Value) -> Option<String> {
-    match public.get("caption") {
-        Some(Value::String(text)) => Some(text.clone()),
-        Some(Value::Number(number)) => Some(number.to_string()),
-        _ => None,
-    }
-}
-
-fn location(value: &Value) -> Option<GeoPoint> {
-    let latitude = value.get("lat").and_then(Value::as_f64);
-    let longitude = value.get("long").and_then(Value::as_f64);
-    match latitude.zip(longitude) {
-        Some((latitude, longitude)) if latitude != 0.0 || longitude != 0.0 => Some(GeoPoint { latitude, longitude }),
-        _ => None,
-    }
-}
-
-fn file_location(public: &Value, original: &Value) -> Option<GeoPoint> {
-    location(public).or_else(|| {
-        let latitude = original.get("latitude").and_then(Value::as_f64);
-        let longitude = original.get("longitude").and_then(Value::as_f64);
-        match latitude.zip(longitude) {
-            Some((latitude, longitude)) if latitude != 0.0 || longitude != 0.0 => {
-                Some(GeoPoint { latitude, longitude })
-            }
-            _ => None,
-        }
-    })
 }
 
 fn cap_text(text: &mut String, max: usize) {

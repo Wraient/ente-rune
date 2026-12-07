@@ -147,3 +147,45 @@ fn fixture_migration_backfills_trash_key_columns() -> Result<()> {
     assert_eq!(db.trash_total()?, 1, "the malformed row is not a usable trash item");
     Ok(())
 }
+
+#[test]
+fn fixture_restore_interval_reports_no_albums_until_the_trash_row_is_gone() -> Result<()> {
+    let mut db = Store::memory()?;
+    db.apply_collections(&[(1, Some(collection(1)))], &[], 1)?;
+    db.apply_trash(&[trash_change(10, 1, 50, true)], 2)?;
+    // A restore commits the membership before it removes the trash row.
+    db.apply_files(1, &[change(10, "visible")], &[], 3)?;
+    assert!(db.albums_of(10)?.is_empty(), "still trash while the row remains");
+    let mut restored = trash_change(10, 1, 50, true);
+    restored.removed = true;
+    db.apply_trash(&[restored], 4)?;
+    assert_eq!(db.albums_of(10)?, [1]);
+    Ok(())
+}
+
+#[test]
+fn fixture_trash_never_lists_a_skipped_file() -> Result<()> {
+    let mut db = Store::memory()?;
+    db.apply_collections(&[(1, Some(collection(1)))], &[], 1)?;
+    db.apply_trash(&[trash_change(10, 1, 50, true), trash_change(11, 1, 40, true)], 2)?;
+    db.apply_files(1, &[], &[10], 3)?;
+    assert_eq!(db.trash(10, 0)?.iter().map(|r| r.file_id).collect::<Vec<_>>(), [11]);
+    assert_eq!(db.trash_total()?, 1);
+    Ok(())
+}
+
+#[test]
+fn fixture_trash_oversized_envelope_is_projected_absent() -> Result<()> {
+    let mut db = Store::memory()?;
+    let mut change = trash_change(10, 1, 50, true);
+    change.file_json = Some("x".repeat(usize::try_from(MAX_RECORD_BYTES).unwrap() + 1));
+    db.apply_trash(&[change, trash_change(11, 1, 40, true)], 1)?;
+    let rows = db.trash(10, 0)?;
+    assert_eq!(
+        rows.iter().map(|r| r.file_id).collect::<Vec<_>>(),
+        [10, 11],
+        "still consumed in order"
+    );
+    assert_eq!(rows[0].file_json, None, "the oversized envelope is never copied out");
+    Ok(())
+}

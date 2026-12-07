@@ -95,6 +95,7 @@ terminal answer, never a retry loop or a timer.
 | Query | Bound |
 |---|---|
 | `Albums` | `limit.min(MAX_QUERY_PAGE = 1000)` rows, `MAX_ALBUM_BYTES = 256 KiB` of names; real `offset` and `next_offset` |
+| store input (`Albums`, `Trash`) | `ente_store::MAX_READ_BYTES = 4 MiB` copied out of SQLite per read (first row always kept, so peak is this plus one row); an envelope over `MAX_RECORD_BYTES = 1 MiB` is projected absent and the row is consumed as unreadable; names and titles are cut to 512 characters in SQL |
 | `AlbumFiles`, `Archive`, `Hidden` | `limit.min(MAX_QUERY_PAGE)` rows; `MAX_PAGE_BYTES = 512 KiB` and `MAX_TEXT_BYTES = 512` per title |
 | `Trash` | at most `MAX_TRASH_SCAN = 4096` raw rows per request (4 x limit for small pages), `MAX_PAGE_BYTES`; one count+page store snapshot, `total` and `next_offset` |
 | `FileDetails` | one row, text/caption caps |
@@ -103,8 +104,12 @@ A short file page means either the end or a byte cap; the caller advances `offse
 of returned items. `Albums` and `Trash` return an explicit `next_offset` (`None` = exhausted).
 Long display strings are cut on a UTF-8 boundary and copied into a new, exactly-sized allocation
 (never `String::truncate`, which retains the oversized backing allocation); a caption is capped at
-4 KiB. The album summary reads counts, newest/oldest and the `coverID` membership in one store
-statement, under one lock, so it never reports a cover from a different replica state.
+4 KiB. Pagination values bind to SQLite without wrapping: an offset past `i64::MAX` is past the
+end and such a limit means every row. Album public metadata is decrypted outside the store lock;
+then every album's stats and the sidebar summaries are read under one lock. The stats use the
+**listed section's** hidden rule, not the album's current visibility, so an album hidden by sync
+between the page read and the stats read can never give a Normal summary a hidden-album photo
+as its cover or count (it fails closed with no members).
 
 ## Albums and sections
 
@@ -144,8 +149,11 @@ Cover selection matches `findCoverFiles` (`reducer.ts:1053-1068`):
 
 `AlbumFiles { collection, limit, offset }` honours the album's `asc` and `sortBy == "fileName"`
 settings, matching `sortCollectionFiles` (`web/packages/media/collection-sort.ts:20-49`):
-fileName uses a case-insensitive title order with an id tie-break; otherwise creation time with
-an id tie-break. The item shape is the same `ente_store::File` as `LoadTimeline`.
+fileName uses the official `Intl.Collator(undefined, { numeric: true, sensitivity: "base" })`
+(`collection-sort.ts:9-27`) as a SQLite collation (`ente-store/src/file_name_order.rs`): digit runs
+compare by value (`IMG_2` before `IMG_10`), case and accents are ignored, ties break by ascending
+id in both directions. Without ICU, non-ASCII punctuation and scripts compare by code point, an
+approximation of ICU's root order. Otherwise creation time with an id tie-break. The item shape is the same `ente_store::File` as `LoadTimeline`.
 
 `AlbumList.pseudo` always carries the four sidebar pseudocollections: All, Archive, Hidden and
 Trash, each with `count`, `cover` and `latest`. All/Archive/Hidden follow the official
@@ -180,11 +188,12 @@ One item per file: the dedup row prefers a row with both envelopes before `delet
 readable lower-ranked row wins over an unreadable higher-ranked one (the reported `deleteBy` is
 the selected row's). Rows missing an envelope are filtered before `LIMIT/OFFSET`. The raw page and
 its total come from one store call under one lock, so an insert cannot make the count and page
-disagree. Ordering is the
-official `sortTrashItems`: `deleteBy` desc, then creation time desc, then modification time desc
-(`web/packages/new/photos/services/trash.ts:121-138`). Pages are pre-sorted by those keys; a
-consumer that concatenates pages can re-sort the accumulated items with the same keys for a
-global order. `delete_by` is epoch microseconds; the UI formats it with its own clock, and this
+disagree. A skipped file is never listed or counted. Page order is the store order, `deleteBy`
+desc then file id desc, the same for page selection and delivery, so one page and its split pages
+agree. The official `sortTrashItems` breaks `deleteBy` ties by creation then modification time
+(`web/packages/new/photos/services/trash.ts:121-133`); those times live only in the encrypted
+metadata, so the trash view re-sorts its accumulated items (it loads every page, like the
+official list) with `delete_by`, `creation_time`, `modification_time` for display parity. `delete_by` is epoch microseconds; the UI formats it with its own clock, and this
 API deliberately carries no precomputed `days_left`.
 
 A trashed file usually has no membership left (the file diff removes it), so
