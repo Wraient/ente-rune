@@ -1021,14 +1021,18 @@ optimization may carry explicit provenance, tracked with the remaining #82 work.
 
 ## Size exception: agent driver PR1 (virtual clock, mock mode, assertions)
 
-PR1 of the `--agent` driver lands at ~1,168 counted lines against the 1,000 budget (local
+Agent driver: size exception — orchestrator-approved; the protocol, driver and run loop
+are one capability that cannot be exercised separately.
+
+PR1 of the `--agent` driver lands at ~1,538 counted lines against the 1,000 budget (local
 guardrails warns; CI needs the `size-exception` label plus this entry). It cannot split
 at a capability boundary:
 
-- The counted bulk is one capability in two modules: `apps/desktop/src/agent/driver.rs`
-  (~670 lines: the `Driver` session and command dispatch) and
-  `apps/desktop/src/agent/protocol.rs` (~175 lines: key parsing, secret validation,
-  assertion matching, run-dir evidence). Each command is 5–30 lines; no command works
+- The counted bulk is one capability in three modules: `apps/desktop/src/agent/driver.rs`
+  (~740 lines: the `Driver` session, explicit `SeedState` machine and command dispatch),
+  `apps/desktop/src/agent/protocol.rs` (~325 lines: key parsing, secret validation,
+  assertion matching, run-dir evidence) and `apps/desktop/src/agent/mod.rs` (~237 lines:
+  explicit `RunLoopState` machine and run loop). Each command is 5–30 lines; no command works
   without the session setup (engine start, gallery link, secret snapshot, run-dir
   evidence), and the split is purely the 800-line file cap — the two halves call each
   other constantly and would land dead separately.
@@ -1041,10 +1045,13 @@ at a capability boundary:
   hook, `scripts/agent-drive` and the AGENTS.md pointer — all required to invoke the
   driver at all.
 - The capability split already happened: PR2 takes real-clock mode, the `metrics`
-  command and the CI wiring. The residual ~168 lines over budget are dispatch arms and
-  redaction guards, not a separable capability; trimming them further would golf the
+  command and the CI wiring. The residual ~538 lines over budget are dispatch arms,
+  redaction guards, the explicit `SeedState`/`RunLoopState` total tables and zeroizing
+  `Secret` plumbing, not a separable capability; trimming them further would golf the
   code (duplicate match arms, abbreviated diagnostics) against review-checklist #25's
-  total-transition-table spirit.
+  total-transition-table spirit. The post-merge growth over the original ~1,168 estimate
+  is the 2FA-mock merge (combined `MockSync` + `SecondFactorMode`) and the compliance
+  hardening above.
 ## Viewer slice 3: documented compositor and bounded broker first (2026-12-05)
 
 Source: approved slice-3 scoping; pinned Rune source/API audit in
