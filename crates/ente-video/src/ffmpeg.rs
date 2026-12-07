@@ -17,12 +17,18 @@ const FORMAT_WHITELIST: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts
 type SwsSlot = Option<(scaling::Context, frame::Video)>;
 type SwrSlot = Option<resampling::Context>;
 
+/// Frame interval for untimed frames; 40 ms (25 fps) when the stream reports no usable rate.
+pub(crate) fn frame_interval(fps: Option<f64>) -> Duration {
+    let interval = fps.and_then(|f| Duration::try_from_secs_f64(1.0 / f).ok());
+    interval.filter(|d| !d.is_zero()).unwrap_or(Duration::from_millis(40))
+}
 /// `StreamIo` maps `UnexpectedEof` to `AVERROR_EOF`, ending a truncated stream as `Ended`; re-kind it to `Io`, like
 /// Electron's failed-load error (`web/packages/gallery/components/viewer/photoswipe-core.ts:1336-1349`).
+/// It also turns a source panic into an I/O error: unwinding out of the AVIO callback aborts the process.
 struct NonEofSource(Box<dyn MediaSource>);
 impl Read for NonEofSource {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        self.0.read(b).map_err(|e| match e.kind() {
+        no_panic(|| self.0.read(b), || io::Error::other("media source panicked")).map_err(|e| match e.kind() {
             ErrorKind::UnexpectedEof => io::Error::other(e),
             _ => e,
         })
@@ -30,7 +36,7 @@ impl Read for NonEofSource {
 }
 impl Seek for NonEofSource {
     fn seek(&mut self, p: SeekFrom) -> io::Result<u64> {
-        self.0.seek(p)
+        no_panic(|| self.0.seek(p), || io::Error::other("media source panicked"))
     }
 }
 
@@ -85,12 +91,11 @@ impl Backend {
             (None, None)
         };
         let vd = ts_to_dur(Some(vs.duration()), v_tb).filter(|d| !d.is_zero());
-        let frame_dur = fps.map_or(Duration::ZERO, |f| Duration::from_secs_f64(1.0 / f));
         let us = input.duration();
         let duration = (us > 0).then(|| Duration::from_micros(us as u64)).or(vd);
         let me = Self {
             input,
-            v: (v_idx, v_tb, v_dec, Duration::ZERO, frame_dur),
+            v: (v_idx, v_tb, v_dec, Duration::ZERO, frame_interval(fps)),
             a,
             sws: None,
             swr: None,

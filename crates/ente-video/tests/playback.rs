@@ -12,11 +12,16 @@ use std::io::Cursor;
 use std::time::Duration;
 
 mod common;
-use common::{TEST_LIMIT, has_ffmpeg_cli, run_ffmpeg, run_with_timeout};
+use common::{TEST_LIMIT, ffmpeg_version, has_ffmpeg_cli, run_ffmpeg, run_with_timeout};
 
 /// FFmpeg's `AVERROR_INVALIDDATA` text: no demuxer accepted the input. Unnamed custom-IO input never
-/// probes as HLS, and `format_whitelist` excludes playlists as a second guard.
-const PROBE_REJECTED: &str = "Invalid data found when processing input";
+/// probes as HLS, and `format_whitelist` excludes playlists as a second guard. Matched by substring so
+/// a reworded FFmpeg message still distinguishes a probe rejection from a connection error.
+const PROBE_REJECTED: &str = "Invalid data found";
+
+fn is_probe_rejection(err: &VideoError) -> bool {
+    matches!(err, VideoError::Corrupt { reason } if reason.contains(PROBE_REJECTED))
+}
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -243,8 +248,9 @@ fn hevc_10bit_mov_and_vp9_opus_webm_open_and_decode() {
 #[test]
 fn display_matrix_rotation_is_reported() {
     run_with_timeout("display_matrix_rotation_is_reported", TEST_LIMIT, || {
-        if !has_ffmpeg_cli() {
-            eprintln!("skipping display_matrix_rotation_is_reported: ffmpeg absent");
+        // `-display_rotation` arrived in FFmpeg 6.
+        if ffmpeg_version().is_none_or(|major| major < 6) {
+            eprintln!("skipping display_matrix_rotation_is_reported: needs the ffmpeg CLI, version 6 or newer");
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -327,13 +333,7 @@ fn corrupt_truncated_garbage_and_missing_codec_return_typed_errors() {
                 "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\nhttp://127.0.0.1:{port}/seg.ts\n#EXT-X-ENDLIST\n"
             );
             let err = VideoEngine::open(Box::new(Cursor::new(hls.into_bytes()))).unwrap_err();
-            assert_eq!(
-                err,
-                VideoError::Corrupt {
-                    reason: PROBE_REJECTED.into()
-                },
-                "HLS playlist must fail at probe"
-            );
+            assert!(is_probe_rejection(&err), "HLS playlist must fail at probe, got {err:?}");
             assert!(
                 matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
                 "the engine connected to the playlist's segment URL"
@@ -386,14 +386,14 @@ fn corrupt_truncated_garbage_and_missing_codec_return_typed_errors() {
             );
             let err = VideoEngine::open(Box::new(Cursor::new(local_hls.into_bytes()))).unwrap_err();
             // The segment is a valid MP4, so a sub-open would have produced a playable stream instead.
-            let probe_rejected = VideoError::Corrupt {
-                reason: PROBE_REJECTED.into(),
-            };
-            assert_eq!(err, probe_rejected, "local HLS playlist must fail at probe");
+            assert!(
+                is_probe_rejection(&err),
+                "local HLS playlist must fail at probe, got {err:?}"
+            );
             let ffconcat = b"ffconcat version 1.0\nfile nonexistent_local_seg.mp4\n";
             let err = VideoEngine::open(Box::new(Cursor::new(ffconcat.to_vec()))).unwrap_err();
             assert!(
-                matches!(&err, VideoError::Corrupt { reason } if reason == "Invalid argument"),
+                matches!(&err, VideoError::Corrupt { reason } if reason.contains("Invalid argument")),
                 "expected format_whitelist EINVAL rejection before sub-open on ffconcat script, got {err:?}"
             );
 

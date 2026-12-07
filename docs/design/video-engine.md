@@ -12,10 +12,10 @@ Headless FFmpeg video and audio decode engine over any `Read + Seek + Send` [`Me
 ## Threads and parking
 
 1. **Caller thread (`VideoEngine::open`, `Opened` / `VideoControl`):**
-   - `open` admits at most `MAX_LIVE_WORKERS = 16` live worker threads (holding the slot until the worker exits, even after a detached `stop()`), spawns `"ente-video-decode"`, and blocks only until the initial open/probe completes (`MediaInfo` or typed `VideoError`). Because the probe reads the source, `open` must never run on the UI thread; slice 4 calls it from a background task. The same background task owns teardown: `stop()` and dropping `Opened` can wait up to 500 ms for a stalled worker, so the UI only requests teardown and never runs it on its own thread.
-   - Post-open `play()`, `pause()`, and `stop()` mutate a small bounded mailbox (`64` entries) and notify the worker `Condvar`. Callers never run FFmpeg or block on decode backpressure.
+   - `open` admits at most `MAX_LIVE_WORKERS = 16` live worker threads (a thread-spawn failure also returns `Busy`) (holding the slot until the worker exits, even after a detached `stop()`), spawns `"ente-video-decode"`, and blocks only until the initial open/probe completes (`MediaInfo` or typed `VideoError`). Because the probe reads the source, `open` must never run on the UI thread; slice 4 calls it from a background task. The same background task owns teardown: `stop()` and dropping `Opened` can wait up to `STOP_WAIT` (500 ms) for a stalled worker, so the UI only requests teardown and never runs it on its own thread.
+   - Post-open `play()`, `pause()`, and `stop()` mutate a small bounded mailbox (`64` entries) and notify the worker `Condvar`. A flood drops the oldest command; the newest is kept, and `pause_flag` is stored under the same lock just before it, so the flag always matches the tail command. `Stop` is never dropped: once the stop flag is set, `play()`/`pause()` push nothing. Callers never run FFmpeg or block on decode backpressure.
    - `pause()` sets `pause_flag` and wakes any full-queue producer push so the worker transitions to `Paused` promptly without dropping in-flight decoded frames.
-   - `stop()` sets `stop_flag` (polled by `StreamIo` interrupt callback), closes both queues, waits up to 500 ms for the worker closure to exit (after dropping the FFmpeg backend and `MediaSource`), and never joins the detached thread (a caller's thread-local destructors may still block after the exit flag; the admission slot bounds live threads), without hanging on a blocked `MediaSource::read` or `MediaSource::drop`.
+   - `stop()` sets `stop_flag` (polled by `StreamIo` interrupt callback), closes both queues, waits up to `STOP_WAIT` (500 ms) for the worker closure to exit (after dropping the FFmpeg backend and `MediaSource`), and never joins the detached thread (a caller's thread-local destructors may still block after the exit flag; the admission slot bounds live threads), without hanging on a blocked `MediaSource::read` or `MediaSource::drop`.
    - Dropping `Opened.audio` closes only the audio queue so video-only consumers continue uninterrupted past the audio queue cap.
 2. **Decode worker thread:**
    - Owns the FFmpeg format context, video/audio decoders, `swscale` context, and `swresample` context exclusively.
@@ -32,10 +32,17 @@ At 1080p NV12 (~3.0 MiB/frame), the video queue holds all 6 frames (~18 MiB); at
 
 ## Format conversion and metadata
 
-- **Rotation:** parsed from the video stream's `DisplayMatrix` side data using the `av_display_rotation_get` fixed-point formula, negated and wrapped into `[0, 360)` clockwise display degrees (with fallback to stream `"rotate"` metadata).
+- **Rotation:** parsed from the video stream's `DisplayMatrix` side data as `atan2` of the matrix's normalized first column (the `av_display_rotation_get` terms, without its final negation, so the result is already the clockwise rotation that displays the frame upright), rounded and wrapped into `[0, 360)` degrees (with fallback to stream `"rotate"` metadata).
 - **Video pixels:** `swscale` (`Flags::BILINEAR`) converts any decoded pixel format to 8-bit NV12, tightly packed into `[Y, UV]` planes ready for Rune's `NativeSurface::push_bytes`. 10-bit HEVC and HDR sources are converted directly to 8-bit NV12 (HDR tone-mapping and metadata flagging are deferred to follow-up slices).
 - **Audio PCM:** `swresample` resamples decoded audio to 48 kHz stereo interleaved signed 16-bit (`i16`) and flushes internal delay samples at EOF.
 - **EOF draining:** at demuxer EOF, the worker transitions to `Draining`, calls `send_eof()` on both decoders, drains every buffered frame (including multi-threaded H.264/HEVC lookahead frames), and flushes `swresample` before entering `Ended`.
+
+## Stalls, panics and admission
+
+- **`MediaSource` contract:** `read`, `seek` and `drop` must not panic and must return promptly. FFmpeg polls the interrupt callback only between AVIO calls (`ffmpeg-next` 9.1.0 `stream_io.rs` checks it before each `read`), so it cannot preempt a call in progress and no deadline can be enforced from here; a source that can block (network, a spool waiting on a download) must bound its own calls, as slice 5's encrypted spool reader will.
+- **What a stall costs:** a worker stuck in `read` or `drop` keeps its admission slot until the call returns. `stop()` still returns after `STOP_WAIT`, and the detached worker exits as soon as the call returns, freeing its slot (pinned by `tests/admission.rs`: 16 stalls make `open` return `Busy`, and releasing them clears it). Sixteen calls that never return leave every `open` returning `Busy` for the life of the process; recovery is the source's own timeout.
+- **Panics:** a panic in a `MediaSource` call is caught in `NonEofSource` (unwinding out of FFmpeg's AVIO callback, an `extern "C"` function, would abort the process) and surfaces as `Failed(Io)` or an `Io` open error. A panic in the worker's own per-step Rust code (open, packet decode, conversion, queue push) is caught and becomes `Failed(Corrupt)`, so the state never strands in `Opening` or `Decoding`.
+- **Untimed frames:** frames without a timestamp advance by one frame interval, `1 / fps`, or 40 ms (25 fps) when the stream reports no usable rate (`frame_interval`).
 
 ## Errors and tests
 

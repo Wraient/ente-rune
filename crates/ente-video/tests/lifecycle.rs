@@ -6,14 +6,11 @@
 
 mod common;
 use common::{TEST_LIMIT, has_ffmpeg_cli, run_ffmpeg, run_with_timeout};
-use ente_video::{DecoderState, MAX_VIDEO_FRAMES, QueueReader, QueuedItem, VideoEngine};
+use ente_video::{DecoderState, MAX_VIDEO_FRAMES, QueueReader, QueuedItem, STOP_WAIT, VideoEngine, VideoError};
 use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-
-/// `stop()` waits this long for a stalled worker before detaching it (`worker.rs`).
-const STOP_BUDGET: Duration = Duration::from_millis(500);
 
 /// Polls until `reader` holds `n` items; false if `max` passes first.
 fn wait_len<T: QueuedItem>(reader: &QueueReader<T>, n: usize, max: Duration) -> bool {
@@ -254,12 +251,12 @@ fn dropping_audio_reader_never_stalls_video_and_stop_unblocks_stalled_read() {
             opened.control.stop();
             assert!(
                 // A stalled worker never exits, so stop() spends exactly its budget, then detaches.
-                (STOP_BUDGET..STOP_BUDGET * 2).contains(&stop_start.elapsed()),
+                (STOP_WAIT..STOP_WAIT * 2).contains(&stop_start.elapsed()),
                 "stop() must spend its budget on a blocked Read::read, then detach"
             );
             drop(_release_read);
 
-            // Also verify stop() returns within the 500 ms bound when caller's MediaSource::drop() blocks.
+            // Also verify stop() returns within `STOP_WAIT` when caller's MediaSource::drop() blocks.
             let drop_armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
             let drop_gate = std::sync::Arc::new((std::sync::Mutex::new((false, false)), std::sync::Condvar::new()));
             let _release_drop = ReleaseGate(std::sync::Arc::clone(&drop_gate));
@@ -277,7 +274,7 @@ fn dropping_audio_reader_never_stalls_video_and_stop_unblocks_stalled_read() {
             opened_drop.control.stop();
             assert!(
                 // A stalled worker never exits, so stop() spends exactly its budget, then detaches.
-                (STOP_BUDGET..STOP_BUDGET * 2).contains(&stop_drop_start.elapsed()),
+                (STOP_WAIT..STOP_WAIT * 2).contains(&stop_drop_start.elapsed()),
                 "stop() must spend its budget on a blocked MediaSource::drop(), then detach"
             );
             let entered_drop = {
@@ -288,6 +285,82 @@ fn dropping_audio_reader_never_stalls_video_and_stop_unblocks_stalled_read() {
             };
             assert!(entered_drop, "worker did not reach MediaSource::drop()");
             drop(_release_drop);
+        },
+    );
+}
+
+/// Panics on every read or seek once `armed`, violating the `MediaSource` contract.
+struct PanickingSource(Cursor<Vec<u8>>, Arc<AtomicBool>);
+impl std::io::Read for PanickingSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        assert!(!self.1.load(Ordering::Acquire), "injected source read panic");
+        self.0.read(buf)
+    }
+}
+impl std::io::Seek for PanickingSource {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        assert!(!self.1.load(Ordering::Acquire), "injected source seek panic");
+        self.0.seek(pos)
+    }
+}
+
+/// Without the guard in `NonEofSource`, the panic unwinds out of FFmpeg's AVIO callback and aborts
+/// the whole test process.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_panicking_source_fails_the_session_instead_of_aborting() {
+    run_with_timeout(
+        "a_panicking_source_fails_the_session_instead_of_aborting",
+        TEST_LIMIT,
+        || {
+            let armed = Arc::new(AtomicBool::new(true));
+            let err = VideoEngine::open(Box::new(PanickingSource(
+                Cursor::new(vec![0; 4096]),
+                Arc::clone(&armed),
+            )));
+            assert!(
+                matches!(err, Err(VideoError::Io { .. })),
+                "probe panic must fail open, got {err:?}"
+            );
+
+            if !has_ffmpeg_cli() {
+                eprintln!("skipping the decode-phase source panic check: ffmpeg absent");
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            // Larger than FFmpeg's AVIO buffer, with `moov` first, so decoding keeps reading the source.
+            let bytes = run_ffmpeg(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=duration=2.0:size=320x240:rate=25",
+                    "-c:v",
+                    "mjpeg",
+                    "-q:v",
+                    "2",
+                    "-movflags",
+                    "+faststart",
+                ],
+                &dir.path().join("panic.mp4"),
+            );
+            armed.store(false, Ordering::Release);
+            let opened = VideoEngine::open(Box::new(PanickingSource(Cursor::new(bytes), Arc::clone(&armed)))).unwrap();
+            armed.store(true, Ordering::Release);
+            opened.control.play();
+            let frames = run_with_timeout("panic-drain", Duration::from_secs(20), move || {
+                let mut n = 0usize;
+                while opened.video.pop().is_some() {
+                    n += 1;
+                }
+                (n, opened.control)
+            });
+            assert!(
+                matches!(frames.1.state(), DecoderState::Failed(VideoError::Io { .. })),
+                "a decode-phase source panic must settle in Failed(Io), got {:?} after {} frames",
+                frames.1.state(),
+                frames.0
+            );
         },
     );
 }

@@ -1,6 +1,7 @@
 //! Public metadata, decoded NV12 frame, s16 PCM chunk and error types.
 
 use std::io::{Read, Seek};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -10,7 +11,13 @@ pub const MAX_AUDIO_CHUNKS: usize = 128;
 pub const MAX_AUDIO_BYTES: usize = 2 * 1024 * 1024;
 pub const AUDIO_OUTPUT_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_OUTPUT_CHANNELS: u16 = 2;
+/// Live decode threads admitted at once; past it `open` returns [`VideoError::Busy`].
+pub const MAX_LIVE_WORKERS: usize = 16;
+/// How long `stop()` waits for the worker to exit before detaching it.
+pub const STOP_WAIT: Duration = Duration::from_millis(500);
 
+/// Contract: `read`, `seek` and `drop` must not panic (a panic becomes [`VideoError::Io`]) and must return promptly:
+/// FFmpeg cannot interrupt a call in progress, so a stalled call holds a decode slot until it returns (design doc).
 pub trait MediaSource: Read + Seek + Send + 'static {}
 impl<T: Read + Seek + Send + 'static> MediaSource for T {}
 
@@ -75,6 +82,10 @@ impl VideoError {
     pub(crate) fn corrupt(reason: impl Into<String>) -> Self {
         Self::Corrupt { reason: reason.into() }
     }
+}
+/// Runs `f`, turning a panic into `on_panic()` so the worker's state machine still settles in `Failed`.
+pub(crate) fn no_panic<T, E>(f: impl FnOnce() -> Result<T, E>, on_panic: impl FnOnce() -> E) -> Result<T, E> {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err(on_panic()))
 }
 pub(crate) fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)

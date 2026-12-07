@@ -1,4 +1,6 @@
 //! Shared fixture helpers for the `ente-video` integration tests: watchdogs and the `ffmpeg` CLI.
+// reason: each integration-test binary compiles this module but uses only some of its helpers.
+#![allow(dead_code)]
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -12,6 +14,9 @@ pub const TEST_LIMIT: Duration = Duration::from_secs(120);
 /// Budget for one `ffmpeg` CLI run; on expiry the test fails and the child is killed and reaped.
 const FFMPEG_LIMIT: Duration = Duration::from_secs(60);
 
+/// Runs `f` on its own thread and fails the test if it outlives `timeout`. On a timeout the body
+/// thread is abandoned, not killed: any decode session it holds keeps its admission slot, so a later
+/// `open` in the same test binary may see `Busy`. The first failure is the one to read.
 pub fn run_with_timeout<T: Send + 'static>(
     label: &'static str,
     timeout: Duration,
@@ -49,14 +54,14 @@ impl Drop for Reaped {
     }
 }
 
-/// Runs `cmd` to completion under [`FFMPEG_LIMIT`]. Stderr goes to an unnamed temp file, so no
-/// pipe can block the child and no reader outlives the deadline.
+/// Runs `cmd` to completion under [`FFMPEG_LIMIT`]. Stdout and stderr go to one unnamed temp file
+/// (returned as `stderr`), so no pipe can block the child and no reader outlives the deadline.
 fn output_with_deadline(cmd: &mut Command) -> std::io::Result<Output> {
     let mut log = tempfile::tempfile()?;
-    let stderr_sink = log.try_clone()?;
+    let (stdout_sink, stderr_sink) = (log.try_clone()?, log.try_clone()?);
     let mut child = Reaped(
         cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(stdout_sink)
             .stderr(stderr_sink)
             .spawn()?,
     );
@@ -79,19 +84,44 @@ fn output_with_deadline(cmd: &mut Command) -> std::io::Result<Output> {
 }
 
 pub fn has_ffmpeg_cli() -> bool {
+    ffmpeg_version().is_some()
+}
+
+/// `Some(major)` when the `ffmpeg` CLI is on `PATH`; the major is `u32::MAX` for builds that report
+/// no release number (git snapshots such as `N-113000-g...`), which are newer than any release.
+pub fn ffmpeg_version() -> Option<u32> {
     match output_with_deadline(Command::new("ffmpeg").arg("-version")) {
         Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stderr);
             assert!(
                 out.status.success(),
-                "ffmpeg -version exited with {}: {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
+                "ffmpeg -version exited with {}: {text}",
+                out.status
             );
-            true
+            Some(parse_major(&text))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => panic!("ffmpeg -version failed to launch: {e}"),
     }
+}
+
+/// Major release from `ffmpeg version 7.1.1 ...` or `ffmpeg version n6.1 ...`.
+fn parse_major(version_output: &str) -> u32 {
+    let word = version_output.split_whitespace().nth(2).unwrap_or("");
+    let digits: String = word
+        .trim_start_matches('n')
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().unwrap_or(u32::MAX)
+}
+
+#[test]
+fn parse_major_reads_release_tags_and_treats_snapshots_as_newest() {
+    assert_eq!(parse_major("ffmpeg version 7.1.1 Copyright (c) 2000-2025"), 7);
+    assert_eq!(parse_major("ffmpeg version n6.1.2 Copyright"), 6);
+    assert_eq!(parse_major("ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright"), 4);
+    assert_eq!(parse_major("ffmpeg version N-113000-gabcdef Copyright"), u32::MAX);
 }
 
 pub fn run_ffmpeg(args: &[&str], out_path: &Path) -> Vec<u8> {

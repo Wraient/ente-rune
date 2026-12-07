@@ -66,6 +66,7 @@ impl Shared {
             return;
         }
         self.pause.store(paused, Ordering::Release);
+        // Drop-oldest keeps the newest command, which matches `pause` (stored above, under the lock).
         if g.0.len() >= 64 {
             g.0.pop_front();
         }
@@ -100,6 +101,7 @@ impl VideoControl {
         self.shared.vq.wake_producers();
         self.shared.aq.wake_producers();
     }
+    /// Blocks up to [`STOP_WAIT`] for the worker to exit; never call it on the UI thread.
     pub fn stop(&self) {
         let s = &self.shared;
         let first = !s.stop.swap(true, Ordering::AcqRel);
@@ -110,17 +112,16 @@ impl VideoControl {
         }
         s.cv.notify_all();
         // Never join: a caller's thread-local destructors may still block after the exit flag.
-        let _ = s.wait_obs(g, Duration::from_millis(500), |g| !g.3);
+        let _ = s.wait_obs(g, STOP_WAIT, |g| !g.3);
     }
     pub fn state(&self) -> DecoderState {
         lock_unpoison(&self.shared.mb).1.clone()
     }
+    #[doc(hidden)] // Test hook: blocks up to `max` until the worker parks again after `after`.
     pub fn wait_parked(&self, after: u64, max: Duration) -> u64 {
         let s = &self.shared;
-        s.wait_obs(lock_unpoison(&s.mb), max, |g| {
-            g.2 <= after && g.1 != DecoderState::Stopped
-        })
-        .1
+        let parked_since = |g: &mut Mailbox| g.2 <= after && g.1 != DecoderState::Stopped;
+        s.wait_obs(lock_unpoison(&s.mb), max, parked_since).1
     }
 }
 
@@ -143,6 +144,7 @@ pub struct Opened {
 pub struct VideoEngine;
 
 impl VideoEngine {
+    /// Blocks while the worker probes `source`; never call it on the UI thread.
     pub fn open(source: Box<dyn MediaSource>) -> Result<Opened, VideoError> {
         let shared = Arc::new(Shared {
             mb: Mutex::new((VecDeque::with_capacity(8), DecoderState::Opening, 0, false)),
@@ -153,18 +155,17 @@ impl VideoEngine {
             vq: BoundedQueue::new(MAX_VIDEO_FRAMES, MAX_VIDEO_BYTES),
             aq: BoundedQueue::new(MAX_AUDIO_CHUNKS, MAX_AUDIO_BYTES),
         });
-        let slot = acquire_slot(&LIVE_WORKERS, 16, Some(Arc::clone(&shared)))?;
+        let slot = acquire_slot(&LIVE_WORKERS, MAX_LIVE_WORKERS, Some(Arc::clone(&shared)))?;
         let (ws, (tx, rx)) = (Arc::clone(&shared), mpsc::sync_channel(1));
-        // Detached: the admission slot, not a join, bounds live workers (see `WorkerSlot`).
         std::thread::Builder::new()
             .name("ente-video-decode".into())
             .spawn(move || {
                 let _s = slot;
                 run_worker(source, &ws, &tx);
             })
-            .map_err(|e| VideoError::corrupt(format!("failed to spawn decode thread: {e}")))?;
-        let gone = || Err(VideoError::corrupt("worker exited during open"));
-        let info = rx.recv().unwrap_or_else(|_| gone())?;
+            .map_err(|_| VideoError::Busy)?; // The OS is out of threads: retryable, like saturation.
+        let gone = |_: mpsc::RecvError| VideoError::corrupt("worker exited during open");
+        let info = rx.recv().map_err(gone)??;
         Ok(Opened {
             info,
             video: QueueReader(Arc::clone(&shared.vq)),
@@ -207,7 +208,8 @@ fn apply_ev(s: &Shared, st: &mut DecoderState, ev: DecoderEvent) -> bool {
 
 fn run_worker(source: Box<dyn MediaSource>, s: &Arc<Shared>, tx: &mpsc::SyncSender<Result<MediaInfo, VideoError>>) {
     let (mut st, mut sv, mut sa) = (DecoderState::Opening, None, None);
-    let mut backend = match Backend::open(source, Arc::clone(&s.stop)) {
+    let panicked = || VideoError::corrupt("decode worker panicked");
+    let mut backend = match no_panic(|| Backend::open(source, Arc::clone(&s.stop)), panicked) {
         Ok((b, info)) => {
             let _ = (apply_ev(s, &mut st, DecoderEvent::OpenSucceeded), tx.send(Ok(info)));
             b
@@ -250,17 +252,17 @@ fn run_worker(source: Box<dyn MediaSource>, s: &Arc<Shared>, tx: &mpsc::SyncSend
             Ok(push_slot(&s.vq, &mut sv, s)? && push_slot(&s.aq, &mut sa, s)?)
         };
         let abort = || s.stop.load(Ordering::Acquire) || s.pause.load(Ordering::Acquire);
-        let res = flush(None, None).and_then(|ok| {
-            if ok {
-                match backend.step_decode(draining, &abort)? {
-                    StepData::More(v, a) => flush(v, a).map(Some),
-                    StepData::Interrupted => Ok(Some(false)),
-                    StepData::Eof => Ok(None),
-                }
-            } else {
-                Ok(Some(false))
+        let step = || -> Result<Option<bool>, VideoError> {
+            if !flush(None, None)? {
+                return Ok(Some(false));
             }
-        });
+            match backend.step_decode(draining, &abort)? {
+                StepData::More(v, a) => flush(v, a).map(Some),
+                StepData::Interrupted => Ok(Some(false)),
+                StepData::Eof => Ok(None),
+            }
+        };
+        let res = no_panic(step, panicked);
         let ev = match (draining, res) {
             (true, Ok(Some(_))) => DecoderEvent::DrainFinished(DrainOutcome::Interrupted),
             (true, Ok(None)) => DecoderEvent::DrainFinished(DrainOutcome::Done),
