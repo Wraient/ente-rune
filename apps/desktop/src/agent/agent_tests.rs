@@ -4,6 +4,7 @@
 //! then drives it through the JSON protocol exactly as `scripts/agent-drive` would.
 
 use super::driver::Driver;
+use ente_feature_auth::Secret;
 use std::collections::HashMap;
 
 const EMAIL: &str = "fixture@example.com";
@@ -22,11 +23,11 @@ fn session(items: Option<usize>) -> (Driver, tempfile::TempDir) {
         crate::mock_accounts_tests::MockAccounts::start(PASSWORD).unwrap()
     };
     let endpoint = mock.endpoint();
-    let mut secrets = HashMap::new();
-    secrets.insert("ENTE_TEST_EMAIL".into(), EMAIL.into());
-    secrets.insert("ENTE_TEST_CODE".into(), CODE.into());
-    secrets.insert("ENTE_TEST_PASSWORD".into(), PASSWORD.into());
-    secrets.insert("ENTE_TEST_PROBE".into(), SECRET_SENTINEL.into());
+    let mut secrets: HashMap<String, Secret> = HashMap::new();
+    secrets.insert("ENTE_TEST_EMAIL".into(), Secret::new(EMAIL.into()));
+    secrets.insert("ENTE_TEST_CODE".into(), Secret::new(CODE.into()));
+    secrets.insert("ENTE_TEST_PASSWORD".into(), Secret::new(PASSWORD.into()));
+    secrets.insert("ENTE_TEST_PROBE".into(), Secret::new(SECRET_SENTINEL.into()));
     let config = ente_sync::Config {
         endpoint,
         data_dir: dir.path().join("data"),
@@ -442,4 +443,91 @@ fn agent_flags_are_taken_in_agent_mode_only() {
     let o = crate::options::parse(args("--snap a.png --scene gallery --size 800x600")).unwrap();
     assert!(!o.agent);
     assert_eq!(o.rune, args("--snap a.png --scene gallery --size 800x600"));
+}
+
+/// Every seed state × event pair: `NoSeed` never reseeds, `AwaitingSignIn` reseeds
+/// once on sign-in, `Seeded` stays quiet until sign-out re-arms.
+#[test]
+fn seed_step_covers_every_state_and_event() {
+    use super::driver::{SeedEffect, SeedEvent, SeedState, seed_step};
+    let signed_out = SeedEvent::AuthChanged { signed_in: false };
+    let signed_in = SeedEvent::AuthChanged { signed_in: true };
+    // No seed never reseeds, in or out.
+    assert_eq!(seed_step(&SeedState::NoSeed, signed_out), (SeedState::NoSeed, vec![]));
+    assert_eq!(seed_step(&SeedState::NoSeed, signed_in), (SeedState::NoSeed, vec![]));
+    // Waiting arms through sign-out and fires once on sign-in.
+    assert_eq!(
+        seed_step(&SeedState::AwaitingSignIn { items: 600 }, signed_out),
+        (SeedState::AwaitingSignIn { items: 600 }, vec![])
+    );
+    assert_eq!(
+        seed_step(&SeedState::AwaitingSignIn { items: 600 }, signed_in),
+        (
+            SeedState::Seeded { items: 600 },
+            vec![SeedEffect::Reseed { items: 600 }]
+        )
+    );
+    // Seeded stays quiet while signed in and re-arms on sign-out.
+    assert_eq!(
+        seed_step(&SeedState::Seeded { items: 600 }, signed_in),
+        (SeedState::Seeded { items: 600 }, vec![])
+    );
+    assert_eq!(
+        seed_step(&SeedState::Seeded { items: 600 }, signed_out),
+        (SeedState::AwaitingSignIn { items: 600 }, vec![])
+    );
+}
+
+/// Every run-loop state × event pair: only EOF, a successful `quit` or a closed
+/// stdout reaches `Done`; empty lines and ordinary commands keep reading, and
+/// `Done` stays done.
+#[test]
+fn run_loop_step_covers_every_state_and_event() {
+    use super::{RunLoopEvent, RunLoopState, run_loop_step};
+    use RunLoopEvent::{EmptyLine, Eof, Executed};
+    use RunLoopState::{Done, Reading};
+    let reading = |event| run_loop_step(&Reading, event);
+    let done = |event| run_loop_step(&Done, event);
+    assert_eq!(reading(Eof), Done);
+    assert_eq!(reading(EmptyLine), Reading);
+    for quit_and_ok in [false, true] {
+        for write_failed in [false, true] {
+            let event = Executed {
+                quit_and_ok,
+                write_failed,
+            };
+            let expected = if !quit_and_ok && !write_failed { Reading } else { Done };
+            assert_eq!(reading(event), expected, "Reading + {event:?}");
+            assert_eq!(done(event), Done, "Done + {event:?}");
+        }
+    }
+    assert_eq!(done(Eof), Done);
+    assert_eq!(done(EmptyLine), Done);
+}
+
+/// Idle is zero frames: read-only commands pump nothing, so two back-to-back
+/// `state` replies carry the same frame.
+#[test]
+fn read_only_commands_pump_no_frames() {
+    let (mut driver, _dir) = session(None);
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 60_000}),
+    );
+    let first = run(&mut driver, &serde_json::json!({"cmd": "state"}));
+    let second = run(&mut driver, &serde_json::json!({"cmd": "tree"}));
+    let third = run(&mut driver, &serde_json::json!({"cmd": "state"}));
+    assert_eq!(first["frame"], second["frame"]);
+    assert_eq!(second["frame"], third["frame"]);
+}
+
+/// Secrets live in redacting, zeroizing buffers: `Debug` never prints them and
+/// `expose` is the only read path.
+#[test]
+fn secrets_are_redacting_and_zeroizing() {
+    use ente_feature_auth::Secret;
+    let secret = Secret::new("s3ntinel-driver-redaction-probe".into());
+    assert_eq!(format!("{secret:?}"), "[REDACTED]");
+    assert!(!format!("{secret:?}").contains("s3ntinel"));
+    assert_eq!(secret.expose(), "s3ntinel-driver-redaction-probe");
 }

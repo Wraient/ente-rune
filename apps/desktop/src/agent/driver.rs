@@ -5,10 +5,12 @@
 //! Secrets enter only through `type_env`, from variables snapshotted once at startup.
 
 use std::collections::HashMap;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ente_feature_auth::Secret;
 use ente_feature_gallery::calendar_clock::MidnightState;
 use ente_sync::{Config, Engine};
 use rune::{App, Env, KeyEvent, Runtime};
@@ -35,14 +37,61 @@ const MAX_DRAG_STEPS: u64 = 120;
 /// `wait_satisfied`, not from stretching this window.
 const IDLE_QUIET_FRAMES: u64 = 5;
 
+/// Whether the `--mock-items` fixture still needs (re)seeding. The startup resume
+/// clears the initial fixture, so the driver restores it on the first `SignedIn`
+/// frame; leaving `SignedIn` re-arms, so a second sign-in reseeds again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SeedState {
+    /// No `--mock-items`: never reseeds.
+    NoSeed,
+    /// Waiting for the first `SignedIn` frame to restore `items`.
+    AwaitingSignIn { items: usize },
+    /// Restored for the current `SignedIn` stretch; leaving it re-arms.
+    Seeded { items: usize },
+}
+
+/// What can move the seed machine: the presented auth state after a pumped frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SeedEvent {
+    /// The session is signed in (fixture restore due) or not (re-arm).
+    AuthChanged { signed_in: bool },
+}
+
+/// What `seed_step` asks its caller to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SeedEffect {
+    /// Replace the gallery with the deterministic `items` fixture.
+    Reseed { items: usize },
+}
+
+#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
+pub(crate) fn seed_step(state: &SeedState, event: SeedEvent) -> (SeedState, Vec<SeedEffect>) {
+    match (*state, event) {
+        (SeedState::NoSeed, SeedEvent::AuthChanged { signed_in: false }) => (SeedState::NoSeed, Vec::new()),
+        (SeedState::NoSeed, SeedEvent::AuthChanged { signed_in: true }) => (SeedState::NoSeed, Vec::new()),
+        (SeedState::AwaitingSignIn { items }, SeedEvent::AuthChanged { signed_in: false }) => {
+            (SeedState::AwaitingSignIn { items }, Vec::new())
+        }
+        (SeedState::AwaitingSignIn { items }, SeedEvent::AuthChanged { signed_in: true }) => {
+            (SeedState::Seeded { items }, vec![SeedEffect::Reseed { items }])
+        }
+        (SeedState::Seeded { items }, SeedEvent::AuthChanged { signed_in: true }) => {
+            (SeedState::Seeded { items }, Vec::new())
+        }
+        (SeedState::Seeded { items }, SeedEvent::AuthChanged { signed_in: false }) => {
+            (SeedState::AwaitingSignIn { items }, Vec::new())
+        }
+    }
+}
+
 /// A live agent session.
 pub struct Driver {
     rt: Runtime<State>,
     engine: Option<Engine>,
     /// Loopback server while `--mock` runs; its thread joins on drop.
     _mock: Option<crate::mock_accounts_tests::MockAccounts>,
-    /// `ENTE_TEST_*` snapshot; never logged, never echoed.
-    secrets: HashMap<String, String>,
+    /// `ENTE_TEST_*` snapshot in redacting, zeroizing buffers; never logged, never echoed.
+    secrets: HashMap<String, Secret>,
     size: (f32, f32),
     scale: f32,
     /// Driver frames pumped; every reply carries it.
@@ -53,11 +102,7 @@ pub struct Driver {
     /// layout-affecting arrival (late font, engine answer) resets the verdict instead
     /// of counting as settled.
     idle_tree: Option<u64>,
-    /// `--mock-items` to reseed on sign-in: the startup resume clears the fixture,
-    /// so the driver restores it on the first `SignedIn` frame (then the feed is
-    /// `Live`, on which sync events are no-ops and the grid stays put).
-    seed_items: Option<usize>,
-    seeded: bool,
+    seed: SeedState,
     run_dir: PathBuf,
     snap_count: u64,
     gpu: Option<GpuCache>,
@@ -67,7 +112,7 @@ pub struct Driver {
 /// and the headless viewport (bundled so `start_with` stays under the argument cap).
 struct SessionParams {
     gallery_items: Option<usize>,
-    secrets: HashMap<String, String>,
+    secrets: HashMap<String, Secret>,
     size: (f32, f32),
     scale: f32,
     dark: bool,
@@ -93,10 +138,12 @@ impl Driver {
                 .get("ENTE_TEST_PASSWORD")
                 .ok_or("--mock needs ENTE_TEST_PASSWORD in the environment")?;
             crate::mock_accounts_tests::once_mock_keyring();
+            // `expose` borrows the zeroizing buffer only for the mock start call;
+            // the stored `Secret` keeps owning (and zeroizing) the value.
             let server = if options.mock_items.is_some() {
-                crate::mock_accounts_tests::MockAccounts::start_with_empty_library(password)
+                crate::mock_accounts_tests::MockAccounts::start_with_empty_library(password.expose())
             } else {
-                crate::mock_accounts_tests::MockAccounts::start(password)
+                crate::mock_accounts_tests::MockAccounts::start(password.expose())
             };
             Some(server.map_err(|e| format!("mock accounts server: {e}"))?)
         } else {
@@ -129,7 +176,7 @@ impl Driver {
         config: Config,
         mock: Option<crate::mock_accounts_tests::MockAccounts>,
         gallery_items: Option<usize>,
-        secrets: HashMap<String, String>,
+        secrets: HashMap<String, Secret>,
         run_dir: &Path,
     ) -> Result<Self, String> {
         Self::start_with(
@@ -197,8 +244,10 @@ impl Driver {
             frame: 0,
             quiet_streak: 0,
             idle_tree: None,
-            seed_items: gallery_items,
-            seeded: false,
+            seed: match gallery_items {
+                Some(items) => SeedState::AwaitingSignIn { items },
+                None => SeedState::NoSeed,
+            },
             run_dir: run_dir.to_path_buf(),
             snap_count: 0,
             gpu: None,
@@ -320,27 +369,22 @@ impl Driver {
     /// is re-armed whenever the session leaves `SignedIn`, so a second sign-in in one
     /// session reseeds again instead of loading the engine library.
     fn reseed_after_sign_in(&mut self) {
-        let Some(n) = self.seed_items else {
-            return;
-        };
-        if !matches!(self.rt.state.auth.auth(), ente_feature_auth::AuthState::SignedIn(_)) {
-            self.seeded = false;
-            return;
+        let signed_in = matches!(self.rt.state.auth.auth(), ente_feature_auth::AuthState::SignedIn(_));
+        let (next, effects) = seed_step(&self.seed, SeedEvent::AuthChanged { signed_in });
+        self.seed = next;
+        for effect in effects {
+            let SeedEffect::Reseed { items } = effect;
+            self.rt.update(|s, _| {
+                let mut gallery = ente_feature_gallery::Gallery::fixture(items);
+                if let Some(waker) = s.waker.clone() {
+                    gallery.start(&waker);
+                }
+                if let Some(handle) = s.gallery.engine().cloned() {
+                    gallery.link_engine(handle);
+                }
+                s.gallery = gallery;
+            });
         }
-        if self.seeded {
-            return;
-        }
-        self.seeded = true;
-        self.rt.update(|s, _| {
-            let mut gallery = ente_feature_gallery::Gallery::fixture(n);
-            if let Some(waker) = s.waker.clone() {
-                gallery.start(&waker);
-            }
-            if let Some(handle) = s.gallery.engine().cloned() {
-                gallery.link_engine(handle);
-            }
-            s.gallery = gallery;
-        });
     }
 
     /// Resolve a target: coordinates, an exact key, or a text/label substring.
@@ -459,7 +503,10 @@ impl Driver {
             ));
         }
         let value = self.secrets.get(var).ok_or(format!("type_env: \"{var}\" is not set"))?;
-        self.rt.paste(value.clone());
+        // `expose` borrows the zeroizing buffer only for this paste; the stored
+        // `Secret` keeps owning the value and zeroizes it on drop. The paste itself
+        // moves an owned copy into Rune, never into a `Debug` or `Clone` event.
+        self.rt.paste(value.expose().to_owned());
         self.pump();
         self.pump();
         Ok(serde_json::Value::Object(Default::default()))
@@ -566,7 +613,7 @@ impl Driver {
             let now = wire::tree_hash(&self.rt);
             match self.idle_tree {
                 Some(h) if h == now => true,
-                _ => {
+                Some(_) | None => {
                     self.idle_tree = Some(now);
                     false
                 }

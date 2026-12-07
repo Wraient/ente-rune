@@ -82,6 +82,8 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// Fixture second-factor mode for the loopback accounts mock. `Totp` answers a fixed
 /// code, `Expired` ends the 2FA session, and `PasskeyOnly` advertises a passkey
 /// challenge with no TOTP factor.
+// reason: 2FA helpers are test-only; the `--agent` mock uses only the email-OTT path.
+#[cfg_attr(not(test), allow(dead_code))]
 pub enum SecondFactorMode {
     Totp {
         code: &'static str,
@@ -105,6 +107,8 @@ pub struct TotpGate {
 }
 
 impl TotpGate {
+    // reason: 2FA gate opening is test-only; the `--agent` mock never blocks on it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open(&self) {
         *self.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         self.ready.notify_all();
@@ -152,6 +156,8 @@ impl MockAccounts {
         Self::start_with(password, MockSync::EmptyLibrary, None)
     }
 
+    // reason: 2FA entry is test-only; the `--agent` mock uses only the email-OTT path.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn start_second_factor(password: &str, mode: SecondFactorMode) -> std::io::Result<Self> {
         Self::start_with(password, MockSync::Fail, Some(mode))
     }

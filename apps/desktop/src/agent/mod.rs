@@ -18,6 +18,90 @@ use crate::options::Options;
 
 pub use driver::Driver;
 
+/// Whether the stdin/stdout command loop keeps reading. `Done` is terminal: EOF,
+/// a successful `quit`, or a closed stdout all end the run quietly with code 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunLoopState {
+    Reading,
+    Done,
+}
+
+/// What can move the run loop. I/O and parse failures return `Err` directly
+/// (fail-closed), never through this machine: only the success-path continuation
+/// decision has modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunLoopEvent {
+    Eof,
+    EmptyLine,
+    Executed { quit_and_ok: bool, write_failed: bool },
+}
+
+#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
+pub(crate) fn run_loop_step(state: &RunLoopState, event: RunLoopEvent) -> RunLoopState {
+    match (*state, event) {
+        (RunLoopState::Reading, RunLoopEvent::Eof) => RunLoopState::Done,
+        (RunLoopState::Reading, RunLoopEvent::EmptyLine) => RunLoopState::Reading,
+        (
+            RunLoopState::Reading,
+            RunLoopEvent::Executed {
+                quit_and_ok: false,
+                write_failed: false,
+            },
+        ) => RunLoopState::Reading,
+        (
+            RunLoopState::Reading,
+            RunLoopEvent::Executed {
+                quit_and_ok: true,
+                write_failed: false,
+            },
+        ) => RunLoopState::Done,
+        (
+            RunLoopState::Reading,
+            RunLoopEvent::Executed {
+                quit_and_ok: false,
+                write_failed: true,
+            },
+        ) => RunLoopState::Done,
+        (
+            RunLoopState::Reading,
+            RunLoopEvent::Executed {
+                quit_and_ok: true,
+                write_failed: true,
+            },
+        ) => RunLoopState::Done,
+        (RunLoopState::Done, RunLoopEvent::Eof) => RunLoopState::Done,
+        (RunLoopState::Done, RunLoopEvent::EmptyLine) => RunLoopState::Done,
+        (
+            RunLoopState::Done,
+            RunLoopEvent::Executed {
+                quit_and_ok: false,
+                write_failed: false,
+            },
+        ) => RunLoopState::Done,
+        (
+            RunLoopState::Done,
+            RunLoopEvent::Executed {
+                quit_and_ok: true,
+                write_failed: false,
+            },
+        ) => RunLoopState::Done,
+        (
+            RunLoopState::Done,
+            RunLoopEvent::Executed {
+                quit_and_ok: false,
+                write_failed: true,
+            },
+        ) => RunLoopState::Done,
+        (
+            RunLoopState::Done,
+            RunLoopEvent::Executed {
+                quit_and_ok: true,
+                write_failed: true,
+            },
+        ) => RunLoopState::Done,
+    }
+}
+
 /// Run the agent session described by `options`; returns the process exit code.
 pub fn run(options: &Options) -> i32 {
     match run_inner(options) {
@@ -49,28 +133,36 @@ fn run_inner(options: &Options) -> Result<i32, String> {
 }
 
 /// Run commands until EOF, `quit`, or the first failure; returns the process exit code.
+/// The continuation decision runs through `run_loop_step`: EOF, a successful `quit`
+/// and a closed stdout all reach `Done` (exit 0). I/O and parse failures return
+/// `Err` directly (fail-closed), never through the machine. Between commands the
+/// loop pumps no frames: idle is zero work.
 fn run_loop(session: &mut Driver, transcript: &std::sync::Mutex<std::fs::File>) -> Result<i32, String> {
     let stdin = std::io::stdin();
+    let mut state = RunLoopState::Reading;
     loop {
         let line = read_bounded_line(&stdin).map_err(|e| format!("read stdin: {e}"))?;
-        let Some(line) = line else {
-            return Ok(0);
+        let event = match line {
+            None => RunLoopEvent::Eof,
+            Some(line) if line.trim().is_empty() => RunLoopEvent::EmptyLine,
+            Some(line) => {
+                let command: serde_json::Value =
+                    serde_json::from_str(&line).map_err(|e| format!("bad command (one JSON object per line): {e}"))?;
+                protocol::record_line(transcript, "in", &command).map_err(|e| format!("transcript: {e}"))?;
+                let reply = session.execute(&command);
+                let quit_and_ok = command.get("cmd").and_then(|c| c.as_str()) == Some("quit") && reply_ok(&reply);
+                protocol::record_line(transcript, "out", &reply).map_err(|e| format!("transcript: {e}"))?;
+                // A closed stdout (the client went away) ends the run quietly, never with a
+                // broken-pipe panic; the evidence stays in the run dir.
+                let write_failed = write_reply(&reply).is_err();
+                RunLoopEvent::Executed {
+                    quit_and_ok,
+                    write_failed,
+                }
+            }
         };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let command: serde_json::Value =
-            serde_json::from_str(&line).map_err(|e| format!("bad command (one JSON object per line): {e}"))?;
-        protocol::record_line(transcript, "in", &command).map_err(|e| format!("transcript: {e}"))?;
-        let reply = session.execute(&command);
-        let quit = command.get("cmd").and_then(|c| c.as_str()) == Some("quit") && reply_ok(&reply);
-        protocol::record_line(transcript, "out", &reply).map_err(|e| format!("transcript: {e}"))?;
-        // A closed stdout (the client went away) ends the run quietly, never with a
-        // broken-pipe panic; the evidence stays in the run dir.
-        if write_reply(&reply).is_err() {
-            return Ok(0);
-        }
-        if quit {
+        state = run_loop_step(&state, event);
+        if state == RunLoopState::Done {
             return Ok(0);
         }
     }

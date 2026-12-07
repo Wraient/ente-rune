@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use ente_feature_auth::Secret;
 use ente_sync::Config;
 use rune::{Key, Mods};
 
@@ -68,7 +69,8 @@ pub fn record_line(transcript: &Mutex<std::fs::File>, dir: &str, value: &serde_j
 /// Snapshot every `ENTE_TEST_*` variable once at startup; later exports never apply,
 /// so a recorded script replays against the same secrets. Reads through `vars_os` so
 /// an unrelated non-Unicode entry cannot abort startup; undecodable values are skipped.
-pub(crate) fn snapshot_secrets() -> HashMap<String, String> {
+/// Values live in redacting, zeroizing [`Secret`] buffers, never plain `String`s.
+pub(crate) fn snapshot_secrets() -> HashMap<String, Secret> {
     std::env::vars_os()
         .filter_map(|(name, value)| {
             let name = name.into_string().ok()?;
@@ -76,7 +78,7 @@ pub(crate) fn snapshot_secrets() -> HashMap<String, String> {
                 return None;
             }
             match value.into_string() {
-                Ok(secret) => Some((name, secret)),
+                Ok(secret) => Some((name, Secret::new(secret))),
                 Err(_) => {
                     eprintln!("ente-desktop --agent: ignoring undecodable ${name}");
                     None
