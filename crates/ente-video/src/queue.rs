@@ -23,7 +23,6 @@ impl QueuedItem for AudioChunk {
 pub enum PushInterrupted<T> {
     Stopped,
     Paused(T),
-    Oversized,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,13 +75,10 @@ impl<T: QueuedItem> BoundedQueue<T> {
             if g.life == Lifecycle::Closed {
                 return Ok(());
             }
-            if len > g.max_bytes {
-                return Err(PushInterrupted::Oversized);
-            }
             if pause.load(Ordering::Acquire) {
                 return Err(PushInterrupted::Paused(item));
             }
-            if g.items.len() < g.max_items && g.bytes.saturating_add(len) <= g.max_bytes {
+            if g.items.is_empty() || (g.items.len() < g.max_items && g.bytes.saturating_add(len) <= g.max_bytes) {
                 g.bytes = g.bytes.saturating_add(len);
                 g.items.push_back(item);
                 self.not_empty.notify_all();

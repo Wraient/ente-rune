@@ -131,6 +131,17 @@ fn h264_aac_mp4_moov_at_end_opens_and_drains_every_frame() {
                 assert_eq!(chunk.channels, AUDIO_OUTPUT_CHANNELS);
                 assert_eq!(chunk.samples.len() % 2, 0);
             }
+            // The 44.1 kHz tone is continuous, so each chunk starts exactly where the previous one's PCM ends,
+            // even though swresample holds samples back across AAC frames.
+            assert!(
+                audio.sample_rate != AUDIO_OUTPUT_SAMPLE_RATE,
+                "the fixture must exercise resampling"
+            );
+            for pair in audio_chunks.windows(2) {
+                let frames = (pair[0].samples.len() / 2) as u64;
+                let end = pair[0].pts + Duration::from_nanos(frames * 1_000_000_000 / 48_000);
+                assert_eq!(pair[1].pts, end, "a timestamp gap or overlap in continuous PCM");
+            }
             assert_eq!(opened.control.state(), DecoderState::Ended);
             opened.control.stop();
             assert_eq!(opened.control.state(), DecoderState::Stopped);
@@ -426,14 +437,14 @@ fn corrupt_truncated_garbage_and_missing_codec_return_typed_errors() {
                 "expected UnsupportedCodec on unknown FourCC, got {err:?}"
             );
 
-            // Dimensions exceeding MAX_VIDEO_BYTES (6400x3600 NV12 > 32 MiB) fail at open before allocation.
+            // Dimensions exceeding MAX_FRAME_BYTES (9600x4800 NV12 = 69.1 MB > 64 MiB) fail at open before allocation.
             let huge_path = dir.path().join("huge.mp4");
             let huge = run_ffmpeg(
                 &[
                     "-f",
                     "lavfi",
                     "-i",
-                    "color=black:size=6400x3600:rate=1",
+                    "color=black:size=9600x4800:rate=1",
                     "-frames:v",
                     "1",
                     "-c:v",
@@ -457,10 +468,12 @@ fn corrupt_truncated_garbage_and_missing_codec_return_typed_errors() {
                 pos: usize,
                 fail_after: usize,
                 reads_after_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+                injected: std::sync::Arc<std::sync::atomic::AtomicBool>,
             }
             impl std::io::Read for FailAfterBytes {
                 fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
                     if self.reads_after_open.load(std::sync::atomic::Ordering::Acquire) && self.pos >= self.fail_after {
+                        self.injected.store(true, std::sync::atomic::Ordering::Release);
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::UnexpectedEof,
                             "truncated encrypted stream",
@@ -497,12 +510,14 @@ fn corrupt_truncated_garbage_and_missing_codec_return_typed_errors() {
                 &eof_path,
             );
             let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let injected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let fail_after = eof_mp4.len() / 2;
             let src = FailAfterBytes {
                 data: eof_mp4,
                 pos: 0,
                 fail_after,
                 reads_after_open: std::sync::Arc::clone(&armed),
+                injected: std::sync::Arc::clone(&injected),
             };
             let opened = VideoEngine::open(Box::new(src)).unwrap();
             armed.store(true, std::sync::atomic::Ordering::Release);
@@ -516,8 +531,12 @@ fn corrupt_truncated_garbage_and_missing_codec_return_typed_errors() {
                 n
             });
             assert!(
-                decoded < 75,
-                "expected stream to fail before decoding all 75 frames, got {decoded}"
+                0 < decoded && decoded < 75,
+                "expected frames before the injected failure and fewer than all 75, got {decoded}"
+            );
+            assert!(
+                injected.load(std::sync::atomic::Ordering::Acquire),
+                "the source never returned its injected error"
             );
             assert!(
                 matches!(opened.control.state(), DecoderState::Failed(VideoError::Io { .. })),
@@ -577,5 +596,41 @@ fn raw_h264_with_b_frames_gets_advancing_timestamps() {
             "presentation times must advance frame by frame: {pts:?}"
         );
         opened.control.stop();
+    });
+}
+
+/// An 8K UHD frame (7680x4320 NV12, 49.8 MB) exceeds the 32 MiB queue budget but is admitted alone,
+/// so 8K video plays (Electron's `<video>` plays it where Chromium can decode it).
+#[cfg(target_os = "linux")]
+#[test]
+fn an_8k_frame_opens_and_decodes() {
+    run_with_timeout("an_8k_frame_opens_and_decodes", TEST_LIMIT, || {
+        if !has_ffmpeg_cli() {
+            eprintln!("skipping an_8k_frame_opens_and_decodes: ffmpeg absent");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let args = [
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:size=7680x4320:rate=1",
+            "-frames:v",
+            "2",
+        ];
+        let enc = ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"];
+        let bytes = run_ffmpeg(&[&args[..], &enc[..]].concat(), &dir.path().join("8k.mp4"));
+        let opened = VideoEngine::open(Box::new(Cursor::new(bytes))).expect("8K must open");
+        opened.control.play();
+        let video = opened.video;
+        let frames = run_with_timeout("8k-drain", Duration::from_secs(30), move || {
+            let mut sizes = Vec::new();
+            while let Some(f) = video.pop() {
+                sizes.push((f.width, f.height, f.planes[0].len() + f.planes[1].len()));
+            }
+            sizes
+        });
+        assert_eq!(frames, vec![(7680, 4320, 7680 * 4320 * 3 / 2); 2]);
+        assert_eq!(opened.control.state(), DecoderState::Ended);
     });
 }

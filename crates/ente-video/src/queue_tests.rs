@@ -36,7 +36,7 @@ impl QueuedItem for SizedItem {
 }
 
 #[test]
-fn entry_and_byte_caps_apply_backpressure_and_reject_oversized() {
+fn entry_and_byte_caps_apply_backpressure_and_admit_an_oversized_item_alone() {
     let q = BoundedQueue::new(2, 100);
     let reader = QueueReader(Arc::clone(&q));
     let stop = AtomicBool::new(false);
@@ -68,11 +68,32 @@ fn entry_and_byte_caps_apply_backpressure_and_reject_oversized() {
     t.join().unwrap();
 
     assert_eq!(reader.try_pop(), Some(SizedItem { id: 2, bytes: 60 }));
-    assert_eq!(
-        q.push(SizedItem { id: 3, bytes: 150 }, &stop, &pause),
-        Err(PushInterrupted::Oversized)
-    );
-    assert!(reader.is_empty());
+    // An item above the byte budget (an 8K frame) is admitted into an empty queue...
+    let q_big = Arc::clone(&q);
+    let big = std::thread::spawn(move || {
+        let flags = (AtomicBool::new(false), AtomicBool::new(false));
+        q_big.push(SizedItem { id: 3, bytes: 150 }, &flags.0, &flags.1)
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !big.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "an oversized item must not wait on an empty queue"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(big.join().unwrap(), Ok(()));
+    // ...and holds the queue alone: a later item waits until it is popped.
+    let q_prod = Arc::clone(&q);
+    let t = std::thread::spawn(move || {
+        let flags = (AtomicBool::new(false), AtomicBool::new(false));
+        q_prod.push(SizedItem { id: 4, bytes: 1 }, &flags.0, &flags.1)
+    });
+    await_waiter(&q);
+    assert_eq!(reader.len(), 1);
+    assert_eq!(reader.try_pop(), Some(SizedItem { id: 3, bytes: 150 }));
+    assert_eq!(t.join().unwrap(), Ok(()));
+    assert_eq!(reader.try_pop(), Some(SizedItem { id: 4, bytes: 1 }));
 }
 
 /// Waits (bounded) until a producer thread is parked on `not_full`.

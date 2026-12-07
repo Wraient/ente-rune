@@ -108,7 +108,7 @@ fn drive_to_silence_on_terminal_and_failure_states() {
 }
 
 #[test]
-fn exhaustive_state_event_matrix_does_not_panic() {
+fn exhaustive_state_event_matrix_matches_the_design_table() {
     let sample_err = err();
     let states = vec![
         DecoderState::Opening,
@@ -137,7 +137,35 @@ fn exhaustive_state_event_matrix_does_not_panic() {
     for init in &states {
         for ev in &events {
             let mut st = init.clone();
-            let _ = step(&mut st, ev.clone());
+            let fx = step(&mut st, ev.clone());
+            assert_eq!((st, fx), expected(init, ev), "{init:?} x {ev:?}");
         }
+    }
+}
+
+/// The design doc's transition table, written out independently of `step`.
+fn expected(st: &DecoderState, ev: &DecoderEvent) -> (DecoderState, Vec<DecoderEffect>) {
+    use DecoderEffect as Fx;
+    use DecoderEvent as Ev;
+    use DecoderState as St;
+    let same = (st.clone(), vec![]);
+    match (st, ev) {
+        (St::Stopped, _) => same,
+        (_, Ev::Stop) if *st == St::Opening => {
+            (St::Stopped, vec![Fx::NotifyOpenErr(VideoError::Stopped), Fx::Shutdown])
+        }
+        (_, Ev::Stop) => (St::Stopped, vec![Fx::Shutdown]),
+        (St::Opening, Ev::OpenSucceeded) => (St::Paused, vec![Fx::NotifyOpenOk, Fx::Park]),
+        (St::Opening, Ev::OpenFailed(e)) => (St::Failed(e.clone()), vec![Fx::NotifyOpenErr(e.clone()), Fx::Shutdown]),
+        (St::Paused, Ev::Play) => (St::Decoding, vec![Fx::DecodeNextPacket]),
+        (St::Decoding | St::Draining, Ev::Pause) => (St::Paused, vec![Fx::Park]),
+        (St::Decoding, Ev::PacketStep(StepOutcome::Continue)) => (St::Decoding, vec![Fx::DecodeNextPacket]),
+        (St::Decoding, Ev::PacketStep(StepOutcome::Eof)) => (St::Draining, vec![Fx::DrainDecoders]),
+        (St::Decoding, Ev::PacketStep(StepOutcome::Failed(e)))
+        | (St::Draining, Ev::DrainFinished(DrainOutcome::Failed(e))) => {
+            (St::Failed(e.clone()), vec![Fx::NotifyFailed(e.clone()), Fx::Park])
+        }
+        (St::Draining, Ev::DrainFinished(DrainOutcome::Done)) => (St::Ended, vec![Fx::NotifyEnded, Fx::Park]),
+        _ => same,
     }
 }

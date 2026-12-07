@@ -87,3 +87,31 @@ fn mailbox_flood_keeps_the_newest_commands_and_the_pause_flag_matches_the_tail()
     // No worker owns this mailbox; mark it exited so `stop()` (and drop) return at once.
     lock_unpoison(&s.mb).3 = true;
 }
+
+#[test]
+fn worker_exit_finishes_both_queues_so_waiting_readers_wake() {
+    let shared = Arc::new(Shared {
+        mb: Mutex::new((VecDeque::new(), DecoderState::Decoding, 0, false)),
+        cv: Condvar::new(),
+        obs: Condvar::new(),
+        stop: Arc::new(AtomicBool::new(false)),
+        pause: AtomicBool::new(false),
+        vq: BoundedQueue::new(1, 1),
+        aq: BoundedQueue::new(1, 1),
+    });
+    let (video, audio) = (QueueReader(Arc::clone(&shared.vq)), QueueReader(Arc::clone(&shared.aq)));
+    let (tx, rx) = mpsc::channel();
+    let readers = std::thread::spawn(move || {
+        let _ = tx.send((video.pop().is_none(), audio.pop().is_none()));
+    });
+    let live = AtomicUsize::new(0);
+    // A worker that unwinds past the machine (state still `Decoding`) drops its slot all the same.
+    drop(acquire_slot(&live, 1, Some(Arc::clone(&shared))).expect("slot"));
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)),
+        Ok((true, true)),
+        "readers stayed blocked"
+    );
+    readers.join().unwrap();
+    assert!(lock_unpoison(&shared.mb).3, "the exit flag is still published");
+}

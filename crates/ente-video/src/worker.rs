@@ -19,6 +19,7 @@ impl Drop for WorkerSlot<'_> {
     fn drop(&mut self) {
         if let Some(s) = self.1.take() {
             lock_unpoison(&s.mb).3 = true;
+            s.finish_queues(false); // Wakes readers even when the worker unwinds past the machine.
             s.obs.notify_all();
         }
         self.0.fetch_sub(1, Ordering::Release);
@@ -101,7 +102,8 @@ impl VideoControl {
         self.shared.vq.wake_producers();
         self.shared.aq.wake_producers();
     }
-    /// Blocks up to [`STOP_WAIT`] for the worker to exit; never call it on the UI thread.
+    /// Blocks up to [`STOP_WAIT`] for the worker to exit, never joining it (the decode thread's thread-local
+    /// destructors run after its slot is freed and may block). Never call it on the UI thread.
     pub fn stop(&self) {
         let s = &self.shared;
         let first = !s.stop.swap(true, Ordering::AcqRel);
@@ -111,7 +113,6 @@ impl VideoControl {
             g.0.push_back(DecoderEvent::Stop);
         }
         s.cv.notify_all();
-        // Never join: a caller's thread-local destructors may still block after the exit flag.
         let _ = s.wait_obs(g, STOP_WAIT, |g| !g.3);
     }
     pub fn state(&self) -> DecoderState {
@@ -184,7 +185,6 @@ fn push_slot<T: QueuedItem>(q: &BoundedQueue<T>, slot: &mut Option<T>, s: &Share
             Ok(false)
         }
         Err(PushInterrupted::Stopped) => Ok(false),
-        Err(PushInterrupted::Oversized) => Err(VideoError::corrupt("queued frame exceeds queue budget")),
     }
 }
 

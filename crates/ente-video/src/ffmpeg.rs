@@ -129,9 +129,14 @@ impl Backend {
             if let Some(a) = self.a.as_mut() {
                 let mut dec = frame::Audio::empty();
                 while recv_one(&mut a.2, &mut dec)? {
-                    a.3 = ts_to_dur(dec.timestamp(), a.1).unwrap_or(a.4);
-                    if let Some(c) = convert_audio(&mut self.swr, &mut dec, a.3)? {
-                        a.4 = a.3 + pcm_dur(c.samples.len() / usize::from(CH));
+                    // Time PCM by emitted samples (swresample holds some back); re-anchor on a >50 ms input jump.
+                    let at = ts_to_dur(dec.timestamp(), a.1).unwrap_or(a.3);
+                    if at.abs_diff(a.3) > Duration::from_millis(50) {
+                        a.4 = at;
+                    }
+                    a.3 = at + Duration::from_secs(dec.samples() as u64) / dec.rate().max(1);
+                    if let Some(c) = convert_audio(&mut self.swr, &mut dec, a.4)? {
+                        a.4 += pcm_dur(c.samples.len() / usize::from(CH));
                         return Ok(StepData::More(None, Some(c)));
                     }
                 }
@@ -170,7 +175,7 @@ fn check_dims(w: u32, h: u32) -> Result<(usize, usize, usize), VideoError> {
     let (wu, hu, uv_w) = (w as usize, h as usize, (w as usize).div_ceil(2).saturating_mul(2));
     let uv = uv_w.checked_mul(hu.div_ceil(2));
     match wu.checked_mul(hu).and_then(|y| y.checked_add(uv?)) {
-        Some(n) if w > 0 && h > 0 && n <= MAX_VIDEO_BYTES => Ok((wu, hu, uv_w)),
+        Some(n) if w > 0 && h > 0 && n <= MAX_FRAME_BYTES => Ok((wu, hu, uv_w)),
         _ => Err(VideoError::corrupt("invalid or oversized frame dimensions")),
     }
 }

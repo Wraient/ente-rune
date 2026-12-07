@@ -7,13 +7,12 @@ use std::time::Duration;
 
 pub const MAX_VIDEO_FRAMES: usize = 6;
 pub const MAX_VIDEO_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_AUDIO_CHUNKS: usize = 128;
 pub const MAX_AUDIO_BYTES: usize = 2 * 1024 * 1024;
 pub const AUDIO_OUTPUT_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_OUTPUT_CHANNELS: u16 = 2;
-/// Live decode threads admitted at once; past it `open` returns [`VideoError::Busy`].
 pub const MAX_LIVE_WORKERS: usize = 16;
-/// How long `stop()` waits for the worker to exit before detaching it.
 pub const STOP_WAIT: Duration = Duration::from_millis(500);
 
 /// Contract: `read`, `seek` and `drop` must not panic (a panic becomes [`VideoError::Io`]) and must return promptly:
