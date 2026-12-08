@@ -388,7 +388,6 @@ fn snapshot_is_login(from: &FormSnapshot) -> bool {
 
 /// `Recovery(Account)` origin (`docs/design/auth.md` §3.1): `Password` when
 /// the recovery started there, else the typed email.
-///
 /// Recovery is admitted only on the password screen, so the OTT and 2FA
 /// stages also restore it on `Back` (official `/verify` mount redirects to
 /// `/credentials`, `verify.tsx:207-208`); other origins are kept as stored.
