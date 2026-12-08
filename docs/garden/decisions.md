@@ -1182,5 +1182,10 @@ loading-forever bug. An admitted `RequestFullFile` that fails before answering l
 retry belong with the refusal recovery that changes the same source-machine transitions. The
 review rounds added the publish-time visibility refusal on the same path (`publish_full` now
 answers a file hidden, archived or trashed mid-download with a terminal failure instead of
-silence), its host and classification tests, and the property-run dispositions. Counted at 1,238
-non-test lines (budget 1,000); the label is `size-exception`.
+silence), its host and classification tests, and the property-run dispositions. Round 3 added the
+request-identity correlation: `RequestFullFile`/`FullFileReady`/`FullFileFailed` carry the source
+attempt, the engine renames a still-running job's answer to the newest request for its file, and
+the host rejects any other attempt, so an A→B→A return cannot take the old failure for the new
+attempt. It is the same crash-free-fetch capability, not a separable feature: without the identity
+the new failure path can terminate a live request. Counted at 1,313 non-test lines (budget 1,000);
+the label is `size-exception`.
