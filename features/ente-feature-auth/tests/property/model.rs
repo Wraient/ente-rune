@@ -26,7 +26,6 @@ pub fn retryable(kind: AuthErrorKind) -> bool {
         | AuthErrorKind::Transient => true,
         AuthErrorKind::SessionExpired
         | AuthErrorKind::Unsupported
-        | AuthErrorKind::TwoFactorUnsupported
         | AuthErrorKind::SaveFailed
         | AuthErrorKind::EngineFatal
         | AuthErrorKind::AlreadyRunning => false,
@@ -352,6 +351,12 @@ pub fn expected_command(pre: &AuthState, event: &AuthEvent) -> Option<&'static s
             },
             AuthEvent::PasskeyDeepLinkArrived,
         ) => Some("SendPasskeyDeepLink"),
+        // A finish link on an error over the waiting form restores and re-checks.
+        (AuthState::Failed { return_to, .. }, AuthEvent::PasskeyDeepLinkArrived)
+            if matches!(return_to.as_ref(), FormSnapshot::PasskeyWaiting { .. }) =>
+        {
+            Some("SendPasskeyDeepLink")
+        }
         (
             AuthState::PasskeyWaiting {
                 phase:

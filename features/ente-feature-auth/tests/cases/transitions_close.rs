@@ -51,8 +51,10 @@ fn busy_routes_engine_answers() {
                 assert!(
                     matches!(
                         s,
-                        AuthState::Failed { error, .. }
-                        if error.kind() == AuthErrorKind::TwoFactorUnsupported
+                        AuthState::PasskeyWaiting {
+                            phase: PasskeyPhase::Waiting,
+                            ..
+                        }
                     ),
                     "{s:?}"
                 );
@@ -98,29 +100,25 @@ fn busy_routes_engine_answers() {
 }
 
 #[test]
-fn busy_passkey_only_settles_unsupported_without_a_browser() {
+fn busy_passkey_only_enters_waiting_with_a_browser() {
     let attempt = ente_feature_auth::next_attempt();
+    let opts = common::passkey_only_opts();
+    let url = opts.factors.passkey_target().expect("passkey-only target").clone();
     let (next, fx) = run(
         busy(email_snapshot(), attempt),
         AuthEvent::EngineAuthChanged {
             attempt: Some(attempt),
-            state: EngineAuthState::SecondFactor(common::passkey_only_opts()),
+            state: EngineAuthState::SecondFactor(opts.clone()),
         },
     );
-    match next {
-        AuthState::Failed { error, return_to } => {
-            assert_eq!(error.kind(), AuthErrorKind::TwoFactorUnsupported);
-            assert!(matches!(
-                return_to.as_ref(),
-                FormSnapshot::Email(EmailField { text, .. }) if text == "user@example.com"
-            ));
+    assert_eq!(
+        next,
+        AuthState::PasskeyWaiting {
+            prior: opts,
+            phase: PasskeyPhase::Waiting,
         }
-        other => panic!("2FA must settle unsupported, got {other:?}"),
-    }
-    assert!(
-        !fx.iter().any(|e| matches!(e, AuthEffect::OpenBrowser { .. })),
-        "no browser handoff without a 2FA screen"
     );
+    assert!(has(&fx, &AuthEffect::OpenBrowser { url }), "{fx:?}");
 }
 
 #[test]

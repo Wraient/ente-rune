@@ -7,6 +7,7 @@
 //! carry credentials.
 
 use ente_sync::AuthCommand;
+use ente_sync::auth::PasskeyUrl;
 
 use crate::machine::Attempt;
 
@@ -23,6 +24,15 @@ pub enum AuthRequest {
         attempt: Attempt,
         deadline_secs: u64,
         command: AuthCommand,
+    },
+    /// Open the accounts passkey URL in the system browser (shell boundary).
+    OpenBrowser {
+        url: PasskeyUrl,
+    },
+    /// Fence one passkey poll attempt (`Command::RetireAuth`); fire-and-forget,
+    /// with no answer of its own.
+    RetirePasskey {
+        attempt: Attempt,
     },
     /// Replace the shell's one-shot resend cooldown, correlated by `timer`.
     ArmResendCooldown {

@@ -44,10 +44,10 @@ pub enum AuthErrorKind {
     /// `InvalidInput`, `SessionIdsUnsupported`, unexpected API status).
     Transient,
     /// The engine refused this auth request as not implemented in the current slice
-    /// (recovery, 2FA recovery and the tagged passkey commands, `AuthOutcome::Unsupported`).
-    /// Terminal for the attempt: the machine leaves `Busy`/resend `Sending` visibly.
+    /// (2FA recovery, `AuthOutcome::Unsupported`), or a second-factor challenge
+    /// carried no usable factor. Terminal for the attempt: the machine leaves
+    /// `Busy`/resend `Sending` visibly.
     Unsupported,
-    TwoFactorUnsupported,
     /// Another engine owns this profile (`ente_sync::AlreadyRunning`). Main showed
     /// "another Ente Photos instance is already running"; the official desktop focuses the
     /// first instance (`desktop/src/main.ts:42-46,62-66` @82415edd).
@@ -90,7 +90,6 @@ impl AuthErrorKind {
             // Official web/packages/base/locales/en-US/translation.json:33 (generic_error_retry).
             Self::Transient => "Something went wrong, please try again",
             Self::Unsupported => "This sign-in option isn't available yet. Try signing in another way.",
-            Self::TwoFactorUnsupported => "Two-factor sign-in isn't available in this version yet.",
             Self::AlreadyRunning => "Another Ente Photos instance is already running.",
             Self::SaveFailed => "Could not save the session. Nothing was kept; please try again.",
             Self::EngineFatal => "The background engine isn't running. Try again to restart it.",
@@ -110,7 +109,7 @@ impl AuthErrorKind {
     /// local form (email/password/code progress) is still usable.
     #[must_use]
     pub const fn restores_form(self) -> bool {
-        self.is_retryable() || matches!(self, Self::Unsupported | Self::TwoFactorUnsupported)
+        self.is_retryable() || matches!(self, Self::Unsupported)
     }
 
     /// Session/save/boot failures end the flow server-side (or engine-side), so the UI
@@ -119,12 +118,7 @@ impl AuthErrorKind {
     pub const fn is_retryable(self) -> bool {
         !matches!(
             self,
-            Self::SessionExpired
-                | Self::Unsupported
-                | Self::TwoFactorUnsupported
-                | Self::AlreadyRunning
-                | Self::SaveFailed
-                | Self::EngineFatal
+            Self::SessionExpired | Self::Unsupported | Self::AlreadyRunning | Self::SaveFailed | Self::EngineFatal
         )
     }
 }

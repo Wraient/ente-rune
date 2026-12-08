@@ -3,7 +3,8 @@
 
 use ente_feature_auth::link as auth_link;
 use ente_feature_auth::{
-    AuthErrorKind, AuthEvent, AuthRequest, AuthState, FlowPurpose, FormSnapshot, IdleResend, LoginView, ResendPhase,
+    AuthEffect, AuthErrorKind, AuthEvent, AuthRequest, AuthState, FlowPurpose, FormSnapshot, IdleResend, LoginView,
+    PasskeyPhase, ResendPhase,
 };
 use ente_sync::{
     AuthCommand, AuthOutcome, AuthRefusal, AuthTicket, CredentialStorage, Event as EngineEvent, Operation,
@@ -220,24 +221,27 @@ fn challenge_answers_rebuild_the_waiting_form_context() {
         other => panic!("expected the TOTP screen, got {other:?}"),
     }
 
-    // A passkey-only challenge keeps the fixed not-available settle until 98b.
+    // A passkey-only challenge auto-enters the waiting screen and opens the browser.
     let mut view = busy_password(5);
+    let url = ente_sync::auth::PasskeyUrl::parse("https://accounts.test/passkeys/verify?s=fixture".into())
+        .expect("fixture passkey URL");
     let state = ente_sync::auth::AuthState::SecondFactor {
         totp: false,
-        passkey_url: ente_sync::auth::PasskeyUrl::parse("https://accounts.test/passkeys/verify?s=fixture".into()),
+        passkey_url: Some(url.clone()),
     };
     let events = auth_link::events(&view, &result(5, AuthOutcome::Challenge(state)));
-    view.dispatch_all(events);
+    let fx = view.dispatch_all(events);
     match view.auth() {
-        AuthState::Failed { error, return_to } => {
-            assert_eq!(error.kind(), AuthErrorKind::TwoFactorUnsupported);
-            assert!(matches!(
-                return_to.as_ref(),
-                FormSnapshot::Password { email } if email == "fixture@example.com"
-            ));
+        AuthState::PasskeyWaiting { prior, phase } => {
+            assert_eq!(prior.email, "fixture@example.com");
+            assert_eq!(*phase, PasskeyPhase::Waiting);
         }
-        other => panic!("expected the passkey-unsupported failure, got {other:?}"),
+        other => panic!("expected the passkey waiting screen, got {other:?}"),
     }
+    assert!(
+        fx.contains(&AuthEffect::OpenBrowser { url }),
+        "the challenge opens the system browser: {fx:?}"
+    );
 }
 
 #[test]
@@ -252,9 +256,14 @@ fn both_factor_challenge_keeps_the_passkey_url_without_opening_it() {
     let events = auth_link::events(&view, &result(5, AuthOutcome::Challenge(state)));
     let debug = format!("{events:?}");
     assert!(!debug.contains("sentinel-passkey-session"), "{debug}");
-    // 98a shows no passkey control, so no browser handoff is ever emitted here.
+    // A `Both` challenge opens no browser on arrival: the user chooses the factor
+    // (`Login with passkey` on the second-factor screen) first.
     assert!(!events.iter().any(|event| matches!(event, AuthEvent::OpenPasskey)));
-    view.dispatch_all(events);
+    let fx = view.dispatch_all(events);
+    assert!(
+        !fx.iter().any(|effect| matches!(effect, AuthEffect::OpenBrowser { .. })),
+        "no browser handoff before the user chooses passkey: {fx:?}"
+    );
     match view.auth() {
         AuthState::SecondFactor(opts) => {
             assert!(matches!(
@@ -264,13 +273,25 @@ fn both_factor_challenge_keeps_the_passkey_url_without_opening_it() {
         }
         other => panic!("expected the TOTP screen, got {other:?}"),
     }
+    let fx = view.dispatch_all(vec![AuthEvent::OpenPasskey]);
+    assert!(matches!(
+        view.auth(),
+        AuthState::PasskeyWaiting {
+            phase: PasskeyPhase::Waiting,
+            ..
+        }
+    ));
+    assert!(
+        fx.iter().any(|effect| matches!(effect, AuthEffect::OpenBrowser { .. })),
+        "choosing passkey opens the browser: {fx:?}"
+    );
 }
 
 #[test]
 fn a_second_factor_challenge_with_no_factor_settles_unsupported() {
     // A challenge with neither TOTP nor a passkey cannot be represented by
-    // `SecondFactorMethods`; the settled decision is the fixed not-available outcome,
-    // keeping the attempt tag so the waiting form leaves `Busy`.
+    // `SecondFactorMethods`; the settled decision is the terminal `Unsupported`
+    // outcome, keeping the attempt tag so the waiting form leaves `Busy`.
     let mut view = busy_password(5);
     let state = ente_sync::auth::AuthState::SecondFactor {
         totp: false,
@@ -282,17 +303,17 @@ fn a_second_factor_challenge_with_no_factor_settles_unsupported() {
         [AuthEvent::EngineError {
             attempt: Some(5),
             error,
-        }] if error.kind() == AuthErrorKind::TwoFactorUnsupported
+        }] if error.kind() == AuthErrorKind::Unsupported
     ));
     view.dispatch_all(events);
     match view.auth() {
         AuthState::Failed { error, return_to } => {
-            assert_eq!(error.kind(), AuthErrorKind::TwoFactorUnsupported);
+            assert_eq!(error.kind(), AuthErrorKind::Unsupported);
             assert!(!error.retryable());
             assert!(error.kind().restores_form());
             assert_eq!(
                 error.kind().copy(),
-                "Two-factor sign-in isn't available in this version yet."
+                "This sign-in option isn't available yet. Try signing in another way."
             );
             assert!(matches!(
                 return_to.as_ref(),

@@ -2,9 +2,10 @@
 //! screens in their live, busy, failed and empty presentations.
 
 use ente_feature_auth::{
-    AuthError, AuthErrorKind, AuthState, EmailField, FlowPurpose, FormSnapshot, IdleResend, LoginView, RecoveryKind,
-    RecoveryOrigin, ResendPhase, SecondFactorMethods, SecondFactorOptions, SignOutStart, SignedInSession,
+    AuthError, AuthErrorKind, AuthState, EmailField, FlowPurpose, FormSnapshot, IdleResend, LoginView, PasskeyPhase,
+    RecoveryKind, RecoveryOrigin, ResendPhase, SecondFactorMethods, SecondFactorOptions, SignOutStart, SignedInSession,
 };
+use ente_sync::auth::PasskeyUrl;
 
 use super::Scene;
 
@@ -16,8 +17,20 @@ fn totp_options() -> SecondFactorOptions {
     }
 }
 
+#[expect(clippy::expect_used)] // reason: constant fixture URL parsed once for the scene; failure is a broken fixture, not user input
+fn passkey_options() -> SecondFactorOptions {
+    SecondFactorOptions {
+        email: "user@example.com".into(),
+        purpose: FlowPurpose::Login,
+        factors: SecondFactorMethods::PasskeyOnly {
+            url: PasskeyUrl::parse("https://accounts.ente.io/passkeys/verify?passkeySessionID=fixture-scene".into())
+                .expect("fixture passkey URL is a valid https target"),
+        },
+    }
+}
+
 /// The auth scenes, appended to the gallery ones in [`super::spec`].
-pub fn scenes() -> [Scene; 35] {
+pub fn scenes() -> [Scene; 39] {
     [
         ("auth-2fa", |s| {
             s.auth = LoginView::new(AuthState::SecondFactor(totp_options()));
@@ -63,16 +76,40 @@ pub fn scenes() -> [Scene; 35] {
             });
             s.auth.email_edit_mut().replace_text("user@example.com");
         }),
-        ("auth-two-factor-unsupported", |s| {
-            // A passkey-only account has no TOTP field; until passkey handoff (98b) it
-            // keeps the existing not-available settlement on the originating form.
-            s.auth = LoginView::new(AuthState::Failed {
-                error: AuthError::new(AuthErrorKind::TwoFactorUnsupported),
-                return_to: Box::new(FormSnapshot::Password {
-                    email: "user@example.com".into(),
+        ("auth-passkey-waiting", |s| {
+            s.auth = LoginView::new(AuthState::PasskeyWaiting {
+                prior: passkey_options(),
+                phase: PasskeyPhase::Waiting,
+            });
+        }),
+        ("auth-passkey-checking", |s| {
+            s.auth = LoginView::new(AuthState::PasskeyWaiting {
+                prior: passkey_options(),
+                phase: PasskeyPhase::Checking {
+                    attempt: 1,
+                    deep_link_queued: false,
+                },
+            });
+        }),
+        ("auth-passkey-stalled", |s| {
+            s.auth = LoginView::new(AuthState::PasskeyWaiting {
+                prior: passkey_options(),
+                phase: PasskeyPhase::Stalled,
+            });
+        }),
+        ("auth-passkey-only", |s| {
+            // Via `Back` from waiting: no TOTP boxes, passkey entry primary.
+            s.auth = LoginView::new(AuthState::SecondFactor(passkey_options()));
+        }),
+        ("auth-passkey-busy", |s| {
+            // A deep-link check in flight over the waiting form.
+            s.auth = LoginView::new(AuthState::Busy {
+                attempt: 1,
+                return_to: Box::new(FormSnapshot::PasskeyWaiting {
+                    prior: passkey_options(),
+                    phase: PasskeyPhase::Waiting,
                 }),
             });
-            s.auth.email_edit_mut().replace_text("user@example.com");
         }),
         ("auth-signout-confirm", |s| {
             s.auth = LoginView::new(AuthState::SigningOutConfirm(SignedInSession {

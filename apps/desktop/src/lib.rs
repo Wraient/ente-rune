@@ -487,6 +487,11 @@ pub(crate) fn configure_app(app: App<State>, settle: Duration) -> App<State> {
         s.gallery.rest();
         false
     })
+    // `ente://app/passkeys/finish` returns from the system-browser passkey
+    // ceremony (`desktop/src/main.ts:56-72,108` @82415edd: `second-instance` /
+    // `open-url` forwarding); Rune delivers launch and later-launch links here
+    // once `run` names the `ente` scheme and claims the single instance.
+    .on_open_url(wiring::passkey_deep_link)
     .settle_ready(settle, ready)
 }
 
@@ -509,6 +514,22 @@ pub fn run() {
     }
     if let Some(out) = &options.bench {
         std::process::exit(bench::run(&options, out));
+    }
+    // Windowed launches are single-instance, like the official desktop
+    // (`requestSingleInstanceLock` + `second-instance` focusing the first
+    // window, `desktop/src/main.ts:42-46,62-66` @82415edd): a later launch's
+    // `ente://` link reaches the running app's `on_open_url` instead of opening
+    // a second window (and a second engine over the same profile). Headless
+    // scene/snapshot runs never claim the instance. Rune's
+    // `crates/rune/src/open_url/instance.rs` at the pinned rev.
+    if !options.is_scene_or_headless() {
+        rune::url_schemes(["ente"]);
+        if !rune::single_instance("io.ente.rune") {
+            return;
+        }
+        app(&options).args(options.rune.clone()).run();
+        rune::release_instance();
+        return;
     }
     app(&options).args(options.rune.clone()).run();
 }

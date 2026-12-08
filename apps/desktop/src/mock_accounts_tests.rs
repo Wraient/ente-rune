@@ -80,8 +80,10 @@ const MAX_REQUESTS: usize = 256;
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
 /// Fixture second-factor mode for the loopback accounts mock. `Totp` answers a fixed
-/// code, `Expired` ends the 2FA session, and `PasskeyOnly` advertises a passkey
-/// challenge with no TOTP factor.
+/// code, `Expired` ends the 2FA session, `PasskeyOnly` advertises a passkey
+/// challenge with no TOTP factor, and `Both` advertises both factors. Passkey
+/// modes answer `get-token` with 400 (still pending) until `verified` flips,
+/// then 200 with the unlocked fixture response.
 // reason: 2FA helpers are test-only; the `--agent` mock uses only the email-OTT path.
 #[cfg_attr(not(test), allow(dead_code))]
 pub enum SecondFactorMode {
@@ -95,7 +97,12 @@ pub enum SecondFactorMode {
         used: Arc<Mutex<bool>>,
     },
     Expired,
-    PasskeyOnly,
+    PasskeyOnly {
+        verified: Arc<Mutex<bool>>,
+    },
+    Both {
+        verified: Arc<Mutex<bool>>,
+    },
 }
 
 /// Test-controlled response gate. The mock waits (bounded) until the test has
@@ -176,11 +183,18 @@ impl MockAccounts {
                 "keyAttributes": key_attributes,
                 "token": b64::encode_url_safe(&[9u8; 32]),
             }),
-            Some(SecondFactorMode::PasskeyOnly) => serde_json::json!({
+            Some(SecondFactorMode::PasskeyOnly { .. }) => serde_json::json!({
                 "id": 77,
                 "keyAttributes": key_attributes,
                 // The vendored flow requires an accounts URL when a passkey session is
                 // present (`models.rs:52-60`).
+                "passkeySessionID": "fixture-passkey-session",
+                "accountsUrl": format!("http://{address}"),
+            }),
+            Some(SecondFactorMode::Both { .. }) => serde_json::json!({
+                "id": 77,
+                "keyAttributes": key_attributes,
+                "twoFactorSessionID": "fixture-2fa-session",
                 "passkeySessionID": "fixture-passkey-session",
                 "accountsUrl": format!("http://{address}"),
             }),
@@ -379,7 +393,22 @@ fn route(
             }
             Some(SecondFactorMode::Expired) => ("410 Gone", "{\"code\":\"SESSION_EXPIRED\"}".into()),
             // A passkey-only challenge never exposes TOTP, so this route is unreachable.
-            Some(SecondFactorMode::PasskeyOnly) | None => ("404 Not Found", "{\"code\":\"NOT_FOUND\"}".into()),
+            Some(SecondFactorMode::PasskeyOnly { .. }) | None => ("404 Not Found", "{\"code\":\"NOT_FOUND\"}".into()),
+            // `Both` accounts may still choose TOTP; the fixture code is unreachable
+            // here because the passkey journey never submits one.
+            Some(SecondFactorMode::Both { .. }) => ("401 Unauthorized", "{\"code\":\"INCORRECT_TOTP\"}".into()),
+        },
+        // Vendored `check_passkey_status` (`client.rs:521-543`): 400 still pending,
+        // 200 the verified response (the unlocked fixture body).
+        ("GET", "/users/two-factor/passkeys/get-token") => match mode {
+            Some(SecondFactorMode::PasskeyOnly { verified } | SecondFactorMode::Both { verified }) => {
+                if *verified.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                    ("200 OK", totp_body.into())
+                } else {
+                    ("400 Bad Request", "{}".into())
+                }
+            }
+            _ => ("404 Not Found", "{\"code\":\"SESSION_EXPIRED\"}".into()),
         },
         // The vendored flow logs a failed SRP enrolment and continues; 400 is non-retryable.
         ("POST", "/users/srp/setup") => ("400 Bad Request", "{\"code\":\"SRP_UNSUPPORTED\"}".into()),

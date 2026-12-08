@@ -167,6 +167,14 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
                     _ => return Err(format!("--theme: `{theme}` is not light or dark")),
                 });
             }
+            // `ente://` launch links are delivered by Rune itself (`App::on_open_url`
+            // reads the process arguments, `crates/rune/src/open_url/instance.rs:189`
+            // at the pinned rev); forwarding one would hand Rune's tooling parser a
+            // positional argument. The scheme compares without case, as browsers
+            // emit it lowercased but the OS passes it through as clicked.
+            arg if arg
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ente://")) => {}
             _ => out.rune.push(arg),
         }
     }
@@ -206,6 +214,16 @@ mod tests {
         assert_eq!(o.fixture, Some(10_000));
         assert!(o.report);
         assert_eq!(o.rune, args("--snap a.png --scene gallery"));
+    }
+
+    #[test]
+    fn ente_links_are_not_forwarded_to_rune() {
+        // Rune delivers launch links itself (`App::on_open_url`); forwarding one
+        // would hand its tooling parser a positional argument.
+        let o = parse(args("ente://app/passkeys/finish?x=1 --scene gallery")).unwrap();
+        assert_eq!(o.rune, args("--scene gallery"));
+        let upper = parse(args("ENTE://app/passkeys/finish --scene gallery")).unwrap();
+        assert_eq!(upper.rune, args("--scene gallery"));
     }
 
     #[test]

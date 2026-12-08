@@ -70,6 +70,17 @@ pub fn step(state: &mut AuthState, event: AuthEvent) -> Vec<AuthEffect> {
         (AuthState::Recovery { email, kind, origin }, event) => second::recovery(email, *kind, origin, &event),
         (AuthState::RecoveryHelp { kind, return_to }, event) => second::recovery_help(*kind, return_to, &event),
         (AuthState::Busy { attempt, return_to }, event) => busy::busy(*attempt, return_to, event),
+        (AuthState::Failed { return_to, .. }, event @ AuthEvent::PasskeyDeepLinkArrived)
+            if matches!(return_to.as_ref(), FormSnapshot::PasskeyWaiting { .. }) =>
+        {
+            // A finish link on an error over the waiting form re-checks.
+            let (restored, _) = restore(return_to);
+            if let AuthState::PasskeyWaiting { prior, phase } = restored {
+                second::passkey_waiting(&prior, phase, event)
+            } else {
+                (restored, vec![AuthEffect::DropDeepLink])
+            }
+        }
         (AuthState::Failed { error, return_to }, event) => busy::failed(error, return_to, &event),
         (AuthState::SignedIn(session), event) => session::signed_in(*session, &event),
         (AuthState::SigningOutConfirm(session), event) => session::signing_out_confirm(*session, &event),
@@ -290,24 +301,27 @@ pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthSt
             return failed_transient(from);
         }
         Engine::SecondFactor(opts) => {
-            // TOTP (alone or alongside a configured passkey) is the only second factor
-            // this slice can complete. A passkey-only account keeps the existing
-            // not-available copy on its originating form until 98b; carrying a
-            // `PasskeyOnly` screen here would render boxes that cannot submit.
             if opts.factors.accepts_code() {
                 fx.push(AuthEffect::Focus(Field::Code));
                 AuthState::SecondFactor(opts.clone())
             } else {
-                // Arrival disarms an email-code cooldown; drop it from the restored
-                // snapshot too so `Retry` cannot resurrect a timer the shell cancelled.
-                let mut return_to = from.clone();
-                if let FormSnapshot::EmailCode { resend, .. } = &mut return_to {
-                    *resend = IdleResend::Ready;
-                }
-                fx.push(AuthEffect::ClearSecrets);
-                AuthState::Failed {
-                    error: AuthError::new(AuthErrorKind::TwoFactorUnsupported),
-                    return_to: Box::new(return_to),
+                // Passkey-only auto-enters the waiting screen and opens the system
+                // browser (`second-factor-choice.ts:45-59` routes a single-factor
+                // account straight to its factor; `services/passkey.ts:52-63` opens
+                // it). `PasskeyOnly` always carries its URL by construction.
+                match opts.factors.passkey_target() {
+                    // reason: `PasskeyOnly { url }` is the only non-accepting-code
+                    // shape, so the target always exists; `None` would be a broken
+                    // invariant, settled as a protocol failure below.
+                    Some(url) => {
+                        fx.push(AuthEffect::OpenBrowser { url: url.clone() });
+                        fx.push(AuthEffect::ClearSecrets);
+                        AuthState::PasskeyWaiting {
+                            prior: opts.clone(),
+                            phase: crate::machine::PasskeyPhase::Waiting,
+                        }
+                    }
+                    None => return failed_transient(from),
                 }
             }
         }

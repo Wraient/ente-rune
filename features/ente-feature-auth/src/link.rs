@@ -104,9 +104,9 @@ fn answer(view: &LoginView, attempt: Attempt, outcome: &AuthOutcome) -> Vec<Auth
             log::warn!("auth request failed ({kind:?})");
             error(classify(*kind))
         }
-        // Terminal for this attempt: 2FA recovery and the tagged passkey/logout
-        // commands belong to later slices, and the UI must leave Busy/Sending
-        // visibly (issue #28). Account recovery sends real commands since #99.
+        // Terminal for this attempt: 2FA recovery belongs to a later slice, and
+        // the UI must leave Busy visibly (issue #28). Account recovery and the
+        // passkey poll/deep-link commands send real commands since #99/#98b.
         AuthOutcome::Unsupported => error(AuthErrorKind::Unsupported),
         AuthOutcome::Refused(refusal) => {
             let kind = match refusal {
@@ -135,9 +135,8 @@ fn challenge(view: &LoginView, attempt: Attempt, state: &EngineAuth) -> Vec<Auth
         // Verified against the vendored login step: `LoginStep::SecondFactor { totp, passkey }`
         // (`vendor/ente/accounts/src/login.rs:171-186`) carries TOTP availability and a
         // passkey URL only. A challenge with neither factor cannot be represented by
-        // `SecondFactorMethods`; settle the waiting attempt with the fixed
-        // `TwoFactorUnsupported` outcome (same user copy as passkey-only until 98b)
-        // instead of leaving it Busy.
+        // `SecondFactorMethods`; settle the waiting attempt with the terminal
+        // `Unsupported` outcome instead of leaving it Busy.
         EngineAuth::SecondFactor { totp, passkey_url } => {
             let factors = match (totp, passkey_url.clone()) {
                 (true, Some(url)) => SecondFactorMethods::Both { passkey_url: url },
@@ -146,7 +145,7 @@ fn challenge(view: &LoginView, attempt: Attempt, state: &EngineAuth) -> Vec<Auth
                 (false, None) => {
                     return vec![AuthEvent::EngineError {
                         attempt: Some(attempt),
-                        error: AuthError::new(AuthErrorKind::TwoFactorUnsupported),
+                        error: AuthError::new(AuthErrorKind::Unsupported),
                     }];
                 }
             };
@@ -225,6 +224,21 @@ pub fn send(engine: &EngineHandle, request: AuthRequest) -> Vec<AuthEvent> {
                     }]
                 }
             }
+        }
+        // Browser hand-offs are opened by the shell; no engine answer.
+        AuthRequest::OpenBrowser { .. } => Vec::new(),
+        AuthRequest::RetirePasskey { attempt } => {
+            // Retirement fences the attempt's worker outcome; it has no answer of
+            // its own. A refusal means the worker is already gone, which the
+            // engine-fatal path reports separately.
+            let ticket = AuthTicket {
+                generation: engine.worker_generation(),
+                attempt,
+            };
+            if let Err(e) = engine.send(Command::RetireAuth { ticket }) {
+                log::warn!("passkey poll retirement was not admitted: {e:#}");
+            }
+            Vec::new()
         }
         AuthRequest::Logout => match engine.send(Command::Logout) {
             Ok(()) => Vec::new(),

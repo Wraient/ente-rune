@@ -29,6 +29,7 @@ use crate::password::{
 use crate::request::AuthRequest;
 use crate::secret::Secret;
 
+mod deep_link;
 mod recovery;
 mod second_factor;
 mod server_error;
@@ -103,6 +104,12 @@ pub struct LoginView {
     /// copy at queue time (correction keeps the buffer, like the TOTP code).
     recovery: TextEdit,
     recovery_hint: RecoveryValidity,
+    /// The OS passkey deep-link payload (`ente://app/passkeys/finish?...`), held
+    /// only until its `SendPasskeyDeepLink` (or a `DropDeepLink` for an ignored
+    /// handoff, or a poll exit that supersedes it). It never enters machine
+    /// state or events; the engine re-polls the server challenge instead of
+    /// trusting it (`crates/ente-sync/src/auth_backend.rs:76-83`).
+    deep_link: Secret,
     server_error: ServerError,
     /// Shell-bound effects queued by the last dispatch; the app drains them each frame.
     requests: Vec<AuthRequest>,
@@ -122,6 +129,7 @@ impl LoginView {
             password_hint: PasswordValidity::Unchecked,
             recovery: TextEdit::new(""),
             recovery_hint: RecoveryValidity::Unchecked,
+            deep_link: Secret::new(String::new()),
             // reason: a view built directly over `Failed` (scene fixture, test)
             // must show its message; `dispatch` re-arms on every later arrival.
             server_error: ServerError::Fresh,
@@ -541,6 +549,7 @@ impl LoginView {
     /// revealed password must never stay revealed for the next login.
     /// `TextEdit::clear` wipes the buffer and preserves focus and secure mode.
     pub fn clear_secrets(&mut self) {
+        self.deep_link.clear();
         self.code.clear();
         self.hint = CodeValidity::Unchecked;
         self.password.clear();

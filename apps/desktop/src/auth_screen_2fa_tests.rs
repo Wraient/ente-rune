@@ -7,22 +7,57 @@ use rune::{Key, KeyEvent};
 use crate::auth_screen_tests::{headless_scene_rt, press, texts, type_text};
 
 #[test]
-fn a_two_factor_challenge_shows_user_copy_and_change_email_works() {
-    let mut rt = headless_scene_rt("auth-two-factor-unsupported");
-    assert!(rt.find("auth-password-screen").is_some(), "the password form stays");
+fn passkey_waiting_screen_shows_official_copy_and_change_email_works() {
+    // `PasskeyVerificationForm.tsx:29-132`: title, browser-window subtitle, waiting
+    // card, Check status primary, reopen secondary, recover/change-email footer.
+    let mut rt = headless_scene_rt("auth-passkey-waiting");
+    assert!(rt.find("auth-passkey-screen").is_some());
     assert!(rt.find("auth-placeholder").is_none(), "no developer placeholder");
     let shown: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    for copy in [
+        "Verify your passkey",
+        "Waiting for verification...",
+        "This page updates on its own",
+        "Check status",
+        "Open the browser window again",
+        "Recover account",
+        "Change email",
+    ] {
+        assert!(shown.iter().any(|t| t == copy), "{copy:?} missing: {shown:?}");
+    }
     assert!(
-        shown
-            .iter()
-            .any(|t| t == "Two-factor sign-in isn't available in this version yet."),
-        "the 2FA copy must be user-facing: {shown:?}"
+        shown.iter().any(|t| t.contains("user@example.com")),
+        "the subtitle names the account: {shown:?}"
     );
     let (x, y) = rt.find("auth-change-email").expect("change-email link");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(2.0 / 60.0);
+    // `Change email` is the official logout to the login page (`Restart`):
+    // the Escape/`Back` path still stops at the factor choice, this link does not.
     assert!(matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::Email(_)));
+}
+
+#[test]
+fn passkey_stalled_screen_promotes_reopen_and_checking_disables_actions() {
+    // Stalled: caution copy with reopen primary (`PasskeyVerificationForm.tsx:52-57`).
+    let rt = headless_scene_rt("auth-passkey-stalled");
+    let shown: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(shown.iter().any(|t| t == "Still waiting"), "{shown:?}");
+    assert!(
+        shown
+            .iter()
+            .any(|t| t == "The browser window may have been closed before you finished. Open it again to retry."),
+        "{shown:?}"
+    );
+    // Checking: presses emit nothing while the poll is in flight
+    // (`PasskeyVerificationForm.tsx:52-57,120-125` disables them).
+    let mut rt = headless_scene_rt("auth-passkey-checking");
+    let before = rt.state.auth.auth().clone();
+    press(&mut rt, "auth-passkey-reopen");
+    assert_eq!(rt.state.auth.auth(), &before, "reopen is inert while checking");
+    press(&mut rt, "auth-passkey-check");
+    assert_eq!(rt.state.auth.auth(), &before, "a second check is inert while checking");
 }
 
 #[test]
@@ -178,4 +213,88 @@ fn two_factor_submitting_scene_keeps_the_digits_visible() {
         });
         assert!(shown, "busy box {index} must render {digit}");
     }
+}
+
+#[test]
+fn passkey_failed_screen_keeps_its_actions() {
+    // A retryable failure over the waiting form renders the same screen with its
+    // actions present (`PasskeyVerificationForm` footer parity in every state);
+    // the press chain (`Retry` first) is pinned at the machine level.
+    let mut rt = headless_scene_rt("auth-passkey-waiting");
+    let prior = match rt.state.auth.auth() {
+        ente_feature_auth::AuthState::PasskeyWaiting { prior, .. } => prior.clone(),
+        other => panic!("expected the waiting screen, got {other:?}"),
+    };
+    rt.state.auth = ente_feature_auth::LoginView::new(ente_feature_auth::AuthState::Failed {
+        error: ente_feature_auth::AuthError::new(ente_feature_auth::AuthErrorKind::NetworkUnavailable),
+        return_to: Box::new(ente_feature_auth::FormSnapshot::PasskeyWaiting {
+            prior,
+            phase: ente_feature_auth::PasskeyPhase::Waiting,
+        }),
+    });
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("auth-passkey-check").is_some(), "check survives the failure");
+    assert!(rt.find("auth-passkey-reopen").is_some(), "reopen survives the failure");
+    assert!(
+        rt.find("auth-passkey-recover").is_some(),
+        "recover survives the failure"
+    );
+    let shown: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        shown
+            .iter()
+            .any(|t| t == "Couldn't connect. Check your connection and try again."),
+        "the failure copy shows: {shown:?}"
+    );
+    // Pressing Check chains `Retry` first: the check reaches the fixture engine
+    // refusal and settles `Failed(Transient)` over the waiting snapshot. Without
+    // the chain the press is ignored on `Failed` and the kind never changes.
+    press(&mut rt, "auth-passkey-check");
+    match rt.state.auth.auth() {
+        ente_feature_auth::AuthState::Failed { error, return_to } => {
+            assert_eq!(error.kind(), ente_feature_auth::AuthErrorKind::Transient);
+            assert!(matches!(
+                return_to.as_ref(),
+                ente_feature_auth::FormSnapshot::PasskeyWaiting { .. }
+            ));
+        }
+        other => panic!("check press must chain Retry into a poll, got {other:?}"),
+    }
+    // Reopen chains the same way and lands back on the waiting form with the
+    // browser opened.
+    press(&mut rt, "auth-passkey-reopen");
+    assert!(matches!(
+        rt.state.auth.auth(),
+        ente_feature_auth::AuthState::PasskeyWaiting {
+            phase: ente_feature_auth::PasskeyPhase::Waiting,
+            ..
+        }
+    ));
+    let urls = rt.take_url_requests();
+    assert!(
+        urls.iter().any(|u| u.contains("passkeySessionID=fixture-scene")),
+        "reopen after Retry opens the browser: {urls:?}"
+    );
+}
+
+#[test]
+fn enter_on_passkey_waiting_checks_status_not_reopen() {
+    // Return activates the default button. The secondary must never be default:
+    // Enter checks status (fixture refusal settles Transient), it does not open
+    // another browser window (`PasskeyVerificationForm.tsx:52-57` primary Check).
+    let mut rt = headless_scene_rt("auth-passkey-waiting");
+    assert!(rt.take_url_requests().is_empty());
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.take_url_requests().is_empty(),
+        "Return reopened the browser window instead of checking status"
+    );
+    assert!(matches!(
+        rt.state.auth.auth(),
+        ente_feature_auth::AuthState::Failed { error, .. }
+        if error.kind() == ente_feature_auth::AuthErrorKind::Transient
+    ));
 }

@@ -132,7 +132,9 @@ failure is recoverable, never a content diagnosis; crypto-inclusive latency rema
 - **A second factor settles unsupported.** A `SecondFactor` challenge maps to the tagged
   `TwoFactorUnsupported` error, which `restores_form()` returns to the password/code form
   with the user-facing copy; no `OpenBrowser` is emitted because no 2FA screen exists yet.
-  Pinned by the transition and screen tests.
+  Pinned by the transition and screen tests. *(Superseded by 98b: passkey-only challenges
+  enter `PasskeyWaiting` and open the browser; `TwoFactorUnsupported` is removed, and an
+  empty-factor challenge settles as terminal `Unsupported`.)*
 - **Forgot password is reachable but unsupported.** The password screen emits
   `RecoverAccount`; `effects.rs` queues `AuthRequest::Unsupported { attempt }`, and the
   shell answers the attempt with the terminal `Unsupported` error. The `Busy` transition

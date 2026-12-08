@@ -4,7 +4,8 @@
 //! ente rev `82415ed`. Booting renders the splash alone on the page background — no
 //! card, so a resumed session never flashes the login card on its way to the gallery
 //! (anti-flash, `docs/design/auth.md` §2). The TOTP second factor lives in
-//! [`second_factor`]; passkey and recovery still render placeholders until their slices.
+//! [`second_factor`], the passkey waiting screen in [`passkey`]; only the
+//! 2FA-recovery screens still render placeholders.
 
 use ente_ui::icons;
 use ente_ui::tokens::auth::{AuthPalette, space as aspace, type_ as atype};
@@ -16,9 +17,11 @@ use crate::password_screen::password_screen;
 use crate::view::{CODE_LEN, CodeValidity, LoginView, ServerError};
 use crate::widgets::{error_message, header, primary_button, spinner, subtitle_with_email, text_link};
 
+mod passkey;
 mod recovery;
 mod second_factor;
 
+use passkey::passkey_screen;
 use recovery::{recovery_help_screen, recovery_screen};
 use second_factor::second_factor_screen;
 
@@ -65,22 +68,18 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
         AuthState::EmailCode { email, resend, .. } => code_screen(v, ap, lens_mut, email, *resend, FormMode::Live),
         AuthState::Password { email } => password_screen(v, ap, lens_mut, email, FormMode::Live),
         AuthState::SecondFactor(_) => second_factor_screen(v, ap, lens_mut, FormMode::Live),
+        AuthState::PasskeyWaiting { prior, phase } => passkey_screen(v, ap, lens_mut, FormMode::Live, prior, *phase),
         AuthState::Busy { return_to, .. } => busy_screen(v, ap, lens_mut, return_to),
         AuthState::Failed { error, return_to } => failed_screen(v, ap, lens_mut, error, return_to),
         AuthState::BootFailed { error } => boot_failed_screen(ap, lens_mut, error),
-        // reason: passkey and 2FA-recovery screens land in later slices; the
-        // account-recovery screen and its `Sorry` dialog render here.
-        AuthState::Recovery {
-            kind: RecoveryKind::Account,
-            ..
-        } => recovery_screen(v, ap, lens_mut, FormMode::Live),
+        // Both recovery kinds render the recovery-key form; a 2FA-recovery
+        // submit answers `Unsupported` inline until its slice lands.
+        AuthState::Recovery { .. } => recovery_screen(v, ap, lens_mut, FormMode::Live),
         AuthState::RecoveryHelp {
             kind: RecoveryKind::Account,
             ..
         } => recovery_help_screen(v, ap, lens_mut),
         AuthState::Booting
-        | AuthState::PasskeyWaiting { .. }
-        | AuthState::Recovery { .. }
         | AuthState::RecoveryHelp { .. }
         | AuthState::SignedIn(_)
         | AuthState::SigningOutConfirm(_)
@@ -162,15 +161,8 @@ fn busy_screen<S: 'static>(
         }
         FormSnapshot::Password { email } => password_screen(v, ap, lens_mut, email, FormMode::Busy),
         FormSnapshot::SecondFactor(_) => second_factor_screen(v, ap, lens_mut, FormMode::Busy),
-        // reason: the 2FA-recovery screen lands in its own slice; only the
-        // account-recovery form renders busy here.
-        FormSnapshot::Recovery {
-            kind: RecoveryKind::Account,
-            ..
-        } => recovery_screen(v, ap, lens_mut, FormMode::Busy),
-        // reason: passkey and 2FA-recovery screens land in later slices; their `Busy` has no
-        // form yet.
-        FormSnapshot::PasskeyWaiting { .. } | FormSnapshot::Recovery { .. } => placeholder(ap, v.auth()),
+        FormSnapshot::PasskeyWaiting { prior, phase } => passkey_screen(v, ap, lens_mut, FormMode::Busy, prior, *phase),
+        FormSnapshot::Recovery { .. } => recovery_screen(v, ap, lens_mut, FormMode::Busy),
     }
 }
 
@@ -189,13 +181,8 @@ fn failed_screen<S: 'static>(
         FormSnapshot::EmailCode { email, resend, .. } => code_screen(v, ap, lens_mut, email, resend.to_phase(), mode),
         FormSnapshot::Password { email } => password_screen(v, ap, lens_mut, email, mode),
         FormSnapshot::SecondFactor(_) => second_factor_screen(v, ap, lens_mut, mode),
-        // reason: as above; a `Failed` over a future screen shows the placeholder.
-        FormSnapshot::Recovery {
-            kind: RecoveryKind::Account,
-            ..
-        } => recovery_screen(v, ap, lens_mut, mode),
-        // reason: as above; a `Failed` over a future screen shows the placeholder.
-        FormSnapshot::PasskeyWaiting { .. } | FormSnapshot::Recovery { .. } => placeholder(ap, v.auth()),
+        FormSnapshot::PasskeyWaiting { prior, phase } => passkey_screen(v, ap, lens_mut, mode, prior, *phase),
+        FormSnapshot::Recovery { .. } => recovery_screen(v, ap, lens_mut, mode),
     }
 }
 
@@ -377,7 +364,6 @@ fn splash(ap: &AuthPalette) -> El {
 /// Placeholder for states whose screens land in later PRs.
 fn placeholder(ap: &AuthPalette, auth: &AuthState) -> El {
     let name = match auth {
-        AuthState::PasskeyWaiting { .. } => "passkey",
         AuthState::Recovery { .. } | AuthState::RecoveryHelp { .. } => "recovery",
         _ => "auth",
     };

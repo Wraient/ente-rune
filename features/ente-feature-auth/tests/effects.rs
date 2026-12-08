@@ -185,3 +185,103 @@ fn an_email_code_submit_still_takes_the_buffer_out() {
             .any(|effect| matches!(effect, ente_feature_auth::machine::AuthEffect::ClearSecrets))
     );
 }
+
+#[expect(clippy::expect_used)] // reason: constant fixture URL parsed once per test helper; failure is a broken fixture
+fn passkey_view() -> LoginView {
+    use ente_feature_auth::machine::{PasskeyPhase, SecondFactorMethods, SecondFactorOptions};
+    use ente_sync::auth::PasskeyUrl;
+    LoginView::new(AuthState::PasskeyWaiting {
+        prior: SecondFactorOptions {
+            email: "fixture@example.com".into(),
+            purpose: FlowPurpose::Login,
+            factors: SecondFactorMethods::PasskeyOnly {
+                url: PasskeyUrl::parse("https://accounts.test/passkeys/verify?s=fixture".into())
+                    .expect("fixture passkey URL"),
+            },
+        },
+        phase: PasskeyPhase::Waiting,
+    })
+}
+
+#[test]
+fn check_status_queues_a_poll_passkey_command_with_the_poll_deadline() {
+    // Drive `run_effects` itself: `SendPollPasskey` must become a tagged
+    // `AuthCommand::PollPasskey` request carrying the poll deadline, or the
+    // manual check never reaches the engine. Mutation: no-op arm fails here.
+    use ente_feature_auth::effects::dispatch_and_run;
+    use ente_feature_auth::request::AuthRequest;
+    use ente_sync::AuthCommand;
+
+    let mut view = passkey_view();
+    dispatch_and_run(&mut view, vec![AuthEvent::CheckPasskeyStatus], &mut rune::Tx::default());
+    let requests = view.take_requests();
+    assert_eq!(requests.len(), 1);
+    match &requests[0] {
+        AuthRequest::Auth {
+            attempt,
+            deadline_secs,
+            command: AuthCommand::PollPasskey,
+        } => {
+            assert_eq!(*deadline_secs, ente_feature_auth::PASSKEY_POLL_DEADLINE_SECS);
+            assert!(matches!(
+                view.auth(),
+                AuthState::PasskeyWaiting {
+                    phase: ente_feature_auth::machine::PasskeyPhase::Checking { attempt: live, .. },
+                    ..
+                } if live == attempt
+            ));
+        }
+        _ => panic!("expected the poll passkey command"),
+    }
+}
+
+#[test]
+fn a_deep_link_queues_its_payload_and_leaves_the_buffer_empty() {
+    use ente_feature_auth::effects::dispatch_and_run;
+    use ente_feature_auth::request::AuthRequest;
+    use ente_sync::AuthCommand;
+
+    let mut view = passkey_view();
+    view.set_deep_link("ente://app/passkeys/finish?passkeySessionID=sentinel".into());
+    dispatch_and_run(
+        &mut view,
+        vec![AuthEvent::PasskeyDeepLinkArrived],
+        &mut rune::Tx::default(),
+    );
+    let requests = view.take_requests();
+    assert_eq!(requests.len(), 1);
+    match &requests[0] {
+        AuthRequest::Auth {
+            command: AuthCommand::PasskeyDeepLink(payload),
+            ..
+        } => assert_eq!(&**payload, "ente://app/passkeys/finish?passkeySessionID=sentinel"),
+        _ => panic!("expected the passkey deep-link command"),
+    }
+    assert!(!view.has_deep_link(), "the payload moved out before ClearSecrets");
+    assert!(matches!(view.auth(), AuthState::Busy { .. }));
+}
+
+#[test]
+fn an_ignored_deep_link_drops_only_its_payload() {
+    use ente_feature_auth::effects::dispatch_and_run;
+
+    let mut view = LoginView::new(AuthState::Password {
+        email: "fixture@example.com".into(),
+    });
+    view.set_password("hunter2-sentinel");
+    view.set_deep_link("ente://app/passkeys/finish?s=stale".into());
+    let before = view.auth().clone();
+    dispatch_and_run(
+        &mut view,
+        vec![AuthEvent::PasskeyDeepLinkArrived],
+        &mut rune::Tx::default(),
+    );
+    assert_eq!(view.auth(), &before, "an ignored handoff changes no state");
+    assert!(!view.has_deep_link(), "only the payload is dropped");
+    assert_eq!(
+        view.password_edit().text,
+        "hunter2-sentinel",
+        "typed credentials survive an ignored OS handoff"
+    );
+    assert!(view.take_requests().is_empty(), "nothing is sent for an ignored link");
+}

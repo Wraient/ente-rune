@@ -236,6 +236,9 @@ fn drain_auth_requests(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 ente_feature_auth::AuthRequest::RestartEngine => {
                     changed |= run_boot(s, BootEvent::Restart, tx);
                 }
+                ente_feature_auth::AuthRequest::OpenBrowser { url } => {
+                    open_browser(tx, &url);
+                }
                 ente_feature_auth::AuthRequest::Unsupported { attempt } => {
                     dispatch_and_run(
                         &mut s.auth,
@@ -261,6 +264,34 @@ fn drain_auth_requests(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
 }
 
+/// The one sanctioned `Tx::open_url` site (`clippy.toml`): the passkey hand-off
+/// (`desktop/src/main.ts:276-301` @82415edd). Headless hosts record instead of
+/// opening. The URL is never logged (it carries the session id).
+#[expect(clippy::disallowed_methods)] // reason: platform boundary for external URLs the shell itself opens
+fn open_browser(tx: &mut Tx, url: &ente_sync::auth::PasskeyUrl) {
+    if let Err(error) = tx.open_url(url) {
+        log::warn!("passkey browser handoff was refused: {error}");
+    }
+}
+
+/// OS deep-link intake (`App::on_open_url`): the browser returns to
+/// `ente://app/passkeys/finish?...` (`services/passkey.ts:19-42`,
+/// `desktop/src/main.ts:56-72,108` @82415edd). Only that route is buffered; the
+/// machine ignores it outside a passkey check (dropping only the payload) and
+/// the engine re-polls server-side, so a stale link fails closed. Never log it.
+pub(crate) fn passkey_deep_link(s: &mut State, url: &str, tx: &mut Tx) {
+    const FINISH: &str = "ente://app/passkeys/finish";
+    let route_ok = url
+        .strip_prefix(FINISH)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('?') || rest.starts_with('#') || rest.starts_with('/'))
+        && url.len() <= 8192;
+    if !route_ok {
+        return;
+    }
+    s.auth.set_deep_link(url.to_string());
+    dispatch_and_run(&mut s.auth, vec![AuthEvent::PasskeyDeepLinkArrived], tx);
+}
+
 /// Scenes and headless runs have no engine: a submitted attempt still gets one terminal
 /// answer instead of staying Busy.
 fn no_engine_answer(request: &ente_feature_auth::AuthRequest) -> Vec<AuthEvent> {
@@ -270,6 +301,9 @@ fn no_engine_answer(request: &ente_feature_auth::AuthRequest) -> Vec<AuthEvent> 
             attempt: Some(*attempt),
             error: AuthError::new(AuthErrorKind::Transient),
         }],
+        // No engine to fence against; retirement is fire-and-forget.
+        AuthRequest::RetirePasskey { .. } => Vec::new(),
+        AuthRequest::OpenBrowser { .. } => Vec::new(),
         // Fixture mode cannot log out: no command was admitted, so keep the session return
         // path instead of claiming cleanup failed.
         AuthRequest::Logout => vec![AuthEvent::LogoutNotAdmitted],
