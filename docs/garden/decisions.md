@@ -1130,5 +1130,6 @@ stood at 999 counted lines when the cross-model review returned one Major (a rel
 painted covers) and eight sub-Major findings, all in the same state machine. Their fixes take it
 to 1,185. They cannot land separately: shipping the core without them would merge a known Major,
 and the reload, attempt, sort and visible-window fixes all change the same `step` transitions and
-its exhaustive transition table. The exception does not extend to the albums view/scenes
+its exhaustive transition table. The hosted round 1–2 fixes (admission split into
+`admission.rs`, settled-list fencing, reload cover hygiene) bring it to 1,257. The exception does not extend to the albums view/scenes
 follow-up. Add the `size-exception` PR label.
