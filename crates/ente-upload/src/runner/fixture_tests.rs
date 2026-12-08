@@ -26,7 +26,6 @@ pub(crate) struct FakeSource {
     opens: AtomicUsize,
     panic: AtomicBool,
     change_at: Mutex<Option<usize>>,
-    bump: AtomicBool,
 }
 
 impl FakeSource {
@@ -47,7 +46,6 @@ impl FakeSource {
             opens: AtomicUsize::new(0),
             panic: AtomicBool::new(false),
             change_at: Mutex::new(None),
-            bump: AtomicBool::new(false),
         }
     }
 
@@ -65,12 +63,6 @@ impl FakeSource {
 
     pub(crate) fn change_at(&self, open: usize) {
         *self.change_at.lock().unwrap() = Some(open);
-    }
-
-    /// Change the stamp once, then keep it stable: a source replaced between two
-    /// stages, not on every open.
-    pub(crate) fn bump_once(&self) {
-        self.bump.store(true, Ordering::SeqCst);
     }
 
     /// Replace the bytes while keeping the reported size and timestamp.
@@ -92,9 +84,6 @@ impl Source for FakeSource {
         let (data, mut stamp) = {
             let mut map = self.data.lock().unwrap();
             let (data, stamp) = map.get_mut(&source.get()).ok_or(SourceError::Missing)?;
-            if self.bump.swap(false, Ordering::SeqCst) {
-                stamp.modified_ms += 1;
-            }
             (data.clone(), *stamp)
         };
         if self.change_at.lock().unwrap().is_some_and(|at| index >= at) {

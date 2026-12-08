@@ -58,6 +58,10 @@ pub trait Spawn: Send + Sync + 'static {
 }
 
 /// Routes worker outcomes back into the host command loop and wakes it.
+///
+/// `complete` must enqueue or forward the answer before it returns; a panic before
+/// that point loses the answer, which the runner cannot reconstruct after moving it.
+/// A panic after enqueue is recovered by `Work`'s wake guard.
 pub trait AnswerSink: Send + Sync + 'static {
     fn complete(&self, answer: Answer);
     fn progress(&self, progress: WorkProgress);
@@ -180,7 +184,7 @@ impl Work {
 struct WakeGuard(Arc<dyn AnswerSink>);
 impl Drop for WakeGuard {
     fn drop(&mut self) {
-        self.0.wake();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.0.wake()));
     }
 }
 

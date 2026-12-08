@@ -65,6 +65,7 @@ pub struct Bundle {
     pub(crate) duplicate: Option<DuplicateMatch>,
     pub(crate) metadata: Option<MetadataPayload>,
     pub(crate) thumbnail: Option<Thumbnail>,
+    pub(crate) encrypted_attempt: Option<Attempt>,
     pub(crate) file_key: Option<Key>,
     pub(crate) file: Option<FileArtifact>,
     pub(crate) thumb: Option<BlobArtifact>,
@@ -86,6 +87,7 @@ impl Bundle {
             duplicate: None,
             metadata: None,
             thumbnail: None,
+            encrypted_attempt: None,
             file_key: None,
             file: None,
             thumb: None,
@@ -129,6 +131,7 @@ impl Bundle {
                 self.retire(Stage::Encrypt);
             }
             Stage::Encrypt => {
+                self.encrypted_attempt = None;
                 self.file_key = None;
                 self.file = None;
                 self.meta = None;

@@ -255,7 +255,7 @@ fn source_change_between_put_failure_and_retry_restarts_at_read() {
     let events = harness.start_and_drive(1);
     assert_eq!(failures(&events), vec![Failure::Transient]);
     assert_eq!(harness.spool.writes(), 1);
-    harness.source.bump_once();
+    harness.source.replace_same_stamp(1, b"source changes before retrx");
     let mut events = harness.command(Command::Retry(JobId::new(1)));
     events.extend(harness.drive());
     assert_eq!(

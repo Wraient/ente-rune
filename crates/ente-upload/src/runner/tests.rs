@@ -1,7 +1,10 @@
 use super::fixture::*;
 use super::*;
 use crate::{Key, Outcome};
-use std::sync::{Arc, Mutex, mpsc};
+use std::{
+    sync::{Arc, Mutex, mpsc},
+    time::Duration,
+};
 
 #[test]
 fn single_object_upload_finishes_after_discard_and_matches_reference_layout() {
@@ -155,7 +158,7 @@ fn cancel_during_put_waits_for_worker_exit_before_discarding() {
     std::thread::scope(|scope| {
         let release_tx = release_tx;
         let handle = scope.spawn(move || work.run());
-        started_rx.recv().expect("PUT started");
+        started_rx.recv_timeout(Duration::from_secs(5)).expect("PUT started");
         let cancel = harness.runner.handle(Input::Command(Command::Cancel(JobId::new(1))));
         assert!(
             cancel
@@ -286,7 +289,7 @@ fn created_answer_during_abort_wins_the_cancellation() {
     std::thread::scope(|scope| {
         let release_tx = release_tx;
         let handle = scope.spawn(move || work.run());
-        started_rx.recv().expect("create started");
+        started_rx.recv_timeout(Duration::from_secs(5)).expect("create started");
         let cancel = harness.runner.handle(Input::Command(Command::Cancel(JobId::new(1))));
         release_tx.send(()).expect("release create");
         handle.join().expect("create worker");

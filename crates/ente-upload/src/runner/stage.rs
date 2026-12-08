@@ -47,7 +47,7 @@ pub(crate) fn run(
     match stage {
         Stage::Read => read(bundle, seams),
         Stage::Hash => hash(bundle, seams, cancel, progress),
-        Stage::Dedupe => dedupe(bundle, seams),
+        Stage::Dedupe => dedupe(bundle, seams, cancel),
         Stage::Metadata => metadata(bundle, seams),
         Stage::Thumbnail => thumbnail(bundle, seams),
         Stage::Encrypt => encrypt_stage(bundle, seams, cancel, progress),
@@ -76,28 +76,33 @@ fn hash(bundle: &mut Bundle, seams: &Seams, cancel: &CancelToken, progress: &mut
     let Some(stamp) = bundle.stamp else {
         return StageResult::Failed(Failure::Io);
     };
-    let mut opened = match seams.source.open(bundle.spec.source) {
+    let opened = match seams.source.open(bundle.spec.source) {
         Ok(opened) => opened,
         Err(error) => return StageResult::Failed(source_failure(error)),
     };
     if opened.stamp != stamp {
         return StageResult::Failed(Failure::SourceChanged);
     }
-    let digest = {
+    let (digest, read) = {
+        let mut limited = opened.reader.take(stamp.size.saturating_add(1));
         let mut counted = CountingReader {
-            inner: &mut opened.reader,
+            inner: &mut limited,
             cancel,
             done: 0,
             total: stamp.size,
             progress,
         };
-        match dedupe_hash(&mut counted) {
+        let digest = match dedupe_hash(&mut counted) {
             Ok(digest) => digest,
             Err(Error::Cancelled) => return StageResult::Cancelled,
             Err(_) if cancel.is_cancelled() => return StageResult::Cancelled,
             Err(_) => return StageResult::Failed(Failure::Io),
-        }
+        };
+        (digest, counted.done)
     };
+    if read != stamp.size {
+        return StageResult::Failed(Failure::SourceChanged);
+    }
     // Size/mtime alone cannot prove stability; a source replaced during the
     // pass would otherwise certify a digest of different bytes.
     match seams.source.open(bundle.spec.source) {
@@ -109,7 +114,7 @@ fn hash(bundle: &mut Bundle, seams: &Seams, cancel: &CancelToken, progress: &mut
     StageResult::Succeeded
 }
 
-fn dedupe(bundle: &mut Bundle, seams: &Seams) -> StageResult {
+fn dedupe(bundle: &mut Bundle, seams: &Seams, cancel: &CancelToken) -> StageResult {
     let Some(hash) = bundle.hash.as_ref() else {
         return StageResult::Failed(Failure::Io);
     };
@@ -128,17 +133,30 @@ fn dedupe(bundle: &mut Bundle, seams: &Seams) -> StageResult {
     // A duplicate skips Encrypt, so the digest check there cannot protect this
     // path. Re-hash before accepting the match: the source may have been replaced
     // with same-size content and an unchanged stamp.
-    let mut opened = match seams.source.open(bundle.spec.source) {
+    let opened = match seams.source.open(bundle.spec.source) {
         Ok(opened) => opened,
         Err(error) => return StageResult::Failed(source_failure(error)),
     };
     if Some(opened.stamp) != bundle.stamp {
         return StageResult::Failed(Failure::SourceChanged);
     }
-    match dedupe_hash(&mut opened.reader) {
-        Ok(digest) if digest == *hash => {}
-        Ok(_) => return StageResult::Failed(Failure::SourceChanged),
-        Err(_) => return StageResult::Failed(Failure::Io),
+    let verified = {
+        let mut limited = opened.reader.take(opened.stamp.size.saturating_add(1));
+        let mut counted = CountingReader {
+            inner: &mut limited,
+            cancel,
+            done: 0,
+            total: opened.stamp.size,
+            progress: &mut |_, _| {},
+        };
+        match dedupe_hash(&mut counted) {
+            Ok(digest) => (digest, counted.done),
+            Err(_) if cancel.is_cancelled() => return StageResult::Cancelled,
+            Err(_) => return StageResult::Failed(Failure::Io),
+        }
+    };
+    if verified.1 != opened.stamp.size || verified.0 != *hash {
+        return StageResult::Failed(Failure::SourceChanged);
     }
     if matched.collection_id == bundle.spec.collection_id {
         let file_id = matched.file_id;
@@ -232,7 +250,8 @@ fn encrypt_stage(
                 Control::Continue
             }
         };
-        match encrypt(&mut opened.reader, writer, &key, control) {
+        let mut limited = opened.reader.by_ref().take(stamp.size.saturating_add(1));
+        match encrypt(&mut limited, writer, &key, control) {
             Ok(file) => {
                 if file.hash != *hash || file.size.plaintext != stamp.size {
                     failure = Some(Failure::SourceChanged);
@@ -284,6 +303,7 @@ fn encrypt_stage(
     // and metadata, then the file key wrapped by the collection key
     // (`upload-service.ts:1172-1196`).
     let wrapped = secretbox::encrypt(key.as_bytes(), &bundle.spec.collection_key);
+    bundle.encrypted_attempt = Some(bundle.attempt);
     bundle.file_key = Some(key);
     bundle.file = Some(FileArtifact {
         header: file.header,
@@ -348,10 +368,36 @@ fn put(bundle: &mut Bundle, seams: &Seams, cancel: &CancelToken, progress: &mut 
     let Some(stamp) = bundle.stamp else {
         return StageResult::Failed(Failure::Io);
     };
-    match seams.source.open(bundle.spec.source) {
-        Ok(opened) if opened.stamp == stamp => {}
+    let opened = match seams.source.open(bundle.spec.source) {
+        Ok(opened) if opened.stamp == stamp => opened,
         Ok(_) => return StageResult::Failed(Failure::SourceChanged),
         Err(error) => return StageResult::Failed(source_failure(error)),
+    };
+    if bundle
+        .encrypted_attempt
+        .is_some_and(|attempt| attempt != bundle.attempt)
+    {
+        let Some(hash) = bundle.hash.as_ref() else {
+            return StageResult::Failed(Failure::Io);
+        };
+        let (digest, read) = {
+            let mut limited = opened.reader.take(stamp.size.saturating_add(1));
+            let mut counted = CountingReader {
+                inner: &mut limited,
+                cancel,
+                done: 0,
+                total: stamp.size,
+                progress: &mut |_, _| {},
+            };
+            match dedupe_hash(&mut counted) {
+                Ok(digest) => (digest, counted.done),
+                Err(_) if cancel.is_cancelled() => return StageResult::Cancelled,
+                Err(_) => return StageResult::Failed(Failure::Io),
+            }
+        };
+        if read != stamp.size || digest != *hash {
+            return StageResult::Failed(Failure::SourceChanged);
+        }
     }
     if let Some(file) = bundle.file.as_ref().filter(|file| !file.uploaded) {
         let (Some(url), ciphertext_size) = (file.object.as_ref(), file.ciphertext_size) else {
@@ -414,6 +460,28 @@ fn put(bundle: &mut Bundle, seams: &Seams, cancel: &CancelToken, progress: &mut 
 }
 
 fn finalize(bundle: &mut Bundle, seams: &Seams) -> StageResult {
+    let Some(stamp) = bundle.stamp else {
+        return StageResult::Failed(Failure::Io);
+    };
+    let mut opened = match seams.source.open(bundle.spec.source) {
+        Ok(opened) if opened.stamp == stamp => opened,
+        Ok(_) => return StageResult::Failed(Failure::SourceChanged),
+        Err(error) => return StageResult::Failed(source_failure(error)),
+    };
+    if bundle
+        .encrypted_attempt
+        .is_some_and(|attempt| attempt != bundle.attempt)
+    {
+        let Some(hash) = bundle.hash.as_ref() else {
+            return StageResult::Failed(Failure::Io);
+        };
+        let Ok(digest) = dedupe_hash(&mut opened.reader) else {
+            return StageResult::Failed(Failure::Io);
+        };
+        if digest != *hash {
+            return StageResult::Failed(Failure::SourceChanged);
+        }
+    }
     let Some(object_key) = bundle
         .file
         .as_ref()

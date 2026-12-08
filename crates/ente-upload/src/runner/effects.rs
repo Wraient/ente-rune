@@ -243,6 +243,9 @@ impl Runner {
                 self.jobs.insert(id, job);
             }
         }
+        if self.closing {
+            return;
+        }
         loop {
             let ids: Vec<JobId> = self
                 .jobs
