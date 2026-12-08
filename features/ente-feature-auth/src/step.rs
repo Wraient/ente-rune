@@ -387,16 +387,12 @@ fn snapshot_is_login(from: &FormSnapshot) -> bool {
     }
 }
 
-/// `Recovery(Account)` origin: `Password` when the account recovery started there, else
-/// the typed email (`docs/design/auth.md` §3.1).
+/// `Recovery(Account)` origin (`docs/design/auth.md` §3.1): `Password` when
+/// the recovery started there, else the typed email.
 ///
-/// Account recovery is admitted only on the password screen (`RecoverAccount`
-/// is ignored on `Email`), so the OTT and 2FA stages also restore the
-/// password form on `Back` — official `router.back()` lands on `/verify`,
-/// whose mount effect redirects to `/credentials` (`verify.tsx:207-208`).
-/// A login-purpose snapshot reaches here only off an unreachable direct
-/// `AccountRecoveryReady` answer and keeps the email origin; a stored
-/// two-factor-recovery snapshot keeps its own origin.
+/// Recovery is admitted only on the password screen, so the OTT and 2FA
+/// stages also restore it on `Back` (official `/verify` mount redirects to
+/// `/credentials`, `verify.tsx:207-208`); other origins are kept as stored.
 fn recovery_origin(from: &FormSnapshot) -> crate::machine::RecoveryOrigin {
     use crate::machine::RecoveryOrigin as Origin;
     // reason: every new `FormSnapshot` variant needs an explicit decision here; a
