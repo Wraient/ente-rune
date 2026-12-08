@@ -1201,3 +1201,36 @@ the host rejects any other attempt, so an A→B→A return cannot take the old f
 attempt. It is the same crash-free-fetch capability, not a separable feature: without the identity
 the new failure path can terminate a live request. Counted at 1,313 non-test lines (budget 1,000);
 the label is `size-exception`.
+
+## Upload effect runner: round-3 rebuttals — PR #135 (2026-12-08)
+
+Hosted CodeRabbit review at 14:25Z, after two hosted rounds. One Major was fixed: a committing
+stage that failed before recording evidence (a source missing or changed before the `Finalize`
+re-check) used to reconcile with nothing to query and strand in `Unresolved(Io)` forever. With no
+evidence no remote request could have started, so reconciliation now settles as confirmed absent:
+Retry restarts at Read or the committing stage, and Cancel settles without a query. Three Majors
+are rebutted on evidence, and the three sub-Major findings are tracked in this PR's follow-up
+comment on #125 under the bounded-review rule.
+
+- **Retry rehashes do not take a CPU stage slot.** `MAX_CPU_STAGES` bounds the automatic
+  concurrency of Hash/Metadata/Thumbnail/Encrypt. A retried `Put`/`Finalize` digest happens once
+  per user retry over a slice-2 file bounded at 16 MiB (`MULTIPART_CHUNKS = 5`, four 4 MiB
+  chunks), so it is tens of milliseconds; reserving or releasing a slot per dispatch adds
+  reservation state for no observable user effect, and charging every PUT retry would serialise
+  ordinary uploads. Revisit with multipart in 2b, where the same digest stops being small.
+- **The `Finalize` retry digest bound is slice-2b work.** #125 (comment 7519677090) already
+  records that this re-check must follow the `put` pattern (bounded, cancellation-aware) once
+  large multipart files exist. At slice 2 a grown source changes its stamp and is rejected before
+  the digest; the remaining unbounded read is at most 16 MiB.
+- **A cancel during the journal write is a commit race, not data loss.** The design keeps
+  confirmed commits (`UploadEffect::Abort`: "Confirmed Created/link facts remain valid");
+  `created_answer_during_abort_wins_the_cancellation` pins that a create which starts before the
+  abort lands reports `Uploaded`. An uncertain create/link settles through `settle_after_exit`
+  before the job finishes, so cancellation never discards an unrecorded remote object; a lost
+  cancel only means the upload the user queued completed.
+- **`LinkExisting` replay binds to the matched remote file, not fresh source bytes.** This
+  attempt's `Dedupe` rehashed the source before accepting the match, and the link request adds
+  that exact server-side file to the collection without uploading any local bytes. A replacement
+  at the same path is a later upload job; re-reading the source on every link replay would add a
+  full digest pass for a rare same-path replacement after a failed link, with no ciphertext to
+  invalidate.
