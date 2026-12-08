@@ -2,6 +2,7 @@ use bip39::{Language, Mnemonic};
 
 use ente_core::b64;
 use ente_core::crypto::{self, Key, SecretVec, secretbox};
+use zeroize::Zeroizing;
 
 use super::KeyAttributes;
 use crate::error::{Error, Result};
@@ -39,23 +40,28 @@ pub(crate) fn get_recovery_key_bytes(master_key: &Key, attributes: &KeyAttribute
 
 // Accept 24-word English BIP-39 mnemonics and legacy hex recovery keys.
 pub fn recovery_key_from_mnemonic_or_hex(recovery_key_mnemonic_or_hex: &str) -> Result<SecretVec> {
-    let trimmed_input = recovery_key_mnemonic_or_hex
-        .split_whitespace()
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
+    // reason: the joined key is a full secret copy; `Zeroizing` wipes it on
+    // drop so a typed 24-word key never lingers in freed heap memory.
+    let joined: Zeroizing<String> = Zeroizing::new(
+        recovery_key_mnemonic_or_hex
+            .split_whitespace()
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    let trimmed_input: &str = &joined;
 
     let recovery_key = SecretVec::new(if trimmed_input.contains(' ') {
         if trimmed_input.split(' ').count() != 24 {
             return Err(Error::MalformedRecoveryKey);
         }
 
-        let mnemonic = Mnemonic::parse_in_normalized(Language::English, &trimmed_input)
-            .map_err(|_| Error::MalformedRecoveryKey)?;
+        let mnemonic =
+            Mnemonic::parse_in_normalized(Language::English, trimmed_input).map_err(|_| Error::MalformedRecoveryKey)?;
         mnemonic.to_entropy()
     } else {
-        hex::decode(&trimmed_input).map_err(|_| Error::MalformedRecoveryKey)?
+        hex::decode(trimmed_input).map_err(|_| Error::MalformedRecoveryKey)?
     });
 
     if recovery_key.len() != 32 {

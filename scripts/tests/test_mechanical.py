@@ -484,6 +484,42 @@ else:
         # A compatible revision follows the same staged path and publishes the patch.
         # Fixed unpatched context: independent of branch refs and safe after merge.
         login.write_text("impl LoginFlow {\n    pub async fn start(client: &AccountsClient, email: String) -> Result<(Self, LoginStep)> {\n")
+        # Fixed unpatched context for the recovery hunk: the import block and the
+        # join that builds the intermediate key copy the patch wraps in Zeroizing.
+        recovery = self.root / "rust/crates/accounts/src/auth/recovery.rs"
+        recovery.parent.mkdir(parents=True)
+        recovery.write_text(
+            "use bip39::{Language, Mnemonic};\n"
+            "\n"
+            "use ente_core::b64;\n"
+            "use ente_core::crypto::{self, Key, SecretVec, secretbox};\n"
+            "\n"
+            "use super::KeyAttributes;\n"
+            "use crate::error::{Error, Result};\n"
+            "\n"
+            "// Accept 24-word English BIP-39 mnemonics and legacy hex recovery keys.\n"
+            "pub fn recovery_key_from_mnemonic_or_hex(recovery_key_mnemonic_or_hex: &str) -> Result<SecretVec> {\n"
+            "    let trimmed_input = recovery_key_mnemonic_or_hex\n"
+            "        .split_whitespace()\n"
+            "        .map(str::trim)\n"
+            "        .filter(|part| !part.is_empty())\n"
+            "        .collect::<Vec<_>>()\n"
+            "        .join(\" \");\n"
+            "\n"
+            "    let recovery_key = SecretVec::new(if trimmed_input.contains(' ') {\n"
+            "        if trimmed_input.split(' ').count() != 24 {\n"
+            "            return Err(Error::MalformedRecoveryKey);\n"
+            "        }\n"
+            "\n"
+            "        let mnemonic = Mnemonic::parse_in_normalized(Language::English, &trimmed_input)\n"
+            "            .map_err(|_| Error::MalformedRecoveryKey)?;\n"
+            "        mnemonic.to_entropy()\n"
+            "    } else {\n"
+            "        hex::decode(&trimmed_input).map_err(|_| Error::MalformedRecoveryKey)?\n"
+            "    });\n"
+            "\n"
+            "    if recovery_key.len() != 32 {\n"
+        )
         (self.root / "LICENSE").write_text("fixture license\n")
         (self.root / "rust/clippy.toml").write_text("# fixture\n")
         self.git("add", "rust", "LICENSE")
@@ -494,6 +530,8 @@ else:
         self.assertFalse(sentinel.exists())
         self.assertIn("pub fn snapshot", (sentinel.parent / "src/login.rs").read_text())
         self.assertIn("pub fn recover_with_key", (sentinel.parent / "src/login.rs").read_text())
+        staged_recovery = sentinel.parent / "src/auth/recovery.rs"
+        self.assertIn("Zeroizing<String>", staged_recovery.read_text())
         staged_core = project / "vendor/ente/core/src/crypto/random_access.rs"
         self.assertIn("pub fn decrypt_chunk", staged_core.read_text())
 

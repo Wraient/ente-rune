@@ -56,7 +56,9 @@ impl LoginFlow {
     /// Whether this flow holds the auth response account recovery decrypts
     /// against (`web/packages/accounts/pages/recover.tsx:34-58` at ente
     /// `82415ed`: without `encryptedToken`/`token` the page sends the login
-    /// OTT first).
+    /// OTT first). Checked as `Password(Some(_))`: a verified response that
+    /// carries no token still opens the recovery form, then fails closed as
+    /// `Other` (feature `Transient`) instead of re-sending an OTT.
     pub fn has_auth_response(&self) -> bool {
         matches!(self.state, State::Password(Some(_)))
     }
