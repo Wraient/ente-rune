@@ -8,12 +8,18 @@
 //! state (corrupt bytes end it terminally instead).
 //!
 //! The current photo fetches through the leased `ViewerCommand::Fetch` path the design
-//! specifies (`docs/design/viewer-runner.md`): one absolute, attempt-tagged deadline per
-//! effect, a plaintext-slot reservation admitted with the send, and a lease that keeps the
+//! specifies (`docs/design/viewer-runner.md`): one attempt-tagged fetch per effect, a
+//! plaintext-slot reservation admitted with the send, and a lease that keeps the
 //! delivered file alive until its decode has opened it — rapid back-and-forth navigation
-//! cannot delete a delivered path before decode. The bounded retry, terminal failures and
-//! attempt-token fencing 3c-1 established are unchanged; a retired answer is silent, so an
-//! A→B→A return cannot take the first request's answer for its own.
+//! cannot delete a delivered path before decode. The fetch carries no absolute deadline:
+//! Electron awaits the download fetch with no timeout at all
+//! (`download-core.ts:248,297` at 82415ed), and a fixed bound fails large photos on slow
+//! links while a wedged transfer still ends in the transport's own connect (15 s) and
+//! per-read (30 s) timeouts (`vendor/ente/core/src/http.rs`). The attempt-tagged fence
+//! still retires the fetch when superseded or closed, so nothing runs past its need. The
+//! bounded retry, terminal failures and attempt-token fencing 3c-1 established are
+//! unchanged; a retired answer is silent, so an A→B→A return cannot take the first
+//! request's answer for its own.
 //!
 //! Download progress mirrors the official download-progress UI
 //! (`web/packages/gallery/components/viewer/download-progress.ts:4-16` at 82415edd:
@@ -30,9 +36,16 @@ use rune::Tx;
 
 use crate::{State, ViewerMount};
 
-/// Absolute fetch deadline for a leased current-photo fetch: long enough for a bounded
-/// transfer on a slow link, while a wedged fetch still terminates instead of loading forever.
-const FETCH_DEADLINE_SECS: u64 = 60;
+/// How far out a leased fetch's attempt-tagged fence sits: far beyond any realistic
+/// transfer (the 129 MiB lane cap at a 50 kbps trickle takes ~6 h), so the deadline never
+/// decides a download. A wedged fetch still terminates in the transport's own timeouts,
+/// and supersede/close retires the fence outright.
+const FETCH_DEADLINE: Duration = Duration::from_secs(24 * 3600);
+/// The fence deadline for a leased current-photo fetch. A pure function of the clock so
+/// journeys pin the no-absolute-bound decision directly.
+pub(crate) fn fetch_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + FETCH_DEADLINE
+}
 /// Absolute decode deadline for the slots-owned detail decode, covering lane queueing
 /// behind the single decode permit and the undrained handoff.
 const DECODE_DEADLINE_SECS: u64 = 60;
@@ -144,10 +157,26 @@ pub(crate) fn answer(s: &mut State, now: f64, ticket: ViewerTicket, answer: View
             changed
         }
         ViewerAnswer::Failed(failure) => {
-            // A decode owns its attempt from the Decode command the host sent: its
-            // failure retries the decode through the slot machine, never the fetch.
-            // Any other failure answers the in-flight fetch.
-            if s.pending_decodes.remove(&ticket.attempt) {
+            // Fetch and decode tickets live in different attempt spaces: the ticket
+            // carries the source machine's attempt for a fetch and the slots
+            // machine's for a decode. A live fetch failure must reach the source
+            // machine even when its number collides with an outstanding decode,
+            // or the photo sits on "Preparing download" with no retry; anything
+            // else that is not an outstanding decode answers a retired attempt
+            // and stays silent.
+            if s.viewer_source.fetch_attempt(ticket.file_id) == Some(ticket.attempt) {
+                return feed(
+                    s,
+                    now,
+                    SourceEvent::Failed {
+                        file: ticket.file_id,
+                        attempt: ticket.attempt,
+                        retryable: fetch_retryable(&failure),
+                    },
+                    tx,
+                );
+            }
+            if s.pending_decodes.remove(&(ticket.file_id, ticket.attempt)) {
                 return pump(
                     s,
                     now,
@@ -159,19 +188,10 @@ pub(crate) fn answer(s: &mut State, now: f64, ticket: ViewerTicket, answer: View
                     tx,
                 );
             }
-            feed(
-                s,
-                now,
-                SourceEvent::Failed {
-                    file: ticket.file_id,
-                    attempt: ticket.attempt,
-                    retryable: fetch_retryable(&failure),
-                },
-                tx,
-            )
+            false
         }
         ViewerAnswer::Decoded(image) => {
-            s.pending_decodes.remove(&ticket.attempt);
+            s.pending_decodes.remove(&(ticket.file_id, ticket.attempt));
             // The Ready slot carries the image's natural dimensions, so zoom, pan
             // and the zoom control work for grid-opened stills.
             let rgba = image.into_rgba();
@@ -190,9 +210,14 @@ pub(crate) fn answer(s: &mut State, now: f64, ticket: ViewerTicket, answer: View
 }
 
 /// Download progress for the leased fetch (`ente_sync::Event::ViewerProgress`,
-/// coalesced per ticket by the engine queue). Only the live fetching slot mirrors it,
-/// under its own attempt, and only changed visible progress rebuilds.
+/// coalesced per ticket by the engine queue). The ticket answers the source machine's
+/// live fetch; mirror it into the slot admission opened under its own attempt. The two
+/// counters coincide only for the first fetch, so comparing them drops every later
+/// photo's (and every retry's) progress. Only changed visible progress rebuilds.
 pub(crate) fn progress(s: &mut State, now: f64, ticket: ViewerTicket, progress: FetchProgress, tx: &mut Tx) -> bool {
+    if s.viewer_source.fetch_attempt(ticket.file_id) != Some(ticket.attempt) {
+        return false;
+    }
     let live = match s.viewer.state() {
         ViewerState::Open(open) => open.current_slot().and_then(|slot| match &slot.state {
             ente_feature_viewer::SlotState::Fetching { attempt, .. } if slot.file_id == ticket.file_id => {
@@ -202,15 +227,15 @@ pub(crate) fn progress(s: &mut State, now: f64, ticket: ViewerTicket, progress: 
         }),
         ViewerState::Closed { .. } => None,
     };
-    if live != Some(ticket.attempt) {
+    let Some(attempt) = live else {
         return false;
-    }
+    };
     pump(
         s,
         now,
         ViewerEvent::FetchProgress {
             file_id: ticket.file_id,
-            attempt: ticket.attempt,
+            attempt,
             progress: match progress {
                 FetchProgress::Preparing => ente_feature_viewer::DownloadProgress::Preparing,
                 FetchProgress::Downloading { loaded, total } => {
@@ -399,6 +424,11 @@ fn run_effect(s: &mut State, now: f64, effect: ViewerEffect, queue: &mut VecDequ
             }
             // A host-driven close (logout, emptied timeline) must not leave a stale opener.
             s.viewer.clear_return_focus();
+            // Retire any decode still owned under a superseded number, and retire
+            // the runner's fetch and decode jobs outright: without an explicit
+            // close the download keeps running with plaintext until its fence.
+            s.pending_decodes.clear();
+            send_viewer_command(s, ente_sync::viewer::ViewerCommand::Close, TestViewerSent::Close);
         }
         ViewerEffect::WakeAt { deadline, timer } => {
             s.viewer_timer = ViewerTimer::Armed { timer, deadline };
@@ -412,15 +442,42 @@ fn run_effect(s: &mut State, now: f64, effect: ViewerEffect, queue: &mut VecDequ
         ViewerEffect::SetFullscreen(fullscreen) => tx.set_full_screen(fullscreen),
         ViewerEffect::Rebuild => changed = true,
         // Retry resets the failed slot and re-admits; the source machine owns the refusal.
-        ViewerEffect::FetchFullFile { file_id, .. } => {
+        ViewerEffect::FetchFullFile { file_id, attempt } => {
             if matches!(s.viewer_source.phase(), SourcePhase::Failed { file, .. } if file == file_id) {
                 changed |= feed(s, now, SourceEvent::Retry { file: file_id }, tx);
+            } else if let Some(path) = s.viewer_source.delivered(file_id) {
+                // The source already holds this file: the slots re-admitted it after
+                // a retryable decode failure, so decode the delivered bytes again
+                // instead of refetching. A fetch in flight or on backoff owns the
+                // next answer, so nothing re-dispatches outside a delivery.
+                changed |= pump(
+                    s,
+                    now,
+                    ViewerEvent::FetchReady {
+                        file_id,
+                        attempt,
+                        source: FullSource::Path(path),
+                    },
+                    tx,
+                );
             }
         }
-        // A navigation or close supersedes the in-flight fetch: the runner retires
-        // it when the next fetch arrives or the viewer closes, so its late
-        // answer stays silent without an extra cancel.
-        ViewerEffect::CancelFullFile { .. } => {}
+        // A navigation or close supersedes the in-flight fetch: retire the source's
+        // live attempt for this file in the runner, so the download stops instead
+        // of running to its fence with plaintext. The effect carries the slots'
+        // attempt while the runner fences the source machine's, so resolve the
+        // source's live attempt for the file. A cancel for a file the source is
+        // not fetching (already superseded or answered) retires nothing, and the
+        // runner's attempt match keeps a superseding fetch safe.
+        ViewerEffect::CancelFullFile { file_id, .. } => {
+            if let Some(attempt) = s.viewer_source.fetch_attempt(file_id) {
+                send_viewer_command(
+                    s,
+                    ente_sync::viewer::ViewerCommand::CancelFetch { attempt },
+                    TestViewerSent::CancelFetch { attempt },
+                );
+            }
+        }
         ViewerEffect::DecodeFull {
             file_id,
             attempt,
@@ -435,6 +492,13 @@ fn run_effect(s: &mut State, now: f64, effect: ViewerEffect, queue: &mut VecDequ
                 // The delivery the decode belongs to is gone (close won the race
                 // with the poll): fail retryably so the slot backs off and a live
                 // re-admission refetches, instead of stranding it Decoding.
+                #[cfg(test)]
+                if s.test_fetch_admitted {
+                    // The fixture runtime has no engine and no lease registry: the
+                    // staged admission stands in for the worker, whose answer the
+                    // test stages through `answer` or the viewer dispatch.
+                    return false;
+                }
                 queue.push_back(ViewerEvent::Decoded {
                     file_id,
                     attempt,
@@ -483,15 +547,31 @@ fn run_effect(s: &mut State, now: f64, effect: ViewerEffect, queue: &mut VecDequ
                     )),
                 });
             } else {
-                s.pending_decodes.insert(attempt);
+                s.pending_decodes.insert((file_id, attempt));
             }
         }
-        // Decode generations are fenced by attempt: a superseding decode retires
-        // the live one in the runner, and stale answers never match a live slot.
+        // Decode generations stay slot-local: the runner fences decodes AND fetches
+        // against one floor, but its fetch tickets carry the source machine's attempts
+        // while decodes carry the slots'. Forwarding the slots' floor would reject
+        // later source-attempt fetches as permanent, so a retired decode's answer
+        // just matches no live slot instead. Closing still retires runner work
+        // through `Closed` below.
         ViewerEffect::DecodeGeneration(_) => {}
         ViewerEffect::PaintFull { .. } | ViewerEffect::Resample { .. } => {}
     }
     changed
+}
+
+/// Sends a viewer command that carries no fetch or decode answer: cancels and closes
+/// never refuse-fail a slot, so a refused send only logs. Tests record the intent.
+fn send_viewer_command(s: &mut State, command: ente_sync::viewer::ViewerCommand, _sent: TestViewerSent) {
+    #[cfg(test)]
+    s.test_sent_viewer.push(_sent);
+    if let Some(engine) = s.engine()
+        && let Err(refused) = engine.send(ente_sync::Command::Viewer(command))
+    {
+        log::warn!("viewer: engine refused a viewer command ({:?})", refused.reason);
+    }
 }
 
 /// The open viewer's current file when the Fit path draws it (still images, PLAN D8).
@@ -507,6 +587,15 @@ fn current_still(state: &ViewerState) -> Option<i64> {
 /// slot fails retryably instead of hanging.
 fn engine_generation(s: &State) -> u64 {
     s.engine().map(ente_sync::EngineHandle::worker_generation).unwrap_or(0)
+}
+
+/// Test-only record of answer-less viewer commands the host sent (cancels and closes),
+/// so journeys pin the retirement wiring without a real worker. Only constructed under
+/// `cfg(test)`; the non-test build just drops the intent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TestViewerSent {
+    CancelFetch { attempt: u64 },
+    Close,
 }
 
 /// Releases delivered leases the viewer no longer shows. The current photo's lease stays
@@ -538,9 +627,10 @@ fn feed(s: &mut State, now: f64, event: SourceEvent, tx: &mut Tx) -> bool {
                         path: ente_feature_viewer::fixture::FIT_FIXTURE.into(),
                     }),
                     (ente_feature_gallery::machine::Source::Engine, Some(engine)) => {
-                        // The leased engine fetch: one absolute, attempt-tagged deadline, with
-                        // the engine's plaintext-slot reservation. A refusal fails the attempt
-                        // through the normal path, so the bounded retry backs off.
+                        // The leased engine fetch: attempt-tagged, with the engine's
+                        // plaintext-slot reservation. No absolute bound (see
+                        // `FETCH_DEADLINE`); a refusal fails the attempt through the
+                        // normal path, so the bounded retry backs off.
                         let ticket = ViewerTicket {
                             generation: engine.worker_generation(),
                             attempt,
@@ -548,7 +638,7 @@ fn feed(s: &mut State, now: f64, event: SourceEvent, tx: &mut Tx) -> bool {
                         };
                         let command = ente_sync::Command::Viewer(ente_sync::viewer::ViewerCommand::Fetch {
                             ticket,
-                            deadline: tokio::time::Instant::now() + Duration::from_secs(FETCH_DEADLINE_SECS),
+                            deadline: fetch_deadline(),
                             reservation: None,
                         });
                         if let Err(refused) = engine.send(command) {

@@ -334,7 +334,7 @@ fn scan_attempts(
                     "duplicate decode attempt"
                 );
             }
-            ViewerEffect::CancelFullFile { attempt } => {
+            ViewerEffect::CancelFullFile { attempt, .. } => {
                 out_fetch.remove(attempt);
             }
             ViewerEffect::DecodeGeneration(generation) => {

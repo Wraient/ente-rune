@@ -44,6 +44,10 @@ mod viewer_host;
 #[cfg(test)]
 mod viewer_host_detail_tests;
 #[cfg(test)]
+mod viewer_host_fetch_tests;
+#[cfg(test)]
+mod viewer_host_staging;
+#[cfg(test)]
 mod viewer_host_tests;
 mod viewer_scenes;
 #[cfg(test)]
@@ -175,9 +179,15 @@ pub struct State {
     /// it. Pruned to the current photo every poll; closing the viewer drops all.
     fetch_leases: HashMap<i64, ente_sync::FetchedFile>,
     /// Decode attempts the host sent to the engine's viewer runner and still owes an
-    /// answer: their failures decode instead of refetching. Attempts are unique
-    /// across fetch and decode, so a failure not listed here answers a fetch.
-    pending_decodes: HashSet<u64>,
+    /// answer: their failures decode instead of refetching. Fetch tickets live in a
+    /// different attempt space (the source machine's), so entries are keyed by file
+    /// and attempt, and a failure answering the source's live fetch reaches the
+    /// source machine even when its number collides with an outstanding decode.
+    pending_decodes: HashSet<(i64, u64)>,
+    /// Test-only record of answer-less viewer commands the host sent (cancels and
+    /// closes), so journeys pin the retirement wiring without a real worker.
+    #[cfg(test)]
+    pub(crate) test_sent_viewer: Vec<viewer_host::TestViewerSent>,
     /// The current photo's Fit texture host, shared with the compositor (`fit_gpu`).
     pub fit: FitLink<FitTexture>,
     /// Set by the host's wakes (decode answers, ownership notices, fences); `app_poll` pumps it.
@@ -257,6 +267,8 @@ impl State {
             test_event: None,
             #[cfg(test)]
             test_fetch_admitted: false,
+            #[cfg(test)]
+            test_sent_viewer: Vec::new(),
             #[cfg(test)]
             auth_logout_requests: 0,
         }

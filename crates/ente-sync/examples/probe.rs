@@ -323,7 +323,9 @@ fn main() -> Result<()> {
                 }
             }
             Event::ViewerProgress { .. } => {}
-            other => bail!("unexpected event while fetching the full file: {other:?}"),
+            // A background sync can interleave its own events while the fetch runs;
+            // only the fetch ticket's answer ends the wait.
+            _ => {}
         }
     }
     probe.engine.shutdown()?;

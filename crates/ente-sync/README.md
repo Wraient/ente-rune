@@ -114,13 +114,14 @@ as decrypted JPEG bytes, never decoded pixels. The UI owns decoding and image me
 The 64-event queue applies media backpressure at 48 events; draining it resumes
 queued work. Progress is coalesced and old control/error events may be replaced
 if a consumer never drains them; answers to media requests (ready, failed, overloaded,
-full file) are never evicted, and overload notices merge into one.
+viewer) are never evicted, and overload notices merge into one.
 
-Full-file downloads stream upstream secretstream decryption to a private staging
-file, then emit `FullFileReady { id, path }`. Only one full download runs and only
-the latest pending full-file request is kept. The UI must read/decode/copy that path
-before requesting another full file; a later full download replaces the previous
-file and retracts its event if still undrained, so a drained path always exists. Staging files are removed at startup and logout. Engine shutdown preserves
+Full-file downloads run on the leased viewer lane: one attempt-tagged `ViewerCommand::Fetch`
+per effect, streaming upstream secretstream decryption to a private `{generation}-{attempt}-{file}.viewer`
+staging file. Admission reserves one plaintext slot; delivery installs a live lease that keeps
+the file alive until its decode has opened it, and the lease is dropped (queueing deletion)
+when superseded, closed or logged out. A newer fetch retires the previous job; a late answer
+from a retired fence stays silent. Staging files are swept at startup. Engine shutdown preserves
 the session and thumbnails. `shutdown()` waits for teardown and should run outside
 the UI render path; Drop signals shutdown without waiting.
 
@@ -135,7 +136,7 @@ the UI render path; Drop signals shutdown without waiting.
 | Data and cache directory `engine.lock` | Empty; locked by the engine that owns this profile |
 | Data directory `session-<hex origin>.generation` | Non-secret, per-endpoint counter of the newest session save, so the newest of keyring/fallback resumes without relying on the clock |
 | `ProjectDirs::cache_dir()/owner-<hash>/{id}.jpg` | Decrypted thumbnails, same at-rest behavior as desktop OPFS. `<hash>` is BLAKE2b-128 of endpoint + user id |
-| Owner directory `{id}-{request}.full[.part]` | Transient full-size plaintext, one path per request; a delivered path stays valid until the next `FullFileReady`, and all are swept at engine start |
+| Owner directory `{generation}-{attempt}-{file}.viewer` | Transient full-size plaintext, one path per fetch; a live lease protects a delivered file until its decode opens it, and superseded/closed deliveries queue for deletion |
 | `~/.config/ente-rune/env` | Local probe credentials only; never read by the library, logged, or committed |
 
 On this Linux host the directories are `~/.local/share/ente-rune` and
