@@ -408,7 +408,9 @@ fn recovery_origin(from: &FormSnapshot) -> crate::machine::RecoveryOrigin {
         FormSnapshot::EmailCode { email, .. } => Origin::Email(crate::machine::EmailField::unchecked(email.clone())),
         FormSnapshot::SecondFactor(opts) | FormSnapshot::PasskeyWaiting { prior: opts, .. } => {
             if opts.purpose == FlowPurpose::AccountRecovery {
-                Origin::Password { email: opts.email.clone() }
+                Origin::Password {
+                    email: opts.email.clone(),
+                }
             } else {
                 Origin::Email(crate::machine::EmailField::unchecked(opts.email.clone()))
             }
