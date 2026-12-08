@@ -12,9 +12,12 @@ const CODE: &str = "123456";
 const PASSWORD: &str = "hunter2-agent-sentinel";
 /// A stand-in secret that must never surface in replies, the tree, a11y, state or logs.
 const SECRET_SENTINEL: &str = "s3ntinel-driver-redaction-probe";
+/// A 4-digit PIN: incomplete for the 6-digit boxes, so it stays visible without
+/// auto-submitting and every evidence path must redact it.
+pub(crate) const PIN: &str = "4729";
 
 /// A fresh mock-backed session on a scratch profile; the real profile is never touched.
-fn session(items: Option<usize>) -> (Driver, tempfile::TempDir) {
+pub(crate) fn session(items: Option<usize>) -> (Driver, tempfile::TempDir) {
     crate::mock_accounts_tests::once_mock_keyring();
     let dir = tempfile::tempdir().unwrap();
     let mock = if items.is_some() {
@@ -27,6 +30,7 @@ fn session(items: Option<usize>) -> (Driver, tempfile::TempDir) {
     secrets.insert("ENTE_TEST_EMAIL".into(), Secret::new(EMAIL.into()));
     secrets.insert("ENTE_TEST_CODE".into(), Secret::new(CODE.into()));
     secrets.insert("ENTE_TEST_PASSWORD".into(), Secret::new(PASSWORD.into()));
+    secrets.insert("ENTE_TEST_PIN".into(), Secret::new(PIN.into()));
     secrets.insert("ENTE_TEST_PROBE".into(), Secret::new(SECRET_SENTINEL.into()));
     let config = ente_sync::Config {
         endpoint,
@@ -42,7 +46,7 @@ fn session(items: Option<usize>) -> (Driver, tempfile::TempDir) {
 }
 
 /// Run one command and require success, returning the reply.
-fn run(driver: &mut Driver, command: &serde_json::Value) -> serde_json::Value {
+pub(crate) fn run(driver: &mut Driver, command: &serde_json::Value) -> serde_json::Value {
     let reply = driver.execute(command);
     assert_eq!(reply["ok"], true, "command {command} failed: {reply}");
     reply
@@ -58,7 +62,7 @@ fn run_fails(driver: &mut Driver, command: &serde_json::Value) -> serde_json::Va
 /// Assert no secret value surfaces in a reply: the planted probe plus the real mock
 /// account secrets. (The typed email legitimately shows in the tree afterwards, as with
 /// a real user typing it; it must still never appear in a command, reply or transcript.)
-fn assert_redacted(reply: &serde_json::Value) {
+pub(crate) fn assert_redacted(reply: &serde_json::Value) {
     let text = serde_json::to_string(reply).unwrap();
     for secret in [SECRET_SENTINEL, PASSWORD, CODE] {
         assert!(!text.contains(secret), "secret leaked into reply: {text}");
@@ -67,7 +71,7 @@ fn assert_redacted(reply: &serde_json::Value) {
 
 /// Wait for a screen key, then for the app to go quiet, so taps land on the settled
 /// layout: async arrivals (font loads) can shift coordinates after the first present.
-fn wait_screen(driver: &mut Driver, key: &str) {
+pub(crate) fn wait_screen(driver: &mut Driver, key: &str) {
     run(
         driver,
         &serde_json::json!({"cmd": "wait", "for": {"key": key}, "timeout_ms": 60_000}),
@@ -91,7 +95,11 @@ fn protocol_round_trip_over_mock() {
     let reply = run(&mut driver, &serde_json::json!({"cmd": "tree"}));
     assert!(reply["tree"].is_array());
     let reply = run(&mut driver, &serde_json::json!({"cmd": "a11y"}));
-    assert!(reply["a11y"].is_object() || reply["a11y"].is_array() || reply["a11y"].is_null());
+    let dump = serde_json::to_string(&reply["a11y"]).unwrap();
+    assert!(
+        dump.contains("auth-email-screen"),
+        "a11y dump names no presented keys: {dump}"
+    );
     // Unknown commands fail loudly instead of hanging the client.
     let reply = driver.execute(&serde_json::json!({"cmd": "frobnicate"}));
     assert_eq!(reply["ok"], false);
@@ -208,11 +216,8 @@ fn login_logout_journey_with_redaction() {
         &serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_CODE"}),
     );
     assert_redacted(&reply);
-    run(
-        &mut driver,
-        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
-    );
-    run(&mut driver, &serde_json::json!({"cmd": "tap", "key": "auth-primary"}));
+    // The complete code auto-submits on paste: no primary tap, which would submit
+    // an empty password on the next screen.
     wait_screen(&mut driver, "auth-password-screen");
 
     let reply = run(&mut driver, &serde_json::json!({"cmd": "tree"}));
@@ -257,109 +262,6 @@ fn login_logout_journey_with_redaction() {
     assert_redacted(&reply);
 }
 
-/// The seeded fixture library survives sign-in as the grid, and a scrubber drag
-/// settles back to idle: the resume `SignedOut` clears the initial fixture, so the
-/// driver reseeds it on the first `SignedIn` frame.
-#[test]
-fn mock_items_keep_the_grid_after_sign_in() {
-    let (mut driver, _dir) = session(Some(600));
-    wait_screen(&mut driver, "auth-email-screen");
-    run(&mut driver, &serde_json::json!({"cmd": "tap", "key": "auth-email"}));
-    run(
-        &mut driver,
-        &serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_EMAIL"}),
-    );
-    run(
-        &mut driver,
-        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
-    );
-    run(&mut driver, &serde_json::json!({"cmd": "tap", "key": "auth-primary"}));
-    wait_screen(&mut driver, "auth-code-screen");
-    run(
-        &mut driver,
-        &serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_CODE"}),
-    );
-    run(
-        &mut driver,
-        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
-    );
-    run(&mut driver, &serde_json::json!({"cmd": "tap", "key": "auth-primary"}));
-    wait_screen(&mut driver, "auth-password-screen");
-    run(&mut driver, &serde_json::json!({"cmd": "tap", "key": "auth-password"}));
-    run(
-        &mut driver,
-        &serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_PASSWORD"}),
-    );
-    run(
-        &mut driver,
-        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
-    );
-    run(&mut driver, &serde_json::json!({"cmd": "tap", "key": "auth-primary"}));
-    let reply = run(
-        &mut driver,
-        &serde_json::json!({"cmd": "wait", "for": {"key": "scrubber-thumb"}, "timeout_ms": 60_000}),
-    );
-    assert!(reply["frame"].as_u64().unwrap_or(0) > 0);
-    let reply = run(&mut driver, &serde_json::json!({"cmd": "state"}));
-    assert_eq!(reply["state"]["gallery"]["screen"], "Grid");
-    assert_eq!(reply["state"]["gallery"]["items"], 600);
-    run(
-        &mut driver,
-        &serde_json::json!({"cmd": "drag", "from": {"key": "scrubber-thumb"}, "dy": -200.0, "steps": 12}),
-    );
-    run(
-        &mut driver,
-        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
-    );
-    let reply = run(&mut driver, &serde_json::json!({"cmd": "state"}));
-    assert_eq!(reply["state"]["gallery"]["screen"], "Grid");
-}
-
-/// The same script twice against fresh mocks yields the same transcript: every command
-/// and reply equal after removing the schedule-dependent `frame` counter. (Frame counts
-/// depend on engine-thread scheduling; all presented states are identical.)
-#[test]
-fn same_script_twice_gives_the_same_transcript() {
-    let script = vec![
-        serde_json::json!({"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 60_000}),
-        // Settle async arrivals (font loads) before tapping: coordinates must be stable.
-        serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
-        serde_json::json!({"cmd": "state"}),
-        serde_json::json!({"cmd": "tap", "key": "auth-email"}),
-        serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_EMAIL"}),
-        serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
-        serde_json::json!({"cmd": "tree"}),
-        serde_json::json!({"cmd": "tap", "key": "auth-primary"}),
-        serde_json::json!({"cmd": "wait", "for": {"key": "auth-code-screen"}, "timeout_ms": 60_000}),
-        serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
-        serde_json::json!({"cmd": "state"}),
-        serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_CODE"}),
-        serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
-        serde_json::json!({"cmd": "tap", "key": "auth-primary"}),
-        serde_json::json!({"cmd": "wait", "for": {"key": "auth-password-screen"}, "timeout_ms": 60_000}),
-        serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
-        serde_json::json!({"cmd": "state"}),
-    ];
-    let once = run_script(&script);
-    let twice = run_script(&script);
-    assert_eq!(once, twice);
-}
-
-/// Run the script lines on a fresh session and collect the transcript (sans `frame`).
-/// Every command must succeed: a failing reply fails the test before comparison, so
-/// equal transcripts always mean equal successful runs.
-fn run_script(script: &[serde_json::Value]) -> Vec<serde_json::Value> {
-    let (mut driver, _dir) = session(None);
-    script
-        .iter()
-        .map(|command| {
-            let mut reply = run(&mut driver, command);
-            reply.as_object_mut().unwrap().remove("frame");
-            serde_json::json!({"in": crate::agent::scrub_command(command), "out": reply})
-        })
-        .collect()
-}
-
 #[test]
 fn malformed_expect_fails_before_the_command_runs() {
     let (mut driver, _dir) = session(None);
@@ -367,10 +269,12 @@ fn malformed_expect_fails_before_the_command_runs() {
         &mut driver,
         &serde_json::json!({"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 60_000}),
     );
-    // A non-object expect, an unknown predicate and a wrongly typed one all fail
-    // without running the command (no `tree` key in the reply proves no dispatch).
+    // A non-object expect, an empty one, an unknown predicate and a wrongly typed
+    // one all fail without running the command (no `tree` key in the reply proves
+    // no dispatch). Each error names the problem.
     for bad in [
         serde_json::json!({"cmd": "tree", "expect": 42}),
+        serde_json::json!({"cmd": "tree", "expect": {}}),
         serde_json::json!({"cmd": "tree", "expect": {"bogus": 1}}),
         serde_json::json!({"cmd": "tree", "expect": {"tree_contains": 42}}),
     ] {
@@ -382,6 +286,14 @@ fn malformed_expect_fails_before_the_command_runs() {
             "error names the problem: {reply}"
         );
     }
+    // An unknown top-level field fails the same way, naming the field.
+    let reply = driver.execute(&serde_json::json!({"cmd": "tree", "dy": 1.0}));
+    assert_eq!(reply["ok"], false, "unknown field passed: {reply}");
+    assert!(reply.get("tree").is_none(), "command ran despite bad field: {reply}");
+    assert!(
+        reply["error"].as_str().unwrap_or_default().contains("\"dy\""),
+        "error names the field: {reply}"
+    );
 }
 
 #[test]
@@ -396,16 +308,17 @@ fn type_text_and_key_names_never_reach_the_transcript_line() {
 
 /// A secret pasted while a plain field is focused is refused before anything is
 /// typed, so the value can never surface in the tree, the a11y dump or a snap.
+/// Classification fails closed: even a name no suffix list would catch (like the
+/// probe) is a secret.
 #[test]
 fn type_env_refuses_secrets_into_plain_fields() {
     let (mut driver, _dir) = session(None);
     wait_screen(&mut driver, "auth-email-screen");
     run(&mut driver, &serde_json::json!({"cmd": "tap", "key": "auth-email"}));
-    let reply = driver.execute(&serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_PASSWORD"}));
-    assert_eq!(
-        reply["ok"], false,
-        "secret paste into a plain field must be refused: {reply}"
-    );
+    for var in ["ENTE_TEST_PASSWORD", "ENTE_TEST_PROBE"] {
+        let reply = driver.execute(&serde_json::json!({"cmd": "type_env", "var": var}));
+        assert_eq!(reply["ok"], false, "secret paste of {var} must be refused: {reply}");
+    }
     // The refusal happens before typing: nothing secret reached the tree or a11y.
     let reply = run(&mut driver, &serde_json::json!({"cmd": "tree"}));
     assert_redacted(&reply);
@@ -445,64 +358,156 @@ fn agent_flags_are_taken_in_agent_mode_only() {
     assert_eq!(o.rune, args("--snap a.png --scene gallery --size 800x600"));
 }
 
-/// Every seed state × event pair: `NoSeed` never reseeds, `AwaitingSignIn` reseeds
-/// once on sign-in, `Seeded` stays quiet until sign-out re-arms.
-#[test]
-fn seed_step_covers_every_state_and_event() {
-    use super::driver::{SeedEffect, SeedEvent, SeedState, seed_step};
-    let signed_out = SeedEvent::AuthChanged { signed_in: false };
-    let signed_in = SeedEvent::AuthChanged { signed_in: true };
-    // No seed never reseeds, in or out.
-    assert_eq!(seed_step(&SeedState::NoSeed, signed_out), (SeedState::NoSeed, vec![]));
-    assert_eq!(seed_step(&SeedState::NoSeed, signed_in), (SeedState::NoSeed, vec![]));
-    // Waiting arms through sign-out and fires once on sign-in.
-    assert_eq!(
-        seed_step(&SeedState::AwaitingSignIn { items: 600 }, signed_out),
-        (SeedState::AwaitingSignIn { items: 600 }, vec![])
-    );
-    assert_eq!(
-        seed_step(&SeedState::AwaitingSignIn { items: 600 }, signed_in),
-        (
-            SeedState::Seeded { items: 600 },
-            vec![SeedEffect::Reseed { items: 600 }]
-        )
-    );
-    // Seeded stays quiet while signed in and re-arms on sign-out.
-    assert_eq!(
-        seed_step(&SeedState::Seeded { items: 600 }, signed_in),
-        (SeedState::Seeded { items: 600 }, vec![])
-    );
-    assert_eq!(
-        seed_step(&SeedState::Seeded { items: 600 }, signed_out),
-        (SeedState::AwaitingSignIn { items: 600 }, vec![])
-    );
-}
-
 /// Every run-loop state × event pair: only EOF, a successful `quit` or a closed
-/// stdout reaches `Done`; empty lines and ordinary commands keep reading, and
-/// `Done` stays done.
+/// stdout reaches `Done`; empty lines and ordinary commands keep reading (a
+/// failure sticks), and `Done` stays done with its code.
 #[test]
 fn run_loop_step_covers_every_state_and_event() {
     use super::{RunLoopEvent, RunLoopState, run_loop_step};
     use RunLoopEvent::{EmptyLine, Eof, Executed};
     use RunLoopState::{Done, Reading};
-    let reading = |event| run_loop_step(&Reading, event);
-    let done = |event| run_loop_step(&Done, event);
-    assert_eq!(reading(Eof), Done);
-    assert_eq!(reading(EmptyLine), Reading);
-    for quit_and_ok in [false, true] {
-        for write_failed in [false, true] {
-            let event = Executed {
-                quit_and_ok,
-                write_failed,
-            };
-            let expected = if !quit_and_ok && !write_failed { Reading } else { Done };
-            assert_eq!(reading(event), expected, "Reading + {event:?}");
-            assert_eq!(done(event), Done, "Done + {event:?}");
-        }
+    // Clean EOF quits 0; a poisoned run quits 1, whether the failure came
+    // earlier or with the final command.
+    assert_eq!(run_loop_step(&Reading { failed: false }, Eof), Done { code: 0 });
+    assert_eq!(run_loop_step(&Reading { failed: true }, Eof), Done { code: 1 });
+    // Empty lines never change anything.
+    assert_eq!(
+        run_loop_step(&Reading { failed: false }, EmptyLine),
+        Reading { failed: false }
+    );
+    assert_eq!(
+        run_loop_step(&Reading { failed: true }, EmptyLine),
+        Reading { failed: true }
+    );
+    // Ordinary commands keep reading and remember failures sticky.
+    assert_eq!(
+        run_loop_step(
+            &Reading { failed: false },
+            Executed {
+                done: false,
+                failed: false
+            }
+        ),
+        Reading { failed: false }
+    );
+    assert_eq!(
+        run_loop_step(
+            &Reading { failed: false },
+            Executed {
+                done: false,
+                failed: true
+            }
+        ),
+        Reading { failed: true }
+    );
+    assert_eq!(
+        run_loop_step(
+            &Reading { failed: true },
+            Executed {
+                done: false,
+                failed: false
+            }
+        ),
+        Reading { failed: true }
+    );
+    assert_eq!(
+        run_loop_step(
+            &Reading { failed: true },
+            Executed {
+                done: false,
+                failed: true
+            }
+        ),
+        Reading { failed: true }
+    );
+    // A finishing command exits with the remembered failure.
+    assert_eq!(
+        run_loop_step(
+            &Reading { failed: false },
+            Executed {
+                done: true,
+                failed: false
+            }
+        ),
+        Done { code: 0 }
+    );
+    assert_eq!(
+        run_loop_step(
+            &Reading { failed: false },
+            Executed {
+                done: true,
+                failed: true
+            }
+        ),
+        Done { code: 1 }
+    );
+    assert_eq!(
+        run_loop_step(
+            &Reading { failed: true },
+            Executed {
+                done: true,
+                failed: false
+            }
+        ),
+        Done { code: 1 }
+    );
+    assert_eq!(
+        run_loop_step(
+            &Reading { failed: true },
+            Executed {
+                done: true,
+                failed: true
+            }
+        ),
+        Done { code: 1 }
+    );
+    // Done stays done with its code.
+    for event in [
+        Eof,
+        EmptyLine,
+        Executed {
+            done: false,
+            failed: false,
+        },
+        Executed {
+            done: false,
+            failed: true,
+        },
+        Executed {
+            done: true,
+            failed: false,
+        },
+        Executed {
+            done: true,
+            failed: true,
+        },
+    ] {
+        assert_eq!(run_loop_step(&Done { code: 0 }, event), Done { code: 0 });
+        assert_eq!(run_loop_step(&Done { code: 1 }, event), Done { code: 1 });
     }
-    assert_eq!(done(Eof), Done);
-    assert_eq!(done(EmptyLine), Done);
+}
+
+/// A short final line without `\n` is EOF content, not an attack; only a full
+/// buffer without a newline is a malformed pipe.
+#[test]
+fn read_bounded_line_accepts_a_short_unterminated_final_line() {
+    use super::read_bounded_line;
+    let mut normal = std::io::Cursor::new(b"{\"cmd\": \"tree\"}\n".to_vec());
+    assert_eq!(
+        read_bounded_line(&mut normal).unwrap(),
+        Some("{\"cmd\": \"tree\"}\n".into())
+    );
+    let mut empty = std::io::Cursor::new(Vec::new());
+    assert_eq!(read_bounded_line(&mut empty).unwrap(), None);
+    let mut unterminated = std::io::Cursor::new(b"{\"cmd\": \"quit\"}".to_vec());
+    assert_eq!(
+        read_bounded_line(&mut unterminated).unwrap(),
+        Some("{\"cmd\": \"quit\"}".into())
+    );
+    let mut overlong = std::io::Cursor::new(vec![b'x'; 1024 * 1024 + 1]);
+    assert!(read_bounded_line(&mut overlong).is_err());
+    let mut capped = std::io::Cursor::new(vec![b'x'; 1024 * 1024]);
+    assert!(read_bounded_line(&mut capped).unwrap().is_some());
 }
 
 /// Idle is zero frames: read-only commands pump nothing, so two back-to-back

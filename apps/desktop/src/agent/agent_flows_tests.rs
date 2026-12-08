@@ -1,0 +1,335 @@
+//! Full-session driver journeys over the loopback mock: sign-in flows, evidence
+//! redaction through real screens, teardown reporting and gesture aims. Unit and
+//! protocol-shape tests live in `agent_tests`; the shared session helpers
+//! (`session`, `run`, `wait_screen`, `assert_redacted`) live there too.
+
+use super::agent_tests::{PIN, assert_redacted, run, session, wait_screen};
+use super::driver::Driver;
+/// The full mock sign-in on a `--mock-items` session: email, the auto-submitting
+/// 6-digit code (no primary tap: the paste submits), password, then the seeded
+/// grid. Taps land after `idle` so async arrivals cannot shift coordinates.
+fn sign_in(driver: &mut Driver) {
+    wait_screen(driver, "auth-email-screen");
+    run(driver, &serde_json::json!({"cmd": "tap", "key": "auth-email"}));
+    run(
+        driver,
+        &serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_EMAIL"}),
+    );
+    run(
+        driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+    );
+    run(driver, &serde_json::json!({"cmd": "tap", "key": "auth-primary"}));
+    wait_screen(driver, "auth-code-screen");
+    // The complete code auto-submits on paste; tapping primary would submit an
+    // empty password on the next screen.
+    run(driver, &serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_CODE"}));
+    wait_screen(driver, "auth-password-screen");
+    run(
+        driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+    );
+    run(driver, &serde_json::json!({"cmd": "tap", "key": "auth-password"}));
+    run(
+        driver,
+        &serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_PASSWORD"}),
+    );
+    run(
+        driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+    );
+    run(driver, &serde_json::json!({"cmd": "tap", "key": "auth-primary"}));
+    run(
+        driver,
+        &serde_json::json!({"cmd": "wait", "for": {"key": "root"}, "timeout_ms": 60_000, "expect": {"state": {"auth": "SignedIn"}}}),
+    );
+}
+
+/// The seeded fixture library survives sign-in as the grid, and a scrubber drag
+/// settles back to idle: the resume `SignedOut` clears the initial fixture, so the
+/// driver reseeds it on the first `SignedIn` frame.
+#[test]
+fn mock_items_keep_the_grid_after_sign_in() {
+    let (mut driver, _dir) = session(Some(600));
+    sign_in(&mut driver);
+    let reply = run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": {"key": "scrubber-thumb"}, "timeout_ms": 60_000}),
+    );
+    assert!(reply["frame"].as_u64().unwrap_or(0) > 0);
+    let reply = run(&mut driver, &serde_json::json!({"cmd": "state"}));
+    assert_eq!(reply["state"]["gallery"]["screen"], "Grid");
+    assert_eq!(reply["state"]["gallery"]["items"], 600);
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "drag", "from": {"key": "scrubber-thumb"}, "dy": -200.0, "steps": 12}),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+    );
+    let reply = run(&mut driver, &serde_json::json!({"cmd": "state"}));
+    assert_eq!(reply["state"]["gallery"]["screen"], "Grid");
+}
+
+/// The same script twice against fresh mocks yields the same transcript: every command
+/// and reply equal after removing the schedule-dependent `frame` counter. (Frame counts
+/// depend on engine-thread scheduling; all presented states are identical.)
+#[test]
+fn same_script_twice_gives_the_same_transcript() {
+    let script = vec![
+        serde_json::json!({"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 60_000}),
+        // Settle async arrivals (font loads) before tapping: coordinates must be stable.
+        serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+        serde_json::json!({"cmd": "state"}),
+        serde_json::json!({"cmd": "tap", "key": "auth-email"}),
+        serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_EMAIL"}),
+        serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+        serde_json::json!({"cmd": "tree"}),
+        serde_json::json!({"cmd": "tap", "key": "auth-primary"}),
+        serde_json::json!({"cmd": "wait", "for": {"key": "auth-code-screen"}, "timeout_ms": 60_000}),
+        serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+        serde_json::json!({"cmd": "state"}),
+        serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_CODE"}),
+        serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+        serde_json::json!({"cmd": "tap", "key": "auth-primary"}),
+        serde_json::json!({"cmd": "wait", "for": {"key": "auth-password-screen"}, "timeout_ms": 60_000}),
+        serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+        serde_json::json!({"cmd": "state"}),
+    ];
+    let once = run_script(&script);
+    let twice = run_script(&script);
+    assert_eq!(once, twice);
+}
+
+/// Run the script lines on a fresh session and collect the transcript (sans `frame`).
+/// Every command must succeed: a failing reply fails the test before comparison, so
+/// equal transcripts always mean equal successful runs.
+fn run_script(script: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let (mut driver, _dir) = session(None);
+    script
+        .iter()
+        .map(|command| {
+            let mut reply = run(&mut driver, command);
+            reply.as_object_mut().unwrap().remove("frame");
+            serde_json::json!({"in": crate::agent::scrub_command(command), "out": reply})
+        })
+        .collect()
+}
+
+/// Drive to the code screen with a 4-digit PIN waiting: an incomplete code never
+/// auto-submits, so the digits stay visible and every evidence path must redact
+/// them (a 6-digit code would submit and hide the evidence).
+fn reach_pin_screen(driver: &mut Driver) {
+    wait_screen(driver, "auth-email-screen");
+    run(driver, &serde_json::json!({"cmd": "tap", "key": "auth-email"}));
+    run(
+        driver,
+        &serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_EMAIL"}),
+    );
+    run(
+        driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+    );
+    run(driver, &serde_json::json!({"cmd": "tap", "key": "auth-primary"}));
+    wait_screen(driver, "auth-code-screen");
+    run(driver, &serde_json::json!({"cmd": "tap", "key": "auth-code-0"}));
+    let reply = run(driver, &serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_PIN"}));
+    assert_redacted(&reply);
+    // Still showing: the incomplete PIN did not submit.
+    let reply = run(driver, &serde_json::json!({"cmd": "state"}));
+    assert_eq!(reply["state"]["auth"], "EmailCode");
+}
+
+/// Every PIN digit must be absent as a standalone value: code-box digits render
+/// as one-character rows, never as the contiguous PIN, so a whole-PIN check
+/// would pass while every digit leaks.
+fn assert_no_pin_digits(evidence: &str, what: &str) {
+    for digit in PIN.chars() {
+        let quoted = format!("\"{digit}\"");
+        assert!(
+            !evidence.contains(&quoted),
+            "PIN digit {digit} leaked into {what}: {evidence}"
+        );
+    }
+}
+/// A 4-digit PIN typed into a code box appears in no reply: the tree, a11y and
+/// the timeout diagnostic all redact code-box contents.
+#[test]
+fn pin_digits_are_redacted_on_every_evidence_path() {
+    let (mut driver, _dir) = session(None);
+    reach_pin_screen(&mut driver);
+    for command in [serde_json::json!({"cmd": "tree"}), serde_json::json!({"cmd": "a11y"})] {
+        let reply = run(&mut driver, &command);
+        assert_no_pin_digits(&serde_json::to_string(&reply).unwrap(), &command["cmd"].to_string());
+    }
+    let reply = driver.execute(&serde_json::json!({"cmd": "wait", "for": {"key": "no-such-key"}, "timeout_ms": 500}));
+    assert_eq!(reply["ok"], false);
+    assert_no_pin_digits(reply["error"].as_str().unwrap_or_default(), "wait diagnostic");
+}
+
+/// The transcript holds the same redacted values the replies carry: the typed
+/// command names only its variable, and the recorded tree has no digits.
+#[test]
+fn transcript_holds_no_pin_digits() {
+    use super::protocol::{open_transcript, record_line};
+    let (mut driver, dir) = session(None);
+    reach_pin_screen(&mut driver);
+    let run_dir = dir.path().join("evidence");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let transcript = open_transcript(&run_dir).unwrap();
+    record_line(
+        &transcript,
+        "in",
+        &serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_PIN"}),
+    )
+    .unwrap();
+    let reply = driver.execute(&serde_json::json!({"cmd": "tree"}));
+    record_line(&transcript, "out", &reply).unwrap();
+    drop(transcript);
+    let text = std::fs::read_to_string(run_dir.join("transcript.jsonl")).unwrap();
+    assert_no_pin_digits(&text, "transcript");
+}
+
+/// `finish` writes the final tree alongside state and focus, and reports a
+/// failed teardown instead of exiting 0 behind a good dump.
+#[test]
+fn finish_writes_the_final_tree() {
+    let (mut driver, dir) = session(None);
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 60_000}),
+    );
+    driver.finish().unwrap();
+    let final_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("run/final.json")).unwrap()).unwrap();
+    assert!(
+        !final_json["tree"].as_array().unwrap().is_empty(),
+        "final.json has no tree: {final_json}"
+    );
+}
+
+/// Overflowing the mock's request history fails `finish`, even though the dump
+/// itself succeeds: both teardown steps run and the first error is returned.
+#[test]
+fn finish_reports_a_failed_mock_teardown() {
+    use std::io::{Read as _, Write as _};
+    let (mut driver, _dir) = session(None);
+    let address = driver.mock_endpoint().unwrap();
+    // Many medium headers trip the mock's byte-budget overflow marker. The server
+    // answers 413 and drops a connection that still has unread bytes, which reads
+    // as a reset; instead a second, normal request barriers on the server's
+    // sequential accept loop, so its response proves the poison was recorded.
+    let mut poison = std::net::TcpStream::connect(address).unwrap();
+    let header = "X-Pad: ".to_owned() + &"x".repeat(32) + "\r\n";
+    poison
+        .write_all(format!("GET /probe HTTP/1.1\r\n{}\r\n", header.repeat(2000)).as_bytes())
+        .unwrap();
+    drop(poison);
+    let mut barrier = std::net::TcpStream::connect(address).unwrap();
+    barrier
+        .write_all(b"GET /probe HTTP/1.1\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = Vec::new();
+    barrier.read_to_end(&mut response).unwrap();
+    assert!(response.starts_with(b"HTTP/1.1"), "barrier got no mock response");
+    let error = driver.finish().unwrap_err();
+    assert!(error.contains("mock teardown"), "teardown failure swallowed: {error}");
+}
+
+/// Cancelling sign-out keeps the gallery: the dialog states count as signed in,
+/// so no reseed replaces it on the way back. While the dialog shows, a tap far
+/// outside the window hits nothing and must fail instead of tapping through.
+///
+/// Scroll note: cancelling still remounts the gallery (Root::Auth replaces Main
+/// while the dialog shows), and a remount resets the scroll offset by gallery
+/// design (#67) — restoring it needs gallery scroll-restore on mount, a separate
+/// capability. This test pins what the seed fix guarantees: the same gallery
+/// object comes back (Grid, 600 items), not a fresh fixture.
+#[test]
+fn sign_out_cancel_keeps_the_gallery_and_void_taps_fail() {
+    let (mut driver, _dir) = session(Some(600));
+    sign_in(&mut driver);
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": {"key": "scrubber-thumb"}, "timeout_ms": 60_000}),
+    );
+    let reply = run(
+        &mut driver,
+        &serde_json::json!({"cmd": "find", "key": "scrubber-thumb"}),
+    );
+    let (home_x, home_y) = (reply["x"].as_f64().unwrap(), reply["y"].as_f64().unwrap());
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "drag", "from": {"key": "scrubber-thumb"}, "dy": 100.0, "steps": 12}),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+    );
+    let reply = run(
+        &mut driver,
+        &serde_json::json!({"cmd": "find", "key": "scrubber-thumb"}),
+    );
+    let (moved_x, moved_y) = (reply["x"].as_f64().unwrap(), reply["y"].as_f64().unwrap());
+    assert!(
+        (moved_x - home_x, moved_y - home_y) != (0.0, 0.0),
+        "drag did not move the thumb"
+    );
+    // The dialog replaces the gallery: with it showing, a tap far outside the
+    // window hits nothing and must fail instead of reporting success.
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "tap", "key": "account-sign-out"}),
+    );
+    wait_screen(&mut driver, "auth-signout-dialog");
+    let reply = driver.execute(&serde_json::json!({"cmd": "tap", "x": 99999.0, "y": 99999.0}));
+    assert_eq!(reply["ok"], false, "tap into the void passed: {reply}");
+    assert!(reply["error"].as_str().unwrap_or_default().contains("not hittable"));
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "tap", "key": "auth-signout-cancel"}),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+    );
+    let reply = run(&mut driver, &serde_json::json!({"cmd": "state"}));
+    assert_eq!(reply["state"]["auth"], "SignedIn");
+    assert_eq!(reply["state"]["gallery"]["screen"], "Grid");
+    assert_eq!(reply["state"]["gallery"]["items"], 600);
+}
+
+/// `drag` honours `dx` and `wheel` aims off-centre: the new parameters move the
+/// gesture instead of being silently ignored.
+#[test]
+fn drag_dx_and_wheel_xy_aim() {
+    let (mut driver, _dir) = session(Some(600));
+    sign_in(&mut driver);
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": {"key": "scrubber-thumb"}, "timeout_ms": 60_000}),
+    );
+    let reply = run(
+        &mut driver,
+        &serde_json::json!({"cmd": "drag", "from": {"key": "scrubber-thumb"}, "dy": 0.0, "dx": 50.0, "steps": 5}),
+    );
+    assert_eq!(reply["steps"], 5);
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wheel", "dy": 100.0, "dx": 10.0, "x": 200.0, "y": 300.0}),
+    );
+}
+
+/// The hit rule: the target itself and either direction along its tree path
+/// land (a tap bubbles through containers); anything else is covered.
+#[test]
+fn hit_lands_on_the_target_and_its_containers() {
+    use super::driver::hit_lands;
+    assert!(hit_lands("card", "card"));
+    assert!(hit_lands("card", "card/button"));
+    assert!(hit_lands("card/button/label", "card/button"));
+    assert!(!hit_lands("card", "dialog"));
+    assert!(!hit_lands("card/button", "card/other"));
+    assert!(!hit_lands("t600", "auth-signout-dialog/col/#0"));
+}

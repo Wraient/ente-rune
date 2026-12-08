@@ -109,6 +109,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
     // `--size`/`--scale`/`--theme` belong to Rune's tooling parser except in `--agent`
     // mode, where the driver builds its own headless runtime and consumes them.
     let agent_mode = collected.iter().any(|arg| arg == "--agent");
+    let mut saw_clock = false;
     let mut args = collected.into_iter().peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -124,7 +125,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
             }
             "--report" => out.report = true,
             "--agent" => out.agent = true,
-            "--mock" => out.mock = true,
+            "--mock" => {
+                out.mock = true;
+            }
             "--mock-items" => {
                 out.mock_items = Some(parse_count(&mut args, "--mock-items")?);
             }
@@ -134,6 +137,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
                 if which != "virtual" {
                     return Err(format!("--clock `{which}` lands in PR2; PR1 runs the virtual clock"));
                 }
+                saw_clock = true;
             }
             "--profile-dir" => {
                 out.profile_dir = Some(parse_dir(&mut args, "--profile-dir")?);
@@ -164,6 +168,25 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
                 });
             }
             _ => out.rune.push(arg),
+        }
+    }
+    // Agent-only flags are meaningless without the driver: Rune would silently
+    // ignore them, so fail loudly instead of running the wrong session.
+    if !out.agent {
+        if out.mock {
+            return Err("--mock needs --agent".into());
+        }
+        if out.mock_items.is_some() {
+            return Err("--mock-items needs --agent".into());
+        }
+        if out.profile_dir.is_some() {
+            return Err("--profile-dir needs --agent".into());
+        }
+        if out.run_dir.is_some() {
+            return Err("--run-dir needs --agent".into());
+        }
+        if saw_clock {
+            return Err("--clock needs --agent".into());
         }
     }
     Ok(out)
@@ -215,5 +238,22 @@ mod tests {
         assert!(parse(args("--frames 10")).unwrap().is_scene_or_headless());
         assert!(!parse(args("--native --frames 10")).unwrap().is_scene_or_headless());
         assert!(!parse(args("")).unwrap().is_scene_or_headless());
+    }
+
+    #[test]
+    fn agent_only_flags_need_agent() {
+        // Each driver flag without `--agent` is an error, not a silent no-op.
+        for flag in [
+            "--mock",
+            "--mock-items 600",
+            "--profile-dir /tmp/p",
+            "--run-dir /tmp/r",
+            "--clock virtual",
+        ] {
+            assert!(parse(args(flag)).is_err(), "{flag} without --agent must fail");
+        }
+        // With `--agent` they parse; `--mock-items` still needs `--mock` downstream.
+        assert!(parse(args("--agent --mock --clock virtual")).unwrap().mock);
+        assert!(parse(args("--agent --mock-items 600 --mock")).unwrap().mock_items == Some(600));
     }
 }

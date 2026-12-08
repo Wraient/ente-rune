@@ -16,9 +16,10 @@ use ente_sync::{Config, Engine};
 use rune::{App, Env, KeyEvent, Runtime};
 
 use super::protocol::{
-    self as wire, engine_config, expect_state_matches, is_secret_var, parse_key, parse_mods, snapshot_secrets,
-    valid_secret_name, validate_expect,
+    self as wire, check_command_fields, engine_config, expect_state_matches, is_secret_var, parse_key, parse_mods,
+    seed_signed_in, snapshot_secrets, valid_secret_name, validate_expect,
 };
+use super::seed::{SeedEffect, SeedEvent, SeedState, seed_step};
 use crate::options::Options;
 use crate::{State, boot, configure_app, spec, startup};
 
@@ -36,53 +37,6 @@ const MAX_DRAG_STEPS: u64 = 120;
 /// Settlement across async arrivals comes from the tree-hash check in
 /// `wait_satisfied`, not from stretching this window.
 const IDLE_QUIET_FRAMES: u64 = 5;
-
-/// Whether the `--mock-items` fixture still needs (re)seeding. The startup resume
-/// clears the initial fixture, so the driver restores it on the first `SignedIn`
-/// frame; leaving `SignedIn` re-arms, so a second sign-in reseeds again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SeedState {
-    /// No `--mock-items`: never reseeds.
-    NoSeed,
-    /// Waiting for the first `SignedIn` frame to restore `items`.
-    AwaitingSignIn { items: usize },
-    /// Restored for the current `SignedIn` stretch; leaving it re-arms.
-    Seeded { items: usize },
-}
-
-/// What can move the seed machine: the presented auth state after a pumped frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SeedEvent {
-    /// The session is signed in (fixture restore due) or not (re-arm).
-    AuthChanged { signed_in: bool },
-}
-
-/// What `seed_step` asks its caller to run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SeedEffect {
-    /// Replace the gallery with the deterministic `items` fixture.
-    Reseed { items: usize },
-}
-
-#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
-pub(crate) fn seed_step(state: &SeedState, event: SeedEvent) -> (SeedState, Vec<SeedEffect>) {
-    match (*state, event) {
-        (SeedState::NoSeed, SeedEvent::AuthChanged { signed_in: false }) => (SeedState::NoSeed, Vec::new()),
-        (SeedState::NoSeed, SeedEvent::AuthChanged { signed_in: true }) => (SeedState::NoSeed, Vec::new()),
-        (SeedState::AwaitingSignIn { items }, SeedEvent::AuthChanged { signed_in: false }) => {
-            (SeedState::AwaitingSignIn { items }, Vec::new())
-        }
-        (SeedState::AwaitingSignIn { items }, SeedEvent::AuthChanged { signed_in: true }) => {
-            (SeedState::Seeded { items }, vec![SeedEffect::Reseed { items }])
-        }
-        (SeedState::Seeded { items }, SeedEvent::AuthChanged { signed_in: true }) => {
-            (SeedState::Seeded { items }, Vec::new())
-        }
-        (SeedState::Seeded { items }, SeedEvent::AuthChanged { signed_in: false }) => {
-            (SeedState::AwaitingSignIn { items }, Vec::new())
-        }
-    }
-}
 
 /// A live agent session.
 pub struct Driver {
@@ -123,6 +77,14 @@ struct GpuCache {
     gpu: rune::render::Gpu,
     renderer: rune::render::Renderer,
     target: Option<(u32, u32, rune::render::Offscreen)>,
+}
+
+/// Whether a tap aimed at `target` lands when `top` is the topmost element at
+/// the point. The tap lands on the target itself or on a container it bubbles
+/// through, in either direction along the tree path (a button over its label,
+/// a label over its button): anything else means the target is covered.
+pub(crate) fn hit_lands(target: &str, top: &str) -> bool {
+    top == target || top.starts_with(&format!("{target}/")) || target.starts_with(&format!("{top}/"))
 }
 
 impl Driver {
@@ -168,6 +130,13 @@ impl Driver {
             },
             run_dir,
         )
+    }
+
+    /// The loopback mock's address (tests only: lets a test poison the request
+    /// history and prove `finish` reports teardown failures).
+    #[cfg(test)]
+    pub(crate) fn mock_endpoint(&self) -> Option<std::net::SocketAddr> {
+        self._mock.as_ref().map(|mock| mock.address)
     }
 
     /// Start on an explicit engine config (tests inject the mock).
@@ -294,35 +263,41 @@ impl Driver {
         reply
     }
 
-    /// Write the final state/tree dump and shut the engine down. The dump error is
-    /// returned after cleanup runs, so a failed write is reported, not silent.
+    /// Write the final state/tree dump and shut the engine down. Both teardown
+    /// steps run even when one fails, and the first failure is returned, so a
+    /// failed teardown fails the run instead of exiting 0 behind a good dump.
     pub fn finish(&mut self) -> Result<(), String> {
-        let dump = serde_json::json!({"frame": self.frame, "state": wire::state_summary(&self.rt), "focus": wire::focus_key(&self.rt)});
-        let dump_outcome = std::fs::write(self.run_dir.join("final.json"), format!("{dump}\n"))
-            .map_err(|e| format!("final dump: {e}"));
+        let dump = serde_json::json!({"frame": self.frame, "state": wire::state_summary(&self.rt), "tree": wire::tree(&self.rt), "focus": wire::focus_key(&self.rt)});
+        let dump_path = self.run_dir.join("final.json");
+        let mut failure = wire::write_private(&dump_path, format!("{dump}\n").as_bytes()).err();
         if let Some(mut mock) = self._mock.take()
             && let Err(e) = mock.finish()
         {
             eprintln!("agent: mock server: {e}");
+            failure = failure.or(Some(format!("mock teardown: {e}")));
         }
-        if let Some(engine) = self.engine.take() {
-            let _ = engine.shutdown();
+        if let Some(engine) = self.engine.take()
+            && let Err(e) = engine.shutdown()
+        {
+            failure = failure.or(Some(format!("engine shutdown: {e:#}")));
         }
-        dump_outcome
+        failure.map_or(Ok(()), Err)
     }
 
     fn dispatch(&mut self, command: &serde_json::Value) -> Result<serde_json::Value, String> {
         let cmd = command.get("cmd").and_then(|c| c.as_str()).ok_or("missing \"cmd\"")?;
+        // Unknown fields fail before anything runs: a typo must not silently do less.
+        check_command_fields(command)?;
         match cmd {
             "tree" => Ok(serde_json::json!({"tree": wire::tree(&self.rt), "focus": wire::focus_key(&self.rt)})),
-            "a11y" => Ok(serde_json::json!({"a11y": self.rt.accessibility_json()})),
+            "a11y" => Ok(serde_json::json!({"a11y": wire::a11y_json(&self.rt)})),
             "find" => {
-                let (x, y, matched) = self.resolve_target(command)?;
+                let (x, y, matched, _) = self.resolve_target(command)?;
                 Ok(serde_json::json!({"x": x, "y": y, "matched": matched}))
             }
             "tap" => self.cmd_tap(command),
             "move" => {
-                let (x, y, matched) = self.resolve_target(command)?;
+                let (x, y, matched, _) = self.resolve_target(command)?;
                 self.rt.pointer_move(x, y);
                 self.pump();
                 Ok(serde_json::json!({"x": x, "y": y, "matched": matched}))
@@ -366,10 +341,11 @@ impl Driver {
     }
 
     /// Restore the `--mock-items` fixture on the first `SignedIn` frame. The restore
-    /// is re-armed whenever the session leaves `SignedIn`, so a second sign-in in one
-    /// session reseeds again instead of loading the engine library.
+    /// is re-armed only when the session really leaves: the sign-out confirmation
+    /// and its progress overlay keep the old session, so cancelling must not
+    /// reseed and wipe the gallery (see `seed_signed_in`).
     fn reseed_after_sign_in(&mut self) {
-        let signed_in = matches!(self.rt.state.auth.auth(), ente_feature_auth::AuthState::SignedIn(_));
+        let signed_in = seed_signed_in(self.rt.state.auth.auth());
         let (next, effects) = seed_step(&self.seed, SeedEvent::AuthChanged { signed_in });
         self.seed = next;
         for effect in effects {
@@ -388,20 +364,27 @@ impl Driver {
     }
 
     /// Resolve a target: coordinates, an exact key, or a text/label substring.
-    /// Centres follow `Runtime::find` (`runtime/elements.rs:556-559` @45e2375).
-    fn resolve_target(&self, spec: &serde_json::Value) -> Result<(f32, f32, String), String> {
+    /// Centres follow `Runtime::find` (`runtime/elements.rs:556-559` @45e2375), which
+    /// ignores clipping: the point is only valid for the frame it was resolved on,
+    /// so acts must re-check it (see `verify_hit`). Returns the centre, a match
+    /// description, and the element's tree path when the target named one (raw
+    /// coordinates, links and highlights name no row).
+    fn resolve_target(&self, spec: &serde_json::Value) -> Result<(f32, f32, String, Option<String>), String> {
         if let (Some(x), Some(y)) = (
             spec.get("x").and_then(serde_json::Value::as_f64),
             spec.get("y").and_then(serde_json::Value::as_f64),
         ) {
-            return Ok((x as f32, y as f32, format!("{x},{y}")));
+            return Ok((x as f32, y as f32, format!("{x},{y}"), None));
         }
         if let Some(key) = spec.get("key").and_then(serde_json::Value::as_str) {
-            return self
+            let (x, y) = self.rt.find(key).ok_or(format!("no element with key \"{key}\""))?;
+            let path = self
                 .rt
-                .find(key)
-                .map(|(x, y)| (x, y, format!("key:{key}")))
-                .ok_or(format!("no element with key \"{key}\""));
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .map(|e| e.path);
+            return Ok((x, y, format!("key:{key}"), path));
         }
         let live: Vec<_> = self.rt.elements().into_iter().filter(|e| !e.exiting).collect();
         // Text and label matches share the substring search; only the field differs.
@@ -410,7 +393,12 @@ impl Driver {
                 .find(|e| get(e).is_some_and(|t| t.contains(needle)))
                 .map(|hit| {
                     let r = hit.rect;
-                    (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5, format!("{field}:{needle}"))
+                    (
+                        r[0] + r[2] * 0.5,
+                        r[1] + r[3] * 0.5,
+                        format!("{field}:{needle}"),
+                        Some(hit.path.clone()),
+                    )
                 })
                 .ok_or(format!("no element with {field} containing \"{needle}\""))
         };
@@ -423,8 +411,35 @@ impl Driver {
         Err("a target needs \"x\"+\"y\", \"key\", \"text\" or \"label\"".into())
     }
 
+    /// Fail when the resolved point would not hit its target. The centre is valid
+    /// for one frame only: a covering modal, a clipped-away element or a relayout
+    /// after `find` must fail loudly instead of tapping whatever happens to be on
+    /// top. Raw `x`/`y` aims name no target and only fail when nothing is hit at
+    /// all; key/text/label targets additionally fail when the topmost element is
+    /// unrelated to the target (see `hit_lands`).
+    fn verify_hit(&self, matched: &str, path: Option<&str>, x: f32, y: f32) -> Result<(), String> {
+        let top = self
+            .rt
+            .elements_at(x, y)
+            .first()
+            .map(rune::Picked::path)
+            .map(str::to_string);
+        let landed = match (path, top.as_deref()) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(target), Some(top)) => hit_lands(target, top),
+        };
+        if landed {
+            return Ok(());
+        }
+        Err(format!(
+            "target {matched} is not hittable at ({x}, {y}): it is covered, clipped or stale; re-find it and tap again"
+        ))
+    }
+
     fn cmd_tap(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
-        let (x, y, matched) = self.resolve_target(spec)?;
+        let (x, y, matched, path) = self.resolve_target(spec)?;
+        self.verify_hit(&matched, path.as_deref(), x, y)?;
         self.rt.pointer_move(x, y);
         self.rt.pointer_down(x, y);
         self.rt.pointer_up(x, y);
@@ -435,7 +450,8 @@ impl Driver {
 
     fn cmd_drag(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
         let from = spec.get("from").ok_or("drag needs \"from\"")?;
-        let (x, y, matched) = self.resolve_target(from)?;
+        let (x, y, matched, _) = self.resolve_target(from)?;
+        let dx = spec.get("dx").and_then(serde_json::Value::as_f64).unwrap_or(0.0) as f32;
         let dy = spec
             .get("dy")
             .and_then(serde_json::Value::as_f64)
@@ -453,10 +469,11 @@ impl Driver {
         self.rt.pointer_move(x, y);
         self.rt.pointer_down(x, y);
         for i in 1..=steps {
-            self.rt.pointer_move(x, y + dy * i as f32 / steps as f32);
+            self.rt
+                .pointer_move(x + dx * i as f32 / steps as f32, y + dy * i as f32 / steps as f32);
             self.pump();
         }
-        self.rt.pointer_up(x, y + dy);
+        self.rt.pointer_up(x + dx, y + dy);
         self.pump();
         Ok(serde_json::json!({"matched": matched, "steps": steps}))
     }
@@ -466,7 +483,18 @@ impl Driver {
             .get("dy")
             .and_then(serde_json::Value::as_f64)
             .ok_or("wheel needs \"dy\"")? as f32;
-        self.rt.wheel(self.size.0 * 0.5, self.size.1 * 0.5, dy);
+        // A wheel defaults to the viewport centre; explicit coordinates aim it.
+        // JSON numbers are always finite, so the cast below cannot produce NaN.
+        let x = spec
+            .get("x")
+            .and_then(serde_json::Value::as_f64)
+            .map_or(self.size.0 * 0.5, |x| x as f32);
+        let y = spec
+            .get("y")
+            .and_then(serde_json::Value::as_f64)
+            .map_or(self.size.1 * 0.5, |y| y as f32);
+        let dx = spec.get("dx").and_then(serde_json::Value::as_f64).unwrap_or(0.0) as f32;
+        self.rt.wheel_xy(x, y, dx, dy);
         self.pump();
         self.pump();
         Ok(serde_json::Value::Object(Default::default()))
@@ -683,7 +711,9 @@ impl Driver {
         gpu.renderer
             .render_runtime_to_offscreen(&gpu.gpu.device, &gpu.gpu.queue, target, &mut self.rt);
         let pixels = target.read(&gpu.gpu.device);
+        // Snaps render pixels as-is and can show secrets: hold the file private.
         rune::render::write_png(path, w, h, &pixels).map_err(|e| format!("snap write {}: {e}", path.display()))?;
+        wire::restrict_file(path)?;
         Ok((w, h))
     }
 
@@ -716,7 +746,7 @@ impl Driver {
                 let dump = if key == "tree_contains" {
                     serde_json::to_string(&wire::tree(&self.rt)).unwrap_or_default()
                 } else {
-                    self.rt.accessibility_json().to_string()
+                    wire::a11y_json(&self.rt).to_string()
                 };
                 if !dump.contains(needle) {
                     let actual = serde_json::Value::String(dump);

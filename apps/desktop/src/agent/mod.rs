@@ -10,95 +10,101 @@
 //! See `docs/garden/agent-driver.md` for the command table.
 
 #[cfg(test)]
+mod agent_flows_tests;
+#[cfg(test)]
 mod agent_tests;
 mod driver;
 mod protocol;
+mod seed;
 
 use crate::options::Options;
 
 pub use driver::Driver;
 
-/// Whether the stdin/stdout command loop keeps reading. `Done` is terminal: EOF,
-/// a successful `quit`, or a closed stdout all end the run quietly with code 0.
+/// Whether the stdin/stdout command loop keeps reading. `Reading` remembers
+/// whether any reply has failed yet, so a failed `expect` (or any failed
+/// command) still fails the run when stdin later closes or `quit` arrives.
+/// `Done` is terminal and carries the process exit code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RunLoopState {
-    Reading,
-    Done,
+    Reading { failed: bool },
+    Done { code: i32 },
 }
 
-/// What can move the run loop. I/O and parse failures return `Err` directly
-/// (fail-closed), never through this machine: only the success-path continuation
-/// decision has modes.
+/// What can move the run loop. `Executed` collapses the reply outcome: `done`
+/// when a successful `quit` or a closed stdout ends the run, `failed` when the
+/// reply was `ok: false`. I/O and parse failures return `Err` directly
+/// (fail-closed), never through this machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RunLoopEvent {
     Eof,
     EmptyLine,
-    Executed { quit_and_ok: bool, write_failed: bool },
+    Executed { done: bool, failed: bool },
 }
 
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub(crate) fn run_loop_step(state: &RunLoopState, event: RunLoopEvent) -> RunLoopState {
     match (*state, event) {
-        (RunLoopState::Reading, RunLoopEvent::Eof) => RunLoopState::Done,
-        (RunLoopState::Reading, RunLoopEvent::EmptyLine) => RunLoopState::Reading,
+        (RunLoopState::Reading { failed }, RunLoopEvent::Eof) => RunLoopState::Done { code: failed as i32 },
+        (RunLoopState::Reading { failed }, RunLoopEvent::EmptyLine) => RunLoopState::Reading { failed },
         (
-            RunLoopState::Reading,
+            RunLoopState::Reading { failed },
             RunLoopEvent::Executed {
-                quit_and_ok: false,
-                write_failed: false,
+                done: false,
+                failed: false,
             },
-        ) => RunLoopState::Reading,
+        ) => RunLoopState::Reading { failed },
         (
-            RunLoopState::Reading,
+            RunLoopState::Reading { failed: _ },
             RunLoopEvent::Executed {
-                quit_and_ok: true,
-                write_failed: false,
+                done: false,
+                failed: true,
             },
-        ) => RunLoopState::Done,
+        ) => RunLoopState::Reading { failed: true },
         (
-            RunLoopState::Reading,
+            RunLoopState::Reading { failed },
             RunLoopEvent::Executed {
-                quit_and_ok: false,
-                write_failed: true,
+                done: true,
+                failed: false,
             },
-        ) => RunLoopState::Done,
+        ) => RunLoopState::Done { code: failed as i32 },
         (
-            RunLoopState::Reading,
+            RunLoopState::Reading { failed: _ },
             RunLoopEvent::Executed {
-                quit_and_ok: true,
-                write_failed: true,
+                done: true,
+                failed: true,
             },
-        ) => RunLoopState::Done,
-        (RunLoopState::Done, RunLoopEvent::Eof) => RunLoopState::Done,
-        (RunLoopState::Done, RunLoopEvent::EmptyLine) => RunLoopState::Done,
+        ) => RunLoopState::Done { code: 1 },
+        (RunLoopState::Done { code }, RunLoopEvent::Eof) => RunLoopState::Done { code },
+        (RunLoopState::Done { code }, RunLoopEvent::EmptyLine) => RunLoopState::Done { code },
         (
-            RunLoopState::Done,
+            RunLoopState::Done { code },
             RunLoopEvent::Executed {
-                quit_and_ok: false,
-                write_failed: false,
+                done: false,
+                failed: false,
             },
-        ) => RunLoopState::Done,
+        ) => RunLoopState::Done { code },
         (
-            RunLoopState::Done,
+            RunLoopState::Done { code },
             RunLoopEvent::Executed {
-                quit_and_ok: true,
-                write_failed: false,
+                done: false,
+                failed: true,
             },
-        ) => RunLoopState::Done,
+        ) => RunLoopState::Done { code },
         (
-            RunLoopState::Done,
+            RunLoopState::Done { code },
             RunLoopEvent::Executed {
-                quit_and_ok: false,
-                write_failed: true,
+                done: true,
+                failed: false,
             },
-        ) => RunLoopState::Done,
+        ) => RunLoopState::Done { code },
         (
-            RunLoopState::Done,
+            RunLoopState::Done { code },
             RunLoopEvent::Executed {
-                quit_and_ok: true,
-                write_failed: true,
+                done: true,
+                failed: true,
             },
-        ) => RunLoopState::Done,
+        ) => RunLoopState::Done { code },
     }
 }
 
@@ -132,16 +138,17 @@ fn run_inner(options: &Options) -> Result<i32, String> {
     outcome
 }
 
-/// Run commands until EOF, `quit`, or the first failure; returns the process exit code.
-/// The continuation decision runs through `run_loop_step`: EOF, a successful `quit`
-/// and a closed stdout all reach `Done` (exit 0). I/O and parse failures return
-/// `Err` directly (fail-closed), never through the machine. Between commands the
-/// loop pumps no frames: idle is zero work.
+/// Run commands until EOF, `quit`, or a closed stdout; returns the process exit
+/// code. A failed reply poisons the run: the loop keeps reading (later commands
+/// still run, exactly one reply per line), but EOF or `quit` afterwards exits 1.
+/// The continuation decision runs through `run_loop_step`; I/O and parse
+/// failures return `Err` directly (fail-closed), never through the machine.
+/// Between commands the loop pumps no frames: idle is zero work.
 fn run_loop(session: &mut Driver, transcript: &std::sync::Mutex<std::fs::File>) -> Result<i32, String> {
     let stdin = std::io::stdin();
-    let mut state = RunLoopState::Reading;
+    let mut state = RunLoopState::Reading { failed: false };
     loop {
-        let line = read_bounded_line(&stdin).map_err(|e| format!("read stdin: {e}"))?;
+        let line = read_bounded_line(&mut stdin.lock()).map_err(|e| format!("read stdin: {e}"))?;
         let event = match line {
             None => RunLoopEvent::Eof,
             Some(line) if line.trim().is_empty() => RunLoopEvent::EmptyLine,
@@ -156,31 +163,33 @@ fn run_loop(session: &mut Driver, transcript: &std::sync::Mutex<std::fs::File>) 
                 // broken-pipe panic; the evidence stays in the run dir.
                 let write_failed = write_reply(&reply).is_err();
                 RunLoopEvent::Executed {
-                    quit_and_ok,
-                    write_failed,
+                    done: quit_and_ok || write_failed,
+                    failed: !reply_ok(&reply),
                 }
             }
         };
         state = run_loop_step(&state, event);
-        if state == RunLoopState::Done {
-            return Ok(0);
+        if let RunLoopState::Done { code } = state {
+            return Ok(code);
         }
     }
 }
 
 /// One command line, capped so a malformed pipe cannot exhaust memory before JSON
-/// validation runs. `None` is clean EOF.
-fn read_bounded_line(stdin: &std::io::Stdin) -> std::io::Result<Option<String>> {
+/// validation runs. `None` is clean EOF. A short final line without `\n` is EOF,
+/// not an attack: only a full buffer without a newline means the line was cut off.
+fn read_bounded_line(reader: &mut impl std::io::BufRead) -> std::io::Result<Option<String>> {
     use std::io::{BufRead as _, Read as _};
     // A command is a small object; anything larger is a malformed pipe, not input.
     const MAX_LINE_BYTES: usize = 1024 * 1024;
     let mut line = String::new();
-    let mut limited = stdin.lock().take(MAX_LINE_BYTES as u64 + 1);
+    // `Take` is `Read` but not `BufRead`; re-buffer it for `read_line`.
+    let mut limited = std::io::BufReader::new(reader.take(MAX_LINE_BYTES as u64 + 1));
     limited.read_line(&mut line)?;
     if line.is_empty() {
         return Ok(None);
     }
-    if !line.ends_with('\n') {
+    if line.len() > MAX_LINE_BYTES && !line.ends_with('\n') {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "command line too long",
