@@ -11,6 +11,7 @@ use rune::Tx;
 
 use super::{TestViewerSent, engine_generation, fetch_deadline, fetch_retryable, pump};
 use crate::{State, ViewerMount};
+use ente_feature_viewer::source::SourceEvent;
 use ente_feature_viewer::{FullSource, ViewerEvent, ViewerState};
 use ente_sync::{FetchProgress, FetchedFile, ViewerFailure, ViewerTicket};
 
@@ -41,6 +42,7 @@ pub(super) fn fetch_neighbour(s: &mut State, file_id: i64, attempt: u64, queue: 
         // the worker, whose answer the test stages through `answer` and whose
         // progress it stages through `progress`.
         s.test_sent_viewer.push(_sent);
+        s.prefetch_in_flight = Some((file_id, attempt));
         return;
     }
     let ticket = ViewerTicket {
@@ -56,12 +58,17 @@ pub(super) fn fetch_neighbour(s: &mut State, file_id: i64, attempt: u64, queue: 
     #[cfg(test)]
     s.test_sent_viewer.push(_sent);
     if s.engine().is_none_or(|engine| engine.send(command).is_err()) {
+        if s.prefetch_in_flight == Some((file_id, attempt)) {
+            s.prefetch_in_flight = None;
+        }
         log::warn!("viewer: engine refused a neighbour prefetch for {file_id}");
         queue.push_back(ViewerEvent::FetchFailed {
             file_id,
             attempt,
             failure: ente_feature_viewer::FetchFailure::Transient("the engine could not start the fetch".into()),
         });
+    } else {
+        s.prefetch_in_flight = Some((file_id, attempt));
     }
 }
 
@@ -78,6 +85,9 @@ pub(super) fn answer_neighbour_fetched(
 ) -> bool {
     if ticket.generation != engine_generation(s) || neighbour_fetch_attempt(s, ticket.file_id) != Some(ticket.attempt) {
         return false;
+    }
+    if s.prefetch_in_flight == Some((ticket.file_id, ticket.attempt)) {
+        s.prefetch_in_flight = None;
     }
     let path = lease.path().to_path_buf();
     s.fetch_leases.insert(ticket.file_id, lease);
@@ -107,6 +117,9 @@ pub(super) fn answer_neighbour_failed(
 ) -> Option<bool> {
     if neighbour_fetch_attempt(s, ticket.file_id) != Some(ticket.attempt) {
         return None;
+    }
+    if s.prefetch_in_flight == Some((ticket.file_id, ticket.attempt)) {
+        s.prefetch_in_flight = None;
     }
     Some(pump(
         s,
@@ -144,6 +157,79 @@ pub(super) fn map_progress(progress: FetchProgress) -> ente_feature_viewer::Down
         }
         FetchProgress::Decrypting => ente_feature_viewer::DownloadProgress::Decrypting,
     }
+}
+
+/// What arriving on a file can adopt instead of fetching it again: the
+/// running neighbour fetch (keeps its progress), its in-flight decode over
+/// the held delivery, or the already-ready pixels' held delivery.
+enum Adoption {
+    Fetch(u64),
+    Decoding { attempt: u64, path: std::path::PathBuf },
+    Ready { path: std::path::PathBuf },
+}
+
+fn adoption(s: &State, file_id: i64) -> Option<Adoption> {
+    let ViewerState::Open(open) = s.viewer.state() else {
+        return None;
+    };
+    if super::current_still(s.viewer.state()) != Some(file_id) {
+        return None;
+    }
+    if let Some(attempt) = open.fetching_attempt(file_id)
+        && s.prefetch_in_flight == Some((file_id, attempt))
+    {
+        return Some(Adoption::Fetch(attempt));
+    }
+    if let Some(attempt) = open.decoding_attempt(file_id) {
+        return s.fetch_leases.get(&file_id).map(|lease| Adoption::Decoding {
+            attempt,
+            path: lease.path().to_path_buf(),
+        });
+    }
+    if open.is_ready(file_id) {
+        return s.fetch_leases.get(&file_id).map(|lease| Adoption::Ready {
+            path: lease.path().to_path_buf(),
+        });
+    }
+    None
+}
+
+/// Adopts the prefetch already running (or already delivered) for the file
+/// the source machine is about to fetch fresh, instead of sending a second
+/// fetch that would retire the running download and restart it from zero.
+/// Returns whether the source machine adopted, so the caller sends nothing.
+pub(super) fn adopt(s: &mut State, now: f64, file_id: i64, tx: &mut Tx) -> bool {
+    let Some(adoption) = adoption(s, file_id) else {
+        return false;
+    };
+    let (event, clear_record) = match adoption {
+        Adoption::Fetch(attempt) => (SourceEvent::AdoptFetch { file: file_id, attempt }, true),
+        Adoption::Decoding { attempt, path } => (
+            SourceEvent::AdoptDelivered {
+                file: file_id,
+                attempt,
+                path,
+            },
+            s.prefetch_in_flight.map(|(file, _)| file) == Some(file_id),
+        ),
+        Adoption::Ready { path } => {
+            let counter = s.viewer.state_mut().ticket_counter();
+            let attempt = *counter;
+            *counter += 1;
+            (
+                SourceEvent::AdoptDelivered {
+                    file: file_id,
+                    attempt,
+                    path,
+                },
+                false,
+            )
+        }
+    };
+    if clear_record {
+        s.prefetch_in_flight = None;
+    }
+    super::feed(s, now, event, tx)
 }
 
 /// Releases delivered leases the viewer no longer shows. Leases stay while their

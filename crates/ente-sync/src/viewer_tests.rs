@@ -41,12 +41,12 @@ impl Clock for FakeClock {
         })
     }
 }
-struct FakeFetch {
-    entered: Notify,
+pub(super) struct FakeFetch {
+    pub(super) entered: Notify,
     /// Held until the test releases it, so progress can arrive at a chosen
     /// point on the fake clock. `Harness::fake` pre-arms it.
     progress: Notify,
-    release: Notify,
+    pub(super) release: Notify,
     result: u8,
     path: PathBuf,
     calls: AtomicUsize,
@@ -81,7 +81,7 @@ impl FetchBackend for Arc<FakeFetch> {
         })
     }
 }
-struct Harness {
+pub(super) struct Harness {
     runner: ViewerRunner,
     clock: Arc<FakeClock>,
     wake: Arc<Notify>,
@@ -126,7 +126,7 @@ impl FetchBackend for Arc<PublishCheckFetch> {
     }
 }
 impl Harness {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let wake = Arc::new(Notify::new());
         let w = wake.clone();
         let events = Events {
@@ -168,7 +168,7 @@ impl Harness {
     fn command(&mut self, command: ViewerCommand) {
         self.runner.execute(command, None, 1);
     }
-    fn fake(&self, result: u8) -> Arc<FakeFetch> {
+    pub(super) fn fake(&self, result: u8) -> Arc<FakeFetch> {
         let fake = self.fake_holding_progress(result);
         fake.progress.notify_one();
         fake
@@ -183,7 +183,7 @@ impl Harness {
             calls: AtomicUsize::new(0),
         })
     }
-    fn fetch(&mut self, attempt: u64, fake: Arc<FakeFetch>) {
+    pub(super) fn fetch(&mut self, attempt: u64, fake: Arc<FakeFetch>) {
         self.runner.execute(
             ViewerCommand::Fetch {
                 ticket: self.ticket(attempt),
@@ -194,7 +194,7 @@ impl Harness {
             1,
         );
     }
-    async fn reply(&self) -> ViewerReply {
+    pub(super) async fn reply(&self) -> ViewerReply {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let notified = self.wake.notified();
@@ -215,7 +215,7 @@ impl Harness {
         .await
         .unwrap()
     }
-    fn decode(&mut self, attempt: u64) {
+    pub(super) fn decode(&mut self, attempt: u64) {
         self.command(ViewerCommand::Decode {
             ticket: self.ticket(attempt),
             deadline: self.deadline(),
@@ -223,7 +223,7 @@ impl Harness {
             source: DecodeSource::Synthetic { seed: 1 },
         });
     }
-    async fn settled(&self) {
+    pub(super) async fn settled(&self) {
         for (name, job) in [
             ("fetch", self.runner.fetch.as_ref()),
             ("decode", self.runner.decode.as_ref()),

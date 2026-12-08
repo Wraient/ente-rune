@@ -15,7 +15,7 @@ use crate::{
 
 #[derive(Default)]
 pub struct ViewerView {
-    state: ViewerState,
+    pub(crate) state: ViewerState,
     painted: Vec<Pixels>,
     pointer: PointerState,
     /// The window-fullscreen sync machine above. `view` feeds it OS reports

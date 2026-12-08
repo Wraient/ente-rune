@@ -5,6 +5,7 @@
 
 use super::support::*;
 use super::*;
+use crate::FileKind;
 use crate::VIEWER_CACHE_BYTES;
 use crate::slots::{FetchFailure, SlotState};
 
@@ -171,5 +172,80 @@ fn eviction_tie_evicts_the_behind_side_first_going_backward() {
         slot_state(&state, 0),
         SlotState::Ready { bytes: 120_000_000, .. }
     ));
+    assert!(state.reserved_bytes() <= VIEWER_CACHE_BYTES);
+}
+
+#[test]
+fn unknown_dimension_neighbours_preload_beside_a_typical_current() {
+    // The engine hands the viewer items with no dimensions (gallery items
+    // carry none), so every slide here is unknown-dimension: reserving the
+    // 128 MiB worst case per neighbour left only 16 MiB of headroom beside
+    // any current slide and prefetch never fired. A 3000x2000 current
+    // (24 MB decoded, beyond that phantom headroom) must still admit its
+    // ahead neighbour, and a later unknown-dimension current decode must
+    // not evict the ready neighbour it decoded beside.
+    fn anon(id: i64) -> ViewerItem {
+        ViewerItem {
+            id,
+            title: format!("{id}.jpg"),
+            creation_time: 0,
+            kind: FileKind::Image,
+            width: None,
+            height: None,
+            size_bytes: None,
+            thumb: None,
+        }
+    }
+    let (mut state, fx) = open_of(vec![anon(0), anon(1), anon(2), anon(3), anon(4)], 0);
+    let a0 = fetch_attempt(&fx, 0);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchReady {
+            file_id: 0,
+            attempt: a0,
+            source: ready_source(0),
+        },
+    );
+    let d0 = decode_attempt(&fx, 0);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::Decoded {
+            file_id: 0,
+            attempt: d0,
+            result: Ok(fixture_image(3000, 2000)),
+        },
+    );
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, ViewerEffect::FetchFullFile { file_id: 1, .. })),
+        "the ahead neighbour preloads beside a 24 MB current: {fx:?}"
+    );
+    // Settle the neighbour ready, admit the next slide, arrive on it, and
+    // decode it as current: the ready neighbour behind stays ready.
+    let b1 = fetch_attempt(&fx, 1);
+    let fx = drive_current_ready(&mut state, 0.0, 1, b1);
+    let c2 = fetch_attempt(&fx, 2);
+    let _ = step(&mut state, 0.0, ViewerEvent::Next);
+    let _ = step(&mut state, 0.0, ViewerEvent::Next);
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchReady {
+            file_id: 2,
+            attempt: c2,
+            source: ready_source(2),
+        },
+    );
+    assert_eq!(
+        decode_cap_issued(&fx, 2),
+        crate::slots::MAX_SINGLE_IMAGE_BYTES,
+        "an unknown-dimension current issues the full per-image cap"
+    );
+    assert!(
+        matches!(slot_state(&state, 1), SlotState::Ready { .. }),
+        "issuing the current decode evicts no ready neighbour for a phantom reservation"
+    );
     assert!(state.reserved_bytes() <= VIEWER_CACHE_BYTES);
 }

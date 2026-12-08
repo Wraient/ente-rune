@@ -6,6 +6,7 @@
 use crate::machine::{ViewerEffect, ViewerState};
 use crate::reconcile;
 use crate::slots::FailureDisposition;
+use crate::view::ViewerView;
 use crate::viewport::{fit_scale, pan_area};
 use crate::{
     ControlsState, ExifSummary, FULLSCREEN_AUTO_HIDE_SECS, FileKind, MAX_SLOTS, SlotEntry, SlotState, Source,
@@ -117,6 +118,24 @@ impl OpenViewer {
             SlotState::Fetching { attempt, .. } if slot.file_id == file_id => Some(*attempt),
             _ => None,
         })
+    }
+
+    /// The live decode attempt the slots hold for `file_id`, if its slot is
+    /// `Decoding`. Arriving on a decoding neighbour adopts its held delivery
+    /// under this attempt instead of downloading the same bytes again.
+    pub fn decoding_attempt(&self, file_id: i64) -> Option<u64> {
+        self.slots.iter().find_map(|slot| match &slot.state {
+            SlotState::Decoding { attempt, .. } if slot.file_id == file_id => Some(*attempt),
+            _ => None,
+        })
+    }
+
+    /// Whether the slots hold decoded pixels for `file_id`. Arriving on a
+    /// ready neighbour adopts its held delivery instead of refetching.
+    pub fn is_ready(&self, file_id: i64) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| slot.file_id == file_id && matches!(slot.state, SlotState::Ready { .. }))
     }
 
     /// Currently reserved decoded bytes, summed from the live slot states on
@@ -286,7 +305,7 @@ impl OpenViewer {
                 let Some(item) = self.items.iter().find(|it| it.id == *id) else {
                     return false;
                 };
-                self.reserved_bytes() + crate::slots::estimate_bytes(item) <= crate::slots::VIEWER_CACHE_BYTES
+                self.reserved_bytes() + crate::slots::admission_bytes(item) <= crate::slots::VIEWER_CACHE_BYTES
             })
             .map(|(_, due)| due)
             .reduce(f64::min);
@@ -310,6 +329,27 @@ impl OpenViewer {
         let attempt = self.next_attempt;
         self.next_attempt += 1;
         attempt
+    }
+}
+
+impl ViewerState {
+    /// The one ticket counter every fetch, decode and timer attempt is minted
+    /// from, preserved across close/open. The host lends it to the source
+    /// machine per step, so every ticket shares one strictly increasing space.
+    pub fn ticket_counter(&mut self) -> &mut u64 {
+        match self {
+            ViewerState::Closed { next_attempt } => next_attempt,
+            ViewerState::Open(open) => &mut open.next_attempt,
+        }
+    }
+}
+
+impl ViewerView {
+    /// Mutable state access for the host's per-step ticket-counter loan (see
+    /// [`ViewerState::ticket_counter`]); dispatch remains the only mutation
+    /// path for transitions themselves.
+    pub fn state_mut(&mut self) -> &mut ViewerState {
+        &mut self.state
     }
 }
 

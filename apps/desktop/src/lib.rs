@@ -182,11 +182,15 @@ pub struct State {
     /// Delivered fetch leases by file, keeping each path alive until its decode has opened
     /// it. Pruned to the directional prefetch window every poll; closing the viewer drops all.
     fetch_leases: HashMap<i64, ente_sync::FetchedFile>,
+    /// The neighbour prefetch currently running in the engine (file, slot
+    /// attempt), recorded when its send is admitted, so arriving on that
+    /// neighbour adopts the running fetch instead of restarting it. Cleared
+    /// on answer, cancel, supersession by a current fetch, or close.
+    prefetch_in_flight: Option<(i64, u64)>,
     /// Decode attempts the host sent to the engine's viewer runner and still owes an
-    /// answer: their failures decode instead of refetching. Fetch tickets live in a
-    /// different attempt space (the source machine's), so entries are keyed by file
-    /// and attempt, and a failure answering the source's live fetch reaches the
-    /// source machine even when its number collides with an outstanding decode.
+    /// answer: their failures decode instead of refetching. Entries are keyed by file
+    /// and attempt; a failure answering the source's live fetch reaches the source
+    /// machine first (decode failures never take that path).
     pending_decodes: HashSet<(i64, u64)>,
     /// Test-only record of answer-less viewer commands the host sent (cancels and
     /// closes), so journeys pin the retirement wiring without a real worker.
@@ -253,6 +257,7 @@ impl State {
             source_timer: viewer_host::ViewerTimer::Idle,
             viewer_source: ente_feature_viewer::source::SourceState::new(),
             fetch_leases: HashMap::new(),
+            prefetch_in_flight: None,
             pending_decodes: HashSet::new(),
             fit: FitLink::default(),
             fit_wake: Arc::default(),

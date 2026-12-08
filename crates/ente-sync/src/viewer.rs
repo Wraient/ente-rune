@@ -679,5 +679,8 @@ async fn decode(
 }
 
 #[cfg(test)]
+#[path = "viewer_mixed_ticket_tests.rs"]
+mod mixed_ticket_tests;
+#[cfg(test)]
 #[path = "viewer_tests.rs"]
 mod tests;

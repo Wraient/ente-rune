@@ -247,11 +247,13 @@ pub(crate) enum SlotStep {
     ResetToAbsent,
 }
 
-/// Byte reservation for admission: exact `w x h x 4` when dims are known, the worst
-/// case ([`MAX_SINGLE_IMAGE_BYTES`]) when they are not (`ente_store::File` carries
-/// dims only when sync filled them), so the books bound reality while the bytes fly.
-/// Serial admission means one such decode flies at a time, and `DecodeFull.max_bytes`
-/// refuses larger images from the headers before they allocate.
+/// Decoded-size estimate for the decode cap: exact `w x h x 4` when dims are known,
+/// the full per-image cap when they are not (`ente_store::File` carries dims only
+/// when sync filled them, and the gallery item the engine hands the viewer carries
+/// none at all). This sizes `DecodeFull.max_bytes` only — never admission
+/// reservation (see [`admission_bytes`]): the decoder refuses larger images from
+/// the headers before they allocate, and
+/// [`CapSource::Full`] makes that refusal terminal only at the true cap.
 pub(crate) fn estimate_bytes(item: &ViewerItem) -> usize {
     if let (Some(w), Some(h)) = (item.width, item.height)
         && w > 0
@@ -262,10 +264,23 @@ pub(crate) fn estimate_bytes(item: &ViewerItem) -> usize {
             .saturating_mul(4)
             .clamp(1, MAX_SINGLE_IMAGE_BYTES);
     }
-    // Unknown dims: reserve the worst case (`ente_store::File` carries dims only
-    // when sync filled them). Serial admission means one such decode flies at a time,
-    // and `DecodeFull.max_bytes` refuses larger images before they allocate.
     MAX_SINGLE_IMAGE_BYTES
+}
+
+/// Whether the item carries usable source dimensions.
+pub(crate) fn dims_known(item: &ViewerItem) -> bool {
+    matches!((item.width, item.height), (Some(w), Some(h)) if w > 0 && h > 0)
+}
+
+/// Bytes reserved at fetch admission for the window budget: the estimate when
+/// dims are known, `0` when they are not. Reserving the 128 MiB worst case for
+/// every unknown-dimension neighbour left 16 MiB of headroom beside any
+/// current slide, so prefetch never fired; the bound instead lands at decode
+/// (remaining-budget cap, header refusal before allocating) and at
+/// `settle_ready` on measured bytes. The 144 MiB budget is unchanged
+/// (`docs/design/viewer.md`, memory budget and PhotoSwipe prefetch).
+pub(crate) fn admission_bytes(item: &ViewerItem) -> usize {
+    if dims_known(item) { estimate_bytes(item) } else { 0 }
 }
 
 pub(crate) fn backoff_delay(retries: u8) -> f64 {

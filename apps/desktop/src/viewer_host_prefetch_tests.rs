@@ -342,3 +342,64 @@ fn settled_prefetch_window_requests_no_further_work() {
     );
     assert_eq!(current(&rt), b);
 }
+
+#[test]
+fn arriving_on_a_fetching_neighbour_adopts_the_prefetch() {
+    let mut rt = runtime();
+    open_engine_gallery(&mut rt);
+    rt.state.test_fetch_admitted = true;
+    let items: Vec<i64> = rt.state.gallery.model.items.iter().map(|item| item.id).collect();
+    let (a, b) = (items[0], items[1]);
+    open_file(&mut rt, a);
+    settle_slot(&mut rt, a, 0.0);
+    // Fail the neighbour into backoff; the next neighbour auto-admits beside
+    // it, so fail that one too — then the wake re-admits the first neighbour
+    // through the host, the send the engine would run for real.
+    let c = items[2];
+    let behind = *items.last().expect("fixture items");
+    answer_slot_failed(&mut rt, b, ViewerFailure::Transient);
+    answer_slot_failed(&mut rt, c, ViewerFailure::Transient);
+    answer_slot_failed(&mut rt, behind, ViewerFailure::Transient);
+    rt.frame(1.0);
+    let sent = sent_fetch(&rt, b);
+    assert_eq!(sent.len(), 1, "the re-admitted neighbour fetches once: {sent:?}");
+    assert_eq!(slot_token(&rt, b), sent[0], "the staged send carries the slot attempt");
+    answer_slot_progress(
+        &mut rt,
+        b,
+        ente_sync::FetchProgress::Downloading {
+            loaded: 420_000,
+            total: Some(1_000_000),
+        },
+    );
+    // Arriving on the neighbour adopts the running fetch: the source fetches
+    // under the slot's own attempt, no second fetch is sent for the file,
+    // and the prefetched progress is the current slide's progress.
+    rt.key(KeyEvent::from(Key::Right));
+    rt.frame(0.1);
+    assert_eq!(current(&rt), b);
+    assert_eq!(
+        live_token(&rt, b),
+        slot_token(&rt, b),
+        "arrival adopts the prefetch attempt instead of minting a fresh fetch"
+    );
+    assert_eq!(
+        sent_fetch(&rt, b),
+        sent,
+        "no second fetch retires and restarts the running download"
+    );
+    let ViewerState::Open(open) = rt.state.viewer.state() else {
+        panic!("viewer closed");
+    };
+    assert!(
+        matches!(
+            open.current_progress(),
+            Some(ViewerProgress::Downloading {
+                percentage: Some(42),
+                ..
+            })
+        ),
+        "the prefetched progress survives arrival: {:?}",
+        open.current_progress()
+    );
+}

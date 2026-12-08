@@ -11,7 +11,11 @@
 //! enters `Failed { retryable: false }` at once, so Retry is not offered for bytes that can
 //! never change. The current file fetches through the leased `ViewerCommand::Fetch` lane;
 //! the machine remembers the delivered path while it shows the file, so the host can hand
-//! the same bytes to the slots for another decode without refetching.
+//! the same bytes to the slots for another decode without refetching. Attempts
+//! come from the viewer's single ticket counter (lent into [`step`] by the
+//! host), so current and neighbour tickets share one strictly increasing
+//! space; arriving on a fetching or fetched neighbour adopts that work
+//! (`AdoptFetch`/`AdoptDelivered`) instead of restarting the download.
 use std::path::PathBuf;
 
 /// Failed requests per file before [`SourcePhase::Failed`]: the first request plus three
@@ -42,14 +46,14 @@ pub enum SourcePhase {
     Failed { file: i64, retryable: bool },
 }
 
-/// The explicit source machine: the phase, the monotonic attempt counter, and the path
-/// the accepted fetch delivered. The counter lives outside any phase, so closing and
-/// reopening a file never reuses an attempt a late answer could still match; the path is
-/// set only while the phase shows its file.
+/// The explicit source machine: the phase and the path the accepted fetch
+/// delivered. Attempts come from the caller-owned ticket counter [`step`]
+/// receives — the same counter the slots mint theirs from — so closing and
+/// reopening a file never reuses an attempt a late answer could still match;
+/// the path is set only while the phase shows its file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceState {
     phase: SourcePhase,
-    next_attempt: u64,
     delivered: Option<PathBuf>,
 }
 #[derive(Debug)]
@@ -67,6 +71,15 @@ pub enum SourceEvent {
     Retry { file: i64 },
     /// A backoff timer became due; `attempt` is the token it was armed with.
     Wake { attempt: u64 },
+    /// The viewer arrived on a neighbour whose prefetch fetch is already
+    /// running under `attempt`: adopt it instead of allocating a fresh fetch
+    /// that would retire the download and lose its progress.
+    AdoptFetch { file: i64, attempt: u64 },
+    /// The viewer arrived on a neighbour whose fetch already delivered:
+    /// adopt the held plaintext path instead of fetching the same bytes
+    /// again. `attempt` is the slot's decode attempt, or a fresh ticket for
+    /// an already-ready slot.
+    AdoptDelivered { file: i64, attempt: u64, path: PathBuf },
 }
 #[derive(Debug, PartialEq)]
 pub enum SourceEffect {
@@ -98,7 +111,6 @@ impl SourceState {
     pub const fn new() -> Self {
         Self {
             phase: SourcePhase::Idle,
-            next_attempt: 1,
             delivered: None,
         }
     }
@@ -134,14 +146,24 @@ impl Default for SourceState {
 }
 
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
-pub fn step(state: &mut SourceState, now: f64, event: SourceEvent) -> Vec<SourceEffect> {
+pub fn step(state: &mut SourceState, counter: &mut u64, now: f64, event: SourceEvent) -> Vec<SourceEffect> {
     let mut fx = Vec::new();
     match (state.phase, event) {
         (SourcePhase::Idle, SourceEvent::Current(None)) => {}
         (SourcePhase::Idle, SourceEvent::Current(Some(file))) => {
             // The old photo leaves the screen now; the new one's thumbnail shows while it loads.
             fx.push(SourceEffect::Close);
-            state.phase = fetch(state, file, 0, &mut fx);
+            state.phase = fetch(counter, file, 0, &mut fx);
+        }
+        (SourcePhase::Idle, SourceEvent::AdoptFetch { file, attempt }) => {
+            // The Fit host is already closed in Idle; the adopted fetch is
+            // running in the engine, so nothing is sent.
+            state.phase = fetching(file, attempt);
+        }
+        (SourcePhase::Idle, SourceEvent::AdoptDelivered { file, attempt, path }) => {
+            state.phase = SourcePhase::Showing { file, attempt };
+            state.delivered = Some(path.clone());
+            fx.push(SourceEffect::Show(path));
         }
         (
             SourcePhase::Idle,
@@ -158,7 +180,7 @@ pub fn step(state: &mut SourceState, now: f64, event: SourceEvent) -> Vec<Source
         (SourcePhase::Fetching { file, .. }, SourceEvent::Current(Some(next))) if file == next => {}
         (SourcePhase::Fetching { .. }, SourceEvent::Current(Some(next))) => {
             fx.push(SourceEffect::Close);
-            state.phase = fetch(state, next, 0, &mut fx);
+            state.phase = fetch(counter, next, 0, &mut fx);
         }
         (
             SourcePhase::Fetching { file, attempt, .. },
@@ -196,6 +218,21 @@ pub fn step(state: &mut SourceState, now: f64, event: SourceEvent) -> Vec<Source
         }
         (SourcePhase::Fetching { .. }, SourceEvent::Failed { .. }) => {}
         (SourcePhase::Fetching { .. }, SourceEvent::Retry { .. } | SourceEvent::Wake { .. }) => {}
+        (
+            SourcePhase::Fetching { file, attempt, .. },
+            SourceEvent::AdoptFetch {
+                file: adopted,
+                attempt: adopted_attempt,
+            },
+        ) if file == adopted && attempt == adopted_attempt => {}
+        (SourcePhase::Fetching { .. }, SourceEvent::AdoptFetch { file, attempt }) => {
+            state.phase = fetching(file, attempt);
+        }
+        (SourcePhase::Fetching { .. }, SourceEvent::AdoptDelivered { file, attempt, path }) => {
+            state.phase = SourcePhase::Showing { file, attempt };
+            state.delivered = Some(path.clone());
+            fx.push(SourceEffect::Show(path));
+        }
         (SourcePhase::Retrying { attempt, .. }, SourceEvent::Current(None)) => {
             state.phase = SourcePhase::Idle;
             fx.push(SourceEffect::CancelWake { attempt });
@@ -205,11 +242,11 @@ pub fn step(state: &mut SourceState, now: f64, event: SourceEvent) -> Vec<Source
         (SourcePhase::Retrying { attempt, .. }, SourceEvent::Current(Some(next))) => {
             fx.push(SourceEffect::CancelWake { attempt });
             fx.push(SourceEffect::Close);
-            state.phase = fetch(state, next, 0, &mut fx);
+            state.phase = fetch(counter, next, 0, &mut fx);
         }
         (SourcePhase::Retrying { file, attempt, .. }, SourceEvent::Retry { file: retried }) if file == retried => {
             fx.push(SourceEffect::CancelWake { attempt });
-            state.phase = fetch(state, file, 0, &mut fx);
+            state.phase = fetch(counter, file, 0, &mut fx);
         }
         (
             SourcePhase::Retrying {
@@ -219,7 +256,24 @@ pub fn step(state: &mut SourceState, now: f64, event: SourceEvent) -> Vec<Source
         ) if attempt == fired => {
             // The timer is consumed; the retry gets a fresh attempt so an answer to the
             // refused request can never match it.
-            state.phase = fetch(state, file, retries, &mut fx);
+            state.phase = fetch(counter, file, retries, &mut fx);
+        }
+        (SourcePhase::Retrying { attempt, .. }, SourceEvent::AdoptFetch { file, attempt: adopted }) => {
+            fx.push(SourceEffect::CancelWake { attempt });
+            state.phase = fetching(file, adopted);
+        }
+        (
+            SourcePhase::Retrying { attempt, .. },
+            SourceEvent::AdoptDelivered {
+                file,
+                attempt: adopted,
+                path,
+            },
+        ) => {
+            fx.push(SourceEffect::CancelWake { attempt });
+            state.phase = SourcePhase::Showing { file, attempt: adopted };
+            state.delivered = Some(path.clone());
+            fx.push(SourceEffect::Show(path));
         }
         (
             SourcePhase::Retrying { .. },
@@ -238,7 +292,20 @@ pub fn step(state: &mut SourceState, now: f64, event: SourceEvent) -> Vec<Source
         (SourcePhase::Showing { .. }, SourceEvent::Current(Some(next))) => {
             fx.push(SourceEffect::Close);
             state.delivered = None;
-            state.phase = fetch(state, next, 0, &mut fx);
+            state.phase = fetch(counter, next, 0, &mut fx);
+        }
+        (SourcePhase::Showing { file, .. }, SourceEvent::AdoptFetch { file: adopted, .. }) if file == adopted => {}
+        (SourcePhase::Showing { .. }, SourceEvent::AdoptFetch { file, attempt }) => {
+            fx.push(SourceEffect::Close);
+            state.delivered = None;
+            state.phase = fetching(file, attempt);
+        }
+        (SourcePhase::Showing { file, .. }, SourceEvent::AdoptDelivered { file: adopted, .. }) if file == adopted => {}
+        (SourcePhase::Showing { .. }, SourceEvent::AdoptDelivered { file, attempt, path }) => {
+            fx.push(SourceEffect::Close);
+            state.phase = SourcePhase::Showing { file, attempt };
+            state.delivered = Some(path.clone());
+            fx.push(SourceEffect::Show(path));
         }
         (
             SourcePhase::Showing { .. },
@@ -255,10 +322,19 @@ pub fn step(state: &mut SourceState, now: f64, event: SourceEvent) -> Vec<Source
         (SourcePhase::Failed { file, .. }, SourceEvent::Current(Some(next))) if file == next => {}
         (SourcePhase::Failed { .. }, SourceEvent::Current(Some(next))) => {
             // The failed slide left the screen; its Fit host is already closed.
-            state.phase = fetch(state, next, 0, &mut fx);
+            state.phase = fetch(counter, next, 0, &mut fx);
         }
         (SourcePhase::Failed { file, .. }, SourceEvent::Retry { file: retried }) if file == retried => {
-            state.phase = fetch(state, file, 0, &mut fx);
+            state.phase = fetch(counter, file, 0, &mut fx);
+        }
+        (SourcePhase::Failed { .. }, SourceEvent::AdoptFetch { file, attempt }) => {
+            // Entering Failed already closed the Fit host.
+            state.phase = fetching(file, attempt);
+        }
+        (SourcePhase::Failed { .. }, SourceEvent::AdoptDelivered { file, attempt, path }) => {
+            state.phase = SourcePhase::Showing { file, attempt };
+            state.delivered = Some(path.clone());
+            fx.push(SourceEffect::Show(path));
         }
         (
             SourcePhase::Failed { .. },
@@ -270,6 +346,14 @@ pub fn step(state: &mut SourceState, now: f64, event: SourceEvent) -> Vec<Source
         ) => {}
     }
     fx
+}
+
+fn fetching(file: i64, attempt: u64) -> SourcePhase {
+    SourcePhase::Fetching {
+        file,
+        attempt,
+        retries: 0,
+    }
 }
 
 /// One failed attempt either arms the next backoff or reports the terminal failure. A
@@ -298,10 +382,13 @@ fn retry_or_fail(
     }
 }
 
-/// Allocates a fresh monotonic attempt and enters `Fetching`.
-fn fetch(state: &mut SourceState, file: i64, retries: u8, fx: &mut Vec<SourceEffect>) -> SourcePhase {
-    let attempt = state.next_attempt;
-    state.next_attempt += 1;
+/// Allocates a fresh attempt from the shared ticket counter and enters
+/// `Fetching`. The counter is the viewer's one monotonic ticket space
+/// (`ViewerState::ticket_counter`), so a fetch minted here is always strictly
+/// greater than every fetch or decode ticket minted before it.
+fn fetch(counter: &mut u64, file: i64, retries: u8, fx: &mut Vec<SourceEffect>) -> SourcePhase {
+    let attempt = *counter;
+    *counter += 1;
     fx.push(SourceEffect::Fetch { file, attempt });
     SourcePhase::Fetching { file, attempt, retries }
 }
