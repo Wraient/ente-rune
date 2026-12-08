@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 MAX_LINES = 800
 EXCEPTIONS = "scripts/file-size-exceptions.json"
-HEADLESS = {"ente-sync", "ente-store", "ente-media"}
+HEADLESS = {"ente-sync", "ente-store", "ente-media", "ente-upload"}
 UI = re.compile(r"^(rune(-.*)?|ente-ui)$")
 SUPPRESSION = re.compile(r"#!?\[\s*(allow|expect)\s*\(")
 # Split so this file does not match itself.
