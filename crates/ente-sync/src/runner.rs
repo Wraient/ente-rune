@@ -146,17 +146,6 @@ pub(crate) async fn run(
     Ok(())
 }
 
-/// Removes an unfinished logout's credentials using only the data directory, for
-/// `Engine::start`; it runs on the caller's thread only when the cache directory is
-/// unusable: a broken cache never leaves logout credentials behind.
-pub(crate) fn finish_pending_credential_cleanup(config: &Config) -> Result<()> {
-    let vault = Vault::new(&config.data_dir, &config.endpoint, config.plaintext_session_fallback)?;
-    if vault.signed_out() {
-        vault.clear()?;
-    }
-    Ok(())
-}
-
 impl Runner {
     /// This account's directory in the cache root (see `owner_cache`).
     fn cache_of(&self, user_id: i64) -> Result<PathBuf> {
@@ -653,7 +642,13 @@ impl Runner {
                 // job that was superseded or wiped owes the source no answer: the source has
                 // already moved on, and a late answer must not fail its new attempt.
                 (Media::Thumbnail, Some(Ok(None))) => self.events.push(failed("thumbnail is not available".into())),
-                (Media::Full, Some(Ok(None)) | None) => {}
+                // A panicked worker is neither superseded nor wiped: the request is still live,
+                // so answer it and let the viewer retry instead of loading forever.
+                (Media::Full, None) => self.events.push(Event::FullFileFailed {
+                    id: job.id,
+                    retryable: true,
+                }),
+                (Media::Full, Some(Ok(None))) => {}
             }
         }
         // Every completed cache write is counted exactly once here, however its task ended:

@@ -304,6 +304,47 @@ async fn a_failed_full_file_reports_its_id() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_full_file_whose_worker_stopped_reports_a_retryable_failure() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = signed_in_runner(dir.path())?;
+    runner.scheduler.step(EngineEvent::FullFile { id: 33 });
+    let ticket = runner
+        .scheduler
+        .step(EngineEvent::Pump { current: 1, backlog: 0 })
+        .into_iter()
+        .find_map(|e| match e {
+            EngineEffect::StartMedia { ticket, .. } => Some(ticket),
+            _ => None,
+        })
+        .context("no full-file job started")?;
+    // A panicked worker leaves no result; the live request still gets a retryable answer.
+    let panic = runner.media.spawn(async { panic!("media worker panic") });
+    let id = panic.id();
+    runner.tasks.insert(
+        id,
+        Task {
+            ticket,
+            abort: panic,
+            cancel: None,
+        },
+    );
+    let done = runner.media.join_next_with_id().await.expect("worker joined");
+    runner.media_finished(done).await;
+    let events = drain(&runner);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::FullFileFailed {
+                id: 33,
+                retryable: true
+            }
+        )),
+        "{events:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn resume_reports_storage_after_sign_in() -> Result<()> {
     // the UI leaves `Booting` on `AuthChanged` and records the storage backend
     // from the event that follows; the reverse order would be dropped on the boot

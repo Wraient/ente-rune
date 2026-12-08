@@ -1154,4 +1154,4 @@ user-visible stall as the refusal path the PR fixes, and splitting it would merg
 loading-forever bug. An admitted `RequestFullFile` that fails before answering left the source in
 `Fetching` with no timer, so the viewer loaded forever; `Event::FullFileFailed` and its bounded
 retry belong with the refusal recovery that changes the same source-machine transitions. Counted
-at 1,147 non-test lines (budget 1,000) before the decision entry; the label is `size-exception`.
+at 1,179 non-test lines (budget 1,000) before the decision entry; the label is `size-exception`.

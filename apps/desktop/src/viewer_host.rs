@@ -79,7 +79,7 @@ pub(crate) fn ready(s: &mut State, now: f64, file: i64, path: std::path::PathBuf
 /// An admitted full-file download failed (`ente_sync::Event::FullFileFailed`). Like `ready`,
 /// the legacy event has no attempt token, so it answers the live request for that file. A
 /// failure for any other file, or one whose fetch the source already left, changes nothing:
-/// the superseded or wiped job owes an answer only to a source that has moved on.
+/// a superseded or wiped job owes no answer because the source has moved on.
 pub(crate) fn failed(s: &mut State, now: f64, file: i64, retryable: bool, tx: &mut Tx) -> bool {
     let Some(attempt) = s.viewer_source.fetch_attempt(file) else {
         return false;

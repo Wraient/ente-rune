@@ -483,6 +483,17 @@ pub struct Engine {
 
 static NEXT_WORKER: AtomicU64 = AtomicU64::new(1);
 
+/// Removes an unfinished logout's credentials using only the data directory, for
+/// [`Engine::start`]; it runs on the caller's thread only when the cache directory is
+/// unusable: a broken cache never leaves logout credentials behind.
+pub(crate) fn finish_pending_credential_cleanup(config: &Config) -> Result<()> {
+    let vault = session::Vault::new(&config.data_dir, &config.endpoint, config.plaintext_session_fallback)?;
+    if vault.signed_out() {
+        vault.clear()?;
+    }
+    Ok(())
+}
+
 impl Engine {
     /// Returns immediately. Startup and resume results arrive through events.
     /// Fails with [`AlreadyRunning`] while another engine owns `config.data_dir` or
@@ -506,7 +517,7 @@ impl Engine {
             Err(e) => {
                 // An unfinished logout's credentials are removed even when the cache is
                 // unusable: that cleanup needs only the (locked) data directory.
-                if let Err(cleanup) = runner::finish_pending_credential_cleanup(&config) {
+                if let Err(cleanup) = finish_pending_credential_cleanup(&config) {
                     return Err(e.context(format!("pending logout cleanup also failed: {cleanup:#}")));
                 }
                 return Err(e);
