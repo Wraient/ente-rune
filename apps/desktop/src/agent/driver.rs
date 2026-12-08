@@ -60,13 +60,6 @@ pub struct Driver {
     pub(crate) run_dir: PathBuf,
     snap_count: u64,
     gpu: Option<GpuCache>,
-    /// Last wheel delivery, for tests to prove `wheel` aims at the requested
-    /// coordinates with the requested delta.
-    #[cfg(test)]
-    pub(crate) last_wheel: Option<(f32, f32, f32, f32)>,
-    /// Last drag endpoint, for tests to prove `drag` moved horizontally.
-    #[cfg(test)]
-    pub(crate) last_drag: Option<(f32, f32)>,
 }
 
 /// What to build around the engine config: the gallery source, the secret snapshot
@@ -219,10 +212,6 @@ impl Driver {
             run_dir: run_dir.to_path_buf(),
             snap_count: 0,
             gpu: None,
-            #[cfg(test)]
-            last_wheel: None,
-            #[cfg(test)]
-            last_drag: None,
         };
         // Settle the first frames before commands arrive.
         for _ in 0..3 {
@@ -491,10 +480,6 @@ impl Driver {
             self.pump();
         }
         self.rt.pointer_up(end_x, end_y);
-        #[cfg(test)]
-        {
-            self.last_drag = Some((end_x, end_y));
-        }
         self.pump();
         Ok(serde_json::json!({"matched": matched, "steps": steps}))
     }
@@ -518,10 +503,6 @@ impl Driver {
             return Err("wheel needs finite x, y, dx and dy".into());
         }
         self.rt.wheel_xy(x, y, dx, dy);
-        #[cfg(test)]
-        {
-            self.last_wheel = Some((x, y, dx, dy));
-        }
         self.pump();
         self.pump();
         Ok(serde_json::Value::Object(Default::default()))

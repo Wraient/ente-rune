@@ -5,6 +5,7 @@
 
 use super::agent_tests::{PIN, assert_redacted, run, session, wait_screen};
 use super::driver::Driver;
+use super::protocol::drag_step_pos;
 /// The full mock sign-in on a `--mock-items` session: email, the auto-submitting
 /// 6-digit code (no primary tap: the paste submits), password, then the seeded
 /// grid. Taps land after `idle` so async arrivals cannot shift coordinates.
@@ -300,43 +301,51 @@ fn sign_out_cancel_keeps_the_gallery_and_void_taps_fail() {
     assert_eq!(reply["state"]["gallery"]["items"], 600);
 }
 
-/// `drag` honours `dx` and `wheel` aims off-centre: the new parameters move the
-/// gesture instead of being silently ignored. The pointer ends at the requested
-/// endpoint, and the wheel records its requested coordinates and delta.
+/// `drag` and `wheel` reach the app: a scrubber drag moves the scroll position
+/// and a wheel moves it back. The positions come from `find` (presented app
+/// state), never from the driver's recorded inputs: ignoring the pointer or
+/// the wheel delivery leaves the thumb where it was and fails this test.
+/// (The scrubber maps only the drag's y to a seek, matching Electron, so the
+/// horizontal component rides the same pointer path without disturbing x; its
+/// threading through the endpoint is pinned by the `drag_step_pos` math below.)
 #[test]
-fn drag_dx_and_wheel_xy_aim() {
-    use super::protocol::drag_step_pos;
+fn drag_and_wheel_move_the_scroll_position() {
     let (mut driver, _dir) = session(Some(600));
     sign_in(&mut driver);
     run(
         &mut driver,
         &serde_json::json!({"cmd": "wait", "for": {"key": "scrubber-thumb"}, "timeout_ms": 60_000}),
     );
-    let reply = run(
+    let thumb = |driver: &mut Driver| {
+        let reply = run(driver, &serde_json::json!({"cmd": "find", "key": "scrubber-thumb"}));
+        (reply["x"].as_f64().unwrap(), reply["y"].as_f64().unwrap())
+    };
+    let (home_x, home_y) = thumb(&mut driver);
+    // A diagonal drag: the vertical component seeks down the rail while the
+    // horizontal component rides along without disturbing x.
+    run(
         &mut driver,
-        &serde_json::json!({"cmd": "find", "key": "scrubber-thumb"}),
-    );
-    let (home_x, home_y) = (reply["x"].as_f64().unwrap() as f32, reply["y"].as_f64().unwrap() as f32);
-    let reply = run(
-        &mut driver,
-        &serde_json::json!({"cmd": "drag", "from": {"key": "scrubber-thumb"}, "dy": 0.0, "dx": 50.0, "steps": 5}),
-    );
-    assert_eq!(reply["steps"], 5);
-    // Observable horizontal movement: the pointer ends 50pt right of the thumb
-    // centre. A `dx`-ignoring implementation would leave it at `home_x`.
-    // Observable horizontal movement: the recorded endpoint sits 50pt right of
-    // the thumb centre. A `dx`-ignoring implementation would leave it at `home_x`.
-    let (end_x, end_y) = driver.last_drag.expect("drag recorded no endpoint");
-    assert!(
-        (end_x - (home_x + 50.0)).abs() < 0.001 && (end_y - home_y).abs() < 0.001,
-        "drag ignored dx: endpoint ({end_x}, {end_y}), thumb ({home_x}, {home_y})"
+        &serde_json::json!({"cmd": "drag", "from": {"key": "scrubber-thumb"}, "dy": 240.0, "dx": 50.0, "steps": 5}),
     );
     run(
         &mut driver,
-        &serde_json::json!({"cmd": "wheel", "dy": 100.0, "dx": 10.0, "x": 200.0, "y": 300.0}),
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
     );
-    // Observable wheel aim: the recorded delivery carries the requested coords.
-    assert_eq!(driver.last_wheel, Some((200.0, 300.0, 10.0, 100.0)));
+    let (moved_x, moved_y) = thumb(&mut driver);
+    assert!(moved_y > home_y + 10.0, "drag ignored: thumb stayed at y={home_y}");
+    assert!(
+        (moved_x - home_x).abs() < 1.0,
+        "drag disturbed x: {home_x} -> {moved_x}"
+    );
+    // A wheel back toward the start returns the thumb toward where it was
+    // (positive `dy` moves content down; calibrated: +3000 moves ~30pt).
+    run(&mut driver, &serde_json::json!({"cmd": "wheel", "dy": 3000.0}));
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+    );
+    let (_, back_y) = thumb(&mut driver);
+    assert!(back_y < moved_y - 10.0, "wheel ignored: thumb stayed at y={moved_y}");
     // Fraction-first interpolation stays finite for huge deltas whose endpoint
     // is finite: `dx * i` would overflow on step 4.
     let (ox, _) = drag_step_pos(0.0, 0.0, 1e38, 0.0, 4, 10);

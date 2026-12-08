@@ -16,9 +16,11 @@ use crate::{Root, State};
 /// private temp dir. The default path is created exclusively (`create_dir`, never
 /// `create_dir_all`): on a shared temp filesystem another local user must not be able
 /// to precreate the directory or plant a `transcript.jsonl` symlink inside it.
-/// An explicit `--run-dir` gets the same protection: a symlink in any component
-/// (including a trailing-slash `link/` or a symlinked ancestor) or a foreign-owned
-/// dir is refused before anything is written under it.
+/// An explicit `--run-dir` gets the same protection: a symlink the operator could
+/// have planted in any component (including a trailing-slash `link/`) or a
+/// foreign-owned dir is refused before anything is written under it. A system
+/// ancestor symlink the operator could not have planted (macOS `/var` ->
+/// `private/var`) is tolerated (see `system_symlink`).
 pub fn make_run_dir(requested: Option<PathBuf>) -> Result<PathBuf, String> {
     if let Some(dir) = requested {
         // Check every component without a trailing slash: `symlink_metadata("link/")`
@@ -82,11 +84,13 @@ fn check_owner(dir: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
     Ok(())
 }
 
-/// Reject a `--run-dir` with a symlink in any component. The walk rebuilds each
-/// prefix without a trailing slash, so `link/` (whose `symlink_metadata` follows
-/// the link) is still caught, as is a symlinked ancestor. `..` is refused: it
-/// would escape the checked prefixes.
-fn reject_symlink_components(dir: &Path) -> Result<(), String> {
+/// Reject a `--run-dir` with a planted symlink in any component. The walk rebuilds
+/// each prefix without a trailing slash, so `link/` (whose `symlink_metadata`
+/// follows the link) is still caught. `..` is refused: it would escape the
+/// checked prefixes. A system ancestor symlink the operator could not have
+/// planted (macOS `/var` -> `private/var`) is tolerated: refusing it would
+/// reject `--run-dir "$(mktemp -d)"` on every Mac.
+pub(crate) fn reject_symlink_components(dir: &Path) -> Result<(), String> {
     use std::path::Component;
     let mut prefix = PathBuf::new();
     for component in dir.components() {
@@ -102,6 +106,7 @@ fn reject_symlink_components(dir: &Path) -> Result<(), String> {
                 prefix.push(part);
                 if let Ok(meta) = std::fs::symlink_metadata(&prefix)
                     && meta.is_symlink()
+                    && !tolerated_system_symlink(&prefix, &meta)
                 {
                     return Err(format!(
                         "run dir {} must not be a symlink (component {})",
@@ -115,15 +120,47 @@ fn reject_symlink_components(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a symlinked run-dir component is a system ancestor the operator
+/// could not have planted: a root-owned link inside a root-owned directory
+/// nobody else can write to. Anything the operator (or another local user)
+/// could have created — an owned link, or a link in a writable dir like
+/// `/tmp` — is refused. An unreadable parent stats as refused (fail closed).
+#[cfg(unix)]
+fn tolerated_system_symlink(link: &Path, meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let parent = link.parent().unwrap_or(Path::new(""));
+    let Ok(parent_meta) = std::fs::metadata(parent) else {
+        return false;
+    };
+    system_symlink(meta.uid(), parent_meta.uid(), parent_meta.mode())
+}
+
+/// No system ancestors on Windows: every symlink component is refused.
+#[cfg(not(unix))]
+fn tolerated_system_symlink(_link: &Path, _meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Whether a symlinked component is a system ancestor the operator could not
+/// have planted (macOS `/var` -> `private/var`): a root-owned link in a
+/// root-owned directory with no group/other write bit. Pure over the two
+/// `stat`s so the macOS shape is unit-testable without a Mac (see
+/// `system_ancestor_symlinks_are_tolerated_but_user_planted_ones_are_not`).
+pub(crate) fn system_symlink(link_uid: u32, parent_uid: u32, parent_mode: u32) -> bool {
+    link_uid == 0 && parent_uid == 0 && parent_mode & 0o022 == 0
+}
+
 #[cfg(not(unix))]
 fn check_owner(_dir: &Path, _meta: &std::fs::Metadata) -> Result<(), String> {
     Ok(())
 }
 
-/// Open the transcript sink, readable only by its owner. The open itself refuses
-/// a planted symlink (`O_NOFOLLOW`), so a link swapped in after the check cannot
-/// redirect the truncate; an existing regular file is truncated as fresh evidence
-/// for this run (the dir itself is owner-verified above).
+/// Open the transcript sink, readable only by its owner. On unix the open itself
+/// refuses a planted symlink (`O_NOFOLLOW`), so a link swapped in after the
+/// check cannot redirect the truncate; on Windows the pre-check below plus the
+/// owner-verified dir is the whole protection. An existing regular file is
+/// truncated as fresh evidence for this run (the dir itself is owner-verified
+/// above).
 pub fn open_transcript(run_dir: &Path) -> Result<Mutex<std::fs::File>, String> {
     let path = run_dir.join("transcript.jsonl");
     if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink()) {
@@ -134,9 +171,12 @@ pub fn open_transcript(run_dir: &Path) -> Result<Mutex<std::fs::File>, String> {
     Ok(Mutex::new(file))
 }
 
-/// Open the transcript file itself with `O_NOFOLLOW`, so a link swapped in after
-/// the check cannot redirect the truncate. Split out for tests to pin the flag
-/// directly, bypassing the pre-check above.
+/// Open the transcript file itself. On unix the open refuses a planted symlink
+/// itself (`O_NOFOLLOW`), closing the swap-in-after-the-check race the
+/// pre-check in `open_transcript` leaves. On Windows no `O_NOFOLLOW` open
+/// exists, so the pre-check plus the owner-verified run dir is the whole
+/// protection (see `open_transcript_file_std`). Split out from `open_transcript`
+/// so tests pin the unix flag directly, bypassing the pre-check above.
 pub(crate) fn open_transcript_file(path: &Path) -> Result<std::fs::File, String> {
     #[cfg(unix)]
     {
@@ -151,8 +191,22 @@ pub(crate) fn open_transcript_file(path: &Path) -> Result<std::fs::File, String>
     }
     #[cfg(not(unix))]
     {
-        std::fs::File::create(path).map_err(|e| format!("transcript {}: {e}", path.display()))
+        open_transcript_file_std(path)
     }
+}
+
+/// Open-or-create without following a planted link, over plain `std`: the
+/// Windows transcript path, where no `O_NOFOLLOW` open exists. Refuses a
+/// symlink up front (the run dir itself is owner-verified, so only a link
+/// planted between the check and the create remains); an existing regular file
+/// truncates as fresh evidence for this run. Shared with unix tests so the
+/// refusal is pinned where it can run.
+#[cfg(any(not(unix), test))]
+pub(crate) fn open_transcript_file_std(path: &Path) -> Result<std::fs::File, String> {
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()) {
+        return Err(format!("transcript {} must not be a symlink", path.display()));
+    }
+    std::fs::File::create(path).map_err(|e| format!("transcript {}: {e}", path.display()))
 }
 
 /// Hold an evidence file private to its owner: the transcript after opening,
@@ -170,9 +224,12 @@ pub(crate) fn restrict_file(path: &Path) -> Result<(), String> {
 }
 
 /// Write an evidence file (`final.json`) readable only by its owner. The bytes
-/// stage to a privately created temp file (0600 at creation, never following a
-/// link) and rename into place: renaming replaces a planted `final.json` symlink
-/// itself instead of truncating its target, and no 0644 window ever exists.
+/// stage to a privately created temp file and rename into place: renaming
+/// replaces a planted `final.json` symlink itself instead of truncating its
+/// target. On unix the staging file is 0600 at creation (`O_NOFOLLOW`), so no
+/// 0644 window ever exists; on Windows (no `O_NOFOLLOW`) it is created
+/// exclusively and inherits the owner-verified dir's ACLs, with the same
+/// replace-don't-follow rename.
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -226,9 +283,55 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(path, bytes).map_err(|e| format!("evidence {}: {e}", path.display()))?;
-        restrict_file(path)
+        write_private_std(path)
     }
+}
+
+/// Stage-then-rename over plain `std`: the Windows evidence path, where no
+/// `O_NOFOLLOW` open exists. The staging file is created exclusively
+/// (`create_new`, so a planted name is never reused) and `rename` replaces a
+/// planted destination link instead of following it. Shared with unix tests so
+/// the replace-don't-follow guarantee is pinned where it can run; the unix
+/// path above additionally forces 0600-at-creation with `O_NOFOLLOW`.
+#[cfg(any(not(unix), test))]
+pub(crate) fn write_private_std(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("evidence {} has no parent", path.display()))?;
+    for _ in 0..100u32 {
+        let attempt = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".final-{}-{attempt}.tmp", std::process::id()));
+        // Reason: `create_new` (not `create`) turns a planted staging name into
+        // an error instead of a reuse; `rename` then replaces a planted
+        // destination link without following it.
+        let staged = match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(staged) => staged,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("evidence {}: {e}", path.display())),
+        };
+        let write_result = (|| -> std::io::Result<()> {
+            use std::io::Write as _;
+            let mut staged = staged;
+            staged.write_all(bytes)?;
+            staged.flush()?;
+            Ok(())
+        })();
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("evidence {}: {e}", path.display()));
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("evidence {}: {e}", path.display()));
+        }
+        return restrict_file(path);
+    }
+    Err(format!(
+        "evidence {}: could not stage a private temp file",
+        path.display()
+    ))
 }
 
 /// Append a command/reply line to the transcript; a failed write aborts the run
