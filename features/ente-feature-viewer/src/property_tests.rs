@@ -334,8 +334,9 @@ fn scan_attempts(
                     "duplicate decode attempt"
                 );
             }
-            ViewerEffect::CancelFullFile { attempt, .. } => {
-                out_fetch.remove(attempt);
+            ViewerEffect::CancelFullFile { file_id, attempt } => {
+                // The cancel names the file its attempt fetches.
+                assert_eq!(out_fetch.remove(attempt), Some(*file_id));
             }
             ViewerEffect::DecodeGeneration(generation) => {
                 // Older queued results never deliver, so their attempts are dead.

@@ -267,11 +267,12 @@ fn download_progress_follows_the_live_fetch_attempt() {
 }
 
 #[test]
-fn a_slow_link_transfer_is_not_bound_by_an_absolute_deadline() {
+fn a_slow_link_transfer_is_not_bound_by_a_practical_deadline() {
     // The largest fetch the lane admits (129 MiB) at a 50 kbps trickle takes ~6 h;
-    // Electron awaits the download fetch with no timeout at all. The fence deadline
-    // must sit far beyond any such transfer — a wedged fetch still terminates in the
-    // transport's own connect (15 s) and per-read (30 s) timeouts.
+    // Electron awaits the download fetch with no timeout at all. The attempt-tagged
+    // fence must sit far beyond any such transfer so it never decides a download in
+    // practice — a wedged fetch still terminates first in the transport's own
+    // connect (15 s) and per-read (30 s) timeouts.
     let bound = viewer_host::fetch_deadline().saturating_duration_since(tokio::time::Instant::now());
     assert!(
         bound >= std::time::Duration::from_secs(12 * 3600),

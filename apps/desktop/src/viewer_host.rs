@@ -11,12 +11,13 @@
 //! specifies (`docs/design/viewer-runner.md`): one attempt-tagged fetch per effect, a
 //! plaintext-slot reservation admitted with the send, and a lease that keeps the
 //! delivered file alive until its decode has opened it — rapid back-and-forth navigation
-//! cannot delete a delivered path before decode. The fetch carries no absolute deadline:
-//! Electron awaits the download fetch with no timeout at all
-//! (`download-core.ts:248,297` at 82415ed), and a fixed bound fails large photos on slow
-//! links while a wedged transfer still ends in the transport's own connect (15 s) and
-//! per-read (30 s) timeouts (`vendor/ente/core/src/http.rs`). The attempt-tagged fence
-//! still retires the fetch when superseded or closed, so nothing runs past its need. The
+//! cannot delete a delivered path before decode. The fetch's attempt-tagged fence sits
+//! far beyond any realistic transfer (see `FETCH_DEADLINE`): Electron awaits the
+//! download fetch with no timeout at all (`download-core.ts:248,297` at 82415ed), and a
+//! fixed bound a real photo can hit would fail large photos on slow links, while a
+//! wedged fetch still terminates first in the transport's own connect (15 s) and
+//! per-read (30 s) timeouts (`vendor/ente/core/src/http.rs`). The fence still retires
+//! the fetch when superseded or closed, so nothing runs past its need. The
 //! bounded retry, terminal failures and attempt-token fencing 3c-1 established are
 //! unchanged; a retired answer is silent, so an A→B→A return cannot take the first
 //! request's answer for its own.
@@ -38,11 +39,13 @@ use crate::{State, ViewerMount};
 
 /// How far out a leased fetch's attempt-tagged fence sits: far beyond any realistic
 /// transfer (the 129 MiB lane cap at a 50 kbps trickle takes ~6 h), so the deadline never
-/// decides a download. A wedged fetch still terminates in the transport's own timeouts,
-/// and supersede/close retires the fence outright.
+/// decides a download in practice — while keeping the absolute, attempt-tagged fence
+/// the runner requires (checklist #39: a wedged fence still expires to a tagged error,
+/// but the transport's own timeouts end a wedged fetch first). Supersede and close
+/// retire the fence outright.
 const FETCH_DEADLINE: Duration = Duration::from_secs(24 * 3600);
 /// The fence deadline for a leased current-photo fetch. A pure function of the clock so
-/// journeys pin the no-absolute-bound decision directly.
+/// journeys pin the never-binding-in-practice decision directly.
 pub(crate) fn fetch_deadline() -> tokio::time::Instant {
     tokio::time::Instant::now() + FETCH_DEADLINE
 }
