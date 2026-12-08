@@ -725,13 +725,14 @@ impl Driver {
 
     /// Evaluate an `expect`: state shapes, tree/a11y substrings, presented focus.
     /// Mismatch returns expected vs actual plus a failure snap (null without a GPU,
-    /// and null while a code box is presented: pixels would leak the digits).
+    /// null while a code box is presented or a password is revealed: pixels would
+    /// leak the digits or the password).
     fn check_expect(
         &mut self,
         expect: &serde_json::Value,
     ) -> Result<(), (serde_json::Value, serde_json::Value, serde_json::Value)> {
         let fail = |expected: &serde_json::Value, actual: &serde_json::Value, driver: &mut Self| {
-            let snap = if wire::code_box_presented(&driver.rt) {
+            let snap = if wire::code_box_presented(&driver.rt) || wire::password_revealed(&driver.rt) {
                 serde_json::Value::Null
             } else {
                 let snap_path = driver.run_dir.join(format!("expect-fail-{}.png", driver.snap_count));

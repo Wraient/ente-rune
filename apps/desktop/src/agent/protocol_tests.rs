@@ -275,6 +275,29 @@ fn open_transcript_file_does_not_follow_symlinks() {
 }
 
 #[test]
+fn password_revealed_needs_a_presented_shown_non_empty_field() {
+    use crate::auth_screen_tests::headless_scene_rt;
+    // Revealed with text on the password screen: pixels would show it.
+    assert!(password_revealed(&headless_scene_rt("auth-password-shown")));
+    // Same screen hidden, empty or filled: bullets or nothing, safe to snap.
+    assert!(!password_revealed(&headless_scene_rt("auth-password")));
+    assert!(!password_revealed(&headless_scene_rt("auth-password-filled")));
+    // Shown with text but no password field on screen (a stale toggle while
+    // the gallery shows): nothing visible to leak.
+    let mut elsewhere = headless_scene_rt("gallery");
+    elsewhere.state.auth.set_password("hunter2-hunter2");
+    elsewhere.state.auth.toggle_password();
+    elsewhere.frame(2.0 / 60.0);
+    assert!(elsewhere.find("auth-password").is_none());
+    assert!(!password_revealed(&elsewhere));
+    // Revealed but emptied (a submit clears the buffer): nothing to show.
+    let mut emptied = headless_scene_rt("auth-password-shown");
+    emptied.state.auth.password_edit_mut().replace_text(String::new());
+    emptied.frame(2.0 / 60.0);
+    assert!(!password_revealed(&emptied));
+}
+
+#[test]
 fn windows_std_helpers_replace_links_instead_of_following_them() {
     // Pins the `std`-only evidence path Windows uses (no `O_NOFOLLOW` there):
     // staging renames over a planted destination link instead of truncating

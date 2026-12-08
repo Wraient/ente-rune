@@ -283,7 +283,7 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     #[cfg(not(unix))]
     {
-        write_private_std(path)
+        write_private_std(path, bytes)
     }
 }
 
@@ -661,6 +661,24 @@ pub(crate) fn code_box_presented(rt: &rune::Runtime<State>) -> bool {
     rt.elements()
         .into_iter()
         .any(|e| !e.exiting && e.key.as_deref().is_some_and(is_otp_box_key))
+}
+
+/// Whether a revealed password is currently on screen: the password field is
+/// presented, the view says shown, and the buffer is non-empty, so pixels
+/// would show it. The tree and a11y dumps stay redacted either way (a secure
+/// field carries no text, hidden or shown), so only the PNG would leak and
+/// the `expect` failure path skips its auto snap in exactly this state.
+pub(crate) fn password_revealed(rt: &rune::Runtime<State>) -> bool {
+    use ente_feature_auth::PasswordShown;
+    if rt.state.auth.shown() != PasswordShown::Shown {
+        return false;
+    }
+    if rt.state.auth.password_edit().text.is_empty() {
+        return false;
+    }
+    rt.elements()
+        .into_iter()
+        .any(|e| !e.exiting && e.key.as_deref() == Some(ente_feature_auth::screen::PASSWORD_KEY))
 }
 
 /// A hash of the redacted tree for idle comparison. Process-local only: never

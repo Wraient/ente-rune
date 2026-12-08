@@ -421,6 +421,100 @@ fn failed_expect_reports_without_leaking_digits() {
     );
 }
 
+/// A failing `expect` while a password is revealed skips its auto snap: the
+/// tree and a11y stay redacted either way, but the pixels would show the
+/// password, so no path is returned and no file is written. Hiding the field
+/// again re-arms the snap (where a GPU exists to render one).
+#[test]
+fn failed_expect_skips_its_snap_while_a_password_is_revealed() {
+    let (mut driver, _dir) = session(None);
+    wait_screen(&mut driver, "auth-email-screen");
+    run(&mut driver, &serde_json::json!({"cmd": "tap", "key": "auth-email"}));
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_EMAIL"}),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+    );
+    run(&mut driver, &serde_json::json!({"cmd": "tap", "key": "auth-primary"}));
+    wait_screen(&mut driver, "auth-code-screen");
+    // The complete code auto-submits on paste: no primary tap, which would
+    // submit an empty password on the next screen.
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_CODE"}),
+    );
+    wait_screen(&mut driver, "auth-password-screen");
+    run(&mut driver, &serde_json::json!({"cmd": "tap", "key": "auth-password"}));
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_PASSWORD"}),
+    );
+    // Reveal through the production toggle, then fail an expect.
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "tap", "key": "auth-password-toggle"}),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+    );
+    let failing = serde_json::json!({"cmd": "tree", "expect": {"state": {"auth": "SignedIn"}}});
+    let reply = driver.execute(&failing);
+    assert_eq!(reply["ok"], false, "mismatched expect passed: {reply}");
+    assert_eq!(
+        reply["snap"],
+        serde_json::Value::Null,
+        "revealed password snap leaked pixels"
+    );
+    assert_redacted(&reply);
+    let stored = driver.run_dir.clone();
+    assert!(
+        !stored.join("expect-fail-0.png").exists(),
+        "revealed-password failure snap was written"
+    );
+    // Repeated failures stay quiet: no snap is armed, so no file accumulates
+    // and the session keeps answering.
+    for _ in 0..25 {
+        let reply = driver.execute(&failing);
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["snap"], serde_json::Value::Null);
+    }
+    assert!(
+        std::fs::read_dir(&stored)
+            .unwrap()
+            .all(|entry| { !entry.unwrap().file_name().to_string_lossy().starts_with("expect-fail-") }),
+        "repeated revealed failures wrote snaps"
+    );
+    let reply = run(&mut driver, &serde_json::json!({"cmd": "state"}));
+    assert_eq!(reply["state"]["auth"], "Password");
+    // Hiding again re-arms the snap where a GPU exists to render one.
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "tap", "key": "auth-password-toggle"}),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+    );
+    if rune::render::Gpu::test_headless().is_none() {
+        eprintln!("SKIP revealed-password snap re-arm: no GPU adapter");
+        return;
+    }
+    let reply = driver.execute(&failing);
+    assert_eq!(reply["ok"], false, "mismatched expect passed: {reply}");
+    assert!(
+        reply["snap"].is_string(),
+        "hidden password failure wrote no snap: {reply}"
+    );
+    assert!(
+        stored.join("expect-fail-0.png").exists(),
+        "hidden-password failure snap was not written"
+    );
+}
+
 /// The hit rule: the target itself and either direction along its tree path
 /// land (a tap bubbles through containers); anything else is covered.
 #[test]
