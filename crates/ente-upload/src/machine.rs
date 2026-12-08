@@ -314,7 +314,29 @@ fn reconciled(
             }
             CommitStage::LinkExisting { .. } => unresolved(state, evidence, attempt, intent, Failure::Io),
         },
-        ReconcileResult::Failed(reason) => unresolved(state, evidence, attempt, intent, reason),
+        ReconcileResult::Failed(reason) => {
+            // A replaced or missing source discovered by the query upgrades a
+            // plain retry: the later Absent must restart at Read and retire the
+            // stale ciphertext, never resume the committing stage (item 99).
+            let intent = match reason {
+                Failure::SourceChanged => match intent {
+                    ReconcileIntent::Retry => ReconcileIntent::RestartSource,
+                    ReconcileIntent::Cancel => ReconcileIntent::Cancel,
+                    ReconcileIntent::RestartSource => ReconcileIntent::RestartSource,
+                },
+                Failure::SourceMissing => match intent {
+                    ReconcileIntent::Retry => ReconcileIntent::RestartSource,
+                    ReconcileIntent::Cancel => ReconcileIntent::Cancel,
+                    ReconcileIntent::RestartSource => ReconcileIntent::RestartSource,
+                },
+                Failure::Io => intent,
+                Failure::Authentication => intent,
+                Failure::Quota => intent,
+                Failure::Unsupported => intent,
+                Failure::Transient => intent,
+            };
+            unresolved(state, evidence, attempt, intent, reason)
+        }
         ReconcileResult::Absent => match intent {
             ReconcileIntent::Cancel => {
                 *state = UploadState::Cancelled;

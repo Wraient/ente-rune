@@ -599,6 +599,77 @@ fn foreign_link_confirmation_is_recoverable_and_keeps_original_evidence() {
 }
 
 #[test]
+fn reconcile_query_source_change_restarts_absent_retry_at_read() {
+    for stage in [Stage::Finalize, Stage::LinkExisting { file_id: 44 }] {
+        for reason in [Failure::SourceChanged, Failure::SourceMissing] {
+            let evidence = obligation(stage);
+            let mut s = UploadState::Failed {
+                attempt: Attempt(7),
+                stage,
+                reason: Failure::Io,
+            };
+            assert_eq!(
+                step(&mut s, UploadEvent::Retry),
+                vec![UploadEffect::Reconcile {
+                    attempt: Attempt(8),
+                    evidence
+                }]
+            );
+            assert!(
+                step(
+                    &mut s,
+                    UploadEvent::Reconciled {
+                        attempt: Attempt(8),
+                        result: ReconcileResult::Failed(reason)
+                    }
+                )
+                .is_empty()
+            );
+            assert_eq!(
+                s,
+                UploadState::Unresolved {
+                    evidence,
+                    attempt: Attempt(8),
+                    intent: ReconcileIntent::RestartSource,
+                    reason
+                },
+                "query {reason:?} must upgrade Retry to RestartSource for {stage:?}"
+            );
+            assert_eq!(
+                step(&mut s, UploadEvent::Retry),
+                vec![UploadEffect::Reconcile {
+                    attempt: Attempt(9),
+                    evidence
+                }]
+            );
+            assert_eq!(
+                step(
+                    &mut s,
+                    UploadEvent::Reconciled {
+                        attempt: Attempt(9),
+                        result: ReconcileResult::Absent
+                    }
+                ),
+                vec![UploadEffect::Restart {
+                    previous: Attempt(7),
+                    attempt: Attempt(9),
+                    stage: Stage::Read,
+                }],
+                "absent after a source change must re-read, never resume {stage:?}"
+            );
+            assert_eq!(
+                s,
+                UploadState::Running {
+                    attempt: Attempt(9),
+                    stage: Stage::Read,
+                    progress: StageProgress::Unknown,
+                }
+            );
+        }
+    }
+}
+
+#[test]
 fn settlement_token_exhaustion_retains_evidence_and_accepts_late_commit() {
     let evidence = obligation(Stage::Finalize);
     let mut s = UploadState::Unresolved {
