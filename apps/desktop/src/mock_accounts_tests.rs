@@ -10,6 +10,70 @@ use ente_core::b64;
 use std::io::{BufRead, Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
 
+/// A keyring that always fails like a headless machine, so the engine takes its durable
+/// plaintext test fallback. The real OS keyring is never touched.
+struct NoKeyring;
+struct BrokenCredential {
+    user: String,
+}
+/// Which mock profiles a logout cleared, for the logout test's assertion. Test-only:
+/// agent runtime sessions must not retain unbounded per-profile history.
+#[cfg(test)]
+pub(crate) static DELETED_KEYRING_USERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn record_deleted_user(user: &str) {
+    DELETED_KEYRING_USERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(user.to_string());
+}
+
+#[cfg(not(test))]
+fn record_deleted_user(_user: &str) {}
+
+fn no_keyring() -> keyring::Error {
+    keyring::Error::PlatformFailure("test: no OS keyring".into())
+}
+
+impl keyring::credential::CredentialBuilderApi for NoKeyring {
+    fn build(&self, _target: Option<&str>, _service: &str, user: &str) -> keyring::Result<Box<keyring::Credential>> {
+        Ok(Box::new(BrokenCredential { user: user.to_string() }))
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl keyring::credential::CredentialApi for BrokenCredential {
+    fn set_secret(&self, _password: &[u8]) -> keyring::Result<()> {
+        Err(no_keyring())
+    }
+
+    fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+        Err(no_keyring())
+    }
+
+    fn delete_credential(&self) -> keyring::Result<()> {
+        // This profile never saved a keyring credential, so a delete finds nothing. A
+        // delete failure would make every logout retry fail at credential cleanup.
+        record_deleted_user(&self.user);
+        Err(keyring::Error::NoEntry)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+pub(crate) fn once_mock_keyring() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        keyring::set_default_credential_builder(Box::new(NoKeyring));
+    });
+}
+
 /// The fixture is for a handful of login requests; a regression that loops requests must
 /// fail loudly instead of retaining an unbounded history.
 const MAX_REQUESTS: usize = 256;
@@ -18,6 +82,8 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// Fixture second-factor mode for the loopback accounts mock. `Totp` answers a fixed
 /// code, `Expired` ends the 2FA session, and `PasskeyOnly` advertises a passkey
 /// challenge with no TOTP factor.
+// reason: 2FA helpers are test-only; the `--agent` mock uses only the email-OTT path.
+#[cfg_attr(not(test), allow(dead_code))]
 pub enum SecondFactorMode {
     Totp {
         code: &'static str,
@@ -41,6 +107,8 @@ pub struct TotpGate {
 }
 
 impl TotpGate {
+    // reason: 2FA gate opening is test-only; the `--agent` mock never blocks on it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open(&self) {
         *self.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         self.ready.notify_all();
@@ -68,16 +136,33 @@ pub struct MockAccounts {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// What the loopback sync routes serve. The default 404s every sync route, which is what
+/// the auth wiring tests assert (a signed-in gallery shows the sync failure). The empty
+/// library lets gallery-content scenarios run: collections, diffs and trash all answer
+/// successfully with no rows, so the engine's sync completes and stays quiet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MockSync {
+    Fail,
+    EmptyLibrary,
+}
+
 impl MockAccounts {
     pub fn start(password: &str) -> std::io::Result<Self> {
-        Self::start_with(password, None)
+        Self::start_with(password, MockSync::Fail, None)
     }
 
+    /// Serve the accounts API plus an empty successful sync (for `--mock-items` runs).
+    pub fn start_with_empty_library(password: &str) -> std::io::Result<Self> {
+        Self::start_with(password, MockSync::EmptyLibrary, None)
+    }
+
+    // reason: 2FA entry is test-only; the `--agent` mock uses only the email-OTT path.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn start_second_factor(password: &str, mode: SecondFactorMode) -> std::io::Result<Self> {
-        Self::start_with(password, Some(mode))
+        Self::start_with(password, MockSync::Fail, Some(mode))
     }
 
-    fn start_with(password: &str, mode: Option<SecondFactorMode>) -> std::io::Result<Self> {
+    fn start_with(password: &str, sync: MockSync, mode: Option<SecondFactorMode>) -> std::io::Result<Self> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -162,7 +247,7 @@ impl MockAccounts {
                 let _ = reader.read_exact(&mut payload);
                 let payload = String::from_utf8_lossy(&payload);
                 record_request(&seen, &request);
-                let (status, response) = route(&request, &payload, &verify_body, &totp_body, mode.as_ref());
+                let (status, response) = route(&request, &payload, &verify_body, &totp_body, sync, mode.as_ref());
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
@@ -241,8 +326,20 @@ fn route(
     payload: &str,
     verify_body: &str,
     totp_body: &str,
+    sync: MockSync,
     mode: Option<&SecondFactorMode>,
 ) -> (&'static str, String) {
+    if sync == MockSync::EmptyLibrary {
+        let mut parts = request.split_whitespace();
+        let path = parts.nth(1).unwrap_or_default().split('?').next().unwrap_or_default();
+        match path {
+            "/collections/v2" => return ("200 OK", r#"{"collections":[]}"#.into()),
+            "/collections/v2/diff" | "/trash/v2/diff" => {
+                return ("200 OK", r#"{"diff":[],"hasMore":false}"#.into());
+            }
+            _ => {}
+        }
+    }
     const EMAIL: &str = "fixture@example.com";
     const CODE: &str = "123456";
     let value: serde_json::Value = serde_json::from_str(payload).unwrap_or_default();
