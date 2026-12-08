@@ -301,9 +301,12 @@ impl Transport for FakeTransport {
     }
 }
 
+type ExpectedCommit = (i64, Option<String>, Option<i64>);
+
 pub(crate) struct FakeStore {
     duplicate: Mutex<Option<DuplicateMatch>>,
     commit: Mutex<Option<i64>>,
+    expected: Mutex<Option<ExpectedCommit>>,
     journal_failure: AtomicBool,
     journal: Mutex<Vec<bool>>,
     log: Arc<Mutex<Vec<&'static str>>>,
@@ -314,6 +317,7 @@ impl FakeStore {
         Self {
             duplicate: Mutex::new(None),
             commit: Mutex::new(None),
+            expected: Mutex::new(None),
             journal_failure: AtomicBool::new(false),
             journal: Mutex::new(Vec::new()),
             log,
@@ -326,6 +330,11 @@ impl FakeStore {
 
     pub(crate) fn set_commit(&self, file_id: Option<i64>) {
         *self.commit.lock().unwrap() = file_id;
+    }
+
+    /// Independent expectation for the evidence a reconciliation query must carry.
+    pub(crate) fn expect_commit(&self, collection: i64, object_key: Option<&str>, file_id: Option<i64>) {
+        *self.expected.lock().unwrap() = Some((collection, object_key.map(str::to_owned), file_id));
     }
 
     pub(crate) fn fail_journal(&self, fail: bool) {
@@ -342,7 +351,12 @@ impl Store for FakeStore {
         Ok(self.duplicate.lock().unwrap().take())
     }
 
-    fn find_commit(&self, _evidence: &CommitEvidenceRecord) -> Result<Option<i64>, StoreError> {
+    fn find_commit(&self, evidence: &CommitEvidenceRecord) -> Result<Option<i64>, StoreError> {
+        if let Some((collection, object_key, file_id)) = self.expected.lock().unwrap().clone() {
+            assert_eq!(evidence.collection_id, collection);
+            assert_eq!(evidence.object_key.as_deref(), object_key.as_deref());
+            assert_eq!(evidence.file_id, file_id);
+        }
         Ok(*self.commit.lock().unwrap())
     }
 

@@ -119,6 +119,7 @@ fn panic_in_create_keeps_evidence_and_reconciles_before_retry() {
     let mut harness = Harness::new(b"create panic keeps commit evidence");
     harness.transport.configure(|state| state.panic_on_create = true);
     harness.store.set_commit(Some(55));
+    harness.store.expect_commit(10, Some("object-1"), None);
     let events = harness.start_and_drive(1);
     assert_eq!(failures(&events), vec![Failure::Panic]);
     assert_eq!(harness.transport.state().creates.len(), 1);

@@ -30,6 +30,7 @@ pub(crate) struct FileArtifact {
 
 pub(crate) struct BlobArtifact {
     pub(crate) header: Header,
+    pub(crate) size: u64,
     pub(crate) ciphertext: SecretVec,
     pub(crate) object: Option<UploadUrl>,
     pub(crate) uploaded: bool,
@@ -179,7 +180,7 @@ impl Bundle {
         Some(ObjectDescriptor {
             object_key: super::seams::copy_secret(&object.object_key),
             header: SecretString::new(b64::encode(thumb.header.as_bytes())),
-            size: thumb.ciphertext.len() as u64,
+            size: thumb.size,
         })
     }
 

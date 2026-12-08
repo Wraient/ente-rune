@@ -282,6 +282,7 @@ fn encrypt_stage(
     let Some((thumbnail_header, thumbnail_cipher)) = encrypt_blob(&key, &thumbnail.jpeg) else {
         return StageResult::Failed(Failure::Io);
     };
+    let thumbnail_size = thumbnail_cipher.len() as u64;
     let Some((metadata_header, metadata_cipher)) = encrypt_blob(&key, &metadata.json) else {
         return StageResult::Failed(Failure::Io);
     };
@@ -314,6 +315,7 @@ fn encrypt_stage(
     });
     bundle.thumb = Some(BlobArtifact {
         header: thumbnail_header,
+        size: thumbnail_size,
         ciphertext: thumbnail_cipher,
         object: None,
         uploaded: false,
@@ -327,6 +329,11 @@ fn encrypt_stage(
         encrypted: SecretVec::new(wrapped.encrypted_data),
         nonce: SecretString::new(b64::encode(wrapped.nonce.as_bytes())),
     });
+    // Plaintext is no longer needed: a later-stage retry uses the encrypted
+    // artifacts, and an Encrypt retry only happens before this point. This keeps
+    // retained failed bundles to encrypted metadata plus descriptors.
+    bundle.metadata = None;
+    bundle.thumbnail = None;
     StageResult::Succeeded
 }
 
@@ -449,6 +456,8 @@ fn put(bundle: &mut Bundle, seams: &Seams, cancel: &CancelToken, progress: &mut 
             Ok(()) if counted.done == length => {
                 if let Some(thumb) = &mut bundle.thumb {
                     thumb.uploaded = true;
+                    // The object is remote; only its descriptor is needed now.
+                    thumb.ciphertext = SecretVec::default();
                 }
             }
             Ok(()) => return StageResult::Failed(Failure::Io),

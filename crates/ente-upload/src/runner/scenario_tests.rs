@@ -50,6 +50,7 @@ fn finalize_uncertainty_reconciles_before_success_or_cancel() {
         state.create_results = std::collections::VecDeque::from([Err(TransportError::Uncertain)]);
     });
     harness.store.set_commit(Some(800));
+    harness.store.expect_commit(10, Some("object-1"), None);
     let events = harness.start_and_drive(1);
     assert_eq!(failures(&events), vec![Failure::Transient]);
     let mut events = harness.command(Command::Retry(JobId::new(1)));
@@ -66,6 +67,7 @@ fn absent_commit_restarts_finalize_and_cancel_never_claims_success() {
         state.create_results = std::collections::VecDeque::from([Err(TransportError::Uncertain), Ok(801)]);
     });
     harness.store.set_commit(None);
+    harness.store.expect_commit(10, Some("object-1"), None);
     let events = harness.start_and_drive(1);
     assert_eq!(failures(&events), vec![Failure::Transient]);
     let mut events = harness.command(Command::Retry(JobId::new(1)));
@@ -78,6 +80,7 @@ fn absent_commit_restarts_finalize_and_cancel_never_claims_success() {
         state.create_results = std::collections::VecDeque::from([Err(TransportError::Uncertain)]);
     });
     harness.store.set_commit(None);
+    harness.store.expect_commit(10, Some("object-1"), None);
     let events = harness.start_and_drive(1);
     assert_eq!(failures(&events), vec![Failure::Transient]);
     let mut events = harness.command(Command::Cancel(JobId::new(1)));
@@ -101,6 +104,7 @@ fn confirmed_commit_wins_a_cancel_that_follows_an_uncertain_create() {
         state.create_results = std::collections::VecDeque::from([Err(TransportError::Uncertain)]);
     });
     harness.store.set_commit(Some(802));
+    harness.store.expect_commit(10, Some("object-1"), None);
     let events = harness.start_and_drive(1);
     assert_eq!(failures(&events), vec![Failure::Transient]);
     let mut events = harness.command(Command::Cancel(JobId::new(1)));
@@ -117,6 +121,7 @@ fn journal_failure_blocks_create_until_a_reconciled_retry() {
     assert_eq!(failures(&events), vec![Failure::Transient]);
     assert!(harness.transport.state().creates.is_empty());
     harness.store.fail_journal(false);
+    harness.store.expect_commit(10, Some("object-1"), None);
     let mut events = harness.command(Command::Retry(JobId::new(1)));
     events.extend(harness.drive());
     assert_eq!(finished(&events), vec![Outcome::Uploaded(701)]);
@@ -294,6 +299,7 @@ fn shutdown_during_reconciliation_never_starts_a_restart() {
         state.create_results = std::collections::VecDeque::from([Err(TransportError::Uncertain)]);
     });
     harness.store.set_commit(None);
+    harness.store.expect_commit(10, Some("object-1"), None);
     let events = harness.start_and_drive(1);
     assert_eq!(failures(&events), vec![Failure::Transient]);
     // Retry starts the reconciliation query; stop before it answers.

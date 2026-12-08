@@ -74,10 +74,15 @@ seams are in [`runner/seams.rs`](../../crates/ente-upload/src/runner/seams.rs).
 - **Artifact ownership.** Each job's `Bundle` moves into the one in-flight `Work` and comes back in
   its `Answer`. `Discard` cleanup and terminal publication happen only after that return; a caught
   panic returns the bundle the same way and becomes `Failure::Panic`. A stale answer can only discard
-  its own spool generation.
+  its own spool generation. Plaintext metadata/thumbnail are dropped after Encrypt and the thumbnail
+  ciphertext after its PUT; a retained failed bundle keeps at most one encrypted metadata blob, so
+  retained bundle bytes are bounded by `MAX_JOBS * MAX_METADATA_BYTES` (64 MiB) plus the disk spool
+  quota owned by 4a.
 - **Admission.** Four admitted jobs (`upload-manager.ts:156,507-569`), two concurrent CPU-heavy
   stages (Hash, Metadata, Thumbnail, Encrypt), 64 in-memory job descriptors and a FIFO `Queued`
-  state; completion admits the oldest waiter.
+  state; completion admits the oldest waiter. Reconciliation/settlement queries are read-only store
+  lookups, not upload stage workers; each job has at most one in flight and the host's store adapter
+  serializes them, so the exemption is bounded by `MAX_JOBS`.
 - **Single-object journey.** Read → Hash → Dedupe → Metadata → Thumbnail → Encrypt → UploadUrls →
   Put → Finalize uses the official shapes: `/files/upload-url` and signed PUT
   (`remote.ts:40-55,134-141`), `POST /files` with file/thumbnail descriptors, metadata and public
@@ -86,7 +91,8 @@ seams are in [`runner/seams.rs`](../../crates/ente-upload/src/runner/seams.rs).
   Thumbnail and metadata are separate FINAL secretstreams under the file key; the file key is
   wrapped by the collection key.
 - **Reconciliation.** Commit evidence is journaled before a create/link request. An uncertain finalize
-  (or a panic after the request) becomes `Failure::Transient`; Retry/Cancel runs a store-backed
+  (or a caught panic after the request, reported as `Failure::Panic`) becomes a retryable
+  failure; Retry/Cancel runs a store-backed
   `find_commit` query and only `Absent` permits a restart or cleanup. A confirmed commit wins a
   concurrent cancel. A failed journal write blocks the request.
 - **Not in this slice:** a real HTTP/store/spool implementation, multipart and ciphertext
