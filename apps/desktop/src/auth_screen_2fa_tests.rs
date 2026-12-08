@@ -13,6 +13,21 @@ fn passkey_waiting_screen_shows_official_copy_and_change_email_works() {
     let mut rt = headless_scene_rt("auth-passkey-waiting");
     assert!(rt.find("auth-passkey-screen").is_some());
     assert!(rt.find("auth-placeholder").is_none(), "no developer placeholder");
+    // The caption claims automatic completion only once the OS scheme claim
+    // succeeded; headless claims answer Ok, so pin both outcomes explicitly.
+    rt.state.auth.set_deep_link_registered(false);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let shown: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        shown
+            .iter()
+            .any(|t| t == "Click Check status after verifying in your browser"),
+        "unregistered builds must not promise automatic updates: {shown:?}"
+    );
+    rt.state.auth.set_deep_link_registered(true);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
     let shown: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
     for copy in [
         "Verify your passkey",

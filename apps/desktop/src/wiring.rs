@@ -44,6 +44,7 @@ pub(crate) fn ready(s: &State) -> bool {
 
 /// `AppSpec::poll` entry point.
 pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    poll_scheme_claim(s);
     let mut changed = false;
     // Settle the Fit host's answers without waiting for a frame; GPU work runs in render.
     if s.fit_wake.swap(false, std::sync::atomic::Ordering::AcqRel) {
@@ -293,6 +294,40 @@ fn retire_passkey(s: &State, attempt: ente_feature_auth::Attempt) -> bool {
             engine.send(Command::RetireAuth { ticket }).is_ok()
         }
         None => true,
+    }
+}
+
+/// Claim the `ente` scheme with the OS, like Electron's
+/// `setAsDefaultProtocolClient("ente")` (`desktop/src/main.ts:140` @82415edd), so
+/// the browser finish redirect reaches `on_open_url` on macOS/Windows. Linux and
+/// unbundled builds answer `Unsupported`: the waiting caption then stays on the
+/// manual-check copy and the outcome is recorded on the auth view.
+fn poll_scheme_claim(s: &mut State) {
+    if !s.scheme_claim_started {
+        let Some(handle) = s.app_handle.clone() else { return };
+        s.scheme_claim_started = true;
+        s.scheme_claim = Some(Box::pin(handle.register_url_scheme("ente")));
+    }
+    let outcome = s.scheme_claim.as_mut().map(|claim| {
+        claim
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    });
+    match outcome {
+        Some(std::task::Poll::Ready(Ok(()))) => {
+            s.scheme_claim = None;
+            s.auth.set_deep_link_registered(true);
+        }
+        Some(std::task::Poll::Ready(Err(error))) => {
+            let kind = match error {
+                rune::UrlSchemeError::Invalid => "invalid",
+                rune::UrlSchemeError::Unsupported(_) => "unsupported",
+                rune::UrlSchemeError::Failed(_) => "failed",
+            };
+            log::warn!("ente:// scheme registration refused ({kind}); completion stays manual");
+            s.scheme_claim = None;
+        }
+        _ => {}
     }
 }
 

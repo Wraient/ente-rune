@@ -185,6 +185,12 @@ pub struct State {
     resend: ResendTimer,
     /// Refused poll retirements, retried every drain until admitted.
     pending_retires: Vec<ente_feature_auth::Attempt>,
+    /// In-flight `ente` scheme claim; polled each frame until it settles.
+    scheme_claim: Option<std::pin::Pin<Box<rune::RegisterUrlScheme>>>,
+    scheme_claim_started: bool,
+    /// This window's own handle, stored at init so the scheme claim lands on
+    /// this `App` (a process-global would bind to whichever app set it first).
+    app_handle: Option<rune::AppHandle<State>>,
     /// Set by `AppSpec::setup`; the boot worker receives it to wake the window.
     waker: Option<Waker>,
     /// Test-only waker sink: integration tests wait on an engine event, never a host thread.
@@ -242,6 +248,9 @@ impl State {
             engine_config,
             resend: ResendTimer::Idle,
             pending_retires: Vec::new(),
+            scheme_claim: None,
+            scheme_claim_started: false,
+            app_handle: None,
             waker: None,
             #[cfg(test)]
             wake_signal: None,
@@ -480,6 +489,8 @@ fn refresh_calendar(s: &mut State, event: MidnightEvent, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Set once in `configure_app` from `App::handle`; the poll claims the scheme
+/// from it (requests made before `run` apply once it starts).
 pub(crate) fn configure_app(app: App<State>, settle: Duration) -> App<State> {
     app.on_power(|s, event, tx| {
         if matches!(event, PowerEvent::DidWake { .. } | PowerEvent::ScreenUnlocked) {

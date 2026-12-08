@@ -56,6 +56,13 @@ fn passkey_manual_check_stalls_then_signs_in() {
     let (mut rt, wake) = signal_runtime(config(dir.path(), api.endpoint()));
     reach_passkey_waiting(&mut rt, &wake);
 
+    // The `ente` scheme claim started at startup. Bare `Runtime::frame`s never
+    // drain the `AppHandle` update queue (the window and headless run loops do,
+    // `tooling/headless/app.rs` in pinned Rune), so the claim cannot complete
+    // or be recorded here; completion is covered by the screen caption tests
+    // and the headless scenes, which run the draining loop.
+    assert!(rt.state.scheme_claim_started, "scheme claim started at startup");
+
     // No status request before the first manual check.
     let urls = rt.take_url_requests();
     assert_eq!(urls.len(), 1, "one browser handoff on arrival: {urls:?}");

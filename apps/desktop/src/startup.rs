@@ -63,8 +63,10 @@ fn build(
     let now: crate::Now = Arc::new(wall_now);
     let fit = ente_feature_viewer::fit::FitLink::default();
     let compositor = ente_feature_viewer::fit_gpu::FitCompositor::new(fit.clone());
+    let app = App::new(spec());
+    let app_handle = app.handle();
     configure_app(
-        App::new(spec()).init(move || {
+        app.init(move || {
             let fixture = matches!(source, StartupSource::Fixture(_));
             let (gallery, midnight) = match source {
                 StartupSource::Fixture(n) => (Gallery::fixture(n), MidnightState::Fixed),
@@ -81,6 +83,7 @@ fn build(
                 });
             }
             state.fit = fit;
+            state.app_handle = Some(app_handle);
             // A fixture library *is* the signed-in account for scenes and headless runs; the
             // auth screens set their own state and the production path starts `Booting`.
             if fixture {

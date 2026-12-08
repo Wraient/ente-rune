@@ -20,6 +20,17 @@ impl LoginView {
         self.deep_link.clear();
     }
 
+    /// Record the OS scheme-registration outcome (the shell claims `ente`
+    /// like Electron's `setAsDefaultProtocolClient`, `desktop/src/main.ts:140`).
+    pub fn set_deep_link_registered(&mut self, registered: bool) {
+        self.deep_link_registered = registered;
+    }
+
+    #[must_use]
+    pub fn deep_link_registered(&self) -> bool {
+        self.deep_link_registered
+    }
+
     /// Whether a deep-link payload is currently buffered (test/diagnostic shape only).
     #[must_use]
     pub fn has_deep_link(&self) -> bool {

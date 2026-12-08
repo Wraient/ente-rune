@@ -107,6 +107,9 @@ pub struct LoginView {
     /// OS passkey deep-link payload, held until sent/dropped/superseded; never
     /// machine state (the engine re-polls server-side).
     deep_link: Secret,
+    /// Whether the shell registered the `ente` scheme with the OS; selects the
+    /// waiting caption (automatic vs manual check).
+    deep_link_registered: bool,
     server_error: ServerError,
     /// Shell-bound effects queued by the last dispatch; the app drains them each frame.
     requests: Vec<AuthRequest>,
@@ -127,6 +130,7 @@ impl LoginView {
             recovery: TextEdit::new(""),
             recovery_hint: RecoveryValidity::Unchecked,
             deep_link: Secret::new(String::new()),
+            deep_link_registered: false,
             // reason: a view built directly over `Failed` (scene fixture, test)
             // must show its message; `dispatch` re-arms on every later arrival.
             server_error: ServerError::Fresh,

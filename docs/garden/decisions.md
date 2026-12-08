@@ -1243,3 +1243,9 @@ the host rejects any other attempt, so an A→B→A return cannot take the old f
 attempt. It is the same crash-free-fetch capability, not a separable feature: without the identity
 the new failure path can terminate a live request. Counted at 1,313 non-test lines (budget 1,000);
 the label is `size-exception`.
+
+## PR #144: size exception (orchestrator-approved) (2026-12-09)
+
+PR #144: size exception (orchestrator-approved). Passkey sign-in is one capability that cannot
+sensibly be split: registering the `ente://` scheme with the OS is part of the same browser
+hand-off the rest of the PR implements. Counted over the 1,000-line budget; label `size-exception`.

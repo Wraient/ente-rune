@@ -64,7 +64,7 @@ pub(super) fn passkey_screen<S: 'static>(
             "Verify your passkey",
             subtitle_with_email(ap, "We opened a browser window for ", &prior.email),
         ))
-        .child(status_card(ap, stalled))
+        .child(status_card(ap, stalled, v.deep_link_registered()))
         .child(
             col().gap(aspace::FOOTER_GAP).child(first).child(second).child(
                 row()
@@ -94,7 +94,7 @@ pub(super) fn passkey_screen<S: 'static>(
     body
 }
 
-fn status_card(ap: &AuthPalette, stalled: bool) -> El {
+fn status_card(ap: &AuthPalette, stalled: bool, registered: bool) -> El {
     let (icon_el, title, caption) = if stalled {
         (
             icon(&icons::ALERT_CIRCLE, 20.0).color(ap.caution),
@@ -105,7 +105,13 @@ fn status_card(ap: &AuthPalette, stalled: bool) -> El {
         (
             spinner(ap.primary),
             "Waiting for verification...",
-            "This page updates on its own",
+            // Official unwired copy (`LoginComponents.tsx:139-142`): only claim
+            // automatic completion once the OS actually routes links to us.
+            if registered {
+                "This page updates on its own"
+            } else {
+                "Click Check status after verifying in your browser"
+            },
         )
     };
     row()
