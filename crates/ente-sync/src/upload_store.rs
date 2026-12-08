@@ -72,19 +72,23 @@ impl UploadStore {
         if let Some(parent) = journal_path.parent() {
             std::fs::create_dir_all(parent).map_err(|_| StoreError::Transient)?;
         }
-        let records = if journal_path.exists() {
-            let file = File::open(&journal_path).map_err(|_| StoreError::Transient)?;
-            let mut parsed = VecDeque::new();
-            for line in BufReader::new(file).lines() {
-                let line = line.map_err(|_| StoreError::Corrupt)?;
-                if line.is_empty() {
-                    continue;
+        // Open directly: `exists()` conflates "denied" with "absent" and would cache an
+        // empty journal whose `find_commit` then certifies unverified absence. Only
+        // `NotFound` means empty; every other access error fails closed as Corrupt.
+        let records = match File::open(&journal_path) {
+            Ok(file) => {
+                let mut parsed = VecDeque::new();
+                for line in BufReader::new(file).lines() {
+                    let line = line.map_err(|_| StoreError::Corrupt)?;
+                    if line.is_empty() {
+                        continue;
+                    }
+                    parsed.push_back(parse_record(&line)?);
                 }
-                parsed.push_back(parse_record(&line)?);
+                parsed
             }
-            parsed
-        } else {
-            VecDeque::new()
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => VecDeque::new(),
+            Err(_) => return Err(StoreError::Corrupt),
         };
         Ok(Self {
             journal_path,

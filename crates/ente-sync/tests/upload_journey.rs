@@ -373,6 +373,12 @@ fn new_file_uploads_through_mock_api() {
     let metadata: serde_json::Value = serde_json::from_slice(&metadata_plain).expect("metadata json");
     assert_eq!(metadata["title"], TITLE);
     assert_eq!(metadata["fileType"], 0, "reference FileType.image is the number 0");
+    let expected_hash = dedupe_hash(&mut std::io::Cursor::new(PLAINTEXT)).expect("hash fixture");
+    assert_eq!(
+        metadata["hash"],
+        expected_hash.as_str(),
+        "encrypted metadata carries the dedupe digest later uploads match against"
+    );
     let thumb_puts = mock.puts("obj-2");
     let thumb_plain = decrypt_blob(
         body["thumbnail"]["decryptionHeader"]
@@ -492,4 +498,23 @@ fn find_commit_uses_lookup_and_never_guesses_absence() {
     let failing: ente_sync::CommitLookup = Arc::new(|_| Err(StoreError::Transient));
     let stuck = UploadStore::with_lookup(dir.path().join("c.jsonl"), Some(failing)).expect("failing store");
     assert_eq!(stuck.find_commit(&evidence), Err(StoreError::Transient));
+}
+
+/// A journal that cannot be opened due to denied access is unknown, not empty: the store
+/// must refuse to construct (Corrupt) instead of caching no records and later
+/// certifying absence it never verified.
+#[cfg(unix)]
+#[test]
+fn unreadable_journal_parent_fails_closed_not_empty() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fixture_dir();
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).expect("locked dir");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
+    let result = UploadStore::new(locked.join("journal.jsonl"));
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("restore perms");
+    assert!(
+        matches!(&result, Err(StoreError::Corrupt)),
+        "denied journal open must fail closed as Corrupt"
+    );
 }

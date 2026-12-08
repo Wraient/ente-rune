@@ -177,11 +177,15 @@ fn metadata(bundle: &mut Bundle, seams: &Seams) -> StageResult {
     let Some(stamp) = bundle.stamp else {
         return StageResult::Failed(Failure::Io);
     };
+    let Some(hash) = bundle.hash.as_ref() else {
+        return StageResult::Failed(Failure::Io);
+    };
     let payload = seams.metadata.read(super::seams::MetadataInput {
         source: bundle.spec.source,
         title: &bundle.spec.title,
         kind: bundle.spec.kind,
         stamp,
+        hash,
     });
     let oversized = payload.json.len() > MAX_METADATA_BYTES
         || payload

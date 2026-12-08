@@ -155,6 +155,7 @@ impl MetadataReader for BasicMetadataReader {
             "fileType": file_type,
             "creationTime": micros,
             "modificationTime": micros,
+            "hash": input.hash.as_str(),
         })
         .to_string();
         MetadataPayload {
