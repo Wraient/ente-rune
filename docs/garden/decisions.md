@@ -1024,7 +1024,7 @@ optimization may carry explicit provenance, tracked with the remaining #82 work.
 Agent driver: size exception — orchestrator-approved; the protocol, driver and run loop
 are one capability that cannot be exercised separately.
 
-PR1 of the `--agent` driver lands at ~2,149 counted lines against the 1,000 budget (local
+PR1 of the `--agent` driver lands at ~2,233 counted lines against the 1,000 budget (local
 guardrails warns; CI needs the `size-exception` label plus this entry). It cannot split
 at a capability boundary:
 
@@ -1061,6 +1061,16 @@ at a capability boundary:
   steps, `SignOutNotAdmitted` as signed-in, wrapper reply validation and quit checks,
   plus `protocol_tests.rs` split out so `protocol.rs`/`driver.rs` stay under the
   800-line file cap. Follow-up #128 tracks gallery scroll-restore on mount.
+- Round-3 (final fix round, 5 items): +84 counted lines (2,149 → 2,233), all
+  fix-required: system-ancestor symlink tolerance (pure `system_symlink` rule
+  plus a live-ancestor test, so macOS `--run-dir "$(mktemp -d)"` is accepted
+  while planted links stay refused), the planted-symlink transcript test gated
+  on unix, Windows stage-then-rename evidence and transcript pre-check via
+  test-pinned `std` helpers (unix `O_NOFOLLOW`/0600 claims narrowed to unix),
+  and drag/wheel delivery asserted through the presented scroll position with
+  the recorded-input test fields removed. Mutation-verified: a false rule, a
+  false wiring check, a write-follows-link `write_private_std`, a pre-check-less
+  transcript open, and dropped pointer/wheel delivery each fail their test.
 ## Viewer slice 3: documented compositor and bounded broker first (2026-12-05)
 
 Source: approved slice-3 scoping; pinned Rune source/API audit in
