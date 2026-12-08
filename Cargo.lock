@@ -1407,6 +1407,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ente-feature-albums"
+version = "0.1.0"
+dependencies = [
+ "ente-media",
+ "rune",
+]
+
+[[package]]
 name = "ente-feature-auth"
 version = "0.1.0"
 dependencies = [
