@@ -5,6 +5,11 @@ impl Attempt {
     pub fn number(self) -> u64 {
         self.0
     }
+    /// Test-only constructor for stale-answer journeys.
+    #[cfg(test)]
+    pub(crate) const fn from_number(value: u64) -> Self {
+        Self(value)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -28,6 +33,10 @@ pub enum Failure {
     Quota,
     Unsupported,
     Transient,
+    /// A stage worker panicked. The worker exited, so its bundle is free; a
+    /// committing stage still reconciles before any retry because the panic may
+    /// have happened after the request reached the server.
+    Panic,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -249,9 +258,12 @@ fn succeeded(state: &mut UploadState, attempt: Attempt, stage: Stage) -> Vec<Upl
 fn retry_plan(stage: Stage, reason: Failure) -> (Stage, ReconcileIntent) {
     match reason {
         Failure::SourceChanged | Failure::SourceMissing => (Stage::Read, ReconcileIntent::RestartSource),
-        Failure::Io | Failure::Authentication | Failure::Quota | Failure::Unsupported | Failure::Transient => {
-            (stage, ReconcileIntent::Retry)
-        }
+        Failure::Io
+        | Failure::Authentication
+        | Failure::Quota
+        | Failure::Unsupported
+        | Failure::Transient
+        | Failure::Panic => (stage, ReconcileIntent::Retry),
     }
 }
 fn restart(state: &mut UploadState, previous: Attempt, attempt: Attempt, stage: Stage) -> Vec<UploadEffect> {
@@ -334,6 +346,7 @@ fn reconciled(
                 Failure::Quota => intent,
                 Failure::Unsupported => intent,
                 Failure::Transient => intent,
+                Failure::Panic => intent,
             };
             unresolved(state, evidence, attempt, intent, reason)
         }

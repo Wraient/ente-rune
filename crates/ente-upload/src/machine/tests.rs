@@ -107,12 +107,19 @@ fn dedupe_skips_upload_and_links_only_when_needed() {
             stage: Stage::LinkExisting { file_id: 42 }
         }]
     );
-    step(
-        &mut other,
-        UploadEvent::Succeeded {
-            attempt: Attempt(7),
-            stage: Stage::LinkExisting { file_id: 42 },
-        },
+    assert_eq!(
+        step(
+            &mut other,
+            UploadEvent::Succeeded {
+                attempt: Attempt(7),
+                stage: Stage::LinkExisting { file_id: 42 },
+            },
+        ),
+        vec![
+            UploadEffect::Discard { attempt: Attempt(7) },
+            UploadEffect::Finished(Outcome::AddedToCollection(42))
+        ],
+        "a normal link is terminal: discard the local bundle, then publish"
     );
     assert_eq!(other, UploadState::Complete(Outcome::AddedToCollection(42)));
 }

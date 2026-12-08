@@ -1,7 +1,8 @@
 # Upload pipeline
 
-This is the headless upload design and slice-1 executable protocol. Upload is now in MVP scope
-(owner/orchestrator assignment, 2026-12-06); the old P1 placement in PLAN is historical.
+This is the headless upload design. Slice 1 (per-file protocol, streaming encryption and dedupe
+hash) landed in #114; slice 2 (this PR) adds the effect runner over injected seams. Upload is in MVP
+scope (owner/orchestrator assignment, 2026-12-06); the old P1 placement in PLAN is historical.
 `ente-upload` may depend on headless/vendor crates, never Rune or `ente-ui`. It does not own a
 runtime. Slice 2 runs effects on the existing background runtime through an injected command
 boundary; this PR deliberately changes no sync, store, media, feature or app code.
@@ -58,6 +59,43 @@ Tokio runtime. Features eventually send commands and receive coalesced progress/
 the existing sync boundary. Store/journal and image/video adapters are traits/seams until their
 own slices can change the owning crates. A result is published only after the worker has stopped
 using the bundle, so failure, cancellation, shutdown and panic cannot race artifact cleanup.
+
+### Slice 2 implementation status
+
+The executable runner lives in
+[`crates/ente-upload/src/runner.rs`](../../crates/ente-upload/src/runner.rs); its blocking stage
+work is in [`runner/stage.rs`](../../crates/ente-upload/src/runner/stage.rs) and the injected
+seams are in [`runner/seams.rs`](../../crates/ente-upload/src/runner/seams.rs).
+
+- **Command boundary.** The host calls `Runner::handle` with `Input::Command` (start, retry, cancel,
+  shutdown), `Input::Progress` or `Input::Answer`. Blocking work is a `Work` handed to the host's
+  `Spawn`; the host runs `Work::run` on its existing blocking pool and the `AnswerSink` routes the
+  one answer and wake back. No runtime, thread or timer is created here.
+- **Artifact ownership.** Each job's `Bundle` moves into the one in-flight `Work` and comes back in
+  its `Answer`. `Discard` cleanup and terminal publication happen only after that return; a caught
+  panic returns the bundle the same way and becomes `Failure::Panic`. A stale answer can only discard
+  its own spool generation.
+- **Admission.** Four admitted jobs (`upload-manager.ts:156,507-569`), two concurrent CPU-heavy
+  stages (Hash, Metadata, Thumbnail, Encrypt), 64 in-memory job descriptors and a FIFO `Queued`
+  state; completion admits the oldest waiter.
+- **Single-object journey.** Read → Hash → Dedupe → Metadata → Thumbnail → Encrypt → UploadUrls →
+  Put → Finalize uses the official shapes: `/files/upload-url` and signed PUT
+  (`remote.ts:40-55,134-141`), `POST /files` with file/thumbnail descriptors, metadata and public
+  magic metadata (`remote.ts:281-301`, `upload-service.ts:1172-1196`), and a different-collection
+  match re-wraps the existing key and calls `/collections/add-files` (`collection.ts:394-413`).
+  Thumbnail and metadata are separate FINAL secretstreams under the file key; the file key is
+  wrapped by the collection key.
+- **Reconciliation.** Commit evidence is journaled before a create/link request. An uncertain finalize
+  (or a panic after the request) becomes `Failure::Transient`; Retry/Cancel runs a store-backed
+  `find_commit` query and only `Absent` permits a restart or cleanup. A confirmed commit wins a
+  concurrent cancel. A failed journal write blocks the request.
+- **Not in this slice:** a real HTTP/store/spool implementation, multipart and ciphertext
+  Content-MD5 (2b refuses five-or-more chunks with `Unsupported`), the bounded retry/backoff
+  machine (2b), EXIF/thumbnail generation (3a/3b seams return the reference-shaped payload),
+  durable journal quotas (4a), ZIP/video (5), and sync/feature/app wiring. Wiring is the next slice:
+  `ente-sync` supplies a `Spawn` over its blocking pool, an `AnswerSink` over its command channel
+  and waker, and adapters for the transport/store/source seams; `ente-upload` changes no other
+  crate.
 
 ## Executable file machine
 
@@ -216,9 +254,11 @@ pub enum UploadEffect {
 | Queued + Start | Running(Read), attempt 1 | Run after queue admission |
 | Running + matching Succeeded | Running(next stage) | Run(next); reset stage progress |
 | Running(Dedupe) + Duplicate | Complete or Running(LinkExisting) | Same-collection skip, or link existing encrypted file |
-| Running(Finalize/LinkExisting) + confirmed commit | Complete | Discard original bundle, then Finished |
+| Running(Finalize) + matching Created | Complete | Confirmed create; Discard original bundle, then Finished |
+| Running(LinkExisting) + matching Succeeded | Complete | Confirmed link; Discard original bundle, then Finished |
 | Running + matching Failed | Failed | Local worker is settled; remote commit can remain uncertain |
 | Running + Cancel | Cancelling | Abort now owns settlement; repeated Cancel/Retry and ordinary Failed cannot start another operation |
+| Cancelling + matching Created or LinkExisting Succeeded | Complete | A confirmed commit wins the cancellation; Discard original bundle, then Finished |
 | Cancelling + matching Stopped | Cancelled | Abort certifies worker exit **and** remote non-commit before Discard |
 | Cancelling + matching SettlementFailed | Unresolved (committing stage), otherwise Failed | Distinct Abort acknowledgement; retain original evidence when remote outcome is uncertain |
 | Failed(non-committing stage) + Retry | Running, fresh attempt | Restart at the stage, or Read for changed/missing source |
@@ -271,8 +311,9 @@ file/link obligation exists. A host persisting a SettlementExhausted job must pr
 for recovery under a new job lifecycle; it must not erase it as a completed cancellation.
 
 Artifacts and signed URLs/keys remain runner-owned redacting types. Each operation publishes its
-terminal event only after it stops using the bundle. The future HTTP runner must prove these
-settlement claims with real mock-server journeys before wiring this library into product uploads.
+terminal event only after it stops using the bundle. Slice 2's fake-transport journeys prove the
+settlement and cleanup ordering without the real service; a real adapter and mock-server/authorized
+fixture journey remain required before wiring this library into product uploads.
 
 ## Streaming encryption and hash contract (implemented)
 
@@ -387,8 +428,8 @@ boundaries; no slice receives a size exception by default.
 
 | Slice | Scope and acceptance | Estimate |
 |---|---|---:|
-| 1 — this PR | Per-file executable protocol, streaming file encryption, dedupe hash; existing decryptor round trips, independent hash vectors, stale/retry/cancel/progress tests and mutations. No HTTP or user flow. | <=800 |
-| 2a | Injected background runner, artifact ownership, bounded admission, single-object URL/PUT/finalize + duplicate link; fake HTTP journeys including uncertain finalization/cancel/shutdown. | <=900 |
+| 1 (landed, #114) | Per-file executable protocol, streaming file encryption, dedupe hash; existing decryptor round trips, independent hash vectors, stale/retry/cancel/progress tests and mutations. No HTTP or user flow. | <=800 |
+| 2a — this PR | Injected background runner, artifact ownership, bounded admission, single-object URL/PUT/finalize + duplicate link; fake HTTP journeys including uncertain finalization/cancel/shutdown. | <=900 |
 | 2b | Multipart runner, ciphertext Content-MD5, ETag/expiry/replay and bounded HTTP retry machine. Compare real API shapes with Electron; credential-free mock server first, authorized real fixture later. | <=900 |
 | 3a | EXIF/sidecar/time/GPS/dimension parity via vendored `ente-exif` and bounded readers; source stability and duplicate-index adapter. No sync/store edits until their owners' slices are available. | <=800 |
 | 3b | Bounded image thumbnail + conversion adapter, encryption of thumbnail/metadata/magic metadata and collection-key wrapping; real fixture decrypted by the reference. | <=900 |
