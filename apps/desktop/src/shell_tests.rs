@@ -44,6 +44,23 @@ fn pressing_a_rail_button_switches_section() {
     assert_eq!(rt.state.section, Section::Albums);
 }
 
+#[test]
+fn albums_rail_entry_shows_the_fixture_overview() {
+    let mut rt = runtime();
+    let (x, y) = rt.find("rail-albums").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.section, Section::Albums);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find(ente_feature_albums::view::VIEWPORT).is_some());
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|element| element.text).collect();
+    assert!(texts.iter().any(|text| text == "10 albums"), "{texts:?}");
+    assert!(texts.iter().any(|text| text == "Favorites"), "{texts:?}");
+}
+
 /// Deterministic fixture settle: runs virtual frames and drains the manual decode executor
 /// synchronously after each frame until layout, decodes, animations and backoff wakes are idle.
 fn settle_gallery(rt: &mut rune::Runtime<State>) {

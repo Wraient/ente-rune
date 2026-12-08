@@ -143,6 +143,65 @@ impl SortBy {
     }
 }
 
+/// The three `CollectionsSortOptions` categories (`CollectionsSortOptions.tsx:14-58`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortCategory {
+    Name,
+    Created,
+    Updated,
+}
+
+impl SortCategory {
+    pub const ALL: [SortCategory; 3] = [SortCategory::Name, SortCategory::Created, SortCategory::Updated];
+
+    /// Menu label (en-US translation.json:704-706).
+    pub fn label(self) -> &'static str {
+        match self {
+            SortCategory::Name => "Name",
+            SortCategory::Created => "Created",
+            SortCategory::Updated => "Updated",
+        }
+    }
+
+    /// The category's direction when picked while inactive (`SortOptions.tsx:20-25,53-62`).
+    pub fn default_sort(self) -> SortBy {
+        match self {
+            SortCategory::Name => SortBy::NameAsc,
+            SortCategory::Created => SortBy::CreatedDesc,
+            SortCategory::Updated => SortBy::UpdatedDesc,
+        }
+    }
+}
+
+impl SortBy {
+    pub fn category(self) -> SortCategory {
+        match self {
+            SortBy::NameAsc | SortBy::NameDesc => SortCategory::Name,
+            SortBy::CreatedAsc | SortBy::CreatedDesc => SortCategory::Created,
+            SortBy::UpdatedAsc | SortBy::UpdatedDesc => SortCategory::Updated,
+        }
+    }
+
+    pub fn ascending(self) -> bool {
+        match self {
+            SortBy::NameAsc | SortBy::CreatedAsc | SortBy::UpdatedAsc => true,
+            SortBy::NameDesc | SortBy::CreatedDesc | SortBy::UpdatedDesc => false,
+        }
+    }
+
+    /// The same category's other direction (an active menu pick).
+    pub fn flipped(self) -> SortBy {
+        match self {
+            SortBy::NameAsc => SortBy::NameDesc,
+            SortBy::NameDesc => SortBy::NameAsc,
+            SortBy::CreatedAsc => SortBy::CreatedDesc,
+            SortBy::CreatedDesc => SortBy::CreatedAsc,
+            SortBy::UpdatedAsc => SortBy::UpdatedDesc,
+            SortBy::UpdatedDesc => SortBy::UpdatedAsc,
+        }
+    }
+}
+
 /// Most albums one overview load admits: sections, rows and cover entries are all
 /// unbounded vectors, so a pathological sync must fail closed into `Failed` (an explicit
 /// state, checklist #14) rather than build them without a bound. 8192 is far above a real
@@ -155,8 +214,18 @@ pub struct SectionList {
     pub indices: Vec<usize>,
 }
 
+/// The background reload a `Ready` list minted and has not answered. Two `Reload`s before an
+/// answer must mint different attempts (issue #126); only the latest minted answer is fresh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadState {
+    Idle,
+    InFlight { attempt: u64 },
+}
+
 pub struct ReadyData {
+    /// The attempt whose list is shown; answers at or below it are stale.
     pub attempt: u64,
+    pub reload: ReloadState,
     pub sort_by: SortBy,
     pub albums: Vec<AlbumEntry>,
     pub sections: Vec<SectionList>,
@@ -317,6 +386,7 @@ fn ready_data(attempt: u64, sort_by: SortBy, mut albums: Vec<AlbumEntry>, covers
     }
     Some(ReadyData {
         attempt,
+        reload: ReloadState::Idle,
         sort_by,
         albums,
         sections,
@@ -403,10 +473,16 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
             // refill `Failed` behind the shown state (round-2 review).
             AlbumsState::Empty { .. } | AlbumsState::Failed { .. } => Vec::new(),
             AlbumsState::Ready(old) => {
-                // Stale or duplicate answers change nothing; only `Reload` mints attempts.
-                if attempt <= old.attempt {
+                // Only the answer for the latest attempt `Reload` minted is fresh (#126):
+                // a duplicate of the shown list, or an answer whose reload was superseded
+                // by a later `Reload`, changes nothing.
+                let ReloadState::InFlight { attempt: minted } = old.reload else {
+                    return Vec::new();
+                };
+                if attempt != minted {
                     return Vec::new();
                 }
+                old.reload = ReloadState::Idle;
                 // A failed background reload keeps the shown list (the `AlbumsFailed`
                 // precedent below).
                 if albums.len() > MAX_ALBUMS {
@@ -464,18 +540,31 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
             // Settled lists ignore late answers (round-2 review): only `Loading`
             // authorizes a reply; `Reload`/`Retry` mint the next attempt.
             AlbumsState::Empty { .. } | AlbumsState::Failed { .. } => Vec::new(),
-            // Keep the shown list on a failed background reload.
-            AlbumsState::Ready(_) => Vec::new(),
+            // Keep the shown list on a failed background reload. The matching failure
+            // retires the minted attempt so a later `Reload` does not skip a number.
+            AlbumsState::Ready(data) => {
+                if let ReloadState::InFlight { attempt: minted } = data.reload
+                    && attempt == minted
+                {
+                    data.reload = ReloadState::Idle;
+                }
+                Vec::new()
+            }
         },
         AlbumsEvent::Reload => match state {
             // A load is already in flight; one flight at a time.
             AlbumsState::Loading { .. } => Vec::new(),
-            // Mint only: an answer above the stored attempt is fresh; anything at or
-            // below it is stale or a duplicate.
+            // Mint the next attempt above both the shown list and any reload already in
+            // flight, and remember it: a second `Reload` before an answer must not reuse
+            // the first mint (#126). Only the latest minted answer is fresh.
             AlbumsState::Ready(data) => {
-                vec![AlbumsEffect::Load {
-                    attempt: data.attempt.saturating_add(1),
-                }]
+                let attempt = match data.reload {
+                    ReloadState::Idle => data.attempt,
+                    ReloadState::InFlight { attempt } => attempt,
+                }
+                .saturating_add(1);
+                data.reload = ReloadState::InFlight { attempt };
+                vec![AlbumsEffect::Load { attempt }]
             }
             // Empty and Failed reload into `Loading` through the same path as `Retry`.
             AlbumsState::Empty {

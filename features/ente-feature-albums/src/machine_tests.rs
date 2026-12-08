@@ -613,7 +613,8 @@ fn transition_table_covers_every_state_event_pair() {
                     assert!(matches!(fx.as_slice(), [AlbumsEffect::Load { attempt: 1 }]));
                     assert!(matches!(
                         &state,
-                        AlbumsState::Ready(d) if d.attempt == 0
+                        AlbumsState::Ready(d)
+                            if d.attempt == 0 && d.reload == ReloadState::InFlight { attempt: 1 }
                     ));
                 }
                 (Init::Empty, Ev::Reload) => {

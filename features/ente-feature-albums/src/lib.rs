@@ -2,8 +2,8 @@
 //! engine's album query lands.
 //!
 //! [`machine`] holds the state machine and the pure `advance`; [`fixture`] builds the scene
-//! lists. Headless behaviour core: services, view, wiring and scenes follow
-//! (`docs/design/albums.md`).
+//! lists. [`services`] runs the decode-pool effects and owns the shell-facing [`Albums`];
+//! [`view`] draws the grid and [`sort_menu`] its sort menu.
 
 #![forbid(unsafe_code)]
 
@@ -12,6 +12,9 @@ pub mod covers;
 pub mod fixture;
 pub mod layout;
 pub mod machine;
+pub mod services;
+pub mod sort_menu;
+pub mod view;
 
 #[cfg(test)]
 mod admission_tests;
@@ -22,12 +25,33 @@ mod findings_tests;
 #[cfg(test)]
 mod machine_tests;
 #[cfg(test)]
+mod reload_tests;
+#[cfg(test)]
 mod round2_tests;
+#[cfg(test)]
+mod view_tests;
 
-use machine::{AlbumsEffect, AlbumsEvent, AlbumsState, advance};
+pub use services::DECODE_QUEUE;
+pub use sort_menu::{SortMenuEvent, SortMenuState};
+
+use ente_media::DecodeExecutor;
+
+use machine::{AlbumsEffect, AlbumsEvent, AlbumsState, SortBy};
+
+/// Which decode executor is built on [`Albums::start`]. Tests inject a manual pool so
+/// completion is deterministic; production builds `ente_media::DecodePool`.
+pub(crate) enum PoolSlot {
+    Default,
+    Manual,
+    Started(Box<dyn DecodeExecutor>),
+}
 
 pub struct Albums {
-    state: machine::AlbumsState,
+    pub(crate) state: AlbumsState,
+    pub(crate) menu: SortMenuState,
+    pub(crate) pool: PoolSlot,
+    /// A pressed tile's album id, waiting for the shell (album page slice is a follow-up).
+    pub(crate) open_album: Option<i64>,
 }
 
 impl Albums {
@@ -38,9 +62,12 @@ impl Albums {
                 attempt: 0,
                 viewport: None,
                 generation: 0,
-                sort_by: machine::SortBy::DEFAULT,
+                sort_by: SortBy::DEFAULT,
                 visible: None,
             },
+            menu: SortMenuState::Closed,
+            pool: PoolSlot::Default,
+            open_album: None,
         }
     }
 
@@ -61,12 +88,12 @@ impl Albums {
     }
 
     /// The overview fixture: favourites plus owned, shared-by-you and shared-with-you
-    /// albums (the follow-up's `albums-overview` scene).
+    /// albums (the `albums` scene).
     pub fn fixture_mixed() -> Self {
         Self::fixture(fixture::mixed())
     }
 
-    /// Incoming shares only (the follow-up's `albums-shared` scene).
+    /// Incoming shares only.
     pub fn fixture_shared() -> Self {
         Self::fixture(fixture::shared_only())
     }
@@ -76,32 +103,14 @@ impl Albums {
         Self::fixture(fixture::hidden_only())
     }
 
-    pub fn state(&self) -> &AlbumsState {
-        &self.state
+    /// Uses a zero-thread `ente_media::ManualDecodePool` so tests can drive decodes via
+    /// [`services::Albums::drive_decodes`].
+    pub fn with_manual_decoder(mut self) -> Self {
+        self.pool = PoolSlot::Manual;
+        self
     }
 
-    /// Steps the model. Effects are returned for the caller to run, never performed
-    /// inside `step`: the follow-up's services run the decode jobs and the shell will
-    /// consume `OpenAlbum` once the album page slice lands. True when the view must run
-    /// again (always true here once views exist; the core has no view yet).
-    pub fn handle(&mut self, event: AlbumsEvent, _tx: Option<&mut rune::Tx>) -> bool {
-        let effects = advance(&mut self.state, event);
-        let mut rebuild = false;
-        for effect in effects {
-            match effect {
-                AlbumsEffect::Load { .. } | AlbumsEffect::OpenAlbum(_) => {
-                    // The engine query and the album page are separate slices; until they
-                    // land the shell runs neither (`docs/design/albums.md`).
-                }
-                AlbumsEffect::Decode(_) | AlbumsEffect::CancelCovers { .. } | AlbumsEffect::Paint { .. } => {
-                    // Ignored service stub (viewer S4 PR-1 precedent): the decode-pool
-                    // services land in the follow-up; tests feed completions manually.
-                }
-                AlbumsEffect::Rebuild => {
-                    rebuild = true;
-                }
-            }
-        }
-        rebuild
+    pub fn state(&self) -> &AlbumsState {
+        &self.state
     }
 }

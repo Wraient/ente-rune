@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 ente-media.workspace = true
+ente-ui.workspace = true
+log.workspace = true
 rune.workspace = true
 
 [lints]

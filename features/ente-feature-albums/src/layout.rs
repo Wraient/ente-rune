@@ -8,6 +8,12 @@
 
 use super::machine::{Section, SectionList};
 
+/// Chromium's classic vertical scrollbar, which `AlbumsOverview.tsx:191-196` subtracts from
+/// `AutoSizer`'s width (`offsetWidth - clientWidth`) before it divides columns. Rune's scroll
+/// bar overlays the viewport, so the view subtracts this same official width to keep the
+/// column breakpoints identical to Electron's (finding F8).
+pub const SCROLLBAR_WIDTH: f32 = 15.0;
+
 /// Grid rows. Section headers and empty-section statuses have their own rows because tiles
 /// and headers differ in height; `virtual_rows` measures each row by key.
 pub enum AlbumRow {
@@ -23,6 +29,28 @@ pub struct Layout {
     pub columns: usize,
     /// Tile edge in points (140, or 104 compact).
     pub tile: f32,
+}
+
+/// Section header height in points, wide and compact (`docs/design/albums.md`: 48/44).
+pub const HEADER_HEIGHT: (f32, f32) = (48.0, 44.0);
+/// One empty section's `no_results` status row (`AlbumsOverview.tsx:169-175`).
+pub const EMPTY_HEIGHT: (f32, f32) = (44.0, 40.0);
+/// The cover's text block: 8 pt gap, 20 pt name line, 2 pt stack gap, 16 pt count line
+/// (`AlbumTile.tsx:37,77-118`; `AlbumsOverview.tsx:86` cardHeight is `tileWidth + 8 + 20 +
+/// 2 + 16`). The row adds the grid's row gap below it.
+pub const CARD_TEXT_HEIGHT: f32 = 46.0;
+
+impl AlbumRow {
+    /// Measured height: headers and empty statuses have their own rows; tile rows carry the
+    /// official card shape plus the grid's row gap.
+    pub fn height(&self, tile: f32, row_gap: f32, narrow: bool) -> f32 {
+        let pick = |(wide, compact): (f32, f32)| if narrow { compact } else { wide };
+        match self {
+            AlbumRow::SectionHeader(_) => pick(HEADER_HEIGHT),
+            AlbumRow::SectionEmpty(_) => pick(EMPTY_HEIGHT),
+            AlbumRow::TileRow(_) => tile + CARD_TEXT_HEIGHT + row_gap,
+        }
+    }
 }
 
 /// The viewport the list last reported; layout waits for it. `width` is the net content
