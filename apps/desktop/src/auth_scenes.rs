@@ -2,8 +2,8 @@
 //! screens in their live, busy, failed and empty presentations.
 
 use ente_feature_auth::{
-    AuthError, AuthErrorKind, AuthState, EmailField, FlowPurpose, FormSnapshot, IdleResend, LoginView, ResendPhase,
-    SecondFactorMethods, SecondFactorOptions, SignOutStart, SignedInSession,
+    AuthError, AuthErrorKind, AuthState, EmailField, FlowPurpose, FormSnapshot, IdleResend, LoginView, RecoveryKind,
+    RecoveryOrigin, ResendPhase, SecondFactorMethods, SecondFactorOptions, SignOutStart, SignedInSession,
 };
 
 use super::Scene;
@@ -17,7 +17,7 @@ fn totp_options() -> SecondFactorOptions {
 }
 
 /// The auth scenes, appended to the gallery ones in [`super::spec`].
-pub fn scenes() -> [Scene; 29] {
+pub fn scenes() -> [Scene; 35] {
     [
         ("auth-2fa", |s| {
             s.auth = LoginView::new(AuthState::SecondFactor(totp_options()));
@@ -53,8 +53,8 @@ pub fn scenes() -> [Scene; 29] {
             });
         }),
         ("auth-unsupported", |s| {
-            // The state the app reaches after Forgot password on the password screen:
-            // email progress kept, the secret cleared, the fixed Unsupported message.
+            // A terminally unsupported attempt (2FA recovery until its slice):
+            // email progress kept, the secret cleared, the fixed message.
             s.auth = LoginView::new(AuthState::Failed {
                 error: AuthError::new(AuthErrorKind::Unsupported),
                 return_to: Box::new(FormSnapshot::Password {
@@ -262,5 +262,90 @@ pub fn scenes() -> [Scene; 29] {
             let _ = view.dispatch_all(events);
             s.auth = view;
         }),
+        ("auth-recover", |s| {
+            s.auth = LoginView::new(AuthState::Recovery {
+                email: "user@example.com".into(),
+                kind: RecoveryKind::Account,
+                origin: RecoveryOrigin::Password {
+                    email: "user@example.com".into(),
+                },
+            });
+        }),
+        ("auth-recover-filled", |s| {
+            // Fixture: the public BIP39 test vector, not a credential; it only
+            // proves the textarea wraps a full-length key.
+            let mut view = LoginView::new(AuthState::Recovery {
+                email: "user@example.com".into(),
+                kind: RecoveryKind::Account,
+                origin: RecoveryOrigin::Password {
+                    email: "user@example.com".into(),
+                },
+            });
+            view.set_recovery_key(FIXTURE_RECOVERY_KEY);
+            s.auth = view;
+        }),
+        ("auth-recover-busy", |s| {
+            // Submitting: the key stays visible for correction while the button
+            // shows its spinner, matching the disabled-but-valued official
+            // textarea (`RecoveryForm.tsx:104-122`).
+            let mut view = LoginView::new(AuthState::Busy {
+                attempt: 1,
+                return_to: Box::new(FormSnapshot::Recovery {
+                    email: "user@example.com".into(),
+                    kind: RecoveryKind::Account,
+                    origin: RecoveryOrigin::Password {
+                        email: "user@example.com".into(),
+                    },
+                }),
+            });
+            view.set_recovery_key(FIXTURE_RECOVERY_KEY);
+            s.auth = view;
+        }),
+        ("auth-recover-error", |s| {
+            // A wrong key stays in the buffer for correction; the field error
+            // shows under the textarea (`RecoveryForm.tsx:80-93`).
+            let mut view = LoginView::new(AuthState::Failed {
+                error: AuthError::new(AuthErrorKind::IncorrectRecoveryKey),
+                return_to: Box::new(FormSnapshot::Recovery {
+                    email: "user@example.com".into(),
+                    kind: RecoveryKind::Account,
+                    origin: RecoveryOrigin::Password {
+                        email: "user@example.com".into(),
+                    },
+                }),
+            });
+            view.set_recovery_key(FIXTURE_RECOVERY_KEY);
+            s.auth = view;
+        }),
+        ("auth-recover-empty", |s| {
+            // Submitted empty: the view-owned `Required` under the field.
+            let mut view = LoginView::new(AuthState::Recovery {
+                email: "user@example.com".into(),
+                kind: RecoveryKind::Account,
+                origin: RecoveryOrigin::Password {
+                    email: "user@example.com".into(),
+                },
+            });
+            let events = view.primary_events();
+            let _ = view.dispatch_all(events);
+            s.auth = view;
+        }),
+        ("auth-recover-help", |s| {
+            s.auth = LoginView::new(AuthState::RecoveryHelp {
+                kind: RecoveryKind::Account,
+                return_to: Box::new(FormSnapshot::Recovery {
+                    email: "user@example.com".into(),
+                    kind: RecoveryKind::Account,
+                    origin: RecoveryOrigin::Password {
+                        email: "user@example.com".into(),
+                    },
+                }),
+            });
+        }),
     ]
 }
+
+/// Fixture 24-word recovery key: the public BIP39 test vector (abandon × 23 +
+/// art), not a credential. Scene and test fixtures only; it decrypts nothing
+/// without a matching vault.
+const FIXTURE_RECOVERY_KEY: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";

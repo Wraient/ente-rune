@@ -66,6 +66,11 @@ pub enum AuthFailureKind {
     SessionExpired,
     NotRegistered,
     SignupIncomplete,
+    /// `IncorrectRecoveryKey` (`error.rs:30`) / `MalformedRecoveryKey` (`:33`):
+    /// the typed recovery key cannot decrypt the held response. Any failure
+    /// surfaces as the field error (`recover.tsx:60-78`); the form stays for a
+    /// retry (`docs/design/auth.md` §3.4).
+    IncorrectRecoveryKey,
     Network,
     /// Valid credentials, but `Fence::commit` could not store the session (restart-only).
     SaveFailed,
