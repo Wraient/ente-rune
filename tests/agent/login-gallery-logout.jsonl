@@ -14,7 +14,6 @@
 {"cmd": "wait", "for": "idle", "timeout_ms": 60000}
 {"cmd": "type_env", "var": "ENTE_TEST_CODE"}
 {"cmd": "wait", "for": "idle", "timeout_ms": 60000}
-{"cmd": "tap", "key": "auth-primary"}
 {"cmd": "wait", "for": {"key": "auth-password-screen"}, "timeout_ms": 60000}
 {"cmd": "wait", "for": "idle", "timeout_ms": 60000}
 {"cmd": "tap", "key": "auth-password"}

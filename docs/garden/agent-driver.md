@@ -43,7 +43,8 @@ PR2 adds the real-clock smoke mode).
   never wall time. PR2 adds `--clock real` (60 Hz wall time) for real-account smoke runs.
 - `--run-dir DIR` (default: a fresh temp dir, printed on stderr) collects the evidence:
   `transcript.jsonl` (every scrubbed command and reply), `snap-*.png`,
-  `expect-fail-*.png` and `final.json` (last state/tree/focus).
+  `expect-fail-*.png` and `final.json` (last state/tree/focus). The dir must be
+  symlinks-free and owned by the operator; evidence files are owner-only (0600).
 
 Only tooling or debug builds contain the driver; release builds without `tooling`
 reject `--agent`. The driver never blocks the UI thread of the real app path: driver
@@ -53,25 +54,25 @@ code runs only in `--agent` mode.
 
 One JSON object per line in, one per line out; every reply carries `ok` and `frame`
 (the driver's frame counter). Script lines may carry `expect` (below); the first
-failed `expect` fails the run.
+failed `expect` fails the run (exit 1, including for direct stdin clients).
 
 | Command | Effect |
 |---|---|
 | `tree` | Elements (key, role, label, text, rect, focused) plus `focus`. Secure fields carry no text. |
 | `a11y` | `accessibility_json()`. |
-| `find` | `{"key"\|"text"\|"label"}` (exact key, substring text/label) → coords. |
-| `tap` | Same target, plus `{"x","y"}`; goes through normal hit-testing. |
+| `find` | `{"key"\|"text"\|"label"}` (exact key, substring text/label) → coords, valid for one frame only. |
+| `tap` | Same target, plus `{"x","y"}`; goes through normal hit-testing and fails when the point hits nothing or a covering element. |
 | `move` | Same target; pointer move. |
 | `drag` | `{"from": target, "dy", "dx"?, "steps"?}` center-based drag. |
 | `wheel` | `{"dy", "dx"?, "x"?, "y"?}` at the viewport centre by default. |
 | `key` | `{"name", "mods"?}`: `Enter`, `Backspace`, arrows, `F1`–`F24`, single chars → `Key::Text`. |
 | `type` | Paste literal text into the focused field (visible in the transcript as `***`). |
-| `type_env` | Paste `$VAR` without echoing it. Names must match `^ENTE_TEST_[A-Z_]+$`; secret suffixes (`_PASSWORD`, `_SECRET`, `_CODE`, …) paste only into secure fields and code boxes. |
+| `type_env` | Paste `$VAR` without echoing it. Only `^ENTE_TEST_[A-Z_]+$` names resolve; every name except `ENTE_TEST_EMAIL` and `ENTE_TEST_HOST` is a secret and pastes only into secure fields and code boxes. |
 | `resize` | `{"w","h"}`: headless viewport resize on the virtual clock. |
 | `wait` | `{"for": target\|"idle", "timeout_ms"?}`: pumps frames (60 Hz virtual time, engine wakes, `poll` drains, with scheduler yields) until the condition holds on a presented frame. `idle` requires both frame quiet *and* an unchanged presented tree across the quiet run (a blinking caret still settles; a late font load, engine answer or relayout restarts the verdict). The loop ends only when the frame budget *and* the wall-clock deadline both expire, so a slow engine under load cannot false-timeout. A timeout fails with a state/tree diagnostic dump. There is no `sleep` command. |
-| `snap` | `{"path"?}`: current frame PNG at session size × scale. |
+| `snap` | `{"path"?}`: current frame PNG at session size × scale. The offscreen path bypasses the app compositor, so the viewer's Fit photo renders as its placeholder in agent snaps (a Rune API gap: compositors run only on the windowed path). |
 | `state` | Redacted auth/gallery/viewer summary (variant names and counts only). |
-| `quit` | Final dump, engine shutdown, exit 0. EOF behaves the same. |
+| `quit` | Final dump, engine shutdown, exit 0 — or 1 when any reply in the run failed. EOF behaves the same. |
 
 `expect` (any command but `quit`): `{"state": {"auth": "SignedIn", "gallery": {...}},
 "tree_contains": "...", "a11y_contains": "...", "focus": "key"|null}`. On mismatch the
@@ -80,18 +81,21 @@ reply is `ok: false` with `expected`/`actual` JSON and an auto-`snap` of the fai
 ## Secrets
 
 `type_env` values come from the `ENTE_TEST_*` snapshot taken once at startup, so a
-recorded script replays against the same secrets. Names matching `*_PASSWORD`,
-`*_SECRET`, `*_TOKEN`, `*_KEY`, `*_CODE`, `*_OTP` or `*_PIN` are secrets and only
-paste into a secure field or a code box — anywhere else (for example the plain
-email field) the command is refused before anything is typed, so the value can
-never surface in the tree, the a11y dump or a snapshot. Non-secret names (emails,
-hosts) paste anywhere. Replies, the tree, `a11y`, the transcript and logs never
-carry secret values: secure fields have no text in the first place, and `type`/`key`
-text is scrubbed to `***` before the transcript line is written. The sample journey
+recorded script replays against the same secrets. Classification fails closed:
+only `ENTE_TEST_EMAIL` and `ENTE_TEST_HOST` are plain and paste anywhere; every
+other `ENTE_TEST_*` name is a secret and only pastes into a secure field or a
+code box — anywhere else (for example the plain email field) the command is
+refused before anything is typed, so the value can never surface in the tree,
+the a11y dump or a snapshot. Replies, the tree, `a11y`, the transcript and logs
+never carry secret values: secure fields have no text in the first place, OTP
+code-box digits are redacted from every evidence dump, and `type`/`key` text is
+scrubbed to `***` before the transcript line is written. The sample journey
 uses `type_env` for email and password alike (email shows as typed text afterwards,
 exactly as with a real user typing it — that is app behaviour, not an echo: the
 command, reply and transcript never contain the value). Snaps render pixels as-is,
-like `--snap`: do not snap a screen showing secrets.
+like `--snap`: do not snap a screen showing secrets. `type_env` hands Rune an
+owned `String`, and Rune keeps a plain copy in its input state; treating that
+copy as out of scope is a recorded Rune API gap, not a claim that no copy exists.
 
 ## Determinism
 
