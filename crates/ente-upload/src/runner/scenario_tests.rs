@@ -286,3 +286,37 @@ fn oversized_title_is_refused_before_admission() {
     ));
     assert!(harness.runner.jobs.is_empty());
 }
+
+#[test]
+fn shutdown_during_reconciliation_never_starts_a_restart() {
+    let mut harness = Harness::new(b"shutdown during reconciliation");
+    harness.transport.configure(|state| {
+        state.create_results = std::collections::VecDeque::from([Err(TransportError::Uncertain)]);
+    });
+    harness.store.set_commit(None);
+    let events = harness.start_and_drive(1);
+    assert_eq!(failures(&events), vec![Failure::Transient]);
+    // Retry starts the reconciliation query; stop before it answers.
+    let _ = harness.command(Command::Retry(JobId::new(1)));
+    assert!(matches!(
+        harness.runner.jobs.get(&JobId::new(1)).expect("job").state,
+        UploadState::Reconciling { .. }
+    ));
+    let shutdown = harness.command(Command::Shutdown);
+    assert!(
+        shutdown
+            .iter()
+            .all(|event| !matches!(event, Event::Finished { .. } | Event::Cancelled { .. }))
+    );
+    let events = harness.drive();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::Cancelled { .. }))
+            .count(),
+        1,
+        "a confirmed-absent query under shutdown cancels instead of restarting"
+    );
+    assert_eq!(harness.transport.state().creates.len(), 1);
+    assert!(harness.runner.quiescent());
+}

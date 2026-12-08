@@ -180,7 +180,12 @@ impl Runner {
                 let ids: Vec<JobId> = self
                     .jobs
                     .iter()
-                    .filter(|(_, job)| matches!(job.state, UploadState::Queued | UploadState::Running { .. }))
+                    .filter(|(_, job)| {
+                        matches!(
+                            job.state,
+                            UploadState::Queued | UploadState::Running { .. } | UploadState::Reconciling { .. }
+                        )
+                    })
                     .map(|(id, _)| *id)
                     .collect();
                 for id in ids {
