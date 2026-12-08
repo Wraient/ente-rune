@@ -264,8 +264,9 @@ fn park_slot(open: &mut OpenViewer, pos: usize, known_bytes: usize) {
 
 /// Index of the next eviction victim: the reserved-bytes holder farthest from
 /// the current slide in window order, among slots the predicate keeps. Ties
-/// evict the previous neighbour before the next one, matching forward-biased
-/// admission — the next slide is the one a swipe lands on.
+/// evict the behind-side neighbour first — the window is travel-ordered with
+/// the behind slide earliest, so the earlier entry is the one a swipe lands on
+/// last in both travel directions.
 fn farthest_evictable(
     slots: &[SlotEntry],
     win: &[i64],
@@ -569,8 +570,11 @@ pub(crate) fn reconcile_and_admit(open: &mut OpenViewer, now: f64, fx: &mut Vec<
             .iter()
             .any(|s| s.file_id == cid && matches!(s.state, SlotState::Backoff { .. }))
     });
-    // Admission order is current, next, then previous: forward bias matches the
-    // official forward-heavy preload, while the window itself stays symmetric.
+    // Admission order is current, then the window after it in window order, then
+    // the window before it. The window itself is travel-ordered
+    // (`[behind, current, ahead, ahead + 1]`), so this admits the two
+    // travel-ahead slides before the behind one — matching the official
+    // forward-heavy preload in both travel directions.
     let mut order = Vec::with_capacity(win.len());
     if let Some(cid) = current_image_id {
         order.push(cid);

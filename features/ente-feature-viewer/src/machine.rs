@@ -66,7 +66,7 @@ impl ViewerState {
     }
 }
 
-use crate::open::{OpenViewer, OverlayState, WakeTracker, close_session, emit_timer, open_session};
+use crate::open::{OpenViewer, OverlayState, TravelDir, WakeTracker, close_session, emit_timer, open_session};
 
 /// Every input the viewer answers: lifecycle, navigation, gestures, keys, overlays,
 /// retries, timers, timeline sync, and async completions carrying their attempt.
@@ -526,6 +526,11 @@ fn step_open(state: &mut ViewerState, now: f64, event: ViewerEvent) -> Vec<Viewe
                 return fx;
             };
             if reconcile::fail_source(open, file_id, retryable, &mut fx) {
+                // The failed slide needs no further work, so the freed lane
+                // admits the prefetched neighbours at once instead of waiting
+                // for the next navigation: swiping onto them must find work
+                // already in flight.
+                reconcile::reconcile_and_admit(open, now, &mut fx);
                 fx.push(ViewerEffect::Rebuild);
             }
         }
@@ -688,19 +693,24 @@ fn apply_key_action(state: &mut ViewerState, now: f64, action: KeyAction) -> Vec
 
 /// PhotoSwipe loops (`loop` defaults to `true`, disabled below 3 slides), and ente
 /// sets no `loop` override (`photoswipe-core.ts` options); the ends wrap on lists of
-/// 3 or more, and clamp on shorter ones.
+/// 3 or more, and clamp on shorter ones. A move records the travel direction for
+/// the directional prefetch window; a clamped press records nothing.
 fn step_next(open: &mut OpenViewer, now: f64, fx: &mut Vec<ViewerEffect>) {
     if open.index + 1 < open.items.len() {
+        open.direction = TravelDir::Forward;
         move_to(open, now, open.index + 1, fx);
     } else if open.items.len() >= 3 {
+        open.direction = TravelDir::Forward;
         move_to(open, now, 0, fx);
     }
 }
 
 fn step_prev(open: &mut OpenViewer, now: f64, fx: &mut Vec<ViewerEffect>) {
     if open.index > 0 {
+        open.direction = TravelDir::Backward;
         move_to(open, now, open.index - 1, fx);
     } else if open.items.len() >= 3 {
+        open.direction = TravelDir::Backward;
         move_to(open, now, open.items.len() - 1, fx);
     }
 }
@@ -754,6 +764,10 @@ mod controls_tests;
 #[cfg(test)]
 #[path = "budget_tests.rs"]
 mod budget_tests;
+
+#[cfg(test)]
+#[path = "directional_tests.rs"]
+mod directional_tests;
 
 #[cfg(test)]
 #[path = "decode_cap_tests.rs"]

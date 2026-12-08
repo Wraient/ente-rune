@@ -420,26 +420,27 @@ fn kind_change_resets_zoom_but_reorder_keeps_it() {
 #[test]
 fn only_window_thumbnails_are_retained() {
     // The whole timeline arrives with a 64x64 thumb per file, but only the
-    // window keeps its handles: 3 entries and 49,152 bytes no matter how long
-    // the timeline is. The current slide's fallback always survives.
+    // directional window keeps its handles: 4 entries and 65,536 bytes no
+    // matter how long the timeline is. The current slide's fallback always
+    // survives.
     let all: Vec<_> = (0..5).map(|id| item_with_thumb(id, 64, 64)).collect();
     let (mut state, _) = open_of(all, 2);
     let open = open_state(&state);
     for id in 0..5 {
         let kept = open.items.iter().any(|it| it.id == id && it.thumb.is_some());
-        assert_eq!(kept, [1, 2, 3].contains(&id), "thumb retention for file {id}");
+        assert_eq!(kept, [1, 2, 3, 4].contains(&id), "thumb retention for file {id}");
     }
-    assert_eq!(retained_thumb_bytes(&state), 3 * 64 * 64 * 4);
-    // Moving the window drops the fallen item and keeps the entered one. File 4
+    assert_eq!(retained_thumb_bytes(&state), 4 * 64 * 64 * 4);
+    // Moving the window drops the fallen item and keeps the entered one. File 0
     // stays dropped: its thumb died at open (outside the window then) and only
     // a re-sync re-supplies thumbs.
     let _ = step(&mut state, 0.0, ViewerEvent::Next);
     let open = open_state(&state);
     for id in 0..5 {
         let kept = open.items.iter().any(|it| it.id == id && it.thumb.is_some());
-        assert_eq!(kept, [2, 3].contains(&id), "thumb retention for file {id}");
+        assert_eq!(kept, [2, 3, 4].contains(&id), "thumb retention for file {id}");
     }
-    assert_eq!(retained_thumb_bytes(&state), 2 * 64 * 64 * 4);
+    assert_eq!(retained_thumb_bytes(&state), 3 * 64 * 64 * 4);
     // A re-sync that re-supplies every thumb trims again to the window.
     let resupplied: Vec<_> = (0..5).map(|id| item_with_thumb(id, 64, 64)).collect();
     let _ = step(
@@ -453,9 +454,9 @@ fn only_window_thumbnails_are_retained() {
     let open = open_state(&state);
     for id in 0..5 {
         let kept = open.items.iter().any(|it| it.id == id && it.thumb.is_some());
-        assert_eq!(kept, [2, 3, 4].contains(&id), "thumb retention for file {id}");
+        assert_eq!(kept, [0, 2, 3, 4].contains(&id), "thumb retention for file {id}");
     }
-    assert_eq!(retained_thumb_bytes(&state), 3 * 64 * 64 * 4);
+    assert_eq!(retained_thumb_bytes(&state), 4 * 64 * 64 * 4);
 }
 
 #[test]

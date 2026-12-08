@@ -122,31 +122,30 @@ fn random_key(rng: &mut Rng) -> KeyInput {
     KeyInput { key, mods }
 }
 
-/// The oracle's own window: the nearest image each way from `index`, wrapping
-/// around the list ends and looking past non-images — the same rule as
-/// `window_ids`, re-derived from plain index arithmetic instead of calling the
-/// machine's helper.
-fn oracle_window(items: &[ViewerItem], index: usize) -> HashSet<i64> {
+/// Oracle window (current, two ahead, one behind), re-derived from index arithmetic.
+fn oracle_window(items: &[ViewerItem], index: usize, direction: TravelDir) -> HashSet<i64> {
     let mut win = HashSet::new();
-    if items.len() >= 2 {
-        let len = items.len();
-        for step in [-1isize, 1] {
-            let mut idx = index;
-            for _ in 0..len {
-                idx = (idx as isize + step).rem_euclid(len as isize) as usize;
-                if idx == index {
-                    break;
-                }
-                if items[idx].kind == FileKind::Image {
+    // Shorter lists yield nothing: the first step lands back on the current slide.
+    for (dir, n) in match direction {
+        TravelDir::Forward => [(-1, 1), (1, 1), (1, 2)],
+        TravelDir::Backward => [(1, 1), (-1, 1), (-1, 2)],
+    } {
+        let (mut idx, mut found) = (index, 0);
+        for _ in 0..items.len() {
+            idx = (idx as isize + dir).rem_euclid(items.len() as isize) as usize;
+            if idx == index {
+                break;
+            }
+            if items[idx].kind == FileKind::Image {
+                found += 1;
+                if found == n {
                     win.insert(items[idx].id);
                     break;
                 }
             }
         }
     }
-    if let Some(current) = items.get(index)
-        && current.kind == FileKind::Image
-    {
+    if let Some(current) = items.get(index).filter(|it| it.kind == FileKind::Image) {
         win.insert(current.id);
     }
     win
@@ -191,14 +190,14 @@ fn check_invariants(
         assert!(host_timer.is_none(), "closed with a pending host timer");
         return;
     };
-    // I1: every slot is in the oracle window; I2: at most 3, no duplicates.
-    let win = oracle_window(items, open.index);
+    // I1: every slot is in the oracle window; I2: at most 4 slots, no duplicates.
+    let win = oracle_window(items, open.index, open.direction);
     let mut seen = HashSet::new();
     for slot in &open.slots {
         assert!(win.contains(&slot.file_id), "slot {} outside {win:?}", slot.file_id);
         assert!(seen.insert(slot.file_id), "duplicate slot {}", slot.file_id);
     }
-    assert!(open.slots.len() <= 3, "window holds at most 3 slots");
+    assert!(open.slots.len() <= 4, "window holds at most 4 slots");
     // I3: the machine's byte counter equals the oracle's own sum.
     assert_eq!(state.reserved_bytes(), oracle_reserved(open), "byte accounting drifted");
     for effect in fx {

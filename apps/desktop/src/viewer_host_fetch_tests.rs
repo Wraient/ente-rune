@@ -359,9 +359,10 @@ fn closing_the_viewer_retires_the_in_flight_fetch() {
         rt.state.test_sent_viewer,
         [
             viewer_host::TestViewerSent::CancelFetch { attempt: live },
+            viewer_host::TestViewerSent::CancelFetch { attempt: slot },
             viewer_host::TestViewerSent::Close,
         ],
-        "the close retires the live fetch, then the runner"
+        "the close retires the live fetch, the slot's superseded attempt, then the runner"
     );
 }
 

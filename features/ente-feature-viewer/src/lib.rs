@@ -1,4 +1,4 @@
-//! Full-size photo viewer (S4): explicit state machine, bounded pixel cache, symmetric
+//! Full-size photo viewer (S4): explicit state machine, bounded pixel cache, directional
 //! neighbour prefetch, zoom/pan geometry, and keyboard/overlay controls.
 //!
 //! Shape: [`machine`] holds [`ViewerState`], [`ViewerEvent`], [`ViewerEffect`] and the pure

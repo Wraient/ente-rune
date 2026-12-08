@@ -1,8 +1,8 @@
 //! Per-file full-size fetch/decode/retry state machine and cache budget constants.
 //!
-//! Each entry in the open viewer's slot list covers one file in the prefetch window
-//! `[current - 1, current, current + 1]`. Absence from the list has one meaning:
-//! not yet requested in this window.
+//! Each entry in the open viewer's slot list covers one file in the directional
+//! prefetch window `[behind, current, ahead, ahead + 1]`. Absence from the list
+//! has one meaning: not yet requested in this window.
 //!
 //! Cancellation is silent: navigation retires the attempt, so a late answer matches
 //! no live attempt and changes nothing. In-window preemption preserves the retry
@@ -18,8 +18,8 @@ use rune::Pixels;
 
 use crate::{ExifSummary, ViewerItem, ViewerProgress};
 
-/// Decoded full-size cache budget (`3 x 48 MiB`): three 12 MP slides at RGBA8, the whole
-/// symmetric prefetch window. Dropped to `0` on close. PLAN D6 budgets gallery
+/// Decoded full-size cache budget (`144 MiB`): the current slide plus up to three
+/// prefetched neighbours under the directional window. PLAN D6 budgets gallery
 /// thumbnails at 48 MiB active; the viewer holds full pixels instead, so its budget is
 /// stated separately here and in `docs/design/viewer.md`.
 pub const VIEWER_CACHE_BYTES: usize = 144 * 1024 * 1024;
@@ -31,9 +31,9 @@ pub const VIEWER_CACHE_BYTES: usize = 144 * 1024 * 1024;
 /// is terminal.
 pub const MAX_SINGLE_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 
-/// Maximum cached/active full-size slots (`[previous image, current, next image]`;
-/// PhotoSwipe's default is the directional, slide-counted `preload: [1, 2]`).
-pub const MAX_SLOTS: usize = 3;
+/// Maximum cached/active full-size slots (`[behind, current, ahead, ahead + 1]`;
+/// PhotoSwipe's directional, slide-counted `preload: [1, 2]`).
+pub const MAX_SLOTS: usize = 4;
 
 /// Maximum fetch/decode failures per file before [`SlotState::Failed`]. Every
 /// failure counts, including decoder saturation (`Rejected`): a retry-free

@@ -48,6 +48,8 @@ mod viewer_host_detail_tests;
 #[cfg(test)]
 mod viewer_host_fetch_tests;
 #[cfg(test)]
+mod viewer_host_prefetch_tests;
+#[cfg(test)]
 mod viewer_host_staging_tests;
 #[cfg(test)]
 mod viewer_host_tests;
@@ -178,7 +180,7 @@ pub struct State {
     /// Which file feeds the Fit host (`ente_feature_viewer::source`).
     viewer_source: ente_feature_viewer::source::SourceState,
     /// Delivered fetch leases by file, keeping each path alive until its decode has opened
-    /// it. Pruned to the current photo every poll; closing the viewer drops all.
+    /// it. Pruned to the directional prefetch window every poll; closing the viewer drops all.
     fetch_leases: HashMap<i64, ente_sync::FetchedFile>,
     /// Decode attempts the host sent to the engine's viewer runner and still owes an
     /// answer: their failures decode instead of refetching. Fetch tickets live in a

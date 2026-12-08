@@ -26,6 +26,13 @@
 //! (`web/packages/gallery/components/viewer/download-progress.ts:4-16` at 82415edd:
 //! preparing → byte progress → decrypting). Engine progress is coalesced per ticket and the
 //! slots machine rebuilds only when the visible progress changes, so idle stays zero frames.
+//!
+//! Neighbour prefetch (slice 3c-2b, issue #58) lives in [`prefetch`]: window
+//! neighbours the slots admit fetch through the leased lane under the slot's own
+//! attempt, current first and serially with the source machine's fetch.
+
+#[path = "viewer_host_prefetch.rs"]
+mod prefetch;
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -102,68 +109,71 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= feed(s, now, SourceEvent::Current(current), tx);
     // Leases the viewer no longer shows are released: their last drop queues the delivered
     // path for deletion, keeping the process-wide lease bound for live work.
-    prune_leases(s);
+    prefetch::prune_leases(s);
     changed
 }
 
-/// An engine answer for the leased current-photo fetch (`ente_sync::Event::Viewer`).
-/// A retired answer (`None`) is silent: supersede, close and logout retire the fence,
-/// and a late answer must not fail the live attempt.
+/// An engine answer for a leased viewer fetch (`ente_sync::Event::Viewer`): the
+/// current photo's (fenced by the source machine's attempt) or a prefetched
+/// neighbour's (fenced by the slot's own attempt). A retired answer (`None`) is
+/// silent: supersede, close and logout retire the fence, and a late answer must
+/// not fail the live attempt.
 pub(crate) fn answer(s: &mut State, now: f64, ticket: ViewerTicket, answer: ViewerAnswer, tx: &mut Tx) -> bool {
     match answer {
         ViewerAnswer::Fetched(lease) => {
-            // Only the current slide shows its delivery: a superseded request's slot is
-            // gone and its event must change nothing.
-            if current_still(s.viewer.state()) != Some(ticket.file_id) {
-                return false;
-            }
-            if ticket.generation != engine_generation(s) {
-                return false;
-            }
-            // Only the source machine's live attempt installs its lease: an older
-            // request's late success (a return after a detour) must not publish a
-            // superseded path nor drive the current slot's decode.
-            if s.viewer_source.fetch_attempt(ticket.file_id) != Some(ticket.attempt) {
-                return false;
-            }
-            let path = lease.path().to_path_buf();
-            s.fetch_leases.insert(ticket.file_id, lease);
-            let mut changed = feed(
-                s,
-                now,
-                SourceEvent::Ready {
-                    file: ticket.file_id,
-                    attempt: ticket.attempt,
-                    path: path.clone(),
-                },
-                tx,
-            );
-            // Mirror the delivery into the slots machine: its Fetching slot becomes
-            // the decoding owner, and the decode carries the Ready slot's natural
-            // dimensions for zoom. The slot's own attempt answers it, fenced like
-            // every other async completion.
-            let slot = match s.viewer.state() {
-                ViewerState::Open(open) => open.current_slot().and_then(|slot| match &slot.state {
-                    ente_feature_viewer::SlotState::Fetching { attempt, .. } if slot.file_id == ticket.file_id => {
-                        Some(*attempt)
-                    }
-                    _ => None,
-                }),
-                ViewerState::Closed { .. } => None,
-            };
-            if let Some(attempt) = slot {
-                changed |= pump(
+            // Only the current slide and the live prefetch window show a delivery:
+            // a superseded request's slot is gone and its event must change nothing.
+            if current_still(s.viewer.state()) == Some(ticket.file_id) {
+                if ticket.generation != engine_generation(s) {
+                    return false;
+                }
+                // Only the source machine's live attempt installs its lease: an older
+                // request's late success (a return after a detour) must not publish a
+                // superseded path nor drive the current slot's decode.
+                if s.viewer_source.fetch_attempt(ticket.file_id) != Some(ticket.attempt) {
+                    return false;
+                }
+                let path = lease.path().to_path_buf();
+                s.fetch_leases.insert(ticket.file_id, lease);
+                let mut changed = feed(
                     s,
                     now,
-                    ViewerEvent::FetchReady {
-                        file_id: ticket.file_id,
-                        attempt,
-                        source: FullSource::Path(path),
+                    SourceEvent::Ready {
+                        file: ticket.file_id,
+                        attempt: ticket.attempt,
+                        path: path.clone(),
                     },
                     tx,
                 );
+                // Mirror the delivery into the slots machine: its Fetching slot becomes
+                // the decoding owner, and the decode carries the Ready slot's natural
+                // dimensions for zoom. The slot's own attempt answers it, fenced like
+                // every other async completion.
+                let slot = match s.viewer.state() {
+                    ViewerState::Open(open) => open.current_slot().and_then(|slot| match &slot.state {
+                        ente_feature_viewer::SlotState::Fetching { attempt, .. } if slot.file_id == ticket.file_id => {
+                            Some(*attempt)
+                        }
+                        _ => None,
+                    }),
+                    ViewerState::Closed { .. } => None,
+                };
+                if let Some(attempt) = slot {
+                    changed |= pump(
+                        s,
+                        now,
+                        ViewerEvent::FetchReady {
+                            file_id: ticket.file_id,
+                            attempt,
+                            source: FullSource::Path(path),
+                        },
+                        tx,
+                    );
+                }
+                changed
+            } else {
+                prefetch::answer_neighbour_fetched(s, now, ticket, lease, tx)
             }
-            changed
         }
         ViewerAnswer::Failed(failure) => {
             // Fetch and decode tickets live in different attempt spaces: the ticket
@@ -187,6 +197,12 @@ pub(crate) fn answer(s: &mut State, now: f64, ticket: ViewerTicket, answer: View
                     },
                     tx,
                 );
+            }
+            // A neighbour prefetch's fetch failure reaches its slot (live attempt
+            // authoritative); decode failures fall through to the decode records
+            // or silence below.
+            if !from_decode && let Some(changed) = prefetch::answer_neighbour_failed(s, now, ticket, &failure, tx) {
+                return changed;
             }
             if s.pending_decodes.remove(&(ticket.file_id, ticket.attempt)) {
                 return pump(
@@ -221,25 +237,31 @@ pub(crate) fn answer(s: &mut State, now: f64, ticket: ViewerTicket, answer: View
     }
 }
 
-/// Download progress for the leased fetch (`ente_sync::Event::ViewerProgress`,
-/// coalesced per ticket by the engine queue). The ticket answers the source machine's
-/// live fetch; mirror it into the slot admission opened under its own attempt. The two
-/// counters coincide only for the first fetch, so comparing them drops every later
-/// photo's (and every retry's) progress. Only changed visible progress rebuilds.
+/// Download progress for a leased fetch (`ente_sync::Event::ViewerProgress`,
+/// coalesced per ticket by the engine queue). The current photo's ticket answers
+/// the source machine's live fetch; a neighbour's ticket carries the slot's own
+/// attempt. Either is mirrored into the slot admission opened under its own
+/// attempt. The two counters coincide only for the first fetch, so comparing
+/// them drops every later photo's (and every retry's) progress. Only changed
+/// visible progress rebuilds.
 pub(crate) fn progress(s: &mut State, now: f64, ticket: ViewerTicket, progress: FetchProgress, tx: &mut Tx) -> bool {
-    if s.viewer_source.fetch_attempt(ticket.file_id) != Some(ticket.attempt) {
-        return false;
-    }
-    let live = match s.viewer.state() {
-        ViewerState::Open(open) => open.current_slot().and_then(|slot| match &slot.state {
-            ente_feature_viewer::SlotState::Fetching { attempt, .. } if slot.file_id == ticket.file_id => {
-                Some(*attempt)
-            }
-            _ => None,
-        }),
-        ViewerState::Closed { .. } => None,
+    // The current photo's ticket carries the source machine's attempt; a
+    // neighbour prefetch's ticket carries the slot's own attempt. Either way a
+    // stale ticket (any other attempt) maps to nothing and stays silent.
+    let slot_attempt = if s.viewer_source.fetch_attempt(ticket.file_id) == Some(ticket.attempt) {
+        match s.viewer.state() {
+            ViewerState::Open(open) => open.current_slot().and_then(|slot| match &slot.state {
+                ente_feature_viewer::SlotState::Fetching { attempt, .. } if slot.file_id == ticket.file_id => {
+                    Some(*attempt)
+                }
+                _ => None,
+            }),
+            ViewerState::Closed { .. } => None,
+        }
+    } else {
+        prefetch::neighbour_progress_attempt(s, &ticket)
     };
-    let Some(attempt) = live else {
+    let Some(attempt) = slot_attempt else {
         return false;
     };
     pump(
@@ -248,13 +270,7 @@ pub(crate) fn progress(s: &mut State, now: f64, ticket: ViewerTicket, progress: 
         ViewerEvent::FetchProgress {
             file_id: ticket.file_id,
             attempt,
-            progress: match progress {
-                FetchProgress::Preparing => ente_feature_viewer::DownloadProgress::Preparing,
-                FetchProgress::Downloading { loaded, total } => {
-                    ente_feature_viewer::DownloadProgress::Downloading { loaded, total }
-                }
-                FetchProgress::Decrypting => ente_feature_viewer::DownloadProgress::Decrypting,
-            },
+            progress: prefetch::map_progress(progress),
         },
         tx,
     )
@@ -472,17 +488,38 @@ fn run_effect(s: &mut State, now: f64, effect: ViewerEffect, queue: &mut VecDequ
                     },
                     tx,
                 );
+            } else if prefetch::neighbour_fetch_attempt(s, file_id) == Some(attempt) {
+                // Neighbour prefetch (slice 3c-2b, issue #58): the source machine
+                // owns the current file only; a window neighbour the slots
+                // admitted fetches here through the leased engine lane under the
+                // slot's own attempt.
+                prefetch::fetch_neighbour(s, file_id, attempt, queue);
             }
         }
-        // A navigation or close supersedes the in-flight fetch: retire the source's
-        // live attempt for this file in the runner, so the download stops instead
-        // of running to its fence with plaintext. The effect carries the slots'
-        // attempt while the runner fences the source machine's, so resolve the
-        // source's live attempt for the file. A cancel for a file the source is
-        // not fetching (already superseded or answered) retires nothing, and the
-        // runner's attempt match keeps a superseding fetch safe.
-        ViewerEffect::CancelFullFile { file_id, .. } => {
-            if let Some(attempt) = s.viewer_source.fetch_attempt(file_id) {
+        // A navigation or close supersedes the in-flight fetch: retire the live
+        // attempt for this file in the runner, so the download stops instead of
+        // running to its fence with plaintext. The source machine owns the
+        // current file's fetch (fenced by its own attempt); a prefetched
+        // neighbour's fetch runs under the slot's attempt instead. Both cancels
+        // go out when they differ: the runner retires only the attempt it
+        // holds, so a stale effect never kills a re-admitted fetch, while a
+        // superseded prefetch with no follow-up fetch (swiping onto a video,
+        // or a slot pruned by navigation) still stops promptly instead of
+        // orphaning to its fence. Neither consumes a retry.
+        ViewerEffect::CancelFullFile { file_id, attempt } => {
+            let source_attempt = s.viewer_source.fetch_attempt(file_id);
+            if let Some(source_attempt) = source_attempt {
+                send_viewer_command(
+                    s,
+                    ente_sync::viewer::ViewerCommand::CancelFetch {
+                        attempt: source_attempt,
+                    },
+                    TestViewerSent::CancelFetch {
+                        attempt: source_attempt,
+                    },
+                );
+            }
+            if Some(attempt) != source_attempt {
                 send_viewer_command(
                     s,
                     ente_sync::viewer::ViewerCommand::CancelFetch { attempt },
@@ -607,28 +644,14 @@ fn engine_generation(s: &State) -> u64 {
     s.engine().map(ente_sync::EngineHandle::worker_generation).unwrap_or(0)
 }
 
-/// Test-only record of answer-less viewer commands the host sent (cancels and closes),
+/// Test-only record of viewer commands the host sent (fetches, cancels and closes),
 /// so journeys pin the retirement wiring without a real worker. Only constructed under
 /// `cfg(test)`; the non-test build just drops the intent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TestViewerSent {
+    Fetch { file_id: i64, attempt: u64 },
     CancelFetch { attempt: u64 },
     Close,
-}
-
-/// Releases delivered leases the viewer no longer shows. The current photo's lease stays
-/// until navigation, close or logout drops it; the Fit decode job holds its own clone
-/// meanwhile.
-fn prune_leases(s: &mut State) {
-    let current = match s.viewer_mount {
-        ViewerMount::Shown { .. } => current_still(s.viewer.state()),
-        ViewerMount::Hidden => None,
-    };
-    if current.is_none() {
-        s.fetch_leases.clear();
-        return;
-    }
-    s.fetch_leases.retain(|file, _| Some(*file) == current);
 }
 
 fn feed(s: &mut State, now: f64, event: SourceEvent, tx: &mut Tx) -> bool {
