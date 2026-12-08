@@ -734,6 +734,8 @@ fn bind<S: 'static>(root: El, lens: Lens<S>, touch: bool) -> El {
     })
     .on_pointer_move_local(move |s: &mut S, _, tx| {
         let fx = moved(s).dispatch(tx.clock(), ViewerEvent::PointerMoved);
+        // A reveal re-arms the fullscreen auto-hide: the host must receive that `WakeAt`.
+        moved(s).queue_host(&fx, tx);
         if !fx.iter().any(|e| matches!(e, ViewerEffect::Rebuild)) {
             tx.live_only();
         }
