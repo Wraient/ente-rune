@@ -88,8 +88,7 @@ pub(crate) fn run_effects(view: &mut LoginView, pending: Vec<AuthEffect>, tx: &m
                 });
             }
             AuthEffect::SendPasskeyDeepLink { attempt } => {
-                // The payload moves out here, before the batch's `ClearSecrets`;
-                // the backend ignores its contents and re-polls the challenge.
+                // Payload moves out before `ClearSecrets`; backend re-polls server-side.
                 let link = view.take_deep_link();
                 queue(view, attempt, AuthCommand::PasskeyDeepLink(link));
             }

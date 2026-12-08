@@ -225,21 +225,10 @@ pub fn send(engine: &EngineHandle, request: AuthRequest) -> Vec<AuthEvent> {
                 }
             }
         }
-        // Browser hand-offs are opened by the shell; no engine answer.
-        AuthRequest::OpenBrowser { .. } => Vec::new(),
-        AuthRequest::RetirePasskey { attempt } => {
-            // Retirement fences the attempt's worker outcome; it has no answer of
-            // its own. A refusal means the worker is already gone, which the
-            // engine-fatal path reports separately.
-            let ticket = AuthTicket {
-                generation: engine.worker_generation(),
-                attempt,
-            };
-            if let Err(e) = engine.send(Command::RetireAuth { ticket }) {
-                log::warn!("passkey poll retirement was not admitted: {e:#}");
-            }
-            Vec::new()
-        }
+        AuthRequest::OpenBrowser { .. } => Vec::new(), // shell opens it; no engine answer
+        // The shell admits retirements and retries refusals (a refused fence
+        // could let the poll commit); nothing to answer here.
+        AuthRequest::RetirePasskey { .. } => Vec::new(),
         AuthRequest::Logout => match engine.send(Command::Logout) {
             Ok(()) => Vec::new(),
             // Not admitted: no cleanup ran, so the machine can still return to the session.

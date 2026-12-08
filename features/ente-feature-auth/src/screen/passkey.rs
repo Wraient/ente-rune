@@ -1,7 +1,5 @@
-//! Passkey waiting screen (`PasskeyVerificationForm.tsx:29-132`,
-//! `LoginComponents.tsx:74-158` @82415edd). The browser does the WebAuthn
-//! ceremony; this screen waits, re-opens it, or checks status. No polling
-//! timer: completion arrives via the `ente://app/passkeys/finish` deep link.
+//! Passkey waiting screen (`PasskeyVerificationForm.tsx:29-132` @82415edd): the
+//! browser does the ceremony; completion arrives via the `ente://` deep link.
 
 use ente_ui::icons;
 use ente_ui::tokens::auth::{AuthPalette, space as aspace, type_ as atype};
@@ -15,9 +13,7 @@ use crate::widgets::{
 
 use super::{FormMode, run};
 
-/// `Waiting`/`Checking` show the spinner card with `Check status` primary;
-/// `Stalled` (a manual check answered still-pending) swaps to the caution card
-/// with `Open the browser window again` primary.
+/// `Waiting`/`Checking`: spinner card, Check primary. `Stalled`: caution card, reopen primary.
 pub(super) fn passkey_screen<S: 'static>(
     v: &LoginView,
     ap: &AuthPalette,
@@ -34,22 +30,26 @@ pub(super) fn passkey_screen<S: 'static>(
         _ => None,
     };
     let check = |primary: bool| {
-        let label = "Check status";
-        let press = check_press(lens_mut);
-        if primary {
-            primary_button(ap, "auth-passkey-check", label, checking, busy && !checking, press)
-        } else {
-            secondary_button(ap, "auth-passkey-check", label, checking, busy && !checking, press)
-        }
+        action_button(
+            ap,
+            primary,
+            "auth-passkey-check",
+            "Check status",
+            checking,
+            busy && !checking,
+            event_press(lens_mut, || AuthEvent::CheckPasskeyStatus),
+        )
     };
     let reopen = |primary: bool| {
-        let label = "Open the browser window again";
-        let press = reopen_press(lens_mut);
-        if primary {
-            primary_button(ap, "auth-passkey-reopen", label, false, busy, press)
-        } else {
-            secondary_button(ap, "auth-passkey-reopen", label, false, busy, press)
-        }
+        action_button(
+            ap,
+            primary,
+            "auth-passkey-reopen",
+            "Open the browser window again",
+            false,
+            busy,
+            event_press(lens_mut, || AuthEvent::OpenPasskey),
+        )
     };
     let (first, second) = if stalled {
         (reopen(true), check(false))
@@ -76,7 +76,7 @@ pub(super) fn passkey_screen<S: 'static>(
                         "Recover account",
                         !busy,
                         false,
-                        recover_press(lens_mut),
+                        event_press(lens_mut, || AuthEvent::RecoverTwoFactor(TwoFactorKind::Passkey)),
                     ))
                     .child(text_link(
                         ap,
@@ -92,6 +92,22 @@ pub(super) fn passkey_screen<S: 'static>(
         body = body.child(error_message(ap, "auth-error", message));
     }
     body
+}
+
+fn action_button<S: 'static>(
+    ap: &AuthPalette,
+    primary: bool,
+    key: &'static str,
+    label: &str,
+    loading: bool,
+    disabled: bool,
+    press: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    if primary {
+        primary_button(ap, key, label, loading, disabled, press)
+    } else {
+        secondary_button(ap, key, label, loading, disabled, press)
+    }
 }
 
 /// Status card (`PasskeyVerificationForm.tsx:124-176`): waiting or still-waiting copy.
@@ -129,9 +145,12 @@ fn status_card(ap: &AuthPalette, stalled: bool) -> El {
         )
 }
 
-/// On a `Failed` over the waiting form, actions chain `Retry` first (restoring
-/// the form), like the primary button's silent chain; elsewhere the action alone.
-fn press_events<S: 'static>(s: &mut S, lens_mut: fn(&mut S) -> &mut LoginView, event: AuthEvent) -> Vec<AuthEvent> {
+/// On `Failed` over waiting, actions chain `Retry` first; elsewhere action alone.
+pub(super) fn press_events<S: 'static>(
+    s: &mut S,
+    lens_mut: fn(&mut S) -> &mut LoginView,
+    event: AuthEvent,
+) -> Vec<AuthEvent> {
     if matches!(lens_mut(s).auth(), crate::machine::AuthState::Failed { .. }) {
         vec![AuthEvent::Retry, event]
     } else {
@@ -139,30 +158,16 @@ fn press_events<S: 'static>(s: &mut S, lens_mut: fn(&mut S) -> &mut LoginView, e
     }
 }
 
-fn check_press<S: 'static>(lens_mut: fn(&mut S) -> &mut LoginView) -> impl Fn(&mut S, &mut Tx) + 'static {
+fn event_press<S: 'static>(
+    lens_mut: fn(&mut S) -> &mut LoginView,
+    make: fn() -> AuthEvent,
+) -> impl Fn(&mut S, &mut Tx) + 'static {
     move |s: &mut S, tx: &mut Tx| {
-        let events = press_events(s, lens_mut, AuthEvent::CheckPasskeyStatus);
+        let events = press_events(s, lens_mut, make());
         run(s, lens_mut, events, tx);
     }
 }
 
-fn reopen_press<S: 'static>(lens_mut: fn(&mut S) -> &mut LoginView) -> impl Fn(&mut S, &mut Tx) + 'static {
-    move |s: &mut S, tx: &mut Tx| {
-        let events = press_events(s, lens_mut, AuthEvent::OpenPasskey);
-        run(s, lens_mut, events, tx);
-    }
-}
-
-fn recover_press<S: 'static>(lens_mut: fn(&mut S) -> &mut LoginView) -> impl Fn(&mut S, &mut Tx) + 'static {
-    move |s: &mut S, tx: &mut Tx| {
-        let events = press_events(s, lens_mut, AuthEvent::RecoverTwoFactor(TwoFactorKind::Passkey));
-        run(s, lens_mut, events, tx);
-    }
-}
-
-/// `Change email` is the official logout to the login page
-/// (`PasskeyVerificationForm.tsx:34,120-125`): `Restart`, chained after `Retry`
-/// on `Failed`. Escape/`Back` still stops at the factor choice screen.
 fn change_email_restart_press<S: 'static>(
     lens_mut: fn(&mut S) -> &mut LoginView,
 ) -> impl Fn(&mut S, &mut Tx) + 'static {

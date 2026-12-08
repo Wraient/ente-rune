@@ -8,7 +8,7 @@
 use ente_feature_auth::effects::dispatch_and_run;
 use ente_feature_auth::{AuthError, AuthErrorKind, AuthEvent};
 use ente_feature_gallery::machine::GalleryEvent;
-use ente_sync::{Event as EngineEvent, Operation};
+use ente_sync::{AuthTicket, Command, Event as EngineEvent, Operation};
 use rune::Tx;
 
 use crate::boot::{self, BootEvent, BootState};
@@ -214,6 +214,10 @@ fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> boo
 /// Send every request the view queued. A request the engine refuses becomes the attempt's
 /// terminal error, so `Busy`/resend `Sending` never waits forever.
 fn drain_auth_requests(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    // Retry refused fences first: a live poll must never commit unfenced.
+    let pending = std::mem::take(&mut s.pending_retires);
+    let refused: Vec<_> = pending.into_iter().filter(|a| !retire_passkey(s, *a)).collect();
+    s.pending_retires.extend(refused);
     let mut changed = false;
     loop {
         let requests = s.auth.take_requests();
@@ -235,6 +239,11 @@ fn drain_auth_requests(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 ente_feature_auth::AuthRequest::RestartEngine => {
                     changed |= run_boot(s, BootEvent::Restart, tx);
+                }
+                ente_feature_auth::AuthRequest::RetirePasskey { attempt } => {
+                    if !retire_passkey(s, attempt) && !s.pending_retires.contains(&attempt) {
+                        s.pending_retires.push(attempt);
+                    }
                 }
                 ente_feature_auth::AuthRequest::OpenBrowser { url } => {
                     open_browser(tx, &url);
@@ -264,13 +273,26 @@ fn drain_auth_requests(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
 }
 
-/// The one sanctioned `Tx::open_url` site (`clippy.toml`): the passkey hand-off
-/// (`desktop/src/main.ts:276-301` @82415edd). Headless hosts record instead of
-/// opening. The URL is never logged (it carries the session id).
+/// The one sanctioned `Tx::open_url` site (`clippy.toml`): the passkey hand-off.
+/// Headless hosts record instead of opening. Never log the URL (session id).
 #[expect(clippy::disallowed_methods)] // reason: platform boundary for external URLs the shell itself opens
 fn open_browser(tx: &mut Tx, url: &ente_sync::auth::PasskeyUrl) {
     if let Err(error) = tx.open_url(url) {
         log::warn!("passkey browser handoff was refused: {error}");
+    }
+}
+
+/// Admit one poll retirement; `false` keeps it pending. No engine: `true`.
+fn retire_passkey(s: &State, attempt: ente_feature_auth::Attempt) -> bool {
+    match s.engine() {
+        Some(engine) => {
+            let ticket = AuthTicket {
+                generation: engine.worker_generation(),
+                attempt,
+            };
+            engine.send(Command::RetireAuth { ticket }).is_ok()
+        }
+        None => true,
     }
 }
 

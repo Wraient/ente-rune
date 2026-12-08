@@ -1,6 +1,5 @@
-//! TOTP second-factor screen (`web/packages/accounts/pages/two-factor/verify.tsx:66-78`,
-//! `TwoFactorForm.tsx:19-109`), with the passkey entry for accounts that have one
-//! (`SecondFactorChoiceDialog.tsx:14-53`: `Login with TOTP` / `Login with passkey`).
+//! TOTP second-factor screen (`verify.tsx:66-78`, `TwoFactorForm.tsx:19-109`),
+//! with the passkey entry (`SecondFactorChoiceDialog.tsx:14-53`).
 
 use ente_ui::tokens::auth::{AuthPalette, space as aspace, type_ as atype};
 use rune::{El, Tx, col, row, text};
@@ -11,18 +10,6 @@ use crate::widgets::{error_message, header, primary_button, secondary_button, te
 
 use super::{FormMode, PRIMARY_KEY, change_email_press, code_boxes, primary_press, run};
 
-/// The options this screen renders, from the live state or the busy/failed snapshot.
-fn options(v: &LoginView) -> Option<crate::machine::SecondFactorOptions> {
-    match v.auth() {
-        AuthState::SecondFactor(opts) => Some(opts.clone()),
-        AuthState::Busy { return_to, .. } | AuthState::Failed { return_to, .. } => match return_to.as_ref() {
-            FormSnapshot::SecondFactor(opts) => Some(opts.clone()),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// Six boxes auto-submit, `Verify` disables below six digits, and a wrong code stays in
 /// the zeroizing buffer for correction (#65).
 pub(super) fn second_factor_screen<S: 'static>(
@@ -32,9 +19,16 @@ pub(super) fn second_factor_screen<S: 'static>(
     mode: FormMode<'_>,
 ) -> El {
     let busy = mode.busy();
-    let opts = options(v);
-    let accepts_code = opts.as_ref().is_none_or(|o| o.factors.accepts_code());
-    let has_passkey = opts.as_ref().is_some_and(|o| o.factors.passkey_target().is_some());
+    let opts = match v.auth() {
+        AuthState::SecondFactor(opts) => Some(opts),
+        AuthState::Busy { return_to, .. } | AuthState::Failed { return_to, .. } => match return_to.as_ref() {
+            FormSnapshot::SecondFactor(opts) => Some(opts),
+            _ => None,
+        },
+        _ => None,
+    };
+    let accepts_code = opts.is_none_or(|o| o.factors.accepts_code());
+    let has_passkey = opts.is_some_and(|o| o.factors.passkey_target().is_some());
     // reason: the error persists until the next edit, like formik's `setFieldValue`;
     // an incomplete `Enter` arms the inline `Required` (`TwoFactorForm.tsx:28-32`).
     let error = match mode.failed() {
@@ -76,9 +70,8 @@ pub(super) fn second_factor_screen<S: 'static>(
         ));
     }
     if has_passkey {
-        // Official `Both` uses a choice dialog (`second-factor-choice.ts:45-59`);
-        // here the choice is a button on this screen (ledger-recorded). Passkey-only
-        // has no TOTP form, so its button is primary (`passkey_login`).
+        // Official `Both` uses a choice dialog; here a button (ledger-recorded).
+        // Passkey-only has no TOTP form: its button is primary.
         let press = open_passkey_press(lens_mut);
         footer = if accepts_code {
             footer.child(secondary_button(
@@ -104,8 +97,7 @@ pub(super) fn second_factor_screen<S: 'static>(
         row()
             .gap(16.0)
             .justify_between()
-            // reason: 2FA recovery lands in a later slice; the link is inert in the
-            // official position until that screen exists (`TwoFactorForm.tsx:93-99`).
+            // reason: 2FA recovery lands later; inert until then (`TwoFactorForm.tsx:93-99`).
             .child(text_link(
                 ap,
                 "auth-lost-device",
@@ -128,13 +120,7 @@ pub(super) fn second_factor_screen<S: 'static>(
 
 fn open_passkey_press<S: 'static>(lens_mut: fn(&mut S) -> &mut LoginView) -> impl Fn(&mut S, &mut Tx) + 'static {
     move |s: &mut S, tx: &mut Tx| {
-        // On a `Failed` over this screen, restore the form first (the primary
-        // button's silent `Retry` chain) or `OpenPasskey` would be ignored.
-        let events = if matches!(lens_mut(s).auth(), AuthState::Failed { .. }) {
-            vec![AuthEvent::Retry, AuthEvent::OpenPasskey]
-        } else {
-            vec![AuthEvent::OpenPasskey]
-        };
+        let events = super::passkey::press_events(s, lens_mut, AuthEvent::OpenPasskey);
         run(s, lens_mut, events, tx);
     }
 }

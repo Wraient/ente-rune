@@ -1,12 +1,11 @@
-//! Passkey second-factor end-to-end wiring over the loopback accounts mock (slice 98b).
-//! Every fixture here is a local mock; the system-browser WebAuthn ceremony is
-//! simulated by flipping the mock's `verified` flag, never by a real account.
+//! Passkey second-factor e2e over the loopback mock (98b). The browser ceremony
+//! is simulated by flipping the mock's `verified` flag; no real account.
 
 use super::*;
 
 use crate::mock_accounts_tests;
 
-/// Email → OTT → the passkey waiting screen over the loopback mock.
+/// Email -> OTT -> passkey waiting screen over the loopback mock.
 fn reach_passkey_waiting(rt: &mut Runtime<State>, wake: &std::sync::mpsc::Receiver<()>) {
     wait_for_signal(rt, wake, "email screen", |s| {
         matches!(s.auth.auth(), AuthState::Email(_))
@@ -30,8 +29,7 @@ fn reach_passkey_waiting(rt: &mut Runtime<State>, wake: &std::sync::mpsc::Receiv
     assert!(rt.find("auth-passkey-screen").is_some());
 }
 
-/// The OTT path holds no KEK at the second factor, so a verified passkey lands on
-/// the password screen before the normal `SignedIn` save.
+/// OTT holds no KEK, so a verified passkey lands on Password before `SignedIn`.
 fn finish_passkey_with_password(rt: &mut Runtime<State>, wake: &std::sync::mpsc::Receiver<()>) {
     wait_for_signal(rt, wake, "password after passkey", |s| {
         matches!(s.auth.auth(), AuthState::Password { .. })
@@ -59,7 +57,7 @@ fn passkey_manual_check_stalls_then_signs_in() {
     let (mut rt, wake) = signal_runtime(config(dir.path(), api.endpoint()));
     reach_passkey_waiting(&mut rt, &wake);
 
-    // The browser already opened on arrival; no status request has been sent yet.
+    // Browser opened on arrival; no status request sent yet.
     let urls = rt.take_url_requests();
     assert_eq!(urls.len(), 1, "one browser handoff on arrival: {urls:?}");
     assert!(urls[0].contains("passkeySessionID=fixture-passkey-session"), "{urls:?}");
@@ -72,7 +70,7 @@ fn passkey_manual_check_stalls_then_signs_in() {
         "no poll before the manual check"
     );
 
-    // Still pending server-side: the check stalls instead of signing in.
+    // Still pending: the check stalls instead of signing in.
     click(&mut rt, "auth-passkey-check");
     wait_for_signal(&mut rt, &wake, "stalled after pending check", |s| {
         matches!(
@@ -85,7 +83,7 @@ fn passkey_manual_check_stalls_then_signs_in() {
     });
     assert!(rt.find("auth-passkey-status").is_some());
 
-    // Verified in the browser capsule: the next manual check completes login.
+    // Verified in the browser: the next manual check completes login.
     *verified.lock().unwrap() = true;
     click(&mut rt, "auth-passkey-check");
     finish_passkey_with_password(&mut rt, &wake);
@@ -127,8 +125,7 @@ fn passkey_deep_link_repolls_and_only_a_verified_session_signs_in() {
     reach_passkey_waiting(&mut rt, &wake);
     let _ = rt.take_url_requests();
 
-    // A finish link arriving before the browser ceremony marks the session
-    // verified re-polls server-side and lands back on the waiting screen.
+    // A finish link before verification re-polls and lands back on waiting.
     rt.update(|s, tx| {
         crate::wiring::passkey_deep_link(
             s,

@@ -183,6 +183,8 @@ pub struct State {
     engine_boot: EngineBoot,
     engine_config: EngineConfig,
     resend: ResendTimer,
+    /// Refused poll retirements, retried every drain until admitted.
+    pending_retires: Vec<ente_feature_auth::Attempt>,
     /// Set by `AppSpec::setup`; the boot worker receives it to wake the window.
     waker: Option<Waker>,
     /// Test-only waker sink: integration tests wait on an engine event, never a host thread.
@@ -239,6 +241,7 @@ impl State {
             engine_boot: EngineBoot::default(),
             engine_config,
             resend: ResendTimer::Idle,
+            pending_retires: Vec::new(),
             waker: None,
             #[cfg(test)]
             wake_signal: None,

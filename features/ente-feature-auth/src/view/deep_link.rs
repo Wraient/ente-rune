@@ -1,13 +1,11 @@
-//! The OS passkey deep-link buffer: held until its `SendPasskeyDeepLink`, a
-//! `DropDeepLink`, or a superseding poll exit. Never machine state; the engine
-//! re-polls server-side instead of trusting it (`auth_backend.rs:76-83`).
+//! OS passkey deep-link buffer: held until sent/dropped/superseded. Never
+//! machine state; the engine re-polls server-side (`auth_backend.rs:76-83`).
 
 use super::LoginView;
 
 impl LoginView {
-    /// Record an OS passkey deep link before dispatching `PasskeyDeepLinkArrived`.
-    /// A link arriving during a poll stays buffered until the poll resolves and
-    /// the machine consumes it as the follow-up `SendPasskeyDeepLink`.
+    /// Record a deep link before dispatching `PasskeyDeepLinkArrived`; during a
+    /// poll it stays buffered until the follow-up `SendPasskeyDeepLink`.
     pub fn set_deep_link(&mut self, link: String) {
         self.deep_link.set(link);
     }
@@ -18,8 +16,7 @@ impl LoginView {
         self.deep_link.take()
     }
 
-    /// Drop only the deep-link payload (an ignored OS handoff), leaving every
-    /// typed credential untouched (`docs/garden/review-checklist.md` #31).
+    /// Drop only the payload (ignored handoff); typed credentials survive (#31).
     pub fn clear_deep_link(&mut self) {
         self.deep_link.clear();
     }

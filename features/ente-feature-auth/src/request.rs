@@ -29,8 +29,7 @@ pub enum AuthRequest {
     OpenBrowser {
         url: PasskeyUrl,
     },
-    /// Fence one passkey poll attempt (`Command::RetireAuth`); fire-and-forget,
-    /// with no answer of its own.
+    /// Fence one passkey poll attempt (`Command::RetireAuth`); fire-and-forget.
     RetirePasskey {
         attempt: Attempt,
     },
