@@ -209,7 +209,7 @@ fn moving_to_a_backed_off_slide_preempts_the_in_flight_neighbour() {
     let fx = step(&mut state, due_b + 0.001, ViewerEvent::Wake { timer: timer_b });
     let cancel = fx
         .iter()
-        .position(|e| matches!(e, ViewerEffect::CancelFullFile { attempt } if *attempt == c0));
+        .position(|e| matches!(e, ViewerEffect::CancelFullFile { attempt, .. } if *attempt == c0));
     let fetch = fx
         .iter()
         .position(|e| matches!(e, ViewerEffect::FetchFullFile { file_id: 1, .. }));

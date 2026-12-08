@@ -347,7 +347,7 @@ fn selecting_a_cap_limited_slide_preempts_the_serial_neighbour() {
     assert_eq!(open_state(&state).index, 1);
     assert!(fx.iter().any(|e| matches!(
         e,
-        ViewerEffect::CancelFullFile { attempt } if *attempt == c0
+        ViewerEffect::CancelFullFile { attempt, .. } if *attempt == c0
     )));
     let b1 = fetch_attempt(&fx, 1);
     assert!(b1 != b0, "selection starts a fresh attempt");

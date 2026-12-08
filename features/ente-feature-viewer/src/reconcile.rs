@@ -237,7 +237,7 @@ fn settle_ready(open: &mut OpenViewer, file_id: i64, image: ente_media::Rgba, fx
             fx.push(ViewerEffect::Rebuild);
         } else {
             let removed = open.slots.swap_remove(idx);
-            cancel_slot_if_in_flight(&removed.state, &mut open.next_attempt, fx);
+            cancel_slot_if_in_flight(&removed, &mut open.next_attempt, fx);
         }
     }
     if open.reserved_bytes() > VIEWER_CACHE_BYTES && file_id != current_id {
@@ -323,7 +323,7 @@ pub(crate) fn fail_source(open: &mut OpenViewer, file_id: i64, retryable: bool, 
         Some(slot) => match slot.state {
             SlotState::Fetching { attempt, .. } => {
                 slot.state = failed;
-                fx.push(ViewerEffect::CancelFullFile { attempt });
+                fx.push(ViewerEffect::CancelFullFile { file_id, attempt });
                 true
             }
             SlotState::Decoding { .. }
@@ -387,7 +387,7 @@ pub(crate) fn reclaim_non_image_slots(open: &mut OpenViewer, fx: &mut Vec<Viewer
             i += 1;
         } else {
             let removed = open.slots.swap_remove(i);
-            cancel_slot_if_in_flight(&removed.state, &mut open.next_attempt, fx);
+            cancel_slot_if_in_flight(&removed, &mut open.next_attempt, fx);
         }
     }
 }
@@ -409,7 +409,7 @@ fn evict_to_fit(open: &mut OpenViewer, keep: Option<i64>, needed: usize, fx: &mu
             fx.push(ViewerEffect::Rebuild);
         } else {
             let removed = open.slots.swap_remove(pos);
-            cancel_slot_if_in_flight(&removed.state, &mut open.next_attempt, fx);
+            cancel_slot_if_in_flight(&removed, &mut open.next_attempt, fx);
         }
     }
 }
@@ -482,7 +482,7 @@ pub(crate) fn reconcile_and_admit(open: &mut OpenViewer, now: f64, fx: &mut Vec<
             i += 1;
         } else {
             let removed = open.slots.swap_remove(i);
-            cancel_slot_if_in_flight(&removed.state, &mut open.next_attempt, fx);
+            cancel_slot_if_in_flight(&removed, &mut open.next_attempt, fx);
         }
     }
 
@@ -543,7 +543,7 @@ pub(crate) fn reconcile_and_admit(open: &mut OpenViewer, now: f64, fx: &mut Vec<
                 };
                 if let Some((retries, cap)) = carried {
                     let slot = &mut open.slots[j];
-                    cancel_slot_if_in_flight(&slot.state, &mut open.next_attempt, fx);
+                    cancel_slot_if_in_flight(slot, &mut open.next_attempt, fx);
                     slot.state = SlotState::Backoff {
                         retries,
                         due: now,
@@ -715,7 +715,10 @@ pub(crate) fn cancel_all_in_flight(open: &mut OpenViewer, fx: &mut Vec<ViewerEff
     for slot in &open.slots {
         match &slot.state {
             SlotState::Fetching { attempt, .. } => {
-                fx.push(ViewerEffect::CancelFullFile { attempt: *attempt });
+                fx.push(ViewerEffect::CancelFullFile {
+                    file_id: slot.file_id,
+                    attempt: *attempt,
+                });
             }
             SlotState::Decoding { .. } => decoding_cancelled = true,
             SlotState::Backoff { .. }
@@ -730,10 +733,13 @@ pub(crate) fn cancel_all_in_flight(open: &mut OpenViewer, fx: &mut Vec<ViewerEff
     open.slots.clear();
 }
 
-fn cancel_slot_if_in_flight(state: &SlotState, next_attempt: &mut u64, fx: &mut Vec<ViewerEffect>) {
-    match state {
+fn cancel_slot_if_in_flight(slot: &SlotEntry, next_attempt: &mut u64, fx: &mut Vec<ViewerEffect>) {
+    match &slot.state {
         SlotState::Fetching { attempt, .. } => {
-            fx.push(ViewerEffect::CancelFullFile { attempt: *attempt });
+            fx.push(ViewerEffect::CancelFullFile {
+                file_id: slot.file_id,
+                attempt: *attempt,
+            });
         }
         SlotState::Decoding { .. } => {
             let generation = *next_attempt;

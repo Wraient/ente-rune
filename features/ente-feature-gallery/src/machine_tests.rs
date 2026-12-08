@@ -196,7 +196,7 @@ fn engine_errors_fail_only_the_phase_they_belong_to_and_retry_is_explicit() {
     let media = step(
         &mut m,
         GalleryEvent::Engine(EngineEvent::Error {
-            operation: Operation::Media,
+            operation: Operation::MediaWorker,
             message: "x".into(),
         }),
     );
