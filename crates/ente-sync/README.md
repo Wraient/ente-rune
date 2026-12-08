@@ -119,8 +119,9 @@ viewer) are never evicted, and overload notices merge into one.
 Full-file downloads run on the leased viewer lane: one attempt-tagged `ViewerCommand::Fetch`
 per effect, streaming upstream secretstream decryption to a private `{generation}-{attempt}-{file}.viewer`
 staging file. Admission reserves one plaintext slot; delivery installs a live lease that keeps
-the file alive until its decode has opened it, and the lease is dropped (queueing deletion)
-when superseded, closed or logged out. A newer fetch retires the previous job; a late answer
+the file alive until its decode has opened it. Deletion is queued once the last live lease
+drops — a decode that opened the file holds its own clone until its worker exits — on
+supersede, close or logout. A newer fetch retires the previous job; a late answer
 from a retired fence stays silent. Staging files are swept at startup. Engine shutdown preserves
 the session and thumbnails. `shutdown()` waits for teardown and should run outside
 the UI render path; Drop signals shutdown without waiting.

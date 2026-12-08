@@ -117,6 +117,12 @@ pub(crate) fn answer(s: &mut State, now: f64, ticket: ViewerTicket, answer: View
             if ticket.generation != engine_generation(s) {
                 return false;
             }
+            // Only the source machine's live attempt installs its lease: an older
+            // request's late success (a return after a detour) must not publish a
+            // superseded path nor drive the current slot's decode.
+            if s.viewer_source.fetch_attempt(ticket.file_id) != Some(ticket.attempt) {
+                return false;
+            }
             let path = lease.path().to_path_buf();
             s.fetch_leases.insert(ticket.file_id, lease);
             let mut changed = feed(
@@ -163,8 +169,11 @@ pub(crate) fn answer(s: &mut State, now: f64, ticket: ViewerTicket, answer: View
             // machine even when its number collides with an outstanding decode,
             // or the photo sits on "Preparing download" with no retry; anything
             // else that is not an outstanding decode answers a retired attempt
-            // and stays silent.
-            if s.viewer_source.fetch_attempt(ticket.file_id) == Some(ticket.attempt) {
+            // and stays silent. Decode and decoder failures can only answer a
+            // decode — the fetch backend never produces them — so they never
+            // take the source path, even on a same-file number collision.
+            let from_decode = matches!(failure, ViewerFailure::Decode(_) | ViewerFailure::Decoder(_));
+            if !from_decode && s.viewer_source.fetch_attempt(ticket.file_id) == Some(ticket.attempt) {
                 return feed(
                     s,
                     now,
@@ -547,16 +556,22 @@ fn run_effect(s: &mut State, now: f64, effect: ViewerEffect, queue: &mut VecDequ
                     )),
                 });
             } else {
+                // A new decode for this file supersedes the previous one: the runner
+                // retires the old job without an answer, so its record would linger
+                // and widen the collision surface for later fetch failures.
+                s.pending_decodes.retain(|&(file, _)| file != file_id);
                 s.pending_decodes.insert((file_id, attempt));
             }
         }
         // Decode generations stay slot-local: the runner fences decodes AND fetches
         // against one floor, but its fetch tickets carry the source machine's attempts
         // while decodes carry the slots'. Forwarding the slots' floor would reject
-        // later source-attempt fetches as permanent, so a retired decode's answer
-        // just matches no live slot instead. Closing still retires runner work
-        // through `Closed` below.
-        ViewerEffect::DecodeGeneration(_) => {}
+        // later source-attempt fetches as permanent, so the floor only retires the
+        // host's own records; a retired decode's answer just matches no live slot
+        // instead. Closing still retires runner work through `Closed` below.
+        ViewerEffect::DecodeGeneration(generation) => {
+            s.pending_decodes.retain(|&(_, attempt)| attempt >= generation);
+        }
         ViewerEffect::PaintFull { .. } | ViewerEffect::Resample { .. } => {}
     }
     changed
@@ -614,6 +629,15 @@ fn prune_leases(s: &mut State) {
 }
 
 fn feed(s: &mut State, now: f64, event: SourceEvent, tx: &mut Tx) -> bool {
+    // A fetch the source abandons without an answer (leaving for a file the Fit
+    // path cannot draw, with the viewer still open) has no replacement fetch to
+    // retire it in the runner, unlike navigation between stills. Remember its
+    // attempt so the tail below retires it; an answered or replaced fetch moves
+    // on first and the runner's attempt match keeps a superseding fetch safe.
+    let retired = match s.viewer_source.phase() {
+        SourcePhase::Fetching { attempt, .. } => Some(attempt),
+        _ => None,
+    };
     let mut queue = VecDeque::from([event]);
     let mut changed = false;
     while let Some(event) = queue.pop_front() {
@@ -698,6 +722,20 @@ fn feed(s: &mut State, now: f64, event: SourceEvent, tx: &mut Tx) -> bool {
                 }
             }
         }
+    }
+    // Retire an abandoned fetch while the viewer stays open: the source left its
+    // live fetch for Idle with no replacement, so nothing else retires it in the
+    // runner. Closing takes the `Closed` path instead, and a replaced or answered
+    // fetch moves on to something else first.
+    if let Some(attempt) = retired
+        && matches!(s.viewer_source.phase(), SourcePhase::Idle)
+        && matches!(s.viewer.state(), ViewerState::Open(_))
+    {
+        send_viewer_command(
+            s,
+            ente_sync::viewer::ViewerCommand::CancelFetch { attempt },
+            TestViewerSent::CancelFetch { attempt },
+        );
     }
     changed
 }

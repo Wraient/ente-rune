@@ -363,3 +363,151 @@ fn closing_the_viewer_retires_the_in_flight_fetch() {
         "the close retires the live fetch, then the runner"
     );
 }
+
+#[test]
+fn leaving_for_a_video_retires_the_live_fetch() {
+    let mut rt = runtime();
+    settle_gallery(&mut rt);
+    rt.state.gallery.model.tiles.source = ente_feature_gallery::machine::Source::Engine;
+    rt.state.test_fetch_admitted = true;
+    let items: Vec<i64> = rt.state.gallery.model.items.iter().map(|item| item.id).collect();
+    let (a, v) = (items[0], items[1]);
+    open_file(&mut rt, a);
+    let live = live_token(&rt, a);
+    // The neighbour becomes a video the Fit path cannot draw; it stays in the
+    // prefetch window, so the slots keep the still without cancelling it.
+    rt.state.gallery.model.items[1].kind = ente_feature_gallery::FileKind::Video;
+    rt.frame(1.0);
+    rt.key(KeyEvent::from(Key::Right));
+    rt.frame(1.0);
+    assert_eq!(current(&rt), v);
+    assert!(
+        matches!(rt.state.viewer_source.phase(), SourcePhase::Idle),
+        "a video current owns no fetch: {:?}",
+        rt.state.viewer_source.phase()
+    );
+    assert_eq!(
+        rt.state.test_sent_viewer,
+        [viewer_host::TestViewerSent::CancelFetch { attempt: live }],
+        "leaving the still retires its fetch even though no replacement arrives"
+    );
+}
+
+#[test]
+fn a_decode_failure_during_a_refetch_reaches_the_decode_not_the_source() {
+    let mut rt = runtime();
+    settle_gallery(&mut rt);
+    rt.state.gallery.model.tiles.source = ente_feature_gallery::machine::Source::Engine;
+    rt.state.test_fetch_admitted = true;
+    let items: Vec<i64> = rt.state.gallery.model.items.iter().map(|item| item.id).collect();
+    let (a, v) = (items[0], items[1]);
+    open_file(&mut rt, a);
+    // A's decode is outstanding when the user detours to a video and back. The
+    // detour issues no source fetch, so the return refetch reuses the decode's
+    // number — a same-file attempt collision the routing must survive.
+    let attempt = live_token(&rt, a);
+    rt.state.viewer.dispatch(
+        0.0,
+        ente_feature_viewer::ViewerEvent::FetchReady {
+            file_id: a,
+            attempt,
+            source: ente_feature_viewer::FullSource::Synthetic { seed: a as u64 },
+        },
+    );
+    let ViewerState::Open(open) = rt.state.viewer.state() else {
+        panic!("viewer open");
+    };
+    let decode = match open.current_slot().map(|s| &s.state) {
+        Some(SlotState::Decoding { attempt, .. }) => *attempt,
+        other => panic!("the slot is decoding: {other:?}"),
+    };
+    rt.state.pending_decodes.insert((a, decode));
+    rt.state.gallery.model.items[1].kind = ente_feature_gallery::FileKind::Video;
+    rt.frame(1.0);
+    rt.key(KeyEvent::from(Key::Right));
+    rt.frame(1.0);
+    assert_eq!(current(&rt), v);
+    rt.key(KeyEvent::from(Key::Left));
+    rt.frame(1.0);
+    assert_eq!(current(&rt), a);
+    let live = live_token(&rt, a);
+    assert_eq!(
+        live, decode,
+        "the return refetch collides with the outstanding decode attempt"
+    );
+    // Corrupt bytes fail the decode terminally; the fetch they collide with is
+    // healthy and must not consume a retry for them.
+    let ticket = ViewerTicket {
+        generation: 0,
+        attempt: decode,
+        file_id: a,
+    };
+    rt.update(|state, tx| {
+        viewer_host::answer(
+            state,
+            0.0,
+            ticket,
+            ViewerAnswer::Failed(ViewerFailure::Decode(ente_media::full::FullError::Decode(
+                ente_media::DecodeError::Malformed("bad bytes".into()),
+            ))),
+            tx,
+        );
+    });
+    rt.frame(0.1);
+    let ViewerState::Open(open) = rt.state.viewer.state() else {
+        panic!("viewer open");
+    };
+    assert!(
+        matches!(open.current_slot().map(|s| &s.state), Some(SlotState::Failed { .. })),
+        "a same-file decode failure fails the slot: {:?}",
+        open.current_slot().map(|s| &s.state)
+    );
+    assert!(
+        matches!(
+            rt.state.viewer_source.phase(),
+            SourcePhase::Fetching { file, attempt, .. } if file == a && attempt == live
+        ),
+        "the live refetch survives the colliding decode failure: {:?}",
+        rt.state.viewer_source.phase()
+    );
+}
+
+#[test]
+fn a_dropped_decode_stops_shadowing_later_fetch_failures() {
+    let mut rt = runtime();
+    settle_gallery(&mut rt);
+    rt.state.gallery.model.tiles.source = ente_feature_gallery::machine::Source::Engine;
+    rt.state.test_fetch_admitted = true;
+    let items: Vec<i64> = rt.state.gallery.model.items.iter().map(|item| item.id).collect();
+    let (a, far) = (items[0], items[5]);
+    open_file(&mut rt, a);
+    let attempt = live_token(&rt, a);
+    rt.state.viewer.dispatch(
+        0.0,
+        ente_feature_viewer::ViewerEvent::FetchReady {
+            file_id: a,
+            attempt,
+            source: ente_feature_viewer::FullSource::Synthetic { seed: a as u64 },
+        },
+    );
+    let ViewerState::Open(open) = rt.state.viewer.state() else {
+        panic!("viewer open");
+    };
+    let decode = match open.current_slot().map(|s| &s.state) {
+        Some(SlotState::Decoding { attempt, .. }) => *attempt,
+        other => panic!("the slot is decoding: {other:?}"),
+    };
+    rt.state.pending_decodes.insert((a, decode));
+    // Far enough that A leaves the prefetch window: its dropped decode retires
+    // without an answer, so its record must go with it.
+    for _ in 0..5 {
+        rt.key(KeyEvent::from(Key::Right));
+        rt.frame(1.0);
+    }
+    assert_eq!(current(&rt), far);
+    assert!(
+        !rt.state.pending_decodes.iter().any(|&(f, _)| f == a),
+        "a superseded decode stops shadowing fetch failures: {:?}",
+        rt.state.pending_decodes
+    );
+}

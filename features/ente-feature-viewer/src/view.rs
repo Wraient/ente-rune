@@ -65,9 +65,10 @@ impl ViewerView {
 
     /// Effects the host runs that input and layout produced since the last call: `Closed`,
     /// `WakeAt`, `CancelWake`, a Retry's `FetchFullFile` and the supersede `CancelFullFile`
-    /// (only the source machine's live attempt still retires in the runner), plus the
-    /// leased-lane `DecodeFull` the host sends to the engine's viewer runner. Decode
-    /// generations stay slot-local and never reach the host.
+    /// (only the source machine's live attempt still retires in the runner), the
+    /// leased-lane `DecodeFull` the host sends to the engine's viewer runner, and
+    /// `DecodeGeneration` (which only retires the host's own decode records — the
+    /// runner floor stays slot-local and is never forwarded).
     /// Names the element that opened the viewer; closing by input returns focus to it.
     pub fn set_return_focus(&mut self, key: String) {
         self.return_focus = Some(key);
@@ -129,8 +130,10 @@ impl ViewerView {
                     max_bytes: *max_bytes,
                     source: source.clone(),
                 }),
-                ViewerEffect::DecodeGeneration(_)
-                | ViewerEffect::PaintFull { .. }
+                ViewerEffect::DecodeGeneration(generation) => {
+                    self.host.push(ViewerEffect::DecodeGeneration(*generation));
+                }
+                ViewerEffect::PaintFull { .. }
                 | ViewerEffect::Resample { .. }
                 | ViewerEffect::SetFullscreen(_)
                 | ViewerEffect::Rebuild => {}
