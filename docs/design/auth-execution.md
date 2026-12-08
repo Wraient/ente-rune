@@ -104,19 +104,20 @@ script reapplies the recorded patch. This is a transactional ownership addition,
 a second implementation of Ente's login protocol.
 
 Deferred: tagged logout/tombstone-side reporting and feature logout-attempt changes
-need the next independent PR; legacy `Command::Logout` remains. Recovery and tagged
-logout variants currently return typed `Unsupported` under the same request bound.
+need the next independent PR; legacy `Command::Logout` remains. Tagged logout
+variants currently return typed `Unsupported` under the same request bound
+(account-recovery commands run for real since #99).
 Backend failures now carry `AuthOutcome::Failed { kind: AuthFailureKind }`:
 accounts errors (`IncorrectPassword`, `IncorrectEmailCode`, `EmailCodeExpired`,
-`EmailRateLimited`, `IncorrectTotp`, `SessionExpired`, `NotRegistered`,
-`SignupIncomplete`, network) keep their class, `Fence::commit` save failures are
+`EmailRateLimited`, `IncorrectTotp`, `IncorrectRecoveryKey`, `SessionExpired`,
+`NotRegistered`, `SignupIncomplete`, network) keep their class, `Fence::commit` save failures are
 `SaveFailed`, and everything else (including worker panic and deadline expiry) is
 `Other`. The feature maps the class to its fixed-copy `AuthErrorKind`; `Other` is the
 retryable `Transient`, `SaveFailed` is restart-only, and the raw backend text is never
 carried or logged (reqwest errors include request URLs/emails; serde errors echo input).
 `Unsupported` stays a separate terminal kind (`docs/design/auth.md` §2.2, §3.4).
-Recovery-specific protocol classification remains in the recovery slice; this slice
-does not claim recovery protocol parity.
+Account-recovery protocol classification landed in #99; 2FA-recovery specifics
+remain pending. This slice does not claim 2FA-recovery protocol parity.
 
 Browser targets are parsed as absolute HTTP(S) URLs before being exposed. Their
 session-bearing values live in a zeroizing, Debug-redacted `PasskeyUrl` wrapper.
