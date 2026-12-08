@@ -74,11 +74,10 @@ pub fn step(state: &mut AuthState, event: AuthEvent) -> Vec<AuthEffect> {
             if matches!(return_to.as_ref(), FormSnapshot::PasskeyWaiting { .. }) =>
         {
             // A finish link on an error over the waiting form re-checks.
-            let (restored, _) = restore(return_to);
-            if let AuthState::PasskeyWaiting { prior, phase } = restored {
+            if let AuthState::PasskeyWaiting { prior, phase } = restore(return_to).0 {
                 second::passkey_waiting(&prior, phase, event)
             } else {
-                (restored, vec![AuthEffect::DropDeepLink])
+                (restore(return_to).0, vec![AuthEffect::DropDeepLink])
             }
         }
         (AuthState::Failed { error, return_to }, event) => busy::failed(error, return_to, &event),

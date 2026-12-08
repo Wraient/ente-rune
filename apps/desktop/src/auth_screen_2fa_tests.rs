@@ -52,12 +52,42 @@ fn passkey_stalled_screen_promotes_reopen_and_checking_disables_actions() {
     );
     // Checking: presses emit nothing while the poll is in flight
     // (`PasskeyVerificationForm.tsx:52-57,120-125` disables them).
-    let mut rt = headless_scene_rt("auth-passkey-checking");
+    let mut rt = headless_scene_rt("auth-passkey-waiting");
+    let prior = match rt.state.auth.auth() {
+        ente_feature_auth::AuthState::PasskeyWaiting { prior, .. } => prior.clone(),
+        other => panic!("expected the waiting screen, got {other:?}"),
+    };
+    rt.state.auth = ente_feature_auth::LoginView::new(ente_feature_auth::AuthState::PasskeyWaiting {
+        prior: prior.clone(),
+        phase: ente_feature_auth::PasskeyPhase::Checking {
+            attempt: 1,
+            deep_link_queued: false,
+        },
+    });
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
     let before = rt.state.auth.auth().clone();
     press(&mut rt, "auth-passkey-reopen");
     assert_eq!(rt.state.auth.auth(), &before, "reopen is inert while checking");
     press(&mut rt, "auth-passkey-check");
     assert_eq!(rt.state.auth.auth(), &before, "a second check is inert while checking");
+    // Busy over the waiting snapshot renders the same form, inert.
+    rt.state.auth = ente_feature_auth::LoginView::new(ente_feature_auth::AuthState::Busy {
+        attempt: 1,
+        return_to: Box::new(ente_feature_auth::FormSnapshot::PasskeyWaiting {
+            prior,
+            phase: ente_feature_auth::PasskeyPhase::Waiting,
+        }),
+    });
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find("auth-passkey-screen").is_some(),
+        "busy renders the waiting form"
+    );
+    let before = rt.state.auth.auth().clone();
+    press(&mut rt, "auth-passkey-check");
+    assert_eq!(rt.state.auth.auth(), &before, "check is inert while busy");
 }
 
 #[test]

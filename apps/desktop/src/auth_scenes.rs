@@ -9,6 +9,13 @@ use ente_sync::auth::PasskeyUrl;
 
 use super::Scene;
 
+fn passkey_state(phase: PasskeyPhase) -> AuthState {
+    AuthState::PasskeyWaiting {
+        prior: passkey_options(),
+        phase,
+    }
+}
+
 fn totp_options() -> SecondFactorOptions {
     SecondFactorOptions {
         email: "user@example.com".into(),
@@ -30,7 +37,7 @@ fn passkey_options() -> SecondFactorOptions {
 }
 
 /// The auth scenes, appended to the gallery ones in [`super::spec`].
-pub fn scenes() -> [Scene; 39] {
+pub fn scenes() -> [Scene; 37] {
     [
         ("auth-2fa", |s| {
             s.auth = LoginView::new(AuthState::SecondFactor(totp_options()));
@@ -77,39 +84,14 @@ pub fn scenes() -> [Scene; 39] {
             s.auth.email_edit_mut().replace_text("user@example.com");
         }),
         ("auth-passkey-waiting", |s| {
-            s.auth = LoginView::new(AuthState::PasskeyWaiting {
-                prior: passkey_options(),
-                phase: PasskeyPhase::Waiting,
-            });
-        }),
-        ("auth-passkey-checking", |s| {
-            s.auth = LoginView::new(AuthState::PasskeyWaiting {
-                prior: passkey_options(),
-                phase: PasskeyPhase::Checking {
-                    attempt: 1,
-                    deep_link_queued: false,
-                },
-            });
+            s.auth = LoginView::new(passkey_state(PasskeyPhase::Waiting));
         }),
         ("auth-passkey-stalled", |s| {
-            s.auth = LoginView::new(AuthState::PasskeyWaiting {
-                prior: passkey_options(),
-                phase: PasskeyPhase::Stalled,
-            });
+            s.auth = LoginView::new(passkey_state(PasskeyPhase::Stalled));
         }),
+        // Via `Back` from waiting: no TOTP boxes, passkey entry primary.
         ("auth-passkey-only", |s| {
-            // Via `Back` from waiting: no TOTP boxes, passkey entry primary.
             s.auth = LoginView::new(AuthState::SecondFactor(passkey_options()));
-        }),
-        ("auth-passkey-busy", |s| {
-            // A deep-link check in flight over the waiting form.
-            s.auth = LoginView::new(AuthState::Busy {
-                attempt: 1,
-                return_to: Box::new(FormSnapshot::PasskeyWaiting {
-                    prior: passkey_options(),
-                    phase: PasskeyPhase::Waiting,
-                }),
-            });
         }),
         ("auth-signout-confirm", |s| {
             s.auth = LoginView::new(AuthState::SigningOutConfirm(SignedInSession {

@@ -1,5 +1,4 @@
-//! Passkey waiting screen (`PasskeyVerificationForm.tsx:29-132` @82415edd): the
-//! browser does the ceremony; completion arrives via the `ente://` deep link.
+//! Passkey waiting screen (`PasskeyVerificationForm.tsx:29-132` @82415edd).
 
 use ente_ui::icons;
 use ente_ui::tokens::auth::{AuthPalette, space as aspace, type_ as atype};
@@ -13,7 +12,6 @@ use crate::widgets::{
 
 use super::{FormMode, run};
 
-/// `Waiting`/`Checking`: spinner card, Check primary. `Stalled`: caution card, reopen primary.
 pub(super) fn passkey_screen<S: 'static>(
     v: &LoginView,
     ap: &AuthPalette,
@@ -25,13 +23,16 @@ pub(super) fn passkey_screen<S: 'static>(
     let checking = matches!(phase, PasskeyPhase::Checking { .. });
     let stalled = matches!(phase, PasskeyPhase::Stalled);
     let busy = mode.busy() || checking;
-    let error = match mode.failed() {
-        Some(message) if v.server_error() == ServerError::Fresh => Some(message),
-        _ => None,
+    let error = mode.failed().filter(|_| v.server_error() == ServerError::Fresh);
+    let button = |primary: bool, key, label: &str, loading: bool, disabled: bool, press| {
+        if primary {
+            primary_button(ap, key, label, loading, disabled, press)
+        } else {
+            secondary_button(ap, key, label, loading, disabled, press)
+        }
     };
     let check = |primary: bool| {
-        action_button(
-            ap,
+        button(
             primary,
             "auth-passkey-check",
             "Check status",
@@ -41,8 +42,7 @@ pub(super) fn passkey_screen<S: 'static>(
         )
     };
     let reopen = |primary: bool| {
-        action_button(
-            ap,
+        button(
             primary,
             "auth-passkey-reopen",
             "Open the browser window again",
@@ -94,23 +94,6 @@ pub(super) fn passkey_screen<S: 'static>(
     body
 }
 
-fn action_button<S: 'static>(
-    ap: &AuthPalette,
-    primary: bool,
-    key: &'static str,
-    label: &str,
-    loading: bool,
-    disabled: bool,
-    press: impl Fn(&mut S, &mut Tx) + 'static,
-) -> El {
-    if primary {
-        primary_button(ap, key, label, loading, disabled, press)
-    } else {
-        secondary_button(ap, key, label, loading, disabled, press)
-    }
-}
-
-/// Status card (`PasskeyVerificationForm.tsx:124-176`): waiting or still-waiting copy.
 fn status_card(ap: &AuthPalette, stalled: bool) -> El {
     let (icon_el, title, caption) = if stalled {
         (
@@ -145,7 +128,6 @@ fn status_card(ap: &AuthPalette, stalled: bool) -> El {
         )
 }
 
-/// On `Failed` over waiting, actions chain `Retry` first; elsewhere action alone.
 pub(super) fn press_events<S: 'static>(
     s: &mut S,
     lens_mut: fn(&mut S) -> &mut LoginView,

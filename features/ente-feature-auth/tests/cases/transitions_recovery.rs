@@ -4,11 +4,12 @@
 
 #![forbid(unsafe_code)]
 
-use crate::common::{has, run};
+use crate::common::{both_opts, has, run};
 
 use ente_feature_auth::{
     AuthEffect, AuthError, AuthErrorKind, AuthEvent, AuthState, EmailField, EngineAuthState, Field, FlowPurpose,
-    FormSnapshot, LoginView, RecoveryKind, RecoveryOrigin, SecondFactorMethods, SecondFactorOptions,
+    FormSnapshot, LoginView, PasskeyIdlePhase, RecoveryKind, RecoveryOrigin, SecondFactorMethods, SecondFactorOptions,
+    TwoFactorKind,
 };
 
 fn password() -> AuthState {
@@ -536,6 +537,28 @@ fn recovery_storms_go_quiet() {
         assert!(view.dispatch_all(events).is_empty());
         assert!(matches!(view.auth(), AuthState::Recovery { .. }));
     }
+}
+
+#[test]
+fn two_factor_recovery_primary_submits_the_key() {
+    // The 2FA-recovery form renders the recovery-key field; its Recover button
+    // submits (the engine answers `Unsupported` inline until 2FA recovery
+    // lands) instead of emitting nothing.
+    let mut view = LoginView::new(AuthState::Recovery {
+        email: "user@example.com".into(),
+        kind: RecoveryKind::TwoFactor(TwoFactorKind::Passkey),
+        origin: RecoveryOrigin::PasskeyWaiting {
+            prior: both_opts(),
+            phase: PasskeyIdlePhase::Waiting,
+        },
+    });
+    view.set_recovery_key(
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+    );
+    assert_eq!(
+        view.primary_events(),
+        vec![AuthEvent::SubmitRecovery { non_empty: true }]
+    );
 }
 
 #[test]

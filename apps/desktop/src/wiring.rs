@@ -222,7 +222,8 @@ fn drain_auth_requests(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     loop {
         let requests = s.auth.take_requests();
         if requests.is_empty() {
-            return changed;
+            // Pending fences keep the poll coming back until admitted.
+            return changed || !s.pending_retires.is_empty();
         }
         changed = true;
         for request in requests {
@@ -273,8 +274,7 @@ fn drain_auth_requests(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
 }
 
-/// The one sanctioned `Tx::open_url` site (`clippy.toml`): the passkey hand-off.
-/// Headless hosts record instead of opening. Never log the URL (session id).
+/// The one sanctioned `Tx::open_url` site (`clippy.toml`): passkey hand-off.
 #[expect(clippy::disallowed_methods)] // reason: platform boundary for external URLs the shell itself opens
 fn open_browser(tx: &mut Tx, url: &ente_sync::auth::PasskeyUrl) {
     if let Err(error) = tx.open_url(url) {
@@ -296,17 +296,17 @@ fn retire_passkey(s: &State, attempt: ente_feature_auth::Attempt) -> bool {
     }
 }
 
-/// OS deep-link intake (`App::on_open_url`): the browser returns to
-/// `ente://app/passkeys/finish?...` (`services/passkey.ts:19-42`,
-/// `desktop/src/main.ts:56-72,108` @82415edd). Only that route is buffered; the
-/// machine ignores it outside a passkey check (dropping only the payload) and
-/// the engine re-polls server-side, so a stale link fails closed. Never log it.
+/// OS deep-link intake: `ente://app/passkeys/finish` is buffered and re-polled
+/// server-side; a stale link fails closed. Never log the URL.
 pub(crate) fn passkey_deep_link(s: &mut State, url: &str, tx: &mut Tx) {
-    const FINISH: &str = "ente://app/passkeys/finish";
-    let route_ok = url
-        .strip_prefix(FINISH)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('?') || rest.starts_with('#') || rest.starts_with('/'))
-        && url.len() <= 8192;
+    let after_scheme = url
+        .get(..7)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("ente://"))
+        .and_then(|_| url.get(7..));
+    let route_ok = after_scheme.is_some_and(|rest| {
+        rest.strip_prefix("app/passkeys/finish")
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(['?', '#', '/']))
+    }) && url.len() <= 8192;
     if !route_ok {
         return;
     }

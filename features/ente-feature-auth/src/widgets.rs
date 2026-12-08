@@ -83,8 +83,7 @@ pub fn primary_button<S: 'static>(
     if inactive { button } else { button.on_press_tx(on_press) }
 }
 
-/// Secondary button (`Button.tsx:63-129`): field fill, 1 px ring, busy ring while
-/// loading. Never default, so Return stays with the primary (submit) button.
+/// Secondary button (`Button.tsx:63-129`): field fill, 1 px ring; never default.
 pub fn secondary_button<S: 'static>(
     ap: &AuthPalette,
     key: &'static str,

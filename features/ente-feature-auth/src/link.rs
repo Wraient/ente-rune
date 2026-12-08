@@ -226,8 +226,7 @@ pub fn send(engine: &EngineHandle, request: AuthRequest) -> Vec<AuthEvent> {
             }
         }
         AuthRequest::OpenBrowser { .. } => Vec::new(), // shell opens it; no engine answer
-        // The shell admits retirements and retries refusals (a refused fence
-        // could let the poll commit); nothing to answer here.
+        // Shell admits retirements and retries refusals; nothing to answer here.
         AuthRequest::RetirePasskey { .. } => Vec::new(),
         AuthRequest::Logout => match engine.send(Command::Logout) {
             Ok(()) => Vec::new(),

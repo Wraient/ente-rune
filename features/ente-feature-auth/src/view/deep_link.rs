@@ -4,8 +4,7 @@
 use super::LoginView;
 
 impl LoginView {
-    /// Record a deep link before dispatching `PasskeyDeepLinkArrived`; during a
-    /// poll it stays buffered until the follow-up `SendPasskeyDeepLink`.
+    /// Record a deep link before dispatching `PasskeyDeepLinkArrived`.
     pub fn set_deep_link(&mut self, link: String) {
         self.deep_link.set(link);
     }

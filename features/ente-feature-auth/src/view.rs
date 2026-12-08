@@ -104,11 +104,8 @@ pub struct LoginView {
     /// copy at queue time (correction keeps the buffer, like the TOTP code).
     recovery: TextEdit,
     recovery_hint: RecoveryValidity,
-    /// The OS passkey deep-link payload (`ente://app/passkeys/finish?...`), held
-    /// only until its `SendPasskeyDeepLink` (or a `DropDeepLink` for an ignored
-    /// handoff, or a poll exit that supersedes it). It never enters machine
-    /// state or events; the engine re-polls the server challenge instead of
-    /// trusting it (`crates/ente-sync/src/auth_backend.rs:76-83`).
+    /// OS passkey deep-link payload, held until sent/dropped/superseded; never
+    /// machine state (the engine re-polls server-side).
     deep_link: Secret,
     server_error: ServerError,
     /// Shell-bound effects queued by the last dispatch; the app drains them each frame.
@@ -280,12 +277,7 @@ impl LoginView {
             } => Vec::new(),
             AuthState::EmailCode { .. } => vec![self.submit_code()],
             AuthState::Password { .. } => vec![self.submit_password()],
-            AuthState::Recovery {
-                kind: crate::machine::RecoveryKind::Account,
-                ..
-            } => {
-                vec![self.submit_recovery()]
-            }
+            AuthState::Recovery { .. } => vec![self.submit_recovery()],
             AuthState::SecondFactor(opts) if opts.factors.accepts_code() => vec![self.submit_code()],
             AuthState::Failed { error, return_to } if error.kind().restores_form() => {
                 let mut events = vec![AuthEvent::Retry];
@@ -299,22 +291,11 @@ impl LoginView {
                     FormSnapshot::SecondFactor(opts) if opts.factors.accepts_code() => {
                         events.push(self.submit_code());
                     }
-                    // reason: the account-recovery form keeps its key for
-                    // correction, so fix-and-resubmit takes one click like the
-                    // TOTP form. The 2FA-recovery screen lands in its own
-                    // slice; its `Failed` primary retries without resubmitting.
-                    FormSnapshot::Recovery {
-                        kind: crate::machine::RecoveryKind::Account,
-                        ..
-                    } => {
-                        events.push(self.submit_recovery());
-                    }
-                    // reason: a passkey-only failure and the 2FA-recovery screens
-                    // land in later slices; their `Failed` primary retries
-                    // without resubmitting.
-                    FormSnapshot::SecondFactor(_)
-                    | FormSnapshot::PasskeyWaiting { .. }
-                    | FormSnapshot::Recovery { .. } => {}
+                    // reason: recovery keeps its key, so resubmit takes one click.
+                    FormSnapshot::Recovery { .. } => events.push(self.submit_recovery()),
+                    // reason: a passkey-only failure's `Failed` primary retries
+                    // without resubmitting (its screen buttons own the actions).
+                    FormSnapshot::SecondFactor(_) | FormSnapshot::PasskeyWaiting { .. } => {}
                 }
                 events
             }
@@ -324,7 +305,6 @@ impl LoginView {
             AuthState::Booting
             | AuthState::SecondFactor(_)
             | AuthState::PasskeyWaiting { .. }
-            | AuthState::Recovery { .. }
             | AuthState::RecoveryHelp { .. }
             | AuthState::Busy { .. }
             | AuthState::SignedIn(_)

@@ -72,8 +72,7 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
         AuthState::Busy { return_to, .. } => busy_screen(v, ap, lens_mut, return_to),
         AuthState::Failed { error, return_to } => failed_screen(v, ap, lens_mut, error, return_to),
         AuthState::BootFailed { error } => boot_failed_screen(ap, lens_mut, error),
-        // Both recovery kinds render the recovery-key form; a 2FA-recovery
-        // submit answers `Unsupported` inline until its slice lands.
+        // Both recovery kinds render the key form; 2FA submit answers Unsupported.
         AuthState::Recovery { .. } => recovery_screen(v, ap, lens_mut, FormMode::Live),
         AuthState::RecoveryHelp {
             kind: RecoveryKind::Account,

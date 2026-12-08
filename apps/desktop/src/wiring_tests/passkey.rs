@@ -1,5 +1,4 @@
-//! Passkey second-factor e2e over the loopback mock (98b). The browser ceremony
-//! is simulated by flipping the mock's `verified` flag; no real account.
+//! Passkey second-factor e2e over the loopback mock (98b); no real account.
 
 use super::*;
 
@@ -57,7 +56,7 @@ fn passkey_manual_check_stalls_then_signs_in() {
     let (mut rt, wake) = signal_runtime(config(dir.path(), api.endpoint()));
     reach_passkey_waiting(&mut rt, &wake);
 
-    // Browser opened on arrival; no status request sent yet.
+    // No status request before the first manual check.
     let urls = rt.take_url_requests();
     assert_eq!(urls.len(), 1, "one browser handoff on arrival: {urls:?}");
     assert!(urls[0].contains("passkeySessionID=fixture-passkey-session"), "{urls:?}");

@@ -76,8 +76,7 @@ pub(crate) fn run_effects(view: &mut LoginView, pending: Vec<AuthEffect>, tx: &m
                 view.queue_request(AuthRequest::Unsupported { attempt });
             }
             AuthEffect::OpenBrowser { url } => {
-                // Official `shell.openExternal` (`desktop/src/main.ts:276-301`):
-                // the shell opens it via its one `Tx::open_url` boundary.
+                // Official `shell.openExternal`: shell opens via its `Tx::open_url` boundary.
                 view.queue_request(AuthRequest::OpenBrowser { url });
             }
             AuthEffect::SendPollPasskey { attempt, deadline_secs } => {

@@ -1,5 +1,4 @@
-//! TOTP second-factor screen (`verify.tsx:66-78`, `TwoFactorForm.tsx:19-109`),
-//! with the passkey entry (`SecondFactorChoiceDialog.tsx:14-53`).
+//! TOTP second-factor screen (`verify.tsx:66-78`) with the passkey entry.
 
 use ente_ui::tokens::auth::{AuthPalette, space as aspace, type_ as atype};
 use rune::{El, Tx, col, row, text};
@@ -10,8 +9,7 @@ use crate::widgets::{error_message, header, primary_button, secondary_button, te
 
 use super::{FormMode, PRIMARY_KEY, change_email_press, code_boxes, primary_press, run};
 
-/// Six boxes auto-submit, `Verify` disables below six digits, and a wrong code stays in
-/// the zeroizing buffer for correction (#65).
+/// Six boxes auto-submit; a wrong code stays buffered for correction (#65).
 pub(super) fn second_factor_screen<S: 'static>(
     v: &LoginView,
     ap: &AuthPalette,
@@ -25,7 +23,19 @@ pub(super) fn second_factor_screen<S: 'static>(
             FormSnapshot::SecondFactor(opts) => Some(opts),
             _ => None,
         },
-        _ => None,
+        AuthState::Booting
+        | AuthState::Email(_)
+        | AuthState::EmailCode { .. }
+        | AuthState::Password { .. }
+        | AuthState::PasskeyWaiting { .. }
+        | AuthState::Recovery { .. }
+        | AuthState::RecoveryHelp { .. }
+        | AuthState::SignedIn(_)
+        | AuthState::SigningOutConfirm(_)
+        | AuthState::SigningOutInProgress(_)
+        | AuthState::SignOutNotAdmitted(_)
+        | AuthState::SignOutFailed
+        | AuthState::BootFailed { .. } => None,
     };
     let accepts_code = opts.is_none_or(|o| o.factors.accepts_code());
     let has_passkey = opts.is_some_and(|o| o.factors.passkey_target().is_some());
