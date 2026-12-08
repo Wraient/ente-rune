@@ -43,7 +43,12 @@ def run_script(proc, path):
             command = json.loads(stripped)
         except json.JSONDecodeError as exc:
             return f"{path}:{number}: bad JSON: {exc}"
-        reply = send(proc, command)
+        try:
+            reply = send(proc, command)
+        except (BrokenPipeError, RuntimeError, json.JSONDecodeError) as exc:
+            # The driver died mid-script (or answered garbage): fail the run
+            # instead of crashing the wrapper with a traceback.
+            return f"{path}:{number}: driver died: {exc}"
         print(json.dumps(reply))
         if not reply.get("ok"):
             detail = {k: reply.get(k) for k in ("expected", "actual", "snap", "error")}
@@ -54,6 +59,28 @@ def run_script(proc, path):
     return None
 
 
+def repl(proc):
+    """Read commands from stdin until EOF or a successful `quit`."""
+    print("agent REPL: one JSON object per line; Ctrl-D quits.", file=sys.stderr)
+    for raw in sys.stdin:
+        if not raw.strip():
+            continue
+        try:
+            command = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            print(f"driver: {exc}", file=sys.stderr)
+            return True
+        try:
+            reply = send(proc, command)
+        except (BrokenPipeError, RuntimeError, json.JSONDecodeError) as exc:
+            print(f"driver: {exc}", file=sys.stderr)
+            return True
+        print(json.dumps(reply))
+        if command.get("cmd") == "quit" and reply.get("ok"):
+            return False
+    return False
+
+
 def main(argv):
     binary = os.environ.get("ENTE_DESKTOP_BIN", "target/debug/ente-desktop")
     driver_args, script = [], None
@@ -62,6 +89,9 @@ def main(argv):
     while i < len(args):
         if args[i] == "--binary":
             i += 1
+            if i >= len(args):
+                print("agent-drive: --binary needs a path", file=sys.stderr)
+                return 2
             binary = args[i]
         elif args[i].endswith(".jsonl"):
             script = args[i]
@@ -75,16 +105,7 @@ def main(argv):
     failed = False
     try:
         if script is None:  # REPL
-            print("agent REPL: one JSON object per line; Ctrl-D quits.", file=sys.stderr)
-            for raw in sys.stdin:
-                if not raw.strip():
-                    continue
-                try:
-                    print(json.dumps(send(proc, json.loads(raw))))
-                except (json.JSONDecodeError, BrokenPipeError, RuntimeError) as exc:
-                    print(f"driver: {exc}", file=sys.stderr)
-                    failed = True
-                    break
+            failed = repl(proc)
         else:
             failure = run_script(proc, script)
             if failure is not None:
