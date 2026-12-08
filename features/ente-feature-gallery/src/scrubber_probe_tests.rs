@@ -123,6 +123,7 @@ pub(super) fn gallery_with(items: Vec<crate::Item>) -> crate::Gallery {
         model: crate::machine::Model::new(crate::machine::Source::Fixture, crate::fixture::calendar(), items),
         scroll: ScrollLive::default(),
         services: crate::services::Services::new(),
+        opened: None,
     }
     .with_manual_decoder()
 }

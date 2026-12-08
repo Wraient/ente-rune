@@ -24,6 +24,7 @@ pub mod more_menu;
 pub mod open;
 pub mod shortcuts;
 pub mod slots;
+pub mod source;
 pub mod view;
 pub mod viewport;
 pub(crate) mod window_sync;

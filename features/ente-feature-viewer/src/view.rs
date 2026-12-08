@@ -20,6 +20,11 @@ pub struct ViewerView {
     /// The window-fullscreen sync machine above. `view` feeds it OS reports
     /// (shared ref is enough: `Cell`); `input`/layout reconcile through it.
     sync: std::cell::Cell<WindowFullscreenSync>,
+    /// Close and timer effects from input and layout, for the host's next poll.
+    host: Vec<ViewerEffect>,
+    /// Where focus goes when input closes the viewer: the opener the host named, else the
+    /// closed placeholder (photoswipe's default `returnFocus`).
+    return_focus: Option<String>,
 }
 
 impl ViewerView {
@@ -55,6 +60,51 @@ impl ViewerView {
             ready
         });
         unhandled
+    }
+
+    /// Effects the host runs that input and layout produced since the last call: `Closed`,
+    /// `WakeAt` and `CancelWake`. Fetch and decode effects are not routed here (slice 3c-2).
+    /// Names the element that opened the viewer; closing by input returns focus to it.
+    pub fn set_return_focus(&mut self, key: String) {
+        self.return_focus = Some(key);
+    }
+
+    pub fn take_host_effects(&mut self) -> Vec<ViewerEffect> {
+        std::mem::take(&mut self.host)
+    }
+
+    fn queue_host(&mut self, fx: &[ViewerEffect], tx: &mut Tx) {
+        let before = self.host.len();
+        for effect in fx {
+            match effect {
+                ViewerEffect::Closed {
+                    index,
+                    file_id,
+                    opener_index,
+                } => self.host.push(ViewerEffect::Closed {
+                    index: *index,
+                    file_id: *file_id,
+                    opener_index: *opener_index,
+                }),
+                ViewerEffect::WakeAt { deadline, timer } => self.host.push(ViewerEffect::WakeAt {
+                    deadline: *deadline,
+                    timer: *timer,
+                }),
+                ViewerEffect::CancelWake { timer } => self.host.push(ViewerEffect::CancelWake { timer: *timer }),
+                ViewerEffect::FetchFullFile { .. }
+                | ViewerEffect::CancelFullFile { .. }
+                | ViewerEffect::DecodeFull { .. }
+                | ViewerEffect::DecodeGeneration(_)
+                | ViewerEffect::PaintFull { .. }
+                | ViewerEffect::Resample { .. }
+                | ViewerEffect::SetFullscreen(_)
+                | ViewerEffect::Rebuild => {}
+            }
+        }
+        // A `live_only` turn runs no follow-up poll on its own.
+        if self.host.len() > before {
+            tx.request_poll();
+        }
     }
 
     pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -121,6 +171,7 @@ impl ViewerView {
         let menu_pick = matches!(event, ViewerEvent::ToggleFullscreen) && menu_open;
         let ring = (close_more || menu_pick) && tx.by_keys();
         fx.extend(self.dispatch(tx.clock(), event));
+        self.queue_host(&fx, tx);
         // The window owns fullscreen: forward the machine's request. The next
         // poll reconciles back if the OS never confirms (see `step_sync`).
         if let Some(fullscreen) = fullscreen_request(&fx) {
@@ -134,14 +185,13 @@ impl ViewerView {
             tx.focus("viewer-more", ring);
             return;
         }
-        tx.focus(
-            if self.state.is_open() {
-                "viewer"
-            } else {
-                "viewer-closed"
-            },
-            false,
-        );
+        if self.state.is_open() {
+            tx.focus("viewer", false);
+        } else if let Some(key) = self.return_focus.take() {
+            tx.focus(key, tx.by_keys());
+        } else {
+            tx.focus("viewer-closed", false);
+        }
     }
 
     /// Fixture scenes with fullscreen chrome declare the OS assumption
@@ -633,6 +683,7 @@ fn bind<S: 'static>(root: El, lens: Lens<S>, touch: bool) -> El {
                 viewport: Viewport::new(r[2], r[3]),
             },
         ));
+        layout(s).queue_host(&fx, tx);
         if !fx.iter().any(|e| matches!(e, ViewerEffect::Rebuild)) {
             tx.live_only();
         }

@@ -90,6 +90,7 @@ pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= drain_auth_requests(s, now, tx);
+    changed |= crate::viewer_host::poll(s, now, tx);
     changed |= s.gallery.poll(now, tx);
     changed |= refresh_calendar(
         s,
@@ -176,6 +177,9 @@ fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> boo
     if !answers.is_empty() {
         dispatch_and_run(&mut s.auth, answers, tx);
         changed = true;
+    }
+    if let EngineEvent::FullFileReady { id, path } = &event {
+        changed |= crate::viewer_host::ready(s, *id, path.clone());
     }
     // The gallery consumes the same stream (timeline, sync, thumbnails); it ignores auth
     // answers. One pump keeps ordering identical for both machines.

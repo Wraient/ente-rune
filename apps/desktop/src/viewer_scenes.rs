@@ -1,4 +1,4 @@
-//! Viewer scenes compose the fixture feature; the live gallery/engine is not connected.
+//! Viewer scenes: fixture viewer states, plus `viewer-open`, which opens from the grid.
 use super::Scene;
 
 pub fn scenes() -> Vec<Scene> {
@@ -25,7 +25,10 @@ pub fn scenes() -> Vec<Scene> {
             };
             (name, apply)
         })
-        .chain([("viewer-fit-texture", fit_texture as fn(&mut super::State))])
+        .chain([
+            ("viewer-fit-texture", fit_texture as fn(&mut super::State)),
+            ("viewer-open", open_from_grid),
+        ])
         .collect()
 }
 
@@ -33,7 +36,7 @@ fn set(s: &mut super::State, name: &str) {
     // The shell mounts the viewer screen once opened and keeps it mounted
     // after close (closed placeholder + focus); the gallery→viewer wiring
     // that will manage this flag lands in PR-2.
-    s.viewer_mount = super::ViewerMount::Shown;
+    s.viewer_mount = super::ViewerMount::Shown { opener: None };
     s.viewer = ente_feature_viewer::fixture::scene(name);
 }
 
@@ -45,4 +48,18 @@ fn fit_texture(s: &mut super::State) {
     let mut host = s.fit.borrow_mut();
     host.spawn = std::rc::Rc::new(|job: ente_feature_viewer::fit::Job| job());
     host.show(ente_feature_viewer::fixture::FIT_FIXTURE.into());
+}
+
+/// The viewer opened from the grid through the app's own path: the first poll takes the tile
+/// press, opens the viewer over the inert gallery and feeds the Fit host its photo. The decode
+/// runs inline on the frame that lays out the slot, so the snapshot is deterministic.
+fn open_from_grid(s: &mut super::State) {
+    if s.gallery.model.items.is_empty() {
+        s.gallery = ente_feature_gallery::Gallery::fixture(600);
+    }
+    s.fit.borrow_mut().spawn = std::rc::Rc::new(|job: ente_feature_viewer::fit::Job| job());
+    if let Some(item) = s.gallery.model.items.first() {
+        let id = item.id;
+        s.gallery.open(id);
+    }
 }

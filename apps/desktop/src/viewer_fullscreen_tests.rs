@@ -77,7 +77,7 @@ fn opening_into_fullscreen_converges() {
     .headless_runtime(space::WINDOW, Env::new(true, 1.0));
     rt.set_full_screen(true);
     rt.frame(0.0);
-    rt.state.viewer_mount = super::ViewerMount::Shown;
+    rt.state.viewer_mount = super::ViewerMount::Shown { opener: None };
     rt.state.viewer.dispatch(
         0.0,
         ViewerEvent::Open {

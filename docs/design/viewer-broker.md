@@ -18,7 +18,17 @@ pool worker auth also uses, so logout's sign-out record always finds the other; 
 abandonment acknowledgements settle on `on_submitted_work_done` fences, and Rune's `release_gpu`
 (device loss) completes every owner at once. An abandoned owner is acknowledged after the next
 frame's fence rather than a whole-device teardown (decision "Viewer 3b-lite: fenced abandonment
-teardown"). Not yet: neighbour prefetch, tiles, Recovery UI, opening from the grid and close (3c).
+teardown"). Not yet: neighbour prefetch, tiles, Recovery UI.
+
+**Slice 3c-1 status (2026-12-07).** Tiles open the viewer (`apps/desktop/src/viewer_host.rs`);
+`ente_feature_viewer::source` picks the current still image and the Fit host shows it. The host
+keeps one runner across viewer sessions, logouts and engine restarts: `show`/`close` close the
+running runner into `FitState::Closing`, which keeps pumping (fences, worker answers, abandonment
+acks) until `BrokerState::Closed`, and only then starts the next source at the closed session's
+viewport. Acceptance tests in `fit_tests.rs` pin close/reopen, logout during a decode, an engine
+restart while the old worker holds its permit, device loss while closing, and an abandoned texture
+holding close until its teardown fence acks (#109). Slice 3c-2: the leased engine fetch, Recovery
+UI and prefetch.
 
 ## Broker contract
 

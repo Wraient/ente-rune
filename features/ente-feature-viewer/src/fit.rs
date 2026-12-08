@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
-use crate::image_protocol::broker::{Bytes, LeaseId, MAX_LEASES};
+use crate::image_protocol::broker::{BrokerState, Bytes, LeaseId, MAX_LEASES};
 use crate::image_protocol::leases::{GpuResource, GpuRetirement, GpuTeardown, Quality, WorkPermit, WorkResource};
 use crate::image_protocol::runner::{HostEffect, MediaRunner};
 use crate::image_protocol::{
@@ -85,12 +85,24 @@ pub struct Session<T: Send + 'static> {
     next_fence: u64,
 }
 
-/// The host's lifecycle. Closing (runner close, settle to `Off`) lands with slice 3c's open/close.
+/// The host's lifecycle. One runner exists at a time across viewer sessions, engine restarts and
+/// logouts: a closed runner stays in `Closing` until its broker reports `BrokerState::Closed`
+/// (every worker exited, every GPU owner retired or torn down), and only then is a new one built
+/// (viewer-broker.md, "The app must own one MediaRunner").
 pub enum FitState<T: Send + 'static> {
     Off,
     /// A source waits for the first frame that lays out its slot.
     Pending(PathBuf),
     Running(Box<Session<T>>),
+    /// `MediaRunner::close` ran; owners settle, then the host moves on to `After`.
+    Closing(Box<Session<T>>, After),
+}
+
+/// What a closing host does once its runner is closed.
+pub enum After {
+    Off,
+    /// Start this source at the closed session's viewport (its slot is still laid out).
+    Show(PathBuf),
 }
 
 /// What the view shows for the current photo.
@@ -160,21 +172,34 @@ impl<T: Send + 'static> Default for FitHost<T> {
 }
 
 impl<T: Send + 'static> FitHost<T> {
-    /// Shows `source` from `Off` only (replacing one needs 3c's close). Returns whether taken.
-    pub fn show(&mut self, source: PathBuf) -> bool {
-        match self.state {
-            FitState::Off => {
-                self.state = FitState::Pending(source);
-                true
+    /// Shows `source`, replacing whatever shows now. A running session closes first, and the new
+    /// runner starts only after the old one's broker is closed.
+    pub fn show(&mut self, source: PathBuf) {
+        self.transition(After::Show(source));
+    }
+
+    /// Closes the current photo: the runner settles in `Closing`, then the host is `Off`.
+    pub fn close(&mut self) {
+        self.transition(After::Off);
+    }
+
+    fn transition(&mut self, after: After) {
+        self.state = match (std::mem::replace(&mut self.state, FitState::Off), after) {
+            (FitState::Off | FitState::Pending(_), After::Off) => FitState::Off,
+            (FitState::Off | FitState::Pending(_), After::Show(source)) => FitState::Pending(source),
+            (FitState::Running(mut session), after) => {
+                let effects = session.runner.close();
+                self.execute(&mut session, effects);
+                FitState::Closing(session, after)
             }
-            FitState::Pending(_) | FitState::Running(_) => false,
-        }
+            (FitState::Closing(session, _), after) => FitState::Closing(session, after),
+        };
     }
 
     pub fn show_state(&self) -> FitShow {
         match &self.state {
-            FitState::Off => FitShow::Off,
-            FitState::Pending(_) => FitShow::Loading,
+            FitState::Off | FitState::Closing(_, After::Off) => FitShow::Off,
+            FitState::Pending(_) | FitState::Closing(_, After::Show(_)) => FitShow::Loading,
             FitState::Running(session) => match shown(session) {
                 Some(_) => FitShow::Presented,
                 None => FitShow::Loading,
@@ -186,7 +211,8 @@ impl<T: Send + 'static> FitHost<T> {
     pub fn presented(&self) -> Option<&Tex<T>> {
         match &self.state {
             FitState::Running(session) => shown(session),
-            FitState::Off | FitState::Pending(_) => None,
+            // A closing session's texture is out of every draw (its retirement is pending).
+            FitState::Off | FitState::Pending(_) | FitState::Closing(..) => None,
         }
     }
 
@@ -195,7 +221,7 @@ impl<T: Send + 'static> FitHost<T> {
         match &self.state {
             // A pending source starts on the frame that lays out its slot; it needs no extra frames.
             FitState::Off | FitState::Pending(_) => false,
-            FitState::Running(session) => {
+            FitState::Running(session) | FitState::Closing(session, _) => {
                 let pending = |(_, e): &(LeaseId, Entry<T>)| !matches!(e, Entry::Live(_));
                 session.entries.iter().any(pending) || !session.acks.is_empty()
             }
@@ -212,18 +238,37 @@ impl<T: Send + 'static> FitHost<T> {
             self.start(source, viewport);
         }
         let mut state = std::mem::replace(&mut self.state, FitState::Off);
-        if let FitState::Running(session) = &mut state {
-            self.settle(session);
-            if let Some(viewport) = viewport
-                && viewport != session.viewport
-            {
-                self.resize(session, viewport);
+        match &mut state {
+            FitState::Running(session) => {
+                self.settle(session);
+                if let Some(viewport) = viewport
+                    && viewport != session.viewport
+                {
+                    self.resize(session, viewport);
+                }
+                if let Some(gpu) = gpu {
+                    stage(session, gpu, &self.wake);
+                }
             }
-            if let Some(gpu) = gpu {
-                stage(session, gpu, &self.wake);
+            // Retirements still need a frame's fence; nothing new is admitted.
+            FitState::Closing(session, _) => {
+                self.settle(session);
+                if let Some(gpu) = gpu {
+                    stage(session, gpu, &self.wake);
+                }
             }
+            FitState::Off | FitState::Pending(_) => {}
         }
-        self.state = state;
+        match state {
+            FitState::Closing(session, after) if matches!(session.runner.broker(), BrokerState::Closed) => {
+                let at = viewport.unwrap_or(session.viewport);
+                drop(session);
+                if let After::Show(source) = after {
+                    self.start(source, at);
+                }
+            }
+            other => self.state = other,
+        }
         self.show_state() != before
     }
 
@@ -349,7 +394,7 @@ impl<T: Send + 'static> FitHost<T> {
     /// Rune dropped the device (`release_gpu`): teardown is confirmed; settle every owner and ack.
     pub fn device_lost(&mut self) {
         let mut state = std::mem::replace(&mut self.state, FitState::Off);
-        if let FitState::Running(session) = &mut state {
+        if let FitState::Running(session) | FitState::Closing(session, _) = &mut state {
             for (id, entry) in std::mem::take(&mut session.entries) {
                 match entry {
                     // The CPU pixels are still owned: upload them again on the replacement device.
