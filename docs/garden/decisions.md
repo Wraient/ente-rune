@@ -1189,3 +1189,14 @@ the host rejects any other attempt, so an A→B→A return cannot take the old f
 attempt. It is the same crash-free-fetch capability, not a separable feature: without the identity
 the new failure path can terminate a live request. Counted at 1,313 non-test lines (budget 1,000);
 the label is `size-exception`.
+
+## Account recovery slice 1: size exception (PR #132)
+
+Before the round-2 review fixes the PR counted 912 lines; the DeepSeek
+cross-model findings bring it to 1,104. The fixes change what this same PR
+introduces, so none can land separately: retaining the typed recovery key
+across submit (the arrival clearing rule covering every exit path), the
+password Back origin through the OTT/2FA stages, the `link::challenge`
+adapter pin, the vendored `Zeroizing` mnemonic join, and the secondary
+Sorry-dialog button. Trimming already-reviewed code to fit would churn
+lines the pending review has to re-read. Add the `size-exception` PR label.
