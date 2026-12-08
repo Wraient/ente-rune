@@ -10,6 +10,7 @@ pub mod full;
 mod manual;
 mod pool;
 pub mod scratch;
+pub mod stream_reader;
 pub mod synthetic;
 
 pub use decode::{DecodeError, Rgba, decode_cover};
