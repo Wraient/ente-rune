@@ -2,16 +2,19 @@
 
 The Albums rail entry renders a sectioned album grid over the engine's paged album query
 (`Command::Query(Albums)`), through the same [`AlbumEntry`] view model the fixtures use.
-The headless behavior core ([`machine`], [`covers`], [`layout`]) landed first (viewer S4
-PR-1 precedent). This slice adds the Rune [`view`], the sort menu, [`services`]' cover
-decode-pool plumbing, the #126 reload fix and the scenes; the paged engine query and
-shell wiring are the next slice (the design below is their contract). Production keeps
-the Albums destination's placeholder until that query lands; fixture scenes drive the same
-machine without a profile.
+The headless behavior core ([`machine`], [`covers`], [`layout`]) and the Rune [`view`],
+sort menu, cover decode-pool plumbing and scenes landed first; this slice adds the paged
+[`loader`] and the shell wiring. Production mounts the same overview the fixtures drive as
+soon as a session signs in; the shell links its `EngineHandle` once boot has one. Fixture
+scenes drive the same machine without a profile.
 
 Cover decodes go through the same `ente-media` pool the gallery uses; refused submits
-synthesize the `CoverDropped { reason: Budget }` answer the admission reserved. A tile
-press carries `OpenAlbum` to the shell, which buffers it until the album page slice lands.
+synthesize the `CoverDropped { reason: Budget }` answer the admission reserved. Production
+covers are currently `JobSource::Synthetic` placeholders too — the engine supplies each
+album's cover file id, but real cover thumbnail fetch/decrypt is follow-up
+[#134](https://github.com/Wraient/ente-rune/issues/134), so a signed-in account sees
+placeholder art, not its photos. A tile press carries `OpenAlbum` to the shell, which
+buffers it until the album page slice lands.
 
 Scenes: `albums`, `albums-empty` and `albums-loading`, light and dark. The view reports
 `Resized` with the net content width (the scroll viewport minus the official 15 pt
@@ -20,9 +23,9 @@ scrollbar, `AlbumsOverview.tsx:191-196`) and `VisibleRows` on every layout.
 ## View-model input
 
 `machine::AlbumEntry`: `id` (collection id), decrypted `name`, `file_count`, optional
-`cover_file_id`, `kind` (`Favourites` / `Album` / `SharedByMe` / `SharedWithMe` /
-`Uncategorized` / `Hidden`), `pinned`, and `updated_us` (`None` sorts as 0, like the
-official `?? 0`). The engine slice maps its rows onto this struct and feeds
+`cover_file_id`, `kind` (`Favourites` / `SharedFavourites` / `Album` / `SharedByMe` /
+`SharedWithMe` / `Uncategorized` / `Hidden`), `pinned`, and `updated_us` (`None` sorts as 0,
+like the official `?? 0`). The engine slice maps its rows onto this struct and feeds
 `AlbumsEvent::AlbumsLoaded`; nothing else in the feature changes. That slice owns the cover
 choice and must match `findCoverFiles` (`web/apps/photos/src/components/gallery/reducer.ts:1046-1075`):
 the `coverID` from public magic metadata when it is in the album, else the newest file, or the
@@ -35,17 +38,45 @@ set while rows remain. The loader requests pages until `next_offset` is absent,
 aggregates them under its single attempt, and sends one `AlbumsLoaded` holding the
 complete list bounded by `MAX_ALBUMS`. A page failure or an over-bound aggregate sends
 `AlbumsFailed` and publishes no partial list: the machine treats one `AlbumsLoaded`
-per attempt as complete, so a first-page-only feed would show a partial overview.
+per attempt as complete, so a first-page-only feed would show a partial overview. Pages
+are `ORDER BY id LIMIT/OFFSET` reads, not a replica snapshot: a sync commit between two
+pages can shift the unread suffix and skip a row. A sync completion supersedes the load
+(`ReplicaSynced`) and reloads a published list, so the fresh load is the fence; no skipped
+row survives the sync.
 
 Input contract: the engine slice feeds only overview-eligible summaries. Archived,
-system (except the positive-id uncategorized collection), quickLink and trash
+system (except the positive-id uncategorized collection), share-less quickLink and trash
 pseudo-collections are never fed: the overview's `ente` filter excludes system,
 uncategorized, quickLink, archived and empty favourites
 (`web/apps/photos/src/utils/album-filters.ts:38-44`), and the navigation eligibility
 additionally drops the uncategorized placeholder, hidden, archive and trash pseudo ids
 (`use-album-navigation-data.ts:34-44` over `PseudoCollectionID`,
-`collection-summary.ts:30-41`). This core additionally drops `Hidden` collections (the
-default-hidden collections, `collection.ts:1282`) and empty `Favourites` itself.
+`collection-summary.ts:30-41`). A quicklink-kind collection gains the official `quickLink`
+attribute only without sharees (`reducer.ts:979-985`), so only share-less quicklinks are
+dropped here; one shared with people maps like any other shared album. This core
+additionally drops `Hidden` collections (the default-hidden collections, `collection.ts:1282`)
+and empty `Favourites` itself.
+
+## Engine wiring
+
+The shell links its `EngineHandle` to [`Albums`] once boot has one and hands the feature the
+consumer identity it allocated (`EngineHandle::query_owner`, `crates/ente-sync/src/query.rs`).
+One engine stream feeds every consumer; an answer carries its owner, ticket and query, so an
+answer for another consumer, an older worker generation or a superseded page changes nothing.
+`AuthChanged(SignedIn)` runs the first load (`Albums::initial_load`) or a background `Reload`
+after a session refresh. `SyncDone` reloads too: the first load can finish before the first
+sync stored any album, and a later sync commit adds or changes rows. A sync completion
+supersedes a load still paging (its pages may predate the commit), stays behind a shown
+`Ready` list, and refills `Empty`/`Failed`. A completed `SignedOut` retires a page in flight
+and resets the machine to `Loading` with a newer attempt and cover generation, so the
+previous user's list cannot publish or flash after the next login; the next `SignedIn`
+starts a fresh load.
+`SignOutFailed` keeps the shown list (the session is still valid) and only clears the
+linked-session flag, so a later `SignedIn` reloads behind it. Relinking after an engine
+restart aborts an in-flight page and settles its attempt as `Failed`; the next signed-in
+answer loads again. A refused send is that attempt's terminal `Failed`. Fixture scenes have
+no engine: their `Load` settles with an explicit attempt-matched failure instead of leaving
+the skeleton (issue #130).
 
 ## Groups
 
@@ -53,21 +84,30 @@ The "Ente" section holds every displayable album, including shares in both direc
 official `ente` filter does (`web/apps/photos/src/utils/album-filters.ts:38-44` excludes only
 system, uncategorized, quickLink, archived and empty favourites); "Shared by you" and "Shared
 with you" are the `shared`/`received` subsets (`:45-57`), so a shared album lists in two
-sections, keyed to one cover.
+sections, keyed to one cover. Ownership decides a favourites collection before its kind
+(`reducer.ts:944-958`): an incoming favourites collection lists as an incoming share under
+"Shared favorites" (the official `shared_favorites` fallback; the person initial needs an
+owner email the summary does not carry), while the user's own shared favourites stay
+favourites (priority and star badge) and also list under "Shared by you".
 
 ## State machine
 
 `AlbumsState`: `Loading` / `Ready` / `Empty` / `Failed`, with an exhaustive `step` and no
 wildcards. Async answers carry attempt tokens (`AlbumsLoaded`/`AlbumsFailed`) and cover
-answers carry generation + token; stale ones change nothing. Only `Reload` mints the next
-attempt (pull-to-refresh, window focus): it emits `Load`, staying in `Ready` behind the
-shown list (a higher answer replaces it; stale or duplicate answers are ignored) and
-loading like `Retry` from `Empty`/`Failed`. Retry from `Failed` is that same single path
+answers carry generation + token; stale ones change nothing. `Reload` and `ReplicaSynced`
+(a sync commit) mint the next attempt (pull-to-refresh, window focus, engine sync): they
+emit `Load`, staying in `Ready` behind the shown list (a higher answer replaces it; stale or
+duplicate answers are ignored), loading like `Retry` from `Empty`/`Failed`, and superseding
+a load still in flight for `ReplicaSynced` (`Reload` keeps one flight at a time). `SignedOut` mints a newer attempt and cover
+generation and returns to `Loading` with no list, so a delayed page, reload or cover answer
+minted under the old session cannot publish. Retry from `Failed` is that same single path
 into `Loading`. `Reload` while `Loading` is ignored: one flight at a time. Every phase carries the last viewport, the reported
 visible rows, the cover generation and the chosen sort, so a list that empties or fails
 and then refills re-admits its covers and keeps its sort (Electron persists the
 preference, `use-gallery-preferences.ts:28-29`). Production starts `Loading` with attempt
-0; the shell emits `Albums::initial_load` (`Load { attempt: 0 }`) before anything else.
+0; a boot `SignedOut` mints attempt 1 before any login, and the first
+`AuthChanged(SignedIn)` runs `Albums::initial_load` with the attempt the phase holds
+(`Load { attempt: 0 }` when no sign-out preceded it).
 The album list itself is bounded at admission (`MAX_ALBUMS`, 8192): an oversized fresh
 load fails explicitly into `Failed` (never a silent truncation), while an oversized
 background reload keeps the shown list like any failed reload.
@@ -92,8 +132,11 @@ synthesize `CoverDropped { reason: Budget }` for a refused submit
 submit or a pool-budget drop fails the cover closed (terminal for this mount; a reload
 re-admits it) rather than spinning without a timer; our own cancels and superseded
 generations are silent. Fixture covers use `JobSource::Synthetic`, the same source the
-gallery's fixture tiles use. No timers exist, so an answered pool leaves nothing armed:
-idle is zero frames.
+gallery's fixture tiles use. Production covers are `JobSource::Synthetic` placeholders as
+well: the engine query supplies `cover_file_id`, but fetching and decrypting the real
+thumbnail through the engine is follow-up [#134](https://github.com/Wraient/ente-rune/issues/134)
+(shared with the gallery's thumbnail-request machinery, which features cannot depend on
+sideways). No timers exist, so an answered pool leaves nothing armed: idle is zero frames.
 
 ## Layout
 

@@ -62,23 +62,52 @@ fn albums_rail_entry_shows_the_fixture_overview() {
 }
 
 #[test]
-fn production_albums_section_stays_on_the_placeholder() {
-    // The engine's albums query is a follow-up slice: under the production config the
-    // section must keep its placeholder instead of mounting the fixture overview or a
-    // perpetual skeleton that claims work is in flight (`apps/desktop/src/lib.rs` card).
+fn production_albums_shows_the_overview_fed_by_the_query() {
+    // Production (no fixture albums) now mounts the real overview. The paged loader answers
+    // one machine attempt with one `AlbumsLoaded`; this feeds that same terminal event and
+    // checks the real grid appears instead of the placeholder #129 pinned while it was
+    // unwired. The loader itself is covered by `loader_tests`; the engine path by
+    // `services_tests`.
     let mut rt = runtime();
-    rt.state.engine_config = EngineConfig::Standard;
-    rt.state.albums = Albums::loading();
-    rt.state.section = Section::Albums;
-    rt.frame(0.0);
-    assert!(rt.find("placeholder").is_some(), "production shows the placeholder");
+    rt.update(|s, _| {
+        s.engine_config = EngineConfig::Standard;
+        s.albums = Albums::loading();
+        s.section = Section::Albums;
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
     assert!(
-        rt.find(ente_feature_albums::view::VIEWPORT).is_none(),
-        "no overview grid before the query is wired"
+        rt.find("placeholder").is_none(),
+        "no placeholder once the query is wired"
     );
     assert!(
+        rt.find("albums-skeleton").is_some(),
+        "the first load shows its skeleton"
+    );
+
+    rt.update(|s, _| {
+        s.albums.handle(
+            ente_feature_albums::machine::AlbumsEvent::AlbumsLoaded {
+                attempt: 0,
+                albums: ente_feature_albums::fixture::mixed(),
+            },
+            None,
+        );
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.find(ente_feature_albums::view::VIEWPORT).is_some(),
+        "the loaded overview mounts its grid"
+    );
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|element| element.text).collect();
+    assert!(texts.iter().any(|text| text == "10 albums"), "{texts:?}");
+    assert!(texts.iter().any(|text| text == "Favorites"), "{texts:?}");
+    assert!(
         rt.find("albums-skeleton").is_none(),
-        "no perpetual loading skeleton either"
+        "the shown list replaces the skeleton"
     );
 }
 
