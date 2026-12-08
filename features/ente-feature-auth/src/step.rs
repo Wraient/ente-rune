@@ -332,9 +332,8 @@ pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthSt
             return failed_transient(from);
         }
     };
-    // A recovery key kept for correction must not outlive the form: every
-    // exit except `SignedIn`, the early exits above, and a retryable `Failed`
-    // over the stored recovery snapshot wipes it (`SignedOut` → `SaveFailed`).
+    // A key kept for correction must not outlive the form; every exit but
+    // `SignedIn`, the early exits, and a retryable `Failed` wipes it.
     let stays_on_recovery_form = matches!(&next, AuthState::Recovery { .. })
         || matches!(&next, AuthState::Failed { return_to, .. } if matches!(return_to.as_ref(), FormSnapshot::Recovery { .. }));
     if matches!(from, FormSnapshot::Recovery { .. })
@@ -406,15 +405,12 @@ fn recovery_origin(from: &FormSnapshot) -> crate::machine::RecoveryOrigin {
             ..
         } => Origin::Password { email: email.clone() },
         FormSnapshot::EmailCode { email, .. } => Origin::Email(crate::machine::EmailField::unchecked(email.clone())),
-        FormSnapshot::SecondFactor(opts) | FormSnapshot::PasskeyWaiting { prior: opts, .. } => {
-            if opts.purpose == FlowPurpose::AccountRecovery {
-                Origin::Password {
-                    email: opts.email.clone(),
-                }
-            } else {
-                Origin::Email(crate::machine::EmailField::unchecked(opts.email.clone()))
-            }
-        }
+        FormSnapshot::SecondFactor(opts) | FormSnapshot::PasskeyWaiting { prior: opts, .. } => match opts.purpose {
+            FlowPurpose::AccountRecovery => Origin::Password {
+                email: opts.email.clone(),
+            },
+            FlowPurpose::Login => Origin::Email(crate::machine::EmailField::unchecked(opts.email.clone())),
+        },
         FormSnapshot::Recovery {
             email, kind, origin, ..
         } => match kind {

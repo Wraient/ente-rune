@@ -403,9 +403,8 @@ pub(super) fn recovery(
                         origin: origin.clone(),
                     }),
                 },
-                // reason: the key stays buffered for correction (official
-                // formik retains the value, `RecoveryForm.tsx:80-93`); the
-                // engine gets a zeroizing copy, and every exit clears it.
+                // reason: retain the key for correction (official formik keeps
+                // the value); the engine gets a zeroizing copy instead.
                 vec![AuthEffect::SendRecovery { attempt, kind }, AuthEffect::Redraw],
             )
         }
