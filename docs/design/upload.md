@@ -79,7 +79,7 @@ seams are in [`runner/seams.rs`](../../crates/ente-upload/src/runner/seams.rs).
   retained bundle bytes are bounded by `MAX_JOBS * MAX_METADATA_BYTES` (64 MiB) plus the disk spool
   quota owned by 4a.
 - **Admission.** Four admitted jobs (`upload-manager.ts:156,507-569`), two concurrent CPU-heavy
-  stages (Hash, Metadata, Thumbnail, Encrypt), 64 in-memory job descriptors and a FIFO `Queued`
+  stages (Hash, Dedupe, Metadata, Thumbnail, Encrypt), 64 in-memory job descriptors and a FIFO `Queued`
   state; completion admits the oldest waiter. Reconciliation/settlement queries are read-only store
   lookups, not upload stage workers; each job has at most one in flight and the host's store adapter
   serializes them, so the exemption is bounded by `MAX_JOBS`.
