@@ -1,20 +1,27 @@
 //! Viewer host (slice 3c-1): opens the viewer from a gallery tile, runs its close and timer
 //! effects, and feeds the Fit host the current photo through the feature's source machine.
 //!
-//! The viewer covers the still-mounted gallery, as Electron's `FileListWithViewer.tsx:142-174`
-//! (ente 82415edd) keeps the list under the file viewer, so the grid's scroll position survives.
-//! Closing returns focus to the opened tile, as photoswipe's default `returnFocus` does.
+//! The viewer covers the still-mounted gallery, as Electron's `FileListWithViewer.tsx:169-174,218-262`
+//! (ente 82415edd) mounts the list under the file viewer, so the grid's scroll position survives.
+//! Closing returns focus to the opened tile, capturing and restoring it as
+//! `photoswipe-core.ts:196,261-265` does.
+//!
+//! While the viewer is open, gallery timeline changes are forwarded as `TimelineUpdated`
+//! (`photoswipe-core.ts:365-386` remaps by id). A refused full-file request backs off on the
+//! source machine's timer and ends in the viewer's retryable "Couldn't download" state.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
-use ente_feature_viewer::source::{self, SourceEffect, SourceEvent};
+use ente_feature_viewer::source::{self, SourceEffect, SourceEvent, SourcePhase};
 use ente_feature_viewer::{FileKind, Source, ViewerEffect, ViewerEvent, ViewerItem, ViewerState, Viewport};
 use rune::Tx;
 
 use crate::{State, ViewerMount};
 
-/// The viewer's single pending wake (`ViewerEffect::WakeAt`): fullscreen control auto-hide and
-/// retry backoff. A newer `WakeAt` replaces it; `CancelWake` drops only its own timer.
+/// One pending wake. The viewer uses it for fullscreen control auto-hide and retry backoff;
+/// the source machine arms the same type for its refusal backoff. Each field is a single
+/// armed timer; a newer `WakeAt` replaces it and `CancelWake` drops only its own token.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum ViewerTimer {
     #[default]
@@ -31,6 +38,7 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(id) = s.gallery.take_opened() {
         changed |= open(s, id, now, tx);
     }
+    changed |= forward_timeline(s, now, tx);
     let fx = s.viewer.take_host_effects();
     changed |= run(s, fx, now, tx);
     if let ViewerTimer::Armed { timer, deadline } = s.viewer_timer
@@ -39,6 +47,12 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.viewer_timer = ViewerTimer::Idle;
         let fx = s.viewer.dispatch(now, ViewerEvent::Wake { timer });
         changed |= run(s, fx, now, tx);
+    }
+    if let ViewerTimer::Armed { timer, deadline } = s.source_timer
+        && now >= deadline
+    {
+        s.source_timer = ViewerTimer::Idle;
+        changed |= feed(s, now, SourceEvent::Wake { attempt: timer }, tx);
     }
     // Logout or a lost session closes the viewer; its runner settles like any other close.
     if matches!(s.viewer_mount, ViewerMount::Shown { .. })
@@ -52,13 +66,18 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         ViewerMount::Shown { opener: Some(_) } => current_still(s.viewer.state()),
         ViewerMount::Shown { opener: None } | ViewerMount::Hidden => None,
     };
-    changed |= feed(s, SourceEvent::Current(current));
+    changed |= feed(s, now, SourceEvent::Current(current), tx);
     changed
 }
 
-/// A fetched file's plaintext arrived (`ente_sync::Event::FullFileReady`).
-pub(crate) fn ready(s: &mut State, file: i64, path: std::path::PathBuf) -> bool {
-    feed(s, SourceEvent::Ready { file, path })
+/// A fetched file's plaintext arrived (`ente_sync::Event::FullFileReady`). The legacy event has
+/// no attempt token, so it answers the live request for that file; the source machine still
+/// checks the token before showing, and slice 3c-2's leased fetch replaces the correlation.
+pub(crate) fn ready(s: &mut State, now: f64, file: i64, path: std::path::PathBuf, tx: &mut Tx) -> bool {
+    let Some(attempt) = s.viewer_source.fetch_attempt(file) else {
+        return false;
+    };
+    feed(s, now, SourceEvent::Ready { file, attempt, path }, tx)
 }
 
 /// Opens the viewer on `id` over the gallery's current list (`handleThumbnailClick`).
@@ -66,32 +85,7 @@ fn open(s: &mut State, id: i64, now: f64, tx: &mut Tx) -> bool {
     let Some(index) = s.gallery.model.items.iter().position(|item| item.id == id) else {
         return false;
     };
-    let tiles = &s.gallery.model.tiles;
-    let items = s
-        .gallery
-        .model
-        .items
-        .iter()
-        .map(|item| ViewerItem {
-            id: item.id,
-            title: String::new(),
-            creation_time: item.creation_time,
-            kind: match item.kind {
-                ente_feature_gallery::FileKind::Image => FileKind::Image,
-                ente_feature_gallery::FileKind::Video => FileKind::Video,
-                ente_feature_gallery::FileKind::LivePhoto => FileKind::LivePhoto,
-                ente_feature_gallery::FileKind::Unknown => FileKind::Unknown,
-            },
-            width: None,
-            height: None,
-            size_bytes: None,
-            // Only thumbnails the gallery already holds within its budget; the viewer shares them.
-            thumb: tiles
-                .get(&item.id)
-                .filter(|tile| matches!(tile.state, ente_feature_gallery::tiles::TileState::Ready { .. }))
-                .map(|tile| tile.pixels.clone()),
-        })
-        .collect();
+    let items = viewer_items(&s.gallery);
     let source = match s.gallery.model.source() {
         ente_feature_gallery::machine::Source::Fixture => Source::Fixture,
         ente_feature_gallery::machine::Source::Engine => Source::Engine,
@@ -119,8 +113,69 @@ fn open(s: &mut State, id: i64, now: f64, tx: &mut Tx) -> bool {
     true
 }
 
-/// Runs the effects this slice owns. Fetch/decode effects stay with the source machine and the
-/// Fit host until slice 3c-2 routes the leased engine fetch; scenes never run them either.
+/// Forwards a changed gallery list to the open viewer (photoswipe-core.ts:365-386): the
+/// machine remaps by id, clamps when the current file is gone, and closes on an empty list.
+/// The gallery keeps the list under the viewer, so only an actual change is dispatched.
+fn forward_timeline(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    if !matches!(s.viewer_mount, ViewerMount::Shown { opener: Some(_) }) {
+        return false;
+    }
+    let shown = s.viewer.state().items();
+    let unchanged = s.gallery.model.items.len() == shown.len()
+        && s.gallery
+            .model
+            .items
+            .iter()
+            .zip(shown)
+            .all(|(item, viewer)| item.id == viewer.id && viewer_kind(item.kind) == viewer.kind);
+    if unchanged {
+        return false;
+    }
+    let items = viewer_items(&s.gallery);
+    let fx = s.viewer.dispatch(
+        now,
+        ViewerEvent::TimelineUpdated {
+            items,
+            clear_failed: false,
+        },
+    );
+    run(s, fx, now, tx)
+}
+
+fn viewer_items(gallery: &ente_feature_gallery::Gallery) -> Vec<ViewerItem> {
+    let tiles = &gallery.model.tiles;
+    gallery
+        .model
+        .items
+        .iter()
+        .map(|item| ViewerItem {
+            id: item.id,
+            title: String::new(),
+            creation_time: item.creation_time,
+            kind: viewer_kind(item.kind),
+            width: None,
+            height: None,
+            size_bytes: None,
+            // Only thumbnails the gallery already holds within its budget; the viewer shares them.
+            thumb: tiles
+                .get(&item.id)
+                .filter(|tile| matches!(tile.state, ente_feature_gallery::tiles::TileState::Ready { .. }))
+                .map(|tile| tile.pixels.clone()),
+        })
+        .collect()
+}
+
+const fn viewer_kind(kind: ente_feature_gallery::FileKind) -> FileKind {
+    match kind {
+        ente_feature_gallery::FileKind::Image => FileKind::Image,
+        ente_feature_gallery::FileKind::Video => FileKind::Video,
+        ente_feature_gallery::FileKind::LivePhoto => FileKind::LivePhoto,
+        ente_feature_gallery::FileKind::Unknown => FileKind::Unknown,
+    }
+}
+
+/// Runs the effects this slice owns. Decode effects stay with the source machine and the Fit
+/// host until slice 3c-2 routes the leased engine fetch; scenes never run them either.
 fn run(s: &mut State, fx: Vec<ViewerEffect>, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     for effect in fx {
@@ -132,6 +187,9 @@ fn run(s: &mut State, fx: Vec<ViewerEffect>, now: f64, tx: &mut Tx) -> bool {
                     s.viewer_mount = ViewerMount::Hidden;
                     changed = true;
                 }
+                // A host-driven close (logout, emptied timeline) never takes the input path's
+                // return target, so it must not survive into the next viewer session.
+                s.viewer.clear_return_focus();
             }
             ViewerEffect::WakeAt { deadline, timer } => {
                 s.viewer_timer = ViewerTimer::Armed { timer, deadline };
@@ -144,8 +202,14 @@ fn run(s: &mut State, fx: Vec<ViewerEffect>, now: f64, tx: &mut Tx) -> bool {
             }
             ViewerEffect::SetFullscreen(fullscreen) => tx.set_full_screen(fullscreen),
             ViewerEffect::Rebuild => changed = true,
-            ViewerEffect::FetchFullFile { .. }
-            | ViewerEffect::CancelFullFile { .. }
+            // A Retry resets the failed slot and re-admits; when the source machine owns the
+            // refusal, that admission is its retry signal. Other fetches stay 3c-2 work.
+            ViewerEffect::FetchFullFile { file_id, .. } => {
+                if matches!(s.viewer_source.phase(), SourcePhase::Failed { file } if file == file_id) {
+                    changed |= feed(s, now, SourceEvent::Retry { file: file_id }, tx);
+                }
+            }
+            ViewerEffect::CancelFullFile { .. }
             | ViewerEffect::DecodeFull { .. }
             | ViewerEffect::DecodeGeneration(_)
             | ViewerEffect::PaintFull { .. }
@@ -163,30 +227,54 @@ fn current_still(state: &ViewerState) -> Option<i64> {
     }
 }
 
-fn feed(s: &mut State, event: SourceEvent) -> bool {
-    let mut queue = std::collections::VecDeque::from([event]);
+fn feed(s: &mut State, now: f64, event: SourceEvent, tx: &mut Tx) -> bool {
+    let mut queue = VecDeque::from([event]);
     let mut changed = false;
     while let Some(event) = queue.pop_front() {
-        for effect in source::step(&mut s.viewer_source, event) {
-            changed = true;
+        for effect in source::step(&mut s.viewer_source, now, event) {
             match effect {
-                SourceEffect::Fetch { file } => match (s.gallery.model.source(), s.engine()) {
+                SourceEffect::Fetch { file, attempt } => match (s.gallery.model.source(), s.engine()) {
                     // Fixture libraries have no files: every still image shows the Fit fixture.
                     (ente_feature_gallery::machine::Source::Fixture, _) => queue.push_back(SourceEvent::Ready {
                         file,
+                        attempt,
                         path: ente_feature_viewer::fixture::FIT_FIXTURE.into(),
                     }),
                     (ente_feature_gallery::machine::Source::Engine, Some(engine)) => {
                         if let Err(refused) = engine.send(ente_sync::Command::RequestFullFile { id: file }) {
                             log::warn!("viewer: engine refused a full-file request ({:?})", refused.reason);
+                            queue.push_back(SourceEvent::Refused { file, attempt });
                         }
                     }
                     (ente_feature_gallery::machine::Source::Engine, None) => {
                         log::warn!("viewer: no engine for a full-file request");
+                        queue.push_back(SourceEvent::Refused { file, attempt });
                     }
                 },
-                SourceEffect::Show(path) => s.fit.borrow_mut().show(path),
-                SourceEffect::Close => s.fit.borrow_mut().close(),
+                SourceEffect::Show(path) => {
+                    s.fit.borrow_mut().show(path);
+                    changed = true;
+                }
+                SourceEffect::Close => {
+                    s.fit.borrow_mut().close();
+                    changed = true;
+                }
+                SourceEffect::WakeAt { deadline, attempt } => {
+                    s.source_timer = ViewerTimer::Armed {
+                        timer: attempt,
+                        deadline,
+                    };
+                    tx.wake_after(Duration::from_secs_f64((deadline - now).max(0.0)));
+                }
+                SourceEffect::CancelWake { attempt } => {
+                    if matches!(s.source_timer, ViewerTimer::Armed { timer: armed, .. } if armed == attempt) {
+                        s.source_timer = ViewerTimer::Idle;
+                    }
+                }
+                SourceEffect::Failed { file } => {
+                    let fx = s.viewer.dispatch(now, ViewerEvent::SourceFailed { file_id: file });
+                    changed |= run(s, fx, now, tx);
+                }
             }
         }
     }

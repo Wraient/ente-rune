@@ -300,6 +300,46 @@ pub(crate) fn retry_current(open: &mut OpenViewer, now: f64, fx: &mut Vec<Viewer
     }
 }
 
+/// Shows the source machine's terminal refusal on the current slide (`ViewerEvent::SourceFailed`).
+///
+/// The source machine owns the legacy `RequestFullFile` in slice 3c-1; its failure is shown on
+/// the viewer's existing slot so the status island and Retry button use the same path as a
+/// leased-fetch failure (`download-progress.ts:4-16`). Only the fetch admission this slice issued
+/// is replaceable: a slot already decoding or ready has live work of its own that a second
+/// failure must not drop. Returns whether the state changed.
+pub(crate) fn fail_source(open: &mut OpenViewer, file_id: i64, fx: &mut Vec<ViewerEffect>) -> bool {
+    if open.current_item().id != file_id || open.current_item().kind != FileKind::Image {
+        return false;
+    }
+    let failed = SlotState::Failed {
+        message: "the full file could not be downloaded".into(),
+        disposition: FailureDisposition::Retryable,
+        retries: MAX_ATTEMPTS,
+    };
+    match open.slots.iter_mut().find(|slot| slot.file_id == file_id) {
+        Some(slot) => match slot.state {
+            SlotState::Fetching { attempt, .. } => {
+                slot.state = failed;
+                fx.push(ViewerEffect::CancelFullFile { attempt });
+                true
+            }
+            SlotState::Decoding { .. }
+            | SlotState::Backoff { .. }
+            | SlotState::Ready { .. }
+            | SlotState::BudgetSkipped { .. }
+            | SlotState::Failed { .. } => false,
+        },
+        None => {
+            open.slots.push(SlotEntry {
+                file_id,
+                pixels: Pixels::new(),
+                state: failed,
+            });
+            true
+        }
+    }
+}
+
 /// Drops terminal failures for items the synced reload restored, so a refreshed
 /// file retries at attempt 0 without leaving its slide (mirrors the gallery
 /// `clear_failed` reload path). Every restored file counts, not just the current

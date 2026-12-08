@@ -1123,13 +1123,15 @@ outside this PR are listed in [engine-queries.md](../design/engine-queries.md): 
 owner/uploader and original EXIF, a durable deleted-collection key table, the migration-5
 rollback note, and a barrier sign-out test. Add the `size-exception` PR label.
 
-## Viewer 3c-1: local CodeRabbit minors left to 3c-2 (2026-12-08)
+## Viewer 3c-1 review follow-ups (2026-12-08)
 
-- **Refused `RequestFullFile` stays `Fetching`.** A refusal means the engine queue is full or
-  closed. Resending on the next `Current` would retry on every poll while it stays refused, and
-  this slice has no Recovery UI to offer a deliberate retry. Moving to another photo and back
-  refetches. Slice 3c-2 replaces this path with the leased `ViewerCommand::Fetch`, whose failures
-  are typed and reach the viewer's Retry.
+- **A refused `RequestFullFile` retries, then fails retryably.** A refusal means the engine queue
+  is full or closed. The source machine now resends on a `WakeAt` backoff (0.5 s, 1 s, 2 s) with a
+  fresh attempt token per request, bounded at four attempts; exhaustion enters `SourcePhase::Failed`
+  and shows Electron's retryable "Couldn't download" with its Retry button
+  (`download-progress.ts:4-16`). Retry starts a fresh bounded sequence. The legacy
+  `FullFileReady` has no attempt token, so the host tags it with the live request; slice 3c-2
+  replaces the path with the leased `ViewerCommand::Fetch`, whose failures are typed end to end.
 - **`viewer-open` decodes inline.** Only the snapshot scene does this, so its PNG is
   deterministic; `viewer-fit-texture` (#118) does the same. The app decodes on the engine runtime,
   or on a fixture thread when there is no engine (`startup.rs`).

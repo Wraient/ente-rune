@@ -179,7 +179,7 @@ fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> boo
         changed = true;
     }
     if let EngineEvent::FullFileReady { id, path } = &event {
-        changed |= crate::viewer_host::ready(s, *id, path.clone());
+        changed |= crate::viewer_host::ready(s, now, *id, path.clone(), tx);
     }
     // The gallery consumes the same stream (timeline, sync, thumbnails); it ignores auth
     // answers. One pump keeps ordering identical for both machines.

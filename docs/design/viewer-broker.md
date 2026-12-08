@@ -27,8 +27,10 @@ running runner into `FitState::Closing`, which keeps pumping (fences, worker ans
 acks) until `BrokerState::Closed`, and only then starts the next source at the closed session's
 viewport. Acceptance tests in `fit_tests.rs` pin close/reopen, logout during a decode, an engine
 restart while the old worker holds its permit, device loss while closing, and an abandoned texture
-holding close until its teardown fence acks (#109). Slice 3c-2: the leased engine fetch, Recovery
-UI and prefetch.
+holding close until its teardown fence acks (#109). While open, the host forwards gallery timeline
+changes to the viewer (`TimelineUpdated`, remap-by-id per `photoswipe-core.ts:365-386`) and retries a
+refused full-file request on a backoff timer, ending in the viewer's retryable failure state. Slice
+3c-2: the leased engine fetch, Recovery UI and prefetch.
 
 ## Broker contract
 

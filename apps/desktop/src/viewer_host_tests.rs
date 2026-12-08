@@ -4,9 +4,11 @@
 //! GPU half with a fake device.
 use super::shell_tests::{runtime, settle_gallery};
 use super::*;
+use ente_feature_gallery::machine::GalleryEvent;
 use ente_feature_viewer::fit::FitShow;
-use ente_feature_viewer::source::SourceState;
-use ente_feature_viewer::{ViewerState, fit::FitState};
+use ente_feature_viewer::source::SourcePhase;
+use ente_feature_viewer::{ViewerProgress, ViewerState, fit::FitState};
+use ente_sync::{Event as EngineEvent, RemovedFiles};
 use rune::{Key, KeyEvent};
 
 /// A settled grid scrolled away from the top, and a fully visible tile in it.
@@ -31,6 +33,35 @@ fn grid() -> (rune::Runtime<State>, i64) {
     (rt, id)
 }
 
+/// A fixture-only runtime over `items` files, for list-end journeys that need short lists.
+fn runtime_with(items: usize) -> rune::Runtime<State> {
+    let env = rune::Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = configure_app(
+        App::new(spec()).init(move || {
+            let mut state = State::new(
+                Gallery::fixture(items),
+                Report::Off,
+                MidnightState::Fixed,
+                Arc::new(|| jiff::Timestamp::UNIX_EPOCH),
+                EngineConfig::Fixture,
+            );
+            state.auth = LoginView::new(AuthState::SignedIn(SignedInSession {
+                user_id: 7,
+                resumed: true,
+                storage: None,
+            }));
+            state
+        }),
+        Duration::from_secs(30),
+    )
+    .headless_runtime(space::WINDOW, env);
+    rt.frame(0.0);
+    rt
+}
+
 fn current(rt: &rune::Runtime<State>) -> i64 {
     let ViewerState::Open(open) = rt.state.viewer.state() else {
         panic!("viewer closed");
@@ -38,23 +69,45 @@ fn current(rt: &rune::Runtime<State>) -> i64 {
     open.current_item().id
 }
 
+fn showing(rt: &rune::Runtime<State>, id: i64) -> bool {
+    matches!(rt.state.viewer_source.phase(), SourcePhase::Showing { file, .. } if file == id)
+}
+
+fn press_tile_by_keys(rt: &mut rune::Runtime<State>, id: i64, key: KeyEvent) {
+    let name = format!("tile-{id}");
+    rt.update(|_, tx| tx.focus(&name, true));
+    rt.frame(1.0);
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some(name.as_str()),
+        "tiles take keyboard focus"
+    );
+    rt.key(key);
+    rt.frame(1.0);
+}
+
 fn press_tile(rt: &mut rune::Runtime<State>, id: i64, by_keys: bool) {
-    let key = format!("tile-{id}");
     if by_keys {
-        rt.update(|_, tx| tx.focus(&key, true));
-        rt.frame(1.0);
-        assert_eq!(
-            rt.presented_focus_key(),
-            Some(key.as_str()),
-            "tiles take keyboard focus"
-        );
-        rt.key(KeyEvent::from(Key::Enter));
+        press_tile_by_keys(rt, id, KeyEvent::from(Key::Enter));
     } else {
-        let (x, y) = rt.find(&key).unwrap();
+        let (x, y) = rt.find(&format!("tile-{id}")).unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
+        rt.frame(1.0);
     }
+}
+
+/// Opens the viewer through the app path (no tile press needed for list-end journeys).
+fn open_file(rt: &mut rune::Runtime<State>, id: i64) {
+    rt.state.gallery.open(id);
     rt.frame(1.0);
+}
+
+fn deliver_gallery(rt: &mut rune::Runtime<State>, event: EngineEvent) -> bool {
+    let changed = rt.state.gallery.handle(GalleryEvent::Engine(event), None);
+    rt.update(|_, tx| tx.request_poll());
+    rt.frame(1.0);
+    changed
 }
 
 #[test]
@@ -67,7 +120,7 @@ fn a_tile_opens_the_viewer_and_escape_returns_to_it_with_the_scroll_kept() {
         assert_eq!(rt.state.root(), Root::Viewer);
         assert_eq!(current(&rt), id, "opens on the pressed file");
         assert_eq!(rt.presented_focus_key(), Some("viewer"));
-        assert_eq!(rt.state.viewer_source, SourceState::Showing { file: id });
+        assert!(showing(&rt, id));
         assert_eq!(rt.state.fit.borrow().show_state(), FitShow::Loading);
         rt.key(KeyEvent::from(Key::Escape));
         rt.frame(1.0);
@@ -78,9 +131,18 @@ fn a_tile_opens_the_viewer_and_escape_returns_to_it_with_the_scroll_kept() {
             "focus returns to the opener"
         );
         assert_eq!(rt.find(&tile), before, "the grid kept its scroll position");
-        assert_eq!(rt.state.viewer_source, SourceState::Idle);
+        assert_eq!(rt.state.viewer_source.phase(), SourcePhase::Idle);
         assert!(matches!(rt.state.fit.borrow().state, FitState::Off));
     }
+}
+
+#[test]
+fn space_on_a_focused_tile_opens_the_viewer() {
+    let (mut rt, id) = grid();
+    press_tile_by_keys(&mut rt, id, KeyEvent::from(Key::Text(" ".into())));
+    assert_eq!(rt.state.root(), Root::Viewer);
+    assert_eq!(current(&rt), id, "Space opens on the focused file");
+    assert!(showing(&rt, id));
 }
 
 #[test]
@@ -104,12 +166,12 @@ fn arrows_move_between_files_and_feed_the_fit_host_the_new_current() {
     rt.key(KeyEvent::from(Key::Right));
     rt.frame(1.0);
     assert_eq!(current(&rt), items[at + 1]);
-    assert_eq!(rt.state.viewer_source, SourceState::Showing { file: items[at + 1] });
+    assert!(showing(&rt, items[at + 1]));
     rt.key(KeyEvent::from(Key::Left));
     rt.key(KeyEvent::from(Key::Left));
     rt.frame(1.0);
     assert_eq!(current(&rt), items[at - 1]);
-    assert_eq!(rt.state.viewer_source, SourceState::Showing { file: items[at - 1] });
+    assert!(showing(&rt, items[at - 1]));
     // Closing after moving still returns focus to the tile that opened the viewer.
     rt.key(KeyEvent::from(Key::Escape));
     rt.frame(1.0);
@@ -117,15 +179,179 @@ fn arrows_move_between_files_and_feed_the_fit_host_the_new_current() {
 }
 
 #[test]
-fn signing_out_closes_the_viewer_and_its_fit_host() {
+fn list_ends_wrap_with_three_files_and_clamp_below_three() {
+    // PhotoSwipe loops only with 3+ slides (`machine.rs:step_next/step_prev`).
+    let mut rt = runtime_with(3);
+    let items: Vec<i64> = rt.state.gallery.model.items.iter().map(|item| item.id).collect();
+    open_file(&mut rt, items[0]);
+    assert_eq!(current(&rt), items[0]);
+    rt.key(KeyEvent::from(Key::Left));
+    rt.frame(1.0);
+    assert_eq!(current(&rt), items[2], "Left from the first wraps to the last");
+    assert!(showing(&rt, items[2]));
+    rt.key(KeyEvent::from(Key::Right));
+    rt.frame(1.0);
+    assert_eq!(current(&rt), items[0], "Right from the last wraps to the first");
+    assert!(showing(&rt, items[0]));
+
+    let mut rt = runtime_with(2);
+    let items: Vec<i64> = rt.state.gallery.model.items.iter().map(|item| item.id).collect();
+    open_file(&mut rt, items[1]);
+    rt.key(KeyEvent::from(Key::Right));
+    rt.frame(1.0);
+    assert_eq!(current(&rt), items[1], "two files clamp at the end");
+    assert!(showing(&rt, items[1]));
+    open_file(&mut rt, items[0]);
+    rt.key(KeyEvent::from(Key::Left));
+    rt.frame(1.0);
+    assert_eq!(current(&rt), items[0], "two files clamp at the start");
+    assert!(showing(&rt, items[0]));
+}
+
+#[test]
+fn deleting_the_current_file_remaps_the_viewer_and_the_source() {
     let (mut rt, id) = grid();
     press_tile(&mut rt, id, false);
+    let generation = rt.state.gallery.model.tiles.generation();
+    deliver_gallery(
+        &mut rt,
+        EngineEvent::FilesRemoved {
+            generation,
+            files: RemovedFiles::Ids(vec![id]),
+        },
+    );
+    assert!(rt.state.viewer.state().is_open(), "a non-empty list keeps the viewer");
+    assert_ne!(current(&rt), id, "the deleted file cannot stay current");
+    assert_eq!(
+        rt.state.viewer.state().items().len(),
+        rt.state.gallery.model.items.len(),
+        "the viewer took the forwarded list"
+    );
+    assert!(showing(&rt, current(&rt)), "the Fit host follows the remapped current");
+}
+
+#[test]
+fn restoring_a_file_before_the_current_remaps_its_index() {
+    let (mut rt, id) = grid();
+    press_tile(&mut rt, id, false);
+    let items: Vec<i64> = rt.state.gallery.model.items.iter().map(|item| item.id).collect();
+    let at = items.iter().position(|item| *item == id).unwrap();
+    let before = items[at - 1];
+    let generation = rt.state.gallery.model.tiles.generation();
+    deliver_gallery(
+        &mut rt,
+        EngineEvent::FilesRemoved {
+            generation,
+            files: RemovedFiles::Ids(vec![before]),
+        },
+    );
+    assert_eq!(current(&rt), id);
+    assert_eq!(rt.state.viewer.state().items().len(), items.len() - 1);
+    let generation = rt.state.gallery.model.tiles.generation();
+    deliver_gallery(
+        &mut rt,
+        EngineEvent::FilesRestored {
+            generation,
+            ids: vec![before],
+        },
+    );
+    assert_eq!(current(&rt), id);
+    assert_eq!(
+        rt.state.viewer.state().items().len(),
+        items.len(),
+        "the viewer took the restored list"
+    );
+    assert_eq!(
+        rt.state.viewer.state().items()[at - 1].id,
+        before,
+        "the restored file is back before the current one, so the index remapped"
+    );
+    assert!(showing(&rt, id));
+}
+
+#[test]
+fn emptying_the_timeline_closes_the_viewer_and_its_fit_host() {
+    let (mut rt, id) = grid();
+    press_tile(&mut rt, id, false);
+    let generation = rt.state.gallery.model.tiles.generation();
+    let ids: Vec<i64> = rt.state.gallery.model.items.iter().map(|item| item.id).collect();
+    deliver_gallery(
+        &mut rt,
+        EngineEvent::FilesRemoved {
+            generation,
+            files: RemovedFiles::Ids(ids),
+        },
+    );
+    assert!(!rt.state.viewer.state().is_open(), "an empty list closes the viewer");
+    assert_eq!(rt.state.viewer_mount, ViewerMount::Hidden);
+    assert_eq!(rt.state.viewer_source.phase(), SourcePhase::Idle);
+    assert!(matches!(rt.state.fit.borrow().state, FitState::Off));
+}
+
+#[test]
+fn a_refused_full_file_retries_then_shows_the_retryable_failure() {
+    let mut rt = runtime();
+    settle_gallery(&mut rt);
+    // The fixture gallery has no engine: an engine-sourced viewer request is refused.
+    rt.state.gallery.model.tiles.source = ente_feature_gallery::machine::Source::Engine;
+    let id = rt.state.gallery.model.items[0].id;
+    open_file(&mut rt, id);
+    assert!(
+        matches!(rt.state.viewer_source.phase(), SourcePhase::Retrying { file, .. } if file == id),
+        "a refused request waits on its backoff timer: {:?}",
+        rt.state.viewer_source.phase()
+    );
+    // Each due retry is refused again; the fourth failure is the retryable terminal state.
+    for delay in [0.5, 1.0, 2.0] {
+        rt.frame(delay);
+        assert!(
+            matches!(
+                rt.state.viewer_source.phase(),
+                SourcePhase::Retrying { .. } | SourcePhase::Failed { .. }
+            ),
+            "retry sequence continues: {:?}",
+            rt.state.viewer_source.phase()
+        );
+    }
+    assert_eq!(rt.state.viewer_source.phase(), SourcePhase::Failed { file: id });
+    let ViewerState::Open(open) = rt.state.viewer.state() else {
+        panic!("viewer closed");
+    };
+    assert!(
+        matches!(
+            open.current_progress(),
+            Some(ViewerProgress::Failed { retryable: true, .. })
+        ),
+        "the viewer shows the retryable failure: {:?}",
+        open.current_progress()
+    );
+    let (x, y) = rt.find("viewer-retry").expect("the Retry button is shown");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0);
+    assert!(
+        matches!(rt.state.viewer_source.phase(), SourcePhase::Retrying { file, retries: 1, .. } if file == id),
+        "Retry starts a fresh bounded sequence: {:?}",
+        rt.state.viewer_source.phase()
+    );
+}
+
+#[test]
+fn signing_out_closes_the_viewer_and_clears_its_return_focus() {
+    let (mut rt, id) = grid();
+    press_tile(&mut rt, id, false);
+    assert!(rt.state.viewer.return_focus().is_some(), "a tile open names its opener");
     rt.state.auth = LoginView::default();
     rt.update(|_, tx| tx.request_poll());
     rt.frame(1.0);
     assert!(!rt.state.viewer.state().is_open());
     assert_eq!(rt.state.viewer_mount, ViewerMount::Hidden);
     assert_eq!(rt.state.root(), Root::Auth);
-    assert_eq!(rt.state.viewer_source, SourceState::Idle);
+    assert_eq!(rt.state.viewer_source.phase(), SourcePhase::Idle);
     assert!(matches!(rt.state.fit.borrow().state, FitState::Off));
+    assert_eq!(
+        rt.state.viewer.return_focus(),
+        None,
+        "a logout close must not leave a stale opener for the next session"
+    );
 }

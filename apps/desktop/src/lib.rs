@@ -159,6 +159,9 @@ pub struct State {
     pub viewer_mount: ViewerMount,
     /// The viewer's pending wake.
     viewer_timer: viewer_host::ViewerTimer,
+    /// The source machine's refusal-backoff timer (a separate slot so a viewer auto-hide
+    /// can never replace a pending retry).
+    source_timer: viewer_host::ViewerTimer,
     /// Which file feeds the Fit host (`ente_feature_viewer::source`).
     viewer_source: ente_feature_viewer::source::SourceState,
     /// The current photo's Fit texture host, shared with the compositor (`fit_gpu`).
@@ -207,7 +210,8 @@ impl State {
             viewer: ente_feature_viewer::view::ViewerView::default(),
             viewer_mount: ViewerMount::Hidden,
             viewer_timer: viewer_host::ViewerTimer::Idle,
-            viewer_source: ente_feature_viewer::source::SourceState::Idle,
+            source_timer: viewer_host::ViewerTimer::Idle,
+            viewer_source: ente_feature_viewer::source::SourceState::new(),
             fit: FitLink::default(),
             fit_wake: Arc::default(),
             sidebar: sidebar::Sidebar::default(),
@@ -474,7 +478,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             s.fit.borrow().show_state(),
         );
         // The gallery stays mounted under the viewer, inert, so its scroll position and mounted
-        // rows survive (FileListWithViewer.tsx:142-174 keeps the list under the viewer).
+        // rows survive (FileListWithViewer.tsx:218-262 keeps the list under the viewer).
         return stack(main(s, cx, &p).inert()).child(viewer.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)));
     }
     if s.root() == Root::Auth {

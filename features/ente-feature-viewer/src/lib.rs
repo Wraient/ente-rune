@@ -16,6 +16,7 @@
 pub mod fit;
 pub mod fit_gpu;
 pub mod fixture;
+pub(crate) mod icons;
 pub mod image_protocol;
 mod input;
 pub mod keymap;

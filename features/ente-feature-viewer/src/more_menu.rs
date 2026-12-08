@@ -115,9 +115,9 @@ pub fn menu<S: 'static>(lens: Lens<S>, w: f32, fullscreen: bool, pa: &Palette) -
         })
         .padding(6.0);
     let (icon, label) = if fullscreen {
-        (&crate::view::FULLSCREEN_EXIT, "Exit fullscreen")
+        (&crate::icons::FULLSCREEN_EXIT, "Exit fullscreen")
     } else {
-        (&crate::view::FULLSCREEN, "Go fullscreen")
+        (&crate::icons::FULLSCREEN, "Go fullscreen")
     };
     list = list.child(menu_item(
         "viewer-menu-fullscreen",
