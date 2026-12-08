@@ -17,11 +17,12 @@ use crate::layout::{build_rows, columns_for};
 
 pub use crate::covers::{Cover, CoverState, Covers};
 pub use crate::layout::{AlbumRow, Layout, LayoutState, Viewport, tile_metrics};
+pub use crate::sections::{AlbumKind, Section};
 
 /// View-model input for one album row; `Command::Query(Albums)` maps onto this.
 ///
 /// Input contract: the engine slice feeds only overview-eligible summaries. Archived,
-/// system (except the positive-id uncategorized collection), quickLink and trash
+/// system (except the positive-id uncategorized collection), share-less quickLink and trash
 /// pseudo-collections never arrive here: the overview's `ente` filter excludes system,
 /// uncategorized, quickLink, archived and empty favourites
 /// (`web/apps/photos/src/utils/album-filters.ts:38-44`), and the navigation eligibility
@@ -42,70 +43,6 @@ pub struct AlbumEntry {
     pub pinned: bool,
     /// `CollectionSummary.updationTime`; `None` sorts as 0 (`collection-summary.ts:115-117`).
     pub updated_us: Option<i64>,
-}
-
-/// Overview group (`album-filters.ts:32-57`): owned albums in "Ente", outgoing/linked shares
-/// in "Shared by you", incoming shares in "Shared with you". `Hidden` (the default-hidden
-/// collections, `collection.ts:1282`) is excluded here; archived, system, quickLink and
-/// trash never reach this type (see the [`AlbumEntry`] contract above).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AlbumKind {
-    /// `userFavorites`; renders the star badge and sorts first.
-    Favourites,
-    /// A plain owned album or folder.
-    Album,
-    /// Owned and shared out (`sharedOutgoing`) or linked (`sharedViaLink`).
-    SharedByMe,
-    /// Owned by someone else (`sharedIncoming`).
-    SharedWithMe,
-    /// Grouped with owned albums since there is no sidebar shortcut (`docs/design/albums.md`).
-    Uncategorized,
-    /// Default-hidden collections: excluded from the overview.
-    Hidden,
-}
-
-impl AlbumKind {
-    /// Sort precedence (`collection-summary.ts:69-74`): favorites 8, pinned 7, other 0.
-    /// A pinned favourite sorts as pinned: the summary assigns `favorites` first, then the
-    /// pinned magic-metadata order overwrites it with `pinned`
-    /// (`web/apps/photos/src/components/gallery/reducer.ts:1006-1017`).
-    fn priority(self, pinned: bool) -> u8 {
-        if pinned {
-            return 7;
-        }
-        match self {
-            AlbumKind::Favourites => 8,
-            AlbumKind::Album
-            | AlbumKind::SharedByMe
-            | AlbumKind::SharedWithMe
-            | AlbumKind::Uncategorized
-            | AlbumKind::Hidden => 0,
-        }
-    }
-
-    /// The overview sections this kind renders in; empty when hidden. The "ente" group keeps
-    /// shares in both directions (`album-filters.ts:38-44` excludes only system,
-    /// uncategorized, quickLink, archived and empty favourites), so shares list twice.
-    pub(crate) fn sections(self) -> &'static [Section] {
-        match self {
-            AlbumKind::Favourites | AlbumKind::Album | AlbumKind::Uncategorized => &[Section::Mine],
-            AlbumKind::SharedByMe => &[Section::Mine, Section::SharedByMe],
-            AlbumKind::SharedWithMe => &[Section::Mine, Section::SharedWithYou],
-            AlbumKind::Hidden => &[],
-        }
-    }
-}
-
-/// Overview section (`AlbumsOverview.tsx:88-93`, `album-filters.ts:14-24`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Section {
-    Mine,
-    SharedByMe,
-    SharedWithYou,
-}
-
-impl Section {
-    pub const ALL: [Section; 3] = [Section::Mine, Section::SharedByMe, Section::SharedWithYou];
 }
 
 /// Album sort order (`collection-summary.ts:57-66`).
@@ -284,6 +221,9 @@ pub enum AlbumsEvent {
     /// `Empty`/`Failed` load like `Retry`.
     Reload,
     Retry,
+    /// A completed sign-out: drop the previous user's list and fence every attempt minted
+    /// under it, so the next session starts from the skeleton (no cross-account flash).
+    SignedOut,
     SelectAlbum(i64),
     ChangeSort(SortBy),
     Resized {
@@ -332,7 +272,7 @@ pub enum AlbumsEffect {
 /// empty Favourites (`album-filters.ts:38-44`).
 /// Whether the overview shows `album`: hidden kinds and an empty Favourites never show.
 fn shown(album: &AlbumEntry) -> bool {
-    !album.kind.sections().is_empty() && !(album.kind == AlbumKind::Favourites && album.file_count == 0)
+    !album.kind.sections().is_empty() && !(album.kind.is_favorites() && album.file_count == 0)
 }
 
 fn sort_and_section(albums: &mut [AlbumEntry], by: SortBy) -> Vec<SectionList> {
@@ -621,6 +561,7 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
             }
             AlbumsState::Loading { .. } | AlbumsState::Empty { .. } | AlbumsState::Ready(_) => Vec::new(),
         },
+        AlbumsEvent::SignedOut => crate::sign_out::reset(state),
         AlbumsEvent::SelectAlbum(id) => match state {
             AlbumsState::Ready(data) => {
                 if data

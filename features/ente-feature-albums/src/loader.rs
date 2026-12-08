@@ -182,15 +182,25 @@ pub fn step(state: &mut LoaderState, event: LoaderEvent) -> Vec<LoaderEffect> {
     }
 }
 
-/// Map one engine summary onto the overview's input contract. Archived and quickLink rows
-/// never display; system, uncategorized and hidden still go through the machine's own
-/// admission (`docs/design/albums.md`), so one place decides what is visible.
+/// Map one engine summary onto the overview's input contract. Archived rows never display;
+/// system, uncategorized and hidden still go through the machine's own admission
+/// (`docs/design/albums.md`), so one place decides what is visible.
+///
+/// Ownership decides a favourites collection before its kind (`reducer.ts:944-958`): one
+/// shared with the user is an incoming share (renamed to the shared-favourites fallback,
+/// `reducer.ts:1009-1017`), while the user's own shared favourites stay favourites and also
+/// list under "Shared by you".
 pub fn entry(summary: AlbumSummary) -> Option<AlbumEntry> {
     if summary.archived {
         return None;
     }
+    let incoming = matches!(summary.share, Share::Incoming { .. });
     let kind = match summary.kind {
-        CollectionKind::Favorites => AlbumKind::Favourites,
+        CollectionKind::Favorites => match summary.share {
+            Share::Incoming { .. } => AlbumKind::SharedWithMe,
+            Share::SharedOutgoing | Share::SharedViaLink | Share::SharedOnlyViaLink => AlbumKind::SharedFavourites,
+            Share::Owned => AlbumKind::Favourites,
+        },
         CollectionKind::Uncategorized => AlbumKind::Uncategorized,
         CollectionKind::Hidden => AlbumKind::Hidden,
         CollectionKind::Album | CollectionKind::Folder => match summary.share {
@@ -198,11 +208,26 @@ pub fn entry(summary: AlbumSummary) -> Option<AlbumEntry> {
             Share::SharedOutgoing | Share::SharedViaLink | Share::SharedOnlyViaLink => AlbumKind::SharedByMe,
             Share::Incoming { .. } => AlbumKind::SharedWithMe,
         },
-        CollectionKind::Quicklink | CollectionKind::Unknown => return None,
+        // The official summary adds the `quickLink` filter attribute only for a
+        // quicklink-kind collection without sharees (`reducer.ts:983-988`); a share-less
+        // link is dropped like an owned one, while shares with people reach the overview.
+        CollectionKind::Quicklink => match summary.share {
+            Share::Owned | Share::SharedOnlyViaLink => return None,
+            Share::SharedOutgoing | Share::SharedViaLink => AlbumKind::SharedByMe,
+            Share::Incoming { .. } => AlbumKind::SharedWithMe,
+        },
+        CollectionKind::Unknown => return None,
+    };
+    // Official `person_favorites` needs the owner's email, which the summary does not carry;
+    // its `shared_favorites` fallback is the name shown instead (`translation.json:1162`).
+    let name = if summary.kind == CollectionKind::Favorites && incoming {
+        "Shared favorites".into()
+    } else {
+        summary.name
     };
     Some(AlbumEntry {
         id: summary.id,
-        name: summary.name,
+        name,
         file_count: summary.file_count,
         cover_file_id: summary.cover,
         kind,

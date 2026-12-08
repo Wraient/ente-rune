@@ -13,7 +13,9 @@ pub mod fixture;
 pub mod layout;
 pub mod loader;
 pub mod machine;
+pub mod sections;
 pub mod services;
+mod sign_out;
 pub mod sort_menu;
 pub mod view;
 
@@ -31,6 +33,8 @@ mod machine_tests;
 mod reload_tests;
 #[cfg(test)]
 mod round2_tests;
+#[cfg(test)]
+mod sections_tests;
 #[cfg(test)]
 mod services_tests;
 #[cfg(test)]
@@ -71,7 +75,8 @@ pub struct Albums {
     pub(crate) menu: SortMenuState,
     pub(crate) engine: EngineLink,
     pub(crate) pool: PoolSlot,
-    /// Unique per consumer; each page mints the next ticket (engine tickets start at 1).
+    /// Unique per consumer; each page mints the next ticket (engine tickets start at 1), and
+    /// the counter follows every minted page so a later load never reuses one.
     pub(crate) next_ticket: u64,
     /// The last auth answer, so a repeated `SignedIn` does not reload the list.
     pub(crate) signed_in: bool,

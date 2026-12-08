@@ -8,7 +8,7 @@ use ente_sync::{
 };
 
 use super::loader::{LoaderEffect, LoaderEvent, LoaderState, entry, step};
-use crate::machine::{AlbumKind, MAX_ALBUMS};
+use crate::machine::{AlbumKind, MAX_ALBUMS, Section};
 
 fn summary(id: i64, kind: CollectionKind, share: Share, name: &str) -> AlbumSummary {
     AlbumSummary {
@@ -312,4 +312,85 @@ fn summaries_map_to_overview_kinds_and_skip_unshown_rows() {
     let mut sharee_pinned = summary(12, CollectionKind::Album, Share::Owned, "sharee pinned");
     sharee_pinned.sharee_pinned = true;
     assert!(entry(sharee_pinned).unwrap().pinned);
+}
+
+#[test]
+fn ownership_decides_shared_favourites_before_the_kind() {
+    // Official summary (`reducer.ts:944-1017` at 82415edd): incoming favourites are
+    // `sharedIncoming` (renamed to the `shared_favorites` fallback), while the user's own
+    // shared favourites keep `userFavorites` and also gain the shared attributes.
+    let incoming = entry(summary(
+        1,
+        CollectionKind::Favorites,
+        Share::Incoming {
+            role: ShareRole::Viewer,
+        },
+        "Favorites",
+    ))
+    .unwrap();
+    assert_eq!(incoming.kind, AlbumKind::SharedWithMe);
+    assert_eq!(incoming.name, "Shared favorites");
+    assert_eq!(incoming.kind.sections(), &[Section::Mine, Section::SharedWithYou]);
+
+    for share in [Share::SharedOutgoing, Share::SharedViaLink, Share::SharedOnlyViaLink] {
+        let outgoing = entry(summary(2, CollectionKind::Favorites, share, "Favorites")).unwrap();
+        assert_eq!(outgoing.kind, AlbumKind::SharedFavourites);
+        assert_eq!(outgoing.name, "Favorites");
+        assert_eq!(outgoing.kind.sections(), &[Section::Mine, Section::SharedByMe]);
+    }
+
+    // Unshared favourites are unchanged, and an empty one still hides (the official
+    // `hideFromCollectionBar` rule applies to `userFavorites` only).
+    let owned = entry(summary(3, CollectionKind::Favorites, Share::Owned, "Favorites")).unwrap();
+    assert_eq!(owned.kind, AlbumKind::Favourites);
+    assert_eq!(owned.kind.sections(), &[Section::Mine]);
+}
+
+#[test]
+fn quicklink_rows_drop_only_without_sharees() {
+    // The official `quickLink` attribute needs an empty sharee list (`reducer.ts:983-988`),
+    // so a quicklink-kind collection shared with people still reaches the overview.
+    assert!(
+        entry(summary(1, CollectionKind::Quicklink, Share::Owned, "quick")).is_none(),
+        "an owned quicklink has no sharees and stays filtered"
+    );
+    assert!(
+        entry(summary(2, CollectionKind::Quicklink, Share::SharedOnlyViaLink, "link")).is_none(),
+        "a link-only quicklink also has no sharees"
+    );
+    assert_eq!(
+        entry(summary(
+            3,
+            CollectionKind::Quicklink,
+            Share::SharedOutgoing,
+            "shared quick"
+        ))
+        .unwrap()
+        .kind,
+        AlbumKind::SharedByMe
+    );
+    assert_eq!(
+        entry(summary(
+            4,
+            CollectionKind::Quicklink,
+            Share::SharedViaLink,
+            "shared quick link"
+        ))
+        .unwrap()
+        .kind,
+        AlbumKind::SharedByMe
+    );
+    assert_eq!(
+        entry(summary(
+            5,
+            CollectionKind::Quicklink,
+            Share::Incoming {
+                role: ShareRole::Collaborator,
+            },
+            "incoming quick"
+        ))
+        .unwrap()
+        .kind,
+        AlbumKind::SharedWithMe
+    );
 }

@@ -99,7 +99,11 @@ impl Albums {
                     self.signed_in = true;
                     self.session_started()
                 }
-                AuthState::SignedOut | AuthState::SignOutFailed => {
+                AuthState::SignedOut => self.signed_out(),
+                // Logout failed, so the session and its list are still valid: keep them (the
+                // next `SignedIn` refreshes behind the list). `signed_in` drops so that
+                // answer is not treated as a repeated event.
+                AuthState::SignOutFailed => {
                     self.signed_in = false;
                     false
                 }
@@ -107,6 +111,27 @@ impl Albums {
             },
             _ => false,
         }
+    }
+
+    /// A completed sign-out: drop the previous session's list and retire a page in flight,
+    /// so nothing can publish into the next session and the old user's album names cannot
+    /// flash after the next login on a shared machine.
+    fn signed_out(&mut self) -> bool {
+        self.signed_in = false;
+        self.open_album.clear();
+        let mut rebuild = self.handle(AlbumsEvent::SignedOut, None);
+        // Retire the page after the reset: its terminal `Failed` names the attempt the reset
+        // just superseded, so the machine ignores it while the loader holds no stale ticket.
+        let effects = loader::step(
+            &mut self.loader,
+            LoaderEvent::Abort {
+                message: "signed out".into(),
+            },
+        );
+        let mut events = VecDeque::new();
+        self.run_loader(effects, &mut events);
+        self.drain_events(&mut events, &mut rebuild);
+        rebuild
     }
 
     /// The owner/generation-checked half of [`Self::engine_event`]: one answer through the
@@ -267,6 +292,10 @@ impl Albums {
         for effect in effects {
             match effect {
                 LoaderEffect::Query { ticket, query } => {
+                    // Pages mint their own tickets from the load's, so carry every minted
+                    // ticket into the consumer counter: the next load must not reuse a page
+                    // ticket of an older load (unique within an owner, `lib.rs`).
+                    self.next_ticket = self.next_ticket.max(ticket.attempt);
                     let refused = match &self.engine {
                         EngineLink::Linked { engine, owner, .. } => engine
                             .send(Command::Query(QueryRequest {

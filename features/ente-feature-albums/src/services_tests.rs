@@ -15,6 +15,7 @@ use ente_sync::{
 };
 
 use super::Albums;
+use super::loader::LoaderState;
 use super::machine::{AlbumsEvent, AlbumsState};
 
 /// A real engine on a throwaway profile: no session, no network (`test.invalid`).
@@ -36,6 +37,10 @@ fn signed_in() -> EngineEvent {
         user_id: 7,
         resumed: true,
     })
+}
+
+fn signed_out() -> EngineEvent {
+    EngineEvent::AuthChanged(AuthState::SignedOut)
 }
 
 fn summary(id: i64) -> AlbumSummary {
@@ -218,4 +223,164 @@ fn fixture_retry_settles_with_an_attempt_matched_failure() {
     };
     assert_eq!(*attempt, 1);
     assert_eq!(message, "the engine is not running");
+}
+
+#[test]
+fn signing_out_mid_load_retires_the_page_and_a_late_answer_cannot_publish() {
+    // Privacy (round-3 review): a page admitted before the logout wipe must not publish
+    // afterwards. Sign-out aborts it and resets the machine, so its late answer names a
+    // superseded ticket and attempt.
+    let (_dir, engine) = engine();
+    let handle = engine.handle();
+    let owner = handle.query_owner();
+    let generation = handle.worker_generation();
+    let mut albums = Albums::loading();
+    albums.link_engine(handle, owner);
+    albums.engine_event(&signed_in());
+    let first = QueryTicket { generation, attempt: 1 };
+    assert!(matches!(albums.state(), AlbumsState::Loading { attempt: 0, .. }));
+    assert!(
+        matches!(albums.loader, LoaderState::Loading(_)),
+        "the first page is in flight"
+    );
+
+    albums.engine_event(&signed_out());
+    assert!(
+        matches!(albums.loader, LoaderState::Idle),
+        "sign-out retires the in-flight page"
+    );
+    let AlbumsState::Loading { attempt, .. } = albums.state() else {
+        panic!("sign-out never leaves a list behind");
+    };
+    assert_eq!(*attempt, 1, "the reset fences the old session's attempt");
+
+    // The page that was already in flight cannot publish into the signed-out machine.
+    assert!(!albums.engine_event(&answer(owner, first, page(0), Ok(albums_page(&[9], None)))));
+    assert!(matches!(albums.state(), AlbumsState::Loading { attempt: 1, .. }));
+
+    // Re-login starts a fresh load from the skeleton; only its own answer publishes.
+    albums.engine_event(&signed_in());
+    assert!(matches!(albums.state(), AlbumsState::Loading { attempt: 1, .. }));
+    let next = QueryTicket { generation, attempt: 2 };
+    assert!(albums.engine_event(&answer(owner, next, page(0), Ok(albums_page(&[2], None)))));
+    let AlbumsState::Ready(data) = albums.state() else {
+        panic!("the next session's page publishes");
+    };
+    assert_eq!(data.albums.iter().map(|album| album.id).collect::<Vec<_>>(), vec![2]);
+    engine.shutdown().expect("engine stops");
+}
+
+#[test]
+fn signing_out_from_ready_clears_the_previous_users_list() {
+    // A kept `Ready` list would flash the old user's album names after the next login on a
+    // shared machine. Sign-out drops it; re-login loads fresh and a delayed answer for the
+    // old list cannot refill the skeleton.
+    let (_dir, engine) = engine();
+    let handle = engine.handle();
+    let owner = handle.query_owner();
+    let generation = handle.worker_generation();
+    let mut albums = Albums::loading();
+    albums.link_engine(handle, owner);
+    albums.engine_event(&signed_in());
+    let first = QueryTicket { generation, attempt: 1 };
+    assert!(albums.engine_event(&answer(owner, first, page(0), Ok(albums_page(&[1], None)))));
+    assert!(matches!(albums.state(), AlbumsState::Ready(_)));
+
+    albums.engine_event(&signed_out());
+    let AlbumsState::Loading { attempt, .. } = albums.state() else {
+        panic!("sign-out clears the shown list");
+    };
+    assert_eq!(*attempt, 1);
+    // A delayed answer for the settled list changes nothing.
+    assert!(!albums.engine_event(&answer(owner, first, page(0), Ok(albums_page(&[9], None)))));
+    assert!(matches!(albums.state(), AlbumsState::Loading { attempt: 1, .. }));
+
+    albums.engine_event(&signed_in());
+    assert!(matches!(albums.state(), AlbumsState::Loading { attempt: 1, .. }));
+    let next = QueryTicket { generation, attempt: 2 };
+    assert!(albums.engine_event(&answer(owner, next, page(0), Ok(albums_page(&[2], None)))));
+    let AlbumsState::Ready(data) = albums.state() else {
+        panic!("the next session's list loads");
+    };
+    assert_eq!(data.albums.iter().map(|album| album.id).collect::<Vec<_>>(), vec![2]);
+    engine.shutdown().expect("engine stops");
+}
+
+#[test]
+fn a_relinked_session_reloads_a_ready_list_once() {
+    // "A later session refresh reloads behind the shown list": after a relink the old list
+    // stays visible, the first SignedIn issues exactly one background Reload, and its answer
+    // replaces the list.
+    let (_dir, engine) = engine();
+    let handle = engine.handle();
+    let owner = handle.query_owner();
+    let generation = handle.worker_generation();
+    let mut albums = Albums::loading();
+    albums.link_engine(handle.clone(), owner);
+    albums.engine_event(&signed_in());
+    let first = QueryTicket { generation, attempt: 1 };
+    assert!(albums.engine_event(&answer(owner, first, page(0), Ok(albums_page(&[1], None)))));
+    assert!(matches!(albums.state(), AlbumsState::Ready(_)));
+
+    let replacement = handle.query_owner();
+    albums.link_engine(handle, replacement);
+    assert!(
+        matches!(albums.state(), AlbumsState::Ready(_)),
+        "the shown list survives a relink"
+    );
+    // Starting the reload needs no repaint: the shown list stays and its answer replaces it.
+    albums.engine_event(&signed_in());
+    assert!(
+        matches!(albums.loader, LoaderState::Loading(_)),
+        "one reload is in flight"
+    );
+    assert!(
+        matches!(albums.state(), AlbumsState::Ready(_)),
+        "the reload stays behind the list"
+    );
+    assert!(
+        !albums.engine_event(&signed_in()),
+        "a repeated SignedIn does not reload again"
+    );
+
+    let reload = QueryTicket { generation, attempt: 1 };
+    assert!(albums.engine_event(&answer(replacement, reload, page(0), Ok(albums_page(&[2, 3], None)),)));
+    let AlbumsState::Ready(data) = albums.state() else {
+        panic!("the reload answer replaces the list");
+    };
+    assert_eq!(data.albums.iter().map(|album| album.id).collect::<Vec<_>>(), vec![3, 2]);
+    engine.shutdown().expect("engine stops");
+}
+
+#[test]
+fn a_later_load_never_reuses_an_earlier_page_ticket() {
+    // Nit 1: page tickets must stay unique within the consumer. The first load mints ticket
+    // 2 for its second page; the reload must mint 3, so a stale page 2 answer at offset 0
+    // can never stand in for the new load's first page.
+    let (_dir, engine) = engine();
+    let handle = engine.handle();
+    let owner = handle.query_owner();
+    let generation = handle.worker_generation();
+    let mut albums = Albums::loading();
+    albums.link_engine(handle, owner);
+    albums.engine_event(&signed_in());
+    let first = QueryTicket { generation, attempt: 1 };
+    assert!(!albums.engine_event(&answer(owner, first, page(0), Ok(albums_page(&[1], Some(1))))));
+    let second = QueryTicket { generation, attempt: 2 };
+    assert!(albums.engine_event(&answer(owner, second, page(1), Ok(albums_page(&[2], None)))));
+    assert!(matches!(albums.state(), AlbumsState::Ready(_)));
+
+    albums.handle(AlbumsEvent::Reload, None);
+    assert!(
+        !albums.engine_event(&answer(owner, second, page(0), Ok(albums_page(&[9], None)))),
+        "the old page ticket must not be live under the newer load"
+    );
+    assert!(matches!(albums.state(), AlbumsState::Ready(data) if data.albums.len() == 2));
+    let live = QueryTicket { generation, attempt: 3 };
+    assert!(albums.engine_event(&answer(owner, live, page(0), Ok(albums_page(&[4], None)))));
+    let AlbumsState::Ready(data) = albums.state() else {
+        panic!("the live load publishes");
+    };
+    assert_eq!(data.albums.iter().map(|album| album.id).collect::<Vec<_>>(), vec![4]);
+    engine.shutdown().expect("engine stops");
 }
