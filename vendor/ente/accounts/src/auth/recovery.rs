@@ -40,8 +40,6 @@ pub(crate) fn get_recovery_key_bytes(master_key: &Key, attributes: &KeyAttribute
 
 // Accept 24-word English BIP-39 mnemonics and legacy hex recovery keys.
 pub fn recovery_key_from_mnemonic_or_hex(recovery_key_mnemonic_or_hex: &str) -> Result<SecretVec> {
-    // reason: the joined key is a full secret copy; `Zeroizing` wipes it on
-    // drop so a typed 24-word key never lingers in freed heap memory.
     let joined: Zeroizing<String> = Zeroizing::new(
         recovery_key_mnemonic_or_hex
             .split_whitespace()

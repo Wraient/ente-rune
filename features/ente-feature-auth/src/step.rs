@@ -332,10 +332,9 @@ pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthSt
             return failed_transient(from);
         }
     };
-    // A recovery key kept for correction must not outlive the recovery form:
-    // `SignedIn` and the early exits above already clear, and a retryable
-    // `Failed` over the stored recovery snapshot keeps the key — every other
-    // destination wipes it (this covers `SignedOut` → `SaveFailed`).
+    // A recovery key kept for correction must not outlive the form: every
+    // exit except `SignedIn`, the early exits above, and a retryable `Failed`
+    // over the stored recovery snapshot wipes it (`SignedOut` → `SaveFailed`).
     let stays_on_recovery_form = matches!(&next, AuthState::Recovery { .. })
         || matches!(&next, AuthState::Failed { return_to, .. } if matches!(return_to.as_ref(), FormSnapshot::Recovery { .. }));
     if matches!(from, FormSnapshot::Recovery { .. })
@@ -422,11 +421,11 @@ fn recovery_origin(from: &FormSnapshot) -> crate::machine::RecoveryOrigin {
             Origin::Email(crate::machine::EmailField::unchecked(opts.email.clone()))
         }
         FormSnapshot::Recovery {
-            email,
-            kind: RecoveryKind::Account,
-            ..
-        } => Origin::Password { email: email.clone() },
-        FormSnapshot::Recovery { origin, .. } => origin.clone(),
+            email, kind, origin, ..
+        } => match kind {
+            RecoveryKind::Account => Origin::Password { email: email.clone() },
+            RecoveryKind::TwoFactor(_) => origin.clone(),
+        },
     }
 }
 
