@@ -470,6 +470,7 @@ else:
         script = project / "scripts/vendor-ente.sh"
         script.write_bytes((ROOT / "scripts/vendor-ente.sh").read_bytes())
         (project / "scripts/patches/ente-login-snapshot.patch").write_bytes((ROOT / "scripts/patches/ente-login-snapshot.patch").read_bytes())
+        (project / "scripts/patches/ente-login-recovery.patch").write_bytes((ROOT / "scripts/patches/ente-login-recovery.patch").read_bytes())
         (project / "scripts/patches/ente-stream-random-access.patch").write_bytes((ROOT / "scripts/patches/ente-stream-random-access.patch").read_bytes())
         sentinel = project / "vendor/ente/accounts/keep"
         sentinel.parent.mkdir(parents=True)
@@ -492,6 +493,7 @@ else:
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(sentinel.exists())
         self.assertIn("pub fn snapshot", (sentinel.parent / "src/login.rs").read_text())
+        self.assertIn("pub fn recover_with_key", (sentinel.parent / "src/login.rs").read_text())
         staged_core = project / "vendor/ente/core/src/crypto/random_access.rs"
         self.assertIn("pub fn decrypt_chunk", staged_core.read_text())
 
