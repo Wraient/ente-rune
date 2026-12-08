@@ -5,8 +5,9 @@ The Albums rail entry renders a sectioned album grid over the engine's paged alb
 The headless behavior core ([`machine`], [`covers`], [`layout`]) landed first (viewer S4
 PR-1 precedent). This slice adds the Rune [`view`], the sort menu, [`services`]' cover
 decode-pool plumbing, the #126 reload fix and the scenes; the paged engine query and
-shell wiring are the next slice (the design below is their contract). Production waits
-for that query; fixture scenes drive the same machine without a profile.
+shell wiring are the next slice (the design below is their contract). Production keeps
+the Albums destination's placeholder until that query lands; fixture scenes drive the same
+machine without a profile.
 
 Cover decodes go through the same `ente-media` pool the gallery uses; refused submits
 synthesize the `CoverDropped { reason: Budget }` answer the admission reserved. A tile
@@ -100,10 +101,10 @@ Measured grid, virtualized rows in `view`: section headers (48/44 pt),
 tile rows at the official card shape (`tileWidth + 8 + 20 + 2 + 16` by
 `tileWidth + rowGap`), empty sections a `no_results` status row. Columns follow
 `AlbumsOverview.tsx` (140/22/24, compact 104/12/16 below the `md` breakpoint).
-`Resized.width` carries the net content width: the view reports
-`AutoSizer`'s width minus the scrollbar (`AlbumsOverview.tsx:191-196`; Rune's bar is an
-overlay, so the view subtracts the official 15 pt width to keep Electron's column
-breakpoints), so columns divide what the tiles can actually use.
+`Resized.width` carries the tiles' content width: the view reports the scroll viewport's
+width minus the scrollbar (`AlbumsOverview.tsx:191-196`; Rune's bar is an overlay, so the
+view subtracts the official 15 pt width to keep Electron's column breakpoints) and the
+row's side padding, so columns divide what the tiles can actually use.
 
 ## Sort
 

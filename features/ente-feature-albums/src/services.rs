@@ -1,12 +1,10 @@
-//! Runs the albums state machine's effects: cover decodes through `ente-media`'s pool and the
-//! terminal answers that feed back into [`crate::machine`]. The paged Albums query wiring
-//! lands in the follow-up; this slice is fixture-driven and paints real covers. The shell
-//! owns the waker and calls [`Albums::start`] once; fixtures never open a profile.
+//! Runs the albums machine's effects: cover decodes through `ente-media`'s pool and the
+//! terminal answers that feed back into [`crate::machine`]. The paged query lands in the
+//! follow-up; this slice is fixture-driven and paints real covers.
 
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
-use std::ops::Range;
 
 use ente_media::{DecodeExecutor, DecodePool, DropReason, Job, ManualDecodePool, SubmitError, Wake};
 use rune::{Tx, Waker};
@@ -21,7 +19,6 @@ const DECODE_WORKERS: usize = 2;
 pub const DECODE_QUEUE: usize = 256;
 
 impl Albums {
-    /// Starts the decode pool with the window's waker (`AppSpec::setup`).
     pub fn start(&mut self, waker: &Waker) {
         if matches!(&self.pool, PoolSlot::Started(_)) {
             return;
@@ -57,8 +54,7 @@ impl Albums {
         self.open_album.take()
     }
 
-    /// Drives the sort menu. A category pick re-sorts the shown list through the machine;
-    /// returns whether the view must run again.
+    /// Drives the sort menu; a pick re-sorts the shown list through the machine.
     pub fn sort_menu(&mut self, event: SortMenuEvent) -> bool {
         let mut changed = false;
         for effect in sort_menu::step(&mut self.menu, event) {
@@ -72,18 +68,7 @@ impl Albums {
         changed
     }
 
-    /// The current visible rows, for tests and tools.
-    pub fn visible(&self) -> Option<Range<usize>> {
-        match &self.state {
-            AlbumsState::Ready(data) => data.visible.clone(),
-            AlbumsState::Loading { visible, .. }
-            | AlbumsState::Empty { visible, .. }
-            | AlbumsState::Failed { visible, .. } => visible.clone(),
-        }
-    }
-
-    /// Fixture scenes are settled once the list is laid out, its visible covers painted and
-    /// nothing is decoding; idle then draws no frames.
+    /// Fixture scenes are settled once laid out, visible covers painted and nothing decoding.
     pub fn settled(&self) -> bool {
         self.decoding() == 0
             && match &self.state {
@@ -97,15 +82,13 @@ impl Albums {
             }
     }
 
-    /// Steps the model. Effects are returned for the caller to run, never performed inside
-    /// `step`; services run the decode jobs here. True when the view must run again.
+    /// Steps the model, runs its effects and returns whether the view must run again.
     pub fn handle(&mut self, event: AlbumsEvent, _tx: Option<&mut Tx>) -> bool {
         let effects = advance(&mut self.state, event);
         self.dispatch(effects)
     }
 
-    /// Applies finished cover decodes. The shell calls this from its frame poll; false when
-    /// nothing visible changed, so an idle overview requests no frame.
+    /// Applies finished cover decodes; false when nothing visible changed.
     pub fn poll(&mut self) -> bool {
         let mut events = VecDeque::new();
         self.drain_pool(&mut events);
@@ -153,8 +136,7 @@ impl Albums {
         let (id, generation, token) = (job.id, job.generation, job.token);
         match &self.pool {
             PoolSlot::Started(pool) => {
-                // Admission mints a fresh cover generation per load; set it before submit so
-                // a legitimate new-generation decode is not refused as stale.
+                // Admission mints this load's cover generation; set it before submit.
                 pool.set_generation(generation);
                 match pool.submit(job) {
                     Ok(()) => {}

@@ -53,9 +53,9 @@ impl AlbumRow {
     }
 }
 
-/// The viewport the list last reported; layout waits for it. `width` is the net content
-/// width the follow-up view reports: `AutoSizer`'s width minus the scrollbar
-/// (`AlbumsOverview.tsx:191-196`), so columns divide what the tiles can actually use.
+/// The viewport the list last reported; layout waits for it. `width` is the tiles' content
+/// width: the scroll viewport minus the scrollbar (`AlbumsOverview.tsx:191-196`) and the
+/// row's side padding, so columns divide what the tiles can actually use.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Viewport {
     pub width: f32,

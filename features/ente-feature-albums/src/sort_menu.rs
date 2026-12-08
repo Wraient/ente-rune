@@ -1,12 +1,9 @@
 //! The sort control's open/closed phase, separate from the list machine.
 //!
-//! The trigger opens a menu with the three `CollectionsSortOptions` categories
-//! (`CollectionsSortOptions.tsx:14-58`): Name, Created and Updated. Picking a category that
-//! is already active flips its direction; picking another applies that category's default
-//! (`SortOptions.tsx:53-62`): name ascending, created and updated descending. The menu
-//! closes on pick, on Escape/outside press (`Close`) and on a second trigger press. `Open`
-//! carries the sort it opened on, so the click-flips-active policy lives in this machine,
-//! not in the view.
+//! The `CollectionsSortOptions.tsx:14-58` categories are Name, Created and Updated. Picking
+//! the active category flips its direction; another applies its default (`SortOptions.tsx:
+//! 53-62`). Pick, Escape/outside press and a second trigger press close it; `Open` carries
+//! the sort it opened on, so the flip policy lives here, not in the view.
 
 #![forbid(unsafe_code)]
 

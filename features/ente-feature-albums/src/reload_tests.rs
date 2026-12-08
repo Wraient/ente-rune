@@ -47,3 +47,46 @@ fn two_reloads_before_an_answer_mint_distinct_attempts() {
     assert!(matches!(&state, AlbumsState::Ready(d) if d.attempt == 2));
     assert_eq!(mine_ids(&state), vec![21, 22, 23]);
 }
+
+#[test]
+fn a_failed_reload_keeps_the_issued_high_water_mark() {
+    // Recovery cannot resurrect a superseded attempt: after reloads 1 and 2, failure of 2
+    // must leave the next reload at 3, so a delayed answer for 1 stays stale.
+    let mut state = ready_mixed();
+    advance(&mut state, AlbumsEvent::Reload);
+    advance(&mut state, AlbumsEvent::Reload);
+    advance(
+        &mut state,
+        AlbumsEvent::AlbumsFailed {
+            attempt: 2,
+            message: "down".into(),
+        },
+    );
+    assert!(matches!(
+        &state,
+        AlbumsState::Ready(d) if d.reload == ReloadState::Idle { issued: 2 }
+    ));
+    let fx = advance(&mut state, AlbumsEvent::Reload);
+    assert!(
+        matches!(fx.as_slice(), [AlbumsEffect::Load { attempt: 3 }]),
+        "the next reload mints above every issued attempt"
+    );
+    let fx = advance(
+        &mut state,
+        AlbumsEvent::AlbumsLoaded {
+            attempt: 1,
+            albums: fixture::shared_only(),
+        },
+    );
+    assert!(fx.is_empty(), "the delayed answer for reload 1 is stale");
+    assert_eq!(mine_ids(&state), vec![1, 10, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let fx = advance(
+        &mut state,
+        AlbumsEvent::AlbumsLoaded {
+            attempt: 3,
+            albums: fixture::shared_only(),
+        },
+    );
+    assert!(fx.iter().any(|e| matches!(e, AlbumsEffect::Rebuild)));
+    assert_eq!(mine_ids(&state), vec![21, 22, 23]);
+}

@@ -218,8 +218,13 @@ pub struct SectionList {
 /// answer must mint different attempts (issue #126); only the latest minted answer is fresh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReloadState {
-    Idle,
-    InFlight { attempt: u64 },
+    /// No reload in flight; `issued` is the last attempt minted, never below the shown one.
+    Idle {
+        issued: u64,
+    },
+    InFlight {
+        attempt: u64,
+    },
 }
 
 pub struct ReadyData {
@@ -386,7 +391,7 @@ fn ready_data(attempt: u64, sort_by: SortBy, mut albums: Vec<AlbumEntry>, covers
     }
     Some(ReadyData {
         attempt,
-        reload: ReloadState::Idle,
+        reload: ReloadState::Idle { issued: attempt },
         sort_by,
         albums,
         sections,
@@ -482,7 +487,7 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                 if attempt != minted {
                     return Vec::new();
                 }
-                old.reload = ReloadState::Idle;
+                old.reload = ReloadState::Idle { issued: minted };
                 // A failed background reload keeps the shown list (the `AlbumsFailed`
                 // precedent below).
                 if albums.len() > MAX_ALBUMS {
@@ -546,7 +551,9 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                 if let ReloadState::InFlight { attempt: minted } = data.reload
                     && attempt == minted
                 {
-                    data.reload = ReloadState::Idle;
+                    // Keep the issuance high-water mark so the next reload is newer than
+                    // every mint so far (a delayed older answer stays stale).
+                    data.reload = ReloadState::Idle { issued: minted };
                 }
                 Vec::new()
             }
@@ -559,7 +566,7 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
             // the first mint (#126). Only the latest minted answer is fresh.
             AlbumsState::Ready(data) => {
                 let attempt = match data.reload {
-                    ReloadState::Idle => data.attempt,
+                    ReloadState::Idle { issued } => issued,
                     ReloadState::InFlight { attempt } => attempt,
                 }
                 .saturating_add(1);

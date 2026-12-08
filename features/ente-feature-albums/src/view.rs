@@ -1,28 +1,19 @@
 //! The Albums overview: a title/count header with the sort control over a sectioned,
-//! virtualized tile grid, plus loading, empty and failed states.
-//!
-//! Layout follows `AlbumsOverview.tsx:83-93,99-232` at ente `82415edd`: 140 pt tiles with 22 pt
-//! column and 24 pt row gaps (104/12/16 below `md`), a `tileWidth + 8 + 20 + 2 + 16` card,
-//! 24/14 pt page padding and a 54 pt header. Tiles follow `AlbumTile.tsx:32-138`: 20 pt cover
-//! radius, 14/20 500 name, 12/16 muted count and star/pin pills. Every layout reports
-//! `VisibleRows`; `Resized` carries the width minus the scrollbar
-//! (`AlbumsOverview.tsx:191-196`), and only mounted rows are built (`virtual_rows`).
-
+//! virtualized tile grid, plus loading, empty and failed states. 140/104 pt tiles, 22/12 pt
+//! columns and 24/16 pt rows follow `AlbumsOverview.tsx:83-93,99-232`; the tile follows
+//! `AlbumTile.tsx:32-138` (20 pt cover, 14/20 name, 12/16 count, star/pin pills). Every
+//! layout reports `VisibleRows` and only mounted rows are built (`virtual_rows`).
 #![forbid(unsafe_code)]
-
-use std::borrow::Cow;
-
+use crate::Albums;
+use crate::layout::{AlbumRow, CARD_TEXT_HEIGHT, LayoutState, SCROLLBAR_WIDTH, Viewport, columns_for, tile_metrics};
+use crate::machine::{AlbumsEvent, AlbumsState, ReadyData, Section, SortBy, SortCategory};
+use crate::sort_menu::SortMenuEvent;
 use ente_ui::icons;
 use ente_ui::tokens::{Palette, Width, radius, type_};
 use rune::{
     Align, Color, El, GrowthSpec, HasPopup, Icon, ScrollSpec, Shadow, Side, TextStyle, col, el, icon, row, spacer, text,
 };
-
-use crate::Albums;
-use crate::layout::{AlbumRow, CARD_TEXT_HEIGHT, LayoutState, SCROLLBAR_WIDTH, Viewport, columns_for, tile_metrics};
-use crate::machine::{AlbumsEvent, AlbumsState, ReadyData, Section, SortBy, SortCategory};
-use crate::sort_menu::SortMenuEvent;
-
+use std::borrow::Cow;
 /// The scroll viewport's key; its width drives the grid.
 pub const VIEWPORT: &str = "albums-viewport";
 const PAD: (f32, f32) = (24.0, 14.0);
@@ -30,7 +21,6 @@ const HEADER_H: f32 = 54.0;
 const NAME: TextStyle = type_::SMALL_LINE;
 const COUNT: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0);
 const SECTION: TextStyle = type_::DATE_HEADER;
-
 /// The overview for app state `S`, reached through `lens`.
 pub fn view<S: 'static>(
     a: &Albums,
@@ -42,6 +32,7 @@ pub fn view<S: 'static>(
     let narrow = width != Width::Wide;
     let sort = a.sort_by();
     let open = a.menu_open();
+    let is_loading = matches!(a.state(), AlbumsState::Loading { .. });
     let mut root = col().key("albums").grow(1.0).min_h(0.0).w_full();
     let (count, body) = match a.state() {
         AlbumsState::Loading { .. } => (None, loading(p, narrow)),
@@ -60,19 +51,19 @@ pub fn view<S: 'static>(
             ready(p, lens, lens_mut, data, narrow),
         ),
     };
-    root = root.child(header(p, lens_mut, sort, count, open, narrow));
+    root = root.child(header(p, lens_mut, sort, count, is_loading, open, narrow));
     root = root.child(body);
     if open {
         root = root.child(sort_menu(p, lens_mut, sort));
     }
     root
 }
-
 fn header<S: 'static>(
     p: &Palette,
     lens_mut: fn(&mut S) -> &mut Albums,
     sort: SortBy,
     count: Option<usize>,
+    is_loading: bool,
     open: bool,
     narrow: bool,
 ) -> El {
@@ -81,9 +72,10 @@ fn header<S: 'static>(
         .gap(2.0)
         .min_w(0.0)
         .child(text("Albums").font(type_::H3_GALLERY).color(p.text).truncate());
-    lines = match count {
-        Some(count) => lines.child(text(albums_count(count)).font(type_::SMALL_LINE).color(p.text_muted)),
-        None => lines.child(el().w(64.0).h(14.0).radius(4.0).fill(p.fill_faint)),
+    lines = match (count, is_loading) {
+        (Some(count), _) => lines.child(text(albums_count(count)).font(type_::SMALL_LINE).color(p.text_muted)),
+        (None, true) => lines.child(el().w(64.0).h(14.0).radius(4.0).fill(p.fill_faint)),
+        (None, false) => lines,
     };
     row()
         .key("albums-header")
@@ -102,6 +94,7 @@ fn header<S: 'static>(
                 .controls("albums-sort-menu")
                 .expanded(open)
                 .focusable(true)
+                .press_on_return()
                 .focus_ring(1.0, 2.0, p.accent)
                 .size(38.0, 38.0)
                 .radius(radius::BUTTON)
@@ -121,8 +114,8 @@ fn ready<S: 'static>(
     data: &ReadyData,
     narrow: bool,
 ) -> El {
-    // The viewport mounts before the layout is measured: its first layout reports the
-    // width that measures it. Rows mount only once the machine has a measured layout.
+    // The viewport mounts before the layout is measured; its first layout reports the width.
+    let pad = if narrow { PAD.1 } else { PAD.0 };
     let mut viewport = col()
         .key(VIEWPORT)
         .grow(1.0)
@@ -130,11 +123,10 @@ fn ready<S: 'static>(
         .w_full()
         .scroll(ScrollSpec { stick_bottom: false })
         .on_layout_tx(move |s: &mut S, rect: [f32; 4], tx| {
-            // Net content width: `AlbumsOverview.tsx:191-196` subtracts the scrollbar
-            // before dividing columns (finding F8).
+            // Tiles' width: the scrollbar and row side padding leave less than the box.
             let changed = lens_mut(s).handle(
                 AlbumsEvent::Resized {
-                    width: (rect[2] - SCROLLBAR_WIDTH).max(1.0),
+                    width: (rect[2] - SCROLLBAR_WIDTH - 2.0 * pad).max(1.0),
                     scale: tx.scale(),
                     narrow,
                 },
@@ -195,7 +187,6 @@ fn build_row<S: 'static>(a: &Albums, p: &Palette, lens_mut: fn(&mut S) -> &mut A
         }
     }
 }
-
 fn tile<S: 'static>(
     a: &Albums,
     p: &Palette,
@@ -209,8 +200,7 @@ fn tile<S: 'static>(
         .size(size, size)
         .radius(20.0)
         .fill(p.fill_faint);
-    // Bind the admission handle as soon as it exists, not only once decoded: the tile keeps
-    // the handle across renders and the pool's later `Paint` lands in it (gallery precedent).
+    // Bind the admission handle now so the pool's later `Paint` lands in this tile.
     if let AlbumsState::Ready(data) = a.state()
         && let Some(cover_handle) = data.covers.get(&id)
     {
@@ -363,6 +353,7 @@ fn message<S: 'static>(p: &Palette, why: &str, retry: bool, lens_mut: fn(&mut S)
                 .role("button")
                 .label("Retry")
                 .focusable(true)
+                .press_on_return()
                 .focus_ring(1.0, 2.0, p.accent)
                 .px(12.0)
                 .py(6.0)
@@ -377,7 +368,6 @@ fn message<S: 'static>(p: &Palette, why: &str, retry: bool, lens_mut: fn(&mut S)
     }
     body
 }
-
 fn albums_count(count: usize) -> String {
     if count == 1 {
         "1 album".into()

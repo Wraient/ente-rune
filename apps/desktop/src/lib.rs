@@ -358,6 +358,17 @@ pub fn spec() -> AppSpec<State> {
             s.section = Section::Albums;
             s.albums = Albums::loading();
         }),
+        ("albums-failed", |s| {
+            s.section = Section::Albums;
+            s.albums = Albums::loading();
+            s.albums.handle(
+                ente_feature_albums::machine::AlbumsEvent::AlbumsFailed {
+                    attempt: 0,
+                    message: "network timeout".into(),
+                },
+                None,
+            );
+        }),
         ("search", |s| s.section = Section::Search),
         ("gallery-empty", |s| {
             s.section = Section::Photos;
@@ -523,7 +534,9 @@ fn card(s: &State, p: &Palette, width: Width) -> El {
                 width,
             )
         }
-        Section::Albums => ente_feature_albums::view::view(
+        // Production stays on the placeholder until the paged query wiring lands; a
+        // permanent loading screen would claim work that is not in flight.
+        Section::Albums if matches!(&s.engine_config, EngineConfig::Fixture) => ente_feature_albums::view::view(
             &s.albums,
             p,
             |s: &State| &s.albums,

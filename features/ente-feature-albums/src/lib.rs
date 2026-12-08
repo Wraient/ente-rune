@@ -36,7 +36,7 @@ pub use sort_menu::{SortMenuEvent, SortMenuState};
 
 use ente_media::DecodeExecutor;
 
-use machine::{AlbumsEffect, AlbumsEvent, AlbumsState, SortBy};
+use machine::{AlbumsEvent, AlbumsState, SortBy};
 
 /// Which decode executor is built on [`Albums::start`]. Tests inject a manual pool so
 /// completion is deterministic; production builds `ente_media::DecodePool`.
@@ -74,9 +74,9 @@ impl Albums {
     /// The first query the shell runs after [`Albums::loading`]: `Loading` holds attempt 0
     /// with no answer in flight, so the shell emits this `Load { attempt: 0 }` before
     /// anything else. Empty once the first answer lands.
-    pub fn initial_load(&self) -> Vec<AlbumsEffect> {
+    pub fn initial_load(&self) -> Vec<machine::AlbumsEffect> {
         match &self.state {
-            AlbumsState::Loading { attempt, .. } => vec![AlbumsEffect::Load { attempt: *attempt }],
+            AlbumsState::Loading { attempt, .. } => vec![machine::AlbumsEffect::Load { attempt: *attempt }],
             AlbumsState::Ready(_) | AlbumsState::Empty { .. } | AlbumsState::Failed { .. } => Vec::new(),
         }
     }

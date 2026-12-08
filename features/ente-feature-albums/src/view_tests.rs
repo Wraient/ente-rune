@@ -180,7 +180,10 @@ fn loading_state_renders_the_header_skeleton_and_tile_placeholders() {
 #[test]
 fn layout_reports_visible_rows_and_paints_visible_covers() {
     let mut rt = runtime(Fixture::Mixed, space::WINDOW);
-    assert!(rt.state.visible().is_some(), "the first layout reports its rows");
+    let super::machine::AlbumsState::Ready(data) = rt.state.state() else {
+        panic!("not ready")
+    };
+    assert!(data.visible.is_some(), "the first layout reports its rows");
     assert!(rt.state.decoding() > 0, "visible covers are admitted");
     settle(&mut rt);
     assert!(rt.state.settled());
@@ -193,4 +196,41 @@ fn layout_reports_visible_rows_and_paints_visible_covers() {
         .get(&1)
         .is_some_and(|cover| matches!(cover.state, super::covers::CoverState::Ready { .. }));
     assert!(ready, "the visible favourite's cover decoded and painted");
+}
+
+#[test]
+fn layout_width_excludes_the_scrollbar_and_row_padding() {
+    let rt = runtime(Fixture::Mixed, space::WINDOW);
+    let viewport = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(super::view::VIEWPORT))
+        .expect("viewport mounted")
+        .rect[2];
+    let super::machine::AlbumsState::Ready(data) = rt.state.state() else {
+        panic!("not ready")
+    };
+    let width = data.viewport.expect("layout reported a width").width;
+    let expected = viewport - super::layout::SCROLLBAR_WIDTH - 2.0 * 24.0;
+    assert!(
+        (width - expected).abs() < 0.01,
+        "width {width} should be the viewport {viewport} minus scrollbar and 24 pt side padding"
+    );
+}
+
+#[test]
+fn sort_and_retry_activate_on_enter() {
+    use rune::{Key, KeyEvent};
+
+    let mut rt = runtime(Fixture::Mixed, space::WINDOW);
+    rt.update(|_, tx| tx.focus("albums-sort", true));
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("albums-sort-menu").is_some(), "Enter opens the sort menu");
+
+    let mut rt = runtime(Fixture::Failed, space::WINDOW);
+    rt.update(|_, tx| tx.focus("albums-retry", true));
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("albums-skeleton").is_some(), "Enter retries from Failed");
 }
