@@ -221,6 +221,12 @@ pub struct MetadataInput<'a> {
     pub title: &'a str,
     pub kind: MediaKind,
     pub stamp: SourceStamp,
+    /// Dedupe digest computed by the Hash stage. The metadata reader must store it as the
+    /// payload `hash`: the reference writes it into the metadata object
+    /// (`upload-service.ts:912-918`) and reads it back for dedupe identity
+    /// (`areFilesSame`, `upload-service.ts:1017-1027`; `metadataHash`,
+    /// `file-metadata.ts:106-121`), so omitting it makes the file unmatchable later.
+    pub hash: &'a DedupeHash,
 }
 
 /// The metadata slice supplies the exact JSON body; the runner only encrypts it.
