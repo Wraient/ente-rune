@@ -27,9 +27,11 @@ baseline also fails: a new scene added to render_snapshots.sh without its baseli
 must not slip through uncompared (a renamed scene fails twice, once per side).
 """
 import argparse
+import os
 import struct
 import sys
 import zlib
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -166,20 +168,21 @@ def downscale_box(width, height, rgba, n):
     if width % n or height % n:
         raise ValueError(f"{width}x{height} is not divisible by {n}")
     sw, sh = width // n, height // n
+    stride = width * 4
+    area = n * n
     out = bytearray(sw * sh * 4)
     for y in range(sh):
+        # Sum the n source rows bytewise first (C-speed zip+sum over tuples),
+        # then sum each output pixel's n bytes per channel from the row sums.
+        # Same integers as the direct per-pixel loop; just far fewer of them.
+        rows = [rgba[(y * n + dy) * stride:(y * n + dy + 1) * stride] for dy in range(n)]
+        row_sum = list(map(sum, zip(*rows)))
+        dst = y * sw * 4
         for x in range(sw):
-            sums = [0, 0, 0, 0]
-            for dy in range(n):
-                row = (y * n + dy) * width * 4
-                for dx in range(n):
-                    off = row + (x * n + dx) * 4
-                    for c in range(4):
-                        sums[c] += rgba[off + c]
-            area = n * n
-            dst = (y * sw + x) * 4
+            base = x * n * 4
+            o = dst + x * 4
             for c in range(4):
-                out[dst + c] = sums[c] // area
+                out[o + c] = sum(row_sum[base + c:base + n * 4:4]) // area
     return sw, sh, bytes(out)
 
 
@@ -233,6 +236,39 @@ def prepare(src, dst, downscale):
     return None
 
 
+def _compare_one(task):
+    """Compare one baseline/render pair; returns (line, failed). Top-level so
+    ProcessPoolExecutor can pickle it. Prints nothing; the parent prints in
+    baseline order, so output is identical to the serial loop."""
+    name, base_path, actual_path, diffs, tolerance, max_ratio, downscale = task
+    tag = f"{name}:"
+    if not Path(actual_path).is_file():
+        return f"{tag} FAIL (no render at {actual_path})", True
+    try:
+        bw, bh, bpix = decode_png(Path(base_path).read_bytes())
+    except (OSError, ValueError) as e:
+        return f"{tag} FAIL (unreadable baseline: {e})", True
+    try:
+        aw, ah, apix = decode_png(Path(actual_path).read_bytes())
+        aw, ah, apix = downscale_box(aw, ah, apix, downscale)
+    except (OSError, ValueError) as e:
+        return f"{tag} FAIL (unreadable render: {e})", True
+    if (bw, bh) != (aw, ah):
+        return f"{tag} FAIL (scaled size {aw}x{ah}, baseline {bw}x{bh})", True
+    if bpix == apix:
+        return f"{tag} OK (identical, {bw}x{bh})", False
+    differing, total = compare(bpix, apix, tolerance)
+    ratio = differing / total
+    if ratio <= max_ratio:
+        return f"{tag} OK ({differing}/{total} = {ratio:.4%} within tolerance)", False
+    diff_path = Path(diffs) / name
+    try:
+        diff_path.write_bytes(encode_png(bw, bh, diff_image(bpix, apix, tolerance)))
+    except OSError as e:
+        return f"{tag} FAIL ({differing}/{total} = {ratio:.4%}; cannot write {diff_path}: {e})", True
+    return f"{tag} FAIL ({differing}/{total} = {ratio:.4%} exceeds {max_ratio:.4%}; diff at {diff_path})", True
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description="Compare rendered PNGs against golden baselines.")
     parser.add_argument("--prepare", action="store_true",
@@ -270,48 +306,24 @@ def main(argv):
     for name in stray:
         print(f"{name}: FAIL (render has no baseline)")
         failures += 1
-    for base_path in baselines:
-        name = base_path.name
-        actual_path = Path(args.actual) / name
-        tag = f"{name}:"
-        if not actual_path.is_file():
-            print(f"{tag} FAIL (no render at {actual_path})")
-            failures += 1
-            continue
-        try:
-            bw, bh, bpix = decode_png(base_path.read_bytes())
-        except (OSError, ValueError) as e:
-            print(f"{tag} FAIL (unreadable baseline: {e})")
-            failures += 1
-            continue
-        try:
-            aw, ah, apix = decode_png(actual_path.read_bytes())
-            aw, ah, apix = downscale_box(aw, ah, apix, args.downscale)
-        except (OSError, ValueError) as e:
-            print(f"{tag} FAIL (unreadable render: {e})")
-            failures += 1
-            continue
-        if (bw, bh) != (aw, ah):
-            print(f"{tag} FAIL (scaled size {aw}x{ah}, baseline {bw}x{bh})")
-            failures += 1
-            continue
-        if bpix == apix:
-            print(f"{tag} OK (identical, {bw}x{bh})")
-            continue
-        differing, total = compare(bpix, apix, args.tolerance)
-        ratio = differing / total
-        if ratio <= args.max_ratio:
-            print(f"{tag} OK ({differing}/{total} = {ratio:.4%} within tolerance)")
-            continue
-        diff_path = diffs / name
-        try:
-            diff_path.write_bytes(encode_png(bw, bh, diff_image(bpix, apix, args.tolerance)))
-        except OSError as e:
-            print(f"{tag} FAIL ({differing}/{total} = {ratio:.4%}; cannot write {diff_path}: {e})")
-            failures += 1
-            continue
-        print(f"{tag} FAIL ({differing}/{total} = {ratio:.4%} exceeds {args.max_ratio:.4%}; diff at {diff_path})")
-        failures += 1
+    tasks = [
+        (p.name, str(p), str(Path(args.actual) / p.name), str(diffs),
+         args.tolerance, args.max_ratio, args.downscale)
+        for p in baselines
+    ]
+    # Scenes are independent; decode+downscale is pure CPU work, so fan out
+    # across cores. executor.map preserves baseline order for printing.
+    workers = min(len(tasks), os.cpu_count() or 1)
+    if workers > 1:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            for line, failed in pool.map(_compare_one, tasks):
+                print(line)
+                failures += 1 if failed else 0
+    else:
+        for task in tasks:
+            line, failed = _compare_one(task)
+            print(line)
+            failures += 1 if failed else 0
     if failures:
         return f"{failures} of {len(baselines) + len(stray)} scene(s) regressed"
     print(f"all {len(baselines)} scene(s) match their baselines")

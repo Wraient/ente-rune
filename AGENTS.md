@@ -99,33 +99,42 @@ login and session, sync and retry, thumbnail loading, viewer, dialogs, focus, qu
    `scripts/file-size-exceptions.json` ceilings only go down), `// reason:` on every
    `#[allow(`/`#[expect(`, no machine home paths, Rune pins, and the PR size budget (warn-only
    locally; CI gates it).
-2. `cargo fmt --all --check`, `scripts/clippy.sh` (`-D warnings`), `scripts/test.sh`.
-3. CI repeats all of this plus a release-quick build, a headless snapshot (artifact `snapshots`), and
-   macOS/Windows builds.
+2. `scripts/pre-pr.sh` (fast): guardrails, script fixtures, fmt, and `cargo check` plus the tests
+   of only the crates touched vs `origin/main`, all cargo work through `build-slot`. `--full`
+   adds the whole-workspace clippy (`-D warnings`), all tests and the stress re-runs.
+3. Open a draft PR early and let CI do the heavy work: the full clippy/test set, a release-quick
+   build, headless snapshots (artifact `snapshots`) against the golden baselines, and macOS/Windows
+   builds.
 
 ## Pre-PR loop (every agent, every push)
 
-Bots and reviewers must find nothing new. Run this loop *before* opening or pushing a PR, until a
-full pass changes nothing (at most 3 passes, then report what remains). Implementers and reviewers
-also follow [docs/garden/agent-protocols.md](docs/garden/agent-protocols.md): prove every fix,
-scan for regressions, mutation-verify claimed test pins.
+Locally, run only the fast `scripts/pre-pr.sh`; CI does the heavy work. Open a draft PR early:
+CI, CodeRabbit and the cross-model review start together on it, and the implementer fixes all
+findings in one batch. Implementers and reviewers also follow
+[docs/garden/agent-protocols.md](docs/garden/agent-protocols.md): prove every fix, scan for
+regressions, mutation-verify claimed test pins.
 
-1. `scripts/pre-pr.sh`: guardrails, fmt, clippy, tests, a stress re-run of the touched crates' tests
-   (flake detector), and a local CodeRabbit review when the CLI is signed in. Rounds 1–2 (local or
-   hosted) fix or rebut every CodeRabbit, Greptile and Codex-bot finding, minor included, or add the
-   decision to [docs/garden/decisions.md](docs/garden/decisions.md); each leaked minor costs a full
-   CI and review round. After two hosted CodeRabbit rounds, follow "Bounded review rounds" below.
+1. `scripts/pre-pr.sh` (fast): guardrails, fmt, `cargo check` plus the tests of only the crates
+   touched vs `origin/main`, through `build-slot`; a local CodeRabbit review runs only when the
+   CLI is signed in. `--full` adds clippy, all tests and the stress re-runs (CI runs the full
+   clippy/test set).
 2. **Cross-model review.** A reviewer that is a *different model* from the author reviews the whole
    diff against [docs/garden/review-checklist.md](docs/garden/review-checklist.md) and
    [docs/garden/decisions.md](docs/garden/decisions.md), given the diff, the checklist and the task,
-   with no access to the author's reasoning, and returns file:line findings. Spawn it yourself if your
-   harness can; otherwise the orchestrator runs it before you push. When your harness can do neither,
-   an optional tool is `scripts/xreview.sh` (hosted free-model route via OpenCode, run on the
-   commit you are about to push -- no push needed). This sends private source to an external
-   provider: it is opt-in, never a silent default. Read the data-handling terms in
-   `docs/garden/mechanical-checks.md` and set `XREVIEW_AUTHOR_MODEL` before choosing it. Same-model self-review missed every gap in #19.
-3. Fix every finding, with a test that fails without the fix, then go back to step 1.
-4. In the PR body, list what the loop caught and fixed, plus anything deliberately left (with
+   with no access to the author's reasoning, and returns file:line findings. It starts with the
+   draft PR, in parallel with CI and CodeRabbit. Spawn it yourself if your harness can; otherwise
+   the orchestrator runs it. When your harness can do neither, an optional tool is
+   `scripts/xreview.sh` (hosted free-model route via OpenCode, run on the commit you are about to
+   push -- no push needed). This sends private source to an external provider: it is opt-in, never
+   a silent default. Read the data-handling terms in `docs/garden/mechanical-checks.md` and set
+   `XREVIEW_AUTHOR_MODEL` before choosing it. Same-model self-review missed every gap in #19.
+3. Fix every realistic **Major** finding in one batch, with a test that fails without the fix.
+   Minor, nitpick and hypothetical findings never block merge and get no fix rounds: reply briefly
+   (a rebuttal, or a deferral to the per-PR `review-followup` issue), then resolve the thread.
+   Decisions that overturn a finding go in [docs/garden/decisions.md](docs/garden/decisions.md).
+4. Agents never end a turn while a build or CI run they started is pending: wait for it in the
+   foreground, e.g. `gh run watch <id> --exit-status`.
+5. In the PR body, list what the loop caught and fixed, plus anything deliberately left (with
    evidence) under **Pre-PR loop**.
 
 `.githooks/pre-push` runs the no-compile half (guardrails, fmt) on every push; enable it once per
@@ -148,21 +157,21 @@ clone with `git config core.hooksPath .githooks`, and never bypass it with `--no
   capability, or add the `size-exception` label **and** a matching
   [decisions](docs/garden/decisions.md) entry explaining why it cannot split. (#4 at +7.5k lines took
   20 commits, 44 threads and 16 hours.)
-- **No stacking:** branch from `main`, never from another open PR. If work depends on an unmerged
-  PR, land that PR first; run independent slices in parallel instead.
+- **No stacking:** branch from `main`, never from another open PR. Dependent work lands a small
+  interface PR first (types and state-machine enums), then parallel slices on main; never stack
+  slices on an unmerged PR.
 - Small PRs, one concern each; [Conventional Commits](https://www.conventionalcommits.org/) titles
   (`feat:`, `fix:`, `chore:`, `docs:`, `refactor:`, `test:`, `perf:`, `ci:`). No AI attribution or
   co-author lines in commits or PR bodies.
-- **Merge gate:** squash-merge only when every CI check is green **and** every review-bot finding is
-  fixed or rebutted with evidence, and its thread is resolved — except sub-Major findings after two
-  hosted rounds (next bullet). Never force-push `main`.
-- **Bounded review rounds:** rounds 1–2 (local or hosted) fix or rebut every CodeRabbit, Greptile and
-  Codex-bot finding, minor included, and resolve its thread. After two hosted CodeRabbit review rounds
-  on a PR, Critical and Major findings still block until fixed or rebutted; every new finding below
-  Major from any of those bots (Minor, Trivial/nitpick, "architecture" notes) is not fixed in that
-  PR — put all of them in one follow-up issue per PR titled `Follow-ups from PR #N review`, label it
-  `review-followup`, checklist with thread links, reply to each thread with the issue link, then
-  resolve it.
+- **Merge gate:** squash-merge only when every CI check is green **and** every realistic Major
+  review finding is fixed or rebutted with evidence, and its thread is resolved. Minor, nitpick and
+  hypothetical findings never block (next bullet). Never force-push `main`.
+- **Sub-Major findings:** Critical and Major findings still block until fixed or rebutted. Every
+  finding below Major from CodeRabbit, Greptile or Codex-bot (Minor, Trivial/nitpick,
+  "architecture" notes) is not fixed in that PR and gets no fix rounds: put all of them in one
+  follow-up issue per PR titled `Follow-ups from PR #N review`, label it `review-followup`,
+  checklist with thread links, reply to each thread with the issue link (or a brief rebuttal when
+  it is simply wrong), then resolve it.
 - **WIP limit:** up to about 8 open feature PRs and concurrent agents, prioritised along the MVP
   path (login → gallery → viewer → wiring → logout). Concurrent PRs must own disjoint file areas: one
   agent per crate, module or feature area, named in its brief, so branches never edit the same files.
@@ -170,11 +179,12 @@ clone with `git config core.hooksPath .githooks`, and never bypass it with `--no
   Review gates are unchanged by concurrency. This is orchestrator-enforced, not a CI check: open a PR
   only for work the orchestrator assigned.
 - `main` is branch-protected, admins included: changes land by PR with the `guardrails`, `linux`,
-  `build (macos-latest)`, `build (windows-latest)` and `CodeRabbit` checks green on an
-  up-to-date branch (so auto-merge waits for CodeRabbit's review; Greptile reviews when it has
-  credits but is not a required check), every
-  conversation resolved, linear history, no force pushes or deletion. Bot findings still need a
-  human-checked fix or evidence-backed rebuttal; protection can't judge that.
+  `build (macos-latest)`, `build (windows-latest)` and `CodeRabbit` checks green (Greptile reviews
+  when it has credits but is not a required check), every conversation resolved, linear history, no
+  force pushes or deletion. Branches no longer need to be up to date with `main` to merge
+  (protection must not require up-to-date branches): main CI on push is the backstop, and a red
+  `main` is fixed first. Major bot findings still need a human-checked fix or evidence-backed
+  rebuttal; protection can't judge that.
 
 ## Disk and machine etiquette
 

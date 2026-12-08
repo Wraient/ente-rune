@@ -54,10 +54,17 @@ jobs:
       - name: Verify pinned vips sizes and SHA-256
         run: python3 -I scripts/fetch-vips.py verify
 
-  linux:
+  # The former serial `linux` job, split so lint, tests and the release
+  # build+snapshots gate run in parallel instead of one after another. Each
+  # part keeps its own rust-cache (key + job id are both in the cache key, and
+  # clippy/test/release artifacts cannot reuse each other), saved only from
+  # main, including on failure so a red main still warms the next run. The
+  # `linux` aggregator below keeps the exact required-check name and fails
+  # when any part fails or is cancelled.
+  linux-lint:
     needs: guardrails
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # mesa-vulkan-drivers = lavapipe, a CPU Vulkan for headless snapshots; libdbus-1-dev for the
@@ -69,8 +76,28 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: linux
+          key: linux-lint
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - run: cargo fmt --all --check
+      - run: scripts/clippy.sh
+
+  linux-test:
+    needs: guardrails
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Native dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libwayland-dev libxkbcommon-dev libdbus-1-dev mesa-vulkan-drivers libvulkan1 libheif-examples libheif-plugin-x265 libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libclang-dev ffmpeg
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: linux-test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       - name: Restore verified vips assets
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -78,11 +105,33 @@ jobs:
           key: vips-${{ hashFiles('packaging/vips/manifest.json') }}
       - name: Stage the Linux vips helper for real-conversion tests
         run: python3 -I scripts/fetch-vips.py fetch --target linux-x86_64
-      - run: cargo fmt --all --check
-      - run: scripts/clippy.sh
       - run: scripts/test.sh
         env:
           ENTE_REQUIRE_HEIC_FIXTURE: "1"
+
+  linux-release:
+    needs: guardrails
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Native dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libwayland-dev libxkbcommon-dev libdbus-1-dev mesa-vulkan-drivers libvulkan1 libheif-examples libheif-plugin-x265 libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libclang-dev ffmpeg
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: linux-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: Restore verified vips assets
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: target/vips-cache
+          key: vips-${{ hashFiles('packaging/vips/manifest.json') }}
+      - name: Stage the Linux vips helper for real-conversion tests
+        run: python3 -I scripts/fetch-vips.py fetch --target linux-x86_64
       - name: Build (release-quick, with Rune's headless tooling)
         run: cargo build --locked -p ente-desktop --profile release-quick --features tooling
       - name: Headless snapshots of the gallery
@@ -115,6 +164,23 @@ jobs:
             snapshots/
           retention-days: 7
           if-no-files-found: warn
+
+  linux:
+    needs: [linux-lint, linux-test, linux-release]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Aggregate linux-lint, linux-test and linux-release
+        run: |
+          failed=0
+          for result in "${{ needs.linux-lint.result }}" "${{ needs.linux-test.result }}" "${{ needs.linux-release.result }}"; do
+            if [ "$result" != "success" ]; then failed=1; fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "a linux part did not succeed"
+            exit 1
+          fi
 
   build:
     needs: guardrails

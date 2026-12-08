@@ -1,7 +1,10 @@
 # Mechanical loop checks
 
-`scripts/pre-pr.sh` runs guardrails, script fixtures, Rust checks/tests, stress
-repeats and local CodeRabbit when signed in. Cache pruning is a separate opt-in command.
+`scripts/pre-pr.sh` (fast default, for agents) runs guardrails, script fixtures, fmt, and
+`cargo check` plus the tests of only the crates touched vs the base, through `build-slot`; CI
+runs the full clippy/test set. `--full` adds the whole-workspace clippy/tests and stress
+repeats locally. Local CodeRabbit runs only when signed in. Cache pruning is a separate
+opt-in command.
 `XREVIEW_AUTHOR_MODEL=provider/model scripts/xreview.sh 'task description'` is the separate cross-model step. Commit
 first; both the size check and review use the committed diff against the merge
 base with `origin/main` (`BASE` overrides it).
@@ -20,10 +23,10 @@ the label reruns CI so the gate sees the current label set.
 `--no-renames` means a pure move counts as a full delete plus add: split moves into their own PR, or
 use the size-exception path. `PR_SIZE_BUDGET` overrides the threshold and `BASE` the comparison base.
 
-## Follow-up issues (bounded review rounds)
+## Follow-up issues (sub-Major findings)
 
-After two hosted CodeRabbit review rounds on a PR, new sub-Major findings from CodeRabbit, Greptile or
-Codex-bot do not go into that PR. Open one issue per PR titled `Follow-ups from PR #N review`, label
+Sub-Major findings from CodeRabbit, Greptile or Codex-bot do not go into that PR and get no fix
+rounds, in any review round. Open one issue per PR titled `Follow-ups from PR #N review`, label
 it `review-followup`, and list every finding as a checklist item with a link to its review thread.
 Reply to each thread with the issue link, then resolve the thread. Critical and Major findings still
 block the PR until fixed or rebutted with evidence.
@@ -108,7 +111,7 @@ its database records. No persistent configuration is changed. OpenCode's install
 
 ## Visual-regression gate
 
-The `linux` job renders every scene in `scripts/render_snapshots.sh` (that script is the
+The `linux-release` job renders every scene in `scripts/render_snapshots.sh` (that script is the
 scene list's single source of truth; the baselines workflow shares it) and compares each
 PNG against its golden baseline in `tests/visual/baselines/` with
 `scripts/visual_compare.py` (stdlib only): each render is box-downscaled by `--downscale`
