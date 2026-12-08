@@ -178,8 +178,14 @@ fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> boo
         dispatch_and_run(&mut s.auth, answers, tx);
         changed = true;
     }
-    if let EngineEvent::FullFileReady { id, path } = &event {
-        changed |= crate::viewer_host::ready(s, now, *id, path.clone(), tx);
+    match &event {
+        EngineEvent::FullFileReady { id, path } => {
+            changed |= crate::viewer_host::ready(s, now, *id, path.clone(), tx);
+        }
+        EngineEvent::FullFileFailed { id, retryable } => {
+            changed |= crate::viewer_host::failed(s, now, *id, *retryable, tx);
+        }
+        _ => {}
     }
     // The gallery consumes the same stream (timeline, sync, thumbnails); it ignores auth
     // answers. One pump keeps ordering identical for both machines.

@@ -183,6 +183,11 @@ pub struct State {
     wake_signal: Option<std::sync::mpsc::Sender<()>>,
     #[cfg(test)]
     test_event: Option<ente_sync::Event>,
+    /// Test-only: an engine-sourced full-file request is treated as admitted even though the
+    /// fixture runtime has no engine. The test supplies the engine's answer through
+    /// `test_event`, so the host journey covers the wiring without a real worker.
+    #[cfg(test)]
+    pub(crate) test_fetch_admitted: bool,
     /// Test-only count of logout requests the shell actually submitted, so a UI test can
     /// distinguish a resubmit from the same refusal dialog merely staying mounted.
     #[cfg(test)]
@@ -226,6 +231,8 @@ impl State {
             wake_signal: None,
             #[cfg(test)]
             test_event: None,
+            #[cfg(test)]
+            test_fetch_admitted: false,
             #[cfg(test)]
             auth_logout_requests: 0,
         }

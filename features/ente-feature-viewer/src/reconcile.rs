@@ -300,17 +300,23 @@ pub(crate) fn retry_current(open: &mut OpenViewer, now: f64, fx: &mut Vec<Viewer
     }
 }
 
-/// Shows the source machine's terminal refusal on the current slide (`ViewerEvent::SourceFailed`).
+/// Shows the source machine's terminal failure on the current slide (`ViewerEvent::SourceFailed`).
 /// The failure uses the existing slot so the status island and Retry button match a leased-fetch
-/// failure (`download-progress.ts:4-16`); only the fetch admission this slice issued is replaceable,
-/// because a decoding/ready slot has live work of its own. Returns whether the state changed.
-pub(crate) fn fail_source(open: &mut OpenViewer, file_id: i64, fx: &mut Vec<ViewerEffect>) -> bool {
+/// failure (`download-progress.ts:4-16`); `retryable` picks that same disposition, so corrupt
+/// bytes are terminal instead of offering a Retry that cannot succeed. Only the fetch admission
+/// this slice issued is replaceable, because a decoding/ready slot has live work of its own.
+/// Returns whether the state changed.
+pub(crate) fn fail_source(open: &mut OpenViewer, file_id: i64, retryable: bool, fx: &mut Vec<ViewerEffect>) -> bool {
     if open.current_item().id != file_id || open.current_item().kind != FileKind::Image {
         return false;
     }
     let failed = SlotState::Failed {
         message: "the full file could not be downloaded".into(),
-        disposition: FailureDisposition::Retryable,
+        disposition: if retryable {
+            FailureDisposition::Retryable
+        } else {
+            FailureDisposition::Permanent
+        },
         retries: MAX_ATTEMPTS,
     };
     match open.slots.iter_mut().find(|slot| slot.file_id == file_id) {

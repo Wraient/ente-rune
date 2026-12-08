@@ -313,7 +313,13 @@ fn a_refused_full_file_retries_then_shows_the_retryable_failure() {
             rt.state.viewer_source.phase()
         );
     }
-    assert_eq!(rt.state.viewer_source.phase(), SourcePhase::Failed { file: id });
+    assert_eq!(
+        rt.state.viewer_source.phase(),
+        SourcePhase::Failed {
+            file: id,
+            retryable: true
+        }
+    );
     let ViewerState::Open(open) = rt.state.viewer.state() else {
         panic!("viewer closed");
     };
@@ -333,6 +339,114 @@ fn a_refused_full_file_retries_then_shows_the_retryable_failure() {
         matches!(rt.state.viewer_source.phase(), SourcePhase::Retrying { file, retries: 1, .. } if file == id),
         "Retry starts a fresh bounded sequence: {:?}",
         rt.state.viewer_source.phase()
+    );
+}
+
+#[test]
+fn an_admitted_full_file_that_fails_retries_then_shows_the_retryable_failure() {
+    let mut rt = runtime();
+    settle_gallery(&mut rt);
+    // The fixture runtime has no engine; stage the admission and answer through test events.
+    rt.state.gallery.model.tiles.source = ente_feature_gallery::machine::Source::Engine;
+    rt.state.test_fetch_admitted = true;
+    let id = rt.state.gallery.model.items[0].id;
+    open_file(&mut rt, id);
+    assert!(
+        matches!(rt.state.viewer_source.phase(), SourcePhase::Fetching { file, retries: 0, .. } if file == id),
+        "the request is admitted and awaits its first answer: {:?}",
+        rt.state.viewer_source.phase()
+    );
+    let fail = |rt: &mut rune::Runtime<State>, retries: u8, delay: f64| {
+        rt.state.test_event = Some(EngineEvent::FullFileFailed { id, retryable: true });
+        rt.update(|_, tx| tx.request_poll());
+        rt.frame(0.1);
+        assert!(
+            matches!(
+                rt.state.viewer_source.phase(),
+                SourcePhase::Retrying { file, retries: pending, .. } if file == id && pending == retries
+            ),
+            "failure {retries} waits on its backoff: {:?}",
+            rt.state.viewer_source.phase()
+        );
+        rt.frame(delay);
+        assert!(
+            matches!(
+                rt.state.viewer_source.phase(),
+                SourcePhase::Fetching { file, retries: next, .. } if file == id && next == retries
+            ),
+            "the backoff re-admits the file: {:?}",
+            rt.state.viewer_source.phase()
+        );
+    };
+    fail(&mut rt, 1, 0.5);
+    fail(&mut rt, 2, 1.0);
+    fail(&mut rt, 3, 2.0);
+    // The fourth failure exhausts the bounded sequence and reaches the viewer's Retry.
+    rt.state.test_event = Some(EngineEvent::FullFileFailed { id, retryable: true });
+    rt.update(|_, tx| tx.request_poll());
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.viewer_source.phase(),
+        SourcePhase::Failed {
+            file: id,
+            retryable: true
+        }
+    );
+    let ViewerState::Open(open) = rt.state.viewer.state() else {
+        panic!("viewer closed");
+    };
+    assert!(
+        matches!(
+            open.current_progress(),
+            Some(ViewerProgress::Failed { retryable: true, .. })
+        ),
+        "the viewer shows the retryable failure: {:?}",
+        open.current_progress()
+    );
+    let (x, y) = rt.find("viewer-retry").expect("the Retry button is shown");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0);
+    assert!(
+        matches!(rt.state.viewer_source.phase(), SourcePhase::Fetching { file, retries: 0, .. } if file == id),
+        "Retry starts a fresh bounded sequence: {:?}",
+        rt.state.viewer_source.phase()
+    );
+}
+
+#[test]
+fn a_full_file_failure_for_a_file_the_source_is_not_fetching_changes_nothing() {
+    let mut rt = runtime();
+    settle_gallery(&mut rt);
+    rt.state.gallery.model.tiles.source = ente_feature_gallery::machine::Source::Engine;
+    rt.state.test_fetch_admitted = true;
+    let items: Vec<i64> = rt.state.gallery.model.items.iter().map(|item| item.id).collect();
+    let (id, other) = (items[0], items[1]);
+    open_file(&mut rt, id);
+    let before = rt.state.viewer_source.phase();
+    assert!(
+        matches!(before, SourcePhase::Fetching { file, attempt: 1, retries: 0 } if file == id),
+        "the request is admitted: {before:?}"
+    );
+    // The engine can answer a request the viewer already left; it must not fail the live one.
+    rt.state.test_event = Some(EngineEvent::FullFileFailed {
+        id: other,
+        retryable: true,
+    });
+    rt.update(|_, tx| tx.request_poll());
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.viewer_source.phase(),
+        before,
+        "a failure for a file the source is not fetching changes nothing"
+    );
+    let ViewerState::Open(open) = rt.state.viewer.state() else {
+        panic!("viewer closed");
+    };
+    assert!(
+        !matches!(open.current_progress(), Some(ViewerProgress::Failed { .. })),
+        "the live file keeps fetching: {:?}",
+        open.current_progress()
     );
 }
 

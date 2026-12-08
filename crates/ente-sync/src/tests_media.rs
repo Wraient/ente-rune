@@ -179,6 +179,32 @@ async fn cached_thumbnail_uses_private_disk_without_network() -> Result<()> {
 }
 
 #[test]
+fn full_file_failures_are_retryable_only_when_a_retry_could_help() {
+    use ente_core::crypto;
+    use ente_core::http;
+    let http = |status| http::Error::Http {
+        status,
+        path: "/files/download/v3/33".into(),
+    };
+    // Server and connection failures can succeed later; undecryptable bytes and a bad
+    // envelope cannot, and a local write failure is not a network retry.
+    for retryable in [
+        anyhow::Error::new(ente_photos::files::Error::Http(http(503))),
+        anyhow::Error::new(ente_photos::files::Error::Http(http(429))),
+    ] {
+        assert!(media::download_retryable(&retryable), "{retryable:#}");
+    }
+    for permanent in [
+        anyhow::Error::new(ente_photos::files::Error::Http(http(403))),
+        anyhow::Error::new(ente_photos::files::Error::Crypto(crypto::Error::DecryptionFailed)),
+        anyhow::Error::new(ente_photos::files::Error::DownloadApiUnavailable(33)),
+        anyhow::anyhow!("file is not in the timeline"),
+    ] {
+        assert!(!media::download_retryable(&permanent), "{permanent:#}");
+    }
+}
+
+#[test]
 fn superseded_full_file_event_never_points_to_a_deleted_file() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (first, second) = (dir.path().join("1.full"), dir.path().join("2.full"));

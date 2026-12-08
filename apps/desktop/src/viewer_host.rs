@@ -3,8 +3,9 @@
 //! The viewer covers the still-mounted gallery, as `FileListWithViewer.tsx:169-174,218-262`
 //! (ente 82415edd) mounts the list under it, so the grid's scroll position survives; closing
 //! returns focus to the opened tile (`photoswipe-core.ts:196,261-265`). Gallery timeline changes
-//! forward as `TimelineUpdated` (`photoswipe-core.ts:365-386`), and a refused full-file request
-//! backs off and ends in the viewer's retryable "Couldn't download" state.
+//! forward as `TimelineUpdated` (`photoswipe-core.ts:365-386`, `FileViewer.tsx:1426-1430`), and a
+//! refused or failed full-file request backs off and ends in the viewer's retryable "Couldn't
+//! download" state (corrupt bytes end it terminally instead).
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -75,6 +76,26 @@ pub(crate) fn ready(s: &mut State, now: f64, file: i64, path: std::path::PathBuf
     feed(s, now, SourceEvent::Ready { file, attempt, path }, tx)
 }
 
+/// An admitted full-file download failed (`ente_sync::Event::FullFileFailed`). Like `ready`,
+/// the legacy event has no attempt token, so it answers the live request for that file. A
+/// failure for any other file, or one whose fetch the source already left, changes nothing:
+/// the superseded or wiped job owes an answer only to a source that has moved on.
+pub(crate) fn failed(s: &mut State, now: f64, file: i64, retryable: bool, tx: &mut Tx) -> bool {
+    let Some(attempt) = s.viewer_source.fetch_attempt(file) else {
+        return false;
+    };
+    feed(
+        s,
+        now,
+        SourceEvent::Failed {
+            file,
+            attempt,
+            retryable,
+        },
+        tx,
+    )
+}
+
 /// Opens the viewer on `id` over the gallery's current list (`handleThumbnailClick`).
 fn open(s: &mut State, id: i64, now: f64, tx: &mut Tx) -> bool {
     let Some(index) = s.gallery.model.items.iter().position(|item| item.id == id) else {
@@ -107,8 +128,9 @@ fn open(s: &mut State, id: i64, now: f64, tx: &mut Tx) -> bool {
     true
 }
 
-/// Forwards a changed gallery list to the open viewer (photoswipe-core.ts:365-386): it remaps
-/// by id, clamps when the current file is gone, and closes on an empty list.
+/// Forwards a changed gallery list to the open viewer: `photoswipe-core.ts:365-386` remaps by
+/// id and clamps when the current file is gone, while `FileViewer.tsx:1426-1430` closes the
+/// viewer on an empty list.
 fn forward_timeline(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if !matches!(s.viewer_mount, ViewerMount::Shown { opener: Some(_) }) {
         return false;
@@ -196,7 +218,7 @@ fn run(s: &mut State, fx: Vec<ViewerEffect>, now: f64, tx: &mut Tx) -> bool {
             ViewerEffect::Rebuild => changed = true,
             // Retry resets the failed slot and re-admits; the source machine owns the refusal.
             ViewerEffect::FetchFullFile { file_id, .. } => {
-                if matches!(s.viewer_source.phase(), SourcePhase::Failed { file } if file == file_id) {
+                if matches!(s.viewer_source.phase(), SourcePhase::Failed { file, .. } if file == file_id) {
                     changed |= feed(s, now, SourceEvent::Retry { file: file_id }, tx);
                 }
             }
@@ -238,6 +260,12 @@ fn feed(s: &mut State, now: f64, event: SourceEvent, tx: &mut Tx) -> bool {
                         }
                     }
                     (ente_feature_gallery::machine::Source::Engine, None) => {
+                        #[cfg(test)]
+                        if s.test_fetch_admitted {
+                            // The journey staged an admitted fetch; its engine answer arrives
+                            // through `State::test_event`.
+                            continue;
+                        }
                         log::warn!("viewer: no engine for a full-file request");
                         queue.push_back(SourceEvent::Refused { file, attempt });
                     }
@@ -262,8 +290,14 @@ fn feed(s: &mut State, now: f64, event: SourceEvent, tx: &mut Tx) -> bool {
                         s.source_timer = ViewerTimer::Idle;
                     }
                 }
-                SourceEffect::Failed { file } => {
-                    let fx = s.viewer.dispatch(now, ViewerEvent::SourceFailed { file_id: file });
+                SourceEffect::Failed { file, retryable } => {
+                    let fx = s.viewer.dispatch(
+                        now,
+                        ViewerEvent::SourceFailed {
+                            file_id: file,
+                            retryable,
+                        },
+                    );
                     changed |= run(s, fx, now, tx);
                 }
             }

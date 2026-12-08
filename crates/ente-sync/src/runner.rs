@@ -639,9 +639,19 @@ impl Runner {
                 // The UI can mark this tile failed and offer a retry.
                 (Media::Thumbnail, Some(Err(e))) => self.events.push(failed(format!("{e:#}"))),
                 (Media::Thumbnail, None) => self.events.push(failed("media worker stopped".into())),
-                (Media::Full, Some(Err(e))) => self.events.error(Operation::Media, e),
+                // A download that failed after admission answers with a typed failure so the
+                // viewer stops loading; Event::Error keeps its meaning for other media errors.
+                (Media::Full, Some(Err(e))) => {
+                    log::warn!("full-file download failed for {}: {e:#}", job.id);
+                    self.events.push(Event::FullFileFailed {
+                        id: job.id,
+                        retryable: media::download_retryable(&e),
+                    });
+                }
                 // Not visible, superseded or wiped: still a terminal answer for the tile (a
-                // superseded generation's answer is dropped by `drain_events`).
+                // superseded generation's answer is dropped by `drain_events`). A full-file
+                // job that was superseded or wiped owes the source no answer: the source has
+                // already moved on, and a late answer must not fail its new attempt.
                 (Media::Thumbnail, Some(Ok(None))) => self.events.push(failed("thumbnail is not available".into())),
                 (Media::Full, Some(Ok(None)) | None) => {}
             }

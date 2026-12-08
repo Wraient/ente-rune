@@ -1146,3 +1146,12 @@ follow-up. Add the `size-exception` PR label.
 - **`viewer-open` decodes inline.** Only the snapshot scene does this, so its PNG is
   deterministic; `viewer-fit-texture` (#118) does the same. The app decodes on the engine runtime,
   or on a fixture thread when there is no engine (`startup.rs`).
+
+## Viewer 3c-1: size exception (orchestrator-approved), PR #127 (2026-12-08)
+
+Viewer 3c-1: size exception (orchestrator-approved). The async full-file failure path is the same
+user-visible stall as the refusal path the PR fixes, and splitting it would merge a known
+loading-forever bug. An admitted `RequestFullFile` that fails before answering left the source in
+`Fetching` with no timer, so the viewer loaded forever; `Event::FullFileFailed` and its bounded
+retry belong with the refusal recovery that changes the same source-machine transitions. Counted
+at 1,147 non-test lines (budget 1,000) before the decision entry; the label is `size-exception`.

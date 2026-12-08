@@ -144,10 +144,22 @@ fn a_refused_fetch_backs_off_then_fails_retryably() {
     let fx = step(&mut state, now, SourceEvent::Refused { file: 7, attempt });
     assert_eq!(
         fx,
-        [SourceEffect::Close, SourceEffect::Failed { file: 7 }],
+        [
+            SourceEffect::Close,
+            SourceEffect::Failed {
+                file: 7,
+                retryable: true
+            }
+        ],
         "the last refused attempt reports a retryable failure"
     );
-    assert_eq!(state.phase(), SourcePhase::Failed { file: 7 });
+    assert_eq!(
+        state.phase(),
+        SourcePhase::Failed {
+            file: 7,
+            retryable: true
+        }
+    );
     // Late answers and stale timer tokens cannot revive the failed file.
     assert!(step(&mut state, now, ready(7, attempt)).is_empty());
     assert!(step(&mut state, now, SourceEvent::Wake { attempt }).is_empty());
@@ -163,6 +175,139 @@ fn a_refused_fetch_backs_off_then_fails_retryably() {
             retries: 0
         }
     );
+}
+
+#[test]
+fn a_retryable_download_failure_backs_off_then_fails_retryably() {
+    let mut state = SourceState::new();
+    let fx = step(&mut state, 0.0, SourceEvent::Current(Some(7)));
+    let mut attempt = fetch_attempt(&fx);
+    let mut now = 0.0;
+    // The same bounded schedule as a refusal: 0.5 s, 1 s, 2 s, then the terminal failure.
+    for (index, delay) in [0.5, 1.0, 2.0].into_iter().enumerate() {
+        let retry = index as u8 + 1;
+        let fx = step(
+            &mut state,
+            now,
+            SourceEvent::Failed {
+                file: 7,
+                attempt,
+                retryable: true,
+            },
+        );
+        assert_eq!(
+            fx,
+            [SourceEffect::WakeAt {
+                deadline: now + delay,
+                attempt,
+            }],
+            "failure {retry} must wait for its backoff timer"
+        );
+        let SourcePhase::Retrying { due, .. } = state.phase() else {
+            panic!("a pending retry");
+        };
+        now = due;
+        attempt = fetch_attempt(&step(&mut state, now, SourceEvent::Wake { attempt }));
+    }
+    let fx = step(
+        &mut state,
+        now,
+        SourceEvent::Failed {
+            file: 7,
+            attempt,
+            retryable: true,
+        },
+    );
+    assert_eq!(
+        fx,
+        [
+            SourceEffect::Close,
+            SourceEffect::Failed {
+                file: 7,
+                retryable: true
+            }
+        ],
+        "the last failed attempt reports a retryable failure"
+    );
+    assert_eq!(
+        state.phase(),
+        SourcePhase::Failed {
+            file: 7,
+            retryable: true
+        }
+    );
+    // Retry starts a fresh bounded sequence.
+    let fx = step(&mut state, now, SourceEvent::Retry { file: 7 });
+    assert_eq!(fetch_attempt(&fx), attempt + 1);
+    assert_eq!(
+        state.phase(),
+        SourcePhase::Fetching {
+            file: 7,
+            attempt: attempt + 1,
+            retries: 0
+        }
+    );
+}
+
+#[test]
+fn a_non_retryable_download_failure_is_terminal_at_once() {
+    let mut state = SourceState::new();
+    let fx = step(&mut state, 0.0, SourceEvent::Current(Some(7)));
+    let attempt = fetch_attempt(&fx);
+    let fx = step(
+        &mut state,
+        0.0,
+        SourceEvent::Failed {
+            file: 7,
+            attempt,
+            retryable: false,
+        },
+    );
+    assert_eq!(
+        fx,
+        [
+            SourceEffect::Close,
+            SourceEffect::Failed {
+                file: 7,
+                retryable: false
+            }
+        ],
+        "corrupt or undecryptable bytes must not retry"
+    );
+    assert_eq!(
+        state.phase(),
+        SourcePhase::Failed {
+            file: 7,
+            retryable: false
+        }
+    );
+    // Late answers cannot revive it, and the next file still starts a fresh fetch.
+    assert!(step(&mut state, 0.0, ready(7, attempt)).is_empty());
+    let fx = step(&mut state, 0.0, SourceEvent::Current(Some(8)));
+    assert_eq!(fetch_attempt(&fx), attempt + 1);
+}
+
+#[test]
+fn a_failure_for_a_non_live_attempt_or_file_changes_nothing() {
+    let mut state = SourceState::new();
+    let fx = step(&mut state, 0.0, SourceEvent::Current(Some(7)));
+    let attempt = fetch_attempt(&fx);
+    let before = state.phase();
+    for event in [
+        SourceEvent::Failed {
+            file: 7,
+            attempt: attempt + 99,
+            retryable: true,
+        },
+        SourceEvent::Failed {
+            file: 8,
+            attempt,
+            retryable: true,
+        },
+    ] {
+        assert!(step(&mut state, 0.0, event).is_empty());
+        assert_eq!(state.phase(), before);
+    }
 }
 
 #[test]

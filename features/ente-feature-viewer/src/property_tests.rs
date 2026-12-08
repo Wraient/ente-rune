@@ -469,6 +469,7 @@ fn run_seed(seed: u64) {
                 };
                 ViewerEvent::SourceFailed {
                     file_id: open.current_item().id,
+                    retryable: true,
                 }
             }
             (true, 20) => {

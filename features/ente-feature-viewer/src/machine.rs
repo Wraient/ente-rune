@@ -136,12 +136,13 @@ pub enum ViewerEvent {
         items: Vec<ViewerItem>,
         clear_failed: bool,
     },
-    /// The source machine exhausted its bounded retries for the current still image. The
-    /// viewer shows the retryable "Couldn't download" state (Electron
-    /// `download-progress.ts:4-16` is the reference for its copy and Retry path) until a
-    /// fresh fetch is requested.
+    /// The source machine exhausted its bounded retries for the current still image, or hit
+    /// a failure a retry cannot fix. The viewer shows the retryable "Couldn't download"
+    /// state (Electron `download-progress.ts:4-16` is the reference for its copy and Retry
+    /// path) until a fresh fetch is requested; a non-retryable failure is terminal.
     SourceFailed {
         file_id: i64,
+        retryable: bool,
     },
     SignedOut,
     FetchProgress {
@@ -519,11 +520,11 @@ fn step_open(state: &mut ViewerState, now: f64, event: ViewerEvent) -> Vec<Viewe
             reconcile::reconcile_and_admit(open, now, &mut fx);
             fx.push(ViewerEffect::Rebuild);
         }
-        ViewerEvent::SourceFailed { file_id } => {
+        ViewerEvent::SourceFailed { file_id, retryable } => {
             let Some(open) = open_mut(state) else {
                 return fx;
             };
-            if reconcile::fail_source(open, file_id, &mut fx) {
+            if reconcile::fail_source(open, file_id, retryable, &mut fx) {
                 fx.push(ViewerEffect::Rebuild);
             }
         }

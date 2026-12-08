@@ -225,6 +225,13 @@ pub enum Event {
         id: i64,
         path: PathBuf,
     },
+    /// An admitted full-file download failed for `id`. `retryable` is false for errors a retry
+    /// cannot fix (bad envelope, corrupt or undecryptable bytes, local write failures); the
+    /// viewer keeps its retryable "Couldn't download" state only for retryable failures.
+    FullFileFailed {
+        id: i64,
+        retryable: bool,
+    },
     Error {
         operation: Operation,
         message: String,
@@ -689,7 +696,9 @@ fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation:
 }
 
 /// Publishing a full file releases the previous one: its undrained event is retracted
-/// before its file is deleted, so every delivered path exists until the next request.
+/// before its file is deleted, so every delivered path exists until the next request. A
+/// queued failure for an older request is retracted too: a success is the terminal answer
+/// for the live one, and a superseded request owes the source nothing.
 /// Like thumbnails, a file that sync deleted, hid or archived during the download is not
 /// published; its decrypted copy is deleted so no plaintext of it stays in the cache.
 fn publish_full(events: &Events, store: &Mutex<Store>, id: i64, path: PathBuf) {
@@ -705,7 +714,7 @@ fn publish_full(events: &Events, store: &Mutex<Store>, id: i64, path: PathBuf) {
             return;
         }
     }
-    lock(&events.queue).retain(|e| !matches!(e, Event::FullFileReady { .. }));
+    lock(&events.queue).retain(|e| !matches!(e, Event::FullFileReady { .. } | Event::FullFileFailed { .. }));
     if let Some(cache) = path.parent()
         && let Err(e) = media::remove_full_except(cache, &path)
     {
