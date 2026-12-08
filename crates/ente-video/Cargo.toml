@@ -1,0 +1,16 @@
+[package]
+name = "ente-video"
+description = "Headless FFmpeg video and audio decode engine with custom seekable I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+[dependencies]
+thiserror.workspace = true
+[target.'cfg(target_os = "linux")'.dependencies]
+ffmpeg-next = { workspace = true, features = ["codec", "format", "software-resampling", "software-scaling"] }
+[dev-dependencies]
+tempfile.workspace = true
+[lints]
+workspace = true
