@@ -463,13 +463,14 @@ fn run_seed(seed: u64) {
             (true, 21) => ViewerEvent::TapBackground,
             (true, 24) => {
                 // The source machine's bounded retry failure only replaces its own
-                // fetch admission; a decoding/ready slot must survive it.
+                // fetch admission; a decoding/ready slot must survive it. Both
+                // dispositions are generated: the oracle pins the exact one.
                 let ViewerState::Open(open) = &state else {
                     panic!("open branch without an open viewer");
                 };
                 ViewerEvent::SourceFailed {
                     file_id: open.current_item().id,
-                    retryable: true,
+                    retryable: rng.below(2) == 0,
                 }
             }
             (true, 20) => {
@@ -616,7 +617,9 @@ fn run_seed(seed: u64) {
             }),
             _ => None,
         };
+        let source_failure = support::source_failure_probe(&state, &event);
         let fx = step(&mut state, now, event);
+        support::assert_source_failure(&state, source_failure);
         if let Some(expected) = tap_controls {
             let ViewerState::Open(open) = &state else {
                 panic!("tap closed viewer");

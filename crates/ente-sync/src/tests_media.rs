@@ -179,29 +179,91 @@ async fn cached_thumbnail_uses_private_disk_without_network() -> Result<()> {
 }
 
 #[test]
-fn full_file_failures_are_retryable_only_when_a_retry_could_help() {
+fn full_file_failures_are_retryable_only_when_a_retry_could_help() -> Result<()> {
     use ente_core::crypto;
     use ente_core::http;
     let http = |status| http::Error::Http {
         status,
         path: "/files/download/v3/33".into(),
     };
+    let api = |status| http::Error::Api {
+        status,
+        path: "/files/download/v3/33".into(),
+        code: "TEST_CODE".into(),
+        message: None,
+    };
     // Server and connection failures can succeed later; undecryptable bytes and a bad
     // envelope cannot, and a local write failure is not a network retry.
     for retryable in [
         anyhow::Error::new(ente_photos::files::Error::Http(http(503))),
         anyhow::Error::new(ente_photos::files::Error::Http(http(429))),
+        // An `Api` envelope is the same HTTP failure (`error_for_code`); the status rule
+        // covers both shapes.
+        anyhow::Error::new(ente_photos::files::Error::Http(api(503))),
     ] {
         assert!(media::download_retryable(&retryable), "{retryable:#}");
     }
+    let Err(base64) = b64::decode("!") else {
+        panic!("invalid base64 must not decode");
+    };
     for permanent in [
         anyhow::Error::new(ente_photos::files::Error::Http(http(403))),
+        anyhow::Error::new(ente_photos::files::Error::Http(api(403))),
         anyhow::Error::new(ente_photos::files::Error::Crypto(crypto::Error::DecryptionFailed)),
         anyhow::Error::new(ente_photos::files::Error::DownloadApiUnavailable(33)),
+        anyhow::Error::new(ente_photos::files::Error::Base64(base64)),
+        anyhow::Error::new(ente_photos::files::Error::Io(std::io::Error::from(
+            std::io::ErrorKind::WriteZero,
+        ))),
+        anyhow::Error::new(ente_photos::files::Error::Collections(
+            ente_collections::Error::InvalidPage("test"),
+        )),
+        anyhow::Error::new(ente_photos::files::Error::Metadata(ente_photos::source::MetadataError(
+            "test",
+        ))),
         anyhow::anyhow!("file is not in the timeline"),
     ] {
         assert!(!media::download_retryable(&permanent), "{permanent:#}");
     }
+    Ok(())
+}
+
+/// A refused connection and a read timeout are network failures a retry can survive. Both
+/// shapes must stay retryable whichever disjunct answers: `download_retryable` carries the
+/// explicit connect/timeout checks, and `http::Error::is_retryable` also covers them while
+/// reqwest reports them as request errors. Only a real socket produces these shapes; both
+/// requests go to `127.0.0.1`, so the test needs no network access.
+#[tokio::test(flavor = "current_thread")]
+async fn full_file_connect_and_timeout_failures_are_retryable() -> Result<()> {
+    // A dropped listener leaves a closed loopback port: connecting is refused.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let refused = listener.local_addr()?;
+    drop(listener);
+    let Err(connect) = reqwest::get(format!("http://{refused}/")).await else {
+        panic!("the closed port must refuse the connection");
+    };
+    assert!(connect.is_connect(), "expected a connect error: {connect}");
+    let connect = anyhow::Error::new(ente_photos::files::Error::Http(connect.into()));
+    assert!(media::download_retryable(&connect), "{connect:#}");
+
+    // A bound but never accepting socket completes the TCP handshake (backlog) and then
+    // never answers, so the client's own deadline fires.
+    let idle = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let unanswering = idle.local_addr()?;
+    let Err(timeout) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(100))
+        .build()?
+        .get(format!("http://{unanswering}/"))
+        .send()
+        .await
+    else {
+        panic!("the unanswering server must time out");
+    };
+    assert!(timeout.is_timeout(), "expected a timeout error: {timeout}");
+    let timeout = anyhow::Error::new(ente_photos::files::Error::Http(timeout.into()));
+    assert!(media::download_retryable(&timeout), "{timeout:#}");
+    drop(idle);
+    Ok(())
 }
 
 #[test]
