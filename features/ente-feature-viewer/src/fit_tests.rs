@@ -383,9 +383,12 @@ fn closed(host: &FitHost<(u32, u32)>) -> bool {
     matches!(host.session().map(|s| s.runner().broker()), Some(BrokerState::Closed))
 }
 
+/// Decode jobs an executor holds before its worker runs them.
+type Held = Rc<std::cell::RefCell<Vec<Job>>>;
+
 /// A host whose executor holds jobs, as an engine queue does before its worker runs them.
-fn held_host() -> (FitHost<(u32, u32)>, Rc<std::cell::RefCell<Vec<Job>>>) {
-    let held: Rc<std::cell::RefCell<Vec<Job>>> = Rc::default();
+fn held_host() -> (FitHost<(u32, u32)>, Held) {
+    let held: Held = Rc::default();
     let queue = held.clone();
     let mut host = FitHost {
         spawn: Rc::new(move |job: Job| queue.borrow_mut().push(job)),
