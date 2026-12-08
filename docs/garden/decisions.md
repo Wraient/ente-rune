@@ -1159,3 +1159,15 @@ and the reload, attempt, sort and visible-window fixes all change the same `step
 its exhaustive transition table. The hosted round 1–2 fixes (admission split into
 `admission.rs`, settled-list fencing, reload cover hygiene) bring it to 1,257. The exception does not extend to the albums view/scenes
 follow-up. Add the `size-exception` PR label.
+
+## Upload effect runner: size exception — PR #135, feat/upload-runner (2026-12-08)
+
+An exception granted by the orchestrator under the owner's delegated size authority, at 2,300
+counted lines. The runner is one boundary: injected seams (transport, source, spool, store,
+metadata, thumbnail), move-only artifact bundles, admission bounds, publish-after-worker-exit and
+panic containment. Every effect of the slice-1 machine needs it to execute. No two-way split fits
+the budget (each half is about 1,100), and a three-way split would land seams with no runner to
+exercise them, so the halves would be reviewed against fakes twice. The code lives entirely in
+`crates/ente-upload` and touches no other crate, so review risk stays contained. The owner's
+2026-12-08 direction to build fast weighs against a multi-PR split here. Wiring into `ente-sync`
+and the app is the next slice and gets no exception. Add the `size-exception` PR label.
