@@ -1297,7 +1297,6 @@ comment on #125 under the bounded-review rule.
   at the same path is a later upload job; re-reading the source on every link replay would add a
   full digest pass for a rare same-path replacement after a failed link, with no ciphertext to
   invalidate.
->>>>>>> origin/main
 
 ## Viewer 3c-2a leased fetch: size exception — PR #137 (2026-12-09)
 
