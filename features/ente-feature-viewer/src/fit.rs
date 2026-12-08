@@ -28,6 +28,11 @@ pub type Job = Box<dyn FnOnce() + Send>;
 /// Starts a job off the UI thread; dropping it fails its permit (terminal Infrastructure).
 pub type Spawn = std::rc::Rc<dyn Fn(Job)>;
 
+/// Opaque file owner a decode job retains until it finishes: the host passes the
+/// engine's fetched-file lease, so a superseding fetch cannot delete the delivered
+/// path before this decode opens it (ledger gap closed in slice 3c-2a).
+pub type Keepalive = std::sync::Arc<dyn Send + Sync>;
+
 /// Fit-decoded pixels and the source's natural size, which sets the drawn size.
 pub struct FitImage {
     pub rgba: ente_media::Rgba,
@@ -77,6 +82,7 @@ type Answer = (Ticket, WorkResource<FitImage>);
 pub struct Session<T: Send + 'static> {
     runner: MediaRunner,
     source: PathBuf,
+    keepalive: Option<Keepalive>,
     viewport: Extent,
     entries: Vec<(LeaseId, Entry<T>)>,
     acks: Vec<Ack>,
@@ -92,7 +98,7 @@ pub struct Session<T: Send + 'static> {
 pub enum FitState<T: Send + 'static> {
     Off,
     /// A source waits for the first frame that lays out its slot.
-    Pending(PathBuf),
+    Pending(PathBuf, Option<Keepalive>),
     Running(Box<Session<T>>),
     /// `MediaRunner::close` ran; owners settle, then the host moves on to `After`.
     Closing(Box<Session<T>>, After),
@@ -102,7 +108,7 @@ pub enum FitState<T: Send + 'static> {
 pub enum After {
     Off,
     /// Start this source at the closed session's viewport (its slot is still laid out).
-    Show(PathBuf),
+    Show(PathBuf, Option<Keepalive>),
 }
 
 /// What the view shows for the current photo.
@@ -132,6 +138,7 @@ fn estimate(_image: usize, plan: BoundedPlan) -> Option<Bytes> {
 
 fn job(
     source: PathBuf,
+    keepalive: Option<Keepalive>,
     ticket: Ticket,
     plan: BoundedPlan,
     permit: WorkPermit,
@@ -139,6 +146,9 @@ fn job(
     wake: ente_media::Wake,
 ) -> Job {
     Box::new(move || {
+        // Retain the delivered file until the decode below opens it: the
+        // binding outlives `decode_full` (and the downscale), then drops.
+        let _keepalive = keepalive;
         let decoded = ente_media::full::decode_full(
             &ente_media::full::FullSource::Path(source),
             ente_media::full::MAX_FULL_BYTES,
@@ -175,7 +185,13 @@ impl<T: Send + 'static> FitHost<T> {
     /// Shows `source`, replacing whatever shows now. A running session closes first, and the new
     /// runner starts only after the old one's broker is closed.
     pub fn show(&mut self, source: PathBuf) {
-        self.transition(After::Show(source));
+        self.transition(After::Show(source, None));
+    }
+
+    /// Shows a leased fetch result: the decode jobs retain `keepalive` until they
+    /// finish with the file, so a superseding fetch cannot delete it first.
+    pub fn show_leased(&mut self, source: PathBuf, keepalive: Keepalive) {
+        self.transition(After::Show(source, Some(keepalive)));
     }
 
     /// Closes the current photo: the runner settles in `Closing`, then the host is `Off`.
@@ -185,8 +201,10 @@ impl<T: Send + 'static> FitHost<T> {
 
     fn transition(&mut self, after: After) {
         self.state = match (std::mem::replace(&mut self.state, FitState::Off), after) {
-            (FitState::Off | FitState::Pending(_), After::Off) => FitState::Off,
-            (FitState::Off | FitState::Pending(_), After::Show(source)) => FitState::Pending(source),
+            (FitState::Off | FitState::Pending(..), After::Off) => FitState::Off,
+            (FitState::Off | FitState::Pending(..), After::Show(source, keepalive)) => {
+                FitState::Pending(source, keepalive)
+            }
             (FitState::Running(mut session), after) => {
                 let effects = session.runner.close();
                 self.execute(&mut session, effects);
@@ -199,7 +217,7 @@ impl<T: Send + 'static> FitHost<T> {
     pub fn show_state(&self) -> FitShow {
         match &self.state {
             FitState::Off | FitState::Closing(_, After::Off) => FitShow::Off,
-            FitState::Pending(_) | FitState::Closing(_, After::Show(_)) => FitShow::Loading,
+            FitState::Pending(..) | FitState::Closing(_, After::Show(..)) => FitShow::Loading,
             FitState::Running(session) => match shown(session) {
                 Some(_) => FitShow::Presented,
                 None => FitShow::Loading,
@@ -212,7 +230,7 @@ impl<T: Send + 'static> FitHost<T> {
         match &self.state {
             FitState::Running(session) => shown(session),
             // A closing session's texture is out of every draw (its retirement is pending).
-            FitState::Off | FitState::Pending(_) | FitState::Closing(..) => None,
+            FitState::Off | FitState::Pending(..) | FitState::Closing(..) => None,
         }
     }
 
@@ -220,7 +238,7 @@ impl<T: Send + 'static> FitHost<T> {
     pub fn wants_frames(&self) -> bool {
         match &self.state {
             // A pending source starts on the frame that lays out its slot; it needs no extra frames.
-            FitState::Off | FitState::Pending(_) => false,
+            FitState::Off | FitState::Pending(..) => false,
             FitState::Running(session) | FitState::Closing(session, _) => {
                 let pending = |(_, e): &(LeaseId, Entry<T>)| !matches!(e, Entry::Live(_));
                 session.entries.iter().any(pending) || !session.acks.is_empty()
@@ -232,10 +250,10 @@ impl<T: Send + 'static> FitHost<T> {
     /// the frame. `viewport` is the slot's device-pixel box. Returns whether the view changed.
     pub fn pump(&mut self, gpu: Option<&mut dyn Gpu<Texture = T>>, viewport: Option<Extent>) -> bool {
         let before = self.show_state();
-        if let (FitState::Pending(_), Some(viewport)) = (&self.state, viewport)
-            && let FitState::Pending(source) = std::mem::replace(&mut self.state, FitState::Off)
+        if let (FitState::Pending(..), Some(viewport)) = (&self.state, viewport)
+            && let FitState::Pending(source, keepalive) = std::mem::replace(&mut self.state, FitState::Off)
         {
-            self.start(source, viewport);
+            self.start(source, keepalive, viewport);
         }
         let mut state = std::mem::replace(&mut self.state, FitState::Off);
         match &mut state {
@@ -257,14 +275,14 @@ impl<T: Send + 'static> FitHost<T> {
                     stage(session, gpu, &self.wake);
                 }
             }
-            FitState::Off | FitState::Pending(_) => {}
+            FitState::Off | FitState::Pending(..) => {}
         }
         match state {
             FitState::Closing(session, after) if matches!(session.runner.broker(), BrokerState::Closed) => {
                 let at = viewport.unwrap_or(session.viewport);
                 drop(session);
-                if let After::Show(source) = after {
-                    self.start(source, at);
+                if let After::Show(source, keepalive) = after {
+                    self.start(source, keepalive, at);
                 }
             }
             other => self.state = other,
@@ -272,7 +290,7 @@ impl<T: Send + 'static> FitHost<T> {
         self.show_state() != before
     }
 
-    fn start(&mut self, source: PathBuf, viewport: Extent) {
+    fn start(&mut self, source: PathBuf, keepalive: Option<Keepalive>, viewport: Extent) {
         let base = self.next_generation;
         self.next_generation += MAX_LEASES as u64;
         let sources = std::array::from_fn(|i| SourceLease {
@@ -287,6 +305,7 @@ impl<T: Send + 'static> FitHost<T> {
         let mut session = Box::new(Session {
             runner,
             source,
+            keepalive,
             viewport,
             entries: Vec::new(),
             acks: Vec::new(),
@@ -352,6 +371,7 @@ impl<T: Send + 'static> FitHost<T> {
                 } => {
                     let job = job(
                         session.source.clone(),
+                        session.keepalive.clone(),
                         ticket,
                         plan,
                         permit,

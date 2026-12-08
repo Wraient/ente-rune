@@ -180,6 +180,16 @@ fn boot_error(s: &mut State, kind: AuthErrorKind, tx: &mut Tx) {
 
 fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    // Leased viewer answers carry move-only leases and terminal replies: take them
+    // here. Nothing downstream consumes them (auth and gallery ignore viewer
+    // traffic), so the rest of the pump is skipped for these events.
+    if let EngineEvent::Viewer(reply) = event {
+        let ticket = reply.ticket();
+        if let Some(answer) = reply.take() {
+            changed |= crate::viewer_host::answer(s, now, ticket, answer, tx);
+        }
+        return changed;
+    }
     let boot_event = match &event {
         EngineEvent::AuthChanged(_) => Some(BootEvent::Resumed),
         EngineEvent::Error {
@@ -196,14 +206,8 @@ fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> boo
         dispatch_and_run(&mut s.auth, answers, tx);
         changed = true;
     }
-    match &event {
-        EngineEvent::FullFileReady { id, token, path } => {
-            changed |= crate::viewer_host::ready(s, now, *id, *token, path.clone(), tx);
-        }
-        EngineEvent::FullFileFailed { id, token, retryable } => {
-            changed |= crate::viewer_host::failed(s, now, *id, *token, *retryable, tx);
-        }
-        _ => {}
+    if let EngineEvent::ViewerProgress { ticket, progress } = &event {
+        changed |= crate::viewer_host::progress(s, now, *ticket, *progress, tx);
     }
     // The gallery consumes the same stream (timeline, sync, thumbnails); it ignores auth
     // answers. One pump keeps ordering identical for both machines.

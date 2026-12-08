@@ -4,7 +4,7 @@ use super::*;
 impl Events {
     /// Ordinary backlog is bounded at 64 events; protected auth/media answers can
     /// take it above that (fewer than 128 including admitted commands). Answers to media requests (`ThumbnailReady`, `ThumbnailFailed`,
-    /// the single `ThumbnailsOverloaded`, `FullFileReady`, `FullFileFailed`) are never evicted: each request
+    /// the single `ThumbnailsOverloaded`) are never evicted: each request
     /// must get one. They stay bounded on their own: no media job starts at `MAX_BACKLOG`
     /// (48) undrained events and at most `MAX_ACTIVE` (8) run, so fewer than 64 are queued.
     pub(crate) fn push(&self, mut event: Event) {
@@ -148,8 +148,6 @@ impl Events {
                         | Event::ThumbnailReady { .. }
                         | Event::ThumbnailFailed { .. }
                         | Event::ThumbnailsOverloaded { .. }
-                        | Event::FullFileReady { .. }
-                        | Event::FullFileFailed { .. }
                         | Event::QueryAnswer { .. }
                 )
             };

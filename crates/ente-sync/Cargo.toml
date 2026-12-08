@@ -16,9 +16,11 @@ ente-core.workspace = true
 ente-media.workspace = true
 ente-photos.workspace = true
 ente-store.workspace = true
+ente-upload.workspace = true
 futures-util.workspace = true
 keyring.workspace = true
 log.workspace = true
+reqwest = { workspace = true, features = ["blocking", "charset", "json", "rustls-tls-webpki-roots"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "macros", "time", "net"] }

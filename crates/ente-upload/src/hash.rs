@@ -4,6 +4,7 @@ use ente_core::{
     crypto::{SecretString, hash::HashState},
 };
 use std::io::{ErrorKind, Read};
+use std::ops::Deref;
 use zeroize::Zeroizing;
 
 /// Sensitive content identity: padded RFC 4648 Base64 of unkeyed BLAKE2b-512.
@@ -12,6 +13,11 @@ pub struct DedupeHash(SecretString);
 impl DedupeHash {
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Explicit copy for journal/evidence records that outlive the bundle's borrow.
+    pub(crate) fn copy_for_evidence(&self) -> Self {
+        Self(SecretString::new(self.0.deref().to_owned()))
     }
 }
 

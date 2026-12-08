@@ -64,8 +64,11 @@ impl ViewerView {
     }
 
     /// Effects the host runs that input and layout produced since the last call: `Closed`,
-    /// `WakeAt`, `CancelWake` and a Retry's `FetchFullFile` (only a failed source machine
-    /// consumes that in this slice). Decode effects are not routed here (slice 3c-2).
+    /// `WakeAt`, `CancelWake`, a Retry's `FetchFullFile` and the supersede `CancelFullFile`
+    /// (only the source machine's live attempt still retires in the runner), the
+    /// leased-lane `DecodeFull` the host sends to the engine's viewer runner, and
+    /// `DecodeGeneration` (which only retires the host's own decode records — the
+    /// runner floor stays slot-local and is never forwarded).
     /// Names the element that opened the viewer; closing by input returns focus to it.
     pub fn set_return_focus(&mut self, key: String) {
         self.return_focus = Some(key);
@@ -104,16 +107,33 @@ impl ViewerView {
                     timer: *timer,
                 }),
                 ViewerEffect::CancelWake { timer } => self.host.push(ViewerEffect::CancelWake { timer: *timer }),
-                // A Retry resets its slot and re-admits; only the host knows whether the
-                // refused request belongs to the source machine this slice wires.
+                // A Retry resets its slot and re-admits; the host executes the
+                // re-admission against the engine's leased fetch lane.
                 ViewerEffect::FetchFullFile { file_id, attempt } => self.host.push(ViewerEffect::FetchFullFile {
                     file_id: *file_id,
                     attempt: *attempt,
                 }),
-                ViewerEffect::CancelFullFile { .. }
-                | ViewerEffect::DecodeFull { .. }
-                | ViewerEffect::DecodeGeneration(_)
-                | ViewerEffect::PaintFull { .. }
+                // A superseded fetch retires in the runner; the host maps it onto
+                // the source machine's live attempt.
+                ViewerEffect::CancelFullFile { file_id, attempt } => self.host.push(ViewerEffect::CancelFullFile {
+                    file_id: *file_id,
+                    attempt: *attempt,
+                }),
+                ViewerEffect::DecodeFull {
+                    file_id,
+                    attempt,
+                    max_bytes,
+                    source,
+                } => self.host.push(ViewerEffect::DecodeFull {
+                    file_id: *file_id,
+                    attempt: *attempt,
+                    max_bytes: *max_bytes,
+                    source: source.clone(),
+                }),
+                ViewerEffect::DecodeGeneration(generation) => {
+                    self.host.push(ViewerEffect::DecodeGeneration(*generation));
+                }
+                ViewerEffect::PaintFull { .. }
                 | ViewerEffect::Resample { .. }
                 | ViewerEffect::SetFullscreen(_)
                 | ViewerEffect::Rebuild => {}

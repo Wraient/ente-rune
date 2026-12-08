@@ -3,14 +3,15 @@
 //! host when the viewer closes or moves to a file the Fit path cannot draw (videos, live
 //! photos; PLAN D8). Fetch answers carry the attempt they answer, so a late answer from an
 //! attempt the state no longer waits on changes nothing — including a second fetch of the
-//! same file. A refused `RequestFullFile` (engine queue full or closed) or an admitted
+//! same file. A refused `ViewerCommand::Fetch` (engine queue full or closed) or an admitted
 //! download that later fails retries on a backoff timer bounded by [`MAX_SOURCE_ATTEMPTS`];
 //! exhaustion enters [`SourcePhase::Failed`], where the viewer shows the retryable
 //! "Couldn't download" state (`download-progress.ts:4-16`) and its Retry button re-requests
 //! through `SourceEvent::Retry`. A failure a retry cannot fix (decrypt, corrupt metadata)
 //! enters `Failed { retryable: false }` at once, so Retry is not offered for bytes that can
-//! never change. Slice 3c-1 fetches the current file only; the leased, attempt-tagged
-//! `ViewerCommand::Fetch` path is slice 3c-2.
+//! never change. The current file fetches through the leased `ViewerCommand::Fetch` lane;
+//! the machine remembers the delivered path while it shows the file, so the host can hand
+//! the same bytes to the slots for another decode without refetching.
 use std::path::PathBuf;
 
 /// Failed requests per file before [`SourcePhase::Failed`]: the first request plus three
@@ -41,13 +42,15 @@ pub enum SourcePhase {
     Failed { file: i64, retryable: bool },
 }
 
-/// The explicit source machine: the phase plus the monotonic attempt counter. The counter
-/// lives outside any phase, so closing and reopening a file never reuses an attempt a late
-/// answer could still match.
+/// The explicit source machine: the phase, the monotonic attempt counter, and the path
+/// the accepted fetch delivered. The counter lives outside any phase, so closing and
+/// reopening a file never reuses an attempt a late answer could still match; the path is
+/// set only while the phase shows its file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceState {
     phase: SourcePhase,
     next_attempt: u64,
+    delivered: Option<PathBuf>,
 }
 #[derive(Debug)]
 pub enum SourceEvent {
@@ -96,11 +99,22 @@ impl SourceState {
         Self {
             phase: SourcePhase::Idle,
             next_attempt: 1,
+            delivered: None,
         }
     }
 
     pub fn phase(&self) -> SourcePhase {
         self.phase
+    }
+
+    /// The path the accepted fetch delivered for `file`, if this machine still shows it.
+    /// The host re-dispatches it when the slots re-admit the same photo after a retryable
+    /// decode failure, instead of downloading the same bytes again.
+    pub fn delivered(&self, file: i64) -> Option<PathBuf> {
+        match self.phase {
+            SourcePhase::Showing { file: showing, .. } if showing == file => self.delivered.clone(),
+            _ => None,
+        }
     }
 
     /// The live attempt for `file`, so the host rejects an answer for any other attempt.
@@ -155,6 +169,7 @@ pub fn step(state: &mut SourceState, now: f64, event: SourceEvent) -> Vec<Source
             },
         ) if file == answered && attempt == answered_attempt => {
             state.phase = SourcePhase::Showing { file, attempt };
+            state.delivered = Some(path.clone());
             fx.push(SourceEffect::Show(path));
         }
         (SourcePhase::Fetching { .. }, SourceEvent::Ready { .. }) => {}
@@ -216,11 +231,13 @@ pub fn step(state: &mut SourceState, now: f64, event: SourceEvent) -> Vec<Source
         ) => {}
         (SourcePhase::Showing { .. }, SourceEvent::Current(None)) => {
             state.phase = SourcePhase::Idle;
+            state.delivered = None;
             fx.push(SourceEffect::Close);
         }
         (SourcePhase::Showing { file, .. }, SourceEvent::Current(Some(next))) if file == next => {}
         (SourcePhase::Showing { .. }, SourceEvent::Current(Some(next))) => {
             fx.push(SourceEffect::Close);
+            state.delivered = None;
             state.phase = fetch(state, next, 0, &mut fx);
         }
         (

@@ -44,6 +44,12 @@ mod startup;
 mod viewer_fullscreen_tests;
 mod viewer_host;
 #[cfg(test)]
+mod viewer_host_detail_tests;
+#[cfg(test)]
+mod viewer_host_fetch_tests;
+#[cfg(test)]
+mod viewer_host_staging_tests;
+#[cfg(test)]
 mod viewer_host_tests;
 mod viewer_scenes;
 #[cfg(test)]
@@ -56,6 +62,7 @@ pub use startup::app;
 
 use ente_feature_viewer::fit::FitLink;
 use ente_feature_viewer::fit_gpu::Texture as FitTexture;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -170,6 +177,19 @@ pub struct State {
     source_timer: viewer_host::ViewerTimer,
     /// Which file feeds the Fit host (`ente_feature_viewer::source`).
     viewer_source: ente_feature_viewer::source::SourceState,
+    /// Delivered fetch leases by file, keeping each path alive until its decode has opened
+    /// it. Pruned to the current photo every poll; closing the viewer drops all.
+    fetch_leases: HashMap<i64, ente_sync::FetchedFile>,
+    /// Decode attempts the host sent to the engine's viewer runner and still owes an
+    /// answer: their failures decode instead of refetching. Fetch tickets live in a
+    /// different attempt space (the source machine's), so entries are keyed by file
+    /// and attempt, and a failure answering the source's live fetch reaches the
+    /// source machine even when its number collides with an outstanding decode.
+    pending_decodes: HashSet<(i64, u64)>,
+    /// Test-only record of answer-less viewer commands the host sent (cancels and
+    /// closes), so journeys pin the retirement wiring without a real worker.
+    #[cfg(test)]
+    pub(crate) test_sent_viewer: Vec<viewer_host::TestViewerSent>,
     /// The current photo's Fit texture host, shared with the compositor (`fit_gpu`).
     pub fit: FitLink<FitTexture>,
     /// Set by the host's wakes (decode answers, ownership notices, fences); `app_poll` pumps it.
@@ -198,9 +218,10 @@ pub struct State {
     wake_signal: Option<std::sync::mpsc::Sender<()>>,
     #[cfg(test)]
     test_event: Option<ente_sync::Event>,
-    /// Test-only: an engine-sourced full-file request is treated as admitted even though the
-    /// fixture runtime has no engine. The test supplies the engine's answer through
-    /// `test_event`, so the host journey covers the wiring without a real worker.
+    /// Test-only: an engine-sourced fetch is treated as admitted even though the
+    /// fixture runtime has no engine. The test stages the engine's answer through
+    /// `answer` and its progress through `progress`, so the host journey covers the
+    /// wiring without a real worker.
     #[cfg(test)]
     pub(crate) test_fetch_admitted: bool,
     /// Test-only count of logout requests the shell actually submitted, so a UI test can
@@ -237,6 +258,8 @@ impl State {
             viewer_timer: viewer_host::ViewerTimer::Idle,
             source_timer: viewer_host::ViewerTimer::Idle,
             viewer_source: ente_feature_viewer::source::SourceState::new(),
+            fetch_leases: HashMap::new(),
+            pending_decodes: HashSet::new(),
             fit: FitLink::default(),
             fit_wake: Arc::default(),
             sidebar: sidebar::Sidebar::default(),
@@ -258,6 +281,8 @@ impl State {
             test_event: None,
             #[cfg(test)]
             test_fetch_admitted: false,
+            #[cfg(test)]
+            test_sent_viewer: Vec::new(),
             #[cfg(test)]
             auth_logout_requests: 0,
         }

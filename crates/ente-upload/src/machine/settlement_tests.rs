@@ -348,6 +348,10 @@ fn all_committing_retries_confirm_absence_before_restart_and_reject_stale_querie
             (Failure::SourceMissing, Stage::Read),
             (Failure::Io, stage),
             (Failure::Transient, stage),
+            (Failure::Authentication, stage),
+            (Failure::Quota, stage),
+            (Failure::Unsupported, stage),
+            (Failure::Panic, stage),
         ] {
             let evidence = obligation(stage);
             let mut s = UploadState::Failed {

@@ -664,7 +664,7 @@ fn preemption_keeps_the_neighbours_failure_count() {
     let fx = step(&mut state, due, ViewerEvent::Next);
     assert!(
         fx.iter()
-            .any(|e| matches!(e, ViewerEffect::CancelFullFile { attempt } if *attempt == fetch))
+            .any(|e| matches!(e, ViewerEffect::CancelFullFile { attempt, .. } if *attempt == fetch))
     );
     assert!(matches!(slot_state(&state, 0), SlotState::Backoff { retries: 1, .. }));
     let fx = step(&mut state, due, ViewerEvent::Prev);

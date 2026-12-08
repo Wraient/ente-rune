@@ -184,6 +184,7 @@ pub enum ViewerEffect {
         attempt: u64,
     },
     CancelFullFile {
+        file_id: i64,
         attempt: u64,
     },
     DecodeFull {
