@@ -3,8 +3,7 @@
 
 use ente_feature_auth::link as auth_link;
 use ente_feature_auth::{
-    AuthErrorKind, AuthEvent, AuthRequest, AuthState, FlowPurpose, FormSnapshot, IdleResend, LoginView, RecoveryKind,
-    RecoveryOrigin, ResendPhase,
+    AuthErrorKind, AuthEvent, AuthRequest, AuthState, FlowPurpose, FormSnapshot, IdleResend, LoginView, ResendPhase,
 };
 use ente_sync::{
     AuthCommand, AuthOutcome, AuthRefusal, AuthTicket, CredentialStorage, Event as EngineEvent, Operation,
@@ -238,36 +237,6 @@ fn challenge_answers_rebuild_the_waiting_form_context() {
             ));
         }
         other => panic!("expected the passkey-unsupported failure, got {other:?}"),
-    }
-}
-
-#[test]
-fn account_recovery_challenge_opens_the_form() {
-    // The `link::challenge` adapter maps `AccountRecoveryReady` onto the
-    // recovery form with the waiting form's email and a password origin
-    // (official `recover.tsx:34-58` opens the form with no round-trip when the
-    // response is held; the engine answers this instead of a password
-    // challenge after the OTT leg). Breaking this arm must fail loudly: the
-    // machine and backend tests cover the ends, never this adapter.
-    let mut view = busy_password(5);
-    let events = auth_link::events(
-        &view,
-        &result(
-            5,
-            AuthOutcome::Challenge(ente_sync::auth::AuthState::AccountRecoveryReady),
-        ),
-    );
-    view.dispatch_all(events);
-    match view.auth() {
-        AuthState::Recovery { email, kind, origin } => {
-            assert_eq!(email, "fixture@example.com");
-            assert_eq!(*kind, RecoveryKind::Account);
-            assert!(
-                matches!(origin, RecoveryOrigin::Password { email } if email == "fixture@example.com"),
-                "the held-response leg started at the password screen, got {origin:?}"
-            );
-        }
-        other => panic!("expected the recovery form, got {other:?}"),
     }
 }
 

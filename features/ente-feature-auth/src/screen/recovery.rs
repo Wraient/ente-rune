@@ -14,7 +14,7 @@ use rune::{Align, El, ScrollSpec, Tx, col, row, text, text_input};
 use crate::machine::{AuthEvent, AuthState, RecoveryKind};
 use crate::screen::{FormMode, PRIMARY_KEY, RECOVERY_KEY, esc_to_back, primary_press, run};
 use crate::view::{LoginView, RecoveryValidity, ServerError};
-use crate::widgets::{error_message, header, primary_button, secondary_button, text_link};
+use crate::widgets::{error_message, header, primary_button, text_link};
 
 /// Recovery-key entry (`RecoveryForm.tsx:84-172`): title, subtitle, 5-row
 /// textarea, `Recover` button and the `No recovery key?` / `Go back` footer
@@ -230,7 +230,7 @@ pub(crate) fn recovery_help_screen<S: 'static>(
                         ),
                 )
                 .child(
-                    secondary_button(
+                    primary_button(
                         ap,
                         "auth-recovery-help-ok",
                         "OK",

@@ -47,7 +47,7 @@ pub fn primary_button<S: 'static>(
     // hidden label would preserve nothing; the accessible name stays on the button
     // itself. Rune has no rotating arc, so the ring pulses instead of spinning.
     let content: El = if loading {
-        busy_ring(Color::WHITE)
+        busy_ring()
     } else {
         text(label)
             .font(atype::BODY)
@@ -79,57 +79,6 @@ pub fn primary_button<S: 'static>(
         button
     } else {
         button.hover_fill(ap.primary_hover).default_button()
-    };
-    if inactive { button } else { button.on_press_tx(on_press) }
-}
-
-/// Secondary button (`Button.tsx:63-129` with `variant="secondary"`): the same
-/// 52 pt, radius-20, full-width shape as the primary, but the
-/// `--auth-ui-button-secondary` fill with a `--auth-ui-text` label. The Sorry
-/// dialog's `OK` uses it (`RecoveryForm.tsx:50-57`).
-pub fn secondary_button<S: 'static>(
-    ap: &AuthPalette,
-    key: &'static str,
-    label: &str,
-    loading: bool,
-    disabled: bool,
-    on_press: impl Fn(&mut S, &mut Tx) + 'static,
-) -> El {
-    // While loading the label hides and a centred 20 pt ring takes its place,
-    // like the primary; the ring takes the label ink instead of white.
-    let content: El = if loading {
-        busy_ring(ap.text)
-    } else {
-        text(label)
-            .font(atype::BODY)
-            .color(if disabled { ap.text_disabled } else { ap.text })
-    };
-    let inactive = disabled || loading;
-    let button = el()
-        .key(key)
-        .role("button")
-        .label(label)
-        .focusable(!inactive)
-        .disabled(inactive)
-        .busy(loading)
-        .w_full()
-        .h(aspace::BUTTON_H)
-        .radius(aspace::BUTTON_RADIUS)
-        .center()
-        // Official `Button.tsx:112-121`: while loading the `:disabled` branch
-        // keeps the variant fill; a non-loading disabled button takes the
-        // muted fill.
-        .fill(if loading || !disabled {
-            ap.secondary
-        } else {
-            ap.field_disabled
-        })
-        .focus_ring(1.0, 2.0, ap.primary)
-        .child(content);
-    let button = if inactive {
-        button
-    } else {
-        button.hover_fill(ap.secondary_hover).default_button()
     };
     if inactive { button } else { button.on_press_tx(on_press) }
 }
@@ -170,13 +119,13 @@ pub fn error_message(ap: &AuthPalette, key: &'static str, message: &str) -> El {
         .child(text(message).font(atype::MINI).color(ap.warning).wrap())
 }
 
-/// Busy ring for the buttons: a centred 20 pt ring (`Button.tsx:44,50`) in
+/// Busy ring for the primary button: a centred 20 pt ring (`Button.tsx:44,50`) in
 /// place of the hidden label, pulsing where MUI's `CircularProgress` spins.
-fn busy_ring(ink: Color) -> El {
+fn busy_ring() -> El {
     static STOPS: [(f32, f32); 3] = [(0.0, 0.35), (0.5, 1.0), (1.0, 0.35)];
     el().size(20.0, 20.0)
         .radius(10.0)
-        .border(2.5, ink)
+        .border(2.5, Color::WHITE)
         .a11y_hidden()
         .cycle(Cycle {
             period: 1.2,

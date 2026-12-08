@@ -271,21 +271,7 @@ pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthSt
                 } | FormSnapshot::SecondFactor(SecondFactorOptions {
                     purpose: FlowPurpose::AccountRecovery,
                     ..
-                })
-            ) || matches!(
-                from,
-                // reason: a login-purpose wait already returned through
-                // `snapshot_is_login` above, so only an account-recovery wait
-                // reaches here — but the purpose is pinned explicitly so a
-                // future 2FA-recovery passkey wait cannot render as account
-                // recovery (its Back would misroute to Email).
-                FormSnapshot::PasskeyWaiting {
-                    prior: SecondFactorOptions {
-                        purpose: FlowPurpose::AccountRecovery,
-                        ..
-                    },
-                    ..
-                }
+                }) | FormSnapshot::PasskeyWaiting { .. }
             ) =>
         {
             // Recovery verified the identity (OTT, then optional 2FA), so the

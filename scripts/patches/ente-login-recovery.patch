@@ -2,16 +2,14 @@ diff --git a/vendor/ente/accounts/src/login.rs b/vendor/ente/accounts/src/login.
 index 2b98673..3c4f5a1 100644
 --- a/vendor/ente/accounts/src/login.rs
 +++ b/vendor/ente/accounts/src/login.rs
-@@ -53,4 +53,41 @@ impl LoginFlow {
+@@ -53,4 +53,39 @@ impl LoginFlow {
          }
      }
 
 +    /// Whether this flow holds the auth response account recovery decrypts
 +    /// against (`web/packages/accounts/pages/recover.tsx:34-58` at ente
 +    /// `82415ed`: without `encryptedToken`/`token` the page sends the login
-+    /// OTT first). Checked as `Password(Some(_))`: a verified response that
-+    /// carries no token still opens the recovery form, then fails closed as
-+    /// `Other` (feature `Transient`) instead of re-sending an OTT.
++    /// OTT first).
 +    pub fn has_auth_response(&self) -> bool {
 +        matches!(self.state, State::Password(Some(_)))
 +    }

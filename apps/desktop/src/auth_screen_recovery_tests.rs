@@ -45,9 +45,8 @@ fn forgot_password_starts_account_recovery() {
     ));
 }
 
-/// Every official control renders on the live form: title, subtitle, labelled
-/// textarea with placeholder, Recover button and both footer links. No
-/// placeholder screen (checklist #7).
+/// Rendered texts of every element, for asserting hints appear and clear.
+/// Elements playing their exit transition are gone for lookups (`find`
 #[test]
 fn recovery_screen_shows_every_control() {
     // Every official control exists on the live form (`RecoveryForm.tsx:84-172`):
