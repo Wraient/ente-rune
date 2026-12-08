@@ -85,6 +85,34 @@ pub static ARROW_UP: Icon = hugeicon(
     r#"<path d="M7.41 15.41 12 10.83l4.59 4.58L18 14l-6-6-6 6z" fill="currentColor"/>"#,
 );
 
+/// MUI `Star` (`@mui/icons-material` 9.5.0), the favourites badge on an album tile cover
+/// (`AlbumTile.tsx:57-66`, drawn at 14 pt).
+pub static STAR: Icon = hugeicon(
+    "ente-star",
+    r#"<path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z" fill="currentColor"/>"#,
+);
+
+/// MUI `PushPin` (`@mui/icons-material` 9.5.0), the pinned badge on an album tile cover
+/// (`AlbumTile.tsx:67-73`, drawn at 14 pt).
+pub static PIN: Icon = hugeicon(
+    "ente-pin",
+    r#"<path d="M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3v2h5.97v7l1 1 1-1v-7H19v-2c-1.66 0-3-1.34-3-3z" fill="currentColor"/>"#,
+);
+
+/// MUI `Sort` (`@mui/icons-material` 9.5.0), the overview's sort trigger (20 pt; the
+/// official `CollectionsSortOptions` v2 button is 38 × 38).
+pub static SORT: Icon = hugeicon(
+    "ente-sort",
+    r#"<path d="M3 18h6v-2H3v2zM3 6v2h18V6H3zm0 7h12v-2H3v2z" fill="currentColor"/>"#,
+);
+
+/// MUI `ArrowDownward` (`@mui/icons-material` 9.5.0), the descending sort indicator
+/// (`SortOptions.tsx:140-160` draws the Hugeicons up/down pair at 19 pt).
+pub static ARROW_DOWN: Icon = hugeicon(
+    "ente-arrow-down",
+    r#"<path d="m20 12-1.41-1.41L13 16.17V4h-2v12.17l-5.58-5.59L4 12l8 8z" fill="currentColor"/>"#,
+);
+
 /// MUI `PlayCircleOutlineOutlined` (`@mui/icons-material` 9.5.0). FileList.tsx draws it in the
 /// grid's file-type indicator when a video has no duration string; it is the same 20 pt size as
 /// MUI's `fontSize="small"` (FileList.tsx:1471-1472).

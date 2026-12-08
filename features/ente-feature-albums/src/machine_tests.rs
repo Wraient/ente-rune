@@ -375,6 +375,27 @@ fn retry_after_failure_loads_with_a_fresh_attempt() {
 }
 
 #[test]
+fn retry_saturates_the_attempt_instead_of_overflowing() {
+    let mut state = AlbumsState::Failed {
+        attempt: u64::MAX,
+        message: "down".into(),
+        viewport: None,
+        generation: 0,
+        sort_by: SortBy::DEFAULT,
+        visible: None,
+    };
+    let fx = advance(&mut state, AlbumsEvent::Retry);
+    assert!(
+        matches!(
+            fx.as_slice(),
+            [AlbumsEffect::Load { attempt: u64::MAX }, AlbumsEffect::Rebuild]
+        ),
+        "the max attempt stays fresh so no older answer can match"
+    );
+    assert!(matches!(state, AlbumsState::Loading { attempt: u64::MAX, .. }));
+}
+
+#[test]
 fn ready_reload_to_empty_cancels_covers_and_preserves_viewport() {
     let mut state = ready_mixed();
     advance(
@@ -613,7 +634,8 @@ fn transition_table_covers_every_state_event_pair() {
                     assert!(matches!(fx.as_slice(), [AlbumsEffect::Load { attempt: 1 }]));
                     assert!(matches!(
                         &state,
-                        AlbumsState::Ready(d) if d.attempt == 0
+                        AlbumsState::Ready(d)
+                            if d.attempt == 0 && d.reload == ReloadState::InFlight { attempt: 1 }
                     ));
                 }
                 (Init::Empty, Ev::Reload) => {

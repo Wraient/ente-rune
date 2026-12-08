@@ -347,8 +347,12 @@ fn reload_mints_the_attempt_and_ready_rejects_stale_or_duplicate_answers() {
     let fx = advance(&mut state, AlbumsEvent::Reload);
     assert!(matches!(fx.as_slice(), [AlbumsEffect::Load { attempt: 1 }]));
     assert!(
-        matches!(&state, AlbumsState::Ready(d) if d.attempt == 0),
-        "minting stores nothing; only the answer advances the attempt"
+        matches!(
+            &state,
+            AlbumsState::Ready(d)
+                if d.attempt == 0 && d.reload == ReloadState::InFlight { attempt: 1 }
+        ),
+        "minting remembers the reload attempt; the shown list's attempt is unchanged"
     );
     let fx = advance(
         &mut state,
