@@ -1,7 +1,8 @@
 # S3 auth flow design: login / sign-out UI
 
-Status: machine, first-factor screens, interactive login wiring and TOTP second factor
-implemented (slices B1, 98a); passkey, recovery and 2FA recovery pending. Owner:
+Status: machine, first-factor screens, interactive login wiring, TOTP second factor
+and account recovery implemented (slices B1, 98a, 99a); passkey and 2FA recovery
+pending. Owner:
 `features/ente-feature-auth`.
 Reference rev: ente `82415ed` (`82415edd33928745d9b0ac1b2eccbe6755d7ee7d`,
 matching `vendor/ente/VENDOR.md`), verified directly against the official
@@ -203,8 +204,9 @@ dialog), `SigningOutConfirm` / `SigningOutInProgress` / `SignOutNotAdmitted` /
 
 ### 2.2 App wiring (slice 1: login end to end)
 
-Landed in `apps/desktop` with small `ente-sync` and feature additions; recovery, 2FA
-recovery, passkey UI and tagged logout remain later slices.
+Landed in `apps/desktop` with small `ente-sync` and feature additions; 2FA
+recovery, passkey UI and tagged logout remain later slices (account recovery
+landed in #99).
 
 - **Boot (`apps/desktop/src/boot.rs`).** `BootState::{Starting, FirstFrame, Launching,
   Resuming(Engine), Ready(Engine), Failed(Engine), Unavailable, Fixture}` and a total
@@ -270,15 +272,11 @@ recovery, passkey UI and tagged logout remain later slices.
   `"Confirm it’s you with the second factor you set up."`, `"Login with TOTP"` /
   `"Login with passkey"`) is 98c, after the 98b passkey hand-off. `Lost two-factor device` is drawn inert
   because recovery is #99.
-  Passkey polling/retirement, deep links, account/2FA recovery and tagged logout wiring
-  remain later slices. Passkey/recovery screens are placeholders with no control that
-  emits their effects, so those effects are explicit no-ops in `effects.rs` — except the
-  password screen's **Forgot password**, which is reachable: it emits `RecoverAccount`,
-  `effects.rs` queues `AuthRequest::Unsupported { attempt }`, and the shell answers that
-  attempt with the terminal `Unsupported` error instead of leaving the form `Busy`.
-  Tagged `PollPasskey`/`PasskeyDeepLink` already execute the vendored `LoginFlow` poll in
-  the worker, but this slice's UI cannot reach them; tagged recovery commands still
-  answer `Unsupported`.
+  2FA recovery and tagged logout wiring remain later slices (#99 ships account
+  recovery only). The 2FA-recovery screens are placeholders with no control
+  that emits their effects, so those effects are explicit no-ops in
+  `effects.rs`: the shell answers the attempt terminally as `Unsupported`
+  instead of leaving the form `Busy`.
 - **Logout (slice B2).** The signed-in navigation rail exposes the official red **Logout**
   row; it opens a centered confirmation dialog (`"Are you sure you want to logout?"`,
   Cancel / Logout). Confirming enters a non-cancelable `"Logging out…"` dialog and sends
@@ -727,7 +725,7 @@ copy, `is_retryable()`):
 | `Http` transport (`:8`) | `"Couldn't connect. Check your connection and try again."` | yes | `Failed` → `return_to` |
 | `MissingKeyAttributes`, `InvalidKeyAttributes`, `Protocol`, `Decode`, `Serialization`, `Crypto`, `Srp`, `MissingField`, `InvalidInput`, `SessionIdsUnsupported`, unexpected API status | `"Something went wrong, please try again"` (detail logged without secrets) | yes | `Failed` → `return_to` (user may `Retry` or `Restart`) |
 | Save session failure (`runner.rs:341-344`) | `"Could not save the session. Nothing was kept; please try again."` | no (restart-only) | `Failed` → `Email(empty)` |
-| `AuthOutcome::Unsupported` (recovery, 2FA recovery and tagged passkey commands in this slice; #28) | `"This sign-in option isn't available yet. Try signing in another way."` | no (terminal) | `Failed` over the form (`Back` starts over) |
+| `AuthOutcome::Unsupported` (2FA recovery and tagged passkey commands in this slice; #28 — account recovery is wired since #99) | `"This sign-in option isn't available yet. Try signing in another way."` | no (terminal) | `Failed` over the form (`Back` starts over) |
 | Fatal engine failure (the worker exited — vault/replica open at boot via `Vault::new` `?` at `runner.rs:80-84`, `Store::open` `?` at `runner.rs:143-144`, `resume()` `?` at `runner.rs:93`, or any later `runner.command(command).await?` at `runner.rs:124` — reported as `Event::Error { operation: Engine }` before the thread ends at `lib.rs:337-356`) | `"The background engine isn't running. Try again to restart it."` | no (terminal: restart-only) | `BootFailed` from any state (only `Restart` → `Booting` + `RestartEngine`) |
 
 Expiry (`SrpSessionExpired`, `SecondFactorSessionExpired`, `SessionInvalid`) errors end
@@ -934,7 +932,8 @@ split, so `ente-feature-gallery` keeps compiling.
    login complete, sign-out). `SessionStorage` follows `AuthChanged(SignedIn)` (PR #27).
    The runner keeps `LoginFlow` and uses its vendored snapshot patch rather than a second
    runner over `ente_accounts` pub APIs (`docs/design/auth-execution.md`). Recovery,
-   2FA-recovery and tagged logout remain later slices; the wiring shell consumes the
+   2FA-recovery and tagged logout remain later slices (account recovery is wired
+   since #99); the wiring shell consumes the
    landed envelope (§2.2).
 2. **Feature machine + tests (`features/ente-feature-auth`, this PR — issue #21)**:
    - §3 enums + total `step` + §3.4 classifier + unit tests for every §3.1/§3.1.1 cell +
@@ -1052,7 +1051,7 @@ unbounded await, not a claim that the official screen supplies such a timer.
 The headless runner now exposes tagged auth envelopes, absolute deadlines, owned
 flow snapshots and vendored passkey polling. See [the execution implementation](auth-execution.md)
 for its commit linearization point, deterministic acceptance tests, and deferred
-logout/recovery/UI wiring. This is part of #28; the issue remains open for those slices.
+logout/tagged-logout/UI wiring (account recovery is wired since #99). This is part of #28; the issue remains open for those slices.
 
 Execution work is tracked by [auth wiring: runner deadlines and commit fencing (#28)](https://github.com/Wraient/ente-rune/issues/28).
 

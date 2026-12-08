@@ -159,37 +159,6 @@ fn busy_recovery_ready_origin_tracks_return_to() {
 }
 
 #[test]
-fn busy_password_answer_during_account_recovery_fails_closed() {
-    // reason: while recovering an account the engine never challenges for a password;
-    // that answer is a protocol violation and fails into `Failed(Transient)`, keeping
-    // the email-code snapshot so the user can retry.
-    let from = FormSnapshot::EmailCode {
-        email: "user@example.com".into(),
-        purpose: FlowPurpose::AccountRecovery,
-        resend: IdleResend::Ready,
-        wrong: 0,
-    };
-    let attempt = ente_feature_auth::next_attempt();
-    let (next, fx) = run(
-        busy(from.clone(), attempt),
-        AuthEvent::EngineAuthChanged {
-            attempt: Some(attempt),
-            state: EngineAuthState::Password {
-                email: "user@example.com".into(),
-            },
-        },
-    );
-    match next {
-        AuthState::Failed { error, return_to } => {
-            assert_eq!(error.kind(), AuthErrorKind::Transient);
-            assert_eq!(*return_to, from);
-        }
-        other => panic!("expected Failed, got {other:?}"),
-    }
-    assert!(has(&fx, &AuthEffect::ClearSecrets));
-}
-
-#[test]
 fn busy_two_factor_recovery_ready_enters_recovery() {
     let attempt = ente_feature_auth::next_attempt();
     let (next, fx) = run(

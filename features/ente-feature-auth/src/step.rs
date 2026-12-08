@@ -241,10 +241,19 @@ pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthSt
             return_to: Box::new(FormSnapshot::Email(crate::machine::EmailField::empty())),
         },
         Engine::EmailCode { email, purpose } => {
+            // A login `SubmitPassword` never yields an email-code challenge (the
+            // SRP path verifies inline), so an email-code answer to a password
+            // snapshot is the recovery OTT leg
+            // (`web/packages/accounts/pages/recover.tsx:42-47` at ente
+            // `82415ed`): the purpose is recovery, not login.
+            let purpose = match (from, purpose) {
+                (FormSnapshot::Password { .. }, FlowPurpose::Login) => FlowPurpose::AccountRecovery,
+                (_, purpose) => *purpose,
+            };
             fx.push(AuthEffect::Focus(Field::Code));
             AuthState::EmailCode {
                 email: email.clone(),
-                purpose: *purpose,
+                purpose,
                 resend: crate::machine::ResendPhase::Ready,
                 wrong: 0,
             }
@@ -252,6 +261,30 @@ pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthSt
         Engine::Password { email } if snapshot_is_login(from) => {
             fx.push(AuthEffect::Focus(Field::Password));
             AuthState::Password { email: email.clone() }
+        }
+        Engine::Password { .. }
+            if matches!(
+                from,
+                FormSnapshot::EmailCode {
+                    purpose: FlowPurpose::AccountRecovery,
+                    ..
+                } | FormSnapshot::SecondFactor(SecondFactorOptions {
+                    purpose: FlowPurpose::AccountRecovery,
+                    ..
+                }) | FormSnapshot::PasskeyWaiting { .. }
+            ) =>
+        {
+            // Recovery verified the identity (OTT, then optional 2FA), so the
+            // held response is ready: a password challenge here carries no
+            // password step (`recover.tsx:34-58`; `docs/design/auth.md` §2.1).
+            // A challenge to a `Recovery` snapshot itself stays a protocol
+            // violation below: `recover_with_key` never yields a password step.
+            fx.push(AuthEffect::Focus(Field::RecoveryKey));
+            AuthState::Recovery {
+                email: from.email().into(),
+                kind: RecoveryKind::Account,
+                origin: recovery_origin(from),
+            }
         }
         Engine::Password { .. } => {
             return failed_transient(from);

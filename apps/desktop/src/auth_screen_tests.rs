@@ -112,10 +112,12 @@ fn cooldown_resend_press_does_nothing() {
 }
 
 #[test]
-fn forgot_password_returns_to_the_password_form_not_an_empty_email() {
-    // Recovery is not implemented yet; the reachable Forgot password control must still
-    // settle terminally and return to the form it came from (email kept), not restart the
-    // whole login at `Email("")` and throw the progress away.
+fn forgot_password_starts_account_recovery() {
+    // Forgot password now sends a real `StartAccountRecovery` command (#99):
+    // the press leaves the password screen for `Busy`, and the scene/headless
+    // mode (no engine) settles the attempt terminally instead of staying busy
+    // (issue #28 wiring contract). The password form is kept so the user can
+    // retry; the email is never reset.
     let mut rt = headless_scene_rt("auth-password");
     let (x, y) = rt.find("auth-recover").expect("forgot-password link");
     rt.pointer_down(x, y);
@@ -124,23 +126,18 @@ fn forgot_password_returns_to_the_password_form_not_an_empty_email() {
     rt.frame(3.0 / 60.0);
     match rt.state.auth.auth() {
         ente_feature_auth::AuthState::Failed { error, return_to } => {
-            assert_eq!(error.kind(), ente_feature_auth::AuthErrorKind::Unsupported);
-            assert!(!error.retryable());
+            assert_eq!(error.kind(), ente_feature_auth::AuthErrorKind::Transient);
+            assert!(error.retryable());
             assert!(matches!(
                 return_to.as_ref(),
                 ente_feature_auth::FormSnapshot::Password { email }
                     if email == "user@example.com"
             ));
         }
-        other => panic!("forgot password must settle as Unsupported, got {other:?}"),
+        other => panic!("forgot password must settle terminally in scene mode, got {other:?}"),
     }
     assert!(rt.find("auth-password-screen").is_some(), "the password form must stay");
     assert!(rt.find("auth-email-screen").is_none(), "the email must not reset");
-    let shown: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
-    assert!(
-        shown.iter().any(|t| t.contains("isn't available")),
-        "the unsupported message must be visible: {shown:?}"
-    );
     // The restored form is usable: pressing Sign in returns to Password (Retry) rather
     // than silently doing nothing or restarting at email.
     let (x, y) = rt.find("auth-primary").expect("password Sign in button");
@@ -668,4 +665,123 @@ fn leaving_the_password_screen_clears_the_typed_secret() {
         rt.state.auth.password_edit().text.is_empty(),
         "ClearSecrets must wipe the typed password on Back"
     );
+}
+
+#[test]
+fn recovery_screen_shows_every_control() {
+    // Every official control exists on the live form (`RecoveryForm.tsx:84-172`):
+    // title, subtitle, labelled textarea with placeholder, Recover button and
+    // both footer links. No placeholder screen (checklist #7).
+    let rt = headless_scene_rt("auth-recover");
+    assert!(rt.find("auth-recover-screen").is_some());
+    assert!(rt.find("auth-placeholder").is_none(), "no developer placeholder");
+    assert!(rt.find("auth-primary").is_some(), "Recover button");
+    assert!(rt.find("auth-recovery-help").is_some(), "No recovery key? link");
+    assert!(rt.find("auth-recovery-back").is_some(), "Go back link");
+    assert!(rt.find("auth-recovery").is_some(), "recovery textarea");
+    let shown: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    for copy in [
+        "Recover account",
+        "Enter the recovery key you saved when you created your account.",
+        "Recovery key",
+        "Recover",
+        "No recovery key?",
+        "Go back",
+    ] {
+        assert!(shown.iter().any(|t| t == copy), "missing {copy:?}: {shown:?}");
+    }
+    // The empty textarea carries the official placeholder instead of a value
+    // (visible in the `auth-recover` snapshot; the placeholder is not element
+    // text in the accessibility tree, so the render pins it).
+    assert!(shown.iter().all(|t| !t.contains("abandon")), "{shown:?}");
+}
+
+#[test]
+fn recovery_screen_busy_error_and_empty_states_render() {
+    // UI parity in every state (checklist #7): busy, error and empty screens
+    // keep every control instead of hiding links behind progress.
+    for scene in ["auth-recover-busy", "auth-recover-error", "auth-recover-empty"] {
+        let rt = headless_scene_rt(scene);
+        assert!(rt.find("auth-recover-screen").is_some(), "{scene}");
+        assert!(
+            rt.find("auth-placeholder").is_none(),
+            "{scene}: no developer placeholder"
+        );
+        assert!(rt.find("auth-primary").is_some(), "{scene}: Recover button stays");
+        assert!(rt.find("auth-recovery-help").is_some(), "{scene}: help link stays");
+        assert!(rt.find("auth-recovery-back").is_some(), "{scene}: back link stays");
+    }
+    let rt = headless_scene_rt("auth-recover-error");
+    let shown: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        shown.iter().any(|t| t == "Incorrect recovery key"),
+        "the field error must show under the textarea: {shown:?}"
+    );
+    // The wrong key stays for correction; a fixture 24-word key wraps the box.
+    assert!(shown.iter().any(|t| t.contains("abandon")), "{shown:?}");
+}
+
+#[test]
+fn recovery_help_dialog_dismisses_to_the_form() {
+    // The Sorry dialog (`RecoverAccountForm.tsx:26-61`) renders as a modal page
+    // with its copy and a single OK; dismissing restores the recovery form.
+    let mut rt = headless_scene_rt("auth-recover-help");
+    assert!(rt.find("auth-recovery-help").is_some());
+    assert!(rt.find("auth-recover-screen").is_none(), "the dialog replaces the form");
+    let shown: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(shown.iter().any(|t| t == "Sorry"), "{shown:?}");
+    assert!(shown.iter().any(|t| t.contains("cannot be decrypted")), "{shown:?}");
+    let (x, y) = rt.find("auth-recovery-help-ok").expect("OK button");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    rt.frame(3.0 / 60.0);
+    assert!(
+        matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::Recovery { .. }),
+        "OK must dismiss back to the recovery form"
+    );
+    assert!(rt.find("auth-recover-screen").is_some());
+}
+
+#[test]
+fn recovery_footer_links_navigate() {
+    // Production paths: `Go back` is `router.back()` (`recover.tsx:81`) and
+    // `No recovery key?` opens the Sorry dialog (`RecoveryForm.tsx:23-62`).
+    let mut rt = headless_scene_rt("auth-recover");
+    let (x, y) = rt.find("auth-recovery-back").expect("Go back link");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    assert!(
+        matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::Password { .. }),
+        "Go back must restore the password form"
+    );
+    let mut rt = headless_scene_rt("auth-recover");
+    let (x, y) = rt.find("auth-recovery-help").expect("No recovery key? link");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    assert!(
+        matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::RecoveryHelp { .. }),
+        "the help link must open the dialog"
+    );
+    assert!(rt.find("auth-recovery-help").is_some());
+}
+
+#[test]
+fn recovery_empty_submit_shows_required() {
+    // Pressing Recover with an empty key arms the inline `Required` through the
+    // production press path (`RecoveryForm.tsx:80-93` sets the field error).
+    let mut rt = headless_scene_rt("auth-recover");
+    let (x, y) = rt.find("auth-primary").expect("Recover button");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    rt.frame(3.0 / 60.0);
+    assert!(
+        matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::Recovery { .. }),
+        "empty submit stays on the recovery form"
+    );
+    let shown: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(shown.iter().any(|t| t == "Required"), "{shown:?}");
 }

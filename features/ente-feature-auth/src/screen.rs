@@ -11,18 +11,21 @@ use ente_ui::tokens::auth::{AuthPalette, space as aspace, type_ as atype};
 use rune::{Align, Color, El, Key, KeyEvent, Tx, col, el, icon, row, text, text_input};
 
 use crate::error::AuthError;
-use crate::machine::{AuthEvent, AuthState, EmailValidity, FormSnapshot, ResendPhase};
+use crate::machine::{AuthEvent, AuthState, EmailValidity, FormSnapshot, RecoveryKind, ResendPhase};
 use crate::password_screen::password_screen;
 use crate::view::{CODE_LEN, CodeValidity, LoginView, ServerError};
 use crate::widgets::{error_message, header, primary_button, spinner, subtitle_with_email, text_link};
 
+mod recovery;
 mod second_factor;
 
+use recovery::{recovery_help_screen, recovery_screen};
 use second_factor::second_factor_screen;
 
 /// Focus keys, so `Focus(Field)` effects land on the right control.
 pub const EMAIL_KEY: &str = "auth-email";
 pub const PASSWORD_KEY: &str = "auth-password";
+pub const RECOVERY_KEY: &str = "auth-recovery";
 pub const PRIMARY_KEY: &str = "auth-primary";
 
 /// The OTP box keys: `auth-code-0` … `auth-code-5`.
@@ -65,8 +68,16 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
         AuthState::Busy { return_to, .. } => busy_screen(v, ap, lens_mut, return_to),
         AuthState::Failed { error, return_to } => failed_screen(v, ap, lens_mut, error, return_to),
         AuthState::BootFailed { error } => boot_failed_screen(ap, lens_mut, error),
-        // reason: passkey, recovery, help, sign-out and fatal states render here only
-        // as placeholders until their PRs land.
+        // reason: passkey and 2FA-recovery screens land in later slices; the
+        // account-recovery screen and its `Sorry` dialog render here.
+        AuthState::Recovery {
+            kind: RecoveryKind::Account,
+            ..
+        } => recovery_screen(v, ap, lens_mut, FormMode::Live),
+        AuthState::RecoveryHelp {
+            kind: RecoveryKind::Account,
+            ..
+        } => recovery_help_screen(v, ap, lens_mut),
         AuthState::Booting
         | AuthState::PasskeyWaiting { .. }
         | AuthState::Recovery { .. }
@@ -151,7 +162,13 @@ fn busy_screen<S: 'static>(
         }
         FormSnapshot::Password { email } => password_screen(v, ap, lens_mut, email, FormMode::Busy),
         FormSnapshot::SecondFactor(_) => second_factor_screen(v, ap, lens_mut, FormMode::Busy),
-        // reason: passkey and recovery screens land in later slices; their `Busy` has no
+        // reason: the 2FA-recovery screen lands in its own slice; only the
+        // account-recovery form renders busy here.
+        FormSnapshot::Recovery {
+            kind: RecoveryKind::Account,
+            ..
+        } => recovery_screen(v, ap, lens_mut, FormMode::Busy),
+        // reason: passkey and 2FA-recovery screens land in later slices; their `Busy` has no
         // form yet.
         FormSnapshot::PasskeyWaiting { .. } | FormSnapshot::Recovery { .. } => placeholder(ap, v.auth()),
     }
@@ -172,6 +189,11 @@ fn failed_screen<S: 'static>(
         FormSnapshot::EmailCode { email, resend, .. } => code_screen(v, ap, lens_mut, email, resend.to_phase(), mode),
         FormSnapshot::Password { email } => password_screen(v, ap, lens_mut, email, mode),
         FormSnapshot::SecondFactor(_) => second_factor_screen(v, ap, lens_mut, mode),
+        // reason: as above; a `Failed` over a future screen shows the placeholder.
+        FormSnapshot::Recovery {
+            kind: RecoveryKind::Account,
+            ..
+        } => recovery_screen(v, ap, lens_mut, mode),
         // reason: as above; a `Failed` over a future screen shows the placeholder.
         FormSnapshot::PasskeyWaiting { .. } | FormSnapshot::Recovery { .. } => placeholder(ap, v.auth()),
     }

@@ -124,6 +124,14 @@ fn every_typed_accounts_error_keeps_its_kind() {
             crate::AuthFailureKind::IncorrectTotp,
         ),
         (
+            ente_accounts::Error::IncorrectRecoveryKey,
+            crate::AuthFailureKind::IncorrectRecoveryKey,
+        ),
+        (
+            ente_accounts::Error::MalformedRecoveryKey,
+            crate::AuthFailureKind::IncorrectRecoveryKey,
+        ),
+        (
             ente_accounts::Error::TotpRateLimited,
             crate::AuthFailureKind::TotpRateLimited,
         ),

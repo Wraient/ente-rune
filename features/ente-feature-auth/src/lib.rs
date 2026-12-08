@@ -42,8 +42,8 @@ pub use request::{AUTH_REQUEST_DEADLINE_SECS, AuthRequest};
 pub use secret::Secret;
 pub use step::step;
 pub use view::{
-    CODE_LEN, CodeValidity, CodeValidityEvent, LoginView, ServerError, ServerErrorEvent, step_server_error,
-    step_validity,
+    CODE_LEN, CodeValidity, CodeValidityEvent, LoginView, RecoveryValidity, RecoveryValidityEvent, ServerError,
+    ServerErrorEvent, step_recovery_validity, step_server_error, step_validity,
 };
 
 // Keep `docs/design/auth.md` §3.1 in sync with this file: `BootFailed`,
