@@ -41,17 +41,14 @@ complete list bounded by `MAX_ALBUMS`. A page failure or an over-bound aggregate
 per attempt as complete, so a first-page-only feed would show a partial overview.
 
 Input contract: the engine slice feeds only overview-eligible summaries. Archived,
-system (except the positive-id uncategorized collection), share-less quickLink and trash
+system (except the positive-id uncategorized collection), quickLink and trash
 pseudo-collections are never fed: the overview's `ente` filter excludes system,
 uncategorized, quickLink, archived and empty favourites
 (`web/apps/photos/src/utils/album-filters.ts:38-44`), and the navigation eligibility
 additionally drops the uncategorized placeholder, hidden, archive and trash pseudo ids
 (`use-album-navigation-data.ts:34-44` over `PseudoCollectionID`,
-`collection-summary.ts:30-41`). A quicklink-kind collection gains the official `quickLink`
-attribute only without sharees (`reducer.ts:983-988`), so only share-less quicklinks are
-dropped here; one shared with people maps like any other shared album. This core
-additionally drops `Hidden` collections (the default-hidden collections, `collection.ts:1282`)
-and empty `Favourites` itself.
+`collection-summary.ts:30-41`). This core additionally drops `Hidden` collections (the
+default-hidden collections, `collection.ts:1282`) and empty `Favourites` itself.
 
 ## Engine wiring
 

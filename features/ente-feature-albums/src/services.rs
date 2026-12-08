@@ -296,10 +296,6 @@ impl Albums {
         for effect in effects {
             match effect {
                 LoaderEffect::Query { ticket, query } => {
-                    // Pages mint their own tickets from the load's, so carry every minted
-                    // ticket into the consumer counter: the next load must not reuse a page
-                    // ticket of an older load (unique within an owner, `lib.rs`).
-                    self.next_ticket = self.next_ticket.max(ticket.attempt);
                     let refused = match &self.engine {
                         EngineLink::Linked { engine, owner, .. } => engine
                             .send(Command::Query(QueryRequest {

@@ -75,8 +75,7 @@ pub struct Albums {
     pub(crate) menu: SortMenuState,
     pub(crate) engine: EngineLink,
     pub(crate) pool: PoolSlot,
-    /// Unique per consumer; each page mints the next ticket (engine tickets start at 1), and
-    /// the counter follows every minted page so a later load never reuses one.
+    /// Unique per consumer; each page mints the next ticket (engine tickets start at 1).
     pub(crate) next_ticket: u64,
     /// The last auth answer, so a repeated `SignedIn` does not reload the list.
     pub(crate) signed_in: bool,

@@ -22,7 +22,7 @@ pub use crate::sections::{AlbumKind, Section};
 /// View-model input for one album row; `Command::Query(Albums)` maps onto this.
 ///
 /// Input contract: the engine slice feeds only overview-eligible summaries. Archived,
-/// system (except the positive-id uncategorized collection), share-less quickLink and trash
+/// system (except the positive-id uncategorized collection), quickLink and trash
 /// pseudo-collections never arrive here: the overview's `ente` filter excludes system,
 /// uncategorized, quickLink, archived and empty favourites
 /// (`web/apps/photos/src/utils/album-filters.ts:38-44`), and the navigation eligibility

@@ -212,15 +212,7 @@ pub fn entry(summary: AlbumSummary) -> Option<AlbumEntry> {
             Share::SharedOutgoing | Share::SharedViaLink | Share::SharedOnlyViaLink => AlbumKind::SharedByMe,
             Share::Incoming { .. } => AlbumKind::SharedWithMe,
         },
-        // The official summary adds the `quickLink` filter attribute only for a
-        // quicklink-kind collection without sharees (`reducer.ts:983-988`); a share-less
-        // link is dropped like an owned one, while shares with people reach the overview.
-        CollectionKind::Quicklink => match summary.share {
-            Share::Owned | Share::SharedOnlyViaLink => return None,
-            Share::SharedOutgoing | Share::SharedViaLink => AlbumKind::SharedByMe,
-            Share::Incoming { .. } => AlbumKind::SharedWithMe,
-        },
-        CollectionKind::Unknown => return None,
+        CollectionKind::Quicklink | CollectionKind::Unknown => return None,
     };
     // Official `person_favorites` needs the owner's email, which the summary does not carry;
     // its `shared_favorites` fallback is the name shown instead (`translation.json:1162`).
