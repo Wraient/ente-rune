@@ -1,13 +1,17 @@
-//! Headless upload protocol and bounded wire-format primitives. No network runner yet.
+//! Headless upload protocol, bounded wire-format primitives and the slice-2 effect runner.
+//! The runner owns artifacts and result publication but no runtime; the host injects the
+//! background executor and command boundary.
 #![forbid(unsafe_code)]
 
 mod hash;
 mod machine;
+mod runner;
 mod stream;
 
 pub use ente_core::crypto::{Header, Key};
 pub use hash::{DedupeHash, dedupe_hash};
 pub use machine::*;
+pub use runner::*;
 pub use stream::{Control, EncryptedFile, StreamProgress, encrypt};
 
 #[derive(Debug, thiserror::Error)]

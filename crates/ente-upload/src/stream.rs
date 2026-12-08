@@ -49,7 +49,7 @@ fn fill(reader: &mut impl Read, buffer: &mut [u8]) -> Result<usize> {
 /// The sink is not flushed/committed here; its owner must do so before publishing.
 pub fn encrypt(
     reader: &mut impl Read,
-    writer: &mut impl Write,
+    writer: &mut (impl Write + ?Sized),
     key: &Key,
     mut control: impl FnMut(StreamProgress) -> Control,
 ) -> Result<EncryptedFile> {
