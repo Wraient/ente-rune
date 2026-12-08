@@ -1024,7 +1024,7 @@ optimization may carry explicit provenance, tracked with the remaining #82 work.
 Agent driver: size exception — orchestrator-approved; the protocol, driver and run loop
 are one capability that cannot be exercised separately.
 
-PR1 of the `--agent` driver lands at ~2,022 counted lines against the 1,000 budget (local
+PR1 of the `--agent` driver lands at ~2,149 counted lines against the 1,000 budget (local
 guardrails warns; CI needs the `size-exception` label plus this entry). It cannot split
 at a capability boundary:
 
@@ -1054,9 +1054,8 @@ at a capability boundary:
   is the 2FA-mock merge (combined `MockSync` + `SecondFactorMode`), the review round-1
   hardening (evidence redaction, fail-closed secrets, run-dir hardening, teardown and
   hit-testing), and the compliance hardening above.
-- Round-2 (review round 2, 13 threads): no new counted growth — still ~2,022 counted
-  lines. Fixes stay inside the existing files: single-reader stdin, BrokenPipe-only
-  quiet exit, exact OTP-box keys with text-lookup exclusion and skipped failure snaps,
+- Round-2 (review round 2, 13 threads): +127 counted lines (2,022 → 2,149), all
+  fix-required: single-reader stdin, BrokenPipe-only quiet exit, exact OTP-box keys with text-lookup exclusion and skipped failure snaps,
   component-wise run-dir checks with `O_NOFOLLOW` opens and staged `final.json`,
   empty-object/empty-needle rejection, drag `verify_hit` with fraction-first finite
   steps, `SignOutNotAdmitted` as signed-in, wrapper reply validation and quit checks,
