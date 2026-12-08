@@ -1208,7 +1208,7 @@ Hosted CodeRabbit review at 14:25Z, after two hosted rounds. One Major was fixed
 stage that failed before recording evidence (a source missing or changed before the `Finalize`
 re-check) used to reconcile with nothing to query and strand in `Unresolved(Io)` forever. With no
 evidence no remote request could have started, so reconciliation now settles as confirmed absent:
-Retry restarts at Read or the committing stage, and Cancel settles without a query. Three Majors
+Retry restarts at Read or the committing stage, and Cancel settles without a query. Four Majors
 are rebutted on evidence, and the three sub-Major findings are tracked in this PR's follow-up
 comment on #125 under the bounded-review rule.
 
