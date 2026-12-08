@@ -104,14 +104,24 @@ impl ViewerView {
                     timer: *timer,
                 }),
                 ViewerEffect::CancelWake { timer } => self.host.push(ViewerEffect::CancelWake { timer: *timer }),
-                // A Retry resets its slot and re-admits; only the host knows whether the
-                // refused request belongs to the source machine this slice wires.
+                // A Retry resets its slot and re-admits; the host executes the
+                // re-admission against the engine's leased fetch lane.
                 ViewerEffect::FetchFullFile { file_id, attempt } => self.host.push(ViewerEffect::FetchFullFile {
                     file_id: *file_id,
                     attempt: *attempt,
                 }),
+                ViewerEffect::DecodeFull {
+                    file_id,
+                    attempt,
+                    max_bytes,
+                    source,
+                } => self.host.push(ViewerEffect::DecodeFull {
+                    file_id: *file_id,
+                    attempt: *attempt,
+                    max_bytes: *max_bytes,
+                    source: source.clone(),
+                }),
                 ViewerEffect::CancelFullFile { .. }
-                | ViewerEffect::DecodeFull { .. }
                 | ViewerEffect::DecodeGeneration(_)
                 | ViewerEffect::PaintFull { .. }
                 | ViewerEffect::Resample { .. }

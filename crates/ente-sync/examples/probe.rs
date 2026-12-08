@@ -280,22 +280,50 @@ fn main() -> Result<()> {
         })
         .or_else(|| files.iter().find(|f| f.kind == "image"))
         .context("no image available for full-size check")?;
+    probe
+        .engine
+        .send(Command::Viewer(ente_sync::viewer::ViewerCommand::Fetch {
+            ticket: ente_sync::ViewerTicket {
+                generation: probe.engine.worker_generation(),
+                attempt: 1,
+                file_id: file.id,
+            },
+            deadline: tokio::time::Instant::now() + Duration::from_secs(120),
+            reservation: None,
+        }))?;
     let full_start = Instant::now();
-    probe.engine.send(Command::RequestFullFile { id: file.id, token: 1 })?;
     loop {
-        if let Event::FullFileReady { path, .. } = probe.next()? {
-            let bytes = std::fs::read(&path)?;
-            let image = image::load_from_memory(&bytes).context("full-size image decode failed")?;
-            println!(
-                "full_file: bytes={} dimensions={}x{} elapsed_ms={}",
-                bytes.len(),
-                image.width(),
-                image.height(),
-                full_start.elapsed().as_millis()
-            );
-            // Full-resolution plaintext is only a viewer staging file, remove after verification.
-            std::fs::remove_file(path)?;
-            break;
+        match probe.next()? {
+            // A failed download must fail fast with its typed reason, so a failing
+            // probe reports the failure instead of the 120 s engine timeout (#131).
+            Event::Viewer(reply) => {
+                match reply.take().context("retired viewer reply")? {
+                    ente_sync::ViewerAnswer::Fetched(lease) => {
+                        let path = lease.path().to_path_buf();
+                        let bytes = std::fs::read(&path)?;
+                        let image = image::load_from_memory(&bytes).context("full-size image decode failed")?;
+                        println!(
+                            "full_file: bytes={} dimensions={}x{} elapsed_ms={}",
+                            bytes.len(),
+                            image.width(),
+                            image.height(),
+                            full_start.elapsed().as_millis()
+                        );
+                        // Full-resolution plaintext is only a viewer staging file, remove after verification.
+                        std::fs::remove_file(&path)?;
+                        drop(lease);
+                        break;
+                    }
+                    ente_sync::ViewerAnswer::Failed(failure) => {
+                        bail!("full-size fetch failed: {failure:?}")
+                    }
+                    ente_sync::ViewerAnswer::Decoded(_) => {
+                        bail!("unexpected decode answer for a fetch ticket")
+                    }
+                }
+            }
+            Event::ViewerProgress { .. } => {}
+            other => bail!("unexpected event while fetching the full file: {other:?}"),
         }
     }
     probe.engine.shutdown()?;
