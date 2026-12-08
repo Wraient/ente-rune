@@ -317,5 +317,15 @@ fn sort_and_retry_activate_on_enter() {
     rt.update(|_, tx| tx.focus("albums-retry", true));
     rt.key(KeyEvent::from(Key::Enter));
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("albums-skeleton").is_some(), "Enter retries from Failed");
+    // A fixture has no engine, so the retried load settles back into Failed with its Retry
+    // control instead of leaving the skeleton (issue #130); production answers from the query.
+    assert!(matches!(
+        rt.state.state(),
+        super::machine::AlbumsState::Failed { attempt: 1, .. }
+    ));
+    assert!(
+        rt.find("albums-retry").is_some(),
+        "the retry control survives the settled failure"
+    );
+    assert!(rt.find("albums-skeleton").is_none());
 }

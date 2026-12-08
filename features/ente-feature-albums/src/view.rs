@@ -206,7 +206,7 @@ fn tile<S: 'static>(
     {
         cover = cover.pixels(&cover_handle.pixels);
     }
-    let favorites = album.kind == crate::machine::AlbumKind::Favourites;
+    let favorites = album.kind.is_favorites();
     if favorites || album.pinned {
         cover = cover.child(status_pill(favorites, album.pinned));
     }
