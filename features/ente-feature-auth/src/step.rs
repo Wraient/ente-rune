@@ -406,15 +406,12 @@ fn recovery_origin(from: &FormSnapshot) -> crate::machine::RecoveryOrigin {
             ..
         } => Origin::Password { email: email.clone() },
         FormSnapshot::EmailCode { email, .. } => Origin::Email(crate::machine::EmailField::unchecked(email.clone())),
-        FormSnapshot::SecondFactor(opts) | FormSnapshot::PasskeyWaiting { prior: opts, .. }
-            if opts.purpose == FlowPurpose::AccountRecovery =>
-        {
-            Origin::Password {
-                email: opts.email.clone(),
-            }
-        }
         FormSnapshot::SecondFactor(opts) | FormSnapshot::PasskeyWaiting { prior: opts, .. } => {
-            Origin::Email(crate::machine::EmailField::unchecked(opts.email.clone()))
+            if opts.purpose == FlowPurpose::AccountRecovery {
+                Origin::Password { email: opts.email.clone() }
+            } else {
+                Origin::Email(crate::machine::EmailField::unchecked(opts.email.clone()))
+            }
         }
         FormSnapshot::Recovery {
             email, kind, origin, ..
