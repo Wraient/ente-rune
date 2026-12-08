@@ -17,6 +17,7 @@ use std::borrow::Cow;
 pub const VIEWPORT: &str = "albums-viewport";
 const PAD: (f32, f32) = (24.0, 14.0);
 const HEADER_H: f32 = 54.0;
+const NAME_COMPACT: TextStyle = TextStyle::new(13.0, 500.0).lh(20.0).tracking(-0.143);
 const SECTION: TextStyle = type_::DATE_HEADER;
 /// The overview for app state `S`, reached through `lens`.
 pub fn view<S: 'static>(
@@ -209,10 +210,7 @@ fn tile<S: 'static>(
     if favorites || album.pinned {
         cover = cover.child(status_pill(favorites, album.pinned));
     }
-    let name = TextStyle {
-        size: if narrow { 13.0 } else { 14.0 },
-        ..type_::SMALL_LINE
-    };
+    let name = if narrow { NAME_COMPACT } else { type_::SMALL_LINE };
     let count = TextStyle::new(if narrow { 11.0 } else { 12.0 }, 500.0).lh(16.0);
     col()
         .key(format!("album-{id}"))
