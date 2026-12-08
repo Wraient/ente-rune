@@ -10,7 +10,7 @@ features/ente-feature-*  one flow each (auth, gallery, viewer…); never another
    │
 crates/ente-ui           Ente tokens + shared Rune widgets            ── Rune (pinned rev)
    │
-crates/ente-sync, ente-store, ente-media   headless: no Rune, no ente-ui, even transitively
+crates/ente-sync, ente-store, ente-media, ente-upload   headless: no Rune, no ente-ui, even transitively
    │
 vendor/ente/*            upstream Ente Rust crates (ente-core, accounts, collections, photos)
 ```
@@ -21,7 +21,7 @@ vendor/ente/*            upstream Ente Rust crates (ente-core, accounts, collect
 |---|---|
 | Nothing depends on an app | guardrails (layering) |
 | Features never depend on features; crates and vendor never depend on features | guardrails (layering) |
-| `ente-sync`, `ente-store`, `ente-media` never reach `rune*` or `ente-ui` through any local hop | guardrails (headless closure) |
+| `ente-sync`, `ente-store`, `ente-media`, `ente-upload` never reach `rune*` or `ente-ui` through any local hop | guardrails (headless closure) |
 | Vendored code depends only on vendored code | guardrails (layering) |
 | First-party path dependencies are workspace members, so no hop escapes these checks | guardrails |
 | Members live under `apps/`, `crates/`, `features/`, `vendor/`; names `ente-<dir>` (apps), `<dir>` = `ente-*` (crates), `ente-feature-*` (features) | guardrails (naming) |
@@ -38,6 +38,7 @@ vendor/ente/*            upstream Ente Rust crates (ente-core, accounts, collect
 | Login, session, diff sync, downloads | `crates/ente-sync` | One background tokio runtime; command channel in, events + Rune waker out |
 | Persistent metadata | `crates/ente-store` | SQLite; headless |
 | Decode, thumbnails, pixel caches | `crates/ente-media` | Two-thread decode pool with bounded queues, result budget (`ACTIVE_BYTES + 16 MiB`), and generation cancellation; active `48 MiB` / visible-area window cache in gallery ([thumbnails.md](docs/design/thumbnails.md)) |
+| Upload protocol, streaming encryption and dedupe | `crates/ente-upload` | Pure per-file machine and bounded primitives; injected runner follows in slice 2 ([upload.md](docs/design/upload.md)) |
 | Protocol and crypto | `vendor/ente/*` | Pinned upstream rev + recorded patches; upstream lints and tests |
 
 ## Runtime shape
