@@ -7,6 +7,12 @@
 //! does not advance, or an aggregate over `MAX_ALBUMS` emits `AlbumsFailed` with no partial
 //! list (`docs/design/albums.md`). Only the answer for the latest minted ticket is fresh;
 //! an answer for a superseded attempt or ticket is stale and changes nothing.
+//!
+//! Pages are `ORDER BY id LIMIT/OFFSET` reads, not a replica snapshot: a sync commit between
+//! two pages can shift the unread suffix and skip a row. The sync completion is the revision
+//! signal we have (`SyncDone` → `AlbumsEvent::ReplicaSynced`): it supersedes a load still
+//! paging and reloads a published list, so the fresh load is the fence and no skipped row
+//! survives the sync.
 
 #![forbid(unsafe_code)]
 

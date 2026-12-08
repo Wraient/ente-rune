@@ -38,7 +38,11 @@ set while rows remain. The loader requests pages until `next_offset` is absent,
 aggregates them under its single attempt, and sends one `AlbumsLoaded` holding the
 complete list bounded by `MAX_ALBUMS`. A page failure or an over-bound aggregate sends
 `AlbumsFailed` and publishes no partial list: the machine treats one `AlbumsLoaded`
-per attempt as complete, so a first-page-only feed would show a partial overview.
+per attempt as complete, so a first-page-only feed would show a partial overview. Pages
+are `ORDER BY id LIMIT/OFFSET` reads, not a replica snapshot: a sync commit between two
+pages can shift the unread suffix and skip a row. A sync completion supersedes the load
+(`ReplicaSynced`) and reloads a published list, so the fresh load is the fence; no skipped
+row survives the sync.
 
 Input contract: the engine slice feeds only overview-eligible summaries. Archived,
 system (except the positive-id uncategorized collection), quickLink and trash
