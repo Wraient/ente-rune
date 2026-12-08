@@ -5,6 +5,7 @@ use std::sync::Arc;
 use ente_ui::tokens::{Palette, type_};
 use rune::{El, Icon, KeyEvent, Pixels, Tx, el, icon, row, text};
 
+use crate::icons::{CLOSE, NEXT, PREV, ZOOM, ZOOM_OUT};
 use crate::input::{PointerEffect, PointerState, drag_event, key_input, pointer_step};
 use crate::window_sync::{SyncEvent, WindowFullscreenSync, step_sync};
 use crate::{
@@ -20,6 +21,11 @@ pub struct ViewerView {
     /// The window-fullscreen sync machine above. `view` feeds it OS reports
     /// (shared ref is enough: `Cell`); `input`/layout reconcile through it.
     sync: std::cell::Cell<WindowFullscreenSync>,
+    /// Close and timer effects from input and layout, for the host's next poll.
+    host: Vec<ViewerEffect>,
+    /// Where focus goes when input closes the viewer: the opener the host named, else the
+    /// closed placeholder (photoswipe-core.ts:196 captures the opener and :261-265 restores it).
+    return_focus: Option<String>,
 }
 
 impl ViewerView {
@@ -55,6 +61,68 @@ impl ViewerView {
             ready
         });
         unhandled
+    }
+
+    /// Effects the host runs that input and layout produced since the last call: `Closed`,
+    /// `WakeAt`, `CancelWake` and a Retry's `FetchFullFile` (only a failed source machine
+    /// consumes that in this slice). Decode effects are not routed here (slice 3c-2).
+    /// Names the element that opened the viewer; closing by input returns focus to it.
+    pub fn set_return_focus(&mut self, key: String) {
+        self.return_focus = Some(key);
+    }
+
+    /// Drops a stale opener target after the viewer closes without the input path taking it
+    /// (logout, a sync emptying the timeline).
+    pub fn clear_return_focus(&mut self) {
+        self.return_focus = None;
+    }
+
+    /// The pending opener target, for host journeys that check it does not outlive a session.
+    pub fn return_focus(&self) -> Option<&str> {
+        self.return_focus.as_deref()
+    }
+
+    pub fn take_host_effects(&mut self) -> Vec<ViewerEffect> {
+        std::mem::take(&mut self.host)
+    }
+
+    fn queue_host(&mut self, fx: &[ViewerEffect], tx: &mut Tx) {
+        let before = self.host.len();
+        for effect in fx {
+            match effect {
+                ViewerEffect::Closed {
+                    index,
+                    file_id,
+                    opener_index,
+                } => self.host.push(ViewerEffect::Closed {
+                    index: *index,
+                    file_id: *file_id,
+                    opener_index: *opener_index,
+                }),
+                ViewerEffect::WakeAt { deadline, timer } => self.host.push(ViewerEffect::WakeAt {
+                    deadline: *deadline,
+                    timer: *timer,
+                }),
+                ViewerEffect::CancelWake { timer } => self.host.push(ViewerEffect::CancelWake { timer: *timer }),
+                // A Retry resets its slot and re-admits; only the host knows whether the
+                // refused request belongs to the source machine this slice wires.
+                ViewerEffect::FetchFullFile { file_id, attempt } => self.host.push(ViewerEffect::FetchFullFile {
+                    file_id: *file_id,
+                    attempt: *attempt,
+                }),
+                ViewerEffect::CancelFullFile { .. }
+                | ViewerEffect::DecodeFull { .. }
+                | ViewerEffect::DecodeGeneration(_)
+                | ViewerEffect::PaintFull { .. }
+                | ViewerEffect::Resample { .. }
+                | ViewerEffect::SetFullscreen(_)
+                | ViewerEffect::Rebuild => {}
+            }
+        }
+        // A `live_only` turn runs no follow-up poll on its own.
+        if self.host.len() > before {
+            tx.request_poll();
+        }
     }
 
     pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -121,6 +189,7 @@ impl ViewerView {
         let menu_pick = matches!(event, ViewerEvent::ToggleFullscreen) && menu_open;
         let ring = (close_more || menu_pick) && tx.by_keys();
         fx.extend(self.dispatch(tx.clock(), event));
+        self.queue_host(&fx, tx);
         // The window owns fullscreen: forward the machine's request. The next
         // poll reconciles back if the OS never confirms (see `step_sync`).
         if let Some(fullscreen) = fullscreen_request(&fx) {
@@ -134,14 +203,13 @@ impl ViewerView {
             tx.focus("viewer-more", ring);
             return;
         }
-        tx.focus(
-            if self.state.is_open() {
-                "viewer"
-            } else {
-                "viewer-closed"
-            },
-            false,
-        );
+        if self.state.is_open() {
+            tx.focus("viewer", false);
+        } else if let Some(key) = self.return_focus.take() {
+            tx.focus(key, tx.by_keys());
+        } else {
+            tx.focus("viewer-closed", false);
+        }
     }
 
     /// Fixture scenes with fullscreen chrome declare the OS assumption
@@ -633,6 +701,7 @@ fn bind<S: 'static>(root: El, lens: Lens<S>, touch: bool) -> El {
                 viewport: Viewport::new(r[2], r[3]),
             },
         ));
+        layout(s).queue_host(&fx, tx);
         if !fx.iter().any(|e| matches!(e, ViewerEffect::Rebuild)) {
             tx.live_only();
         }
@@ -683,6 +752,8 @@ fn bind<S: 'static>(root: El, lens: Lens<S>, touch: bool) -> El {
     })
     .on_pointer_move_local(move |s: &mut S, _, tx| {
         let fx = moved(s).dispatch(tx.clock(), ViewerEvent::PointerMoved);
+        // A reveal re-arms the fullscreen auto-hide: the host must receive that `WakeAt`.
+        moved(s).queue_host(&fx, tx);
         if !fx.iter().any(|e| matches!(e, ViewerEffect::Rebuild)) {
             tx.live_only();
         }
@@ -701,44 +772,6 @@ fn zoom_at(v: &mut ViewerView, factor: f32, at: [f32; 2], tx: &mut Tx) {
         );
     }
 }
-
-// Official 82415ed web/packages/gallery/components/viewer/icons.tsx:4-9,33-38;
-// PhotoSwipe 5.4.4 default close/zoom paths; Hugeicons ArrowLeft01/ArrowRight01.
-const fn glyph(name: &'static str, body: &'static str) -> Icon {
-    Icon { name, view: 24.0, body }
-}
-// PhotoSwipe default icons have a 32-unit viewBox.
-pub(crate) static CLOSE: Icon = Icon {
-    name: "viewer-close",
-    view: 32.0,
-    body: r#"<path d="M24 10l-2-2-6 6-6-6-2 2 6 6-6 6 2 2 6-6 6 6 2-2-6-6z" fill="currentColor"/>"#,
-};
-static ZOOM: Icon = Icon {
-    name: "viewer-zoom",
-    view: 32.0,
-    body: r##"<path d="M17.426 19.926a6 6 0 1 1 1.5-1.5L23 22.5 21.5 24l-4.074-4.074z" fill="currentColor"/><path d="M11 16v-2h6v2zM13 12h2v6h-2z" fill="#2b2b2b"/>"##,
-};
-static ZOOM_OUT: Icon = Icon {
-    name: "viewer-zoom-out",
-    view: 32.0,
-    body: r##"<path d="M17.426 19.926a6 6 0 1 1 1.5-1.5L23 22.5 21.5 24l-4.074-4.074z" fill="currentColor"/><path d="M11 16v-2h6v2z" fill="#2b2b2b"/>"##,
-};
-static PREV: Icon = glyph(
-    "viewer-prev",
-    r#"<path d="M15 6C15 6 9.00001 10.4189 9 12C8.99999 13.5812 15 18 15 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
-);
-static NEXT: Icon = glyph(
-    "viewer-next",
-    r#"<path d="M9 6C9 6 15 10.4189 15 12C15 13.5812 9 18 9 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
-);
-pub(crate) static FULLSCREEN: Icon = glyph(
-    "viewer-fullscreen",
-    r#"<path d="M7 14H5v5h5v-2H7zm-2-4h2V7h3V5H5zm12 7h-3v2h5v-5h-2zM14 5v2h3v3h2V5z" fill="currentColor"/>"#,
-);
-pub(crate) static FULLSCREEN_EXIT: Icon = glyph(
-    "viewer-fullscreen-exit",
-    r#"<path d="M5 16h3v3h2v-5H5zm3-8H5v2h5V5H8zm6 11h2v-3h3v-2h-5zm2-11V5h-2v5h5V8z" fill="currentColor"/>"#,
-);
 
 #[cfg(test)]
 #[path = "view_tests.rs"]

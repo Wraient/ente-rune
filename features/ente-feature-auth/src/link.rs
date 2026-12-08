@@ -70,7 +70,8 @@ pub fn events(view: &LoginView, event: &EngineEvent) -> Vec<AuthEvent> {
         | EngineEvent::ThumbnailReady { .. }
         | EngineEvent::ThumbnailFailed { .. }
         | EngineEvent::ThumbnailsOverloaded { .. }
-        | EngineEvent::FullFileReady { .. } => Vec::new(),
+        | EngineEvent::FullFileReady { .. }
+        | EngineEvent::FullFileFailed { .. } => Vec::new(),
     }
 }
 

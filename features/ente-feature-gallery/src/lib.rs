@@ -58,6 +58,8 @@ pub struct Gallery {
     /// What the scrubber and back-to-top draw from as the list scrolls.
     pub scroll: ScrollLive,
     services: Services,
+    /// Outbox: the tile pressed since the app last looked (`take_opened`).
+    pub(crate) opened: Option<i64>,
 }
 
 impl Gallery {
@@ -69,6 +71,7 @@ impl Gallery {
             model: Model::new(Source::Fixture, calendar, items),
             scroll: ScrollLive::default(),
             services: Services::new(),
+            opened: None,
         }
     }
 
@@ -78,6 +81,7 @@ impl Gallery {
             model: Model::new(Source::Engine, calendar, Vec::new()),
             scroll: ScrollLive::default(),
             services: Services::new(),
+            opened: None,
         }
     }
 

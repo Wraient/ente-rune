@@ -81,7 +81,7 @@ pub fn overlay<S: 'static>(lens: Lens<S>, w: f32, h: f32, dark: bool, pa: &Palet
         .child(button(
             "viewer-shortcuts-close",
             "Close",
-            Some(&crate::view::CLOSE),
+            Some(&crate::icons::CLOSE),
             || ViewerEvent::CloseShortcuts,
             lens,
             pa,

@@ -146,17 +146,6 @@ pub(crate) async fn run(
     Ok(())
 }
 
-/// Removes an unfinished logout's credentials using only the data directory, for
-/// `Engine::start`; it runs on the caller's thread only when the cache directory is
-/// unusable: a broken cache never leaves logout credentials behind.
-pub(crate) fn finish_pending_credential_cleanup(config: &Config) -> Result<()> {
-    let vault = Vault::new(&config.data_dir, &config.endpoint, config.plaintext_session_fallback)?;
-    if vault.signed_out() {
-        vault.clear()?;
-    }
-    Ok(())
-}
-
 impl Runner {
     /// This account's directory in the cache root (see `owner_cache`).
     fn cache_of(&self, user_id: i64) -> Result<PathBuf> {
@@ -281,7 +270,7 @@ impl Runner {
                 })
                 .await;
             }
-            Command::RequestFullFile { id } => self.apply(EngineEvent::FullFile { id }).await,
+            Command::RequestFullFile { id, token } => self.apply(EngineEvent::FullFile { id, token }).await,
             // Fire and forget: the job answers through its own channel; the pool bounds threads.
             // A saturated lane refuses (drops) the job, so queued captures stay bounded.
             Command::Blocking(job) => self.feature_job(job),
@@ -634,16 +623,37 @@ impl Runner {
                     publish_thumbnail(&self.events, &self.store, job.id, job.generation, job.token, jpeg);
                 }
                 (_, Some(Ok(Some(Payload::Full(path))))) => {
-                    publish_full(&self.events, &self.store, job.id, path);
+                    publish_full(&self.events, &self.store, job.id, job.token, path);
                 }
                 // The UI can mark this tile failed and offer a retry.
                 (Media::Thumbnail, Some(Err(e))) => self.events.push(failed(format!("{e:#}"))),
                 (Media::Thumbnail, None) => self.events.push(failed("media worker stopped".into())),
-                (Media::Full, Some(Err(e))) => self.events.error(Operation::Media, e),
+                // A download that failed after admission answers with a typed failure so the
+                // viewer stops loading; Event::Error keeps its meaning for other media errors.
+                (Media::Full, Some(Err(e))) => {
+                    log::warn!("full-file download failed for {}: {e:#}", job.id);
+                    self.events.push(Event::FullFileFailed {
+                        id: job.id,
+                        token: job.token,
+                        retryable: media::download_retryable(&e),
+                    });
+                }
                 // Not visible, superseded or wiped: still a terminal answer for the tile (a
-                // superseded generation's answer is dropped by `drain_events`).
+                // superseded generation's answer is dropped by `drain_events`). A full-file
+                // job that was superseded or wiped owes the source no answer: the source has
+                // already moved on, and a late answer must not fail its new attempt.
                 (Media::Thumbnail, Some(Ok(None))) => self.events.push(failed("thumbnail is not available".into())),
-                (Media::Full, Some(Ok(None)) | None) => {}
+                // A panicked worker is neither superseded nor wiped: the request is still live,
+                // so answer it and let the viewer retry instead of loading forever.
+                (Media::Full, None) => self.events.push(Event::FullFileFailed {
+                    id: job.id,
+                    token: job.token,
+                    retryable: true,
+                }),
+                // Defensive only: a full-file job yields `Err` or `Ok(Some(Full))`, and Full
+                // jobs are never cancelled outside `stop()` (whose draining path bypasses
+                // here), so this arm cannot fire. Kept so the match stays exhaustive.
+                (Media::Full, Some(Ok(None))) => {}
             }
         }
         // Every completed cache write is counted exactly once here, however its task ended:
