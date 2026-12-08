@@ -1,0 +1,15 @@
+[package]
+name = "ente-feature-albums"
+description = "The Albums overview: sectioned album grid with covers, sort and empty states."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ente-media.workspace = true
+rune.workspace = true
+
+[lints]
+workspace = true
