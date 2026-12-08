@@ -5,6 +5,12 @@ verifier caught on an earlier PR. The author answers each question for its own d
 pushing (AGENTS.md "Pre-PR loop"). When a bot finds something this list would not have caught, add a
 line in the same PR that fixes it: the list only grows from real escapes.
 
+## Finding rules
+
+1. Every finding states in one sentence what goes wrong for a real person and how often. A finding that needs a rare setup is low priority: list it, don't fix it.
+2. Stop when nothing new is above low priority.
+3. If the same area is flagged two rounds in a row, stop patching it: cut it, simplify it once, or ask the owner.
+
 ## Fail closed
 
 1. **Error = unknown, never zero.** Does any `unwrap_or(0)`, `unwrap_or_default()`, `.ok()` or

@@ -164,7 +164,8 @@ clone with `git config core.hooksPath .githooks`, and never bypass it with `--no
   (`feat:`, `fix:`, `chore:`, `docs:`, `refactor:`, `test:`, `perf:`, `ci:`). No AI attribution or
   co-author lines in commits or PR bodies.
 - **Merge gate:** squash-merge only when every CI check is green **and** every realistic Major
-  review finding is fixed or rebutted with evidence, and its thread is resolved. Minor, nitpick and
+  review finding is fixed or rebutted with evidence, and its thread is resolved (finding rules in
+  [docs/garden/review-checklist.md](docs/garden/review-checklist.md)). Minor, nitpick and
   hypothetical findings never block (next bullet). Never force-push `main`.
 - **Sub-Major findings:** Critical and Major findings still block until fixed or rebutted. Every
   finding below Major from CodeRabbit, Greptile or Codex-bot (Minor, Trivial/nitpick,
