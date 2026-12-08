@@ -5,6 +5,12 @@ verifier caught on an earlier PR. The author answers each question for its own d
 pushing (AGENTS.md "Pre-PR loop"). When a bot finds something this list would not have caught, add a
 line in the same PR that fixes it: the list only grows from real escapes.
 
+## Finding rules
+
+1. Every finding states in one sentence what goes wrong for a real person and how often. A finding that needs a rare setup is low priority: list it, don't fix it.
+2. Stop when nothing new is above low priority.
+3. If the same area is flagged two rounds in a row, stop patching it: cut it, simplify it once, or ask the owner.
+
 ## Fail closed
 
 1. **Error = unknown, never zero.** Does any `unwrap_or(0)`, `unwrap_or_default()`, `.ok()` or
@@ -61,7 +67,7 @@ line in the same PR that fixes it: the list only grows from real escapes.
 20. **Deterministic.** No wall-clock sleeps, no "wait until settled" on real threads, no `HashMap`
     iteration order feeding a seeded RNG. Fake clock, synchronous executor, bounded step-until-quiescent.
     Time-budgeted best-effort paths assert bounds and eventual progress, never exact one-shot counts.
-    `scripts/pre-pr.sh` stress-runs changed crates' tests to catch flakes. *(#5 scrubber test)*
+    `scripts/pre-pr.sh --full` stress-runs changed crates' tests to catch flakes. *(#5 scrubber test)*
 21. **Reaches the edge paths.** Property/scenario inputs large enough to hit caps
     (`MAX_PENDING`, budgets, queue limits) and the `break`/`continue` branches. Property generators
     produce every event variant, especially the ones this PR adds or changes; the oracle models each
@@ -75,8 +81,8 @@ line in the same PR that fixes it: the list only grows from real escapes.
 24. **Scripts fail loudly.** Under `set -e`, a failing command inside `$(…)`/pipes is easy to lose,
     and `test && cmd` as a loop's last statement returns failure on a normal skip, and `f || x` turns `set -e` off inside `f`. Check every external
     command's status and test the failure path (bad ref, missing dir, signed-out tool). *(#12 pre-pr.sh, #15 pre-push)*
-25. **The loop ran on the commit you push.** `scripts/pre-pr.sh` exited 0 on exactly this HEAD, with a
-    clean tree; a fix after the last pass means another pass. *(#4 pushed an 830-line file past guardrails)*
+25. **The loop ran on the commit you push.** The fast `scripts/pre-pr.sh` exited 0 on exactly this
+    HEAD, with a clean tree; a fix after the last pass means another pass. *(#4 pushed an 830-line file past guardrails)*
 26. **Scripts don't trust the checkout.** Interpreters run isolated (`python3 -I`) so a module planted
     in the working tree can't be imported; untrusted paths are arguments, never code. *(#20 ref-src.sh)*
 
