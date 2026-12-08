@@ -19,6 +19,7 @@ snap() {
 for theme in dark light; do
   snap "gallery-$theme" --scene gallery --theme "$theme"
   snap "albums-$theme" --scene albums --theme "$theme"
+  snap "albums-narrow-$theme" --scene albums --size 800x700 --theme "$theme"
   snap "albums-empty-$theme" --scene albums-empty --theme "$theme"
   snap "albums-loading-$theme" --scene albums-loading --theme "$theme"
   snap "albums-failed-$theme" --scene albums-failed --theme "$theme"

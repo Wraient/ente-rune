@@ -61,6 +61,27 @@ fn albums_rail_entry_shows_the_fixture_overview() {
     assert!(texts.iter().any(|text| text == "Favorites"), "{texts:?}");
 }
 
+#[test]
+fn production_albums_section_stays_on_the_placeholder() {
+    // The engine's albums query is a follow-up slice: under the production config the
+    // section must keep its placeholder instead of mounting the fixture overview or a
+    // perpetual skeleton that claims work is in flight (`apps/desktop/src/lib.rs` card).
+    let mut rt = runtime();
+    rt.state.engine_config = EngineConfig::Standard;
+    rt.state.albums = Albums::loading();
+    rt.state.section = Section::Albums;
+    rt.frame(0.0);
+    assert!(rt.find("placeholder").is_some(), "production shows the placeholder");
+    assert!(
+        rt.find(ente_feature_albums::view::VIEWPORT).is_none(),
+        "no overview grid before the query is wired"
+    );
+    assert!(
+        rt.find("albums-skeleton").is_none(),
+        "no perpetual loading skeleton either"
+    );
+}
+
 /// Deterministic fixture settle: runs virtual frames and drains the manual decode executor
 /// synchronously after each frame until layout, decodes, animations and backoff wakes are idle.
 fn settle_gallery(rt: &mut rune::Runtime<State>) {

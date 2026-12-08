@@ -1,8 +1,6 @@
 //! The Albums overview: a title/count header with the sort control over a sectioned,
-//! virtualized tile grid, plus loading, empty and failed states. 140/104 pt tiles, 22/12 pt
-//! columns and 24/16 pt rows follow `AlbumsOverview.tsx:83-93,99-232`; the tile follows
-//! `AlbumTile.tsx:32-138` (20 pt cover, 14/20 name, 12/16 count, star/pin pills). Every
-//! layout reports `VisibleRows` and only mounted rows are built (`virtual_rows`).
+//! virtualized tile grid. `AlbumsOverview.tsx:83-93,99-232`: 140/104 pt tiles, 22/12
+//! columns, 24/16 rows; tile `AlbumTile.tsx:32-138`: 14/20, 12/16, 13/11 compact, 0.86 hover.
 #![forbid(unsafe_code)]
 use crate::Albums;
 use crate::layout::{AlbumRow, CARD_TEXT_HEIGHT, LayoutState, SCROLLBAR_WIDTH, Viewport, columns_for, tile_metrics};
@@ -11,15 +9,14 @@ use crate::sort_menu::SortMenuEvent;
 use ente_ui::icons;
 use ente_ui::tokens::{Palette, Width, radius, type_};
 use rune::{
-    Align, Color, El, GrowthSpec, HasPopup, Icon, ScrollSpec, Shadow, Side, TextStyle, col, el, icon, row, spacer, text,
+    Align, Anim, Color, El, GrowthSpec, HasPopup, Icon, ScrollSpec, Shadow, Side, TextStyle, col, el, icon, row,
+    spacer, text,
 };
 use std::borrow::Cow;
 /// The scroll viewport's key; its width drives the grid.
 pub const VIEWPORT: &str = "albums-viewport";
 const PAD: (f32, f32) = (24.0, 14.0);
 const HEADER_H: f32 = 54.0;
-const NAME: TextStyle = type_::SMALL_LINE;
-const COUNT: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0);
 const SECTION: TextStyle = type_::DATE_HEADER;
 /// The overview for app state `S`, reached through `lens`.
 pub fn view<S: 'static>(
@@ -180,7 +177,7 @@ fn build_row<S: 'static>(a: &Albums, p: &Palette, lens_mut: fn(&mut S) -> &mut A
             let mut tiles = row().w_full().gap(column_gap).items_start();
             for index in indices {
                 if let Some(album) = data.albums.get(*index) {
-                    tiles = tiles.child(tile(a, p, lens_mut, album, tile_w));
+                    tiles = tiles.child(tile(a, p, lens_mut, album, tile_w, narrow));
                 }
             }
             base.child(tiles)
@@ -193,13 +190,15 @@ fn tile<S: 'static>(
     lens_mut: fn(&mut S) -> &mut Albums,
     album: &crate::machine::AlbumEntry,
     size: f32,
+    narrow: bool,
 ) -> El {
     let id = album.id;
     let mut cover = el()
         .key(format!("album-cover-{id}"))
         .size(size, size)
         .radius(20.0)
-        .fill(p.fill_faint);
+        .fill(p.fill_faint)
+        .group_opacity(1.0, 0.86);
     // Bind the admission handle now so the pool's later `Paint` lands in this tile.
     if let AlbumsState::Ready(data) = a.state()
         && let Some(cover_handle) = data.covers.get(&id)
@@ -210,6 +209,11 @@ fn tile<S: 'static>(
     if favorites || album.pinned {
         cover = cover.child(status_pill(favorites, album.pinned));
     }
+    let name = TextStyle {
+        size: if narrow { 13.0 } else { 14.0 },
+        ..type_::SMALL_LINE
+    };
+    let count = TextStyle::new(if narrow { 11.0 } else { 12.0 }, 500.0).lh(16.0);
     col()
         .key(format!("album-{id}"))
         .role("button")
@@ -219,6 +223,8 @@ fn tile<S: 'static>(
         .focus_ring(1.0, 2.0, p.accent)
         .w(size)
         .gap(8.0)
+        .hover_group_pointer()
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
         .on_press(move |s: &mut S| {
             lens_mut(s).handle(AlbumsEvent::SelectAlbum(id), None);
         })
@@ -227,10 +233,11 @@ fn tile<S: 'static>(
             col()
                 .w_full()
                 .gap(2.0)
-                .child(text(album.name.clone()).font(NAME).color(p.text).truncate())
+                .group_opacity(1.0, 0.86)
+                .child(text(album.name.clone()).font(name).color(p.text).truncate())
                 .child(
                     text(items_count(album.file_count))
-                        .font(COUNT)
+                        .font(count)
                         .color(p.text_muted)
                         .truncate(),
                 ),

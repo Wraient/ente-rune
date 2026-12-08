@@ -609,7 +609,7 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                 visible,
                 ..
             } => {
-                let attempt = *attempt + 1;
+                let attempt = (*attempt).saturating_add(1);
                 *state = AlbumsState::Loading {
                     attempt,
                     viewport: *viewport,

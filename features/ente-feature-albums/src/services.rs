@@ -49,20 +49,19 @@ impl Albums {
         matches!(self.menu, SortMenuState::Open { .. })
     }
 
-    /// A tile press the shell has not consumed yet. The album page slice will use it.
+    /// A tile press the shell has not consumed yet, oldest first (the album page slice drains these).
     pub fn take_open_album(&mut self) -> Option<i64> {
-        self.open_album.take()
+        self.open_album.pop_front()
     }
 
     /// Drives the sort menu; a pick re-sorts the shown list through the machine.
     pub fn sort_menu(&mut self, event: SortMenuEvent) -> bool {
         let mut changed = false;
         for effect in sort_menu::step(&mut self.menu, event) {
-            match effect {
-                sort_menu::SortMenuEffect::Rebuild => changed = true,
-                sort_menu::SortMenuEffect::ChangeSort(sort_by) => {
-                    changed |= self.handle(AlbumsEvent::ChangeSort(sort_by), None);
-                }
+            // Every effect repaints; a pick also re-sorts the shown list.
+            changed = true;
+            if let sort_menu::SortMenuEffect::ChangeSort(sort_by) = effect {
+                changed |= self.handle(AlbumsEvent::ChangeSort(sort_by), None);
             }
         }
         changed
@@ -116,7 +115,7 @@ impl Albums {
         for effect in effects {
             match effect {
                 AlbumsEffect::Rebuild => *rebuild = true,
-                AlbumsEffect::OpenAlbum(id) => self.open_album = Some(id),
+                AlbumsEffect::OpenAlbum(id) => self.open_album.push_back(id),
                 // The engine query wiring (paged assembly under one QueryOwner) follows in
                 // the next slice; fixtures keep their shown list on a reload.
                 AlbumsEffect::Load { .. } => {}

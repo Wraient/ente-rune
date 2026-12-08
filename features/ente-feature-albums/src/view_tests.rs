@@ -7,7 +7,7 @@ use ente_ui::tokens::{Palette, Width, space};
 use rune::{App, AppSpec, Env};
 
 use super::Albums;
-use super::machine::{AlbumsEvent, SortBy};
+use super::machine::{AlbumsEvent, SortBy, SortCategory};
 use super::view::view;
 
 #[derive(Clone, Copy)]
@@ -18,24 +18,36 @@ enum Fixture {
     Failed,
 }
 
+fn view_sized(a: &Albums, cx: &mut rune::Cx<Albums>, width: Width) -> rune::El {
+    let p = Palette::for_dark(cx.system_dark());
+    view(a, &p, |a: &Albums| a, |a: &mut Albums| a, width)
+}
+
+fn view_wide(a: &Albums, cx: &mut rune::Cx<Albums>) -> rune::El {
+    view_sized(a, cx, Width::Wide)
+}
+
+fn view_compact(a: &Albums, cx: &mut rune::Cx<Albums>) -> rune::El {
+    view_sized(a, cx, Width::Medium)
+}
+
 fn runtime(fixture: Fixture, size: (f32, f32)) -> rune::Runtime<Albums> {
     ente_ui::fonts::register();
     let env = Env {
         system_dark: true,
         scale: 1.0,
     };
+    // The shell passes `Width::of(window)`; mirror it so a compact-size run also lays out
+    // the compact grid.
+    let view: fn(&Albums, &mut rune::Cx<Albums>) -> rune::El = if Width::of(size.0) == Width::Wide {
+        view_wide
+    } else {
+        view_compact
+    };
     let spec = AppSpec {
         setup: Some(|a: &mut Albums, waker| a.start(&waker)),
         poll: Some(|a: &mut Albums, _now, _tx| a.poll()),
-        ..AppSpec::new(
-            "Albums Test",
-            size,
-            Albums::loading,
-            |a: &Albums, cx: &mut rune::Cx<Albums>| {
-                let p = Palette::for_dark(cx.system_dark());
-                view(a, &p, |a: &Albums| a, |a: &mut Albums| a, Width::Wide)
-            },
-        )
+        ..AppSpec::new("Albums Test", size, Albums::loading, view)
     };
     let mut rt = App::new(spec)
         .init(move || match fixture {
@@ -114,15 +126,88 @@ fn mixed_fixture_renders_the_header_sections_counts_and_tiles() {
 }
 
 #[test]
-fn tile_press_emits_open_album_for_its_id() {
+fn tile_presses_queue_in_order_for_the_shell() {
     let mut rt = runtime(Fixture::Mixed, space::WINDOW);
     assert_eq!(rt.state.take_open_album(), None);
     click(&mut rt, "album-2");
+    // A second press before the shell drains the first must not overwrite it.
+    click(&mut rt, "album-3");
     assert_eq!(
         rt.state.take_open_album(),
         Some(2),
-        "the view forwards the pressed tile's album id"
+        "the first pressed tile's album id is kept"
     );
+    assert_eq!(rt.state.take_open_album(), Some(3), "and the second follows");
+    assert_eq!(rt.state.take_open_album(), None);
+}
+
+#[test]
+fn compact_width_uses_the_official_tile_type_sizes() {
+    use super::machine::AlbumsState;
+
+    let compact = runtime(Fixture::Mixed, (800.0, 700.0));
+    let AlbumsState::Ready(data) = compact.state.state() else {
+        panic!("not ready")
+    };
+    assert!(
+        data.viewport.expect("laid out").narrow,
+        "800 pt is below the md breakpoint"
+    );
+    let elements = compact.elements();
+    let style = |text: &str| {
+        elements
+            .iter()
+            .find(|element| element.text.as_deref() == Some(text))
+            .and_then(|element| element.text_style.clone())
+            .unwrap_or_else(|| panic!("{text} not rendered: {:?}", texts(&compact)))
+    };
+    // `AlbumsOverview.tsx:182-183`: 13 px name and 11 px count below `md`.
+    assert_eq!((style("Camera").size, style("Camera").line_height), (13.0, 20.0));
+    assert_eq!((style("318 items").size, style("318 items").line_height), (11.0, 16.0));
+
+    let wide = runtime(Fixture::Mixed, space::WINDOW);
+    let elements = wide.elements();
+    let style = |text: &str| {
+        elements
+            .iter()
+            .find(|element| element.text.as_deref() == Some(text))
+            .and_then(|element| element.text_style.clone())
+            .unwrap_or_else(|| panic!("{text} not rendered: {:?}", texts(&wide)))
+    };
+    assert_eq!((style("Camera").size, style("Camera").line_height), (14.0, 20.0));
+    assert_eq!((style("318 items").size, style("318 items").line_height), (12.0, 16.0));
+}
+
+#[test]
+fn hovering_a_tile_dims_it_to_the_official_opacity() {
+    let mut rt = runtime(Fixture::Mixed, space::WINDOW);
+    let opacity = |rt: &rune::Runtime<Albums>| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("album-cover-2"))
+            .expect("cover mounted")
+            .opacity
+    };
+    assert!((opacity(&rt) - 1.0).abs() < 0.01, "rest: {}", opacity(&rt));
+    let (x, y) = rt.find("album-2").unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    // `AlbumTile.tsx:133`: `&:hover { opacity: 0.86 }` on the whole tile.
+    assert!((opacity(&rt) - 0.86).abs() < 0.01, "hover: {}", opacity(&rt));
+}
+
+#[test]
+fn picking_a_sort_while_loading_closes_the_menu_and_asks_for_a_repaint() {
+    use super::SortMenuEvent;
+
+    let mut albums = Albums::loading().with_manual_decoder();
+    assert!(albums.sort_menu(SortMenuEvent::Toggle {
+        current: SortBy::DEFAULT
+    }));
+    assert!(albums.menu_open());
+    assert!(albums.sort_menu(SortMenuEvent::Pick(SortCategory::Name)));
+    assert!(!albums.menu_open(), "a pick closes the menu");
+    assert_eq!(albums.sort_by(), SortBy::NameAsc, "the choice is remembered");
 }
 
 #[test]

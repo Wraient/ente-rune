@@ -35,6 +35,7 @@ pub use services::DECODE_QUEUE;
 pub use sort_menu::{SortMenuEvent, SortMenuState};
 
 use ente_media::DecodeExecutor;
+use std::collections::VecDeque;
 
 use machine::{AlbumsEvent, AlbumsState, SortBy};
 
@@ -50,8 +51,8 @@ pub struct Albums {
     pub(crate) state: AlbumsState,
     pub(crate) menu: SortMenuState,
     pub(crate) pool: PoolSlot,
-    /// A pressed tile's album id, waiting for the shell (album page slice is a follow-up).
-    pub(crate) open_album: Option<i64>,
+    /// Pressed tiles' album ids in press order, waiting for the shell (album page slice follows).
+    pub(crate) open_album: VecDeque<i64>,
 }
 
 impl Albums {
@@ -67,7 +68,7 @@ impl Albums {
             },
             menu: SortMenuState::Closed,
             pool: PoolSlot::Default,
-            open_album: None,
+            open_album: VecDeque::new(),
         }
     }
 
