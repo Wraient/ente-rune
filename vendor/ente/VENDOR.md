@@ -19,6 +19,12 @@ This excludes the embedded PostgreSQL Museum harness and keeps workspace
 `cargo test`/`--all-targets` runs from compiling upstream-only test code.
 Production patch: scripts/patches/ente-login-snapshot.patch adds an owned LoginFlow
 snapshot with a zeroizing KEK copy, so retired auth work cannot mutate the live challenge.
+Production patch: scripts/patches/ente-login-recovery.patch adds `LoginFlow` account-recovery
+transitions (`has_auth_response`, `send_recovery_ott`, `recover_with_key`), mirroring
+`web/packages/accounts/pages/recover.tsx:34-78`: the OTT leg sends exactly one login OTT and
+the key leg decrypts the held response locally with no round-trip. It also wraps the joined
+mnemonic buffer in `Zeroizing` in `auth/recovery.rs`, so the intermediate key copy wipes on
+drop instead of lingering in freed heap memory.
 Production patch: scripts/patches/ente-stream-random-access.patch adds
 ente_core::crypto::random_access, the random-access secretstream primitive (HChaCha20 key
 derivation, the MAC-derived nonce chain, per-chunk MAC/tag verification) used by

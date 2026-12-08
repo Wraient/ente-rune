@@ -60,6 +60,12 @@ for theme in dark light; do
   snap "auth-password-busy-$theme" --scene auth-password-busy --theme "$theme"
   snap "auth-password-error-$theme" --scene auth-password-error --theme "$theme"
   snap "auth-password-empty-$theme" --scene auth-password-empty --theme "$theme"
+  snap "auth-recover-$theme" --scene auth-recover --theme "$theme"
+  snap "auth-recover-filled-$theme" --scene auth-recover-filled --theme "$theme"
+  snap "auth-recover-busy-$theme" --scene auth-recover-busy --theme "$theme"
+  snap "auth-recover-error-$theme" --scene auth-recover-error --theme "$theme"
+  snap "auth-recover-empty-$theme" --scene auth-recover-empty --theme "$theme"
+  snap "auth-recover-help-$theme" --scene auth-recover-help --theme "$theme"
   for scene in loading progress progress-unknown decoding ready-fit ready-zoomed controls-hidden fullscreen auto-hidden failed-retry failed-permanent unsupported; do
     snap "viewer-$scene-$theme" --scene "viewer-$scene" --theme "$theme"
   done
@@ -69,6 +75,7 @@ for theme in dark light; do
   snap "viewer-more-menu-$theme" --scene viewer-more-menu --theme "$theme"
   # Frame 0 decodes and uploads; the fence settles on a later frame, so capture at 0.1 s.
   snap "viewer-fit-texture-$theme" --scene viewer-fit-texture --at 0.1 --theme "$theme"
+  snap "viewer-open-$theme" --scene viewer-open --at 0.1 --theme "$theme"
 done
 snap gallery-1920x1080 --scene gallery --size 1920x1080
 snap gallery-600x710 --scene gallery --size 600x710

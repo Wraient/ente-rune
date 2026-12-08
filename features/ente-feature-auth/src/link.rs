@@ -23,9 +23,11 @@ pub fn events(view: &LoginView, event: &EngineEvent) -> Vec<AuthEvent> {
             EngineAuth::SignOutFailed => vec![untagged(EngineAuthState::SignOutFailed)],
             // Challenge states are published as tagged `AuthResult`s; an untagged challenge
             // is the runner's internal bookkeeping, not an answer the UI is waiting for.
-            EngineAuth::Busy | EngineAuth::EmailCode | EngineAuth::Password | EngineAuth::SecondFactor { .. } => {
-                Vec::new()
-            }
+            EngineAuth::Busy
+            | EngineAuth::EmailCode
+            | EngineAuth::Password
+            | EngineAuth::SecondFactor { .. }
+            | EngineAuth::AccountRecoveryReady => Vec::new(),
         },
         EngineEvent::SessionStorage(storage) => vec![AuthEvent::SessionStorage(*storage)],
         EngineEvent::Error { operation, message } => match operation {
@@ -68,7 +70,8 @@ pub fn events(view: &LoginView, event: &EngineEvent) -> Vec<AuthEvent> {
         | EngineEvent::ThumbnailReady { .. }
         | EngineEvent::ThumbnailFailed { .. }
         | EngineEvent::ThumbnailsOverloaded { .. }
-        | EngineEvent::FullFileReady { .. } => Vec::new(),
+        | EngineEvent::FullFileReady { .. }
+        | EngineEvent::FullFileFailed { .. } => Vec::new(),
     }
 }
 
@@ -101,8 +104,9 @@ fn answer(view: &LoginView, attempt: Attempt, outcome: &AuthOutcome) -> Vec<Auth
             log::warn!("auth request failed ({kind:?})");
             error(classify(*kind))
         }
-        // Terminal for this attempt: recovery, 2FA recovery and tagged passkey commands
-        // belong to later slices, and the UI must leave Busy/Sending visibly (issue #28).
+        // Terminal for this attempt: 2FA recovery and the tagged passkey/logout
+        // commands belong to later slices, and the UI must leave Busy/Sending
+        // visibly (issue #28). Account recovery sends real commands since #99.
         AuthOutcome::Unsupported => error(AuthErrorKind::Unsupported),
         AuthOutcome::Refused(refusal) => {
             let kind = match refusal {
@@ -152,6 +156,11 @@ fn challenge(view: &LoginView, attempt: Attempt, state: &EngineAuth) -> Vec<Auth
                 factors,
             })
         }
+        // Official `web/packages/accounts/pages/recover.tsx:34-58` at ente
+        // `82415ed`: with an auth response held the recovery form opens with no
+        // round-trip. The email comes from the waiting form, like every other
+        // challenge.
+        EngineAuth::AccountRecoveryReady => EngineAuthState::AccountRecoveryReady { email: email.into() },
         // The runner publishes only challenge states here; anything else is a protocol
         // violation and fails the waiting attempt rather than leaving it Busy.
         EngineAuth::SignedOut | EngineAuth::Busy | EngineAuth::SignedIn { .. } | EngineAuth::SignOutFailed => {
@@ -178,6 +187,7 @@ fn classify(kind: AuthFailureKind) -> AuthErrorKind {
         AuthFailureKind::EmailRateLimited => AuthErrorKind::EmailRateLimited,
         AuthFailureKind::IncorrectTotp => AuthErrorKind::IncorrectTotp,
         AuthFailureKind::TotpRateLimited => AuthErrorKind::TotpRateLimited,
+        AuthFailureKind::IncorrectRecoveryKey => AuthErrorKind::IncorrectRecoveryKey,
         AuthFailureKind::SessionExpired => AuthErrorKind::SessionExpired,
         AuthFailureKind::NotRegistered => AuthErrorKind::NotRegistered,
         AuthFailureKind::SignupIncomplete => AuthErrorKind::SignupIncomplete,

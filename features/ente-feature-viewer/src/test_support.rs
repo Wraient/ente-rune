@@ -260,3 +260,46 @@ pub(crate) fn alt(key: ViewerKey) -> KeyInput {
         },
     }
 }
+
+/// The live fetch a `SourceFailed` would replace, read before the step: the property
+/// oracle requires the exact disposition the event asks for. `None` when the failure
+/// cannot apply (another slide, a non-image, or a slot already decoding/showing/failed).
+pub(crate) fn source_failure_probe(state: &ViewerState, event: &ViewerEvent) -> Option<(i64, bool)> {
+    let ViewerState::Open(open) = state else {
+        return None;
+    };
+    let ViewerEvent::SourceFailed { file_id, retryable } = event else {
+        return None;
+    };
+    (open.current_item().id == *file_id
+        && open.current_item().kind == FileKind::Image
+        && open
+            .slots
+            .iter()
+            .any(|s| s.file_id == *file_id && matches!(s.state, SlotState::Fetching { .. })))
+    .then_some((*file_id, *retryable))
+}
+
+/// A source failure that replaced a live fetch must leave that fetch in exactly the
+/// terminal disposition it asked for, so a retryable failure offers Retry and a
+/// non-retryable one cannot be retried (`retry_current` only resets the former).
+pub(crate) fn assert_source_failure(state: &ViewerState, probe: Option<(i64, bool)>) {
+    let Some((file, retryable)) = probe else {
+        return;
+    };
+    let open = open_state(state);
+    let expected = if retryable {
+        crate::slots::FailureDisposition::Retryable
+    } else {
+        crate::slots::FailureDisposition::Permanent
+    };
+    let slot = open.slots.iter().find(|s| s.file_id == file);
+    assert!(
+        matches!(
+            slot.map(|s| &s.state),
+            Some(SlotState::Failed { disposition, .. }) if *disposition == expected
+        ),
+        "a source failure asking retryable={retryable} must leave that disposition: {:?}",
+        slot.map(|s| &s.state)
+    );
+}

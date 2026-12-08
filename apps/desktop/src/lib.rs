@@ -18,6 +18,8 @@ mod auth_scenes;
 #[cfg(test)]
 mod auth_screen_2fa_tests;
 #[cfg(test)]
+mod auth_screen_recovery_tests;
+#[cfg(test)]
 pub(crate) mod auth_screen_tests;
 mod bench;
 mod boot;
@@ -40,6 +42,9 @@ mod sign_out_screen_tests;
 mod startup;
 #[cfg(test)]
 mod viewer_fullscreen_tests;
+mod viewer_host;
+#[cfg(test)]
+mod viewer_host_tests;
 mod viewer_scenes;
 #[cfg(test)]
 mod viewer_screen_tests;
@@ -71,7 +76,7 @@ use ente_sync::EngineHandle;
 use ente_ui::tokens::{Palette, auth::AuthPalette, radius, space, type_};
 #[cfg(test)]
 use options::Options;
-use rune::{App, AppSpec, Cx, El, KeyEvent, PowerEvent, Tx, Waker, col, text};
+use rune::{App, AppSpec, Cx, El, KeyEvent, PowerEvent, Tx, Waker, col, el, text};
 
 use report::Report;
 use wiring::{app_poll, ready};
@@ -125,22 +130,24 @@ impl Section {
     }
 }
 /// Whether the viewer screen is mounted. A mount enum rather than a mode
-/// bool: `root()` derives the auth mode, and only an explicit mount keeps
-/// the viewer screen sticky across close without a second mode flag.
+/// bool: `root()` derives the auth mode. A viewer opened from the grid
+/// records its tile (`opener`) and unmounts when it closes, returning focus
+/// there (`viewer_host`); fixture scenes mount without one and keep the
+/// closed placeholder.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ViewerMount {
     #[default]
     Hidden,
-    Shown,
+    Shown {
+        opener: Option<i64>,
+    },
 }
 
 type Now = Arc<dyn Fn() -> jiff::Timestamp + Send + Sync>;
 
-/// Which top-level UI fills the window: the viewer screen once opened (sticky:
-/// closing the viewer shows the closed placeholder, never the gallery), else
-/// the gallery shell or the auth card derived from the auth machine
-/// (`SignedIn` -> gallery). Scenes open the viewer; the gallery→viewer wiring
-/// lands in PR-2.
+/// Which top-level UI fills the window: the viewer screen while mounted (over
+/// the gallery shell), else the gallery shell or the auth card derived from
+/// the auth machine (`SignedIn` -> gallery).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Root {
     #[default]
@@ -155,12 +162,14 @@ pub struct State {
     pub albums: Albums,
     pub auth: LoginView,
     pub viewer: ente_feature_viewer::view::ViewerView,
-    /// Whether the viewer screen is mounted. Once `Shown` (scenes mount it;
-    /// the gallery→viewer wiring lands in PR-2), `root()` reports
-    /// `Root::Viewer`, so the screen — including the closed placeholder and
-    /// its focus — survives the viewer machine closing, mirroring the
-    /// pre-merge semantics the scene probes pin.
+    /// Whether the viewer screen is mounted (see [`ViewerMount`]).
     pub viewer_mount: ViewerMount,
+    /// The viewer's pending wake.
+    viewer_timer: viewer_host::ViewerTimer,
+    /// The source machine's refusal-backoff timer (separate so an auto-hide cannot replace it).
+    source_timer: viewer_host::ViewerTimer,
+    /// Which file feeds the Fit host (`ente_feature_viewer::source`).
+    viewer_source: ente_feature_viewer::source::SourceState,
     /// The current photo's Fit texture host, shared with the compositor (`fit_gpu`).
     pub fit: FitLink<FitTexture>,
     /// Set by the host's wakes (decode answers, ownership notices, fences); `app_poll` pumps it.
@@ -181,6 +190,11 @@ pub struct State {
     wake_signal: Option<std::sync::mpsc::Sender<()>>,
     #[cfg(test)]
     test_event: Option<ente_sync::Event>,
+    /// Test-only: an engine-sourced full-file request is treated as admitted even though the
+    /// fixture runtime has no engine. The test supplies the engine's answer through
+    /// `test_event`, so the host journey covers the wiring without a real worker.
+    #[cfg(test)]
+    pub(crate) test_fetch_admitted: bool,
     /// Test-only count of logout requests the shell actually submitted, so a UI test can
     /// distinguish a resubmit from the same refusal dialog merely staying mounted.
     #[cfg(test)]
@@ -212,6 +226,9 @@ impl State {
             auth: LoginView::default(),
             viewer: ente_feature_viewer::view::ViewerView::default(),
             viewer_mount: ViewerMount::Hidden,
+            viewer_timer: viewer_host::ViewerTimer::Idle,
+            source_timer: viewer_host::ViewerTimer::Idle,
+            viewer_source: ente_feature_viewer::source::SourceState::new(),
             fit: FitLink::default(),
             fit_wake: Arc::default(),
             sidebar: sidebar::Sidebar::default(),
@@ -228,6 +245,8 @@ impl State {
             #[cfg(test)]
             test_event: None,
             #[cfg(test)]
+            test_fetch_admitted: false,
+            #[cfg(test)]
             auth_logout_requests: 0,
         }
     }
@@ -237,7 +256,7 @@ impl State {
     /// An opened viewer takes precedence and stays mounted (see `viewer_mount`).
     #[must_use]
     pub fn root(&self) -> Root {
-        if self.viewer_mount == ViewerMount::Shown {
+        if matches!(self.viewer_mount, ViewerMount::Shown { .. }) {
             Root::Viewer
         } else if matches!(self.auth.auth(), AuthState::SignedIn(_)) {
             Root::Main
@@ -501,7 +520,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let p = Palette::for_dark(dark);
     cx.help_look(chrome::help_look(dark, &p));
     if s.root() == Root::Viewer {
-        return ente_feature_viewer::view::view(
+        let viewer = ente_feature_viewer::view::view(
             &s.viewer,
             |s: &mut State| &mut s.viewer,
             cx.touch_controls(),
@@ -509,6 +528,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             dark,
             s.fit.borrow().show_state(),
         );
+        // The gallery stays mounted under the viewer, inert, so its scroll position and mounted
+        // rows survive (FileListWithViewer.tsx:218-262 keeps the list under the viewer).
+        return stack(main(s, cx, &p).inert()).child(viewer.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)));
     }
     if s.root() == Root::Auth {
         // The auth tree's own root carries the width; the main shell's `root` key
@@ -522,10 +544,21 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             px >= ente_ui::tokens::auth::space::TWO_COLUMN_MIN,
         );
     }
+    stack(main(s, cx, &p))
+}
+
+/// One parent for the shell with or without the viewer over it, so opening and closing the
+/// viewer keeps the shell's element identity (and the grid's rows and scroll offset).
+fn stack(main: El) -> El {
+    el().key("main-stack").w_full().h_full().child(main)
+}
+
+/// The signed-in shell: top bar, rail, sidebar and the content card.
+fn main(s: &State, cx: &mut Cx<State>, p: &Palette) -> El {
     let window = cx.layout_with("root", |r| (r[2], r[3])).unwrap_or(space::WINDOW);
     let width = Width::of(window.0);
     let reduced = cx.system_reduced_motion();
-    chrome::body(s, &p, width, window, reduced, card(s, &p, width))
+    chrome::body(s, p, width, window, reduced, card(s, p, width))
 }
 
 fn card(s: &State, p: &Palette, width: Width) -> El {

@@ -1211,3 +1211,33 @@ and the reload, attempt, sort and visible-window fixes all change the same `step
 its exhaustive transition table. The hosted round 1–2 fixes (admission split into
 `admission.rs`, settled-list fencing, reload cover hygiene) bring it to 1,257. The exception does not extend to the albums view/scenes
 follow-up. Add the `size-exception` PR label.
+
+## Viewer 3c-1 review follow-ups (2026-12-08)
+
+- **A refused `RequestFullFile` retries, then fails retryably.** A refusal means the engine queue
+  is full or closed. The source machine now resends on a `WakeAt` backoff (0.5 s, 1 s, 2 s) with a
+  fresh attempt token per request, bounded at four attempts; exhaustion enters `SourcePhase::Failed`
+  and shows Electron's retryable "Couldn't download" with its Retry button
+  (`download-progress.ts:4-16`). Retry starts a fresh bounded sequence. The legacy
+  `FullFileReady` has no attempt token, so the host tags it with the live request; slice 3c-2
+  replaces the path with the leased `ViewerCommand::Fetch`, whose failures are typed end to end.
+- **`viewer-open` decodes inline.** Only the snapshot scene does this, so its PNG is
+  deterministic; `viewer-fit-texture` (#118) does the same. The app decodes on the engine runtime,
+  or on a fixture thread when there is no engine (`startup.rs`).
+
+## Viewer 3c-1: size exception (orchestrator-approved), PR #127 (2026-12-08)
+
+Viewer 3c-1: size exception (orchestrator-approved). The async full-file failure path is the same
+user-visible stall as the refusal path the PR fixes, and splitting it would merge a known
+loading-forever bug. An admitted `RequestFullFile` that fails before answering left the source in
+`Fetching` with no timer, so the viewer loaded forever; `Event::FullFileFailed` and its bounded
+retry belong with the refusal recovery that changes the same source-machine transitions. The
+review rounds added the publish-time visibility refusal on the same path (`publish_full` now
+answers a file hidden, archived or trashed mid-download with a terminal failure instead of
+silence), its host and classification tests, and the property-run dispositions. Round 3 added the
+request-identity correlation: `RequestFullFile`/`FullFileReady`/`FullFileFailed` carry the source
+attempt, the engine renames a still-running job's answer to the newest request for its file, and
+the host rejects any other attempt, so an A→B→A return cannot take the old failure for the new
+attempt. It is the same crash-free-fetch capability, not a separable feature: without the identity
+the new failure path can terminate a live request. Counted at 1,313 non-test lines (budget 1,000);
+the label is `size-exception`.

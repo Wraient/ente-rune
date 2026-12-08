@@ -755,3 +755,6 @@ fn stale_answers_change_nothing() {
     assert!(fx.iter().any(|e| matches!(e, ViewerEffect::PaintFull { .. })));
     assert!(matches!(slot_state(&state, 0), SlotState::Ready { bytes: 16_384, .. }));
 }
+
+#[path = "source_failure_tests.rs"]
+mod source_failure_tests;

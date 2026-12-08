@@ -44,8 +44,7 @@ pub(super) fn busy(attempt: Attempt, return_to: &FormSnapshot, event: AuthEvent)
             attempt: Some(a),
             error,
         } if a == attempt => {
-            // Unsupported (Forgot password) returns to its form with the fixed message;
-            // other restart-only errors keep the empty-email reset.
+            // Other restart-only errors keep the empty-email reset.
             if error.kind().restores_form() {
                 let mut snapshot = return_to.clone();
                 if let FormSnapshot::EmailCode { wrong, .. } = &mut snapshot
@@ -57,14 +56,21 @@ pub(super) fn busy(attempt: Attempt, return_to: &FormSnapshot, event: AuthEvent)
                 // retryable error there neither clears the buffer nor loses focus; the
                 // error is shown under the boxes with the last digit focused, matching
                 // `OTPField.tsx:76-93` (which selects it) as far as Rune focus goes.
-                let keeps_totp_code = error.retryable() && matches!(return_to, FormSnapshot::SecondFactor(_));
+                // The recovery-key screen keeps its key the same way: official
+                // formik retains the value (`RecoveryForm.tsx:80-93`), and a
+                // 24-word key must survive a correctable `Incorrect recovery key`
+                // for editing. Every other retryable failure wipes the buffer.
+                let keeps_secret_for_correction = error.retryable()
+                    && matches!(return_to, FormSnapshot::SecondFactor(_) | FormSnapshot::Recovery { .. });
                 let mut fx = Vec::new();
-                if !keeps_totp_code {
+                if !keeps_secret_for_correction {
                     fx.push(AuthEffect::ClearSecrets);
                 }
                 fx.push(AuthEffect::Redraw);
-                if keeps_totp_code {
+                if matches!(return_to, FormSnapshot::SecondFactor(_)) {
                     fx.push(AuthEffect::Focus(Field::Code));
+                } else if matches!(return_to, FormSnapshot::Recovery { .. }) {
+                    fx.push(AuthEffect::Focus(Field::RecoveryKey));
                 }
                 (
                     AuthState::Failed {

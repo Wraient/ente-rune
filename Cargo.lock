@@ -1570,6 +1570,7 @@ dependencies = [
  "image",
  "keyring",
  "log",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",

@@ -5,7 +5,7 @@ use rune::Tx;
 
 use crate::machine::{AuthEffect, AuthEvent, Field};
 use crate::request::{AUTH_REQUEST_DEADLINE_SECS, AuthRequest};
-use crate::screen::{EMAIL_KEY, PASSWORD_KEY, code_key};
+use crate::screen::{EMAIL_KEY, PASSWORD_KEY, RECOVERY_KEY, code_key};
 use crate::view::LoginView;
 /// Dispatch `events` through the view and run the returned effects in order. Public for the
 /// app's engine-answer pump; input callbacks use the same path through `screen::run`.
@@ -32,10 +32,22 @@ pub(crate) fn run_effects(view: &mut LoginView, pending: Vec<AuthEffect>, tx: &m
                 Field::Email => tx.focus(EMAIL_KEY, true),
                 Field::Code => tx.focus(code_key(view.code_focus_box()), true),
                 Field::Password => tx.focus(PASSWORD_KEY, true),
-                // reason: no recovery field exists until the recovery slice.
-                Field::RecoveryKey => {}
+                Field::RecoveryKey => tx.focus(RECOVERY_KEY, true),
             },
             AuthEffect::SendLoginStart { attempt, email } => queue(view, attempt, AuthCommand::LoginStart { email }),
+            AuthEffect::SendStartAccountRecovery { attempt } => {
+                queue(view, attempt, AuthCommand::StartAccountRecovery);
+            }
+            AuthEffect::SendRecovery { attempt, .. } => {
+                // reason: like the TOTP code (#65), the recovery key stays in
+                // its buffer for correction — official formik retains the value
+                // (`RecoveryForm.tsx:80-93`) and a 24-word key must not need
+                // retyping after a correctable `Incorrect recovery key`. The
+                // engine gets a zeroizing copy; `ClearSecrets` (on leave or
+                // sign-in) wipes the view buffer.
+                let key = view.copy_recovery_key();
+                queue(view, attempt, AuthCommand::Recovery(key));
+            }
             AuthEffect::SendPassword { attempt } => {
                 let password = view.take_password();
                 queue(view, attempt, AuthCommand::Password(password));
@@ -58,15 +70,14 @@ pub(crate) fn run_effects(view: &mut LoginView, pending: Vec<AuthEffect>, tx: &m
             AuthEffect::DisarmResendCooldown => view.queue_request(AuthRequest::DisarmResendCooldown),
             AuthEffect::RestartEngine => view.queue_request(AuthRequest::RestartEngine),
             AuthEffect::SendLogout => view.queue_request(AuthRequest::Logout),
-            // The reachable Forgot password action settles its attempt terminally.
-            AuthEffect::SendStartAccountRecovery { attempt } => {
+            // The 2FA-recovery screen lands in its own slice; the shell answers
+            // the attempt terminally so the form never stays busy.
+            AuthEffect::SendStartTwoFactorRecovery { attempt, .. } => {
                 view.queue_request(AuthRequest::Unsupported { attempt });
             }
             // reason: no reachable control; retirement moves no form state; Rune redraws.
             AuthEffect::SendPollPasskey { .. }
             | AuthEffect::SendPasskeyDeepLink { .. }
-            | AuthEffect::SendStartTwoFactorRecovery { .. }
-            | AuthEffect::SendRecovery { .. }
             | AuthEffect::RetirePasskeyPoll { .. }
             | AuthEffect::OpenBrowser { .. }
             | AuthEffect::Redraw

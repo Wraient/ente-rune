@@ -179,7 +179,7 @@ fn list<S: 'static>(g: &Gallery, p: &Palette, lens: fn(&S) -> &Gallery, lens_mut
             layout.rows.len(),
             layout.grid.tile_row(),
             move |s: &S, i| Cow::Owned(lens(s).model.row_key(i)),
-            move |s: &S, i| build_row(lens(s), &palette, i),
+            move |s: &S, i| build_row(lens(s), &palette, i, lens_mut),
         )
         .virtual_rows_version(layout.version)
         // A third of a viewport mounted either side: enough to hide row mounting while
@@ -406,7 +406,7 @@ fn skeleton(p: &Palette) -> El {
         .child(grid)
 }
 
-fn build_row(g: &Gallery, p: &Palette, i: usize) -> El {
+fn build_row<S: 'static>(g: &Gallery, p: &Palette, i: usize, lens_mut: fn(&mut S) -> &mut Gallery) -> El {
     let LayoutState::Measured(l) = &g.model.layout else {
         return el();
     };
@@ -447,7 +447,7 @@ fn build_row(g: &Gallery, p: &Palette, i: usize) -> El {
                     r = r.child(el().w(GROUP_SPACER).h(1.0));
                 }
                 for index in group.clone() {
-                    r = r.child(tile(g, p, g.model.items[index], grid.tile));
+                    r = r.child(tile(g, p, g.model.items[index], grid.tile, lens_mut));
                 }
             }
             r
@@ -455,9 +455,32 @@ fn build_row(g: &Gallery, p: &Palette, i: usize) -> El {
     }
 }
 
-fn tile(g: &Gallery, p: &Palette, item: Item, size: f32) -> El {
+impl Gallery {
+    /// A tile press asks the app (next poll) to open the viewer (`handleThumbnailClick`).
+    pub fn open(&mut self, id: i64) {
+        self.opened = Some(id);
+    }
+    pub fn take_opened(&mut self) -> Option<i64> {
+        self.opened.take()
+    }
+}
+
+/// The focus key of a tile, so the app can return focus to it when the viewer closes.
+pub fn tile_key(id: i64) -> String {
+    format!("tile-{id}")
+}
+
+/// A pressable tile: click, or Enter/Space when focused, opens the viewer on it
+/// (FileList.tsx:794 `onClick={() => onItemClick(index)}` at ente 82415edd). Electron's tiles
+/// are not keyboard-focusable; this one is, an intentional improvement (docs/parity/ledger.md).
+fn tile<S: 'static>(g: &Gallery, p: &Palette, item: Item, size: f32, lens_mut: fn(&mut S) -> &mut Gallery) -> El {
+    let id = item.id;
     let mut t = el()
-        .key(format!("tile-{}", item.id))
+        .key(tile_key(id))
+        .role("button")
+        .focusable(true)
+        .press_on_return()
+        .on_press(move |s: &mut S| lens_mut(s).open(id))
         .size(size, size)
         .radius(radius::TILE)
         .fill(p.fill_faint);
@@ -473,7 +496,8 @@ fn tile(g: &Gallery, p: &Palette, item: Item, size: f32) -> El {
         FileKind::LivePhoto => t
             .label("Live photo")
             .child(file_type_badge(item.id, &icons::ALBUM_OUTLINED)),
-        FileKind::Image | FileKind::Unknown => t,
+        FileKind::Image => t.label("Photo"),
+        FileKind::Unknown => t.label("File"),
     }
 }
 

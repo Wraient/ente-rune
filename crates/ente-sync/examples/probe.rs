@@ -281,7 +281,7 @@ fn main() -> Result<()> {
         .or_else(|| files.iter().find(|f| f.kind == "image"))
         .context("no image available for full-size check")?;
     let full_start = Instant::now();
-    probe.engine.send(Command::RequestFullFile { id: file.id })?;
+    probe.engine.send(Command::RequestFullFile { id: file.id, token: 1 })?;
     loop {
         if let Event::FullFileReady { path, .. } = probe.next()? {
             let bytes = std::fs::read(&path)?;

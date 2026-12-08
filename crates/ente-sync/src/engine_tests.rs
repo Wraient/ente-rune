@@ -50,7 +50,7 @@ fn signed_out_requests_report_login_required_and_start_nothing() {
         vec![Fx::LoginRequired(Operation::Thumbnail)]
     );
     assert_eq!(
-        engine.step(Ev::FullFile { id: 1 }),
+        engine.step(Ev::FullFile { id: 1, token: 11 }),
         vec![Fx::LoginRequired(Operation::Download)]
     );
     assert!(engine.step(Ev::Pump { current: 0, backlog: 0 }).is_empty());
@@ -369,13 +369,13 @@ fn same_token_duplicate_request_dedups_without_queuing_twice() {
 #[test]
 fn one_full_file_at_a_time_and_only_the_latest_waits() {
     let mut engine = signed_in();
-    engine.step(Ev::FullFile { id: 1 });
+    engine.step(Ev::FullFile { id: 1, token: 11 });
     let first = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
     assert_eq!(first, vec![(first[0].0, 1, Media::Full)]);
     // A repeat of the running id is not queued again.
-    engine.step(Ev::FullFile { id: 1 });
-    engine.step(Ev::FullFile { id: 2 });
-    engine.step(Ev::FullFile { id: 3 });
+    engine.step(Ev::FullFile { id: 1, token: 11 });
+    engine.step(Ev::FullFile { id: 2, token: 12 });
+    engine.step(Ev::FullFile { id: 3, token: 13 });
     engine.step(thumbs(&[(7, 70)], 0));
     // The thumbnail may start beside the running download; full 3 waits.
     let effects = engine.step(Ev::Pump { current: 0, backlog: 0 });
@@ -396,6 +396,32 @@ fn one_full_file_at_a_time_and_only_the_latest_waits() {
         next.iter().map(|s| (s.1, s.2)).collect::<Vec<_>>(),
         vec![(3, Media::Full)]
     );
+}
+
+#[test]
+fn a_repeat_full_file_request_names_the_running_answers_token() {
+    let mut engine = signed_in();
+    engine.step(Ev::FullFile { id: 1, token: 11 });
+    let running = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
+    // A→B→A: the second request for the still-running file starts no second job; it renames
+    // the only answer that request can receive, so a stale answer cannot stand for it.
+    engine.step(Ev::FullFile { id: 1, token: 13 });
+    assert!(
+        started(&engine.step(Ev::Pump { current: 0, backlog: 0 })).is_empty(),
+        "a second job for the same file never overlaps the running one"
+    );
+    assert!(matches!(
+        engine.step(Ev::MediaFinished {
+            ticket: running[0].0,
+            current: 1
+        })[..],
+        [Fx::Deliver(Job {
+            id: 1,
+            token: 13,
+            media: Media::Full,
+            ..
+        })]
+    ));
 }
 
 #[test]
@@ -421,7 +447,7 @@ fn concurrency_and_backlog_bound_started_jobs() {
 fn sign_out_stops_everything_before_cleanup_and_late_answers_change_nothing() {
     let mut engine = signed_in();
     engine.step(Ev::SyncRequested);
-    engine.step(Ev::FullFile { id: 1 });
+    engine.step(Ev::FullFile { id: 1, token: 11 });
     engine.step(thumbs(&[(2, 22)], 0));
     let running = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
     let effects = engine.step(Ev::SignOut);

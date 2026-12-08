@@ -71,6 +71,15 @@ fn build(
                 StartupSource::Engine(calendar) => (Gallery::library(calendar), MidnightState::Unarmed),
             };
             let mut state = State::new(gallery, report, midnight, now, engine_config);
+            if fixture {
+                // No engine runtime to decode on: one named thread per job, off the UI thread
+                // (the broker admits one decode at a time). Engine runs link its runtime instead.
+                fit.borrow_mut().spawn = std::rc::Rc::new(|job: ente_feature_viewer::fit::Job| {
+                    if let Err(error) = std::thread::Builder::new().name("fit-fixture".into()).spawn(job) {
+                        log::warn!("viewer: no fixture decode thread ({error})");
+                    }
+                });
+            }
             state.fit = fit;
             // A fixture library *is* the signed-in account for scenes and headless runs; the
             // auth screens set their own state and the production path starts `Booting`.
