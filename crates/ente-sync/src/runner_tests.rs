@@ -270,7 +270,7 @@ async fn a_failed_full_file_reports_its_id() -> Result<()> {
     let mut runner = signed_in_runner(dir.path())?;
     // File 33's stored envelope ("{}") cannot be opened, so the admitted download fails
     // offline; the request still gets one typed answer.
-    runner.apply(EngineEvent::FullFile { id: 33 }).await;
+    runner.apply(EngineEvent::FullFile { id: 33, token: 7 }).await;
     runner.apply(EngineEvent::Pump { current: 1, backlog: 0 }).await;
     let done = tokio::time::timeout(Duration::from_secs(5), runner.media.join_next_with_id())
         .await
@@ -285,6 +285,7 @@ async fn a_failed_full_file_reports_its_id() -> Result<()> {
             e,
             Event::FullFileFailed {
                 id: 33,
+                token: 7,
                 retryable: false
             }
         )),
@@ -307,7 +308,7 @@ async fn a_failed_full_file_reports_its_id() -> Result<()> {
 async fn a_full_file_whose_worker_stopped_reports_a_retryable_failure() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut runner = signed_in_runner(dir.path())?;
-    runner.scheduler.step(EngineEvent::FullFile { id: 33 });
+    runner.scheduler.step(EngineEvent::FullFile { id: 33, token: 7 });
     let ticket = runner
         .scheduler
         .step(EngineEvent::Pump { current: 1, backlog: 0 })
@@ -336,6 +337,7 @@ async fn a_full_file_whose_worker_stopped_reports_a_retryable_failure() -> Resul
             e,
             Event::FullFileFailed {
                 id: 33,
+                token: 7,
                 retryable: true
             }
         )),

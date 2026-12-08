@@ -103,7 +103,7 @@ impl SourceState {
         self.phase
     }
 
-    /// The live attempt for `file`, so the host can tag the legacy untagged `FullFileReady`.
+    /// The live attempt for `file`, so the host rejects an answer for any other attempt.
     pub fn fetch_attempt(&self, file: i64) -> Option<u64> {
         match self.phase {
             SourcePhase::Fetching {

@@ -110,6 +110,14 @@ fn deliver_gallery(rt: &mut rune::Runtime<State>, event: EngineEvent) -> bool {
     changed
 }
 
+/// The attempt the source is fetching `id` under, for an engine answer's token.
+fn live_token(rt: &rune::Runtime<State>, id: i64) -> u64 {
+    rt.state
+        .viewer_source
+        .fetch_attempt(id)
+        .expect("the source is fetching this file")
+}
+
 #[test]
 fn a_tile_opens_the_viewer_and_escape_returns_to_it_with_the_scroll_kept() {
     for by_keys in [false, true] {
@@ -357,7 +365,12 @@ fn an_admitted_full_file_that_fails_retries_then_shows_the_retryable_failure() {
         rt.state.viewer_source.phase()
     );
     let fail = |rt: &mut rune::Runtime<State>, retries: u8, delay: f64| {
-        rt.state.test_event = Some(EngineEvent::FullFileFailed { id, retryable: true });
+        let token = live_token(rt, id);
+        rt.state.test_event = Some(EngineEvent::FullFileFailed {
+            id,
+            token,
+            retryable: true,
+        });
         rt.update(|_, tx| tx.request_poll());
         rt.frame(0.1);
         assert!(
@@ -382,7 +395,12 @@ fn an_admitted_full_file_that_fails_retries_then_shows_the_retryable_failure() {
     fail(&mut rt, 2, 1.0);
     fail(&mut rt, 3, 2.0);
     // The fourth failure exhausts the bounded sequence and reaches the viewer's Retry.
-    rt.state.test_event = Some(EngineEvent::FullFileFailed { id, retryable: true });
+    let token = live_token(&rt, id);
+    rt.state.test_event = Some(EngineEvent::FullFileFailed {
+        id,
+        token,
+        retryable: true,
+    });
     rt.update(|_, tx| tx.request_poll());
     rt.frame(0.1);
     assert_eq!(
@@ -424,7 +442,12 @@ fn a_non_retryable_full_file_failure_is_terminal_and_offers_no_retry() {
     open_file(&mut rt, id);
     // A file sync hid/archived/trashed mid-download publishes this terminal failure; a
     // retry would hit the same visibility refusal, so the viewer must stop loading at once.
-    rt.state.test_event = Some(EngineEvent::FullFileFailed { id, retryable: false });
+    let token = live_token(&rt, id);
+    rt.state.test_event = Some(EngineEvent::FullFileFailed {
+        id,
+        token,
+        retryable: false,
+    });
     rt.update(|_, tx| tx.request_poll());
     rt.frame(0.1);
     assert_eq!(
@@ -468,6 +491,7 @@ fn a_full_file_failure_for_a_file_the_source_is_not_fetching_changes_nothing() {
     // The engine can answer a request the viewer already left; it must not fail the live one.
     rt.state.test_event = Some(EngineEvent::FullFileFailed {
         id: other,
+        token: 1,
         retryable: true,
     });
     rt.update(|_, tx| tx.request_poll());
@@ -484,6 +508,85 @@ fn a_full_file_failure_for_a_file_the_source_is_not_fetching_changes_nothing() {
         !matches!(open.current_progress(), Some(ViewerProgress::Failed { .. })),
         "the live file keeps fetching: {:?}",
         open.current_progress()
+    );
+}
+
+#[test]
+fn a_stale_answer_for_a_refetched_file_changes_nothing() {
+    let mut rt = runtime();
+    settle_gallery(&mut rt);
+    rt.state.gallery.model.tiles.source = ente_feature_gallery::machine::Source::Engine;
+    rt.state.test_fetch_admitted = true;
+    let items: Vec<i64> = rt.state.gallery.model.items.iter().map(|item| item.id).collect();
+    let (a, b) = (items[0], items[1]);
+    open_file(&mut rt, a);
+    let first = live_token(&rt, a);
+    assert_eq!(
+        rt.state.viewer_source.phase(),
+        SourcePhase::Fetching {
+            file: a,
+            attempt: first,
+            retries: 0
+        }
+    );
+    // A → B → A: the return request fetches A under a new attempt, while the first A
+    // download may still answer after the return poll drained.
+    rt.key(KeyEvent::from(Key::Right));
+    rt.frame(1.0);
+    assert_eq!(current(&rt), b);
+    rt.key(KeyEvent::from(Key::Left));
+    rt.frame(1.0);
+    assert_eq!(current(&rt), a);
+    let live = live_token(&rt, a);
+    assert!(live > first, "the return request owns a new attempt: {live}");
+    // The first request's plaintext and failure both answer `first`, not the return.
+    rt.state.test_event = Some(EngineEvent::FullFileReady {
+        id: a,
+        token: first,
+        path: ente_feature_viewer::fixture::FIT_FIXTURE.into(),
+    });
+    rt.update(|_, tx| tx.request_poll());
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.viewer_source.phase(),
+        SourcePhase::Fetching {
+            file: a,
+            attempt: live,
+            retries: 0
+        },
+        "a stale success must not show over the return request"
+    );
+    rt.state.test_event = Some(EngineEvent::FullFileFailed {
+        id: a,
+        token: first,
+        retryable: false,
+    });
+    rt.update(|_, tx| tx.request_poll());
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.viewer_source.phase(),
+        SourcePhase::Fetching {
+            file: a,
+            attempt: live,
+            retries: 0
+        },
+        "a stale terminal failure must not fail the return request"
+    );
+    // The live attempt's own answer still lands.
+    rt.state.test_event = Some(EngineEvent::FullFileFailed {
+        id: a,
+        token: live,
+        retryable: true,
+    });
+    rt.update(|_, tx| tx.request_poll());
+    rt.frame(0.1);
+    assert!(
+        matches!(
+            rt.state.viewer_source.phase(),
+            SourcePhase::Retrying { file, attempt, retries: 1, .. } if file == a && attempt == live
+        ),
+        "the live failure backs off: {:?}",
+        rt.state.viewer_source.phase()
     );
 }
 

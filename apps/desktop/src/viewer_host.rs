@@ -66,30 +66,38 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-/// A fetched file's plaintext arrived (`ente_sync::Event::FullFileReady`). The legacy event has
-/// no attempt token, so it answers the live request for that file; 3c-2's leased fetch replaces
-/// the correlation.
-pub(crate) fn ready(s: &mut State, now: f64, file: i64, path: std::path::PathBuf, tx: &mut Tx) -> bool {
-    let Some(attempt) = s.viewer_source.fetch_attempt(file) else {
+/// A fetched file's plaintext arrived (`ente_sync::Event::FullFileReady`) for `token`. Only
+/// the attempt the source is fetching now is answered: an older request's plaintext is stale
+/// (a newer request owns the cache path), and the source has moved on.
+pub(crate) fn ready(s: &mut State, now: f64, file: i64, token: u64, path: std::path::PathBuf, tx: &mut Tx) -> bool {
+    if s.viewer_source.fetch_attempt(file) != Some(token) {
         return false;
-    };
-    feed(s, now, SourceEvent::Ready { file, attempt, path }, tx)
+    }
+    feed(
+        s,
+        now,
+        SourceEvent::Ready {
+            file,
+            attempt: token,
+            path,
+        },
+        tx,
+    )
 }
 
-/// An admitted full-file download failed (`ente_sync::Event::FullFileFailed`). Like `ready`,
-/// the legacy event has no attempt token, so it answers the live request for that file. A
-/// failure for any other file, or one whose fetch the source already left, changes nothing:
-/// a superseded or wiped job owes no answer because the source has moved on.
-pub(crate) fn failed(s: &mut State, now: f64, file: i64, retryable: bool, tx: &mut Tx) -> bool {
-    let Some(attempt) = s.viewer_source.fetch_attempt(file) else {
+/// An admitted full-file download failed (`ente_sync::Event::FullFileFailed`) for `token`.
+/// An answer for any other file or attempt changes nothing: a superseded request's failure
+/// must not fail the live one.
+pub(crate) fn failed(s: &mut State, now: f64, file: i64, token: u64, retryable: bool, tx: &mut Tx) -> bool {
+    if s.viewer_source.fetch_attempt(file) != Some(token) {
         return false;
-    };
+    }
     feed(
         s,
         now,
         SourceEvent::Failed {
             file,
-            attempt,
+            attempt: token,
             retryable,
         },
         tx,
@@ -254,7 +262,10 @@ fn feed(s: &mut State, now: f64, event: SourceEvent, tx: &mut Tx) -> bool {
                         path: ente_feature_viewer::fixture::FIT_FIXTURE.into(),
                     }),
                     (ente_feature_gallery::machine::Source::Engine, Some(engine)) => {
-                        if let Err(refused) = engine.send(ente_sync::Command::RequestFullFile { id: file }) {
+                        if let Err(refused) = engine.send(ente_sync::Command::RequestFullFile {
+                            id: file,
+                            token: attempt,
+                        }) {
                             log::warn!("viewer: engine refused a full-file request ({:?})", refused.reason);
                             queue.push_back(SourceEvent::Refused { file, attempt });
                         }

@@ -270,7 +270,7 @@ impl Runner {
                 })
                 .await;
             }
-            Command::RequestFullFile { id } => self.apply(EngineEvent::FullFile { id }).await,
+            Command::RequestFullFile { id, token } => self.apply(EngineEvent::FullFile { id, token }).await,
             // Fire and forget: the job answers through its own channel; the pool bounds threads.
             // A saturated lane refuses (drops) the job, so queued captures stay bounded.
             Command::Blocking(job) => self.feature_job(job),
@@ -623,7 +623,7 @@ impl Runner {
                     publish_thumbnail(&self.events, &self.store, job.id, job.generation, job.token, jpeg);
                 }
                 (_, Some(Ok(Some(Payload::Full(path))))) => {
-                    publish_full(&self.events, &self.store, job.id, path);
+                    publish_full(&self.events, &self.store, job.id, job.token, path);
                 }
                 // The UI can mark this tile failed and offer a retry.
                 (Media::Thumbnail, Some(Err(e))) => self.events.push(failed(format!("{e:#}"))),
@@ -634,6 +634,7 @@ impl Runner {
                     log::warn!("full-file download failed for {}: {e:#}", job.id);
                     self.events.push(Event::FullFileFailed {
                         id: job.id,
+                        token: job.token,
                         retryable: media::download_retryable(&e),
                     });
                 }
@@ -646,12 +647,12 @@ impl Runner {
                 // so answer it and let the viewer retry instead of loading forever.
                 (Media::Full, None) => self.events.push(Event::FullFileFailed {
                     id: job.id,
+                    token: job.token,
                     retryable: true,
                 }),
                 // Defensive only: a full-file job yields `Err` or `Ok(Some(Full))`, and Full
                 // jobs are never cancelled outside `stop()` (whose draining path bypasses
-                // here), so this arm cannot fire — unlike the live tile `Ok(None)` above,
-                // which means "not available". Kept so the match stays exhaustive.
+                // here), so this arm cannot fire. Kept so the match stays exhaustive.
                 (Media::Full, Some(Ok(None))) => {}
             }
         }

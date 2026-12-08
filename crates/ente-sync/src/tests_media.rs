@@ -286,18 +286,30 @@ fn superseded_full_file_event_never_points_to_a_deleted_file() -> Result<()> {
     )?;
     let store = Mutex::new(replica);
     let events = test_events();
-    publish_full(&events, &store, 1, first.clone());
+    publish_full(&events, &store, 1, 1, first.clone());
     std::fs::write(&second, b"b")?;
     // The consumer has not drained the first result when the second completes.
-    publish_full(&events, &store, 2, second.clone());
+    publish_full(&events, &store, 2, 2, second.clone());
     let queued = events.queue.lock().unwrap().drain(..).collect::<Vec<_>>();
-    assert_eq!(queued.len(), 1);
-    for event in queued {
-        let Event::FullFileReady { id, path } = event else {
-            panic!("unexpected event {event:?}")
-        };
-        assert_eq!((id, path.exists()), (2, true));
-    }
+    // The first result loses its path to the second publish, so its request is answered
+    // retryably; only the newest success stays a `FullFileReady`.
+    assert_eq!(queued.len(), 2, "{queued:?}");
+    assert!(
+        matches!(
+            queued[0],
+            Event::FullFileFailed {
+                id: 1,
+                token: 1,
+                retryable: true
+            }
+        ),
+        "the displaced success answers its request instead of vanishing: {:?}",
+        queued[0]
+    );
+    let Event::FullFileReady { id, token, path } = &queued[1] else {
+        panic!("unexpected event {:?}", queued[1])
+    };
+    assert_eq!((*id, *token, path.exists()), (2, 2, true));
     assert!(!first.exists());
     Ok(())
 }

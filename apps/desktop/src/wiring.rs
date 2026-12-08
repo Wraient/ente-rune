@@ -179,11 +179,11 @@ fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> boo
         changed = true;
     }
     match &event {
-        EngineEvent::FullFileReady { id, path } => {
-            changed |= crate::viewer_host::ready(s, now, *id, path.clone(), tx);
+        EngineEvent::FullFileReady { id, token, path } => {
+            changed |= crate::viewer_host::ready(s, now, *id, *token, path.clone(), tx);
         }
-        EngineEvent::FullFileFailed { id, retryable } => {
-            changed |= crate::viewer_host::failed(s, now, *id, *retryable, tx);
+        EngineEvent::FullFileFailed { id, token, retryable } => {
+            changed |= crate::viewer_host::failed(s, now, *id, *token, *retryable, tx);
         }
         _ => {}
     }

@@ -341,13 +341,14 @@ fn full_file_of_photo_hidden_during_download_fails_terminally() -> Result<()> {
         &[],
         3,
     )?;
-    publish_full(&events, &store, 33, path.clone());
+    publish_full(&events, &store, 33, 1, path.clone());
     let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
     assert!(
         matches!(
             queued[..],
             [Event::FullFileFailed {
                 id: 33,
+                token: 1,
                 retryable: false
             }]
         ),
@@ -366,7 +367,7 @@ fn repeated_full_request_never_loses_queued_file() -> Result<()> {
     let store = Mutex::new(replica_with_file(33)?);
     let events = test_events();
     std::fs::write(&first, b"first")?;
-    publish_full(&events, &store, 33, first.clone());
+    publish_full(&events, &store, 33, 1, first.clone());
     // The first result is still queued when sync hides the file during a second download.
     let mut file = lock(&store).timeline(1, 0)?.remove(0);
     file.visibility = "hidden".into();
@@ -381,7 +382,7 @@ fn repeated_full_request_never_loses_queued_file() -> Result<()> {
         3,
     )?;
     std::fs::write(&second, b"second")?;
-    publish_full(&events, &store, 33, second.clone());
+    publish_full(&events, &store, 33, 2, second.clone());
     assert!(!second.exists());
     let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
     // The first result is still deliverable: the hidden second download only answers its
@@ -397,6 +398,7 @@ fn repeated_full_request_never_loses_queued_file() -> Result<()> {
             queued[1],
             Event::FullFileFailed {
                 id: 33,
+                token: 2,
                 retryable: false
             }
         ),
