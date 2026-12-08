@@ -1,20 +1,13 @@
-//! Which file the Fit host shows (viewer slice 3c-1).
-//!
-//! The viewer machine names the current file; this machine fetches that one file's plaintext
-//! and hands its path to the Fit host, closing the host when the viewer closes or moves to a
-//! file the Fit path cannot draw (videos, live photos; PLAN D8). Fetch answers carry the
-//! attempt they answer, so a late answer from an attempt the state no longer waits on
-//! changes nothing — including a second fetch of the same file.
-//!
-//! A refused `RequestFullFile` (engine queue full or closed) is retried on a backoff timer,
-//! bounded by [`MAX_SOURCE_ATTEMPTS`]; exhaustion enters [`SourcePhase::Failed`], where the
-//! viewer shows the retryable "Couldn't download" state (Electron `download-progress.ts:4-16`)
-//! and its Retry button re-requests through `SourceEvent::Retry`.
-//!
-//! Slice 3c-1 fetches the current file only, through the engine's single-file
-//! `RequestFullFile` (the gallery-to-viewer journey photoswipe opens on,
-//! web/packages/gallery/components/viewer/FileViewer.tsx at ente 82415edd). Neighbour prefetch and
-//! the leased, attempt-tagged `ViewerCommand::Fetch` path are slice 3c-2.
+//! Which file the Fit host shows (viewer slice 3c-1). The viewer machine names the current
+//! file; this machine fetches its plaintext and hands the path to the Fit host, closing the
+//! host when the viewer closes or moves to a file the Fit path cannot draw (videos, live
+//! photos; PLAN D8). Fetch answers carry the attempt they answer, so a late answer from an
+//! attempt the state no longer waits on changes nothing — including a second fetch of the
+//! same file. A refused `RequestFullFile` (engine queue full or closed) retries on a backoff
+//! timer bounded by [`MAX_SOURCE_ATTEMPTS`]; exhaustion enters [`SourcePhase::Failed`], where
+//! the viewer shows the retryable "Couldn't download" state (`download-progress.ts:4-16`) and
+//! its Retry button re-requests through `SourceEvent::Retry`. Slice 3c-1 fetches the current
+//! file only; the leased, attempt-tagged `ViewerCommand::Fetch` path is slice 3c-2.
 use std::path::PathBuf;
 
 /// Failed requests per file before [`SourcePhase::Failed`]: the first request plus three
@@ -52,7 +45,6 @@ pub struct SourceState {
     phase: SourcePhase,
     next_attempt: u64,
 }
-
 #[derive(Debug)]
 pub enum SourceEvent {
     /// The viewer's current still image, or `None` when closed or showing another kind.
@@ -66,7 +58,6 @@ pub enum SourceEvent {
     /// A backoff timer became due; `attempt` is the token it was armed with.
     Wake { attempt: u64 },
 }
-
 #[derive(Debug, PartialEq)]
 pub enum SourceEffect {
     Fetch {
@@ -76,7 +67,7 @@ pub enum SourceEffect {
     Show(PathBuf),
     /// Close the Fit host (its runner settles before any later `Show` starts a new one).
     Close,
-    /// Arm the source's single backoff timer. A newer `WakeAt` replaces it.
+    /// Arm the source's single backoff timer; a newer `WakeAt` replaces it.
     WakeAt {
         deadline: f64,
         attempt: u64,
@@ -112,16 +103,7 @@ impl SourceState {
             _ => None,
         }
     }
-
-    /// The armed backoff timer, for the host's single source wake slot.
-    pub fn pending_wake(&self) -> Option<(u64, f64)> {
-        match self.phase {
-            SourcePhase::Retrying { attempt, due, .. } => Some((attempt, due)),
-            _ => None,
-        }
-    }
 }
-
 impl Default for SourceState {
     fn default() -> Self {
         Self::new()
@@ -145,7 +127,6 @@ pub fn step(state: &mut SourceState, now: f64, event: SourceEvent) -> Vec<Source
             | SourceEvent::Retry { .. }
             | SourceEvent::Wake { .. },
         ) => {}
-
         (SourcePhase::Fetching { .. }, SourceEvent::Current(None)) => {
             state.phase = SourcePhase::Idle;
             fx.push(SourceEffect::Close);
@@ -191,7 +172,6 @@ pub fn step(state: &mut SourceState, now: f64, event: SourceEvent) -> Vec<Source
         }
         (SourcePhase::Fetching { .. }, SourceEvent::Refused { .. }) => {}
         (SourcePhase::Fetching { .. }, SourceEvent::Retry { .. } | SourceEvent::Wake { .. }) => {}
-
         (SourcePhase::Retrying { attempt, .. }, SourceEvent::Current(None)) => {
             state.phase = SourcePhase::Idle;
             fx.push(SourceEffect::CancelWake { attempt });
@@ -224,7 +204,6 @@ pub fn step(state: &mut SourceState, now: f64, event: SourceEvent) -> Vec<Source
             | SourceEvent::Retry { .. }
             | SourceEvent::Wake { .. },
         ) => {}
-
         (SourcePhase::Showing { .. }, SourceEvent::Current(None)) => {
             state.phase = SourcePhase::Idle;
             fx.push(SourceEffect::Close);
@@ -241,7 +220,6 @@ pub fn step(state: &mut SourceState, now: f64, event: SourceEvent) -> Vec<Source
             | SourceEvent::Retry { .. }
             | SourceEvent::Wake { .. },
         ) => {}
-
         (SourcePhase::Failed { .. }, SourceEvent::Current(None)) => {
             // Entering Failed already closed the Fit host.
             state.phase = SourcePhase::Idle;
@@ -274,192 +252,5 @@ fn fetch(state: &mut SourceState, file: i64, retries: u8, fx: &mut Vec<SourceEff
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ready(file: i64, attempt: u64) -> SourceEvent {
-        SourceEvent::Ready {
-            file,
-            attempt,
-            path: format!("/cache/{file}").into(),
-        }
-    }
-
-    fn fetch_attempt(fx: &[SourceEffect]) -> u64 {
-        fx.iter()
-            .find_map(|effect| match effect {
-                SourceEffect::Fetch { attempt, .. } => Some(*attempt),
-                _ => None,
-            })
-            .expect("a fetch effect")
-    }
-
-    #[test]
-    fn opening_fetches_then_shows_the_current_file() {
-        let mut state = SourceState::new();
-        assert_eq!(
-            step(&mut state, 0.0, SourceEvent::Current(Some(7))),
-            [SourceEffect::Close, SourceEffect::Fetch { file: 7, attempt: 1 }]
-        );
-        assert_eq!(
-            step(&mut state, 0.0, ready(7, 1)),
-            [SourceEffect::Show("/cache/7".into())]
-        );
-        assert_eq!(state.phase(), SourcePhase::Showing { file: 7, attempt: 1 });
-        // The same current file again (any rebuild) neither refetches nor reshows.
-        assert!(step(&mut state, 0.0, SourceEvent::Current(Some(7))).is_empty());
-        assert!(step(&mut state, 0.0, ready(7, 1)).is_empty());
-    }
-
-    #[test]
-    fn a_late_answer_for_a_file_the_viewer_left_changes_nothing() {
-        let mut state = SourceState::new();
-        step(&mut state, 0.0, SourceEvent::Current(Some(7)));
-        assert_eq!(
-            step(&mut state, 0.0, SourceEvent::Current(Some(8))),
-            [SourceEffect::Close, SourceEffect::Fetch { file: 8, attempt: 2 }]
-        );
-        assert!(step(&mut state, 0.0, ready(7, 1)).is_empty());
-        assert_eq!(
-            state.phase(),
-            SourcePhase::Fetching {
-                file: 8,
-                attempt: 2,
-                retries: 0
-            }
-        );
-        assert_eq!(
-            step(&mut state, 0.0, ready(8, 2)),
-            [SourceEffect::Show("/cache/8".into())]
-        );
-    }
-
-    #[test]
-    fn refetching_the_same_file_ignores_the_superseded_attempt() {
-        let mut state = SourceState::new();
-        step(&mut state, 0.0, SourceEvent::Current(Some(7)));
-        step(&mut state, 0.0, SourceEvent::Current(Some(8)));
-        let fx = step(&mut state, 0.0, SourceEvent::Current(Some(7)));
-        let live = fetch_attempt(&fx);
-        assert_eq!(live, 3, "returning to 7 allocates a fresh attempt");
-        // The first fetch of 7 answers now that the viewer shows 7 again. Its path
-        // may already be gone (a later request releases the cache), so it must not Show.
-        assert!(step(&mut state, 0.0, ready(7, 1)).is_empty());
-        assert_eq!(
-            state.phase(),
-            SourcePhase::Fetching {
-                file: 7,
-                attempt: live,
-                retries: 0
-            }
-        );
-        assert_eq!(
-            step(&mut state, 0.0, ready(7, live)),
-            [SourceEffect::Show("/cache/7".into())]
-        );
-    }
-
-    #[test]
-    fn closing_or_leaving_still_images_closes_the_host_once() {
-        let mut state = SourceState::new();
-        assert!(step(&mut state, 0.0, SourceEvent::Current(None)).is_empty());
-        step(&mut state, 0.0, SourceEvent::Current(Some(7)));
-        step(&mut state, 0.0, ready(7, 1));
-        assert_eq!(step(&mut state, 0.0, SourceEvent::Current(None)), [SourceEffect::Close]);
-        assert!(step(&mut state, 0.0, SourceEvent::Current(None)).is_empty());
-        // An answer arriving after close starts nothing.
-        assert!(step(&mut state, 0.0, ready(7, 1)).is_empty());
-        assert_eq!(state.phase(), SourcePhase::Idle);
-    }
-
-    #[test]
-    fn a_refused_fetch_backs_off_then_fails_retryably() {
-        let mut state = SourceState::new();
-        let fx = step(&mut state, 0.0, SourceEvent::Current(Some(7)));
-        let mut attempt = fetch_attempt(&fx);
-        let mut now = 0.0;
-        // Literal backoff schedule: 0.5 s, then 1 s, then 2 s (three retries before the cap).
-        for (index, delay) in [0.5, 1.0, 2.0].into_iter().enumerate() {
-            let retry = index as u8 + 1;
-            let fx = step(&mut state, now, SourceEvent::Refused { file: 7, attempt });
-            assert_eq!(
-                fx,
-                [SourceEffect::WakeAt {
-                    deadline: now + delay,
-                    attempt,
-                }],
-                "refusal {retry} must wait for its backoff timer"
-            );
-            // A stale wake token changes nothing while the timer is pending.
-            assert!(step(&mut state, now, SourceEvent::Wake { attempt: attempt + 99 }).is_empty());
-            assert_eq!(
-                state.phase(),
-                SourcePhase::Retrying {
-                    file: 7,
-                    attempt,
-                    retries: retry,
-                    due: now + delay,
-                }
-            );
-            now = state.pending_wake().expect("a pending retry").1;
-            let fx = step(&mut state, now, SourceEvent::Wake { attempt });
-            attempt = fetch_attempt(&fx);
-            assert_eq!(
-                state.phase(),
-                SourcePhase::Fetching {
-                    file: 7,
-                    attempt,
-                    retries: retry
-                }
-            );
-        }
-        let fx = step(&mut state, now, SourceEvent::Refused { file: 7, attempt });
-        assert_eq!(
-            fx,
-            [SourceEffect::Close, SourceEffect::Failed { file: 7 }],
-            "the last refused attempt reports a retryable failure"
-        );
-        assert_eq!(state.phase(), SourcePhase::Failed { file: 7 });
-        assert!(state.pending_wake().is_none(), "exhaustion leaves no timer armed");
-        // Late answers and stale timer tokens cannot revive the failed file.
-        assert!(step(&mut state, now, ready(7, attempt)).is_empty());
-        assert!(step(&mut state, now, SourceEvent::Wake { attempt }).is_empty());
-        assert!(step(&mut state, now, SourceEvent::Current(Some(7))).is_empty());
-        // Retry starts a fresh bounded sequence.
-        let fx = step(&mut state, now, SourceEvent::Retry { file: 7 });
-        assert_eq!(fetch_attempt(&fx), attempt + 1);
-        assert_eq!(
-            state.phase(),
-            SourcePhase::Fetching {
-                file: 7,
-                attempt: attempt + 1,
-                retries: 0
-            }
-        );
-    }
-
-    #[test]
-    fn moving_away_cancels_the_backoff_timer() {
-        let mut state = SourceState::new();
-        let fx = step(&mut state, 0.0, SourceEvent::Current(Some(7)));
-        let first = fetch_attempt(&fx);
-        let fx = step(
-            &mut state,
-            0.0,
-            SourceEvent::Refused {
-                file: 7,
-                attempt: first,
-            },
-        );
-        assert!(matches!(fx[..], [SourceEffect::WakeAt { .. }]));
-        assert_eq!(
-            step(&mut state, 0.0, SourceEvent::Current(Some(8))),
-            [
-                SourceEffect::CancelWake { attempt: first },
-                SourceEffect::Close,
-                SourceEffect::Fetch { file: 8, attempt: 2 },
-            ]
-        );
-        assert!(state.pending_wake().is_none());
-    }
-}
+#[path = "source_tests.rs"]
+mod source_tests;

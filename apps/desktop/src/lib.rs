@@ -159,8 +159,7 @@ pub struct State {
     pub viewer_mount: ViewerMount,
     /// The viewer's pending wake.
     viewer_timer: viewer_host::ViewerTimer,
-    /// The source machine's refusal-backoff timer (a separate slot so a viewer auto-hide
-    /// can never replace a pending retry).
+    /// The source machine's refusal-backoff timer (separate so an auto-hide cannot replace it).
     source_timer: viewer_host::ViewerTimer,
     /// Which file feeds the Fit host (`ente_feature_viewer::source`).
     viewer_source: ente_feature_viewer::source::SourceState,

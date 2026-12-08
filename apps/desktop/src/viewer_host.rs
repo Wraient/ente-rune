@@ -1,14 +1,10 @@
 //! Viewer host (slice 3c-1): opens the viewer from a gallery tile, runs its close and timer
 //! effects, and feeds the Fit host the current photo through the feature's source machine.
-//!
-//! The viewer covers the still-mounted gallery, as Electron's `FileListWithViewer.tsx:169-174,218-262`
-//! (ente 82415edd) mounts the list under the file viewer, so the grid's scroll position survives.
-//! Closing returns focus to the opened tile, capturing and restoring it as
-//! `photoswipe-core.ts:196,261-265` does.
-//!
-//! While the viewer is open, gallery timeline changes are forwarded as `TimelineUpdated`
-//! (`photoswipe-core.ts:365-386` remaps by id). A refused full-file request backs off on the
-//! source machine's timer and ends in the viewer's retryable "Couldn't download" state.
+//! The viewer covers the still-mounted gallery, as `FileListWithViewer.tsx:169-174,218-262`
+//! (ente 82415edd) mounts the list under it, so the grid's scroll position survives; closing
+//! returns focus to the opened tile (`photoswipe-core.ts:196,261-265`). Gallery timeline changes
+//! forward as `TimelineUpdated` (`photoswipe-core.ts:365-386`), and a refused full-file request
+//! backs off and ends in the viewer's retryable "Couldn't download" state.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -19,9 +15,8 @@ use rune::Tx;
 
 use crate::{State, ViewerMount};
 
-/// One pending wake. The viewer uses it for fullscreen control auto-hide and retry backoff;
-/// the source machine arms the same type for its refusal backoff. Each field is a single
-/// armed timer; a newer `WakeAt` replaces it and `CancelWake` drops only its own token.
+/// One armed timer. The viewer uses it for fullscreen auto-hide and retry backoff; the source
+/// machine arms the same type for its refusal backoff. `CancelWake` drops only its own token.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum ViewerTimer {
     #[default]
@@ -71,8 +66,8 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 }
 
 /// A fetched file's plaintext arrived (`ente_sync::Event::FullFileReady`). The legacy event has
-/// no attempt token, so it answers the live request for that file; the source machine still
-/// checks the token before showing, and slice 3c-2's leased fetch replaces the correlation.
+/// no attempt token, so it answers the live request for that file; 3c-2's leased fetch replaces
+/// the correlation.
 pub(crate) fn ready(s: &mut State, now: f64, file: i64, path: std::path::PathBuf, tx: &mut Tx) -> bool {
     let Some(attempt) = s.viewer_source.fetch_attempt(file) else {
         return false;
@@ -90,8 +85,7 @@ fn open(s: &mut State, id: i64, now: f64, tx: &mut Tx) -> bool {
         ente_feature_gallery::machine::Source::Fixture => Source::Fixture,
         ente_feature_gallery::machine::Source::Engine => Source::Engine,
     };
-    // The viewer's first layout reports the real size (`Resized`); the window sync machine
-    // converges fullscreen the same way.
+    // The first layout reports the real size (`Resized`); the window sync machine converges.
     let (width, height) = ente_ui::tokens::space::WINDOW;
     let fx = s.viewer.dispatch(
         now,
@@ -113,9 +107,8 @@ fn open(s: &mut State, id: i64, now: f64, tx: &mut Tx) -> bool {
     true
 }
 
-/// Forwards a changed gallery list to the open viewer (photoswipe-core.ts:365-386): the
-/// machine remaps by id, clamps when the current file is gone, and closes on an empty list.
-/// The gallery keeps the list under the viewer, so only an actual change is dispatched.
+/// Forwards a changed gallery list to the open viewer (photoswipe-core.ts:365-386): it remaps
+/// by id, clamps when the current file is gone, and closes on an empty list.
 fn forward_timeline(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if !matches!(s.viewer_mount, ViewerMount::Shown { opener: Some(_) }) {
         return false;
@@ -174,8 +167,8 @@ const fn viewer_kind(kind: ente_feature_gallery::FileKind) -> FileKind {
     }
 }
 
-/// Runs the effects this slice owns. Decode effects stay with the source machine and the Fit
-/// host until slice 3c-2 routes the leased engine fetch; scenes never run them either.
+/// Runs the effects this slice owns; decode effects stay with the source machine and the Fit
+/// host until 3c-2 routes the leased engine fetch.
 fn run(s: &mut State, fx: Vec<ViewerEffect>, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     for effect in fx {
@@ -187,8 +180,7 @@ fn run(s: &mut State, fx: Vec<ViewerEffect>, now: f64, tx: &mut Tx) -> bool {
                     s.viewer_mount = ViewerMount::Hidden;
                     changed = true;
                 }
-                // A host-driven close (logout, emptied timeline) never takes the input path's
-                // return target, so it must not survive into the next viewer session.
+                // A host-driven close (logout, emptied timeline) must not leave a stale opener.
                 s.viewer.clear_return_focus();
             }
             ViewerEffect::WakeAt { deadline, timer } => {
@@ -202,8 +194,7 @@ fn run(s: &mut State, fx: Vec<ViewerEffect>, now: f64, tx: &mut Tx) -> bool {
             }
             ViewerEffect::SetFullscreen(fullscreen) => tx.set_full_screen(fullscreen),
             ViewerEffect::Rebuild => changed = true,
-            // A Retry resets the failed slot and re-admits; when the source machine owns the
-            // refusal, that admission is its retry signal. Other fetches stay 3c-2 work.
+            // Retry resets the failed slot and re-admits; the source machine owns the refusal.
             ViewerEffect::FetchFullFile { file_id, .. } => {
                 if matches!(s.viewer_source.phase(), SourcePhase::Failed { file } if file == file_id) {
                     changed |= feed(s, now, SourceEvent::Retry { file: file_id }, tx);

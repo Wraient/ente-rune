@@ -301,12 +301,9 @@ pub(crate) fn retry_current(open: &mut OpenViewer, now: f64, fx: &mut Vec<Viewer
 }
 
 /// Shows the source machine's terminal refusal on the current slide (`ViewerEvent::SourceFailed`).
-///
-/// The source machine owns the legacy `RequestFullFile` in slice 3c-1; its failure is shown on
-/// the viewer's existing slot so the status island and Retry button use the same path as a
-/// leased-fetch failure (`download-progress.ts:4-16`). Only the fetch admission this slice issued
-/// is replaceable: a slot already decoding or ready has live work of its own that a second
-/// failure must not drop. Returns whether the state changed.
+/// The failure uses the existing slot so the status island and Retry button match a leased-fetch
+/// failure (`download-progress.ts:4-16`); only the fetch admission this slice issued is replaceable,
+/// because a decoding/ready slot has live work of its own. Returns whether the state changed.
 pub(crate) fn fail_source(open: &mut OpenViewer, file_id: i64, fx: &mut Vec<ViewerEffect>) -> bool {
     if open.current_item().id != file_id || open.current_item().kind != FileKind::Image {
         return false;
