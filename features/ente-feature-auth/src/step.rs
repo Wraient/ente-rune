@@ -332,12 +332,10 @@ pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthSt
             return failed_transient(from);
         }
     };
-    // A recovery key kept in the view for correction must not outlive the
-    // recovery form: `SignedIn` and the early exits above already clear, and a
-    // retryable `Failed` over the stored recovery snapshot keeps the key —
-    // every other destination wipes it. This covers `SignedOut` → `SaveFailed`
-    // (fresh-email `return_to`, no clear of its own), the only non-clearing
-    // exit the review found.
+    // A recovery key kept for correction must not outlive the recovery form:
+    // `SignedIn` and the early exits above already clear, and a retryable
+    // `Failed` over the stored recovery snapshot keeps the key — every other
+    // destination wipes it (this covers `SignedOut` → `SaveFailed`).
     let stays_on_recovery_form = matches!(&next, AuthState::Recovery { .. })
         || matches!(&next, AuthState::Failed { return_to, .. } if matches!(return_to.as_ref(), FormSnapshot::Recovery { .. }));
     if matches!(from, FormSnapshot::Recovery { .. })
@@ -393,14 +391,12 @@ fn snapshot_is_login(from: &FormSnapshot) -> bool {
 /// `Recovery(Account)` origin: `Password` when the account recovery started there, else
 /// the typed email (`docs/design/auth.md` §3.1).
 ///
-/// Account recovery is admitted only on the password screen (`RecoverAccount` is
-/// ignored on `Email`, `login.rs`), so the OTT and 2FA stages of an account-recovery
-/// flow also restore the password form on `Back` — official `recover.tsx:81`
-/// `router.back()` lands on `/verify`, whose mount effect redirects to
-/// `/credentials` (`verify.tsx:127`, redirect consumed at `redirect.ts:26-30`; the
-/// keyAttributes/token check at `verify.tsx:207-208`) at ente `82415ed`. A
-/// login-purpose snapshot reaches here only off an unreachable direct
-/// `AccountRecoveryReady` answer, and keeps the email origin; a stored
+/// Account recovery is admitted only on the password screen (`RecoverAccount`
+/// is ignored on `Email`), so the OTT and 2FA stages also restore the
+/// password form on `Back` — official `router.back()` lands on `/verify`,
+/// whose mount effect redirects to `/credentials` (`verify.tsx:207-208`).
+/// A login-purpose snapshot reaches here only off an unreachable direct
+/// `AccountRecoveryReady` answer and keeps the email origin; a stored
 /// two-factor-recovery snapshot keeps its own origin.
 fn recovery_origin(from: &FormSnapshot) -> crate::machine::RecoveryOrigin {
     use crate::machine::RecoveryOrigin as Origin;
