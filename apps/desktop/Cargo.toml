@@ -22,6 +22,7 @@ tooling = ["rune/tooling"]
 [dependencies]
 ente-accounts.workspace = true
 ente-core.workspace = true
+ente-feature-albums = { path = "../../features/ente-feature-albums" }
 ente-feature-auth = { path = "../../features/ente-feature-auth" }
 ente-feature-viewer = { path = "../../features/ente-feature-viewer" }
 ente-feature-gallery = { path = "../../features/ente-feature-gallery" }

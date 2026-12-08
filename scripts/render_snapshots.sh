@@ -18,6 +18,11 @@ snap() {
 }
 for theme in dark light; do
   snap "gallery-$theme" --scene gallery --theme "$theme"
+  snap "albums-$theme" --scene albums --theme "$theme"
+  snap "albums-narrow-$theme" --scene albums --size 800x700 --theme "$theme"
+  snap "albums-empty-$theme" --scene albums-empty --theme "$theme"
+  snap "albums-loading-$theme" --scene albums-loading --theme "$theme"
+  snap "albums-failed-$theme" --scene albums-failed --theme "$theme"
   # The sidebar's settled wide panel and narrow drawer; --at lands their first-frame /
   # entrance motion before the capture.
   snap "sidebar-open-$theme" --scene sidebar-open --theme "$theme" --at 0.6
@@ -74,5 +79,4 @@ for theme in dark light; do
   snap "gallery-scrubber-hover-$theme" --scene gallery-scrubber-hover --theme "$theme" --at 0.4
   snap "gallery-scrubber-focus-$theme" --scene gallery-scrubber-focus --theme "$theme" --at 0.4
 done
-snap albums --scene albums
 snap gallery-empty --scene gallery-empty

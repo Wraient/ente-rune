@@ -56,6 +56,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use boot::{BootState, EngineBoot, EngineConfig};
+use ente_feature_albums::Albums;
 use ente_feature_auth::link::ResendTimer;
 use ente_feature_auth::{AuthState, EmailField, LoginView, SignedInSession};
 use ente_feature_gallery::Gallery;
@@ -150,6 +151,8 @@ pub enum Root {
 pub struct State {
     pub section: Section,
     pub gallery: Gallery,
+    /// The Albums overview machine and its paged query/cover services.
+    pub albums: Albums,
     pub auth: LoginView,
     pub viewer: ente_feature_viewer::view::ViewerView,
     /// Whether the viewer screen is mounted. Once `Shown` (scenes mount it;
@@ -189,7 +192,7 @@ pub type Scene = (&'static str, fn(&mut State));
 
 impl State {
     fn new(gallery: Gallery, report: Report, midnight: MidnightState, now: Now, engine_config: EngineConfig) -> Self {
-        let boot = match engine_config {
+        let boot = match &engine_config {
             EngineConfig::Fixture => BootState::Fixture,
             EngineConfig::Standard => BootState::Starting,
             #[cfg(test)]
@@ -197,9 +200,15 @@ impl State {
             #[cfg(test)]
             EngineConfig::Panic => BootState::Starting,
         };
+        // Scenes show the fixture overview; production waits for the engine's Albums query.
+        let albums = match &engine_config {
+            EngineConfig::Fixture => Albums::fixture_mixed(),
+            _ => Albums::loading(),
+        };
         Self {
             section: Section::Photos,
             gallery,
+            albums,
             auth: LoginView::default(),
             viewer: ente_feature_viewer::view::ViewerView::default(),
             viewer_mount: ViewerMount::Hidden,
@@ -339,7 +348,29 @@ pub fn spec() -> AppSpec<State> {
             // gallery scenes and their baselines keep their pixels.
             s.gallery = Gallery::fixture_mixed(s.gallery.model.items.len().max(600));
         }),
-        ("albums", |s| s.section = Section::Albums),
+        ("albums", |s| {
+            s.section = Section::Albums;
+            s.albums = Albums::fixture_mixed();
+        }),
+        ("albums-empty", |s| {
+            s.section = Section::Albums;
+            s.albums = Albums::fixture_empty_source();
+        }),
+        ("albums-loading", |s| {
+            s.section = Section::Albums;
+            s.albums = Albums::loading();
+        }),
+        ("albums-failed", |s| {
+            s.section = Section::Albums;
+            s.albums = Albums::loading();
+            s.albums.handle(
+                ente_feature_albums::machine::AlbumsEvent::AlbumsFailed {
+                    attempt: 0,
+                    message: "network timeout".into(),
+                },
+                None,
+            );
+        }),
         ("search", |s| s.section = Section::Search),
         ("gallery-empty", |s| {
             s.section = Section::Photos;
@@ -402,6 +433,7 @@ pub fn spec() -> AppSpec<State> {
             let fit_wake = ente_feature_viewer::fit::wake_with(s.fit_wake.clone(), effective.clone());
             s.fit.borrow_mut().wake = fit_wake;
             s.gallery.start(&effective);
+            s.albums.start(&effective);
             s.report.set_waker(&effective);
         }),
         poll: Some(app_poll),
@@ -513,6 +545,15 @@ fn card(s: &State, p: &Palette, width: Width) -> El {
                 width,
             )
         }
+        // Production stays on the placeholder until the paged query wiring lands; a
+        // permanent loading screen would claim work that is not in flight.
+        Section::Albums if matches!(&s.engine_config, EngineConfig::Fixture) => ente_feature_albums::view::view(
+            &s.albums,
+            p,
+            |s: &State| &s.albums,
+            |s: &mut State| &mut s.albums,
+            width,
+        ),
         _ => col().key("placeholder").grow(1.0).min_h(0.0).w_full().center().child(
             text(format!("{}: coming in a later slice", s.section.title()))
                 .font(type_::BODY)

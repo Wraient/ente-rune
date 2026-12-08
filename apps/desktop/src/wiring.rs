@@ -20,18 +20,24 @@ use ente_feature_auth::link::{self as auth_link, TimerEvent};
 /// fixture is ready once sampling ends instead of waiting out the settle limit.
 pub(crate) fn ready(s: &State) -> bool {
     // A fixture skeleton has no engine work to settle; waiting for `settled()` would time
-    // out the `gallery-loading` snapshot. An open viewer screen (or the auth tree)
-    // builds no gallery layout, so those fixtures are ready once sampling ends.
-    let fixture_loading = s.gallery.model.source() == ente_feature_gallery::machine::Source::Fixture
+    // out the `gallery-loading` and `albums-loading` snapshots. An open viewer screen (or
+    // the auth tree) builds no gallery layout, so those fixtures are ready once sampling ends.
+    let fixture_loading = (s.gallery.model.source() == ente_feature_gallery::machine::Source::Fixture
         && matches!(
             s.gallery.model.feed,
             ente_feature_gallery::machine::FeedState::Loading { .. }
-        );
-    (fixture_loading
-        || s.root() == Root::Viewer
-        || s.root() == Root::Auth
-        || s.section != Section::Photos
-        || s.gallery.settled())
+        ))
+        || (matches!(s.engine_config, crate::boot::EngineConfig::Fixture)
+            && matches!(
+                s.albums.state(),
+                ente_feature_albums::machine::AlbumsState::Loading { .. }
+            ));
+    let section_ready = match s.section {
+        Section::Photos => s.gallery.settled(),
+        Section::Albums => s.albums.settled(),
+        _ => true,
+    };
+    (fixture_loading || s.root() == Root::Viewer || s.root() == Root::Auth || section_ready)
         && !s.gallery.scroll.scene_settling()
         && !s.report.is_sampling()
 }
@@ -91,6 +97,11 @@ pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     changed |= drain_auth_requests(s, now, tx);
     changed |= s.gallery.poll(now, tx);
+    changed |= s.albums.poll();
+    // The album page is a follow-up slice; consume every press in order so none queue twice.
+    while let Some(id) = s.albums.take_open_album() {
+        log::info!("albums: opening album {id} is a later slice");
+    }
     changed |= refresh_calendar(
         s,
         ente_feature_gallery::calendar_clock::MidnightEvent::Poll { clock: now },
