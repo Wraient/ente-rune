@@ -423,3 +423,14 @@ This establishes **core wire semantics only**. No HTTP, metadata/thumbnail adapt
 durable resume, live-photo/video container or UI is connected yet, so upload parity
 is still a gap. The pipeline and bounded landing slices are specified in
 [upload.md](../design/upload.md). No user-facing upload support is claimed by slice 1.
+
+Slice 2b adds the production adapters behind the slice-2 runner seams in `ente-sync`:
+blocking-rustls HTTP transport (upload URLs, signed PUT, `POST /files`,
+`/collections/add-files` per `remote.ts`/`collection.ts` above), file source, disk
+ciphertext spool, fsync'd commit journal with an injected reconciliation lookup, and the
+tokio `Spawn`/`AnswerSink` bridge. Verified against a local **mock** HTTP server
+(`crates/ente-sync/tests/upload_journey.rs`): new-file upload, cross-collection dedupe
+link, and fail-then-retry. Not verified against the real service; metadata/thumbnail
+adapters are minimal reference-shaped seams until slices 3a/3b, and multipart, the
+bounded HTTP retry machine and product UI wiring remain open. No user-facing upload
+support is claimed.
