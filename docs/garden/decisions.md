@@ -1153,5 +1153,8 @@ Viewer 3c-1: size exception (orchestrator-approved). The async full-file failure
 user-visible stall as the refusal path the PR fixes, and splitting it would merge a known
 loading-forever bug. An admitted `RequestFullFile` that fails before answering left the source in
 `Fetching` with no timer, so the viewer loaded forever; `Event::FullFileFailed` and its bounded
-retry belong with the refusal recovery that changes the same source-machine transitions. Counted
-at 1,179 non-test lines (budget 1,000) before the decision entry; the label is `size-exception`.
+retry belong with the refusal recovery that changes the same source-machine transitions. The
+review rounds added the publish-time visibility refusal on the same path (`publish_full` now
+answers a file hidden, archived or trashed mid-download with a terminal failure instead of
+silence), its host and classification tests, and the property-run dispositions. Counted at 1,238
+non-test lines (budget 1,000); the label is `size-exception`.
