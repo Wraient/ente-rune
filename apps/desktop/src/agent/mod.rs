@@ -15,6 +15,8 @@ mod agent_flows_tests;
 mod agent_tests;
 mod driver;
 mod protocol;
+#[cfg(test)]
+mod protocol_tests;
 mod seed;
 
 use crate::options::Options;
@@ -144,11 +146,14 @@ fn run_inner(options: &Options) -> Result<i32, String> {
 /// The continuation decision runs through `run_loop_step`; I/O and parse
 /// failures return `Err` directly (fail-closed), never through the machine.
 /// Between commands the loop pumps no frames: idle is zero work.
+/// One `BufReader` owns stdin for the whole session: a fresh buffer per line
+/// would over-read and discard the next command.
 fn run_loop(session: &mut Driver, transcript: &std::sync::Mutex<std::fs::File>) -> Result<i32, String> {
     let stdin = std::io::stdin();
+    let mut reader = std::io::BufReader::new(stdin.lock());
     let mut state = RunLoopState::Reading { failed: false };
     loop {
-        let line = read_bounded_line(&mut stdin.lock()).map_err(|e| format!("read stdin: {e}"))?;
+        let line = read_bounded_line(&mut reader).map_err(|e| format!("read stdin: {e}"))?;
         let event = match line {
             None => RunLoopEvent::Eof,
             Some(line) if line.trim().is_empty() => RunLoopEvent::EmptyLine,
@@ -159,13 +164,11 @@ fn run_loop(session: &mut Driver, transcript: &std::sync::Mutex<std::fs::File>) 
                 let reply = session.execute(&command);
                 let quit_and_ok = command.get("cmd").and_then(|c| c.as_str()) == Some("quit") && reply_ok(&reply);
                 protocol::record_line(transcript, "out", &reply).map_err(|e| format!("transcript: {e}"))?;
-                // A closed stdout (the client went away) ends the run quietly, never with a
-                // broken-pipe panic; the evidence stays in the run dir.
-                let write_failed = write_reply(&reply).is_err();
-                RunLoopEvent::Executed {
-                    done: quit_and_ok || write_failed,
-                    failed: !reply_ok(&reply),
-                }
+                // A closed pipe (the client went away) ends the run quietly, never with a
+                // broken-pipe panic; any other write failure aborts loudly so a short
+                // write (for example stdout on a full disk) cannot exit 0 behind a
+                // missing reply. The evidence stays in the run dir either way.
+                write_event(quit_and_ok, reply_ok(&reply), &write_reply(&reply))?
             }
         };
         state = run_loop_step(&state, event);
@@ -178,22 +181,41 @@ fn run_loop(session: &mut Driver, transcript: &std::sync::Mutex<std::fs::File>) 
 /// One command line, capped so a malformed pipe cannot exhaust memory before JSON
 /// validation runs. `None` is clean EOF. A short final line without `\n` is EOF,
 /// not an attack: only a full buffer without a newline means the line was cut off.
+/// Reads through the caller's `BufRead` without re-buffering, so bytes after the
+/// newline stay for the next call.
 fn read_bounded_line(reader: &mut impl std::io::BufRead) -> std::io::Result<Option<String>> {
-    use std::io::{BufRead as _, Read as _};
     // A command is a small object; anything larger is a malformed pipe, not input.
     const MAX_LINE_BYTES: usize = 1024 * 1024;
-    let mut line = String::new();
-    // `Take` is `Read` but not `BufRead`; re-buffer it for `read_line`.
-    let mut limited = std::io::BufReader::new(reader.take(MAX_LINE_BYTES as u64 + 1));
-    limited.read_line(&mut line)?;
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        let buffered = reader.fill_buf()?;
+        if buffered.is_empty() {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let newline = buffered.iter().position(|&b| b == b'\n');
+        let take = match newline {
+            Some(pos) => pos + 1,
+            None => buffered.len(),
+        };
+        if bytes.len() + take > MAX_LINE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "command line too long",
+            ));
+        }
+        bytes.extend_from_slice(&buffered[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            break;
+        }
+    }
+    let line = String::from_utf8(bytes)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "command is not UTF-8"))?;
     if line.is_empty() {
         return Ok(None);
-    }
-    if line.len() > MAX_LINE_BYTES && !line.ends_with('\n') {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "command line too long",
-        ));
     }
     Ok(Some(line))
 }
@@ -203,7 +225,24 @@ fn reply_ok(reply: &serde_json::Value) -> bool {
     reply.get("ok").and_then(serde_json::Value::as_bool).unwrap_or(false)
 }
 
-/// Print one reply; `Err` means stdout is gone and the caller exits quietly.
+/// Map a `write_reply` outcome to the next run-loop event. Only a closed pipe
+/// ends quietly; any other write failure aborts loudly so finalization still
+/// runs and the process exits nonzero.
+pub(crate) fn write_event(quit_and_ok: bool, ok: bool, result: &std::io::Result<()>) -> Result<RunLoopEvent, String> {
+    match result {
+        Ok(()) => Ok(RunLoopEvent::Executed {
+            done: quit_and_ok,
+            failed: !ok,
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(RunLoopEvent::Executed {
+            done: true,
+            failed: !ok,
+        }),
+        Err(e) => Err(format!("write stdout: {e}")),
+    }
+}
+
+/// Print one reply; `Err` carries the OS error for `write_event` to classify.
 fn write_reply(reply: &serde_json::Value) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut out = std::io::stdout().lock();

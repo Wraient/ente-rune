@@ -243,9 +243,9 @@ fn finish_reports_a_failed_mock_teardown() {
 ///
 /// Scroll note: cancelling still remounts the gallery (Root::Auth replaces Main
 /// while the dialog shows), and a remount resets the scroll offset by gallery
-/// design (#67) — restoring it needs gallery scroll-restore on mount, a separate
-/// capability. This test pins what the seed fix guarantees: the same gallery
-/// object comes back (Grid, 600 items), not a fresh fixture.
+/// design (#67) — restoring it needs gallery scroll-restore on mount, tracked in
+/// #128 as a separate capability. This test pins what the seed fix guarantees:
+/// the same gallery object comes back (Grid, 600 items), not a fresh fixture.
 #[test]
 fn sign_out_cancel_keeps_the_gallery_and_void_taps_fail() {
     let (mut driver, _dir) = session(Some(600));
@@ -301,9 +301,11 @@ fn sign_out_cancel_keeps_the_gallery_and_void_taps_fail() {
 }
 
 /// `drag` honours `dx` and `wheel` aims off-centre: the new parameters move the
-/// gesture instead of being silently ignored.
+/// gesture instead of being silently ignored. The pointer ends at the requested
+/// endpoint, and the wheel records its requested coordinates and delta.
 #[test]
 fn drag_dx_and_wheel_xy_aim() {
+    use super::protocol::drag_step_pos;
     let (mut driver, _dir) = session(Some(600));
     sign_in(&mut driver);
     run(
@@ -312,12 +314,101 @@ fn drag_dx_and_wheel_xy_aim() {
     );
     let reply = run(
         &mut driver,
+        &serde_json::json!({"cmd": "find", "key": "scrubber-thumb"}),
+    );
+    let (home_x, home_y) = (reply["x"].as_f64().unwrap() as f32, reply["y"].as_f64().unwrap() as f32);
+    let reply = run(
+        &mut driver,
         &serde_json::json!({"cmd": "drag", "from": {"key": "scrubber-thumb"}, "dy": 0.0, "dx": 50.0, "steps": 5}),
     );
     assert_eq!(reply["steps"], 5);
+    // Observable horizontal movement: the pointer ends 50pt right of the thumb
+    // centre. A `dx`-ignoring implementation would leave it at `home_x`.
+    // Observable horizontal movement: the recorded endpoint sits 50pt right of
+    // the thumb centre. A `dx`-ignoring implementation would leave it at `home_x`.
+    let (end_x, end_y) = driver.last_drag.expect("drag recorded no endpoint");
+    assert!(
+        (end_x - (home_x + 50.0)).abs() < 0.001 && (end_y - home_y).abs() < 0.001,
+        "drag ignored dx: endpoint ({end_x}, {end_y}), thumb ({home_x}, {home_y})"
+    );
     run(
         &mut driver,
         &serde_json::json!({"cmd": "wheel", "dy": 100.0, "dx": 10.0, "x": 200.0, "y": 300.0}),
+    );
+    // Observable wheel aim: the recorded delivery carries the requested coords.
+    assert_eq!(driver.last_wheel, Some((200.0, 300.0, 10.0, 100.0)));
+    // Fraction-first interpolation stays finite for huge deltas whose endpoint
+    // is finite: `dx * i` would overflow on step 4.
+    let (ox, _) = drag_step_pos(0.0, 0.0, 1e38, 0.0, 4, 10);
+    assert!(ox.is_finite(), "drag overflowed to {ox}");
+    assert_eq!(drag_step_pos(10.0, 20.0, 50.0, 0.0, 5, 5), (60.0, 20.0));
+}
+
+/// A drag from nowhere hits nothing: `verify_hit` fails it instead of pressing
+/// into the void and reporting success.
+#[test]
+fn drag_from_void_fails() {
+    let (mut driver, _dir) = session(Some(600));
+    sign_in(&mut driver);
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": {"key": "scrubber-thumb"}, "timeout_ms": 60_000}),
+    );
+    let reply = driver.execute(&serde_json::json!({"cmd": "drag", "from": {"x": 99999.0, "y": 99999.0}, "dy": 10.0}));
+    assert_eq!(reply["ok"], false, "drag from the void passed: {reply}");
+    assert!(reply["error"].as_str().unwrap_or_default().contains("not hittable"));
+    // Non-finite gestures fail before the pointer goes down.
+    for bad in [
+        serde_json::json!({"cmd": "drag", "from": {"key": "scrubber-thumb"}, "dy": 10.0, "dx": 1e39}),
+        serde_json::json!({"cmd": "wheel", "dy": 1e39}),
+    ] {
+        let reply = driver.execute(&bad);
+        assert_eq!(reply["ok"], false, "non-finite gesture passed: {reply}");
+    }
+}
+
+/// Text lookup never reveals code-box digits: `find`/`tap` by digit fail while
+/// lookup by box key and by the ordinary heading still work.
+#[test]
+fn pin_text_lookup_does_not_reveal_digits() {
+    let (mut driver, _dir) = session(None);
+    reach_pin_screen(&mut driver);
+    for digit in PIN.chars().map(|c| c.to_string()) {
+        let reply = driver.execute(&serde_json::json!({"cmd": "find", "text": digit}));
+        assert_eq!(reply["ok"], false, "digit {digit} found by text: {reply}");
+        let reply = driver.execute(&serde_json::json!({"cmd": "tap", "text": digit}));
+        assert_eq!(reply["ok"], false, "digit {digit} tapped by text: {reply}");
+    }
+    // By box key: the boxes are still focusable.
+    let reply = run(&mut driver, &serde_json::json!({"cmd": "find", "key": "auth-code-0"}));
+    assert_eq!(reply["matched"], "key:auth-code-0");
+    // Ordinary heading text survives redaction and stays findable.
+    let reply = run(
+        &mut driver,
+        &serde_json::json!({"cmd": "find", "text": "Check your inbox"}),
+    );
+    assert_eq!(reply["matched"], "text:Check your inbox");
+}
+
+/// A failing `expect` reports `expected`/`actual` and never leaks digits: on the
+/// PIN screen the auto snap is skipped (pixels would show the digits), while the
+/// diagnostic dumps stay redacted.
+#[test]
+fn failed_expect_reports_without_leaking_digits() {
+    let (mut driver, _dir) = session(None);
+    reach_pin_screen(&mut driver);
+    let reply = driver.execute(&serde_json::json!({"cmd": "tree", "expect": {"state": {"auth": "SignedIn"}}}));
+    assert_eq!(reply["ok"], false, "mismatched expect passed: {reply}");
+    assert!(reply.get("expected").is_some(), "no expected dump: {reply}");
+    assert!(reply.get("actual").is_some(), "no actual dump: {reply}");
+    assert!(reply.get("snap").is_some(), "no snap field: {reply}");
+    assert_eq!(reply["snap"], serde_json::Value::Null, "code-box snap leaked pixels");
+    assert_no_pin_digits(&serde_json::to_string(&reply).unwrap(), "failed expect reply");
+    // The skipped snap writes no file.
+    let run_dir = &driver.run_dir;
+    assert!(
+        !run_dir.join("expect-fail-0.png").exists(),
+        "code-box failure snap was written"
     );
 }
 
@@ -325,7 +416,7 @@ fn drag_dx_and_wheel_xy_aim() {
 /// land (a tap bubbles through containers); anything else is covered.
 #[test]
 fn hit_lands_on_the_target_and_its_containers() {
-    use super::driver::hit_lands;
+    use super::protocol::hit_lands;
     assert!(hit_lands("card", "card"));
     assert!(hit_lands("card", "card/button"));
     assert!(hit_lands("card/button/label", "card/button"));

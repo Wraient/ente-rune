@@ -1054,6 +1054,14 @@ at a capability boundary:
   is the 2FA-mock merge (combined `MockSync` + `SecondFactorMode`), the review round-1
   hardening (evidence redaction, fail-closed secrets, run-dir hardening, teardown and
   hit-testing), and the compliance hardening above.
+- Round-2 (review round 2, 13 threads): no new counted growth — still ~2,022 counted
+  lines. Fixes stay inside the existing files: single-reader stdin, BrokenPipe-only
+  quiet exit, exact OTP-box keys with text-lookup exclusion and skipped failure snaps,
+  component-wise run-dir checks with `O_NOFOLLOW` opens and staged `final.json`,
+  empty-object/empty-needle rejection, drag `verify_hit` with fraction-first finite
+  steps, `SignOutNotAdmitted` as signed-in, wrapper reply validation and quit checks,
+  plus `protocol_tests.rs` split out so `protocol.rs`/`driver.rs` stay under the
+  800-line file cap. Follow-up #128 tracks gallery scroll-restore on mount.
 ## Viewer slice 3: documented compositor and bounded broker first (2026-12-05)
 
 Source: approved slice-3 scoping; pinned Rune source/API audit in

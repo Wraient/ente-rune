@@ -16,6 +16,7 @@ scripts/guardrails.sh
 step "script fixtures"
 python3 -I scripts/tests/test_mechanical.py
 python3 -I scripts/tests/test_visual_compare.py
+python3 -I scripts/tests/test_agent_drive.py
 python3 -I scripts/tests/test_vips_manifest.py
 step fmt
 cargo fmt --all --check

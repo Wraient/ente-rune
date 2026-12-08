@@ -57,9 +57,16 @@ pub struct Driver {
     /// of counting as settled.
     idle_tree: Option<u64>,
     seed: SeedState,
-    run_dir: PathBuf,
+    pub(crate) run_dir: PathBuf,
     snap_count: u64,
     gpu: Option<GpuCache>,
+    /// Last wheel delivery, for tests to prove `wheel` aims at the requested
+    /// coordinates with the requested delta.
+    #[cfg(test)]
+    pub(crate) last_wheel: Option<(f32, f32, f32, f32)>,
+    /// Last drag endpoint, for tests to prove `drag` moved horizontally.
+    #[cfg(test)]
+    pub(crate) last_drag: Option<(f32, f32)>,
 }
 
 /// What to build around the engine config: the gallery source, the secret snapshot
@@ -77,14 +84,6 @@ struct GpuCache {
     gpu: rune::render::Gpu,
     renderer: rune::render::Renderer,
     target: Option<(u32, u32, rune::render::Offscreen)>,
-}
-
-/// Whether a tap aimed at `target` lands when `top` is the topmost element at
-/// the point. The tap lands on the target itself or on a container it bubbles
-/// through, in either direction along the tree path (a button over its label,
-/// a label over its button): anything else means the target is covered.
-pub(crate) fn hit_lands(target: &str, top: &str) -> bool {
-    top == target || top.starts_with(&format!("{target}/")) || target.starts_with(&format!("{top}/"))
 }
 
 impl Driver {
@@ -220,6 +219,10 @@ impl Driver {
             run_dir: run_dir.to_path_buf(),
             snap_count: 0,
             gpu: None,
+            #[cfg(test)]
+            last_wheel: None,
+            #[cfg(test)]
+            last_drag: None,
         };
         // Settle the first frames before commands arrive.
         for _ in 0..3 {
@@ -388,25 +391,30 @@ impl Driver {
         }
         let live: Vec<_> = self.rt.elements().into_iter().filter(|e| !e.exiting).collect();
         // Text and label matches share the substring search; only the field differs.
-        let find_in = |get: fn(&rune::ElementInfo) -> Option<&String>, field: &str, needle: &str| {
-            live.iter()
-                .find(|e| get(e).is_some_and(|t| t.contains(needle)))
-                .map(|hit| {
-                    let r = hit.rect;
-                    (
-                        r[0] + r[2] * 0.5,
-                        r[1] + r[3] * 0.5,
-                        format!("{field}:{needle}"),
-                        Some(hit.path.clone()),
-                    )
-                })
-                .ok_or(format!("no element with {field} containing \"{needle}\""))
-        };
+        // `text` skips OTP boxes: their digits render as ordinary text rows, and a
+        // `find`/`wait`/`tap {"text": "4"}` must not reveal them one at a time.
+        // Lookup by box key still works, as does ordinary visible text.
+        let find_in =
+            |get: fn(&rune::ElementInfo) -> Option<&String>, field: &str, needle: &str, skip_code_boxes: bool| {
+                live.iter()
+                    .filter(|e| !skip_code_boxes || !wire::is_code_box_row(&e.key, &e.path))
+                    .find(|e| get(e).is_some_and(|t| t.contains(needle)))
+                    .map(|hit| {
+                        let r = hit.rect;
+                        (
+                            r[0] + r[2] * 0.5,
+                            r[1] + r[3] * 0.5,
+                            format!("{field}:{needle}"),
+                            Some(hit.path.clone()),
+                        )
+                    })
+                    .ok_or(format!("no element with {field} containing \"{needle}\""))
+            };
         if let Some(needle) = spec.get("text").and_then(serde_json::Value::as_str) {
-            return find_in(|e| e.text.as_ref(), "text", needle);
+            return find_in(|e| e.text.as_ref(), "text", needle, true);
         }
         if let Some(needle) = spec.get("label").and_then(serde_json::Value::as_str) {
-            return find_in(|e| e.label.as_ref(), "label", needle);
+            return find_in(|e| e.label.as_ref(), "label", needle, false);
         }
         Err("a target needs \"x\"+\"y\", \"key\", \"text\" or \"label\"".into())
     }
@@ -416,7 +424,7 @@ impl Driver {
     /// after `find` must fail loudly instead of tapping whatever happens to be on
     /// top. Raw `x`/`y` aims name no target and only fail when nothing is hit at
     /// all; key/text/label targets additionally fail when the topmost element is
-    /// unrelated to the target (see `hit_lands`).
+    /// unrelated to the target (see `wire::hit_lands`).
     fn verify_hit(&self, matched: &str, path: Option<&str>, x: f32, y: f32) -> Result<(), String> {
         let top = self
             .rt
@@ -427,7 +435,7 @@ impl Driver {
         let landed = match (path, top.as_deref()) {
             (_, None) => false,
             (None, Some(_)) => true,
-            (Some(target), Some(top)) => hit_lands(target, top),
+            (Some(target), Some(top)) => wire::hit_lands(target, top),
         };
         if landed {
             return Ok(());
@@ -450,12 +458,21 @@ impl Driver {
 
     fn cmd_drag(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
         let from = spec.get("from").ok_or("drag needs \"from\"")?;
-        let (x, y, matched, _) = self.resolve_target(from)?;
+        let (x, y, matched, path) = self.resolve_target(from)?;
+        self.verify_hit(&matched, path.as_deref(), x, y)?;
         let dx = spec.get("dx").and_then(serde_json::Value::as_f64).unwrap_or(0.0) as f32;
         let dy = spec
             .get("dy")
             .and_then(serde_json::Value::as_f64)
             .ok_or("drag needs \"dy\"")? as f32;
+        if !x.is_finite() || !y.is_finite() || !dx.is_finite() || !dy.is_finite() {
+            return Err("drag needs finite x, y, dx and dy".into());
+        }
+        let end_x = x + dx;
+        let end_y = y + dy;
+        if !end_x.is_finite() || !end_y.is_finite() {
+            return Err("drag endpoint is not finite".into());
+        }
         let steps = spec
             .get("steps")
             .and_then(serde_json::Value::as_u64)
@@ -469,11 +486,15 @@ impl Driver {
         self.rt.pointer_move(x, y);
         self.rt.pointer_down(x, y);
         for i in 1..=steps {
-            self.rt
-                .pointer_move(x + dx * i as f32 / steps as f32, y + dy * i as f32 / steps as f32);
+            let (px, py) = wire::drag_step_pos(x, y, dx, dy, i, steps);
+            self.rt.pointer_move(px, py);
             self.pump();
         }
-        self.rt.pointer_up(x + dx, y + dy);
+        self.rt.pointer_up(end_x, end_y);
+        #[cfg(test)]
+        {
+            self.last_drag = Some((end_x, end_y));
+        }
         self.pump();
         Ok(serde_json::json!({"matched": matched, "steps": steps}))
     }
@@ -484,7 +505,6 @@ impl Driver {
             .and_then(serde_json::Value::as_f64)
             .ok_or("wheel needs \"dy\"")? as f32;
         // A wheel defaults to the viewport centre; explicit coordinates aim it.
-        // JSON numbers are always finite, so the cast below cannot produce NaN.
         let x = spec
             .get("x")
             .and_then(serde_json::Value::as_f64)
@@ -494,7 +514,14 @@ impl Driver {
             .and_then(serde_json::Value::as_f64)
             .map_or(self.size.1 * 0.5, |y| y as f32);
         let dx = spec.get("dx").and_then(serde_json::Value::as_f64).unwrap_or(0.0) as f32;
+        if !x.is_finite() || !y.is_finite() || !dx.is_finite() || !dy.is_finite() {
+            return Err("wheel needs finite x, y, dx and dy".into());
+        }
         self.rt.wheel_xy(x, y, dx, dy);
+        #[cfg(test)]
+        {
+            self.last_wheel = Some((x, y, dx, dy));
+        }
         self.pump();
         self.pump();
         Ok(serde_json::Value::Object(Default::default()))
@@ -551,9 +578,7 @@ impl Driver {
         if self.rt.has_secure_focus() {
             return true;
         }
-        wire::focus_key(&self.rt)
-            .as_deref()
-            .is_some_and(|k| k.starts_with("auth-code-"))
+        wire::focus_key(&self.rt).as_deref().is_some_and(wire::is_otp_box_key)
     }
 
     fn cmd_resize(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -718,19 +743,24 @@ impl Driver {
     }
 
     /// Evaluate an `expect`: state shapes, tree/a11y substrings, presented focus.
-    /// Mismatch returns expected vs actual plus a failure snap (null without a GPU).
+    /// Mismatch returns expected vs actual plus a failure snap (null without a GPU,
+    /// and null while a code box is presented: pixels would leak the digits).
     fn check_expect(
         &mut self,
         expect: &serde_json::Value,
     ) -> Result<(), (serde_json::Value, serde_json::Value, serde_json::Value)> {
         let fail = |expected: &serde_json::Value, actual: &serde_json::Value, driver: &mut Self| {
-            let snap_path = driver.run_dir.join(format!("expect-fail-{}.png", driver.snap_count));
-            let snap = match driver.render(&snap_path) {
-                Ok(_) => {
-                    driver.snap_count += 1;
-                    snap_path.to_string_lossy().into_owned().into()
+            let snap = if wire::code_box_presented(&driver.rt) {
+                serde_json::Value::Null
+            } else {
+                let snap_path = driver.run_dir.join(format!("expect-fail-{}.png", driver.snap_count));
+                match driver.render(&snap_path) {
+                    Ok(_) => {
+                        driver.snap_count += 1;
+                        snap_path.to_string_lossy().into_owned().into()
+                    }
+                    Err(_) => serde_json::Value::Null,
                 }
-                Err(_) => serde_json::Value::Null,
             };
             (expected.clone(), actual.clone(), snap)
         };

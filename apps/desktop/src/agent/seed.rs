@@ -88,8 +88,9 @@ mod seed_tests {
         );
     }
 
-    /// The sign-out dialog and its progress overlay count as signed in: only a
-    /// completed sign-out re-arms the reseed, so cancelling keeps the gallery.
+    /// The sign-out dialog, its progress overlay and the refused-logout notice
+    /// count as signed in: only a completed sign-out re-arms the reseed, so
+    /// cancelling (or a refused logout that keeps the session) keeps the gallery.
     #[test]
     fn dialog_states_count_as_signed_in() {
         use super::super::protocol::seed_signed_in;
@@ -104,6 +105,8 @@ mod seed_tests {
         assert!(seed_signed_in(&AuthState::SigningOutInProgress(SignOutStart::First(
             session
         ))));
+        // A refused logout keeps the old session: reseeding would wipe the grid.
+        assert!(seed_signed_in(&AuthState::SignOutNotAdmitted(session)));
         assert!(!seed_signed_in(&AuthState::SignOutFailed));
     }
 }

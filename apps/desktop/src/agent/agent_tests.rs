@@ -100,6 +100,12 @@ fn protocol_round_trip_over_mock() {
         dump.contains("auth-email-screen"),
         "a11y dump names no presented keys: {dump}"
     );
+    // An over-aggressive scrub would keep keys while dropping ordinary text:
+    // the email label must survive alongside the screen key.
+    assert!(
+        dump.contains("Email address"),
+        "a11y scrub dropped ordinary text: {dump}"
+    );
     // Unknown commands fail loudly instead of hanging the client.
     let reply = driver.execute(&serde_json::json!({"cmd": "frobnicate"}));
     assert_eq!(reply["ok"], false);
@@ -510,6 +516,58 @@ fn read_bounded_line_accepts_a_short_unterminated_final_line() {
     assert!(read_bounded_line(&mut capped).unwrap().is_some());
 }
 
+/// Two commands arriving together survive one buffered reader: a temporary
+/// per-line `BufReader` over-reads and discards the second line, so the run
+/// would see EOF after the first command and exit 0.
+#[test]
+fn read_bounded_line_keeps_the_second_command_in_one_reader() {
+    use super::read_bounded_line;
+    let mut both = std::io::BufReader::new(std::io::Cursor::new(
+        b"{\"cmd\": \"tree\"}\n{\"cmd\": \"state\"}\n".to_vec(),
+    ));
+    assert_eq!(
+        read_bounded_line(&mut both).unwrap(),
+        Some("{\"cmd\": \"tree\"}\n".into())
+    );
+    assert_eq!(
+        read_bounded_line(&mut both).unwrap(),
+        Some("{\"cmd\": \"state\"}\n".into())
+    );
+    assert_eq!(read_bounded_line(&mut both).unwrap(), None);
+}
+
+/// Only a closed pipe ends quietly: any other stdout failure aborts loudly so
+/// finalization still runs and the process exits nonzero.
+#[test]
+fn write_event_propagates_non_broken_pipe_failures() {
+    use super::{RunLoopEvent, write_event};
+    let ok = || Ok(());
+    let broken = || Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"));
+    let full = || Err(std::io::Error::new(std::io::ErrorKind::StorageFull, "no space"));
+    assert_eq!(
+        write_event(true, true, &ok()).unwrap(),
+        RunLoopEvent::Executed {
+            done: true,
+            failed: false
+        }
+    );
+    assert_eq!(
+        write_event(false, false, &ok()).unwrap(),
+        RunLoopEvent::Executed {
+            done: false,
+            failed: true
+        }
+    );
+    assert_eq!(
+        write_event(false, true, &broken()).unwrap(),
+        RunLoopEvent::Executed {
+            done: true,
+            failed: false
+        }
+    );
+    assert!(write_event(false, true, &full()).is_err());
+}
+
 /// Idle is zero frames: read-only commands pump nothing, so two back-to-back
 /// `state` replies carry the same frame.
 #[test]
@@ -526,13 +584,23 @@ fn read_only_commands_pump_no_frames() {
     assert_eq!(second["frame"], third["frame"]);
 }
 
-/// Secrets live in redacting, zeroizing buffers: `Debug` never prints them and
-/// `expose` is the only read path.
+/// Secrets live in redacting, zeroizing buffers: `Debug` never prints them,
+/// `expose` borrows them, and `take`/`clear` empty them without leaving a copy.
 #[test]
 fn secrets_are_redacting_and_zeroizing() {
     use ente_feature_auth::Secret;
-    let secret = Secret::new("s3ntinel-driver-redaction-probe".into());
+    let mut secret = Secret::new("s3ntinel-driver-redaction-probe".into());
     assert_eq!(format!("{secret:?}"), "[REDACTED]");
     assert!(!format!("{secret:?}").contains("s3ntinel"));
     assert_eq!(secret.expose(), "s3ntinel-driver-redaction-probe");
+    // `take` moves the buffer out and leaves an empty one behind.
+    let taken = secret.take();
+    assert_eq!(taken.as_str(), "s3ntinel-driver-redaction-probe");
+    assert!(secret.is_empty());
+    assert_eq!(format!("{secret:?}"), "[REDACTED]");
+    // `clear` empties in place and never leaks through `Debug`.
+    let mut secret = Secret::new("s3ntinel-driver-redaction-probe".into());
+    secret.clear();
+    assert!(secret.is_empty());
+    assert_eq!(format!("{secret:?}"), "[REDACTED]");
 }

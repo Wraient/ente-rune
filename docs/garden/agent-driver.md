@@ -88,12 +88,14 @@ code box — anywhere else (for example the plain email field) the command is
 refused before anything is typed, so the value can never surface in the tree,
 the a11y dump or a snapshot. Replies, the tree, `a11y`, the transcript and logs
 never carry secret values: secure fields have no text in the first place, OTP
-code-box digits are redacted from every evidence dump, and `type`/`key` text is
+code-box digits are redacted from every textual evidence dump, and `type`/`key` text is
 scrubbed to `***` before the transcript line is written. The sample journey
 uses `type_env` for email and password alike (email shows as typed text afterwards,
 exactly as with a real user typing it — that is app behaviour, not an echo: the
 command, reply and transcript never contain the value). Snaps render pixels as-is,
-like `--snap`: do not snap a screen showing secrets. `type_env` hands Rune an
+like `--snap`: do not snap a screen showing secrets, including the automatic
+failure snap written for a failed `expect` (a failed `expect` while a code box is
+presented skips its snap and reports `null` instead). `type_env` hands Rune an
 owned `String`, and Rune keeps a plain copy in its input state; treating that
 copy as out of scope is a recorded Rune API gap, not a claim that no copy exists.
 

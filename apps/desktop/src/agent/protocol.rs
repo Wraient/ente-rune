@@ -16,10 +16,14 @@ use crate::{Root, State};
 /// private temp dir. The default path is created exclusively (`create_dir`, never
 /// `create_dir_all`): on a shared temp filesystem another local user must not be able
 /// to precreate the directory or plant a `transcript.jsonl` symlink inside it.
-/// An explicit `--run-dir` gets the same protection: a symlinked or foreign-owned
+/// An explicit `--run-dir` gets the same protection: a symlink in any component
+/// (including a trailing-slash `link/` or a symlinked ancestor) or a foreign-owned
 /// dir is refused before anything is written under it.
 pub fn make_run_dir(requested: Option<PathBuf>) -> Result<PathBuf, String> {
     if let Some(dir) = requested {
+        // Check every component without a trailing slash: `symlink_metadata("link/")`
+        // follows the link, so the full path alone cannot catch it.
+        reject_symlink_components(&dir)?;
         // A preexisting path must be the operator's own dir, never a planted link.
         if let Ok(meta) = std::fs::symlink_metadata(&dir) {
             if meta.is_symlink() {
@@ -28,6 +32,9 @@ pub fn make_run_dir(requested: Option<PathBuf>) -> Result<PathBuf, String> {
             check_owner(&dir, &meta)?;
         }
         std::fs::create_dir_all(&dir).map_err(|e| format!("run dir {}: {e}", dir.display()))?;
+        // Re-check after creating: a just-created dir is ours, but an ancestor
+        // planted between the check and the create would have been followed.
+        reject_symlink_components(&dir)?;
         // Re-stat after creating: a just-created dir is ours; a preexisting one
         // must be, or the evidence would land where someone else can read it.
         let meta = std::fs::symlink_metadata(&dir).map_err(|e| format!("run dir {}: {e}", dir.display()))?;
@@ -75,34 +82,77 @@ fn check_owner(dir: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
     Ok(())
 }
 
+/// Reject a `--run-dir` with a symlink in any component. The walk rebuilds each
+/// prefix without a trailing slash, so `link/` (whose `symlink_metadata` follows
+/// the link) is still caught, as is a symlinked ancestor. `..` is refused: it
+/// would escape the checked prefixes.
+fn reject_symlink_components(dir: &Path) -> Result<(), String> {
+    use std::path::Component;
+    let mut prefix = PathBuf::new();
+    for component in dir.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                prefix.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!("run dir {} must not contain `..`", dir.display()));
+            }
+            Component::Normal(part) => {
+                prefix.push(part);
+                if let Ok(meta) = std::fs::symlink_metadata(&prefix)
+                    && meta.is_symlink()
+                {
+                    return Err(format!(
+                        "run dir {} must not be a symlink (component {})",
+                        dir.display(),
+                        prefix.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(not(unix))]
 fn check_owner(_dir: &Path, _meta: &std::fs::Metadata) -> Result<(), String> {
     Ok(())
 }
 
-/// Open the transcript sink, readable only by its owner. A planted symlink is
-/// refused; an existing regular file is truncated as fresh evidence for this
-/// run (the dir itself is owner-verified above).
+/// Open the transcript sink, readable only by its owner. The open itself refuses
+/// a planted symlink (`O_NOFOLLOW`), so a link swapped in after the check cannot
+/// redirect the truncate; an existing regular file is truncated as fresh evidence
+/// for this run (the dir itself is owner-verified above).
 pub fn open_transcript(run_dir: &Path) -> Result<Mutex<std::fs::File>, String> {
     let path = run_dir.join("transcript.jsonl");
     if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink()) {
         return Err(format!("transcript {} must not be a symlink", path.display()));
     }
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| format!("transcript {}: {e}", path.display()))?
-    };
-    #[cfg(not(unix))]
-    let file = std::fs::File::create(&path).map_err(|e| format!("transcript {}: {e}", path.display()))?;
+    let file = open_transcript_file(&path)?;
     restrict_file(&path)?;
     Ok(Mutex::new(file))
+}
+
+/// Open the transcript file itself with `O_NOFOLLOW`, so a link swapped in after
+/// the check cannot redirect the truncate. Split out for tests to pin the flag
+/// directly, bypassing the pre-check above.
+pub(crate) fn open_transcript_file(path: &Path) -> Result<std::fs::File, String> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        let fd = rustix::fs::open(
+            path,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|e| format!("transcript {}: {e}", path.display()))?;
+        Ok(std::fs::File::from(fd))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::create(path).map_err(|e| format!("transcript {}: {e}", path.display()))
+    }
 }
 
 /// Hold an evidence file private to its owner: the transcript after opening,
@@ -119,10 +169,66 @@ pub(crate) fn restrict_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Write an evidence file (`final.json`) readable only by its owner.
+/// Write an evidence file (`final.json`) readable only by its owner. The bytes
+/// stage to a privately created temp file (0600 at creation, never following a
+/// link) and rename into place: renaming replaces a planted `final.json` symlink
+/// itself instead of truncating its target, and no 0644 window ever exists.
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    std::fs::write(path, bytes).map_err(|e| format!("evidence {}: {e}", path.display()))?;
-    restrict_file(path)
+    #[cfg(unix)]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = path
+            .parent()
+            .ok_or_else(|| format!("evidence {} has no parent", path.display()))?;
+        // Reason: `rustix` (already a dependency) creates 0600 exclusively with
+        // `O_NOFOLLOW`, so the staging file is private from the first byte;
+        // `rename` then replaces a planted link without following it.
+        for _ in 0..100u32 {
+            let attempt = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp = dir.join(format!(".final-{}-{attempt}.tmp", std::process::id()));
+            let fd = match rustix::fs::open(
+                &tmp,
+                rustix::fs::OFlags::WRONLY
+                    | rustix::fs::OFlags::CREATE
+                    | rustix::fs::OFlags::EXCL
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            ) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(e) => return Err(format!("evidence {}: {e}", path.display())),
+            };
+            let staged = std::fs::File::from(fd);
+            let write_result = (|| -> std::io::Result<()> {
+                use std::io::Write as _;
+                let mut staged = staged;
+                staged.write_all(bytes)?;
+                staged.flush()?;
+                Ok(())
+            })();
+            if let Err(e) = write_result {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("evidence {}: {e}", path.display()));
+            }
+            if let Err(e) = std::fs::rename(&tmp, path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("evidence {}: {e}", path.display()));
+            }
+            // The staged temp was 0600; the rename keeps that mode.
+            return restrict_file(path);
+        }
+        Err(format!(
+            "evidence {}: could not stage a private temp file",
+            path.display()
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes).map_err(|e| format!("evidence {}: {e}", path.display()))?;
+        restrict_file(path)
+    }
 }
 
 /// Append a command/reply line to the transcript; a failed write aborts the run
@@ -301,19 +407,23 @@ pub(crate) fn check_command_fields(command: &serde_json::Value) -> Result<(), St
 }
 
 /// Whether the presented auth state counts as signed in for gallery-seed
-/// purposes. The sign-out confirmation and its progress overlay keep the old
-/// session, so leaving them must not re-arm the fixture reseed and wipe the
-/// gallery on cancel.
+/// purposes. The sign-out confirmation, its progress overlay and the refused-logout
+/// notice all keep the old session, so leaving them must not re-arm the fixture
+/// reseed and wipe the gallery on cancel.
 pub(crate) fn seed_signed_in(auth: &ente_feature_auth::AuthState) -> bool {
     use ente_feature_auth::AuthState;
     matches!(
         auth,
-        AuthState::SignedIn(_) | AuthState::SigningOutConfirm(_) | AuthState::SigningOutInProgress(_)
+        AuthState::SignedIn(_)
+            | AuthState::SigningOutConfirm(_)
+            | AuthState::SigningOutInProgress(_)
+            | AuthState::SignOutNotAdmitted(_)
     )
 }
 /// Reject `expect` values that `check_expect` would skip without evaluating, so a
 /// malformed expectation cannot pass: the value must be a non-empty object of
-/// known predicates. An empty object would pass every command, silently removing
+/// known predicates with at least one field per object and a non-empty needle per
+/// substring check. An empty object would pass every command, silently removing
 /// the assertion the script thought it had.
 pub(crate) fn validate_expect(expect: &serde_json::Value) -> Result<(), String> {
     let object = expect.as_object().ok_or("expect must be a JSON object".to_string())?;
@@ -324,13 +434,22 @@ pub(crate) fn validate_expect(expect: &serde_json::Value) -> Result<(), String> 
         match key.as_str() {
             "state" => {
                 let state = value.as_object().ok_or("expect.state must be an object".to_string())?;
-                if let Some(gallery) = state.get("gallery")
-                    && !gallery.is_object()
-                {
-                    return Err("expect.state.gallery must be an object".to_string());
+                if state.is_empty() {
+                    return Err("expect.state must not be empty".to_string());
+                }
+                if let Some(gallery) = state.get("gallery") {
+                    let gallery = gallery
+                        .as_object()
+                        .ok_or("expect.state.gallery must be an object".to_string())?;
+                    if gallery.is_empty() {
+                        return Err("expect.state.gallery must not be empty".to_string());
+                    }
                 }
             }
-            "tree_contains" | "a11y_contains" if value.is_string() => {}
+            "tree_contains" | "a11y_contains" if value.as_str().is_some_and(|needle| !needle.is_empty()) => {}
+            "tree_contains" | "a11y_contains" if value.is_string() => {
+                return Err(format!("expect.{key} must not be empty"));
+            }
             "tree_contains" | "a11y_contains" => {
                 return Err(format!("expect.{key} must be a string"));
             }
@@ -342,12 +461,21 @@ pub(crate) fn validate_expect(expect: &serde_json::Value) -> Result<(), String> 
     Ok(())
 }
 
+/// Whether a key is exactly one OTP/code box (`auth-code-0` … `auth-code-5`).
+/// The parent `auth-code-screen` shares the prefix but is not a box: matching it
+/// would redact the heading and controls.
+pub(crate) fn is_otp_box_key(key: &str) -> bool {
+    matches!(
+        key,
+        "auth-code-0" | "auth-code-1" | "auth-code-2" | "auth-code-3" | "auth-code-4" | "auth-code-5"
+    )
+}
+
 /// Whether an evidence row sits inside an OTP/code box: the box key itself or a
 /// path segment under it (`auth-code-0`, ...). Code boxes render entered digits
 /// as ordinary text rows, so evidence must redact them (see `tree`).
-fn is_code_box_row(key: &Option<String>, path: &str) -> bool {
-    key.as_deref().is_some_and(|key| key.starts_with("auth-code-"))
-        || path.split('/').any(|segment| segment.starts_with("auth-code-"))
+pub(crate) fn is_code_box_row(key: &Option<String>, path: &str) -> bool {
+    key.as_deref().is_some_and(is_otp_box_key) || path.split('/').any(is_otp_box_key)
 }
 
 /// Read-only summaries of the presented app: the redacted element tree, the focused
@@ -360,7 +488,7 @@ pub(crate) fn tree(rt: &rune::Runtime<State>) -> Vec<serde_json::Value> {
         .into_iter()
         .filter(|e| !e.exiting)
         .map(|e| {
-            // reason: OTP digits render as plain text rows under `auth-code-*`; redact
+            // reason: OTP digits render as plain text rows under `auth-code-0` … `auth-code-5`; redact
             // them on every evidence path, never only in replies.
             let text = if is_code_box_row(&e.key, &e.path) { None } else { e.text };
             serde_json::json!({
@@ -372,22 +500,22 @@ pub(crate) fn tree(rt: &rune::Runtime<State>) -> Vec<serde_json::Value> {
 }
 
 /// The accessibility dump with OTP/code-box contents redacted (see `tree`): the
-/// entered digits render as node names/values under `auth-code-*` keys.
+/// entered digits render as node names/values under `auth-code-0` … `auth-code-5` keys.
 pub(crate) fn a11y_json(rt: &rune::Runtime<State>) -> serde_json::Value {
     let mut dump = rt.accessibility_json();
     scrub_code_box_nodes(&mut dump, false);
     dump
 }
 
-/// Walk an a11y JSON subtree; inside an `auth-code-*` node (or below one), drop
+/// Walk an a11y JSON subtree; inside an OTP-box node (or below one), drop
 /// the human-readable fields that carry the entered digits. Keys, roles, bounds
 /// and states stay, so the dump still shows where the boxes are.
-fn scrub_code_box_nodes(node: &mut serde_json::Value, inside: bool) {
+pub(crate) fn scrub_code_box_nodes(node: &mut serde_json::Value, inside: bool) {
     let inside = inside
         || node
             .get("key")
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|key| key.starts_with("auth-code-"));
+            .is_some_and(is_otp_box_key);
     let Some(object) = node.as_object_mut() else {
         return;
     };
@@ -407,6 +535,29 @@ fn scrub_code_box_nodes(node: &mut serde_json::Value, inside: bool) {
 
 pub(crate) fn focus_key(rt: &rune::Runtime<State>) -> Option<String> {
     rt.presented_focus_key().map(str::to_string)
+}
+
+/// Whether a tap aimed at `target` lands when `top` is the topmost element at
+/// the point. The tap lands on the target itself or on a container it bubbles
+/// through, in either direction along the tree path.
+pub(crate) fn hit_lands(target: &str, top: &str) -> bool {
+    top == target || top.starts_with(&format!("{target}/")) || target.starts_with(&format!("{top}/"))
+}
+
+/// One drag interpolation step. The fraction comes first: `dx * i` overflows
+/// for huge deltas (for example `dx: 1e38`, `steps: 10` overflows on step 4)
+/// even though the endpoint is finite.
+pub(crate) fn drag_step_pos(x: f32, y: f32, dx: f32, dy: f32, i: u64, steps: u64) -> (f32, f32) {
+    let t = i as f32 / steps as f32;
+    (x + dx * t, y + dy * t)
+}
+
+/// Whether a code box is presented: OTP digits are on screen as pixels, so an
+/// automatic failure snap would leak them and the caller skips it.
+pub(crate) fn code_box_presented(rt: &rune::Runtime<State>) -> bool {
+    rt.elements()
+        .into_iter()
+        .any(|e| !e.exiting && e.key.as_deref().is_some_and(is_otp_box_key))
 }
 
 /// A hash of the redacted tree for idle comparison. Process-local only: never
@@ -472,124 +623,5 @@ fn viewer_name(state: &ente_feature_viewer::ViewerState) -> &'static str {
     match state {
         ente_feature_viewer::ViewerState::Closed { .. } => "Closed",
         ente_feature_viewer::ViewerState::Open(_) => "Open",
-    }
-}
-
-#[cfg(test)]
-mod protocol_tests {
-    use super::*;
-
-    #[test]
-    fn secret_classification_fails_closed() {
-        // The only plain names are the known non-secrets; everything else,
-        // including names no suffix list would catch, is a secret.
-        assert!(!is_secret_var("ENTE_TEST_EMAIL"));
-        assert!(!is_secret_var("ENTE_TEST_HOST"));
-        for secret in [
-            "ENTE_TEST_PASSWORD",
-            "ENTE_TEST_CODE",
-            "ENTE_TEST_PIN",
-            "ENTE_TEST_TOKEN",
-            "ENTE_TEST_PROBE",
-            "ENTE_TEST_ANYTHING_NEW",
-        ] {
-            assert!(is_secret_var(secret), "{secret} must classify as secret");
-        }
-    }
-
-    #[test]
-    fn empty_expect_is_rejected() {
-        assert!(validate_expect(&serde_json::json!({})).is_err());
-        assert!(validate_expect(&serde_json::json!({"state": {"auth": "SignedIn"}})).is_ok());
-    }
-
-    #[test]
-    fn unknown_command_fields_are_rejected() {
-        // A typo must fail loudly instead of silently doing less.
-        assert!(check_command_fields(&serde_json::json!({"cmd": "tree", "dy": 1.0})).is_err());
-        assert!(check_command_fields(&serde_json::json!({"cmd": "tap", "key": "k", "bogus": 1})).is_err());
-        // A missing required field is dispatch's error, not the field check's.
-        assert!(check_command_fields(&serde_json::json!({"cmd": "wait"})).is_ok());
-        // Every field the sample scripts use is accepted.
-        for command in [
-            serde_json::json!({"cmd": "tree"}),
-            serde_json::json!({"cmd": "a11y"}),
-            serde_json::json!({"cmd": "state"}),
-            serde_json::json!({"cmd": "quit"}),
-            serde_json::json!({"cmd": "tap", "key": "auth-email"}),
-            serde_json::json!({"cmd": "tap", "text": "Login"}),
-            serde_json::json!({"cmd": "find", "label": "Email address"}),
-            serde_json::json!({"cmd": "tap", "x": 1.0, "y": 2.0}),
-            serde_json::json!({"cmd": "move", "key": "k"}),
-            serde_json::json!({"cmd": "drag", "from": {"key": "k"}, "dy": -200.0, "steps": 12}),
-            serde_json::json!({"cmd": "drag", "from": {"key": "k"}, "dy": 1.0, "dx": 2.0}),
-            serde_json::json!({"cmd": "wheel", "dy": 100.0}),
-            serde_json::json!({"cmd": "wheel", "dy": 100.0, "dx": 5.0, "x": 10.0, "y": 20.0}),
-            serde_json::json!({"cmd": "key", "name": "Enter"}),
-            serde_json::json!({"cmd": "type", "text": "x"}),
-            serde_json::json!({"cmd": "type_env", "var": "ENTE_TEST_EMAIL"}),
-            serde_json::json!({"cmd": "resize", "w": 800.0, "h": 600.0}),
-            serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 1000}),
-            serde_json::json!({"cmd": "wait", "for": {"key": "k"}}),
-            serde_json::json!({"cmd": "snap", "path": "/tmp/s.png"}),
-            serde_json::json!({"cmd": "snap"}),
-        ] {
-            assert!(
-                check_command_fields(&command).is_ok(),
-                "valid command rejected: {command}"
-            );
-        }
-    }
-
-    #[test]
-    fn code_box_rows_match_by_key_or_path() {
-        assert!(is_code_box_row(&Some("auth-code-0".into()), "root/auth-code-screen/#3"));
-        assert!(is_code_box_row(&None, "root/auth-code-screen/auth-code-2/#0"));
-        assert!(!is_code_box_row(
-            &Some("auth-email".into()),
-            "root/auth-email-screen/#1"
-        ));
-        assert!(!is_code_box_row(&None, "root/grid/#12"));
-    }
-
-    #[test]
-    fn a11y_scrub_drops_code_box_names_and_values() {
-        let mut dump = serde_json::json!({
-            "role": "window", "children": [
-                {"role": "textbox", "key": "auth-code-1", "name": "Verification code digit 2 of 6",
-                 "value": "4", "children": [{"role": "label", "name": "4", "value": "4"}]},
-                {"role": "textbox", "key": "auth-email", "name": "Email address", "value": "a@b.c"},
-            ],
-        });
-        scrub_code_box_nodes(&mut dump, false);
-        let text = serde_json::to_string(&dump).unwrap();
-        assert!(!text.contains("\"4\""), "digit leaked: {text}");
-        assert!(text.contains("auth-code-1"), "box position lost: {text}");
-        assert!(text.contains("Email address"), "unrelated node scrubbed: {text}");
-    }
-
-    #[test]
-    fn explicit_run_dir_refuses_symlinks_and_holds_files_private() {
-        let dir = tempfile::tempdir().unwrap();
-        // A symlinked dir is refused before anything is written under it.
-        #[cfg(unix)]
-        {
-            let link = dir.path().join("link");
-            std::os::unix::fs::symlink(dir.path(), &link).unwrap();
-            assert!(make_run_dir(Some(link)).is_err());
-        }
-        // A fresh dir is accepted, and evidence files in it are owner-only.
-        let run = make_run_dir(Some(dir.path().join("run"))).unwrap();
-        let transcript = open_transcript(&run).unwrap();
-        drop(transcript);
-        write_private(&run.join("final.json"), b"{}").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            for name in ["transcript.jsonl", "final.json"] {
-                let mode = std::fs::metadata(run.join(name)).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600, "{name} is not owner-only");
-            }
-        }
     }
 }
