@@ -1,6 +1,6 @@
 #!/bin/sh
 # Fast push gate (seconds, no compile): the mechanical checks CI's `guardrails` job and fmt run.
-# The full loop is scripts/pre-pr.sh (AGENTS.md "Pre-PR loop"). Enable once per clone:
+# The fast loop is scripts/pre-pr.sh (--full adds the set CI runs; AGENTS.md "Pre-PR loop"). Enable once per clone:
 #   git config core.hooksPath .githooks
 # Checks every pushed commit, not the checked-out tree: HEAD in place (it must be clean), any other
 # pushed commit in a throwaway detached worktree.

@@ -28,7 +28,7 @@ use the size-exception path. `PR_SIZE_BUDGET` overrides the threshold and `BASE`
 Sub-Major findings from CodeRabbit, Greptile or Codex-bot do not go into that PR and get no fix
 rounds, in any review round. Open one issue per PR titled `Follow-ups from PR #N review`, label
 it `review-followup`, and list every finding as a checklist item with a link to its review thread.
-Reply to each thread with the issue link, then resolve the thread. Critical and Major findings still
+Reply to each thread with the issue link, then resolve the thread. Realistic Critical and Major findings still
 block the PR until fixed or rebutted with evidence.
 
 Every first-party `fn step` or `fn *_step` (including const/unsafe qualifiers) uses this single rustfmt-compatible line immediately

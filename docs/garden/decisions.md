@@ -1242,6 +1242,17 @@ attempt. It is the same crash-free-fetch capability, not a separable feature: wi
 the new failure path can terminate a live request. Counted at 1,313 non-test lines (budget 1,000);
 the label is `size-exception`.
 
+## Review findings: only realistic Majors block; no fix rounds for sub-Major (2026-12-09)
+
+Supersedes the bounded-review-rounds bullet of "Loop v2" (2026-12-05) above. The rounds 1–2
+"fix or rebut every finding, minor included" rule is gone: CI, CodeRabbit and the cross-model
+review start together on the draft PR and the implementer fixes every realistic Critical/Major
+finding in one batch. Minor, nitpick and hypothetical findings never block merge and get no fix
+rounds — brief reply (rebuttal or deferral to the per-PR `review-followup` issue), then resolve
+the thread. The finding rules in `docs/garden/review-checklist.md` apply (state in one sentence
+what goes wrong for a real person and how often; a rare-setup finding is low priority; stop when
+nothing new is above low priority). The size gate and WIP-limit bullets of Loop v2 stand.
+
 ## Viewer 3c-2a leased fetch: size exception — PR #137 (2026-12-09)
 
 Review-round fixes (separate fetch/decode answer spaces, fetch-deadline removal, fetch

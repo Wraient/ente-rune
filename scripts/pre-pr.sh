@@ -12,8 +12,10 @@
 #   BASE=ref   comparison base (default origin/main)
 #   NO_CR=1    skip the local CodeRabbit review
 #
-# Every cargo invocation goes through build-slot when it is on PATH, so local
-# builds respect the machine's slot/RAM/disk limits.
+# Compile/test invocations (clippy.sh, test.sh, cargo check/test) go through
+# build-slot when it is on PATH, so local builds respect the machine's
+# slot/RAM/disk limits. Guardrails and fmt need no build and run directly,
+# so the fast loop never stalls waiting for a slot on those steps.
 set -eu
 cd "$(dirname "$0")/.."
 base="${BASE:-origin/main}"
@@ -45,14 +47,14 @@ root_manifests=$(git diff --name-only --no-renames "$base"...HEAD -- Cargo.toml 
 if [ -n "$root_manifests" ]; then crates=ALL; fi
 
 step guardrails
-slot scripts/guardrails.sh
+scripts/guardrails.sh
 step "script fixtures"
 python3 -I scripts/tests/test_mechanical.py
 python3 -I scripts/tests/test_visual_compare.py
 python3 -I scripts/tests/test_agent_drive.py
 python3 -I scripts/tests/test_vips_manifest.py
 step fmt
-slot cargo fmt --all --check
+cargo fmt --all --check
 
 if [ "$mode" = full ]; then
   step clippy

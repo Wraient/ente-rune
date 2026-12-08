@@ -27,8 +27,8 @@ they never relax these.
    error and empty states too; render light and dark and look at the PNGs. *(#34: footer
    links vanished after an error.)*
 8. **Finish the turn.** Never end a turn while a build or test runs; poll it to completion.
-   Stay within the pre-PR loop's pass cap (AGENTS.md: at most 3 passes); when it is spent,
-   push and list what remains, with evidence, under **Pre-PR loop** in the PR body.
+   Fix realistic Majors in one batch (AGENTS.md "Pre-PR loop"); when nothing above low priority
+   remains, push and list what is left, with evidence, under **Pre-PR loop** in the PR body.
 
 ## Reviewing
 

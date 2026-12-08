@@ -55,48 +55,77 @@ jobs:
         run: python3 -I scripts/fetch-vips.py verify
 
   # The former serial `linux` job, split so lint, tests and the release
-  # build+snapshots gate run in parallel instead of one after another. Each
-  # part keeps its own rust-cache (key + job id are both in the cache key, and
-  # clippy/test/release artifacts cannot reuse each other), saved only from
-  # main, including on failure so a red main still warms the next run. The
-  # `linux` aggregator below keeps the exact required-check name and fails
-  # when any part fails or is cancelled.
+  # build+snapshots gate run in parallel instead of one after another. Tests
+  # split further: ente-feature-gallery's 204-test binary alone took 279s of
+  # the old job's 436s test step (run 48136999462), so it runs as two stride
+  # shards (sorted `--list`, every other test) beside all other crates.
+  # Each part keeps its own rust-cache (key + job id are both in the cache
+  # key, and clippy/test/release artifacts cannot reuse each other), saved
+  # only from main, including on failure so a red main still warms the next
+  # run. The `linux` aggregator below keeps the exact required-check name
+  # and fails when any part fails or is cancelled.
+  # Native deps: .deb archives are cached (one apt install took 13m10s on a
+  # mirror stall in run 48157772518); update+install retry once as a whole.
   linux-lint:
     needs: guardrails
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache apt archives
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: /var/cache/apt/archives
+          key: apt-linux-v1
+          restore-keys: apt-linux-
       # mesa-vulkan-drivers = lavapipe, a CPU Vulkan for headless snapshots; libdbus-1-dev for the
       # Secret Service session store (keyring, crates/ente-sync).
       - name: Native dependencies
         run: |
-          sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libwayland-dev libxkbcommon-dev libdbus-1-dev mesa-vulkan-drivers libvulkan1 libheif-examples libheif-plugin-x265 libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libclang-dev ffmpeg
+          attempt=1
+          until sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends pkg-config libfontconfig1-dev libwayland-dev libxkbcommon-dev libdbus-1-dev mesa-vulkan-drivers libvulkan1 libheif-examples libheif-plugin-x265 libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libclang-dev ffmpeg; do
+            if [ "$attempt" -ge 2 ]; then exit 1; fi
+            attempt=$((attempt + 1))
+            echo "apt attempt $((attempt - 1)) failed; retrying"
+            sudo dpkg --configure -a || true
+          done
+          sudo chown -R "$USER" /var/cache/apt/archives || true
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: linux-lint
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.head_ref == 'ci/hill-climb' }}
           cache-on-failure: true
       - run: cargo fmt --all --check
       - run: scripts/clippy.sh
 
-  linux-test:
+  linux-test-rest:
     needs: guardrails
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache apt archives
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: /var/cache/apt/archives
+          key: apt-linux-v1
+          restore-keys: apt-linux-
       - name: Native dependencies
         run: |
-          sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libwayland-dev libxkbcommon-dev libdbus-1-dev mesa-vulkan-drivers libvulkan1 libheif-examples libheif-plugin-x265 libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libclang-dev ffmpeg
+          attempt=1
+          until sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends pkg-config libfontconfig1-dev libwayland-dev libxkbcommon-dev libdbus-1-dev mesa-vulkan-drivers libvulkan1 libheif-examples libheif-plugin-x265 libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libclang-dev ffmpeg; do
+            if [ "$attempt" -ge 2 ]; then exit 1; fi
+            attempt=$((attempt + 1))
+            echo "apt attempt $((attempt - 1)) failed; retrying"
+            sudo dpkg --configure -a || true
+          done
+          sudo chown -R "$USER" /var/cache/apt/archives || true
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: linux-test
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: linux-test-rest
+          save-if: ${{ github.ref == 'refs/heads/main' || github.head_ref == 'ci/hill-climb' }}
           cache-on-failure: true
       - name: Restore verified vips assets
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -105,7 +134,64 @@ jobs:
           key: vips-${{ hashFiles('packaging/vips/manifest.json') }}
       - name: Stage the Linux vips helper for real-conversion tests
         run: python3 -I scripts/fetch-vips.py fetch --target linux-x86_64
-      - run: scripts/test.sh
+      - run: python3 scripts/packages.py test --all-features --exclude ente-feature-gallery
+        env:
+          ENTE_REQUIRE_HEIC_FIXTURE: "1"
+
+  linux-test-gallery:
+    needs: guardrails
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache apt archives
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: /var/cache/apt/archives
+          key: apt-linux-v1
+          restore-keys: apt-linux-
+      - name: Native dependencies
+        run: |
+          attempt=1
+          until sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends pkg-config libfontconfig1-dev libwayland-dev libxkbcommon-dev libdbus-1-dev mesa-vulkan-drivers libvulkan1 libheif-examples libheif-plugin-x265 libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libclang-dev ffmpeg; do
+            if [ "$attempt" -ge 2 ]; then exit 1; fi
+            attempt=$((attempt + 1))
+            echo "apt attempt $((attempt - 1)) failed; retrying"
+            sudo dpkg --configure -a || true
+          done
+          sudo chown -R "$USER" /var/cache/apt/archives || true
+      - run: rustup toolchain install
+      # Both shards share one cache key; only shard 0 saves (no save race).
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: linux-test-gallery
+          save-if: ${{ (github.ref == 'refs/heads/main' || github.head_ref == 'ci/hill-climb') && matrix.shard == 0 }}
+          cache-on-failure: true
+      - name: Restore verified vips assets
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: target/vips-cache
+          key: vips-${{ hashFiles('packaging/vips/manifest.json') }}
+      - name: Stage the Linux vips helper for real-conversion tests
+        run: python3 -I scripts/fetch-vips.py fetch --target linux-x86_64
+      # Stride shard over the sorted test list: shards partition the same
+      # binary deterministically, counts differ by at most one, and the
+      # union is every gallery test (lib + integration targets).
+      - name: Test ente-feature-gallery (shard ${{ matrix.shard }} of 2)
+        run: |
+          names=$(cargo test --locked -p ente-feature-gallery --all-features -- --list 2>/dev/null | grep ': test$' | sed 's/: test$//' | LC_ALL=C sort)
+          total=$(printf '%s\n' "$names" | grep -c .)
+          selected=$(printf '%s\n' "$names" | awk -v s='${{ matrix.shard }}' 'NR % 2 == s')
+          count=$(printf '%s\n' "$selected" | grep -c .)
+          echo "gallery shard ${{ matrix.shard }}: running $count of $total tests"
+          test "$total" -gt 1
+          test "$count" -gt 0
+          # shellcheck disable=SC2086 # reason: word-split the test-name list on purpose
+          cargo test --locked -p ente-feature-gallery --all-features -- $selected
         env:
           ENTE_REQUIRE_HEIC_FIXTURE: "1"
 
@@ -115,15 +201,27 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache apt archives
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: /var/cache/apt/archives
+          key: apt-linux-v1
+          restore-keys: apt-linux-
       - name: Native dependencies
         run: |
-          sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libwayland-dev libxkbcommon-dev libdbus-1-dev mesa-vulkan-drivers libvulkan1 libheif-examples libheif-plugin-x265 libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libclang-dev ffmpeg
+          attempt=1
+          until sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends pkg-config libfontconfig1-dev libwayland-dev libxkbcommon-dev libdbus-1-dev mesa-vulkan-drivers libvulkan1 libheif-examples libheif-plugin-x265 libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libclang-dev ffmpeg; do
+            if [ "$attempt" -ge 2 ]; then exit 1; fi
+            attempt=$((attempt + 1))
+            echo "apt attempt $((attempt - 1)) failed; retrying"
+            sudo dpkg --configure -a || true
+          done
+          sudo chown -R "$USER" /var/cache/apt/archives || true
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: linux-release
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.head_ref == 'ci/hill-climb' }}
           cache-on-failure: true
       - name: Restore verified vips assets
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -166,15 +264,15 @@ jobs:
           if-no-files-found: warn
 
   linux:
-    needs: [linux-lint, linux-test, linux-release]
+    needs: [linux-lint, linux-test-rest, linux-test-gallery, linux-release]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Aggregate linux-lint, linux-test and linux-release
+      - name: Aggregate linux-lint, linux-test-rest, linux-test-gallery and linux-release
         run: |
           failed=0
-          for result in "${{ needs.linux-lint.result }}" "${{ needs.linux-test.result }}" "${{ needs.linux-release.result }}"; do
+          for result in "${{ needs.linux-lint.result }}" "${{ needs.linux-test-rest.result }}" "${{ needs.linux-test-gallery.result }}" "${{ needs.linux-release.result }}"; do
             if [ "$result" != "success" ]; then failed=1; fi
           done
           if [ "$failed" -ne 0 ]; then

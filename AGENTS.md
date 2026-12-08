@@ -100,7 +100,8 @@ login and session, sync and retry, thumbnail loading, viewer, dialogs, focus, qu
    `#[allow(`/`#[expect(`, no machine home paths, Rune pins, and the PR size budget (warn-only
    locally; CI gates it).
 2. `scripts/pre-pr.sh` (fast): guardrails, script fixtures, fmt, and `cargo check` plus the tests
-   of only the crates touched vs `origin/main`, all cargo work through `build-slot`. `--full`
+   of only the crates touched vs `origin/main`, compile/test work through `build-slot`
+   (guardrails and fmt run direct). `--full`
    adds the whole-workspace clippy (`-D warnings`), all tests and the stress re-runs.
 3. Open a draft PR early and let CI do the heavy work: the full clippy/test set, a release-quick
    build, headless snapshots (artifact `snapshots`) against the golden baselines, and macOS/Windows
@@ -109,8 +110,8 @@ login and session, sync and retry, thumbnail loading, viewer, dialogs, focus, qu
 ## Pre-PR loop (every agent, every push)
 
 Locally, run only the fast `scripts/pre-pr.sh`; CI does the heavy work. Open a draft PR early:
-CI, CodeRabbit and the cross-model review start together on it, and the implementer fixes all
-findings in one batch. Implementers and reviewers also follow
+CI, CodeRabbit and the cross-model review start together on it, and the implementer fixes every
+realistic Major finding in one batch. Implementers and reviewers also follow
 [docs/garden/agent-protocols.md](docs/garden/agent-protocols.md): prove every fix, scan for
 regressions, mutation-verify claimed test pins.
 
@@ -167,7 +168,7 @@ clone with `git config core.hooksPath .githooks`, and never bypass it with `--no
   review finding is fixed or rebutted with evidence, and its thread is resolved (finding rules in
   [docs/garden/review-checklist.md](docs/garden/review-checklist.md)). Minor, nitpick and
   hypothetical findings never block (next bullet). Never force-push `main`.
-- **Sub-Major findings:** Critical and Major findings still block until fixed or rebutted. Every
+- **Sub-Major findings:** Realistic Critical and Major findings still block until fixed or rebutted. Every
   finding below Major from CodeRabbit, Greptile or Codex-bot (Minor, Trivial/nitpick,
   "architecture" notes) is not fixed in that PR and gets no fix rounds: put all of them in one
   follow-up issue per PR titled `Follow-ups from PR #N review`, label it `review-followup`,
@@ -184,7 +185,7 @@ clone with `git config core.hooksPath .githooks`, and never bypass it with `--no
   when it has credits but is not a required check), every conversation resolved, linear history, no
   force pushes or deletion. Branches no longer need to be up to date with `main` to merge
   (protection must not require up-to-date branches): main CI on push is the backstop, and a red
-  `main` is fixed first. Major bot findings still need a human-checked fix or evidence-backed
+  `main` is fixed first. Realistic Major bot findings still need a human-checked fix or evidence-backed
   rebuttal; protection can't judge that.
 
 ## Disk and machine etiquette
