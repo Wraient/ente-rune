@@ -3,7 +3,7 @@
 //! slot machine instead of refetching. Engine answers are staged through `answer` and the
 //! viewer dispatch, covering the host wiring without a real worker.
 use super::shell_tests::{runtime, settle_gallery};
-use super::viewer_host_staging::{answer_failed, answer_progress, current, live_token, open_file};
+use super::viewer_host_staging_tests::{answer_failed, answer_progress, current, live_token, open_file};
 use super::*;
 use ente_feature_viewer::source::SourcePhase;
 use ente_feature_viewer::{SlotState, ViewerProgress, ViewerState, ZoomState};

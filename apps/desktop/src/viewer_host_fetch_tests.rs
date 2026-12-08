@@ -3,7 +3,7 @@
 //! delivered bytes, progress follows the live fetch attempt, slow links are not
 //! deadline-bound, and closing retires the in-flight fetch.
 use super::shell_tests::{runtime, settle_gallery};
-use super::viewer_host_staging::{answer_failed, answer_progress, current, live_token, open_file};
+use super::viewer_host_staging_tests::{answer_failed, answer_progress, current, live_token, open_file};
 use super::*;
 use ente_feature_viewer::source::SourcePhase;
 use ente_feature_viewer::{SlotState, ViewerProgress, ViewerState};

@@ -48,7 +48,7 @@ mod viewer_host_detail_tests;
 #[cfg(test)]
 mod viewer_host_fetch_tests;
 #[cfg(test)]
-mod viewer_host_staging;
+mod viewer_host_staging_tests;
 #[cfg(test)]
 mod viewer_host_tests;
 mod viewer_scenes;
