@@ -1,13 +1,21 @@
 # Albums overview
 
-The Albums rail entry renders a sectioned album grid. Fixture [`AlbumEntry`] lists drive
-it now; the engine's album query (`Command::Query(Albums)`, another agent's slice) maps
-onto the same view-model type, so wiring it is a loader swap plus one shell event feed.
+The Albums rail entry renders a sectioned album grid over the engine's paged album query
+(`Command::Query(Albums)`), through the same [`AlbumEntry`] view model the fixtures use.
+The headless behavior core ([`machine`], [`covers`], [`layout`]) landed first (viewer S4
+PR-1 precedent). This slice adds the Rune [`view`], the sort menu, [`services`]' cover
+decode-pool plumbing, the #126 reload fix and the scenes; the paged engine query and
+shell wiring are the next slice (the design below is their contract). Production keeps
+the Albums destination's placeholder until that query lands; fixture scenes drive the same
+machine without a profile.
 
-This PR is the headless behavior core (the viewer S4 PR-1 precedent: machine first,
-views next). The follow-up adds the decode-pool services, the Rune view, the shell
-wiring, the sort menu and the scenes; until then the emitted decode jobs are an ignored
-service stub and tile presses have no shell effect.
+Cover decodes go through the same `ente-media` pool the gallery uses; refused submits
+synthesize the `CoverDropped { reason: Budget }` answer the admission reserved. A tile
+press carries `OpenAlbum` to the shell, which buffers it until the album page slice lands.
+
+Scenes: `albums`, `albums-empty` and `albums-loading`, light and dark. The view reports
+`Resized` with the net content width (the scroll viewport minus the official 15 pt
+scrollbar, `AlbumsOverview.tsx:191-196`) and `VisibleRows` on every layout.
 
 ## View-model input
 
@@ -66,8 +74,8 @@ background reload keeps the shown list like any failed reload.
 
 ## Covers
 
-Covers decode off the UI thread through `ente-media`'s `DecodePool` in the follow-up;
-the core already owns the admission contract: covers are admitted only for albums in the
+Covers decode off the UI thread through `ente-media`'s `DecodePool` (`services.rs`); the
+core owns the admission contract: covers are admitted only for albums in the
 reported visible rows, reserved up front against `MAX_COVER_ENTRIES` (2048) and
 `MAX_COVER_BYTES` (48 MiB, the shared active-pixel budget). Like the gallery's
 `ActiveBudget::plan` (`features/ente-feature-gallery/src/budget.rs:84`), a visible set
@@ -89,19 +97,20 @@ idle is zero frames.
 
 ## Layout
 
-Measured grid, virtualized rows in the follow-up's view: section headers (48/44 pt),
+Measured grid, virtualized rows in `view`: section headers (48/44 pt),
 tile rows at the official card shape (`tileWidth + 8 + 20 + 2 + 16` by
 `tileWidth + rowGap`), empty sections a `no_results` status row. Columns follow
 `AlbumsOverview.tsx` (140/22/24, compact 104/12/16 below the `md` breakpoint).
-`Resized.width` carries the net content width: the follow-up view reports
-`AutoSizer`'s width minus the scrollbar (`AlbumsOverview.tsx:191-196`), so columns
-divide what the tiles can actually use.
+`Resized.width` carries the tiles' content width: the view reports the scroll viewport's
+width minus the scrollbar (`AlbumsOverview.tsx:191-196`; Rune's bar is an overlay, so the
+view subtracts the official 15 pt width to keep Electron's column breakpoints) and the
+row's side padding, so columns divide what the tiles can actually use.
 
 ## Sort
 
 Default `updation-time-desc` (`use-gallery-preferences.ts:29`); `AlbumsEvent::ChangeSort`
 switches across all six `SortBy` orders (re-sorting and rebuilding layout rows while keeping
-cover handles keyed by album id), and the follow-up's menu surfaces the three
+cover handles keyed by album id), and the view's menu surfaces the three
 `CollectionsSortOptions` categories with the same defaults and click-flips-active
 semantics (`SortOptions.tsx:53-62`). Within equal sort priority (favorites 8, pinned 7,
 other 0, after the priority sort in `use-album-navigation-data.ts:37-40`), ids break ties.
@@ -131,8 +140,11 @@ A pinned favourite counts as pinned (7), not favourites (8): the summary assigns
   visible on the same screen.
 - Hidden collections are excluded from the overview (their mode is a separate slice).
 - Name sorting compares case-folded code points; a locale-aware collation is a gap.
-- Production (non-fixture) starts `Loading` until the engine query slice feeds
-  `AlbumsLoaded`.
+- Tile presses emit `OpenAlbum`; the album page itself is a follow-up, so the press is
+  recorded and the shell leaves the overview in place for now.
+- Covers show the star/pin status pill; the sharee avatar stack and outgoing link badge
+  (`AlbumTile.tsx:46-56,149-188`) need owner emails the query summary does not carry, so
+  they are a recorded gap rather than a guessed badge.
 - Gap: the official "Ente" group shows a Create-album tile and never `no_results`
   (`AlbumsOverview.tsx:81-82,169`); album creation is not implemented here, so an empty
   "Ente" section shows `no_results` until that slice adds the tile.
