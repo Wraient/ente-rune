@@ -403,11 +403,9 @@ pub(super) fn recovery(
                         origin: origin.clone(),
                     }),
                 },
-                vec![
-                    AuthEffect::SendRecovery { attempt, kind },
-                    AuthEffect::ClearSecrets,
-                    AuthEffect::Redraw,
-                ],
+                // reason: retain the key for correction (official formik keeps
+                // the value); the engine gets a zeroizing copy instead.
+                vec![AuthEffect::SendRecovery { attempt, kind }, AuthEffect::Redraw],
             )
         }
         AuthEvent::SubmitRecovery { non_empty: false } => (here(), vec![AuthEffect::Redraw]),

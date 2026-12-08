@@ -14,8 +14,9 @@
 //! for the wiring shell to execute (`Focus` now, engine commands in the wiring PR).
 //!
 //! View-owned modes are explicit: [`CodeValidity`], [`PasswordValidity`],
-//! [`PasswordShown`] and [`ServerError`] are enums with total `step` transitions,
-//! never `bool` flags. `LoginView` itself implements neither `Debug` nor `Clone`.
+//! [`PasswordShown`] and the recovery/server-error modes in their submodules
+//! are enums with total `step` transitions, never `bool` flags. `LoginView`
+//! itself implements neither `Debug` nor `Clone`.
 
 use rune::{Key, KeyEvent, TextEdit};
 
@@ -28,7 +29,12 @@ use crate::password::{
 use crate::request::AuthRequest;
 use crate::secret::Secret;
 
+mod recovery;
 mod second_factor;
+mod server_error;
+
+pub use recovery::{RecoveryValidity, RecoveryValidityEvent, step_recovery_validity};
+pub use server_error::{ServerError, ServerErrorEvent, step_server_error};
 
 /// OTP length (`VerifyEmailForm.tsx:17`, `/^\d{6}$/`).
 pub const CODE_LEN: usize = 6;
@@ -78,43 +84,6 @@ pub fn step_validity(hint: &mut CodeValidity, event: CodeValidityEvent) {
     }
 }
 
-/// Whether a machine `Failed` message still shows. The machine stays `Failed`
-/// until `Retry`/`Back`, but official formik clears the field error on the
-/// first keystroke (`VerifyMasterPasswordForm.tsx:50-76`,
-/// `VerifyEmailForm.tsx:26-57`, `LoginForm.tsx`): the view hides the stale
-/// copy on the next edit instead of showing it under fixed-up input. A
-/// fix-and-resubmit still chains `Retry` through
-/// [`LoginView::primary_events`], so hiding is display-only.
-///
-/// Read only under [`AuthState::Failed`]: the screens fall back to their local
-/// hint otherwise, so a stale `Dismissed` from an earlier failure can never
-/// hide a future message — entering `Failed` re-arms `Fresh`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ServerError {
-    Fresh,
-    Dismissed,
-}
-
-/// [`ServerError`] transitions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ServerErrorEvent {
-    /// The machine entered `Failed`.
-    Arrived,
-    /// The failed form's buffer was edited.
-    Edited,
-}
-
-/// Total transition for [`ServerError`]: arriving (re)shows a failure;
-/// any edit dismisses it until the next failure.
-pub fn step_server_error(visibility: &mut ServerError, event: ServerErrorEvent) {
-    match (*visibility, event) {
-        (ServerError::Fresh, ServerErrorEvent::Arrived) => {}
-        (ServerError::Fresh, ServerErrorEvent::Edited) => *visibility = ServerError::Dismissed,
-        (ServerError::Dismissed, ServerErrorEvent::Arrived) => *visibility = ServerError::Fresh,
-        (ServerError::Dismissed, ServerErrorEvent::Edited) => {}
-    }
-}
-
 /// The login screens' view state: machine state plus typed buffers and view-owned modes.
 pub struct LoginView {
     auth: AuthState,
@@ -124,6 +93,16 @@ pub struct LoginView {
     password: TextEdit,
     shown: PasswordShown,
     password_hint: PasswordValidity,
+    /// The typed recovery key. A plain (visible) buffer like the official
+    /// 5-row textarea (`RecoveryForm.tsx:104-122` shows the pasted key so it
+    /// can be verified); masking here would hide typos behind the fixed
+    /// multi-line mask. The framework wipes the allocation on drop and on
+    /// `replace_text`/`clear` (`rune-edit/src/lib.rs:221-250` at the pinned
+    /// rev), and neither `LoginView` nor `TextEdit` implements `Debug`, so the
+    /// key never reaches logs. It leaves the view only as a zeroizing command
+    /// copy at queue time (correction keeps the buffer, like the TOTP code).
+    recovery: TextEdit,
+    recovery_hint: RecoveryValidity,
     server_error: ServerError,
     /// Shell-bound effects queued by the last dispatch; the app drains them each frame.
     requests: Vec<AuthRequest>,
@@ -141,6 +120,8 @@ impl LoginView {
             password: TextEdit::new("").secure(),
             shown: PasswordShown::Hidden,
             password_hint: PasswordValidity::Unchecked,
+            recovery: TextEdit::new(""),
+            recovery_hint: RecoveryValidity::Unchecked,
             // reason: a view built directly over `Failed` (scene fixture, test)
             // must show its message; `dispatch` re-arms on every later arrival.
             server_error: ServerError::Fresh,
@@ -291,6 +272,12 @@ impl LoginView {
             } => Vec::new(),
             AuthState::EmailCode { .. } => vec![self.submit_code()],
             AuthState::Password { .. } => vec![self.submit_password()],
+            AuthState::Recovery {
+                kind: crate::machine::RecoveryKind::Account,
+                ..
+            } => {
+                vec![self.submit_recovery()]
+            }
             AuthState::SecondFactor(opts) if opts.factors.accepts_code() => vec![self.submit_code()],
             AuthState::Failed { error, return_to } if error.kind().restores_form() => {
                 let mut events = vec![AuthEvent::Retry];
@@ -304,8 +291,19 @@ impl LoginView {
                     FormSnapshot::SecondFactor(opts) if opts.factors.accepts_code() => {
                         events.push(self.submit_code());
                     }
-                    // reason: a passkey-only failure and the recovery screens land in
-                    // later slices; their `Failed` primary retries without resubmitting.
+                    // reason: the account-recovery form keeps its key for
+                    // correction, so fix-and-resubmit takes one click like the
+                    // TOTP form. The 2FA-recovery screen lands in its own
+                    // slice; its `Failed` primary retries without resubmitting.
+                    FormSnapshot::Recovery {
+                        kind: crate::machine::RecoveryKind::Account,
+                        ..
+                    } => {
+                        events.push(self.submit_recovery());
+                    }
+                    // reason: a passkey-only failure and the 2FA-recovery screens
+                    // land in later slices; their `Failed` primary retries
+                    // without resubmitting.
                     FormSnapshot::SecondFactor(_)
                     | FormSnapshot::PasskeyWaiting { .. }
                     | FormSnapshot::Recovery { .. } => {}
@@ -335,6 +333,12 @@ impl LoginView {
             .any(|event| matches!(event, AuthEvent::SubmitPassword { .. }))
         {
             self.note_password_submit();
+        }
+        if events
+            .iter()
+            .any(|event| matches!(event, AuthEvent::SubmitRecovery { .. }))
+        {
+            self.note_recovery_submit();
         }
         events
     }
@@ -543,6 +547,8 @@ impl LoginView {
         self.shown = PasswordShown::Hidden;
         self.password.set_revealed(false);
         self.password_hint = PasswordValidity::Unchecked;
+        self.recovery.clear();
+        self.recovery_hint = RecoveryValidity::Unchecked;
     }
 
     /// Paste `text` into the OTP boxes from box 0 while a code screen shows (Rune

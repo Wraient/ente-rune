@@ -1,20 +1,20 @@
 //! Host adapter journeys: real runner/broker, real fixture JPEG decode on an inline executor,
 //! and a fake GPU whose fences the test completes by hand (mock GPU, real everything else).
 use super::*;
-use crate::image_protocol::broker::Slot;
+use crate::image_protocol::broker::{BrokerState, Slot};
 use std::cell::Cell;
 use std::rc::Rc;
 
 impl<T: Send + 'static> FitHost<T> {
     fn session(&self) -> Option<&Session<T>> {
         match &self.state {
-            FitState::Running(session) => Some(session),
+            FitState::Running(session) | FitState::Closing(session, _) => Some(session),
             FitState::Off | FitState::Pending(_) => None,
         }
     }
     fn session_mut(&mut self) -> Option<&mut Session<T>> {
         match &mut self.state {
-            FitState::Running(session) => Some(session),
+            FitState::Running(session) | FitState::Closing(session, _) => Some(session),
             FitState::Off | FitState::Pending(_) => None,
         }
     }
@@ -75,7 +75,7 @@ fn host() -> (FitHost<(u32, u32)>, Rc<Cell<usize>>) {
         }),
         ..FitHost::default()
     };
-    assert!(host.show(crate::fixture::FIT_FIXTURE.into()));
+    host.show(crate::fixture::FIT_FIXTURE.into());
     (host, jobs)
 }
 
@@ -371,4 +371,139 @@ fn drawn_size_fits_the_slot_and_never_upscales_past_natural_size() {
     assert_eq!(drawn_size((400, 250), (1976.0, 1280.0), 2.0), (800.0, 500.0));
     assert_eq!(drawn_size((400, 250), (988.0, 640.0), 1.0), (400.0, 250.0));
     assert_eq!(drawn_size((1200, 1), (600.0, 400.0), 1.0), (600.0, 1.0));
+}
+
+/// Slice 3c acceptance: one runner at a time across viewer sessions, logouts and engine restarts.
+/// A closed runner stays `Closing` until its broker is `Closed`; only then does the next start.
+fn closing(host: &FitHost<(u32, u32)>) -> bool {
+    matches!(host.state, FitState::Closing(..))
+}
+
+fn closed(host: &FitHost<(u32, u32)>) -> bool {
+    matches!(host.session().map(|s| s.runner().broker()), Some(BrokerState::Closed))
+}
+
+/// Decode jobs an executor holds before its worker runs them.
+type Held = Rc<std::cell::RefCell<Vec<Job>>>;
+
+/// A host whose executor holds jobs, as an engine queue does before its worker runs them.
+fn held_host() -> (FitHost<(u32, u32)>, Held) {
+    let held: Held = Rc::default();
+    let queue = held.clone();
+    let mut host = FitHost {
+        spawn: Rc::new(move |job: Job| queue.borrow_mut().push(job)),
+        ..FitHost::default()
+    };
+    host.show(crate::fixture::FIT_FIXTURE.into());
+    (host, held)
+}
+
+#[test]
+fn reopen_waits_for_the_closed_runner_to_retire_its_texture() {
+    let (mut host, jobs) = host();
+    let mut gpu = FakeGpu::default();
+    show_fixture(&mut host, &mut gpu);
+    host.show(crate::fixture::FIT_FIXTURE.into());
+    // The old texture left every draw at once, but its retirement waits for a fence.
+    assert!(closing(&host));
+    assert_eq!(
+        (host.show_state(), host.presented().is_none()),
+        (FitShow::Loading, true)
+    );
+    host.pump(Some(&mut gpu), Some(VIEW));
+    assert!(closing(&host), "retirement fenced, not yet complete");
+    assert!(host.wants_frames());
+    assert_eq!(jobs.get(), 1, "no second runner while the first holds GPU memory");
+    gpu.complete();
+    host.pump(Some(&mut gpu), Some(VIEW));
+    // The fence completed the retirement: the broker closed and the new runner started.
+    assert!(matches!(host.state, FitState::Running(_)));
+    assert_eq!(jobs.get(), 2);
+    show_fixture(&mut host, &mut gpu);
+    assert_eq!(host.session().unwrap().runner().broker().used().gpu, 600 * 400 * 4);
+}
+
+#[test]
+fn logout_during_a_decode_closes_once_the_worker_exits() {
+    let (mut host, held) = held_host();
+    host.pump(None, Some(VIEW));
+    assert_eq!(held.borrow().len(), 1, "the decode is queued on the engine");
+    host.close();
+    host.pump(None, None);
+    assert!(closing(&host), "the worker still owns its reservation");
+    assert_eq!(host.show_state(), FitShow::Off);
+    // The worker finishes after logout: its answer is dropped and its permit released.
+    let job = held.borrow_mut().pop().unwrap();
+    job();
+    host.pump(None, None);
+    assert!(
+        closing(&host),
+        "the dropped answer's release is a notice for the next pump"
+    );
+    // That notice wakes the app, whose poll pumps again.
+    host.pump(None, None);
+    assert!(matches!(host.state, FitState::Off));
+    assert!(!host.wants_frames());
+}
+
+#[test]
+fn engine_restart_starts_the_new_runner_only_after_the_old_worker_is_dropped() {
+    let (mut host, old_engine) = held_host();
+    host.pump(None, Some(VIEW));
+    // The engine restarts (logout, worker loss): a new executor replaces the old one while the
+    // old queue still holds the decode, and the viewer asks for a photo again.
+    let started = Rc::new(Cell::new(0));
+    let counted = started.clone();
+    host.spawn = Rc::new(move |job: Job| {
+        counted.set(counted.get() + 1);
+        job();
+    });
+    host.show(crate::fixture::FIT_FIXTURE.into());
+    for _ in 0..3 {
+        host.pump(None, Some(VIEW));
+    }
+    assert!(closing(&host));
+    assert_eq!(started.get(), 0, "no new runner while the old worker holds its permit");
+    // The old engine drops its queue unrun: the permit fails, the broker closes, the new runner
+    // starts on the new executor.
+    old_engine.borrow_mut().clear();
+    host.pump(None, Some(VIEW));
+    assert!(matches!(host.state, FitState::Running(_)));
+    assert_eq!(started.get(), 1);
+    let mut gpu = FakeGpu::default();
+    show_fixture(&mut host, &mut gpu);
+}
+
+#[test]
+fn device_loss_while_closing_settles_the_held_gpu_owner() {
+    let (mut host, _) = host();
+    let mut gpu = FakeGpu::default();
+    show_fixture(&mut host, &mut gpu);
+    host.close();
+    // The retirement fence is registered but the device goes away before it completes.
+    host.pump(Some(&mut gpu), Some(VIEW));
+    assert!(closing(&host) && !closed(&host));
+    host.device_lost();
+    host.pump(None, None);
+    assert!(matches!(host.state, FitState::Off));
+}
+
+#[test]
+fn an_abandoned_texture_holds_close_until_its_teardown_fence_acks() {
+    // #109: the host always acks an abandonment after its fence, so close completes; until the
+    // fence completes the runner stays Closing and frames stay requested (never a silent stall).
+    let (mut host, _) = host();
+    let mut gpu = FakeGpu::default();
+    let first = show_fixture(&mut host, &mut gpu);
+    host.session_mut().unwrap().abandon(first);
+    host.close();
+    for _ in 0..100 {
+        host.pump(Some(&mut gpu), None);
+    }
+    assert!(closing(&host));
+    assert!(host.wants_frames());
+    assert_eq!(host.session().unwrap().pending_acks(), 1);
+    gpu.complete();
+    host.pump(Some(&mut gpu), None);
+    assert!(matches!(host.state, FitState::Off));
 }

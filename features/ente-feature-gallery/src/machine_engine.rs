@@ -194,6 +194,7 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
             );
         }
         EngineEvent::FullFileReady { .. }
+        | EngineEvent::FullFileFailed { .. }
         | EngineEvent::Viewer(_)
         | EngineEvent::ViewerProgress { .. }
         | EngineEvent::ViewerWake { .. } => {}

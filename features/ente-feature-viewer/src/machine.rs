@@ -55,6 +55,15 @@ impl ViewerState {
             Self::Open(open) => open.next_wake(),
         }
     }
+
+    /// The open session's items (empty when closed), so the host can forward gallery
+    /// timeline changes only when the list actually changed.
+    pub fn items(&self) -> &[crate::ViewerItem] {
+        match self {
+            Self::Closed { .. } => &[],
+            Self::Open(open) => &open.items,
+        }
+    }
 }
 
 use crate::open::{OpenViewer, OverlayState, WakeTracker, close_session, emit_timer, open_session};
@@ -126,6 +135,14 @@ pub enum ViewerEvent {
     TimelineUpdated {
         items: Vec<ViewerItem>,
         clear_failed: bool,
+    },
+    /// The source machine exhausted its bounded retries for the current still image, or hit
+    /// a failure a retry cannot fix. The viewer shows the retryable "Couldn't download"
+    /// state (Electron `download-progress.ts:4-16` is the reference for its copy and Retry
+    /// path) until a fresh fetch is requested; a non-retryable failure is terminal.
+    SourceFailed {
+        file_id: i64,
+        retryable: bool,
     },
     SignedOut,
     FetchProgress {
@@ -210,7 +227,7 @@ pub enum ViewerEffect {
         timer: u64,
     },
     SetFullscreen(bool),
-    /// Closed: restore this gallery position (`FileListWithViewer.tsx:156-174` keeps the
+    /// Closed: restore this gallery position (`FileListWithViewer.tsx:218-262` keeps the
     /// list; the effect carries what it needs to scroll back).
     Closed {
         index: usize,
@@ -255,6 +272,7 @@ pub fn step(state: &mut ViewerState, now: f64, event: ViewerEvent) -> Vec<Viewer
             | ViewerEvent::Retry
             | ViewerEvent::Wake { .. }
             | ViewerEvent::TimelineUpdated { .. }
+            | ViewerEvent::SourceFailed { .. }
             | ViewerEvent::SignedOut
             | ViewerEvent::FetchProgress { .. }
             | ViewerEvent::FetchReady { .. }
@@ -501,6 +519,14 @@ fn step_open(state: &mut ViewerState, now: f64, event: ViewerEvent) -> Vec<Viewe
             reconcile::reclaim_non_image_slots(open, &mut fx);
             reconcile::reconcile_and_admit(open, now, &mut fx);
             fx.push(ViewerEffect::Rebuild);
+        }
+        ViewerEvent::SourceFailed { file_id, retryable } => {
+            let Some(open) = open_mut(state) else {
+                return fx;
+            };
+            if reconcile::fail_source(open, file_id, retryable, &mut fx) {
+                fx.push(ViewerEffect::Rebuild);
+            }
         }
         ViewerEvent::FetchProgress {
             file_id,

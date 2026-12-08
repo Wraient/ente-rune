@@ -20,6 +20,7 @@ impl From<AccountsError> for AuthFailureKind {
             AccountsError::EmailVerificationRateLimited => Self::EmailRateLimited,
             AccountsError::IncorrectTotp => Self::IncorrectTotp,
             AccountsError::TotpRateLimited => Self::TotpRateLimited,
+            AccountsError::IncorrectRecoveryKey | AccountsError::MalformedRecoveryKey => Self::IncorrectRecoveryKey,
             AccountsError::SrpSessionExpired
             | AccountsError::SecondFactorSessionExpired
             | AccountsError::SessionInvalid => Self::SessionExpired,
@@ -84,10 +85,38 @@ async fn execute_typed(client: &AccountsClient, session: FlowState, command: Aut
             flow.as_ref().ok_or(AuthFailureKind::Other)?.resend_code(client).await?;
             return Ok(Output::Answer(Answer::Resent));
         }
-        AuthCommand::StartAccountRecovery
-        | AuthCommand::StartTwoFactorRecovery
-        | AuthCommand::Recovery(_)
-        | AuthCommand::Logout => {
+        AuthCommand::StartAccountRecovery => {
+            // Official `web/packages/accounts/pages/recover.tsx:34-58` at ente
+            // `82415ed`: with an auth response held the recovery form opens with
+            // no round-trip; the SRP path holds none yet, so exactly one login
+            // OTT goes out first (`recover.tsx:42-47`).
+            let mut flow = flow.ok_or(AuthFailureKind::Other)?;
+            if flow.has_auth_response() {
+                return Ok(Output::Answer(Answer::Challenge(AuthState::AccountRecoveryReady, flow)));
+            }
+            return match flow.send_recovery_ott(client).await? {
+                LoginStep::EmailCode => Ok(Output::Answer(Answer::Challenge(AuthState::EmailCode, flow))),
+                LoginStep::Password | LoginStep::SecondFactor { .. } | LoginStep::Complete(_) => {
+                    // reason: `send_recovery_ott` only ever yields `EmailCode`;
+                    // any other step is a protocol violation, never a code submit.
+                    Err(AuthFailureKind::Other)
+                }
+            };
+        }
+        AuthCommand::Recovery(key) => {
+            // Official `recover.tsx:60-78`: the recovery key decrypts the held
+            // response locally; any failure is the field error, never a page.
+            let mut flow = flow.ok_or(AuthFailureKind::Other)?;
+            return match flow.recover_with_key(&key)? {
+                LoginStep::Complete(account) => Ok(Output::Commit(account)),
+                LoginStep::EmailCode | LoginStep::Password | LoginStep::SecondFactor { .. } => {
+                    // reason: `recover_with_key` only ever completes; anything
+                    // else would leave the recovery form busy with no answer.
+                    Err(AuthFailureKind::Other)
+                }
+            };
+        }
+        AuthCommand::StartTwoFactorRecovery | AuthCommand::Logout => {
             return Ok(Output::Answer(Answer::Outcome(AuthOutcome::Unsupported)));
         }
     };
@@ -116,6 +145,9 @@ fn second_factor(totp: bool, passkey: bool, url: impl FnOnce() -> ente_accounts:
         },
     }
 }
+#[cfg(test)]
+#[path = "auth_recovery_tests.rs"]
+mod recovery_tests;
 #[cfg(test)]
 #[path = "auth_backend_tests.rs"]
 mod tests;

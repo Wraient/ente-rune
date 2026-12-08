@@ -16,6 +16,7 @@
 pub mod fit;
 pub mod fit_gpu;
 pub mod fixture;
+pub(crate) mod icons;
 pub mod image_protocol;
 mod input;
 pub mod keymap;
@@ -24,6 +25,7 @@ pub mod more_menu;
 pub mod open;
 pub mod shortcuts;
 pub mod slots;
+pub mod source;
 pub mod view;
 pub mod viewport;
 pub(crate) mod window_sync;

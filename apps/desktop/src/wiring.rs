@@ -96,6 +96,7 @@ pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= drain_auth_requests(s, now, tx);
+    changed |= crate::viewer_host::poll(s, now, tx);
     changed |= s.gallery.poll(now, tx);
     changed |= s.albums.poll();
     // The album page is a follow-up slice; consume every press in order so none queue twice.
@@ -187,6 +188,15 @@ fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> boo
     if !answers.is_empty() {
         dispatch_and_run(&mut s.auth, answers, tx);
         changed = true;
+    }
+    match &event {
+        EngineEvent::FullFileReady { id, token, path } => {
+            changed |= crate::viewer_host::ready(s, now, *id, *token, path.clone(), tx);
+        }
+        EngineEvent::FullFileFailed { id, token, retryable } => {
+            changed |= crate::viewer_host::failed(s, now, *id, *token, *retryable, tx);
+        }
+        _ => {}
     }
     // The gallery consumes the same stream (timeline, sync, thumbnails); it ignores auth
     // answers. One pump keeps ordering identical for both machines.

@@ -1,0 +1,91 @@
+diff --git a/vendor/ente/accounts/src/login.rs b/vendor/ente/accounts/src/login.rs
+index 2b98673..3c4f5a1 100644
+--- a/vendor/ente/accounts/src/login.rs
++++ b/vendor/ente/accounts/src/login.rs
+@@ -53,4 +53,39 @@ impl LoginFlow {
+         }
+     }
+
++    /// Whether this flow holds the auth response account recovery decrypts
++    /// against (`web/packages/accounts/pages/recover.tsx:34-58` at ente
++    /// `82415ed`: without `encryptedToken`/`token` the page sends the login
++    /// OTT first).
++    pub fn has_auth_response(&self) -> bool {
++        matches!(self.state, State::Password(Some(_)))
++    }
++
++    /// Send the login OTT and move the SRP path into `EmailCode`
++    /// (`recover.tsx:42-47`): the password form holds no auth response yet, so
++    /// recovery verifies the email (and any second factor) first. Mirrors the
++    /// `EmailCode` branch of `start` below: exactly one OTT send.
++    pub async fn send_recovery_ott(&mut self, client: &AccountsClient) -> Result<LoginStep> {
++        let State::Password(None) = &self.state else {
++            return Err(Error::InvalidInput("Account recovery already began".into()));
++        };
++        client.send_otp(&self.email, "login", false).await?;
++        self.state = State::EmailCode;
++        Ok(LoginStep::EmailCode)
++    }
++
++    /// Complete account recovery with the 24-word or hex recovery key
++    /// (`recover.tsx:60-78`, `recover_account` in this module). Only the
++    /// password state holding a verified response proceeds; an active second
++    /// factor rejects the recovery (`finish_unlock` in this module), and an
++    /// empty-handed flow cannot decrypt.
++    pub fn recover_with_key(&mut self, recovery_key: &str) -> Result<LoginStep> {
++        let State::Password(Some(response)) = &self.state else {
++            return Err(Error::InvalidInput("Account recovery is not expected".into()));
++        };
++        let account = recover_account(response, recovery_key)?;
++        self.state = State::Complete;
++        Ok(LoginStep::Complete(Box::new(account)))
++    }
++
+     pub async fn start(client: &AccountsClient, email: String) -> Result<(Self, LoginStep)> {
+diff --git a/vendor/ente/accounts/src/auth/recovery.rs
+--- a/vendor/ente/accounts/src/auth/recovery.rs
++++ b/vendor/ente/accounts/src/auth/recovery.rs
+@@ -2,6 +2,7 @@ use bip39::{Language, Mnemonic};
+ 
+ use ente_core::b64;
+ use ente_core::crypto::{self, Key, SecretVec, secretbox};
++use zeroize::Zeroizing;
+ 
+ use super::KeyAttributes;
+ use crate::error::{Error, Result};
+@@ -44,23 +45,26 @@ pub(crate) fn get_recovery_key_bytes(master_key: &Key, attributes: &KeyAttribute
+ 
+ // Accept 24-word English BIP-39 mnemonics and legacy hex recovery keys.
+ pub fn recovery_key_from_mnemonic_or_hex(recovery_key_mnemonic_or_hex: &str) -> Result<SecretVec> {
+-    let trimmed_input = recovery_key_mnemonic_or_hex
+-        .split_whitespace()
+-        .map(str::trim)
+-        .filter(|part| !part.is_empty())
+-        .collect::<Vec<_>>()
+-        .join(" ");
++    let joined: Zeroizing<String> = Zeroizing::new(
++        recovery_key_mnemonic_or_hex
++            .split_whitespace()
++            .map(str::trim)
++            .filter(|part| !part.is_empty())
++            .collect::<Vec<_>>()
++            .join(" "),
++    );
++    let trimmed_input: &str = &joined;
+ 
+     let recovery_key = SecretVec::new(if trimmed_input.contains(' ') {
+         if trimmed_input.split(' ').count() != 24 {
+             return Err(Error::MalformedRecoveryKey);
+         }
+ 
+-        let mnemonic = Mnemonic::parse_in_normalized(Language::English, &trimmed_input)
+-            .map_err(|_| Error::MalformedRecoveryKey)?;
++        let mnemonic =
++            Mnemonic::parse_in_normalized(Language::English, trimmed_input).map_err(|_| Error::MalformedRecoveryKey)?;
+         mnemonic.to_entropy()
+     } else {
+-        hex::decode(&trimmed_input).map_err(|_| Error::MalformedRecoveryKey)?
++        hex::decode(trimmed_input).map_err(|_| Error::MalformedRecoveryKey)?
+     });
+ 
+     if recovery_key.len() != 32 {

@@ -4,7 +4,7 @@
 use super::*;
 use rune::Env;
 
-fn runtime() -> rune::Runtime<State> {
+pub(crate) fn runtime() -> rune::Runtime<State> {
     ente_ui::fonts::register();
     let env = Env {
         system_dark: true,
@@ -84,7 +84,7 @@ fn production_albums_section_stays_on_the_placeholder() {
 
 /// Deterministic fixture settle: runs virtual frames and drains the manual decode executor
 /// synchronously after each frame until layout, decodes, animations and backoff wakes are idle.
-fn settle_gallery(rt: &mut rune::Runtime<State>) {
+pub(crate) fn settle_gallery(rt: &mut rune::Runtime<State>) {
     const BUDGET: u32 = 500;
     for _ in 0..BUDGET {
         rt.frame(1.0 / 60.0);

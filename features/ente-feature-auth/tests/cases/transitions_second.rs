@@ -413,7 +413,6 @@ fn submit_recovery_sends() {
                         attempt,
                         kind: RecoveryKind::Account
                     },
-                    AuthEffect::ClearSecrets,
                     AuthEffect::Redraw
                 ]
             );

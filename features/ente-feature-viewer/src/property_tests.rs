@@ -388,7 +388,7 @@ fn run_seed(seed: u64) {
         let mut drop_assert: Option<i64> = None;
         let mut live_wake = false;
         let open = matches!(state, ViewerState::Open(_));
-        let op = rng.below(if open { 31 } else { 3 });
+        let op = rng.below(if open { 32 } else { 3 });
         let event = match (open, op) {
             (false, _) => {
                 // An emptied timeline re-syncs before the next open.
@@ -461,6 +461,18 @@ fn run_seed(seed: u64) {
                 fullscreen: rng.below(2) == 0,
             },
             (true, 21) => ViewerEvent::TapBackground,
+            (true, 24) => {
+                // The source machine's bounded retry failure only replaces its own
+                // fetch admission; a decoding/ready slot must survive it. Both
+                // dispositions are generated: the oracle pins the exact one.
+                let ViewerState::Open(open) = &state else {
+                    panic!("open branch without an open viewer");
+                };
+                ViewerEvent::SourceFailed {
+                    file_id: open.current_item().id,
+                    retryable: rng.below(2) == 0,
+                }
+            }
             (true, 20) => {
                 // Timeline sync: keep all, drop one, or empty (which closes).
                 let keep = rng.below(10);
@@ -605,7 +617,9 @@ fn run_seed(seed: u64) {
             }),
             _ => None,
         };
+        let source_failure = support::source_failure_probe(&state, &event);
         let fx = step(&mut state, now, event);
+        support::assert_source_failure(&state, source_failure);
         if let Some(expected) = tap_controls {
             let ViewerState::Open(open) = &state else {
                 panic!("tap closed viewer");

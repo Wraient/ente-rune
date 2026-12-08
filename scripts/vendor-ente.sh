@@ -51,6 +51,8 @@ done
 # The current checkout stays intact if this upstream revision cannot accept the patch.
 git -C "$stage" apply --check "$root/scripts/patches/ente-login-snapshot.patch"
 git -C "$stage" apply "$root/scripts/patches/ente-login-snapshot.patch"
+git -C "$stage" apply --check "$root/scripts/patches/ente-login-recovery.patch"
+git -C "$stage" apply "$root/scripts/patches/ente-login-recovery.patch"
 git -C "$stage" apply --check "$root/scripts/patches/ente-stream-random-access.patch"
 git -C "$stage" apply "$root/scripts/patches/ente-stream-random-access.patch"
 git -C "$source_dir" show "$resolved:LICENSE" > "$vendor/LICENSE"
@@ -78,6 +80,10 @@ This excludes the embedded PostgreSQL Museum harness and keeps workspace
 \`cargo test\`/\`--all-targets\` runs from compiling upstream-only test code.
 Production patch: scripts/patches/ente-login-snapshot.patch adds an owned LoginFlow
 snapshot with a zeroizing KEK copy, so retired auth work cannot mutate the live challenge.
+Production patch: scripts/patches/ente-login-recovery.patch adds \`LoginFlow\` account-recovery
+transitions (\`has_auth_response\`, \`send_recovery_ott\`, \`recover_with_key\`), mirroring
+\`web/packages/accounts/pages/recover.tsx:34-78\`: the OTT leg sends exactly one login OTT and
+the key leg decrypts the held response locally with no round-trip.
 Production patch: scripts/patches/ente-stream-random-access.patch adds
 ente_core::crypto::random_access, the random-access secretstream primitive (HChaCha20 key
 derivation, the MAC-derived nonce chain, per-chunk MAC/tag verification) used by
