@@ -3,11 +3,11 @@
 use crate::auth_admission::{self, AdmissionEffect, AdmissionEvent, AdmissionState};
 use crate::auth_execution::{Answer, AuthCommand, AuthOutcome, AuthTicket, Fence, FlowState, TokioClock};
 use crate::auth_worker::{self, AuthDone, AuthEnv, CommitBarrier, NoBarrier};
-use crate::engine::{EngineEffect, EngineEvent, Job, Media, Scheduler, Ticket};
+use crate::engine::{EngineEffect, EngineEvent, Job, Scheduler, Ticket};
 use crate::session::{Client, FenceReason, Vault};
 use crate::{
     Command, Config, Event, Events, Operation, auth, claim_replica, clear_cache, enter_owner_cache, lock, media,
-    owner_cache, publish_full, publish_thumbnail, replica, replica_owner, trim_cache,
+    owner_cache, publish_thumbnail, replica, replica_owner, trim_cache,
 };
 use anyhow::Result;
 use auth::{AuthEvent, AuthState};
@@ -270,7 +270,6 @@ impl Runner {
                 })
                 .await;
             }
-            Command::RequestFullFile { id, token } => self.apply(EngineEvent::FullFile { id, token }).await,
             // Fire and forget: the job answers through its own channel; the pool bounds threads.
             // A saturated lane refuses (drops) the job, so queued captures stay bounded.
             Command::Blocking(job) => self.feature_job(job),
@@ -505,11 +504,8 @@ impl Runner {
                 }
                 EngineEffect::StartMedia { ticket, job, session } => self.start_media(ticket, job, session),
                 EngineEffect::Abort(ticket) => {
-                    if let Some(task) = self.tasks.values_mut().find(|t| t.ticket == ticket) {
-                        match task.cancel.take() {
-                            Some(cancel) => drop(cancel),
-                            None => task.abort.abort(),
-                        }
+                    if let Some(task) = self.tasks.values().find(|t| t.ticket == ticket) {
+                        task.abort.abort();
                     }
                 }
                 EngineEffect::DrainMedia => {
@@ -549,32 +545,10 @@ impl Runner {
         let cache = self.cache_of(session.user_id);
         let (gate, epoch) = (self.gate.clone(), self.gate.epoch());
         let current = self.generation.clone();
-        let (cancel, cancelled) = match job.media {
-            Media::Full => {
-                let (tx, rx) = oneshot::channel::<()>();
-                (Some(tx), Some(rx))
-            }
-            Media::Thumbnail => (None, None),
-        };
-        let handle = tokio::runtime::Handle::current();
         let abort = self.media.spawn(async move {
-            let result = match (cache, cancelled) {
-                (Err(e), _) => Err(e),
-                (Ok(cache), Some(cancelled)) => tokio::task::spawn_blocking(move || {
-                    handle.block_on(async move {
-                        // The sender is dropped (never sent) to cancel; either way stop.
-                        tokio::select! {
-                            biased;
-                            _ = cancelled => Err(anyhow::anyhow!("full download cancelled")),
-                            result = media::full_file(session, store, &cache, job.id, job.generation) => result,
-                        }
-                    })
-                })
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|r| r)
-                .map(|p| Some(Payload::Full(p))),
-                (Ok(dir), None) => {
+            let result = match cache {
+                Err(e) => Err(e),
+                Ok(dir) => {
                     let thumbnails = media::ThumbnailCache { dir, gate, epoch };
                     media::thumbnail(session, store, thumbnails, job.id, job.generation, current)
                         .await
@@ -583,7 +557,7 @@ impl Runner {
             };
             Completed { ticket, result }
         });
-        self.tasks.insert(abort.id(), Task { ticket, abort, cancel });
+        self.tasks.insert(abort.id(), Task { ticket, abort });
     }
 
     async fn media_finished(&mut self, done: std::result::Result<(task::Id, Completed), JoinError>) {
@@ -618,42 +592,16 @@ impl Runner {
                 token: job.token,
                 message,
             };
-            match (job.media, result) {
-                (_, Some(Ok(Some(Payload::Thumbnail(jpeg))))) => {
+            match result {
+                Some(Ok(Some(Payload::Thumbnail(jpeg)))) => {
                     publish_thumbnail(&self.events, &self.store, job.id, job.generation, job.token, jpeg);
                 }
-                (_, Some(Ok(Some(Payload::Full(path))))) => {
-                    publish_full(&self.events, &self.store, job.id, job.token, path);
-                }
                 // The UI can mark this tile failed and offer a retry.
-                (Media::Thumbnail, Some(Err(e))) => self.events.push(failed(format!("{e:#}"))),
-                (Media::Thumbnail, None) => self.events.push(failed("media worker stopped".into())),
-                // A download that failed after admission answers with a typed failure so the
-                // viewer stops loading; Event::Error keeps its meaning for other media errors.
-                (Media::Full, Some(Err(e))) => {
-                    log::warn!("full-file download failed for {}: {e:#}", job.id);
-                    self.events.push(Event::FullFileFailed {
-                        id: job.id,
-                        token: job.token,
-                        retryable: media::download_retryable(&e),
-                    });
-                }
-                // Not visible, superseded or wiped: still a terminal answer for the tile (a
-                // superseded generation's answer is dropped by `drain_events`). A full-file
-                // job that was superseded or wiped owes the source no answer: the source has
-                // already moved on, and a late answer must not fail its new attempt.
-                (Media::Thumbnail, Some(Ok(None))) => self.events.push(failed("thumbnail is not available".into())),
-                // A panicked worker is neither superseded nor wiped: the request is still live,
-                // so answer it and let the viewer retry instead of loading forever.
-                (Media::Full, None) => self.events.push(Event::FullFileFailed {
-                    id: job.id,
-                    token: job.token,
-                    retryable: true,
-                }),
-                // Defensive only: a full-file job yields `Err` or `Ok(Some(Full))`, and Full
-                // jobs are never cancelled outside `stop()` (whose draining path bypasses
-                // here), so this arm cannot fire. Kept so the match stays exhaustive.
-                (Media::Full, Some(Ok(None))) => {}
+                Some(Err(e)) => self.events.push(failed(format!("{e:#}"))),
+                Some(Ok(None)) => self.events.push(failed("thumbnail is not available".into())),
+                // A stopped worker is neither superseded nor wiped: the request is still
+                // live, so answer it and let the gallery retry instead of loading forever.
+                None => self.events.push(failed("media worker stopped".into())),
             }
         }
         // Every completed cache write is counted exactly once here, however its task ended:
@@ -783,9 +731,6 @@ impl Runner {
         while self.sync.join_next().await.is_some() {}
         self.queries.abort_all();
         while self.queries.join_next().await.is_some() {}
-        for task in self.tasks.values_mut() {
-            task.cancel.take();
-        }
         self.media.abort_all();
         while self.media.join_next().await.is_some() {}
     }

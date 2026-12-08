@@ -1,5 +1,5 @@
-//! Pure scheduling machine for the engine's signed-in work: diff sync, thumbnail and
-//! full-file jobs. `step` performs no I/O; the runner (`runner.rs`) owns the tasks and
+//! Pure scheduling machine for the engine's signed-in work: diff sync and thumbnail
+//! jobs. `step` performs no I/O; the runner (`runner.rs`) owns the tasks and
 //! performs every returned effect. Stale answers are dropped here by attempt: a sync
 //! finish names its attempt, a media finish names its ticket, and a thumbnail is delivered
 //! only for the current generation. (Visibility is re-checked by the runner at publish.)
@@ -37,21 +37,13 @@ pub(crate) const TRIM_EVERY_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) type Ticket = u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Media {
-    Thumbnail,
-    Full,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Job {
     pub id: i64,
-    /// Thumbnail generation; for a full file, the request number that names its output path.
+    /// Thumbnail generation.
     pub generation: u64,
-    /// Per-attempt token; a thumbnail's admission minted it, and a full file carries the
-    /// requester's attempt so its answer names the request it settles.
+    /// Per-attempt token; a thumbnail's admission minted it.
     pub token: u64,
     pub priority: u8,
-    pub media: Media,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -83,7 +75,6 @@ pub(crate) enum EngineState<S> {
 pub(crate) struct Counters {
     sync_attempts: u64,
     tickets: Ticket,
-    full_requests: u64,
 }
 
 pub(crate) struct Scheduler<S> {
@@ -112,11 +103,6 @@ pub(crate) enum EngineEvent<S> {
         requests: Vec<ThumbRequest>,
         generation: u64,
         current: u64,
-    },
-    FullFile {
-        id: i64,
-        /// The requester's attempt; the delivered job echoes it in its answer.
-        token: u64,
     },
     /// Start whatever may run now. `backlog` is the number of undrained UI events.
     Pump {
@@ -147,7 +133,7 @@ pub(crate) enum EngineEffect<S> {
         job: Job,
         session: S,
     },
-    /// Stop one job. A full download is signalled and later awaited, never torn down mid-write.
+    /// Stop one job.
     Abort(Ticket),
     /// Wait for every media job to finish before the next effect.
     DrainMedia,
@@ -220,7 +206,6 @@ impl<S: Clone> Scheduler<S> {
             (EngineState::SignedOut | EngineState::SignOutAborted(_), event) => match event {
                 Ev::SyncRequested => vec![Fx::LoginRequired(Operation::Sync)],
                 Ev::Thumbnails { .. } => vec![Fx::LoginRequired(Operation::Thumbnail)],
-                Ev::FullFile { .. } => vec![Fx::LoginRequired(Operation::Download)],
                 // SignedIn/SignOut/SignOutAborted never reach here (answered above for every
                 // state); the rest are ignored while signed out. Listed so a new EngineEvent
                 // variant forces an answer here instead of silently falling through.
@@ -270,19 +255,16 @@ impl<S: Clone> Scheduler<S> {
                 let watermark = requests.iter().map(|r| r.token).max().unwrap_or(0);
                 let mut rejected = Vec::new();
                 for req in requests {
-                    let queued_same = work.pending.iter().any(|p| {
-                        p.id == req.id
-                            && p.media == Media::Thumbnail
-                            && p.generation == generation
-                            && p.token == req.token
-                    });
+                    let queued_same = work
+                        .pending
+                        .iter()
+                        .any(|p| p.id == req.id && p.generation == generation && p.token == req.token);
                     // A cancelled ticket can never deliver (its completion is dropped), so a
                     // re-request of the same attempt must not dedupe against it: deduping
                     // would leave the attempt queued nowhere and answered never.
                     let running_same = work.active.values().any(|phase| {
                         let p = phase.job();
                         p.id == req.id
-                            && p.media == Media::Thumbnail
                             && p.generation == generation
                             && p.token == req.token
                             && matches!(phase, JobPhase::Running(_))
@@ -293,11 +275,8 @@ impl<S: Clone> Scheduler<S> {
                     // A newer admission of the same tile supersedes the older one: drop the
                     // queued stale-token job and abort the running one, so its late answer
                     // (keyed by the old token) can never be mistaken for this request's.
-                    work.pending
-                        .retain(|p| !(p.media == Media::Thumbnail && p.id == req.id && p.generation == generation));
-                    effects.extend(work.abort_matching(|p| {
-                        p.media == Media::Thumbnail && p.id == req.id && p.generation == generation
-                    }));
+                    work.pending.retain(|p| !(p.id == req.id && p.generation == generation));
+                    effects.extend(work.abort_matching(|p| p.id == req.id && p.generation == generation));
                     if work.pending.len() >= MAX_PENDING {
                         rejected.push(req);
                         continue;
@@ -307,7 +286,6 @@ impl<S: Clone> Scheduler<S> {
                         generation,
                         token: req.token,
                         priority,
-                        media: Media::Thumbnail,
                     });
                 }
                 if !rejected.is_empty() {
@@ -332,37 +310,12 @@ impl<S: Clone> Scheduler<S> {
                 }
                 work.cancel_ids(&requests, generation)
             }
-            (EngineState::SignedIn(work), Ev::FullFile { id, token }) => {
-                // Only the latest pending full-file request is kept.
-                work.pending.retain(|p| p.media != Media::Full);
-                // A running job for the same id is the only answer this request can receive
-                // (a second job never overlaps it), so it now answers the newest attempt: a
-                // stale answer from before the return must not match.
-                let running = work.active.values_mut().find_map(|phase| match phase {
-                    JobPhase::Running(job) if job.media == Media::Full && job.id == id => Some(job),
-                    JobPhase::Running(_) | JobPhase::Cancelling(_) => None,
-                });
-                if let Some(job) = running {
-                    job.token = token;
-                } else {
-                    counters.full_requests += 1;
-                    work.pending.push(Job {
-                        id,
-                        generation: counters.full_requests,
-                        token,
-                        priority: 255,
-                        media: Media::Full,
-                    });
-                }
-                Vec::new()
-            }
             (EngineState::SignedIn(work), Ev::Pump { current, backlog }) => {
-                work.pending
-                    .retain(|p| p.media == Media::Full || p.generation == current);
+                work.pending.retain(|p| p.generation == current);
                 work.pending.sort_by_key(|p| std::cmp::Reverse(p.priority));
                 let mut effects = Vec::new();
                 while work.active.len() < MAX_ACTIVE && backlog < MAX_BACKLOG {
-                    let Some(job) = next_pending(&mut work.pending, &work.active) else {
+                    let Some(job) = next_pending(&mut work.pending) else {
                         break;
                     };
                     counters.tickets += 1;
@@ -387,7 +340,7 @@ impl<S: Clone> Scheduler<S> {
                 match phase {
                     JobPhase::Cancelling(_) => Vec::new(),
                     JobPhase::Running(job) => {
-                        if job.media == Media::Full || job.generation == current {
+                        if job.generation == current {
                             vec![Fx::Deliver(job)]
                         } else {
                             Vec::new()
@@ -442,10 +395,12 @@ impl<S: Clone> Work<S> {
     }
 
     /// A newer generation discards queued stale thumbnails and aborts running ones.
+    /// Every job the scheduler owns is a thumbnail: cancel predicates cannot name
+    /// viewer work (the leased fetch/decode lane lives in `ViewerRunner`, outside
+    /// this scheduler), so no cancel path can strand viewer work without an answer.
     fn supersede(&mut self, generation: u64) -> Vec<EngineEffect<S>> {
-        self.pending
-            .retain(|p| p.media == Media::Full || p.generation == generation);
-        self.abort_matching(|p| p.media == Media::Thumbnail && p.generation != generation)
+        self.pending.retain(|p| p.generation == generation);
+        self.abort_matching(|p| p.generation != generation)
     }
 
     /// Aborts only dropped thumbnails: queued/running jobs matching a cancelled
@@ -460,13 +415,10 @@ impl<S: Clone> Work<S> {
     /// completion for one is a no-op (its bytes still fold into the trim budget via the
     /// gate); only `Running` jobs can still deliver.
     fn cancel_ids(&mut self, requests: &[ThumbRequest], generation: u64) -> Vec<EngineEffect<S>> {
-        self.pending.retain(|p| {
-            p.media == Media::Full
-                || (p.generation == generation && !requests.iter().any(|r| r.id == p.id && r.token == p.token))
-        });
+        self.pending
+            .retain(|p| p.generation == generation && !requests.iter().any(|r| r.id == p.id && r.token == p.token));
         self.abort_matching(|p| {
-            p.media == Media::Thumbnail
-                && (p.generation != generation || requests.iter().any(|r| r.id == p.id && r.token == p.token))
+            p.generation != generation || requests.iter().any(|r| r.id == p.id && r.token == p.token)
         })
     }
 
@@ -486,11 +438,12 @@ impl<S: Clone> Work<S> {
     }
 }
 
-/// Next runnable job. Full downloads are serialized: one runs, the latest one waits.
-fn next_pending(pending: &mut Vec<Job>, active: &HashMap<Ticket, JobPhase>) -> Option<Job> {
-    let full_active = active.values().any(|phase| phase.job().media == Media::Full);
-    let i = pending.iter().position(|p| !(p.media == Media::Full && full_active))?;
-    Some(pending.remove(i))
+/// Next runnable job, in queue order.
+fn next_pending(pending: &mut Vec<Job>) -> Option<Job> {
+    if pending.is_empty() {
+        return None;
+    }
+    Some(pending.remove(0))
 }
 
 #[cfg(test)]

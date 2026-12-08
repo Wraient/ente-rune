@@ -48,10 +48,8 @@ pub fn events(view: &LoginView, event: &EngineEvent) -> Vec<AuthEvent> {
             | Operation::SaveSession
             | Operation::Sync
             | Operation::SyncWorker
-            | Operation::Media
             | Operation::MediaWorker
             | Operation::Thumbnail
-            | Operation::Download
             | Operation::Logout
             | Operation::RevokeSession
             | Operation::LogoutStorage
@@ -69,9 +67,7 @@ pub fn events(view: &LoginView, event: &EngineEvent) -> Vec<AuthEvent> {
         | EngineEvent::FilesRestored { .. }
         | EngineEvent::ThumbnailReady { .. }
         | EngineEvent::ThumbnailFailed { .. }
-        | EngineEvent::ThumbnailsOverloaded { .. }
-        | EngineEvent::FullFileReady { .. }
-        | EngineEvent::FullFileFailed { .. } => Vec::new(),
+        | EngineEvent::ThumbnailsOverloaded { .. } => Vec::new(),
     }
 }
 

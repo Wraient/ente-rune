@@ -1286,3 +1286,11 @@ comment on #125 under the bounded-review rule.
   at the same path is a later upload job; re-reading the source on every link replay would add a
   full digest pass for a rare same-path replacement after a failed link, with no ciphertext to
   invalidate.
+
+## Viewer 3c-2a leased fetch: size exception — PR #137 (2026-12-09)
+
+Review-round fixes (separate fetch/decode answer spaces, fetch-deadline removal, fetch
+cancel/close retirement) pushed the counted size to ~1,220 non-test lines (budget 1,000).
+The lane change is atomic: the legacy `RequestFullFile` lane is removed in the same PR the
+leased `ViewerCommand::Fetch` lane lands in, so no split leaves main working. The label is
+`size-exception`.

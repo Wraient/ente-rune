@@ -142,81 +142,6 @@ pub async fn thumbnail(
     Ok(Some(bytes))
 }
 
-/// Output and staging paths of one full-file request. Every request gets its own pair, so a
-/// repeated request for the same file never overwrites or deletes a path already delivered.
-pub fn full_paths(cache: &Path, id: i64, request: u64) -> (PathBuf, PathBuf) {
-    (
-        cache.join(format!("{id}-{request}.full")),
-        cache.join(format!("{id}-{request}.full.part")),
-    )
-}
-
-pub async fn full_file(
-    session: Arc<Client>,
-    store: Arc<Mutex<Store>>,
-    cache: &Path,
-    id: i64,
-    request: u64,
-) -> Result<PathBuf> {
-    // The legacy full-file lane is the timeline's: a trash-only or hidden file must not be
-    // decrypted to staging just to be refused at publication.
-    if !lock(&store).is_visible(id)? {
-        bail!("file is not in the timeline");
-    }
-    let (remote, key) = envelope(&store, &session, id)?;
-    let header = Header::try_from_slice(&b64::decode(&remote.file.decryption_header)?)?;
-    let (path, staging) = full_paths(cache, id, request);
-    let _cleanup = StagingCleanup(staging.clone());
-    let result = ente_photos::files::download(&session, id, &key, &header, || {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        options.open(&staging)
-    })
-    .await;
-    match result {
-        Ok(file) => {
-            file.sync_all()?;
-            drop(file);
-            // Older results are removed by the engine when this one is published.
-            std::fs::rename(&staging, &path)?;
-            Ok(path)
-        }
-        Err(error) => {
-            let _ = std::fs::remove_file(staging);
-            Err(error.into())
-        }
-    }
-}
-
-/// Whether retrying an admitted full-file download could succeed. Network failures are
-/// retryable; a decode, base64, metadata or key error means the stored bytes cannot be
-/// decrypted and will fail identically, and a local write failure is not a network retry
-/// either. Electron shows its failed state with Retry for every fetch error
-/// (`photoswipe-core.ts:1097-1155` at 82415edd: `failed` drives `retry.hidden`); this is the
-/// stricter native equivalent, because a retried corrupt file can never recover.
-pub(crate) fn download_retryable(error: &anyhow::Error) -> bool {
-    let Some(failure) = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<ente_photos::files::Error>())
-    else {
-        return false;
-    };
-    match failure {
-        ente_photos::files::Error::Http(e) => e.is_retryable() || e.is_connect() || e.is_timeout(),
-        ente_photos::files::Error::DownloadApiUnavailable(_)
-        | ente_photos::files::Error::Crypto(_)
-        | ente_photos::files::Error::Base64(_)
-        | ente_photos::files::Error::Io(_)
-        | ente_photos::files::Error::Collections(_)
-        | ente_photos::files::Error::Metadata(_) => false,
-    }
-}
-
 async fn fetch_thumbnail(session: &Client, id: i64) -> Result<Vec<u8>> {
     let response = if session.production {
         // Same authenticated edge proxy as the Photos web client.
@@ -251,18 +176,10 @@ async fn fetch_thumbnail(session: &Client, id: i64) -> Result<Vec<u8>> {
     Ok(encrypted)
 }
 
-pub fn remove_full_except(cache: &Path, keep: &Path) -> Result<()> {
-    for entry in std::fs::read_dir(cache)? {
-        let path = entry?.path();
-        if path != keep && path.extension().is_some_and(|ext| ext == "full") {
-            std::fs::remove_file(path)?;
-        }
-    }
-    Ok(())
-}
-
 /// Full-size plaintext is transient; thumbnails alone survive engine restarts. Sweeps the
-/// cache root and each owner's subdirectory.
+/// cache root and each owner's subdirectory. The removed legacy full-file lane wrote
+/// `.full`/`.part` staging files, so the sweep keeps removing those extensions: a file
+/// left by an older build must not linger as plaintext.
 pub fn clear_full_staging(cache: &Path) -> Result<()> {
     clear_full_staging_with(cache, &|_| {})
 }
@@ -314,12 +231,4 @@ fn clear_full_staging_in(cache: &Path, before_remove: &impl Fn(&Path)) -> Result
         }
     }
     Ok(())
-}
-
-// Dropping a cancelled full-file future must also remove its plaintext staging file.
-struct StagingCleanup(PathBuf);
-impl Drop for StagingCleanup {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
 }

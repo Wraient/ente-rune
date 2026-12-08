@@ -9,13 +9,13 @@ impl<T: Send + 'static> FitHost<T> {
     fn session(&self) -> Option<&Session<T>> {
         match &self.state {
             FitState::Running(session) | FitState::Closing(session, _) => Some(session),
-            FitState::Off | FitState::Pending(_) => None,
+            FitState::Off | FitState::Pending(..) => None,
         }
     }
     fn session_mut(&mut self) -> Option<&mut Session<T>> {
         match &mut self.state {
             FitState::Running(session) | FitState::Closing(session, _) => Some(session),
-            FitState::Off | FitState::Pending(_) => None,
+            FitState::Off | FitState::Pending(..) => None,
         }
     }
 }
@@ -506,4 +506,58 @@ fn an_abandoned_texture_holds_close_until_its_teardown_fence_acks() {
     gpu.complete();
     host.pump(Some(&mut gpu), None);
     assert!(matches!(host.state, FitState::Off));
+}
+
+/// A decode job retains the delivered file until it opens it: dropping the session
+/// (close/navigation/new engine) before the queued job runs must not release the
+/// keepalive the job still needs. Slice 3c-2a closes the ledger gap where rapid
+/// back-and-forth deleted a delivered path before its decode opened it.
+#[test]
+fn a_queued_decode_retains_its_keepalive_past_session_drop() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Flag(std::sync::Arc<AtomicBool>);
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let released = std::sync::Arc::new(AtomicBool::new(false));
+    let keepalive: Keepalive = std::sync::Arc::new(Flag(released.clone()));
+    // A private copy of the fixture photo stands in for a leased delivery: the
+    // production lease deletes its file on last drop, which the flag observes.
+    let path = std::env::temp_dir().join(format!(
+        "ente-keepalive-{}-{}.jpg",
+        std::process::id(),
+        released.as_ptr() as usize
+    ));
+    std::fs::write(&path, std::fs::read(crate::fixture::FIT_FIXTURE).unwrap()).unwrap();
+    let stashed: Rc<std::cell::RefCell<Vec<Job>>> = Rc::default();
+    let capture = stashed.clone();
+    let mut host = FitHost::<(u32, u32)> {
+        spawn: Rc::new(move |job: Job| capture.borrow_mut().push(job)),
+        ..FitHost::default()
+    };
+    host.show_leased(path.clone(), keepalive);
+    // The demand issues the decode job, which waits queued instead of running.
+    host.pump(None, Some(VIEW));
+    assert_eq!(stashed.borrow().len(), 1, "the decode waits queued");
+    // Closing (or navigating away) drops the session while the job still waits.
+    drop(host);
+    assert!(
+        !released.load(Ordering::SeqCst),
+        "the queued job retains the delivered file past session drop"
+    );
+    assert!(
+        path.exists(),
+        "nothing deleted the delivery before its decode opened it"
+    );
+    // The queued job still decodes the retained file when it finally runs.
+    let mut gpu = FakeGpu::default();
+    let _ = &mut gpu;
+    stashed.borrow_mut().pop().expect("queued decode")();
+    assert!(
+        released.load(Ordering::SeqCst),
+        "the keepalive releases once the decode finishes with the file"
+    );
+    std::fs::remove_file(&path).unwrap();
 }

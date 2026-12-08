@@ -286,7 +286,7 @@ fn navigate_supersedes_in_flight_and_late_answers_die() {
     let fx = step(&mut state, 0.0, ViewerEvent::Next);
     assert!(
         fx.iter()
-            .any(|e| matches!(e, ViewerEffect::CancelFullFile { attempt } if *attempt == first))
+            .any(|e| matches!(e, ViewerEffect::CancelFullFile { attempt, .. } if *attempt == first))
     );
     assert!(
         fx.iter()

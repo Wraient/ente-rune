@@ -29,8 +29,23 @@ viewport. Acceptance tests in `fit_tests.rs` pin close/reopen, logout during a d
 restart while the old worker holds its permit, device loss while closing, and an abandoned texture
 holding close until its teardown fence acks (#109). While open, the host forwards gallery timeline
 changes to the viewer (`TimelineUpdated`, remap-by-id per `photoswipe-core.ts:365-386`) and retries a
-refused full-file request on a backoff timer, ending in the viewer's retryable failure state. Slice
-3c-2: the leased engine fetch, Recovery UI and prefetch.
+refused full-file request on a backoff timer, ending in the viewer's retryable failure state.
+
+**Slice 3c-2a status (2026-12-08, leased fetch + progress, no prefetch).** The source
+machine's `Fetch` effect sends `ViewerCommand::Fetch` with an absolute deadline and the
+engine's plaintext-slot reservation (replacing the removed legacy single-file
+`RequestFullFile` lane: its command/event variants, engine scheduler/download/publish path
+and media download are gone; the acceptance probe fetches through the leased path and fails
+fast on typed failures). Answers arrive as `Event::Viewer` (retired answers are silent) and
+progress as coalesced `Event::ViewerProgress`, mapped onto the viewer machine's Fetching
+slot for the status island; terminal source failures still reach the slot through the
+existing `SourceFailed` bridge. The host executes the slots-owned detail decode through
+`ViewerCommand::Decode` with the stashed lease, so the Ready slot carries the image's
+natural dimensions and the zoom control/zoom/pan work for grid-opened stills. The host
+retains each delivered `FetchedFile` until
+navigation/close/logout drops it, and the Fit decode job retains its own clone until it
+opens the file — a superseding fetch cannot delete a delivered path before decode. Slice
+3c-2b (next): neighbour prefetch (#58).
 
 ## Broker contract
 

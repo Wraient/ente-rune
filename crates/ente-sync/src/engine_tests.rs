@@ -31,11 +31,11 @@ fn cancel_at(reqs: &[(i64, u64)], generation: u64, current: u64) -> Ev<&'static 
     }
 }
 
-fn started(effects: &[Fx<&'static str>]) -> Vec<(Ticket, i64, Media)> {
+fn started(effects: &[Fx<&'static str>]) -> Vec<(Ticket, i64)> {
     effects
         .iter()
         .filter_map(|e| match e {
-            Fx::StartMedia { ticket, job, .. } => Some((*ticket, job.id, job.media)),
+            Fx::StartMedia { ticket, job, .. } => Some((*ticket, job.id)),
             _ => None,
         })
         .collect()
@@ -48,10 +48,6 @@ fn signed_out_requests_report_login_required_and_start_nothing() {
     assert_eq!(
         engine.step(thumbs(&[(1, 11)], 0)),
         vec![Fx::LoginRequired(Operation::Thumbnail)]
-    );
-    assert_eq!(
-        engine.step(Ev::FullFile { id: 1, token: 11 }),
-        vec![Fx::LoginRequired(Operation::Download)]
     );
     assert!(engine.step(Ev::Pump { current: 0, backlog: 0 }).is_empty());
 }
@@ -108,7 +104,6 @@ fn newer_generation_supersedes_queued_and_aborts_running_thumbnails() {
             generation: 2,
             token: 14,
             priority: 1,
-            media: Media::Thumbnail
         })]
     );
 }
@@ -162,7 +157,7 @@ fn cancel_by_ids_aborts_only_dropped_thumbnails_without_a_generation_bump() {
             _ => None,
         })
         .collect();
-    let running_ids: std::collections::HashMap<Ticket, i64> = running.into_iter().map(|(t, id, _)| (t, id)).collect();
+    let running_ids: std::collections::HashMap<Ticket, i64> = running.into_iter().collect();
     for t in &aborted {
         assert!(
             matches!(running_ids.get(t), Some(3 | 4)),
@@ -184,7 +179,6 @@ fn cancel_by_ids_aborts_only_dropped_thumbnails_without_a_generation_bump() {
                     generation: 0,
                     token: *id as u64,
                     priority: 1,
-                    media: Media::Thumbnail
                 })]
             );
         }
@@ -236,7 +230,6 @@ fn readmit_with_new_token_supersedes_running_old_token_job() {
             generation: 0,
             token: 12,
             priority: 1,
-            media: Media::Thumbnail
         })]
     );
 }
@@ -249,7 +242,7 @@ fn stale_token_cancel_aborts_only_the_matching_attempt() {
     assert_eq!(running.len(), 2);
     // A cancel naming a token that is no longer current changes nothing.
     assert!(engine.step(cancel(&[(1, 99)], 0)).is_empty());
-    let first = running.iter().find(|(_, id, _)| *id == 1).expect("tile 1 running").0;
+    let first = running.iter().find(|(_, id)| *id == 1).expect("tile 1 running").0;
     assert_eq!(engine.step(cancel(&[(1, 11)], 0)), vec![Fx::Abort(first)]);
     assert!(
         engine
@@ -259,7 +252,7 @@ fn stale_token_cancel_aborts_only_the_matching_attempt() {
             })
             .is_empty()
     );
-    let second = running.iter().find(|(_, id, _)| *id == 2).expect("tile 2 running").0;
+    let second = running.iter().find(|(_, id)| *id == 2).expect("tile 2 running").0;
     assert_eq!(
         engine.step(Ev::MediaFinished {
             ticket: second,
@@ -270,7 +263,6 @@ fn stale_token_cancel_aborts_only_the_matching_attempt() {
             generation: 0,
             token: 22,
             priority: 1,
-            media: Media::Thumbnail
         })]
     );
 }
@@ -312,7 +304,6 @@ fn same_token_rerequest_after_cancel_is_not_deduped_against_the_aborted_ticket()
             generation: 0,
             token: 11,
             priority: 1,
-            media: Media::Thumbnail
         })]
     );
 }
@@ -334,7 +325,7 @@ fn cancelled_tickets_stay_counted_until_their_answer_arrives() {
         "aborted tickets must still count toward MAX_ACTIVE until their answers arrive"
     );
     // Each completion frees exactly one slot and never delivers.
-    for (i, (ticket, _, _)) in running.iter().enumerate() {
+    for (i, (ticket, _)) in running.iter().enumerate() {
         assert!(
             engine
                 .step(Ev::MediaFinished {
@@ -367,60 +358,32 @@ fn same_token_duplicate_request_dedups_without_queuing_twice() {
 }
 
 #[test]
-fn one_full_file_at_a_time_and_only_the_latest_waits() {
+fn pump_starts_thumbnails_in_queue_order() {
+    // The legacy full-file lane is removed: the scheduler owns thumbnails only, so
+    // admission is a plain FIFO and no cancel predicate can name viewer work.
     let mut engine = signed_in();
-    engine.step(Ev::FullFile { id: 1, token: 11 });
+    engine.step(thumbs(&[(1, 11), (2, 12), (3, 13)], 0));
     let first = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
-    assert_eq!(first, vec![(first[0].0, 1, Media::Full)]);
-    // A repeat of the running id is not queued again.
-    engine.step(Ev::FullFile { id: 1, token: 11 });
-    engine.step(Ev::FullFile { id: 2, token: 12 });
-    engine.step(Ev::FullFile { id: 3, token: 13 });
-    engine.step(thumbs(&[(7, 70)], 0));
-    // The thumbnail may start beside the running download; full 3 waits.
-    let effects = engine.step(Ev::Pump { current: 0, backlog: 0 });
-    assert_eq!(started(&effects).iter().map(|s| s.1).collect::<Vec<_>>(), vec![7]);
+    assert_eq!(first.len(), 3, "plain FIFO without a serial full-file gate");
+    assert_eq!(first.iter().map(|s| s.1).collect::<Vec<_>>(), vec![1, 2, 3]);
+    // Cancelling one id aborts only its job; the others keep running.
+    let effects = engine.step(cancel(&[(2, 12)], 0));
+    assert_eq!(effects, vec![Fx::Abort(first[1].0)]);
+    assert!(
+        engine
+            .step(Ev::MediaFinished {
+                ticket: first[1].0,
+                current: 0
+            })
+            .is_empty(),
+        "the aborted job's answer is never delivered"
+    );
     assert!(matches!(
         engine.step(Ev::MediaFinished {
             ticket: first[0].0,
-            current: 5
+            current: 0
         })[..],
-        [Fx::Deliver(Job {
-            id: 1,
-            media: Media::Full,
-            ..
-        })]
-    ));
-    let next = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
-    assert_eq!(
-        next.iter().map(|s| (s.1, s.2)).collect::<Vec<_>>(),
-        vec![(3, Media::Full)]
-    );
-}
-
-#[test]
-fn a_repeat_full_file_request_names_the_running_answers_token() {
-    let mut engine = signed_in();
-    engine.step(Ev::FullFile { id: 1, token: 11 });
-    let running = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
-    // A→B→A: the second request for the still-running file starts no second job; it renames
-    // the only answer that request can receive, so a stale answer cannot stand for it.
-    engine.step(Ev::FullFile { id: 1, token: 13 });
-    assert!(
-        started(&engine.step(Ev::Pump { current: 0, backlog: 0 })).is_empty(),
-        "a second job for the same file never overlaps the running one"
-    );
-    assert!(matches!(
-        engine.step(Ev::MediaFinished {
-            ticket: running[0].0,
-            current: 1
-        })[..],
-        [Fx::Deliver(Job {
-            id: 1,
-            token: 13,
-            media: Media::Full,
-            ..
-        })]
+        [Fx::Deliver(Job { id: 1, .. })]
     ));
 }
 
@@ -447,14 +410,13 @@ fn concurrency_and_backlog_bound_started_jobs() {
 fn sign_out_stops_everything_before_cleanup_and_late_answers_change_nothing() {
     let mut engine = signed_in();
     engine.step(Ev::SyncRequested);
-    engine.step(Ev::FullFile { id: 1, token: 11 });
     engine.step(thumbs(&[(2, 22)], 0));
     let running = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
     let effects = engine.step(Ev::SignOut);
     assert_eq!(effects[0], Fx::StopSync);
-    assert_eq!(effects[1..3], [Fx::Abort(running[0].0), Fx::Abort(running[1].0)]);
+    assert_eq!(effects[1], Fx::Abort(running[0].0));
     assert_eq!(
-        effects[3..],
+        effects[2..],
         [
             Fx::DrainMedia,
             Fx::SignedOut {
@@ -578,12 +540,12 @@ fn empty_cancel_at_a_newer_generation_aborts_stale_orphans() {
         })
         .collect();
     aborted.sort_unstable();
-    let mut expected: Vec<Ticket> = running.iter().map(|(t, _, _)| *t).collect();
+    let mut expected: Vec<Ticket> = running.iter().map(|(t, _)| *t).collect();
     expected.sort_unstable();
     assert_eq!(aborted, expected, "every running orphan must abort: {effects:?}");
     // The two queued orphans are dropped too: nothing may start at the new generation.
     assert!(started(&engine.step(Ev::Pump { current: 1, backlog: 0 })).is_empty());
-    for (ticket, _, _) in &running {
+    for (ticket, _) in &running {
         assert!(
             engine
                 .step(Ev::MediaFinished {
