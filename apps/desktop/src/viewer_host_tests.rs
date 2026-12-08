@@ -415,6 +415,43 @@ fn an_admitted_full_file_that_fails_retries_then_shows_the_retryable_failure() {
 }
 
 #[test]
+fn a_non_retryable_full_file_failure_is_terminal_and_offers_no_retry() {
+    let mut rt = runtime();
+    settle_gallery(&mut rt);
+    rt.state.gallery.model.tiles.source = ente_feature_gallery::machine::Source::Engine;
+    rt.state.test_fetch_admitted = true;
+    let id = rt.state.gallery.model.items[0].id;
+    open_file(&mut rt, id);
+    // A file sync hid/archived/trashed mid-download publishes this terminal failure; a
+    // retry would hit the same visibility refusal, so the viewer must stop loading at once.
+    rt.state.test_event = Some(EngineEvent::FullFileFailed { id, retryable: false });
+    rt.update(|_, tx| tx.request_poll());
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.viewer_source.phase(),
+        SourcePhase::Failed {
+            file: id,
+            retryable: false
+        }
+    );
+    let ViewerState::Open(open) = rt.state.viewer.state() else {
+        panic!("viewer closed");
+    };
+    assert!(
+        matches!(
+            open.current_progress(),
+            Some(ViewerProgress::Failed { retryable: false, .. })
+        ),
+        "the viewer shows the permanent failure: {:?}",
+        open.current_progress()
+    );
+    assert!(
+        rt.find("viewer-retry").is_none(),
+        "a permanent failure must not offer a retry that cannot succeed"
+    );
+}
+
+#[test]
 fn a_full_file_failure_for_a_file_the_source_is_not_fetching_changes_nothing() {
     let mut rt = runtime();
     settle_gallery(&mut rt);

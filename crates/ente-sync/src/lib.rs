@@ -225,9 +225,11 @@ pub enum Event {
         id: i64,
         path: PathBuf,
     },
-    /// An admitted full-file download failed for `id`. `retryable` is false for errors a retry
-    /// cannot fix (bad envelope, corrupt or undecryptable bytes, local write failures); the
-    /// viewer keeps its retryable "Couldn't download" state only for retryable failures.
+    /// An admitted full-file download failed for `id`, or completed for a file sync hid,
+    /// archived or trashed mid-download and so refused to publish. `retryable` is false for
+    /// errors a retry cannot fix (bad envelope, corrupt or undecryptable bytes, local write
+    /// failures, the file no longer being visible); the viewer keeps its retryable
+    /// "Couldn't download" state only for retryable failures.
     FullFileFailed {
         id: i64,
         retryable: bool,
@@ -711,7 +713,13 @@ fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation:
 /// queued failure for an older request is retracted too: a success is the terminal answer
 /// for the live one, and a superseded request owes the source nothing.
 /// Like thumbnails, a file that sync deleted, hid or archived during the download is not
-/// published; its decrypted copy is deleted so no plaintext of it stays in the cache.
+/// published; its decrypted copy is deleted so no plaintext of it stays in the cache. The
+/// live request still gets a terminal answer: the source machine is waiting on this job, and
+/// silence would leave the viewer loading forever with no Retry. A retry could not help —
+/// `full_file` refuses its start on the same visibility rule (`media.rs:163`) — so the
+/// failure is permanent, and no plaintext or metadata leaves the cache. Electron closes the
+/// viewer when the file leaves the list (`FileViewer.tsx:1426-1430` at 82415edd); a stale
+/// tile keeps showing the permanent failure until the timeline prunes it (#16).
 fn publish_full(events: &Events, store: &Mutex<Store>, id: i64, path: PathBuf) {
     match lock(store).is_visible(id) {
         Ok(true) => {}
@@ -722,6 +730,7 @@ fn publish_full(events: &Events, store: &Mutex<Store>, id: i64, path: PathBuf) {
             if let Err(e) = std::fs::remove_file(&path) {
                 events.error(Operation::Media, e);
             }
+            events.push(Event::FullFileFailed { id, retryable: false });
             return;
         }
     }

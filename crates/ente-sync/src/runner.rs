@@ -648,6 +648,10 @@ impl Runner {
                     id: job.id,
                     retryable: true,
                 }),
+                // Defensive only: a full-file job yields `Err` or `Ok(Some(Full))`, and Full
+                // jobs are never cancelled outside `stop()` (whose draining path bypasses
+                // here), so this arm cannot fire — unlike the live tile `Ok(None)` above,
+                // which means "not available". Kept so the match stays exhaustive.
                 (Media::Full, Some(Ok(None))) => {}
             }
         }
