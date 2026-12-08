@@ -110,6 +110,8 @@ fn cooldown_resend_press_does_nothing() {
         "disabled resend must leave the cooldown alone"
     );
 }
+/// Rendered texts of every non-exiting element, for asserting hints appear and
+/// clear. Elements playing their exit transition are gone for lookups (`find`
 /// treats them as gone), so they are excluded too.
 pub(crate) fn texts(rt: &rune::Runtime<State>) -> Vec<String> {
     rt.elements()

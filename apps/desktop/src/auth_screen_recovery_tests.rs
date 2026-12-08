@@ -45,8 +45,9 @@ fn forgot_password_starts_account_recovery() {
     ));
 }
 
-/// Rendered texts of every element, for asserting hints appear and clear.
-/// Elements playing their exit transition are gone for lookups (`find`
+/// Every official control renders on the live form: title, subtitle, labelled
+/// textarea with placeholder, Recover button and both footer links. No
+/// placeholder screen (checklist #7).
 #[test]
 fn recovery_screen_shows_every_control() {
     // Every official control exists on the live form (`RecoveryForm.tsx:84-172`):
@@ -228,4 +229,37 @@ fn recovery_help_stays_live_after_a_wrong_key() {
         "help must open from the failed form"
     );
     assert!(rt.find("auth-recovery-help").is_some());
+}
+
+#[test]
+fn recovery_submit_keeps_the_key_for_correction() {
+    // Production press path (`screen::run` → `dispatch_and_run` →
+    // `run_effects`, executing every effect in order): typing a key and
+    // pressing Recover must leave the buffer intact — official formik retains
+    // the value on a field error (`RecoveryForm.tsx:80-93`), so a correctable
+    // `Incorrect recovery key` needs no retyping. Only leaving the form
+    // clears the buffer.
+    let mut rt = headless_scene_rt("auth-recover");
+    type_text(&mut rt, "auth-recovery", "abandon abandon art");
+    press(&mut rt, "auth-primary");
+    assert_eq!(
+        rt.state.auth.recovery_edit().text,
+        "abandon abandon art",
+        "submit must not wipe the key buffer"
+    );
+    // Scene/headless mode has no engine, so the submit settles terminally
+    // (issue #28 wiring contract); the failed form still holds the key and
+    // the primary button chains Retry before the resubmit.
+    assert!(
+        matches!(rt.state.auth.auth(), ente_feature_auth::AuthState::Failed { .. }),
+        "submit must leave Busy terminally in scene mode"
+    );
+    assert_eq!(rt.state.auth.recovery_edit().text, "abandon abandon art");
+    assert_eq!(
+        rt.state.auth.primary_events(),
+        vec![
+            ente_feature_auth::AuthEvent::Retry,
+            ente_feature_auth::AuthEvent::SubmitRecovery { non_empty: true }
+        ]
+    );
 }

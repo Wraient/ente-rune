@@ -1,10 +1,12 @@
 //! Runner admission for account-recovery navigation: leaving the recovery form
 //! for the password or email screens keeps sign-in working (round-1 review).
-//! Split from `auth_runner_tests.rs` by capability (the 800-line file cap).
+//! Split from `auth_runner_tests.rs` by capability (the 800-line file cap);
+//! declared under the runner test root so production `runner.rs` stays capped.
 
 #![forbid(unsafe_code)]
 
-use super::{Runner, Scheduler, tests::signed_in_runner};
+use super::super::{Runner, Scheduler};
+use super::signed_in_runner;
 use crate::{AuthCommand, AuthOutcome, AuthTicket, Command, Event, auth::AuthState};
 use std::time::Duration;
 use zeroize::Zeroizing;

@@ -293,6 +293,11 @@ pub mod auth {
         pub primary: Color,
         pub primary_hover: Color,
         pub primary_active: Color,
+        /// Secondary button fills (`Button.tsx:80-84 variant="secondary"`,
+        /// `--auth-ui-button-secondary*` in `styles.ts:48-53,70-75`).
+        pub secondary: Color,
+        pub secondary_hover: Color,
+        pub secondary_active: Color,
         /// Text links (`--auth-ui-link`).
         pub link: Color,
         /// Inline errors (`--auth-ui-warning`, `Message.tsx:91-92`).
@@ -318,6 +323,9 @@ pub mod auth {
                 primary: srgb(0x08c225),
                 primary_hover: srgb(0x069d1e),
                 primary_active: srgb(0x057c18),
+                secondary: srgb(0x1e1e1e),
+                secondary_hover: srgb(0x1a1a1a),
+                secondary_active: srgb(0x161616),
                 link: srgb(0x08c225),
                 warning: srgb(0xf63a3a),
                 caution: srgb(0xf08a1e),
@@ -339,6 +347,9 @@ pub mod auth {
                 primary: srgb(0x08c225),
                 primary_hover: srgb(0x069d1e),
                 primary_active: srgb(0x057c18),
+                secondary: srgb(0xeaeaea),
+                secondary_hover: srgb(0xdedede),
+                secondary_active: srgb(0xd2d2d2),
                 link: srgb(0x08c225),
                 warning: srgb(0xf63a3a),
                 caution: srgb(0xf08a1e),
@@ -436,6 +447,8 @@ pub mod auth {
             assert_eq!(AuthPalette::dark().field.hex(), "#1a1a1aff");
             assert_eq!(AuthPalette::light().field.hex(), "#ffffffff");
             assert_eq!(AuthPalette::light().warning.hex(), "#f63a3aff");
+            assert_eq!(AuthPalette::dark().secondary.hex(), "#1e1e1eff");
+            assert_eq!(AuthPalette::light().secondary.hex(), "#eaeaeaff");
         }
     }
 }

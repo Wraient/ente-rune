@@ -403,11 +403,15 @@ pub(super) fn recovery(
                         origin: origin.clone(),
                     }),
                 },
-                vec![
-                    AuthEffect::SendRecovery { attempt, kind },
-                    AuthEffect::ClearSecrets,
-                    AuthEffect::Redraw,
-                ],
+                // reason: unlike the password submit, the recovery key stays in
+                // its buffer for correction — official formik retains the value
+                // on a field error (`RecoveryForm.tsx:80-93`), and a 24-word
+                // key must not need retyping after a correctable
+                // `Incorrect recovery key`. The engine gets a zeroizing copy
+                // in `SendRecovery`; leaving the form clears it (Back, Restart,
+                // `SignedIn`, help → Restart, engine-fatal, and the arrival
+                // rule for `SignedOut` → `SaveFailed`).
+                vec![AuthEffect::SendRecovery { attempt, kind }, AuthEffect::Redraw],
             )
         }
         AuthEvent::SubmitRecovery { non_empty: false } => (here(), vec![AuthEffect::Redraw]),

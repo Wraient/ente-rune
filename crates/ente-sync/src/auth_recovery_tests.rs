@@ -446,6 +446,21 @@ async fn malformed_key_maps_to_incorrect_recovery_key() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn recovery_key_parsing_tolerates_pasted_whitespace() {
+    // The patched join in `auth/recovery.rs` (wrapped in `Zeroizing`) must not
+    // change parsing: pasted keys with newlines, tabs, doubled and edge spaces
+    // still join to the same 32 bytes, in both mnemonic and hex form.
+    let fixture = recovery_fixture().expect("fixture keys");
+    let spaced = format!("\n  {}\t\n", fixture.mnemonic.replace(' ', "  "));
+    let parsed = ente_accounts::auth::recovery_key_from_mnemonic_or_hex(&spaced).expect("spaced mnemonic");
+    assert_eq!(parsed.as_ref(), fixture_hex_decode(&fixture.hex_key).as_slice());
+    let hex_spaced = format!("  {}  ", fixture.hex_key);
+    let parsed_hex = ente_accounts::auth::recovery_key_from_mnemonic_or_hex(&hex_spaced).expect("spaced hex");
+    assert_eq!(parsed_hex.as_ref(), fixture_hex_decode(&fixture.hex_key).as_slice());
+    assert!(ente_accounts::auth::recovery_key_from_mnemonic_or_hex("too short").is_err());
+}
+
 #[tokio::test]
 async fn recovery_without_a_held_response_fails_closed() -> anyhow::Result<()> {
     let attributes = r#"{"attributes":{"srpUserID":"00000000-0000-0000-0000-000000000000","srpSalt":"Zml4dHVyZQ==","memLimit":67108864,"opsLimit":2,"kekSalt":"Zml4dHVyZQ==","isEmailMFAEnabled":false}}"#;
@@ -547,10 +562,17 @@ fn recovery_ready_admits_follow_up_work_and_logs_out() {
 }
 
 #[test]
-fn incorrect_recovery_key_redacts_in_debug() {
+fn recovery_secrets_never_render_in_debug() {
+    // The recovery key travels only inside `Zeroizing` (whose `Debug` is the
+    // redacted `Zeroizing { .. }`, never the contents), and `AuthCommand`
+    // deliberately implements no `Debug` at all — so no derived or forwarded
+    // `{:?}` can render a key. The failure kind the wrong key maps to carries
+    // no payload either.
+    let stand_in = "abandon ".repeat(24);
+    let redacted = format!("{:?}", zeroize::Zeroizing::new(stand_in));
+    assert!(!redacted.contains("abandon"), "{redacted}");
     let outcome = crate::AuthOutcome::Failed {
         kind: crate::AuthFailureKind::IncorrectRecoveryKey,
     };
-    let debug = format!("{outcome:?}");
-    assert!(debug.contains("IncorrectRecoveryKey"));
+    assert!(format!("{outcome:?}").contains("IncorrectRecoveryKey"));
 }

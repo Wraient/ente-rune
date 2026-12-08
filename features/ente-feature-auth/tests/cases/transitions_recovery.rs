@@ -153,10 +153,119 @@ fn password_answer_after_recovery_ott_opens_the_form() {
         AuthState::Recovery {
             email: "user@example.com".into(),
             kind: RecoveryKind::Account,
-            origin: RecoveryOrigin::Email(EmailField::unchecked("user@example.com".into())),
+            // The OTT leg started at the password screen (`RecoverAccount` is
+            // admitted only there), so Back restores the password form with
+            // the held verified response — official `recover.tsx:81` lands on
+            // `/verify`, whose mount effect redirects to `/credentials`.
+            origin: RecoveryOrigin::Password {
+                email: "user@example.com".into()
+            },
         }
     );
     assert!(has(&fx, &AuthEffect::Focus(Field::RecoveryKey)));
+}
+
+#[test]
+fn back_after_the_recovery_ott_leg_restores_the_password_form() {
+    // The OTT leg starts at the password screen (`RecoverAccount` is admitted
+    // only there), so the `Password` challenge it answers opens the recovery
+    // form with a password origin — and `Back` restores the password form with
+    // the engine still holding the verified response, like official
+    // `/credentials` (`recover.tsx:81`, `verify.tsx:207-208` at `82415ed`).
+    let from = AuthState::Busy {
+        attempt: 7,
+        return_to: Box::new(recovery_code()),
+    };
+    let (next, _) = run(
+        from,
+        AuthEvent::EngineAuthChanged {
+            attempt: Some(7),
+            state: EngineAuthState::Password {
+                email: "user@example.com".into(),
+            },
+        },
+    );
+    let (back, fx) = run(next, AuthEvent::Back);
+    assert_eq!(back, password());
+    assert!(has(&fx, &AuthEffect::Focus(Field::Password)));
+    assert!(has(&fx, &AuthEffect::ClearSecrets));
+}
+
+#[test]
+fn back_after_the_recovery_2fa_stage_restores_the_password_form() {
+    // Same origin through the 2FA stages: a second-factor or passkey-waiting
+    // snapshot with the account-recovery purpose still restores the password
+    // form, never the email entry.
+    let waiting = SecondFactorOptions {
+        email: "user@example.com".into(),
+        purpose: FlowPurpose::AccountRecovery,
+        factors: SecondFactorMethods::PasskeyOnly {
+            url: match ente_sync::auth::PasskeyUrl::parse("https://accounts.test/passkeys/verify?s=fixture".into()) {
+                Some(url) => url,
+                None => panic!("fixture passkey url"),
+            },
+        },
+    };
+    for return_to in [
+        FormSnapshot::SecondFactor(totp(FlowPurpose::AccountRecovery)),
+        FormSnapshot::PasskeyWaiting {
+            prior: waiting,
+            phase: ente_feature_auth::PasskeyPhase::Waiting,
+        },
+    ] {
+        let from = AuthState::Busy {
+            attempt: 7,
+            return_to: Box::new(return_to),
+        };
+        let (next, _) = run(
+            from,
+            AuthEvent::EngineAuthChanged {
+                attempt: Some(7),
+                state: EngineAuthState::Password {
+                    email: "user@example.com".into(),
+                },
+            },
+        );
+        assert!(
+            matches!(
+                next,
+                AuthState::Recovery {
+                    kind: RecoveryKind::Account,
+                    origin: RecoveryOrigin::Password { .. },
+                    ..
+                }
+            ),
+            "recovery after 2FA must carry the password origin, got {next:?}"
+        );
+        let (back, _) = run(next, AuthEvent::Back);
+        assert_eq!(back, password());
+    }
+}
+
+#[test]
+fn sign_out_answer_after_a_recovery_submit_clears_the_key() {
+    // `SignedOut` after a recovery submit means the save failed: the
+    // fresh-email `return_to` holds no recovery snapshot, so the arrival wipes
+    // the typed key even though no other effect clears it.
+    let from = AuthState::Busy {
+        attempt: 7,
+        return_to: Box::new(recovery_snapshot()),
+    };
+    let (next, fx) = run(
+        from,
+        AuthEvent::EngineAuthChanged {
+            attempt: Some(7),
+            state: EngineAuthState::SignedOut,
+        },
+    );
+    match next {
+        AuthState::Failed { error, return_to } => {
+            assert_eq!(error.kind(), AuthErrorKind::SaveFailed);
+            assert_eq!(*return_to, FormSnapshot::Email(EmailField::empty()));
+        }
+        other => panic!("expected SaveFailed, got {other:?}"),
+    }
+    assert!(has(&fx, &AuthEffect::ClearSecrets));
 }
 
 #[test]
@@ -229,20 +338,24 @@ fn password_answer_to_a_recovery_submit_is_a_protocol_violation() {
 
 #[test]
 fn submit_recovery_sends_the_key_command() {
+    // The key stays in the view buffer for correction (official formik retains
+    // the value, `RecoveryForm.tsx:80-93`), so the submit sends without
+    // clearing; leaving the form clears it instead.
     let (next, fx) = run(recovery(), AuthEvent::SubmitRecovery { non_empty: true });
     match next {
         AuthState::Busy { attempt, return_to } => {
             assert_ne!(attempt, 0);
             assert_eq!(*return_to, recovery_snapshot());
-            assert!(has(
-                &fx,
-                &AuthEffect::SendRecovery {
-                    attempt,
-                    kind: RecoveryKind::Account,
-                }
-            ));
-            assert!(has(&fx, &AuthEffect::ClearSecrets));
-            assert!(has(&fx, &AuthEffect::Redraw));
+            assert_eq!(
+                fx,
+                vec![
+                    AuthEffect::SendRecovery {
+                        attempt,
+                        kind: RecoveryKind::Account,
+                    },
+                    AuthEffect::Redraw
+                ]
+            );
         }
         other => panic!("SubmitRecovery must leave Recovery for Busy, got {other:?}"),
     }

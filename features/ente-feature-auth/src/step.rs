@@ -271,7 +271,21 @@ pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthSt
                 } | FormSnapshot::SecondFactor(SecondFactorOptions {
                     purpose: FlowPurpose::AccountRecovery,
                     ..
-                }) | FormSnapshot::PasskeyWaiting { .. }
+                })
+            ) || matches!(
+                from,
+                // reason: a login-purpose wait already returned through
+                // `snapshot_is_login` above, so only an account-recovery wait
+                // reaches here — but the purpose is pinned explicitly so a
+                // future 2FA-recovery passkey wait cannot render as account
+                // recovery (its Back would misroute to Email).
+                FormSnapshot::PasskeyWaiting {
+                    prior: SecondFactorOptions {
+                        purpose: FlowPurpose::AccountRecovery,
+                        ..
+                    },
+                    ..
+                }
             ) =>
         {
             // Recovery verified the identity (OTT, then optional 2FA), so the
@@ -332,6 +346,20 @@ pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthSt
             return failed_transient(from);
         }
     };
+    // A recovery key kept in the view for correction must not outlive the
+    // recovery form: `SignedIn` and the early exits above already clear, and a
+    // retryable `Failed` over the stored recovery snapshot keeps the key —
+    // every other destination wipes it. This covers `SignedOut` → `SaveFailed`
+    // (fresh-email `return_to`, no clear of its own), the only non-clearing
+    // exit the review found.
+    let stays_on_recovery_form = matches!(&next, AuthState::Recovery { .. })
+        || matches!(&next, AuthState::Failed { return_to, .. } if matches!(return_to.as_ref(), FormSnapshot::Recovery { .. }));
+    if matches!(from, FormSnapshot::Recovery { .. })
+        && !stays_on_recovery_form
+        && !fx.contains(&AuthEffect::ClearSecrets)
+    {
+        fx.push(AuthEffect::ClearSecrets);
+    }
     // A TOTP code kept in the view for correction (#65) must not outlive the
     // second-factor stage; `SignedIn` and the passkey-only failure already clear, and
     // the early exits above clear through `failed_transient` / fresh-email effects.
@@ -378,6 +406,16 @@ fn snapshot_is_login(from: &FormSnapshot) -> bool {
 
 /// `Recovery(Account)` origin: `Password` when the account recovery started there, else
 /// the typed email (`docs/design/auth.md` §3.1).
+///
+/// Account recovery is admitted only on the password screen (`RecoverAccount` is
+/// ignored on `Email`, `login.rs`), so the OTT and 2FA stages of an account-recovery
+/// flow also restore the password form on `Back` — official `recover.tsx:81`
+/// `router.back()` lands on `/verify`, whose mount effect redirects to
+/// `/credentials` (`verify.tsx:127`, redirect consumed at `redirect.ts:26-30`; the
+/// keyAttributes/token check at `verify.tsx:207-208`) at ente `82415ed`. A
+/// login-purpose snapshot reaches here only off an unreachable direct
+/// `AccountRecoveryReady` answer, and keeps the email origin; a stored
+/// two-factor-recovery snapshot keeps its own origin.
 fn recovery_origin(from: &FormSnapshot) -> crate::machine::RecoveryOrigin {
     use crate::machine::RecoveryOrigin as Origin;
     // reason: every new `FormSnapshot` variant needs an explicit decision here; a
@@ -385,11 +423,28 @@ fn recovery_origin(from: &FormSnapshot) -> crate::machine::RecoveryOrigin {
     match from {
         FormSnapshot::Password { email } => Origin::Password { email: email.clone() },
         FormSnapshot::Email(field) => Origin::Email(field.clone()),
+        FormSnapshot::EmailCode {
+            email,
+            purpose: FlowPurpose::AccountRecovery,
+            ..
+        } => Origin::Password { email: email.clone() },
         FormSnapshot::EmailCode { email, .. } => Origin::Email(crate::machine::EmailField::unchecked(email.clone())),
+        FormSnapshot::SecondFactor(opts) | FormSnapshot::PasskeyWaiting { prior: opts, .. }
+            if opts.purpose == FlowPurpose::AccountRecovery =>
+        {
+            Origin::Password {
+                email: opts.email.clone(),
+            }
+        }
         FormSnapshot::SecondFactor(opts) | FormSnapshot::PasskeyWaiting { prior: opts, .. } => {
             Origin::Email(crate::machine::EmailField::unchecked(opts.email.clone()))
         }
-        FormSnapshot::Recovery { email, .. } => Origin::Email(crate::machine::EmailField::unchecked(email.clone())),
+        FormSnapshot::Recovery {
+            email,
+            kind: RecoveryKind::Account,
+            ..
+        } => Origin::Password { email: email.clone() },
+        FormSnapshot::Recovery { origin, .. } => origin.clone(),
     }
 }
 

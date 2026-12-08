@@ -798,7 +798,3 @@ mod tests;
 #[cfg(test)]
 #[path = "auth_runner_tests.rs"]
 mod auth_tests;
-
-#[cfg(test)]
-#[path = "auth_runner_recovery_tests.rs"]
-mod auth_recovery_tests;
