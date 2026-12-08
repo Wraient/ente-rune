@@ -120,8 +120,11 @@ pub enum Command {
         requests: Vec<ThumbRequest>,
         generation: u64,
     },
+    /// Download one file's plaintext. `token` is the requester's attempt; its answer echoes it,
+    /// so a stale answer can never stand for a newer request of the same file.
     RequestFullFile {
         id: i64,
+        token: u64,
     },
     /// CPU-bound feature work (the viewer's Fit decode) on this runtime's blocking pool (PLAN D3),
     /// one at a time on auth's worker (one more waits). A refused or never-started job is dropped.
@@ -221,9 +224,21 @@ pub enum Event {
         overflowed: bool,
         watermark: u64,
     },
+    /// A fetched file's plaintext, answering `RequestFullFile` under `token`.
     FullFileReady {
         id: i64,
+        token: u64,
         path: PathBuf,
+    },
+    /// An admitted full-file download failed for `id` under `token`, or completed for a file
+    /// sync hid, archived or trashed mid-download and so refused to publish. `retryable` is
+    /// false for errors a retry cannot fix (bad envelope, corrupt or undecryptable bytes, local
+    /// write failures, the file no longer being visible); the viewer keeps its retryable
+    /// "Couldn't download" state only for retryable failures.
+    FullFileFailed {
+        id: i64,
+        token: u64,
+        retryable: bool,
     },
     Error {
         operation: Operation,
@@ -476,6 +491,17 @@ pub struct Engine {
 
 static NEXT_WORKER: AtomicU64 = AtomicU64::new(1);
 
+/// Removes an unfinished logout's credentials using only the data directory, for
+/// [`Engine::start`]; it runs on the caller's thread only when the cache directory is
+/// unusable: a broken cache never leaves logout credentials behind.
+pub(crate) fn finish_pending_credential_cleanup(config: &Config) -> Result<()> {
+    let vault = session::Vault::new(&config.data_dir, &config.endpoint, config.plaintext_session_fallback)?;
+    if vault.signed_out() {
+        vault.clear()?;
+    }
+    Ok(())
+}
+
 impl Engine {
     /// Returns immediately. Startup and resume results arrive through events.
     /// Fails with [`AlreadyRunning`] while another engine owns `config.data_dir` or
@@ -499,7 +525,7 @@ impl Engine {
             Err(e) => {
                 // An unfinished logout's credentials are removed even when the cache is
                 // unusable: that cleanup needs only the (locked) data directory.
-                if let Err(cleanup) = runner::finish_pending_credential_cleanup(&config) {
+                if let Err(cleanup) = finish_pending_credential_cleanup(&config) {
                     return Err(e.context(format!("pending logout cleanup also failed: {cleanup:#}")));
                 }
                 return Err(e);
@@ -689,10 +715,18 @@ fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation:
 }
 
 /// Publishing a full file releases the previous one: its undrained event is retracted
-/// before its file is deleted, so every delivered path exists until the next request.
+/// before its file is deleted, so every delivered path exists until the next request. A
+/// queued failure for an older request is retracted too: a success is the terminal answer
+/// for the live one, and a superseded request owes the source nothing.
 /// Like thumbnails, a file that sync deleted, hid or archived during the download is not
-/// published; its decrypted copy is deleted so no plaintext of it stays in the cache.
-fn publish_full(events: &Events, store: &Mutex<Store>, id: i64, path: PathBuf) {
+/// published; its decrypted copy is deleted so no plaintext of it stays in the cache. The
+/// live request still gets a terminal answer: the source machine is waiting on this job, and
+/// silence would leave the viewer loading forever with no Retry. A retry could not help —
+/// `full_file` refuses its start on the same visibility rule (`media.rs:163`) — so the
+/// failure is permanent, and no plaintext or metadata leaves the cache. Electron closes the
+/// viewer when the file leaves the list (`FileViewer.tsx:1426-1430` at 82415edd); a stale
+/// tile keeps showing the permanent failure until the timeline prunes it (#16).
+fn publish_full(events: &Events, store: &Mutex<Store>, id: i64, token: u64, path: PathBuf) {
     match lock(store).is_visible(id) {
         Ok(true) => {}
         visible => {
@@ -702,16 +736,40 @@ fn publish_full(events: &Events, store: &Mutex<Store>, id: i64, path: PathBuf) {
             if let Err(e) = std::fs::remove_file(&path) {
                 events.error(Operation::Media, e);
             }
+            events.push(Event::FullFileFailed {
+                id,
+                token,
+                retryable: false,
+            });
             return;
         }
     }
-    lock(&events.queue).retain(|e| !matches!(e, Event::FullFileReady { .. }));
+    // This publish is the newest answer for `id`; older queued answers for it are dead. A
+    // queued success for another file loses its path to `remove_full_except` below, so answer
+    // that request retryably instead of dropping it — its source is still fetching and would
+    // otherwise wait forever.
+    let mut displaced = Vec::new();
+    lock(&events.queue).retain(|event| match event {
+        Event::FullFileReady { id: queued, .. } | Event::FullFileFailed { id: queued, .. } if *queued == id => false,
+        Event::FullFileReady { id: queued, token, .. } => {
+            displaced.push((*queued, *token));
+            false
+        }
+        _ => true,
+    });
     if let Some(cache) = path.parent()
         && let Err(e) = media::remove_full_except(cache, &path)
     {
         events.error(Operation::Media, e);
     }
-    events.push(Event::FullFileReady { id, path });
+    for (id, token) in displaced {
+        events.push(Event::FullFileFailed {
+            id,
+            token,
+            retryable: true,
+        });
+    }
+    events.push(Event::FullFileReady { id, token, path });
 }
 
 fn trim_cache(path: &std::path::Path, budget: u64) -> Result<()> {

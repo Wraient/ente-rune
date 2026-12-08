@@ -72,6 +72,7 @@ pub(crate) fn step_overlay(open: &mut OpenViewer, now: f64, event: &ViewerEvent,
         | ViewerEvent::Retry
         | ViewerEvent::Wake { .. }
         | ViewerEvent::TimelineUpdated { .. }
+        | ViewerEvent::SourceFailed { .. }
         | ViewerEvent::SignedOut
         | ViewerEvent::FetchProgress { .. }
         | ViewerEvent::FetchReady { .. }

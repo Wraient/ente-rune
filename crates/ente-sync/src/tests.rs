@@ -322,7 +322,7 @@ fn thumbnail_of_file_deleted_during_fetch_is_not_published() -> Result<()> {
 }
 
 #[test]
-fn full_file_of_photo_hidden_during_download_is_not_published() -> Result<()> {
+fn full_file_of_photo_hidden_during_download_fails_terminally() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("33.full");
     std::fs::write(&path, b"plaintext")?;
@@ -341,9 +341,19 @@ fn full_file_of_photo_hidden_during_download_is_not_published() -> Result<()> {
         &[],
         3,
     )?;
-    publish_full(&events, &store, 33, path.clone());
+    publish_full(&events, &store, 33, 1, path.clone());
     let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
-    assert!(queued.is_empty(), "nothing is published for a hidden file: {queued:?}");
+    assert!(
+        matches!(
+            queued[..],
+            [Event::FullFileFailed {
+                id: 33,
+                token: 1,
+                retryable: false
+            }]
+        ),
+        "the hidden file's plaintext is not published, but the live request is answered: {queued:?}"
+    );
     assert!(!path.exists(), "the decrypted copy of a hidden file is deleted");
     Ok(())
 }
@@ -357,7 +367,7 @@ fn repeated_full_request_never_loses_queued_file() -> Result<()> {
     let store = Mutex::new(replica_with_file(33)?);
     let events = test_events();
     std::fs::write(&first, b"first")?;
-    publish_full(&events, &store, 33, first.clone());
+    publish_full(&events, &store, 33, 1, first.clone());
     // The first result is still queued when sync hides the file during a second download.
     let mut file = lock(&store).timeline(1, 0)?.remove(0);
     file.visibility = "hidden".into();
@@ -372,14 +382,29 @@ fn repeated_full_request_never_loses_queued_file() -> Result<()> {
         3,
     )?;
     std::fs::write(&second, b"second")?;
-    publish_full(&events, &store, 33, second.clone());
+    publish_full(&events, &store, 33, 2, second.clone());
     assert!(!second.exists());
     let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
-    assert_eq!(queued.len(), 1);
+    // The first result is still deliverable: the hidden second download only answers its
+    // own request after it. The host shows the first and ignores the failure for a file it
+    // already shows, so the already-downloaded plaintext is not wasted.
+    assert_eq!(queued.len(), 2, "{queued:?}");
     let Event::FullFileReady { path, .. } = &queued[0] else {
         panic!("unexpected event {:?}", queued[0])
     };
     assert_eq!((path, std::fs::read(path)?), (&first, b"first".to_vec()));
+    assert!(
+        matches!(
+            queued[1],
+            Event::FullFileFailed {
+                id: 33,
+                token: 2,
+                retryable: false
+            }
+        ),
+        "the hidden second download answers its request terminally: {:?}",
+        queued[1]
+    );
     Ok(())
 }
 

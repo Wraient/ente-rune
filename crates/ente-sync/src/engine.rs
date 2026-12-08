@@ -47,8 +47,8 @@ pub(crate) struct Job {
     pub id: i64,
     /// Thumbnail generation; for a full file, the request number that names its output path.
     pub generation: u64,
-    /// Per-attempt token minted when the tile is (re)admitted; 0 for full files, which never
-    /// share an id across attempts.
+    /// Per-attempt token; a thumbnail's admission minted it, and a full file carries the
+    /// requester's attempt so its answer names the request it settles.
     pub token: u64,
     pub priority: u8,
     pub media: Media,
@@ -115,6 +115,8 @@ pub(crate) enum EngineEvent<S> {
     },
     FullFile {
         id: i64,
+        /// The requester's attempt; the delivered job echoes it in its answer.
+        token: u64,
     },
     /// Start whatever may run now. `backlog` is the number of undrained UI events.
     Pump {
@@ -330,18 +332,24 @@ impl<S: Clone> Scheduler<S> {
                 }
                 work.cancel_ids(&requests, generation)
             }
-            (EngineState::SignedIn(work), Ev::FullFile { id }) => {
+            (EngineState::SignedIn(work), Ev::FullFile { id, token }) => {
                 // Only the latest pending full-file request is kept.
                 work.pending.retain(|p| p.media != Media::Full);
-                if !work.active.values().any(|phase| {
-                    let job = phase.job();
-                    job.media == Media::Full && job.id == id
-                }) {
+                // A running job for the same id is the only answer this request can receive
+                // (a second job never overlaps it), so it now answers the newest attempt: a
+                // stale answer from before the return must not match.
+                let running = work.active.values_mut().find_map(|phase| match phase {
+                    JobPhase::Running(job) if job.media == Media::Full && job.id == id => Some(job),
+                    JobPhase::Running(_) | JobPhase::Cancelling(_) => None,
+                });
+                if let Some(job) = running {
+                    job.token = token;
+                } else {
                     counters.full_requests += 1;
                     work.pending.push(Job {
                         id,
                         generation: counters.full_requests,
-                        token: 0,
+                        token,
                         priority: 255,
                         media: Media::Full,
                     });

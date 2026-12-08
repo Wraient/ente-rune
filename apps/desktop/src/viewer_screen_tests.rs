@@ -650,7 +650,7 @@ fn mismatched_aspect_thumb_lays_out_at_its_own_dims() {
         },
     );
     // Mount the viewer screen (scenes do this via viewer_scenes::set).
-    rt.state.viewer_mount = super::ViewerMount::Shown;
+    rt.state.viewer_mount = super::ViewerMount::Shown { opener: None };
     rt.frame(0.0);
     rt.frame(0.0);
     rt.settle_all();

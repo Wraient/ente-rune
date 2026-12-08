@@ -94,6 +94,7 @@ impl Gallery {
             model: Model::new(Source::Fixture, calendar, items),
             scroll: ScrollLive::default(),
             services: Services::new(),
+            opened: None,
         }
     }
 }
