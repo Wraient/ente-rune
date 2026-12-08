@@ -558,6 +558,10 @@ fn late_answers_from_before_a_reload_cannot_match() {
 
 #[test]
 fn repeated_failures_stay_quiet() {
+    // Fail a real attempt first, then replay its identity: the repeated answers for the
+    // failed current attempt stay silent (round-2 review: the old test replayed token
+    // 999, which no decode ever issued, so every event was rejected as stale without
+    // ever failing a cover).
     let mut state = ready_mixed();
     advance(
         &mut state,
@@ -568,17 +572,48 @@ fn repeated_failures_stay_quiet() {
         },
     );
     advance(&mut state, AlbumsEvent::VisibleRows(0..100));
+    let AlbumsState::Ready(data) = &state else {
+        panic!("not ready");
+    };
+    let (id, generation, token) = data.covers.decoding().into_iter().next().expect("admitted");
+    let fx = advance(
+        &mut state,
+        AlbumsEvent::CoverDropped {
+            id,
+            generation,
+            token,
+            reason: ente_media::DropReason::Budget,
+        },
+    );
+    assert!(is_rebuild_only(&fx), "the refused submit fails the cover closed");
+    let AlbumsState::Ready(data) = &state else {
+        panic!("not ready");
+    };
+    assert!(matches!(
+        data.covers.get(&id).map(|cover| &cover.state),
+        Some(CoverState::Failed)
+    ));
     for _ in 0..1000 {
         let fx = advance(
             &mut state,
             AlbumsEvent::CoverDropped {
-                id: 1,
-                generation: 0,
-                token: 999,
-                reason: ente_media::DropReason::Cancelled,
+                id,
+                generation,
+                token,
+                reason: ente_media::DropReason::Budget,
             },
         );
-        assert!(fx.is_empty());
+        assert!(fx.is_empty(), "a repeated failure on the failed attempt stays quiet");
+        let fx = advance(
+            &mut state,
+            AlbumsEvent::CoverDecoded {
+                id,
+                generation,
+                token,
+                result: Err(ente_media::DecodeError::TooLarge),
+            },
+        );
+        assert!(fx.is_empty(), "a late decode for the failed attempt changes nothing");
     }
     assert!(matches!(state, AlbumsState::Ready(_)));
 }

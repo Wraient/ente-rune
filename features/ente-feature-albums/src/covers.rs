@@ -81,6 +81,10 @@ impl Covers {
     /// identical reload keeps painted covers and live decodes with no `Cancel` or `Decode`.
     /// Dropped entries release their reservation; dropped live decodes name their cancel
     /// targets (already-cancelled ones were sent theirs, and their late answers no-op).
+    /// `Failed` entries are dropped, not carried: `admit` only re-admits `None`/`Absent`,
+    /// so a carried failure would stay blank after pool capacity returns
+    /// (`docs/design/albums.md`); dropping it requests a fresh decode with a new token
+    /// while late answers for the old token are still rejected.
     pub(crate) fn carry_kept(mut self, keep: &HashSet<i64>) -> (Self, Vec<(i64, u64)>) {
         let cost = cover_cost(self.target_px);
         let mut reserved = 0usize;
@@ -94,9 +98,12 @@ impl Covers {
                 continue;
             }
             match cover.state {
+                // A failed cover must decode again after a reload, so it leaves no entry
+                // behind for `admit` to find (round-2 review: failed covers stayed blank).
+                CoverState::Failed => continue,
                 CoverState::Decoding { .. } | CoverState::Cancelling { .. } => reserved += cost,
                 CoverState::Ready { bytes } => reserved += bytes,
-                CoverState::Absent | CoverState::Failed => {}
+                CoverState::Absent => {}
             }
             kept.insert(id, cover);
         }
@@ -125,8 +132,9 @@ impl Covers {
     /// under entry pressure once the byte budget fits, offscreen `Absent` entries go second and
     /// offscreen `Failed` entries last (so visible failures stay suppressed while offscreen ones
     /// cannot wedge `MAX_COVER_ENTRIES`). Admission emits `Rebuild` so the view drops evicted
-    /// handles (checklist #46).
-    pub(crate) fn evict_offscreen_ready(&mut self, wanted: &HashSet<i64>, cost: usize, cap: usize) {
+    /// handles (checklist #46). Returns whether a painted `Ready` handle was removed, so the
+    /// caller can rebuild even when the freed bytes still do not fit the admission.
+    pub(crate) fn evict_offscreen_ready(&mut self, wanted: &HashSet<i64>, cost: usize, cap: usize) -> bool {
         let mut offscreen_ready: Vec<i64> = Vec::new();
         let mut offscreen_absent: Vec<i64> = Vec::new();
         let mut offscreen_failed: Vec<i64> = Vec::new();
@@ -142,28 +150,65 @@ impl Covers {
             }
         }
         offscreen_ready.sort_unstable();
+        let mut evicted = false;
         for id in offscreen_ready {
             if self.entries.len() < MAX_COVER_ENTRIES && self.reserved + cost <= cap {
-                return;
+                return evicted;
             }
             if let Some(cover) = self.entries.remove(&id)
                 && let CoverState::Ready { bytes } = cover.state
             {
                 self.reserved = self.reserved.saturating_sub(bytes);
+                evicted = true;
             }
         }
         if self.reserved + cost > cap {
-            return;
+            return evicted;
         }
         for mut bucket in [offscreen_absent, offscreen_failed] {
             bucket.sort_unstable();
             for id in bucket {
                 if self.entries.len() < MAX_COVER_ENTRIES {
-                    return;
+                    return evicted;
                 }
                 self.entries.remove(&id);
             }
         }
+        evicted
+    }
+
+    /// Drop offscreen `Ready` covers until the reservation fits `cap`, even when no cover
+    /// needs admission (an emptied visible range leaves the previous set resident otherwise).
+    /// Visible covers stay; `Decoding`/`Cancelling` charges stay until their answers arrive.
+    /// Returns whether a painted handle was removed, so the caller rebuilds and the view
+    /// releases its clone.
+    pub(crate) fn trim_offscreen_ready_to_cap(&mut self, wanted: &HashSet<i64>, cap: usize) -> bool {
+        if self.reserved <= cap {
+            return false;
+        }
+        let mut offscreen_ready: Vec<i64> = Vec::new();
+        for (&id, cover) in &self.entries {
+            if wanted.contains(&id) {
+                continue;
+            }
+            if matches!(cover.state, CoverState::Ready { .. }) {
+                offscreen_ready.push(id);
+            }
+        }
+        offscreen_ready.sort_unstable();
+        let mut evicted = false;
+        for id in offscreen_ready {
+            if self.reserved <= cap {
+                break;
+            }
+            if let Some(cover) = self.entries.remove(&id)
+                && let CoverState::Ready { bytes } = cover.state
+            {
+                self.reserved = self.reserved.saturating_sub(bytes);
+                evicted = true;
+            }
+        }
+        evicted
     }
 }
 

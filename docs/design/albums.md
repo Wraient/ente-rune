@@ -20,6 +20,15 @@ choice and must match `findCoverFiles` (`web/apps/photos/src/components/gallery/
 the `coverID` from public magic metadata when it is in the album, else the newest file, or the
 oldest when the album sorts ascending (`asc`).
 
+Paged assembly (one attempt, one answer): the engine's Albums query returns pages
+(`Query::Albums { section, limit, offset }`, `crates/ente-sync/src/query.rs`): at most
+`MAX_QUERY_PAGE` rows or `MAX_ALBUM_BYTES` of album names per page, with `next_offset`
+set while rows remain. The loader requests pages until `next_offset` is absent,
+aggregates them under its single attempt, and sends one `AlbumsLoaded` holding the
+complete list bounded by `MAX_ALBUMS`. A page failure or an over-bound aggregate sends
+`AlbumsFailed` and publishes no partial list: the machine treats one `AlbumsLoaded`
+per attempt as complete, so a first-page-only feed would show a partial overview.
+
 Input contract: the engine slice feeds only overview-eligible summaries. Archived,
 system (except the positive-id uncategorized collection), quickLink and trash
 pseudo-collections are never fed: the overview's `ente` filter excludes system,

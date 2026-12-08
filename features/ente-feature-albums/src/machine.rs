@@ -9,10 +9,10 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use ente_media::{DecodeError, DropReason, Job, JobSource, Rgba};
+use ente_media::{DecodeError, DropReason, Job, Rgba};
 use rune::Pixels;
 
-use crate::covers::{MAX_COVER_BYTES, MAX_COVER_ENTRIES, cover_cost, cover_target_px, live_cover};
+use crate::covers::{cover_cost, cover_target_px, live_cover};
 use crate::layout::{build_rows, columns_for};
 
 pub use crate::covers::{Cover, CoverState, Covers};
@@ -310,94 +310,6 @@ fn layout_key(layout: &LayoutState) -> Option<(usize, f32)> {
     }
 }
 
-/// Admit covers in the visible rows and cancel decodes that scrolled away. Every
-/// `Decode` the caller runs must be answered exactly once (`CoverDecoded`/`CoverDropped`):
-/// a refused submit (`SubmitError::Full`/`TooLarge`, `pool.rs:155-167`) synthesizes
-/// `CoverDropped { reason: Budget }` so the cover fails closed instead of wedging in
-/// `Decoding` (the follow-up pool services own this synthesis).
-fn admit(data: &mut ReadyData, fx: &mut Vec<AlbumsEffect>) {
-    let (LayoutState::Measured(layout), Some(visible)) = (&data.layout, &data.visible) else {
-        return;
-    };
-    let mut wanted_set: HashSet<i64> = HashSet::new();
-    let end = visible.end.min(layout.rows.len());
-    let rows = &layout.rows[visible.start.min(end)..end];
-    for row in rows {
-        let AlbumRow::TileRow(indices) = row else {
-            continue;
-        };
-        for index in indices {
-            let album = &data.albums[*index];
-            if album.cover_file_id.is_some() {
-                wanted_set.insert(album.id);
-            }
-        }
-    }
-    let mut stale: Vec<(i64, u64)> = Vec::new();
-    for (id, cover) in &mut data.covers.entries {
-        if let CoverState::Decoding { generation, token } = cover.state
-            && !wanted_set.contains(id)
-        {
-            cover.state = CoverState::Cancelling { generation, token };
-            stale.push((*id, token));
-        }
-    }
-    let cancelled = !stale.is_empty();
-    if cancelled {
-        fx.push(AlbumsEffect::CancelCovers { targets: stale });
-    }
-    let cost = cover_cost(data.covers.target_px);
-    let cap = MAX_COVER_BYTES.max(wanted_set.len().saturating_mul(cost));
-    let mut admitted = false;
-    let mut wanted: Vec<i64> = wanted_set.iter().copied().collect();
-    wanted.sort_unstable();
-    for id in wanted {
-        let absent = matches!(
-            data.covers.entries.get(&id).map(|cover| &cover.state),
-            None | Some(CoverState::Absent)
-        );
-        if !absent {
-            continue;
-        }
-        if data.covers.entries.len() >= MAX_COVER_ENTRIES || data.covers.reserved + cost > cap {
-            data.covers.evict_offscreen_ready(&wanted_set, cost, cap);
-            if data.covers.entries.len() >= MAX_COVER_ENTRIES || data.covers.reserved + cost > cap {
-                continue;
-            }
-        }
-        let Some(seed) = data
-            .albums
-            .iter()
-            .find(|album| album.id == id)
-            .and_then(|album| album.cover_file_id)
-        else {
-            continue;
-        };
-        let token = data.covers.next_token;
-        data.covers.next_token += 1;
-        let generation = data.covers.generation;
-        data.covers.entries.insert(
-            id,
-            Cover {
-                pixels: Pixels::new(),
-                state: CoverState::Decoding { generation, token },
-            },
-        );
-        data.covers.reserved += cost;
-        fx.push(AlbumsEffect::Decode(Job {
-            id,
-            generation,
-            token,
-            target_px: data.covers.target_px.max(1),
-            source: JobSource::Synthetic { seed: seed as u64 },
-        }));
-        admitted = true;
-    }
-    if admitted || cancelled {
-        fx.push(AlbumsEffect::Rebuild);
-    }
-}
-
 fn ready_data(attempt: u64, sort_by: SortBy, mut albums: Vec<AlbumEntry>, covers: Covers) -> Option<ReadyData> {
     let sections = sort_and_section(&mut albums, sort_by);
     if sections.iter().all(|list| list.indices.is_empty()) {
@@ -455,21 +367,6 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                 generation,
                 sort_by,
                 visible,
-            }
-            | AlbumsState::Empty {
-                attempt: live,
-                viewport,
-                generation,
-                sort_by,
-                visible,
-            }
-            | AlbumsState::Failed {
-                attempt: live,
-                viewport,
-                generation,
-                sort_by,
-                visible,
-                ..
             } => {
                 if *live != attempt {
                     return Vec::new();
@@ -500,6 +397,11 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                 apply_loaded(state, attempt, sort_by, albums, covers, viewport, visible);
                 vec![AlbumsEffect::Rebuild]
             }
+            // Settled lists ignore late answers for their stored attempt: `Empty` and
+            // `Failed` keep the attempt only to mint the next one (`Reload`/`Retry`), so a
+            // delayed failure cannot turn `Empty` into `Failed` nor a delayed success
+            // refill `Failed` behind the shown state (round-2 review).
+            AlbumsState::Empty { .. } | AlbumsState::Failed { .. } => Vec::new(),
             AlbumsState::Ready(old) => {
                 // Stale or duplicate answers change nothing; only `Reload` mints attempts.
                 if attempt <= old.attempt {
@@ -514,13 +416,16 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                 // F1: keep covers whose album still names the same cover file, so an
                 // identical reload cancels and admits nothing (gallery tombstone
                 // precedent, decisions #16); the delta is cancelled/admitted only.
-                let mut old_files = HashMap::with_capacity(old.albums.len());
+                // Only displayable albums keep their entries: a cover for an album that
+                // left the overview (hidden on reload) must cancel instead of holding
+                // its decode (round-2 review).
+                let mut old_files: HashMap<i64, Option<i64>> = HashMap::with_capacity(old.albums.len());
                 for album in &old.albums {
                     old_files.insert(album.id, album.cover_file_id);
                 }
                 let keep: HashSet<i64> = albums
                     .iter()
-                    .filter(|album| old_files.get(&album.id) == Some(&album.cover_file_id))
+                    .filter(|album| shown(album) && old_files.get(&album.id) == Some(&album.cover_file_id))
                     .map(|album| album.id)
                     .collect();
                 let lands_empty = !albums.iter().any(shown);
@@ -542,21 +447,6 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                 generation,
                 sort_by,
                 visible,
-            }
-            | AlbumsState::Empty {
-                attempt: live,
-                viewport,
-                generation,
-                sort_by,
-                visible,
-            }
-            | AlbumsState::Failed {
-                attempt: live,
-                viewport,
-                generation,
-                sort_by,
-                visible,
-                ..
             } => {
                 if *live != attempt {
                     return Vec::new();
@@ -571,6 +461,9 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                 };
                 vec![AlbumsEffect::Rebuild]
             }
+            // Settled lists ignore late answers (round-2 review): only `Loading`
+            // authorizes a reply; `Reload`/`Retry` mint the next attempt.
+            AlbumsState::Empty { .. } | AlbumsState::Failed { .. } => Vec::new(),
             // Keep the shown list on a failed background reload.
             AlbumsState::Ready(_) => Vec::new(),
         },
@@ -788,7 +681,7 @@ pub fn after_step(state: &mut AlbumsState) -> Vec<AlbumsEffect> {
         relayout(data);
     }
     let mut fx = Vec::new();
-    admit(data, &mut fx);
+    crate::admission::admit(data, &mut fx);
     fx
 }
 

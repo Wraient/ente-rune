@@ -312,60 +312,6 @@ fn tile_press_emits_open_album_for_visible_overview_ids_only() {
 }
 
 #[test]
-fn stale_load_answers_change_nothing() {
-    let mut state = AlbumsState::Loading {
-        attempt: 0,
-        viewport: None,
-        generation: 0,
-        sort_by: SortBy::DEFAULT,
-        visible: None,
-    };
-    let fx = advance(
-        &mut state,
-        AlbumsEvent::AlbumsLoaded {
-            attempt: 1,
-            albums: fixture::mixed(),
-        },
-    );
-    assert!(fx.is_empty());
-    assert!(matches!(
-        state,
-        AlbumsState::Loading {
-            attempt: 0,
-            viewport: None,
-            generation: 0,
-            sort_by: SortBy::DEFAULT,
-            visible: None,
-        }
-    ));
-    let fx = advance(
-        &mut state,
-        AlbumsEvent::AlbumsFailed {
-            attempt: 1,
-            message: "late".into(),
-        },
-    );
-    assert!(fx.is_empty());
-    let mut failed = AlbumsState::Failed {
-        attempt: 0,
-        message: "down".into(),
-        viewport: None,
-        generation: 0,
-        sort_by: SortBy::DEFAULT,
-        visible: None,
-    };
-    let fx = advance(
-        &mut failed,
-        AlbumsEvent::AlbumsLoaded {
-            attempt: 1,
-            albums: fixture::mixed(),
-        },
-    );
-    assert!(fx.is_empty());
-    assert!(matches!(failed, AlbumsState::Failed { .. }));
-}
-
-#[test]
 fn a_load_landing_without_a_fresh_resize_still_lays_out() {
     let mut state = AlbumsState::Loading {
         attempt: 0,
@@ -480,10 +426,13 @@ fn chosen_sort_survives_a_reload_through_empty_and_failed() {
             albums: fixture::hidden_only(),
         },
     );
+    // A settled list ignores late answers, so the failure needs its own load
+    // (round-2 review).
+    advance(&mut state, AlbumsEvent::Reload);
     advance(
         &mut state,
         AlbumsEvent::AlbumsFailed {
-            attempt: 1,
+            attempt: 2,
             message: "down".into(),
         },
     );
@@ -491,7 +440,7 @@ fn chosen_sort_survives_a_reload_through_empty_and_failed() {
     advance(
         &mut state,
         AlbumsEvent::AlbumsLoaded {
-            attempt: 2,
+            attempt: 3,
             albums: fixture::mixed(),
         },
     );
@@ -620,9 +569,19 @@ fn transition_table_covers_every_state_event_pair() {
             };
             let fx = advance(&mut state, event);
             match (init, ev) {
-                (Init::Loading | Init::Empty | Init::Failed, Ev::Loaded) => {
+                (Init::Loading, Ev::Loaded) => {
                     assert!(is_rebuild_only(&fx));
                     assert!(matches!(state, AlbumsState::Ready(_)));
+                }
+                // Settled lists ignore late answers for their stored attempt: only a new
+                // load authorizes the next reply (round-2 review).
+                (Init::Empty, Ev::Loaded) => {
+                    assert!(fx.is_empty());
+                    assert!(matches!(state, AlbumsState::Empty { attempt: 0, .. }));
+                }
+                (Init::Failed, Ev::Loaded) => {
+                    assert!(fx.is_empty());
+                    assert!(matches!(state, AlbumsState::Failed { attempt: 0, .. }));
                 }
                 (Init::Ready, Ev::Loaded) => {
                     // A duplicate of the answer that produced this list: only `Reload`
@@ -630,8 +589,16 @@ fn transition_table_covers_every_state_event_pair() {
                     assert!(fx.is_empty());
                     assert!(matches!(state, AlbumsState::Ready(_)));
                 }
-                (Init::Loading | Init::Empty | Init::Failed, Ev::Failed) => {
+                (Init::Loading, Ev::Failed) => {
                     assert!(is_rebuild_only(&fx));
+                    assert!(matches!(state, AlbumsState::Failed { attempt: 0, .. }));
+                }
+                (Init::Empty, Ev::Failed) => {
+                    assert!(fx.is_empty());
+                    assert!(matches!(state, AlbumsState::Empty { attempt: 0, .. }));
+                }
+                (Init::Failed, Ev::Failed) => {
+                    assert!(fx.is_empty());
                     assert!(matches!(state, AlbumsState::Failed { attempt: 0, .. }));
                 }
                 (Init::Ready, Ev::Failed) => {

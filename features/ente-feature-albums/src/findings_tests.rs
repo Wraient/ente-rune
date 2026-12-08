@@ -86,6 +86,11 @@ fn identical_reload_keeps_covers_without_cancel_or_decode() {
     };
     let live: Vec<(i64, u64, u64)> = data.covers.decoding();
     assert_eq!(live.len(), 9, "every cover with a file is admitted");
+    // Keep each settled cover's painted handle: a reload that replaces a `Ready`
+    // cover's `Pixels` with an empty handle while keeping its state and charge would
+    // still pass the id and reservation checks below, but the view would have no
+    // pixels to show (round-2 review).
+    let mut handles: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
     for &(id, generation, token) in &live {
         if id == 2 || id == 6 {
             continue;
@@ -95,7 +100,7 @@ fn identical_reload_keeps_covers_without_cancel_or_decode() {
             height: 144,
             pixels: vec![0u8; 144 * 144 * 4],
         };
-        advance(
+        let fx = advance(
             &mut state,
             AlbumsEvent::CoverDecoded {
                 id,
@@ -104,6 +109,14 @@ fn identical_reload_keeps_covers_without_cancel_or_decode() {
                 result: Ok(image),
             },
         );
+        let pixels = fx
+            .iter()
+            .find_map(|effect| match effect {
+                AlbumsEffect::Paint { pixels, .. } => Some(pixels.clone()),
+                _ => None,
+            })
+            .expect("settling a decode paints its handle");
+        handles.insert(id, format!("{pixels:?}"));
     }
     let AlbumsState::Ready(data) = &state else {
         panic!("not ready");
@@ -195,6 +208,14 @@ fn identical_reload_keeps_covers_without_cancel_or_decode() {
         .collect();
     ready_after.sort_unstable();
     assert_eq!(ready_after, ready_before, "painted covers are kept");
+    for id in &ready_after {
+        let kept = data.covers.get(id).map(|cover| format!("{:?}", cover.pixels));
+        assert_eq!(
+            kept.as_ref(),
+            handles.get(id),
+            "the kept cover still names its painted handle"
+        );
+    }
     assert_eq!(
         data.covers.reserved, reserved_before,
         "carried entries keep their reservation"
@@ -432,10 +453,14 @@ fn sort_choice_persists_in_every_phase() {
             ..
         }
     ));
+    // A settled list ignores late answers for its stored attempt: only a new load
+    // authorizes the next reply (round-2 review).
+    advance(&mut state, AlbumsEvent::Reload);
+    assert!(matches!(state, AlbumsState::Loading { attempt: 2, .. }));
     advance(
         &mut state,
         AlbumsEvent::AlbumsFailed {
-            attempt: 1,
+            attempt: 2,
             message: "down".into(),
         },
     );
@@ -450,7 +475,7 @@ fn sort_choice_persists_in_every_phase() {
     advance(
         &mut state,
         AlbumsEvent::AlbumsLoaded {
-            attempt: 2,
+            attempt: 3,
             albums: fixture::mixed(),
         },
     );
@@ -681,17 +706,36 @@ fn empty_and_failed_carry_the_visible_rows_for_refill() {
             albums: fixture::hidden_only(),
         },
     );
-    advance(
+    // A settled list ignores late answers: the failure for the settled attempt changes
+    // nothing until a new load mints the next attempt (round-2 review).
+    let fx = advance(
         &mut state,
         AlbumsEvent::AlbumsFailed {
             attempt: 3,
             message: "down".into(),
         },
     );
+    assert!(fx.is_empty(), "a late failure for the settled attempt changes nothing");
+    assert!(matches!(
+        &state,
+        AlbumsState::Empty {
+            attempt: 3,
+            visible: Some(_),
+            ..
+        }
+    ));
+    advance(&mut state, AlbumsEvent::Reload);
+    advance(
+        &mut state,
+        AlbumsEvent::AlbumsFailed {
+            attempt: 4,
+            message: "down".into(),
+        },
+    );
     assert!(matches!(
         &state,
         AlbumsState::Failed {
-            attempt: 3,
+            attempt: 4,
             visible: Some(_),
             ..
         }
@@ -700,7 +744,7 @@ fn empty_and_failed_carry_the_visible_rows_for_refill() {
     let fx = advance(
         &mut state,
         AlbumsEvent::AlbumsLoaded {
-            attempt: 4,
+            attempt: 5,
             albums: fixture::mixed(),
         },
     );

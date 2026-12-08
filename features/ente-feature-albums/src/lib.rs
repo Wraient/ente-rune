@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod admission;
 pub mod covers;
 pub mod fixture;
 pub mod layout;
@@ -20,6 +21,8 @@ mod cover_tests;
 mod findings_tests;
 #[cfg(test)]
 mod machine_tests;
+#[cfg(test)]
+mod round2_tests;
 
 use machine::{AlbumsEffect, AlbumsEvent, AlbumsState, advance};
 
