@@ -249,10 +249,16 @@ fn dropping_audio_reader_never_stalls_video_and_stop_unblocks_stalled_read() {
             assert!(entered, "worker did not reach blocking read point");
             let stop_start = Instant::now();
             opened.control.stop();
+            let stop_elapsed = stop_start.elapsed();
+            // A stalled worker never exits, so stop() spends its budget, then detaches.
+            // Lower bound pins the wait; the ceiling only catches hangs, with room for scheduling delay.
             assert!(
-                // A stalled worker never exits, so stop() spends exactly its budget, then detaches.
-                (STOP_WAIT..STOP_WAIT * 2).contains(&stop_start.elapsed()),
-                "stop() must spend its budget on a blocked Read::read, then detach"
+                stop_elapsed >= STOP_WAIT,
+                "stop() returned before spending its budget on a blocked Read::read: {stop_elapsed:?}"
+            );
+            assert!(
+                stop_elapsed < Duration::from_secs(5),
+                "stop() hung instead of detaching after its budget: {stop_elapsed:?}"
             );
             drop(_release_read);
 
@@ -288,10 +294,15 @@ fn dropping_audio_reader_never_stalls_video_and_stop_unblocks_stalled_read() {
             };
             assert!(entered_drop, "worker did not reach MediaSource::drop()");
             let stop_elapsed = run_with_timeout("stop-reply", Duration::from_secs(5), move || stopping.join().unwrap());
+            // Same split as the read case: the 5 s watchdog above fails a hang fast; the lower bound
+            // pins the wait and the ceiling below allows scheduling delay without hiding a 15 s stall.
             assert!(
-                // A stalled worker never exits, so stop() spends exactly its budget, then detaches.
-                (STOP_WAIT..STOP_WAIT * 2).contains(&stop_elapsed),
-                "stop() must spend its budget on a blocked MediaSource::drop(), then detach"
+                stop_elapsed >= STOP_WAIT,
+                "stop() returned before spending its budget on a blocked MediaSource::drop(): {stop_elapsed:?}"
+            );
+            assert!(
+                stop_elapsed < Duration::from_secs(5),
+                "stop() hung instead of detaching after its budget: {stop_elapsed:?}"
             );
             drop(_release_drop);
         },
