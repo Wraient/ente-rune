@@ -353,7 +353,7 @@ fn config(dir: &std::path::Path) -> ente_sync::Config {
 
 #[test]
 fn a_closed_engine_still_answers_a_queued_request() {
-    crate::wiring_tests::once_mock_keyring();
+    crate::mock_accounts_tests::once_mock_keyring();
     let dir = tempfile::tempdir().unwrap();
     let engine = ente_sync::Engine::start(config(dir.path()), Arc::new(|| {})).unwrap();
     let handle = engine.handle();

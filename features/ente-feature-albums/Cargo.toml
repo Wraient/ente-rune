@@ -9,9 +9,14 @@ publish.workspace = true
 
 [dependencies]
 ente-media.workspace = true
+ente-sync.workspace = true
 ente-ui.workspace = true
 log.workspace = true
 rune.workspace = true
+
+[dev-dependencies]
+ente-store.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

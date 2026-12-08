@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(debug_assertions, feature = "tooling"))]
+pub(crate) mod agent;
 #[cfg(test)]
 mod auth_esc_tests;
 #[cfg(test)]
@@ -24,7 +26,7 @@ mod boot;
 #[cfg(test)]
 mod boot_tests;
 mod chrome;
-#[cfg(test)]
+#[cfg(any(test, debug_assertions, feature = "tooling"))]
 mod mock_accounts_tests;
 pub mod options;
 mod report;
@@ -521,6 +523,15 @@ pub fn run() {
             std::process::exit(2);
         }
     };
+    #[cfg(any(debug_assertions, feature = "tooling"))]
+    if options.agent {
+        std::process::exit(agent::run(&options));
+    }
+    #[cfg(not(any(debug_assertions, feature = "tooling")))]
+    if options.agent {
+        eprintln!("ente-desktop: --agent needs a tooling or debug build");
+        std::process::exit(2);
+    }
     if let Some(out) = &options.bench {
         std::process::exit(bench::run(&options, out));
     }
@@ -592,9 +603,7 @@ fn card(s: &State, p: &Palette, width: Width) -> El {
                 width,
             )
         }
-        // Production stays on the placeholder until the paged query wiring lands; a
-        // permanent loading screen would claim work that is not in flight.
-        Section::Albums if matches!(&s.engine_config, EngineConfig::Fixture) => ente_feature_albums::view::view(
+        Section::Albums => ente_feature_albums::view::view(
             &s.albums,
             p,
             |s: &State| &s.albums,

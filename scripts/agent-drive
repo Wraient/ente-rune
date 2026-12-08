@@ -1,0 +1,153 @@
+#!/usr/bin/env -S python3 -I
+"""Drive `ente-desktop --agent`: send a SCRIPT.jsonl, or read a REPL from stdin.
+
+Script lines are JSON objects (blank lines and `#` comments skipped) that may
+carry `expect`; the first `ok: false` reply stops the run with exit 1. Secrets
+travel as `{"cmd": "type_env", "var": ...}` and never reach the transcript.
+The `-I` flag keeps a planted module in the working tree from shadowing stdlib.
+"""
+import json
+import os
+import subprocess
+import sys
+
+
+def launch(binary, driver_args):
+    return subprocess.Popen(
+        [binary, "--agent"] + driver_args,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=sys.stderr,
+        text=True,
+        bufsize=1,
+    )
+
+
+def send(proc, command):
+    proc.stdin.write(json.dumps(command) + "\n")
+    proc.stdin.flush()
+    line = proc.stdout.readline()
+    if not line:
+        raise RuntimeError("driver closed stdout; see its stderr above")
+    reply = json.loads(line)
+    # A `[]` reply is valid JSON but not a reply: fail loudly instead of
+    # crashing on `reply.get` in the caller. `{"ok": false}` stays valid so
+    # callers can report the driver failure.
+    if not isinstance(reply, dict) or not isinstance(reply.get("ok"), bool):
+        raise RuntimeError(f"driver replied with a malformed reply: {line.strip()[:200]}")
+    return reply
+
+
+def run_script(proc, path):
+    with open(path, encoding="utf-8") as handle:
+        lines = handle.readlines()
+    for number, raw in enumerate(lines, 1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        try:
+            command = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            return f"{path}:{number}: bad JSON: {exc}"
+        try:
+            reply = send(proc, command)
+        except (BrokenPipeError, RuntimeError, json.JSONDecodeError) as exc:
+            # The driver died mid-script (or answered garbage): fail the run
+            # instead of crashing the wrapper with a traceback.
+            return f"{path}:{number}: driver died: {exc}"
+        print(json.dumps(reply))
+        if not reply.get("ok"):
+            detail = {k: reply.get(k) for k in ("expected", "actual", "snap", "error")}
+            # Never print the command itself: a `type` line carries literal secrets.
+            return f"{path}:{number}: FAILED {command.get('cmd')} -> {json.dumps(detail)}"
+        if command.get("cmd") == "quit":
+            return "quit"
+    return None
+
+
+def repl(proc):
+    """Read commands from stdin until EOF or a successful `quit`."""
+    print("agent REPL: one JSON object per line; Ctrl-D quits.", file=sys.stderr)
+    for raw in sys.stdin:
+        if not raw.strip():
+            continue
+        try:
+            command = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            print(f"driver: {exc}", file=sys.stderr)
+            return True
+        try:
+            reply = send(proc, command)
+        except (BrokenPipeError, RuntimeError, json.JSONDecodeError) as exc:
+            print(f"driver: {exc}", file=sys.stderr)
+            return True
+        print(json.dumps(reply))
+        if command.get("cmd") == "quit" and reply.get("ok"):
+            return False
+    return False
+
+
+def main(argv):
+    binary = os.environ.get("ENTE_DESKTOP_BIN", "target/debug/ente-desktop")
+    driver_args, script = [], None
+    args = list(argv)
+    i = 0
+    while i < len(args):
+        if args[i] == "--binary":
+            i += 1
+            if i >= len(args):
+                print("agent-drive: --binary needs a path", file=sys.stderr)
+                return 2
+            binary = args[i]
+        elif args[i].endswith(".jsonl"):
+            script = args[i]
+        else:
+            driver_args.append(args[i])
+        i += 1
+    if not os.path.isfile(binary):
+        print(f"agent-drive: no binary at {binary} (--binary PATH)", file=sys.stderr)
+        return 2
+    proc = launch(binary, driver_args)
+    failed = False
+    try:
+        if script is None:  # REPL
+            failed = repl(proc)
+        else:
+            failure = run_script(proc, script)
+            if failure is not None:
+                if failure != "quit":
+                    print(f"agent-drive: {failure}", file=sys.stderr)
+                failed = failure != "quit"
+            else:
+                # The script passed: the wrapper quits the driver itself. A dead
+                # driver, garbage, or an `ok: false` quit fails the run instead
+                # of exiting 0 behind an unconfirmed shutdown.
+                try:
+                    quit_reply = send(proc, {"cmd": "quit"})
+                except (BrokenPipeError, RuntimeError, json.JSONDecodeError) as exc:
+                    print(f"agent-drive: driver quit failed: {exc}", file=sys.stderr)
+                    failed = True
+                else:
+                    print(json.dumps(quit_reply))
+                    if not quit_reply.get("ok"):
+                        print(
+                            f"agent-drive: driver quit failed: {json.dumps(quit_reply)}",
+                            file=sys.stderr,
+                        )
+                        failed = True
+    finally:
+        try:
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        status = proc.wait()
+    # A failed startup or teardown is a failed run, even when the script passed.
+    if failed or status != 0:
+        if status != 0:
+            print(f"agent-drive: driver exited with status {status}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
