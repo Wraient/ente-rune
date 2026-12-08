@@ -1,7 +1,8 @@
 # S3 auth flow design: login / sign-out UI
 
-Status: machine, first-factor screens, interactive login wiring and TOTP second factor
-implemented (slices B1, 98a); passkey, recovery and 2FA recovery pending. Owner:
+Status: machine, first-factor screens, interactive login wiring, TOTP second factor
+and account recovery implemented (slices B1, 98a, 99a); passkey and 2FA recovery
+pending. Owner:
 `features/ente-feature-auth`.
 Reference rev: ente `82415ed` (`82415edd33928745d9b0ac1b2eccbe6755d7ee7d`,
 matching `vendor/ente/VENDOR.md`), verified directly against the official
@@ -172,8 +173,8 @@ Engine changes (the original plan below is kept for history; the landed contract
 3. **Recovery + Passkey + Resend commands** — `PollPasskey` and the `ente://` redirect
    landed in #32 by keeping the vendored `LoginFlow` and its recorded snapshot patch
    (`VENDOR.md`), not by a second runner over `ente_accounts` pub APIs. `Resend` is
-   implemented; recovery, 2FA recovery and tagged logout still return `Unsupported` and
-   remain later slices (#28).
+   implemented, as is account recovery (#99); 2FA recovery and tagged logout still
+   return `Unsupported` and remain later slices (#28).
 
 ### 2.1 `LoginFlow` + `lifecycle` → UI machine map (`AGENTS.md` "Upstream machines")
 
@@ -203,8 +204,9 @@ dialog), `SigningOutConfirm` / `SigningOutInProgress` / `SignOutNotAdmitted` /
 
 ### 2.2 App wiring (slice 1: login end to end)
 
-Landed in `apps/desktop` with small `ente-sync` and feature additions; recovery, 2FA
-recovery, passkey UI and tagged logout remain later slices.
+Landed in `apps/desktop` with small `ente-sync` and feature additions; 2FA
+recovery, passkey UI and tagged logout remain later slices (account recovery
+landed in #99).
 
 - **Boot (`apps/desktop/src/boot.rs`).** `BootState::{Starting, FirstFrame, Launching,
   Resuming(Engine), Ready(Engine), Failed(Engine), Unavailable, Fixture}` and a total
@@ -270,15 +272,11 @@ recovery, passkey UI and tagged logout remain later slices.
   `"Confirm it’s you with the second factor you set up."`, `"Login with TOTP"` /
   `"Login with passkey"`) is 98c, after the 98b passkey hand-off. `Lost two-factor device` is drawn inert
   because recovery is #99.
-  Passkey polling/retirement, deep links, account/2FA recovery and tagged logout wiring
-  remain later slices. Passkey/recovery screens are placeholders with no control that
-  emits their effects, so those effects are explicit no-ops in `effects.rs` — except the
-  password screen's **Forgot password**, which is reachable: it emits `RecoverAccount`,
-  `effects.rs` queues `AuthRequest::Unsupported { attempt }`, and the shell answers that
-  attempt with the terminal `Unsupported` error instead of leaving the form `Busy`.
-  Tagged `PollPasskey`/`PasskeyDeepLink` already execute the vendored `LoginFlow` poll in
-  the worker, but this slice's UI cannot reach them; tagged recovery commands still
-  answer `Unsupported`.
+  2FA recovery and tagged logout wiring remain later slices (#99 ships account
+  recovery only). The 2FA-recovery screens are placeholders with no control
+  that emits their effects, so those effects are explicit no-ops in
+  `effects.rs`: the shell answers the attempt terminally as `Unsupported`
+  instead of leaving the form `Busy`.
 - **Logout (slice B2).** The signed-in navigation rail exposes the official red **Logout**
   row; it opens a centered confirmation dialog (`"Are you sure you want to logout?"`,
   Cancel / Logout). Confirming enters a non-cancelable `"Logging out…"` dialog and sends
@@ -588,16 +586,16 @@ Retirement runs before secret clearing, new commands or browser navigation (exec
 | `PasskeyWaiting { prior, phase: Waiting or Stalled }` | `RecoverTwoFactor(Passkey)` | `Busy { attempt: a, return_to: PasskeyWaiting { prior, phase: original idle phase } }` | `SendStartTwoFactorRecovery { attempt: a, kind: Passkey }`, `ClearSecrets`, `Redraw` |
 | `PasskeyWaiting { prior, phase: Waiting or Stalled }` | `Back` | `SecondFactor(prior)` (disabled/ignored during `Checking` so no poll commits behind login UI) | `ClearSecrets`, `Redraw` |
 | `PasskeyWaiting { phase: Waiting or Stalled, .. }` | `Restart` | `Email(empty)` (disabled/ignored during `Checking`) | `ClearSecrets`, `Redraw`, `Focus(Email)` |
-| `Recovery { email, kind, origin }` | `SubmitRecovery { non_empty: true }` | `Busy { attempt: a, return_to: Recovery { email, kind, origin } }` | `SendRecovery { attempt: a, kind }`, `ClearSecrets`, `Redraw` |
+| `Recovery { email, kind, origin }` | `SubmitRecovery { non_empty: true }` | `Busy { attempt: a, return_to: Recovery { email, kind, origin } }` | `SendRecovery { attempt: a, kind }`, `Redraw` (the typed key stays in the buffer for correction; leaving the form clears it) |
 | `Recovery` | `SubmitRecovery { non_empty: false }` | unchanged (+ inline `"Required"` hint) | `Redraw` |
 | `Recovery { email, kind, origin }` | `ShowNoRecoveryKeyHelp` | `RecoveryHelp { kind, return_to: Recovery { email, kind, origin } }` | `Redraw` |
 | `Recovery { origin, .. }` | `Back` | restores `origin` (`Password`, `Email`, `SecondFactor`, or `PasskeyWaiting` with its captured idle phase) | `ClearSecrets`, `Redraw`, `Focus(...)` (no `Focus` for the button-only `PasskeyWaiting` origin) |
 | `Recovery` | `Restart` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
 | `RecoveryHelp { return_to, .. }` | `DismissHelp` or `Back` | restores `Recovery` from `return_to` | `Redraw` |
 | `RecoveryHelp` | `Restart` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
-| `Busy { attempt: e, return_to }` | `EngineAuthChanged { attempt: Some(a), state }` (`a == e`) | `EmailCode(Ready)` / `Password` (only where the flow purpose is login — `Email`/`Password` snapshots, login-purpose `EmailCode`/`SecondFactor`, and `Recovery(TwoFactor, ...)` from the email-code stage or a login-purpose second factor; account recovery and dead-end origins → `Failed(Transient)`) / `SecondFactor` (`TotpOnly` or `Both`; `Focus(Code)`) / `Failed(TwoFactorUnsupported, return_to)` for `PasskeyOnly` until 98b (`ClearSecrets`) / `Recovery(Account)` (on `AccountRecoveryReady`: `origin` is `Password` if `return_to` was `Password`, else `Email`) / `SignedIn` / `Failed(SaveFailed, Email)` (on `SignedOut`) | `DisarmResendCooldown` (if `return_to` holds an armed cooldown), `ClearSecrets` (on `SignedIn`, on a passkey-only failure, and whenever leaving a `SecondFactor` snapshot for another screen), `Redraw`, `Focus(...)` |
+| `Busy { attempt: e, return_to }` | `EngineAuthChanged { attempt: Some(a), state }` (`a == e`) | `EmailCode(Ready)` / `Password` (only where the flow purpose is login — `Email`/`Password` snapshots, login-purpose `EmailCode`/`SecondFactor`, and `Recovery(TwoFactor, ...)` from the email-code stage or a login-purpose second factor; account recovery and dead-end origins → `Failed(Transient)`) / `SecondFactor` (`TotpOnly` or `Both`; `Focus(Code)`) / `Failed(TwoFactorUnsupported, return_to)` for `PasskeyOnly` until 98b (`ClearSecrets`) / `Recovery(Account)` (on `AccountRecoveryReady`: `origin` is `Password` unless `return_to` was a login-purpose `Email` snapshot — account recovery is admitted only on the password screen) / `SignedIn` / `Failed(SaveFailed, Email)` (on `SignedOut`) | `DisarmResendCooldown` (if `return_to` holds an armed cooldown), `ClearSecrets` (on `SignedIn`, on a passkey-only failure, and whenever leaving a `SecondFactor` or `Recovery` snapshot for another screen — except a retryable `Failed` over the stored recovery snapshot, which keeps the key for correction), `Redraw`, `Focus(...)` |
 | `Busy { attempt: e, return_to }` | `EngineTwoFactorRecoveryReady { attempt: a, kind }` (`a == e`) | `Recovery { email, kind: TwoFactor(kind), origin: from return_to }` | `DisarmResendCooldown` (if `return_to` holds an armed cooldown), `Redraw`, `Focus(RecoveryKey)` |
-| `Busy { attempt: e, return_to }` | `EngineError { attempt: Some(a), error }` (`a == e`) | `Failed { error, return_to: if error.restores_form() { return_to } else { Email(empty) } }` | `ClearSecrets` (unless a retryable error over `SecondFactor` keeps its code), `DisarmResendCooldown` (if `!error.restores_form()` and leaving `EmailCode`), `Redraw`; a retryable error over `SecondFactor` adds `Focus(Code)` |
+| `Busy { attempt: e, return_to }` | `EngineError { attempt: Some(a), error }` (`a == e`) | `Failed { error, return_to: if error.restores_form() { return_to } else { Email(empty) } }` | `ClearSecrets` (unless a retryable error over `SecondFactor` keeps its code or over `Recovery` keeps its key), `DisarmResendCooldown` (if `!error.restores_form()` and leaving `EmailCode`), `Redraw`; a retryable error over `SecondFactor` adds `Focus(Code)`, over `Recovery` adds `Focus(RecoveryKey)` |
 | `Busy` (`return_to` is `EmailCode { resend: Cooldown { timer }, .. }`) | `ResendTick { timer: t }` (`t == timer`) | updates `return_to`'s `resend` to `IdleResend::Ready` (`t != timer` ignored) | none |
 | `Failed { error, return_to }` | `Retry` (when `error.is_retryable()`) | restores `return_to` (for `EmailCode`, converts `IdleResend` → `ResendPhase` preserving `Cooldown { timer }`; next submit mints fresh `Attempt`) | `Redraw`, `Focus(...)` |
 | `Failed { error, return_to }` | `Back` | if `error.is_retryable()` restores `return_to` (for `EmailCode`, converts `IdleResend` → `ResendPhase` preserving `Cooldown { timer }`); else `Email(empty)` | `ClearSecrets` + `DisarmResendCooldown` (if restart from `EmailCode`), `Redraw`, `Focus(...)` |
@@ -727,7 +725,7 @@ copy, `is_retryable()`):
 | `Http` transport (`:8`) | `"Couldn't connect. Check your connection and try again."` | yes | `Failed` → `return_to` |
 | `MissingKeyAttributes`, `InvalidKeyAttributes`, `Protocol`, `Decode`, `Serialization`, `Crypto`, `Srp`, `MissingField`, `InvalidInput`, `SessionIdsUnsupported`, unexpected API status | `"Something went wrong, please try again"` (detail logged without secrets) | yes | `Failed` → `return_to` (user may `Retry` or `Restart`) |
 | Save session failure (`runner.rs:341-344`) | `"Could not save the session. Nothing was kept; please try again."` | no (restart-only) | `Failed` → `Email(empty)` |
-| `AuthOutcome::Unsupported` (recovery, 2FA recovery and tagged passkey commands in this slice; #28) | `"This sign-in option isn't available yet. Try signing in another way."` | no (terminal) | `Failed` over the form (`Back` starts over) |
+| `AuthOutcome::Unsupported` (2FA recovery and tagged passkey commands in this slice; #28 — account recovery is wired since #99) | `"This sign-in option isn't available yet. Try signing in another way."` | no (terminal) | `Failed` over the form (`Back` starts over) |
 | Fatal engine failure (the worker exited — vault/replica open at boot via `Vault::new` `?` at `runner.rs:80-84`, `Store::open` `?` at `runner.rs:143-144`, `resume()` `?` at `runner.rs:93`, or any later `runner.command(command).await?` at `runner.rs:124` — reported as `Event::Error { operation: Engine }` before the thread ends at `lib.rs:337-356`) | `"The background engine isn't running. Try again to restart it."` | no (terminal: restart-only) | `BootFailed` from any state (only `Restart` → `Booting` + `RestartEngine`) |
 
 Expiry (`SrpSessionExpired`, `SecondFactorSessionExpired`, `SessionInvalid`) errors end
@@ -934,7 +932,8 @@ split, so `ente-feature-gallery` keeps compiling.
    login complete, sign-out). `SessionStorage` follows `AuthChanged(SignedIn)` (PR #27).
    The runner keeps `LoginFlow` and uses its vendored snapshot patch rather than a second
    runner over `ente_accounts` pub APIs (`docs/design/auth-execution.md`). Recovery,
-   2FA-recovery and tagged logout remain later slices; the wiring shell consumes the
+   2FA-recovery and tagged logout remain later slices (account recovery is wired
+   since #99); the wiring shell consumes the
    landed envelope (§2.2).
 2. **Feature machine + tests (`features/ente-feature-auth`, this PR — issue #21)**:
    - §3 enums + total `step` + §3.4 classifier + unit tests for every §3.1/§3.1.1 cell +
@@ -1052,7 +1051,7 @@ unbounded await, not a claim that the official screen supplies such a timer.
 The headless runner now exposes tagged auth envelopes, absolute deadlines, owned
 flow snapshots and vendored passkey polling. See [the execution implementation](auth-execution.md)
 for its commit linearization point, deterministic acceptance tests, and deferred
-logout/recovery/UI wiring. This is part of #28; the issue remains open for those slices.
+logout/tagged-logout/UI wiring (account recovery is wired since #99). This is part of #28; the issue remains open for those slices.
 
 Execution work is tracked by [auth wiring: runner deadlines and commit fencing (#28)](https://github.com/Wraient/ente-rune/issues/28).
 

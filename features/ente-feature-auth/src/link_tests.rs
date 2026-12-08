@@ -13,6 +13,12 @@ fn typed_engine_failures_keep_the_upstream_error_copy() {
         (AuthFailureKind::EmailRateLimited, AuthErrorKind::EmailRateLimited),
         (AuthFailureKind::IncorrectTotp, AuthErrorKind::IncorrectTotp),
         (AuthFailureKind::TotpRateLimited, AuthErrorKind::TotpRateLimited),
+        // Official `recover.tsx:60-78` surfaces every recovery failure as the
+        // field error (`incorrect_recovery_key`), never a generic page.
+        (
+            AuthFailureKind::IncorrectRecoveryKey,
+            AuthErrorKind::IncorrectRecoveryKey,
+        ),
         (AuthFailureKind::SessionExpired, AuthErrorKind::SessionExpired),
         (AuthFailureKind::NotRegistered, AuthErrorKind::NotRegistered),
         (AuthFailureKind::SignupIncomplete, AuthErrorKind::SignupIncomplete),
