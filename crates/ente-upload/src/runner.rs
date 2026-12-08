@@ -31,6 +31,9 @@ pub const MAX_ADMITTED: usize = 4;
 pub const MAX_CPU_STAGES: usize = 2;
 /// Job descriptors held in memory; the durable journal takes over beyond this.
 pub const MAX_JOBS: usize = 64;
+/// Local title bytes retained per descriptor; aggregate title memory is bounded by
+/// `MAX_JOBS * MAX_TITLE_BYTES`.
+pub const MAX_TITLE_BYTES: usize = 4096;
 
 #[derive(Debug)]
 pub enum Command {
@@ -45,6 +48,7 @@ pub enum Refusal {
     DuplicateJob,
     UnknownJob,
     TooManyJobs,
+    OversizedJob,
     Closed,
 }
 
@@ -153,6 +157,11 @@ impl Runner {
                         job: spec.job,
                         reason: Refusal::TooManyJobs,
                     });
+                } else if spec.title.len() > MAX_TITLE_BYTES {
+                    events.push(Event::Refused {
+                        job: spec.job,
+                        reason: Refusal::OversizedJob,
+                    });
                 } else {
                     let job = spec.job;
                     self.jobs.insert(job, Job::new(spec));
@@ -240,6 +249,7 @@ impl Runner {
             return;
         };
         job.waiting = None;
+        self.waiting.retain(|queued| *queued != id);
         self.feed(&mut job, UploadEvent::Cancel, events);
         let done = self.finish_job(&mut job);
         if !done {
@@ -385,6 +395,7 @@ impl Runner {
         result: WorkResult,
         events: &mut Vec<Event>,
     ) {
+        let before = job.state;
         match result {
             WorkResult::Created(file_id) => {
                 self.feed(job, UploadEvent::Created { attempt, file_id }, events);
@@ -400,6 +411,7 @@ impl Runner {
         if matches!(job.state, UploadState::Cancelling { .. }) {
             self.settle_after_exit(job, attempt, stage, events);
         }
+        self.observe(job, before, events);
     }
 
     fn settle_after_exit(&mut self, job: &mut Job, attempt: Attempt, stage: Stage, events: &mut Vec<Event>) {
@@ -407,7 +419,7 @@ impl Runner {
             && let Some(evidence) = job.bundle.as_mut().and_then(|bundle| bundle.evidence.take())
         {
             let Some(commit) = commit_stage(stage) else {
-                self.feed(job, UploadEvent::Stopped { attempt }, events);
+                self.advance(job, UploadEvent::Stopped { attempt }, events);
                 return;
             };
             let token = CancelToken::default();
@@ -426,7 +438,7 @@ impl Runner {
             ));
             return;
         }
-        self.feed(job, UploadEvent::Stopped { attempt }, events);
+        self.advance(job, UploadEvent::Stopped { attempt }, events);
     }
 
     fn settle_answer(

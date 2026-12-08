@@ -155,6 +155,8 @@ pub trait Spool: Send + Sync {
         write: &mut dyn FnMut(&mut dyn Write) -> std::io::Result<()>,
     ) -> std::io::Result<()>;
     fn open_body(&self, id: SpoolId) -> std::io::Result<Box<dyn Read + Send>>;
+    /// Idempotent. A failed or interrupted discard leaves an orphan for the durable
+    /// spool's startup sweep and quota accounting (slice 4a), never a published body.
     fn discard(&self, id: SpoolId) -> std::io::Result<()>;
 }
 
@@ -205,6 +207,9 @@ pub enum StoreError {
 /// Slice 4 owns the durable implementation; the runner only depends on this seam.
 pub trait Store: Send + Sync {
     fn find_duplicate(&self, key: &DuplicateKey<'_>) -> Result<Option<DuplicateMatch>, StoreError>;
+    /// `Ok(None)` is a certification that no commit exists; a lagging or
+    /// inconclusive index must return `Err(StoreError::Transient)` so the runner
+    /// keeps the evidence instead of restarting a possibly committed request.
     fn find_commit(&self, evidence: &CommitEvidenceRecord) -> Result<Option<i64>, StoreError>;
     /// Must be durable before a create/link request is issued. A stale `Committing`
     /// record after a crash is resolved by `find_commit`.

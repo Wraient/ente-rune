@@ -38,10 +38,10 @@ fn single_object_upload_finishes_after_discard_and_matches_reference_layout() {
     );
     let key = unwrap_file_key(create, &Key::from_bytes([0x42; 32]));
     assert_eq!(
-        decode(&create.file.header, &state.uploads[0].1, &key),
+        decode(&create.file.header, &state.uploads[0].2, &key),
         b"original bytes for the upload runner"
     );
-    assert_eq!(decode(&create.thumbnail.header, &state.uploads[1].1, &key), THUMB_JPEG);
+    assert_eq!(decode(&create.thumbnail.header, &state.uploads[1].2, &key), THUMB_JPEG);
     assert_eq!(
         decode(&create.metadata.header, &create.metadata.data, &key),
         METADATA_JSON
@@ -53,10 +53,15 @@ fn single_object_upload_finishes_after_discard_and_matches_reference_layout() {
     drop(state);
 
     assert_eq!(harness.store.journal(), vec![true, false]);
-    let put_end = harness.log_pos("put-end").expect("file PUT");
-    let create_at = harness.log_pos("create").expect("create");
-    let discard_at = harness.log_pos("spool-discard").expect("discard");
-    assert!(put_end < create_at, "create follows both acknowledged PUTs");
+    let log = harness.log.lock().unwrap();
+    let create_at = log.iter().position(|entry| *entry == "create").expect("create");
+    assert_eq!(
+        log[..create_at].iter().filter(|entry| **entry == "put-end").count(),
+        2,
+        "create follows both acknowledged PUTs"
+    );
+    let discard_at = log.iter().position(|entry| *entry == "spool-discard").expect("discard");
+    drop(log);
     assert!(create_at < discard_at, "cleanup is ordered after the terminal commit");
     assert_eq!(harness.spool.body_count(), 0);
     assert!(harness.runner.jobs.is_empty());
@@ -80,6 +85,11 @@ fn put_retry_replays_only_the_unfinished_object() {
     let state = harness.transport.state();
     assert_eq!(state.upload_url_calls, 2, "URLs are reused at Put");
     assert_eq!(state.uploads.len(), 3, "the file object is not re-sent");
+    assert_ne!(state.uploads[0].0, state.uploads[1].0);
+    assert_eq!(
+        state.uploads[1].0, state.uploads[2].0,
+        "the retry resends the thumbnail"
+    );
     assert_eq!(state.creates.len(), 1);
     drop(state);
     assert_eq!(harness.spool.writes(), 1, "no re-encryption on a Put retry");
@@ -143,6 +153,7 @@ fn cancel_during_put_waits_for_worker_exit_before_discarding() {
         Arc::clone(&harness.log),
     )));
     std::thread::scope(|scope| {
+        let release_tx = release_tx;
         let handle = scope.spawn(move || work.run());
         started_rx.recv().expect("PUT started");
         let cancel = harness.runner.handle(Input::Command(Command::Cancel(JobId::new(1))));
@@ -201,8 +212,8 @@ fn stale_attempt_and_progress_answers_change_nothing() {
 
     let stale = Answer {
         job: JobId::new(1),
-        attempt: Attempt::from_number(1),
-        kind: WorkKind::Stage(Stage::Read),
+        attempt: Attempt::from_number(0),
+        kind: WorkKind::Stage(Stage::Hash),
         bundle: None,
         evidence: None,
         result: WorkResult::Succeeded,
@@ -210,8 +221,8 @@ fn stale_attempt_and_progress_answers_change_nothing() {
     assert!(harness.runner.handle(Input::Answer(Box::new(stale))).is_empty());
     let stale_progress = Input::Progress(WorkProgress {
         job: JobId::new(1),
-        attempt: Attempt::from_number(1),
-        stage: Stage::Read,
+        attempt: Attempt::from_number(0),
+        stage: Stage::Hash,
         done: 1,
         total: 1,
     });
@@ -273,6 +284,7 @@ fn created_answer_during_abort_wins_the_cancellation() {
         Arc::clone(&harness.log),
     )));
     std::thread::scope(|scope| {
+        let release_tx = release_tx;
         let handle = scope.spawn(move || work.run());
         started_rx.recv().expect("create started");
         let cancel = harness.runner.handle(Input::Command(Command::Cancel(JobId::new(1))));

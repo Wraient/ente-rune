@@ -224,3 +224,65 @@ fn shutdown_cancels_queued_and_running_jobs_and_refuses_new_work() {
         }]
     ));
 }
+
+#[test]
+fn dedupe_rehashes_before_accepting_a_same_size_replacement() {
+    let mut harness = Harness::new(b"duplicate source");
+    harness.store.set_duplicate(DuplicateMatch {
+        file_id: 44,
+        collection_id: 10,
+        key: None,
+    });
+    harness.start(1);
+    assert!(harness.spawn.run_next(), "Read work");
+    harness.drain_inputs();
+    assert!(harness.spawn.run_next(), "Hash work");
+    harness.drain_inputs();
+    // Dedupe skips Encrypt, so replace the bytes with the same size and stamp.
+    harness.source.replace_same_stamp(1, b"duplicate sourcx");
+    let events = harness.drive();
+    assert_eq!(failures(&events), vec![Failure::SourceChanged]);
+    assert_eq!(finished(&events), Vec::<Outcome>::new());
+    assert_eq!(harness.transport.state().upload_url_calls, 0);
+}
+
+#[test]
+fn source_change_between_put_failure_and_retry_restarts_at_read() {
+    let mut harness = Harness::new(b"source changes before retry");
+    harness.transport.configure(|state| {
+        state.put_results = std::collections::VecDeque::from([Ok(()), Err(TransportError::Transient)]);
+    });
+    let events = harness.start_and_drive(1);
+    assert_eq!(failures(&events), vec![Failure::Transient]);
+    assert_eq!(harness.spool.writes(), 1);
+    harness.source.bump_once();
+    let mut events = harness.command(Command::Retry(JobId::new(1)));
+    events.extend(harness.drive());
+    assert_eq!(
+        failures(&events),
+        vec![Failure::SourceChanged],
+        "the stale ciphertext is not replayed after the source changes"
+    );
+    assert!(harness.transport.state().creates.is_empty());
+    let mut events = harness.command(Command::Retry(JobId::new(1)));
+    events.extend(harness.drive());
+    assert_eq!(finished(&events), vec![Outcome::Uploaded(701)]);
+    assert_eq!(harness.spool.writes(), 2, "the replacement is re-encrypted");
+    assert_eq!(harness.transport.state().upload_url_calls, 4);
+}
+
+#[test]
+fn oversized_title_is_refused_before_admission() {
+    let mut harness = Harness::new(b"title bound");
+    let mut spec = harness.spec(1);
+    spec.title = ente_core::crypto::SecretString::new("a".repeat(MAX_TITLE_BYTES + 1));
+    let events = harness.runner.handle(Input::Command(Command::Start(spec)));
+    assert!(matches!(
+        events.as_slice(),
+        [Event::Refused {
+            reason: Refusal::OversizedJob,
+            ..
+        }]
+    ));
+    assert!(harness.runner.jobs.is_empty());
+}

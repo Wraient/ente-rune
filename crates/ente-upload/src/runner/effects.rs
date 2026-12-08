@@ -14,9 +14,15 @@ use std::sync::Arc;
 impl Runner {
     pub(crate) fn feed(&mut self, job: &mut Job, event: UploadEvent, events: &mut Vec<Event>) {
         let before = job.state;
+        self.advance(job, event, events);
+        self.observe(job, before, events);
+    }
+
+    /// Feed an event from inside another effect batch. The outermost `feed` owns
+    /// publication, so a nested failure is reported exactly once.
+    pub(crate) fn advance(&mut self, job: &mut Job, event: UploadEvent, events: &mut Vec<Event>) {
         let effects = machine::step(&mut job.state, event);
         self.apply(job, effects, events);
-        self.observe(job, before, events);
     }
 
     pub(crate) fn apply(&mut self, job: &mut Job, effects: Vec<UploadEffect>, events: &mut Vec<Event>) {
@@ -25,7 +31,7 @@ impl Runner {
                 UploadEffect::Run { attempt, stage } => {
                     if job.bundle.is_none() {
                         let Some(spec) = job.spec.take() else {
-                            self.feed(
+                            self.advance(
                                 job,
                                 UploadEvent::Failed {
                                     attempt,
@@ -46,7 +52,7 @@ impl Runner {
                     stage,
                 } => {
                     let Some(mut bundle) = job.bundle.take() else {
-                        self.feed(
+                        self.advance(
                             job,
                             UploadEvent::Failed {
                                 attempt,
@@ -60,7 +66,7 @@ impl Runner {
                     if Bundle::needs_fresh_artifacts(stage) && self.seams.spool.discard(bundle.spool_id()).is_err() {
                         bundle.attempt = previous;
                         job.bundle = Some(bundle);
-                        self.feed(
+                        self.advance(
                             job,
                             UploadEvent::Failed {
                                 attempt,
@@ -84,7 +90,7 @@ impl Runner {
                 }
                 UploadEffect::Reconcile { attempt, evidence: _ } => {
                     let Some(record) = job.bundle.as_mut().and_then(|bundle| bundle.evidence.take()) else {
-                        self.feed(
+                        self.advance(
                             job,
                             UploadEvent::Reconciled {
                                 attempt,
@@ -115,6 +121,8 @@ impl Runner {
                     {
                         let _ = self.seams.spool.discard(bundle.spool_id());
                     }
+                    // A stale `Committing` row after a failed settlement write is
+                    // resolved by `Store::find_commit` on restart; it cannot resend.
                     let _ = self.seams.store.journal(JournalEntry::Settled { job: job.id });
                 }
                 UploadEffect::Progress { stage, done, total } => {

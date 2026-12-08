@@ -163,6 +163,7 @@ impl Work {
             Ok(result) => result,
             Err(_) => WorkResult::Panicked,
         };
+        let wake = WakeGuard(Arc::clone(&answers));
         answers.complete(Answer {
             job,
             attempt,
@@ -171,7 +172,15 @@ impl Work {
             evidence,
             result,
         });
-        answers.wake();
+        drop(wake);
+    }
+}
+
+/// A panicking answer sink must not strand the host without a wake.
+struct WakeGuard(Arc<dyn AnswerSink>);
+impl Drop for WakeGuard {
+    fn drop(&mut self) {
+        self.0.wake();
     }
 }
 

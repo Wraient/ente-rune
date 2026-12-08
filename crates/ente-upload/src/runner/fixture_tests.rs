@@ -26,6 +26,7 @@ pub(crate) struct FakeSource {
     opens: AtomicUsize,
     panic: AtomicBool,
     change_at: Mutex<Option<usize>>,
+    bump: AtomicBool,
 }
 
 impl FakeSource {
@@ -46,6 +47,7 @@ impl FakeSource {
             opens: AtomicUsize::new(0),
             panic: AtomicBool::new(false),
             change_at: Mutex::new(None),
+            bump: AtomicBool::new(false),
         }
     }
 
@@ -64,6 +66,21 @@ impl FakeSource {
     pub(crate) fn change_at(&self, open: usize) {
         *self.change_at.lock().unwrap() = Some(open);
     }
+
+    /// Change the stamp once, then keep it stable: a source replaced between two
+    /// stages, not on every open.
+    pub(crate) fn bump_once(&self) {
+        self.bump.store(true, Ordering::SeqCst);
+    }
+
+    /// Replace the bytes while keeping the reported size and timestamp.
+    pub(crate) fn replace_same_stamp(&self, id: u64, data: &[u8]) {
+        let mut map = self.data.lock().unwrap();
+        let (current, stamp) = map.get_mut(&id).expect("source");
+        assert_eq!(current.len(), data.len(), "same-size replacement");
+        *current = data.to_vec();
+        let _ = stamp;
+    }
 }
 
 impl Source for FakeSource {
@@ -72,13 +89,14 @@ impl Source for FakeSource {
         if self.panic.load(Ordering::SeqCst) {
             panic!("fake source panic");
         }
-        let (data, mut stamp) = self
-            .data
-            .lock()
-            .unwrap()
-            .get(&source.get())
-            .cloned()
-            .ok_or(SourceError::Missing)?;
+        let (data, mut stamp) = {
+            let mut map = self.data.lock().unwrap();
+            let (data, stamp) = map.get_mut(&source.get()).ok_or(SourceError::Missing)?;
+            if self.bump.swap(false, Ordering::SeqCst) {
+                stamp.modified_ms += 1;
+            }
+            (data.clone(), *stamp)
+        };
         if self.change_at.lock().unwrap().is_some_and(|at| index >= at) {
             stamp.modified_ms += 1;
         }
@@ -179,7 +197,7 @@ impl PutGate {
 #[derive(Default)]
 pub(crate) struct TransportState {
     pub(crate) upload_url_calls: usize,
-    pub(crate) uploads: Vec<(u64, Vec<u8>)>,
+    pub(crate) uploads: Vec<(String, u64, Vec<u8>)>,
     pub(crate) put_results: VecDeque<Result<(), TransportError>>,
     pub(crate) creates: Vec<CreateFileRequest>,
     pub(crate) create_results: VecDeque<Result<i64, TransportError>>,
@@ -246,7 +264,7 @@ impl Transport for FakeTransport {
         })
     }
 
-    fn put(&self, _url: &str, length: u64, body: &mut dyn Read) -> Result<(), TransportError> {
+    fn put(&self, url: &str, length: u64, body: &mut dyn Read) -> Result<(), TransportError> {
         self.log.lock().unwrap().push("put-start");
         if let Some(gate) = self.gate.lock().unwrap().clone() {
             gate.wait();
@@ -257,7 +275,7 @@ impl Transport for FakeTransport {
             return Err(TransportError::Transient);
         }
         let mut state = self.state.lock().unwrap();
-        state.uploads.push((length, data));
+        state.uploads.push((url.to_owned(), length, data));
         self.log.lock().unwrap().push("put-end");
         state.put_results.pop_front().unwrap_or(Ok(()))
     }

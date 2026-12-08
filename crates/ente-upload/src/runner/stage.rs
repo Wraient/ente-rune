@@ -125,6 +125,21 @@ fn dedupe(bundle: &mut Bundle, seams: &Seams) -> StageResult {
     let Some(matched) = found else {
         return StageResult::Succeeded;
     };
+    // A duplicate skips Encrypt, so the digest check there cannot protect this
+    // path. Re-hash before accepting the match: the source may have been replaced
+    // with same-size content and an unchanged stamp.
+    let mut opened = match seams.source.open(bundle.spec.source) {
+        Ok(opened) => opened,
+        Err(error) => return StageResult::Failed(source_failure(error)),
+    };
+    if Some(opened.stamp) != bundle.stamp {
+        return StageResult::Failed(Failure::SourceChanged);
+    }
+    match dedupe_hash(&mut opened.reader) {
+        Ok(digest) if digest == *hash => {}
+        Ok(_) => return StageResult::Failed(Failure::SourceChanged),
+        Err(_) => return StageResult::Failed(Failure::Io),
+    }
     if matched.collection_id == bundle.spec.collection_id {
         let file_id = matched.file_id;
         bundle.duplicate = Some(matched);
@@ -200,6 +215,9 @@ fn encrypt_stage(
     };
     if opened.stamp != stamp {
         return StageResult::Failed(Failure::SourceChanged);
+    }
+    if chunk_count(stamp.size) >= MULTIPART_CHUNKS {
+        return StageResult::Failed(Failure::Unsupported);
     }
     let key = Key::generate();
     let mut encrypted = None;
@@ -327,6 +345,14 @@ fn upload_urls(bundle: &mut Bundle, seams: &Seams) -> StageResult {
 }
 
 fn put(bundle: &mut Bundle, seams: &Seams, cancel: &CancelToken, progress: &mut dyn FnMut(u64, u64)) -> StageResult {
+    let Some(stamp) = bundle.stamp else {
+        return StageResult::Failed(Failure::Io);
+    };
+    match seams.source.open(bundle.spec.source) {
+        Ok(opened) if opened.stamp == stamp => {}
+        Ok(_) => return StageResult::Failed(Failure::SourceChanged),
+        Err(error) => return StageResult::Failed(source_failure(error)),
+    }
     if let Some(file) = bundle.file.as_ref().filter(|file| !file.uploaded) {
         let (Some(url), ciphertext_size) = (file.object.as_ref(), file.ciphertext_size) else {
             return StageResult::Failed(Failure::Io);

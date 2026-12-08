@@ -92,10 +92,10 @@ seams are in [`runner/seams.rs`](../../crates/ente-upload/src/runner/seams.rs).
 - **Not in this slice:** a real HTTP/store/spool implementation, multipart and ciphertext
   Content-MD5 (2b refuses five-or-more chunks with `Unsupported`), the bounded retry/backoff
   machine (2b), EXIF/thumbnail generation (3a/3b seams return the reference-shaped payload),
-  durable journal quotas (4a), ZIP/video (5), and sync/feature/app wiring. Wiring is the next slice:
-  `ente-sync` supplies a `Spawn` over its blocking pool, an `AnswerSink` over its command channel
-  and waker, and adapters for the transport/store/source seams; `ente-upload` changes no other
-  crate.
+  durable journal quotas (4a), ZIP/video (5), and sync/feature/app wiring. Slice 2b is the next
+  step; the adapter and fixture journeys come before product wiring, and slice 4b supplies the
+  `ente-sync` `Spawn` over its blocking pool, an `AnswerSink` over its command channel and waker,
+  and the transport/store/source adapters. `ente-upload` changes no other crate here.
 
 ## Executable file machine
 
