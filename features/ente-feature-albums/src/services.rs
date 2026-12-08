@@ -1,17 +1,24 @@
-//! Runs the albums machine's effects: cover decodes through `ente-media`'s pool and the
-//! terminal answers that feed back into [`crate::machine`]. The paged query lands in the
-//! follow-up; this slice is fixture-driven and paints real covers.
+//! Runs the albums machine's effects: the paged engine query, cover decodes through
+//! `ente-media`'s pool, and the terminal answers that feed back into [`crate::machine`].
+//!
+//! The shell owns the engine and the window waker. It links its handle once boot has one and
+//! feeds one engine stream to this feature; fixtures and headless albums never open a profile.
 
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
 
 use ente_media::{DecodeExecutor, DecodePool, DropReason, Job, ManualDecodePool, SubmitError, Wake};
+use ente_sync::auth::AuthState;
+use ente_sync::{
+    Command, EngineHandle, Event as EngineEvent, QueryAnswer, QueryFailure, QueryOwner, QueryRequest, QueryTicket,
+};
 use rune::{Tx, Waker};
 
+use crate::loader::{self, LoaderEffect, LoaderEvent, LoaderState};
 use crate::machine::{AlbumsEffect, AlbumsEvent, AlbumsState, LayoutState, SortBy, advance};
 use crate::sort_menu::{self, SortMenuEvent, SortMenuState};
-use crate::{Albums, PoolSlot};
+use crate::{Albums, EngineLink, PoolSlot};
 
 /// Decode threads: covers are small; the UI and sync threads need cores too (gallery precedent).
 const DECODE_WORKERS: usize = 2;
@@ -33,6 +40,106 @@ impl Albums {
             Ok(pool) => self.pool = PoolSlot::Started(pool),
             // A missing decoder only leaves cover placeholders; no album data is lost.
             Err(error) => log::warn!("albums: cover decode pool unavailable: {error}"),
+        }
+    }
+
+    /// Adopts the shell's engine and the consumer identity allocated for this feature. A
+    /// restart replaces the handle and owner; a page in flight on the old handle is aborted
+    /// and its attempt settles as failed, so nothing waits for an answer that cannot come.
+    pub fn link_engine(&mut self, engine: EngineHandle, owner: QueryOwner) {
+        let generation = engine.worker_generation();
+        self.engine = EngineLink::Linked {
+            engine,
+            owner,
+            generation,
+        };
+        self.next_ticket = 0;
+        let effects = loader::step(
+            &mut self.loader,
+            LoaderEvent::Abort {
+                message: "the engine restarted".into(),
+            },
+        );
+        let mut events = VecDeque::new();
+        let mut rebuild = false;
+        self.run_loader(effects, &mut events);
+        self.drain_events(&mut events, &mut rebuild);
+        self.signed_in = false;
+    }
+
+    /// Feeds one engine event. Query answers are accepted only from this feature's own
+    /// `QueryOwner` and worker generation; the loader additionally checks the ticket and
+    /// query it names, so a stale or foreign page changes nothing.
+    pub fn engine_event(&mut self, event: &EngineEvent) -> bool {
+        match event {
+            EngineEvent::QueryAnswer {
+                owner,
+                ticket,
+                query,
+                result,
+            } => {
+                let EngineLink::Linked {
+                    owner: mine,
+                    generation,
+                    ..
+                } = &self.engine
+                else {
+                    return false;
+                };
+                if owner != mine || ticket.generation != *generation {
+                    return false;
+                }
+                self.answer(*ticket, *query, result.clone())
+            }
+            EngineEvent::AuthChanged(auth) => match auth {
+                AuthState::SignedIn { .. } => {
+                    if self.signed_in {
+                        return false;
+                    }
+                    self.signed_in = true;
+                    self.session_started()
+                }
+                AuthState::SignedOut | AuthState::SignOutFailed => {
+                    self.signed_in = false;
+                    false
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The owner/generation-checked half of [`Self::engine_event`]: one answer through the
+    /// loader and into the machine.
+    fn answer(
+        &mut self,
+        ticket: QueryTicket,
+        query: ente_sync::Query,
+        result: Result<QueryAnswer, QueryFailure>,
+    ) -> bool {
+        let effects = loader::step(&mut self.loader, LoaderEvent::Answer { ticket, query, result });
+        let mut events = VecDeque::new();
+        let mut rebuild = false;
+        self.run_loader(effects, &mut events);
+        self.drain_events(&mut events, &mut rebuild);
+        rebuild
+    }
+
+    /// The first signed-in answer after a link: load the list, or refresh one left by an
+    /// earlier session.
+    fn session_started(&mut self) -> bool {
+        match &self.state {
+            // `Loading` holds attempt 0 with no answer in flight; the shell runs this first load.
+            AlbumsState::Loading { .. } => {
+                let effects = self.initial_load();
+                let mut events = VecDeque::new();
+                let mut rebuild = false;
+                self.run_effects(effects, &mut events, &mut rebuild);
+                self.drain_events(&mut events, &mut rebuild);
+                rebuild
+            }
+            AlbumsState::Failed { .. } => self.handle(AlbumsEvent::Retry, None),
+            AlbumsState::Ready(_) | AlbumsState::Empty { .. } => self.handle(AlbumsEvent::Reload, None),
         }
     }
 
@@ -67,9 +174,11 @@ impl Albums {
         changed
     }
 
-    /// Fixture scenes are settled once laid out, visible covers painted and nothing decoding.
+    /// Scenes settle once laid out, visible covers painted, no page in flight and nothing
+    /// decoding; idle then draws no frames.
     pub fn settled(&self) -> bool {
         self.decoding() == 0
+            && matches!(self.loader, LoaderState::Idle)
             && match &self.state {
                 AlbumsState::Loading { .. } => false,
                 AlbumsState::Ready(data) => {
@@ -116,9 +225,7 @@ impl Albums {
             match effect {
                 AlbumsEffect::Rebuild => *rebuild = true,
                 AlbumsEffect::OpenAlbum(id) => self.open_album.push_back(id),
-                // The engine query wiring (paged assembly under one QueryOwner) follows in
-                // the next slice; fixtures keep their shown list on a reload.
-                AlbumsEffect::Load { .. } => {}
+                AlbumsEffect::Load { attempt } => self.load(attempt, events),
                 AlbumsEffect::Decode(job) => self.submit(job, events),
                 AlbumsEffect::CancelCovers { targets } => {
                     if let PoolSlot::Started(pool) = &self.pool {
@@ -127,6 +234,61 @@ impl Albums {
                     }
                 }
                 AlbumsEffect::Paint { pixels, image } => pixels.set(image.width, image.height, image.pixels),
+            }
+        }
+    }
+
+    /// Starts one paged load. Fixtures have no engine: their `Load` settles with an explicit,
+    /// attempt-matched failure instead of leaving the skeleton waiting forever (issue #130).
+    fn load(&mut self, attempt: u64, events: &mut VecDeque<AlbumsEvent>) {
+        let generation = match &self.engine {
+            EngineLink::Linked { generation, .. } => *generation,
+            EngineLink::Off => {
+                events.push_back(AlbumsEvent::AlbumsFailed {
+                    attempt,
+                    message: "the engine is not running".into(),
+                });
+                return;
+            }
+        };
+        self.next_ticket = self.next_ticket.saturating_add(1);
+        let effects = loader::step(
+            &mut self.loader,
+            LoaderEvent::Load {
+                attempt,
+                generation,
+                ticket: self.next_ticket,
+            },
+        );
+        self.run_loader(effects, events);
+    }
+
+    fn run_loader(&mut self, effects: Vec<LoaderEffect>, events: &mut VecDeque<AlbumsEvent>) {
+        for effect in effects {
+            match effect {
+                LoaderEffect::Query { ticket, query } => {
+                    let refused = match &self.engine {
+                        EngineLink::Linked { engine, owner, .. } => engine
+                            .send(Command::Query(QueryRequest {
+                                owner: *owner,
+                                ticket,
+                                query,
+                            }))
+                            .err()
+                            .map(|refused| format!("could not ask the engine: {refused}")),
+                        EngineLink::Off => Some("the engine is not running".into()),
+                    };
+                    if let Some(message) = refused {
+                        let effects = loader::step(&mut self.loader, LoaderEvent::Abort { message });
+                        self.run_loader(effects, events);
+                    }
+                }
+                LoaderEffect::Loaded { attempt, albums } => {
+                    events.push_back(AlbumsEvent::AlbumsLoaded { attempt, albums });
+                }
+                LoaderEffect::Failed { attempt, message } => {
+                    events.push_back(AlbumsEvent::AlbumsFailed { attempt, message });
+                }
             }
         }
     }

@@ -84,11 +84,14 @@ pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.gallery.model.now = now;
     if let Some(engine) = s.engine() {
         for event in engine.drain_events() {
+            // Albums owns its own `QueryOwner` and ignores every answer stamped otherwise.
+            changed |= s.albums.engine_event(&event);
             changed |= engine_event(s, event, now, tx);
         }
     }
     #[cfg(test)]
     if let Some(event) = s.test_event.take() {
+        changed |= s.albums.engine_event(&event);
         changed |= engine_event(s, event, now, tx);
     }
     if let Some(event) = auth_link::timer_step(&mut s.resend, TimerEvent::Poll, now) {
@@ -141,6 +144,9 @@ fn run_boot(s: &mut State, event: BootEvent, tx: &mut Tx) -> bool {
             }
             boot::BootEffect::LinkGallery(handle) => {
                 s.fit.borrow_mut().spawn = engine_spawn(handle.clone());
+                // Each consumer takes its own identity from the shared handle; answers echo it.
+                let albums_owner = handle.query_owner();
+                s.albums.link_engine(handle.clone(), albums_owner);
                 s.gallery.link_engine(handle);
                 changed = true;
             }

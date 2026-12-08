@@ -2,12 +2,11 @@
 
 The Albums rail entry renders a sectioned album grid over the engine's paged album query
 (`Command::Query(Albums)`), through the same [`AlbumEntry`] view model the fixtures use.
-The headless behavior core ([`machine`], [`covers`], [`layout`]) landed first (viewer S4
-PR-1 precedent). This slice adds the Rune [`view`], the sort menu, [`services`]' cover
-decode-pool plumbing, the #126 reload fix and the scenes; the paged engine query and
-shell wiring are the next slice (the design below is their contract). Production keeps
-the Albums destination's placeholder until that query lands; fixture scenes drive the same
-machine without a profile.
+The headless behavior core ([`machine`], [`covers`], [`layout`]) and the Rune [`view`],
+sort menu, cover decode-pool plumbing and scenes landed first; this slice adds the paged
+[`loader`] and the shell wiring. Production mounts the same overview the fixtures drive as
+soon as a session signs in; the shell links its `EngineHandle` once boot has one. Fixture
+scenes drive the same machine without a profile.
 
 Cover decodes go through the same `ente-media` pool the gallery uses; refused submits
 synthesize the `CoverDropped { reason: Budget }` answer the admission reserved. A tile
@@ -47,6 +46,19 @@ additionally drops the uncategorized placeholder, hidden, archive and trash pseu
 `collection-summary.ts:30-41`). This core additionally drops `Hidden` collections (the
 default-hidden collections, `collection.ts:1282`) and empty `Favourites` itself.
 
+## Engine wiring
+
+The shell links its `EngineHandle` to [`Albums`] once boot has one and hands the feature the
+consumer identity it allocated (`EngineHandle::query_owner`, `crates/ente-sync/src/query.rs`).
+One engine stream feeds every consumer; an answer carries its owner, ticket and query, so an
+answer for another consumer, an older worker generation or a superseded page changes nothing.
+`AuthChanged(SignedIn)` runs the first load (`Albums::initial_load`) or a background `Reload`
+after a session refresh; `SignedOut`/`SignOutFailed` only clear the linked-session flag and
+keep the shown list. Relinking after an engine restart aborts an in-flight page and settles
+its attempt as `Failed`; the next signed-in answer loads again. A refused send is that
+attempt's terminal `Failed`. Fixture scenes have no engine: their `Load` settles with an
+explicit attempt-matched failure instead of leaving the skeleton (issue #130).
+
 ## Groups
 
 The "Ente" section holds every displayable album, including shares in both directions, as the
@@ -67,7 +79,8 @@ into `Loading`. `Reload` while `Loading` is ignored: one flight at a time. Every
 visible rows, the cover generation and the chosen sort, so a list that empties or fails
 and then refills re-admits its covers and keeps its sort (Electron persists the
 preference, `use-gallery-preferences.ts:28-29`). Production starts `Loading` with attempt
-0; the shell emits `Albums::initial_load` (`Load { attempt: 0 }`) before anything else.
+0; the first `AuthChanged(SignedIn)` runs `Albums::initial_load` (`Load { attempt: 0 }`)
+before anything else.
 The album list itself is bounded at admission (`MAX_ALBUMS`, 8192): an oversized fresh
 load fails explicitly into `Failed` (never a silent truncation), while an oversized
 background reload keeps the shown list like any failed reload.

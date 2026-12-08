@@ -1,9 +1,9 @@
-//! The Albums overview: a sectioned album grid over fixture [`AlbumEntry`] lists until the
-//! engine's album query lands.
+//! The Albums overview: a sectioned album grid over the engine's paged Albums query.
 //!
-//! [`machine`] holds the state machine and the pure `advance`; [`fixture`] builds the scene
-//! lists. [`services`] runs the decode-pool effects and owns the shell-facing [`Albums`];
-//! [`view`] draws the grid and [`sort_menu`] its sort menu.
+//! [`machine`] holds the explicit state machine and the pure `advance`; [`loader`] assembles
+//! one paged answer; [`fixture`] builds the scene lists. [`services`] runs the engine query
+//! and decode-pool effects and owns the shell-facing [`Albums`]; [`view`] draws the grid and
+//! [`sort_menu`] its sort menu.
 
 #![forbid(unsafe_code)]
 
@@ -11,6 +11,7 @@ pub mod admission;
 pub mod covers;
 pub mod fixture;
 pub mod layout;
+pub mod loader;
 pub mod machine;
 pub mod services;
 pub mod sort_menu;
@@ -23,11 +24,15 @@ mod cover_tests;
 #[cfg(test)]
 mod findings_tests;
 #[cfg(test)]
+mod loader_tests;
+#[cfg(test)]
 mod machine_tests;
 #[cfg(test)]
 mod reload_tests;
 #[cfg(test)]
 mod round2_tests;
+#[cfg(test)]
+mod services_tests;
 #[cfg(test)]
 mod view_tests;
 
@@ -35,9 +40,21 @@ pub use services::DECODE_QUEUE;
 pub use sort_menu::{SortMenuEvent, SortMenuState};
 
 use ente_media::DecodeExecutor;
+use ente_sync::{EngineHandle, QueryOwner};
 use std::collections::VecDeque;
 
 use machine::{AlbumsEvent, AlbumsState, SortBy};
+
+/// The engine connection and its one query owner. `Off` for fixtures and scenes.
+pub(crate) enum EngineLink {
+    Off,
+    Linked {
+        engine: EngineHandle,
+        /// This consumer's identity; only answers echoed for it are accepted.
+        owner: QueryOwner,
+        generation: u64,
+    },
+}
 
 /// Which decode executor is built on [`Albums::start`]. Tests inject a manual pool so
 /// completion is deterministic; production builds `ente_media::DecodePool`.
@@ -49,14 +66,21 @@ pub(crate) enum PoolSlot {
 
 pub struct Albums {
     pub(crate) state: AlbumsState,
+    /// The paged engine load under one attempt, if one is in flight.
+    pub(crate) loader: loader::LoaderState,
     pub(crate) menu: SortMenuState,
+    pub(crate) engine: EngineLink,
     pub(crate) pool: PoolSlot,
+    /// Unique per consumer; each page mints the next ticket (engine tickets start at 1).
+    pub(crate) next_ticket: u64,
+    /// The last auth answer, so a repeated `SignedIn` does not reload the list.
+    pub(crate) signed_in: bool,
     /// Pressed tiles' album ids in press order, waiting for the shell (album page slice follows).
     pub(crate) open_album: VecDeque<i64>,
 }
 
 impl Albums {
-    /// Waiting for the album list; the engine query answers it once that slice lands.
+    /// Waiting for the album list; the shell runs [`Albums::initial_load`] once signed in.
     pub fn loading() -> Self {
         Self {
             state: AlbumsState::Loading {
@@ -66,14 +90,18 @@ impl Albums {
                 sort_by: SortBy::DEFAULT,
                 visible: None,
             },
+            loader: loader::LoaderState::Idle,
             menu: SortMenuState::Closed,
+            engine: EngineLink::Off,
             pool: PoolSlot::Default,
+            next_ticket: 0,
+            signed_in: false,
             open_album: VecDeque::new(),
         }
     }
 
-    /// The first query the shell runs after [`Albums::loading`]: `Loading` holds attempt 0
-    /// with no answer in flight, so the shell emits this `Load { attempt: 0 }` before
+    /// The first query after [`Albums::loading`]: `Loading` holds attempt 0 with no answer in
+    /// flight, so the first signed-in engine event runs this `Load { attempt: 0 }` before
     /// anything else. Empty once the first answer lands.
     pub fn initial_load(&self) -> Vec<machine::AlbumsEffect> {
         match &self.state {
