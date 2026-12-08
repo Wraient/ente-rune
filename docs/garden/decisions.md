@@ -1019,6 +1019,58 @@ that completion flag. This conservative rule also keeps a previously complete re
 pending after a dropped smaller result; it remains mounted and sharp. A future coverage-reuse
 optimization may carry explicit provenance, tracked with the remaining #82 work.
 
+## Size exception: agent driver PR1 (virtual clock, mock mode, assertions)
+
+Agent driver: size exception — orchestrator-approved; the protocol, driver and run loop
+are one capability that cannot be exercised separately.
+
+PR1 of the `--agent` driver lands at ~2,233 counted lines against the 1,000 budget (local
+guardrails warns; CI needs the `size-exception` label plus this entry). It cannot split
+at a capability boundary:
+
+- The counted bulk is one capability in four modules: `apps/desktop/src/agent/driver.rs`
+  (~770 lines: the `Driver` session and command dispatch), `apps/desktop/src/agent/seed.rs`
+  (~110 lines: the explicit `SeedState` machine, split out by the 800-line file cap),
+  `apps/desktop/src/agent/protocol.rs` (~595 lines: key parsing, secret validation,
+  assertion matching, run-dir evidence) and `apps/desktop/src/agent/mod.rs` (~246 lines:
+  explicit `RunLoopState` machine and run loop). Each command is 5–30 lines; no command works
+  without the session setup (engine start, gallery link, secret snapshot, run-dir
+  evidence), and the split is purely the 800-line file cap — the two halves call each
+  other constantly and would land dead separately.
+- Mock mode (`MockSync::EmptyLibrary`, the reseed on first `SignedIn`) is the same
+  session setup with a different `Config`: landing the driver without it ships a CLI
+  that can only run against the real profile, which the brief forbids touching, and
+  landing the mock without the driver ships unused code (the loopback server's only
+  other consumer is `wiring_tests`).
+- The remainder (~300 lines) is the option parsing (`options.rs`), the `lib.rs`/`main.rs`
+  hook, `scripts/agent-drive` and the AGENTS.md pointer — all required to invoke the
+  driver at all.
+- The capability split already happened: PR2 takes real-clock mode, the `metrics`
+  command and the CI wiring. The residual ~1,022 lines over budget are dispatch arms,
+  redaction guards, the explicit `SeedState`/`RunLoopState` total tables and zeroizing
+  `Secret` plumbing, not a separable capability; trimming them further would golf the
+  code (duplicate match arms, abbreviated diagnostics) against review-checklist #25's
+  total-transition-table spirit. The post-merge growth over the original ~1,168 estimate
+  is the 2FA-mock merge (combined `MockSync` + `SecondFactorMode`), the review round-1
+  hardening (evidence redaction, fail-closed secrets, run-dir hardening, teardown and
+  hit-testing), and the compliance hardening above.
+- Round-2 (review round 2, 13 threads): +127 counted lines (2,022 → 2,149), all
+  fix-required: single-reader stdin, BrokenPipe-only quiet exit, exact OTP-box keys with text-lookup exclusion and skipped failure snaps,
+  component-wise run-dir checks with `O_NOFOLLOW` opens and staged `final.json`,
+  empty-object/empty-needle rejection, drag `verify_hit` with fraction-first finite
+  steps, `SignOutNotAdmitted` as signed-in, wrapper reply validation and quit checks,
+  plus `protocol_tests.rs` split out so `protocol.rs`/`driver.rs` stay under the
+  800-line file cap. Follow-up #128 tracks gallery scroll-restore on mount.
+- Round-3 (final fix round, 5 items): +84 counted lines (2,149 → 2,233), all
+  fix-required: system-ancestor symlink tolerance (pure `system_symlink` rule
+  plus a live-ancestor test, so macOS `--run-dir "$(mktemp -d)"` is accepted
+  while planted links stay refused), the planted-symlink transcript test gated
+  on unix, Windows stage-then-rename evidence and transcript pre-check via
+  test-pinned `std` helpers (unix `O_NOFOLLOW`/0600 claims narrowed to unix),
+  and drag/wheel delivery asserted through the presented scroll position with
+  the recorded-input test fields removed. Mutation-verified: a false rule, a
+  false wiring check, a write-follows-link `write_private_std`, a pre-check-less
+  transcript open, and dropped pointer/wheel delivery each fail their test.
 ## Viewer slice 3: documented compositor and bounded broker first (2026-12-05)
 
 Source: approved slice-3 scoping; pinned Rune source/API audit in
