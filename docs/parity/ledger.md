@@ -230,6 +230,7 @@ plans per family are in [viewer.md](../design/viewer.md#locked-decoder-audit-202
 | HLS / encrypted streams / quality selection | H: playlist-backed player, original-quality fallback through V | No player/demux/segment pipeline | Gap #62 |
 | Live photos (still + motion/video + audio/mute) | L: image/video ZIP, independent conversion, composited play/mute; Linux fallback V | No component extraction/player | Gap #62 |
 | Motion photos | No separate embedded-motion JPEG extractor found in scoped web/gallery/new/photos/apps/photos/desktop viewer code. Media represented as FileType.livePhoto follows L; a plain JPEG is only a still via I. Mobile ingestion may normalize it before web viewing. | No motion/live support | Gap #62 for L representation; raw embedded-motion behavior needs paired fixtures |
+| Video playback (`ente-video`, slice 3) | External `ffmpeg` CLI process writing plaintext temp files (`desktop/src/main/services/ffmpeg.ts:17-59`, `ffmpeg-worker.ts:84-295`) + playable/HLS `<video>` URL (`web/packages/gallery/components/viewer/data-source-core.ts:264-315`, rev `82415ed`) | Headless `crates/ente-video`: safe custom `Read + Seek` AVIO (`ffmpeg-next` 9.1.0 `StreamIo`), explicit `DecoderState` machine, NV12 + 48 kHz stereo s16 PCM bounded queues, EOF drain, display-matrix rotation, bounded live-worker admission, frames up to 64 MiB NV12 (8K plays; larger frames are a gap: Corrupt at open); Linux active, non-Linux stubbed | Accurate seek + `VideoColor`/`ColorMatrix` + SAR metadata (`wip/video-decode-full`, slice 3b), viewer wiring (slice 4), encrypted source (slice 5; its reads must return promptly: a stalled read holds one of 16 decode slots until it returns, since FFmpeg's interrupt callback cannot preempt a call in progress, and Electron's separate `ffmpeg` process has no such shared cap — see [design](../design/video-engine.md#stalls-panics-and-admission)), per-OS packaging (slice 8), HDR tone-mapping (slice 9) |
 
 No audio-only viewer type exists (`web/packages/media/file-type.ts:1` and
 `detect-type.ts:25-33`); preserve audio tracks in video/live playback. This audit does not add an
@@ -407,3 +408,18 @@ which still reports restores. Beyond that,
 timeline reload to prune, matching the previous behavior for this exceptional case. Publication never waits
 for a UI consumer. A partial sync failure or failed timeline reload after overflow
 can retain stale tiles until Retry succeeds; ordinary batches prune immediately.
+
+## Upload core (design and slice 1)
+
+Reference: official rev `82415edd33928745d9b0ac1b2eccbe6755d7ee7d`.
+`web/packages/base/crypto/libsodium.ts:307-329` uses BLAKE2b-512 with ORIGINAL Base64
+for the plaintext dedupe hash; `:125-189` encrypts 4 MiB secretstream messages with
+FINAL on the last message and a separate header. `ente-upload` now implements those
+bounded primitives and an exhaustive per-file protocol, including retry/cancel,
+duplicate linking and confirmed-create completion. Fixtures compare independent
+libsodium hash vectors and round-trip the existing vendored file decryptor.
+
+This establishes **core wire semantics only**. No HTTP, metadata/thumbnail adapter,
+durable resume, live-photo/video container or UI is connected yet, so upload parity
+is still a gap. The pipeline and bounded landing slices are specified in
+[upload.md](../design/upload.md). No user-facing upload support is claimed by slice 1.
