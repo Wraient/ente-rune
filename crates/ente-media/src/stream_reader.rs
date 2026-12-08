@@ -115,9 +115,11 @@ pub trait ChunkSource {
 /// Why a [`ChunkSource`] could not provide a range.
 #[derive(Debug, thiserror::Error)]
 pub enum SourceError {
-    /// The range has not been downloaded yet. Retrying the same operation may succeed; the
-    /// output and read position stay unchanged, while nonce-table entries completed before the
-    /// failure are retained.
+    /// The range has not been downloaded yet. Retrying may succeed: the failing `Read::read`
+    /// call leaves its output and the read position unchanged, while nonce-table entries
+    /// completed before the failure are retained. This holds per `read` call only: a
+    /// `read_exact` that copied earlier bytes has already advanced the position, so callers that
+    /// need a retryable exact range track progress with `read` or seek back before retrying.
     #[error("ciphertext range is not available yet")]
     Unavailable,
     /// The source cannot supply the bytes; a retry will not help.
@@ -160,8 +162,9 @@ pub enum StreamError {
 }
 
 impl StreamError {
-    /// True when the source lacked bytes that may arrive later. Retrying the same read or seek
-    /// is safe; the reader keeps its nonce table and never publishes partial plaintext.
+    /// True when the source lacked bytes that may arrive later. Retrying the failing `read` or
+    /// seek is safe; the reader keeps its nonce table and never publishes partial plaintext.
+    /// A multi-call `read_exact` may already have advanced the position; seek back first.
     pub fn is_retryable(&self) -> bool {
         matches!(self, Self::Source(SourceError::Unavailable))
     }
