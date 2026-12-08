@@ -44,7 +44,9 @@ pub(crate) fn recovery_screen<S: 'static>(
     // reason: the footer links render in every mode (`RecoveryForm.tsx:149-169`
     // renders them unconditionally); only their enablement changes. While busy
     // the machine runs one flight at a time, so clicks there would need
-    // queueing — disabled like the password screen.
+    // queueing — disabled like the password screen. The help link additionally
+    // needs a form to restore, so it follows the view's chained events.
+    let help_enabled = !v.help_events().is_empty();
     col()
         .key("auth-recover-screen")
         .gap(aspace::FORM_GAP)
@@ -76,7 +78,7 @@ pub(crate) fn recovery_screen<S: 'static>(
                             ap,
                             "auth-recovery-help",
                             "No recovery key?",
-                            !busy,
+                            help_enabled,
                             false,
                             help_press(lens_mut),
                         ))
@@ -113,7 +115,12 @@ fn recovery_field<S: 'static>(
         .placeholder("Paste your 24-word recovery key", ap.text_faint)
         .caret(ap.text, ap.primary.alpha(0.25))
         .w_full()
-        .h_full()
+        // reason: the input is content-sized inside the fixed-height viewport
+        // below, so the scroll range covers every laid-out line and
+        // caret-following can reveal a key longer than the box. The floor keeps
+        // the empty box clickable (the official 112 px less the 12 px of box
+        // padding); without it an empty field would collapse to one line.
+        .min_h(100.0)
         .color(if busy { ap.text_muted } else { ap.text })
         .align_y(Align::Start)
         .focusable(!busy);
@@ -153,9 +160,13 @@ fn recovery_field<S: 'static>(
 }
 
 /// The `No recovery key?` link: the account `Sorry` dialog
-/// (`RecoveryForm.tsx:23-62`).
+/// (`RecoveryForm.tsx:23-62`). On a retryable failure the view chains `Retry`
+/// first, restoring the form before opening help.
 fn help_press<S: 'static>(lens_mut: fn(&mut S) -> &mut LoginView) -> impl Fn(&mut S, &mut Tx) + 'static {
-    move |s: &mut S, tx: &mut Tx| run(s, lens_mut, vec![AuthEvent::ShowNoRecoveryKeyHelp], tx)
+    move |s: &mut S, tx: &mut Tx| {
+        let events = lens_mut(s).help_events();
+        run(s, lens_mut, events, tx);
+    }
 }
 
 /// The `Go back` link: `router.back()` (`recover.tsx:81`).

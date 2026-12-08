@@ -9,7 +9,7 @@ use rune::TextEdit;
 use zeroize::Zeroizing;
 
 use super::{LoginView, ServerErrorEvent, step_server_error};
-use crate::machine::AuthEvent;
+use crate::machine::{AuthEvent, AuthState, FormSnapshot};
 
 /// Whether the recovery form shows its local empty hint. The machine stays on
 /// `Recovery` for an empty submit, so the view tracks the attempt: armed by a
@@ -93,6 +93,66 @@ impl LoginView {
     pub(super) fn submit_recovery(&self) -> AuthEvent {
         AuthEvent::SubmitRecovery {
             non_empty: !self.recovery.text.is_empty(),
+        }
+    }
+
+    /// Record a recovery submit attempt against the empty hint.
+    pub(super) fn note_recovery_submit(&mut self) {
+        let non_empty = !self.recovery.text.is_empty();
+        step_recovery_validity(&mut self.recovery_hint, RecoveryValidityEvent::Submitted { non_empty });
+    }
+
+    /// The help link's events (`RecoveryForm.tsx:149-160` renders it
+    /// unconditionally). A retryable failure over the form chains `Retry`
+    /// first like the primary button, so the link stays live after an
+    /// `Incorrect recovery key` — the machine ignores `ShowNoRecoveryKeyHelp`
+    /// on `Failed`, and that is exactly when the user needs help (round-1
+    /// review). Empty means disabled — the screen renders the link regardless,
+    /// never hiding it.
+    #[must_use]
+    pub fn help_events(&self) -> Vec<AuthEvent> {
+        match &self.auth {
+            AuthState::Recovery {
+                kind: crate::machine::RecoveryKind::Account,
+                ..
+            } => {
+                vec![AuthEvent::ShowNoRecoveryKeyHelp]
+            }
+            AuthState::Failed { error, return_to } if error.kind().restores_form() => {
+                match return_to.as_ref() {
+                    // reason: the live form keeps its key for correction, so a
+                    // retryable failure over it restores the form before
+                    // opening help — one click, like the primary button.
+                    FormSnapshot::Recovery {
+                        kind: crate::machine::RecoveryKind::Account,
+                        ..
+                    } => {
+                        vec![AuthEvent::Retry, AuthEvent::ShowNoRecoveryKeyHelp]
+                    }
+                    FormSnapshot::Email(_)
+                    | FormSnapshot::EmailCode { .. }
+                    | FormSnapshot::Password { .. }
+                    | FormSnapshot::SecondFactor(_)
+                    | FormSnapshot::PasskeyWaiting { .. }
+                    | FormSnapshot::Recovery { .. } => Vec::new(),
+                }
+            }
+            AuthState::Email(_)
+            | AuthState::EmailCode { .. }
+            | AuthState::Password { .. }
+            | AuthState::SecondFactor(_)
+            | AuthState::PasskeyWaiting { .. }
+            | AuthState::Recovery { .. }
+            | AuthState::RecoveryHelp { .. }
+            | AuthState::Booting
+            | AuthState::Busy { .. }
+            | AuthState::Failed { .. }
+            | AuthState::SignedIn(_)
+            | AuthState::SigningOutConfirm(_)
+            | AuthState::SigningOutInProgress(_)
+            | AuthState::SignOutFailed
+            | AuthState::SignOutNotAdmitted(_)
+            | AuthState::BootFailed { .. } => Vec::new(),
         }
     }
 }

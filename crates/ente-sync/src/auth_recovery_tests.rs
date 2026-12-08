@@ -240,6 +240,84 @@ async fn empty_handed_start_sends_exactly_one_login_ott() -> anyhow::Result<()> 
 }
 
 #[tokio::test]
+async fn password_after_recovery_start_signs_in_with_the_same_response() -> anyhow::Result<()> {
+    // Forgot password → Go back → Sign in (round-1 review): the retained
+    // challenge is the `Password(Some)` snapshot, so submitting the password
+    // unlocks that same response with no new round-trip.
+    let fixture = recovery_fixture()?;
+    let mut api = MockScript::start(vec![
+        ("404 Not Found", "{}".into()),
+        ("200 OK", "{}".into()),
+        ("200 OK", verified_body(&fixture)),
+    ])?;
+    let client = client(api.address);
+    let (mut flow, _) = LoginFlow::start(&client, "fixture@example.com".into()).await?;
+    assert!(matches!(
+        flow.submit_code(&client, "123456").await?,
+        LoginStep::Password
+    ));
+    let output = super::execute(
+        &client,
+        crate::auth_execution::FlowState::Ready(Box::new(flow.snapshot())),
+        crate::AuthCommand::StartAccountRecovery,
+    )
+    .await?;
+    let super::Output::Answer(crate::auth_execution::Answer::Challenge(
+        crate::auth::AuthState::AccountRecoveryReady,
+        flow,
+    )) = output
+    else {
+        panic!("a held response must open recovery");
+    };
+    let output = super::execute(
+        &client,
+        crate::auth_execution::FlowState::Ready(flow),
+        crate::AuthCommand::Password(zeroize::Zeroizing::new("fixture-password".into())),
+    )
+    .await?;
+    match output {
+        super::Output::Commit(account) => {
+            assert_eq!(account.user_id, 77);
+            assert_eq!(account.secrets.token, b"fixture-token");
+        }
+        _ => panic!("the password must unlock the held response"),
+    };
+    // reason: exactly the three scripted login requests ran — recovery and the
+    // password submit are local.
+    assert_eq!(api.requests().len(), 3, "{:?}", api.requests());
+    api.finish()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fresh_login_start_after_recovery_challenges() -> anyhow::Result<()> {
+    // Changing email after leaving recovery starts a fresh flow (round-1
+    // review): `LoginStart` never reuses the retained snapshot.
+    let mut api = MockScript::start(vec![("404 Not Found", "{}".into()), ("200 OK", "{}".into())])?;
+    let client = client(api.address);
+    let output = super::execute(
+        &client,
+        crate::auth_execution::FlowState::Empty,
+        crate::AuthCommand::LoginStart {
+            email: "other@example.com".into(),
+        },
+    )
+    .await?;
+    assert!(
+        matches!(
+            output,
+            super::Output::Answer(crate::auth_execution::Answer::Challenge(
+                crate::auth::AuthState::EmailCode,
+                _
+            ))
+        ),
+        "a fresh login must challenge for the email code"
+    );
+    api.finish()?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn correct_hex_key_commits_the_recovered_session() -> anyhow::Result<()> {
     let fixture = recovery_fixture()?;
     let mut api = MockScript::start(vec![
@@ -444,9 +522,21 @@ fn recovery_ready_admits_follow_up_work_and_logs_out() {
         super::super::auth::step(&AuthState::AccountRecoveryReady, AuthEvent::Auxiliary),
         (AuthState::Busy, Some(crate::auth::AuthEffect::Auxiliary))
     );
-    // No login submit is valid from the recovery challenge.
+    // Leaving recovery for the password or email screens keeps sign-in
+    // working: the retained challenge is the `Password(Some)` snapshot the
+    // recovery challenge came from, so `SubmitPassword` unlocks that response
+    // and `Start` builds a fresh flow (round-1 review: Go back then Sign in).
     assert_eq!(
         super::super::auth::step(&AuthState::AccountRecoveryReady, AuthEvent::SubmitPassword),
+        (AuthState::Busy, Some(crate::auth::AuthEffect::Password))
+    );
+    assert_eq!(
+        super::super::auth::step(&AuthState::AccountRecoveryReady, AuthEvent::Start),
+        (AuthState::Busy, Some(crate::auth::AuthEffect::Start))
+    );
+    // No code submit is valid from the recovery challenge.
+    assert_eq!(
+        super::super::auth::step(&AuthState::AccountRecoveryReady, AuthEvent::SubmitEmailCode),
         (AuthState::AccountRecoveryReady, None)
     );
     // Logout still leaves from the recovery challenge.

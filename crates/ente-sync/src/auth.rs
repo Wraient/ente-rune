@@ -46,7 +46,10 @@ pub enum AuthState {
     SignOutFailed,
     /// Account recovery can proceed: the flow holds the auth response the
     /// recovery key decrypts (`web/packages/accounts/pages/recover.tsx:34-58`
-    /// at ente rev `82415ed`).
+    /// at ente rev `82415ed`). Invariant: the retained challenge is always a
+    /// `Password(Some)` snapshot, so leaving recovery for the password or
+    /// email screens keeps sign-in working (`Start` builds a fresh flow,
+    /// `SubmitPassword` unlocks the held response).
     AccountRecoveryReady,
 }
 
@@ -85,23 +88,25 @@ pub enum AuthEffect {
 pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffect>) {
     match event {
         AuthEvent::Start => match state {
-            AuthState::SignedOut | AuthState::EmailCode | AuthState::Password | AuthState::SecondFactor { .. } => {
-                (AuthState::Busy, Some(AuthEffect::Start))
-            }
-            AuthState::Busy
-            | AuthState::SignedIn { .. }
-            | AuthState::SignOutFailed
-            | AuthState::AccountRecoveryReady => (state.clone(), None),
+            AuthState::SignedOut
+            | AuthState::EmailCode
+            | AuthState::Password
+            | AuthState::SecondFactor { .. }
+            | AuthState::AccountRecoveryReady => (AuthState::Busy, Some(AuthEffect::Start)),
+            AuthState::Busy | AuthState::SignedIn { .. } | AuthState::SignOutFailed => (state.clone(), None),
         },
         AuthEvent::SubmitPassword => match state {
-            AuthState::Password => (AuthState::Busy, Some(AuthEffect::Password)),
+            // `AccountRecoveryReady` holds the same `Password(Some)` snapshot
+            // the recovery challenge came from, so signing in with the password
+            // after `Go back` unlocks that response (`docs/design/auth.md`
+            // §2.1); `Start` below always builds a fresh flow instead.
+            AuthState::Password | AuthState::AccountRecoveryReady => (AuthState::Busy, Some(AuthEffect::Password)),
             AuthState::SignedOut
             | AuthState::Busy
             | AuthState::EmailCode
             | AuthState::SecondFactor { .. }
             | AuthState::SignedIn { .. }
-            | AuthState::SignOutFailed
-            | AuthState::AccountRecoveryReady => (state.clone(), None),
+            | AuthState::SignOutFailed => (state.clone(), None),
         },
         AuthEvent::SubmitEmailCode => match state {
             AuthState::EmailCode => (AuthState::Busy, Some(AuthEffect::EmailCode)),

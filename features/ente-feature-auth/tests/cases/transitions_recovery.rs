@@ -426,6 +426,32 @@ fn recovery_storms_go_quiet() {
 }
 
 #[test]
+fn recovery_help_from_a_failed_form_restores_then_opens() {
+    // The help link stays live after an `Incorrect recovery key` (round-1
+    // review): the view chains `Retry` before `ShowNoRecoveryKeyHelp` because
+    // the machine ignores the dialog event on `Failed`.
+    let mut view = LoginView::new(AuthState::Failed {
+        error: AuthError::new(AuthErrorKind::IncorrectRecoveryKey),
+        return_to: Box::new(recovery_snapshot()),
+    });
+    assert_eq!(
+        view.help_events(),
+        vec![AuthEvent::Retry, AuthEvent::ShowNoRecoveryKeyHelp]
+    );
+    let fx = view.dispatch_all(view.help_events());
+    assert!(matches!(
+        view.auth(),
+        AuthState::RecoveryHelp {
+            kind: RecoveryKind::Account,
+            ..
+        }
+    ));
+    // `Retry` restores the form (focus moves to the key) before help opens;
+    // the machine's `Redraw` is consumed by the view.
+    assert!(fx.iter().any(|e| matches!(e, AuthEffect::Focus(Field::RecoveryKey))));
+}
+
+#[test]
 fn recovery_view_keeps_the_key_across_failure_and_resubmits() {
     // End to end through the view buffers: submit moves nothing out of the
     // buffer (correction keeps it), failure keeps it, and the next primary

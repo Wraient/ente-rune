@@ -757,12 +757,6 @@ impl LoginView {
         }
     }
 
-    /// Record a recovery submit attempt against the empty hint.
-    fn note_recovery_submit(&mut self) {
-        let non_empty = !self.recovery.text.is_empty();
-        step_recovery_validity(&mut self.recovery_hint, RecoveryValidityEvent::Submitted { non_empty });
-    }
-
     /// Record a password submit attempt against the empty hint.
     fn note_password_submit(&mut self) {
         let non_empty = !self.password.text.is_empty();
