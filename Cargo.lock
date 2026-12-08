@@ -1458,6 +1458,7 @@ name = "ente-feature-albums"
 version = "0.1.0"
 dependencies = [
  "ente-media",
+ "ente-store",
  "ente-sync",
  "ente-ui",
  "log",

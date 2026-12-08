@@ -43,6 +43,14 @@ fn signed_out() -> EngineEvent {
     EngineEvent::AuthChanged(AuthState::SignedOut)
 }
 
+fn sync_done() -> EngineEvent {
+    EngineEvent::SyncDone(ente_store::Counts {
+        collections: 1,
+        files: 2,
+        trash: 0,
+    })
+}
+
 fn summary(id: i64) -> AlbumSummary {
     AlbumSummary {
         id,
@@ -223,6 +231,77 @@ fn fixture_retry_settles_with_an_attempt_matched_failure() {
     };
     assert_eq!(*attempt, 1);
     assert_eq!(message, "the engine is not running");
+}
+
+#[test]
+fn a_sync_commit_refills_an_empty_first_load_and_reloads_a_ready_list() {
+    // First login can run the first load before the first sync has stored any album, so the
+    // query answers with nothing and the overview would stay empty forever: no shell code
+    // sends `Reload`, and a repeated `SignedIn` is ignored. A sync commit reloads.
+    let (_dir, engine) = engine();
+    let handle = engine.handle();
+    let owner = handle.query_owner();
+    let generation = handle.worker_generation();
+    let mut albums = Albums::loading();
+    albums.link_engine(handle, owner);
+    albums.engine_event(&signed_in());
+    let first = QueryTicket { generation, attempt: 1 };
+    assert!(albums.engine_event(&answer(owner, first, page(0), Ok(albums_page(&[], None)))));
+    assert!(matches!(albums.state(), AlbumsState::Empty { attempt: 0, .. }));
+
+    albums.engine_event(&sync_done());
+    assert!(
+        matches!(albums.state(), AlbumsState::Loading { attempt: 1, .. }),
+        "a sync after an empty first load refills the overview"
+    );
+    let after_sync = QueryTicket { generation, attempt: 2 };
+    assert!(albums.engine_event(&answer(owner, after_sync, page(0), Ok(albums_page(&[1], None)))));
+    assert!(matches!(albums.state(), AlbumsState::Ready(_)));
+
+    // A later sync reloads behind the shown list; only its answer replaces it.
+    albums.engine_event(&sync_done());
+    assert!(matches!(albums.state(), AlbumsState::Ready(_)));
+    let reload = QueryTicket { generation, attempt: 3 };
+    assert!(albums.engine_event(&answer(owner, reload, page(0), Ok(albums_page(&[2], None)))));
+    let AlbumsState::Ready(data) = albums.state() else {
+        panic!("the sync reload publishes");
+    };
+    assert_eq!(data.albums.iter().map(|album| album.id).collect::<Vec<_>>(), vec![2]);
+    engine.shutdown().expect("engine stops");
+}
+
+#[test]
+fn a_sync_during_the_first_load_supersedes_the_stale_attempt() {
+    // A sync can finish while the first load is still paging. Its pages may predate the
+    // commit, so the reload must supersede the in-flight attempt; answered old tickets
+    // (including a superseded reload) change nothing.
+    let (_dir, engine) = engine();
+    let handle = engine.handle();
+    let owner = handle.query_owner();
+    let generation = handle.worker_generation();
+    let mut albums = Albums::loading();
+    albums.link_engine(handle, owner);
+    albums.engine_event(&signed_in());
+    let first = QueryTicket { generation, attempt: 1 };
+    assert!(matches!(albums.state(), AlbumsState::Loading { attempt: 0, .. }));
+
+    albums.engine_event(&sync_done());
+    assert!(matches!(albums.state(), AlbumsState::Loading { attempt: 1, .. }));
+    // A second completion before an answer supersedes again; only the newest is live.
+    albums.engine_event(&sync_done());
+    assert!(matches!(albums.state(), AlbumsState::Loading { attempt: 2, .. }));
+    let superseded = QueryTicket { generation, attempt: 2 };
+    assert!(!albums.engine_event(&answer(owner, first, page(0), Ok(albums_page(&[9], None)))));
+    assert!(!albums.engine_event(&answer(owner, superseded, page(0), Ok(albums_page(&[8], None)))));
+    assert!(matches!(albums.state(), AlbumsState::Loading { attempt: 2, .. }));
+
+    let live = QueryTicket { generation, attempt: 3 };
+    assert!(albums.engine_event(&answer(owner, live, page(0), Ok(albums_page(&[1], None)))));
+    let AlbumsState::Ready(data) = albums.state() else {
+        panic!("the post-sync load publishes");
+    };
+    assert_eq!(data.albums.iter().map(|album| album.id).collect::<Vec<_>>(), vec![1]);
+    engine.shutdown().expect("engine stops");
 }
 
 #[test]

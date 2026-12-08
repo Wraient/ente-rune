@@ -109,6 +109,10 @@ impl Albums {
                 }
                 _ => false,
             },
+            // A sync commit may contain album rows the first load did not see (it can finish
+            // before the replica holds any albums). Reload behind a shown list, refill an
+            // empty one, and supersede a load still paging before the commit.
+            EngineEvent::SyncDone(_) => self.signed_in && self.handle(AlbumsEvent::ReplicaSynced, None),
             _ => false,
         }
     }

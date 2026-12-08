@@ -220,6 +220,10 @@ pub enum AlbumsEvent {
     /// `Load`. `Ready` stays behind the shown list (only a higher answer is fresh);
     /// `Empty`/`Failed` load like `Retry`.
     Reload,
+    /// The engine finished a sync: its commit can contain album rows the first load missed
+    /// (the first page may have run before the replica held any albums), so reload even
+    /// while a load is already paging — every sync completion supersedes the older attempt.
+    ReplicaSynced,
     Retry,
     /// A completed sign-out: drop the previous user's list and fence every attempt minted
     /// under it, so the next session starts from the skeleton (no cross-account flash).
@@ -371,6 +375,72 @@ fn apply_loaded(
     }
 }
 
+/// The shared `Reload`/`ReplicaSynced` path. A sync commit supersedes a load already in
+/// flight: its pages may predate the commit, and ignoring it would let a stale empty answer
+/// win until the next sign-in.
+fn reload(state: &mut AlbumsState, supersede: bool) -> Vec<AlbumsEffect> {
+    match state {
+        AlbumsState::Loading {
+            attempt,
+            viewport,
+            generation,
+            sort_by,
+            visible,
+        } => {
+            if !supersede {
+                return Vec::new();
+            }
+            let attempt = attempt.saturating_add(1);
+            *state = AlbumsState::Loading {
+                attempt,
+                viewport: *viewport,
+                generation: *generation,
+                sort_by: *sort_by,
+                visible: visible.clone(),
+            };
+            vec![AlbumsEffect::Load { attempt }]
+        }
+        // Mint the next attempt above both the shown list and any reload already in
+        // flight, and remember it: a second `Reload` before an answer must not reuse
+        // the first mint (#126). Only the latest minted answer is fresh.
+        AlbumsState::Ready(data) => {
+            let attempt = match data.reload {
+                ReloadState::Idle { issued } => issued,
+                ReloadState::InFlight { attempt } => attempt,
+            }
+            .saturating_add(1);
+            data.reload = ReloadState::InFlight { attempt };
+            vec![AlbumsEffect::Load { attempt }]
+        }
+        // Empty and Failed reload into `Loading` through the same path as `Retry`.
+        AlbumsState::Empty {
+            attempt,
+            viewport,
+            generation,
+            sort_by,
+            visible,
+        }
+        | AlbumsState::Failed {
+            attempt,
+            viewport,
+            generation,
+            sort_by,
+            visible,
+            ..
+        } => {
+            let attempt = attempt.saturating_add(1);
+            *state = AlbumsState::Loading {
+                attempt,
+                viewport: *viewport,
+                generation: *generation,
+                sort_by: *sort_by,
+                visible: visible.clone(),
+            };
+            vec![AlbumsEffect::Load { attempt }, AlbumsEffect::Rebuild]
+        }
+    }
+}
+
 /// Total transition table over every state × event pair (no wildcard arms).
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
@@ -498,48 +568,8 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                 Vec::new()
             }
         },
-        AlbumsEvent::Reload => match state {
-            // A load is already in flight; one flight at a time.
-            AlbumsState::Loading { .. } => Vec::new(),
-            // Mint the next attempt above both the shown list and any reload already in
-            // flight, and remember it: a second `Reload` before an answer must not reuse
-            // the first mint (#126). Only the latest minted answer is fresh.
-            AlbumsState::Ready(data) => {
-                let attempt = match data.reload {
-                    ReloadState::Idle { issued } => issued,
-                    ReloadState::InFlight { attempt } => attempt,
-                }
-                .saturating_add(1);
-                data.reload = ReloadState::InFlight { attempt };
-                vec![AlbumsEffect::Load { attempt }]
-            }
-            // Empty and Failed reload into `Loading` through the same path as `Retry`.
-            AlbumsState::Empty {
-                attempt,
-                viewport,
-                generation,
-                sort_by,
-                visible,
-            }
-            | AlbumsState::Failed {
-                attempt,
-                viewport,
-                generation,
-                sort_by,
-                visible,
-                ..
-            } => {
-                let attempt = attempt.saturating_add(1);
-                *state = AlbumsState::Loading {
-                    attempt,
-                    viewport: *viewport,
-                    generation: *generation,
-                    sort_by: *sort_by,
-                    visible: visible.clone(),
-                };
-                vec![AlbumsEffect::Load { attempt }, AlbumsEffect::Rebuild]
-            }
-        },
+        AlbumsEvent::Reload => reload(state, false),
+        AlbumsEvent::ReplicaSynced => reload(state, true),
         AlbumsEvent::Retry => match state {
             AlbumsState::Failed {
                 attempt,

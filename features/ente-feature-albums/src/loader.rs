@@ -129,8 +129,11 @@ pub fn step(state: &mut LoaderState, event: LoaderEvent) -> Vec<LoaderEffect> {
                     }]
                 }
                 Ok(QueryAnswer::Albums(list)) => {
-                    load.albums.extend(list.albums.into_iter().filter_map(entry));
-                    if load.albums.len() > MAX_ALBUMS {
+                    let next_offset = list.next_offset;
+                    let page: Vec<AlbumEntry> = list.albums.into_iter().filter_map(entry).collect();
+                    // Check the aggregate before extending: the bound is enforced at admission,
+                    // so the vector never transiently holds more than `MAX_ALBUMS`.
+                    if load.albums.len().saturating_add(page.len()) > MAX_ALBUMS {
                         let attempt = load.attempt;
                         *state = LoaderState::Idle;
                         return vec![LoaderEffect::Failed {
@@ -138,7 +141,8 @@ pub fn step(state: &mut LoaderState, event: LoaderEvent) -> Vec<LoaderEffect> {
                             message: format!("too many albums: over the {MAX_ALBUMS} admission bound"),
                         }];
                     }
-                    match list.next_offset {
+                    load.albums.extend(page);
+                    match next_offset {
                         None => {
                             let attempt = load.attempt;
                             let albums = std::mem::take(&mut load.albums);

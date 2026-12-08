@@ -60,9 +60,13 @@ consumer identity it allocated (`EngineHandle::query_owner`, `crates/ente-sync/s
 One engine stream feeds every consumer; an answer carries its owner, ticket and query, so an
 answer for another consumer, an older worker generation or a superseded page changes nothing.
 `AuthChanged(SignedIn)` runs the first load (`Albums::initial_load`) or a background `Reload`
-after a session refresh. A completed `SignedOut` retires a page in flight and resets the
-machine to `Loading` with a newer attempt and cover generation, so the previous user's list
-cannot publish or flash after the next login; the next `SignedIn` starts a fresh load.
+after a session refresh. `SyncDone` reloads too: the first load can finish before the first
+sync stored any album, and a later sync commit adds or changes rows. A sync completion
+supersedes a load still paging (its pages may predate the commit), stays behind a shown
+`Ready` list, and refills `Empty`/`Failed`. A completed `SignedOut` retires a page in flight
+and resets the machine to `Loading` with a newer attempt and cover generation, so the
+previous user's list cannot publish or flash after the next login; the next `SignedIn`
+starts a fresh load.
 `SignOutFailed` keeps the shown list (the session is still valid) and only clears the
 linked-session flag, so a later `SignedIn` reloads behind it. Relinking after an engine
 restart aborts an in-flight page and settles its attempt as `Failed`; the next signed-in
@@ -86,10 +90,11 @@ favourites (priority and star badge) and also list under "Shared by you".
 
 `AlbumsState`: `Loading` / `Ready` / `Empty` / `Failed`, with an exhaustive `step` and no
 wildcards. Async answers carry attempt tokens (`AlbumsLoaded`/`AlbumsFailed`) and cover
-answers carry generation + token; stale ones change nothing. Only `Reload` mints the next
-attempt (pull-to-refresh, window focus): it emits `Load`, staying in `Ready` behind the
-shown list (a higher answer replaces it; stale or duplicate answers are ignored) and
-loading like `Retry` from `Empty`/`Failed`. `SignedOut` mints a newer attempt and cover
+answers carry generation + token; stale ones change nothing. `Reload` and `ReplicaSynced`
+(a sync commit) mint the next attempt (pull-to-refresh, window focus, engine sync): they
+emit `Load`, staying in `Ready` behind the shown list (a higher answer replaces it; stale or
+duplicate answers are ignored), loading like `Retry` from `Empty`/`Failed`, and superseding
+a load still in flight for `ReplicaSynced` (`Reload` keeps one flight at a time). `SignedOut` mints a newer attempt and cover
 generation and returns to `Loading` with no list, so a delayed page, reload or cover answer
 minted under the old session cannot publish. Retry from `Failed` is that same single path
 into `Loading`. `Reload` while `Loading` is ignored: one flight at a time. Every phase carries the last viewport, the reported
