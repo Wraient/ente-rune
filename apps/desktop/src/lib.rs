@@ -567,9 +567,7 @@ fn card(s: &State, p: &Palette, width: Width) -> El {
                 width,
             )
         }
-        // Production stays on the placeholder until the paged query wiring lands; a
-        // permanent loading screen would claim work that is not in flight.
-        Section::Albums if matches!(&s.engine_config, EngineConfig::Fixture) => ente_feature_albums::view::view(
+        Section::Albums => ente_feature_albums::view::view(
             &s.albums,
             p,
             |s: &State| &s.albums,

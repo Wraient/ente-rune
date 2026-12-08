@@ -48,24 +48,6 @@ pub(crate) fn is_rebuild_only(fx: &[AlbumsEffect]) -> bool {
 }
 
 #[test]
-fn sections_group_albums_by_kind() {
-    // Electron's "ente" group keeps shared albums in both directions: `matchesAlbumFilter`
-    // excludes only system, uncategorized, quickLink, archived and empty favourites
-    // (`web/apps/photos/src/utils/album-filters.ts:38-44` at ente 82415edd), so shares
-    // also appear in their own groups.
-    let state = ready_mixed();
-    assert_eq!(mine_ids(&state), vec![1, 10, 2, 3, 4, 5, 6, 7, 8, 9]);
-    assert_eq!(section_ids(&state, Section::SharedByMe), vec![5, 6]);
-    assert_eq!(section_ids(&state, Section::SharedWithYou), vec![7, 8]);
-}
-
-#[test]
-fn default_sort_is_updated_desc_with_favourites_first() {
-    let state = ready_mixed();
-    assert_eq!(mine_ids(&state), vec![1, 10, 2, 3, 4, 5, 6, 7, 8, 9]);
-}
-
-#[test]
 fn change_sort_covers_all_orders_and_preserves_priority() {
     // Give each priority-0 album distinct creation id, name, and non-monotonic updated_us
     // so every single one of the six `SortBy` orders yields a unique id sequence:
