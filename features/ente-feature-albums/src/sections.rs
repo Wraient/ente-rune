@@ -7,7 +7,8 @@
 
 /// Overview group (`album-filters.ts:32-57`): owned albums in "Ente", outgoing/linked shares
 /// in "Shared by you", incoming shares in "Shared with you". `Hidden` (the default-hidden
-/// collections, `collection.ts:1282`) is excluded here; archived, system, quickLink and
+/// collections, `collection.ts:1282`) is excluded here; archived, system, share-less
+/// quickLink and
 /// trash never reach this type (see the [`crate::machine::AlbumEntry`] contract).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlbumKind {

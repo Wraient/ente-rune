@@ -384,3 +384,36 @@ fn signing_out_from_ready_clears_the_previous_users_list() {
     assert_eq!(data.albums.iter().map(|album| album.id).collect::<Vec<_>>(), vec![2]);
     engine.shutdown().expect("engine stops");
 }
+
+#[test]
+fn a_later_load_never_reuses_an_earlier_page_ticket() {
+    // Page tickets must stay unique within the consumer. The first load mints ticket 2 for
+    // its second page; the reload must mint 3, so a delayed page-2 answer cannot stand in
+    // for the new load's first page even when offsets coincide.
+    let (_dir, engine) = engine();
+    let handle = engine.handle();
+    let owner = handle.query_owner();
+    let generation = handle.worker_generation();
+    let mut albums = Albums::loading();
+    albums.link_engine(handle, owner);
+    albums.engine_event(&signed_in());
+    let first = QueryTicket { generation, attempt: 1 };
+    assert!(!albums.engine_event(&answer(owner, first, page(0), Ok(albums_page(&[1], Some(1))))));
+    let second = QueryTicket { generation, attempt: 2 };
+    assert!(albums.engine_event(&answer(owner, second, page(1), Ok(albums_page(&[2], None)))));
+    assert!(matches!(albums.state(), AlbumsState::Ready(_)));
+
+    albums.handle(AlbumsEvent::Reload, None);
+    assert!(
+        !albums.engine_event(&answer(owner, second, page(0), Ok(albums_page(&[9], None)))),
+        "the old page ticket must not be live under the newer load"
+    );
+    assert!(matches!(albums.state(), AlbumsState::Ready(data) if data.albums.len() == 2));
+    let live = QueryTicket { generation, attempt: 3 };
+    assert!(albums.engine_event(&answer(owner, live, page(0), Ok(albums_page(&[4], None)))));
+    let AlbumsState::Ready(data) = albums.state() else {
+        panic!("the live load publishes");
+    };
+    assert_eq!(data.albums.iter().map(|album| album.id).collect::<Vec<_>>(), vec![4]);
+    engine.shutdown().expect("engine stops");
+}
