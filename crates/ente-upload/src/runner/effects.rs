@@ -90,11 +90,15 @@ impl Runner {
                 }
                 UploadEffect::Reconcile { attempt, evidence: _ } => {
                     let Some(record) = job.bundle.as_mut().and_then(|bundle| bundle.evidence.take()) else {
+                        // Evidence is recorded before the committing request starts, so
+                        // without one no remote change can exist. Settle the intent as
+                        // confirmed absent instead of stranding the job in Unresolved:
+                        // a pre-commit source failure must stay retryable and cancellable.
                         self.advance(
                             job,
                             UploadEvent::Reconciled {
                                 attempt,
-                                result: crate::ReconcileResult::Failed(Failure::Io),
+                                result: crate::ReconcileResult::Absent,
                             },
                             events,
                         );

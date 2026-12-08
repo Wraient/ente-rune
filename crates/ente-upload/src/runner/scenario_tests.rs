@@ -129,6 +129,36 @@ fn journal_failure_blocks_create_until_a_reconciled_retry() {
 }
 
 #[test]
+fn pre_commit_source_failure_restarts_and_cancels_without_a_query() {
+    let mut harness = Harness::new(b"source changes before finalize");
+    // Opens: Read, Hash twice, Encrypt, Put, then Finalize sees a new stamp.
+    harness.source.change_at(5);
+    let events = harness.start_and_drive(1);
+    assert_eq!(failures(&events), vec![Failure::SourceChanged]);
+    assert!(harness.transport.state().creates.is_empty());
+    harness.source.change_at(usize::MAX);
+    let mut events = harness.command(Command::Retry(JobId::new(1)));
+    events.extend(harness.drive());
+    assert_eq!(
+        finished(&events),
+        vec![Outcome::Uploaded(701)],
+        "a failure before any committing request must stay retryable"
+    );
+    assert_eq!(harness.spool.writes(), 2, "the restored source is re-encrypted");
+
+    let mut harness = Harness::new(b"source changes before cancel");
+    harness.source.change_at(5);
+    let events = harness.start_and_drive(1);
+    assert_eq!(failures(&events), vec![Failure::SourceChanged]);
+    let events = harness.command(Command::Cancel(JobId::new(1)));
+    assert!(
+        events.iter().any(|event| matches!(event, Event::Cancelled { .. })),
+        "a pre-commit failure settles cancellation without a remote query"
+    );
+    assert_eq!(harness.spool.body_count(), 0);
+}
+
+#[test]
 fn source_change_during_encryption_discards_the_old_generation() {
     let mut harness = Harness::new(b"source changed before encryption");
     harness.source.change_at(3);
