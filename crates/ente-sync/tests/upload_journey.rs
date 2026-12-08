@@ -3,7 +3,10 @@
 //! (HTTP transport, file source, disk spool, journal store, tokio spawn/sink) drive the
 //! slice-2 `ente-upload` runner against a local mock Ente API. No real account, no real
 //! credentials; the token below is a fixture string the mock never validates beyond shape.
-use ente_core::crypto::{Key, SecretString};
+use ente_core::{
+    b64,
+    crypto::{Header, Key, Nonce, SecretString, secretbox},
+};
 use ente_sync::{
     BasicMetadataReader, DiskSpool, DuplicateEntry, FallbackThumbnailer, FileSource, HttpTransport, UploadStore,
     upload_runtime::{SinkMsg, TokioSpawn, channel_sink},
@@ -193,6 +196,9 @@ struct Harness {
     runner: Runner,
     rx: std::sync::mpsc::Receiver<SinkMsg>,
     _runtime: tokio::runtime::Runtime,
+    /// Destination collection key bytes for the started job, retained so the test can
+    /// unwrap what the mock received (the journey must not discard this key).
+    collection_key_bytes: [u8; 32],
 }
 
 impl Harness {
@@ -225,6 +231,7 @@ impl Harness {
             runner,
             rx,
             _runtime: runtime,
+            collection_key_bytes: [0; 32],
         }
     }
 
@@ -247,11 +254,13 @@ impl Harness {
     }
 
     fn start(&mut self, job: JobId) -> Vec<Event> {
+        let collection_key = Key::generate();
+        self.collection_key_bytes = *collection_key.as_bytes();
         self.runner.handle(Input::Command(Command::Start(JobSpec {
             job,
             source: SourceId::new(1),
             collection_id: COLLECTION,
-            collection_key: Key::generate(),
+            collection_key,
             title: SecretString::new(TITLE.into()),
             kind: MediaKind::Image,
         })))
@@ -269,6 +278,22 @@ fn finished(events: &[Event]) -> Option<Outcome> {
         Event::Finished { outcome, .. } => Some(*outcome),
         _ => None,
     })
+}
+
+/// Unwraps a wire `encryptedKey`/`keyDecryptionNonce` pair under the collection key — the
+/// same decoding the official client performs before it can open any uploaded file.
+fn unwrap_key(encrypted_b64: &str, nonce_b64: &str, collection_key: &Key) -> Key {
+    let encrypted = b64::decode(encrypted_b64).unwrap_or_else(|_| panic!("encrypted key base64"));
+    let nonce_bytes = b64::decode(nonce_b64).unwrap_or_else(|_| panic!("nonce base64"));
+    let nonce = Nonce::try_from_slice(&nonce_bytes).unwrap_or_else(|_| panic!("nonce length"));
+    let raw = secretbox::decrypt(&encrypted, &nonce, collection_key).unwrap_or_else(|_| panic!("file key unwraps"));
+    Key::try_from_slice(&raw).unwrap_or_else(|_| panic!("file key length"))
+}
+
+fn decrypt_blob(header_b64: &str, data: &[u8], key: &Key) -> Vec<u8> {
+    let header_bytes = b64::decode(header_b64).unwrap_or_else(|_| panic!("header base64"));
+    let header = Header::try_from_slice(&header_bytes).unwrap_or_else(|_| panic!("header"));
+    ente_core::crypto::stream::decrypt_file_data(data, &header, key).unwrap_or_else(|_| panic!("blob decrypts"))
 }
 
 #[test]
@@ -322,6 +347,41 @@ fn new_file_uploads_through_mock_api() {
     assert!(!body["encryptedKey"].as_str().expect("wrapped key").is_empty());
     let created = mock.state.created.lock().expect("created map");
     assert_eq!(created.get("obj-1"), Some(&file_id));
+    drop(created);
+
+    // Decrypt what the mock received: a wrong base64 layer, swapped header or mis-wrapped
+    // file key must fail here, not just look non-empty.
+    let collection_key = Key::from_bytes(harness.collection_key_bytes);
+    let file_key = unwrap_key(
+        body["encryptedKey"].as_str().expect("wrapped key"),
+        body["keyDecryptionNonce"].as_str().expect("key nonce"),
+        &collection_key,
+    );
+    let file_plain = decrypt_blob(
+        body["file"]["decryptionHeader"].as_str().expect("file header"),
+        &file_puts[0].body,
+        &file_key,
+    );
+    assert_eq!(file_plain, PLAINTEXT, "mock-received file PUT decrypts to the original");
+    let metadata_cipher =
+        b64::decode(body["metadata"]["encryptedData"].as_str().expect("metadata ciphertext")).expect("metadata base64");
+    let metadata_plain = decrypt_blob(
+        body["metadata"]["decryptionHeader"].as_str().expect("metadata header"),
+        &metadata_cipher,
+        &file_key,
+    );
+    let metadata: serde_json::Value = serde_json::from_slice(&metadata_plain).expect("metadata json");
+    assert_eq!(metadata["title"], TITLE);
+    assert_eq!(metadata["fileType"], 0, "reference FileType.image is the number 0");
+    let thumb_puts = mock.puts("obj-2");
+    let thumb_plain = decrypt_blob(
+        body["thumbnail"]["decryptionHeader"]
+            .as_str()
+            .expect("thumbnail header"),
+        &thumb_puts[0].body,
+        &file_key,
+    );
+    assert_eq!(&thumb_plain[..2], &[0xFF, 0xD8], "thumbnail decrypts to a JPEG");
 }
 
 #[test]
@@ -356,6 +416,17 @@ fn duplicate_in_other_collection_links_without_upload() {
     let body: serde_json::Value = serde_json::from_slice(&links[0].body).expect("link body json");
     assert_eq!(body["collectionID"], COLLECTION);
     assert_eq!(body["files"][0]["id"], 555);
+    let collection_key = Key::from_bytes(harness.collection_key_bytes);
+    let linked_key = unwrap_key(
+        body["files"][0]["encryptedKey"].as_str().expect("linked key"),
+        body["files"][0]["keyDecryptionNonce"].as_str().expect("link nonce"),
+        &collection_key,
+    );
+    assert_eq!(
+        linked_key.as_bytes(),
+        &[7u8; 32],
+        "add-files carries the existing file key re-wrapped for the destination collection"
+    );
 }
 
 #[test]

@@ -101,17 +101,20 @@ impl UploadStore {
     }
 
     fn append(&self, record: &JournalRecord) -> Result<(), StoreError> {
-        let line = serde_json::to_string(&record_json(record)).map_err(|_| StoreError::Corrupt)?;
+        let mut line = serde_json::to_string(&record_json(record)).map_err(|_| StoreError::Corrupt)?;
+        line.push('\n');
+        // One `write_all` of the whole line under the records lock: concurrent finalizes
+        // cannot interleave record bytes and tear a line the next open would reject.
+        let mut records = lock(&self.records);
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.journal_path)
             .map_err(|_| StoreError::Transient)?;
         file.write_all(line.as_bytes())
-            .and_then(|()| file.write_all(b"\n"))
             .and_then(|()| file.sync_all())
             .map_err(|_| StoreError::Transient)?;
-        lock(&self.records).push_back(record.clone());
+        records.push_back(record.clone());
         Ok(())
     }
 

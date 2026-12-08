@@ -144,9 +144,11 @@ pub struct BasicMetadataReader;
 impl MetadataReader for BasicMetadataReader {
     fn read(&self, input: MetadataInput<'_>) -> MetadataPayload {
         let micros = input.stamp.modified_ms.saturating_mul(1000);
+        // Reference `FileType` numbers (`web/packages/media/file-type.ts:1`); the metadata
+        // schema requires a number (`web/packages/media/file-metadata.ts:33`).
         let file_type = match input.kind {
-            MediaKind::Image => "image",
-            MediaKind::Video => "video",
+            MediaKind::Image => 0,
+            MediaKind::Video => 1,
         };
         let json = serde_json::json!({
             "title": input.title,
