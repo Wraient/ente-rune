@@ -700,3 +700,6 @@ fn a_full_feature_lane_and_a_pending_auth_command_leave_a_worker_for_logout() ->
         Ok(())
     })
 }
+
+#[path = "auth_runner_recovery_tests.rs"]
+mod auth_recovery_tests;

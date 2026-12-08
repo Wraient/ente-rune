@@ -44,6 +44,13 @@ pub enum AuthState {
     /// nothing was revoked or removed, or the local credentials could not be removed (the
     /// record stays, so the session is never resumed). Sending `Logout` again retries.
     SignOutFailed,
+    /// Account recovery can proceed: the flow holds the auth response the
+    /// recovery key decrypts (`web/packages/accounts/pages/recover.tsx:34-58`
+    /// at ente rev `82415ed`). Invariant: the retained challenge is always a
+    /// `Password(Some)` snapshot, so leaving recovery for the password or
+    /// email screens keeps sign-in working (`Start` builds a fresh flow,
+    /// `SubmitPassword` unlocks the held response).
+    AccountRecoveryReady,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,13 +88,19 @@ pub enum AuthEffect {
 pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffect>) {
     match event {
         AuthEvent::Start => match state {
-            AuthState::SignedOut | AuthState::EmailCode | AuthState::Password | AuthState::SecondFactor { .. } => {
-                (AuthState::Busy, Some(AuthEffect::Start))
-            }
+            AuthState::SignedOut
+            | AuthState::EmailCode
+            | AuthState::Password
+            | AuthState::SecondFactor { .. }
+            | AuthState::AccountRecoveryReady => (AuthState::Busy, Some(AuthEffect::Start)),
             AuthState::Busy | AuthState::SignedIn { .. } | AuthState::SignOutFailed => (state.clone(), None),
         },
         AuthEvent::SubmitPassword => match state {
-            AuthState::Password => (AuthState::Busy, Some(AuthEffect::Password)),
+            // `AccountRecoveryReady` holds the same `Password(Some)` snapshot
+            // the recovery challenge came from, so signing in with the password
+            // after `Go back` unlocks that response (`docs/design/auth.md`
+            // §2.1); `Start` below always builds a fresh flow instead.
+            AuthState::Password | AuthState::AccountRecoveryReady => (AuthState::Busy, Some(AuthEffect::Password)),
             AuthState::SignedOut
             | AuthState::Busy
             | AuthState::EmailCode
@@ -102,7 +115,8 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::Password
             | AuthState::SecondFactor { .. }
             | AuthState::SignedIn { .. }
-            | AuthState::SignOutFailed => (state.clone(), None),
+            | AuthState::SignOutFailed
+            | AuthState::AccountRecoveryReady => (state.clone(), None),
         },
         AuthEvent::SubmitTotp => match state {
             AuthState::SecondFactor { totp: true, .. } => (AuthState::Busy, Some(AuthEffect::Totp)),
@@ -112,7 +126,8 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::Password
             | AuthState::SecondFactor { .. }
             | AuthState::SignedIn { .. }
-            | AuthState::SignOutFailed => (state.clone(), None),
+            | AuthState::SignOutFailed
+            | AuthState::AccountRecoveryReady => (state.clone(), None),
         },
         AuthEvent::PollPasskey => match state {
             AuthState::SecondFactor {
@@ -124,7 +139,8 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::Password
             | AuthState::SecondFactor { passkey_url: None, .. }
             | AuthState::SignedIn { .. }
-            | AuthState::SignOutFailed => (state.clone(), None),
+            | AuthState::SignOutFailed
+            | AuthState::AccountRecoveryReady => (state.clone(), None),
         },
         AuthEvent::Resend => match state {
             AuthState::EmailCode => (AuthState::Busy, Some(AuthEffect::Resend)),
@@ -133,14 +149,16 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::Password
             | AuthState::SecondFactor { .. }
             | AuthState::SignedIn { .. }
-            | AuthState::SignOutFailed => (state.clone(), None),
+            | AuthState::SignOutFailed
+            | AuthState::AccountRecoveryReady => (state.clone(), None),
         },
         AuthEvent::Auxiliary => match state {
             AuthState::SignedOut
             | AuthState::EmailCode
             | AuthState::Password
             | AuthState::SecondFactor { .. }
-            | AuthState::SignedIn { .. } => (AuthState::Busy, Some(AuthEffect::Auxiliary)),
+            | AuthState::SignedIn { .. }
+            | AuthState::AccountRecoveryReady => (AuthState::Busy, Some(AuthEffect::Auxiliary)),
             AuthState::Busy | AuthState::SignOutFailed => (state.clone(), None),
         },
         AuthEvent::Challenge(next) => match state {
@@ -150,7 +168,8 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::Password
             | AuthState::SecondFactor { .. }
             | AuthState::SignedIn { .. }
-            | AuthState::SignOutFailed => (state.clone(), None),
+            | AuthState::SignOutFailed
+            | AuthState::AccountRecoveryReady => (state.clone(), None),
         },
         AuthEvent::Authenticated { user_id, resumed } => match state {
             AuthState::Busy => (AuthState::SignedIn { user_id, resumed }, None),
@@ -159,7 +178,8 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::Password
             | AuthState::SecondFactor { .. }
             | AuthState::SignedIn { .. }
-            | AuthState::SignOutFailed => (state.clone(), None),
+            | AuthState::SignOutFailed
+            | AuthState::AccountRecoveryReady => (state.clone(), None),
         },
         AuthEvent::Logout => match state {
             AuthState::SignedOut
@@ -168,7 +188,8 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::Password
             | AuthState::SecondFactor { .. }
             | AuthState::SignedIn { .. }
-            | AuthState::SignOutFailed => (AuthState::SignedOut, Some(AuthEffect::Logout)),
+            | AuthState::SignOutFailed
+            | AuthState::AccountRecoveryReady => (AuthState::SignedOut, Some(AuthEffect::Logout)),
         },
         AuthEvent::SignOutFailed => match state {
             AuthState::SignedOut
@@ -177,7 +198,8 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::Password
             | AuthState::SecondFactor { .. }
             | AuthState::SignedIn { .. }
-            | AuthState::SignOutFailed => (AuthState::SignOutFailed, None),
+            | AuthState::SignOutFailed
+            | AuthState::AccountRecoveryReady => (AuthState::SignOutFailed, None),
         },
     }
 }

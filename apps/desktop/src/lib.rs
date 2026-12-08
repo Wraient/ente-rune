@@ -16,6 +16,8 @@ mod auth_scenes;
 #[cfg(test)]
 mod auth_screen_2fa_tests;
 #[cfg(test)]
+mod auth_screen_recovery_tests;
+#[cfg(test)]
 pub(crate) mod auth_screen_tests;
 mod bench;
 mod boot;
