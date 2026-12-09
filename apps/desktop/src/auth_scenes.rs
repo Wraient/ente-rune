@@ -2,11 +2,19 @@
 //! screens in their live, busy, failed and empty presentations.
 
 use ente_feature_auth::{
-    AuthError, AuthErrorKind, AuthState, EmailField, FlowPurpose, FormSnapshot, IdleResend, LoginView, RecoveryKind,
-    RecoveryOrigin, ResendPhase, SecondFactorMethods, SecondFactorOptions, SignOutStart, SignedInSession,
+    AuthError, AuthErrorKind, AuthState, EmailField, FlowPurpose, FormSnapshot, IdleResend, LoginView, PasskeyPhase,
+    RecoveryKind, RecoveryOrigin, ResendPhase, SecondFactorMethods, SecondFactorOptions, SignOutStart, SignedInSession,
 };
+use ente_sync::auth::PasskeyUrl;
 
 use super::Scene;
+
+fn passkey_state(phase: PasskeyPhase) -> AuthState {
+    AuthState::PasskeyWaiting {
+        prior: passkey_options(),
+        phase,
+    }
+}
 
 fn totp_options() -> SecondFactorOptions {
     SecondFactorOptions {
@@ -16,8 +24,20 @@ fn totp_options() -> SecondFactorOptions {
     }
 }
 
+#[expect(clippy::expect_used)] // reason: constant fixture URL parsed once for the scene; failure is a broken fixture, not user input
+fn passkey_options() -> SecondFactorOptions {
+    SecondFactorOptions {
+        email: "user@example.com".into(),
+        purpose: FlowPurpose::Login,
+        factors: SecondFactorMethods::PasskeyOnly {
+            url: PasskeyUrl::parse("https://accounts.ente.io/passkeys/verify?passkeySessionID=fixture-scene".into())
+                .expect("fixture passkey URL is a valid https target"),
+        },
+    }
+}
+
 /// The auth scenes, appended to the gallery ones in [`super::spec`].
-pub fn scenes() -> [Scene; 35] {
+pub fn scenes() -> [Scene; 37] {
     [
         ("auth-2fa", |s| {
             s.auth = LoginView::new(AuthState::SecondFactor(totp_options()));
@@ -63,16 +83,15 @@ pub fn scenes() -> [Scene; 35] {
             });
             s.auth.email_edit_mut().replace_text("user@example.com");
         }),
-        ("auth-two-factor-unsupported", |s| {
-            // A passkey-only account has no TOTP field; until passkey handoff (98b) it
-            // keeps the existing not-available settlement on the originating form.
-            s.auth = LoginView::new(AuthState::Failed {
-                error: AuthError::new(AuthErrorKind::TwoFactorUnsupported),
-                return_to: Box::new(FormSnapshot::Password {
-                    email: "user@example.com".into(),
-                }),
-            });
-            s.auth.email_edit_mut().replace_text("user@example.com");
+        ("auth-passkey-waiting", |s| {
+            s.auth = LoginView::new(passkey_state(PasskeyPhase::Waiting));
+        }),
+        ("auth-passkey-stalled", |s| {
+            s.auth = LoginView::new(passkey_state(PasskeyPhase::Stalled));
+        }),
+        // Via `Back` from waiting: no TOTP boxes, passkey entry primary.
+        ("auth-passkey-only", |s| {
+            s.auth = LoginView::new(AuthState::SecondFactor(passkey_options()));
         }),
         ("auth-signout-confirm", |s| {
             s.auth = LoginView::new(AuthState::SigningOutConfirm(SignedInSession {

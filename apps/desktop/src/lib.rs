@@ -203,6 +203,13 @@ pub struct State {
     engine_boot: EngineBoot,
     engine_config: EngineConfig,
     resend: ResendTimer,
+    /// Refused poll retirements, retried every drain until admitted.
+    pending_retires: Vec<ente_feature_auth::Attempt>,
+    /// `ente` scheme-claim phase; the claim future is polled each frame.
+    scheme_claim: SchemeClaim,
+    /// This window's own handle, stored at init so the scheme claim lands on
+    /// this `App` (a process-global would bind to whichever app set it first).
+    app_handle: Option<rune::AppHandle<State>>,
     /// Set by `AppSpec::setup`; the boot worker receives it to wake the window.
     waker: Option<Waker>,
     /// Test-only waker sink: integration tests wait on an engine event, never a host thread.
@@ -220,6 +227,14 @@ pub struct State {
     /// distinguish a resubmit from the same refusal dialog merely staying mounted.
     #[cfg(test)]
     pub(crate) auth_logout_requests: u32,
+}
+
+/// `ente` scheme-claim phase: not yet offered to the OS, in flight with the
+/// claim future, or settled (its outcome already recorded on the auth view).
+pub(crate) enum SchemeClaim {
+    NotStarted,
+    Pending(std::pin::Pin<Box<rune::RegisterUrlScheme>>),
+    Settled,
 }
 
 /// A named headless snapshot scene: modifies the initial state for `--snap`.
@@ -262,6 +277,9 @@ impl State {
             engine_boot: EngineBoot::default(),
             engine_config,
             resend: ResendTimer::Idle,
+            pending_retires: Vec::new(),
+            scheme_claim: SchemeClaim::NotStarted,
+            app_handle: None,
             waker: None,
             #[cfg(test)]
             wake_signal: None,
@@ -502,6 +520,8 @@ fn refresh_calendar(s: &mut State, event: MidnightEvent, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Set once in `configure_app` from `App::handle`; the poll claims the scheme
+/// from it (requests made before `run` apply once it starts).
 pub(crate) fn configure_app(app: App<State>, settle: Duration) -> App<State> {
     app.on_power(|s, event, tx| {
         if matches!(event, PowerEvent::DidWake { .. } | PowerEvent::ScreenUnlocked) {
@@ -512,6 +532,11 @@ pub(crate) fn configure_app(app: App<State>, settle: Duration) -> App<State> {
         s.gallery.rest();
         false
     })
+    // `ente://app/passkeys/finish` returns from the system-browser passkey
+    // ceremony (`desktop/src/main.ts:56-72,108` @82415edd: `second-instance` /
+    // `open-url` forwarding); Rune delivers launch and later-launch links here
+    // once `run` names the `ente` scheme and claims the single instance.
+    .on_open_url(wiring::passkey_deep_link)
     .settle_ready(settle, ready)
 }
 
@@ -534,6 +559,22 @@ pub fn run() {
     }
     if let Some(out) = &options.bench {
         std::process::exit(bench::run(&options, out));
+    }
+    // Windowed launches are single-instance, like the official desktop
+    // (`requestSingleInstanceLock` + `second-instance` focusing the first
+    // window, `desktop/src/main.ts:42-46,62-66` @82415edd): a later launch's
+    // `ente://` link reaches the running app's `on_open_url` instead of opening
+    // a second window (and a second engine over the same profile). Headless
+    // scene/snapshot runs never claim the instance. Rune's
+    // `crates/rune/src/open_url/instance.rs` at the pinned rev.
+    if !options.is_scene_or_headless() {
+        rune::url_schemes(["ente"]);
+        if !rune::single_instance("io.ente.rune") {
+            return;
+        }
+        app(&options).args(options.rune.clone()).run();
+        rune::release_instance();
+        return;
     }
     app(&options).args(options.rune.clone()).run();
 }

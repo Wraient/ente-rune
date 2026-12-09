@@ -1,8 +1,8 @@
 # S3 auth flow design: login / sign-out UI
 
-Status: machine, first-factor screens, interactive login wiring, TOTP second factor
-and account recovery implemented (slices B1, 98a, 99a); passkey and 2FA recovery
-pending. Owner:
+Status: machine, first-factor screens, interactive login wiring, TOTP second factor,
+passkey second factor and account recovery implemented (slices B1, 98a, 98b, 99a);
+2FA recovery pending. Owner:
 `features/ente-feature-auth`.
 Reference rev: ente `82415ed` (`82415edd33928745d9b0ac1b2eccbe6755d7ee7d`,
 matching `vendor/ente/VENDOR.md`), verified directly against the official
@@ -95,15 +95,15 @@ transitions `waiting` → `checking` → `pending` (stalled) on HTTP `400`.
 | `web/apps/accounts/src/pages/passkeys/verify.tsx:27-469` | Browser WebAuthn ceremony; marks `passkeySessionID` verified server-side then redirects to `ente://app/passkeys/finish?...` |
 | `vendor/ente/accounts/src/login.rs:112-143`, `vendor/ente/accounts/src/client.rs:521-543` | `passkey_url` + `poll_passkey` (`GET /users/two-factor/passkeys/get-token`: `400` → `Ok(None)`, `404`/`410` → `SecondFactorSessionExpired`, `200` → verified `AuthResponse`) |
 
-Headless gap (wiring PR, §7): `crates/ente-sync` today emits `Event::Unsupported { url }`
-for `Command::Passkey` (`crates/ente-sync/src/runner.rs:232-237`) with redirect
-`ente://app` (`runner.rs:308-314`). The wiring PR changes the redirect URL to
-`ente://app/passkeys/finish` (matching `services/passkey.ts:25`), adds
-`Command::PollPasskey { attempt }` (calling `check_passkey_status` on manual
-`"Check status"`: `None` emits `Event::PasskeyPending { attempt }` so UI shows `Stalled`,
-`Some` advances login), and adds `Command::CompletePasskeyDeepLink` for the
-`ente://app/passkeys/finish` redirect payload (step PR-4). Until OS `ente://` protocol
-registration lands in PR-4 (and in unregistered `cargo run` dev runs), manual
+Headless (implemented): `crates/ente-sync` builds the challenge URL with redirect
+`ente://app/passkeys/finish` (matching `services/passkey.ts:25`,
+`crates/ente-sync/src/auth_backend.rs:129-147`) and executes both manual checks and
+deep-link returns through `LoginFlow::poll_passkey` (`auth_backend.rs:76-83`): pending
+answers `PasskeyPending` (UI `Stalled`), verified advances login, expired settles
+restart-only. The shell opens the browser (`Tx::open_url`), drains
+`RetireAuth` fencing, and receives `ente://` links through Rune's `App::on_open_url`
+with single-instance forwarding (`apps/desktop/src/wiring.rs`, `lib.rs`); OS scheme
+registration itself is installer work. In unregistered `cargo run` dev runs, manual
 `"Check status"` completes login cleanly via `poll_passkey`.
 
 ### 1.3 Desktop session, logout, and endpoint reference
@@ -263,15 +263,16 @@ landed in #99).
   (`TOTP_RATE_LIMITED`) keeps the 2FA session and shows the official `generic_error`
   `"Something went wrong"` with the form retryable, not the restart-only copy
   (`TwoFactorForm.tsx:37-45`, `verify.tsx:55-61`); `Enter` below six digits shows the
-  inline `"Required"` (`TwoFactorForm.tsx:28-32`). A passkey-only challenge keeps
-  "Two-factor sign-in isn't available in this version yet." on its originating form
-  until 98b; a `Both` challenge shows only the TOTP form in this slice (no browser
-  handoff). The official second-factor choice dialog
+  inline `"Required"` (`TwoFactorForm.tsx:28-32`). A passkey-only challenge
+  auto-enters `PasskeyWaiting` and opens the system browser (98b); a `Both`
+  challenge shows the TOTP form with a `Login with passkey` secondary button
+  instead of the official choice dialog
   (`components/auth/SecondFactorChoiceDialog.tsx:14-53`, driven by
   `components/utils/second-factor-choice.ts:30-68`: title `"Two-factor"`,
   `"Confirm it’s you with the second factor you set up."`, `"Login with TOTP"` /
-  `"Login with passkey"`) is 98c, after the 98b passkey hand-off. `Lost two-factor device` is drawn inert
-  because recovery is #99.
+  `"Login with passkey"`) — an intentional difference recorded in
+  `docs/parity/ledger.md` (both factors remain one press apart, no modal first).
+  `Lost two-factor device` is drawn inert because 2FA recovery is a later slice.
   2FA recovery and tagged logout wiring remain later slices (#99 ships account
   recovery only). The 2FA-recovery screens are placeholders with no control
   that emits their effects, so those effects are explicit no-ops in
@@ -593,7 +594,8 @@ Retirement runs before secret clearing, new commands or browser navigation (exec
 | `Recovery` | `Restart` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
 | `RecoveryHelp { return_to, .. }` | `DismissHelp` or `Back` | restores `Recovery` from `return_to` | `Redraw` |
 | `RecoveryHelp` | `Restart` | `Email(empty)` | `ClearSecrets`, `Redraw`, `Focus(Email)` |
-| `Busy { attempt: e, return_to }` | `EngineAuthChanged { attempt: Some(a), state }` (`a == e`) | `EmailCode(Ready)` / `Password` (only where the flow purpose is login — `Email`/`Password` snapshots, login-purpose `EmailCode`/`SecondFactor`, and `Recovery(TwoFactor, ...)` from the email-code stage or a login-purpose second factor; account recovery and dead-end origins → `Failed(Transient)`) / `SecondFactor` (`TotpOnly` or `Both`; `Focus(Code)`) / `Failed(TwoFactorUnsupported, return_to)` for `PasskeyOnly` until 98b (`ClearSecrets`) / `Recovery(Account)` (on `AccountRecoveryReady`: `origin` is `Password` unless `return_to` was a login-purpose `Email` snapshot — account recovery is admitted only on the password screen) / `SignedIn` / `Failed(SaveFailed, Email)` (on `SignedOut`) | `DisarmResendCooldown` (if `return_to` holds an armed cooldown), `ClearSecrets` (on `SignedIn`, on a passkey-only failure, and whenever leaving a `SecondFactor` or `Recovery` snapshot for another screen — except a retryable `Failed` over the stored recovery snapshot, which keeps the key for correction), `Redraw`, `Focus(...)` |
+| `Busy { attempt: e, return_to }` | `EnginePasskeyPending { attempt: Some(a) }` (`a == e`, `return_to` a `PasskeyWaiting` snapshot) | restored snapshot screen (`PasskeyWaiting` at its saved phase) | `Redraw` |
+| `Busy { attempt: e, return_to }` | `EngineAuthChanged { attempt: Some(a), state }` (`a == e`) | `EmailCode(Ready)` / `Password` (only where the flow purpose is login — `Email`/`Password` snapshots, login-purpose `EmailCode`/`SecondFactor`, and `Recovery(TwoFactor, ...)` from the email-code stage or a login-purpose second factor; account recovery and dead-end origins → `Failed(Transient)`) / `SecondFactor` (`TotpOnly` or `Both`; `Focus(Code)`) / `PasskeyWaiting { phase: Waiting }` for `PasskeyOnly` (`OpenBrowser`, `ClearSecrets`) / `Recovery(Account)` (on `AccountRecoveryReady`: `origin` is `Password` unless `return_to` was a login-purpose `Email` snapshot — account recovery is admitted only on the password screen) / `SignedIn` / `Failed(SaveFailed, Email)` (on `SignedOut`) | `DisarmResendCooldown` (if `return_to` holds an armed cooldown), `ClearSecrets` (on `SignedIn`, on entering `PasskeyWaiting`, and whenever leaving a `SecondFactor` or `Recovery` snapshot for another screen — except a retryable `Failed` over the stored recovery snapshot, which keeps the key for correction), `Redraw`, `Focus(...)` |
 | `Busy { attempt: e, return_to }` | `EngineTwoFactorRecoveryReady { attempt: a, kind }` (`a == e`) | `Recovery { email, kind: TwoFactor(kind), origin: from return_to }` | `DisarmResendCooldown` (if `return_to` holds an armed cooldown), `Redraw`, `Focus(RecoveryKey)` |
 | `Busy { attempt: e, return_to }` | `EngineError { attempt: Some(a), error }` (`a == e`) | `Failed { error, return_to: if error.restores_form() { return_to } else { Email(empty) } }` | `ClearSecrets` (unless a retryable error over `SecondFactor` keeps its code or over `Recovery` keeps its key), `DisarmResendCooldown` (if `!error.restores_form()` and leaving `EmailCode`), `Redraw`; a retryable error over `SecondFactor` adds `Focus(Code)`, over `Recovery` adds `Focus(RecoveryKey)` |
 | `Busy` (`return_to` is `EmailCode { resend: Cooldown { timer }, .. }`) | `ResendTick { timer: t }` (`t == timer`) | updates `return_to`'s `resend` to `IdleResend::Ready` (`t != timer` ignored) | none |
@@ -645,8 +647,8 @@ never appear in a row's ignored list.
 | `PasskeyWaiting` | `OpenPasskey` / `CheckPasskeyStatus` / `RecoverTwoFactor` (`Passkey`) / `Back` / `Restart` (when `Waiting` or `Stalled`), `PasskeyDeepLinkArrived` (`Waiting` / `Stalled` launches check; `Checking` queues `deep_link_queued`), `EnginePasskeyPending` / `EngineAuthChanged` (`Some(a)`) / `EngineError` (`Some(a)`) matching `Checking`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyPollExpired` (matching `Checking.attempt`) | `OpenPasskey` / `CheckPasskeyStatus` / `RecoverTwoFactor` (`Passkey`) / `Back` / `Restart` while `Checking`, `RecoverTwoFactor` (`Totp`), stale or non-matching `EnginePasskeyPending` / `EngineAuthChanged` / `EngineError`, `EngineResendSent`, `EngineTwoFactorRecoveryReady`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `RecoverAccount`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, stale or non-Checking `PasskeyPollExpired`, `LogoutNotAdmitted` |
 | `Recovery` | `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `Back`, `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `DismissHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired`, `LogoutNotAdmitted` |
 | `RecoveryHelp` | `DismissHelp`, `Back`, `Restart`, `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `Retry`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired`, `LogoutNotAdmitted` |
-| `Busy` | `EngineAuthChanged` (`Some(a == attempt)`), `EngineTwoFactorRecoveryReady` (`a == attempt`), `EngineError` (`Some(a == attempt)`), `ResendTick` (`return_to` holds `EmailCode(Cooldown { timer })` and `t == timer`), `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | Stale-attempt `EngineAuthChanged` / `EngineTwoFactorRecoveryReady` / `EngineError`, non-matching `ResendTick`, `EngineResendSent`, `EnginePasskeyPending`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `Restart`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired`, `LogoutNotAdmitted` |
-| `Failed` | `Retry` (if `error.is_retryable()`), `Back`, `Restart`, `ResendTick` (`return_to` holds `EmailCode(Cooldown { timer })` and `t == timer`), `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `Retry` (when `!error.is_retryable()`), `EngineAuthChanged` (all other), non-matching `ResendTick`, `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired`, `LogoutNotAdmitted` |
+| `Busy` | `EngineAuthChanged` (`Some(a == attempt)`), `EnginePasskeyPending` (`Some(a == attempt)` over a `PasskeyWaiting` snapshot), `EngineTwoFactorRecoveryReady` (`a == attempt`), `EngineError` (`Some(a == attempt)`), `ResendTick` (`return_to` holds `EmailCode(Cooldown { timer })` and `t == timer`), `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | Stale-attempt `EngineAuthChanged` / `EngineTwoFactorRecoveryReady` / `EngineError`, non-matching `ResendTick`, `EngineResendSent`, stale/non-passkey `EnginePasskeyPending`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `Restart`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired`, `LogoutNotAdmitted` |
+| `Failed` | `Retry` (if `error.is_retryable()`), `Back`, `Restart`, `ResendTick` (`return_to` holds `EmailCode(Cooldown { timer })` and `t == timer`), `EngineAuthChanged` (`attempt: None`, `SignedIn(resumed: true)`), `PasskeyDeepLinkArrived` (over a `PasskeyWaiting` snapshot: restore then re-check; otherwise effect-only `DropDeepLink`) | `Retry` (when `!error.is_retryable()`), `EngineAuthChanged` (all other), non-matching `ResendTick`, `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired`, `LogoutNotAdmitted` |
 | `SignedIn` | `RequestSignOut`, `SessionStorage` (when `storage.is_none()`), `EngineAuthChanged` (`attempt: None`, `SignedOut`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | Duplicate `SessionStorage`, `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `Restart`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired`, `LogoutNotAdmitted` |
 | `SigningOutConfirm` | `ConfirmSignOut`, `CancelSignOut`, `Back`, `SessionStorage` (when `storage.is_none()`), `EngineAuthChanged` (`attempt: None`, `SignedOut`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | Duplicate `SessionStorage`, `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Retry`, `Restart`, `RequestSignOut`, `PasskeyPollExpired`, `LogoutNotAdmitted` |
 | `SigningOutInProgress` | `EngineAuthChanged` (`attempt: None`, `SignedOut` or `SignOutFailed`), `LogoutNotAdmitted` (`First` → `SignOutNotAdmitted`; `Retry` → `SignOutFailed`), `PasskeyDeepLinkArrived` (effect-only `DropDeepLink`) | `EngineAuthChanged` (all other), `EngineResendSent`, `EnginePasskeyPending`, `EngineTwoFactorRecoveryReady`, `EngineError` (e.g. non-fatal `"revoke session"`, `runner.rs:545`), `SessionStorage`, `EditEmail`, `SubmitEmail`, `SubmitCode`, `SubmitPassword`, `ResendCode`, `ResendTick`, `OpenPasskey`, `CheckPasskeyStatus`, `RecoverAccount`, `RecoverTwoFactor`, `SubmitRecovery`, `ShowNoRecoveryKeyHelp`, `DismissHelp`, `Back`, `Retry`, `Restart`, `RequestSignOut`, `ConfirmSignOut`, `CancelSignOut`, `PasskeyPollExpired` |
@@ -715,7 +717,6 @@ copy, `is_retryable()`):
 | `EmailVerificationRateLimited` (`:74`) | `"Too many incorrect email verification attempts. Please wait and request a new code."` | yes (wait & resend / restart) | `Failed` → `EmailCode` (or `Email` if on resend) |
 | `IncorrectTotp` (`:77`) | `"Incorrect code"` (`TwoFactorForm.tsx:43`); the typed code stays in its zeroizing buffer for correction (#65) | yes | `Failed` → `SecondFactor` |
 | `TotpRateLimited` (`:80`) | `"Something went wrong"` (`generic_error`, `TwoFactorForm.tsx:41`); the 2FA session survives, so the form stays retryable and keeps the typed code for the retry | yes | `Failed` → `SecondFactor` |
-| `TwoFactorUnsupported` (S3, passkey-only until 98b) | `"Two-factor sign-in isn't available in this version yet."` | no (terminal) | `Failed` over the originating form |
 | `SrpSessionExpired` (`:26`), `SecondFactorSessionExpired` (`:83`), `SessionInvalid` (`:89`) | `"Your session has expired, please login again to continue"` (`dialog.ts:8`) | no (restart-only) | `Failed` → `Email(empty)` |
 | `TwoFactorRecoveryNotConfigured` (`:86`) | `"No recovery key is set for this factor. Drop an email to support@ente.com from your registered address."` (`two-factor/recover.tsx:87-90`) | yes (`Back`/`Retry` returns to `SecondFactor`/`PasskeyWaiting`) | `Failed` → `SecondFactor` / `PasskeyWaiting` |
 | `IncorrectRecoveryKey` (`:29`), `MalformedRecoveryKey` (`:32`) | `"Incorrect recovery key"` (`recover.tsx:74`, `two-factor/recover.tsx:121`; `"Malformed recovery key"` logged) | yes | `Failed` → `Recovery` |
@@ -776,8 +777,8 @@ Brand panel uses a stand-in glyph for `ente-login-ducky.riv` until an asset land
 | `EmailCode` | `"Check your inbox"`, 6-digit boxes, auto-submit on `/^\d{6}$/` (auto-submit and `"Verify"` disabled while `resend` is `Sending`), `"Resend code"` / `"Sending..."` / `"Sent!"` (3s) + inline resend error if `Failed`, `"Change email"` → `Email` | `VerifyEmailForm.tsx:68-113` | `auth-verify` |
 | `Password` | `"Enter your password"`, `"Signing in as <email>"`, masked password + show/hide toggle, `"Sign in"`, `"Forgot password"`, `"Change email"` | `CredentialsForm.tsx:24-88`, shot `01-login-password.webp` | `auth-password` |
 | `SecondFactor` (TOTP / Both) | `"Two-factor"`, `"Enter the 6-digit code from your authenticator app."`, 6-digit boxes, `"Verify"` (disabled until 6 digits), `"Lost two-factor device"` (drawn inert until #99), `"Change email"`. A wrong code shows `"Incorrect code"` under the boxes and keeps the typed code for correction (#65); a retryable error returns focus to the boxes. A 429 shows the official `"Something went wrong"` and stays retryable; `Enter` below six digits shows the inline `"Required"`. This slice shows no choice dialog or `"Login with passkey"` control for `Both`; the official `SecondFactorChoiceDialog` is 98c | `TwoFactorForm.tsx:64-106`; the retention is the documented #65 improvement over `TwoFactorForm.tsx:36,39` | `auth-2fa`, `auth-2fa-filled`, `auth-2fa-error`, `auth-2fa-busy` |
-| `SecondFactor` (`PasskeyOnly`) | Until 98b, the originating form keeps the fixed `"Two-factor sign-in isn't available in this version yet."`; `Change email`/`Back` still work. The passkey waiting screen is 98b | `PasskeyVerificationForm.tsx` / `SecondFactorChoiceDialog` (later slice) | `auth-two-factor-unsupported` |
-| `PasskeyWaiting` (`Waiting` / `Checking` / `Stalled`) | `"Verify your passkey"`, `"We opened a browser window for <email>"`; `Waiting`: spinner + `"Waiting for verification..."` (`"This page updates on its own"` once PR-4 deep link is wired, else `"Click Check status after verifying in your browser"`), `"Check status"` (primary) + `"Open the browser window again"` (secondary); `Checking`: button spinner, `"Check status"` / `"Open the browser window again"` / `"Recover account"` / `"Change email"` / `Back` disabled until resolved; `Stalled`: caution card `"Still waiting"` / `"The browser window may have been closed before you finished. Open it again to retry."`, `"Open the browser window again"` (primary) + `"Check status"` (secondary); `"Recover account"`, `"Change email"` | `PasskeyVerificationForm.tsx:39-131`, `LoginComponents.tsx:74-158` | `auth-passkey-waiting`, `auth-passkey-stalled` |
+| `SecondFactor` (`PasskeyOnly`, via `Back` from `PasskeyWaiting`) | No TOTP boxes; `"Login with passkey"` primary opens the browser into `PasskeyWaiting`; `"Lost two-factor device"` inert, `"Change email"` | `PasskeyVerificationForm.tsx` / `SecondFactorChoiceDialog` | `auth-passkey-only` |
+| `PasskeyWaiting` (`Waiting` / `Checking` / `Stalled`) | `"Verify your passkey"`, `"We opened a browser window for <email>"`; `Waiting`: spinner + `"Waiting for verification..."` / `"This page updates on its own"`, `"Check status"` (primary) + `"Open the browser window again"` (secondary); `Checking`: button spinner, `"Check status"` / `"Open the browser window again"` / `"Recover account"` / `"Change email"` / `Back` disabled until resolved; `Stalled`: caution card `"Still waiting"` / `"The browser window may have been closed before you finished. Open it again to retry."`, `"Open the browser window again"` (primary) + `"Check status"` (secondary); `"Recover account"`, `"Change email"` | `PasskeyVerificationForm.tsx:39-131`, `LoginComponents.tsx:74-158` | `auth-passkey-waiting`, `auth-passkey-stalled`, `auth-passkey-only` (checking/busy by screen tests) |
 | `Recovery` (`Account` / `TwoFactor`) | `Account`: `"Recover account"` / `"Enter the recovery key you saved when you created your account."`; `TwoFactor`: `"Recover two-factor"` / `"Enter your recovery key to regain access to your account."`; 5-row mnemonic/hex field (`420px` column), `"Recover"`, `"No recovery key?"` → `RecoveryHelp`, `"Go back"` | `RecoveryForm.tsx:23-171`, `recover.tsx`, `two-factor/recover.tsx` | `auth-recover`, `auth-recover-2fa` |
 | `RecoveryHelp` | Modal over `Recovery`: `"Sorry"` (account) or `"Contact support"` (`support@ente.com`, 2FA) | `RecoveryForm.tsx:36-60`, `two-factor/recover.tsx:45-58` | `auth-recover-help` |
 | `Busy` | Same screen as `return_to`, inputs/links inert, button spinner | `disabled={formik.isSubmitting}` in official forms | covered by scene `busy` variants |
@@ -955,13 +956,16 @@ split, so `ente-feature-gallery` keeps compiling.
      expired-session behaviour, code retention for correction (#65), and the normal
      SignedIn save/gallery. Loopback-mock tests cover correct, wrong-then-corrected,
      429-then-retry, expired, double-submit and stale answers; scenes `auth-2fa`,
-     `auth-2fa-filled`, `auth-2fa-error`, `auth-2fa-busy`. Passkey-only keeps the
-     not-available copy and is 98b; the official second-factor choice dialog for `Both`
+     `auth-2fa-filled`, `auth-2fa-error`, `auth-2fa-busy`. Passkey-only enters
+     `PasskeyWaiting` with the browser hand-off (98b, implemented); for `Both` the
+     official second-factor choice dialog
      (`SecondFactorChoiceDialog.tsx:14-53`: `"Login with TOTP"` /
-     `"Login with passkey"`) is 98c; `Lost two-factor device` is inert until #99.
+     `"Login with passkey"`) is replaced by a secondary button on the TOTP screen
+     (ledger-recorded intentional difference); `Lost two-factor device` is inert
+     until 2FA recovery.
    - Verify: every §4 `--scene` snapped light+dark, eyeballed against `01-login-password*.webp`;
      `scripts/guardrails.sh`; real-account resume check (`<= 1` password login).
-4. **PR-4 (only if PR-3 overflows): Passkey deep-link return**:
+4. **PR-4: Passkey deep-link return (implemented in 98b)**:
    - Handle `ente://app/passkeys/finish` (OS URL scheme + single-instance forwarding) so
      `PasskeyWaiting` completes without clicking `"Check status"`.
 

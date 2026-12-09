@@ -99,6 +99,17 @@ pub(super) fn busy(attempt: Attempt, return_to: &FormSnapshot, event: AuthEvent)
             ),
             None => (here(), vec![]),
         },
+        // Still-pending deep-link check: restore the waiting form it came from.
+        AuthEvent::EnginePasskeyPending { attempt: a }
+            if a == attempt && matches!(return_to, FormSnapshot::PasskeyWaiting { .. }) =>
+        {
+            let (next, focus) = restore(return_to);
+            let mut fx = vec![AuthEffect::Redraw];
+            if let Some(field) = focus {
+                fx.push(AuthEffect::Focus(field));
+            }
+            (next, fx)
+        }
         AuthEvent::EngineAuthChanged {
             attempt: None,
             state: EngineAuthState::SignedIn { user_id, resumed: true },

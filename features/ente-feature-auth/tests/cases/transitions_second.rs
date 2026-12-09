@@ -740,38 +740,32 @@ fn totp_challenge_enters_the_two_factor_screen() {
 }
 
 #[test]
-fn passkey_only_challenge_settles_unsupported_on_the_originating_form() {
-    let email = "user@example.com";
+fn passkey_only_challenge_enters_waiting_and_opens_the_browser() {
+    let opts = common::passkey_only_opts();
+    let url = opts.factors.passkey_target().expect("passkey-only target").clone();
     let (next, fx) = run(
         AuthState::Busy {
             attempt: 7,
-            return_to: Box::new(FormSnapshot::Password { email: email.into() }),
+            return_to: Box::new(FormSnapshot::Password {
+                email: "user@example.com".into(),
+            }),
         },
         AuthEvent::EngineAuthChanged {
             attempt: Some(7),
-            state: EngineAuthState::SecondFactor(common::passkey_only_opts()),
+            state: EngineAuthState::SecondFactor(opts.clone()),
         },
     );
-    match &next {
-        AuthState::Failed { error, return_to } => {
-            assert_eq!(error.kind(), AuthErrorKind::TwoFactorUnsupported);
-            assert!(!error.retryable());
-            assert!(error.kind().restores_form());
-            assert!(matches!(
-                return_to.as_ref(),
-                FormSnapshot::Password { email: e } if e == email
-            ));
+    assert_eq!(
+        next,
+        AuthState::PasskeyWaiting {
+            prior: opts.clone(),
+            phase: PasskeyPhase::Waiting,
         }
-        other => panic!("expected the passkey-unsupported failure, got {other:?}"),
-    }
-    assert!(
-        !fx.iter().any(|effect| matches!(effect, AuthEffect::OpenBrowser { .. })),
-        "no browser handoff until 98b"
     );
+    assert!(has(&fx, &AuthEffect::OpenBrowser { url }), "{fx:?}");
     assert!(has(&fx, &AuthEffect::ClearSecrets));
     assert!(has(&fx, &AuthEffect::Redraw));
-    let (form, _) = run(next, AuthEvent::Retry);
-    assert!(matches!(&form, AuthState::Password { email: e } if e == email));
-    let (email_entry, _) = run(form, AuthEvent::Back);
-    assert!(matches!(email_entry, AuthState::Email(_)));
+    // `Back` restores the second-factor choice the waiting screen came from.
+    let (choice, _) = run(next, AuthEvent::Back);
+    assert_eq!(choice, AuthState::SecondFactor(opts));
 }

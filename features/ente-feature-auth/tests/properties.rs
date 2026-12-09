@@ -706,7 +706,7 @@ fn oracle_rejects_lost_form_after_expired_cooldown_and_failure() {
 }
 
 #[test]
-fn matching_new_passkey_challenge_settles_unsupported_without_opening_browser() {
+fn matching_new_passkey_challenge_reenters_waiting_and_opens_the_browser() {
     let (mut state, issued, _) = drive_to_checking_queued();
     let AuthState::PasskeyWaiting {
         phase: PasskeyPhase::Checking { attempt, .. },
@@ -729,15 +729,19 @@ fn matching_new_passkey_challenge_settles_unsupported_without_opening_browser() 
     let pre = state.clone();
     let fx = step(&mut state, event.clone());
     check_invariants(&pre, &event, &state, &fx, &issued);
-    match &state {
-        AuthState::Failed { error, .. } => {
-            assert_eq!(error.kind(), ente_feature_auth::AuthErrorKind::TwoFactorUnsupported);
+    assert_eq!(
+        state,
+        AuthState::PasskeyWaiting {
+            prior: options.clone(),
+            phase: PasskeyPhase::Waiting,
         }
-        other => panic!("2FA must settle unsupported, got {other:?}"),
-    }
+    );
+    // Retirement precedes the fresh browser handoff (step.rs): the old poll is
+    // fenced before the new challenge opens.
+    assert_eq!(fx.first(), Some(&AuthEffect::RetirePasskeyPoll { attempt }), "{fx:?}");
     assert!(
-        !fx.iter().any(|effect| matches!(effect, AuthEffect::OpenBrowser { .. })),
-        "no browser handoff without a 2FA screen"
+        fx.iter().any(|effect| matches!(effect, AuthEffect::OpenBrowser { .. })),
+        "the fresh challenge opens its browser: {fx:?}"
     );
     assert!(
         options.factors.passkey_target().is_some(),

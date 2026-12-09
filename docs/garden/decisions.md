@@ -132,7 +132,9 @@ failure is recoverable, never a content diagnosis; crypto-inclusive latency rema
 - **A second factor settles unsupported.** A `SecondFactor` challenge maps to the tagged
   `TwoFactorUnsupported` error, which `restores_form()` returns to the password/code form
   with the user-facing copy; no `OpenBrowser` is emitted because no 2FA screen exists yet.
-  Pinned by the transition and screen tests.
+  Pinned by the transition and screen tests. *(Superseded by 98b: passkey-only challenges
+  enter `PasskeyWaiting` and open the browser; `TwoFactorUnsupported` is removed, and an
+  empty-factor challenge settles as terminal `Unsupported`.)*
 - **Forgot password is reachable but unsupported.** The password screen emits
   `RecoverAccount`; `effects.rs` queues `AuthRequest::Unsupported { attempt }`, and the
   shell answers the attempt with the terminal `Unsupported` error. The `Busy` transition
@@ -1305,3 +1307,9 @@ cancel/close retirement) pushed the counted size to ~1,220 non-test lines (budge
 The lane change is atomic: the legacy `RequestFullFile` lane is removed in the same PR the
 leased `ViewerCommand::Fetch` lane lands in, so no split leaves main working. The label is
 `size-exception`.
+
+## PR #144: size exception (orchestrator-approved) (2026-12-09)
+
+PR #144: size exception (orchestrator-approved). Passkey sign-in is one capability that cannot
+sensibly be split: registering the `ente://` scheme with the OS is part of the same browser
+hand-off the rest of the PR implements. Counted over the 1,000-line budget; label `size-exception`.

@@ -346,12 +346,13 @@ fn two_factor_totp_stale_answer_changes_nothing() {
 }
 
 #[test]
-fn passkey_only_challenge_keeps_the_not_available_copy() {
+fn passkey_only_challenge_enters_the_waiting_screen_and_opens_the_browser() {
     once_mock_keyring();
     let dir = tempfile::tempdir().unwrap();
+    let verified = std::sync::Arc::new(std::sync::Mutex::new(false));
     let mut api = mock_accounts_tests::MockAccounts::start_second_factor(
         PASSWORD,
-        mock_accounts_tests::SecondFactorMode::PasskeyOnly,
+        mock_accounts_tests::SecondFactorMode::PasskeyOnly { verified },
     )
     .unwrap();
     let (mut rt, wake) = signal_runtime(config(dir.path(), api.endpoint()));
@@ -365,26 +366,20 @@ fn passkey_only_challenge_keeps_the_not_available_copy() {
     });
     rt.state.auth.set_code(CODE);
     click(&mut rt, "auth-primary");
-    wait_for_signal(&mut rt, &wake, "passkey-only not available", |s| {
-        matches!(s.auth.auth(), AuthState::Failed { .. })
+    wait_for_signal(&mut rt, &wake, "passkey waiting screen", |s| {
+        matches!(s.auth.auth(), AuthState::PasskeyWaiting { .. })
     });
-    match rt.state.auth.auth() {
-        AuthState::Failed { error, .. } => {
-            assert_eq!(error.kind(), AuthErrorKind::TwoFactorUnsupported);
-            assert!(!error.retryable());
-        }
-        other => panic!("expected the passkey-unsupported copy, got {other:?}"),
-    }
+    assert!(rt.find("auth-passkey-screen").is_some(), "the waiting screen shows");
     assert!(
         rt.find("auth-two-factor-screen").is_none(),
         "no TOTP form for passkey-only"
     );
-    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    let urls = rt.take_url_requests();
     assert!(
-        texts
-            .iter()
-            .any(|t| t == "Two-factor sign-in isn't available in this version yet."),
-        "{texts:?}"
+        urls.iter().any(|u| u.contains("/passkeys/verify?")
+            && u.contains("passkeySessionID=fixture-passkey-session")
+            && u.contains("ente%3A%2F%2Fapp%2Fpasskeys%2Ffinish")),
+        "the accounts passkey URL opened in the browser: {urls:?}"
     );
     assert!(
         !api.requests

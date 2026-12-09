@@ -75,13 +75,28 @@ pub(crate) fn run_effects(view: &mut LoginView, pending: Vec<AuthEffect>, tx: &m
             AuthEffect::SendStartTwoFactorRecovery { attempt, .. } => {
                 view.queue_request(AuthRequest::Unsupported { attempt });
             }
-            // reason: no reachable control; retirement moves no form state; Rune redraws.
-            AuthEffect::SendPollPasskey { .. }
-            | AuthEffect::SendPasskeyDeepLink { .. }
-            | AuthEffect::RetirePasskeyPoll { .. }
-            | AuthEffect::OpenBrowser { .. }
-            | AuthEffect::Redraw
-            | AuthEffect::DropDeepLink => {}
+            AuthEffect::OpenBrowser { url } => {
+                // Official `shell.openExternal`: shell opens via its `Tx::open_url` boundary.
+                view.queue_request(AuthRequest::OpenBrowser { url });
+            }
+            AuthEffect::SendPollPasskey { attempt, deadline_secs } => {
+                view.queue_request(AuthRequest::Auth {
+                    attempt,
+                    deadline_secs,
+                    command: AuthCommand::PollPasskey,
+                });
+            }
+            AuthEffect::SendPasskeyDeepLink { attempt } => {
+                // Payload moves out before `ClearSecrets`; backend re-polls server-side.
+                let link = view.take_deep_link();
+                queue(view, attempt, AuthCommand::PasskeyDeepLink(link));
+            }
+            AuthEffect::RetirePasskeyPoll { attempt } => {
+                view.queue_request(AuthRequest::RetirePasskey { attempt });
+            }
+            AuthEffect::DropDeepLink => view.clear_deep_link(),
+            // reason: retirement moves no form state; Rune redraws.
+            AuthEffect::Redraw => {}
         }
     }
 }

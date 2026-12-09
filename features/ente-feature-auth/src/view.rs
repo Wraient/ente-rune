@@ -29,6 +29,7 @@ use crate::password::{
 use crate::request::AuthRequest;
 use crate::secret::Secret;
 
+mod deep_link;
 mod recovery;
 mod second_factor;
 mod server_error;
@@ -103,6 +104,12 @@ pub struct LoginView {
     /// copy at queue time (correction keeps the buffer, like the TOTP code).
     recovery: TextEdit,
     recovery_hint: RecoveryValidity,
+    /// OS passkey deep-link payload, held until sent/dropped/superseded; never
+    /// machine state (the engine re-polls server-side).
+    deep_link: Secret,
+    /// Whether the shell registered the `ente` scheme with the OS; selects the
+    /// waiting caption (automatic vs manual check).
+    deep_link_registered: bool,
     server_error: ServerError,
     /// Shell-bound effects queued by the last dispatch; the app drains them each frame.
     requests: Vec<AuthRequest>,
@@ -122,6 +129,8 @@ impl LoginView {
             password_hint: PasswordValidity::Unchecked,
             recovery: TextEdit::new(""),
             recovery_hint: RecoveryValidity::Unchecked,
+            deep_link: Secret::new(String::new()),
+            deep_link_registered: false,
             // reason: a view built directly over `Failed` (scene fixture, test)
             // must show its message; `dispatch` re-arms on every later arrival.
             server_error: ServerError::Fresh,
@@ -272,12 +281,7 @@ impl LoginView {
             } => Vec::new(),
             AuthState::EmailCode { .. } => vec![self.submit_code()],
             AuthState::Password { .. } => vec![self.submit_password()],
-            AuthState::Recovery {
-                kind: crate::machine::RecoveryKind::Account,
-                ..
-            } => {
-                vec![self.submit_recovery()]
-            }
+            AuthState::Recovery { .. } => vec![self.submit_recovery()],
             AuthState::SecondFactor(opts) if opts.factors.accepts_code() => vec![self.submit_code()],
             AuthState::Failed { error, return_to } if error.kind().restores_form() => {
                 let mut events = vec![AuthEvent::Retry];
@@ -291,22 +295,11 @@ impl LoginView {
                     FormSnapshot::SecondFactor(opts) if opts.factors.accepts_code() => {
                         events.push(self.submit_code());
                     }
-                    // reason: the account-recovery form keeps its key for
-                    // correction, so fix-and-resubmit takes one click like the
-                    // TOTP form. The 2FA-recovery screen lands in its own
-                    // slice; its `Failed` primary retries without resubmitting.
-                    FormSnapshot::Recovery {
-                        kind: crate::machine::RecoveryKind::Account,
-                        ..
-                    } => {
-                        events.push(self.submit_recovery());
-                    }
-                    // reason: a passkey-only failure and the 2FA-recovery screens
-                    // land in later slices; their `Failed` primary retries
-                    // without resubmitting.
-                    FormSnapshot::SecondFactor(_)
-                    | FormSnapshot::PasskeyWaiting { .. }
-                    | FormSnapshot::Recovery { .. } => {}
+                    // reason: recovery keeps its key, so resubmit takes one click.
+                    FormSnapshot::Recovery { .. } => events.push(self.submit_recovery()),
+                    // reason: a passkey-only failure's `Failed` primary retries
+                    // without resubmitting (its screen buttons own the actions).
+                    FormSnapshot::SecondFactor(_) | FormSnapshot::PasskeyWaiting { .. } => {}
                 }
                 events
             }
@@ -316,7 +309,6 @@ impl LoginView {
             AuthState::Booting
             | AuthState::SecondFactor(_)
             | AuthState::PasskeyWaiting { .. }
-            | AuthState::Recovery { .. }
             | AuthState::RecoveryHelp { .. }
             | AuthState::Busy { .. }
             | AuthState::SignedIn(_)
@@ -541,6 +533,7 @@ impl LoginView {
     /// revealed password must never stay revealed for the next login.
     /// `TextEdit::clear` wipes the buffer and preserves focus and secure mode.
     pub fn clear_secrets(&mut self) {
+        self.deep_link.clear();
         self.code.clear();
         self.hint = CodeValidity::Unchecked;
         self.password.clear();

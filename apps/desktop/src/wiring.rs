@@ -8,7 +8,7 @@
 use ente_feature_auth::effects::dispatch_and_run;
 use ente_feature_auth::{AuthError, AuthErrorKind, AuthEvent};
 use ente_feature_gallery::machine::GalleryEvent;
-use ente_sync::{Event as EngineEvent, Operation};
+use ente_sync::{AuthTicket, Command, Event as EngineEvent, Operation};
 use rune::Tx;
 
 use crate::boot::{self, BootEvent, BootState};
@@ -44,6 +44,7 @@ pub(crate) fn ready(s: &State) -> bool {
 
 /// `AppSpec::poll` entry point.
 pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    poll_scheme_claim(s);
     let mut changed = false;
     // Settle the Fit host's answers without waiting for a frame; GPU work runs in render.
     if s.fit_wake.swap(false, std::sync::atomic::Ordering::AcqRel) {
@@ -218,11 +219,16 @@ fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> boo
 /// Send every request the view queued. A request the engine refuses becomes the attempt's
 /// terminal error, so `Busy`/resend `Sending` never waits forever.
 fn drain_auth_requests(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    // Retry refused fences first: a live poll must never commit unfenced.
+    let pending = std::mem::take(&mut s.pending_retires);
+    let refused: Vec<_> = pending.into_iter().filter(|a| !retire_passkey(s, *a)).collect();
+    s.pending_retires.extend(refused);
     let mut changed = false;
     loop {
         let requests = s.auth.take_requests();
         if requests.is_empty() {
-            return changed;
+            // Pending fences keep the poll coming back until admitted.
+            return changed || !s.pending_retires.is_empty();
         }
         changed = true;
         for request in requests {
@@ -239,6 +245,14 @@ fn drain_auth_requests(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 ente_feature_auth::AuthRequest::RestartEngine => {
                     changed |= run_boot(s, BootEvent::Restart, tx);
+                }
+                ente_feature_auth::AuthRequest::RetirePasskey { attempt } => {
+                    if !retire_passkey(s, attempt) && !s.pending_retires.contains(&attempt) {
+                        s.pending_retires.push(attempt);
+                    }
+                }
+                ente_feature_auth::AuthRequest::OpenBrowser { url } => {
+                    open_browser(tx, &url);
                 }
                 ente_feature_auth::AuthRequest::Unsupported { attempt } => {
                     dispatch_and_run(
@@ -265,6 +279,82 @@ fn drain_auth_requests(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
 }
 
+/// The one sanctioned `Tx::open_url` site (`clippy.toml`): passkey hand-off.
+#[expect(clippy::disallowed_methods)] // reason: platform boundary for external URLs the shell itself opens
+fn open_browser(tx: &mut Tx, url: &ente_sync::auth::PasskeyUrl) {
+    if let Err(error) = tx.open_url(url) {
+        log::warn!("passkey browser handoff was refused: {error}");
+    }
+}
+
+/// Admit one poll retirement; `false` keeps it pending. No engine: `true`.
+fn retire_passkey(s: &State, attempt: ente_feature_auth::Attempt) -> bool {
+    match s.engine() {
+        Some(engine) => {
+            let ticket = AuthTicket {
+                generation: engine.worker_generation(),
+                attempt,
+            };
+            engine.send(Command::RetireAuth { ticket }).is_ok()
+        }
+        None => true,
+    }
+}
+
+/// Claim the `ente` scheme with the OS, like Electron's
+/// `setAsDefaultProtocolClient("ente")` (`desktop/src/main.ts:140` @82415edd), so
+/// the browser finish redirect reaches `on_open_url` on macOS/Windows. Linux and
+/// unbundled builds answer `Unsupported`: the waiting caption then stays on the
+/// manual-check copy and the outcome is recorded on the auth view.
+fn poll_scheme_claim(s: &mut State) {
+    if matches!(s.scheme_claim, crate::SchemeClaim::NotStarted) {
+        let Some(handle) = s.app_handle.clone() else { return };
+        s.scheme_claim = crate::SchemeClaim::Pending(Box::pin(handle.register_url_scheme("ente")));
+    }
+    let outcome = match &mut s.scheme_claim {
+        crate::SchemeClaim::Pending(claim) => Some(
+            claim
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop())),
+        ),
+        _ => None,
+    };
+    match outcome {
+        Some(std::task::Poll::Ready(Ok(()))) => {
+            s.scheme_claim = crate::SchemeClaim::Settled;
+            s.auth.set_deep_link_registered(true);
+        }
+        Some(std::task::Poll::Ready(Err(error))) => {
+            let kind = match error {
+                rune::UrlSchemeError::Invalid => "invalid",
+                rune::UrlSchemeError::Unsupported(_) => "unsupported",
+                rune::UrlSchemeError::Failed(_) => "failed",
+            };
+            log::warn!("ente:// scheme registration refused ({kind}); completion stays manual");
+            s.scheme_claim = crate::SchemeClaim::Settled;
+        }
+        _ => {}
+    }
+}
+
+/// OS deep-link intake: `ente://app/passkeys/finish` is buffered and re-polled
+/// server-side; a stale link fails closed. Never log the URL.
+pub(crate) fn passkey_deep_link(s: &mut State, url: &str, tx: &mut Tx) {
+    let after_scheme = url
+        .get(..7)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("ente://"))
+        .and_then(|_| url.get(7..));
+    let route_ok = after_scheme.is_some_and(|rest| {
+        rest.strip_prefix("app/passkeys/finish")
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(['?', '#', '/']))
+    }) && url.len() <= 8192;
+    if !route_ok {
+        return;
+    }
+    s.auth.set_deep_link(url.to_string());
+    dispatch_and_run(&mut s.auth, vec![AuthEvent::PasskeyDeepLinkArrived], tx);
+}
+
 /// Scenes and headless runs have no engine: a submitted attempt still gets one terminal
 /// answer instead of staying Busy.
 fn no_engine_answer(request: &ente_feature_auth::AuthRequest) -> Vec<AuthEvent> {
@@ -274,6 +364,9 @@ fn no_engine_answer(request: &ente_feature_auth::AuthRequest) -> Vec<AuthEvent> 
             attempt: Some(*attempt),
             error: AuthError::new(AuthErrorKind::Transient),
         }],
+        // No engine to fence against; retirement is fire-and-forget.
+        AuthRequest::RetirePasskey { .. } => Vec::new(),
+        AuthRequest::OpenBrowser { .. } => Vec::new(),
         // Fixture mode cannot log out: no command was admitted, so keep the session return
         // path instead of claiming cleanup failed.
         AuthRequest::Logout => vec![AuthEvent::LogoutNotAdmitted],
