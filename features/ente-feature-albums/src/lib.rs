@@ -39,6 +39,8 @@ mod round2_tests;
 #[cfg(test)]
 mod sections_tests;
 #[cfg(test)]
+mod services_engine_tests;
+#[cfg(test)]
 mod services_tests;
 #[cfg(test)]
 mod view_tests;

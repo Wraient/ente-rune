@@ -519,7 +519,7 @@ impl Vault {
         durable_unlink(&self.fallback)
     }
 
-    fn store(&self, text: &str) -> Result<CredentialStorage> {
+    pub(crate) fn store(&self, text: &str) -> Result<CredentialStorage> {
         // Native two-backend durability rule; official safe-storage failure handling:
         // web/packages/base/session-storage.ts:70-77 (rev recorded in parity ledger).
         // Never downgrade a logout fence: its cleanup requirement survives a failed save.
@@ -776,10 +776,8 @@ fn take_parent_syncs() -> Vec<PathBuf> {
     PARENT_SYNCS.with(|synced| std::mem::take(&mut *synced.borrow_mut()))
 }
 
-/// A vault without a keyring whose plaintext fallback holds a session for `user_id`.
-#[cfg(test)]
-pub(crate) fn test_vault_with_session(data_dir: &Path, origin: &str, user_id: i64) -> Result<Vault> {
-    let vault = Vault::with_entry(None, data_dir, origin, true);
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn fixture_session_json(origin: &str, user_id: i64) -> Result<String> {
     let saved = SavedSession {
         origin: origin.into(),
         user_id,
@@ -790,9 +788,11 @@ pub(crate) fn test_vault_with_session(data_dir: &Path, origin: &str, user_id: i6
         generation: 1,
         epoch: None,
     };
-    vault.store(&serde_json::to_string(&saved)?)?;
-    Ok(vault)
+    Ok(serde_json::to_string(&saved)?)
 }
+
+#[cfg(test)]
+pub(crate) use crate::test_support::test_vault_with_session;
 
 #[cfg(test)]
 #[path = "session_tests.rs"]

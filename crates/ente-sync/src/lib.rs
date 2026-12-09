@@ -37,6 +37,8 @@ pub use upload::{
 mod upload_pump;
 pub use upload_pump::{CollectionKeyResolver, PumpConfig, UploadPump};
 mod session;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod viewer;
 mod viewer_execution;
 mod viewer_fetch;

@@ -16,6 +16,7 @@ rune.workspace = true
 
 [dev-dependencies]
 ente-store.workspace = true
+ente-sync = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]

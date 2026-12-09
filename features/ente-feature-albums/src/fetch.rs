@@ -1,11 +1,4 @@
-//! Real cover-fetch transitions (issue #134): engine fetch answers through the
-//! `Command::RequestThumbnails` pipeline, generation/token fencing and fail-closed
-//! overload.
-//!
-//! Split out of `machine.rs` (which owns the transition table and [`step`]) so the state
-//! machine file stays under the 800-line cap; `step` delegates the four fetch events here
-//! whole. Each function below names its event and every state explicitly, with no
-//! wildcard arms.
+//! Cover-fetch transitions (#134): engine answers, fencing, fail-closed overload; no wildcards.
 
 #![forbid(unsafe_code)]
 
@@ -14,18 +7,14 @@ use ente_media::{DecodeError, DropReason, Job, Rgba};
 use super::covers::{CoverState, cover_cost, live_cover, live_fetch};
 use super::machine::{AlbumsEffect, AlbumsEvent, AlbumsState, LayoutState, ReadyData, step};
 
-/// Where a cover's pixels come from. Fixture scenes (and every headless run without an
-/// engine) decode deterministic synthetic art in the pool; production fetches the album's
-/// cover file through the engine first. The official tile paints the album's cover photo
-/// (`AlbumTile.tsx:32-46`, `coverFile` into `ItemCard` at ente rev `82415edd`).
+/// Fixtures (and headless runs without an engine) decode synthetic art; production fetches
+/// the album's cover photo (`AlbumTile.tsx:32-46` into `ItemCard`, ente rev `82415edd`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoverSource {
     Synthetic,
     Engine,
 }
 
-/// One engine cover fetch admitted for a visible album: the album whose tile shows it,
-/// the cover file the engine must fetch, and the per-attempt token fencing its answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoverFetch {
     pub album: i64,
@@ -33,8 +22,7 @@ pub struct CoverFetch {
     pub token: u64,
 }
 
-/// The engine answered a cover fetch. Matches a live `Fetching` cover by its file,
-/// attempt token and engine generation; anything else changes nothing.
+/// The engine answered: match a live `Fetching` cover by file, token and generation.
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub(crate) fn thumb_ready(
     state: &mut AlbumsState,
@@ -64,8 +52,7 @@ pub(crate) fn thumb_ready(
     }
 }
 
-/// The engine could not fetch this cover (unavailable, undecryptable, worker stopped).
-/// The cover fails closed; a later reload re-admits it.
+/// The engine could not fetch this cover: fail closed; a reload re-admits it.
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub(crate) fn thumb_failed(
     state: &mut AlbumsState,
@@ -85,10 +72,9 @@ pub(crate) fn thumb_failed(
     }
 }
 
-/// The engine rejected these fetches at admission (its pending queue is full). Listed
-/// attempts fail closed; a truncated notice (`overflowed`) additionally fails every other
-/// live fetch, which may have been dropped unlisted. A later reload retries. No timers:
-/// the failure is terminal for this mount, so idle stays at zero frames.
+/// The engine rejected these fetches (pending queue full): listed attempts fail closed and
+/// a truncated notice (`overflowed`) fails every live fetch, which may have been dropped
+/// unlisted. No timers.
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub(crate) fn overloaded(
     state: &mut AlbumsState,
@@ -105,7 +91,11 @@ pub(crate) fn overloaded(
                 let cost = cover_cost(data.covers.target_px);
                 let mut count = 0usize;
                 for cover in data.covers.entries.values_mut() {
-                    if matches!(cover.state, CoverState::Fetching { .. }) {
+                    if let CoverState::Fetching {
+                        engine_generation: g, ..
+                    } = cover.state
+                        && g == engine_generation
+                    {
                         cover.state = CoverState::Failed;
                         count += 1;
                     }
@@ -127,8 +117,8 @@ pub(crate) fn overloaded(
     }
 }
 
-/// Sending the fetch batch to the engine failed (its command queue is full). The named
-/// attempts fail closed instead of wedging in `Fetching`.
+/// Sending the fetch batch failed (its command queue is full): the named attempts fail
+/// closed instead of wedging in `Fetching`.
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub(crate) fn request_failed(
     state: &mut AlbumsState,
@@ -151,9 +141,7 @@ pub(crate) fn request_failed(
     }
 }
 
-/// Fail one live fetch closed: release its decoded reservation and mark it `Failed`, so a
-/// later reload re-admits it with a fresh token. Late answers for the old token match
-/// nothing. Returns whether a live fetch matched.
+/// Fail one live fetch closed: release its reservation, mark it `Failed`; a reload retries.
 fn fail_fetch(data: &mut ReadyData, file_id: i64, token: u64, engine_generation: u64) -> bool {
     let cost = cover_cost(data.covers.target_px);
     let matched = match live_fetch(&mut data.covers.entries, file_id, token, engine_generation) {
@@ -169,9 +157,7 @@ fn fail_fetch(data: &mut ReadyData, file_id: i64, token: u64, engine_generation:
     matched
 }
 
-/// A pool decode answered. Matches a live `Decoding` cover by album, pool generation and
-/// attempt token; anything else changes nothing. `Cancelling` covers lost the race: their
-/// pixels are dropped and they readmit when visible.
+/// A pool decode answered; `Cancelling` lost the race and readmits when visible.
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub(crate) fn decoded(
     state: &mut AlbumsState,
@@ -211,10 +197,7 @@ pub(crate) fn decoded(
     }
 }
 
-/// An accepted pool decode ended without a `Decoded` answer, carrying its exact attempt
-/// identity. `Cancelling` covers retire silently; `Budget`/`Closed` fail the cover so it
-/// never wedges in `Decoding` (the services layer synthesizes this answer for a refused
-/// submit). A stale token changes nothing.
+/// An accepted decode ended without an answer: `Cancelling` retires, `Budget`/`Closed` fail.
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub(crate) fn dropped(
     state: &mut AlbumsState,
@@ -249,8 +232,7 @@ pub(crate) fn dropped(
     }
 }
 
-/// [`after_step`](after_step) with an explicit cover source: production passes
-/// [`CoverSource::Engine`] with the linked handle's current thumbnail generation.
+/// [`after_step`](after_step) with an explicit source and engine fence.
 pub fn after_step_with(state: &mut AlbumsState, source: CoverSource, engine_generation: u64) -> Vec<AlbumsEffect> {
     let AlbumsState::Ready(data) = state else {
         return Vec::new();
@@ -263,9 +245,7 @@ pub fn after_step_with(state: &mut AlbumsState, source: CoverSource, engine_gene
     fx
 }
 
-/// Run [`step`](step) then [`after_step_with`]: the transition plus layout and cover
-/// admission. Production passes [`CoverSource::Engine`] with the linked handle's current
-/// thumbnail generation, so fetches name the fence the engine will check them against.
+/// [`step`](step) then [`after_step_with`] at the engine's fence.
 pub fn advance_with(
     state: &mut AlbumsState,
     event: AlbumsEvent,

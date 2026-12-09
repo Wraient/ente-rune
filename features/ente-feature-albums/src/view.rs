@@ -194,6 +194,7 @@ fn tile<S: 'static>(
     narrow: bool,
 ) -> El {
     let id = album.id;
+    // Cover photo or the official faint `LoadingThumbnail` fill (`AlbumTile.tsx:41-45`, `Tiles.tsx:61-70`).
     let mut cover = el()
         .key(format!("album-cover-{id}"))
         .size(size, size)

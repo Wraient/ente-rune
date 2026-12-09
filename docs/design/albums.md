@@ -27,9 +27,13 @@ scrollbar, `AlbumsOverview.tsx:191-196`) and `VisibleRows` on every layout.
 `SharedWithMe` / `Uncategorized` / `Hidden`), `pinned`, and `updated_us` (`None` sorts as 0,
 like the official `?? 0`). The engine slice maps its rows onto this struct and feeds
 `AlbumsEvent::AlbumsLoaded`; nothing else in the feature changes. That slice owns the cover
-choice and must match `findCoverFiles` (`web/apps/photos/src/components/gallery/reducer.ts:1046-1075`):
+choice and must match `findCoverFiles` (`web/apps/photos/src/components/gallery/reducer.ts:1046-1074`):
 the `coverID` from public magic metadata when it is in the album, else the newest file, or the
-oldest when the album sorts ascending (`asc`).
+oldest when the album sorts ascending (`asc`). An album with no cover file (empty, or every
+member hidden from its view) passes `coverFile: undefined` to `ItemCard`
+(`AlbumTile.tsx:41-45`), which keeps the official `LoadingThumbnail` placeholder — a faint
+fill, never another album's photo (`web/packages/new/photos/components/Tiles.tsx:61-70`,
+`PlaceholderThumbnails.tsx:8-10`).
 
 Paged assembly (one attempt, one answer): the engine's Albums query returns pages
 (`Query::Albums { section, limit, offset }`, `crates/ente-sync/src/query.rs`): at most
@@ -73,8 +77,10 @@ previous user's list cannot publish or flash after the next login; the next `Sig
 starts a fresh load.
 `SignOutFailed` keeps the shown list (the session is still valid) and only clears the
 linked-session flag, so a later `SignedIn` reloads behind it. Relinking after an engine
-restart aborts an in-flight page and settles its attempt as `Failed`; the next signed-in
-answer loads again. A refused send is that attempt's terminal `Failed`. Fixture scenes have
+restart aborts an in-flight page and settles its attempt as `Failed`, retires live cover
+fetches from the old queue (decodes in the local pool keep their attempts), and re-admits
+the visible fetches at the new fence itself; the next signed-in answer loads again. A
+refused send is that attempt's terminal `Failed`. Fixture scenes have
 no engine: their `Load` settles with an explicit attempt-matched failure instead of leaving
 the skeleton (issue #130).
 
@@ -134,7 +140,11 @@ submit (`SubmitError::Full`/`TooLarge`, `crates/ente-media/src/pool.rs:155-167`)
 Every admitted fetch is answered exactly once too (`CoverThumbReady`/`CoverThumbFailed`,
 or the engine's `ThumbnailsOverloaded`): the scheduler answers every admitted attempt for
 this owner's fence, and a fence always clears the entries first, so no fetch waits without
-an answer. A refused fetch batch fails closed through `CoverRequestFailed`. Failures fail
+an answer. A refused fetch batch fails closed through `CoverRequestFailed`; a whole batch
+the signed-out scheduler refuses arrives as `Error { operation: thumbnail }` and fails every
+live fetch closed, since it names no attempt. Relinking a replacement engine handle retires
+in-flight fetches — their old queue can never answer — and re-admits the visible ones at the
+new fence with fresh tokens (decodes in the local pool survive the relink). Failures fail
 the cover closed (terminal for this mount; a reload re-admits it) rather than spinning
 without a timer; our own cancels and superseded generations are silent. A sign-out fences
 the engine one generation past the live fetches, so late answers are dropped at drain and

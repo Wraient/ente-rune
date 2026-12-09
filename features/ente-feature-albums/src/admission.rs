@@ -1,15 +1,6 @@
-//! Visible-cover admission for the albums overview: cancel scrolled-away fetches and
-//! decodes, admit the visible rows under the entry and byte budgets, and trim offscreen
-//! covers when the reservation outgrows the cap.
-//!
-//! Split out of `machine.rs` (round-2 review) so the state machine file stays under the
-//! 800-line cap; the transition table and [`step`] stay in `machine`.
-//!
-//! Two sources: fixture scenes decode deterministic synthetic art in the pool
-//! ([`CoverSource::Synthetic`], today's behavior), while production
-//! ([`CoverSource::Engine`]) fetches the album's cover file through the engine first and
-//! decodes the answered bytes. The official tile paints the album's cover photo
-//! (`AlbumTile.tsx:41-46`, `coverFile` into `ItemCard` at ente rev `82415edd`).
+//! Visible-cover admission under entry/byte budgets; fixtures
+//! decode synthetic art; production fetches the album's cover photo through the engine
+//! (`AlbumTile.tsx:41-46`, ente rev `82415edd`) and decodes its bytes.
 
 #![forbid(unsafe_code)]
 
@@ -21,15 +12,9 @@ use super::machine::{AlbumsEffect, CoverFetch, CoverSource, ReadyData};
 use crate::covers::{Cover, CoverState, MAX_COVER_BYTES, MAX_COVER_ENTRIES, cover_cost};
 use crate::layout::{AlbumRow, LayoutState};
 
-/// Admit covers in the visible rows and cancel fetches and decodes that scrolled away.
-/// Every `Decode` the caller runs must be answered exactly once (`CoverDecoded`/`CoverDropped`):
-/// a refused submit (`SubmitError::Full`/`TooLarge`, `pool.rs:155-167`) synthesizes
-/// `CoverDropped { reason: Budget }` so the cover fails closed instead of wedging in
-/// `Decoding` (the follow-up pool services own this synthesis). Every admitted engine
-/// fetch is likewise answered exactly once (`CoverThumbReady`/`CoverThumbFailed`, or the
-/// engine's `ThumbnailsOverloaded`): the engine scheduler answers every admitted attempt
-/// for the fetching owner's fence, and a fence always clears the entries first, so no
-/// fetch waits without an answer and no timer is ever armed.
+/// Admit covers in the visible rows and cancel the rest. Every `Decode` must be answered
+/// once (`CoverDecoded`/`CoverDropped`; a refused submit synthesizes `Budget`) and every
+/// fetch too, so none waits without an answer and no timer is armed.
 pub(crate) fn admit(data: &mut ReadyData, fx: &mut Vec<AlbumsEffect>, source: CoverSource, engine_generation: u64) {
     let (LayoutState::Measured(layout), Some(visible)) = (&data.layout, &data.visible) else {
         return;

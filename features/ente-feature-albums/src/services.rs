@@ -43,11 +43,8 @@ impl Albums {
         }
     }
 
-    /// Adopts the shell's engine and the consumer identities allocated for this feature.
-    /// A restart replaces the handle and owners; a page in flight on the old handle is
-    /// aborted and its attempt settles as failed, so nothing waits for an answer that
-    /// cannot come. Live cover fetches belong to the old engine's queue, which nobody
-    /// drains after the switch, so they need no fence: their answers can never arrive.
+    /// Adopts the shell's engine and consumer identities. A restart settles an in-flight
+    /// page as failed, retires live fetches and re-admits them below; decodes keep painting.
     pub fn link_engine(&mut self, engine: EngineHandle, owner: QueryOwner) {
         let generation = engine.worker_generation();
         let thumb_owner = engine.thumb_owner();
@@ -65,18 +62,26 @@ impl Albums {
             },
         );
         let mut events = VecDeque::new();
-        let mut rebuild = false;
+        let mut rebuild = match &mut self.state {
+            AlbumsState::Ready(data) => data.covers.retire_inflight(),
+            AlbumsState::Loading { .. } | AlbumsState::Empty { .. } | AlbumsState::Failed { .. } => false,
+        };
         self.run_loader(effects, &mut events);
         self.drain_events(&mut events, &mut rebuild);
         self.signed_in = false;
+        // Retired fetches re-admit now: the view may never re-report the same range.
+        let visible = match &self.state {
+            AlbumsState::Ready(data) => data.visible.clone(),
+            AlbumsState::Loading { .. } | AlbumsState::Empty { .. } | AlbumsState::Failed { .. } => None,
+        };
+        if let Some(range) = visible {
+            self.handle(AlbumsEvent::VisibleRows(range), None);
+        }
     }
 
-    /// Feeds one engine event. Query answers are accepted only from this feature's own
-    /// `QueryOwner` and worker generation; the loader additionally checks the ticket and
-    /// query it names, so a stale or foreign page changes nothing. Thumbnail answers are
-    /// accepted only for this feature's own [`ThumbOwner`](ente_sync::ThumbOwner): the
-    /// gallery timeline shares the same engine queue, and its answers carry its own
-    /// owner, so each feature matches only its own attempts.
+    /// Query answers need this feature's `QueryOwner` and worker generation; thumbnail
+    /// answers need its [`ThumbOwner`](ente_sync::ThumbOwner), so the gallery's never step
+    /// this machine.
     pub fn engine_event(&mut self, event: &EngineEvent) -> bool {
         match event {
             EngineEvent::ThumbnailReady {
@@ -128,9 +133,8 @@ impl Albums {
                 if self.thumb_owner() != Some(*owner) {
                     return false;
                 }
-                // The watermark lives in this owner's attempt space (one batch, one
-                // owner), but albums fail closed without timers instead of deferring,
-                // so only the listed attempts and the truncation flag matter.
+                // Albums fail closed without timers, so the watermark never defers:
+                // only the listed attempts and the truncation flag matter.
                 self.handle(
                     AlbumsEvent::CoversOverloaded {
                         requests: requests.clone(),
@@ -177,19 +181,31 @@ impl Albums {
                 }
                 _ => false,
             },
-            // A sync commit may contain album rows the first load did not see (it can finish
-            // before the replica holds any albums). Reload behind a shown list, refill an
-            // empty one, and supersede a load still paging before the commit.
+            // A sync commit can add rows the first load did not see: reload behind a shown
+            // list, refill an empty one, and supersede a load still paging before the commit.
             EngineEvent::SyncDone(_) => self.signed_in && self.handle(AlbumsEvent::ReplicaSynced, None),
+            // The signed-out scheduler refused a whole batch and names no attempt: fail
+            // every live fetch closed rather than leave it `Fetching` forever.
+            EngineEvent::Error {
+                operation: ente_sync::Operation::Thumbnail,
+                ..
+            } => {
+                let generation = self.fetch_params().1;
+                self.handle(
+                    AlbumsEvent::CoversOverloaded {
+                        requests: Vec::new(),
+                        overflowed: true,
+                        engine_generation: generation,
+                    },
+                    None,
+                )
+            }
             _ => false,
         }
     }
 
-    /// A completed sign-out: drop the previous session's list and retire a page in flight,
-    /// so nothing can publish into the next session and the old user's album names cannot
-    /// flash after the next login on a shared machine. Live cover fetches are fenced at
-    /// the engine too: the next session mints fresh tokens from zero, so an old answer
-    /// must never match a new fetch.
+    /// A completed sign-out: drop the list and retire a page in flight. Live cover fetches
+    /// are fenced one engine generation ahead too (tokens restart at zero).
     fn signed_out(&mut self) -> bool {
         self.signed_in = false;
         self.open_album.clear();
@@ -210,8 +226,6 @@ impl Albums {
         rebuild
     }
 
-    /// Live engine fetches as cancel targets, for the sign-out fence. Read before the
-    /// reset drops them.
     fn cover_fence(&self) -> Vec<ente_sync::ThumbRequest> {
         match &self.state {
             AlbumsState::Ready(data) => data
@@ -224,10 +238,8 @@ impl Albums {
         }
     }
 
-    /// Fence live cover fetches at the engine at one generation above the current fence,
-    /// so their late answers are dropped at drain and can never match the next session's
-    /// re-minted tokens. Best-effort: a refused or unlinked send leaves nothing behind
-    /// that the reset did not already retire locally.
+    /// Fence live fetches one generation past the current fence: late answers are dropped
+    /// at drain and cannot match the next session's re-minted tokens.
     fn fence_covers(&self, targets: Vec<ente_sync::ThumbRequest>) {
         if targets.is_empty() {
             return;
@@ -311,8 +323,7 @@ impl Albums {
         changed
     }
 
-    /// Scenes settle once laid out, visible covers painted, no page in flight, nothing
-    /// fetching and nothing decoding; idle then draws no frames.
+    /// Laid out, nothing paging, fetching or decoding: idle draws no frames.
     pub fn settled(&self) -> bool {
         self.decoding() == 0
             && matches!(self.loader, LoaderState::Idle)
@@ -328,8 +339,7 @@ impl Albums {
             }
     }
 
-    /// The cover source and engine fence for the next admission: fixtures decode synthetic
-    /// art, while a linked engine fetches at its current per-owner fence.
+    /// Fixtures admit synthetic art; a linked engine fetches at its own current fence.
     fn fetch_params(&self) -> (CoverSource, u64) {
         match &self.engine {
             EngineLink::Linked {
@@ -394,9 +404,7 @@ impl Albums {
         }
     }
 
-    /// Sends one admitted cover-fetch batch to the engine. A refused send fails the named
-    /// attempts closed (a terminal `CoverRequestFailed`) instead of leaving them in
-    /// `Fetching` with no answer on the way.
+    /// Sends one fetch batch; a refused send fails its attempts closed (`CoverRequestFailed`).
     fn request_covers(
         &self,
         requests: Vec<crate::machine::CoverFetch>,
@@ -443,11 +451,8 @@ impl Albums {
         }
     }
 
-    /// Drops in-flight engine fetches for these attempts only. Retained covers keep
-    /// theirs, so a scroll reversal never restarts a visible cover's fetch. A dropped
-    /// cancel (full command queue) is only wasted bandwidth: the re-admission's fresh
-    /// token supersedes the orphan at the scheduler and the orphan's late answer
-    /// matches no live fetch.
+    /// Drops these fetches only; retained covers keep theirs. A dropped cancel is only
+    /// wasted bandwidth: the fresh token supersedes the orphan and its answer matches none.
     fn cancel_fetches(&self, requests: Vec<ente_sync::ThumbRequest>) {
         let (owner, engine) = match &self.engine {
             EngineLink::Linked {

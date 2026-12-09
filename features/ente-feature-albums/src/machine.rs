@@ -243,32 +243,25 @@ pub enum AlbumsEvent {
         token: u64,
         result: Result<Rgba, DecodeError>,
     },
-    /// The engine answered a cover fetch. Matches a live `Fetching` cover by its file,
-    /// attempt token and engine generation; anything else changes nothing.
     CoverThumbReady {
         file_id: i64,
         token: u64,
         engine_generation: u64,
         jpeg: Vec<u8>,
     },
-    /// The engine could not fetch this cover (unavailable, undecryptable, worker stopped).
-    /// The cover fails closed; a later reload re-admits it.
+    /// The engine could not fetch this cover: fail closed; a reload re-admits it.
     CoverThumbFailed {
         file_id: i64,
         token: u64,
         engine_generation: u64,
     },
-    /// The engine rejected these fetches at admission (its pending queue is full). Listed
-    /// attempts fail closed; a truncated notice (`overflowed`) additionally fails every
-    /// other live fetch, which may have been dropped unlisted. A later reload retries.
-    /// No timers: the failure is terminal for this mount, so idle stays at zero frames.
+    /// Queue-full rejection: listed attempts fail closed; `overflowed` fails all live. No timers.
     CoversOverloaded {
         requests: Vec<ente_sync::ThumbRequest>,
         overflowed: bool,
         engine_generation: u64,
     },
-    /// Sending the fetch batch to the engine failed (its command queue is full). The named
-    /// attempts fail closed instead of wedging in `Fetching`.
+    /// Batch send failed: named attempts fail closed, not wedge.
     CoverRequestFailed {
         requests: Vec<ente_sync::ThumbRequest>,
         engine_generation: u64,
@@ -290,15 +283,12 @@ pub enum AlbumsEffect {
     OpenAlbum(i64),
     /// Submit a cover decode to the pool.
     Decode(Job),
-    /// Fetch these album covers through the engine (`Command::RequestThumbnails`). The
-    /// services layer sends the batch at `engine_generation` with this feature's
-    /// [`ente_sync::ThumbOwner`]; answers arrive as `CoverThumb*` events.
+    /// Fetch these covers at `engine_generation` with this feature's [`ente_sync::ThumbOwner`].
     RequestCovers {
         requests: Vec<CoverFetch>,
         engine_generation: u64,
     },
-    /// Drop in-flight engine fetches for these attempts only. Retained covers keep
-    /// theirs, so a scroll reversal never restarts a visible cover's fetch.
+    /// Drop in-flight fetches for these attempts only; retained covers keep theirs.
     CancelFetches {
         requests: Vec<ente_sync::ThumbRequest>,
     },
@@ -759,16 +749,14 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
     }
 }
 /// Post-transition work for `Ready`: lay out if unmeasured and admit visible covers.
-/// Fixture scenes admit synthetic pool decodes; production fetches through the engine at
-/// `engine_generation` (read from the linked handle at the call site, so every fetch in
-/// one covers lifetime shares it) and decodes the answered bytes.
+/// Fixtures admit synthetic decodes; production fetches through the engine at the linked
+/// handle's current fence and decodes the answered bytes.
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub fn after_step(state: &mut AlbumsState) -> Vec<AlbumsEffect> {
     after_step_with(state, CoverSource::Synthetic, 0)
 }
 
-/// [`after_step`] with an explicit cover source: production passes [`CoverSource::Engine`]
-/// with the linked handle's current thumbnail generation.
+/// [`after_step`] at an explicit source and fence.
 pub use crate::fetch::after_step_with;
 
 /// Run [`step`] then [`after_step`]: the transition plus layout and cover admission.
@@ -776,7 +764,6 @@ pub fn advance(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect>
     advance_with(state, event, CoverSource::Synthetic, 0)
 }
 
-/// [`advance`] with an explicit cover source: production passes [`CoverSource::Engine`]
-/// with the linked handle's current thumbnail generation, so fetches name the fence the
-/// engine will check them against.
+/// [`advance`] at an explicit source and fence, so fetches name the generation the engine
+/// will check them against.
 pub use crate::fetch::advance_with;

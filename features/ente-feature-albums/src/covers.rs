@@ -14,11 +14,9 @@ use rune::Pixels;
 /// One cover's decode state.
 pub enum CoverState {
     Absent,
-    /// The engine fetch for this album's cover file is in flight. The official tile
-    /// paints the album's cover photo (`AlbumTile.tsx:41-46`, `coverFile` into `ItemCard`
-    /// at ente rev `82415edd`); the fetch asks the engine for that file's thumbnail and
-    /// the pool decodes it on success. Answers carry `(file, token, engine generation)`
-    /// and match only this attempt; a stale answer changes nothing.
+    /// The engine fetch for this album's cover file (`AlbumTile.tsx:41-46` at ente rev
+    /// `82415edd`): answers carry `(file, token, engine generation)` and match only this
+    /// attempt; a stale answer changes nothing.
     Fetching {
         file_id: i64,
         token: u64,
@@ -45,6 +43,9 @@ pub struct Cover {
     pub pixels: Pixels,
     pub state: CoverState,
 }
+
+/// Reload carry: merged covers, dropped decodes, dropped fetches (with admission generation).
+pub(crate) type Carry = (Covers, Vec<(i64, u64)>, Vec<(ente_sync::ThumbRequest, u64)>);
 
 pub struct Covers {
     pub(crate) generation: u64,
@@ -84,7 +85,7 @@ impl Covers {
             .collect()
     }
 
-    /// Live engine fetches as `(album id, file id, token)`, for the sign-out fence and tests.
+    /// Live engine fetches as `(album id, file id, token)`.
     pub(crate) fn fetching(&self) -> Vec<(i64, i64, u64)> {
         self.entries
             .iter()
@@ -99,9 +100,7 @@ impl Covers {
             .collect()
     }
 
-    /// Live fetches as engine cancel targets, with the generation each was admitted at.
-    /// Every live fetch in one covers lifetime shares that generation: only this
-    /// feature's own fence moves it, and a fence always clears the entries first.
+    /// Live fetches as cancel targets with their generation (one per covers lifetime).
     pub(crate) fn fetch_targets(&self) -> Vec<(ente_sync::ThumbRequest, u64)> {
         self.entries
             .values()
@@ -125,6 +124,28 @@ impl Covers {
         self.decoding().into_iter().map(|(id, _, token)| (id, token)).collect()
     }
 
+    /// Retire engine fetches when the shell links a replacement handle (its queue is gone
+    /// and can never answer). Decodes and `Ready` stay: the pool survives the relink.
+    pub(crate) fn retire_inflight(&mut self) -> bool {
+        let cost = cover_cost(self.target_px);
+        let mut released = 0usize;
+        for cover in self.entries.values_mut() {
+            match cover.state {
+                CoverState::Fetching { .. } => {
+                    cover.state = CoverState::Absent;
+                    released += cost;
+                }
+                CoverState::Absent
+                | CoverState::Decoding { .. }
+                | CoverState::Cancelling { .. }
+                | CoverState::Ready { .. }
+                | CoverState::Failed => {}
+            }
+        }
+        self.reserved = self.reserved.saturating_sub(released);
+        released > 0
+    }
+
     /// Reload merge (albums F1): keep every entry whose album id stays wanted, so an
     /// identical reload keeps painted covers and live decodes with no `Cancel` or `Decode`.
     /// Dropped entries release their reservation; dropped live decodes name their cancel
@@ -136,10 +157,7 @@ impl Covers {
     /// album (whose cover file is unchanged by construction of `keep`) stays admitted
     /// with its attempt intact, so the engine job keeps running; a dropped fetch names
     /// its engine cancel and its late answer matches nothing.
-    pub(crate) fn carry_kept(
-        mut self,
-        keep: &HashSet<i64>,
-    ) -> (Self, Vec<(i64, u64)>, Vec<(ente_sync::ThumbRequest, u64)>) {
+    pub(crate) fn carry_kept(mut self, keep: &HashSet<i64>) -> Carry {
         let cost = cover_cost(self.target_px);
         let mut reserved = 0usize;
         let mut cancels = Vec::new();
@@ -166,7 +184,7 @@ impl Covers {
                 // behind for `admit` to find (round-2 review: failed covers stayed blank).
                 CoverState::Failed => continue,
                 CoverState::Fetching { .. } | CoverState::Decoding { .. } | CoverState::Cancelling { .. } => {
-                    reserved += cost
+                    reserved += cost;
                 }
                 CoverState::Ready { bytes } => reserved += bytes,
                 CoverState::Absent => {}
@@ -183,11 +201,7 @@ impl Covers {
     /// Reload merge when the answer can land in `Empty` (albums N1): an answer that
     /// shows nothing discards the carried set with the covers, so every live decode
     /// names its cancel target. Otherwise this is [`Covers::carry_kept`].
-    pub(crate) fn carry_kept_or_discard(
-        mut self,
-        keep: &HashSet<i64>,
-        lands_empty: bool,
-    ) -> (Self, Vec<(i64, u64)>, Vec<(ente_sync::ThumbRequest, u64)>) {
+    pub(crate) fn carry_kept_or_discard(mut self, keep: &HashSet<i64>, lands_empty: bool) -> Carry {
         if lands_empty {
             let mut cancels = self.cancel_targets();
             cancels.sort_unstable();
