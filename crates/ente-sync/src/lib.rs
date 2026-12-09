@@ -116,7 +116,11 @@ pub enum Command {
     Account(AccountRequest),
     Viewer(viewer::ViewerCommand),
     Logout,
-    Sync,
+    /// A diff sync over the replica. The gallery stamps its live tiles generation:
+    /// staged removals belong to exactly that grid.
+    Sync {
+        generation: u64,
+    },
     LoadTimeline {
         limit: usize,
         offset: usize,
@@ -552,10 +556,8 @@ impl Engine {
             waker,
             drained: Arc::new(Notify::new()),
         };
-        let generation = Arc::new(AtomicU64::new(0));
         let worker_generation = NEXT_WORKER.fetch_add(1, Ordering::Relaxed);
         let worker_events = events.clone();
-        let media_generation = generation.clone();
         let thread = thread::Builder::new().name("ente-sync".into()).spawn(move || {
             let result = (|| -> Result<_> {
                 let runtime = tokio::runtime::Builder::new_current_thread()
@@ -568,7 +570,6 @@ impl Engine {
                     receiver,
                     stopped,
                     worker_events.clone(),
-                    media_generation,
                     worker_generation,
                 ))
             })();
@@ -621,13 +622,8 @@ impl Engine {
 
     /// A workerless engine for unit tests that exercise queue fencing only.
     #[cfg(test)]
-    pub(crate) fn fixture(
-        commands: mpsc::Sender<Command>,
-        events: Events,
-        generation: Arc<AtomicU64>,
-        worker_generation: u64,
-    ) -> Self {
-        Self::fixture_with_bound(commands, events, generation, worker_generation, usize::MAX)
+    pub(crate) fn fixture(commands: mpsc::Sender<Command>, events: Events, worker_generation: u64) -> Self {
+        Self::fixture_with_bound(commands, events, worker_generation, usize::MAX)
     }
 
     /// A workerless engine with an explicit viewer plaintext bound.
@@ -635,7 +631,6 @@ impl Engine {
     pub(crate) fn fixture_with_bound(
         commands: mpsc::Sender<Command>,
         events: Events,
-        _generation: Arc<AtomicU64>,
         worker_generation: u64,
         viewer_plaintext_bound: usize,
     ) -> Self {

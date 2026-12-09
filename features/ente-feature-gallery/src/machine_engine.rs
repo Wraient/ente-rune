@@ -296,7 +296,9 @@ fn timeline(m: &mut Model, files: Vec<File>, fx: &mut Vec<GalleryEffect>) {
     let present: HashSet<i64> = m.items.iter().map(|i| i.id).collect();
     m.feed = match purpose {
         Purpose::Cached => {
-            fx.push(GalleryEffect::Sync);
+            fx.push(GalleryEffect::Sync {
+                generation: m.tiles.generation(),
+            });
             FeedState::Syncing
         }
         Purpose::Synced => FeedState::Live,

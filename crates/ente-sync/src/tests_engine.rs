@@ -132,9 +132,9 @@ fn newer_generation_cancel_still_fences_stale_answers_when_queue_is_full() {
         jpeg: vec![1],
         owner: owner(),
     });
-    let engine = Engine::fixture(commands, events, Arc::new(AtomicU64::new(1)), 1);
+    let engine = Engine::fixture(commands, events, 1);
     engine
-        .send(Command::Sync)
+        .send(Command::Sync { generation: 0 })
         .expect("first command fills capacity-1 queue");
     assert!(
         engine
@@ -168,9 +168,9 @@ fn failed_same_generation_cancel_preserves_current_generation() {
         jpeg: vec![1],
         owner: owner(),
     });
-    let engine = Engine::fixture(commands, events, Arc::new(AtomicU64::new(1)), 1);
+    let engine = Engine::fixture(commands, events, 1);
     engine
-        .send(Command::Sync)
+        .send(Command::Sync { generation: 0 })
         .expect("first command fills capacity-1 queue");
     assert!(
         engine
@@ -208,7 +208,7 @@ fn drain_events_reads_generation_while_holding_event_queue_lock() {
         jpeg: vec![1],
         owner: owner(),
     });
-    let engine = Engine::fixture(commands, events, Arc::new(AtomicU64::new(1)), 1);
+    let engine = Engine::fixture(commands, events, 1);
     let drained = engine.drain_events_with(|| {
         // Concurrent fence to generation 2 right as drain_events acquires the queue lock.
         engine
@@ -251,7 +251,7 @@ fn failed_request_thumbnails_send_preserves_current_generation() {
         jpeg: vec![1],
         owner: owner(),
     });
-    let engine = Engine::fixture(commands, events, Arc::new(AtomicU64::new(1)), 1);
+    let engine = Engine::fixture(commands, events, 1);
     // Seed this owner's fence first (an admitted send): the failed newer send below
     // must not move it.
     engine
@@ -296,7 +296,7 @@ fn auth_answers_are_protected_bounded_and_filtered_by_worker_generation() {
         drained: Arc::new(Notify::new()),
     };
     let (commands, mut receiver) = mpsc::channel(32);
-    let engine = Engine::fixture(commands, events.clone(), Arc::new(AtomicU64::new(0)), 7);
+    let engine = Engine::fixture(commands, events.clone(), 7);
     for attempt in 1..=16 {
         events.push(Event::AuthResult {
             ticket: AuthTicket { generation: 7, attempt },
@@ -355,7 +355,7 @@ fn auth_answers_are_protected_bounded_and_filtered_by_worker_generation() {
 #[test]
 fn oversized_auth_allocations_are_rejected_before_enqueue() {
     let (commands, mut rx) = mpsc::channel(32);
-    let engine = Engine::fixture(commands, test_events(), Arc::new(AtomicU64::new(0)), 1);
+    let engine = Engine::fixture(commands, test_events(), 1);
     let large = || zeroize::Zeroizing::new("x".repeat(MAX_AUTH_PAYLOAD_BYTES + 1));
     for command in [
         AuthCommand::LoginStart {
@@ -415,7 +415,7 @@ fn query_owners_are_never_reused_across_handles() {
     // The gallery and the info panel each hold a handle; their owners must never collide,
     // even after either side drops a handle (logout keeps the same engine and counter).
     let (commands, _rx) = mpsc::channel(1);
-    let engine = Engine::fixture(commands, test_events(), Arc::new(AtomicU64::new(0)), 1);
+    let engine = Engine::fixture(commands, test_events(), 1);
     let gallery = engine.handle();
     let mut owners = vec![engine.query_owner(), gallery.query_owner()];
     drop(gallery);
@@ -430,7 +430,7 @@ fn undrained_query_answers_refuse_more_queries() {
     // A consumer that never drains must not grow the event queue with more answers.
     let (commands, _rx) = mpsc::channel(32);
     let events = test_events();
-    let engine = Engine::fixture(commands, events.clone(), Arc::new(AtomicU64::new(0)), 1);
+    let engine = Engine::fixture(commands, events.clone(), 1);
     for attempt in 1..=16 {
         events.push(Event::QueryAnswer {
             owner: QueryOwner::test(1),
@@ -455,5 +455,7 @@ fn undrained_query_answers_refuse_more_queries() {
         .expect_err("undrained query answers must refuse another query");
     assert_eq!(refused.reason, SendRefusal::QueryAnswersUndrained);
     // Other commands are unaffected; the bound protects only the query answer stream.
-    engine.send(Command::Sync).expect("sync is not a query");
+    engine
+        .send(Command::Sync { generation: 0 })
+        .expect("sync is not a query");
 }

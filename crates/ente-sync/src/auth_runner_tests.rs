@@ -553,7 +553,7 @@ async fn owner_and_cache_exist_before_start_sync() -> Result<()> {
         Ok(Output::Commit(Box::new(dummy_account(9))))
     });
     finish(&mut runner).await;
-    runner.command(Command::Sync).await?;
+    runner.command(Command::Sync { generation: 0 }).await?;
     assert_eq!(
         lock(&observed).as_slice(),
         [

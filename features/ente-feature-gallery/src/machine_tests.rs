@@ -183,7 +183,7 @@ fn engine_feed_shows_cache_then_syncs_then_reloads() {
     assert!(matches!(fx.as_slice(), [GalleryEffect::LoadTimeline { offset: 1000 }]));
     assert!(m.items.is_empty(), "items swap in when the list is complete");
     let fx = step(&mut m, GalleryEvent::Engine(EngineEvent::Timeline(vec![file(1, 0)])));
-    assert!(fx.iter().any(|e| matches!(e, GalleryEffect::Sync)));
+    assert!(fx.iter().any(|e| matches!(e, GalleryEffect::Sync { .. })));
     assert_eq!(m.items.len(), 1001);
     assert_eq!(m.feed, FeedState::Syncing);
     let fx = step(
@@ -271,7 +271,7 @@ fn engine_errors_fail_only_the_phase_they_belong_to_and_retry_is_explicit() {
         }
     ));
     let sync_retry = step(&mut m, GalleryEvent::RetrySync);
-    assert!(matches!(sync_retry[0], GalleryEffect::Sync));
+    assert!(matches!(sync_retry[0], GalleryEffect::Sync { .. }));
     assert_eq!(m.feed, FeedState::Syncing);
     step(
         &mut m,

@@ -96,7 +96,7 @@ impl Harness {
                     }
                     GalleryEffect::CancelThumbnails { .. }
                     | GalleryEffect::LoadTimeline { .. }
-                    | GalleryEffect::Sync
+                    | GalleryEffect::Sync { .. }
                     | GalleryEffect::ScrollTo { .. } => {}
                     other => local.push(other),
                 }

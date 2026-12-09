@@ -189,8 +189,8 @@ impl Services {
                         events.push(failure(Operation::Timeline, e));
                     }
                 }
-                GalleryEffect::Sync => {
-                    if let Err(e) = self.send(Command::Sync) {
+                GalleryEffect::Sync { generation } => {
+                    if let Err(e) = self.send(Command::Sync { generation }) {
                         events.push(failure(Operation::Sync, e));
                     }
                 }

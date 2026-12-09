@@ -53,13 +53,7 @@ fn undrained_viewer_wakes_refuse_new_timers() {
     // timers can always be retired.
     let events = test_events();
     let (commands, receiver) = tokio::sync::mpsc::channel(32);
-    let engine = crate::Engine::fixture_with_bound(
-        commands,
-        events.clone(),
-        Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        1,
-        usize::MAX,
-    );
+    let engine = crate::Engine::fixture_with_bound(commands, events.clone(), 1, usize::MAX);
     let _receiver = receiver;
     let mut refused_at = None;
     for id in 0..100u64 {
@@ -214,8 +208,6 @@ async fn serve_cached_thumbnail(store: Store) -> Result<Option<Vec<u8>>> {
             epoch: 0,
         },
         33,
-        1,
-        Arc::new(AtomicU64::new(1)),
     )
     .await
 }
@@ -588,7 +580,7 @@ async fn committed_collection_removal_is_reported_before_following_page_fails() 
             Arc::new(client),
             store.clone(),
             &events,
-            Arc::new(AtomicU64::new(9)),
+            9,
             Arc::new(Mutex::new(replica::RemovalLedger::default())),
         ),
     )

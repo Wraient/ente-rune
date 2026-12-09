@@ -129,7 +129,7 @@ fn main() -> Result<()> {
         }
     }
     let sync_start = Instant::now();
-    probe.engine.send(Command::Sync)?;
+    probe.engine.send(Command::Sync { generation: 0 })?;
     loop {
         if let Event::SyncDone(counts) = probe.next()? {
             println!(
@@ -162,7 +162,7 @@ fn main() -> Result<()> {
                 _ => (),
             }
         }
-        resumed.engine.send(Command::Sync)?;
+        resumed.engine.send(Command::Sync { generation: 0 })?;
         loop {
             if let Event::SyncDone(counts) = resumed.next()? {
                 println!(

@@ -118,7 +118,7 @@ impl Harness {
                         }));
                     }
                     GalleryEffect::LoadTimeline { .. }
-                    | GalleryEffect::Sync
+                    | GalleryEffect::Sync { .. }
                     | GalleryEffect::CancelThumbnails { .. }
                     | GalleryEffect::CancelDecodes { .. }
                     | GalleryEffect::DecodeGeneration(_)

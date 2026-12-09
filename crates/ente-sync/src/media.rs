@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError, RwLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
@@ -80,17 +80,21 @@ pub struct ThumbnailCache {
     pub epoch: u64,
 }
 
+/// Fetch and decrypt one thumbnail, preferring the disk cache: no network when the
+/// bytes are already staged. Archived and hidden files stay fetchable through this
+/// same path.
+///
+/// Staleness is fenced above this lane, not in it: the scheduler only starts jobs at
+/// their owner's current fence, aborts superseded ones, drops stale completions, and
+/// `drain_current` drops non-current answers. A job that outlives its fence therefore
+/// costs at most wasted bandwidth, never a wrong image — so this lane carries no
+/// generation check of its own.
 pub async fn thumbnail(
     session: Arc<Client>,
     store: Arc<Mutex<Store>>,
     cache: ThumbnailCache,
     id: i64,
-    generation: u64,
-    current: Arc<AtomicU64>,
 ) -> Result<Option<Vec<u8>>> {
-    if current.load(Ordering::Acquire) != generation {
-        return Ok(None);
-    }
     // A file deleted from every album must not be served, even from the cache. Archived
     // and hidden files stay fetchable: the Archive and Hidden views request their tiles.
     if !lock(&store).is_available(id)? {
@@ -123,20 +127,15 @@ pub async fn thumbnail(
         },
     )
     .await?;
-    if current.load(Ordering::Acquire) != generation {
-        return Ok(None);
-    }
     let bytes = tokio::task::spawn_blocking(move || blob::decrypt(&encrypted, &header, &key)).await??;
-    if current.load(Ordering::Acquire) != generation {
-        return Ok(None);
-    }
     let (written, bytes) = tokio::task::spawn_blocking(move || {
         let written = cache.gate.write(cache.epoch, &path, &bytes)?;
         anyhow::Ok((written, bytes))
     })
     .await??;
-    // The cache was wiped, or the UI moved on, while the write was fsynced.
-    if !written || current.load(Ordering::Acquire) != generation {
+    // The cache was wiped while the write was fsynced: the bytes were never stored, so
+    // report them missing rather than serve unstaged plaintext.
+    if !written {
         return Ok(None);
     }
     Ok(Some(bytes))

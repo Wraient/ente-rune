@@ -157,7 +157,7 @@ fn burst_of_300_ready_answers_never_moves_a_visible_tile_toward_failed() {
                     }
                     machine::GalleryEffect::CancelThumbnails { .. }
                     | machine::GalleryEffect::LoadTimeline { .. }
-                    | machine::GalleryEffect::Sync => {}
+                    | machine::GalleryEffect::Sync { .. } => {}
                     other => local.push(other),
                 }
             }
