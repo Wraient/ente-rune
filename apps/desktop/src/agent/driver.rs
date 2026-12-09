@@ -39,13 +39,11 @@ pub(crate) fn frame_dt(real_clock: bool, elapsed: Duration) -> f64 {
 }
 /// Default `wait` budget when the command names none.
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
-/// Drag step counts above this are rejected before the pointer goes down: the driver
-/// pumps one frame per step and cannot reply or handle `quit` until the drag ends.
+/// Drag steps rejected before pointer-down: the driver cannot reply mid-drag.
 const MAX_DRAG_STEPS: u64 = 120;
 
-/// Frames that must pass without the runtime asking for more before `wait idle` can
-/// succeed. Kept small on purpose: periodic UI work (a blinking caret requests a
-/// frame roughly every 30 frames) means a long window never fills while typing.
+/// Frames without a runtime frame request before `wait idle` can succeed. Kept
+/// small: periodic UI work (a blinking caret) means a long window never fills.
 /// Settlement across async arrivals comes from the tree-hash check in
 /// `wait_satisfied`, not from stretching this window.
 const IDLE_QUIET_FRAMES: u64 = 5;
@@ -271,8 +269,8 @@ impl Driver {
         reply
     }
 
-    /// Final state/tree dump plus engine shutdown; both steps run even when one
-    /// fails, and the first failure fails the run (never exit 0 behind a dump).
+    /// Final dump plus engine shutdown; both run even when one fails, and the
+    /// first failure fails the run (never exit 0 behind a dump).
     pub fn finish(&mut self) -> Result<(), String> {
         let dump = serde_json::json!({"frame": self.frame, "state": wire::state_summary(&self.rt), "tree": wire::tree(&self.rt), "focus": wire::focus_key(&self.rt)});
         let dump_path = self.run_dir.join("final.json");
@@ -330,6 +328,12 @@ impl Driver {
             "quit" => Ok(serde_json::Value::Object(Default::default())),
             _ => Err(format!("unknown cmd \"{cmd}\"")),
         }
+    }
+
+    /// Test-only state access for scenarios the protocol cannot stage (#148 test).
+    #[cfg(test)]
+    pub(crate) fn update_for_test(&mut self, f: impl FnOnce(&mut State)) {
+        self.rt.update(|s, _| f(s));
     }
 
     /// Pump one frame and account it; the single place frames advance.
@@ -432,10 +436,8 @@ impl Driver {
         Err("a target needs \"x\"+\"y\", \"key\", \"key_prefix\", \"text\" or \"label\"".into())
     }
 
-    /// Fail when the resolved point would not hit its target: a covering modal,
-    /// clipped or stale centre must fail loudly instead of tapping whatever is
-    /// on top. Raw `x`/`y` aims only fail when nothing is hit; named targets
-    /// also fail when the topmost element is unrelated (`wire::hit_lands`).
+    /// Fail when the resolved point would not hit its target (covering modal,
+    /// clipped or stale centre, or an unrelated topmost element for named aim).
     fn verify_hit(&self, matched: &str, path: Option<&str>, x: f32, y: f32) -> Result<(), String> {
         let top = self
             .rt
@@ -544,8 +546,7 @@ impl Driver {
         Ok(serde_json::Value::Object(Default::default()))
     }
 
-    /// Type a secret from the startup snapshot without echoing it; only
-    /// `^ENTE_TEST_[A-Z_]+$` names resolve (no exfiltrating the rest of the env).
+    /// Type a secret from the startup snapshot; only `^ENTE_TEST_[A-Z_]+$` resolves.
     fn cmd_type_env(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
         let var = spec
             .get("var")
@@ -603,11 +604,9 @@ impl Driver {
     }
 
     /// Pump until the condition holds on a presented frame: a target appears, or
-    /// the app goes quiet *and* the presented tree stops changing (`idle`, so a
-    /// late font/engine/relayout restarts the verdict). Virtual runs pump
-    /// back-to-back; `--clock real` paces to the 60 Hz wall grid. The loop ends
-    /// only when the frame budget *and* the wall deadline both expire, so a slow
-    /// engine cannot false-timeout. No `sleep` command exists; pacing is internal.
+    /// `idle` (quiet, stable tree, settled section). The loop ends only when the
+    /// frame budget *and* wall deadline both expire, so a slow engine cannot
+    /// false-timeout. No `sleep` command exists; pacing is internal.
     fn cmd_wait(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
         let timeout_ms = spec
             .get("timeout_ms")
@@ -662,12 +661,13 @@ impl Driver {
         if idle {
             // Frame quiet AND unchanged presented tree; a mismatch re-snapshots
             // (one late arrival delays idleness, a changing tree never settles).
+            // Settled section too: neither signal sees in-flight fetches (#148).
             if self.quiet_streak < IDLE_QUIET_FRAMES {
                 return false;
             }
             let now = wire::tree_hash(&self.rt);
             match self.idle_tree {
-                Some(h) if h == now => true,
+                Some(h) if h == now => crate::wiring::section_settled(&self.rt.state),
                 Some(_) | None => {
                     self.idle_tree = Some(now);
                     false
