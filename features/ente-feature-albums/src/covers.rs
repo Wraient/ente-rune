@@ -14,6 +14,16 @@ use rune::Pixels;
 /// One cover's decode state.
 pub enum CoverState {
     Absent,
+    /// The engine fetch for this album's cover file is in flight. The official tile
+    /// paints the album's cover photo (`AlbumTile.tsx:41-46`, `coverFile` into `ItemCard`
+    /// at ente rev `82415edd`); the fetch asks the engine for that file's thumbnail and
+    /// the pool decodes it on success. Answers carry `(file, token, engine generation)`
+    /// and match only this attempt; a stale answer changes nothing.
+    Fetching {
+        file_id: i64,
+        token: u64,
+        engine_generation: u64,
+    },
     Decoding {
         generation: u64,
         token: u64,
@@ -65,9 +75,47 @@ impl Covers {
             .iter()
             .filter_map(|(id, cover)| match cover.state {
                 CoverState::Decoding { generation, token } => Some((*id, generation, token)),
-                CoverState::Absent | CoverState::Cancelling { .. } | CoverState::Ready { .. } | CoverState::Failed => {
-                    None
-                }
+                CoverState::Absent
+                | CoverState::Fetching { .. }
+                | CoverState::Cancelling { .. }
+                | CoverState::Ready { .. }
+                | CoverState::Failed => None,
+            })
+            .collect()
+    }
+
+    /// Live engine fetches as `(album id, file id, token)`, for the sign-out fence and tests.
+    pub(crate) fn fetching(&self) -> Vec<(i64, i64, u64)> {
+        self.entries
+            .iter()
+            .filter_map(|(id, cover)| match cover.state {
+                CoverState::Fetching { file_id, token, .. } => Some((*id, file_id, token)),
+                CoverState::Absent
+                | CoverState::Decoding { .. }
+                | CoverState::Cancelling { .. }
+                | CoverState::Ready { .. }
+                | CoverState::Failed => None,
+            })
+            .collect()
+    }
+
+    /// Live fetches as engine cancel targets, with the generation each was admitted at.
+    /// Every live fetch in one covers lifetime shares that generation: only this
+    /// feature's own fence moves it, and a fence always clears the entries first.
+    pub(crate) fn fetch_targets(&self) -> Vec<(ente_sync::ThumbRequest, u64)> {
+        self.entries
+            .values()
+            .filter_map(|cover| match cover.state {
+                CoverState::Fetching {
+                    file_id,
+                    token,
+                    engine_generation,
+                } => Some((ente_sync::ThumbRequest { id: file_id, token }, engine_generation)),
+                CoverState::Absent
+                | CoverState::Decoding { .. }
+                | CoverState::Cancelling { .. }
+                | CoverState::Ready { .. }
+                | CoverState::Failed => None,
             })
             .collect()
     }
@@ -84,16 +132,32 @@ impl Covers {
     /// `Failed` entries are dropped, not carried: `admit` only re-admits `None`/`Absent`,
     /// so a carried failure would stay blank after pool capacity returns
     /// (`docs/design/albums.md`); dropping it requests a fresh decode with a new token
-    /// while late answers for the old token are still rejected.
-    pub(crate) fn carry_kept(mut self, keep: &HashSet<i64>) -> (Self, Vec<(i64, u64)>) {
+    /// while late answers for the old token are still rejected. A live fetch for a kept
+    /// album (whose cover file is unchanged by construction of `keep`) stays admitted
+    /// with its attempt intact, so the engine job keeps running; a dropped fetch names
+    /// its engine cancel and its late answer matches nothing.
+    pub(crate) fn carry_kept(
+        mut self,
+        keep: &HashSet<i64>,
+    ) -> (Self, Vec<(i64, u64)>, Vec<(ente_sync::ThumbRequest, u64)>) {
         let cost = cover_cost(self.target_px);
         let mut reserved = 0usize;
         let mut cancels = Vec::new();
+        let mut fetch_cancels = Vec::new();
         let mut kept: HashMap<i64, Cover> = HashMap::new();
         for (id, cover) in self.entries {
             if !keep.contains(&id) {
-                if let CoverState::Decoding { token, .. } = cover.state {
-                    cancels.push((id, token));
+                match cover.state {
+                    CoverState::Decoding { token, .. } => cancels.push((id, token)),
+                    CoverState::Fetching {
+                        file_id,
+                        token,
+                        engine_generation,
+                    } => fetch_cancels.push((ente_sync::ThumbRequest { id: file_id, token }, engine_generation)),
+                    CoverState::Absent
+                    | CoverState::Cancelling { .. }
+                    | CoverState::Ready { .. }
+                    | CoverState::Failed => {}
                 }
                 continue;
             }
@@ -101,28 +165,37 @@ impl Covers {
                 // A failed cover must decode again after a reload, so it leaves no entry
                 // behind for `admit` to find (round-2 review: failed covers stayed blank).
                 CoverState::Failed => continue,
-                CoverState::Decoding { .. } | CoverState::Cancelling { .. } => reserved += cost,
+                CoverState::Fetching { .. } | CoverState::Decoding { .. } | CoverState::Cancelling { .. } => {
+                    reserved += cost
+                }
                 CoverState::Ready { bytes } => reserved += bytes,
                 CoverState::Absent => {}
             }
             kept.insert(id, cover);
         }
         cancels.sort_unstable();
+        fetch_cancels.sort_by_key(|(request, generation)| (request.id, request.token, *generation));
         self.entries = kept;
         self.reserved = reserved;
-        (self, cancels)
+        (self, cancels, fetch_cancels)
     }
 
     /// Reload merge when the answer can land in `Empty` (albums N1): an answer that
     /// shows nothing discards the carried set with the covers, so every live decode
     /// names its cancel target. Otherwise this is [`Covers::carry_kept`].
-    pub(crate) fn carry_kept_or_discard(mut self, keep: &HashSet<i64>, lands_empty: bool) -> (Self, Vec<(i64, u64)>) {
+    pub(crate) fn carry_kept_or_discard(
+        mut self,
+        keep: &HashSet<i64>,
+        lands_empty: bool,
+    ) -> (Self, Vec<(i64, u64)>, Vec<(ente_sync::ThumbRequest, u64)>) {
         if lands_empty {
             let mut cancels = self.cancel_targets();
             cancels.sort_unstable();
+            let mut fetch_cancels = self.fetch_targets();
+            fetch_cancels.sort_by_key(|(request, generation)| (request.id, request.token, *generation));
             self.entries.clear();
             self.reserved = 0;
-            return (self, cancels);
+            return (self, cancels, fetch_cancels);
         }
         self.carry_kept(keep)
     }
@@ -146,7 +219,7 @@ impl Covers {
                 CoverState::Ready { .. } => offscreen_ready.push(id),
                 CoverState::Absent => offscreen_absent.push(id),
                 CoverState::Failed => offscreen_failed.push(id),
-                CoverState::Decoding { .. } | CoverState::Cancelling { .. } => {}
+                CoverState::Fetching { .. } | CoverState::Decoding { .. } | CoverState::Cancelling { .. } => {}
             }
         }
         offscreen_ready.sort_unstable();
@@ -224,6 +297,23 @@ pub(crate) fn live_cover(
     entries.get_mut(&id).filter(|cover| {
         matches!(cover.state, CoverState::Decoding { generation: g, token: t }
             | CoverState::Cancelling { generation: g, token: t } if g == generation && t == token)
+    })
+}
+
+/// The cover whose in-flight engine fetch this answer names, if it is still live.
+/// Matches the album's entry by its cover file, attempt token and engine generation:
+/// a re-admitted fetch mints a fresh token, so a stale answer changes nothing, and a
+/// fence moves the engine generation while clearing the entries that could match it.
+pub(crate) fn live_fetch(
+    entries: &mut HashMap<i64, Cover>,
+    file_id: i64,
+    token: u64,
+    engine_generation: u64,
+) -> Option<(&mut Cover, i64)> {
+    entries.iter_mut().find_map(|(id, cover)| {
+        matches!(cover.state, CoverState::Fetching { file_id: file, token: t, engine_generation: g }
+            if file == file_id && t == token && g == engine_generation)
+        .then_some((cover, *id))
     })
 }
 

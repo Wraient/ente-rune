@@ -105,7 +105,8 @@ pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.gallery.model.now = now;
     if let Some(engine) = s.engine() {
         for event in engine.drain_events() {
-            // Albums owns its own `QueryOwner` and ignores every answer stamped otherwise.
+            // Albums owns its own `QueryOwner` and `ThumbOwner` and ignores every answer
+            // stamped otherwise.
             changed |= s.albums.engine_event(&event);
             changed |= engine_event(s, event, now, tx);
         }

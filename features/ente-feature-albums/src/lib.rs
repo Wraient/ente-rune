@@ -9,6 +9,7 @@
 
 pub mod admission;
 pub mod covers;
+pub mod fetch;
 pub mod fixture;
 pub mod layout;
 pub mod loader;
@@ -23,6 +24,8 @@ pub mod view;
 mod admission_tests;
 #[cfg(test)]
 mod cover_tests;
+#[cfg(test)]
+mod fetch_tests;
 #[cfg(test)]
 mod findings_tests;
 #[cfg(test)]
@@ -49,13 +52,15 @@ use std::collections::VecDeque;
 
 use machine::{AlbumsEvent, AlbumsState, SortBy};
 
-/// The engine connection and its one query owner. `Off` for fixtures and scenes.
+/// The engine connection and its consumer identities. `Off` for fixtures and scenes.
 pub(crate) enum EngineLink {
     Off,
     Linked {
         engine: EngineHandle,
-        /// This consumer's identity; only answers echoed for it are accepted.
+        /// This consumer's query identity; only answers echoed for it are accepted.
         owner: QueryOwner,
+        /// This consumer's thumbnail identity; thumbnail answers echo it.
+        thumb_owner: ente_sync::ThumbOwner,
         generation: u64,
     },
 }
@@ -142,6 +147,13 @@ impl Albums {
     pub fn with_manual_decoder(mut self) -> Self {
         self.pool = PoolSlot::Manual;
         self
+    }
+
+    pub(crate) fn thumb_owner(&self) -> Option<ente_sync::ThumbOwner> {
+        match &self.engine {
+            EngineLink::Linked { thumb_owner, .. } => Some(*thumb_owner),
+            EngineLink::Off => None,
+        }
     }
 
     pub fn state(&self) -> &AlbumsState {

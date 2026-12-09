@@ -12,10 +12,11 @@ use std::ops::Range;
 use ente_media::{DecodeError, DropReason, Job, Rgba};
 use rune::Pixels;
 
-use crate::covers::{cover_cost, cover_target_px, live_cover};
+use crate::covers::cover_target_px;
 use crate::layout::{build_rows, columns_for};
 
 pub use crate::covers::{Cover, CoverState, Covers};
+pub use crate::fetch::{CoverFetch, CoverSource};
 pub use crate::layout::{AlbumRow, Layout, LayoutState, Viewport, tile_metrics};
 pub use crate::sections::{AlbumKind, Section};
 
@@ -242,6 +243,36 @@ pub enum AlbumsEvent {
         token: u64,
         result: Result<Rgba, DecodeError>,
     },
+    /// The engine answered a cover fetch. Matches a live `Fetching` cover by its file,
+    /// attempt token and engine generation; anything else changes nothing.
+    CoverThumbReady {
+        file_id: i64,
+        token: u64,
+        engine_generation: u64,
+        jpeg: Vec<u8>,
+    },
+    /// The engine could not fetch this cover (unavailable, undecryptable, worker stopped).
+    /// The cover fails closed; a later reload re-admits it.
+    CoverThumbFailed {
+        file_id: i64,
+        token: u64,
+        engine_generation: u64,
+    },
+    /// The engine rejected these fetches at admission (its pending queue is full). Listed
+    /// attempts fail closed; a truncated notice (`overflowed`) additionally fails every
+    /// other live fetch, which may have been dropped unlisted. A later reload retries.
+    /// No timers: the failure is terminal for this mount, so idle stays at zero frames.
+    CoversOverloaded {
+        requests: Vec<ente_sync::ThumbRequest>,
+        overflowed: bool,
+        engine_generation: u64,
+    },
+    /// Sending the fetch batch to the engine failed (its command queue is full). The named
+    /// attempts fail closed instead of wedging in `Fetching`.
+    CoverRequestFailed {
+        requests: Vec<ente_sync::ThumbRequest>,
+        engine_generation: u64,
+    },
     CoverDropped {
         id: i64,
         generation: u64,
@@ -259,6 +290,18 @@ pub enum AlbumsEffect {
     OpenAlbum(i64),
     /// Submit a cover decode to the pool.
     Decode(Job),
+    /// Fetch these album covers through the engine (`Command::RequestThumbnails`). The
+    /// services layer sends the batch at `engine_generation` with this feature's
+    /// [`ente_sync::ThumbOwner`]; answers arrive as `CoverThumb*` events.
+    RequestCovers {
+        requests: Vec<CoverFetch>,
+        engine_generation: u64,
+    },
+    /// Drop in-flight engine fetches for these attempts only. Retained covers keep
+    /// theirs, so a scroll reversal never restarts a visible cover's fetch.
+    CancelFetches {
+        requests: Vec<ente_sync::ThumbRequest>,
+    },
     /// Install decoded pixels on the cover's handle (view drops clones on `Rebuild`,
     /// checklist #46).
     Paint {
@@ -299,7 +342,7 @@ fn sort_and_section(albums: &mut [AlbumEntry], by: SortBy) -> Vec<SectionList> {
     sections
 }
 
-fn relayout(data: &mut ReadyData) {
+pub(crate) fn relayout(data: &mut ReadyData) {
     let Some(viewport) = data.viewport else {
         data.layout = LayoutState::Unmeasured;
         return;
@@ -522,11 +565,16 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                 let lands_empty = !albums.iter().any(shown);
                 let placeholder = Covers::new(old.covers.target_px);
                 let old_covers = std::mem::replace(&mut old.covers, placeholder);
-                let (covers, cancels) = old_covers.carry_kept_or_discard(&keep, lands_empty);
+                let (covers, cancels, fetch_cancels) = old_covers.carry_kept_or_discard(&keep, lands_empty);
                 apply_loaded(state, attempt, sort_by, albums, covers, viewport, visible);
                 let mut fx = vec![AlbumsEffect::Rebuild];
                 if !cancels.is_empty() {
                     fx.push(AlbumsEffect::CancelCovers { targets: cancels });
+                }
+                if !fetch_cancels.is_empty() {
+                    fx.push(AlbumsEffect::CancelFetches {
+                        requests: fetch_cancels.into_iter().map(|(request, _)| request).collect(),
+                    });
                 }
                 fx
             }
@@ -641,12 +689,18 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
                 let mut cleared = false;
                 if target != data.covers.target_px {
                     let cancels = data.covers.cancel_targets();
+                    let fetch_cancels = data.covers.fetch_targets();
                     cleared = !data.covers.entries.is_empty();
                     data.covers.entries.clear();
                     data.covers.reserved = 0;
                     data.covers.target_px = target;
                     if !cancels.is_empty() {
                         fx.push(AlbumsEffect::CancelCovers { targets: cancels });
+                    }
+                    if !fetch_cancels.is_empty() {
+                        fx.push(AlbumsEffect::CancelFetches {
+                            requests: fetch_cancels.into_iter().map(|(request, _)| request).collect(),
+                        });
                     }
                 }
                 let before = layout_key(&data.layout);
@@ -675,86 +729,54 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
             generation,
             token,
             result,
-        } => match state {
-            AlbumsState::Ready(data) => {
-                let cost = cover_cost(data.covers.target_px);
-                let Some(cover) = live_cover(&mut data.covers.entries, id, generation, token) else {
-                    return Vec::new();
-                };
-                if let CoverState::Cancelling { .. } = cover.state {
-                    // Our own cancel lost the race: drop the pixels, readmit when visible.
-                    data.covers.reserved = data.covers.reserved.saturating_sub(cost);
-                    cover.state = CoverState::Absent;
-                    return Vec::new();
-                }
-                match result {
-                    Ok(image) => {
-                        cover.state = CoverState::Ready { bytes: cost };
-                        vec![AlbumsEffect::Paint {
-                            pixels: cover.pixels.clone(),
-                            image,
-                        }]
-                    }
-                    Err(_) => {
-                        data.covers.reserved = data.covers.reserved.saturating_sub(cost);
-                        cover.state = CoverState::Failed;
-                        vec![AlbumsEffect::Rebuild]
-                    }
-                }
-            }
-            AlbumsState::Loading { .. } | AlbumsState::Empty { .. } | AlbumsState::Failed { .. } => Vec::new(),
-        },
+        } => crate::fetch::decoded(state, id, generation, token, result),
         AlbumsEvent::CoverDropped {
             id,
             generation,
             token,
             reason,
-        } => match state {
-            AlbumsState::Ready(data) => {
-                let cost = cover_cost(data.covers.target_px);
-                let Some(cover) = live_cover(&mut data.covers.entries, id, generation, token) else {
-                    return Vec::new();
-                };
-                data.covers.reserved = data.covers.reserved.saturating_sub(cost);
-                if let CoverState::Cancelling { .. } = cover.state {
-                    cover.state = CoverState::Absent;
-                    return Vec::new();
-                }
-                // The pool services synthesize this `Budget` answer for a refused submit,
-                // so the cover fails closed instead of wedging in `Decoding` (F6).
-                match reason {
-                    DropReason::Cancelled | DropReason::Stale => {
-                        cover.state = CoverState::Absent;
-                        Vec::new()
-                    }
-                    DropReason::Budget | DropReason::Closed => {
-                        cover.state = CoverState::Failed;
-                        vec![AlbumsEffect::Rebuild]
-                    }
-                }
-            }
-            AlbumsState::Loading { .. } | AlbumsState::Empty { .. } | AlbumsState::Failed { .. } => Vec::new(),
-        },
+        } => crate::fetch::dropped(state, id, generation, token, reason),
+        AlbumsEvent::CoverThumbReady {
+            file_id,
+            token,
+            engine_generation,
+            jpeg,
+        } => crate::fetch::thumb_ready(state, file_id, token, engine_generation, jpeg),
+        AlbumsEvent::CoverThumbFailed {
+            file_id,
+            token,
+            engine_generation,
+        } => crate::fetch::thumb_failed(state, file_id, token, engine_generation),
+        AlbumsEvent::CoversOverloaded {
+            requests,
+            overflowed,
+            engine_generation,
+        } => crate::fetch::overloaded(state, requests, overflowed, engine_generation),
+        AlbumsEvent::CoverRequestFailed {
+            requests,
+            engine_generation,
+        } => crate::fetch::request_failed(state, requests, engine_generation),
     }
 }
-
 /// Post-transition work for `Ready`: lay out if unmeasured and admit visible covers.
+/// Fixture scenes admit synthetic pool decodes; production fetches through the engine at
+/// `engine_generation` (read from the linked handle at the call site, so every fetch in
+/// one covers lifetime shares it) and decodes the answered bytes.
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub fn after_step(state: &mut AlbumsState) -> Vec<AlbumsEffect> {
-    let AlbumsState::Ready(data) = state else {
-        return Vec::new();
-    };
-    if matches!(data.layout, LayoutState::Unmeasured) {
-        relayout(data);
-    }
-    let mut fx = Vec::new();
-    crate::admission::admit(data, &mut fx);
-    fx
+    after_step_with(state, CoverSource::Synthetic, 0)
 }
+
+/// [`after_step`] with an explicit cover source: production passes [`CoverSource::Engine`]
+/// with the linked handle's current thumbnail generation.
+pub use crate::fetch::after_step_with;
 
 /// Run [`step`] then [`after_step`]: the transition plus layout and cover admission.
 pub fn advance(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
-    let mut fx = step(state, event);
-    fx.extend(after_step(state));
-    fx
+    advance_with(state, event, CoverSource::Synthetic, 0)
 }
+
+/// [`advance`] with an explicit cover source: production passes [`CoverSource::Engine`]
+/// with the linked handle's current thumbnail generation, so fetches name the fence the
+/// engine will check them against.
+pub use crate::fetch::advance_with;
