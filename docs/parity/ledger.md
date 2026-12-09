@@ -434,3 +434,12 @@ link, and fail-then-retry. Not verified against the real service; metadata/thumb
 adapters are minimal reference-shaped seams until slices 3a/3b, and multipart, the
 bounded HTTP retry machine and product UI wiring remain open. No user-facing upload
 support is claimed.
+
+The wiring interface (PR #149) lands types only: the `ente-feature-upload` session
+machine and the `ente-sync` upload contract, with slices U1–U4 specified in
+[upload.md](../design/upload.md). Known parity gap: dropping a folder is a
+first-class official import that creates an album per folder
+(`Upload.tsx:519-546`, `uploadFilesToNewCollections`); the native drop path accepts
+file paths only, so a folder drop currently yields per-file failures instead of
+importing. Folder expansion is in none of U1–U4's scope and is tracked here rather
+than shipped as silent failures.

@@ -273,6 +273,11 @@ impl Runner {
             // Fire and forget: the job answers through its own channel; the pool bounds threads.
             // A saturated lane refuses (drops) the job, so queued captures stay bounded.
             Command::Blocking(job) => self.feature_job(job),
+            // Interface stub: wiring slice U1 owns the upload pump and replaces this arm.
+            Command::Upload(command) => {
+                self.events
+                    .push(Event::Upload(crate::upload::not_wired_reply(&command)));
+            }
             Command::Logout => self.apply(EngineEvent::SignOut).await,
         }
         Ok(())

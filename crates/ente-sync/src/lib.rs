@@ -27,6 +27,11 @@ mod upload_transport;
 pub use upload_source::{BasicMetadataReader, DiskSpool, FallbackThumbnailer, FileSource};
 pub use upload_store::{CommitLookup, DuplicateEntry, UploadStore};
 pub use upload_transport::{HttpTransport, MAX_SINGLE_PUT_BYTES};
+mod upload;
+pub use upload::{
+    CreateAttempt, MAX_UPLOAD_FILES, SkipReason, UploadCommand, UploadFileInput, UploadRefusal, UploadReply,
+    UploadSession, UploadStart,
+};
 mod session;
 pub mod viewer;
 mod viewer_execution;
@@ -130,6 +135,9 @@ pub enum Command {
     /// CPU-bound feature work (the viewer's Fit decode) on this runtime's blocking pool (PLAN D3),
     /// one at a time on auth's worker (one more waits). A refused or never-started job is dropped.
     Blocking(BlockingJob),
+    /// Upload pump commands; see `upload.rs`. Types only until wiring slice U1 owns
+    /// the pump: the runner currently answers with a terminal refusal.
+    Upload(UploadCommand),
 }
 
 /// A job for [`Command::Blocking`]. The mutex only makes a refused command `Sync` (errors
@@ -166,6 +174,9 @@ pub enum Event {
         timer: u64,
         now: tokio::time::Instant,
     },
+    /// One per-job upload reply; see `upload.rs`. Every admitted job gets exactly
+    /// one terminal reply.
+    Upload(UploadReply),
     AuthResult {
         ticket: AuthTicket,
         outcome: AuthOutcome,

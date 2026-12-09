@@ -449,3 +449,88 @@ ZIP/video and GUI journeys are explicitly not verified by this PR. A full upload
 reachable. Later slices must add their state/transition code alongside any new submachine design;
 the current per-file spec must stay executable and exhaustive rather than accumulating prose-only
 states.
+
+## Product wiring interface (interface PR)
+
+This PR lands only the contract the product slices build on: the engine-facing types in
+`crates/ente-sync/src/upload.rs` and the user-facing session machine in
+`features/ente-feature-upload`. No behaviour is wired: the engine runner answers every
+`Command::Upload` terminally (Start: `Closed`, or `TooManyFiles` when oversized;
+CreateCollection: `CollectionCreateFailed`; Cancel/Retry/Dismiss: `UnknownSession`),
+and no product code sends one yet.
+Slice numbers U1–U4 below are product-wiring slices, distinct from the engine slices above.
+
+### Engine contract
+
+`UploadCommand::{Start, CreateCollection, Cancel, Retry, Dismiss}` in;
+`Event::Upload(UploadReply)` out, one terminal reply per job of the session
+(`Finished`, `Failed`, `Skipped`, `Cancelled`, `Unresolved`, `Exhausted`) plus
+coalesced per-stage `Progress` and admission `Refused`. Session, job and
+create-attempt ids are caller-minted and echoed verbatim; only the reply carrying
+the live attempt applies. Permanently ineligible files (`Unsupported`, `ZeroSize`,
+`TooLarge`; `index.ts:230-241`) are terminal `Skipped`, never retryable `Failed`.
+`MAX_UPLOAD_FILES` (64) caps one `Start`: the pump refuses larger selections whole
+with `TooManyFiles { count }` (nothing is silently dropped), and because the runner
+retains failed/unresolved jobs cumulatively across sessions, the pump must evict a
+session on `Dismiss` or later uploads starve. The pump (U1) registers each
+`UploadFileInput` path with `FileSource`, resolves the collection key from the
+replica, and maps `ente_upload::Event` onto replies; the UI machine never holds
+keys or signed URLs.
+
+### UI machine
+
+`features/ente-feature-upload/src/machine.rs` is the executable spec
+(`UploadUiState`/`Event`/`Effect` + exhaustive `step`, no wildcard arms). It mirrors the
+official flow at rev `82415edd`: Upload button (disabled while a session runs,
+`PhotosNavigationShell.tsx:469`), drop onto a writable active album uploading directly
+else the collection selector (`Upload.tsx:556-589`), new-album creation with a failure
+fallback (`CollectionFailed`), the preparing/uploading/cancelling/done phases derived
+from per-file states (`index.ts:227-228`), Stop confirmation restoring the exact prior
+state (`UploadProgress.tsx:62`), and Retry-failed resetting only retryable files
+(`UploadProgressDetails.tsx:205-208`). Replies for a foreign session, repeats and
+within-stage regressions change nothing; a new stage re-bases progress against its
+own total. Closing a finished panel emits `DismissSession`; the new-album create
+answers only for the attempt the machine minted.
+
+### Before wiring (from PR #140, resolved here as design, landed in U1)
+
+- **Blocking-pool starvation (#140 #2).** Upload stages must not queue on the engine's two
+  blocking workers behind viewer/auth. U1 gives the upload `Spawn` its own bounded pool
+  (two upload workers, independent of auth/viewer), replacing `TokioSpawn` over the engine
+  pool in `upload_runtime.rs`; the runner's four-job admission and two-CPU-stage caps stay
+  as the inner bounds, so PUT batches can occupy only upload workers.
+- **Expired signed URL (#140 #3).** A 403 on a signed PUT after sleep currently maps to
+  `Rejected` → permanent `Unsupported`. U1 maps PUT 403 to an expiry signal: the adapter
+  drops the stored `UploadUrl`, the job re-enters the `UploadUrls` stage for a fresh URL,
+  and the PUT replays the same spool ciphertext (no re-encryption). The refresh is bounded
+  by the runner's attempt exhaustion, never an endless loop. This needs a new
+  `TransportError` variant and a `retry_plan` mapping in `crates/ente-upload`, so U1
+  explicitly owns that crate for this fix (see the slice table).
+- **Re-link false "Committed" (#140 #1).** `committed_link_id` in `upload_store.rs` can
+  certify a later failed re-link from an earlier attempt's `Settled` pair. U1 binds
+  `Settled` to the committing attempt (`JournalEntry::Settled { job, attempt }`, also an
+  `ente-upload` change owned by U1), lets an authoritative lookup override the journal,
+  and compacts settled pairs — compaction must run before job ids are reused, since ids
+  restart at 1 each launch and a crash-left pair could otherwise match a later run.
+  Until U1 lands,
+  no wiring may certify from the journal alone: `UploadStore` must be constructed with the
+  production reconciliation lookup (#140 #12), which reads the replica/collection diff
+  rather than guessing absence.
+- Also assigned to U1: journal reopen + fail-closed tests (#140 #6), parent-directory
+  fsync on journal create and spool rename (#140 #8), journal file modes 0600 until the
+  encrypted journal (#140 #9), no fixed 300 s total timeout on slow PUTs (#140 #10), and a
+  cancellation handle for blocked sends (#140 #11). The landing-table renumber (#140 #13)
+  stays with the engine-slice owners.
+
+### Wiring slice split (parallel, disjoint file areas)
+
+| Slice | Owns | Scope | Estimate |
+|---|---|---|---:|
+| U1 | `crates/ente-sync/src/upload*.rs`, `runner.rs` upload arm, `lib.rs` upload lines, and `crates/ente-upload` (`runner/seams.rs`, `runner/stage.rs` retry mapping, `machine.rs` retry plan, journal fixture) | Runner pump owning `ente_upload::Runner`; dedicated upload pool; production `find_commit` lookup; 403 URL refresh (`TransportError` expiry + `retry_plan` re-entering `UploadUrls`); attempt-bound `Settled` + compaction before id reuse; journal fsync/modes; admission bounds in `send`; `Dismiss` eviction. Acceptance: mock-server journey through `Command::Upload`, journal-reopen test, viewer/auth latency unchanged under PUT saturation. | <=900 |
+| U2 | `features/ente-feature-upload/src/view.rs`, panel module, feature tests | Progress panel view over `UploadUiState` (all phases, stop dialog, retry/close) and collection-choice surface; headless render tests per state. No button, no shell wiring. | <=800 |
+| U3 | `apps/desktop/src/` including all of `lib.rs` (sole owner) | Upload button component + mount in shell chrome (the only owner), window file-drop surfacing (verify the Rune-level event at the pinned rev first; winit exposes the files, Rune must forward them), native file-picker effect, `--scene` registration for U2 fixtures, and the poll tick call-site that invokes U4's link step. Feeds `UploadUiEvent` only. | <=800 |
+| U4 | `apps/desktop/src/upload_link.rs` only (never `lib.rs`) | Drains `UploadUiEffect` to `Command::Upload`, maps `Event::Upload` back to `EngineReply`, fills the tick U3 registered, end-to-end drag→done journey via `ente-desktop --agent`. | <=800 |
+
+U1 and U2 start in parallel on this interface; U3 needs only the machine events and can
+start alongside them; U4 integrates U1+U2+U3 and lands last, filling the tick U3
+registered so `lib.rs` has exactly one owner.
