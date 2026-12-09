@@ -3,11 +3,18 @@
 
 #![forbid(unsafe_code)]
 
+pub mod fixture;
 pub mod machine;
+pub mod progress;
 pub mod step;
+pub mod stop;
+pub mod view;
 
 #[cfg(test)]
 mod machine_tests;
+#[cfg(test)]
+mod view_tests;
 
 pub use machine::{ChoicePhase, FileUiState, UploadFileUi, UploadUiEffect, UploadUiEvent, UploadUiState};
 pub use step::step;
+pub use view::{AlbumOption, UploadPanel, view};
