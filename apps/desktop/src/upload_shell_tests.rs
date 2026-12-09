@@ -190,8 +190,6 @@ fn the_button_and_the_drop_target_stop_while_a_selection_is_open() {
         .find(|e| e.key.as_deref() == Some("upload"))
         .expect("upload button");
     assert!(!button.focusable);
-    press_upload(&mut rt);
-    assert!(rt.file_dialog().is_none(), "a disabled button opens nothing");
 
     // A drag while the selector is open does not arm the drop target or the hint.
     let (w, h) = space::WINDOW;
@@ -204,4 +202,9 @@ fn the_button_and_the_drop_target_stop_while_a_selection_is_open() {
     rt.drop_files(paths(&["/fixture/other.jpg"]), None);
     settle(&mut rt);
     assert_eq!(choosing(&rt).0, chosen);
+
+    // The modal scrim covers the bar while the selector is open, so this click
+    // is a backdrop dismissal, not a button press; either way no picker opens.
+    press_upload(&mut rt);
+    assert!(rt.file_dialog().is_none(), "a disabled button opens nothing");
 }

@@ -7,6 +7,10 @@ pub fn scenes() -> Vec<Scene> {
         .iter()
         .map(|&name| {
             let apply: fn(&mut super::State) = match name {
+                // U2b's choice sub-phases (U3 registered only U2a's scenes).
+                "upload-choosing" => |s| set(s, "upload-choosing"),
+                "upload-creating" => |s| set(s, "upload-creating"),
+                "upload-create-failed" => |s| set(s, "upload-create-failed"),
                 "upload-uploading" => |s| set(s, "upload-uploading"),
                 "upload-confirm-stop" => |s| set(s, "upload-confirm-stop"),
                 "upload-cancelling" => |s| set(s, "upload-cancelling"),

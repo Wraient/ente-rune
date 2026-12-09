@@ -493,9 +493,33 @@ fn skipped_files_are_terminal_and_never_retried() {
 // --- Wiring-slice stubs (named, ignored; bodies land with their slices) ---
 
 #[test]
-#[ignore = "slice U2 (feature view): panel renders every machine state incl. stop dialog"]
-fn stub_view_progress_panel_renders_all_phases() {
-    unimplemented!("slice U2: render Uploading/ConfirmingStop/Cancelling/Done scenes")
+fn view_progress_panel_renders_all_phases() {
+    // Every UploadUiState variant is covered by a named scene (Idle renders
+    // null by contract, pinned by the idle view test). Adding a variant
+    // without a scene fails here.
+    fn variant(state: &UploadUiState) -> &'static str {
+        match state {
+            UploadUiState::Idle { .. } => "Idle",
+            UploadUiState::ChoosingCollection { .. } => "ChoosingCollection",
+            UploadUiState::Uploading { .. } => "Uploading",
+            UploadUiState::ConfirmingStop { .. } => "ConfirmingStop",
+            UploadUiState::Cancelling { .. } => "Cancelling",
+            UploadUiState::Done { .. } => "Done",
+        }
+    }
+    let mut covered = std::collections::BTreeSet::new();
+    for name in crate::fixture::SCENES {
+        covered.insert(variant(crate::fixture::scene(name).state()));
+    }
+    for want in [
+        "ChoosingCollection",
+        "Uploading",
+        "ConfirmingStop",
+        "Cancelling",
+        "Done",
+    ] {
+        assert!(covered.contains(want), "{want} has no named scene");
+    }
 }
 
 #[test]
