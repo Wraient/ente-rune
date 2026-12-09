@@ -9,7 +9,7 @@ use crate::common::{both_opts, has, run};
 use ente_feature_auth::{
     AuthEffect, AuthError, AuthErrorKind, AuthEvent, AuthState, EmailField, EngineAuthState, Field, FlowPurpose,
     FormSnapshot, LoginView, PasskeyIdlePhase, RecoveryKind, RecoveryOrigin, SecondFactorMethods, SecondFactorOptions,
-    TwoFactorKind,
+    SignedInSession, TwoFactorKind,
 };
 
 fn password() -> AuthState {
@@ -405,7 +405,7 @@ fn failed_recovery_retries_with_the_key_in_one_click() {
 }
 
 #[test]
-fn signed_in_clears_the_key() {
+fn signed_in_clears_the_key_and_opens_the_password_reset() {
     let from = AuthState::Busy {
         attempt: 7,
         return_to: Box::new(recovery_snapshot()),
@@ -420,7 +420,49 @@ fn signed_in_clears_the_key() {
             },
         },
     );
-    assert!(matches!(next, AuthState::SignedIn(_)));
+    assert!(
+        matches!(
+            next,
+            AuthState::ChangePassword {
+                session: SignedInSession {
+                    user_id: 77,
+                    resumed: false,
+                    storage: None
+                },
+                ..
+            }
+        ),
+        "{next:?}"
+    );
+    assert!(has(&fx, &AuthEffect::ClearSecrets));
+    assert!(has(&fx, &AuthEffect::Focus(Field::NewPassword)));
+}
+
+#[test]
+fn second_factor_recovery_with_a_held_key_still_lands_signed_in() {
+    // Removing a factor with the SRP KEK held signs in directly (official
+    // `two-factor/recover.tsx:110` only defers to `/credentials` without a KEK).
+    let from = AuthState::Busy {
+        attempt: 7,
+        return_to: Box::new(FormSnapshot::Recovery {
+            email: "user@example.com".into(),
+            kind: RecoveryKind::TwoFactor(TwoFactorKind::Totp),
+            origin: RecoveryOrigin::Password {
+                email: "user@example.com".into(),
+            },
+        }),
+    };
+    let (next, fx) = run(
+        from,
+        AuthEvent::EngineAuthChanged {
+            attempt: Some(7),
+            state: EngineAuthState::SignedIn {
+                user_id: 77,
+                resumed: false,
+            },
+        },
+    );
+    assert!(matches!(next, AuthState::SignedIn(_)), "{next:?}");
     assert!(has(&fx, &AuthEffect::ClearSecrets));
 }
 

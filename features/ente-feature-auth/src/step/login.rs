@@ -74,6 +74,8 @@ pub(super) fn booting(event: AuthEvent) -> (AuthState, Vec<AuthEffect>) {
         | AuthEvent::RequestSignOut
         | AuthEvent::ConfirmSignOut
         | AuthEvent::CancelSignOut
+        | AuthEvent::EnginePasswordChanged { .. }
+        | AuthEvent::SubmitNewPassword { .. }
         | AuthEvent::LogoutNotAdmitted => (AuthState::Booting, vec![]),
     }
 }
@@ -143,6 +145,8 @@ pub(super) fn email(field: &EmailField, event: AuthEvent) -> (AuthState, Vec<Aut
         | AuthEvent::RequestSignOut
         | AuthEvent::ConfirmSignOut
         | AuthEvent::CancelSignOut
+        | AuthEvent::EnginePasswordChanged { .. }
+        | AuthEvent::SubmitNewPassword { .. }
         | AuthEvent::LogoutNotAdmitted => (AuthState::Email(field.clone()), vec![]),
     }
 }
@@ -311,6 +315,8 @@ pub(super) fn email_code(
         | AuthEvent::RequestSignOut
         | AuthEvent::ConfirmSignOut
         | AuthEvent::CancelSignOut
+        | AuthEvent::EnginePasswordChanged { .. }
+        | AuthEvent::SubmitNewPassword { .. }
         | AuthEvent::LogoutNotAdmitted => (here(), vec![]),
     }
 }
@@ -393,6 +399,8 @@ pub(super) fn password(email: &str, event: &AuthEvent) -> (AuthState, Vec<AuthEf
         | AuthEvent::RequestSignOut
         | AuthEvent::ConfirmSignOut
         | AuthEvent::CancelSignOut
+        | AuthEvent::EnginePasswordChanged { .. }
+        | AuthEvent::SubmitNewPassword { .. }
         | AuthEvent::LogoutNotAdmitted => (AuthState::Password { email: email.into() }, vec![]),
     }
 }

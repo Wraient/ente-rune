@@ -37,6 +37,13 @@ pub enum AuthErrorKind {
     SignupIncomplete,
     /// `InsufficientMemory` (`error.rs:39`): Argon2 KEK derivation ran out of memory.
     KeyDerivationFailed,
+    /// A post-recovery reset could not generate the new key: the official
+    /// `password_generation_failed` copy on the reset form
+    /// (`web/packages/accounts/pages/change-password.tsx:52-59`).
+    PasswordGenerationFailed,
+    /// Any other post-recovery reset failure: the official `generic_error` copy over the
+    /// same form (`change-password.tsx:52-59`).
+    PasswordChangeFailed,
     /// `Http` transport (`error.rs:9`).
     NetworkUnavailable,
     /// Everything else retryable (`MissingKeyAttributes`, `InvalidKeyAttributes`,
@@ -86,6 +93,10 @@ impl AuthErrorKind {
             Self::NotRegistered => "Email not registered",
             Self::SignupIncomplete => "Account setup incomplete. Create account to finish setup.",
             Self::KeyDerivationFailed => "Failed to derive key (insufficient memory)",
+            Self::PasswordGenerationFailed => {
+                "Your browser was unable to generate a strong key that meets Ente's encryption standards, please try using the mobile app or another browser"
+            }
+            Self::PasswordChangeFailed => "Something went wrong",
             Self::NetworkUnavailable => "Couldn't connect. Check your connection and try again.",
             // Official web/packages/base/locales/en-US/translation.json:33 (generic_error_retry).
             Self::Transient => "Something went wrong, please try again",
@@ -177,6 +188,8 @@ mod tests {
             AuthErrorKind::NotRegistered,
             AuthErrorKind::SignupIncomplete,
             AuthErrorKind::KeyDerivationFailed,
+            AuthErrorKind::PasswordGenerationFailed,
+            AuthErrorKind::PasswordChangeFailed,
             AuthErrorKind::NetworkUnavailable,
             AuthErrorKind::Transient,
         ] {

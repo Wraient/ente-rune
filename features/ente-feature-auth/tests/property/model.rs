@@ -22,6 +22,8 @@ pub fn retryable(kind: AuthErrorKind) -> bool {
         | AuthErrorKind::NotRegistered
         | AuthErrorKind::SignupIncomplete
         | AuthErrorKind::KeyDerivationFailed
+        | AuthErrorKind::PasswordGenerationFailed
+        | AuthErrorKind::PasswordChangeFailed
         | AuthErrorKind::NetworkUnavailable
         | AuthErrorKind::Transient => true,
         AuthErrorKind::SessionExpired
@@ -73,6 +75,10 @@ pub fn restored_form(snapshot: &FormSnapshot) -> AuthState {
             kind: *kind,
             origin: origin.clone(),
         },
+        FormSnapshot::ChangePassword { email, session } => AuthState::ChangePassword {
+            email: email.clone(),
+            session: *session,
+        },
     }
 }
 
@@ -81,6 +87,7 @@ pub fn issued_in(fx: &[AuthEffect], out: &mut Vec<Attempt>) {
         let attempt = match e {
             AuthEffect::SendLoginStart { attempt, .. }
             | AuthEffect::SendPassword { attempt }
+            | AuthEffect::SendNewPassword { attempt }
             | AuthEffect::SendCode { attempt }
             | AuthEffect::SendResend { attempt }
             | AuthEffect::SendPollPasskey { attempt, .. }

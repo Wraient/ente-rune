@@ -103,6 +103,10 @@ fn states() -> Vec<AuthState> {
                 origin: RecoveryOrigin::SecondFactor(totp.clone()),
             }),
         },
+        AuthState::ChangePassword {
+            email: "user@example.com".into(),
+            session,
+        },
         AuthState::Busy {
             attempt: 9,
             return_to: Box::new(FormSnapshot::EmailCode {
@@ -189,6 +193,8 @@ fn events() -> Vec<AuthEvent> {
             attempt: Some(9),
             error: AuthError::new(AuthErrorKind::IncorrectTotp),
         },
+        AuthEvent::EnginePasswordChanged { attempt: 999 },
+        AuthEvent::EnginePasswordChanged { attempt: 9 },
         AuthEvent::SessionStorage(ente_sync::CredentialStorage::MemoryOnly),
         AuthEvent::EditEmail("user@example.com".into()),
         AuthEvent::SubmitEmail,
@@ -196,6 +202,8 @@ fn events() -> Vec<AuthEvent> {
         AuthEvent::SubmitCode { is_six_digits: false },
         AuthEvent::SubmitPassword { non_empty: true },
         AuthEvent::SubmitPassword { non_empty: false },
+        AuthEvent::SubmitNewPassword { non_empty: true },
+        AuthEvent::SubmitNewPassword { non_empty: false },
         AuthEvent::ResendCode,
         AuthEvent::ResendTick { timer: 999 },
         AuthEvent::ResendTick { timer: 9 },
@@ -264,6 +272,13 @@ fn ignored_cells() -> Vec<(&'static str, &'static str)> {
         ("RecoveryHelp", "SubmitRecovery false"),
         ("RecoveryHelp", "Retry"),
         ("RecoveryHelp", "ResendTick 9"),
+        ("ChangePassword", "SubmitEmail"),
+        ("ChangePassword", "SubmitCode true"),
+        ("ChangePassword", "SubmitRecovery true"),
+        ("ChangePassword", "EnginePasswordChanged 999"),
+        ("ChangePassword", "Back"),
+        ("ChangePassword", "Retry"),
+        ("ChangePassword", "RequestSignOut"),
         ("Busy", "Back"),
         ("Busy", "Retry"),
         ("Busy", "Restart"),
@@ -333,6 +348,7 @@ fn state_name(s: &AuthState) -> &'static str {
         },
         AuthState::Recovery { .. } => "Recovery",
         AuthState::RecoveryHelp { .. } => "RecoveryHelp",
+        AuthState::ChangePassword { .. } => "ChangePassword",
         AuthState::Busy { .. } => "Busy",
         AuthState::Failed { error, .. } if error.retryable() => "Failed retryable",
         AuthState::Failed { .. } => "Failed fatal",
@@ -378,6 +394,9 @@ fn event_name(e: &AuthEvent) -> String {
         AuthEvent::SubmitCode { is_six_digits: true } => "SubmitCode true".into(),
         AuthEvent::SubmitCode { is_six_digits: false } => "SubmitCode false".into(),
         AuthEvent::SubmitPassword { .. } => "SubmitPassword".into(),
+        AuthEvent::SubmitNewPassword { non_empty: true } => "SubmitNewPassword true".into(),
+        AuthEvent::SubmitNewPassword { non_empty: false } => "SubmitNewPassword false".into(),
+        AuthEvent::EnginePasswordChanged { attempt } => format!("EnginePasswordChanged {attempt}"),
         AuthEvent::ResendTick { timer } => format!("ResendTick {timer}"),
         AuthEvent::RecoverTwoFactor(k) => format!("RecoverTwoFactor {k:?}"),
         AuthEvent::SubmitRecovery { non_empty: true } => "SubmitRecovery true".into(),
@@ -402,7 +421,7 @@ fn total_matrix_runs_without_panicking() {
         }
     }
     assert_eq!(ran, all.len() * events.len());
-    assert_eq!(events.len(), 44, "event list must cover all 28 variants");
+    assert_eq!(events.len(), 48, "event list must cover all 30 variants");
     // reason: the count alone cannot prove coverage — a swapped fixture keeps the
     // number. Name the fixtures this matrix must contain so a deletion fails loudly.
     assert!(

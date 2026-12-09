@@ -2,7 +2,7 @@
 use crate::{
     Config,
     auth_backend::{self, Output},
-    auth_execution::{Answer, AuthCommand, AuthOutcome, Fence, FlowState},
+    auth_execution::{Answer, AuthCommand, AuthOutcome, Fence, FlowState, PendingPasswordReset},
     clear_local, media,
     session::Vault,
 };
@@ -51,11 +51,17 @@ pub(crate) struct AuthEnv {
 impl AuthEnv {
     /// Wipes the previous owner and saves. Returns once the credential is
     /// durable; the runner records the owner before publishing and starting sync.
-    pub(crate) fn save(&self, account: &ente_accounts::AuthenticatedAccount) -> anyhow::Result<Answer> {
+    /// `password_reset` marks the account-recovery sign-in that still owes its new password.
+    pub(crate) fn save(
+        &self,
+        account: &ente_accounts::AuthenticatedAccount,
+        password_reset: bool,
+    ) -> anyhow::Result<Answer> {
         tokio::runtime::Handle::current().block_on(self.barrier.during());
         self.gate.wipe(|| clear_local(&self.store, &self.config.cache_dir))?;
+        let pending = password_reset.then(|| Box::new(PendingPasswordReset::from_account(account)));
         let (client, storage) = self.vault.save(account)?;
-        Ok(Answer::SignedIn(Arc::new(client), storage))
+        Ok(Answer::SignedIn(Arc::new(client), storage, pending))
     }
 }
 
@@ -109,14 +115,16 @@ pub(crate) async fn supervise(
         let output = handle.block_on(async move {
             tokio::select! { biased; _ = cancelled => None, _ = cancelled_fence.cancelled.notified() => None, result = operation => Some(result) }
         });
+        let commit = |account: &ente_accounts::AuthenticatedAccount, password_reset: bool| {
+            handle.block_on(env.barrier.before());
+            work_fence.commit(|| env.save(account, password_reset));
+            handle.block_on(env.barrier.after());
+        };
         match output {
             None => (),
             Some(Ok(Output::Answer(answer))) => work_fence.complete(answer),
-            Some(Ok(Output::Commit(account))) => {
-                handle.block_on(env.barrier.before());
-                work_fence.commit(|| env.save(&account));
-                handle.block_on(env.barrier.after());
-            }
+            Some(Ok(Output::Commit(account))) => commit(&account, false),
+            Some(Ok(Output::CommitForPasswordReset(account))) => commit(&account, true),
             Some(Err(error)) => {
                 let kind = error
                     .downcast_ref::<crate::AuthFailureKind>()

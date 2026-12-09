@@ -40,6 +40,20 @@ pub(super) fn busy(attempt: Attempt, return_to: &FormSnapshot, event: AuthEvent)
                 fx,
             )
         }
+        AuthEvent::EnginePasswordChanged { attempt: a }
+            if a == attempt && matches!(return_to, FormSnapshot::ChangePassword { .. }) =>
+        {
+            // The reset updated the SRP verifier and key attributes; the saved recovery
+            // session becomes the app's signed-in session.
+            if let FormSnapshot::ChangePassword { session, .. } = return_to {
+                (
+                    AuthState::SignedIn(*session),
+                    vec![AuthEffect::ClearSecrets, AuthEffect::Redraw],
+                )
+            } else {
+                (here(), vec![])
+            }
+        }
         AuthEvent::EngineError {
             attempt: Some(a),
             error,
@@ -61,7 +75,12 @@ pub(super) fn busy(attempt: Attempt, return_to: &FormSnapshot, event: AuthEvent)
                 // 24-word key must survive a correctable `Incorrect recovery key`
                 // for editing. Every other retryable failure wipes the buffer.
                 let keeps_secret_for_correction = error.retryable()
-                    && matches!(return_to, FormSnapshot::SecondFactor(_) | FormSnapshot::Recovery { .. });
+                    && matches!(
+                        return_to,
+                        FormSnapshot::SecondFactor(_)
+                            | FormSnapshot::Recovery { .. }
+                            | FormSnapshot::ChangePassword { .. }
+                    );
                 let mut fx = Vec::new();
                 if !keeps_secret_for_correction {
                     fx.push(AuthEffect::ClearSecrets);
@@ -115,6 +134,7 @@ pub(super) fn busy(attempt: Attempt, return_to: &FormSnapshot, event: AuthEvent)
             state: EngineAuthState::SignedIn { user_id, resumed: true },
         } => resumed_signed_in(user_id, matches!(return_to, FormSnapshot::EmailCode { .. })),
         AuthEvent::EngineAuthChanged { .. }
+        | AuthEvent::EnginePasswordChanged { .. }
         | AuthEvent::EngineResendSent { .. }
         | AuthEvent::EnginePasskeyPending { .. }
         | AuthEvent::EngineTwoFactorRecoveryReady { .. }
@@ -128,6 +148,7 @@ pub(super) fn busy(attempt: Attempt, return_to: &FormSnapshot, event: AuthEvent)
         | AuthEvent::SubmitEmail
         | AuthEvent::SubmitCode { .. }
         | AuthEvent::SubmitPassword { .. }
+        | AuthEvent::SubmitNewPassword { .. }
         | AuthEvent::ResendCode
         | AuthEvent::OpenPasskey
         | AuthEvent::CheckPasskeyStatus
@@ -185,6 +206,7 @@ pub(super) fn failed(error: &AuthError, return_to: &FormSnapshot, event: &AuthEv
             (here(), vec![])
         }
         AuthEvent::EngineAuthChanged { .. }
+        | AuthEvent::EnginePasswordChanged { .. }
         | AuthEvent::EngineResendSent { .. }
         | AuthEvent::EnginePasskeyPending { .. }
         | AuthEvent::EngineTwoFactorRecoveryReady { .. }
@@ -194,6 +216,7 @@ pub(super) fn failed(error: &AuthError, return_to: &FormSnapshot, event: &AuthEv
         | AuthEvent::SubmitEmail
         | AuthEvent::SubmitCode { .. }
         | AuthEvent::SubmitPassword { .. }
+        | AuthEvent::SubmitNewPassword { .. }
         | AuthEvent::ResendCode
         | AuthEvent::OpenPasskey
         | AuthEvent::CheckPasskeyStatus

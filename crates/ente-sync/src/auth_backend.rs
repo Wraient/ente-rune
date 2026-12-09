@@ -5,9 +5,10 @@ use crate::{
     auth_execution::{Answer, FlowState},
 };
 use ente_accounts::{
-    AccountsClient, AuthenticatedAccount, Error as AccountsError,
+    AccountsClient, AuthenticatedAccount, ChangePasswordParams, Error as AccountsError,
     login::{LoginFlow, LoginStep},
 };
+use zeroize::Zeroizing;
 
 pub(crate) type Result<T> = std::result::Result<T, AuthFailureKind>;
 
@@ -22,6 +23,7 @@ impl From<AccountsError> for AuthFailureKind {
             AccountsError::TotpRateLimited => Self::TotpRateLimited,
             AccountsError::IncorrectRecoveryKey | AccountsError::MalformedRecoveryKey => Self::IncorrectRecoveryKey,
             AccountsError::TwoFactorRecoveryNotConfigured => Self::TwoFactorRecoveryNotConfigured,
+            AccountsError::InsufficientMemory => Self::InsufficientMemory,
             AccountsError::SrpSessionExpired
             | AccountsError::SecondFactorSessionExpired
             | AccountsError::SessionInvalid => Self::SessionExpired,
@@ -36,6 +38,9 @@ impl From<AccountsError> for AuthFailureKind {
 pub(crate) enum Output {
     Answer(Answer),
     Commit(Box<AuthenticatedAccount>),
+    /// Account recovery signs in and then owes the password reset
+    /// (`web/packages/accounts/pages/recover.tsx:60-78` at ente `82415ed`).
+    CommitForPasswordReset(Box<AuthenticatedAccount>),
 }
 
 pub(crate) async fn execute(
@@ -49,9 +54,15 @@ pub(crate) async fn execute(
 }
 
 async fn execute_typed(client: &AccountsClient, session: FlowState, command: AuthCommand) -> Result<Output> {
+    if let AuthCommand::ChangePassword(password) = command {
+        return change_password(client, session, password).await;
+    }
     let mut flow = match session {
         FlowState::Empty => None,
         FlowState::Ready(f) => Some(f),
+        // reason: the reset flow only answers `ChangePassword` (handled above); any other
+        // command there is a misrouted request, never a login step.
+        FlowState::PasswordReset(_) => return Err(AuthFailureKind::Other),
     };
     let result = match command {
         AuthCommand::LoginStart { email } => {
@@ -128,7 +139,9 @@ async fn execute_typed(client: &AccountsClient, session: FlowState, command: Aut
                 };
             }
             return match flow.recover_with_key(&key)? {
-                LoginStep::Complete(account) => Ok(Output::Commit(account)),
+                // Account recovery signs in, then the official app routes to
+                // `/change-password?op=reset` (`recover.tsx:71`); keep what the reset needs.
+                LoginStep::Complete(account) => Ok(Output::CommitForPasswordReset(account)),
                 LoginStep::EmailCode
                 | LoginStep::Password
                 | LoginStep::SecondFactor { .. }
@@ -159,6 +172,9 @@ async fn execute_typed(client: &AccountsClient, session: FlowState, command: Aut
         AuthCommand::Logout => {
             return Ok(Output::Answer(Answer::Outcome(AuthOutcome::Unsupported)));
         }
+        // reason: the change-password branch above always returns first; this arm only
+        // satisfies exhaustiveness without re-running the reset.
+        AuthCommand::ChangePassword(_) => return Err(AuthFailureKind::Other),
     };
     let flow = flow.ok_or(AuthFailureKind::Other)?;
     let state = match result {
@@ -174,6 +190,37 @@ async fn execute_typed(client: &AccountsClient, session: FlowState, command: Aut
         Some(LoginStep::SecondFactorRecovery) => return Err(AuthFailureKind::Other),
     };
     Ok(Output::Answer(Answer::Challenge(state, flow)))
+}
+
+/// The official post-recovery reset (`web/packages/accounts/pages/change-password.tsx:50-63`
+/// + `services/password.worker.ts` at ente `82415ed`): derive the new password KEK, encrypt
+/// the unchanged master key with it, enrol a fresh SRP verifier and send
+/// `POST /users/srp/update` with the updated key attributes. `logOutOtherDevices` is `false`
+/// on the official web path (`rust/bindings/wasm/lib/src/accounts/client.rs:278` at the same
+/// rev), so this session and the user's other devices stay signed in.
+async fn change_password(client: &AccountsClient, session: FlowState, password: Zeroizing<String>) -> Result<Output> {
+    let FlowState::PasswordReset(pending) = session else {
+        return Err(AuthFailureKind::Other);
+    };
+    let session_client = client.with_auth_token(pending.token.to_string());
+    match ente_accounts::lifecycle::change_password(
+        &session_client,
+        ChangePasswordParams {
+            password,
+            master_key: pending.master_key,
+            key_attributes: pending.key_attributes,
+            log_out_other_devices: false,
+        },
+    )
+    .await
+    {
+        Ok(_) => Ok(Output::Answer(Answer::PasswordChanged)),
+        // Official `change-password.tsx:52-59`: insufficient memory shows the dedicated
+        // `password_generation_failed` copy; every other failure shows `generic_error` over
+        // the same form, so it stays retryable instead of ending the session.
+        Err(AccountsError::InsufficientMemory) => Err(AuthFailureKind::InsufficientMemory),
+        Err(_) => Err(AuthFailureKind::PasswordChangeFailed),
+    }
 }
 
 fn vendor_kind(kind: crate::auth::TwoFactorType) -> ente_accounts::models::TwoFactorType {

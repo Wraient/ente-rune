@@ -18,16 +18,20 @@ use crate::view::{CODE_LEN, CodeValidity, LoginView, ServerError};
 use crate::widgets::{error_message, header, primary_button, spinner, subtitle_with_email, text_link};
 
 mod passkey;
+mod password_reset;
 mod recovery;
 mod second_factor;
 
 use passkey::passkey_screen;
+use password_reset::change_password_screen;
 use recovery::{recovery_help_screen, recovery_screen};
 use second_factor::second_factor_screen;
 
 /// Focus keys, so `Focus(Field)` effects land on the right control.
 pub const EMAIL_KEY: &str = "auth-email";
 pub const PASSWORD_KEY: &str = "auth-password";
+pub const NEW_PASSWORD_KEY: &str = "auth-new-password";
+pub const CONFIRM_PASSWORD_KEY: &str = "auth-confirm-password";
 pub const RECOVERY_KEY: &str = "auth-recovery";
 pub const PRIMARY_KEY: &str = "auth-primary";
 
@@ -69,6 +73,7 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
         AuthState::Password { email } => password_screen(v, ap, lens_mut, email, FormMode::Live),
         AuthState::SecondFactor(_) => second_factor_screen(v, ap, lens_mut, FormMode::Live),
         AuthState::PasskeyWaiting { prior, phase } => passkey_screen(v, ap, lens_mut, FormMode::Live, prior, *phase),
+        AuthState::ChangePassword { .. } => change_password_screen(v, ap, lens_mut, FormMode::Live),
         AuthState::Busy { return_to, .. } => busy_screen(v, ap, lens_mut, return_to),
         AuthState::Failed { error, return_to } => failed_screen(v, ap, lens_mut, error, return_to),
         AuthState::BootFailed { error } => boot_failed_screen(ap, lens_mut, error),
@@ -158,6 +163,7 @@ fn busy_screen<S: 'static>(
         FormSnapshot::SecondFactor(_) => second_factor_screen(v, ap, lens_mut, FormMode::Busy),
         FormSnapshot::PasskeyWaiting { prior, phase } => passkey_screen(v, ap, lens_mut, FormMode::Busy, prior, *phase),
         FormSnapshot::Recovery { kind, .. } => recovery_screen(v, ap, lens_mut, FormMode::Busy, *kind),
+        FormSnapshot::ChangePassword { .. } => change_password_screen(v, ap, lens_mut, FormMode::Busy),
     }
 }
 
@@ -178,6 +184,7 @@ fn failed_screen<S: 'static>(
         FormSnapshot::SecondFactor(_) => second_factor_screen(v, ap, lens_mut, mode),
         FormSnapshot::PasskeyWaiting { prior, phase } => passkey_screen(v, ap, lens_mut, mode, prior, *phase),
         FormSnapshot::Recovery { kind, .. } => recovery_screen(v, ap, lens_mut, mode, *kind),
+        FormSnapshot::ChangePassword { .. } => change_password_screen(v, ap, lens_mut, mode),
     }
 }
 

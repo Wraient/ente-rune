@@ -1,8 +1,8 @@
 # S3 auth flow design: login / sign-out UI
 
 Status: machine, first-factor screens, interactive login wiring, TOTP second factor,
-passkey second factor, account recovery and second-factor recovery implemented
-(slices B1, 98a, 98b, 99). Owner:
+passkey second factor, account recovery, second-factor recovery and the post-recovery
+password reset implemented (slices B1, 98a, 98b, 99 and #99 reset). Owner:
 `features/ente-feature-auth`.
 Reference rev: ente `82415ed` (`82415edd33928745d9b0ac1b2eccbe6755d7ee7d`,
 matching `vendor/ente/VENDOR.md`), verified directly against the official
@@ -11,9 +11,9 @@ matching `vendor/ente/VENDOR.md`), verified directly against the official
 Scope: email entry → SRP password or email OTT verify → TOTP 2FA →
 passkey (system-browser handoff + manual Check status + `ente://` deep link) →
 account recovery (direct or via email OTT + 2FA) & 2FA recovery (TOTP + passkey) →
-resume-at-startup → sign-out. Out of S3 scope (links out or deferred; §8):
-signup, plan picker, recovery-key generation, post-recovery password reset,
-change password/email, sessions list, delete-account, custom-server UI, and app lock.
+post-recovery password reset → resume-at-startup → sign-out. Out of S3 scope (links out
+or deferred; §8): signup, plan picker, recovery-key generation, change password/email
+outside the recovery reset, sessions list, delete-account, custom-server UI, and app lock.
 
 ## 1. Behaviour reference (official app)
 
@@ -30,7 +30,8 @@ change password/email, sessions list, delete-account, custom-server UI, and app 
 | Second-factor choice | `web/packages/accounts/components/utils/second-factor-choice.ts:30-68`, `components/auth/SecondFactorChoiceDialog.tsx:14-53` | When both TOTP and passkey are enabled, prompts `"Two-factor"` (`"Confirm it’s you with the second factor you set up."`) with `"Login with TOTP"` / `"Login with passkey"` |
 | TOTP 2FA | `web/packages/accounts/pages/two-factor/verify.tsx:24-82`, `web/packages/accounts/components/auth/TwoFactorForm.tsx:19-109` | 6-digit TOTP, `/^\d{6}$/` auto-submits, Verify button disabled until 6 digits (`TwoFactorForm.tsx:87`), `"Lost two-factor device"` → `/two-factor/recover`, `"Change email"` → `logout`; `session_expired` calls `logout()`. S3 98a matches the form but keeps the typed code on error for correction (#65; official `resetForm()` at `TwoFactorForm.tsx:36,39` is the bug tracked there), draws `"Lost two-factor device"` inert until #99, and treats `session_expired` as restart-only (`Failed` over an empty email, the `logout()` equivalent) |
 | 2FA recovery | `web/packages/accounts/pages/two-factor/recover.tsx:32-141`, `web/packages/accounts/pages/passkeys/recover.tsx:1-5`, `components/auth/RecoveryForm.tsx:66-172` | `GET /users/two-factor/recover` (`totp` or `passkey`) + `POST /users/two-factor/remove` with 24-word/hex recovery key; routes to `/credentials` on success. `two_factor_recovery_not_configured` (400 on passkey) opens `"Contact support"` (`support@ente.com`) and goes back; `"No recovery key?"` opens `"Contact support"` |
-| Account recovery | `web/packages/accounts/pages/recover.tsx:25-85`, `web/packages/accounts/components/auth/RecoveryForm.tsx:23-62` | If `!user.encryptedToken && !user.token` (SRP `Password(None)` path without OTT yet), sends OTT (`sendOTT`), stashes redirect `"/recover"`, and routes via `/verify` (and 2FA if enabled) first (`recover.tsx:42-47`). Once `AuthResponse`/`keyAttributes` exist, `recoverAccount` restores `masterKey` + `token` and routes to `/change-password?op=reset` (deferred in S3, §8 Q4). `"No recovery key?"` opens `"Sorry"` dialog |
+| Account recovery | `web/packages/accounts/pages/recover.tsx:25-85`, `web/packages/accounts/components/auth/RecoveryForm.tsx:23-62` | If `!user.encryptedToken && !user.token` (SRP `Password(None)` path without OTT yet), sends OTT (`sendOTT`), stashes redirect `"/recover"`, and routes via `/verify` (and 2FA if enabled) first (`recover.tsx:42-47`). Once `AuthResponse`/`keyAttributes` exist, `recoverAccount` restores `masterKey` + `token` and routes to `/change-password?op=reset` (implemented, §3.6). `"No recovery key?"` opens `"Sorry"` dialog |
+| Post-recovery password reset | `web/packages/accounts/pages/change-password.tsx:31,77-88`, `components/NewPasswordForm.tsx:56-126`, `components/auth/SetPasswordForm.tsx:18-108` | `/change-password?op=reset` renders `NewPasswordForm` with the `SetPasswordForm` presentation: title `Change password`, the `auth_password_recovery_warning` subtitle, `Password` / `Confirm password` (placeholders `Choose a strong password` / `Type it once more`), the zxcvbn strength message, `Change password` disabled while weak, and `Generating encryption keys...` under the button while the Argon2 update runs. Confirm empty shows `Required`, a mismatch `Passwords don't match`; any server failure lands on the confirm field (`generic_error`, or `password_generation_failed` for `insufficient_memory`). There is no back action in the reset presentation. Success routes to the gallery |
 | Recovery-key generation + plan (out of S3) | `web/packages/accounts/pages/generate.tsx:39-145`, `RecoveryKeyForm.tsx:14-64`, `web/apps/photos/src/pages/plan.tsx:16-58` | Generate + confirm-saved 24-word key, then `/plan` |
 | App lock (out of S3) | `web/apps/photos/src/components/app-lock/LockScreenContents.tsx:13-152`, `web/apps/photos/src/pages/_app.tsx:249-282` | Desktop PIN / OS biometric gate |
 
@@ -758,6 +759,38 @@ session. `TotpRateLimited` (429) is different: the vendored `LoginFlow` stays in
    already run while replica or cache cleanup failed, with the tombstone kept so retry
    or restart finishes cleanup, `runner_tests.rs:61-120`.)
 
+### 3.6 Post-recovery password reset (#99)
+
+The official app does not finish account recovery in the gallery: `recover.tsx:71` saves the
+recovered session and routes to `/change-password?op=reset`, and only a successful
+`changePassword` (`change-password.tsx:77-88`) routes to the app home. This client mirrors
+that as an explicit state.
+
+- **Engine.** `AuthCommand::Recovery` on the account key returns
+  `Output::CommitForPasswordReset`; the session is saved exactly like a login and the
+  runner keeps `FlowState::PasswordReset` with the token, master key and key attributes the
+  update needs. `AuthCommand::ChangePassword` calls the vendored
+  `ente_accounts::lifecycle::change_password` (Sensitive KDF, the official
+  `rust/bindings/wasm/lib/src/accounts/client.rs:278` `logOutOtherDevices: false`), which
+  derives the new KEK, re-encrypts the unchanged master key, enrols a fresh SRP verifier and
+  sends `POST /users/srp/update` with the updated key attributes. Success is
+  `AuthOutcome::PasswordChanged`; `insufficient_memory` is its own typed failure, every
+  other failure is the official `generic_error` over the same form. The pending reset lives
+  only in memory; a crash after the save resumes the signed-in session (official behaviour).
+- **Machine.** `Busy(Recovery(Account))` + a tagged `SignedIn` answer enters
+  `ChangePassword { email, session }` (a late resumed session still wins). `SubmitNewPassword`
+  moves one attempt, `Busy` holds `FormSnapshot::ChangePassword`, a matching
+  `EnginePasswordChanged` goes to `SignedIn` with `ClearSecrets`, and a retryable failure
+  returns to the form with both secure buffers kept for correction (official formik keeps
+  them). `Back` is ignored, because the reset presentation has no back action.
+- **View.** Two secure `TextEdit`s with reveal toggles; the confirm hint (`Required` /
+  `Passwords don't match`) is view-owned and clears on the next confirm edit; strength is
+  `zxcvbn-rs` 3.1.2 with the official `<2 weak / 2 moderate / >=3 strong` bands, recomputed
+  on each edit to the first field, so `Change password` is disabled exactly while weak.
+  `ClearSecrets` wipes both buffers and resets visibility/strength on success or exit.
+- **Scenes.** `auth-change-password`, `-strong`, `-weak`, `-mismatch`, `-busy`, `-error`
+  (light and dark).
+
 ## 4. Screens
 
 Shell for every auth state: §1.1 auth card (`1032 × min(780, window_h)`, `440px` green
@@ -780,6 +813,7 @@ Brand panel uses a stand-in glyph for `ente-login-ducky.riv` until an asset land
 | `PasskeyWaiting` (`Waiting` / `Checking` / `Stalled`) | `"Verify your passkey"`, `"We opened a browser window for <email>"`; `Waiting`: spinner + `"Waiting for verification..."` / `"This page updates on its own"`, `"Check status"` (primary) + `"Open the browser window again"` (secondary); `Checking`: button spinner, `"Check status"` / `"Open the browser window again"` / `"Recover account"` / `"Change email"` / `Back` disabled until resolved; `Stalled`: caution card `"Still waiting"` / `"The browser window may have been closed before you finished. Open it again to retry."`, `"Open the browser window again"` (primary) + `"Check status"` (secondary); `"Recover account"`, `"Change email"` | `PasskeyVerificationForm.tsx:39-131`, `LoginComponents.tsx:74-158` | `auth-passkey-waiting`, `auth-passkey-stalled`, `auth-passkey-only` (checking/busy by screen tests) |
 | `Recovery` (`Account` / `TwoFactor`) | `Account`: `"Recover account"` / `"Enter the recovery key you saved when you created your account."`; `TwoFactor`: `"Recover two-factor"` / `"Enter your recovery key to regain access to your account."`; 5-row mnemonic/hex field (`420px` column), `"Recover"`, `"No recovery key?"` → `RecoveryHelp`, `"Go back"` | `RecoveryForm.tsx:23-171`, `recover.tsx`, `two-factor/recover.tsx` | `auth-recover`, `auth-recover-2fa` |
 | `RecoveryHelp` | Modal over `Recovery`: `"Sorry"` (account) or `"Contact support"` (`support@ente.com`, 2FA) | `RecoveryForm.tsx:36-60`, `two-factor/recover.tsx:45-58` | `auth-recover-help` |
+| `ChangePassword` | `"Change password"`, `"We don't store your password. …"`, `Password` / `Confirm password` with reveal toggles, `Password strength: Weak/Moderate/Strong`, `"Change password"` disabled while weak, `"Generating encryption keys..."` while busy, confirm `"Required"` / `"Passwords don't match"`; no back action | `SetPasswordForm.tsx:18-108`, `NewPasswordForm.tsx:56-126`, `change-password.tsx:77-88` | `auth-change-password`, `auth-change-password-strong`, `-weak`, `-mismatch`, `-busy`, `-error` |
 | `Busy` | Same screen as `return_to`, inputs/links inert, button spinner | `disabled={formik.isSubmitting}` in official forms | covered by scene `busy` variants |
 | `Failed` | Same screen + inline field error (`#f63a3a`) or banner; restart-only shows `"Start over"` only | Official inline errors (`VerifyEmailForm`, `TwoFactorForm`, `CredentialsForm`) | `auth-error` + field-error variants |
 | `SigningOutConfirm` | Centered 440 px dialog: `"Logout"`, `"Are you sure you want to logout?"`, `[Cancel]` `[Logout]` (critical) | `Sidebar.tsx:193-206,858-868`, `MiniDialog.tsx:184-210` | `auth-signout-confirm` |
@@ -805,7 +839,9 @@ Missing reference shots (to capture before PR-3): `auth-email`, `auth-verify`,
    and every exit path (`Busy → Failed`, `→ SignedIn`, `Back`, `Restart`, `Recover*`).
    The TOTP screen is the one submit that keeps its code for correction (#65): the
    engine gets a zeroizing copy, and the view buffer is zeroized on success, a
-   non-retryable error, `Back`, `Restart` or any other screen arrival.
+   non-retryable error, `Back`, `Restart` or any other screen arrival. The reset form
+   likewise keeps both secure buffers while `Busy`/retryable `Failed` so a correctable
+   failure needs no retyping, and wipes them on success or any exit.
    Never place raw secrets inside `AuthState`, `AuthEvent`, or `AuthEffect`; any secret
    wrapper outside the UI machine must be redacting and zeroizing, never `String` in a
    `Debug` enum (review-checklist 6 & 25).
@@ -985,10 +1021,12 @@ split, so `ente-feature-gallery` keeps compiling.
    7 background taps on non-prod origins, `index.tsx:140-197`, while Preferences `Custom
    domains` is for share links, `Preferences.tsx:207-211`). S3 fixes `Config::endpoint`;
    recorded in `docs/parity/ledger.md`.
-4. **Post-recovery key re-encryption / password reset?** **Defer to settings.** Official
-   `recover.tsx:71` routes to `/change-password?op=reset` (`change-password.tsx:31,77-88`);
-   S3 recovers the session into the app and defers password reset (`lifecycle::change_password`,
-   `lifecycle.rs:128`) to the settings slice; recorded in `docs/parity/ledger.md`.
+4. **Post-recovery key re-encryption / password reset?** **Included, matching the
+   official reset.** Official `recover.tsx:71` routes to `/change-password?op=reset`
+   (`change-password.tsx:31,77-88`); this client enters `ChangePassword`, runs the vendored
+   `lifecycle::change_password` (Sensitive KDF, `logOutOtherDevices: false`) and only then
+   shows the gallery (§3.6). A crash after the recovery save still resumes signed in, like
+   the official app. The screen and copy are in `docs/parity/ledger.md`.
 5. **TOTP / 2FA recovery in S3?** **Include via the Recovery screen.** Both TOTP
    (`"Lost two-factor device"`, `TwoFactorForm.tsx:96`, `two-factor/recover.tsx`) and
    passkey (`"Recover account"`, `PasskeyVerificationForm.tsx:122`, `passkeys/recover.tsx`)

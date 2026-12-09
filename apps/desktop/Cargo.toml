@@ -35,6 +35,10 @@ log.workspace = true
 rune.workspace = true
 rustix.workspace = true
 serde_json.workspace = true
+# Server side of the loopback accounts mock (cfg(test)); both are already transitive
+# dependencies of ente-accounts, so this adds no build units, just direct edges.
+sha2.workspace = true
+srp.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]

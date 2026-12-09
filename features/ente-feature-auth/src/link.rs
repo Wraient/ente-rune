@@ -97,6 +97,7 @@ fn answer(view: &LoginView, attempt: Attempt, outcome: &AuthOutcome) -> Vec<Auth
         AuthOutcome::ResendSent => vec![AuthEvent::EngineResendSent { attempt }],
         AuthOutcome::PasskeyPending => vec![AuthEvent::EnginePasskeyPending { attempt }],
         AuthOutcome::PasskeyPollExpired => vec![AuthEvent::PasskeyPollExpired { attempt }],
+        AuthOutcome::PasswordChanged => vec![AuthEvent::EnginePasswordChanged { attempt }],
         // Only the fixed kind is logged; raw backend text can echo URLs or serde input.
         AuthOutcome::Failed { kind } => {
             log::warn!("auth request failed ({kind:?})");
@@ -199,6 +200,8 @@ fn classify(kind: AuthFailureKind) -> AuthErrorKind {
         AuthFailureKind::IncorrectTotp => AuthErrorKind::IncorrectTotp,
         AuthFailureKind::TotpRateLimited => AuthErrorKind::TotpRateLimited,
         AuthFailureKind::IncorrectRecoveryKey => AuthErrorKind::IncorrectRecoveryKey,
+        AuthFailureKind::InsufficientMemory => AuthErrorKind::PasswordGenerationFailed,
+        AuthFailureKind::PasswordChangeFailed => AuthErrorKind::PasswordChangeFailed,
         AuthFailureKind::TwoFactorRecoveryNotConfigured => AuthErrorKind::TwoFactorRecoveryNotConfigured,
         AuthFailureKind::SessionExpired => AuthErrorKind::SessionExpired,
         AuthFailureKind::NotRegistered => AuthErrorKind::NotRegistered,

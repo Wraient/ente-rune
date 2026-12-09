@@ -9,6 +9,10 @@ use super::*;
 mod passkey;
 mod recovery;
 mod totp;
+
+#[path = "auth_change_password_tests.rs"]
+mod change_password;
+
 use crate::startup::app_with_engine_wake;
 use ente_core::b64;
 use ente_feature_auth::{AuthErrorKind, AuthState, ResendPhase};

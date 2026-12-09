@@ -151,9 +151,17 @@ fn account_recovery_through_second_factor_removal_asks_for_the_account_key() {
         )
     });
     // The account key is the same fixture recovery key; one more press unlocks the
-    // held response and signs in.
+    // held response and enters the official post-recovery password reset.
     click(&mut rt, "auth-primary");
-    wait_for_signal(&mut rt, &wake, "signed in after account recovery", |s| {
+    wait_for_signal(&mut rt, &wake, "reset form after account recovery", |s| {
+        matches!(s.auth.auth(), AuthState::ChangePassword { .. })
+    });
+    rt.state.auth.set_new_password(PASSWORD);
+    rt.state.auth.set_confirm_password(PASSWORD);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "auth-primary");
+    wait_for_signal(&mut rt, &wake, "signed in after the reset", |s| {
         matches!(s.auth.auth(), AuthState::SignedIn(_))
     });
     assert_eq!(rt.state.root(), Root::Main);

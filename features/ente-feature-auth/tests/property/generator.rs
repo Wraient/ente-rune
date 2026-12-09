@@ -90,7 +90,7 @@ pub fn engine_state(rng: &mut Rng, email: &str) -> EngineAuthState {
 }
 
 pub fn error_kind(rng: &mut Rng) -> AuthErrorKind {
-    match rng.below(18) {
+    match rng.below(20) {
         0 => AuthErrorKind::IncorrectEmailCode,
         1 => AuthErrorKind::IncorrectTotp,
         2 => AuthErrorKind::IncorrectPassword,
@@ -108,6 +108,8 @@ pub fn error_kind(rng: &mut Rng) -> AuthErrorKind {
         14 => AuthErrorKind::SignupIncomplete,
         15 => AuthErrorKind::Unsupported,
         16 => AuthErrorKind::AlreadyRunning,
+        17 => AuthErrorKind::PasswordGenerationFailed,
+        18 => AuthErrorKind::PasswordChangeFailed,
         _ => AuthErrorKind::KeyDerivationFailed,
     }
 }
@@ -155,7 +157,7 @@ fn fabricated_attempt(rng: &mut Rng, issued: &[Attempt]) -> Attempt {
 
 pub fn random_event(rng: &mut Rng, state: &AuthState, shell_timer: Option<Attempt>, issued: &[Attempt]) -> AuthEvent {
     let email: String = (*rng.pick(&EMAILS)).into();
-    match rng.below(28) {
+    match rng.below(30) {
         0 => {
             if rng.below(4) == 0 {
                 AuthEvent::EngineAuthChanged {
@@ -187,6 +189,8 @@ pub fn random_event(rng: &mut Rng, state: &AuthState, shell_timer: Option<Attemp
                             FormSnapshot::Email(_) | FormSnapshot::Password { .. } | FormSnapshot::Recovery { .. } => {
                                 FlowPurpose::Login
                             }
+                            // reason: the reset form never answers a login challenge.
+                            FormSnapshot::ChangePassword { .. } => FlowPurpose::AccountRecovery,
                         },
                         AuthState::PasskeyWaiting { prior, .. } | AuthState::SecondFactor(prior) => prior.purpose,
                         AuthState::EmailCode { purpose, .. } => *purpose,
@@ -267,6 +271,12 @@ pub fn random_event(rng: &mut Rng, state: &AuthState, shell_timer: Option<Attemp
         24 => AuthEvent::ConfirmSignOut,
         25 => AuthEvent::CancelSignOut,
         26 => AuthEvent::LogoutNotAdmitted,
+        27 => AuthEvent::EnginePasswordChanged {
+            attempt: answer_for(rng, state, issued).unwrap_or(999),
+        },
+        28 => AuthEvent::SubmitNewPassword {
+            non_empty: rng.below(2) == 0,
+        },
         _ => AuthEvent::PasskeyPollExpired {
             attempt: answer_for(rng, state, issued).unwrap_or(999),
         },

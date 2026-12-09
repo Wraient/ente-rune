@@ -727,6 +727,7 @@ pub(crate) fn state_summary(rt: &rune::Runtime<State>) -> serde_json::Value {
         AuthState::PasskeyWaiting { .. } => "PasskeyWaiting",
         AuthState::Recovery { .. } => "Recovery",
         AuthState::RecoveryHelp { .. } => "RecoveryHelp",
+        AuthState::ChangePassword { .. } => "ChangePassword",
         AuthState::Busy { .. } => "Busy",
         AuthState::Failed { .. } => "Failed",
         AuthState::SignedIn(_) => "SignedIn",
