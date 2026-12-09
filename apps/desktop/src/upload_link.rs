@@ -1,21 +1,22 @@
-//! Engine link for the upload session machine (slice U4): drains queued
+//! Engine link for the upload panel (slice U4): drains queued
 //! `UploadUiEffect`s to `Command::Upload` and maps `Event::Upload` replies
-//! back to machine events.
+//! back into the panel.
 //!
-//! Registration (slice U3, `apps/desktop/src/upload_shell.rs` / `lib.rs` /
-//! `wiring.rs`): `upload_shell::link_tick` calls [`tick`] each poll, and the
-//! wiring reply intercept calls [`on_reply`] for `Event::Upload`. The shell
-//! queues every non-picker effect in `State::upload_effects` (its `dispatch`
-//! runs `OpenFilePicker` itself); this module is the only sender.
+//! Registration (this slice): `lib.rs` declares this module,
+//! `upload_shell::link_tick` calls [`tick`] each poll after
+//! `collect_effects` moves the panel outbox into `State::upload_effects`, and
+//! the wiring reply intercept calls [`on_reply`] for `Event::Upload`. The
+//! shell queues every non-picker effect in that buffer (its `dispatch` runs
+//! `OpenFilePicker` itself); this module is the only sender.
 //!
 //! The machine in `ente-feature-upload` owns all session logic and re-checks
 //! session and create-attempt identity in `step`; the pre-filter in
 //! [`apply_reply`] only keeps foreign replies from cloning or disturbing the
-//! state. Sends are nonblocking and happen on the poll thread; a refused
+//! panel state. Sends are nonblocking and happen on the poll thread; a refused
 //! send keeps its effect queued for the next tick, so a command is never
 //! dropped and the machine never waits on a reply that was not sent.
 
-use ente_feature_upload::{UploadUiEffect, UploadUiEvent, UploadUiState, step};
+use ente_feature_upload::{UploadPanel, UploadUiEffect, UploadUiEvent, UploadUiState};
 use ente_sync::{Command, CreateAttempt, SendRefusal, UploadCommand, UploadReply, UploadSession, UploadStart};
 use rune::Tx;
 
@@ -26,12 +27,17 @@ use crate::State;
 /// when the effect was produced, and that transition was reported then), and
 /// a refusal requeues for the next engine wake instead of spinning polls.
 pub(crate) fn tick(s: &mut State, _now: f64, _tx: &mut Tx) -> bool {
+    drain_queued(s)
+}
+
+/// The tick body without the frame plumbing, so tests can drive it on a
+/// plain fixture `State`. With no engine (booting, or fixture scenes) the
+/// queue is left untouched and the next tick retries once a handle exists.
+pub(crate) fn drain_queued(s: &mut State) -> bool {
     if s.upload_effects.is_empty() {
         return false;
     }
     let Some(engine) = s.engine().cloned() else {
-        // No engine yet (booting or fixture scenes): keep the effects queued
-        // until the handle exists, rather than dropping a session start.
         return false;
     };
     let queued = std::mem::take(&mut s.upload_effects);
@@ -44,7 +50,7 @@ pub(crate) fn tick(s: &mut State, _now: f64, _tx: &mut Tx) -> bool {
     false
 }
 
-/// One `Event::Upload` reply: map it to the machine event and queue whatever
+/// One `Event::Upload` reply: map it to the panel event and queue whatever
 /// effects the step produces (a created collection starts the session here).
 pub(crate) fn on_reply(s: &mut State, reply: UploadReply, _tx: &mut Tx) -> bool {
     apply_reply(&mut s.upload, reply, &mut s.upload_effects)
@@ -86,12 +92,12 @@ pub(crate) fn drain(
     (vec![], sent)
 }
 
-/// Apply one engine reply to the machine, queueing its effects. A reply for a
+/// Apply one engine reply to the panel, queueing its effects. A reply for a
 /// foreign session changes nothing. Collection replies carry no session; they
 /// unwrap to the machine's create-attempt events, which answer only for the
 /// attempt the machine minted.
-pub(crate) fn apply_reply(state: &mut UploadUiState, reply: UploadReply, queued: &mut Vec<UploadUiEffect>) -> bool {
-    if let (Some(want), Some(have)) = (reply_session(&reply), state_session(state))
+pub(crate) fn apply_reply(panel: &mut UploadPanel, reply: UploadReply, queued: &mut Vec<UploadUiEffect>) -> bool {
+    if let (Some(want), Some(have)) = (reply_session(&reply), state_session(panel.state()))
         && want != have
     {
         return false;
@@ -106,9 +112,10 @@ pub(crate) fn apply_reply(state: &mut UploadUiState, reply: UploadReply, queued:
         }
         other => UploadUiEvent::EngineReply(other),
     };
-    let before = state.clone();
-    let effects = step(state, event);
-    let changed = *state != before || !effects.is_empty();
+    let before = panel.state().clone();
+    panel.dispatch(event);
+    let effects = panel.take_effects();
+    let changed = panel.state() != &before || !effects.is_empty();
     queued.extend(effects);
     changed
 }

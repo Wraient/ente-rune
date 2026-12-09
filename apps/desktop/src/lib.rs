@@ -40,6 +40,9 @@ mod sidebar_tests;
 #[cfg(test)]
 mod sign_out_screen_tests;
 mod startup;
+mod upload_link;
+#[cfg(test)]
+mod upload_link_tests;
 mod upload_scenes;
 mod upload_shell;
 #[cfg(test)]

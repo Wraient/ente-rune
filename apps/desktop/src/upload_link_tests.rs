@@ -1,22 +1,24 @@
-//! Link journeys through the real machine (`step`) and real reply types.
-//! Sends are recorded, never socketed: no engine, network or credentials.
-//! The picker effect is partitioned exactly as `upload_shell::dispatch`
-//! partitions it (the shell runs it, the link never sees it).
+//! Link journeys through the real panel (`UploadPanel::dispatch` over the
+//! machine `step`) and real reply types. Sends are recorded, never socketed:
+//! no engine, network or credentials. The picker effect is partitioned
+//! exactly as `upload_shell::dispatch` partitions it (the shell runs it, the
+//! link never sees it).
 
 use std::path::PathBuf;
 
-use ente_feature_upload::{UploadUiEffect, UploadUiEvent, UploadUiState, step};
+use ente_feature_upload::{ChoicePhase, UploadPanel, UploadUiEffect, UploadUiEvent, UploadUiState};
 use ente_sync::{Command, CreateAttempt, SendRefusal, SkipReason, UploadCommand, UploadReply, UploadSession};
 use ente_upload::{Failure, JobId, Outcome, Stage};
 
-use crate::upload_link::{apply_reply, drain};
+use crate::upload_link::{apply_reply, drain, drain_queued};
 
 type Sent = Vec<String>;
 
-/// One machine event the way the shell dispatches it: step, run the picker
+/// One panel event the way the shell dispatches it: dispatch, run the picker
 /// effect aside, queue the rest for the link.
-fn drive(state: &mut UploadUiState, event: UploadUiEvent, queued: &mut Vec<UploadUiEffect>) {
-    for effect in step(state, event) {
+fn drive(panel: &mut UploadPanel, event: UploadUiEvent, queued: &mut Vec<UploadUiEffect>) {
+    panel.dispatch(event);
+    for effect in panel.take_effects() {
         if !matches!(effect, UploadUiEffect::OpenFilePicker) {
             queued.push(effect);
         }
@@ -49,13 +51,13 @@ fn recording_send(sent: &mut Sent) -> impl FnMut(UploadCommand) -> Result<(), (C
     }
 }
 
-/// Drop two files onto album 7 and drain the start; returns the session and
-/// the first file's job for scripting replies.
-fn started_session() -> (UploadUiState, UploadSession, JobId) {
-    let mut state = UploadUiState::default();
+/// Drop two files onto album 7 and drain the start; returns the panel, the
+/// session and the first file's job for scripting replies.
+fn started_panel() -> (UploadPanel, UploadSession, JobId) {
+    let mut panel = UploadPanel::new();
     let mut queued = Vec::new();
     drive(
-        &mut state,
+        &mut panel,
         UploadUiEvent::FilesDropped {
             paths: vec![PathBuf::from("a.jpg"), PathBuf::from("b.jpg")],
             active_collection: Some(7),
@@ -69,25 +71,25 @@ fn started_session() -> (UploadUiState, UploadSession, JobId) {
     let mut sent = Sent::new();
     let (unsent, count) = drain(queued, recording_send(&mut sent));
     assert_eq!((unsent.len(), count), (0, 1));
-    assert!(matches!(state, UploadUiState::Uploading { .. }));
-    (state, session, job)
+    assert!(matches!(panel.state(), UploadUiState::Uploading { .. }));
+    (panel, session, job)
 }
 
 #[test]
 fn lifecycle_pick_choose_progress_done_dismiss() {
-    let mut state = UploadUiState::default();
+    let mut panel = UploadPanel::new();
     let mut queued = Vec::new();
-    drive(&mut state, UploadUiEvent::UploadRequested, &mut queued);
+    drive(&mut panel, UploadUiEvent::UploadRequested, &mut queued);
     assert!(queued.is_empty(), "the picker effect belongs to the shell");
     drive(
-        &mut state,
+        &mut panel,
         UploadUiEvent::PickerChosen {
             paths: vec![PathBuf::from("a.jpg"), PathBuf::from("b.jpg")],
         },
         &mut queued,
     );
     drive(
-        &mut state,
+        &mut panel,
         UploadUiEvent::CollectionChosen { collection: 7 },
         &mut queued,
     );
@@ -104,7 +106,7 @@ fn lifecycle_pick_choose_progress_done_dismiss() {
     // file is ineligible (a duplicate-class `Skipped`, never a retryable
     // failure), which settles the session into Done.
     assert!(apply_reply(
-        &mut state,
+        &mut panel,
         UploadReply::Progress {
             session,
             job: first,
@@ -115,7 +117,7 @@ fn lifecycle_pick_choose_progress_done_dismiss() {
         &mut queued,
     ));
     assert!(apply_reply(
-        &mut state,
+        &mut panel,
         UploadReply::Finished {
             session,
             job: first,
@@ -124,7 +126,7 @@ fn lifecycle_pick_choose_progress_done_dismiss() {
         &mut queued,
     ));
     assert!(apply_reply(
-        &mut state,
+        &mut panel,
         UploadReply::Skipped {
             session,
             job: second,
@@ -132,10 +134,14 @@ fn lifecycle_pick_choose_progress_done_dismiss() {
         },
         &mut queued,
     ));
-    assert!(matches!(state, UploadUiState::Done { .. }), "got {state:?}");
+    assert!(
+        matches!(panel.state(), UploadUiState::Done { .. }),
+        "got {:?}",
+        panel.state()
+    );
 
-    drive(&mut state, UploadUiEvent::CloseRequested, &mut queued);
-    assert_eq!(state, UploadUiState::Idle { next_session: 2 });
+    drive(&mut panel, UploadUiEvent::CloseRequested, &mut queued);
+    assert_eq!(panel.state(), &UploadUiState::Idle { next_session: 2 });
     let (unsent, count) = drain(std::mem::take(&mut queued), recording_send(&mut sent));
     assert_eq!((unsent.len(), count), (0, 1));
     assert_eq!(
@@ -149,12 +155,12 @@ fn lifecycle_pick_choose_progress_done_dismiss() {
 
 #[test]
 fn foreign_session_reply_changes_nothing() {
-    let (mut state, session, job) = started_session();
-    let before = state.clone();
+    let (mut panel, session, job) = started_panel();
+    let before = panel.state().clone();
     let mut queued = Vec::new();
     let foreign = UploadSession::new(session.get() + 1);
     assert!(!apply_reply(
-        &mut state,
+        &mut panel,
         UploadReply::Finished {
             session: foreign,
             job,
@@ -163,7 +169,7 @@ fn foreign_session_reply_changes_nothing() {
         &mut queued,
     ));
     assert!(!apply_reply(
-        &mut state,
+        &mut panel,
         UploadReply::Progress {
             session: foreign,
             job,
@@ -173,24 +179,24 @@ fn foreign_session_reply_changes_nothing() {
         },
         &mut queued,
     ));
-    assert_eq!(state, before);
+    assert_eq!(panel.state(), &before);
     assert!(queued.is_empty());
 }
 
 #[test]
 fn create_reply_answers_only_the_minted_attempt() {
-    let mut state = UploadUiState::default();
+    let mut panel = UploadPanel::new();
     let mut queued = Vec::new();
-    drive(&mut state, UploadUiEvent::UploadRequested, &mut queued);
+    drive(&mut panel, UploadUiEvent::UploadRequested, &mut queued);
     drive(
-        &mut state,
+        &mut panel,
         UploadUiEvent::PickerChosen {
             paths: vec![PathBuf::from("a.jpg")],
         },
         &mut queued,
     );
     drive(
-        &mut state,
+        &mut panel,
         UploadUiEvent::NewAlbumNamed {
             name: "Trip".to_string(),
         },
@@ -209,25 +215,25 @@ fn create_reply_answers_only_the_minted_attempt() {
 
     // A success for another attempt is ignored; the minted one starts the
     // session into the created collection (session 2: the create minted 1).
-    let before = state.clone();
+    let before = panel.state().clone();
     assert!(!apply_reply(
-        &mut state,
+        &mut panel,
         UploadReply::CollectionCreated {
             attempt: CreateAttempt::new(999),
             collection_id: 77,
         },
         &mut queued,
     ));
-    assert_eq!(state, before);
+    assert_eq!(panel.state(), &before);
     assert!(apply_reply(
-        &mut state,
+        &mut panel,
         UploadReply::CollectionCreated {
             attempt: CreateAttempt::new(1),
             collection_id: 77,
         },
         &mut queued,
     ));
-    assert!(matches!(state, UploadUiState::Uploading { collection: 77, .. }));
+    assert!(matches!(panel.state(), UploadUiState::Uploading { collection: 77, .. }));
     let (unsent, _) = drain(std::mem::take(&mut queued), recording_send(&mut sent));
     assert!(unsent.is_empty());
     assert_eq!(
@@ -240,43 +246,112 @@ fn create_reply_answers_only_the_minted_attempt() {
 }
 
 #[test]
-fn stop_confirmation_drains_cancel_and_settles() {
-    let (mut state, session, job) = started_session();
+fn failed_create_reply_returns_to_the_failed_choice() {
+    let mut panel = UploadPanel::new();
     let mut queued = Vec::new();
-    drive(&mut state, UploadUiEvent::CancelRequested, &mut queued);
-    assert!(matches!(state, UploadUiState::ConfirmingStop { .. }));
+    drive(&mut panel, UploadUiEvent::UploadRequested, &mut queued);
+    drive(
+        &mut panel,
+        UploadUiEvent::PickerChosen {
+            paths: vec![PathBuf::from("a.jpg")],
+        },
+        &mut queued,
+    );
+    drive(
+        &mut panel,
+        UploadUiEvent::NewAlbumNamed {
+            name: "Trip".to_string(),
+        },
+        &mut queued,
+    );
+    assert_eq!(queued.len(), 1, "one create attempt is in flight");
+
+    // A failure for another attempt is ignored; the minted one lands in the
+    // Failed choice phase with the name kept for the retry entry.
+    let before = panel.state().clone();
+    assert!(!apply_reply(
+        &mut panel,
+        UploadReply::CollectionCreateFailed {
+            attempt: CreateAttempt::new(999),
+        },
+        &mut queued,
+    ));
+    assert_eq!(panel.state(), &before);
+    assert!(apply_reply(
+        &mut panel,
+        UploadReply::CollectionCreateFailed {
+            attempt: CreateAttempt::new(1),
+        },
+        &mut queued,
+    ));
+    match panel.state() {
+        UploadUiState::ChoosingCollection {
+            phase: ChoicePhase::Failed { name },
+            ..
+        } => assert_eq!(name, "Trip"),
+        other => panic!("expected the Failed choice phase, got {other:?}"),
+    }
+    assert_eq!(queued.len(), 1, "the failed reply queues nothing new");
+
+    // Naming the album again mints the next attempt (2) for the retry.
+    drive(
+        &mut panel,
+        UploadUiEvent::NewAlbumNamed {
+            name: "Trip".to_string(),
+        },
+        &mut queued,
+    );
+    assert_eq!(
+        queued[1],
+        UploadUiEffect::CreateCollection {
+            attempt: 2,
+            name: "Trip".to_string(),
+        }
+    );
+}
+
+#[test]
+fn stop_confirmation_drains_cancel_and_settles() {
+    let (mut panel, session, job) = started_panel();
+    let mut queued = Vec::new();
+    drive(&mut panel, UploadUiEvent::CancelRequested, &mut queued);
+    assert!(matches!(panel.state(), UploadUiState::ConfirmingStop { .. }));
     assert!(queued.is_empty(), "asking to stop sends nothing yet");
-    drive(&mut state, UploadUiEvent::StopConfirmed, &mut queued);
+    drive(&mut panel, UploadUiEvent::StopConfirmed, &mut queued);
     let mut sent = Sent::new();
     let (unsent, count) = drain(std::mem::take(&mut queued), recording_send(&mut sent));
     assert_eq!((unsent.len(), count), (0, 1));
     assert_eq!(sent, [format!("cancel session={}", session.get())]);
 
     assert!(apply_reply(
-        &mut state,
+        &mut panel,
         UploadReply::Cancelled { session, job },
         &mut queued,
     ));
     // The second file is still pending, so the session has not settled; its
     // own cancellation now completes it.
-    let second = match &state {
+    let second = match panel.state() {
         UploadUiState::Cancelling { files, .. } => files[1].job,
         other => panic!("expected Cancelling, got {other:?}"),
     };
     assert!(apply_reply(
-        &mut state,
+        &mut panel,
         UploadReply::Cancelled { session, job: second },
         &mut queued,
     ));
-    assert!(matches!(state, UploadUiState::Done { .. }), "got {state:?}");
+    assert!(
+        matches!(panel.state(), UploadUiState::Done { .. }),
+        "got {:?}",
+        panel.state()
+    );
 }
 
 #[test]
 fn retry_from_done_drains_retry_and_completes() {
-    let mut state = UploadUiState::default();
+    let mut panel = UploadPanel::new();
     let mut queued = Vec::new();
     drive(
-        &mut state,
+        &mut panel,
         UploadUiEvent::FilesDropped {
             paths: vec![PathBuf::from("a.jpg")],
             active_collection: Some(3),
@@ -291,7 +366,7 @@ fn retry_from_done_drains_retry_and_completes() {
     drain(std::mem::take(&mut queued), recording_send(&mut sent));
 
     assert!(apply_reply(
-        &mut state,
+        &mut panel,
         UploadReply::Failed {
             session,
             job,
@@ -299,14 +374,14 @@ fn retry_from_done_drains_retry_and_completes() {
         },
         &mut queued,
     ));
-    assert!(matches!(state, UploadUiState::Done { .. }));
-    drive(&mut state, UploadUiEvent::RetryRequested, &mut queued);
-    assert!(matches!(state, UploadUiState::Uploading { .. }));
+    assert!(matches!(panel.state(), UploadUiState::Done { .. }));
+    drive(&mut panel, UploadUiEvent::RetryRequested, &mut queued);
+    assert!(matches!(panel.state(), UploadUiState::Uploading { .. }));
     let (unsent, count) = drain(std::mem::take(&mut queued), recording_send(&mut sent));
     assert_eq!((unsent.len(), count), (0, 1));
 
     assert!(apply_reply(
-        &mut state,
+        &mut panel,
         UploadReply::Finished {
             session,
             job,
@@ -314,7 +389,7 @@ fn retry_from_done_drains_retry_and_completes() {
         },
         &mut queued,
     ));
-    assert!(matches!(state, UploadUiState::Done { .. }));
+    assert!(matches!(panel.state(), UploadUiState::Done { .. }));
     assert_eq!(
         sent,
         [
@@ -373,4 +448,26 @@ fn picker_effect_never_reaches_the_engine() {
     );
     assert_eq!((unsent.len(), count), (0, 2));
     assert_eq!(sent, ["dismiss session=1".to_string()]);
+}
+
+#[test]
+fn tick_with_no_engine_keeps_effects_queued_and_reports_no_change() {
+    // Fixture state has no engine handle: the tick must neither send nor
+    // drop, and must not claim a visible change (no idle churn).
+    let mut state = crate::State::new(
+        ente_feature_gallery::Gallery::fixture(0),
+        crate::Report::Off,
+        ente_feature_gallery::calendar_clock::MidnightState::Fixed,
+        std::sync::Arc::new(|| jiff::Timestamp::UNIX_EPOCH),
+        crate::boot::EngineConfig::Fixture,
+    );
+    let queued = vec![UploadUiEffect::DismissSession {
+        session: UploadSession::new(1),
+    }];
+    state.upload_effects = queued.clone();
+    assert!(!drain_queued(&mut state));
+    assert_eq!(state.upload_effects, queued);
+    // An empty queue is likewise no change.
+    state.upload_effects.clear();
+    assert!(!drain_queued(&mut state));
 }

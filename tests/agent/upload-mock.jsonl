@@ -7,20 +7,25 @@
 #   scripts/agent-drive --mock --mock-items 600 --clock virtual \
 #   tests/agent/upload-mock.jsonl
 #
-# PENDING (this script cannot pass until every item lands; keys marked TODO
-# are U2 panel keys that do not exist yet, so rename them in place there):
-# - U2 (features/ente-feature-upload view): the collection-choice rows, the
-#   progress panel, the per-file rows and the close control need element
-#   keys. The Upload button key `upload` is real (U3, chrome.rs).
-# - Agent driver: no verb feeds a picker answer or a window file drop into
-#   the app yet, and the native picker cannot be driven headless. Until a
-#   `drop_files`/`pick_files` injection verb exists, step 2 below is the
-#   seam: inject two local files as one PickerChosen answer.
-# - U1 pump in mock mode: the duplicate must surface as a terminal
-#   same-collection outcome (`Finished{AlreadyPresent}` or `Skipped`; the
-#   panel copy is U2's call). Picking the same file twice exercises it.
-# - Agent state projection: `expect.state` has no upload summary yet, so
-#   the waits below key off elements, not machine states.
+# Key inventory (verified in source):
+# - Real on main: `upload` button (U3, chrome.rs), `upload-scrim`,
+#   `upload-header`, `upload-close`, `upload-summary`, `upload-rows`,
+#   `upload-file-<job>` rows, `upload-stop`, `upload-retry`,
+#   `upload-dismiss` footer Close (all U2a, #159), `upload-stop-scrim`.
+# - On open #163 (U2b): `upload-albums`, `upload-album-<id>` rows,
+#   `upload-new-album`. Not merged yet.
+#
+# PENDING BLOCKERS (the steps they gate are annotated inline):
+# 1. No agent verb injects a picker answer or a window file drop, and the
+#    native picker cannot be driven headless. Gates the pick step.
+# 2. #163 unmerged: main passes an empty album list to the panel view
+#    (lib.rs `view(&s.upload, &[], ..)`), so no album row exists to tap.
+#    Gates the choose step.
+# 3. The agent `state` projection has no upload summary, and a row key
+#    existing does not prove its Skipped label; the duplicate's terminal
+#    shape in mock mode (Finished AlreadyPresent vs Skipped, U1 pump) and
+#    its panel copy (U2) decide what the row shows. Gates the skipped
+#    assertion; the snap below is the eyeball check until then.
 
 # --- Sign in over the mock (same shape as login-gallery-logout.jsonl). ---
 {"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 60000}
@@ -41,17 +46,28 @@
 {"cmd": "tap", "key": "auth-primary"}
 {"cmd": "wait", "for": {"key": "root"}, "timeout_ms": 60000, "expect": {"state": {"auth": "SignedIn", "gallery": {"screen": "Grid"}}}}
 
-# --- Upload: button, pick, choose album, progress, done, dismiss. ---
+# --- Upload button (real key, U3). Opens the native picker. ---
 {"cmd": "tap", "key": "upload"}
-# TODO(agent): inject the picker answer here (two files, the second a repeat
-# of the first so the pump dedupes it). No driver verb exists for this yet.
-{"cmd": "wait", "for": {"key": "upload-panel"}, "timeout_ms": 60000}
-{"cmd": "tap", "key": "upload-collection-first"}
-{"cmd": "wait", "for": {"key": "upload-progress"}, "timeout_ms": 60000}
-{"cmd": "wait", "for": {"key": "upload-done"}, "timeout_ms": 60000}
-{"cmd": "wait", "for": {"key": "upload-skipped-row"}, "timeout_ms": 60000}
+# BLOCKER 1: inject the picker answer here (two files; the second repeats
+# the first path so the mock pump dedupes it). No driver verb exists yet.
+# First session mints jobs 65 and 66 (session 1, index 0 and 1).
+# BLOCKER 2: the choice surface is #163; until it merges there is no album
+# row to tap (main renders the panel with an empty album list).
+{"cmd": "wait", "for": {"key": "upload-scrim"}, "timeout_ms": 60000}
+{"cmd": "wait", "for": {"key": "upload-albums"}, "timeout_ms": 60000}
+{"cmd": "tap", "key": "upload-album-7"}
+# Progress (real U2a keys): the summary header and the first file row.
+{"cmd": "wait", "for": {"key": "upload-summary"}, "timeout_ms": 60000}
+{"cmd": "wait", "for": {"key": "upload-file-65"}, "timeout_ms": 60000}
+# Done: the Finished footer replaces Stop with Close (`upload-dismiss`).
+# BLOCKER 3: the duplicate row `upload-file-66` exists from the start, so
+# waiting on its key cannot prove the Skipped label; assert it from the
+# snap (and, later, an upload state projection) once blocker 1 clears.
+{"cmd": "wait", "for": {"key": "upload-dismiss"}, "timeout_ms": 60000}
 {"cmd": "snap", "expect": {"state": {"auth": "SignedIn", "gallery": {"screen": "Grid"}}}}
-{"cmd": "tap", "key": "upload-close"}
+# Dismiss the finished panel (real key, U2a footer Close -> CloseRequested
+# -> DismissSession -> Command::Upload(Dismiss)).
+{"cmd": "tap", "key": "upload-dismiss"}
 {"cmd": "wait", "for": {"key": "upload"}, "timeout_ms": 60000}
 {"cmd": "wait", "for": "idle", "timeout_ms": 60000}
 {"cmd": "state", "expect": {"state": {"auth": "SignedIn", "gallery": {"screen": "Grid"}}}}

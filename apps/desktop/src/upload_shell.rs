@@ -119,9 +119,9 @@ pub(crate) fn collect_effects(s: &mut State) {
     s.upload_effects.extend(s.upload.take_effects());
 }
 
-/// The engine link's per-frame step (slice U4 fills this): drains
-/// [`State::upload_effects`] to `Command::Upload` and feeds `Event::Upload` back as
-/// `UploadUiEvent::EngineReply`. Returns whether anything visible changed.
-pub(crate) fn link_tick(_s: &mut State, _now: f64, _tx: &mut Tx) -> bool {
-    false
+/// The engine link's per-frame step: drains [`State::upload_effects`] to
+/// `Command::Upload` (the replies arrive through the wiring intercept in
+/// `wiring.rs`). Returns whether anything visible changed.
+pub(crate) fn link_tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    crate::upload_link::tick(s, now, tx)
 }
