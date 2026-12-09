@@ -175,14 +175,14 @@ def ensure_asset(asset: dict, base_url: str, cache: Path) -> Path:
     cached = cache / asset["name"]
     return cached if file_matches(cached, asset) else download(asset, base_url, cache)
 
-def _publish(source: Path, destination: Path, asset: dict | None) -> Path:
+def _publish(source: Path, destination: Path, asset: dict | None, mode: int = 0o744) -> Path:
     destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{destination.name}-", dir=destination.parent)
     os.close(descriptor)
     temporary = Path(temporary_name)
     try:
         shutil.copyfile(source, temporary)
-        os.chmod(temporary, 0o744)
+        os.chmod(temporary, mode)
         if asset is not None and (
             temporary.stat().st_size != asset["size"] or sha256_file(temporary) != asset["sha256"]
         ):
@@ -202,13 +202,13 @@ def bundle(cached: Path, asset: dict, bundle_dir: Path, notices: Path, version: 
         notices_text = notices_bytes.decode("utf-8")
     except (OSError, UnicodeDecodeError) as error:
         fail(f"{asset['target']}: cannot read notices {notices}: {error}")
-    if version not in notices_text or "LGPL" not in notices_text:
-        fail(f"{asset['target']}: notices {notices} must name libvips {version} and its LGPL licence")
+    if version not in notices_text or "LGPL" not in notices_text or "GNU GENERAL PUBLIC LICENSE" not in notices_text:
+        fail(f"{asset['target']}: notices {notices} must name libvips {version} and include the GPL and LGPL licence texts")
     total = asset["size"] + len(notices_bytes)
     if total > budget:
         fail(f"{asset['target']}: bundle of {total} bytes exceeds the {budget}-byte size budget")
+    _publish(notices, bundle_dir / NOTICES_NAME, None, mode=0o644)
     _publish(cached, bundle_dir / "helpers" / asset["install_name"], asset)
-    _publish(notices, bundle_dir / NOTICES_NAME, None)
     return total
 
 def selected_assets(manifest: dict, targets: list[str] | None) -> list[dict]:

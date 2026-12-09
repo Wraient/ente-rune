@@ -375,7 +375,10 @@ class BundleTests(unittest.TestCase):
         self.directory = Path(self.temporary.name)
         self.asset = b"\x7fELF not really a vips build, but pinned byte-for-byte"
         self.notices = self.directory / "notices.md"
-        self.notices.write_text("libvips 8.18.7, LGPL-3.0-or-later\n", encoding="utf-8")
+        self.notices.write_text(
+            "libvips 8.18.7, LGPL-3.0-or-later\nGNU LESSER GENERAL PUBLIC LICENSE\nGNU GENERAL PUBLIC LICENSE\n",
+            encoding="utf-8",
+        )
         self.bundle_dir = self.directory / "bundle"
 
     def tearDown(self) -> None:
@@ -418,6 +421,28 @@ class BundleTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("size budget", result.stderr)
         self.assertFalse((self.bundle_dir / "helpers" / "vips").exists())
+
+    def test_bundle_refuses_notices_for_the_wrong_version(self) -> None:
+        self.notices.write_text(
+            "libvips 8.18.6, LGPL-3.0-or-later\nGNU GENERAL PUBLIC LICENSE\n", encoding="utf-8"
+        )
+        manifest = fixture_manifest(self.directory, self.asset)
+        with AssetServer({"vips-test": self.asset}) as server:
+            result = self.bundle(manifest, server)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("8.18.7", result.stderr)
+        self.assertFalse((self.bundle_dir / "helpers" / "vips").exists())
+
+    def test_bundle_requires_exactly_one_target(self) -> None:
+        result = run(
+            "bundle",
+            "--bundle-dir", str(self.bundle_dir),
+            "--manifest", str(MANIFEST),
+            "--cache", str(self.directory / "cache"),
+            "--out", str(self.directory / "out"),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exactly one", result.stderr)
 
     def test_bundle_requires_a_bundle_dir(self) -> None:
         manifest = fixture_manifest(self.directory, self.asset)

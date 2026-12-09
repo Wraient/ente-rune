@@ -356,7 +356,8 @@ SHA-256 and publishes atomically with mode 0744, and `:96-109` selects the platf
 `desktop/scripts/postinstall.mjs:15` and `desktop/scripts/beforePack.js:6-10` fetch it before dev
 and packaged runs. macOS has no bundled vips baseline.
 
-**Slice 9 status: pinning, bundling, locator and scratch validation are implemented; slice 10 adds conversion.**
+**Slice 9 status: pinning, bundling, locator and scratch validation are implemented; slice 10
+(#102) adds the headless conversion adapter below, viewer wiring remains.**
 The helper is pinned in [`packaging/vips/manifest.json`](../../packaging/vips/manifest.json) and
 `scripts/fetch-vips.py` is the fetch/verify step. The manifest also records licence, source and
 notices; the packaged libvips is LGPL-3.0-or-later (upstream libvips is LGPL-2.1-or-later, and the

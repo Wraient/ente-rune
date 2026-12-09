@@ -1,6 +1,8 @@
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::converter::ProgramLocation;
 use crate::converter::{
-    Architecture, ConverterAvailability, HostEnvironment, OperatingSystem, ProgramLocation, locate, locate_with_sips,
+    Architecture, ConverterAvailability, HostEnvironment, OperatingSystem, locate, locate_with_sips,
 };
 use std::fs;
 use std::path::Path;
@@ -618,9 +620,9 @@ fn real_vips_converts_tiff_and_heic_to_jpeg() {
 }
 
 /// Slice 9 (#62): the same conversions through the bundled layout
-/// (`<exe dir>/helpers/vips`), with no dev override. A failing decoy at
-/// `<exe dir>/vips` proves the lookup never falls back to a same-directory
-/// system-style program.
+/// (`<exe dir>/helpers/vips`), with no dev override. A same-directory
+/// `<exe dir>/vips` decoy is present; the assertions pin the resolved
+/// program to `helpers/vips`.
 #[cfg(target_os = "linux")]
 #[test]
 fn bundled_vips_converts_tiff_and_heic_to_jpeg() {
