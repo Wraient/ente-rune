@@ -12,7 +12,7 @@ use ente_sync::{
     CreateAttempt, DuplicateEntry, HttpTransport, PumpConfig, UploadCommand, UploadFileInput, UploadPump, UploadReply,
     UploadSession, UploadStart,
 };
-use ente_upload::{Failure, JobId, MediaKind, Outcome, Stage, dedupe_hash};
+use ente_upload::{Failure, JobId, MediaKind, Outcome, Stage, content_md5_base64, dedupe_hash};
 use std::{
     io::{Read, Write},
     net::TcpListener,
@@ -31,6 +31,7 @@ struct Recorded {
     method: String,
     path: String,
     body: Vec<u8>,
+    content_md5: Option<String>,
 }
 
 #[derive(Default)]
@@ -156,10 +157,15 @@ fn read_request(stream: &mut std::net::TcpStream) -> Option<Recorded> {
             Ok(read) => buffer.extend_from_slice(&chunk[..read]),
         }
     }
+    let content_md5 = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-md5:"))
+        .map(|value| value.trim().to_owned());
     Some(Recorded {
         method,
         path,
         body: buffer[header_end..(header_end + length).min(buffer.len())].to_vec(),
+        content_md5,
     })
 }
 
@@ -791,4 +797,120 @@ fn pump_create_collection_then_upload_to_created() {
     let last_create: serde_json::Value =
         serde_json::from_slice(&creates.last().expect("file create").body).expect("create json");
     assert_eq!(last_create["collectionID"], 99, "file created in the new collection");
+
+    // Wire pin: every PUT carries Content-MD5 of its exact body bytes.
+    let puts = mock.puts();
+    assert_eq!(puts.len(), 2, "file and thumbnail PUTs");
+    for put in &puts {
+        // The mock lowercases the whole head (values included), so compare
+        // case-insensitively: presence + digest bytes are what is pinned.
+        let expected = content_md5_base64(&put.body);
+        assert!(
+            put.content_md5
+                .as_deref()
+                .is_some_and(|header| header.eq_ignore_ascii_case(&expected)),
+            "PUT {} Content-MD5 header matches its body",
+            put.path
+        );
+    }
+}
+
+/// Review Major pin (MOCK): a job the runner refused at admission
+/// (64 retained jobs) retries into a picker-created collection through the
+/// pump's restarted-file path, which must resolve the created key from the
+/// cache — the replica resolver cannot know the new collection yet.
+#[test]
+fn refused_job_retries_into_created_collection() {
+    let mock = MockServer::start();
+    *mock
+        .state
+        .gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    let dir = tempfile::tempdir().unwrap_or_else(|_| panic!("tempdir"));
+    let master = Key::from_bytes([9; 32]);
+    let mut rig = Rig::with_master_key(&mock, dir.path(), Some(Key::from_bytes(*master.as_bytes())));
+
+    rig.command(UploadCommand::CreateCollection {
+        attempt: CreateAttempt::new(7),
+        name: "rune-upload-test".into(),
+    });
+    rig.drive_until(|reply| matches!(reply, UploadReply::CollectionCreated { .. }));
+    let _ = rig.take();
+
+    // Fill the runner's 64 retained slots with failed jobs (never dismissed).
+    mock.state.always_fail_puts.store(true, Ordering::SeqCst);
+    let fill: Vec<(u64, PathBuf)> = (0..64u64)
+        .map(|i| {
+            let bytes = format!("fill-{i}-bytes").into_bytes();
+            (1000 + i, write_file(dir.path(), &format!("f{i}.jpg"), &bytes))
+        })
+        .collect();
+    rig.command(start(20, &fill));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        rig.pump.drain(&mut rig.replies);
+        let failed = rig
+            .replies
+            .iter()
+            .filter(|r| matches!(r, UploadReply::Failed { .. }))
+            .count();
+        if failed >= 64 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "fill jobs stalled at {failed} failed");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let _ = rig.take();
+    mock.state.always_fail_puts.store(false, Ordering::SeqCst);
+
+    // A new job into the created collection is refused at admission...
+    let z = write_file(dir.path(), "retry.jpg", b"retry-into-created-bytes");
+    rig.command(UploadCommand::Start(UploadStart {
+        session: UploadSession::new(21),
+        collection_id: 99,
+        files: vec![UploadFileInput {
+            job: JobId::new(2000),
+            path: z,
+        }],
+    }));
+    rig.drive_until(|reply| {
+        matches!(
+            reply,
+            UploadReply::Refused { job: Some(job), .. } if *job == JobId::new(2000)
+        )
+    });
+    let _ = rig.take();
+
+    // ...then, once the retained session is dismissed, Retry restarts it
+    // through the created-key cache and uploads.
+    rig.command(UploadCommand::Dismiss {
+        session: UploadSession::new(20),
+    });
+    let _ = rig.take();
+    rig.command(UploadCommand::Retry {
+        session: UploadSession::new(21),
+        job: Some(JobId::new(2000)),
+    });
+    rig.drive_until(|reply| {
+        matches!(
+            reply,
+            UploadReply::Finished { .. } | UploadReply::Failed { .. } | UploadReply::Refused { .. }
+        )
+    });
+    let replies = rig.take();
+    assert!(
+        replies.iter().any(|reply| matches!(
+            reply,
+            UploadReply::Finished {
+                outcome: Outcome::Uploaded(_),
+                ..
+            }
+        )),
+        "retried job uploads into the created collection, got {replies:?}"
+    );
+    let creates = mock.posts("/files");
+    let last_create: serde_json::Value =
+        serde_json::from_slice(&creates.last().expect("file create").body).expect("create json");
+    assert_eq!(last_create["collectionID"], 99);
 }

@@ -389,9 +389,14 @@ fn upload_urls(bundle: &mut Bundle, seams: &Seams) -> StageResult {
     let Ok(mut body) = seams.spool.open_body(bundle.spool_id()) else {
         return StageResult::Failed(Failure::Io);
     };
-    let Ok(file_md5) = content_md5_base64_of_reader(&mut *body) else {
+    let Ok((file_md5, spool_bytes)) = content_md5_base64_of_reader(&mut *body) else {
         return StageResult::Failed(Failure::Io);
     };
+    if spool_bytes != file.ciphertext_size {
+        // Truncated/extended spool: fail closed here as Io instead of minting
+        // a URL whose declared length can never match the PUT.
+        return StageResult::Failed(Failure::Io);
+    }
     let file_url = match seams.transport.upload_url(UploadUrlRequest {
         content_length: file.ciphertext_size,
         content_md5: Some(SecretString::new(file_md5)),

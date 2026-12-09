@@ -59,6 +59,7 @@ pub struct UploadPump {
     create_tx: Sender<CreateOutcome>,
     create_rx: Receiver<CreateOutcome>,
     create_waker: Arc<dyn Fn() + Send + Sync>,
+    create_in_flight: bool,
     source: Arc<FileSource>,
     store: Arc<UploadStore>,
     resolver: CollectionKeyResolver,
@@ -137,6 +138,7 @@ impl UploadPump {
             create_tx,
             create_rx,
             create_waker: waker,
+            create_in_flight: false,
             source,
             store,
             resolver,
@@ -187,6 +189,12 @@ impl UploadPump {
         let Some(master_key) = self.master_key.as_ref() else {
             return failed(out);
         };
+        if self.create_in_flight {
+            // One picker creation at a time: a second command while the first
+            // POST is airborne gets the failure fallback, never a second album.
+            return failed(out);
+        }
+        self.create_in_flight = true;
         let master_key = Key::from_bytes(*master_key.as_bytes());
         let transport = self.transport.clone();
         let tx = self.create_tx.clone();
@@ -199,6 +207,7 @@ impl UploadPump {
                 waker();
             });
         if spawned.is_err() {
+            self.create_in_flight = false;
             failed(out);
         }
     }
@@ -219,6 +228,7 @@ impl UploadPump {
             }
         }
         while let Ok(outcome) = self.create_rx.try_recv() {
+            self.create_in_flight = false;
             match outcome.collection {
                 Ok((collection_id, key)) => {
                     // The replica learns this collection on the next sync; the
@@ -249,6 +259,16 @@ impl UploadPump {
         self.pool.close();
     }
 
+    /// Created-collection keys first (the replica learns them on the next
+    /// sync), then the replica resolver. Every key lookup goes through here,
+    /// including the refused-job restart path.
+    fn collection_key(&self, collection_id: i64) -> Option<Key> {
+        self.created_keys
+            .get(&collection_id)
+            .map(|key| Key::from_bytes(*key.as_bytes()))
+            .or_else(|| (self.resolver)(collection_id))
+    }
+
     fn on_start(&mut self, start: UploadStart, out: &mut Vec<UploadReply>) {
         let UploadStart {
             session,
@@ -268,12 +288,7 @@ impl UploadPump {
         if files.len() > MAX_UPLOAD_FILES {
             return refused(out, UploadRefusal::TooManyFiles { count: files.len() });
         }
-        let Some(key) = self
-            .created_keys
-            .get(&collection_id)
-            .map(|key| Key::from_bytes(*key.as_bytes()))
-            .or_else(|| (self.resolver)(collection_id))
-        else {
+        let Some(key) = self.collection_key(collection_id) else {
             return refused(out, UploadRefusal::Closed);
         };
         let jobs: Vec<JobId> = files.iter().map(|file| file.job).collect();
@@ -399,7 +414,7 @@ impl UploadPump {
                 && let Some(input) = self.inputs.get(&job).cloned()
             {
                 // Refused at admission (not in the runner): restart the single file.
-                let Some(key) = (self.resolver)(collection_id) else {
+                let Some(key) = self.collection_key(collection_id) else {
                     out.push(UploadReply::Refused {
                         session,
                         job: Some(job),

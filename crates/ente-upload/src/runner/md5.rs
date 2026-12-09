@@ -153,18 +153,22 @@ pub fn content_md5_base64(bytes: &[u8]) -> String {
     ente_core::b64::encode(&hasher.finalize())
 }
 
-/// Base64 MD5 of everything a reader yields (the runner's spool path).
-pub fn content_md5_base64_of_reader(reader: &mut dyn std::io::Read) -> std::io::Result<String> {
+/// Base64 MD5 of everything a reader yields, plus the byte count read (the
+/// runner's spool path; callers check the count against the declared
+/// ciphertext size so a truncated spool fails closed as `Io`).
+pub fn content_md5_base64_of_reader(reader: &mut dyn std::io::Read) -> std::io::Result<(String, u64)> {
     let mut hasher = Md5::new();
     let mut chunk = [0u8; 8192];
+    let mut total: u64 = 0;
     loop {
         let read = reader.read(&mut chunk)?;
         if read == 0 {
             break;
         }
+        total += read as u64;
         hasher.update(&chunk[..read]);
     }
-    Ok(ente_core::b64::encode(&hasher.finalize()))
+    Ok((ente_core::b64::encode(&hasher.finalize()), total))
 }
 
 #[cfg(test)]
@@ -221,7 +225,7 @@ mod tests {
         let mut cursor = std::io::Cursor::new(b"abc".to_vec());
         assert_eq!(
             content_md5_base64_of_reader(&mut cursor).unwrap_or_else(|_| panic!("reader")),
-            "kAFQmDzST7DWlj99KOF/cg=="
+            ("kAFQmDzST7DWlj99KOF/cg==".to_string(), 3)
         );
     }
 }
