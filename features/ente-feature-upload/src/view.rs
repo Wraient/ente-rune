@@ -25,15 +25,16 @@ use std::collections::BTreeMap;
 use ente_ui::tokens::{Palette, radius, type_};
 use ente_upload::JobId;
 use rune::color::srgb_decode;
-use rune::{Color, El, Tx, col, el, row, text};
+use rune::{Color, El, TextEdit, Tx, col, el, row, text};
 
 use crate::machine::{FileUiState, UploadUiEffect, UploadUiEvent, UploadUiState};
 use crate::progress::{Phase, percent};
 use crate::step::step;
 
-/// One existing album the shell offers for the upload destination. The
-/// collection-choice surface rendering these rows lands in slice U2b; the
-/// shell maps its album machine into this shape.
+/// One existing album the shell offers for the upload destination.
+/// Only user-owned albums ever reach the choice surface (see
+/// [`view()`]): shared albums stay out until shared-album upload lands,
+/// a recorded parity gap.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AlbumOption {
     pub id: i64,
@@ -47,15 +48,17 @@ pub struct AlbumOption {
 /// a transition; `step` alone decides state.
 pub struct UploadPanel {
     state: UploadUiState,
+    name: TextEdit,
     effects: Vec<UploadUiEffect>,
     floors: BTreeMap<JobId, u64>,
 }
 
 impl UploadPanel {
-    /// An idle panel with an empty effect outbox.
+    /// An idle panel with an empty album-name buffer.
     pub fn new() -> Self {
         Self {
             state: UploadUiState::default(),
+            name: TextEdit::new(""),
             effects: Vec::new(),
             floors: BTreeMap::new(),
         }
@@ -78,6 +81,26 @@ impl UploadPanel {
     /// Drains the queued [`UploadUiEffect`]s in dispatch order.
     pub fn take_effects(&mut self) -> Vec<UploadUiEffect> {
         std::mem::take(&mut self.effects)
+    }
+
+    /// The new-album name buffer (view state; submitted with `NewAlbumNamed`).
+    pub fn name_text(&self) -> &str {
+        &self.name.text
+    }
+
+    /// Replaces the new-album name buffer (tests and scene fixtures).
+    pub fn set_name(&mut self, name: &str) {
+        self.name.replace_text(name);
+    }
+
+    /// The name buffer the choice view renders.
+    pub(crate) fn name_edit(&self) -> &TextEdit {
+        &self.name
+    }
+
+    /// The name buffer the choice view edits.
+    pub fn name_edit_mut(&mut self) -> &mut TextEdit {
+        &mut self.name
     }
 
     /// Session aggregate percent, 0–100, file-count weighted like the
@@ -163,9 +186,8 @@ impl Default for UploadPanel {
 /// double-fire).
 fn dismiss_event(state: &UploadUiState) -> Option<UploadUiEvent> {
     match state {
-        // Idle and Choosing mount no panel in U2a (the choice surface is
-        // U2b), so there is nothing to dismiss.
-        UploadUiState::Idle { .. } | UploadUiState::ChoosingCollection { .. } => None,
+        UploadUiState::Idle { .. } => None,
+        UploadUiState::ChoosingCollection { .. } => Some(UploadUiEvent::CollectionSelectorCancelled),
         UploadUiState::Uploading { .. } => Some(UploadUiEvent::CancelRequested),
         UploadUiState::ConfirmingStop { .. } => Some(UploadUiEvent::StopDismissed),
         UploadUiState::Cancelling { .. } => None,
@@ -174,15 +196,16 @@ fn dismiss_event(state: &UploadUiState) -> Option<UploadUiEvent> {
 }
 
 /// The upload panel over the shell: `None` while idle (the official
-/// `UploadProgress` renders null when closed, `UploadProgress.tsx:33-37`)
-/// and while choosing (the choice surface lands in slice U2b).
-/// `_albums` feeds that future surface; the shell maps its album machine
-/// into [`AlbumOption`] (id, name, item count).
+/// `UploadProgress` renders null when closed, `UploadProgress.tsx:33-37`).
+/// `albums` feeds the collection-choice surface and must contain only
+/// user-owned albums: the panel lists exactly what it is given, and
+/// shared-album upload is deferred (recorded parity gap), so the shell maps
+/// its album machine with shared collections filtered out (owned kinds
+/// only: plain albums, shared-by-me, and uncategorized; never favourites,
+/// shared-with-me, or hidden).
 pub fn view<S: 'static>(
     panel: &UploadPanel,
-    // The choice surface (slice U2b) renders the album list; until then the
-    // parameter is unused by construction.
-    _albums: &[AlbumOption],
+    albums: &[AlbumOption],
     p: &Palette,
     dark: bool,
     lens_mut: fn(&mut S) -> &mut UploadPanel,
@@ -192,9 +215,9 @@ pub fn view<S: 'static>(
     let overall = panel.session_percent();
     let card = match panel.state() {
         UploadUiState::Idle { .. } => return None,
-        // The collection-choice surface lands in slice U2b; until then the
-        // choice state mounts no panel (never an implicit half-panel).
-        UploadUiState::ChoosingCollection { .. } => return None,
+        UploadUiState::ChoosingCollection { phase, .. } => {
+            crate::choice::dialog::<S>(panel, albums, p, dark, phase, lens_mut, w)
+        }
         UploadUiState::Uploading { files, .. } => {
             crate::progress::dialog::<S>(p, dark, &Phase::Active, files, overall, lens_mut, w)
         }

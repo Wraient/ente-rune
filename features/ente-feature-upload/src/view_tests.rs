@@ -17,6 +17,7 @@ use crate::view::{AlbumOption, UploadPanel, view};
 struct Harness {
     panel: UploadPanel,
     size: (f32, f32),
+    albums: Vec<AlbumOption>,
 }
 
 fn lens(h: &mut Harness) -> &mut UploadPanel {
@@ -25,17 +26,22 @@ fn lens(h: &mut Harness) -> &mut UploadPanel {
 
 fn root(s: &Harness, cx: &mut rune::Cx<Harness>) -> rune::El {
     let p = Palette::for_dark(cx.system_dark());
-    view(&s.panel, &fixture::albums(), &p, cx.system_dark(), lens, s.size).unwrap_or_else(rune::el)
+    view(&s.panel, &s.albums, &p, cx.system_dark(), lens, s.size).unwrap_or_else(rune::el)
 }
 
 fn default_harness() -> Harness {
     Harness {
         panel: UploadPanel::new(),
         size: (1170.0, 710.0),
+        albums: fixture::albums(),
     }
 }
 
 fn rendered(panel: UploadPanel, dark: bool) -> rune::Runtime<Harness> {
+    rendered_with(panel, fixture::albums(), dark)
+}
+
+fn rendered_with(panel: UploadPanel, albums: Vec<AlbumOption>, dark: bool) -> rune::Runtime<Harness> {
     ente_ui::fonts::register();
     let size = (1170.0, 710.0);
     let spec = AppSpec {
@@ -43,13 +49,15 @@ fn rendered(panel: UploadPanel, dark: bool) -> rune::Runtime<Harness> {
         poll: None,
         ..AppSpec::new("Upload Test", size, default_harness, root)
     };
-    let mut rt = App::new(spec).init(move || Harness { panel, size }).headless_runtime(
-        size,
-        Env {
-            system_dark: dark,
-            scale: 1.0,
-        },
-    );
+    let mut rt = App::new(spec)
+        .init(move || Harness { panel, size, albums })
+        .headless_runtime(
+            size,
+            Env {
+                system_dark: dark,
+                scale: 1.0,
+            },
+        );
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
     rt
@@ -124,6 +132,79 @@ fn every_scene_mounts_a_panel_in_both_themes() {
             assert!(rt.find("upload-close").is_some(), "{name} has no close control");
         }
     }
+}
+
+#[test]
+fn choosing_lists_albums_and_the_new_album_entry() {
+    let rt = rendered(fixture::scene("upload-choosing"), true);
+    let shown = texts(&rt);
+    for want in [
+        "Upload to album",
+        "New album",
+        "Camera",
+        "Trip to the hills",
+        "Family",
+        "1204 items",
+        "1 item",
+    ] {
+        assert!(shown.iter().any(|t| t == want), "{want} missing from {shown:?}");
+    }
+}
+
+#[test]
+fn choosing_an_album_starts_the_session() {
+    let mut rt = rendered(fixture::scene("upload-choosing"), true);
+    click(&mut rt, "upload-album-12");
+    let effects = rt.state.panel.take_effects();
+    assert!(
+        matches!(&effects[..], [.., UploadUiEffect::StartSession { collection: 12, .. }]),
+        "choosing an album must start the session, got {effects:?}"
+    );
+    assert!(matches!(rt.state.panel.state(), UploadUiState::Uploading { .. }));
+}
+
+#[test]
+fn new_album_create_reaches_uploading_on_answer() {
+    // The U4 link turns the engine's `CollectionCreated` into this event; the
+    // panel applies it through the real step and starts the session.
+    let mut panel = fixture::scene("upload-creating");
+    let attempt = match panel.state() {
+        UploadUiState::ChoosingCollection {
+            phase: crate::machine::ChoicePhase::Creating { attempt, .. },
+            ..
+        } => *attempt,
+        other => panic!("creating scene lost its phase: {other:?}"),
+    };
+    panel.dispatch(UploadUiEvent::CollectionCreated {
+        attempt,
+        collection: 42,
+    });
+    let effects = panel.take_effects();
+    assert!(
+        matches!(&effects[..], [.., UploadUiEffect::StartSession { collection: 42, .. }]),
+        "created collection must start the session, got {effects:?}"
+    );
+    assert!(matches!(panel.state(), UploadUiState::Uploading { .. }));
+}
+
+#[test]
+fn create_failure_keeps_the_name_and_retries() {
+    let mut rt = rendered(fixture::scene("upload-create-failed"), true);
+    let shown = texts(&rt);
+    assert!(
+        shown.iter().any(|t| t.contains("Couldn't create")),
+        "failed create must explain itself: {shown:?}"
+    );
+    assert!(
+        shown.iter().any(|t| t.contains("Trip to the hills")),
+        "the typed name must survive for retry: {shown:?}"
+    );
+    click(&mut rt, "upload-album-create");
+    let effects = rt.state.panel.take_effects();
+    assert!(
+        matches!(&effects[..], [.., UploadUiEffect::CreateCollection { .. }]),
+        "retry must re-emit the create, got {effects:?}"
+    );
 }
 
 #[test]
@@ -356,6 +437,58 @@ fn albums_fixture_is_nonempty() {
     let albums: Vec<AlbumOption> = fixture::albums();
     assert!(!albums.is_empty());
     assert!(albums.iter().any(|a| a.name == "Camera"));
+}
+
+fn choosing_panel() -> UploadPanel {
+    let mut panel = UploadPanel::new();
+    panel.dispatch(UploadUiEvent::UploadRequested);
+    panel.dispatch(UploadUiEvent::PickerChosen {
+        paths: vec![PathBuf::from("a.jpg")],
+    });
+    assert!(matches!(panel.state(), UploadUiState::ChoosingCollection { .. }));
+    panel
+}
+
+#[test]
+fn choice_lists_exactly_the_given_albums() {
+    // The shell passes only user-owned albums (shared collections are
+    // filtered at the mapping, a recorded parity gap); the surface lists
+    // exactly what it is given — no synthetic entries, no drops.
+    let owned = vec![
+        AlbumOption {
+            id: 1,
+            name: "Camera".to_string(),
+            file_count: 3,
+        },
+        AlbumOption {
+            id: 2,
+            name: "Trip".to_string(),
+            file_count: 1,
+        },
+    ];
+    let rt = rendered_with(choosing_panel(), owned, true);
+    let shown = texts(&rt);
+    assert!(shown.iter().any(|t| t == "Camera"));
+    assert!(shown.iter().any(|t| t == "Trip"));
+    let rows: Vec<String> = keys(&rt)
+        .into_iter()
+        .filter(|k| {
+            k.strip_prefix("upload-album-")
+                .is_some_and(|rest| rest.parse::<i64>().is_ok())
+        })
+        .collect();
+    assert_eq!(rows, vec!["upload-album-1".to_string(), "upload-album-2".to_string()]);
+}
+
+#[test]
+fn choice_with_no_albums_names_the_create_entry() {
+    let rt = rendered_with(choosing_panel(), Vec::new(), true);
+    let shown = texts(&rt);
+    assert!(
+        shown.iter().any(|t| t.contains("No albums yet")),
+        "empty choice must point at creation: {shown:?}"
+    );
+    assert!(rt.find("upload-album-create").is_some());
 }
 
 #[test]

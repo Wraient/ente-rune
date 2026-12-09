@@ -11,12 +11,14 @@ use std::path::PathBuf;
 use ente_sync::{SkipReason, UploadReply, UploadSession};
 use ente_upload::{Failure, JobId, Outcome, Stage};
 
-use crate::machine::{UploadUiEvent, UploadUiState};
+use crate::machine::{ChoicePhase, UploadUiEvent, UploadUiState};
 use crate::view::{AlbumOption, UploadPanel};
 
-/// The named scenes, one per panel state. The collection-choice scenes
-/// land with the choice surface in slice U2b.
+/// The named scenes, one per panel state (choice sub-phases included).
 pub const SCENES: &[&str] = &[
+    "upload-choosing",
+    "upload-creating",
+    "upload-create-failed",
     "upload-uploading",
     "upload-confirm-stop",
     "upload-cancelling",
@@ -47,6 +49,16 @@ pub fn albums() -> Vec<AlbumOption> {
 
 fn paths(names: &[&str]) -> Vec<PathBuf> {
     names.iter().map(PathBuf::from).collect()
+}
+
+fn choosing() -> UploadPanel {
+    let mut panel = UploadPanel::new();
+    panel.dispatch(UploadUiEvent::UploadRequested);
+    panel.dispatch(UploadUiEvent::PickerChosen {
+        paths: paths(&["beach.jpg", "pass.png", "clip.mp4"]),
+    });
+    debug_assert!(matches!(panel.state(), UploadUiState::ChoosingCollection { .. }));
+    panel
 }
 
 fn session_of(panel: &UploadPanel) -> (UploadSession, Vec<JobId>) {
@@ -89,6 +101,31 @@ fn uploading() -> (UploadPanel, UploadSession, Vec<JobId>) {
 /// tail, and the two done presentations. The choice scenes land in U2b.
 pub fn scene(name: &str) -> UploadPanel {
     match name {
+        "upload-choosing" => choosing(),
+        "upload-creating" => {
+            let mut panel = choosing();
+            panel.set_name("Trip to the hills");
+            panel.dispatch(UploadUiEvent::NewAlbumNamed {
+                name: "Trip to the hills".to_string(),
+            });
+            panel
+        }
+        "upload-create-failed" => {
+            let mut panel = choosing();
+            panel.set_name("Trip to the hills");
+            panel.dispatch(UploadUiEvent::NewAlbumNamed {
+                name: "Trip to the hills".to_string(),
+            });
+            let attempt = match panel.state() {
+                UploadUiState::ChoosingCollection {
+                    phase: ChoicePhase::Creating { attempt, .. },
+                    ..
+                } => *attempt,
+                other => panic!("fixture needs a creating choice, got {other:?}"),
+            };
+            panel.dispatch(UploadUiEvent::CollectionCreateFailed { attempt });
+            panel
+        }
         "upload-uploading" => {
             let (panel, _, _) = uploading();
             panel

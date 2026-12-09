@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod choice;
 pub mod fixture;
 pub mod machine;
 pub mod progress;
