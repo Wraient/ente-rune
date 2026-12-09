@@ -58,6 +58,7 @@ pub fn events(view: &LoginView, event: &EngineEvent) -> Vec<AuthEvent> {
             | Operation::LogoutCache => Vec::new(),
         },
         EngineEvent::Upload(_)
+        | EngineEvent::Mutate(_)
         | EngineEvent::Viewer(_)
         | EngineEvent::ViewerProgress { .. }
         | EngineEvent::ViewerWake { .. }
