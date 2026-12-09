@@ -142,6 +142,7 @@ def fixture_manifest(directory: Path, asset: bytes, **overrides: object) -> Path
         "size": len(asset),
         "installed_size": len(asset),
     }
+    budget = overrides.pop("size_budget_bytes", 10_000_000)
     entry.update(overrides)
     manifest = {
         "schema": 1,
@@ -149,7 +150,9 @@ def fixture_manifest(directory: Path, asset: bytes, **overrides: object) -> Path
         "version": "8.18.7",
         "release": "8.18.7-1",
         "license": "LGPL-3.0-or-later",
+        "size_budget_bytes": budget,
         "source": "https://example.invalid/v8.18.7-1",
+        "notices": "https://example.invalid/notices",
         "upstream_reference": "https://example.invalid/vips.js",
         "assets": [entry],
     }
@@ -180,6 +183,8 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(data["version"], "8.18.7")
         self.assertEqual(data["release"], "8.18.7-1")
         self.assertEqual(data["license"], "LGPL-3.0-or-later")
+        self.assertEqual(data["size_budget_bytes"], 33554432)
+        self.assertTrue(data["notices"].startswith("https://"))
         self.assertEqual(
             data["source"],
             "https://github.com/ente/libvips-packaging/releases/download/v8.18.7-1",
@@ -193,6 +198,7 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(asset["size"], size, target)
             self.assertEqual(asset["installed_size"], size, target)
             self.assertEqual(asset["sha256"], digest, target)
+            self.assertLessEqual(asset["size"], data["size_budget_bytes"], target)
             self.assertEqual(asset["target"], f"{asset['os']}-{asset['arch']}", target)
             expected_install = "vips.exe" if asset["os"] == "windows" else "vips"
             self.assertEqual(asset["install_name"], expected_install, target)
@@ -361,6 +367,88 @@ class FetchTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("unknown target", result.stderr)
         self.assertFalse((self.directory / "out").exists())
+
+
+class BundleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.directory = Path(self.temporary.name)
+        self.asset = b"\x7fELF not really a vips build, but pinned byte-for-byte"
+        self.notices = self.directory / "notices.md"
+        self.notices.write_text(
+            "libvips 8.18.7, LGPL-3.0-or-later\nGNU LESSER GENERAL PUBLIC LICENSE\nGNU GENERAL PUBLIC LICENSE\n",
+            encoding="utf-8",
+        )
+        self.bundle_dir = self.directory / "bundle"
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def bundle(self, manifest: Path, server: AssetServer | None = None) -> subprocess.CompletedProcess[str]:
+        return run(
+            "bundle", "--target", "test-x86_64",
+            "--bundle-dir", str(self.bundle_dir),
+            "--notices", str(self.notices),
+            *common_args(self.directory, manifest, server),
+        )
+
+    def test_bundle_installs_helper_and_checked_notices(self) -> None:
+        manifest = fixture_manifest(self.directory, self.asset)
+        with AssetServer({"vips-test": self.asset}) as server:
+            result = self.bundle(manifest, server)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ok bundle test-x86_64 helpers/vips", result.stdout)
+        self.assertIn("budget", result.stdout)
+        self.assertEqual((self.bundle_dir / "helpers" / "vips").read_bytes(), self.asset)
+        self.assertEqual(
+            (self.bundle_dir / "THIRD-PARTY-NOTICES.md").read_bytes(),
+            self.notices.read_bytes(),
+        )
+
+    def test_bundle_refuses_notices_without_the_licence(self) -> None:
+        self.notices.write_text("no licence recorded here\n", encoding="utf-8")
+        manifest = fixture_manifest(self.directory, self.asset)
+        with AssetServer({"vips-test": self.asset}) as server:
+            result = self.bundle(manifest, server)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("LGPL", result.stderr)
+        self.assertFalse((self.bundle_dir / "helpers" / "vips").exists())
+
+    def test_bundle_refuses_a_total_over_the_size_budget(self) -> None:
+        manifest = fixture_manifest(self.directory, self.asset, size_budget_bytes=len(self.asset) + 10)
+        with AssetServer({"vips-test": self.asset}) as server:
+            result = self.bundle(manifest, server)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("size budget", result.stderr)
+        self.assertFalse((self.bundle_dir / "helpers" / "vips").exists())
+
+    def test_bundle_refuses_notices_for_the_wrong_version(self) -> None:
+        self.notices.write_text(
+            "libvips 8.18.6, LGPL-3.0-or-later\nGNU GENERAL PUBLIC LICENSE\n", encoding="utf-8"
+        )
+        manifest = fixture_manifest(self.directory, self.asset)
+        with AssetServer({"vips-test": self.asset}) as server:
+            result = self.bundle(manifest, server)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("8.18.7", result.stderr)
+        self.assertFalse((self.bundle_dir / "helpers" / "vips").exists())
+
+    def test_bundle_requires_exactly_one_target(self) -> None:
+        result = run(
+            "bundle",
+            "--bundle-dir", str(self.bundle_dir),
+            "--manifest", str(MANIFEST),
+            "--cache", str(self.directory / "cache"),
+            "--out", str(self.directory / "out"),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exactly one", result.stderr)
+
+    def test_bundle_requires_a_bundle_dir(self) -> None:
+        manifest = fixture_manifest(self.directory, self.asset)
+        result = run("bundle", "--target", "test-x86_64", *common_args(self.directory, manifest, None))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--bundle-dir", result.stderr)
 
 
 if __name__ == "__main__":

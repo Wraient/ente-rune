@@ -6,7 +6,10 @@ SHA-256 digests. Like `desktop/scripts/vips.js` at official rev
 82415edd33928745d9b0ac1b2eccbe6755d7ee7d, a cache is re-hashed before use, a
 download is capped at its pinned size, verified and published atomically with
 mode 0744. `verify` installs nothing; `fetch` copies each helper to
-`<out>/<target>/<install_name>`; defaults live under `target/`.
+`<out>/<target>/helpers/<install_name>`; `bundle` copies one target's helper
+to `<bundle-dir>/helpers/<install_name>` plus the checked notices file next
+to it, refusing a bundle over the manifest size budget; defaults live under
+`target/`.
 """
 from __future__ import annotations
 
@@ -29,6 +32,8 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MANIFEST = ROOT / "packaging" / "vips" / "manifest.json"
 DEFAULT_CACHE = ROOT / "target" / "vips-cache"
 DEFAULT_OUT = ROOT / "target" / "vips"
+DEFAULT_NOTICES = ROOT / "packaging" / "vips" / "THIRD-PARTY-NOTICES.md"
+NOTICES_NAME = "THIRD-PARTY-NOTICES.md"
 CHUNK = 1024 * 1024
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 TARGET = re.compile(r"^[a-z0-9]+-[a-z0-9_]+$")
@@ -64,11 +69,15 @@ def load_manifest(path: Path) -> dict:
 def validate_manifest(data: object, path: Path) -> None:
     if not isinstance(data, dict) or data.get("schema") != 1:
         fail(f"manifest {path}: expected an object with schema 1")
-    for key in ("package", "version", "release", "license", "source", "upstream_reference"):
+    for key in ("package", "version", "release", "license", "source", "notices", "upstream_reference"):
         if not isinstance(data.get(key), str) or not data[key]:
             fail(f"manifest {path}: `{key}` must be a non-empty string")
-    if not data["source"].startswith("https://"):
-        fail(f"manifest {path}: `source` must be an HTTPS URL")
+    for key in ("source", "notices"):
+        if not data[key].startswith("https://"):
+            fail(f"manifest {path}: `{key}` must be an HTTPS URL")
+    budget = data.get("size_budget_bytes")
+    if not isinstance(budget, int) or isinstance(budget, bool) or budget <= 0:
+        fail(f"manifest {path}: `size_budget_bytes` must be a positive integer")
     assets = data.get("assets")
     if not isinstance(assets, list) or not assets:
         fail(f"manifest {path}: `assets` must be a non-empty list")
@@ -94,6 +103,8 @@ def validate_manifest(data: object, path: Path) -> None:
                 fail(f"{where}: `{key}` must be a positive integer")
         if asset["installed_size"] != asset["size"]:
             fail(f"{where}: installed_size must equal size (the helper is a single executable)")
+        if asset["size"] > budget:
+            fail(f"{where}: size {asset['size']} exceeds the {budget}-byte size budget")
         if asset["target"] in targets or asset["name"] in names:
             fail(f"{where}: duplicate target or asset name")
         targets.add(asset["target"])
@@ -164,22 +175,41 @@ def ensure_asset(asset: dict, base_url: str, cache: Path) -> Path:
     cached = cache / asset["name"]
     return cached if file_matches(cached, asset) else download(asset, base_url, cache)
 
-def install(cached: Path, asset: dict, out: Path) -> Path:
-    destination = out / asset["target"] / "helpers" / asset["install_name"]
+def _publish(source: Path, destination: Path, asset: dict | None, mode: int = 0o744) -> Path:
     destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{destination.name}-", dir=destination.parent)
     os.close(descriptor)
     temporary = Path(temporary_name)
     try:
-        shutil.copyfile(cached, temporary)
-        os.chmod(temporary, 0o744)
-        if temporary.stat().st_size != asset["size"] or sha256_file(temporary) != asset["sha256"]:
+        shutil.copyfile(source, temporary)
+        os.chmod(temporary, mode)
+        if asset is not None and (
+            temporary.stat().st_size != asset["size"] or sha256_file(temporary) != asset["sha256"]
+        ):
             fail(f"{asset['target']}: installed copy does not match its pinned digest")
         os.replace(temporary, destination)
         return destination
     finally:
         if temporary.exists():
             temporary.unlink()
+
+def install(cached: Path, asset: dict, out: Path) -> Path:
+    return _publish(cached, out / asset["target"] / "helpers" / asset["install_name"], asset)
+
+def bundle(cached: Path, asset: dict, bundle_dir: Path, notices: Path, version: str, budget: int) -> int:
+    try:
+        notices_bytes = notices.read_bytes()
+        notices_text = notices_bytes.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        fail(f"{asset['target']}: cannot read notices {notices}: {error}")
+    if version not in notices_text or "LGPL" not in notices_text or "GNU GENERAL PUBLIC LICENSE" not in notices_text:
+        fail(f"{asset['target']}: notices {notices} must name libvips {version} and include the GPL and LGPL licence texts")
+    total = asset["size"] + len(notices_bytes)
+    if total > budget:
+        fail(f"{asset['target']}: bundle of {total} bytes exceeds the {budget}-byte size budget")
+    _publish(notices, bundle_dir / NOTICES_NAME, None, mode=0o644)
+    _publish(cached, bundle_dir / "helpers" / asset["install_name"], asset)
+    return total
 
 def selected_assets(manifest: dict, targets: list[str] | None) -> list[dict]:
     assets = manifest["assets"]
@@ -194,12 +224,14 @@ def selected_assets(manifest: dict, targets: list[str] | None) -> list[dict]:
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("fetch", "verify"))
+    parser.add_argument("command", choices=("fetch", "verify", "bundle"))
     parser.add_argument("--target", action="append", metavar="TARGET", help="manifest target; repeatable")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     parser.add_argument("--cache", type=Path, default=DEFAULT_CACHE)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--base-url", help="override the manifest download base (fixture tests only)")
+    parser.add_argument("--bundle-dir", type=Path, help="directory holding the executable; bundle installs helpers/ beside it")
+    parser.add_argument("--notices", type=Path, default=DEFAULT_NOTICES, help="licence notices file copied by bundle")
     return parser.parse_args(argv)
 
 def main(argv: list[str] | None = None) -> int:
@@ -211,6 +243,17 @@ def main(argv: list[str] | None = None) -> int:
     try:
         manifest = load_manifest(args.manifest)
         base_url = args.base_url or manifest["source"]
+        if args.command == "bundle":
+            if args.bundle_dir is None:
+                fail("bundle requires --bundle-dir")
+            selected = selected_assets(manifest, args.target)
+            if len(selected) != 1:
+                fail(f"bundle requires exactly one --target, got {len(selected)}")
+            asset = selected[0]
+            cached = ensure_asset(asset, base_url, args.cache)
+            total = bundle(cached, asset, args.bundle_dir, args.notices, manifest["version"], manifest["size_budget_bytes"])
+            print(f"ok bundle {asset['target']} helpers/{asset['install_name']} {asset['size']} {asset['sha256']} total {total} budget {manifest['size_budget_bytes']}")
+            return 0
         for asset in selected_assets(manifest, args.target):
             cached = ensure_asset(asset, base_url, args.cache)
             if args.command == "fetch":

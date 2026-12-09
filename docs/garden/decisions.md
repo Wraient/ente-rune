@@ -1345,3 +1345,13 @@ hand-off the rest of the PR implements. Counted over the 1,000-line budget; labe
 U1 exceeds the 1,000 counted-line budget (~1,390) because replica duplicate
 seeding and within-run dedupe claiming belong with the pump wiring that
 consumes them; splitting would strand the cross-model review fixes.
+
+## PR #172: size exception for vendored licence texts (2026-12-10)
+
+PR #172 (libvips bundle, #62 slice 9) exceeds the 1,000 counted-line budget
+solely because `packaging/vips/THIRD-PARTY-NOTICES.md` appends verbatim
+third-party licence texts (~730 lines: GPL-3.0, the upstream
+per-dependency table, on top of LGPL-3.0/LGPL-2.1): zero authored logic, and
+not splittable — LGPL-3.0 section 4(b) requires the GPL text to accompany
+the bundled helper, so the first PR that ships the bundle must ship it
+licence-complete. The label is `size-exception`.

@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::converter::ProgramLocation;
 use crate::converter::{
     Architecture, ConverterAvailability, HostEnvironment, OperatingSystem, locate, locate_with_sips,
 };
@@ -598,6 +600,93 @@ fn real_vips_converts_tiff_and_heic_to_jpeg() {
     let ConverterAvailability::Available(converter) = locate(&host) else {
         panic!("fetched vips must resolve");
     };
+    let scratch_base = fixtures.path().join("scratch");
+    fs::create_dir(&scratch_base).expect("mkdir scratch");
+    let converter = ImageConverter::new(converter, ScratchRoot::open(&scratch_base).expect("scratch"));
+    let mut fixtures = vec![("tiff", tiff)];
+    fixtures.extend(heic.map(|path| ("heic", path)));
+    for (extension, path) in fixtures {
+        let input = fs::read(path).expect("read fixture");
+        let _guard = lock_exec();
+        let converted = converter.convert(extension, &input).expect("convert");
+        assert!(!converted.is_empty());
+        assert!(
+            converted
+                .read_all()
+                .expect("read jpeg")
+                .starts_with(&[0xff, 0xd8, 0xff])
+        );
+    }
+}
+
+/// Slice 9 (#62): the same conversions through the bundled layout
+/// (`<exe dir>/helpers/vips`), with no dev override. A same-directory
+/// `<exe dir>/vips` decoy is present; the assertions pin the resolved
+/// program to `helpers/vips`.
+#[cfg(target_os = "linux")]
+#[test]
+fn bundled_vips_converts_tiff_and_heic_to_jpeg() {
+    let Some(staged) = real_vips_path() else {
+        if heic_required() {
+            panic!("real vips helper is required in CI; stage it with scripts/fetch-vips.py");
+        }
+        eprintln!(
+            "skipping bundled vips conversion test: helper absent; run `python3 -I scripts/fetch-vips.py fetch --target linux-x86_64`"
+        );
+        return;
+    };
+    let fixtures = tempdir().expect("tempdir");
+    let base = fixtures.path().join("base.v");
+    let png = fixtures.path().join("base.png");
+    let tiff = fixtures.path().join("tiny.tiff");
+    let heic = fixtures.path().join("tiny.heic");
+    let base_str = base.to_str().expect("utf8 path");
+    let png_str = png.to_str().expect("utf8 path");
+    let tiff_str = tiff.to_str().expect("utf8 path");
+    run_vips(&staged, &["black", base_str, "32", "32"]);
+    run_vips(&staged, &["copy", base_str, tiff_str]);
+    run_vips(&staged, &["copy", base_str, png_str]);
+    let encoded = {
+        let _guard = lock_exec();
+        std::process::Command::new("heif-enc")
+            .args(["-o", heic.to_str().expect("heic path"), png_str])
+            .status()
+    };
+    let heic = match encoded {
+        Ok(status) if status.success() => Some(heic),
+        _ if heic_required() => panic!("HEIC fixture generation failed; heif-enc with HEVC is required in CI"),
+        _ => {
+            eprintln!("skipping HEIC fixture: heif-enc with HEVC support is absent");
+            None
+        }
+    };
+    for path in [Some(&tiff), heic.as_ref()].into_iter().flatten() {
+        let size = fs::metadata(path).expect("fixture metadata").len();
+        assert!(size <= 50 * 1024, "fixture {path:?} is {size} bytes");
+    }
+
+    let app_dir = fixtures.path().join("app");
+    let bundled = app_dir.join("helpers").join("vips");
+    fs::create_dir_all(bundled.parent().expect("helpers dir")).expect("mkdir helpers");
+    fs::copy(&staged, &bundled).expect("copy bundled helper");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bundled, fs::Permissions::from_mode(0o755)).expect("chmod bundled helper");
+    }
+    fs::write(app_dir.join("vips"), "#!/bin/sh\nexit 99\n").expect("write decoy");
+    let host = HostEnvironment {
+        executable: app_dir.join("ente-desktop"),
+        dev_override: None,
+        os: OperatingSystem::Linux,
+        arch: Architecture::X86_64,
+    };
+    let ConverterAvailability::Available(converter) = locate(&host) else {
+        panic!("bundled vips must resolve");
+    };
+    assert_eq!(converter.location(), ProgramLocation::Bundled);
+    assert_eq!(converter.program(), bundled.as_path());
+
     let scratch_base = fixtures.path().join("scratch");
     fs::create_dir(&scratch_base).expect("mkdir scratch");
     let converter = ImageConverter::new(converter, ScratchRoot::open(&scratch_base).expect("scratch"));

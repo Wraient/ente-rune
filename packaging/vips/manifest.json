@@ -3,10 +3,11 @@
   "package": "libvips",
   "version": "8.18.7",
   "release": "8.18.7-1",
+  "size_budget_bytes": 33554432,
   "license": "LGPL-3.0-or-later",
   "license_note": "libvips upstream is LGPL-2.1-or-later. The packaged helper's THIRD-PARTY-NOTICES lists libvips and its GLib-family dependencies as LGPLv3 (via the 'any later version' clause) and bundles libraw under LGPLv2.1 plus MPL-1.1, MIT and BSD dependencies.",
   "source": "https://github.com/ente/libvips-packaging/releases/download/v8.18.7-1",
-  "notices": "https://github.com/ente/libvips-packaging/blob/main/THIRD-PARTY-NOTICES.md",
+  "notices": "https://github.com/ente/libvips-packaging/blob/v8.18.7-1/THIRD-PARTY-NOTICES.md",
   "upstream_reference": "https://github.com/ente/ente/blob/82415edd33928745d9b0ac1b2eccbe6755d7ee7d/desktop/scripts/vips.js",
   "assets": [
     {"target": "linux-x86_64", "os": "linux", "arch": "x86_64", "name": "vips-x64", "install_name": "vips", "sha256": "23080fc90f113d3689d6c50e6e8c1f3f080813242c109d2b720fee002153f034", "size": 19507632, "installed_size": 19507632},
