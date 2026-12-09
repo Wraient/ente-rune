@@ -208,3 +208,37 @@ fn the_button_and_the_drop_target_stop_while_a_selection_is_open() {
     press_upload(&mut rt);
     assert!(rt.file_dialog().is_none(), "a disabled button opens nothing");
 }
+
+#[test]
+fn album_options_keep_only_writable_kinds_in_ready_order() {
+    use ente_feature_albums::machine::{AlbumEntry, AlbumKind};
+
+    fn entry(id: i64, kind: AlbumKind) -> AlbumEntry {
+        AlbumEntry {
+            id,
+            name: format!("album-{id}"),
+            file_count: 3,
+            cover_file_id: None,
+            kind,
+            pinned: false,
+            updated_us: None,
+        }
+    }
+
+    // Ready order is the albums sort (priority, then user sort); the mapping
+    // keeps it and drops every kind the upload selector never offers.
+    let entries = vec![
+        entry(1, AlbumKind::Favourites),
+        entry(2, AlbumKind::Album),
+        entry(3, AlbumKind::SharedWithMe),
+        entry(4, AlbumKind::SharedByMe),
+        entry(5, AlbumKind::Hidden),
+        entry(6, AlbumKind::Uncategorized),
+        entry(7, AlbumKind::SharedFavourites),
+    ];
+    let options = crate::upload_shell::album_options_from(&entries);
+    let ids: Vec<i64> = options.iter().map(|o| o.id).collect();
+    assert_eq!(ids, [2, 4, 6]);
+    assert_eq!(options[0].name, "album-2");
+    assert_eq!(options[0].file_count, 3);
+}

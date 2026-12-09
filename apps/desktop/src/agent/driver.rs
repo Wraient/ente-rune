@@ -50,7 +50,7 @@ const IDLE_QUIET_FRAMES: u64 = 5;
 
 /// A live agent session.
 pub struct Driver {
-    rt: Runtime<State>,
+    pub(super) rt: Runtime<State>,
     engine: Option<Engine>,
     /// Loopback server while `--mock` runs; its thread joins on drop.
     _mock: Option<crate::mock_accounts_tests::MockAccounts>,
@@ -104,7 +104,9 @@ impl Driver {
                 .ok_or("--mock needs ENTE_TEST_PASSWORD in the environment")?;
             crate::mock_accounts_tests::once_mock_keyring();
             // `expose` borrows only for this call; the stored `Secret` keeps owning it.
-            let server = if options.mock_items.is_some() {
+            let server = if options.mock_album {
+                crate::mock_accounts_tests::MockAccounts::start_with_upload_album(password.expose())
+            } else if options.mock_items.is_some() {
                 crate::mock_accounts_tests::MockAccounts::start_with_empty_library(password.expose())
             } else {
                 crate::mock_accounts_tests::MockAccounts::start(password.expose())
@@ -135,8 +137,7 @@ impl Driver {
         )
     }
 
-    /// The loopback mock's address (tests only: lets a test poison the request
-    /// history and prove `finish` reports teardown failures).
+    /// The loopback mock's address (tests only; lets a test poison requests).
     #[cfg(test)]
     pub(crate) fn mock_endpoint(&self) -> Option<std::net::SocketAddr> {
         self._mock.as_ref().map(|mock| mock.address)
@@ -207,6 +208,7 @@ impl Driver {
         );
         rt.update(|s, _| {
             s.gallery.link_engine(engine.handle());
+            s.albums.link_engine(engine.handle(), engine.handle().query_owner());
         });
         let mut driver = Self {
             rt,
@@ -269,8 +271,7 @@ impl Driver {
         reply
     }
 
-    /// Final dump plus engine shutdown; both run even when one fails, and the
-    /// first failure fails the run (never exit 0 behind a dump).
+    /// Final dump plus engine shutdown; the first failure fails the run.
     pub fn finish(&mut self) -> Result<(), String> {
         let dump = serde_json::json!({"frame": self.frame, "state": wire::state_summary(&self.rt), "tree": wire::tree(&self.rt), "focus": wire::focus_key(&self.rt)});
         let dump_path = self.run_dir.join("final.json");
@@ -323,6 +324,7 @@ impl Driver {
             "type_env" => self.cmd_type_env(command),
             "resize" => self.cmd_resize(command),
             "wait" => self.cmd_wait(command),
+            "drop_files" => super::upload::cmd_drop_files(self, command),
             "snap" => self.cmd_snap(command),
             "state" => Ok(serde_json::json!({"state": wire::state_summary(&self.rt)})),
             "quit" => Ok(serde_json::Value::Object(Default::default())),
@@ -337,7 +339,7 @@ impl Driver {
     }
 
     /// Pump one frame and account it; the single place frames advance.
-    fn pump(&mut self) {
+    pub(super) fn pump(&mut self) {
         let dt = frame_dt(self.real_clock, self.last_pump.elapsed());
         self.last_pump = std::time::Instant::now();
         if self.rt.frame(dt) {
@@ -353,8 +355,7 @@ impl Driver {
         self.reseed_after_sign_in();
     }
 
-    /// Restore the `--mock-items` fixture on the first `SignedIn` frame; re-armed
-    /// only when the session really leaves, so cancelling sign-out cannot reseed.
+    /// Restore the `--mock-items` fixture on the first `SignedIn` frame.
     fn reseed_after_sign_in(&mut self) {
         let signed_in = seed_signed_in(self.rt.state.auth.auth());
         let (next, effects) = seed_step(&self.seed, SeedEvent::AuthChanged { signed_in });
@@ -374,10 +375,9 @@ impl Driver {
         }
     }
 
-    /// Resolve a target (coordinates, exact key, or text/label substring) to its
-    /// centre, a match description and its tree path. Centres follow
-    /// `Runtime::find` (`runtime/elements.rs:556-559` @45e2375), ignore clipping
-    /// and are valid for one frame only, so acts must re-check (`verify_hit`).
+    /// Resolve a target to its centre, a match description and its tree path.
+    /// Centres follow `Runtime::find` (`runtime/elements.rs:556-559` @45e2375),
+    /// ignore clipping and are valid for one frame only, so acts must re-check (`verify_hit`).
     fn resolve_target(&self, spec: &serde_json::Value) -> Result<(f32, f32, String, Option<String>), String> {
         if let (Some(x), Some(y)) = (
             spec.get("x").and_then(serde_json::Value::as_f64),

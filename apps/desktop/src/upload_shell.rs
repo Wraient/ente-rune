@@ -14,7 +14,8 @@
 
 use std::path::PathBuf;
 
-use ente_feature_upload::{UploadPanel, UploadUiEffect, UploadUiEvent, UploadUiState};
+use ente_feature_albums::machine::{AlbumEntry, AlbumKind, AlbumsState};
+use ente_feature_upload::{AlbumOption, UploadPanel, UploadUiEffect, UploadUiEvent, UploadUiState};
 use ente_ui::tokens::{Palette, type_};
 use rune::{Color, El, FileDialogOptions, Tx, el, text};
 
@@ -117,6 +118,45 @@ pub(crate) fn drop_overlay(dark: bool, p: &Palette) -> El {
 /// engine link drains the buffer.
 pub(crate) fn collect_effects(s: &mut State) {
     s.upload_effects.extend(s.upload.take_effects());
+}
+
+/// Album rows for the panel's collection-choice surface, from the albums
+/// overview's Ready list. Eligibility follows the official selector for
+/// uploads (`CollectionSelector.tsx:112-137` @82415edd): favourites never
+/// appear (`userFavorites`, :128), `canAddToCollection`
+/// (`collection-summary.ts:86-87`) admits owned/shared-out albums, and
+/// `uncategorized` is offered for uploads (:135-136). Incoming shares are
+/// excluded wholesale: `AlbumEntry` carries no share role, so viewer and
+/// editor shares are indistinguishable here and only writable destinations
+/// may be offered. Order is the Ready list's own order — the albums sort
+/// (priority descending, then the user's sort, then id;
+/// `collection-summary.ts:99-120`) matches the selector's
+/// `sortCollectionSummaries` + `sortPriority` passes
+/// (`CollectionSelector.tsx:144-148`); the selector's active-collection-first
+/// pass has no counterpart yet (this shell has no open album).
+pub(crate) fn album_options(s: &State) -> Vec<AlbumOption> {
+    match s.albums.state() {
+        AlbumsState::Ready(data) => album_options_from(&data.albums),
+        AlbumsState::Loading { .. } | AlbumsState::Empty { .. } | AlbumsState::Failed { .. } => Vec::new(),
+    }
+}
+
+/// The eligible subset of `entries`, in entry order; see [`album_options`].
+pub(crate) fn album_options_from(entries: &[AlbumEntry]) -> Vec<AlbumOption> {
+    entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.kind,
+                AlbumKind::Album | AlbumKind::SharedByMe | AlbumKind::Uncategorized
+            )
+        })
+        .map(|entry| AlbumOption {
+            id: entry.id,
+            name: entry.name.clone(),
+            file_count: entry.file_count,
+        })
+        .collect()
 }
 
 /// The engine link's per-frame step: drains [`State::upload_effects`] to
