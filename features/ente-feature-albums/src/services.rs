@@ -16,7 +16,7 @@ use ente_sync::{
 use rune::{Tx, Waker};
 
 use crate::loader::{self, LoaderEffect, LoaderEvent, LoaderState};
-use crate::machine::{AlbumsEffect, AlbumsEvent, AlbumsState, LayoutState, SortBy, advance};
+use crate::machine::{AlbumsEffect, AlbumsEvent, AlbumsState, CoverSource, LayoutState, SortBy, advance_with};
 use crate::sort_menu::{self, SortMenuEvent, SortMenuState};
 use crate::{Albums, EngineLink, PoolSlot};
 
@@ -43,14 +43,14 @@ impl Albums {
         }
     }
 
-    /// Adopts the shell's engine and the consumer identity allocated for this feature. A
-    /// restart replaces the handle and owner; a page in flight on the old handle is aborted
-    /// and its attempt settles as failed, so nothing waits for an answer that cannot come.
+    /// Adopts the shell's engine/identities; a restart settles pages and re-admits fetches.
     pub fn link_engine(&mut self, engine: EngineHandle, owner: QueryOwner) {
         let generation = engine.worker_generation();
+        let thumb_owner = engine.thumb_owner();
         self.engine = EngineLink::Linked {
             engine,
             owner,
+            thumb_owner,
             generation,
         };
         self.next_ticket = 0;
@@ -61,17 +61,86 @@ impl Albums {
             },
         );
         let mut events = VecDeque::new();
-        let mut rebuild = false;
+        let mut rebuild = match &mut self.state {
+            AlbumsState::Ready(data) => data.covers.retire_inflight(),
+            AlbumsState::Loading { .. } | AlbumsState::Empty { .. } | AlbumsState::Failed { .. } => false,
+        };
         self.run_loader(effects, &mut events);
         self.drain_events(&mut events, &mut rebuild);
         self.signed_in = false;
+        // Retired fetches re-admit now: the view may never re-report the same range.
+        let visible = match &self.state {
+            AlbumsState::Ready(data) => data.visible.clone(),
+            AlbumsState::Loading { .. } | AlbumsState::Empty { .. } | AlbumsState::Failed { .. } => None,
+        };
+        if let Some(range) = visible {
+            self.handle(AlbumsEvent::VisibleRows(range), None);
+        }
     }
 
-    /// Feeds one engine event. Query answers are accepted only from this feature's own
-    /// `QueryOwner` and worker generation; the loader additionally checks the ticket and
-    /// query it names, so a stale or foreign page changes nothing.
+    /// Answers must echo this feature's `QueryOwner`/`ThumbOwner`; the gallery's never step this machine.
     pub fn engine_event(&mut self, event: &EngineEvent) -> bool {
         match event {
+            EngineEvent::ThumbnailReady {
+                id,
+                generation,
+                token,
+                jpeg,
+                owner,
+            } => {
+                if self.thumb_owner() != Some(*owner) {
+                    return false;
+                }
+                self.handle(
+                    AlbumsEvent::CoverThumbReady {
+                        file_id: *id,
+                        token: *token,
+                        engine_generation: *generation,
+                        jpeg: jpeg.clone(),
+                    },
+                    None,
+                )
+            }
+            EngineEvent::ThumbnailFailed {
+                id,
+                generation,
+                token,
+                owner,
+                ..
+            } => {
+                if self.thumb_owner() != Some(*owner) {
+                    return false;
+                }
+                self.handle(
+                    AlbumsEvent::CoverThumbFailed {
+                        file_id: *id,
+                        token: *token,
+                        engine_generation: *generation,
+                    },
+                    None,
+                )
+            }
+            EngineEvent::ThumbnailsOverloaded {
+                generation,
+                requests,
+                overflowed,
+                watermark,
+                owner,
+            } => {
+                if self.thumb_owner() != Some(*owner) {
+                    return false;
+                }
+                // Fail closed without timers; the watermark bounds truncated-notice failures.
+                self.handle(
+                    AlbumsEvent::CoversOverloaded {
+                        requests: requests.clone(),
+                        overflowed: *overflowed,
+                        watermark: *watermark,
+                        engine_generation: *generation,
+                    },
+                    None,
+                )
+            }
             EngineEvent::QueryAnswer {
                 owner,
                 ticket,
@@ -109,20 +178,35 @@ impl Albums {
                 }
                 _ => false,
             },
-            // A sync commit may contain album rows the first load did not see (it can finish
-            // before the replica holds any albums). Reload behind a shown list, refill an
-            // empty one, and supersede a load still paging before the commit.
+            // A sync commit can add rows the first load did not see: reload behind a shown
+            // list, refill an empty one, and supersede a load still paging before the commit.
             EngineEvent::SyncDone(_) => self.signed_in && self.handle(AlbumsEvent::ReplicaSynced, None),
+            // The signed-out scheduler refused a whole batch and names no attempt: fail
+            // every live fetch closed rather than leave it `Fetching` forever.
+            EngineEvent::Error {
+                operation: ente_sync::Operation::Thumbnail,
+                ..
+            } => {
+                let generation = self.fetch_params().1;
+                self.handle(
+                    AlbumsEvent::CoversOverloaded {
+                        requests: Vec::new(),
+                        overflowed: true,
+                        watermark: u64::MAX,
+                        engine_generation: generation,
+                    },
+                    None,
+                )
+            }
             _ => false,
         }
     }
 
-    /// A completed sign-out: drop the previous session's list and retire a page in flight,
-    /// so nothing can publish into the next session and the old user's album names cannot
-    /// flash after the next login on a shared machine.
+    /// A completed sign-out: drop the list, retire the page, fence fetches (tokens restart).
     fn signed_out(&mut self) -> bool {
         self.signed_in = false;
         self.open_album.clear();
+        let fence = self.cover_fence();
         let mut rebuild = self.handle(AlbumsEvent::SignedOut, None);
         // Retire the page after the reset: its terminal `Failed` names the attempt the reset
         // just superseded, so the machine ignores it while the loader holds no stale ticket.
@@ -135,7 +219,37 @@ impl Albums {
         let mut events = VecDeque::new();
         self.run_loader(effects, &mut events);
         self.drain_events(&mut events, &mut rebuild);
+        self.fence_covers(fence);
         rebuild
+    }
+
+    fn cover_fence(&self) -> Vec<ente_sync::ThumbRequest> {
+        match &self.state {
+            AlbumsState::Ready(data) => data
+                .covers
+                .fetching()
+                .into_iter()
+                .map(|(_, file, token)| ente_sync::ThumbRequest { id: file, token })
+                .collect(),
+            AlbumsState::Loading { .. } | AlbumsState::Empty { .. } | AlbumsState::Failed { .. } => Vec::new(),
+        }
+    }
+
+    /// Fence one generation past the current fence, cancelled targets or not: late answers
+    /// drop at drain and cannot match the next session's re-minted tokens.
+    fn fence_covers(&self, targets: Vec<ente_sync::ThumbRequest>) {
+        let (owner, engine) = match &self.engine {
+            EngineLink::Linked {
+                engine, thumb_owner, ..
+            } => (*thumb_owner, engine.clone()),
+            EngineLink::Off => return,
+        };
+        let generation = engine.thumbnail_generation(owner).saturating_add(1);
+        let _ = engine.send(Command::CancelThumbnails {
+            requests: targets,
+            generation,
+            owner,
+        });
     }
 
     /// The owner/generation-checked half of [`Self::engine_event`]: one answer through the
@@ -203,8 +317,7 @@ impl Albums {
         changed
     }
 
-    /// Scenes settle once laid out, visible covers painted, no page in flight and nothing
-    /// decoding; idle then draws no frames.
+    /// Laid out, nothing paging, fetching or decoding: idle draws no frames.
     pub fn settled(&self) -> bool {
         self.decoding() == 0
             && matches!(self.loader, LoaderState::Idle)
@@ -214,14 +327,26 @@ impl Albums {
                     data.visible.is_some()
                         && matches!(data.layout, LayoutState::Measured(_))
                         && data.covers.decoding().is_empty()
+                        && data.covers.fetching().is_empty()
                 }
                 AlbumsState::Empty { .. } | AlbumsState::Failed { .. } => true,
             }
     }
 
+    /// Fixtures admit synthetic art; a linked engine fetches at its own current fence.
+    fn fetch_params(&self) -> (CoverSource, u64) {
+        match &self.engine {
+            EngineLink::Linked {
+                engine, thumb_owner, ..
+            } => (CoverSource::Engine, engine.thumbnail_generation(*thumb_owner)),
+            EngineLink::Off => (CoverSource::Synthetic, 0),
+        }
+    }
+
     /// Steps the model, runs its effects and returns whether the view must run again.
     pub fn handle(&mut self, event: AlbumsEvent, _tx: Option<&mut Tx>) -> bool {
-        let effects = advance(&mut self.state, event);
+        let (source, engine_generation) = self.fetch_params();
+        let effects = advance_with(&mut self.state, event, source, engine_generation);
         self.dispatch(effects)
     }
 
@@ -243,8 +368,9 @@ impl Albums {
     }
 
     fn drain_events(&mut self, events: &mut VecDeque<AlbumsEvent>, rebuild: &mut bool) {
+        let (source, engine_generation) = self.fetch_params();
         while let Some(event) = events.pop_front() {
-            let effects = advance(&mut self.state, event);
+            let effects = advance_with(&mut self.state, event, source, engine_generation);
             self.run_effects(effects, events, rebuild);
         }
     }
@@ -256,6 +382,11 @@ impl Albums {
                 AlbumsEffect::OpenAlbum(id) => self.open_album.push_back(id),
                 AlbumsEffect::Load { attempt } => self.load(attempt, events),
                 AlbumsEffect::Decode(job) => self.submit(job, events),
+                AlbumsEffect::RequestCovers {
+                    requests,
+                    engine_generation,
+                } => self.request_covers(requests, engine_generation, events),
+                AlbumsEffect::CancelFetches { requests } => self.cancel_fetches(requests),
                 AlbumsEffect::CancelCovers { targets } => {
                     if let PoolSlot::Started(pool) = &self.pool {
                         pool.cancel(&targets);
@@ -265,6 +396,68 @@ impl Albums {
                 AlbumsEffect::Paint { pixels, image } => pixels.set(image.width, image.height, image.pixels),
             }
         }
+    }
+
+    /// Sends one fetch batch; a refused send fails its attempts closed (`CoverRequestFailed`).
+    fn request_covers(
+        &self,
+        requests: Vec<crate::machine::CoverFetch>,
+        engine_generation: u64,
+        events: &mut VecDeque<AlbumsEvent>,
+    ) {
+        let refused = |requests: Vec<crate::machine::CoverFetch>| AlbumsEvent::CoverRequestFailed {
+            requests: requests
+                .into_iter()
+                .map(|fetch| ente_sync::ThumbRequest {
+                    id: fetch.file,
+                    token: fetch.token,
+                })
+                .collect(),
+            engine_generation,
+        };
+        let (owner, engine) = match &self.engine {
+            EngineLink::Linked {
+                engine, thumb_owner, ..
+            } => (*thumb_owner, engine.clone()),
+            // No engine mid-drain: the admission just ran on the fixture path, so this
+            // is unreachable. Fail closed if it ever happens.
+            EngineLink::Off => {
+                events.push_back(refused(requests));
+                return;
+            }
+        };
+        let batch: Vec<ente_sync::ThumbRequest> = requests
+            .iter()
+            .map(|fetch| ente_sync::ThumbRequest {
+                id: fetch.file,
+                token: fetch.token,
+            })
+            .collect();
+        let command = Command::RequestThumbnails {
+            requests: batch,
+            priority: 1,
+            generation: engine_generation,
+            owner,
+        };
+        if engine.send(command).is_err() {
+            events.push_back(refused(requests));
+        }
+    }
+
+    /// Drops these fetches only; a dropped cancel only wastes bandwidth (fresh token supersedes).
+    fn cancel_fetches(&self, requests: Vec<ente_sync::ThumbRequest>) {
+        let (owner, engine) = match &self.engine {
+            EngineLink::Linked {
+                engine, thumb_owner, ..
+            } => (*thumb_owner, engine.clone()),
+            EngineLink::Off => return,
+        };
+        let generation = engine.thumbnail_generation(owner);
+        let _ = engine.send(Command::CancelThumbnails {
+            requests,
+            generation,
+            owner,
+        });
     }
 
     /// Starts one paged load. Fixtures have no engine: their `Load` settles with an explicit,

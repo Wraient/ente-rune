@@ -141,7 +141,11 @@ fn identical_reload_keeps_covers_without_cancel_or_decode() {
         .iter()
         .filter_map(|(id, cover)| match cover.state {
             CoverState::Cancelling { token, .. } => Some((*id, token)),
-            CoverState::Absent | CoverState::Decoding { .. } | CoverState::Ready { .. } | CoverState::Failed => None,
+            CoverState::Absent
+            | CoverState::Fetching { .. }
+            | CoverState::Decoding { .. }
+            | CoverState::Ready { .. }
+            | CoverState::Failed => None,
         })
         .collect();
     cancelling.sort_unstable();
@@ -191,7 +195,11 @@ fn identical_reload_keeps_covers_without_cancel_or_decode() {
         .iter()
         .filter_map(|(id, cover)| match cover.state {
             CoverState::Cancelling { token, .. } => Some((*id, token)),
-            CoverState::Absent | CoverState::Decoding { .. } | CoverState::Ready { .. } | CoverState::Failed => None,
+            CoverState::Absent
+            | CoverState::Fetching { .. }
+            | CoverState::Decoding { .. }
+            | CoverState::Ready { .. }
+            | CoverState::Failed => None,
         })
         .collect();
     cancelling_after.sort_unstable();
@@ -259,6 +267,9 @@ fn reload_into_empty_cancels_kept_inflight_decodes() {
             | AlbumsEffect::Paint { .. } => {
                 panic!("a reload into Empty admits nothing")
             }
+            AlbumsEffect::RequestCovers { .. } | AlbumsEffect::CancelFetches { .. } => {
+                panic!("a fixture reload never fetches")
+            }
         }
     }
     cancels.sort_unstable();
@@ -307,6 +318,9 @@ fn reload_with_changed_cover_files_cancels_only_the_decoding_one() {
             AlbumsEffect::Rebuild => {}
             AlbumsEffect::Load { .. } | AlbumsEffect::OpenAlbum(_) | AlbumsEffect::Paint { .. } => {
                 panic!("a cover-file reload opens nothing and paints nothing yet")
+            }
+            AlbumsEffect::RequestCovers { .. } | AlbumsEffect::CancelFetches { .. } => {
+                panic!("a fixture reload never fetches")
             }
         }
     }

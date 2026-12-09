@@ -1,9 +1,9 @@
 //! Engine wiring around [`Albums`]: the first signed-in load, paged answers, owner and
 //! generation fencing, restart settlement and fixture `Load` settlement (issue #130).
 //!
-//! The engine is the real `ente_sync::Engine` worker on a temporary profile pointing at
-//! `test.invalid`; no network request is made. Answers are fed through the public
-//! `EngineEvent` path the shell uses, so this exercises the production call site.
+//! Query plumbing tests feed answers through the public `EngineEvent` path the shell uses.
+//! Cover tests live in `services_engine_tests`: they drive a real engine resumed into a
+//! fixture session, with no hand-built thumbnail answer.
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;

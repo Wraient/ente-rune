@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Integration tests in other crates start a real engine resumed into a fixture session.
+test-support = []
+
 [dependencies]
 anyhow.workspace = true
 directories.workspace = true

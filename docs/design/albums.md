@@ -10,11 +10,11 @@ scenes drive the same machine without a profile.
 
 Cover decodes go through the same `ente-media` pool the gallery uses; refused submits
 synthesize the `CoverDropped { reason: Budget }` answer the admission reserved. Production
-covers are currently `JobSource::Synthetic` placeholders too — the engine supplies each
-album's cover file id, but real cover thumbnail fetch/decrypt is follow-up
-[#134](https://github.com/Wraient/ente-rune/issues/134), so a signed-in account sees
-placeholder art, not its photos. A tile press carries `OpenAlbum` to the shell, which
-buffers it until the album page slice lands.
+covers fetch the album's cover file through the engine's `Command::RequestThumbnails`
+pipeline (its own [`ThumbOwner`](https://github.com/Wraient/ente-rune/issues/134), so one
+feature's fence never drops the other's jobs) and decode the answered bytes; fixture
+scenes keep `JobSource::Synthetic` placeholders with no engine. A tile press carries
+`OpenAlbum` to the shell, which buffers it until the album page slice lands.
 
 Scenes: `albums`, `albums-empty` and `albums-loading`, light and dark. The view reports
 `Resized` with the net content width (the scroll viewport minus the official 15 pt
@@ -27,9 +27,13 @@ scrollbar, `AlbumsOverview.tsx:191-196`) and `VisibleRows` on every layout.
 `SharedWithMe` / `Uncategorized` / `Hidden`), `pinned`, and `updated_us` (`None` sorts as 0,
 like the official `?? 0`). The engine slice maps its rows onto this struct and feeds
 `AlbumsEvent::AlbumsLoaded`; nothing else in the feature changes. That slice owns the cover
-choice and must match `findCoverFiles` (`web/apps/photos/src/components/gallery/reducer.ts:1046-1075`):
+choice and must match `findCoverFiles` (`web/apps/photos/src/components/gallery/reducer.ts:1046-1074`):
 the `coverID` from public magic metadata when it is in the album, else the newest file, or the
-oldest when the album sorts ascending (`asc`).
+oldest when the album sorts ascending (`asc`). An album with no cover file (empty, or every
+member hidden from its view) passes `coverFile: undefined` to `ItemCard`
+(`AlbumTile.tsx:41-45`), which keeps the official `LoadingThumbnail` placeholder — a faint
+fill, never another album's photo (`web/packages/new/photos/components/Tiles.tsx:61-70`,
+`PlaceholderThumbnails.tsx:8-10`).
 
 Paged assembly (one attempt, one answer): the engine's Albums query returns pages
 (`Query::Albums { section, limit, offset }`, `crates/ente-sync/src/query.rs`): at most
@@ -73,8 +77,10 @@ previous user's list cannot publish or flash after the next login; the next `Sig
 starts a fresh load.
 `SignOutFailed` keeps the shown list (the session is still valid) and only clears the
 linked-session flag, so a later `SignedIn` reloads behind it. Relinking after an engine
-restart aborts an in-flight page and settles its attempt as `Failed`; the next signed-in
-answer loads again. A refused send is that attempt's terminal `Failed`. Fixture scenes have
+restart aborts an in-flight page and settles its attempt as `Failed`, retires live cover
+fetches from the old queue (decodes in the local pool keep their attempts), and re-admits
+the visible fetches at the new fence itself; the next signed-in answer loads again. A
+refused send is that attempt's terminal `Failed`. Fixture scenes have
 no engine: their `Load` settles with an explicit attempt-matched failure instead of leaving
 the skeleton (issue #130).
 
@@ -114,29 +120,49 @@ background reload keeps the shown list like any failed reload.
 
 ## Covers
 
-Covers decode off the UI thread through `ente-media`'s `DecodePool` (`services.rs`); the
-core owns the admission contract: covers are admitted only for albums in the
+Covers fetch and decode off the UI thread: the engine fetches the album's cover file,
+`ente-media`'s `DecodePool` (`services.rs`) decodes the answered bytes. The core owns the
+admission contract: covers are admitted only for albums in the
 reported visible rows, reserved up front against `MAX_COVER_ENTRIES` (2048) and
 `MAX_COVER_BYTES` (48 MiB, the shared active-pixel budget). Like the gallery's
 `ActiveBudget::plan` (`features/ente-feature-gallery/src/budget.rs:84`), a visible set
 larger than 48 MiB (4K at 2x) raises the byte cap to exactly its demand, so no visible
 cover waits; entries still bound it. A reload carries over every cover whose album still
 names the same cover file at the same target size, so an identical reload keeps painted
-covers and live decodes with no `Cancel` or `Decode`; only the delta is cancelled and
-admitted (gallery tombstone precedent, decisions #16). A cover that scrolls away while
-decoding moves to `Cancelling`: the cancel is sent once, the reservation is held until
+covers, live decodes and live fetches with no `Cancel` or re-request; only the delta is
+cancelled and admitted (gallery tombstone precedent, decisions #16). A cover that scrolls
+away while decoding moves to `Cancelling`: the cancel is sent once, the reservation is held until
 the pool's single answer for that attempt (`crates/ente-media/src/pool.rs:41`), then it
-can readmit. Every admitted `Decode` is answered exactly once: the follow-up services
-synthesize `CoverDropped { reason: Budget }` for a refused submit
-(`SubmitError::Full`/`TooLarge`, `crates/ente-media/src/pool.rs:155-167`), and a refused
-submit or a pool-budget drop fails the cover closed (terminal for this mount; a reload
-re-admits it) rather than spinning without a timer; our own cancels and superseded
-generations are silent. Fixture covers use `JobSource::Synthetic`, the same source the
-gallery's fixture tiles use. Production covers are `JobSource::Synthetic` placeholders as
-well: the engine query supplies `cover_file_id`, but fetching and decrypting the real
-thumbnail through the engine is follow-up [#134](https://github.com/Wraient/ente-rune/issues/134)
-(shared with the gallery's thumbnail-request machinery, which features cannot depend on
-sideways). No timers exist, so an answered pool leaves nothing armed: idle is zero frames.
+can readmit; a cover that scrolls away while fetching retires to `Absent` at once and
+releases its reservation, naming its engine cancel. Every admitted `Decode` is answered
+exactly once: the follow-up services synthesize `CoverDropped { reason: Budget }` for a refused
+submit (`SubmitError::Full`/`TooLarge`, `crates/ente-media/src/pool.rs:155-167`).
+Every admitted fetch is answered exactly once too (`CoverThumbReady`/`CoverThumbFailed`,
+or the engine's `ThumbnailsOverloaded`): the scheduler answers every admitted attempt for
+this owner's fence, and a fence always clears the entries first, so no fetch waits without
+an answer. Albums sharing one cover file share one fetch attempt (the scheduler keys jobs
+by file, so a second token would supersede the first unanswered) and one answer fans out to
+each waiting album; cancelling or reloading away one sharer never cancels the shared fetch
+under a visible one. A truncated overload fails only attempts at or below its watermark,
+never a fetch minted after the notice was generated. A refused fetch batch fails closed
+through `CoverRequestFailed`; a whole batch
+the signed-out scheduler refuses arrives as `Error { operation: thumbnail }` and fails every
+live fetch closed, since it names no attempt. Relinking a replacement engine handle retires
+in-flight fetches — their old queue can never answer — and re-admits the visible ones at the
+new fence with fresh tokens (decodes in the local pool survive the relink). Failures fail
+the cover closed (terminal for this mount; a reload re-admits it) rather than spinning
+without a timer; our own cancels and superseded generations are silent. The official tile
+likewise only logs a failed fetch and keeps its placeholder (`Tiles.tsx:34-53,61-70` at
+ente rev `82415edd`), retrying when `coverFile`/`isScrolling` changes where this client
+waits for a reload (ledger gap). A sign-out fences
+the engine one generation past the current fence whether or not any fetch is live (a
+retired fetch can still have a queued answer), so late answers are dropped at drain and
+can never match the next session's re-minted tokens. Each consumer fetches under its own
+[`ThumbOwner`](https://github.com/Wraient/ente-rune/issues/134): the gallery timeline and
+the albums overview share one engine queue without superseding or cancelling each other's
+jobs, fenced per owner. Fixture covers use `JobSource::Synthetic`, the same source the
+gallery's fixture tiles use. No timers exist, so an answered pool leaves nothing armed:
+idle is zero frames.
 
 ## Layout
 

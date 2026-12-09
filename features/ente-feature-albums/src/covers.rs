@@ -14,6 +14,14 @@ use rune::Pixels;
 /// One cover's decode state.
 pub enum CoverState {
     Absent,
+    /// The engine fetch for this album's cover file (`AlbumTile.tsx:41-46` at ente rev
+    /// `82415edd`): answers carry `(file, token, engine generation)` and match only this
+    /// attempt; a stale answer changes nothing.
+    Fetching {
+        file_id: i64,
+        token: u64,
+        engine_generation: u64,
+    },
     Decoding {
         generation: u64,
         token: u64,
@@ -35,6 +43,8 @@ pub struct Cover {
     pub pixels: Pixels,
     pub state: CoverState,
 }
+
+pub(crate) type Carry = (Covers, Vec<(i64, u64)>, Vec<(ente_sync::ThumbRequest, u64)>);
 
 pub struct Covers {
     pub(crate) generation: u64,
@@ -65,9 +75,43 @@ impl Covers {
             .iter()
             .filter_map(|(id, cover)| match cover.state {
                 CoverState::Decoding { generation, token } => Some((*id, generation, token)),
-                CoverState::Absent | CoverState::Cancelling { .. } | CoverState::Ready { .. } | CoverState::Failed => {
-                    None
-                }
+                CoverState::Absent
+                | CoverState::Fetching { .. }
+                | CoverState::Cancelling { .. }
+                | CoverState::Ready { .. }
+                | CoverState::Failed => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn fetching(&self) -> Vec<(i64, i64, u64)> {
+        self.entries
+            .iter()
+            .filter_map(|(id, cover)| match cover.state {
+                CoverState::Fetching { file_id, token, .. } => Some((*id, file_id, token)),
+                CoverState::Absent
+                | CoverState::Decoding { .. }
+                | CoverState::Cancelling { .. }
+                | CoverState::Ready { .. }
+                | CoverState::Failed => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn fetch_targets(&self) -> Vec<(ente_sync::ThumbRequest, u64)> {
+        self.entries
+            .values()
+            .filter_map(|cover| match cover.state {
+                CoverState::Fetching {
+                    file_id,
+                    token,
+                    engine_generation,
+                } => Some((ente_sync::ThumbRequest { id: file_id, token }, engine_generation)),
+                CoverState::Absent
+                | CoverState::Decoding { .. }
+                | CoverState::Cancelling { .. }
+                | CoverState::Ready { .. }
+                | CoverState::Failed => None,
             })
             .collect()
     }
@@ -77,6 +121,27 @@ impl Covers {
         self.decoding().into_iter().map(|(id, _, token)| (id, token)).collect()
     }
 
+    /// Retire engine fetches on relink (old queue never answers); decodes/`Ready` stay.
+    pub(crate) fn retire_inflight(&mut self) -> bool {
+        let cost = cover_cost(self.target_px);
+        let mut released = 0usize;
+        for cover in self.entries.values_mut() {
+            match cover.state {
+                CoverState::Fetching { .. } => {
+                    cover.state = CoverState::Absent;
+                    released += cost;
+                }
+                CoverState::Absent
+                | CoverState::Decoding { .. }
+                | CoverState::Cancelling { .. }
+                | CoverState::Ready { .. }
+                | CoverState::Failed => {}
+            }
+        }
+        self.reserved = self.reserved.saturating_sub(released);
+        released > 0
+    }
+
     /// Reload merge (albums F1): keep every entry whose album id stays wanted, so an
     /// identical reload keeps painted covers and live decodes with no `Cancel` or `Decode`.
     /// Dropped entries release their reservation; dropped live decodes name their cancel
@@ -84,16 +149,29 @@ impl Covers {
     /// `Failed` entries are dropped, not carried: `admit` only re-admits `None`/`Absent`,
     /// so a carried failure would stay blank after pool capacity returns
     /// (`docs/design/albums.md`); dropping it requests a fresh decode with a new token
-    /// while late answers for the old token are still rejected.
-    pub(crate) fn carry_kept(mut self, keep: &HashSet<i64>) -> (Self, Vec<(i64, u64)>) {
+    /// while late answers for the old token are still rejected. A live fetch for a kept
+    /// album (whose cover file is unchanged by construction of `keep`) stays admitted
+    /// with its attempt intact, so the engine job keeps running; a dropped fetch names
+    /// its engine cancel and its late answer matches nothing.
+    pub(crate) fn carry_kept(mut self, keep: &HashSet<i64>) -> Carry {
         let cost = cover_cost(self.target_px);
         let mut reserved = 0usize;
         let mut cancels = Vec::new();
+        let mut fetch_cancels = Vec::new();
         let mut kept: HashMap<i64, Cover> = HashMap::new();
         for (id, cover) in self.entries {
             if !keep.contains(&id) {
-                if let CoverState::Decoding { token, .. } = cover.state {
-                    cancels.push((id, token));
+                match cover.state {
+                    CoverState::Decoding { token, .. } => cancels.push((id, token)),
+                    CoverState::Fetching {
+                        file_id,
+                        token,
+                        engine_generation,
+                    } => fetch_cancels.push((ente_sync::ThumbRequest { id: file_id, token }, engine_generation)),
+                    CoverState::Absent
+                    | CoverState::Cancelling { .. }
+                    | CoverState::Ready { .. }
+                    | CoverState::Failed => {}
                 }
                 continue;
             }
@@ -101,28 +179,38 @@ impl Covers {
                 // A failed cover must decode again after a reload, so it leaves no entry
                 // behind for `admit` to find (round-2 review: failed covers stayed blank).
                 CoverState::Failed => continue,
-                CoverState::Decoding { .. } | CoverState::Cancelling { .. } => reserved += cost,
+                CoverState::Fetching { .. } | CoverState::Decoding { .. } | CoverState::Cancelling { .. } => {
+                    reserved += cost;
+                }
                 CoverState::Ready { bytes } => reserved += bytes,
                 CoverState::Absent => {}
             }
             kept.insert(id, cover);
         }
+        fetch_cancels.retain(|(request, _)| {
+            !kept.values().any(|cover| {
+                matches!(cover.state, CoverState::Fetching { file_id, token, .. } if file_id == request.id && token == request.token)
+            })
+        });
         cancels.sort_unstable();
+        fetch_cancels.sort_by_key(|(request, generation)| (request.id, request.token, *generation));
         self.entries = kept;
         self.reserved = reserved;
-        (self, cancels)
+        (self, cancels, fetch_cancels)
     }
 
     /// Reload merge when the answer can land in `Empty` (albums N1): an answer that
     /// shows nothing discards the carried set with the covers, so every live decode
     /// names its cancel target. Otherwise this is [`Covers::carry_kept`].
-    pub(crate) fn carry_kept_or_discard(mut self, keep: &HashSet<i64>, lands_empty: bool) -> (Self, Vec<(i64, u64)>) {
+    pub(crate) fn carry_kept_or_discard(mut self, keep: &HashSet<i64>, lands_empty: bool) -> Carry {
         if lands_empty {
             let mut cancels = self.cancel_targets();
             cancels.sort_unstable();
+            let mut fetch_cancels = self.fetch_targets();
+            fetch_cancels.sort_by_key(|(request, generation)| (request.id, request.token, *generation));
             self.entries.clear();
             self.reserved = 0;
-            return (self, cancels);
+            return (self, cancels, fetch_cancels);
         }
         self.carry_kept(keep)
     }
@@ -146,7 +234,7 @@ impl Covers {
                 CoverState::Ready { .. } => offscreen_ready.push(id),
                 CoverState::Absent => offscreen_absent.push(id),
                 CoverState::Failed => offscreen_failed.push(id),
-                CoverState::Decoding { .. } | CoverState::Cancelling { .. } => {}
+                CoverState::Fetching { .. } | CoverState::Decoding { .. } | CoverState::Cancelling { .. } => {}
             }
         }
         offscreen_ready.sort_unstable();
