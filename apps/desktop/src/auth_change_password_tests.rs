@@ -5,7 +5,6 @@
 #![forbid(unsafe_code)]
 
 use crate::Root;
-use crate::Root;
 use crate::mock_accounts_tests::MockAccounts;
 use crate::wiring_tests::{CODE, EMAIL, PASSWORD, click, config, once_mock_keyring, signal_runtime, wait_for_signal};
 use ente_core::b64;
