@@ -42,6 +42,26 @@ pub(crate) fn ready(s: &State) -> bool {
         && !s.report.is_sampling()
 }
 
+/// Whether the showing section has no background work a presented frame
+/// cannot show: gallery tiles still loading or decodes in flight (Photos),
+/// album queries outstanding (Albums). Auth and viewer roots have no such
+/// gate, mirroring [`ready`]'s section rule without its fixture shortcut
+/// (always true under the agent driver). The driver's `wait idle` needs
+/// this because frame quiet plus a stable presented tree cannot see
+/// in-flight thumbnail fetches: a poll can consume an answer and submit
+/// its decode without asking for another frame, and decoded pixels never
+/// enter the tree hash (#148).
+pub(crate) fn section_settled(s: &State) -> bool {
+    match s.root() {
+        Root::Main => match s.section {
+            Section::Photos => s.gallery.settled(),
+            Section::Albums => s.albums.settled(),
+            Section::Search | Section::Feed | Section::Links | Section::Map | Section::Settings => true,
+        },
+        Root::Auth | Root::Viewer => true,
+    }
+}
+
 /// `AppSpec::poll` entry point.
 pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     poll_scheme_claim(s);
