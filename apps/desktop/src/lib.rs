@@ -455,6 +455,12 @@ pub fn spec() -> AppSpec<State> {
             s.gallery = Gallery::fixture(0);
             s.midnight = MidnightState::Fixed;
         }),
+        // The window's file-drop hint; scenes can't hold a live OS drag, so the flag the
+        // drag hover sets (`upload_shell`) stands in.
+        ("upload-drop", |s| {
+            s.section = Section::Photos;
+            s.upload_drop_over = true;
+        }),
         ("gallery-loading", |s| {
             s.section = Section::Photos;
             // Deterministic skeleton: a fixture library forced into `Loading`, because the
