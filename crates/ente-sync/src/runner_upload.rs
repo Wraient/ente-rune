@@ -78,6 +78,7 @@ impl Runner {
                 resolver: Arc::new(move |collection_id| {
                     resolve_collection_key(&store, &resolver_client, collection_id)
                 }),
+                master_key: Some(Key::from_bytes(*client.master_key.as_bytes())),
             },
             waker,
         );

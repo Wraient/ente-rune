@@ -6,12 +6,12 @@
 use crate::upload_runtime::{SinkMsg, SinkReceiver, UploadPool, channel_sink};
 use crate::upload_source::{BasicMetadataReader, DiskSpool, FallbackThumbnailer, FileSource};
 use crate::upload_store::UploadStore;
-use crate::upload_transport::HttpTransport;
+use crate::upload_transport::{CreateCollectionRequest, HttpTransport};
 use crate::{
-    CommitLookup, DuplicateSeeder, MAX_UPLOAD_FILES, SkipReason, UploadCommand, UploadFileInput, UploadRefusal,
-    UploadReply, UploadSession, UploadStart,
+    CommitLookup, CreateAttempt, DuplicateSeeder, MAX_UPLOAD_FILES, SkipReason, UploadCommand, UploadFileInput,
+    UploadRefusal, UploadReply, UploadSession, UploadStart,
 };
-use ente_core::crypto::{Key, SecretString};
+use ente_core::crypto::{Key, SecretString, secretbox};
 use ente_upload::{
     DuplicateKey, DuplicateMatch, Event as RunnerEvent, Failure, Input, JobId, JobSpec, MediaKind, Runner, Seams,
     SourceId, StoreError, TransportError,
@@ -19,7 +19,10 @@ use ente_upload::{
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, Sender, channel},
+    },
 };
 
 /// Resolves the decrypted collection key for a `Start`, from the replica.
@@ -38,11 +41,25 @@ struct JobState {
     retryable: bool,
 }
 
+/// Outcome of one picker new-album creation, answered off-thread (the
+/// blocking POST must not stall the engine loop that owns this pump).
+struct CreateOutcome {
+    attempt: CreateAttempt,
+    collection: Result<(i64, Key), ()>,
+}
+
 pub struct UploadPump {
     user_id: i64,
     runner: Runner,
     rx: SinkReceiver,
     pool: Arc<UploadPool>,
+    transport: Arc<HttpTransport>,
+    master_key: Option<Key>,
+    created_keys: HashMap<i64, Key>,
+    create_tx: Sender<CreateOutcome>,
+    create_rx: Receiver<CreateOutcome>,
+    create_waker: Arc<dyn Fn() + Send + Sync>,
+    create_in_flight: bool,
     source: Arc<FileSource>,
     store: Arc<UploadStore>,
     resolver: CollectionKeyResolver,
@@ -66,6 +83,9 @@ pub struct PumpConfig {
     pub spool_dir: PathBuf,
     pub replica: Option<Arc<Mutex<ente_store::Store>>>,
     pub resolver: CollectionKeyResolver,
+    /// Master key for encrypting a created collection's key; `None` (tests
+    /// without a session) keeps picker creation on its failure fallback.
+    pub master_key: Option<Key>,
 }
 
 impl UploadPump {
@@ -81,8 +101,10 @@ impl UploadPump {
             spool_dir,
             replica,
             resolver,
+            master_key,
         } = config;
         let transport = Arc::new(HttpTransport::new(&endpoint, token)?);
+        let (create_tx, create_rx) = channel();
         let lookup_transport = transport.clone();
         let lookup: CommitLookup = Arc::new(move |evidence| {
             lookup_transport
@@ -98,18 +120,25 @@ impl UploadPump {
         let seams = Arc::new(Seams {
             source: source.clone(),
             spool: Arc::new(DiskSpool::new(spool_dir)),
-            transport,
+            transport: transport.clone(),
             store: store.clone(),
             metadata: Arc::new(BasicMetadataReader),
             thumbnails: Arc::new(FallbackThumbnailer),
         });
-        let (sink, rx) = channel_sink(waker);
+        let (sink, rx) = channel_sink(waker.clone());
         let pool = Arc::new(UploadPool::new(2));
         Ok(Self {
             user_id,
             runner: Runner::new(Arc::new(sink), pool.clone(), seams),
             rx,
             pool,
+            transport,
+            master_key,
+            created_keys: HashMap::new(),
+            create_tx,
+            create_rx,
+            create_waker: waker,
+            create_in_flight: false,
             source,
             store,
             resolver,
@@ -139,15 +168,47 @@ impl UploadPump {
     pub fn handle_command(&mut self, command: UploadCommand, out: &mut Vec<UploadReply>) {
         match command {
             UploadCommand::Start(start) => self.on_start(start, out),
-            // Creating a collection needs an async-capable client the blocking
-            // transport does not offer; until that slice lands the create fails
-            // terminally (the UI machine shows its failure fallback).
-            UploadCommand::CreateCollection { attempt, .. } => {
-                out.push(UploadReply::CollectionCreateFailed { attempt });
-            }
+            UploadCommand::CreateCollection { attempt, name } => self.on_create_collection(attempt, name, out),
             UploadCommand::Cancel { session } => self.on_cancel(session, out),
             UploadCommand::Retry { session, job } => self.on_retry(session, job, out),
             UploadCommand::Dismiss { session } => self.on_dismiss(session, out),
+        }
+    }
+
+    /// Creates the picker's new album on a side thread (secretbox + blocking
+    /// POST /collections, `collection.ts:89-117`); the answer lands through
+    /// [`Self::drain`] like every other reply. Without a master key (or once
+    /// closing) creation keeps its terminal failure fallback. Errors collapse
+    /// to `()`: the UI machine's only handle is that fallback, and a retry
+    /// simply creates again.
+    fn on_create_collection(&mut self, attempt: CreateAttempt, name: String, out: &mut Vec<UploadReply>) {
+        let failed = |out: &mut Vec<UploadReply>| out.push(UploadReply::CollectionCreateFailed { attempt });
+        if self.closing {
+            return failed(out);
+        }
+        let Some(master_key) = self.master_key.as_ref() else {
+            return failed(out);
+        };
+        if self.create_in_flight {
+            // One picker creation at a time: a second command while the first
+            // POST is airborne gets the failure fallback, never a second album.
+            return failed(out);
+        }
+        self.create_in_flight = true;
+        let master_key = Key::from_bytes(*master_key.as_bytes());
+        let transport = self.transport.clone();
+        let tx = self.create_tx.clone();
+        let waker = self.create_waker.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ente-upload-create".to_string())
+            .spawn(move || {
+                let collection = create_collection_remote(&transport, &master_key, &name);
+                let _ = tx.send(CreateOutcome { attempt, collection });
+                waker();
+            });
+        if spawned.is_err() {
+            self.create_in_flight = false;
+            failed(out);
         }
     }
 
@@ -166,6 +227,23 @@ impl UploadPump {
                 Err(_) => break,
             }
         }
+        while let Ok(outcome) = self.create_rx.try_recv() {
+            self.create_in_flight = false;
+            match outcome.collection {
+                Ok((collection_id, key)) => {
+                    // The replica learns this collection on the next sync; the
+                    // upload that follows the create resolves its key here.
+                    self.created_keys.insert(collection_id, key);
+                    out.push(UploadReply::CollectionCreated {
+                        attempt: outcome.attempt,
+                        collection_id,
+                    });
+                }
+                Err(()) => out.push(UploadReply::CollectionCreateFailed {
+                    attempt: outcome.attempt,
+                }),
+            }
+        }
     }
 
     /// Shutdown (sign-out/teardown): cancels every runner job, drains what is
@@ -179,6 +257,21 @@ impl UploadPump {
         self.map_events(events, out);
         self.drain(out);
         self.pool.close();
+    }
+
+    /// The replica resolver first; when it can supply the key the cached
+    /// created key is retired (the replica copy is the same key after sync),
+    /// which bounds the cache to collections no sync has reached yet. Before
+    /// any sync the created key is the only source. Every lookup goes through
+    /// here, including the refused-job restart path.
+    fn collection_key(&mut self, collection_id: i64) -> Option<Key> {
+        if let Some(key) = (self.resolver)(collection_id) {
+            self.created_keys.remove(&collection_id);
+            return Some(key);
+        }
+        self.created_keys
+            .get(&collection_id)
+            .map(|key| Key::from_bytes(*key.as_bytes()))
     }
 
     fn on_start(&mut self, start: UploadStart, out: &mut Vec<UploadReply>) {
@@ -200,7 +293,7 @@ impl UploadPump {
         if files.len() > MAX_UPLOAD_FILES {
             return refused(out, UploadRefusal::TooManyFiles { count: files.len() });
         }
-        let Some(key) = (self.resolver)(collection_id) else {
+        let Some(key) = self.collection_key(collection_id) else {
             return refused(out, UploadRefusal::Closed);
         };
         let jobs: Vec<JobId> = files.iter().map(|file| file.job).collect();
@@ -326,7 +419,7 @@ impl UploadPump {
                 && let Some(input) = self.inputs.get(&job).cloned()
             {
                 // Refused at admission (not in the runner): restart the single file.
-                let Some(key) = (self.resolver)(collection_id) else {
+                let Some(key) = self.collection_key(collection_id) else {
                     out.push(UploadReply::Refused {
                         session,
                         job: Some(job),
@@ -529,6 +622,25 @@ fn replica_seeder(
             offset += page.len();
         }
     })
+}
+
+/// The create itself, on the side thread: a fresh collection key, the key
+/// secretboxed under the master key, the name secretboxed under the new key
+/// (`collection.ts:89-105` — `encryptBox` is libsodium secretbox, the vendored
+/// `ente_core::crypto::secretbox`), then `POST /collections`.
+fn create_collection_remote(transport: &HttpTransport, master_key: &Key, name: &str) -> Result<(i64, Key), ()> {
+    let key = Key::generate();
+    let encrypted_key = secretbox::encrypt(key.as_bytes(), master_key);
+    let encrypted_name = secretbox::encrypt(name.as_bytes(), &key);
+    let id = transport
+        .create_collection(&CreateCollectionRequest {
+            encrypted_key: encrypted_key.encrypted_data,
+            key_nonce: encrypted_key.nonce.as_bytes().to_vec(),
+            encrypted_name: encrypted_name.encrypted_data,
+            name_nonce: encrypted_name.nonce.as_bytes().to_vec(),
+        })
+        .map_err(|_| ())?;
+    Ok((id, key))
 }
 
 /// Extension-based media identity. Content sniffing belongs to the media slice;

@@ -81,8 +81,9 @@ pub enum TransportError {
 
 pub struct UploadUrlRequest {
     pub content_length: u64,
-    /// Ciphertext MD5 is implemented with the multipart slice; single-object slice 2
-    /// sends `None`, matching a client with checksum-protected uploads disabled.
+    /// Base64 MD5 of the ciphertext about to be PUT. The runner always sends
+    /// it (checksum-protected URLs, `upload-service.ts:1360-1365`); `None`
+    /// remains for transports/callers on the retired pooled endpoint.
     pub content_md5: Option<SecretString>,
 }
 
