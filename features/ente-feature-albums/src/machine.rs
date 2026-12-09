@@ -249,19 +249,17 @@ pub enum AlbumsEvent {
         engine_generation: u64,
         jpeg: Vec<u8>,
     },
-    /// The engine could not fetch this cover: fail closed; a reload re-admits it.
     CoverThumbFailed {
         file_id: i64,
         token: u64,
         engine_generation: u64,
     },
-    /// Queue-full rejection: listed attempts fail closed; `overflowed` fails all live. No timers.
     CoversOverloaded {
         requests: Vec<ente_sync::ThumbRequest>,
         overflowed: bool,
+        watermark: u64,
         engine_generation: u64,
     },
-    /// Batch send failed: named attempts fail closed, not wedge.
     CoverRequestFailed {
         requests: Vec<ente_sync::ThumbRequest>,
         engine_generation: u64,
@@ -283,12 +281,10 @@ pub enum AlbumsEffect {
     OpenAlbum(i64),
     /// Submit a cover decode to the pool.
     Decode(Job),
-    /// Fetch these covers at `engine_generation` with this feature's [`ente_sync::ThumbOwner`].
     RequestCovers {
         requests: Vec<CoverFetch>,
         engine_generation: u64,
     },
-    /// Drop in-flight fetches for these attempts only; retained covers keep theirs.
     CancelFetches {
         requests: Vec<ente_sync::ThumbRequest>,
     },
@@ -731,7 +727,7 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
             token,
             engine_generation,
             jpeg,
-        } => crate::fetch::thumb_ready(state, file_id, token, engine_generation, jpeg),
+        } => crate::fetch::thumb_ready(state, file_id, token, engine_generation, &jpeg),
         AlbumsEvent::CoverThumbFailed {
             file_id,
             token,
@@ -740,17 +736,16 @@ pub fn step(state: &mut AlbumsState, event: AlbumsEvent) -> Vec<AlbumsEffect> {
         AlbumsEvent::CoversOverloaded {
             requests,
             overflowed,
+            watermark,
             engine_generation,
-        } => crate::fetch::overloaded(state, requests, overflowed, engine_generation),
+        } => crate::fetch::overloaded(state, requests, overflowed, watermark, engine_generation),
         AlbumsEvent::CoverRequestFailed {
             requests,
             engine_generation,
         } => crate::fetch::request_failed(state, requests, engine_generation),
     }
 }
-/// Post-transition work for `Ready`: lay out if unmeasured and admit visible covers.
-/// Fixtures admit synthetic decodes; production fetches through the engine at the linked
-/// handle's current fence and decodes the answered bytes.
+/// Post-transition `Ready` work: lay out if unmeasured, then admit visible covers.
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub fn after_step(state: &mut AlbumsState) -> Vec<AlbumsEffect> {
     after_step_with(state, CoverSource::Synthetic, 0)

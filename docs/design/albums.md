@@ -140,14 +140,20 @@ submit (`SubmitError::Full`/`TooLarge`, `crates/ente-media/src/pool.rs:155-167`)
 Every admitted fetch is answered exactly once too (`CoverThumbReady`/`CoverThumbFailed`,
 or the engine's `ThumbnailsOverloaded`): the scheduler answers every admitted attempt for
 this owner's fence, and a fence always clears the entries first, so no fetch waits without
-an answer. A refused fetch batch fails closed through `CoverRequestFailed`; a whole batch
+an answer. Albums sharing one cover file share one fetch attempt (the scheduler keys jobs
+by file, so a second token would supersede the first unanswered) and one answer fans out to
+each waiting album; cancelling or reloading away one sharer never cancels the shared fetch
+under a visible one. A truncated overload fails only attempts at or below its watermark,
+never a fetch minted after the notice was generated. A refused fetch batch fails closed
+through `CoverRequestFailed`; a whole batch
 the signed-out scheduler refuses arrives as `Error { operation: thumbnail }` and fails every
 live fetch closed, since it names no attempt. Relinking a replacement engine handle retires
 in-flight fetches — their old queue can never answer — and re-admits the visible ones at the
 new fence with fresh tokens (decodes in the local pool survive the relink). Failures fail
 the cover closed (terminal for this mount; a reload re-admits it) rather than spinning
 without a timer; our own cancels and superseded generations are silent. A sign-out fences
-the engine one generation past the live fetches, so late answers are dropped at drain and
+the engine one generation past the current fence whether or not any fetch is live (a
+retired fetch can still have a queued answer), so late answers are dropped at drain and
 can never match the next session's re-minted tokens. Each consumer fetches under its own
 [`ThumbOwner`](https://github.com/Wraient/ente-rune/issues/134): the gallery timeline and
 the albums overview share one engine queue without superseding or cancelling each other's

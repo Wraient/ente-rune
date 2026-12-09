@@ -43,8 +43,7 @@ impl Albums {
         }
     }
 
-    /// Adopts the shell's engine and consumer identities. A restart settles an in-flight
-    /// page as failed, retires live fetches and re-admits them below; decodes keep painting.
+    /// Adopts the shell's engine/identities; a restart settles pages and re-admits fetches.
     pub fn link_engine(&mut self, engine: EngineHandle, owner: QueryOwner) {
         let generation = engine.worker_generation();
         let thumb_owner = engine.thumb_owner();
@@ -79,9 +78,7 @@ impl Albums {
         }
     }
 
-    /// Query answers need this feature's `QueryOwner` and worker generation; thumbnail
-    /// answers need its [`ThumbOwner`](ente_sync::ThumbOwner), so the gallery's never step
-    /// this machine.
+    /// Answers must echo this feature's `QueryOwner`/`ThumbOwner`; the gallery's never step this machine.
     pub fn engine_event(&mut self, event: &EngineEvent) -> bool {
         match event {
             EngineEvent::ThumbnailReady {
@@ -127,18 +124,18 @@ impl Albums {
                 generation,
                 requests,
                 overflowed,
-                watermark: _,
+                watermark,
                 owner,
             } => {
                 if self.thumb_owner() != Some(*owner) {
                     return false;
                 }
-                // Albums fail closed without timers, so the watermark never defers:
-                // only the listed attempts and the truncation flag matter.
+                // Fail closed without timers; the watermark bounds truncated-notice failures.
                 self.handle(
                     AlbumsEvent::CoversOverloaded {
                         requests: requests.clone(),
                         overflowed: *overflowed,
+                        watermark: *watermark,
                         engine_generation: *generation,
                     },
                     None,
@@ -195,6 +192,7 @@ impl Albums {
                     AlbumsEvent::CoversOverloaded {
                         requests: Vec::new(),
                         overflowed: true,
+                        watermark: u64::MAX,
                         engine_generation: generation,
                     },
                     None,
@@ -204,8 +202,7 @@ impl Albums {
         }
     }
 
-    /// A completed sign-out: drop the list and retire a page in flight. Live cover fetches
-    /// are fenced one engine generation ahead too (tokens restart at zero).
+    /// A completed sign-out: drop the list, retire the page, fence fetches (tokens restart).
     fn signed_out(&mut self) -> bool {
         self.signed_in = false;
         self.open_album.clear();
@@ -238,12 +235,9 @@ impl Albums {
         }
     }
 
-    /// Fence live fetches one generation past the current fence: late answers are dropped
-    /// at drain and cannot match the next session's re-minted tokens.
+    /// Fence one generation past the current fence, cancelled targets or not: late answers
+    /// drop at drain and cannot match the next session's re-minted tokens.
     fn fence_covers(&self, targets: Vec<ente_sync::ThumbRequest>) {
-        if targets.is_empty() {
-            return;
-        }
         let (owner, engine) = match &self.engine {
             EngineLink::Linked {
                 engine, thumb_owner, ..
@@ -441,7 +435,6 @@ impl Albums {
             .collect();
         let command = Command::RequestThumbnails {
             requests: batch,
-            // Visible covers share the timeline tiles' priority: they are on screen now.
             priority: 1,
             generation: engine_generation,
             owner,
@@ -451,8 +444,7 @@ impl Albums {
         }
     }
 
-    /// Drops these fetches only; retained covers keep theirs. A dropped cancel is only
-    /// wasted bandwidth: the fresh token supersedes the orphan and its answer matches none.
+    /// Drops these fetches only; a dropped cancel only wastes bandwidth (fresh token supersedes).
     fn cancel_fetches(&self, requests: Vec<ente_sync::ThumbRequest>) {
         let (owner, engine) = match &self.engine {
             EngineLink::Linked {

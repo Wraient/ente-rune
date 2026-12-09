@@ -61,7 +61,6 @@ pub(crate) enum EngineLink {
         engine: EngineHandle,
         /// This consumer's query identity; only answers echoed for it are accepted.
         owner: QueryOwner,
-        /// This consumer's thumbnail identity; thumbnail answers echo it.
         thumb_owner: ente_sync::ThumbOwner,
         generation: u64,
     },

@@ -49,14 +49,19 @@ struct RealEngine {
 /// Starts the real engine resumed into `user_id`'s fixture session, with the replica seeded
 /// by `seed` and the album-and-cover pairs staged as decrypted cache bytes, so the media
 /// worker needs no network.
-fn real_engine(user_id: i64, albums: &[(i64, i64)], contents: impl Fn(i64) -> Vec<u8>) -> RealEngine {
+fn real_engine(
+    user_id: i64,
+    albums: &[(i64, i64)],
+    contents: impl Fn(i64) -> Vec<u8>,
+    plaintext_fallback: bool,
+) -> RealEngine {
     let dir = tempfile::tempdir().expect("temporary profile");
     let config = Config {
         endpoint: "https://test.invalid".into(),
         data_dir: dir.path().join("data"),
         cache_dir: dir.path().join("cache"),
         thumbnail_cache_bytes: 1 << 20,
-        plaintext_session_fallback: true,
+        plaintext_session_fallback: plaintext_fallback,
     };
     let (wake_tx, wake) = std::sync::mpsc::channel();
     let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -175,7 +180,7 @@ fn ready_with_no_fetches(albums: &Albums) -> bool {
 /// the pool and painted. No answer is hand-built.
 #[test]
 fn real_engine_query_fetch_and_publish_paint_the_album_photo() {
-    let real = real_engine(7, &[(1, 33)], |_| ente_media::synthetic::jpeg(11));
+    let real = real_engine(7, &[(1, 33)], |_| ente_media::synthetic::jpeg(11), true);
     let handle = real.engine.handle();
     let owner = handle.query_owner();
     let ui: rune::Waker = Arc::new(|| {});
@@ -228,13 +233,18 @@ fn real_engine_query_fetch_and_publish_paint_the_album_photo() {
 /// others painted: fail closed, no timer, settled.
 #[test]
 fn real_engine_decode_failure_fails_the_cover_closed() {
-    let real = real_engine(7, &[(1, 33), (2, 44)], |cover| {
-        if cover == 33 {
-            ente_media::synthetic::jpeg(11)
-        } else {
-            b"not a jpeg".to_vec()
-        }
-    });
+    let real = real_engine(
+        7,
+        &[(1, 33), (2, 44)],
+        |cover| {
+            if cover == 33 {
+                ente_media::synthetic::jpeg(11)
+            } else {
+                b"not a jpeg".to_vec()
+            }
+        },
+        true,
+    );
     let handle = real.engine.handle();
     let owner = handle.query_owner();
     let ui: rune::Waker = Arc::new(|| {});
@@ -275,7 +285,7 @@ fn real_engine_decode_failure_fails_the_cover_closed() {
 /// generation fence tells them apart. This is the logout→login hazard on a shared machine.
 #[test]
 fn late_answer_from_the_previous_session_cannot_paint_the_new_cover() {
-    let real = real_engine(7, &[(1, 33)], |_| ente_media::synthetic::jpeg(11));
+    let real = real_engine(7, &[(1, 33)], |_| ente_media::synthetic::jpeg(11), true);
     let handle = real.engine.handle();
     let owner = handle.query_owner();
     let ui: rune::Waker = Arc::new(|| {});
@@ -372,6 +382,15 @@ fn late_answer_from_the_previous_session_cannot_paint_the_new_cover() {
     let previous = ente_media::decode_cover(&ente_media::synthetic::jpeg(11), 144).expect("fixture decodes");
     assert!(painted == current.pixels, "the new session's cover paints");
     assert!(previous.pixels != current.pixels, "the fixture images differ");
+    // A second sign-out fences too, even though the painted cover is no longer fetching:
+    // a retired fetch can still have a queued answer naming token 0 at this generation.
+    let settled_generation = handle.thumbnail_generation(thumb_owner);
+    assert!(albums.engine_event(&signed_out()));
+    assert_eq!(
+        handle.thumbnail_generation(thumb_owner),
+        settled_generation + 1,
+        "sign-out fences past retired fetches as well as live ones"
+    );
     real.engine.shutdown().expect("engine stops");
     drop(real.dir);
 }
@@ -594,4 +613,69 @@ fn a_foreign_owner_answer_never_steps_the_albums_machine() {
         Some(CoverState::Fetching { .. })
     ));
     engine.shutdown().expect("engine stops");
+}
+
+/// Two albums naming one cover file share its fetch: the scheduler keys jobs by file,
+/// so each album must still reach a terminal painted state from the one answer.
+#[test]
+fn two_albums_sharing_one_cover_file_both_paint() {
+    let real = real_engine(7, &[(1, 33), (2, 33)], |_| ente_media::synthetic::jpeg(11), true);
+    let handle = real.engine.handle();
+    let owner = handle.query_owner();
+    let ui: rune::Waker = Arc::new(|| {});
+    let mut albums = Albums::loading().with_manual_decoder();
+    albums.start(&ui);
+    albums.link_engine(handle, owner);
+    pump_until(&real.engine, &real.wake, &mut albums, ready_albums);
+    albums.handle(
+        AlbumsEvent::Resized {
+            width: 1000.0,
+            scale: 1.0,
+            narrow: false,
+        },
+        None,
+    );
+    albums.handle(AlbumsEvent::VisibleRows(0..100), None);
+    pump_until(&real.engine, &real.wake, &mut albums, ready_with_no_fetches);
+    albums.drive_decodes();
+    albums.poll();
+    let expected = ente_media::decode_cover(&ente_media::synthetic::jpeg(11), 144).expect("fixture decodes");
+    let AlbumsState::Ready(data) = albums.state() else {
+        panic!("still ready")
+    };
+    for album in [1, 2] {
+        let cover = data.covers.get(&album).expect("cover");
+        assert!(
+            matches!(cover.state, CoverState::Ready { .. }),
+            "album {album} settles painted, never wedged fetching"
+        );
+        assert_eq!(
+            cover.pixels.to_rgba().expect("painted").2,
+            expected.pixels,
+            "album {album} paints the shared cover"
+        );
+    }
+    assert!(albums.settled(), "both answers in: idle draws no frames");
+    real.engine.shutdown().expect("engine stops");
+    drop(real.dir);
+}
+
+/// `test_support::start` promises a resumed session even when the caller's config
+/// disables the plaintext fallback the fixture was seeded through.
+#[test]
+fn real_engine_resumes_despite_caller_disabling_the_fallback() {
+    let real = real_engine(7, &[(1, 33)], |_| ente_media::synthetic::jpeg(11), false);
+    let handle = real.engine.handle();
+    let owner = handle.query_owner();
+    let ui: rune::Waker = Arc::new(|| {});
+    let mut albums = Albums::loading().with_manual_decoder();
+    albums.start(&ui);
+    albums.link_engine(handle, owner);
+    pump_until(&real.engine, &real.wake, &mut albums, ready_albums);
+    let AlbumsState::Ready(data) = albums.state() else {
+        panic!("the resumed session loads its albums")
+    };
+    assert_eq!(data.albums.iter().map(|album| album.id).collect::<Vec<_>>(), vec![1]);
+    real.engine.shutdown().expect("engine stops");
+    drop(real.dir);
 }

@@ -406,6 +406,7 @@ fn overload_lists_fail_closed_and_truncation_fails_every_live_fetch() {
         AlbumsEvent::CoversOverloaded {
             requests: listed,
             overflowed: false,
+            watermark: u64::MAX,
             engine_generation: ENGINE_GEN,
         },
         CoverSource::Engine,
@@ -434,6 +435,7 @@ fn overload_lists_fail_closed_and_truncation_fails_every_live_fetch() {
         AlbumsEvent::CoversOverloaded {
             requests: Vec::new(),
             overflowed: true,
+            watermark: u64::MAX,
             engine_generation: ENGINE_GEN,
         },
         CoverSource::Engine,
@@ -453,6 +455,7 @@ fn overload_lists_fail_closed_and_truncation_fails_every_live_fetch() {
         AlbumsEvent::CoversOverloaded {
             requests: Vec::new(),
             overflowed: true,
+            watermark: u64::MAX,
             engine_generation: ENGINE_GEN,
         },
         CoverSource::Engine,
@@ -571,4 +574,47 @@ fn reload_with_a_changed_cover_file_cancels_and_refetches() {
         ENGINE_GEN,
     );
     assert!(fx.is_empty());
+}
+
+#[test]
+fn truncated_notice_spares_fetches_minted_after_its_watermark() {
+    // A truncated notice is generated for one rejected batch (watermark = its newest
+    // token) but delivered later; fetches minted after it were never rejected, and the
+    // scheduler may already have accepted them. Only attempts at or below the watermark
+    // may have been dropped unlisted, so only those fail.
+    let mut state = ready_engine(ENGINE_GEN);
+    let fx = show_all(&mut state, ENGINE_GEN);
+    let batch = fetches(&fx);
+    assert!(batch.len() > 1);
+    let (first, last) = (batch[0], batch[batch.len() - 1]);
+    assert!(first.token < last.token);
+    let fx = advance_with(
+        &mut state,
+        AlbumsEvent::CoversOverloaded {
+            requests: Vec::new(),
+            overflowed: true,
+            watermark: first.token,
+            engine_generation: ENGINE_GEN,
+        },
+        CoverSource::Engine,
+        ENGINE_GEN,
+    );
+    assert!(fx.iter().any(|effect| matches!(effect, AlbumsEffect::Rebuild)));
+    let AlbumsState::Ready(data) = &state else {
+        panic!("not ready");
+    };
+    assert!(
+        matches!(
+            data.covers.get(&first.album).map(|cover| &cover.state),
+            Some(CoverState::Failed)
+        ),
+        "an attempt at the watermark may have been dropped unlisted"
+    );
+    assert!(
+        matches!(
+            data.covers.get(&last.album).map(|cover| &cover.state),
+            Some(CoverState::Fetching { .. })
+        ),
+        "a fetch minted after the notice was never rejected and keeps its attempt"
+    );
 }

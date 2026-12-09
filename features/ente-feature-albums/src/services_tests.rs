@@ -15,9 +15,8 @@ use ente_sync::{
 };
 
 use super::Albums;
-use super::fixture;
 use super::loader::LoaderState;
-use super::machine::{AlbumsEvent, AlbumsState, CoverState};
+use super::machine::{AlbumsEvent, AlbumsState};
 
 /// A real engine on a throwaway profile: no session, no network (`test.invalid`).
 fn engine() -> (tempfile::TempDir, Engine) {

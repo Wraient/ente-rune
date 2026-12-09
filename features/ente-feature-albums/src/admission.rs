@@ -1,6 +1,4 @@
-//! Visible-cover admission under entry/byte budgets; fixtures
-//! decode synthetic art; production fetches the album's cover photo through the engine
-//! (`AlbumTile.tsx:41-46`, ente rev `82415edd`) and decodes its bytes.
+//! Visible-cover admission under entry/byte budgets; production fetches cover photos via the engine.
 
 #![forbid(unsafe_code)]
 
@@ -12,9 +10,7 @@ use super::machine::{AlbumsEffect, CoverFetch, CoverSource, ReadyData};
 use crate::covers::{Cover, CoverState, MAX_COVER_BYTES, MAX_COVER_ENTRIES, cover_cost};
 use crate::layout::{AlbumRow, LayoutState};
 
-/// Admit covers in the visible rows and cancel the rest. Every `Decode` must be answered
-/// once (`CoverDecoded`/`CoverDropped`; a refused submit synthesizes `Budget`) and every
-/// fetch too, so none waits without an answer and no timer is armed.
+/// Admit visible covers, cancel the rest; every decode/fetch is answered exactly once, no timers.
 pub(crate) fn admit(data: &mut ReadyData, fx: &mut Vec<AlbumsEffect>, source: CoverSource, engine_generation: u64) {
     let (LayoutState::Measured(layout), Some(visible)) = (&data.layout, &data.visible) else {
         return;
@@ -45,9 +41,8 @@ pub(crate) fn admit(data: &mut ReadyData, fx: &mut Vec<AlbumsEffect>, source: Co
                 stale.push((*id, token));
             }
             CoverState::Fetching { file_id, token, .. } if !wanted_set.contains(id) => {
-                // A scrolled-away fetch retires to `Absent` and releases its reservation:
-                // the cancel is sent once, and the late answer matches nothing. A fresh
-                // token fences it off on re-admission.
+                // A scrolled-away fetch retires to `Absent`, releasing its reservation; the
+                // late answer matches nothing and re-admission mints a fresh token.
                 cover.state = CoverState::Absent;
                 stale_fetches.push(ente_sync::ThumbRequest { id: file_id, token });
                 released += cost;
@@ -61,18 +56,24 @@ pub(crate) fn admit(data: &mut ReadyData, fx: &mut Vec<AlbumsEffect>, source: Co
         }
     }
     data.covers.reserved = data.covers.reserved.saturating_sub(released);
+    stale_fetches.retain(|request| {
+        !data.covers.entries.values().any(|cover| {
+            matches!(cover.state, CoverState::Fetching { file_id, token, .. } if file_id == request.id && token == request.token)
+        })
+    });
     let cancelled = !stale.is_empty();
     if cancelled {
         fx.push(AlbumsEffect::CancelCovers { targets: stale });
     }
     let fetches_cancelled = !stale_fetches.is_empty();
     if fetches_cancelled {
-        // The services layer sends the cancel at its current fence: every live fetch in
-        // one covers lifetime shares it, and retained fetches keep theirs.
         fx.push(AlbumsEffect::CancelFetches {
             requests: stale_fetches,
         });
     }
+    // Albums sharing one cover file share its fetch attempt (scheduler keys jobs by file).
+    let mut live_tokens: std::collections::HashMap<i64, u64> =
+        data.covers.fetching().into_iter().map(|(_, f, t)| (f, t)).collect();
     let mut admitted = false;
     let mut evicted = false;
     let mut wanted: Vec<i64> = wanted_set.iter().copied().collect();
@@ -86,9 +87,8 @@ pub(crate) fn admit(data: &mut ReadyData, fx: &mut Vec<AlbumsEffect>, source: Co
         if !absent {
             continue;
         }
-        // The entry cap binds only new keys: a retired `Absent` entry already holds its
-        // slot, so re-admitting it at a full map must not wait for an eviction that can
-        // never free a visible slot (round-2 review). The byte cap binds both cases.
+        // The entry cap binds only new keys (a retired `Absent` already holds its slot);
+        // the byte cap binds both.
         let adds_key = !data.covers.entries.contains_key(&id);
         if (adds_key && data.covers.entries.len() >= MAX_COVER_ENTRIES) || data.covers.reserved + cost > cap {
             evicted |= data.covers.evict_offscreen_ready(&wanted_set, cost, cap);
@@ -104,8 +104,14 @@ pub(crate) fn admit(data: &mut ReadyData, fx: &mut Vec<AlbumsEffect>, source: Co
         else {
             continue;
         };
-        let token = data.covers.next_token;
-        data.covers.next_token += 1;
+        let (token, fresh) = if let Some(shared) = live_tokens.get(&file_id) {
+            (*shared, false)
+        } else {
+            let minted = data.covers.next_token;
+            data.covers.next_token += 1;
+            live_tokens.insert(file_id, minted);
+            (minted, true)
+        };
         let generation = data.covers.generation;
         data.covers.reserved += cost;
         match source {
@@ -137,11 +143,13 @@ pub(crate) fn admit(data: &mut ReadyData, fx: &mut Vec<AlbumsEffect>, source: Co
                         },
                     },
                 );
-                fetches.push(CoverFetch {
-                    album: id,
-                    file: file_id,
-                    token,
-                });
+                if fresh {
+                    fetches.push(CoverFetch {
+                        album: id,
+                        file: file_id,
+                        token,
+                    });
+                }
             }
         }
         admitted = true;
@@ -152,13 +160,11 @@ pub(crate) fn admit(data: &mut ReadyData, fx: &mut Vec<AlbumsEffect>, source: Co
             engine_generation,
         });
     }
-    // An emptied visible range (or a range needing no admission) still leaves the previous
-    // set resident: trim offscreen `Ready` covers back under the cap (round-2 review).
-    // `Fetching`/`Decoding`/`Cancelling` charges stay until their answers arrive.
+    // Trim offscreen `Ready` covers back under the cap even when nothing admits;
+    // in-flight charges stay until their answers arrive.
     evicted |= data.covers.trim_offscreen_ready_to_cap(&wanted_set, cap);
-    // An eviction that still leaves the admission blocked must still rebuild: the view
-    // holds a clone of the dropped handle and releases it only on `Rebuild` (round-2
-    // review; checklist #46).
+    // A blocked admission that evicted must still rebuild: the view drops its clone of
+    // the evicted handle only on `Rebuild` (checklist #46).
     if admitted || cancelled || fetches_cancelled || evicted {
         fx.push(AlbumsEffect::Rebuild);
     }

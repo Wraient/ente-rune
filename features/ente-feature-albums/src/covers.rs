@@ -44,7 +44,6 @@ pub struct Cover {
     pub state: CoverState,
 }
 
-/// Reload carry: merged covers, dropped decodes, dropped fetches (with admission generation).
 pub(crate) type Carry = (Covers, Vec<(i64, u64)>, Vec<(ente_sync::ThumbRequest, u64)>);
 
 pub struct Covers {
@@ -85,7 +84,6 @@ impl Covers {
             .collect()
     }
 
-    /// Live engine fetches as `(album id, file id, token)`.
     pub(crate) fn fetching(&self) -> Vec<(i64, i64, u64)> {
         self.entries
             .iter()
@@ -100,7 +98,6 @@ impl Covers {
             .collect()
     }
 
-    /// Live fetches as cancel targets with their generation (one per covers lifetime).
     pub(crate) fn fetch_targets(&self) -> Vec<(ente_sync::ThumbRequest, u64)> {
         self.entries
             .values()
@@ -124,8 +121,7 @@ impl Covers {
         self.decoding().into_iter().map(|(id, _, token)| (id, token)).collect()
     }
 
-    /// Retire engine fetches when the shell links a replacement handle (its queue is gone
-    /// and can never answer). Decodes and `Ready` stay: the pool survives the relink.
+    /// Retire engine fetches on relink (old queue never answers); decodes/`Ready` stay.
     pub(crate) fn retire_inflight(&mut self) -> bool {
         let cost = cover_cost(self.target_px);
         let mut released = 0usize;
@@ -191,6 +187,11 @@ impl Covers {
             }
             kept.insert(id, cover);
         }
+        fetch_cancels.retain(|(request, _)| {
+            !kept.values().any(|cover| {
+                matches!(cover.state, CoverState::Fetching { file_id, token, .. } if file_id == request.id && token == request.token)
+            })
+        });
         cancels.sort_unstable();
         fetch_cancels.sort_by_key(|(request, generation)| (request.id, request.token, *generation));
         self.entries = kept;
@@ -311,23 +312,6 @@ pub(crate) fn live_cover(
     entries.get_mut(&id).filter(|cover| {
         matches!(cover.state, CoverState::Decoding { generation: g, token: t }
             | CoverState::Cancelling { generation: g, token: t } if g == generation && t == token)
-    })
-}
-
-/// The cover whose in-flight engine fetch this answer names, if it is still live.
-/// Matches the album's entry by its cover file, attempt token and engine generation:
-/// a re-admitted fetch mints a fresh token, so a stale answer changes nothing, and a
-/// fence moves the engine generation while clearing the entries that could match it.
-pub(crate) fn live_fetch(
-    entries: &mut HashMap<i64, Cover>,
-    file_id: i64,
-    token: u64,
-    engine_generation: u64,
-) -> Option<(&mut Cover, i64)> {
-    entries.iter_mut().find_map(|(id, cover)| {
-        matches!(cover.state, CoverState::Fetching { file_id: file, token: t, engine_generation: g }
-            if file == file_id && t == token && g == engine_generation)
-        .then_some((cover, *id))
     })
 }
 

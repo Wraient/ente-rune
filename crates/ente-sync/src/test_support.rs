@@ -10,17 +10,14 @@ use ente_store::Store;
 
 use crate::{Config, Engine, profile, session};
 
-/// A running engine signed in to a fixture account.
 pub struct SignedIn {
     pub engine: Engine,
-    /// This account's thumbnail cache: staging `<file_id>.jpg` here serves the media worker.
     pub cache_dir: PathBuf,
 }
 
-/// Starts a real engine resumed into `user_id`'s session; `seed` fills the replica first.
 #[cfg(feature = "test-support")]
 pub fn start(
-    config: Config,
+    mut config: Config,
     waker: Arc<dyn Fn() + Send + Sync>,
     user_id: i64,
     seed: impl FnOnce(&mut Store) -> Result<()>,
@@ -35,13 +32,13 @@ pub fn start(
     }
     seed_plaintext_session(&config.data_dir, &config.endpoint, user_id)?;
     let cache_dir = profile::owner_cache(&config.cache_dir, &owner)?;
+    config.plaintext_session_fallback = true;
     Ok(SignedIn {
         engine: Engine::start(config, waker)?,
         cache_dir,
     })
 }
 
-/// Writes the fixture session a [`crate::Engine::start`] resumes into, via the save path.
 #[cfg(feature = "test-support")]
 pub(crate) fn seed_plaintext_session(data_dir: &Path, origin: &str, user_id: i64) -> Result<()> {
     let vault = session::Vault::with_entry(None, data_dir, origin, true);
@@ -49,7 +46,6 @@ pub(crate) fn seed_plaintext_session(data_dir: &Path, origin: &str, user_id: i64
     Ok(())
 }
 
-/// A vault without a keyring whose plaintext fallback holds a session for `user_id`.
 #[cfg(test)]
 pub(crate) fn test_vault_with_session(data_dir: &Path, origin: &str, user_id: i64) -> Result<session::Vault> {
     let vault = session::Vault::with_entry(None, data_dir, origin, true);
