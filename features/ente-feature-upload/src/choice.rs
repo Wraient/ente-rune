@@ -46,18 +46,21 @@ pub(crate) fn dialog<S: 'static>(
                 ),
         );
     } else {
-        let mut rows = col().key("upload-albums-scroll").w_full();
+        // The scroll viewport is the element carrying the `max_h` bound (see
+        // `progress::rows`): an unbounded inner viewport would lay out at full
+        // content height and the outer clip would hide every row past the cap
+        // with no way to reach it.
+        let mut list = col()
+            .key("upload-albums")
+            .w_full()
+            .max_h(320.0)
+            .min_h(0.0)
+            .clip_rounded(radius::TILE)
+            .scroll(rune::ScrollSpec { stick_bottom: false });
         for album in albums {
-            rows = rows.child(album_row::<S>(p, album, lens_mut));
+            list = list.child(album_row::<S>(p, album, lens_mut));
         }
-        body = body.child(
-            col()
-                .key("upload-albums")
-                .w_full()
-                .max_h(320.0)
-                .clip_rounded(radius::TILE)
-                .child(rows.scroll(rune::ScrollSpec { stick_bottom: false })),
-        );
+        body = body.child(list);
     }
     body
 }

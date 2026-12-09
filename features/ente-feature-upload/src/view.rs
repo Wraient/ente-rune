@@ -76,6 +76,14 @@ impl UploadPanel {
         let effects = step(&mut self.state, event);
         self.effects.extend(effects);
         self.sync_floors();
+        // The name buffer belongs to the choice surface: leaving it clears
+        // the field for the next session, so a stale name can never arm
+        // Create (or submit on Enter) for an unrelated upload. `Failed`
+        // stays in `ChoosingCollection`, so a failed create keeps the typed
+        // name for retry.
+        if !matches!(self.state, UploadUiState::ChoosingCollection { .. }) && !self.name.text.is_empty() {
+            self.name.replace_text("");
+        }
     }
 
     /// Drains the queued [`UploadUiEffect`]s in dispatch order.

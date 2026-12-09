@@ -11,7 +11,7 @@ use ente_upload::{Failure, JobId, Outcome, Stage};
 use rune::{App, AppSpec, Env};
 
 use crate::fixture;
-use crate::machine::{FileUiState, UploadUiEffect, UploadUiEvent, UploadUiState};
+use crate::machine::{ChoicePhase, FileUiState, UploadUiEffect, UploadUiEvent, UploadUiState};
 use crate::view::{AlbumOption, UploadPanel, view};
 
 struct Harness {
@@ -489,6 +489,94 @@ fn choice_with_no_albums_names_the_create_entry() {
         "empty choice must point at creation: {shown:?}"
     );
     assert!(rt.find("upload-album-create").is_some());
+}
+
+#[test]
+fn long_album_list_scrolls_the_last_row_into_view() {
+    // 60 albums overflow the 320 pt cap; the viewport (not an unbounded
+    // inner box) scrolls, so a wheel reaches the last row and it paints
+    // under its own position.
+    let owned: Vec<AlbumOption> = (0..60)
+        .map(|i| AlbumOption {
+            id: i,
+            name: format!("Album {i:02}"),
+            file_count: i as u64,
+        })
+        .collect();
+    let mut rt = rendered_with(choosing_panel(), owned, true);
+    let viewport = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("upload-albums"))
+        .expect("album list viewport mounts");
+    assert!(
+        viewport.rect[3] <= 320.5,
+        "viewport must be capped, got {:?}",
+        viewport.rect
+    );
+    let last_key = "upload-album-59";
+    let last = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(last_key))
+        .expect("last row mounts");
+    assert!(
+        last.rect[1] + last.rect[3] > viewport.rect[1] + viewport.rect[3] + 100.0,
+        "60 rows must overflow the cap, last {last:?} vs viewport {viewport:?}"
+    );
+    assert_eq!(
+        rt.scroll_at_bottom("upload-albums"),
+        Some(false),
+        "an overflowing list must not start at the bottom"
+    );
+    let (vcx, vcy) = (
+        viewport.rect[0] + viewport.rect[2] / 2.0,
+        viewport.rect[1] + viewport.rect[3] / 2.0,
+    );
+    let mut bottom = false;
+    for _ in 0..60 {
+        rt.wheel(vcx, vcy, -240.0);
+        rt.frame(1.0 / 60.0);
+        if rt.scroll_at_bottom("upload-albums") == Some(true) {
+            bottom = true;
+            break;
+        }
+    }
+    assert!(bottom, "wheel never reached the bottom of the album list");
+    let (x, y) = rt.find(last_key).expect("last row has no position after scrolling");
+    assert!(
+        rt.contains(last_key, x, y),
+        "the last row must paint under its own position after scrolling"
+    );
+}
+
+#[test]
+fn name_buffer_clears_when_leaving_choice() {
+    // The next upload in the same run must open with an empty name field:
+    // leaving the choice state wipes the buffer, so a stale name can never
+    // arm Create for an unrelated session.
+    let mut panel = choosing_panel();
+    panel.set_name("Trip");
+    panel.dispatch(UploadUiEvent::CollectionChosen { collection: 1 });
+    assert!(matches!(panel.state(), UploadUiState::Uploading { .. }));
+    assert_eq!(panel.name_text(), "");
+    // A failed create stays in ChoosingCollection, so the typed name
+    // survives for retry.
+    let mut retry = choosing_panel();
+    retry.set_name("Trip");
+    retry.dispatch(UploadUiEvent::NewAlbumNamed {
+        name: "Trip".to_string(),
+    });
+    let attempt = match retry.state() {
+        UploadUiState::ChoosingCollection {
+            phase: ChoicePhase::Creating { attempt, .. },
+            ..
+        } => *attempt,
+        other => panic!("creating choice lost its phase: {other:?}"),
+    };
+    retry.dispatch(UploadUiEvent::CollectionCreateFailed { attempt });
+    assert!(matches!(retry.state(), UploadUiState::ChoosingCollection { .. }));
+    assert_eq!(retry.name_text(), "Trip");
 }
 
 #[test]
