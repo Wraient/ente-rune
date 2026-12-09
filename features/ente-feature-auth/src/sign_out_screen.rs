@@ -142,6 +142,7 @@ pub(crate) fn dialog<S: 'static>(
         | AuthState::PasskeyWaiting { .. }
         | AuthState::Recovery { .. }
         | AuthState::RecoveryHelp { .. }
+        | AuthState::ChangePassword { .. }
         | AuthState::Busy { .. }
         | AuthState::Failed { .. }
         | AuthState::SignedIn(_)

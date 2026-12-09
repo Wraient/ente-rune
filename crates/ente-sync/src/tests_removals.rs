@@ -73,6 +73,7 @@ fn client(origin: String, master_key: Key) -> Result<Arc<session::Client>> {
         )?,
         thumbnails: ente_core::http::Api::new(ente_core::http::Http::new()?, ApiConfig::new(origin)),
         production: false,
+        token: ente_core::crypto::SecretString::new("test-token".into()),
     }))
 }
 

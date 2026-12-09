@@ -751,7 +751,7 @@ async fn failed_local_wipe_before_a_save_writes_no_credential() -> Result<()> {
     std::fs::write(&cache_file, b"not a directory")?;
     runner.config.cache_dir = cache_file;
     let env = env(&runner, Arc::new(Barrier::default()));
-    let passed = tokio::task::spawn_blocking(move || env.save(&dummy_account(7)).is_ok()).await?;
+    let passed = tokio::task::spawn_blocking(move || env.save(&dummy_account(7), false).is_ok()).await?;
     assert!(!passed, "a save reported success after its local wipe failed");
     assert!(
         runner.vault.signed_out(),

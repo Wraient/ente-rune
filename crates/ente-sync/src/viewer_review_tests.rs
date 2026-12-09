@@ -16,6 +16,7 @@ fn client() -> Arc<Client> {
             ente_core::http::ApiConfig::new("https://test.invalid".into()),
         ),
         production: false,
+        token: ente_core::crypto::SecretString::new("test-token".into()),
     })
 }
 async fn finished(task: &tokio::task::AbortHandle) {

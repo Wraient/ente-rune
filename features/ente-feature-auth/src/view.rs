@@ -24,66 +24,25 @@ use crate::machine::{
     AuthEffect, AuthEvent, AuthState, EmailField, EmailValidity, FlowPurpose, FormSnapshot, IdleResend, ResendPhase,
 };
 use crate::password::{
-    PasswordShown, PasswordShownEvent, PasswordValidity, PasswordValidityEvent, step_password_validity, step_shown,
+    NewPasswordValidity, PasswordShown, PasswordShownEvent, PasswordStrength, PasswordValidity, PasswordValidityEvent,
+    step_password_validity, step_shown,
 };
 use crate::request::AuthRequest;
 use crate::secret::Secret;
 
+mod code_validity;
 mod deep_link;
+mod password_reset;
 mod recovery;
 mod second_factor;
 mod server_error;
 
+pub use code_validity::{CodeValidity, CodeValidityEvent, step_validity};
 pub use recovery::{RecoveryValidity, RecoveryValidityEvent, step_recovery_validity};
 pub use server_error::{ServerError, ServerErrorEvent, step_server_error};
 
 /// OTP length (`VerifyEmailForm.tsx:17`, `/^\d{6}$/`).
 pub const CODE_LEN: usize = 6;
-
-/// Whether the code form shows its local incomplete hint. The machine stays on
-/// `EmailCode` for an incomplete submit (`docs/design/auth.md` §3.1, `+ inline
-/// "Required" hint`), so the view tracks the attempt: armed by a submit while the
-/// buffer holds fewer than six digits, cleared by the next edit (which
-/// revalidates from scratch). Official formik behaves the same: `errors.code`
-/// is set on submit and cleared by the next `setFieldValue`
-/// (`VerifyEmailForm.tsx:26-57`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CodeValidity {
-    Unchecked,
-    Incomplete,
-}
-
-/// [`CodeValidity`] transitions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CodeValidityEvent {
-    /// A digit edit, Backspace/Delete, or paste changed the buffer.
-    Edited { complete: bool },
-    /// A submit was attempted (primary button, `Enter`, or sixth digit).
-    Submitted { complete: bool },
-}
-
-/// Total transition for [`CodeValidity`]: any edit resets to `Unchecked`
-/// (official formik clears the field error on the next `setFieldValue`,
-/// `VerifyEmailForm.tsx:26-57`); only an incomplete submit arms `Incomplete`.
-pub fn step_validity(hint: &mut CodeValidity, event: CodeValidityEvent) {
-    match (*hint, event) {
-        // reason: typing the first digits never hints; only a submit attempt arms it.
-        (CodeValidity::Unchecked, CodeValidityEvent::Edited { .. }) => {}
-        (CodeValidity::Unchecked, CodeValidityEvent::Submitted { complete: false }) => {
-            *hint = CodeValidity::Incomplete;
-        }
-        (CodeValidity::Unchecked, CodeValidityEvent::Submitted { complete: true }) => {}
-        // reason: the next keystroke, delete or paste revalidates from scratch,
-        // so a stale `Required` never survives an edit.
-        (CodeValidity::Incomplete, CodeValidityEvent::Edited { .. }) => {
-            *hint = CodeValidity::Unchecked;
-        }
-        (CodeValidity::Incomplete, CodeValidityEvent::Submitted { complete: false }) => {}
-        (CodeValidity::Incomplete, CodeValidityEvent::Submitted { complete: true }) => {
-            *hint = CodeValidity::Unchecked;
-        }
-    }
-}
 
 /// The login screens' view state: machine state plus typed buffers and view-owned modes.
 pub struct LoginView {
@@ -94,6 +53,14 @@ pub struct LoginView {
     password: TextEdit,
     shown: PasswordShown,
     password_hint: PasswordValidity,
+    /// Post-recovery reset fields: both secure, with their own reveal toggles, the
+    /// confirm error and the zxcvbn strength shown under the first field.
+    new_password: TextEdit,
+    new_password_shown: PasswordShown,
+    confirm_password: TextEdit,
+    confirm_password_shown: PasswordShown,
+    new_password_hint: NewPasswordValidity,
+    new_password_strength: PasswordStrength,
     /// The typed recovery key. A plain (visible) buffer like the official
     /// 5-row textarea (`RecoveryForm.tsx:104-122` shows the pasted key so it
     /// can be verified); masking here would hide typos behind the fixed
@@ -127,6 +94,12 @@ impl LoginView {
             password: TextEdit::new("").secure(),
             shown: PasswordShown::Hidden,
             password_hint: PasswordValidity::Unchecked,
+            new_password: TextEdit::new("").secure(),
+            new_password_shown: PasswordShown::Hidden,
+            confirm_password: TextEdit::new("").secure(),
+            confirm_password_shown: PasswordShown::Hidden,
+            new_password_hint: NewPasswordValidity::Unchecked,
+            new_password_strength: PasswordStrength::Weak,
             recovery: TextEdit::new(""),
             recovery_hint: RecoveryValidity::Unchecked,
             deep_link: Secret::new(String::new()),
@@ -180,6 +153,7 @@ impl LoginView {
             AuthState::EmailCode { .. }
             | AuthState::Recovery { .. }
             | AuthState::RecoveryHelp { .. }
+            | AuthState::ChangePassword { .. }
             | AuthState::Booting
             | AuthState::SignedIn(_)
             | AuthState::SigningOutConfirm(_)
@@ -270,6 +244,21 @@ impl LoginView {
     /// `Sign in`, `credentials.tsx:368`); only the events chain silently.
     #[must_use]
     pub fn primary_events(&mut self) -> Vec<AuthEvent> {
+        // reason: the reset's confirm validation and strength gate are view-owned, and
+        // arming them needs `&mut self`; the form match below only borrows the state.
+        if matches!(&self.auth, AuthState::ChangePassword { .. }) {
+            return self.reset_submit();
+        }
+        if matches!(
+            &self.auth,
+            AuthState::Failed { error, return_to }
+                if error.kind().restores_form()
+                    && matches!(return_to.as_ref(), FormSnapshot::ChangePassword { .. })
+        ) {
+            let mut events = vec![AuthEvent::Retry];
+            events.extend(self.reset_submit());
+            return events;
+        }
         let events = match &self.auth {
             AuthState::Email(_) => vec![self.edit_email(), AuthEvent::SubmitEmail],
             // reason: submit and resend are mutually exclusive (`docs/design/auth.md`
@@ -282,6 +271,8 @@ impl LoginView {
             AuthState::EmailCode { .. } => vec![self.submit_code()],
             AuthState::Password { .. } => vec![self.submit_password()],
             AuthState::Recovery { .. } => vec![self.submit_recovery()],
+            // reason: handled above with `&mut self` (its confirm hint is view-owned).
+            AuthState::ChangePassword { .. } => Vec::new(),
             AuthState::SecondFactor(opts) if opts.factors.accepts_code() => vec![self.submit_code()],
             AuthState::Failed { error, return_to } if error.kind().restores_form() => {
                 let mut events = vec![AuthEvent::Retry];
@@ -297,6 +288,8 @@ impl LoginView {
                     }
                     // reason: recovery keeps its key, so resubmit takes one click.
                     FormSnapshot::Recovery { .. } => events.push(self.submit_recovery()),
+                    // reason: handled above with `&mut self` (confirm hint + strength gate).
+                    FormSnapshot::ChangePassword { .. } => {}
                     // reason: a passkey-only failure's `Failed` primary retries
                     // without resubmitting (its screen buttons own the actions).
                     FormSnapshot::SecondFactor(_) | FormSnapshot::PasskeyWaiting { .. } => {}
@@ -358,7 +351,8 @@ impl LoginView {
                 | FormSnapshot::Password { .. }
                 | FormSnapshot::SecondFactor(_)
                 | FormSnapshot::PasskeyWaiting { .. }
-                | FormSnapshot::Recovery { .. } => Vec::new(),
+                | FormSnapshot::Recovery { .. }
+                | FormSnapshot::ChangePassword { .. } => Vec::new(),
             },
             AuthState::Email(_)
             | AuthState::EmailCode { .. }
@@ -367,6 +361,7 @@ impl LoginView {
             | AuthState::PasskeyWaiting { .. }
             | AuthState::Recovery { .. }
             | AuthState::RecoveryHelp { .. }
+            | AuthState::ChangePassword { .. }
             | AuthState::Booting
             | AuthState::Busy { .. }
             | AuthState::Failed { .. }
@@ -421,6 +416,7 @@ impl LoginView {
             | AuthState::PasskeyWaiting { .. }
             | AuthState::Recovery { .. }
             | AuthState::RecoveryHelp { .. }
+            | AuthState::ChangePassword { .. }
             | AuthState::Booting
             | AuthState::Busy { .. }
             | AuthState::Failed { .. }
@@ -540,6 +536,14 @@ impl LoginView {
         self.shown = PasswordShown::Hidden;
         self.password.set_revealed(false);
         self.password_hint = PasswordValidity::Unchecked;
+        self.new_password.clear();
+        self.new_password_shown = PasswordShown::Hidden;
+        self.new_password.set_revealed(false);
+        self.confirm_password.clear();
+        self.confirm_password_shown = PasswordShown::Hidden;
+        self.confirm_password.set_revealed(false);
+        self.new_password_hint = NewPasswordValidity::Unchecked;
+        self.new_password_strength = PasswordStrength::Weak;
         self.recovery.clear();
         self.recovery_hint = RecoveryValidity::Unchecked;
     }
@@ -714,6 +718,7 @@ impl LoginView {
             | AuthState::PasskeyWaiting { .. }
             | AuthState::Recovery { .. }
             | AuthState::RecoveryHelp { .. }
+            | AuthState::ChangePassword { .. }
             | AuthState::Booting
             | AuthState::Busy { .. }
             | AuthState::Failed { .. }

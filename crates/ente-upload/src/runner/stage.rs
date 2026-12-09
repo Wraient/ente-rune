@@ -3,8 +3,8 @@
 use super::{
     bundle::{BlobArtifact, Bundle, FileArtifact, MetaArtifact, PublicArtifact, WrappedKey},
     seams::{
-        CancelToken, CommitEvidenceRecord, CreateFileRequest, DuplicateKey, JournalEntry, LinkRequest, Seams,
-        SourceError, StoreError, TransportError, UploadUrlRequest, copy_secret,
+        CancelToken, CommitEvidenceRecord, CreateFileRequest, DedupeClaim, DuplicateKey, JournalEntry, LinkRequest,
+        Seams, SourceError, StoreError, TransportError, UploadUrlRequest, copy_secret,
     },
 };
 use crate::{Control, Duplicate, Error, Failure, Stage, StreamProgress, dedupe_hash, encrypt};
@@ -16,7 +16,15 @@ use std::{
     io::{Cursor, Read},
     ops::Deref,
     sync::Arc,
+    time::Duration,
 };
+
+/// Within-run dedupe claim polling: an identical concurrent job waits for the
+/// claim owner to commit or discard, bounded by elapsed time (never poll
+/// count, so the wait cannot stretch with library size) well past a normal
+/// upload. Re-polls check memory only — never the replica seeder.
+const PENDING_POLL: Duration = Duration::from_millis(10);
+const PENDING_WAIT: Duration = Duration::from_secs(60);
 
 /// Four complete crypto messages still travel as one object. Five or more use the
 /// multipart capi (official threshold: `upload-service.ts:95,1338-1343`).
@@ -66,7 +74,7 @@ fn read(bundle: &mut Bundle, seams: &Seams) -> StageResult {
     // Selection skips zero-sized media (`upload-service.ts:1044-1046`); the
     // encryption primitive still accepts an empty stream for future callers.
     if opened.stamp.size == 0 {
-        return StageResult::Failed(Failure::Unsupported);
+        return StageResult::Failed(Failure::ZeroSize);
     }
     bundle.stamp = Some(opened.stamp);
     StageResult::Succeeded
@@ -123,9 +131,33 @@ fn dedupe(bundle: &mut Bundle, seams: &Seams, cancel: &CancelToken) -> StageResu
         kind: bundle.spec.kind,
         hash,
     };
+    // Claim-or-wait: the first identical job claims the identity at its dedupe
+    // miss; a concurrent identical job waits for the claim owner to commit
+    // (memory re-check then finishes as a duplicate) or discard (claims and
+    // uploads itself). The wait is bounded by elapsed time, re-polls never
+    // consult the replica seeder, and cancellation exits at once.
     let found = match seams.store.find_duplicate(&key) {
         Ok(found) => found,
         Err(error) => return StageResult::Failed(store_failure(error)),
+    };
+    let found = if found.is_some() {
+        found
+    } else {
+        let deadline = std::time::Instant::now() + PENDING_WAIT;
+        loop {
+            match seams.store.claim_duplicate(bundle.job, &key) {
+                DedupeClaim::Fresh => break None,
+                DedupeClaim::Duplicate(matched) => break Some(matched),
+                DedupeClaim::Waiting => {}
+            }
+            if cancel.is_cancelled() {
+                return StageResult::Cancelled;
+            }
+            if std::time::Instant::now() >= deadline {
+                return StageResult::Failed(Failure::Transient);
+            }
+            std::thread::sleep(PENDING_POLL);
+        }
     };
     let Some(matched) = found else {
         return StageResult::Succeeded;
@@ -528,7 +560,21 @@ fn finalize(bundle: &mut Bundle, seams: &Seams) -> StageResult {
         public_metadata: bundle.public_descriptor(),
     };
     match seams.transport.create_file(request) {
-        Ok(file_id) => StageResult::Created(file_id),
+        Ok(file_id) => {
+            // Seed the within-run duplicate index before reporting success, so
+            // a concurrent identical job re-querying dedupe sees this commit.
+            if let (Some(hash), Some(file_key)) = (bundle.hash.as_ref(), bundle.file_key.as_ref()) {
+                seams.store.note_committed(
+                    bundle.spec.title.deref(),
+                    bundle.spec.kind,
+                    hash,
+                    file_id,
+                    bundle.spec.collection_id,
+                    Some(Key::from_bytes(*file_key.as_bytes())),
+                );
+            }
+            StageResult::Created(file_id)
+        }
         Err(error) => StageResult::Failed(transport_failure(error)),
     }
 }
@@ -560,7 +606,19 @@ fn link(bundle: &mut Bundle, seams: &Seams, file_id: i64) -> StageResult {
         key_nonce: SecretString::new(b64::encode(wrapped.nonce.as_bytes())),
     };
     match seams.transport.link_file(request) {
-        Ok(()) => StageResult::Succeeded,
+        Ok(()) => {
+            if let Some(hash) = bundle.hash.as_ref() {
+                seams.store.note_committed(
+                    bundle.spec.title.deref(),
+                    bundle.spec.kind,
+                    hash,
+                    file_id,
+                    bundle.spec.collection_id,
+                    Some(Key::from_bytes(*existing_key.as_bytes())),
+                );
+            }
+            StageResult::Succeeded
+        }
         Err(error) => StageResult::Failed(transport_failure(error)),
     }
 }
@@ -623,6 +681,7 @@ fn transport_failure(error: TransportError) -> Failure {
         TransportError::Quota => Failure::Quota,
         TransportError::Unsupported | TransportError::Rejected => Failure::Unsupported,
         TransportError::Transient | TransportError::Uncertain => Failure::Transient,
+        TransportError::Expired => Failure::Expired,
     }
 }
 

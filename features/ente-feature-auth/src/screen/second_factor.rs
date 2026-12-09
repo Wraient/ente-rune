@@ -30,6 +30,7 @@ pub(super) fn second_factor_screen<S: 'static>(
         | AuthState::PasskeyWaiting { .. }
         | AuthState::Recovery { .. }
         | AuthState::RecoveryHelp { .. }
+        | AuthState::ChangePassword { .. }
         | AuthState::SignedIn(_)
         | AuthState::SigningOutConfirm(_)
         | AuthState::SigningOutInProgress(_)

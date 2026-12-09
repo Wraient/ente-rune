@@ -28,6 +28,10 @@ for theme in dark light; do
   snap "sidebar-open-$theme" --scene sidebar-open --theme "$theme" --at 0.6
   snap "sidebar-drawer-open-$theme" --scene sidebar-drawer-open --size 800x700 --theme "$theme" --at 0.6
   snap "gallery-video-badges-$theme" --scene gallery-video-badges --theme "$theme"
+  # Upload session panels: the shell mounts U2's fixture panel over the gallery.
+  for upload_scene in upload-uploading upload-confirm-stop upload-cancelling upload-done upload-done-retry; do
+    snap "$upload_scene-$theme" --scene "$upload_scene" --theme "$theme"
+  done
   snap "auth-shell-$theme" --scene auth-shell --theme "$theme"
   snap "auth-shell-narrow-$theme" --scene auth-shell --size 800x700 --theme "$theme"
   snap "auth-boot-failed-$theme" --scene auth-boot-failed --theme "$theme"
@@ -70,6 +74,12 @@ for theme in dark light; do
   snap "auth-recover-help-$theme" --scene auth-recover-help --theme "$theme"
   snap "auth-recover-2fa-$theme" --scene auth-recover-2fa --theme "$theme"
   snap "auth-recover-2fa-help-$theme" --scene auth-recover-2fa-help --theme "$theme"
+  snap "auth-change-password-$theme" --scene auth-change-password --theme "$theme"
+  snap "auth-change-password-strong-$theme" --scene auth-change-password-strong --theme "$theme"
+  snap "auth-change-password-weak-$theme" --scene auth-change-password-weak --theme "$theme"
+  snap "auth-change-password-mismatch-$theme" --scene auth-change-password-mismatch --theme "$theme"
+  snap "auth-change-password-busy-$theme" --scene auth-change-password-busy --theme "$theme"
+  snap "auth-change-password-error-$theme" --scene auth-change-password-error --theme "$theme"
   for scene in loading progress progress-unknown decoding ready-fit ready-zoomed controls-hidden fullscreen auto-hidden failed-retry failed-permanent unsupported; do
     snap "viewer-$scene-$theme" --scene "viewer-$scene" --theme "$theme"
   done

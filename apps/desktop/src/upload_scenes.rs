@@ -1,0 +1,25 @@
+//! Upload panel scenes: the feature's per-state fixtures (`fixture::SCENES`) mounted over
+//! the shell, so `--snap --scene upload-*` renders the real panel.
+use super::Scene;
+
+pub fn scenes() -> Vec<Scene> {
+    ente_feature_upload::fixture::SCENES
+        .iter()
+        .map(|&name| {
+            let apply: fn(&mut super::State) = match name {
+                "upload-uploading" => |s| set(s, "upload-uploading"),
+                "upload-confirm-stop" => |s| set(s, "upload-confirm-stop"),
+                "upload-cancelling" => |s| set(s, "upload-cancelling"),
+                "upload-done" => |s| set(s, "upload-done"),
+                "upload-done-retry" => |s| set(s, "upload-done-retry"),
+                _ => unreachable!("registered upload fixture"),
+            };
+            (name, apply)
+        })
+        .collect()
+}
+
+fn set(s: &mut super::State, name: &str) {
+    s.section = super::Section::Photos;
+    s.upload = ente_feature_upload::fixture::scene(name);
+}

@@ -484,7 +484,7 @@ Recorded with evidence in [docs/parity/ledger.md](../parity/ledger.md). Current 
   settings slice.
 - Resend code and code submission are mutually exclusive (the official app allows Verify during a
   resend); backend serialization only; lost submit/navigation intent is a parity gap (#59).
-- Post-recovery key re-encryption deferred.
+- Post-recovery key re-encryption is included (the password reset, §3.6), not deferred.
 
 ## Review scope
 
@@ -510,6 +510,32 @@ Recorded with evidence in [docs/parity/ledger.md](../parity/ledger.md). Current 
   Credentials must never be committed or supplied in task text. Hypothetical
   malicious local filesystem replacement/encoded credentials in trusted source
   are outside this local developer script's scope.
+
+## Post-recovery password reset (#99)
+
+Account recovery ends at `/change-password?op=reset` in the official app, so signing in and
+opening the gallery would diverge from the only flow that re-encrypts the account key for
+the new password. The reset therefore runs before the gallery: the engine keeps the
+recovery sign-in's token, master key and key attributes only in memory (`FlowState::PasswordReset`),
+and `AuthCommand::ChangePassword` calls the vendored `lifecycle::change_password`. That is
+the same code the official web client's `changePassword` Wasm binding runs (Sensitive KDF,
+`logOutOtherDevices: false`, SRP setup → update); no new derived-key or SRP protocol code
+lives here. `zxcvbn-rs` 3.1.2 is a first-party UI dependency for the official strength
+message and weak-password gate (the web pins zxcvbn 4.4.2, the same model). The reset
+presentation has no back action, keeps both typed values while busy/failed for correction,
+and clears them on success or exit. A crash after the recovery save resumes the signed-in
+session only when it was persisted (keyring or opted-in plaintext fallback); a `MemoryOnly`
+session is lost like any other login.
+
+**Size exception.** The reset is one capability, so it cannot split without shipping a
+dead intermediate: the engine commit marker and pending-reset flow exist only for this
+screen, the `ChangePassword` machine state only answers this command, and the screen only
+makes sense once the command exists. The next independent slice is settings
+change-password, which has no recovery pending state. The counted lines group as 185 in
+`ente-sync` (command, pending flow, runner/worker wiring), 885 in the auth feature (machine,
+step, view, password modes and screen), 87 in the desktop (scenes and the updated test
+harness) and 9 in manifests/scripts; each group is only testable end to end through the
+loopback mock journey.
 
 ## Account recovery entry (#26)
 
@@ -1313,3 +1339,9 @@ leased `ViewerCommand::Fetch` lane lands in, so no split leaves main working. Th
 PR #144: size exception (orchestrator-approved). Passkey sign-in is one capability that cannot
 sensibly be split: registering the `ente://` scheme with the OS is part of the same browser
 hand-off the rest of the PR implements. Counted over the 1,000-line budget; label `size-exception`.
+
+## 2026-12-09 — PR #156 size exception granted by the orchestrator
+
+U1 exceeds the 1,000 counted-line budget (~1,390) because replica duplicate
+seeding and within-run dedupe claiming belong with the pump wiring that
+consumes them; splitting would strand the cross-model review fixes.

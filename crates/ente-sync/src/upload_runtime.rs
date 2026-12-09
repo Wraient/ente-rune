@@ -71,3 +71,55 @@ impl Spawn for TokioSpawn {
         self.handle.spawn_blocking(move || work.run());
     }
 }
+
+/// Dedicated upload worker pool: a fixed number of owned threads, independent of
+/// the engine runtime's blocking pool and of the auth/viewer semaphores, so PUT
+/// saturation can never delay viewer or auth work (design #140 #2). The queue is
+/// unbounded in the channel but bounded in practice by the runner's admission
+/// (`MAX_JOBS` descriptors, one in-flight work each); `spawn` never blocks the
+/// engine thread. [`close`](Self::close) stops accepting work; workers drain the
+/// queue and exit, detached — a blocked send must not hang engine teardown.
+pub struct UploadPool {
+    tx: std::sync::Mutex<Option<mpsc::Sender<Work>>>,
+}
+
+impl UploadPool {
+    pub fn new(workers: usize) -> Self {
+        let (tx, rx) = mpsc::channel::<Work>();
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        for index in 0..workers.max(1) {
+            let rx = Arc::clone(&rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("ente-upload-{index}"))
+                .spawn(move || {
+                    loop {
+                        // The receiver lock is held across `recv`: with two workers the
+                        // waiter owns the channel, the other waits on the mutex.
+                        let work = rx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
+                        match work {
+                            Ok(work) => work.run(),
+                            Err(_) => break,
+                        }
+                    }
+                });
+        }
+        Self {
+            tx: std::sync::Mutex::new(Some(tx)),
+        }
+    }
+
+    /// Stops accepting work and drops the queue sender; workers exit once the
+    /// queue is drained and any in-flight work answers.
+    pub fn close(&self) {
+        let _ = self.tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    }
+}
+
+impl Spawn for UploadPool {
+    fn spawn(&self, work: Work) {
+        let tx = self.tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tx) = tx.as_ref() {
+            let _ = tx.send(work);
+        }
+    }
+}

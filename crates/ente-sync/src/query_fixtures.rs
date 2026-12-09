@@ -132,6 +132,7 @@ impl World {
             .unwrap(),
             thumbnails: Api::new(Http::new().unwrap(), ApiConfig::new(ORIGIN.into())),
             production: false,
+            token: ente_core::crypto::SecretString::new("test-token".into()),
         }
     }
 

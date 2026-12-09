@@ -26,15 +26,22 @@ ente-feature-albums = { path = "../../features/ente-feature-albums" }
 ente-feature-auth = { path = "../../features/ente-feature-auth" }
 ente-feature-viewer = { path = "../../features/ente-feature-viewer" }
 ente-feature-gallery = { path = "../../features/ente-feature-gallery" }
+ente-feature-upload = { path = "../../features/ente-feature-upload" }
 ente-media.workspace = true
 ente-sync.workspace = true
 ente-ui.workspace = true
 jiff.workspace = true
 keyring.workspace = true
 log.workspace = true
-rune.workspace = true
+# `native-file-dialog`: the Upload button opens the OS file picker (rfd on macOS/Windows, the
+# XDG FileChooser portal on Linux).
+rune = { workspace = true, features = ["native-file-dialog"] }
 rustix.workspace = true
 serde_json.workspace = true
+# Server side of the loopback accounts mock (cfg(test)); both are already transitive
+# dependencies of ente-accounts, so this adds no build units, just direct edges.
+sha2.workspace = true
+srp.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]

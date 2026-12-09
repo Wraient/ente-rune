@@ -61,3 +61,117 @@ pub fn step_password_validity(hint: &mut PasswordValidity, event: PasswordValidi
         }
     }
 }
+
+/// Which secure field of the post-recovery reset form an action addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasswordSlot {
+    New,
+    Confirm,
+}
+
+/// Official `estimatePasswordStrength` (`web/packages/accounts/utils/password.ts:5-21` at
+/// ente `82415ed`): zxcvbn score < 2 is weak, score 2 is moderate, 3+ strong; empty is weak.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasswordStrength {
+    Weak,
+    Moderate,
+    Strong,
+}
+
+impl PasswordStrength {
+    #[must_use]
+    pub fn estimate(password: &str) -> Self {
+        if password.is_empty() {
+            return Self::Weak;
+        }
+        match u8::from(zxcvbn::zxcvbn(password, &[]).score()) {
+            0 | 1 => Self::Weak,
+            2 => Self::Moderate,
+            // reason: zxcvbn's score is 0-4; 3 and 4 are both `strong`.
+            _ => Self::Strong,
+        }
+    }
+
+    /// Official `password_strength_{weak,moderate,strong}` copy
+    /// (`web/packages/base/locales/en-US/translation.json`).
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Weak => "Password strength: Weak",
+            Self::Moderate => "Password strength: Moderate",
+            Self::Strong => "Password strength: Strong",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_weak(self) -> bool {
+        matches!(self, Self::Weak)
+    }
+}
+
+/// Confirm-field validation for the reset form (`NewPasswordForm.tsx:62-80` at ente
+/// `82415ed`): an empty confirm shows `Required`, a differing one `Passwords don't match`;
+/// the next edit clears either (formik's `setFieldValue`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewPasswordValidity {
+    Unchecked,
+    Required,
+    Mismatch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewPasswordValidityEvent {
+    Edited,
+    Submitted { confirm_empty: bool, matches: bool },
+}
+
+pub fn step_new_password_validity(hint: &mut NewPasswordValidity, event: NewPasswordValidityEvent) {
+    match (*hint, event) {
+        (NewPasswordValidity::Unchecked, NewPasswordValidityEvent::Edited) => {}
+        (
+            NewPasswordValidity::Unchecked,
+            NewPasswordValidityEvent::Submitted {
+                confirm_empty: true, ..
+            },
+        ) => {
+            *hint = NewPasswordValidity::Required;
+        }
+        (
+            NewPasswordValidity::Unchecked,
+            NewPasswordValidityEvent::Submitted {
+                confirm_empty: false,
+                matches: false,
+            },
+        ) => *hint = NewPasswordValidity::Mismatch,
+        (
+            NewPasswordValidity::Unchecked,
+            NewPasswordValidityEvent::Submitted {
+                confirm_empty: false,
+                matches: true,
+            },
+        ) => {}
+        // reason: the next keystroke revalidates from scratch, like formik.
+        (NewPasswordValidity::Required | NewPasswordValidity::Mismatch, NewPasswordValidityEvent::Edited) => {
+            *hint = NewPasswordValidity::Unchecked;
+        }
+        (
+            NewPasswordValidity::Required | NewPasswordValidity::Mismatch,
+            NewPasswordValidityEvent::Submitted {
+                confirm_empty: true, ..
+            },
+        ) => *hint = NewPasswordValidity::Required,
+        (
+            NewPasswordValidity::Required | NewPasswordValidity::Mismatch,
+            NewPasswordValidityEvent::Submitted {
+                confirm_empty: false,
+                matches,
+            },
+        ) => {
+            *hint = if matches {
+                NewPasswordValidity::Unchecked
+            } else {
+                NewPasswordValidity::Mismatch
+            }
+        }
+    }
+}

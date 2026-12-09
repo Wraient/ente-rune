@@ -194,7 +194,9 @@ fn cancel_during_put_waits_for_worker_exit_before_discarding() {
 fn empty_source_is_refused_before_encryption() {
     let mut harness = Harness::new(b"");
     let events = harness.start_and_drive(1);
-    assert_eq!(failures(&events), vec![Failure::Unsupported]);
+    // Zero-sized sources get their own reason so the pump can report
+    // `Skipped { ZeroSize }` instead of a generic unsupported failure.
+    assert_eq!(failures(&events), vec![Failure::ZeroSize]);
     assert_eq!(harness.spool.writes(), 0);
     assert!(harness.transport.state().creates.is_empty());
 }

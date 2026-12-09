@@ -57,6 +57,8 @@ pub(super) fn signed_in(session: SignedInSession, event: &AuthEvent) -> (AuthSta
         | AuthEvent::Restart
         | AuthEvent::ConfirmSignOut
         | AuthEvent::CancelSignOut
+        | AuthEvent::EnginePasswordChanged { .. }
+        | AuthEvent::SubmitNewPassword { .. }
         | AuthEvent::LogoutNotAdmitted => (AuthState::SignedIn(session), vec![]),
     }
 }
@@ -112,6 +114,8 @@ pub(super) fn signing_out_confirm(session: SignedInSession, event: &AuthEvent) -
         | AuthEvent::Retry
         | AuthEvent::Restart
         | AuthEvent::RequestSignOut
+        | AuthEvent::EnginePasswordChanged { .. }
+        | AuthEvent::SubmitNewPassword { .. }
         | AuthEvent::LogoutNotAdmitted => (AuthState::SigningOutConfirm(session), vec![]),
     }
 }
@@ -167,6 +171,8 @@ pub(super) fn signing_out_in_progress(start: SignOutStart, event: &AuthEvent) ->
         | AuthEvent::Restart
         | AuthEvent::RequestSignOut
         | AuthEvent::ConfirmSignOut
+        | AuthEvent::EnginePasswordChanged { .. }
+        | AuthEvent::SubmitNewPassword { .. }
         | AuthEvent::CancelSignOut => (AuthState::SigningOutInProgress(start), vec![]),
     }
 }
@@ -221,6 +227,8 @@ pub(super) fn sign_out_not_admitted(session: SignedInSession, event: &AuthEvent)
         | AuthEvent::DismissHelp
         | AuthEvent::Restart
         | AuthEvent::RequestSignOut
+        | AuthEvent::EnginePasswordChanged { .. }
+        | AuthEvent::SubmitNewPassword { .. }
         | AuthEvent::LogoutNotAdmitted => (AuthState::SignOutNotAdmitted(session), vec![]),
     }
 }
@@ -258,6 +266,8 @@ pub(super) fn sign_out_failed(event: &AuthEvent) -> (AuthState, Vec<AuthEffect>)
         | AuthEvent::Restart
         | AuthEvent::RequestSignOut
         | AuthEvent::CancelSignOut
+        | AuthEvent::EnginePasswordChanged { .. }
+        | AuthEvent::SubmitNewPassword { .. }
         | AuthEvent::LogoutNotAdmitted => (AuthState::SignOutFailed, vec![]),
     }
 }
@@ -296,6 +306,8 @@ pub(super) fn boot_failed(error: &crate::error::AuthError, event: &AuthEvent) ->
         | AuthEvent::RequestSignOut
         | AuthEvent::ConfirmSignOut
         | AuthEvent::CancelSignOut
+        | AuthEvent::EnginePasswordChanged { .. }
+        | AuthEvent::SubmitNewPassword { .. }
         | AuthEvent::LogoutNotAdmitted => (AuthState::BootFailed { error: error.clone() }, vec![]),
     }
 }
