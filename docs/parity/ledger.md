@@ -461,9 +461,8 @@ retryable instead of pinning a worker forever. Verified against a local
 `upload_dedupe_journey.rs`): progress, done, same-collection duplicate,
 replica-seeded duplicate, within-run identical files, expiry refresh,
 failure + retry, `Dismiss` eviction, and the stalled-PUT bound. Intentional
-differences from the official app, tracked as gaps: new-album creation from
-the upload picker still fails terminally (the blocking transport has no
-create-collection call yet); zero-sized files report `Skipped { ZeroSize }`
+differences from the official app, tracked as gaps: zero-sized files report
+`Skipped { ZeroSize }`
 from the runner's Read stage; media identity is by file extension until the
 media slice sniffs content; uploads target albums the user owns (shared-album
 upload is a parity gap; the U2b chooser lists owned albums only). Known
@@ -473,3 +472,21 @@ first-class official import that creates an album per folder
 file paths only, so a folder drop currently yields per-file failures instead of
 importing. Folder expansion is in none of U1–U4's scope and is tracked here rather
 than shipped as silent failures.
+
+New-album creation from the picker now lands (`POST /collections` with the
+collection key secretboxed under the master key and the name under the new
+key, `collection.ts:89-117`; the pump caches the created key so the following
+upload resolves it before any sync). Checksum-protected upload URLs also
+land: the pooled `GET /files/upload-urls` answers 410 against the real
+service, so the runner sends the ciphertext MD5 with every URL fetch
+(`upload-service.ts:1360-1365,1382-1387`) and the transport sends
+`Content-MD5` on each PUT (`remote.ts:158-169`). Proven against the **real
+service** on the test account (2026-12-10, `tests/agent/upload-real.jsonl`):
+the session resumed with no password login; the picker created
+`rune-upload-test`; two generated JPEGs uploaded (`Uploaded`), a re-drop
+settled `AlreadyPresent` with no second upload; after sync the gallery went
+406 → 408 items with the new tiles first, the album showed 2 items with its
+cover, an uploaded tile opened in the viewer, and logout was clean. Remaining
+gap unchanged: tapping an album tile does not open an album page yet (the
+shell consumes `OpenAlbum` as a later slice), so the viewer proof goes
+through the main gallery.

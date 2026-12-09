@@ -1,0 +1,112 @@
+# Real-service upload journey (test account only, never CI): log in, drop two
+# fresh JPEGs, upload them to the `rune-upload-test` album, prove the server
+# round-trip (gallery sync, album count/cover, viewer decrypt), drop one file
+# again (AlreadyPresent), log out.
+#
+# Run from the repo root, keyring session optional (this script starts signed
+# out, like real-mvp.jsonl; to resume instead, delete the login head and start
+# at the `root`/SignedIn wait):
+#   set -a; . ~/.config/ente-rune/env; set +a
+#   scripts/agent-drive --clock real tests/agent/upload-real.jsonl
+# ENTE_DESKTOP_BIN must point at a debug/tooling build when the shared
+# target dir is not ./target (see .cargo/local.toml). Secrets travel only as
+# type_env names; this file embeds no credentials.
+#
+# The dropped files must be fresh JPEGs (unique pixels, or the server dedupes
+# them). Generate them once per run:
+#   python3 - <<'PY'
+#   from PIL import Image, ImageDraw, ImageFont
+#   import random, time, uuid, os
+#   os.makedirs('/tmp/ente-rune-upload-real', exist_ok=True)
+#   for name in ('up-a.jpg', 'up-b.jpg'):
+#       seed = uuid.uuid4().hex; rnd = random.Random(seed)
+#       img = Image.new('RGB', (800, 600)); px = img.load()
+#       base = tuple(rnd.randint(0,255) for _ in range(3))
+#       for y in range(600):
+#           for x in range(800):
+#               px[x,y] = tuple((base[i]+(x+y)//3+rnd.randint(0,9))%256 for i in range(3))
+#       d = ImageDraw.Draw(img)
+#       d.rectangle([20,240,780,340], fill=(255,255,255))
+#       d.text((30,260), time.strftime('%Y%m%d-%H%M%S')+'-'+seed[:8],
+#              fill=(0,0,0), font=ImageFont.load_default(size=48))
+#       img.save(f'/tmp/ente-rune-upload-real/{name}', quality=90)
+#   PY
+#
+# Album choice: this script picks the existing `rune-upload-test` row by label
+# (steady state on the test account). On a fresh account with no such album,
+# replace each `tap label Upload to ...` line with the create variant:
+#   {"cmd": "tap", "key": "upload-album-name"}
+#   {"cmd": "type", "text": "rune-upload-test"}
+#   {"cmd": "tap", "key": "upload-album-create"}
+#   {"cmd": "wait", "for": {"key": "upload-dismiss"}, "timeout_ms": 600000}
+# (the duplicate drop at the end still picks the now-existing row).
+# Notes: the newest gallery tile is targeted by label, never a baked-in id;
+# the album page itself is a later slice, so the viewer proof opens the
+# newest tile from the main gallery; within-session gallery sync can lag the
+# upload, so count/cover evidence is strongest in the Albums snap and in the
+# `state` replies (gallery items before/after across runs).
+
+# --- Sign in (same head as real-mvp.jsonl). ---
+{"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 120000, "expect": {"state": {"auth": "Email", "root": "Auth"}}}
+{"cmd": "wait", "for": "idle", "timeout_ms": 120000}
+{"cmd": "tap", "key": "auth-email"}
+{"cmd": "type_env", "var": "ENTE_TEST_EMAIL"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "tap", "key": "auth-primary"}
+{"cmd": "wait", "for": {"key": "auth-password-screen"}, "timeout_ms": 120000, "expect": {"state": {"auth": "Password"}}}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "tap", "key": "auth-password"}
+{"cmd": "type_env", "var": "ENTE_TEST_PASSWORD"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "tap", "key": "auth-primary"}
+{"cmd": "wait", "for": {"key": "root"}, "timeout_ms": 300000, "expect": {"state": {"auth": "SignedIn"}}}
+{"cmd": "wait", "for": {"key_prefix": "tile-", "label": "Photo"}, "timeout_ms": 600000, "expect": {"state": {"auth": "SignedIn", "gallery": {"screen": "Grid"}}}}
+{"cmd": "wait", "for": "idle", "timeout_ms": 180000}
+{"cmd": "state"}
+
+# --- Upload both fresh files to the existing test album. ---
+{"cmd": "drop_files", "paths": ["/tmp/ente-rune-upload-real/up-a.jpg", "/tmp/ente-rune-upload-real/up-b.jpg"], "expect": {"state": {"upload": {"state": "ChoosingCollection", "sources": 2}}}}
+{"cmd": "wait", "for": {"key": "upload-albums"}, "timeout_ms": 120000}
+{"cmd": "tap", "label": "Upload to rune-upload-test"}
+{"cmd": "wait", "for": {"key": "upload-dismiss"}, "timeout_ms": 600000, "expect": {"state": {"upload": {"state": "Done"}}}}
+{"cmd": "state"}
+{"cmd": "snap"}
+{"cmd": "tap", "key": "upload-dismiss"}
+{"cmd": "wait", "for": {"key": "upload"}, "timeout_ms": 120000, "expect": {"state": {"upload": {"state": "Idle"}}}}
+{"cmd": "wait", "for": "idle", "timeout_ms": 180000}
+{"cmd": "state"}
+{"cmd": "snap"}
+
+# --- Viewer proof: newest tile decrypts and opens. ---
+{"cmd": "tap", "key_prefix": "tile-", "label": "Photo"}
+{"cmd": "wait", "for": {"key": "viewer-image"}, "timeout_ms": 300000, "expect": {"state": {"auth": "SignedIn", "viewer": "Open"}}}
+{"cmd": "wait", "for": "idle", "timeout_ms": 120000}
+{"cmd": "snap"}
+{"cmd": "key", "name": "Escape"}
+{"cmd": "wait", "for": {"key": "gallery"}, "timeout_ms": 120000, "expect": {"state": {"viewer": "Closed", "gallery": {"screen": "Grid"}}}}
+{"cmd": "wait", "for": "idle", "timeout_ms": 120000}
+
+# --- Album proof: overview tile count + cover. ---
+{"cmd": "tap", "key": "rail-albums"}
+{"cmd": "wait", "for": {"key": "albums"}, "timeout_ms": 120000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 180000}
+{"cmd": "snap"}
+
+# --- Duplicate: same file again settles AlreadyPresent, no second upload. ---
+{"cmd": "drop_files", "paths": ["/tmp/ente-rune-upload-real/up-a.jpg"], "expect": {"state": {"upload": {"state": "ChoosingCollection", "sources": 1}}}}
+{"cmd": "wait", "for": {"key": "upload-albums"}, "timeout_ms": 120000}
+{"cmd": "tap", "label": "Upload to rune-upload-test"}
+{"cmd": "wait", "for": {"key": "upload-dismiss"}, "timeout_ms": 600000, "expect": {"state": {"upload": {"state": "Done"}}}}
+{"cmd": "state"}
+{"cmd": "snap"}
+{"cmd": "tap", "key": "upload-dismiss"}
+{"cmd": "wait", "for": {"key": "upload"}, "timeout_ms": 120000, "expect": {"state": {"upload": {"state": "Idle"}}}}
+{"cmd": "wait", "for": "idle", "timeout_ms": 120000}
+
+# --- Clean logout (same tail as real-mvp.jsonl). ---
+{"cmd": "tap", "key": "account-sign-out"}
+{"cmd": "wait", "for": {"key": "auth-signout-dialog"}, "timeout_ms": 120000}
+{"cmd": "tap", "key": "auth-signout-confirm"}
+{"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 300000, "expect": {"state": {"auth": "Email", "root": "Auth"}}}
+{"cmd": "wait", "for": "idle", "timeout_ms": 120000}
+{"cmd": "state", "expect": {"state": {"auth": "Email", "root": "Auth", "viewer": "Closed"}}}

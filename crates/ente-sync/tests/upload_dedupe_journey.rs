@@ -228,6 +228,7 @@ impl Rig {
                 spool_dir: dir.join("spool"),
                 replica,
                 resolver: Arc::new(move |id| (id == COLLECTION).then_some(Key::from_bytes(*key.as_bytes()))),
+                master_key: None,
             },
             Arc::new(|| {}),
         )

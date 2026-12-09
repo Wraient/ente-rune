@@ -2,6 +2,7 @@
 //! the runner maps its answers to machine events and owns artifact lifetime.
 use super::{
     bundle::{BlobArtifact, Bundle, FileArtifact, MetaArtifact, PublicArtifact, WrappedKey},
+    md5::content_md5_base64_of_reader,
     seams::{
         CancelToken, CommitEvidenceRecord, CreateFileRequest, DedupeClaim, DuplicateKey, JournalEntry, LinkRequest,
         Seams, SourceError, StoreError, TransportError, UploadUrlRequest, copy_secret,
@@ -382,16 +383,25 @@ fn upload_urls(bundle: &mut Bundle, seams: &Seams) -> StageResult {
         // truncation or a giant single PUT.
         return StageResult::Failed(Failure::Unsupported);
     }
+    // Checksum-protected URLs (`upload-service.ts:1360-1365,1382-1387`): the
+    // pooled endpoint answers 410, so the MD5 of each ciphertext is required.
+    // A spool read failure is a plain Io failure — the retry re-derives it.
+    let Ok(mut body) = seams.spool.open_body(bundle.spool_id()) else {
+        return StageResult::Failed(Failure::Io);
+    };
+    let Ok(file_md5) = content_md5_base64_of_reader(&mut *body) else {
+        return StageResult::Failed(Failure::Io);
+    };
     let file_url = match seams.transport.upload_url(UploadUrlRequest {
         content_length: file.ciphertext_size,
-        content_md5: None,
+        content_md5: Some(SecretString::new(file_md5)),
     }) {
         Ok(url) => url,
         Err(error) => return StageResult::Failed(transport_failure(error)),
     };
     let thumb_url = match seams.transport.upload_url(UploadUrlRequest {
         content_length: thumb.ciphertext.len() as u64,
-        content_md5: None,
+        content_md5: Some(SecretString::new(super::md5::content_md5_base64(&thumb.ciphertext))),
     }) {
         Ok(url) => url,
         Err(error) => return StageResult::Failed(transport_failure(error)),

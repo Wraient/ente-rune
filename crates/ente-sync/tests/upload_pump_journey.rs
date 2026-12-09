@@ -6,10 +6,11 @@
 //! (403 → fresh URL → spooled-ciphertext replay), a transient failure + retry,
 //! and `Dismiss` eviction of a retained failed job. No real account; the token
 //! is a fixture string the mock never validates beyond presence.
-use ente_core::crypto::{Key, SecretString};
+use ente_core::b64;
+use ente_core::crypto::{Key, Nonce, SecretString, secretbox};
 use ente_sync::{
-    DuplicateEntry, HttpTransport, PumpConfig, UploadCommand, UploadFileInput, UploadPump, UploadReply, UploadSession,
-    UploadStart,
+    CreateAttempt, DuplicateEntry, HttpTransport, PumpConfig, UploadCommand, UploadFileInput, UploadPump, UploadReply,
+    UploadSession, UploadStart,
 };
 use ente_upload::{Failure, JobId, MediaKind, Outcome, Stage, dedupe_hash};
 use std::{
@@ -205,6 +206,7 @@ fn serve(state: &MockState, base: &str, request: &Recorded) -> (u16, String) {
             (200, format!("{{\"id\":{id}}}"))
         }
         ("POST", "/collections/add-files") => (200, "{}".into()),
+        ("POST", "/collections") => (200, "{\"collection\":{\"id\":99}}".into()),
         ("GET", "/collections/v2/diff") => {
             let entries = state
                 .diff_entries
@@ -223,6 +225,10 @@ struct Rig {
 
 impl Rig {
     fn new(mock: &MockServer, dir: &Path) -> Self {
+        Self::with_master_key(mock, dir, None)
+    }
+
+    fn with_master_key(mock: &MockServer, dir: &Path, master_key: Option<Key>) -> Self {
         let key = Key::from_bytes([3; 32]);
         let pump = UploadPump::new(
             PumpConfig {
@@ -233,6 +239,7 @@ impl Rig {
                 spool_dir: dir.join("spool"),
                 replica: None,
                 resolver: Arc::new(move |id| (id == COLLECTION).then_some(Key::from_bytes(*key.as_bytes()))),
+                master_key,
             },
             Arc::new(|| {}),
         )
@@ -696,4 +703,92 @@ fn pump_constructs_and_runs_inside_the_async_loop() {
         )),
         "uploaded reply expected, got {replies:?}"
     );
+}
+
+/// Picker new-album creation (MOCK): `CreateCollection` POSTs /collections
+/// with the key secretboxed under the master key and the name under the new
+/// collection key; the following upload to the created id resolves its key
+/// from the pump's created-key cache (the resolver knows only collection 7).
+/// Without the create slice the first reply is `CollectionCreateFailed`.
+#[test]
+fn pump_create_collection_then_upload_to_created() {
+    let mock = MockServer::start();
+    *mock
+        .state
+        .gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    let dir = tempfile::tempdir().unwrap_or_else(|_| panic!("tempdir"));
+    let z = write_file(dir.path(), "z.jpg", b"zeta-photo-bytes-created-album");
+    let master = Key::from_bytes([9; 32]);
+    let mut rig = Rig::with_master_key(&mock, dir.path(), Some(Key::from_bytes(*master.as_bytes())));
+
+    rig.command(UploadCommand::CreateCollection {
+        attempt: CreateAttempt::new(5),
+        name: "rune-upload-test".into(),
+    });
+    rig.drive_until(|reply| {
+        matches!(
+            reply,
+            UploadReply::CollectionCreated { .. } | UploadReply::CollectionCreateFailed { .. }
+        )
+    });
+    let replies = rig.take();
+    assert!(
+        replies.iter().any(|reply| matches!(
+            reply,
+            UploadReply::CollectionCreated { attempt, collection_id } if *attempt == CreateAttempt::new(5) && *collection_id == 99
+        )),
+        "collection created expected, got {replies:?}"
+    );
+
+    let posts = mock.posts("/collections");
+    assert_eq!(posts.len(), 1, "one create-collection POST");
+    let body: serde_json::Value = serde_json::from_slice(&posts[0].body).unwrap_or_else(|_| panic!("create body json"));
+    assert_eq!(body["type"], "album");
+    let opened_key = secretbox::decrypt(
+        &b64::decode(body["encryptedKey"].as_str().expect("encryptedKey")).expect("key b64"),
+        &Nonce::try_from_slice(
+            &b64::decode(body["keyDecryptionNonce"].as_str().expect("key nonce")).expect("nonce b64"),
+        )
+        .expect("key nonce len"),
+        &master,
+    )
+    .expect("collection key opens under the master key");
+    let collection_key = Key::try_from_slice(&opened_key).expect("collection key len");
+    let opened_name = secretbox::decrypt(
+        &b64::decode(body["encryptedName"].as_str().expect("encryptedName")).expect("name b64"),
+        &Nonce::try_from_slice(
+            &b64::decode(body["nameDecryptionNonce"].as_str().expect("name nonce")).expect("nonce b64"),
+        )
+        .expect("name nonce len"),
+        &collection_key,
+    )
+    .expect("album name opens under the collection key");
+    assert_eq!(opened_name, b"rune-upload-test");
+
+    rig.command(UploadCommand::Start(UploadStart {
+        session: UploadSession::new(9),
+        collection_id: 99,
+        files: vec![UploadFileInput {
+            job: JobId::new(50),
+            path: z,
+        }],
+    }));
+    rig.drive_until(|reply| matches!(reply, UploadReply::Finished { .. } | UploadReply::Failed { .. }));
+    let replies = rig.take();
+    assert!(
+        replies.iter().any(|reply| matches!(
+            reply,
+            UploadReply::Finished {
+                outcome: Outcome::Uploaded(_),
+                ..
+            }
+        )),
+        "upload into the created collection finished, got {replies:?}"
+    );
+    let creates = mock.posts("/files");
+    let last_create: serde_json::Value =
+        serde_json::from_slice(&creates.last().expect("file create").body).expect("create json");
+    assert_eq!(last_create["collectionID"], 99, "file created in the new collection");
 }

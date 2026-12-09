@@ -32,6 +32,16 @@ const PUT_MIN_RATE: u64 = 16 * 1024;
 /// Hard bound on collection-diff pages one reconciliation lookup will walk.
 const MAX_DIFF_PAGES: usize = 32;
 
+/// `POST /collections` payload, already secretbox-encrypted by the caller:
+/// the collection key under the master key and the album name under the
+/// collection key (`collection.ts:89-105` at ref `82415edd`).
+pub(crate) struct CreateCollectionRequest {
+    pub encrypted_key: Vec<u8>,
+    pub key_nonce: Vec<u8>,
+    pub encrypted_name: Vec<u8>,
+    pub name_nonce: Vec<u8>,
+}
+
 /// Desktop client package header (`web/packages/base/app.ts:50-53`).
 pub const CLIENT_PACKAGE: &str = "io.ente.photos.desktop";
 /// Largest accepted single-object PUT body. The runner's multipart threshold bounds real
@@ -160,6 +170,34 @@ impl HttpTransport {
         Err(TransportError::Transient)
     }
 
+    /// Creates an album collection (`collection.ts:89-117,158-168` at ref
+    /// `82415edd`): `POST /collections` with the encrypted key/name pair and
+    /// `type: "album"`, answering the new collection id. The 300 s API
+    /// timeout in [`Self::authed`] is far too long for a picker interaction,
+    /// so this one-shot call bounds itself at 30 s.
+    pub(crate) fn create_collection(&self, request: &CreateCollectionRequest) -> Result<i64, TransportError> {
+        let body = serde_json::json!({
+            "encryptedKey": b64::encode(&request.encrypted_key),
+            "keyDecryptionNonce": b64::encode(&request.key_nonce),
+            "encryptedName": b64::encode(&request.encrypted_name),
+            "nameDecryptionNonce": b64::encode(&request.name_nonce),
+            "type": "album",
+        });
+        let response = self
+            .authed(self.client.post(self.url("/collections")))
+            .timeout(Duration::from_secs(30))
+            .json(&body)
+            .send()
+            .map_err(|_| TransportError::Transient)?;
+        ensure_ok(response.status(), false)?;
+        let text = response.text().map_err(|_| TransportError::Transient)?;
+        let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|_| TransportError::Transient)?;
+        parsed
+            .pointer("/collection/id")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or(TransportError::Transient)
+    }
+
     fn public(&self, request: reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder {
         request.header("X-Client-Package", CLIENT_PACKAGE)
     }
@@ -266,8 +304,12 @@ impl Transport for HttpTransport {
         if bytes.len() as u64 != length {
             return Err(TransportError::Transient);
         }
+        // Checksum-protected PUT (`remote.ts:158-169`): the Content-MD5 of the
+        // exact buffered bytes, matching the MD5 the URL fetch declared.
+        let content_md5 = ente_upload::content_md5_base64(&bytes);
         let response = self
             .public(self.client.put(url))
+            .header("Content-MD5", content_md5)
             .timeout(self.put_stall_bound(length))
             .body(bytes)
             .send()

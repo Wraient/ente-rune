@@ -186,6 +186,7 @@ impl PutGate {
 #[derive(Default)]
 pub(crate) struct TransportState {
     pub(crate) upload_url_calls: usize,
+    pub(crate) upload_url_md5s: Vec<Option<String>>,
     pub(crate) uploads: Vec<(String, u64, Vec<u8>)>,
     pub(crate) put_results: VecDeque<Result<(), TransportError>>,
     pub(crate) creates: Vec<CreateFileRequest>,
@@ -246,7 +247,9 @@ impl Transport for FakeTransport {
         state.next_object += 1;
         let n = state.next_object;
         assert!(request.content_length > 0);
-        assert!(request.content_md5.is_none(), "slice 2 sends no Content-MD5");
+        state
+            .upload_url_md5s
+            .push(request.content_md5.as_ref().map(|md5| md5.deref().to_owned()));
         Ok(UploadUrl {
             object_key: SecretString::new(format!("object-{n}")),
             url: SecretString::new(format!("https://upload.invalid/{n}")),

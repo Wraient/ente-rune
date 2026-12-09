@@ -5,11 +5,13 @@
 mod bundle;
 mod effects;
 mod job;
+mod md5;
 mod seams;
 mod stage;
 mod work;
 pub use bundle::JobSpec;
 use job::{Job, Waiting, WorkState};
+pub use md5::content_md5_base64;
 pub use seams::{
     CommitEvidenceRecord, CreateFileRequest, DedupeClaim, DuplicateKey, DuplicateMatch, JobId, JournalEntry,
     LinkRequest, MagicPayload, MediaKind, MetadataInput, MetadataPayload, MetadataReader, ObjectDescriptor,

@@ -356,3 +356,29 @@ fn shutdown_during_reconciliation_never_starts_a_restart() {
     assert_eq!(harness.transport.state().creates.len(), 1);
     assert!(harness.runner.quiescent());
 }
+
+/// Checksum-protected upload URLs: each fetch carries the base64 MD5 of the
+/// exact ciphertext later PUT to that object (file first, thumbnail second).
+#[test]
+fn upload_url_requests_carry_ciphertext_md5() {
+    let mut harness = Harness::new(b"md5 pinned upload");
+    let events = harness.start_and_drive(1);
+    assert_eq!(finished(&events).len(), 1);
+    let state = harness.transport.state();
+    assert_eq!(state.upload_url_md5s.len(), 2, "file and thumbnail URL fetches");
+    assert_eq!(state.uploads.len(), 2, "file and thumbnail PUTs");
+    for (index, (url, length, bytes)) in state.uploads.iter().enumerate() {
+        let expected_object = index + 1;
+        assert_eq!(
+            url,
+            &format!("https://upload.invalid/{expected_object}"),
+            "PUT {index} targets the object its URL fetch minted"
+        );
+        assert_eq!(*length as usize, bytes.len());
+        assert_eq!(
+            state.upload_url_md5s[index].as_deref(),
+            Some(crate::content_md5_base64(bytes).as_str()),
+            "fetch {index} MD5 matches the PUT bytes"
+        );
+    }
+}
