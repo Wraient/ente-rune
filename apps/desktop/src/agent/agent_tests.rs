@@ -357,17 +357,10 @@ fn agent_flags_are_taken_in_agent_mode_only() {
     assert!(!virtual_clock.clock_real);
     assert!(!crate::options::parse(args("--agent")).unwrap().clock_real);
     // Duplicate `--clock`: last one wins in both orders.
-    assert!(
-        crate::options::parse(args("--agent --clock real --clock virtual"))
-            .unwrap()
-            .clock_real
-            == false
-    );
-    assert!(
-        crate::options::parse(args("--agent --clock virtual --clock real"))
-            .unwrap()
-            .clock_real
-    );
+    let real_then_virtual = crate::options::parse(args("--agent --clock real --clock virtual")).unwrap();
+    assert!(!real_then_virtual.clock_real);
+    let virtual_then_real = crate::options::parse(args("--agent --clock virtual --clock real")).unwrap();
+    assert!(virtual_then_real.clock_real);
     assert!(crate::options::parse(args("--agent --size 800")).is_err());
     assert!(crate::options::parse(args("--agent --theme sepia")).is_err());
     // A directory flag followed by another flag is a missing argument, not a path.
