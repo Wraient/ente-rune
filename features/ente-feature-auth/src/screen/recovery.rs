@@ -24,8 +24,22 @@ pub(crate) fn recovery_screen<S: 'static>(
     ap: &AuthPalette,
     lens_mut: fn(&mut S) -> &mut LoginView,
     mode: FormMode<'_>,
+    kind: RecoveryKind,
 ) -> El {
     let busy = mode.busy();
+    // Account and second-factor recovery share `RecoveryForm` and differ only in
+    // title and subtitle (`RecoveryForm.tsx:66-71`, `two-factor/recover.tsx:108-114`,
+    // en-US `translation.json` at 82415edd).
+    let (title, subtitle) = match kind {
+        RecoveryKind::Account => (
+            "Recover account",
+            "Enter the recovery key you saved when you created your account.",
+        ),
+        RecoveryKind::TwoFactor(_) => (
+            "Recover two-factor",
+            "Enter your recovery key to regain access to your account.",
+        ),
+    };
     // reason: the machine's `Failed` message dismisses on the first keystroke
     // (formik clears the field error on the next `setFieldValue`,
     // `RecoveryForm.tsx:80-93`); the empty submit arms the view-owned
@@ -52,11 +66,8 @@ pub(crate) fn recovery_screen<S: 'static>(
         .gap(aspace::FORM_GAP)
         .child(header(
             ap,
-            "Recover account",
-            text("Enter the recovery key you saved when you created your account.")
-                .font(atype::SUBTITLE)
-                .color(ap.text_muted)
-                .wrap(),
+            title,
+            text(subtitle).font(atype::SUBTITLE).color(ap.text_muted).wrap(),
         ))
         .child(fields)
         .child(
@@ -183,19 +194,25 @@ pub(crate) fn recovery_help_screen<S: 'static>(
     ap: &AuthPalette,
     lens_mut: fn(&mut S) -> &mut LoginView,
 ) -> El {
-    // reason: the 2FA-recovery help dialog (`two-factor/recover.tsx:62-76`,
-    // contact support) lands with its own slice; until then only the account
-    // dialog renders.
-    let account = matches!(
-        v.auth(),
-        AuthState::RecoveryHelp {
-            kind: RecoveryKind::Account,
-            ..
-        }
-    );
-    if !account {
+    let Some(kind) = (match v.auth() {
+        AuthState::RecoveryHelp { kind, .. } => Some(*kind),
+        _ => None,
+    }) else {
         return super::placeholder(ap, v.auth());
-    }
+    };
+    // `RecoveryForm.tsx:23-62` ("Sorry", the end-to-end copy) and
+    // `two-factor/recover.tsx:62-76` ("Contact support", the support address):
+    // one `OK` dismisses either back to the form.
+    let (title, message) = match kind {
+        RecoveryKind::Account => (
+            "Sorry",
+            "Due to the nature of our end-to-end encryption protocol, your data cannot be decrypted without your password or recovery key",
+        ),
+        RecoveryKind::TwoFactor(_) => (
+            "Contact support",
+            "Please drop an email to support@ente.com from your registered email address",
+        ),
+    };
     col()
         .key("auth-recovery-help-page")
         .w_full()
@@ -219,15 +236,8 @@ pub(crate) fn recovery_help_screen<S: 'static>(
                 .child(
                     col()
                         .gap(8.0)
-                        .child(text("Sorry").font(atype::TITLE).color(ap.text))
-                        .child(
-                            text(
-                                "Due to the nature of our end-to-end encryption protocol, your data cannot be decrypted without your password or recovery key",
-                            )
-                            .font(atype::SUBTITLE)
-                            .color(ap.text_muted)
-                            .wrap(),
-                        ),
+                        .child(text(title).font(atype::TITLE).color(ap.text))
+                        .child(text(message).font(atype::SUBTITLE).color(ap.text_muted).wrap()),
                 )
                 .child(
                     primary_button(

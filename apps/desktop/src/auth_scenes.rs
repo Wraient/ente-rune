@@ -4,6 +4,7 @@
 use ente_feature_auth::{
     AuthError, AuthErrorKind, AuthState, EmailField, FlowPurpose, FormSnapshot, IdleResend, LoginView, PasskeyPhase,
     RecoveryKind, RecoveryOrigin, ResendPhase, SecondFactorMethods, SecondFactorOptions, SignOutStart, SignedInSession,
+    TwoFactorKind,
 };
 use ente_sync::auth::PasskeyUrl;
 
@@ -37,7 +38,7 @@ fn passkey_options() -> SecondFactorOptions {
 }
 
 /// The auth scenes, appended to the gallery ones in [`super::spec`].
-pub fn scenes() -> [Scene; 37] {
+pub fn scenes() -> [Scene; 39] {
     [
         ("auth-2fa", |s| {
             s.auth = LoginView::new(AuthState::SecondFactor(totp_options()));
@@ -73,8 +74,8 @@ pub fn scenes() -> [Scene; 37] {
             });
         }),
         ("auth-unsupported", |s| {
-            // A terminally unsupported attempt (2FA recovery until its slice):
-            // email progress kept, the secret cleared, the fixed message.
+            // A terminally unsupported attempt (tagged logout until #28): email
+            // progress kept, the secret cleared, the fixed message.
             s.auth = LoginView::new(AuthState::Failed {
                 error: AuthError::new(AuthErrorKind::Unsupported),
                 return_to: Box::new(FormSnapshot::Password {
@@ -348,6 +349,27 @@ pub fn scenes() -> [Scene; 37] {
             let events = view.primary_events();
             let _ = view.dispatch_all(events);
             s.auth = view;
+        }),
+        ("auth-recover-2fa", |s| {
+            // Second-factor recovery (`two-factor/recover.tsx:108-114`): same form,
+            // its own title and subtitle.
+            s.auth = LoginView::new(AuthState::Recovery {
+                email: "user@example.com".into(),
+                kind: RecoveryKind::TwoFactor(TwoFactorKind::Totp),
+                origin: RecoveryOrigin::SecondFactor(totp_options()),
+            });
+        }),
+        ("auth-recover-2fa-help", |s| {
+            // `two-factor/recover.tsx:62-76`: the contact-support dialog over the
+            // second-factor recovery form.
+            s.auth = LoginView::new(AuthState::RecoveryHelp {
+                kind: RecoveryKind::TwoFactor(TwoFactorKind::Totp),
+                return_to: Box::new(FormSnapshot::Recovery {
+                    email: "user@example.com".into(),
+                    kind: RecoveryKind::TwoFactor(TwoFactorKind::Totp),
+                    origin: RecoveryOrigin::SecondFactor(totp_options()),
+                }),
+            });
         }),
         ("auth-recover-help", |s| {
             s.auth = LoginView::new(AuthState::RecoveryHelp {

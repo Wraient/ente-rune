@@ -272,23 +272,13 @@ pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthSt
             fx.push(AuthEffect::Focus(Field::Password));
             AuthState::Password { email: email.clone() }
         }
-        Engine::Password { .. }
-            if matches!(
-                from,
-                FormSnapshot::EmailCode {
-                    purpose: FlowPurpose::AccountRecovery,
-                    ..
-                } | FormSnapshot::SecondFactor(SecondFactorOptions {
-                    purpose: FlowPurpose::AccountRecovery,
-                    ..
-                }) | FormSnapshot::PasskeyWaiting { .. }
-            ) =>
-        {
+        Engine::Password { .. } if continues_account_recovery(from) => {
             // Recovery verified the identity (OTT, then optional 2FA), so the
             // held response is ready: a password challenge here carries no
             // password step (`recover.tsx:34-58`; `docs/design/auth.md` §2.1).
-            // A challenge to a `Recovery` snapshot itself stays a protocol
-            // violation below: `recover_with_key` never yields a password step.
+            // A second-factor removal inside account recovery also returns the
+            // password step (no KEK); the flow stays in account recovery and
+            // asks for the account key instead of dropping to `Failed`.
             fx.push(AuthEffect::Focus(Field::RecoveryKey));
             AuthState::Recovery {
                 email: from.email().into(),
@@ -396,6 +386,42 @@ fn snapshot_is_login(from: &FormSnapshot) -> bool {
         FormSnapshot::SecondFactor(opts) | FormSnapshot::PasskeyWaiting { prior: opts, .. } => {
             matches!(opts.purpose, FlowPurpose::Login)
         }
+    }
+}
+
+/// Whether a `Password` challenge continues account recovery: the OTT leg
+/// (`EmailCode(AccountRecovery)`), a recovery-purpose second factor, or the
+/// second-factor removal inside that flow (`Recovery(TwoFactor, origin ...)`).
+fn continues_account_recovery(from: &FormSnapshot) -> bool {
+    match from {
+        FormSnapshot::EmailCode {
+            purpose: FlowPurpose::AccountRecovery,
+            ..
+        } => true,
+        FormSnapshot::SecondFactor(SecondFactorOptions {
+            purpose: FlowPurpose::AccountRecovery,
+            ..
+        }) => true,
+        FormSnapshot::PasskeyWaiting { prior, .. } => matches!(prior.purpose, FlowPurpose::AccountRecovery),
+        // The 2FA recovery press only exists on a second-factor screen, whose
+        // purpose the origin preserves. A login-purpose recovery falls through
+        // to the password step, exactly like a login OTT.
+        FormSnapshot::Recovery {
+            kind: RecoveryKind::TwoFactor(_),
+            ..
+        } => from.purpose() == FlowPurpose::AccountRecovery,
+        // reason: a password step cannot continue an account-recovery snapshot
+        // (its key leg completes locally), a login-purpose factor, or a plain
+        // email/password form.
+        FormSnapshot::EmailCode {
+            purpose: FlowPurpose::Login,
+            ..
+        }
+        | FormSnapshot::SecondFactor(SecondFactorOptions {
+            purpose: FlowPurpose::Login,
+            ..
+        }) => false,
+        FormSnapshot::Email(_) | FormSnapshot::Password { .. } | FormSnapshot::Recovery { .. } => false,
     }
 }
 

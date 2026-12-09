@@ -471,6 +471,7 @@ else:
         script.write_bytes((ROOT / "scripts/vendor-ente.sh").read_bytes())
         (project / "scripts/patches/ente-login-snapshot.patch").write_bytes((ROOT / "scripts/patches/ente-login-snapshot.patch").read_bytes())
         (project / "scripts/patches/ente-login-recovery.patch").write_bytes((ROOT / "scripts/patches/ente-login-recovery.patch").read_bytes())
+        (project / "scripts/patches/ente-login-two-factor-recovery.patch").write_bytes((ROOT / "scripts/patches/ente-login-two-factor-recovery.patch").read_bytes())
         (project / "scripts/patches/ente-stream-random-access.patch").write_bytes((ROOT / "scripts/patches/ente-stream-random-access.patch").read_bytes())
         sentinel = project / "vendor/ente/accounts/keep"
         sentinel.parent.mkdir(parents=True)
@@ -483,7 +484,77 @@ else:
 
         # A compatible revision follows the same staged path and publishes the patch.
         # Fixed unpatched context: independent of branch refs and safe after merge.
-        login.write_text("impl LoginFlow {\n    pub async fn start(client: &AccountsClient, email: String) -> Result<(Self, LoginStep)> {\n")
+        login.write_text(
+            "use crate::{\n"
+            "    AccountSecrets, AccountsClient, AuthenticatedAccount, Error, Result,\n"
+            "    auth::{self, KeyAttributes, SrpAttributes, derive_kek, get_recovery_key, payload},\n"
+            "    models::AuthResponse,\n"
+            "    security,\n"
+            "};\n"
+            "\n"
+            "pub enum LoginStep {\n"
+            "    EmailCode,\n"
+            "    Password,\n"
+            "    SecondFactor { totp: bool, passkey: bool },\n"
+            "    Complete(Box<AuthenticatedAccount>),\n"
+            "}\n"
+            "\n"
+            "enum State {\n"
+            "    EmailCode,\n"
+            "    Password(Option<AuthResponse>),\n"
+            "    SecondFactor {\n"
+            "        response: AuthResponse,\n"
+            "        kek: Option<SecretVec>,\n"
+            "    },\n"
+            "    Complete,\n"
+            "}\n"
+            "\n"
+            "pub struct LoginFlow {\n"
+            "    email: String,\n"
+            "    attributes: Option<SrpAttributes>,\n"
+            "    state: State,\n"
+            "}\n"
+            "\n"
+            "impl LoginFlow {\n"
+            "    pub async fn start(client: &AccountsClient, email: String) -> Result<(Self, LoginStep)> {\n"
+            "    pub async fn submit_code(&mut self, client: &AccountsClient, code: &str) -> Result<LoginStep> {\n"
+            "        let (response, kek) = match &self.state {\n"
+            "            State::EmailCode => (client.verify_email(&self.email, code, None).await?, None),\n"
+            "            State::SecondFactor { response, kek } => {\n"
+            "                let id = response\n"
+            "                    .get_two_factor_session_id()\n"
+            "                    .ok_or_else(|| Error::InvalidInput(\"Authenticator code is not expected\".into()))?;\n"
+            "            }\n"
+            "        };\n"
+            "    }\n"
+            "\n"
+            "    pub async fn poll_passkey(&mut self, client: &AccountsClient) -> Result<Option<LoginStep>> {\n"
+            "        let response = self.passkey_response()?;\n"
+            "        let id = response\n"
+            "            .passkey_session_id\n"
+            "            .as_deref()\n"
+            "            .ok_or(Error::MissingField(\"passkeySessionID\"))?;\n"
+            "        let Some(verified) = client.check_passkey_status(id).await? else {\n"
+            "            return Ok(None);\n"
+            "        };\n"
+            "        let kek = match &self.state {\n"
+            "            State::SecondFactor { kek, .. } => kek.as_ref().map(|key| SecretVec::new(key.to_vec())),\n"
+            "            _ => None,\n"
+            "        };\n"
+            "        self.advance(verified, kek).map(Some)\n"
+            "    }\n"
+            "\n"
+            "    fn passkey_response(&self) -> Result<&AuthResponse> {\n"
+            "        match &self.state {\n"
+            "            State::SecondFactor { response, .. } if response.is_passkey_required() => Ok(response),\n"
+            "            _ => Err(Error::InvalidInput(\"Passkey is not expected\".into())),\n"
+            "        }\n"
+            "    }\n"
+            "\n"
+            "    fn advance(&mut self, response: AuthResponse, kek: Option<SecretVec>) -> Result<LoginStep> {\n"
+            "        let totp = response.is_mfa_required();\n"
+            "        let passkey = response.is_passkey_required();\n"
+        )
         # Fixed unpatched context for the recovery hunk: the import block and the
         # join that builds the intermediate key copy the patch wraps in Zeroizing.
         recovery = self.root / "rust/crates/accounts/src/auth/recovery.rs"
@@ -530,6 +601,8 @@ else:
         self.assertFalse(sentinel.exists())
         self.assertIn("pub fn snapshot", (sentinel.parent / "src/login.rs").read_text())
         self.assertIn("pub fn recover_with_key", (sentinel.parent / "src/login.rs").read_text())
+        self.assertIn("pub async fn start_two_factor_recovery", (sentinel.parent / "src/login.rs").read_text())
+        self.assertIn("pub async fn finish_two_factor_recovery", (sentinel.parent / "src/login.rs").read_text())
         staged_recovery = sentinel.parent / "src/auth/recovery.rs"
         self.assertIn("Zeroizing<String>", staged_recovery.read_text())
         staged_core = project / "vendor/ente/core/src/crypto/random_access.rs"

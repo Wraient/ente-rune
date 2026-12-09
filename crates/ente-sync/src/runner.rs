@@ -327,7 +327,7 @@ impl Runner {
             AuthCommand::Resend => AuthEvent::Resend,
             AuthCommand::PollPasskey | AuthCommand::PasskeyDeepLink(_) => AuthEvent::PollPasskey,
             AuthCommand::StartAccountRecovery
-            | AuthCommand::StartTwoFactorRecovery
+            | AuthCommand::StartTwoFactorRecovery(_)
             | AuthCommand::Recovery(_)
             | AuthCommand::Logout => AuthEvent::Auxiliary,
         };

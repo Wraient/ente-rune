@@ -2,6 +2,7 @@
 use super::*;
 use crate::{
     Clock, CredentialStorage,
+    auth::TwoFactorType,
     auth_backend::Output,
     auth_worker::{AuthEnv, CommitBarrier},
 };
@@ -353,7 +354,7 @@ async fn every_auth_command_has_an_absolute_tagged_queued_deadline() -> Result<(
         AuthCommand::PollPasskey,
         AuthCommand::PasskeyDeepLink(Zeroizing::new("ente://app/passkeys/finish".into())),
         AuthCommand::StartAccountRecovery,
-        AuthCommand::StartTwoFactorRecovery,
+        AuthCommand::StartTwoFactorRecovery(TwoFactorType::Totp),
         AuthCommand::Recovery(Zeroizing::new("fixture".into())),
         AuthCommand::Logout,
     ];

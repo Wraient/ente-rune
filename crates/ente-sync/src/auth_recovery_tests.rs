@@ -7,9 +7,11 @@
 
 use ente_accounts::auth::{KeyDerivationStrength, generate_keys_with_strength, recovery_key_to_mnemonic};
 use ente_accounts::login::{LoginFlow, LoginStep};
+use ente_core::{b64, crypto};
 use std::io::{BufRead, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 fn read_header(reader: &mut impl BufRead) -> std::io::Result<Option<String>> {
     let mut line = String::new();
@@ -553,4 +555,171 @@ fn incorrect_recovery_key_redacts_in_debug() {
     };
     let debug = format!("{outcome:?}");
     assert!(debug.contains("IncorrectRecoveryKey"));
+}
+
+#[tokio::test]
+async fn second_factor_recovery_decrypts_the_envelope_and_removes_the_factor() -> anyhow::Result<()> {
+    // `two-factor/recover.tsx:64-141` over a scripted loopback mock: the start
+    // fetches the envelope, a wrong key keeps the flow recoverable, and the
+    // right key removes the factor and continues at the password step (the
+    // email-OTT path holds no KEK).
+    let fixture = recovery_fixture()?;
+    let keys = generate_keys_with_strength("fixture-password", KeyDerivationStrength::Interactive)?;
+    let public_key = crypto::PublicKey::try_from_slice(&b64::decode(&keys.key_attributes.public_key)?)?;
+    let sealed = b64::encode(&crypto::sealed::seal(
+        &[b"auth-token".as_slice(), &[9u8; 32]].concat(),
+        &public_key,
+    )?);
+    let recovery_key = crypto::Key::try_from_slice(&fixture_hex_decode(&fixture.hex_key))?;
+    let encrypted = crypto::secretbox::encrypt(&[7u8; 32], &recovery_key);
+    let recovery_body = format!(
+        r#"{{"encryptedSecret":"{}","secretDecryptionNonce":"{}"}}"#,
+        b64::encode(&encrypted.encrypted_data),
+        b64::encode(encrypted.nonce.as_bytes())
+    );
+    let remove_body = format!(
+        r#"{{"id":77,"keyAttributes":{},"encryptedToken":"{}"}}"#,
+        fixture.attributes, sealed
+    );
+    let attributes = r#"{"attributes":{"srpUserID":"00000000-0000-0000-0000-000000000000","srpSalt":"Zml4dHVyZQ==","memLimit":67108864,"opsLimit":2,"kekSalt":"Zml4dHVyZQ==","isEmailMFAEnabled":true}}"#;
+    let mut api = MockScript::start(vec![
+        ("200 OK", attributes.into()),
+        (
+            "200 OK",
+            r#"{"id":77,"twoFactorSessionID":"fixture-2fa-session"}"#.into(),
+        ),
+        ("200 OK", recovery_body),
+        ("200 OK", remove_body),
+    ])?;
+    let client = client(api.address);
+    let (mut flow, step) = LoginFlow::prepare(&client, "fixture@example.com".into()).await?;
+    assert!(matches!(step, LoginStep::EmailCode));
+    assert!(matches!(
+        flow.submit_code(&client, "123456").await?,
+        LoginStep::SecondFactor { totp: true, .. }
+    ));
+    let output = super::execute(
+        &client,
+        crate::auth_execution::FlowState::Ready(Box::new(flow.snapshot())),
+        crate::AuthCommand::StartTwoFactorRecovery(crate::auth::TwoFactorType::Totp),
+    )
+    .await?;
+    let super::Output::Answer(crate::auth_execution::Answer::Challenge(
+        crate::auth::AuthState::TwoFactorRecoveryReady { kind },
+        flow,
+    )) = output
+    else {
+        panic!("the recovery start must fetch the envelope and open the key form");
+    };
+    assert_eq!(kind, crate::auth::TwoFactorType::Totp);
+    let wrong = super::execute(
+        &client,
+        crate::auth_execution::FlowState::Ready(Box::new(flow.snapshot())),
+        crate::AuthCommand::Recovery(Zeroizing::new("abandon abandon".into())),
+    )
+    .await;
+    let Err(error) = wrong else {
+        panic!("a wrong key must fail the key leg");
+    };
+    assert_eq!(
+        error.downcast_ref::<crate::AuthFailureKind>(),
+        Some(&crate::AuthFailureKind::IncorrectRecoveryKey)
+    );
+    let output = super::execute(
+        &client,
+        crate::auth_execution::FlowState::Ready(flow),
+        crate::AuthCommand::Recovery(Zeroizing::new(fixture.hex_key)),
+    )
+    .await?;
+    assert!(
+        matches!(
+            output,
+            super::Output::Answer(crate::auth_execution::Answer::Challenge(
+                crate::auth::AuthState::Password,
+                _
+            ))
+        ),
+        "the email-OTT path continues at the password step"
+    );
+    let requests = api.requests();
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    assert!(
+        requests[2].0.starts_with("GET /users/two-factor/recover")
+            && requests[2].0.contains("sessionID=fixture-2fa-session")
+            && requests[2].0.contains("twoFactorType=totp"),
+        "{requests:?}"
+    );
+    assert!(
+        requests[3].1.contains("fixture-2fa-session") && requests[3].1.contains(r#""twoFactorType":"totp""#),
+        "{requests:?}"
+    );
+    api.finish()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_original_totp_challenge_survives_going_back_from_recovery() -> anyhow::Result<()> {
+    // `Go back` (`recover.tsx:81`) returns to `/two-factor/verify` without touching
+    // the server challenge. The engine must keep the original TOTP usable after the
+    // recovery envelope loaded, or a valid code is rejected as unexpected input.
+    let fixture = recovery_fixture()?;
+    let totp_body = format!(
+        r#"{{"id":77,"keyAttributes":{},"token":"{}"}}"#,
+        fixture.attributes,
+        b64::encode_url_safe(b"fixture-token")
+    );
+    let attributes = r#"{"attributes":{"srpUserID":"00000000-0000-0000-0000-000000000000","srpSalt":"Zml4dHVyZQ==","memLimit":67108864,"opsLimit":2,"kekSalt":"Zml4dHVyZQ==","isEmailMFAEnabled":true}}"#;
+    let mut api = MockScript::start(vec![
+        ("200 OK", attributes.into()),
+        (
+            "200 OK",
+            r#"{"id":77,"twoFactorSessionID":"fixture-2fa-session"}"#.into(),
+        ),
+        ("200 OK", r#"{"encryptedSecret":"","secretDecryptionNonce":""}"#.into()),
+        ("200 OK", totp_body),
+    ])?;
+    let client = client(api.address);
+    let (mut flow, _) = LoginFlow::prepare(&client, "fixture@example.com".into()).await?;
+    assert!(matches!(
+        flow.submit_code(&client, "123456").await?,
+        LoginStep::SecondFactor { totp: true, .. }
+    ));
+    let output = super::execute(
+        &client,
+        crate::auth_execution::FlowState::Ready(Box::new(flow.snapshot())),
+        crate::AuthCommand::StartTwoFactorRecovery(crate::auth::TwoFactorType::Totp),
+    )
+    .await?;
+    let super::Output::Answer(crate::auth_execution::Answer::Challenge(
+        crate::auth::AuthState::TwoFactorRecoveryReady { .. },
+        flow,
+    )) = output
+    else {
+        panic!("the recovery start must hold the challenge");
+    };
+    let output = super::execute(
+        &client,
+        crate::auth_execution::FlowState::Ready(flow),
+        crate::AuthCommand::Code(Zeroizing::new("123456".into())),
+    )
+    .await?;
+    assert!(
+        matches!(
+            output,
+            super::Output::Answer(crate::auth_execution::Answer::Challenge(
+                crate::auth::AuthState::Password,
+                _
+            ))
+        ),
+        "a valid TOTP after Go back must complete the second factor"
+    );
+    let requests = api.requests();
+    assert!(
+        requests
+            .last()
+            .is_some_and(|(line, _)| line.starts_with("POST /users/two-factor/verify")),
+        "{requests:?}"
+    );
+    api.finish()?;
+    Ok(())
 }

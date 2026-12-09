@@ -262,3 +262,61 @@ fn recovery_submit_keeps_the_key_for_correction() {
         ]
     );
 }
+
+#[test]
+fn two_factor_recovery_screen_uses_the_second_factor_copy() {
+    // `two-factor/recover.tsx:108-114` renders `RecoverTwoFactorForm`: same form
+    // and footer, its own title and subtitle.
+    let rt = headless_scene_rt("auth-recover-2fa");
+    assert!(rt.find("auth-recover-screen").is_some());
+    assert!(rt.find("auth-placeholder").is_none());
+    let shown: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    for copy in [
+        "Recover two-factor",
+        "Enter your recovery key to regain access to your account.",
+        "Recovery key",
+        "Recover",
+        "No recovery key?",
+        "Go back",
+    ] {
+        assert!(shown.iter().any(|t| t == copy), "missing {copy:?}: {shown:?}");
+    }
+    assert!(
+        shown.iter().all(|t| t != "Recover account"),
+        "the account copy must not leak onto the 2FA form: {shown:?}"
+    );
+}
+
+#[test]
+fn two_factor_recovery_help_shows_contact_support() {
+    // `two-factor/recover.tsx:24-73`: `No recovery key?` opens the contact-support
+    // dialog (title, support address), and OK dismisses back to the key form.
+    let mut rt = headless_scene_rt("auth-recover-2fa-help");
+    assert!(rt.find("auth-recovery-help").is_some());
+    assert!(rt.find("auth-recover-screen").is_none(), "the dialog replaces the form");
+    let shown: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(shown.iter().any(|t| t == "Contact support"), "{shown:?}");
+    assert!(
+        shown
+            .iter()
+            .any(|t| t.contains("support@ente.com") && t.contains("registered email")),
+        "{shown:?}"
+    );
+    assert!(
+        shown.iter().all(|t| t != "Sorry"),
+        "the account dialog copy must not leak: {shown:?}"
+    );
+    let (x, y) = rt.find("auth-recovery-help-ok").expect("OK button");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    rt.frame(3.0 / 60.0);
+    assert!(matches!(
+        rt.state.auth.auth(),
+        ente_feature_auth::AuthState::Recovery {
+            kind: ente_feature_auth::RecoveryKind::TwoFactor(_),
+            ..
+        }
+    ));
+    assert!(rt.find("auth-recover-screen").is_some());
+}
