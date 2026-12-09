@@ -133,7 +133,12 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::AccountRecoveryReady => (state.clone(), None),
         },
         AuthEvent::SubmitTotp => match state {
-            AuthState::SecondFactor { totp: true, .. } => (AuthState::Busy, Some(AuthEffect::Totp)),
+            // `Go back` from the recovery form leaves the engine holding the original
+            // challenge beside the envelope, so the factor still completes.
+            AuthState::SecondFactor { totp: true, .. }
+            | AuthState::TwoFactorRecoveryReady {
+                kind: TwoFactorType::Totp,
+            } => (AuthState::Busy, Some(AuthEffect::Totp)),
             AuthState::SignedOut
             | AuthState::Busy
             | AuthState::EmailCode
@@ -147,6 +152,9 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
         AuthEvent::PollPasskey => match state {
             AuthState::SecondFactor {
                 passkey_url: Some(_), ..
+            }
+            | AuthState::TwoFactorRecoveryReady {
+                kind: TwoFactorType::Passkey,
             } => (AuthState::Busy, Some(AuthEffect::PollPasskey)),
             AuthState::SignedOut
             | AuthState::Busy
@@ -276,6 +284,45 @@ mod tests {
         };
         assert_eq!(step(&passkey, AuthEvent::SubmitTotp).1, None);
     }
+    #[test]
+    fn recovery_ready_accepts_its_own_factor_after_go_back() {
+        // `Go back` restores the second-factor screen without sending a command;
+        // the engine retains the original challenge, so its factor still works.
+        assert_eq!(
+            step(
+                &AuthState::TwoFactorRecoveryReady {
+                    kind: TwoFactorType::Totp,
+                },
+                AuthEvent::SubmitTotp,
+            ),
+            (AuthState::Busy, Some(AuthEffect::Totp))
+        );
+        assert_eq!(
+            step(
+                &AuthState::TwoFactorRecoveryReady {
+                    kind: TwoFactorType::Passkey,
+                },
+                AuthEvent::PollPasskey,
+            ),
+            (AuthState::Busy, Some(AuthEffect::PollPasskey))
+        );
+        // The other factor stays unreachable from this challenge.
+        assert_eq!(
+            step(
+                &AuthState::TwoFactorRecoveryReady {
+                    kind: TwoFactorType::Passkey,
+                },
+                AuthEvent::SubmitTotp,
+            ),
+            (
+                AuthState::TwoFactorRecoveryReady {
+                    kind: TwoFactorType::Passkey,
+                },
+                None,
+            )
+        );
+    }
+
     #[test]
     fn failed_sign_out_blocks_login_until_logout_is_retried() {
         let failed = step(&AuthState::SignedOut, AuthEvent::SignOutFailed).0;

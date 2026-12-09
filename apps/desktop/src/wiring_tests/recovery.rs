@@ -161,3 +161,44 @@ fn account_recovery_through_second_factor_removal_asks_for_the_account_key() {
     drop(rt);
     api.finish().unwrap();
 }
+
+#[test]
+fn totp_challenge_can_complete_after_going_back_from_recovery() {
+    // `Go back` (`recover.tsx:81`) restores `/two-factor/verify`; the engine must
+    // still accept the original TOTP there. The runner's mirror used to refuse
+    // `SubmitTotp` from the recovery-ready state as unexpected input.
+    once_mock_keyring();
+    let dir = tempfile::tempdir().unwrap();
+    let mut api =
+        MockAccounts::start_second_factor(PASSWORD, SecondFactorMode::Totp { code: TOTP, gate: None }).unwrap();
+    let (mut rt, wake) = signal_runtime(config(dir.path(), api.endpoint()));
+    open_totp_recovery(&mut rt, &wake);
+    click(&mut rt, "auth-recovery-back");
+    wait_for_signal(&mut rt, &wake, "restored TOTP screen", |s| {
+        matches!(s.auth.auth(), AuthState::SecondFactor(_))
+    });
+    rt.state.auth.set_code(TOTP);
+    // Direct view edits bypass Rune's state tracking; rebuild so the Verify
+    // button's six-digit enablement reflects the code.
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "auth-primary");
+    wait_for_signal(&mut rt, &wake, "password after Go back", |s| {
+        matches!(s.auth.auth(), AuthState::Password { .. })
+    });
+    rt.state.auth.set_password(PASSWORD);
+    click(&mut rt, "auth-primary");
+    wait_for_signal(&mut rt, &wake, "signed in after Go back", |s| {
+        matches!(s.auth.auth(), AuthState::SignedIn(_))
+    });
+    let requests = api.requests.lock().unwrap().clone();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.starts_with("POST /users/two-factor/verify ")),
+        "{requests:?}"
+    );
+    rt.state.shutdown_engine();
+    drop(rt);
+    api.finish().unwrap();
+}
