@@ -24,6 +24,8 @@
 {"cmd": "wait", "for": {"key": "t600"}, "timeout_ms": 60000}
 {"cmd": "tap", "key": "t600"}
 {"cmd": "snap", "expect": {"state": {"auth": "SignedIn", "gallery": {"screen": "Grid"}}}}
+{"cmd": "key", "name": "Escape"}
+{"cmd": "wait", "for": {"key": "gallery"}, "timeout_ms": 60000, "expect": {"state": {"viewer": "Closed"}}}
 {"cmd": "tap", "key": "account-sign-out"}
 {"cmd": "wait", "for": {"key": "auth-signout-dialog"}, "timeout_ms": 60000}
 {"cmd": "tap", "key": "auth-signout-confirm"}
