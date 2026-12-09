@@ -1,0 +1,15 @@
+[package]
+name = "ente-feature-upload"
+description = "Upload session UI: explicit UploadUiState step over the engine upload contract."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ente-sync.workspace = true
+ente-upload.workspace = true
+
+[lints]
+workspace = true
