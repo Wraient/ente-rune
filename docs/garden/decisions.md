@@ -1316,6 +1316,6 @@ hand-off the rest of the PR implements. Counted over the 1,000-line budget; labe
 
 ## 2026-12-09 — PR #156 size exception granted by the orchestrator
 
-U1 exceeds the 1,000 counted-line budget (~1,335) because replica duplicate
+U1 exceeds the 1,000 counted-line budget (~1,390) because replica duplicate
 seeding and within-run dedupe claiming belong with the pump wiring that
 consumes them; splitting would strand the cross-model review fixes.
