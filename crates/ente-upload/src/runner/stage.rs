@@ -3,8 +3,8 @@
 use super::{
     bundle::{BlobArtifact, Bundle, FileArtifact, MetaArtifact, PublicArtifact, WrappedKey},
     seams::{
-        CancelToken, CommitEvidenceRecord, CreateFileRequest, DuplicateKey, JournalEntry, LinkRequest, Seams,
-        SourceError, StoreError, TransportError, UploadUrlRequest, copy_secret,
+        CancelToken, CommitEvidenceRecord, CreateFileRequest, DedupeClaim, DuplicateKey, JournalEntry, LinkRequest,
+        Seams, SourceError, StoreError, TransportError, UploadUrlRequest, copy_secret,
     },
 };
 use crate::{Control, Duplicate, Error, Failure, Stage, StreamProgress, dedupe_hash, encrypt};
@@ -20,9 +20,11 @@ use std::{
 };
 
 /// Within-run dedupe claim polling: an identical concurrent job waits for the
-/// claim owner to commit or discard, bounded well past a normal upload.
+/// claim owner to commit or discard, bounded by elapsed time (never poll
+/// count, so the wait cannot stretch with library size) well past a normal
+/// upload. Re-polls check memory only — never the replica seeder.
 const PENDING_POLL: Duration = Duration::from_millis(10);
-const MAX_PENDING_POLLS: u32 = 6000;
+const PENDING_WAIT: Duration = Duration::from_secs(60);
 
 /// Four complete crypto messages still travel as one object. Five or more use the
 /// multipart capi (official threshold: `upload-service.ts:95,1338-1343`).
@@ -131,26 +133,30 @@ fn dedupe(bundle: &mut Bundle, seams: &Seams, cancel: &CancelToken) -> StageResu
     };
     // Claim-or-wait: the first identical job claims the identity at its dedupe
     // miss; a concurrent identical job waits for the claim owner to commit
-    // (re-query then finishes as a duplicate) or discard (claims and uploads
-    // itself). Bounded polling; cancellation exits at once.
-    let mut polls = 0u32;
-    let found = loop {
-        match seams.store.find_duplicate(&key) {
-            Ok(Some(matched)) => break Some(matched),
-            Ok(None) => {
-                if seams.store.note_uploading(bundle.job, &key) {
-                    break None;
-                }
-                if cancel.is_cancelled() {
-                    return StageResult::Cancelled;
-                }
-                polls += 1;
-                if polls > MAX_PENDING_POLLS {
-                    return StageResult::Failed(Failure::Transient);
-                }
-                std::thread::sleep(PENDING_POLL);
+    // (memory re-check then finishes as a duplicate) or discard (claims and
+    // uploads itself). The wait is bounded by elapsed time, re-polls never
+    // consult the replica seeder, and cancellation exits at once.
+    let found = match seams.store.find_duplicate(&key) {
+        Ok(found) => found,
+        Err(error) => return StageResult::Failed(store_failure(error)),
+    };
+    let found = if found.is_some() {
+        found
+    } else {
+        let deadline = std::time::Instant::now() + PENDING_WAIT;
+        loop {
+            match seams.store.claim_duplicate(bundle.job, &key) {
+                DedupeClaim::Fresh => break None,
+                DedupeClaim::Duplicate(matched) => break Some(matched),
+                DedupeClaim::Waiting => {}
             }
-            Err(error) => return StageResult::Failed(store_failure(error)),
+            if cancel.is_cancelled() {
+                return StageResult::Cancelled;
+            }
+            if std::time::Instant::now() >= deadline {
+                return StageResult::Failed(Failure::Transient);
+            }
+            std::thread::sleep(PENDING_POLL);
         }
     };
     let Some(matched) = found else {

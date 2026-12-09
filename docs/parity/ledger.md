@@ -449,7 +449,7 @@ duplicate index is seeded from the local replica on a miss (title + kind +
 dedupe hash decrypted under each candidate's collection key, matching the
 official `areFilesSame`), and identical jobs in one run serialize through a
 dedupe claim so the second links instead of uploading a copy. PUTs carry a
-30 s connect timeout and a size-scaled stall bound (60 s + 1 s per 128 KiB)
+30 s connect timeout and a size-scaled stall bound (60 s + 1 s per 16 KiB, ~18 minutes for a 16 MiB object)
 rather than a fixed total cap, so a peer that stops responding fails
 retryable instead of pinning a worker forever. Verified against a local
 **mock** server through the pump (`upload_pump_journey.rs`,

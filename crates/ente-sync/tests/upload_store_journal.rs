@@ -4,8 +4,14 @@
 //! reopen before job-id reuse, fail-closed parsing, and private file modes.
 use ente_core::crypto::SecretString;
 use ente_sync::{CommitLookup, UploadStore};
-use ente_upload::{Attempt, CommitEvidenceRecord, JobId, JournalEntry, MediaKind, Store, StoreError, dedupe_hash};
-use std::sync::Arc;
+use ente_upload::{
+    Attempt, CommitEvidenceRecord, DedupeClaim, DuplicateKey, JobId, JournalEntry, MediaKind, Store, StoreError,
+    dedupe_hash,
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 fn evidence(file_id: i64, title: &str, hash_bytes: &[u8]) -> CommitEvidenceRecord {
     CommitEvidenceRecord {
@@ -173,4 +179,46 @@ fn journal_file_is_private() {
     let _reopened = UploadStore::new(&path).expect("reopen");
     let mode = std::fs::metadata(&path).expect("metadata").permissions().mode();
     assert_eq!(mode & 0o777, 0o600, "compacted journal stays owner-only");
+}
+
+#[test]
+fn repoll_never_consults_the_seeder() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = UploadStore::new(dir.path().join("journal.jsonl")).expect("store");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    store.set_duplicate_seeder(Some(Arc::new(move |_key: &DuplicateKey<'_>| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        None
+    })));
+    let hash = dedupe_hash(&mut std::io::Cursor::new(b"wait-bytes")).expect("hash fixture");
+    let key = DuplicateKey {
+        title: "wait.jpg",
+        kind: MediaKind::Image,
+        hash: &hash,
+    };
+    assert!(
+        matches!(store.find_duplicate(&key), Ok(None)),
+        "first check consults the seeder once"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // Another job holds the claim: the waiter's re-polls are memory-only.
+    assert!(
+        matches!(store.claim_duplicate(JobId::new(1), &key), DedupeClaim::Fresh),
+        "first job claims"
+    );
+    for _ in 0..50 {
+        assert!(matches!(
+            store.claim_duplicate(JobId::new(2), &key),
+            DedupeClaim::Waiting
+        ));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "re-polls never rescan the replica");
+    // The winner's commit becomes visible to the same atomic claim.
+    store.note_committed("wait.jpg", MediaKind::Image, &hash, 555, 7, None);
+    match store.claim_duplicate(JobId::new(2), &key) {
+        DedupeClaim::Duplicate(found) => assert_eq!(found.file_id, 555),
+        other => panic!("expected Duplicate after commit, got {other:?}"),
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "still no seeder consultation");
 }

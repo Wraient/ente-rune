@@ -19,11 +19,12 @@
 //! Entries are kept in memory only. Persisting and encrypting the index,
 //! including wrapped keys at rest, is the durable-journal slice (4a), which
 //! replaces this storage without changing the seam. A dedupe claim
-//! (`note_uploading`) makes concurrent identical jobs in one run serialize:
+//! (`claim_duplicate`) makes concurrent identical jobs in one run serialize:
 //! the loser waits for the winner's commit instead of uploading a copy.
 use ente_core::crypto::Key;
 use ente_upload::{
-    CommitEvidenceRecord, DedupeHash, DuplicateKey, DuplicateMatch, JobId, JournalEntry, MediaKind, Store, StoreError,
+    CommitEvidenceRecord, DedupeClaim, DedupeHash, DuplicateKey, DuplicateMatch, JobId, JournalEntry, MediaKind, Store,
+    StoreError,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -154,6 +155,22 @@ impl UploadStore {
         (title.to_owned(), kind_name(kind).to_owned(), hash.to_owned())
     }
 
+    fn find_cached(&self, key: &DuplicateKey<'_>) -> Option<DuplicateMatch> {
+        let duplicates = lock(&self.duplicates);
+        let entry = duplicates
+            .iter()
+            .find(|entry| entry.title == key.title && entry.kind == key.kind && entry.hash == key.hash.as_str())?;
+        let entry_key = entry
+            .key
+            .as_ref()
+            .and_then(|key| Key::try_from_slice(key.as_bytes()).ok());
+        Some(DuplicateMatch {
+            file_id: entry.file_id,
+            collection_id: entry.collection_id,
+            key: entry_key,
+        })
+    }
+
     fn append(&self, record: &JournalRecord) -> Result<(), StoreError> {
         let mut line = serde_json::to_string(&record_json(record)).map_err(|_| StoreError::Corrupt)?;
         line.push('\n');
@@ -226,22 +243,8 @@ impl UploadStore {
 
 impl Store for UploadStore {
     fn find_duplicate(&self, key: &DuplicateKey<'_>) -> Result<Option<DuplicateMatch>, StoreError> {
-        {
-            let duplicates = lock(&self.duplicates);
-            if let Some(entry) = duplicates
-                .iter()
-                .find(|entry| entry.title == key.title && entry.kind == key.kind && entry.hash == key.hash.as_str())
-            {
-                let entry_key = entry
-                    .key
-                    .as_ref()
-                    .and_then(|key| Key::try_from_slice(key.as_bytes()).ok());
-                return Ok(Some(DuplicateMatch {
-                    file_id: entry.file_id,
-                    collection_id: entry.collection_id,
-                    key: entry_key,
-                }));
-            }
+        if let Some(found) = self.find_cached(key) {
+            return Ok(Some(found));
         }
         // Miss: the replica seeder decides (it runs on the upload worker during
         // the dedupe stage); a hit is cached for the rest of the run.
@@ -262,14 +265,33 @@ impl Store for UploadStore {
         Ok(Some(seeded))
     }
 
-    fn note_uploading(&self, job: JobId, key: &DuplicateKey<'_>) -> bool {
+    /// Atomic claim-or-find over the pending + duplicate maps (lock order
+    /// pending → duplicates, shared with `note_committed`, so a commit's
+    /// pending-removal and index-seeding are never observed half-applied).
+    /// Memory only: the seeder already ran in `find_duplicate`.
+    fn claim_duplicate(&self, job: JobId, key: &DuplicateKey<'_>) -> DedupeClaim {
         let mut pending = lock(&self.pending);
+        let duplicates = lock(&self.duplicates);
+        if let Some(entry) = duplicates
+            .iter()
+            .find(|entry| entry.title == key.title && entry.kind == key.kind && entry.hash == key.hash.as_str())
+        {
+            let entry_key = entry
+                .key
+                .as_ref()
+                .and_then(|key| Key::try_from_slice(key.as_bytes()).ok());
+            return DedupeClaim::Duplicate(DuplicateMatch {
+                file_id: entry.file_id,
+                collection_id: entry.collection_id,
+                key: entry_key,
+            });
+        }
         let identity = Self::identity(key.title, key.kind, key.hash.as_str());
         match pending.get(&identity) {
-            Some(owner) => *owner == job.get(),
-            None => {
+            Some(owner) if *owner != job.get() => DedupeClaim::Waiting,
+            _ => {
                 pending.insert(identity, job.get());
-                true
+                DedupeClaim::Fresh
             }
         }
     }
@@ -283,8 +305,11 @@ impl Store for UploadStore {
         collection_id: i64,
         key: Option<Key>,
     ) {
-        lock(&self.pending).remove(&Self::identity(title, kind, hash.as_str()));
+        // Same lock order as `claim_duplicate` (pending → duplicates) so the
+        // removal and the seeding apply atomically to any concurrent claim.
+        let mut pending = lock(&self.pending);
         let mut duplicates = lock(&self.duplicates);
+        pending.remove(&Self::identity(title, kind, hash.as_str()));
         if let Some(entry) = duplicates
             .iter_mut()
             .find(|entry| entry.title == title && entry.kind == kind && entry.hash == hash.as_str())

@@ -18,7 +18,9 @@ use std::{io::Read, ops::Deref, time::Duration};
 
 /// Total timeout for authenticated API calls (small bodies, fixed bound fine).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
-/// PUT stall bound: `PUT_STALL_BASE` plus one second per `PUT_MIN_RATE` bytes.
+/// PUT stall bound: `PUT_STALL_BASE` plus one second per `PUT_MIN_RATE` bytes
+/// (16 KiB/s floor: a 16 MiB object gets ~18 minutes, so even a ~0.8 Mbps
+/// uplink that keeps progressing never hits it; only a silent peer does).
 /// Reqwest's blocking builder exposes no read-idle timeout, and its async
 /// `read_timeout` is anchored at request start while the body uploads, so a
 /// fixed idle value would abort slow-but-progressing transfers. The scaled
@@ -26,7 +28,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 /// the minimum rate: a peer that stops responding fails within the bound as
 /// retryable `Transient` instead of pinning an upload worker forever.
 const PUT_STALL_BASE: Duration = Duration::from_secs(60);
-const PUT_MIN_RATE: u64 = 128 * 1024;
+const PUT_MIN_RATE: u64 = 16 * 1024;
 /// Hard bound on collection-diff pages one reconciliation lookup will walk.
 const MAX_DIFF_PAGES: usize = 32;
 

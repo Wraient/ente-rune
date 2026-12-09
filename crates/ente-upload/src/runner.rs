@@ -11,10 +11,10 @@ mod work;
 pub use bundle::JobSpec;
 use job::{Job, Waiting, WorkState};
 pub use seams::{
-    CommitEvidenceRecord, CreateFileRequest, DuplicateKey, DuplicateMatch, JobId, JournalEntry, LinkRequest,
-    MagicPayload, MediaKind, MetadataInput, MetadataPayload, MetadataReader, ObjectDescriptor, OpenedSource,
-    PublicBlobDescriptor, Seams, Source, SourceError, SourceId, SourceStamp, Spool, SpoolId, Store, StoreError,
-    Thumbnail, ThumbnailInput, Thumbnailer, Transport, TransportError, UploadUrl, UploadUrlRequest,
+    CommitEvidenceRecord, CreateFileRequest, DedupeClaim, DuplicateKey, DuplicateMatch, JobId, JournalEntry,
+    LinkRequest, MagicPayload, MediaKind, MetadataInput, MetadataPayload, MetadataReader, ObjectDescriptor,
+    OpenedSource, PublicBlobDescriptor, Seams, Source, SourceError, SourceId, SourceStamp, Spool, SpoolId, Store,
+    StoreError, Thumbnail, ThumbnailInput, Thumbnailer, Transport, TransportError, UploadUrl, UploadUrlRequest,
 };
 pub use work::{Answer, AnswerSink, Spawn, Work, WorkKind, WorkProgress, WorkResult};
 

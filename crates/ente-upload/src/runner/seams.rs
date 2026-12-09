@@ -206,16 +206,35 @@ pub enum StoreError {
     Corrupt,
 }
 
+/// Outcome of [`Store::claim_duplicate`].
+#[derive(Debug)]
+pub enum DedupeClaim {
+    /// This job claimed the identity and may upload.
+    Fresh,
+    /// A concurrent identical job owns the identity; wait for it to commit
+    /// (then `Duplicate`) or discard (then `Fresh`).
+    Waiting,
+    /// The identity is already committed under this file.
+    Duplicate(DuplicateMatch),
+}
+
 /// Local duplicate index, commit reconciliation and the durable-job journal.
 /// Slice 4 owns the durable implementation; the runner only depends on this seam.
 pub trait Store: Send + Sync {
     fn find_duplicate(&self, key: &DuplicateKey<'_>) -> Result<Option<DuplicateMatch>, StoreError>;
-    /// Claims an identity for `job` after a dedupe miss. Returns `false` when a
-    /// concurrent identical job already claimed it: the caller must wait for
-    /// that job to commit (then re-query) or fail, never upload a second copy.
-    /// Default `true` (no within-run claiming) for stores without the index.
-    fn note_uploading(&self, _job: JobId, _key: &DuplicateKey<'_>) -> bool {
-        true
+    /// Atomic claim-or-find for within-run dedupe, after a `find_duplicate`
+    /// miss: `Fresh` (this job now owns the identity and uploads), `Waiting`
+    /// (a concurrent identical job owns it; wait for its commit/discard), or
+    /// `Duplicate` (the owner committed; finish as a duplicate). One atomic
+    /// step — a separate check-then-claim pair races the owner's commit.
+    /// Implementations must not consult a replica seeder here (the wait loop
+    /// re-polls this; the seeder already ran in `find_duplicate`).
+    /// Default: delegate to `find_duplicate` (no within-run claiming).
+    fn claim_duplicate(&self, _job: JobId, key: &DuplicateKey<'_>) -> DedupeClaim {
+        match self.find_duplicate(key) {
+            Ok(Some(matched)) => DedupeClaim::Duplicate(matched),
+            _ => DedupeClaim::Fresh,
+        }
     }
     /// Records a committed identity so a later identical job in this run
     /// dedupes against it. Default no-op.

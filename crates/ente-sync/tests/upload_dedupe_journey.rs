@@ -407,7 +407,10 @@ fn identical_files_in_one_run_upload_once() {
     let content = b"same-photo-twice".to_vec();
     let f1 = write_file(&one, "photo.jpg", &content);
     let f2 = write_file(&two, "photo.jpg", &content);
-    let mut rig = Rig::new(&mock, dir.path());
+    // A replica is present (with an unrelated seeded file): the seeder runs on
+    // the first dedupe miss, and the waiter's re-polls stay memory-only.
+    let replica = seeded_replica(b"unrelated-photo", "other.jpg");
+    let mut rig = Rig::with_replica(&mock, dir.path(), Some(replica));
     rig.command(start(1, &[(41, f1), (42, f2)]));
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -493,4 +496,144 @@ fn stalled_put_fails_within_the_stall_bound() {
         Err(TransportError::Transient),
         "stall surfaces as retryable transient"
     );
+}
+
+#[test]
+fn same_title_different_bytes_uploads_despite_seeded_replica() {
+    let mock = MockServer::start();
+    *mock
+        .state
+        .gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    let dir = tempfile::tempdir().unwrap_or_else(|_| panic!("tempdir"));
+    // Replica holds dup.jpg with OTHER bytes (different dedupe hash): the
+    // seeded identity must not claim this upload.
+    let replica = seeded_replica(b"original-bytes", "dup.jpg");
+    let photo = write_file(dir.path(), "dup.jpg", b"different-bytes!");
+    let mut rig = Rig::with_replica(&mock, dir.path(), Some(replica));
+    rig.command(start(1, &[(61, photo)]));
+    rig.drive_until(|r| matches!(r, UploadReply::Finished { .. } | UploadReply::Failed { .. }));
+    let replies = rig.take();
+    assert!(
+        replies.iter().any(|r| matches!(
+            r,
+            UploadReply::Finished {
+                outcome: Outcome::Uploaded(_),
+                ..
+            }
+        )),
+        "different bytes upload despite the seeded same-title file: {replies:?}"
+    );
+    assert_eq!(mock.posts("/files").len(), 1, "exactly one create");
+    let mut shut = Vec::new();
+    rig.pump.shutdown(&mut shut);
+}
+
+#[test]
+fn dismissed_winner_releases_the_loser_to_upload() {
+    let mock = MockServer::start();
+    *mock
+        .state
+        .gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    let dir = tempfile::tempdir().unwrap_or_else(|_| panic!("tempdir"));
+    let one = dir.path().join("one");
+    let two = dir.path().join("two");
+    std::fs::create_dir(&one).unwrap_or_else(|_| panic!("mkdir one"));
+    std::fs::create_dir(&two).unwrap_or_else(|_| panic!("mkdir two"));
+    let content = b"winner-and-loser".to_vec();
+    let f1 = write_file(&one, "photo.jpg", &content);
+    let f2 = write_file(&two, "photo.jpg", &content);
+    let mut rig = Rig::new(&mock, dir.path());
+    // Winner fails every PUT and stays retained-failed, holding the claim.
+    mock.state.always_fail_puts.store(true, Ordering::SeqCst);
+    rig.command(start(1, &[(51, f1)]));
+    rig.drive_until(|r| matches!(r, UploadReply::Failed { .. }));
+    let _ = rig.take();
+    // Loser (separate session, identical identity) must wait, not upload yet.
+    rig.command(start(2, &[(52, f2)]));
+    std::thread::sleep(Duration::from_millis(300));
+    rig.pump.drain(&mut rig.replies);
+    assert!(
+        !rig.replies
+            .iter()
+            .any(|r| matches!(r, UploadReply::Finished { job, .. } if *job == JobId::new(52))),
+        "loser waits behind the retained winner claim: {:?}",
+        rig.replies
+    );
+    let _ = rig.take();
+    // Dismissing the winner's session discards it and releases the claim;
+    // with PUTs healthy again the loser uploads (never silently skipped).
+    mock.state.always_fail_puts.store(false, Ordering::SeqCst);
+    rig.command(UploadCommand::Dismiss {
+        session: UploadSession::new(1),
+    });
+    rig.drive_until(|r| matches!(r, UploadReply::Finished { job, .. } if *job == JobId::new(52)));
+    let replies = rig.take();
+    assert!(
+        replies.iter().any(|r| matches!(
+            r,
+            UploadReply::Finished {
+                job,
+                outcome: Outcome::Uploaded(_),
+                ..
+            } if *job == JobId::new(52)
+        )),
+        "loser uploads after the winner is dismissed: {replies:?}"
+    );
+    assert_eq!(mock.posts("/files").len(), 1, "exactly one create across both sessions");
+    rig.command(UploadCommand::Dismiss {
+        session: UploadSession::new(2),
+    });
+    let mut shut = Vec::new();
+    rig.pump.shutdown(&mut shut);
+}
+
+#[test]
+fn stall_bound_scales_with_length() {
+    let mock = MockServer::start();
+    *mock
+        .state
+        .gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    mock.state.stall_puts.store(true, Ordering::SeqCst);
+    // Floor 16 KiB/s, zero base: 16 KiB stalls ~1 s, 48 KiB ~3 s. A bound that
+    // ignored length (fixed total) would fail the second window; a missing
+    // bound would hang both past the receive deadlines.
+    let transport = Arc::new(
+        HttpTransport::with_put_stall(
+            &mock.base,
+            SecretString::new("mock-token".into()),
+            Duration::from_secs(5),
+            Duration::ZERO,
+            16 * 1024,
+        )
+        .expect("transport"),
+    );
+    for (bytes, lo_ms, hi_ms) in [(16 * 1024usize, 800u128, 5_000u128), (48 * 1024, 2_800, 8_000)] {
+        let url = format!("{}/put/obj-stall", mock.base);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let body = vec![7u8; bytes];
+        let transport = transport.clone();
+        std::thread::Builder::new()
+            .name("stall-put".into())
+            .spawn(move || {
+                let result = transport.put(&url, body.len() as u64, &mut std::io::Cursor::new(body));
+                let _ = tx.send(result);
+            })
+            .unwrap_or_else(|_| panic!("spawn stall put"));
+        let started = Instant::now();
+        let result = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("stalled PUT must fail within its bound");
+        let elapsed = started.elapsed().as_millis();
+        assert_eq!(result, Err(TransportError::Transient));
+        assert!(
+            (lo_ms..hi_ms).contains(&elapsed),
+            "{bytes}B stall bound should scale to its window, took {elapsed}ms"
+        );
+    }
 }
