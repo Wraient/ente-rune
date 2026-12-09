@@ -15,15 +15,14 @@ ENTE_TEST_PASSWORD=hunter2... ENTE_TEST_EMAIL=fixture@example.com \
     ENTE_TEST_CODE=123456 scripts/agent-drive --mock --mock-items 600 \
     --clock virtual tests/agent/login-gallery-logout.jsonl
 
-# Real-account smoke run (PR2: `--clock real` paces wall time; PR1 always runs
-# the virtual clock):
-scripts/agent-drive
-# then type JSON lines at the REPL; Ctrl-D quits.
+# Real-account smoke run (`--clock real` paces wall time at 60 Hz):
+set -a; . ~/.config/ente-rune/env; set +a
+scripts/agent-drive --clock real tests/agent/real-mvp.jsonl
 ```
 
 Options: `--agent [--size WxH] [--scale S] [--theme light|dark] [--profile-dir DIR]
-[--mock [--mock-items N]] [--run-dir DIR]` (`--clock virtual` is accepted and explicit;
-PR2 adds the real-clock smoke mode).
+[--mock [--mock-items N]] [--run-dir DIR] [--clock virtual|real]` (`--clock virtual`
+is the default and explicit; `--clock real` paces frames by wall time for real runs).
 
 - `--mock` serves the accounts API from the in-process loopback mock (the same fixture
   `wiring_tests` uses: email-OTT login, no SRP, sync routes 404). It reads the mock
@@ -40,7 +39,9 @@ PR2 adds the real-clock smoke mode).
   OS keyring itself cannot be redirected, so a real-account run may still resume the
   real session; use a test account for isolation.
 - `--clock virtual` pumps frames back-to-back and awaits engine work by condition,
-  never wall time. PR2 adds `--clock real` (60 Hz wall time) for real-account smoke runs.
+  never wall time. `--clock real` paces the same loop to the 60 Hz wall grid and
+  advances each frame by the elapsed wall time (clamped to 0.25 s after a pause),
+  for real-account smoke runs against the live service.
 - `--run-dir DIR` (default: a fresh temp dir, printed on stderr) collects the evidence:
   `transcript.jsonl` (every scrubbed command and reply), `snap-*.png`,
   `expect-fail-*.png` and `final.json` (last state/tree/focus). The dir must be
@@ -60,7 +61,7 @@ failed `expect` fails the run (exit 1, including for direct stdin clients).
 |---|---|
 | `tree` | Elements (key, role, label, text, rect, focused) plus `focus`. Secure fields carry no text. |
 | `a11y` | `accessibility_json()`. |
-| `find` | `{"key"\|"text"\|"label"}` (exact key, substring text/label) → coords, valid for one frame only. |
+| `find` | `{"key"\|"key_prefix"\|"text"\|"label"}` (exact key, key family — real tiles are `tile-<id>` — substring text/label) → coords, valid for one frame only. |
 | `tap` | Same target, plus `{"x","y"}`; goes through normal hit-testing and fails when the point hits nothing or a covering element. |
 | `move` | Same target; pointer move. |
 | `drag` | `{"from": target, "dy", "dx"?, "steps"?}` center-based drag. |
@@ -113,16 +114,18 @@ Deviations from the original brief, with reasons:
   drain, which the driver cannot observe without touching the wiring; the
   frame-level quiet streak plus `mock_requests` (visible in the timeout diagnostic)
   are the idleness/activity signals. PR2 adds the `metrics` command (RSS, CPU, frames).
-- PR2 also adds `--clock real` and the CI wiring that runs `tests/agent/*.jsonl` in
-  `--mock --clock virtual` mode. Until then, run the scripts locally as above.
+- `--clock real` paces wall time for real-account runs. CI runs `tests/agent/*.jsonl`
+  in `--mock --clock virtual` mode; the real journey (`real-mvp.jsonl`) runs locally
+  against the test account only, never in CI.
 - `--mock` without `--mock-items` shows the post-login gallery failure screen (the sync
   routes 404, as in `wiring_tests`); gallery-content scenarios use `--mock-items N`.
   A static encrypted sync mock (collections/files/thumbnails) is tracked future work.
 - Real keyring entries are endpoint-scoped, so `--profile-dir` alone does not isolate a
   real-account run from the stored session; `--mock` never touches the keyring.
 
-## CI (PR2)
+## CI
 
-The linux job will run every `tests/agent/*.jsonl` in `--mock --clock virtual` mode.
+The linux job runs every mock `tests/agent/*.jsonl` in `--mock --clock virtual` mode
+(`real-mvp.jsonl` is excluded: it needs the live test account).
 Scenarios are regression tests: add a script for every new user journey, with `expect`
 on the states that matter.

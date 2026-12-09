@@ -351,8 +351,23 @@ fn agent_flags_are_taken_in_agent_mode_only() {
     assert_eq!(o.agent_dark, Some(false));
     assert!(o.rune.is_empty());
     assert!(crate::options::parse(args("--agent --clock someday")).is_err());
-    assert!(crate::options::parse(args("--agent --clock real")).is_err());
-    assert!(crate::options::parse(args("--agent --clock virtual")).is_ok());
+    let real = crate::options::parse(args("--agent --clock real")).unwrap();
+    assert!(real.clock_real);
+    let virtual_clock = crate::options::parse(args("--agent --clock virtual")).unwrap();
+    assert!(!virtual_clock.clock_real);
+    assert!(!crate::options::parse(args("--agent")).unwrap().clock_real);
+    // Duplicate `--clock`: last one wins in both orders.
+    assert!(
+        crate::options::parse(args("--agent --clock real --clock virtual"))
+            .unwrap()
+            .clock_real
+            == false
+    );
+    assert!(
+        crate::options::parse(args("--agent --clock virtual --clock real"))
+            .unwrap()
+            .clock_real
+    );
     assert!(crate::options::parse(args("--agent --size 800")).is_err());
     assert!(crate::options::parse(args("--agent --theme sepia")).is_err());
     // A directory flag followed by another flag is a missing argument, not a path.
@@ -362,6 +377,51 @@ fn agent_flags_are_taken_in_agent_mode_only() {
     let o = crate::options::parse(args("--snap a.png --scene gallery --size 800x600")).unwrap();
     assert!(!o.agent);
     assert_eq!(o.rune, args("--snap a.png --scene gallery --size 800x600"));
+}
+
+/// `--clock real` frame steps: wall elapsed clamped, virtual always one 60 Hz
+/// step. Removing the clamp (a REPL pause jumps timers by minutes) or swapping
+/// the branches (real runs race virtual time again) fails this test.
+#[test]
+fn frame_dt_clamps_real_elapsed_and_keeps_virtual_fixed() {
+    use super::driver::frame_dt;
+    use std::time::Duration;
+    // Virtual: the elapsed span never matters.
+    assert_eq!(frame_dt(false, Duration::ZERO), 1.0 / 60.0);
+    assert_eq!(frame_dt(false, Duration::from_secs(600)), 1.0 / 60.0);
+    // Real: a 60 Hz slot passes through; a long pause clamps to the cap.
+    assert!((frame_dt(true, Duration::from_millis(16)) - 0.016).abs() < 1e-9);
+    assert_eq!(frame_dt(true, Duration::from_secs(600)), 0.25);
+    assert_eq!(frame_dt(true, Duration::ZERO), 0.0);
+}
+
+/// `key_prefix` targets resolve a key family (real tiles are `tile-<id>`):
+/// prefix alone and prefix+narrowing label both hit, an absent family fails.
+/// Removing the `resolve_target` prefix branch fails the positive finds.
+#[test]
+fn key_prefix_finds_first_family_member() {
+    let (mut driver, _dir) = session(None);
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 60000}),
+    );
+    let reply = run(
+        &mut driver,
+        &serde_json::json!({"cmd": "find", "key_prefix": "auth-e", "label": "Email"}),
+    );
+    assert_eq!(reply["matched"], "key_prefix:auth-e", "{reply}");
+    let reply = run(
+        &mut driver,
+        &serde_json::json!({"cmd": "find", "key_prefix": "auth-email"}),
+    );
+    assert_eq!(reply["matched"], "key_prefix:auth-email", "{reply}");
+    let reply = driver.execute(&serde_json::json!({"cmd": "find", "key_prefix": "tile-"}));
+    assert_eq!(reply["ok"], false, "{reply}");
+    let reply = driver.execute(&serde_json::json!({"cmd": "find", "key_prefix": ""}));
+    assert_eq!(reply["ok"], false, "{reply}");
+    // An empty prefix must not fall through to the label search.
+    let reply = driver.execute(&serde_json::json!({"cmd": "find", "key_prefix": "", "label": "Email"}));
+    assert_eq!(reply["ok"], false, "{reply}");
 }
 
 /// Every run-loop state × event pair: only EOF, a successful `quit` or a closed
