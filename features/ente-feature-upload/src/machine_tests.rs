@@ -3,10 +3,10 @@
 
 use std::path::PathBuf;
 
-use ente_sync::{UploadRefusal, UploadReply, UploadSession};
+use ente_sync::{SkipReason, UploadRefusal, UploadReply, UploadSession};
 use ente_upload::{Failure, JobId, Outcome, Stage};
 
-use crate::machine::{FileUiState, UploadUiEffect, UploadUiEvent, UploadUiState};
+use crate::machine::{ChoicePhase, FileUiState, UploadUiEffect, UploadUiEvent, UploadUiState};
 use crate::step::step;
 
 fn paths(names: &[&str]) -> Vec<PathBuf> {
@@ -53,7 +53,7 @@ fn button_upload_flow_reaches_uploading_with_start_effect() {
     let mut state = UploadUiState::default();
     let effects = step(&mut state, UploadUiEvent::UploadRequested);
     assert_eq!(effects, vec![UploadUiEffect::OpenFilePicker]);
-    assert!(matches!(state, UploadUiState::AwaitingPicker { .. }));
+    assert_eq!(state, UploadUiState::default());
 
     let effects = step(
         &mut state,
@@ -113,7 +113,7 @@ fn drop_without_album_and_picker_cancel_paths() {
     assert_eq!(state, UploadUiState::default());
 
     step(&mut state, UploadUiEvent::UploadRequested);
-    step(&mut state, UploadUiEvent::PickerCancelled);
+    step(&mut state, UploadUiEvent::PickerChosen { paths: vec![] });
     assert_eq!(state, UploadUiState::default());
 
     // An empty picker answer is a cancel, never an empty session.
@@ -146,13 +146,34 @@ fn new_album_failure_returns_to_failed_choice_with_fallback() {
     assert_eq!(
         effects,
         vec![UploadUiEffect::CreateCollection {
+            attempt: 1,
             name: "Trip".to_string()
         }]
     );
 
-    step(&mut state, UploadUiEvent::CollectionCreateFailed);
-    let UploadUiState::CollectionFailed { name, .. } = &state else {
-        panic!("expected CollectionFailed, got {state:?}");
+    // A late answer for another attempt changes nothing (wrong-album guard).
+    step(
+        &mut state,
+        UploadUiEvent::CollectionCreated {
+            attempt: 999,
+            collection: 77,
+        },
+    );
+    assert!(matches!(
+        state,
+        UploadUiState::ChoosingCollection {
+            phase: ChoicePhase::Creating { .. },
+            ..
+        }
+    ));
+
+    step(&mut state, UploadUiEvent::CollectionCreateFailed { attempt: 1 });
+    let UploadUiState::ChoosingCollection {
+        phase: ChoicePhase::Failed { name },
+        ..
+    } = &state
+    else {
+        panic!("expected Failed phase, got {state:?}");
     };
     assert_eq!(name, "Trip");
 
@@ -167,11 +188,12 @@ fn new_album_failure_returns_to_failed_choice_with_fallback() {
     assert_eq!(
         effects,
         vec![UploadUiEffect::CreateCollection {
+            attempt: 2,
             name: "Trip 2".to_string()
         }]
     );
 
-    step(&mut state, UploadUiEvent::CollectionCreateFailed);
+    step(&mut state, UploadUiEvent::CollectionCreateFailed { attempt: 2 });
     let effects = step(&mut state, UploadUiEvent::CollectionChosen { collection: 5 });
     assert!(matches!(
         &effects[..],
@@ -191,25 +213,46 @@ fn progress_replies_are_monotonic_and_session_checked() {
             total,
         })
     };
-    step(&mut state, reply(10, 100, Stage::Put));
+    // Each stage reports against its own total from zero: Hash completes, then
+    // Encrypt re-bases (same total, smaller done) and Put re-bases again
+    // (ciphertext total). The panel must follow every stage, never freeze.
+    step(&mut state, reply(100, 100, Stage::Hash));
     assert_eq!(
         uploading_files(&state)[0].state,
         FileUiState::Uploading {
-            stage: Stage::Put,
+            stage: Stage::Hash,
+            done: 100,
+            total: 100
+        }
+    );
+    step(&mut state, reply(10, 100, Stage::Encrypt));
+    assert_eq!(
+        uploading_files(&state)[0].state,
+        FileUiState::Uploading {
+            stage: Stage::Encrypt,
             done: 10,
             total: 100
         }
     );
-    // Repeat, regression and changed-total samples change nothing.
-    step(&mut state, reply(10, 100, Stage::Put));
-    step(&mut state, reply(5, 100, Stage::Put));
+    step(&mut state, reply(5, 117, Stage::Put));
+    assert_eq!(
+        uploading_files(&state)[0].state,
+        FileUiState::Uploading {
+            stage: Stage::Put,
+            done: 5,
+            total: 117
+        }
+    );
+    // Within a stage: repeat, regression and changed-total samples change nothing.
+    step(&mut state, reply(5, 117, Stage::Put));
+    step(&mut state, reply(3, 117, Stage::Put));
     step(&mut state, reply(50, 200, Stage::Put));
     assert_eq!(
         uploading_files(&state)[0].state,
         FileUiState::Uploading {
             stage: Stage::Put,
-            done: 10,
-            total: 100
+            done: 5,
+            total: 117
         }
     );
     // Another session's reply is stale by identity.
@@ -221,15 +264,15 @@ fn progress_replies_are_monotonic_and_session_checked() {
             job,
             stage: Stage::Put,
             done: 99,
-            total: 100,
+            total: 117,
         }),
     );
     assert_eq!(
         uploading_files(&state)[0].state,
         FileUiState::Uploading {
             stage: Stage::Put,
-            done: 10,
-            total: 100
+            done: 5,
+            total: 117
         }
     );
 }
@@ -302,7 +345,8 @@ fn retry_from_done_resets_only_failed_files_and_close_returns_to_idle() {
         );
     }
     assert!(matches!(state, UploadUiState::Done { .. }));
-    step(&mut state, UploadUiEvent::CloseRequested);
+    let effects = step(&mut state, UploadUiEvent::CloseRequested);
+    assert_eq!(effects, vec![UploadUiEffect::DismissSession { session }]);
     assert!(matches!(state, UploadUiState::Idle { .. }));
     let idle = state.clone();
     step(
@@ -336,6 +380,114 @@ fn session_refusal_marks_open_files_and_done_offers_retry() {
         == FileUiState::Refused {
             reason: UploadRefusal::Closed
         }));
+}
+
+#[test]
+fn oversized_selection_surfaces_too_many_files_with_count() {
+    let mut state = UploadUiState::default();
+    let many: Vec<PathBuf> = (0..65).map(|i| PathBuf::from(format!("f{i}.jpg"))).collect();
+    let effects = step(
+        &mut state,
+        UploadUiEvent::FilesDropped {
+            paths: many,
+            active_collection: Some(7),
+        },
+    );
+    let [UploadUiEffect::StartSession { session, files, .. }] = &effects[..] else {
+        panic!("expected StartSession with all 65 files, got {effects:?}");
+    };
+    assert_eq!(files.len(), 65);
+    let session = *session;
+    step(
+        &mut state,
+        UploadUiEvent::EngineReply(UploadReply::Refused {
+            session,
+            job: None,
+            reason: UploadRefusal::TooManyFiles { count: 65 },
+        }),
+    );
+    let UploadUiState::Done { files, .. } = &state else {
+        panic!("expected Done, got {state:?}");
+    };
+    assert!(files.iter().all(|f| f.state
+        == FileUiState::Refused {
+            reason: UploadRefusal::TooManyFiles { count: 65 }
+        }));
+}
+
+#[test]
+fn skipped_files_are_terminal_and_never_retried() {
+    // Legacy engine answer: Failed{Unsupported} lands as terminal Skipped.
+    let (mut state, session, job) = drop_onto_album();
+    let second = uploading_files(&state)[1].job;
+    step(
+        &mut state,
+        UploadUiEvent::EngineReply(UploadReply::Finished {
+            session,
+            job,
+            outcome: Outcome::Uploaded(1),
+        }),
+    );
+    step(
+        &mut state,
+        UploadUiEvent::EngineReply(UploadReply::Failed {
+            session,
+            job: second,
+            reason: Failure::Unsupported,
+        }),
+    );
+    assert!(matches!(state, UploadUiState::Done { .. }));
+    let UploadUiState::Done { files, .. } = &state else {
+        panic!("expected Done, got {state:?}");
+    };
+    assert_eq!(
+        files[1].state,
+        FileUiState::Skipped {
+            reason: SkipReason::Unsupported
+        }
+    );
+    // Nothing retryable: Retry emits no effect and stays Done.
+    assert!(step(&mut state, UploadUiEvent::RetryRequested).is_empty());
+    assert!(matches!(state, UploadUiState::Done { .. }));
+
+    // Direct Skipped replies (zero-size) take the same terminal class.
+    let (mut state, session, job) = drop_onto_album();
+    let second = uploading_files(&state)[1].job;
+    step(
+        &mut state,
+        UploadUiEvent::EngineReply(UploadReply::Skipped {
+            session,
+            job,
+            reason: SkipReason::ZeroSize,
+        }),
+    );
+    step(
+        &mut state,
+        UploadUiEvent::EngineReply(UploadReply::Failed {
+            session,
+            job: second,
+            reason: Failure::Transient,
+        }),
+    );
+    let UploadUiState::Done { files, .. } = &state else {
+        panic!("expected Done, got {state:?}");
+    };
+    assert_eq!(
+        files[0].state,
+        FileUiState::Skipped {
+            reason: SkipReason::ZeroSize
+        }
+    );
+    let effects = step(&mut state, UploadUiEvent::RetryRequested);
+    assert_eq!(effects, vec![UploadUiEffect::RetrySession { session, job: None }]);
+    let files = uploading_files(&state);
+    assert_eq!(
+        files[0].state,
+        FileUiState::Skipped {
+            reason: SkipReason::ZeroSize
+        }
+    );
+    assert_eq!(files[1].state, FileUiState::Pending);
 }
 
 // --- Wiring-slice stubs (named, ignored; bodies land with their slices) ---

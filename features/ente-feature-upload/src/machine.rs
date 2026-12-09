@@ -1,26 +1,21 @@
-//! The user-facing upload session: picker/drop intake, album choice, progress,
-//! stop confirmation and retry — as one explicit machine, [`step`].
-//!
-//! Mirrors the official flow at ente rev `82415edd`: button disabled while
-//! uploading (`PhotosNavigationShell.tsx:469`); drop onto a writable active album
-//! uploads directly, else the collection selector opens (`Upload.tsx:556-589`);
-//! phases derive from per-file states (`index.ts:227-228`); Stop confirms unless
-//! done (`UploadProgress.tsx:62`); Retry-failed resets only retryable files
-//! (`UploadProgressDetails.tsx:205-208`). Foreign-session replies change nothing;
-//! paths survive only until session start (engine reopens per stage).
+//! Upload session machine ([`UploadUiState`]/event/effect + `step` in [`crate::step`]).
+//! Official flow at rev `82415edd`: button disabled while uploading (`PhotosNavigationShell.tsx:469`);
+//! drop to writable active album uploads directly, else selector (`Upload.tsx:556-589`); phases
+//! from per-file states (`index.ts:227-228`); Stop confirms unless done (`UploadProgress.tsx:62`);
+//! Retry-failed resets only retryable (`UploadProgressDetails.tsx:205-208`). Foreign replies ignored.
 
 use std::path::PathBuf;
 
-use ente_sync::{MAX_UPLOAD_FILES, UploadFileInput, UploadRefusal, UploadReply, UploadSession};
+use ente_sync::{MAX_UPLOAD_FILES, SkipReason, UploadFileInput, UploadRefusal, UploadReply, UploadSession};
 use ente_upload::{Failure, JobId, Outcome, Stage};
 
-/// Per-file UI state, mirroring the runner's terminal answers one-to-one.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FileUiState {
     Pending,
     Uploading { stage: Stage, done: u64, total: u64 },
     Finished { outcome: Outcome },
     Failed { reason: Failure },
+    Skipped { reason: SkipReason },
     Refused { reason: UploadRefusal },
     Cancelled,
     Unresolved { reason: Failure },
@@ -34,6 +29,7 @@ impl FileUiState {
             self,
             Self::Finished { .. }
                 | Self::Failed { .. }
+                | Self::Skipped { .. }
                 | Self::Refused { .. }
                 | Self::Cancelled
                 | Self::Unresolved { .. }
@@ -49,7 +45,6 @@ impl FileUiState {
     }
 }
 
-/// One selected file and its progress; replies correlate on `(session, job)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UploadFileUi {
     pub path: PathBuf,
@@ -57,29 +52,25 @@ pub struct UploadFileUi {
     pub state: FileUiState,
 }
 
-/// `next_session` rides through pre-start states; it advances only at session start.
+/// Choice-surface phase; `Creating` answers apply only for the minted attempt.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChoicePhase {
+    Choosing,
+    Creating { name: String, attempt: u64 },
+    Failed { name: String },
+}
+
+/// `next_session` rides pre-start states; advances at session start (creates consume
+/// one id too). The picker is modal/shell-owned: its answer lands in `Idle`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UploadUiState {
     Idle {
         next_session: u64,
     },
-    AwaitingPicker {
-        next_session: u64,
-    },
     ChoosingCollection {
         next_session: u64,
         sources: Vec<PathBuf>,
-    },
-    /// A new-album create is in flight (effect `CreateCollection`).
-    CreatingCollection {
-        next_session: u64,
-        sources: Vec<PathBuf>,
-        name: String,
-    },
-    CollectionFailed {
-        next_session: u64,
-        sources: Vec<PathBuf>,
-        name: String,
+        phase: ChoicePhase,
     },
     Uploading {
         session: UploadSession,
@@ -117,15 +108,10 @@ impl Default for UploadUiState {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum UploadUiEvent {
-    /// The Upload button (disabled while uploading, hence a no-op there).
     UploadRequested,
-    /// The picker returned paths; empty means nothing was selected.
     PickerChosen {
         paths: Vec<PathBuf>,
     },
-    PickerCancelled,
-    /// Files dropped on the window. `Some(collection)` is the writable active
-    /// album: the official direct-upload case.
     FilesDropped {
         paths: Vec<PathBuf>,
         active_collection: Option<i64>,
@@ -137,15 +123,17 @@ pub enum UploadUiEvent {
         name: String,
     },
     CollectionCreated {
+        attempt: u64,
         collection: i64,
     },
-    CollectionCreateFailed,
+    CollectionCreateFailed {
+        attempt: u64,
+    },
     CollectionSelectorCancelled,
     EngineReply(UploadReply),
     CancelRequested,
     StopConfirmed,
     StopDismissed,
-    /// Retry every failed file (the panel's Retry-failed action).
     RetryRequested,
     CloseRequested,
 }
@@ -154,6 +142,7 @@ pub enum UploadUiEvent {
 pub enum UploadUiEffect {
     OpenFilePicker,
     CreateCollection {
+        attempt: u64,
         name: String,
     },
     StartSession {
@@ -168,17 +157,11 @@ pub enum UploadUiEffect {
         session: UploadSession,
         job: Option<JobId>,
     },
+    DismissSession {
+        session: UploadSession,
+    },
 }
 
-/// Intake bound = the engine's in-memory job cap until slice 4a's journal spill;
-/// excess drops at admission (picker slice surfaces the cap in its copy).
-pub(crate) fn intake(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut paths = paths;
-    paths.truncate(MAX_UPLOAD_FILES);
-    paths
-}
-
-/// Caller-minted job ids, unique per session: `session * MAX_UPLOAD_FILES + index`.
 fn job_at(session: UploadSession, index: usize) -> JobId {
     JobId::new(
         session
@@ -188,40 +171,12 @@ fn job_at(session: UploadSession, index: usize) -> JobId {
     )
 }
 
-/// The session id for `next_session` plus the counter after it, or `None` at
-/// exhaustion (2^64 sessions): the machine then stays put instead of reusing ids.
-fn mint(next_session: u64) -> Option<(UploadSession, u64)> {
+/// Session id for `next_session` plus its successor, or `None` at exhaustion.
+pub(crate) fn mint(next_session: u64) -> Option<(UploadSession, u64)> {
     Some((UploadSession::new(next_session), next_session.checked_add(1)?))
 }
 
-fn session_files(session: UploadSession, sources: Vec<PathBuf>) -> Vec<UploadFileUi> {
-    sources
-        .into_iter()
-        .enumerate()
-        .map(|(index, path)| UploadFileUi {
-            path,
-            job: job_at(session, index),
-            state: FileUiState::Pending,
-        })
-        .collect()
-}
-
-fn start_effect(session: UploadSession, collection: i64, files: &[UploadFileUi]) -> UploadUiEffect {
-    UploadUiEffect::StartSession {
-        session,
-        collection,
-        files: files
-            .iter()
-            .map(|f| UploadFileInput {
-                job: f.job,
-                path: f.path.clone(),
-            })
-            .collect(),
-    }
-}
-
-/// Enters `Uploading` and emits the one start effect, or restores the caller's
-/// pre-start state via `restore` at counter exhaustion.
+/// Enters `Uploading` with the start effect, or restores via `restore` at exhaustion.
 pub(crate) fn start_upload(
     state: &mut UploadUiState,
     next_session: u64,
@@ -233,8 +188,26 @@ pub(crate) fn start_upload(
         *state = restore(sources);
         return vec![];
     };
-    let files = session_files(session, sources);
-    let effect = start_effect(session, collection, &files);
+    let files: Vec<UploadFileUi> = sources
+        .into_iter()
+        .enumerate()
+        .map(|(index, path)| UploadFileUi {
+            path,
+            job: job_at(session, index),
+            state: FileUiState::Pending,
+        })
+        .collect();
+    let effect = UploadUiEffect::StartSession {
+        session,
+        collection,
+        files: files
+            .iter()
+            .map(|f| UploadFileInput {
+                job: f.job,
+                path: f.path.clone(),
+            })
+            .collect(),
+    };
     *state = UploadUiState::Uploading {
         session,
         next_session: after,
@@ -244,21 +217,8 @@ pub(crate) fn start_upload(
     vec![effect]
 }
 
-fn reply_session(reply: &UploadReply) -> UploadSession {
-    use UploadReply as R;
-    match reply {
-        R::Progress { session, .. }
-        | R::Finished { session, .. }
-        | R::Failed { session, .. }
-        | R::Cancelled { session, .. }
-        | R::Unresolved { session, .. }
-        | R::Exhausted { session, .. }
-        | R::Refused { session, .. } => *session,
-    }
-}
-
-/// Applies one reply: unknown jobs and settled files ignore it; progress must
-/// advance within the same total (repeats/regressions never move the panel back).
+/// Applies one reply (unknown/settled ignore it). Progress is per-stage: a new stage
+/// re-bases on its own total; within a stage it must advance on the same total.
 fn apply_reply(files: &mut [UploadFileUi], reply: UploadReply) {
     use UploadReply as R;
     match reply {
@@ -282,8 +242,18 @@ fn apply_reply(files: &mut [UploadFileUi], reply: UploadReply) {
             if let Some(file) = files.iter_mut().find(|f| f.job == job) {
                 let accept = match &file.state {
                     FileUiState::Pending => total > 0,
-                    FileUiState::Uploading { done: p, total: t, .. } => total == *t && done > *p,
-                    _ => false,
+                    FileUiState::Uploading {
+                        stage: prev_stage,
+                        done: p,
+                        total: t,
+                    } => (stage != *prev_stage && total > 0) || (stage == *prev_stage && total == *t && done > *p),
+                    FileUiState::Finished { .. }
+                    | FileUiState::Failed { .. }
+                    | FileUiState::Skipped { .. }
+                    | FileUiState::Refused { .. }
+                    | FileUiState::Cancelled
+                    | FileUiState::Unresolved { .. }
+                    | FileUiState::Exhausted => false,
                 };
                 if accept {
                     file.state = FileUiState::Uploading { stage, done, total };
@@ -291,7 +261,21 @@ fn apply_reply(files: &mut [UploadFileUi], reply: UploadReply) {
             }
         }
         R::Finished { job, outcome, .. } => set_unsettled(files, job, FileUiState::Finished { outcome }),
+        // Permanent ineligibility is terminal Skipped, never retryable Failed.
+        R::Failed {
+            job,
+            reason: Failure::Unsupported,
+            ..
+        } => set_unsettled(
+            files,
+            job,
+            FileUiState::Skipped {
+                reason: SkipReason::Unsupported,
+            },
+        ),
         R::Failed { job, reason, .. } => set_unsettled(files, job, FileUiState::Failed { reason }),
+        R::Skipped { job, reason, .. } => set_unsettled(files, job, FileUiState::Skipped { reason }),
+        R::CollectionCreated { .. } | R::CollectionCreateFailed { .. } => {}
         R::Cancelled { job, .. } => set_unsettled(files, job, FileUiState::Cancelled),
         R::Unresolved { job, reason, .. } => set_unsettled(files, job, FileUiState::Unresolved { reason }),
         R::Exhausted { job, .. } => set_unsettled(files, job, FileUiState::Exhausted),
@@ -310,7 +294,6 @@ fn all_settled(files: &[UploadFileUi]) -> bool {
     !files.is_empty() && files.iter().all(|f| f.state.settled())
 }
 
-/// Resets retryable files; false when none, so an empty Retry emits no effect.
 pub(crate) fn reset_retryable(files: &mut [UploadFileUi]) -> bool {
     let mut reset = false;
     for file in files.iter_mut() {
@@ -322,8 +305,7 @@ pub(crate) fn reset_retryable(files: &mut [UploadFileUi]) -> bool {
     reset
 }
 
-/// Applies a reply within one session state, promoting to `Done` once every file
-/// has settled. Foreign-session replies change nothing.
+/// Applies a reply in one session state, promoting to `Done` when all settle.
 pub(crate) fn settle(
     session: UploadSession,
     next_session: u64,
@@ -332,7 +314,18 @@ pub(crate) fn settle(
     reply: UploadReply,
     rebuild: impl FnOnce(UploadSession, u64, i64, Vec<UploadFileUi>) -> UploadUiState,
 ) -> UploadUiState {
-    if reply_session(&reply) == session {
+    let belongs = match &reply {
+        UploadReply::Progress { session: s2, .. }
+        | UploadReply::Finished { session: s2, .. }
+        | UploadReply::Failed { session: s2, .. }
+        | UploadReply::Skipped { session: s2, .. }
+        | UploadReply::Cancelled { session: s2, .. }
+        | UploadReply::Unresolved { session: s2, .. }
+        | UploadReply::Exhausted { session: s2, .. }
+        | UploadReply::Refused { session: s2, .. } => *s2 == session,
+        UploadReply::CollectionCreated { .. } | UploadReply::CollectionCreateFailed { .. } => false,
+    };
+    if belongs {
         apply_reply(&mut files, reply);
         if all_settled(&files) {
             return UploadUiState::Done {

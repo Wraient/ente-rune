@@ -1,42 +1,55 @@
-//! The pure transition for [`UploadUiState`]: every state × event pair named,
-//! unhandled pairs written out and returning no effects.
+//! Pure transition for [`UploadUiState`]: every pair named, no-ops explicit.
 
-use crate::machine::{UploadUiEffect, UploadUiEvent, UploadUiState, intake, reset_retryable, settle, start_upload};
+use crate::machine::{
+    ChoicePhase, UploadUiEffect, UploadUiEvent, UploadUiState, mint, reset_retryable, settle, start_upload,
+};
 
-/// Every state × event pair is named below; pairs with no transition return no
-/// effects and change nothing (no idle churn, no stale-answer revival).
+/// Every pair named; unhandled pairs return no effects and change nothing.
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub fn step(state: &mut UploadUiState, event: UploadUiEvent) -> Vec<UploadUiEffect> {
     use UploadUiEvent as E;
     use UploadUiState as S;
     let old = std::mem::take(state);
     match old {
-        S::Idle { next_session } => match event {
+        s @ S::Idle { next_session } => match event {
             E::UploadRequested => {
-                *state = S::AwaitingPicker { next_session };
+                *state = s;
                 vec![UploadUiEffect::OpenFilePicker]
+            }
+            E::PickerChosen { paths } => {
+                *state = if paths.is_empty() {
+                    S::Idle { next_session }
+                } else {
+                    S::ChoosingCollection {
+                        next_session,
+                        sources: paths,
+                        phase: ChoicePhase::Choosing,
+                    }
+                };
+                vec![]
             }
             E::FilesDropped {
                 paths,
                 active_collection,
             } => {
-                let sources = intake(paths);
-                if sources.is_empty() {
-                    *state = S::Idle { next_session };
+                if paths.is_empty() {
+                    *state = s;
                     vec![]
                 } else if let Some(collection) = active_collection {
-                    start_upload(state, next_session, collection, sources, |_| S::Idle { next_session })
+                    start_upload(state, next_session, collection, paths, |_| S::Idle { next_session })
                 } else {
-                    *state = S::ChoosingCollection { next_session, sources };
+                    *state = S::ChoosingCollection {
+                        next_session,
+                        sources: paths,
+                        phase: ChoicePhase::Choosing,
+                    };
                     vec![]
                 }
             }
-            E::PickerChosen { .. }
-            | E::PickerCancelled
-            | E::CollectionChosen { .. }
+            E::CollectionChosen { .. }
             | E::NewAlbumNamed { .. }
             | E::CollectionCreated { .. }
-            | E::CollectionCreateFailed
+            | E::CollectionCreateFailed { .. }
             | E::CollectionSelectorCancelled
             | E::EngineReply(..)
             | E::CancelRequested
@@ -44,171 +57,149 @@ pub fn step(state: &mut UploadUiState, event: UploadUiEvent) -> Vec<UploadUiEffe
             | E::StopDismissed
             | E::RetryRequested
             | E::CloseRequested => {
-                *state = S::Idle { next_session };
+                *state = s;
                 vec![]
             }
         },
-        S::AwaitingPicker { next_session } => match event {
-            E::PickerChosen { paths } => {
-                let sources = intake(paths);
-                *state = if sources.is_empty() {
-                    S::Idle { next_session }
-                } else {
-                    S::ChoosingCollection { next_session, sources }
-                };
-                vec![]
-            }
-            E::PickerCancelled => {
-                *state = S::Idle { next_session };
-                vec![]
-            }
-            E::UploadRequested
-            | E::FilesDropped { .. }
-            | E::CollectionChosen { .. }
-            | E::NewAlbumNamed { .. }
-            | E::CollectionCreated { .. }
-            | E::CollectionCreateFailed
-            | E::CollectionSelectorCancelled
-            | E::EngineReply(..)
-            | E::CancelRequested
-            | E::StopConfirmed
-            | E::StopDismissed
-            | E::RetryRequested
-            | E::CloseRequested => {
-                *state = S::AwaitingPicker { next_session };
-                vec![]
-            }
-        },
-        S::ChoosingCollection { next_session, sources } => match event {
+        S::ChoosingCollection {
+            next_session,
+            sources,
+            phase,
+        } => match event {
             E::CollectionChosen { collection } => start_upload(state, next_session, collection, sources, |sources| {
-                S::ChoosingCollection { next_session, sources }
+                S::ChoosingCollection {
+                    next_session,
+                    sources,
+                    phase,
+                }
             }),
             E::NewAlbumNamed { name } if !name.trim().is_empty() => {
-                let effect = UploadUiEffect::CreateCollection { name: name.clone() };
-                *state = S::CreatingCollection {
-                    next_session,
-                    sources,
-                    name,
-                };
-                vec![effect]
+                if matches!(phase, ChoicePhase::Creating { .. }) {
+                    *state = S::ChoosingCollection {
+                        next_session,
+                        sources,
+                        phase,
+                    };
+                    vec![]
+                } else if let Some((id, after)) = mint(next_session) {
+                    let attempt = id.get();
+                    let effect = UploadUiEffect::CreateCollection {
+                        attempt,
+                        name: name.clone(),
+                    };
+                    *state = S::ChoosingCollection {
+                        next_session: after,
+                        sources,
+                        phase: ChoicePhase::Creating { name, attempt },
+                    };
+                    vec![effect]
+                } else {
+                    *state = S::ChoosingCollection {
+                        next_session,
+                        sources,
+                        phase,
+                    };
+                    vec![]
+                }
             }
             E::NewAlbumNamed { .. } => {
-                *state = S::ChoosingCollection { next_session, sources };
-                vec![]
-            }
-            E::CollectionSelectorCancelled => {
-                *state = S::Idle { next_session };
-                vec![]
-            }
-            E::UploadRequested
-            | E::PickerChosen { .. }
-            | E::PickerCancelled
-            | E::FilesDropped { .. }
-            | E::CollectionCreated { .. }
-            | E::CollectionCreateFailed
-            | E::EngineReply(..)
-            | E::CancelRequested
-            | E::StopConfirmed
-            | E::StopDismissed
-            | E::RetryRequested
-            | E::CloseRequested => {
-                *state = S::ChoosingCollection { next_session, sources };
-                vec![]
-            }
-        },
-        S::CreatingCollection {
-            next_session,
-            sources,
-            name,
-        } => match event {
-            E::CollectionCreated { collection } => start_upload(state, next_session, collection, sources, |sources| {
-                S::CreatingCollection {
+                *state = S::ChoosingCollection {
                     next_session,
                     sources,
-                    name,
+                    phase,
+                };
+                vec![]
+            }
+            E::CollectionCreated { attempt, collection } => match phase {
+                ChoicePhase::Creating {
+                    name: live_name,
+                    attempt: live,
+                } if attempt == live => start_upload(state, next_session, collection, sources, |sources| {
+                    S::ChoosingCollection {
+                        next_session,
+                        sources,
+                        phase: ChoicePhase::Creating {
+                            name: live_name,
+                            attempt: live,
+                        },
+                    }
+                }),
+                ChoicePhase::Choosing => {
+                    *state = S::ChoosingCollection {
+                        next_session,
+                        sources,
+                        phase: ChoicePhase::Choosing,
+                    };
+                    vec![]
                 }
-            }),
-            E::CollectionCreateFailed => {
-                *state = S::CollectionFailed {
-                    next_session,
-                    sources,
-                    name,
-                };
-                vec![]
-            }
-            E::CollectionSelectorCancelled => {
-                *state = S::Idle { next_session };
-                vec![]
-            }
-            E::UploadRequested
-            | E::PickerChosen { .. }
-            | E::PickerCancelled
-            | E::FilesDropped { .. }
-            | E::CollectionChosen { .. }
-            | E::NewAlbumNamed { .. }
-            | E::EngineReply(..)
-            | E::CancelRequested
-            | E::StopConfirmed
-            | E::StopDismissed
-            | E::RetryRequested
-            | E::CloseRequested => {
-                *state = S::CreatingCollection {
-                    next_session,
-                    sources,
-                    name,
-                };
-                vec![]
-            }
-        },
-        S::CollectionFailed {
-            next_session,
-            sources,
-            name,
-        } => match event {
-            E::CollectionChosen { collection } => start_upload(state, next_session, collection, sources, |sources| {
-                S::CollectionFailed {
-                    next_session,
-                    sources,
-                    name,
+                ChoicePhase::Creating { name, attempt: live } => {
+                    *state = S::ChoosingCollection {
+                        next_session,
+                        sources,
+                        phase: ChoicePhase::Creating { name, attempt: live },
+                    };
+                    vec![]
                 }
-            }),
-            E::NewAlbumNamed { name: new_name } if !new_name.trim().is_empty() => {
-                let effect = UploadUiEffect::CreateCollection { name: new_name.clone() };
-                *state = S::CreatingCollection {
-                    next_session,
-                    sources,
-                    name: new_name,
-                };
-                vec![effect]
-            }
-            E::NewAlbumNamed { .. } => {
-                *state = S::CollectionFailed {
-                    next_session,
-                    sources,
-                    name,
-                };
-                vec![]
-            }
+                ChoicePhase::Failed { name } => {
+                    *state = S::ChoosingCollection {
+                        next_session,
+                        sources,
+                        phase: ChoicePhase::Failed { name },
+                    };
+                    vec![]
+                }
+            },
+            E::CollectionCreateFailed { attempt } => match phase {
+                ChoicePhase::Creating { name, attempt: live } if attempt == live => {
+                    *state = S::ChoosingCollection {
+                        next_session,
+                        sources,
+                        phase: ChoicePhase::Failed { name },
+                    };
+                    vec![]
+                }
+                ChoicePhase::Choosing => {
+                    *state = S::ChoosingCollection {
+                        next_session,
+                        sources,
+                        phase: ChoicePhase::Choosing,
+                    };
+                    vec![]
+                }
+                ChoicePhase::Creating { name, attempt: live } => {
+                    *state = S::ChoosingCollection {
+                        next_session,
+                        sources,
+                        phase: ChoicePhase::Creating { name, attempt: live },
+                    };
+                    vec![]
+                }
+                ChoicePhase::Failed { name } => {
+                    *state = S::ChoosingCollection {
+                        next_session,
+                        sources,
+                        phase: ChoicePhase::Failed { name },
+                    };
+                    vec![]
+                }
+            },
             E::CollectionSelectorCancelled => {
                 *state = S::Idle { next_session };
                 vec![]
             }
             E::UploadRequested
             | E::PickerChosen { .. }
-            | E::PickerCancelled
             | E::FilesDropped { .. }
-            | E::CollectionCreated { .. }
-            | E::CollectionCreateFailed
             | E::EngineReply(..)
             | E::CancelRequested
             | E::StopConfirmed
             | E::StopDismissed
             | E::RetryRequested
             | E::CloseRequested => {
-                *state = S::CollectionFailed {
+                *state = S::ChoosingCollection {
                     next_session,
                     sources,
-                    name,
+                    phase,
                 };
                 vec![]
             }
@@ -260,12 +251,11 @@ pub fn step(state: &mut UploadUiState, event: UploadUiEvent) -> Vec<UploadUiEffe
             }
             E::UploadRequested
             | E::PickerChosen { .. }
-            | E::PickerCancelled
             | E::FilesDropped { .. }
             | E::CollectionChosen { .. }
             | E::NewAlbumNamed { .. }
             | E::CollectionCreated { .. }
-            | E::CollectionCreateFailed
+            | E::CollectionCreateFailed { .. }
             | E::CollectionSelectorCancelled
             | E::StopConfirmed
             | E::StopDismissed => {
@@ -320,12 +310,11 @@ pub fn step(state: &mut UploadUiState, event: UploadUiEvent) -> Vec<UploadUiEffe
             }
             E::UploadRequested
             | E::PickerChosen { .. }
-            | E::PickerCancelled
             | E::FilesDropped { .. }
             | E::CollectionChosen { .. }
             | E::NewAlbumNamed { .. }
             | E::CollectionCreated { .. }
-            | E::CollectionCreateFailed
+            | E::CollectionCreateFailed { .. }
             | E::CollectionSelectorCancelled
             | E::CancelRequested
             | E::RetryRequested
@@ -363,12 +352,11 @@ pub fn step(state: &mut UploadUiState, event: UploadUiEvent) -> Vec<UploadUiEffe
             }
             E::UploadRequested
             | E::PickerChosen { .. }
-            | E::PickerCancelled
             | E::FilesDropped { .. }
             | E::CollectionChosen { .. }
             | E::NewAlbumNamed { .. }
             | E::CollectionCreated { .. }
-            | E::CollectionCreateFailed
+            | E::CollectionCreateFailed { .. }
             | E::CollectionSelectorCancelled
             | E::CancelRequested
             | E::StopConfirmed
@@ -411,16 +399,15 @@ pub fn step(state: &mut UploadUiState, event: UploadUiEvent) -> Vec<UploadUiEffe
             }
             E::CloseRequested => {
                 *state = S::Idle { next_session };
-                vec![]
+                vec![UploadUiEffect::DismissSession { session }]
             }
             E::UploadRequested
             | E::PickerChosen { .. }
-            | E::PickerCancelled
             | E::FilesDropped { .. }
             | E::CollectionChosen { .. }
             | E::NewAlbumNamed { .. }
             | E::CollectionCreated { .. }
-            | E::CollectionCreateFailed
+            | E::CollectionCreateFailed { .. }
             | E::CollectionSelectorCancelled
             | E::EngineReply(..)
             | E::CancelRequested

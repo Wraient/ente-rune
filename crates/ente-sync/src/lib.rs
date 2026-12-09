@@ -29,7 +29,8 @@ pub use upload_store::{CommitLookup, DuplicateEntry, UploadStore};
 pub use upload_transport::{HttpTransport, MAX_SINGLE_PUT_BYTES};
 mod upload;
 pub use upload::{
-    MAX_UPLOAD_FILES, UploadCommand, UploadFileInput, UploadRefusal, UploadReply, UploadSession, UploadStart,
+    CreateAttempt, MAX_UPLOAD_FILES, SkipReason, UploadCommand, UploadFileInput, UploadRefusal, UploadReply,
+    UploadSession, UploadStart,
 };
 mod session;
 pub mod viewer;
