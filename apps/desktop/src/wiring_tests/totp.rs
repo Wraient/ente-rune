@@ -6,13 +6,13 @@ use super::*;
 use crate::mock_accounts_tests;
 use ente_sync::{AuthOutcome, AuthTicket};
 
-const TOTP: &str = "654321";
+pub(super) const TOTP: &str = "654321";
 
 /// Email → OTT → the TOTP screen over the loopback mock (no real service).
 /// Returns the OTT attempt this flow issued, so stale-answer fixtures can replay an
 /// identity the flow really owned instead of guessing `attempt - 1` under a
 /// process-global counter shared with parallel tests.
-fn reach_totp(rt: &mut Runtime<State>, wake: &std::sync::mpsc::Receiver<()>) -> u64 {
+pub(super) fn reach_totp(rt: &mut Runtime<State>, wake: &std::sync::mpsc::Receiver<()>) -> u64 {
     wait_for_signal(rt, wake, "email screen", |s| {
         matches!(s.auth.auth(), AuthState::Email(_))
     });

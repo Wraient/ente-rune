@@ -4,7 +4,7 @@ use crate::{
     Attempt, AuthError, AuthErrorKind, AuthEvent, AuthRequest, EngineAuthState, LoginView, SecondFactorMethods,
     SecondFactorOptions,
 };
-use ente_sync::auth::AuthState as EngineAuth;
+use ente_sync::auth::{AuthState as EngineAuth, TwoFactorType};
 use ente_sync::{
     AuthFailureKind, AuthOutcome, AuthRefusal, AuthTicket, Command, EngineHandle, Event as EngineEvent, Operation,
 };
@@ -27,6 +27,7 @@ pub fn events(view: &LoginView, event: &EngineEvent) -> Vec<AuthEvent> {
             | EngineAuth::EmailCode
             | EngineAuth::Password
             | EngineAuth::SecondFactor { .. }
+            | EngineAuth::TwoFactorRecoveryReady { .. }
             | EngineAuth::AccountRecoveryReady => Vec::new(),
         },
         EngineEvent::SessionStorage(storage) => vec![AuthEvent::SessionStorage(*storage)],
@@ -119,6 +120,15 @@ fn answer(view: &LoginView, attempt: Attempt, outcome: &AuthOutcome) -> Vec<Auth
 /// Rebuild the feature's engine challenge from the form that awaited it. A `Challenge`
 /// carries no email, so the shell reads the waiting form's context.
 fn challenge(view: &LoginView, attempt: Attempt, state: &EngineAuth) -> Vec<AuthEvent> {
+    // `GET /users/two-factor/recover` answered for the factor the user chose
+    // (`two-factor/recover.tsx:64-90`): the machine opens its key form, which
+    // carries no form context of its own.
+    if let EngineAuth::TwoFactorRecoveryReady { kind } = state {
+        return vec![AuthEvent::EngineTwoFactorRecoveryReady {
+            attempt,
+            kind: feature_kind(*kind),
+        }];
+    }
     let Some((email, purpose)) = view.pending_context() else {
         // A challenge with no waiting form is stale; the machine would ignore it anyway.
         return Vec::new();
@@ -159,7 +169,12 @@ fn challenge(view: &LoginView, attempt: Attempt, state: &EngineAuth) -> Vec<Auth
         EngineAuth::AccountRecoveryReady => EngineAuthState::AccountRecoveryReady { email: email.into() },
         // The runner publishes only challenge states here; anything else is a protocol
         // violation and fails the waiting attempt rather than leaving it Busy.
-        EngineAuth::SignedOut | EngineAuth::Busy | EngineAuth::SignedIn { .. } | EngineAuth::SignOutFailed => {
+        // `TwoFactorRecoveryReady` already returned above.
+        EngineAuth::SignedOut
+        | EngineAuth::Busy
+        | EngineAuth::TwoFactorRecoveryReady { .. }
+        | EngineAuth::SignedIn { .. }
+        | EngineAuth::SignOutFailed => {
             return vec![AuthEvent::EngineError {
                 attempt: Some(attempt),
                 error: AuthError::new(AuthErrorKind::Transient),
@@ -184,6 +199,7 @@ fn classify(kind: AuthFailureKind) -> AuthErrorKind {
         AuthFailureKind::IncorrectTotp => AuthErrorKind::IncorrectTotp,
         AuthFailureKind::TotpRateLimited => AuthErrorKind::TotpRateLimited,
         AuthFailureKind::IncorrectRecoveryKey => AuthErrorKind::IncorrectRecoveryKey,
+        AuthFailureKind::TwoFactorRecoveryNotConfigured => AuthErrorKind::TwoFactorRecoveryNotConfigured,
         AuthFailureKind::SessionExpired => AuthErrorKind::SessionExpired,
         AuthFailureKind::NotRegistered => AuthErrorKind::NotRegistered,
         AuthFailureKind::SignupIncomplete => AuthErrorKind::SignupIncomplete,
@@ -233,12 +249,28 @@ pub fn send(engine: &EngineHandle, request: AuthRequest) -> Vec<AuthEvent> {
                 vec![AuthEvent::LogoutNotAdmitted]
             }
         },
-        // reason: the app shell runs the resend timer, engine restart and unsupported
-        // settlement itself.
-        AuthRequest::ArmResendCooldown { .. }
-        | AuthRequest::DisarmResendCooldown
-        | AuthRequest::RestartEngine
-        | AuthRequest::Unsupported { .. } => Vec::new(),
+        // reason: the app shell runs the resend timer and engine restart itself.
+        AuthRequest::ArmResendCooldown { .. } | AuthRequest::DisarmResendCooldown | AuthRequest::RestartEngine => {
+            Vec::new()
+        }
+    }
+}
+
+/// Engine-side factor kind for a command (`docs/design/auth.md` §3).
+#[must_use]
+pub fn engine_kind(kind: crate::machine::TwoFactorKind) -> TwoFactorType {
+    match kind {
+        crate::machine::TwoFactorKind::Totp => TwoFactorType::Totp,
+        crate::machine::TwoFactorKind::Passkey => TwoFactorType::Passkey,
+    }
+}
+
+/// Feature-side factor kind for an engine answer.
+#[must_use]
+fn feature_kind(kind: TwoFactorType) -> crate::machine::TwoFactorKind {
+    match kind {
+        TwoFactorType::Totp => crate::machine::TwoFactorKind::Totp,
+        TwoFactorType::Passkey => crate::machine::TwoFactorKind::Passkey,
     }
 }
 

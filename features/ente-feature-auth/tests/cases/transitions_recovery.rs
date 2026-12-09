@@ -639,3 +639,68 @@ fn recovery_view_arms_required_on_empty_submit() {
     view.recovery_changed();
     assert_eq!(view.recovery_hint(), ente_feature_auth::RecoveryValidity::Unchecked);
 }
+
+#[test]
+fn second_factor_removal_in_account_recovery_reaches_the_account_key_form() {
+    // Forgot password → OTT → 2FA → `Lost two-factor device` → key: the engine's
+    // no-KEK path answers `Password`, but the flow stays in account recovery
+    // (`recover.tsx:34-58`; official then routes `/credentials` via the held
+    // response). It must not fail transiently.
+    let opts = SecondFactorOptions {
+        email: "user@example.com".into(),
+        purpose: ente_feature_auth::FlowPurpose::AccountRecovery,
+        factors: SecondFactorMethods::TotpOnly,
+    };
+    let snapshot = FormSnapshot::Recovery {
+        email: "user@example.com".into(),
+        kind: RecoveryKind::TwoFactor(TwoFactorKind::Totp),
+        origin: RecoveryOrigin::SecondFactor(opts.clone()),
+    };
+    let (next, fx) = run(
+        AuthState::Busy {
+            attempt: 9,
+            return_to: Box::new(snapshot),
+        },
+        AuthEvent::EngineAuthChanged {
+            attempt: Some(9),
+            state: EngineAuthState::Password {
+                email: "user@example.com".into(),
+            },
+        },
+    );
+    assert_eq!(
+        next,
+        AuthState::Recovery {
+            email: "user@example.com".into(),
+            kind: RecoveryKind::Account,
+            origin: RecoveryOrigin::SecondFactor(opts),
+        }
+    );
+    assert!(has(&fx, &AuthEffect::Focus(ente_feature_auth::Field::RecoveryKey)));
+}
+
+#[test]
+fn second_factor_removal_in_a_login_flow_reaches_the_password_form() {
+    let opts = SecondFactorOptions {
+        email: "user@example.com".into(),
+        purpose: ente_feature_auth::FlowPurpose::Login,
+        factors: SecondFactorMethods::TotpOnly,
+    };
+    let (next, _) = run(
+        AuthState::Busy {
+            attempt: 9,
+            return_to: Box::new(FormSnapshot::Recovery {
+                email: "user@example.com".into(),
+                kind: RecoveryKind::TwoFactor(TwoFactorKind::Totp),
+                origin: RecoveryOrigin::SecondFactor(opts),
+            }),
+        },
+        AuthEvent::EngineAuthChanged {
+            attempt: Some(9),
+            state: EngineAuthState::Password {
+                email: "user@example.com".into(),
+            },
+        },
+    );
+    assert!(matches!(next, AuthState::Password { .. }));
+}

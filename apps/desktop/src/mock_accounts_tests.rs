@@ -76,6 +76,9 @@ pub(crate) fn once_mock_keyring() {
 
 /// The fixture is for a handful of login requests; a regression that loops requests must
 /// fail loudly instead of retaining an unbounded history.
+/// Fixture SRP attributes: login goes straight to the password form, and the
+/// account-recovery OTT leg still verifies the email.
+const SRP_ATTRIBUTES: &str = r#"{"attributes":{"srpUserID":"00000000-0000-0000-0000-000000000000","srpSalt":"Zml4dHVyZQ==","memLimit":67108864,"opsLimit":2,"kekSalt":"Zml4dHVyZQ==","isEmailMFAEnabled":false}}"#;
 const MAX_REQUESTS: usize = 256;
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
@@ -140,6 +143,9 @@ impl TotpGate {
 pub struct MockAccounts {
     pub address: std::net::SocketAddr,
     pub requests: Arc<Mutex<Vec<String>>>,
+    /// The fixture account's recovery key in hex, for second-factor recovery tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub recovery_key_hex: String,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -169,14 +175,55 @@ impl MockAccounts {
         Self::start_with(password, MockSync::Fail, Some(mode))
     }
 
+    /// An SRP-password account (no email OTT at login) with a second factor
+    /// (`credentials.tsx` `Forgot password` starts the account-recovery OTT leg).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn start_second_factor_password(password: &str, mode: SecondFactorMode) -> std::io::Result<Self> {
+        Self::build(password, MockSync::Fail, Some(mode), true)
+    }
+
     fn start_with(password: &str, sync: MockSync, mode: Option<SecondFactorMode>) -> std::io::Result<Self> {
+        Self::build(password, sync, mode, false)
+    }
+
+    fn build(
+        password: &str,
+        sync: MockSync,
+        mode: Option<SecondFactorMode>,
+        srp_password: bool,
+    ) -> std::io::Result<Self> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = requests.clone();
         let keys =
             generate_keys_with_strength(password, KeyDerivationStrength::Interactive).map_err(std::io::Error::other)?;
+        let recovery_key_hex = keys.private_key_attributes.recovery_key.into_string();
         let key_attributes = serde_json::to_value(&keys.key_attributes).map_err(std::io::Error::other)?;
+        // Second-factor recovery (`two-factor/recover.tsx:64-140`): a fixture envelope over a
+        // fixed fixture secret, and the sealed fixture token the removal returns.
+        let recovery_key =
+            ente_core::crypto::Key::try_from_slice(&hex_bytes(&recovery_key_hex)).map_err(std::io::Error::other)?;
+        let encrypted = ente_core::crypto::secretbox::encrypt(&[7u8; 32], &recovery_key);
+        let recovery_body = serde_json::json!({
+            "encryptedSecret": b64::encode(&encrypted.encrypted_data),
+            "secretDecryptionNonce": b64::encode(encrypted.nonce.as_bytes()),
+        })
+        .to_string();
+        let public_key = ente_core::crypto::PublicKey::try_from_slice(
+            &b64::decode(&keys.key_attributes.public_key).map_err(std::io::Error::other)?,
+        )
+        .map_err(std::io::Error::other)?;
+        let sealed_token = b64::encode(
+            &ente_core::crypto::sealed::seal(&[b"auth-token".as_slice(), &[9u8; 32]].concat(), &public_key)
+                .map_err(std::io::Error::other)?,
+        );
+        let remove_body = serde_json::json!({
+            "id": 77,
+            "keyAttributes": key_attributes,
+            "encryptedToken": sealed_token,
+        })
+        .to_string();
         let verify_body = match &mode {
             None => serde_json::json!({
                 "id": 77,
@@ -217,6 +264,12 @@ impl MockAccounts {
             "token": b64::encode_url_safe(&[9u8; 32]),
         })
         .to_string();
+        let bodies = MockBodies {
+            verify: verify_body,
+            totp: totp_body,
+            recovery: recovery_body,
+            remove: remove_body,
+        };
         let thread = std::thread::Builder::new().name("mock-accounts".into()).spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
@@ -261,7 +314,7 @@ impl MockAccounts {
                 let _ = reader.read_exact(&mut payload);
                 let payload = String::from_utf8_lossy(&payload);
                 record_request(&seen, &request);
-                let (status, response) = route(&request, &payload, &verify_body, &totp_body, sync, mode.as_ref());
+                let (status, response) = route(&request, &payload, &bodies, sync, mode.as_ref(), srp_password);
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
@@ -272,6 +325,7 @@ impl MockAccounts {
         Ok(Self {
             address,
             requests,
+            recovery_key_hex,
             thread: Some(thread),
         })
     }
@@ -335,13 +389,30 @@ fn record_overflow(seen: &Mutex<Vec<String>>, what: &str) {
     }
 }
 
+fn hex_bytes(text: &str) -> Vec<u8> {
+    text.as_bytes()
+        .chunks(2)
+        .filter_map(|pair| {
+            let text = std::str::from_utf8(pair).ok()?;
+            u8::from_str_radix(text, 16).ok()
+        })
+        .collect()
+}
+
+struct MockBodies {
+    verify: String,
+    totp: String,
+    recovery: String,
+    remove: String,
+}
+
 fn route(
     request: &str,
     payload: &str,
-    verify_body: &str,
-    totp_body: &str,
+    bodies: &MockBodies,
     sync: MockSync,
     mode: Option<&SecondFactorMode>,
+    srp_password: bool,
 ) -> (&'static str, String) {
     if sync == MockSync::EmptyLibrary {
         let mut parts = request.split_whitespace();
@@ -364,18 +435,19 @@ fn route(
     let target = parts.next().unwrap_or_default();
     let path = target.split('?').next().unwrap_or(target);
     match (method, path) {
+        ("GET", "/users/srp/attributes") if srp_password => ("200 OK", SRP_ATTRIBUTES.into()),
         ("GET", "/users/srp/attributes") => ("404 Not Found", "{\"code\":\"SRP_NOT_CONFIGURED\"}".into()),
         ("POST", "/users/ott") => ("200 OK", "{}".into()),
         ("POST", "/users/verify-email") if !email_ok => ("404 Not Found", "{\"code\":\"USER_NOT_REGISTERED\"}".into()),
         ("POST", "/users/verify-email") if !code_ok => ("401 Unauthorized", "{\"code\":\"INCORRECT_OTT\"}".into()),
-        ("POST", "/users/verify-email") => ("200 OK", verify_body.into()),
+        ("POST", "/users/verify-email") => ("200 OK", bodies.verify.clone()),
         ("POST", "/users/two-factor/verify") => match mode {
             Some(SecondFactorMode::Totp { code, gate }) => {
                 if let Some(gate) = gate {
                     gate.wait();
                 }
                 if value.get("code").and_then(|v| v.as_str()) == Some(*code) {
-                    ("200 OK", totp_body.into())
+                    ("200 OK", bodies.totp.clone())
                 } else {
                     ("401 Unauthorized", "{\"code\":\"INCORRECT_TOTP\"}".into())
                 }
@@ -386,7 +458,7 @@ fn route(
                     *used = true;
                     ("429 Too Many Requests", "{\"code\":\"TOTP_RATE_LIMITED\"}".into())
                 } else if value.get("code").and_then(|v| v.as_str()) == Some(*code) {
-                    ("200 OK", totp_body.into())
+                    ("200 OK", bodies.totp.clone())
                 } else {
                     ("401 Unauthorized", "{\"code\":\"INCORRECT_TOTP\"}".into())
                 }
@@ -403,13 +475,17 @@ fn route(
         ("GET", "/users/two-factor/passkeys/get-token") => match mode {
             Some(SecondFactorMode::PasskeyOnly { verified } | SecondFactorMode::Both { verified }) => {
                 if *verified.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-                    ("200 OK", totp_body.into())
+                    ("200 OK", bodies.totp.clone())
                 } else {
                     ("400 Bad Request", "{}".into())
                 }
             }
             _ => ("404 Not Found", "{\"code\":\"SESSION_EXPIRED\"}".into()),
         },
+        // Second-factor recovery for an active challenge: the envelope holds the
+        // fixture secret; removal returns the sealed fixture token.
+        ("GET", "/users/two-factor/recover") if mode.is_some() => ("200 OK", bodies.recovery.clone()),
+        ("POST", "/users/two-factor/remove") if mode.is_some() => ("200 OK", bodies.remove.clone()),
         // The vendored flow logs a failed SRP enrolment and continues; 400 is non-retryable.
         ("POST", "/users/srp/setup") => ("400 Bad Request", "{\"code\":\"SRP_UNSUPPORTED\"}".into()),
         ("POST", "/users/logout") => ("200 OK", "{}".into()),

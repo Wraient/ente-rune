@@ -42,6 +42,26 @@ pub(crate) fn ready(s: &State) -> bool {
         && !s.report.is_sampling()
 }
 
+/// Whether the showing section has no background work a presented frame
+/// cannot show: gallery tiles still loading or decodes in flight (Photos),
+/// album queries outstanding (Albums). Auth and viewer roots have no such
+/// gate, mirroring [`ready`]'s section rule without its fixture shortcut
+/// (always true under the agent driver). The driver's `wait idle` needs
+/// this because frame quiet plus a stable presented tree cannot see
+/// in-flight thumbnail fetches: a poll can consume an answer and submit
+/// its decode without asking for another frame, and decoded pixels never
+/// enter the tree hash (#148).
+pub(crate) fn section_settled(s: &State) -> bool {
+    match s.root() {
+        Root::Main => match s.section {
+            Section::Photos => s.gallery.settled(),
+            Section::Albums => s.albums.settled(),
+            Section::Search | Section::Feed | Section::Links | Section::Map | Section::Settings => true,
+        },
+        Root::Auth | Root::Viewer => true,
+    }
+}
+
 /// `AppSpec::poll` entry point.
 pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     poll_scheme_claim(s);
@@ -254,17 +274,6 @@ fn drain_auth_requests(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 ente_feature_auth::AuthRequest::OpenBrowser { url } => {
                     open_browser(tx, &url);
                 }
-                ente_feature_auth::AuthRequest::Unsupported { attempt } => {
-                    dispatch_and_run(
-                        &mut s.auth,
-                        vec![AuthEvent::EngineError {
-                            attempt: Some(attempt),
-                            error: AuthError::new(AuthErrorKind::Unsupported),
-                        }],
-                        tx,
-                    );
-                    changed = true;
-                }
                 request => {
                     let answers = match s.engine() {
                         Some(engine) => auth_link::send(engine, request),
@@ -370,11 +379,10 @@ fn no_engine_answer(request: &ente_feature_auth::AuthRequest) -> Vec<AuthEvent> 
         // Fixture mode cannot log out: no command was admitted, so keep the session return
         // path instead of claiming cleanup failed.
         AuthRequest::Logout => vec![AuthEvent::LogoutNotAdmitted],
-        // reason: the resend timer, engine restart and unsupported settlement are shell-owned.
-        AuthRequest::ArmResendCooldown { .. }
-        | AuthRequest::DisarmResendCooldown
-        | AuthRequest::RestartEngine
-        | AuthRequest::Unsupported { .. } => Vec::new(),
+        // reason: the resend timer and engine restart are shell-owned.
+        AuthRequest::ArmResendCooldown { .. } | AuthRequest::DisarmResendCooldown | AuthRequest::RestartEngine => {
+            Vec::new()
+        }
     }
 }
 

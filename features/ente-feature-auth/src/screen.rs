@@ -12,7 +12,7 @@ use ente_ui::tokens::auth::{AuthPalette, space as aspace, type_ as atype};
 use rune::{Align, Color, El, Key, KeyEvent, Tx, col, el, icon, row, text, text_input};
 
 use crate::error::AuthError;
-use crate::machine::{AuthEvent, AuthState, EmailValidity, FormSnapshot, RecoveryKind, ResendPhase};
+use crate::machine::{AuthEvent, AuthState, EmailValidity, FormSnapshot, ResendPhase};
 use crate::password_screen::password_screen;
 use crate::view::{CODE_LEN, CodeValidity, LoginView, ServerError};
 use crate::widgets::{error_message, header, primary_button, spinner, subtitle_with_email, text_link};
@@ -72,14 +72,10 @@ pub fn view<S: 'static>(v: &LoginView, ap: &AuthPalette, lens_mut: fn(&mut S) ->
         AuthState::Busy { return_to, .. } => busy_screen(v, ap, lens_mut, return_to),
         AuthState::Failed { error, return_to } => failed_screen(v, ap, lens_mut, error, return_to),
         AuthState::BootFailed { error } => boot_failed_screen(ap, lens_mut, error),
-        // Both recovery kinds render the key form; 2FA submit answers Unsupported.
-        AuthState::Recovery { .. } => recovery_screen(v, ap, lens_mut, FormMode::Live),
-        AuthState::RecoveryHelp {
-            kind: RecoveryKind::Account,
-            ..
-        } => recovery_help_screen(v, ap, lens_mut),
+        // Account and 2FA recovery share the key form (`RecoveryForm.tsx:66-172`).
+        AuthState::Recovery { kind, .. } => recovery_screen(v, ap, lens_mut, FormMode::Live, *kind),
+        AuthState::RecoveryHelp { .. } => recovery_help_screen(v, ap, lens_mut),
         AuthState::Booting
-        | AuthState::RecoveryHelp { .. }
         | AuthState::SignedIn(_)
         | AuthState::SigningOutConfirm(_)
         | AuthState::SigningOutInProgress(_)
@@ -161,7 +157,7 @@ fn busy_screen<S: 'static>(
         FormSnapshot::Password { email } => password_screen(v, ap, lens_mut, email, FormMode::Busy),
         FormSnapshot::SecondFactor(_) => second_factor_screen(v, ap, lens_mut, FormMode::Busy),
         FormSnapshot::PasskeyWaiting { prior, phase } => passkey_screen(v, ap, lens_mut, FormMode::Busy, prior, *phase),
-        FormSnapshot::Recovery { .. } => recovery_screen(v, ap, lens_mut, FormMode::Busy),
+        FormSnapshot::Recovery { kind, .. } => recovery_screen(v, ap, lens_mut, FormMode::Busy, *kind),
     }
 }
 
@@ -181,7 +177,7 @@ fn failed_screen<S: 'static>(
         FormSnapshot::Password { email } => password_screen(v, ap, lens_mut, email, mode),
         FormSnapshot::SecondFactor(_) => second_factor_screen(v, ap, lens_mut, mode),
         FormSnapshot::PasskeyWaiting { prior, phase } => passkey_screen(v, ap, lens_mut, mode, prior, *phase),
-        FormSnapshot::Recovery { .. } => recovery_screen(v, ap, lens_mut, mode),
+        FormSnapshot::Recovery { kind, .. } => recovery_screen(v, ap, lens_mut, mode, *kind),
     }
 }
 

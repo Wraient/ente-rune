@@ -428,18 +428,20 @@ fn two_factor_recovery_from_login_second_factor_accepts_password_answer() {
 }
 
 #[test]
-fn two_factor_recovery_from_account_recovery_second_factor_rejects_password_answer() {
-    // reason: once the flow purpose is account recovery, the password step is gone.
+fn two_factor_recovery_in_account_recovery_keeps_asking_for_the_account_key() {
+    // Removing the factor in this flow returns the password step because no KEK is
+    // held, but the identity is still being recovered: the flow asks for the
+    // account key (`recover.tsx:34-58`) instead of failing transiently.
     let mut opts = common::totp_opts();
     opts.purpose = FlowPurpose::AccountRecovery;
     let from = FormSnapshot::Recovery {
         email: "user@example.com".into(),
         kind: RecoveryKind::TwoFactor(TwoFactorKind::Totp),
-        origin: RecoveryOrigin::SecondFactor(opts),
+        origin: RecoveryOrigin::SecondFactor(opts.clone()),
     };
     let attempt = ente_feature_auth::next_attempt();
-    let (next, _) = run(
-        busy(from.clone(), attempt),
+    let (next, fx) = run(
+        busy(from, attempt),
         AuthEvent::EngineAuthChanged {
             attempt: Some(attempt),
             state: EngineAuthState::Password {
@@ -447,13 +449,15 @@ fn two_factor_recovery_from_account_recovery_second_factor_rejects_password_answ
             },
         },
     );
-    match next {
-        AuthState::Failed { error, return_to } => {
-            assert_eq!(error.kind(), AuthErrorKind::Transient);
-            assert_eq!(*return_to, from);
+    assert_eq!(
+        next,
+        AuthState::Recovery {
+            email: "user@example.com".into(),
+            kind: RecoveryKind::Account,
+            origin: RecoveryOrigin::SecondFactor(opts),
         }
-        other => panic!("expected Failed, got {other:?}"),
-    }
+    );
+    assert!(has(&fx, &AuthEffect::Focus(Field::RecoveryKey)));
 }
 
 #[test]
